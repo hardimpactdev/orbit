@@ -129,6 +129,9 @@ function HostAvailabilityRow({ platforms }: { platforms: PlatformAvailability[] 
   );
 }
 
+/** The kind of tile an icon stands in. */
+const KIND_BY_ICON: Record<string, string> = { apple: "ios", android: "android", phone: "mac", desktop: "mac" };
+
 function DeviceLoadingView({
   icon = "phone",
   name,
@@ -149,7 +152,7 @@ function DeviceLoadingView({
   return (
     <div className="dev-loading-view">
       <div className="dev-loading-inner">
-        <span className="dev-tile" data-size="lg">
+        <span className="dev-tile" data-size="lg" data-kind={KIND_BY_ICON[icon]}>
           <Icon name={icon} />
         </span>
         <div className="dev-loading-title-block">
@@ -189,7 +192,8 @@ function DeviceLoadingView({
 
 type StatusTone = "success" | "warning" | "error" | "muted" | "progress";
 
-/** Colored dot + colored label on no fill. `dotOnly` keeps the label for assistive tech. */
+/** A problem is a colored dot and label on no fill; a normal state is grey words. `dotOnly` is the dot alone, its
+ *  label for assistive tech. */
 function StatusLabel({
   tone,
   label,
@@ -215,7 +219,7 @@ function StatusLabel({
   }
   return (
     <span className="dev-status" data-tone={tone}>
-      <span className="dev-dot" aria-hidden="true" />
+      {tone !== "success" && tone !== "muted" && <span className="dev-dot" aria-hidden="true" />}
       <span>{label}</span>
     </span>
   );
@@ -329,6 +333,16 @@ function Banner({
 type RowAction = "start" | "open" | "off";
 const ROW_ACTION_WORDS: Record<RowAction, string> = { start: "Starting…", open: "Opening…", off: "Powering off…" };
 
+/** A row says its state under its name. `about`, what it is and where it runs, is its tooltip and is read. */
+const rowAbout = (name: string, about: string, state: string) => ({
+  role: "group",
+  "aria-label": `${name}, ${about}, ${state}`,
+  "data-tip": about,
+});
+
+const deviceAbout = (device: DeviceSummary, mac: string) =>
+  `${device.platform === "ios" ? "Simulator" : "Emulator"} · ${device.version} · ${mac}`;
+
 /** A row's action: an icon, as in a bar. While it works, a spinner stands in its place. */
 function RowButton({
   icon,
@@ -357,6 +371,7 @@ function RowButton({
 /** One device row: tile, name + subtitle, Open/Start (grouped with Power off when running). */
 function DeviceRow({
   device,
+  about,
   subtitle,
   canPowerOff,
   busy,
@@ -364,6 +379,8 @@ function DeviceRow({
   onPowerOff,
 }: {
   device: DeviceSummary;
+  /** Its type and Mac, where the second line does not say them. */
+  about?: string;
   subtitle: string;
   canPowerOff: boolean;
   busy?: RowAction | undefined;
@@ -373,8 +390,8 @@ function DeviceRow({
   const openLabel = device.booted ? "Open" : "Start";
   const openIcon = device.booted ? "arrow-up-right" : "play";
   return (
-    <div className="dev-row">
-      <span className="dev-tile">
+    <div className="dev-row" {...(about && rowAbout(device.name, about, subtitle))}>
+      <span className="dev-tile" data-kind={device.platform}>
         <Icon name={devicePlatformIcon(device.platform)} />
       </span>
       <div className="dev-row-copy">
@@ -429,14 +446,15 @@ function LabeledSwitch({
 
 /** Screen row: the Mac's own desktop, opened in the Mac screen view (`vm_screen.rs`). */
 function ScreenRow({ mac, busy, onOpen }: { mac: string; busy?: boolean; onOpen: () => void }) {
+  const state = busy ? ROW_ACTION_WORDS.open : "Ready";
   return (
-    <div className="dev-row">
-      <span className="dev-tile">
+    <div className="dev-row" {...rowAbout("Screen", `Mac desktop · ${mac}`, state)}>
+      <span className="dev-tile" data-kind="mac">
         <Icon name="desktop" />
       </span>
       <div className="dev-row-copy">
         <div className="dev-row-title">Screen</div>
-        <div className="dev-row-sub">Mac desktop · {busy ? ROW_ACTION_WORDS.open : "Ready"}</div>
+        <div className="dev-row-sub">{state}</div>
       </div>
       <div className="dev-row-actions">
         <PanelBarGroup>
@@ -474,7 +492,7 @@ function VmSection({ vms, onOpen }: { vms: VmCandidate[]; onOpen: (vm: VmCandida
               data-interactive="true"
               onClick={() => onOpen(vm)}
             >
-              <span className="dev-tile">
+              <span className="dev-tile" data-kind="mac">
                 <Icon name={vmPlatformIcon(vm)} />
               </span>
               <span className="dev-row-copy">
@@ -497,14 +515,14 @@ type Status = { tone: StatusTone; label: string };
 /** Screen switch (Remote Control of the Mac's desktop). */
 function screenStatus(node: OrbitMacNode): Status {
   if (!node.screen) return { tone: "muted", label: "Off" };
-  if (!node.online) return { tone: "muted", label: "Offline" };
+  if (!node.online) return { tone: "warning", label: "Offline" };
   return { tone: "success", label: "Ready" };
 }
 
 /** Simulators switch: iOS needs Xcode; Android needs the SDK. */
 function simulatorsStatus(node: OrbitMacNode): Status {
   if (!node.simulators) return { tone: "muted", label: "Off" };
-  if (!node.online) return { tone: "muted", label: "Offline" };
+  if (!node.online) return { tone: "warning", label: "Offline" };
   if (!node.iosReady) return { tone: "warning", label: "Needs Xcode" };
   if (!node.androidReady) return { tone: "warning", label: "Android SDK missing" };
   return { tone: "success", label: "Ready" };
@@ -513,7 +531,7 @@ function simulatorsStatus(node: OrbitMacNode): Status {
 /** One label for a Mac's section header: the worst of its switches. */
 function nodeStatus(node: OrbitMacNode): Status {
   if (!node.screen && !node.simulators) return { tone: "muted", label: "Off" };
-  if (!node.online) return { tone: "muted", label: "Offline" };
+  if (!node.online) return { tone: "warning", label: "Offline" };
   const sims = simulatorsStatus(node);
   return sims.tone === "warning" ? sims : { tone: "success", label: "Ready" };
 }
@@ -884,7 +902,7 @@ export function DevicesPanel() {
                   <div className="dev-setup-section-title">Check simulator support</div>
                   <div className="dev-card dev-card-inset">
                     <div className="dev-row" data-align="start">
-                      <span className="dev-tile">
+                      <span className="dev-tile" data-kind="ios">
                         <Icon name="apple" />
                       </span>
                       <div className="dev-row-copy">
@@ -900,7 +918,7 @@ export function DevicesPanel() {
                       </div>
                     </div>
                     <div className="dev-row" data-align="start">
-                      <span className="dev-tile">
+                      <span className="dev-tile" data-kind="android">
                         <Icon name="android" />
                       </span>
                       <div className="dev-row-copy">
@@ -1449,7 +1467,7 @@ export function DevicesPanel() {
         <ListBar query={search} onQuery={setSearch} disabled />
         <div className="dev-scroll" data-center="true">
           <div className="dev-hero">
-            <span className="dev-tile" data-size="lg" aria-hidden="true">
+            <span className="dev-tile" data-size="lg" data-kind="mac" aria-hidden="true">
               <Icon name="desktop" />
             </span>
             <div className="dev-hero-copy">
@@ -1467,7 +1485,7 @@ export function DevicesPanel() {
                 return (
                   <div key={node.id} className="dev-row-block" role="listitem">
                     <div className="dev-row" data-stack="narrow">
-                      <span className="dev-tile">
+                      <span className="dev-tile" data-kind="mac">
                         <Icon name="apple" />
                       </span>
                       <div className="dev-row-copy">
@@ -1629,7 +1647,8 @@ export function DevicesPanel() {
                   <DeviceRow
                     key={device.id}
                     device={device}
-                    subtitle={`Emulator · ${device.version} · ${stateWords(device, busy[device.id])}`}
+                    about={deviceAbout(device, studioNode.name)}
+                    subtitle={stateWords(device, busy[device.id])}
                     canPowerOff={device.booted}
                     busy={busy[device.id]}
                     onOpen={() => work(device.id, device.booted ? "open" : "start", () => openDevice(device))}
@@ -1672,14 +1691,14 @@ export function DevicesPanel() {
                 return (
                   <div key={node.id} className="dev-card">
                     <div className="dev-row">
-                      <span className="dev-tile">
+                      <span className="dev-tile" data-kind="mac">
                         <Icon name="apple" />
                       </span>
                       <div className="dev-row-copy">
                         <div className="dev-row-title">{node.name}</div>
                         <div className="dev-row-sub">
                           <StatusLabel
-                            tone={node.online ? "success" : "muted"}
+                            tone={node.online ? "success" : "warning"}
                             label={
                               node.online ? "Online" : `Offline · last seen ${node.lastSeen ?? ""}`
                             }
@@ -2128,10 +2147,6 @@ export function DevicesPanel() {
     const activeNodes = displayNodes.filter((n) => n.screen || n.simulators);
     const offNodes = displayNodes.filter((n) => !n.screen && !n.simulators);
 
-    const deviceSubtitle = (device: DeviceSummary) => {
-      const kind = device.platform === "ios" ? "Simulator" : "Emulator";
-      return `${kind} · ${stateWords(device, busy[device.id])}`;
-    };
     const devicesOn = (hostId: string) =>
       orbitDevices
         .filter((d) => d.hostId === hostId && !d.physical)
@@ -2143,7 +2158,8 @@ export function DevicesPanel() {
       <DeviceRow
         key={device.id}
         device={device}
-        subtitle={deviceSubtitle(device)}
+        about={deviceAbout(device, orbitNodes.find((node) => node.id === device.hostId)!.name)}
+        subtitle={stateWords(device, busy[device.id])}
         canPowerOff={device.booted}
         busy={busy[device.id]}
         onOpen={() => work(device.id, device.booted ? "open" : "start", () => openDevice(device))}
@@ -2176,7 +2192,7 @@ export function DevicesPanel() {
       .filter((shown) => shown.away || shown.xcode || shown.screen || shown.devices.length || found(shown.node.name));
     const shownOff = offNodes.filter((node) => found(node.name, "Mac", "Off", "Online"));
     const shownVms = vms.filter((vm) =>
-      found(vm.label, "Mac desktop virtual machine", "Screen ready", vm.host, vm.current ? "this thread" : ""),
+      found(vm.label, "Mac desktop virtual machine screen", "Ready", vm.host, vm.current ? "this thread" : ""),
     );
 
     const sectionMenu = (node: OrbitMacNode) => {
@@ -2271,7 +2287,7 @@ export function DevicesPanel() {
                     {away ? (
                       // Collapsed: one row while the Mac is away.
                       <div className="dev-row">
-                        <span className="dev-tile">
+                        <span className="dev-tile" data-tone="warning">
                           <Icon name="unplug" />
                         </span>
                         <div className="dev-row-copy">
@@ -2333,7 +2349,7 @@ export function DevicesPanel() {
               <div className="dev-card" data-variant="dashed">
                 {shownOff.map((node) => (
                   <div key={node.id} className="dev-row">
-                    <span className="dev-tile">
+                    <span className="dev-tile" data-kind="mac">
                       <Icon name="apple" />
                     </span>
                     <div className="dev-row-copy">
@@ -2368,18 +2384,18 @@ export function DevicesPanel() {
                 }
               />
               <div className="dev-card">
-                {shownVms.map((vm) => (
-                  <div key={vm.key} className="dev-row">
-                    <span className="dev-tile">
+                {shownVms.map((vm) => {
+                  const state = [busy[vm.key] ? ROW_ACTION_WORDS.open : "Ready", vm.current && "this thread"]
+                    .filter(Boolean)
+                    .join(" · ");
+                  return (
+                  <div key={vm.key} className="dev-row" {...rowAbout(vm.label, `Mac virtual machine · ${vm.host}`, state)}>
+                    <span className="dev-tile" data-kind="mac">
                       <Icon name="desktop" />
                     </span>
                     <div className="dev-row-copy">
                       <div className="dev-row-title">{vm.label}</div>
-                      <div className="dev-row-sub">
-                        {[vm.host, vm.current ? "this thread" : null, busy[vm.key] ? ROW_ACTION_WORDS.open : "Screen ready"]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </div>
+                      <div className="dev-row-sub">{state}</div>
                     </div>
                     <div className="dev-row-actions">
                       <PanelBarGroup>
@@ -2392,7 +2408,8 @@ export function DevicesPanel() {
                       </PanelBarGroup>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </section>
             )}

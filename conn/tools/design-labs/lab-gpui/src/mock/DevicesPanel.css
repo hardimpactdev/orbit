@@ -31,6 +31,10 @@
   /* In the list a tile stands this far inside its card, and its corners run parallel to the card's. */
   --dev-tile-inset: 6px;
   --dev-tile-corner: calc(var(--control-corner) - var(--dev-tile-inset));
+  --dev-tile-mac: light-dark(var(--ink), #fff);
+  --dev-tile-mac-mark: light-dark(#fff, var(--bg));
+  --dev-tile-ios: light-dark(#1b4ed8, #346bf1);
+  --dev-tile-android: #1fa862;
   --dev-text-x: calc(var(--dev-pad) + var(--dev-tile-size) + 12px);
   --dev-card-radius: 12px;
   --dev-field-radius: 8px;
@@ -682,6 +686,12 @@
   color: var(--dev-tone, var(--dev-muted));
 }
 
+/* A normal state reads as any second line does; only a problem has a colour. A dot alone keeps its own. */
+.dev-status:not([data-dot-only]):is([data-tone="success"], [data-tone="muted"]) {
+  color: var(--dev-muted);
+  font-weight: 400;
+}
+
 /* The label carries the baseline, so a status lines up with the text it follows. */
 .dev-status > :not(.dev-dot) {
   align-self: baseline;
@@ -960,8 +970,9 @@
   background: var(--dev-highlight);
 }
 
-/* Cut out: the tile is filled with the icon's colour, and the icon has the colour of what the tile stands on,
-   the card unless `--dev-behind` says otherwise. */
+/* A tile is filled and its mark stands out of it. What it shows says the colour (`data-kind`): a Mac or a screen
+   white, dark ink in light where white would not show on the card; iPhone and iPad the lab's blue; Android its
+   green, deep enough (3.1:1) for a white robot. A problem (`data-tone`) has its own colour. */
 .dev-tile {
   --dev-tile-fill: var(--dev-muted);
   display: flex;
@@ -972,7 +983,7 @@
   height: var(--dev-tile-size);
   border-radius: var(--dev-tile-corner);
   background: var(--dev-tile-fill);
-  color: var(--dev-behind, var(--dev-card));
+  color: var(--dev-card);
 }
 
 .dev-tile .icon {
@@ -983,16 +994,18 @@
 .dev-tile[data-tone] {
   --dev-tile-fill: var(--dev-tone);
 }
-/* Not on a card, or on one without a fill: the panel's surface is behind. */
-.dev-card[data-variant="dashed"] .dev-tile,
-.dev-hero > .dev-tile,
-.dev-loading-inner > .dev-tile {
-  --dev-behind: var(--side);
+.dev-tile[data-kind="mac"] {
+  --dev-tile-fill: var(--dev-tile-mac);
+  color: var(--dev-tile-mac-mark);
 }
-/* The stream's overlay and a view without a bar stand on the thread's surface. */
-.dev-stream-overlay .dev-tile,
-.devices-panel > .dev-loading-view:first-child .dev-tile {
-  --dev-behind: var(--dev-bg);
+.dev-tile:is([data-kind="ios"], [data-kind="android"]) {
+  color: #fff;
+}
+.dev-tile[data-kind="ios"] {
+  --dev-tile-fill: var(--dev-tile-ios);
+}
+.dev-tile[data-kind="android"] {
+  --dev-tile-fill: var(--dev-tile-android);
 }
 
 /* Apple's and Android's marks carry their weight under their middle: half a pixel up, they look centred. */
@@ -1124,8 +1137,8 @@
   height: 12px;
 }
 
-.dev-avail-item[data-ok="true"] .icon {
-  color: var(--dev-success);
+.dev-avail-item:not([data-ok]) {
+  color: var(--dev-warning);
 }
 
 /* Prose inside a card row (needs-xcode): title, body and numbered steps on one text edge. */
