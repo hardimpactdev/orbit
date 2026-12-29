@@ -90,8 +90,8 @@ textarea:focus-visible {
   --side-list-space: 8px;
   /* And from one row of it to the next. */
   --side-list-gap: 2px;
-  /* The top bar of every page in Mission Control, Tasks and Pull requests, its line included. */
-  --page-bar-height: 49px;
+  /* The top bar of every page in Mission Control, Tasks and Pull requests: a panel's bar with its line. */
+  --page-bar-height: calc(var(--bar-control) + 2 * var(--control-inset) + 1px);
   /* The right panel's buttons in the window's top bar, from the card's outer edge. */
   --panel-tools-end: 11px;
   --panel-tools-gap: 4px;
@@ -2276,33 +2276,6 @@ dt {
   display: flex;
   flex-direction: column;
   height: 100%;
-}
-/* As high as the bars of Mission Control's other pages. Its buttons stand under the panel's own in the
-   window's top bar, and their container goes around them there. */
-.desktop .task-board > .board-bar {
-  height: var(--page-bar-height);
-  padding: 0 calc(var(--panel-tools-end) - var(--card-edge)) 0 var(--board-start);
-}
-.panel .board-bar h2 {
-  flex: 1;
-  min-width: 0;
-  /* The ink of the T starts on the cards' edge, as the search's container does in its place. */
-  margin-left: -0.5px;
-  padding: 0;
-  border: 0;
-}
-.panel-bar .board-tools {
-  gap: calc(var(--bar-control) + var(--panel-tools-gap) - var(--control-inner));
-}
-@media (prefers-reduced-motion: no-preference) {
-  .board-bar :is(h2, .panel-bar-field) {
-    animation: board-bar-in 100ms ease-out;
-  }
-}
-@keyframes board-bar-in {
-  from {
-    opacity: 0;
-  }
 }
 .board-scroll,
 .board-notice {

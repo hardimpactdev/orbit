@@ -1,13 +1,11 @@
 import {
   lazy,
   Suspense,
-  useEffect,
   useLayoutEffect,
   useRef,
   useState,
   type ReactNode,
 } from "react";
-import { flushSync } from "react-dom";
 import { Icon, Tool } from "./Icon";
 import { LabActiveContext, useLabChoice, writeChoice } from "./labState";
 import { EmptyState } from "./EmptyState";
@@ -487,32 +485,6 @@ function TaskBoard({
   const data = useLabChoice("Tasks", "data", "Board", taskStates);
   const instance = useInstanceState();
   const boardRef = useRef<HTMLDivElement>(null);
-  // The bar shows the page's title, or the search in its place. A filtered board always shows it.
-  const [searching, setSearching] = useState(false);
-  const barRef = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    if (searching) barRef.current?.querySelector("input")?.focus();
-  }, [searching]);
-  // An empty search gives way to whatever is used next, but not to the bar's own filter.
-  useEffect(() => {
-    if (!searching || filter) return;
-    const leave = (event: Event) => {
-      if (!barRef.current?.contains(event.target as Node)) setSearching(false);
-    };
-    document.addEventListener("pointerdown", leave, true);
-    document.addEventListener("focusin", leave, true);
-    return () => {
-      document.removeEventListener("pointerdown", leave, true);
-      document.removeEventListener("focusin", leave, true);
-    };
-  }, [searching, filter]);
-  function closeSearch() {
-    flushSync(() => {
-      setFilter("");
-      setSearching(false);
-    });
-    barRef.current?.querySelector<HTMLElement>("[data-search]")?.focus();
-  }
   function update(next: BoardPreferences) {
     setPreferences(next);
     try {
@@ -531,33 +503,11 @@ function TaskBoard({
   return (
     <div className="task-board" ref={boardRef}>
       <ErrorCallout root={boardRef} />
-      <PanelBar
-        line
-        label="Tasks toolbar"
-        className="board-bar"
-        ref={barRef}
-        onKeyDownCapture={(event) => {
-          if (event.key !== "Escape" || !searching) return;
-          // An open filter closes first.
-          if (event.currentTarget.querySelector('[aria-expanded="true"]')) return;
-          event.stopPropagation();
-          event.preventDefault();
-          closeSearch();
-        }}
-        // The bar around the field keeps the focus in it.
-        onMouseDown={(event) => {
-          if (searching && !(event.target as Element).closest("label, button")) event.preventDefault();
-        }}
-      >
-        {searching ? <PanelBarSearch label="Search tasks" value={filter} onChange={setFilter} /> : <h2>Tasks</h2>}
+      <h2 className="board-sr">Tasks</h2>
+      <PanelBar line label="Tasks toolbar">
+        <PanelBarSearch clearable label="Search tasks" value={filter} onChange={setFilter} />
         <ConnectionStatus />
-        <PanelBarGroup className="board-tools">
-        <PanelBarButton
-          data-search
-          icon={searching ? "close" : "search"}
-          label={searching ? "Close search" : "Search tasks"}
-          onClick={searching ? closeSearch : () => setSearching(true)}
-        />
+        <PanelBarGroup>
         <Menu
           label="Board settings"
           entries={[

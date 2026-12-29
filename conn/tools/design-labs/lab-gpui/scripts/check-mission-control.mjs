@@ -192,7 +192,7 @@ function audit(view, tones) {
     // pressed, open or chosen. Only the main action is filled at rest; on hold it looks like a container.
     if (element.matches(".panel-bar-button")) {
       const main = element.hasAttribute("data-primary");
-      const high = !main && element.closest(".panel-bar-group") ? 24 : 28;
+      const high = !main && element.closest(".panel-bar-group, .panel-bar-field") ? 24 : 28;
       const off = element.ariaDisabled === "true";
       const on = element.matches("[aria-pressed=true], [aria-expanded=true], [aria-selected=true], [data-on=true], :hover");
       const icon = icons[0]?.getBoundingClientRect().width;
@@ -287,10 +287,26 @@ function audit(view, tones) {
       fail("control", `container ${round(box.height)}px high, ${round(radii(style, box)[0])}px radius, ${style.borderTopWidth} border`, element);
   }
 
-  // The list's bar is as high as the board's and the breadcrumbs, so nothing jumps from page to page.
-  const listBar = root.querySelector(".pr-list-tools");
-  if (listBar && visible(listBar) && root.querySelector(".pr-list").clientWidth >= 520 && round(listBar.getBoundingClientRect().height) !== 49)
-    fail("toolbar", `the list's bar is ${round(listBar.getBoundingClientRect().height)}px high, not 49px`, listBar);
+  // Every page's top bar is a panel's bar with its line, so nothing jumps from page to page: what it holds is
+  // 28px high and stands 4px from its edges. A narrow list has two rows, 4px from each other. A breadcrumb's
+  // link reaches 4px past its word, which starts 12px in.
+  for (const bar of root.querySelectorAll(".mc-bar, .mc-crumbs, .task-board > .panel-bar, .pr-list-tools")) {
+    if (!visible(bar)) continue;
+    const box = bar.getBoundingClientRect();
+    const rows = bar.matches(".pr-list-tools") && root.querySelector(".pr-list").clientWidth < 520 ? 2 : 1;
+    if (round(box.height) !== 5 + rows * 32) fail("toolbar", `the page's bar is ${round(box.height)}px high, not ${5 + rows * 32}px`, bar);
+    const held = [...bar.querySelectorAll(".panel-bar-group, .panel-bar-field, .panel-bar-tabs > button, .mc-bar-sections, .mc-connection > button, .mc-trail > a")]
+      .filter((element) => visible(element) && !element.closest("[popover]"));
+    if (!held.length) fail("toolbar", "the page's bar holds nothing", bar);
+    for (const element of held) {
+      const { top, height } = element.getBoundingClientRect();
+      if (round(height) !== 28 || round(top - box.top - 4) % 32 !== 0) fail("toolbar", `${round(height)}px high, ${round(top - box.top)}px under the top of the page's bar`, element);
+    }
+    const start = round(Math.min(...held.map((element) => element.getBoundingClientRect().left)) - box.left);
+    if (start !== (bar.matches(".mc-crumbs") ? 8 : 4)) fail("toolbar", `the page's bar starts ${start}px in`, bar);
+    const end = round(box.right - Math.max(...held.map((element) => element.getBoundingClientRect().right)));
+    if (bar.matches(".panel-bar") && end !== 4) fail("toolbar", `the page's bar ends ${end}px before the edge`, bar);
+  }
 
   // Being live is normal, so nothing says it. Not being live shows once.
   for (const element of root.querySelectorAll("*"))
@@ -842,8 +858,6 @@ async function visitList(page, { view, name, states, menus, searches }) {
     // Typing: a filter in use, then nothing found.
     for (const text of searches) {
       await page.evaluate(`(async () => {
-        // The board's search opens on demand.
-        if (!document.querySelector(".mc-page input")) await press("Search tasks");
         const field = document.querySelector(".mc-page input");
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, ${JSON.stringify(text)});
         field.dispatchEvent(new Event("input", { bubbles: true }));
@@ -1015,6 +1029,46 @@ async function visitQueue(page) {
   expect("the board card", has(await around(".board-card"), "ORB-297", "4887"), []);
 }
 
+/** The board's search is always there, beside its filter, and the two combine. */
+async function visitSearch(page) {
+  await page.size(1200);
+  const expect = expectations("search");
+  const field = `document.querySelector(".mc-page input")`;
+  const state = `(() => {
+    const lanes = [...document.querySelectorAll(".board-lanes section")];
+    const cards = [...document.querySelectorAll(".board-card")].filter((card) => card.checkVisibility());
+    return { text: ${field}.value, clear: !!document.querySelector(".mc-page [aria-label='Clear search']"), lanes: lanes.map((lane) => lane.querySelector("header").firstChild.data), others: cards.filter((card) => !card.innerText.includes("ORB-28")).length, any: cards.length > 0 };
+  })()`;
+  const type = async (text) => {
+    await page.evaluate(`${field}.focus()`);
+    await page.call("Input.insertText", { text });
+    await page.evaluate("settle()");
+  };
+  const toggle = async (entry) => {
+    await page.evaluate(`press("Board settings")`);
+    await page.evaluate(`[...document.querySelectorAll(":popover-open button")].find((button) => button.innerText.trim() === "${entry}").click()`);
+    await page.evaluate(`document.querySelectorAll(":popover-open").forEach((menu) => menu.hidePopover()); settle()`);
+  };
+  await page.evaluate(`go("panel=mission-control&view=tasks")`);
+  const all = await page.evaluate(state);
+  expect("a heading names the page", await page.evaluate(`[...document.querySelectorAll(".mc-page h2")].map((h) => h.textContent)[0]`), "Tasks");
+  expect("the search is there from the start", await page.evaluate(`${field}.checkVisibility() && ${field}.ariaLabel`), "Search tasks");
+  expect("an empty search has nothing to clear", [all.text, all.clear, all.others > 0], ["", false, true]);
+  await type("ORB-28");
+  const found = await page.evaluate(state);
+  expect("it leaves what matches, in every lane", found, { ...all, text: "ORB-28", clear: true, others: 0 });
+  await toggle("Backlog");
+  const both = await page.evaluate(state);
+  await toggle("Backlog");
+  expect("the filter hides a lane and the search stays", both, { ...found, lanes: all.lanes.filter((lane) => lane !== "Backlog") });
+  await page.evaluate(`press("Clear search")`);
+  expect("its X clears it and leaves the cursor in it", [await page.evaluate(state), await page.evaluate(`document.activeElement === ${field}`)], [all, true]);
+  await type("ORB-28");
+  for (const event of ["keyDown", "keyUp"]) await page.call("Input.dispatchKeyEvent", { type: event, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.evaluate("settle()");
+  expect("Escape clears it", await page.evaluate(state), all);
+}
+
 /** The title and the description, edited with a real mouse and real keys. */
 async function visitEditing(page) {
   await page.size(1200);
@@ -1153,6 +1207,7 @@ try {
     connections: visitConnections,
     editing: visitEditing,
     queue: visitQueue,
+    search: visitSearch,
     shell: visitShell,
     board: (page) =>
       visitList(page, {

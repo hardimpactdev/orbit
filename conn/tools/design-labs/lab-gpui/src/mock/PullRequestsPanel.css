@@ -13,12 +13,6 @@
 
 /* Toolbar: `PanelBar`'s, with its line over the rows: Open and Closed as tabs, the search over
    the rest, Project and Author, and Clear. */
-/* As high as every page's top bar, so nothing moves from one page to the next: its containers stand in
-   the middle, as far from the sides as from above. */
-.desktop .pr-list > .pr-list-tools {
-  min-height: var(--page-bar-height);
-  padding-inline: calc((var(--page-bar-height) - 1px - var(--bar-control)) / 2);
-}
 .pr-list .panel-bar-box > .panel-bar-field {
   min-width: 92px;
 }
@@ -240,10 +234,7 @@
   line-height: 20px;
 }
 @container pr-list (max-width: 519.98px) {
-  /* Two rows of containers stand as close to the sides as to each other. */
-  .desktop .pr-list > .pr-list-tools {
-    padding-inline: var(--control-inset);
-  }
+  /* Two rows, as close to each other as to the sides. */
   .pr-list .panel-bar-box {
     display: grid;
     grid-template: "search search" auto "views filters" auto / auto minmax(0, 1fr);

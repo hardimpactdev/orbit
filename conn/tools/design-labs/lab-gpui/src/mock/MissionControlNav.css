@@ -98,7 +98,8 @@
   gap: 8px;
   box-sizing: border-box;
   height: var(--page-bar-height);
-  padding: 8px var(--control-inset);
+  min-height: 0;
+  padding: var(--control-inset);
   border-bottom: 1px solid var(--list-line);
 }
 .mc-bar-sections {
