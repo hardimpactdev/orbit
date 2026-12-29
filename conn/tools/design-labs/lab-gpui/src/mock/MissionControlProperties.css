@@ -132,7 +132,7 @@
   height: 24px;
   margin-inline: -8px;
   padding: 0 8px;
-  border-radius: var(--bar-radius);
+  border-radius: var(--control-corner);
 }
 .mc-property-link[data-action] {
   flex: none;

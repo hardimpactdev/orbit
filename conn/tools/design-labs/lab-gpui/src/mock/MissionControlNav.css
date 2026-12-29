@@ -56,7 +56,7 @@
 /* The content starts and ends 22px from the sidebar's edges. */
 .mc-nav .mc-nav-group button {
   padding-inline: calc(22px - var(--control-inset) + var(--card-edge)) calc(22px - var(--control-inset));
-  border-radius: var(--bar-radius);
+  border-radius: var(--control-corner);
 }
 .mc-nav-group .icon {
   width: 14px;

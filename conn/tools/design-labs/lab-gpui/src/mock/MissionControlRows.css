@@ -37,7 +37,7 @@
 button.mc-row {
   margin-inline: -6px -8px;
   padding-inline: 6px 8px;
-  border-radius: 8px;
+  border-radius: var(--control-corner);
 }
 button.mc-row:hover {
   background: var(--hover);

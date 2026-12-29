@@ -111,6 +111,7 @@
 .lab-db-table-list button {
   display: block;
   width: 100%;
+  height: var(--bar-control);
   line-height: 20px;
   padding: var(--panel-list-row-padding);
   overflow: hidden;
@@ -118,7 +119,7 @@
   text-align: left;
   white-space: nowrap;
   color: var(--muted);
-  border-radius: var(--bar-radius);
+  border-radius: var(--control-corner);
 }
 .lab-db-table-list button[aria-pressed="true"] {
   background: var(--selected);

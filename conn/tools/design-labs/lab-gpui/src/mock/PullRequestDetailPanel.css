@@ -29,7 +29,6 @@
 }
 .pr-detail .pr-detail-title > .tool {
   margin-block: -2px;
-  border-radius: var(--bar-radius);
 }
 .pr-detail-title {
   display: flex;
@@ -72,9 +71,6 @@
   row-gap: 6px;
   /* Align the metadata `file-diff` stroke with the 20px text rail (beats `.panel dl` in desktop.css). */
   padding-inline: calc(var(--pr-detail-pad-x) - var(--pr-file-icon-inset)) var(--pr-detail-pad-x);
-}
-.pr-detail .pr-detail-meta dd .tool {
-  border-radius: var(--bar-radius);
 }
 .pr-detail .pr-detail-meta dt {
   flex: 0 0 112px;
@@ -219,11 +215,11 @@
   display: flex;
   align-items: center;
   width: 100%;
-  height: 28px;
+  height: var(--bar-control);
   box-sizing: border-box;
   padding: 0 8px;
   gap: 6px;
-  border-radius: var(--bar-radius);
+  border-radius: var(--control-corner);
   color: var(--muted);
 }
 .pr-detail-files button:hover {

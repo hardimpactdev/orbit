@@ -49,10 +49,10 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* A button on its own is as high as the containers, with 8px corners. */
+/* A button on its own is as high as the containers, with their corners. */
 .pr-list .panel-bar .pr-list-clear {
   height: var(--bar-control);
-  border-radius: var(--bar-radius);
+  border-radius: var(--control-corner);
 }
 
 /* Rows: flat, edge to edge, one hairline between them. Only the list scrolls. */

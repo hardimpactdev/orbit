@@ -100,7 +100,7 @@
   }
 }
 
-/* Tree column: rows 28px, indent 16 + depth x 19 from the panel's edge, gap 5. */
+/* Tree column: rows as high as the search, indent 16 + depth x 19 from the panel's edge, gap 5. */
 .lf-tree {
   flex: 1;
   min-height: 0;
@@ -117,10 +117,10 @@
   flex: none;
   align-items: center;
   width: 100%;
-  height: 28px;
+  height: var(--bar-control);
   gap: 5px;
   padding-right: calc(16px - var(--control-inset));
-  border-radius: var(--bar-radius);
+  border-radius: var(--control-corner);
   text-align: left;
 }
 .lf-row[data-ignored]:not([data-selected]) {

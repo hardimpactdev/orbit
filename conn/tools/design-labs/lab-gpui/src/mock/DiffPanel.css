@@ -110,9 +110,9 @@
   gap: 6px;
   box-sizing: border-box;
   width: 100%;
-  height: 28px;
+  height: var(--bar-control);
   padding: 0 10px;
-  border-radius: var(--bar-radius);
+  border-radius: var(--control-corner);
   text-align: left;
 }
 .diff-files button:hover {

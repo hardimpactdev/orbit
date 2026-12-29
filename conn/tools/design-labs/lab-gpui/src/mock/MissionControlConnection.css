@@ -5,7 +5,7 @@
 /* It stands in a bar on every page, so it is a bar's button of its own. */
 .mc-connection > .lab-button.lab-button {
   height: var(--bar-control);
-  border-radius: var(--bar-radius);
+  border-radius: var(--control-corner);
   anchor-name: var(--connection);
 }
 .mc-connection > .lab-button > .icon {

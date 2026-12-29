@@ -53,7 +53,6 @@ textarea:focus-visible {
   --pop: var(--native-surfaceOverlay);
   --accent: var(--ink);
   --rail: 54px;
-  --header-control-radius: 8px;
   /* The inner shell: separate cards on the outer shell, `--shell-inset` from the window's edge and
      the same distance (`--panel-gap`) apart. All their corners are concentric with the 18px window
      corner (18px - 4px inset). */
@@ -66,15 +65,13 @@ textarea:focus-visible {
   --shell-edge: 0.5px solid transparent;
   --card-edge: 0.5px;
   /* The containers in a bar (`PanelBar.css`) and the rows under them: their distance from the card's edge
-     and from each other. A container's corners run parallel to the card's, and what is in it stands 2px
-     further in. */
+     and from each other. A container's corners run parallel to the card's, and rows, tabs and
+     single buttons have the same. What is in a container stands 2px further in. */
   --control-inset: 4px;
   --bar-control: 28px;
   --control-corner: calc(var(--shell-radius) - var(--control-inset));
   --control-inner: calc(var(--bar-control) - 4px);
   --control-inner-corner: calc(var(--control-corner) - 2px);
-  /* Rows, tabs and single buttons. */
-  --bar-radius: 8px;
   /* The thread list: from the containers to the first row's shape, and from a row's shape to the line
      between two groups. A page under a bar starts as far below it. A list under a bar has it as its own
      space, less the bar's inset, so rows scroll up to the bar. */
@@ -202,7 +199,7 @@ textarea:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 6px;
+  border-radius: var(--control-corner);
   color: var(--muted);
   flex: none;
 }
@@ -313,7 +310,7 @@ textarea {
   gap: 8px;
   align-items: flex-start;
   padding: 8px var(--row-pad);
-  border-radius: var(--bar-radius);
+  border-radius: var(--control-corner);
   color: color-mix(in srgb, var(--ink) 68%, var(--side));
 }
 .thread-row:hover {
@@ -978,9 +975,10 @@ dt {
   justify-content: flex-end;
 }
 .panel {
-  /* A side list's rows: their words start under the search's icon, optically centred in the shape. */
+  /* A side list's rows are as high as the search over them (`--bar-control`): their words start under its
+     icon, optically centred in the shape. */
   --panel-list-row-gap: 2px;
-  --panel-list-row-padding: 5px 10px 7px;
+  --panel-list-row-padding: 3px 10px 5px;
   padding: 0 var(--shell-inset) var(--shell-inset) 0;
 }
 .panel-tab,
@@ -989,7 +987,7 @@ dt {
   align-items: center;
   gap: 6px;
   padding: 5px 8px;
-  border-radius: 6px;
+  border-radius: var(--control-corner);
 }
 .panel-tab {
   background: var(--raised);
@@ -1759,7 +1757,6 @@ dt {
 .panel-tab {
   height: 28px;
   font-size: 14px;
-  border-radius: var(--header-control-radius);
   background: transparent;
   white-space: nowrap;
 }
@@ -2095,7 +2092,7 @@ dt {
   gap: 8px;
   height: 36px;
   padding: 0 var(--row-pad) 0 calc(var(--row-pad) + 24px);
-  border-radius: var(--bar-radius);
+  border-radius: var(--control-corner);
   text-align: left;
   font-size: 14px;
   line-height: 20px;
@@ -2923,11 +2920,4 @@ dt {
   .desktop[data-rail="hidden"][data-sidebar="true"] .sidebar {
     left: 0;
   }
-}
-
-/* Lab design: unify all 44px shell header buttons to 8px corner radius to match `.panel-tab`. */
-.sidebar > header .tool,
-.conversation > header .tool,
-.panel > header .tool {
-  border-radius: var(--header-control-radius);
 }

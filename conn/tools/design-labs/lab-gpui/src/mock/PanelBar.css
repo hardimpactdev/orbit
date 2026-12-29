@@ -201,8 +201,8 @@
   font-weight: 400;
 }
 
-/* Tabs and single buttons stand on the bar itself, as high as the containers. The chosen one is a soft
-   grey, a hovered one half of that. */
+/* Tabs and single buttons stand on the bar itself, as high as the containers and with their corners. The
+   chosen one is a soft grey, a hovered one half of that. */
 .panel-bar-tabs {
   display: flex;
   flex: 0 1 auto;
@@ -221,14 +221,13 @@
   --bar-hover: color-mix(in oklab, var(--side) 88%, var(--ink));
   min-width: var(--bar-control);
   height: var(--bar-control);
-  border-radius: var(--bar-radius);
+  border-radius: var(--control-corner);
 }
 .panel-bar :is(.panel-bar-tabs, .panel-bar-box) > .panel-bar-button:hover:not([aria-pressed="true"], [aria-expanded="true"]) {
   --bar-hover: color-mix(in oklab, var(--side) 94%, var(--ink));
 }
 .panel-bar .panel-bar-box > .panel-bar-button[data-primary] {
   padding: 0 11px 0 9px;
-  border-radius: var(--control-corner);
   background: var(--native-messageAction);
   color: var(--native-messageActionForeground);
 }

@@ -187,7 +187,7 @@ function audit(view, tones) {
       if (
         !look ||
         round(box.height) !== high ||
-        radii(style, box).some((r) => r !== (main ? 10 : 8)) ||
+        radii(style, box).some((r) => r !== (high === 24 ? 8 : 10)) ||
         (!words && !main && round(box.width) !== high) ||
         (words && textOf(style) !== "13/20 500") ||
         (icon && icon !== 16)
@@ -206,7 +206,7 @@ function audit(view, tones) {
       continue;
     }
     if (element.closest("nav[aria-label='Mission Control']")) {
-      if (round(box.height) !== 32 || radii(style, box).some((r) => r !== 8)) fail("control", `navigation row ${size}`, element);
+      if (round(box.height) !== 32 || radii(style, box).some((r) => r !== 10)) fail("control", `navigation row ${size}`, element);
       continue;
     }
     // A row fills its list, or it is a card; its words start at the left.
@@ -218,7 +218,7 @@ function audit(view, tones) {
       ["left", "start"].includes(style.textAlign) &&
       ((box.width >= 160 && box.width >= room * 0.9) || box.height >= 100);
     if (isRow) {
-      if (radii(style, box).some((r) => r !== 0 && r !== 8)) fail("control", `row with a ${round(radii(style, box)[0])}px radius`, element);
+      if (radii(style, box).some((r) => r !== 0 && r !== 10)) fail("control", `row with a ${round(radii(style, box)[0])}px radius`, element);
       continue;
     }
     if (bordered || filled) {
@@ -227,9 +227,10 @@ function audit(view, tones) {
       const fill = fills[style.backgroundColor];
       const edge = fill === "control" ? style.borderTopColor === line : clear(style.borderTopColor);
       // A Button is a 32px pill. On a detail page and in a bar it is as high as the containers there,
-      // with their corners (8px for one that stands on a bar).
+      // with their corners.
       // What a popover holds is not part of the bar it opens from.
-      const corner = element.closest(".panel-bar, .mc-crumbs, .mc-bar") && !element.closest("[popover]") ? 8 : element.closest(".mc-detail") ? 10 : 0;
+      const inBar = element.closest(".panel-bar, .mc-crumbs, .mc-bar") && !element.closest("[popover]");
+      const corner = inBar || element.closest(".mc-detail") ? 10 : 0;
       const tall = corner ? 28 : 32;
       const shaped = corner ? radii(style, box).every((r) => r === corner) : isPill(style, box);
       const frame = shaped && parseFloat(style.borderTopWidth) === 1 && fill && edge;
@@ -420,9 +421,10 @@ function audit(view, tones) {
         fail("two menus", `beside "${nameOf(second)}"`, first);
     }
 
-  // Radii: pills and circles, 8px, 12px; 10px for a bar's containers, its main action and a detail
-  // page's buttons.
-  const tens = ".panel-bar-group, .panel-bar-field, .mc-bar-sections, [data-primary], .mc-detail .lab-button, .mc-detail .lab-icon-button";
+  // Radii: pills and circles, 8px, 12px; 10px for a bar's containers, what is as high as they are, rows,
+  // links and a detail page's buttons.
+  const tens =
+    ".panel-bar-group, .panel-bar-field, .mc-bar-sections, .panel-bar-button, .mc-connection > .lab-button, .mc-detail .lab-button, .mc-detail .lab-icon-button, .mc-row, .mc-nav-group button, .mc-trail > a, .mc-property-link";
   for (const element of root.querySelectorAll("*")) {
     if (element instanceof SVGElement) continue;
     const style = getComputedStyle(element);

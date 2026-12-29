@@ -355,7 +355,7 @@
   flex: 0 1 auto;
 }
 .td:not(.mc-task) :is(.td-db-id, .td-pr-link) {
-  border-radius: var(--bar-radius);
+  border-radius: var(--control-corner);
 }
 .td:not(.mc-task) .td-button {
   border-radius: var(--control-corner);

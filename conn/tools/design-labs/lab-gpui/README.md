@@ -49,7 +49,7 @@ The thread list, the thread and the right panel are separate cards on the outer 
 
 - **Divider** (`ShellDivider`): between the thread list and the thread, and between the thread and the right panel. None while the list is hidden, the right panel is closed or fills the window, and below 760px of window width. It is decoration: the window is dragged and the panels are resized through it.
 - **Resizing:** drag the gap or up to 4px of the card on either side. Keyboard focus shows a 2px line in the gap.
-- **Thread list** (`ThreadTools.css`): the bar stays, the list scrolls under it. Rows are 36px with 8px corners, 4px from the card's edges. The first one starts 16px under the containers, as far as a row stands from the line between pinned and active threads; that space scrolls with the list. What stands at a row's end, such as the pin, is centred under the last button of the bar.
+- **Thread list** (`ThreadTools.css`): the bar stays, the list scrolls under it. Rows are 36px with 10px corners, 4px from the card's edges. The first one starts 16px under the containers, as far as a row stands from the line between pinned and active threads; that space scrolls with the list. What stands at a row's end, such as the pin, is centred under the last button of the bar.
 - **Narrow window** (below 760px): the thread list and the right panel lie over the thread on their own piece of the outer shell, at a fixed width.
 - **To compare:** `state.shell.panels=current` is what the Mac app draws today, `state.shell.panelGap=2px` a closer gap, `state.shell.panelCorners=24px` rounder cards, `state.shell.threadTools=inside` the list's tools in the top of its card, as in the Mac app.
 
@@ -73,13 +73,13 @@ The light values of lines, hover and selected are set so that they stand out abo
 
 ### Panel bars
 
-Every panel's controls stand in the same bar (`PanelBar`): 28px containers with 10px corners, 4px from the card's edges and from each other, so their corners run parallel to the card's 14px. What reacts inside a container is 24px with 8px corners. The values are at the top of `desktop.css` (`--control-inset`, `--bar-control`, `--control-corner`, `--bar-radius`, `--list-space`, `--side-list-space`).
+Every panel's controls stand in the same bar (`PanelBar`): 28px containers with 10px corners, 4px from the card's edges and from each other, so their corners run parallel to the card's 14px. Rows, tabs and buttons without a container have those corners too, in every state that draws a shape. Only what reacts inside a container is 2px further in: 24px with 8px corners (`--control-inner`, `--control-inner-corner`). The values are at the top of `desktop.css` (`--control-inset`, `--bar-control`, `--control-corner`, `--list-space`, `--side-list-space`).
 
 - **In a container:** a group of icon buttons, a selector, a search, an address, a path. **Loose on the bar,** 28px high: tabs, and the main action as its own filled button. Titles, breadcrumbs, counts and states are plain text.
 - **Line:** none where a bar and its content are one part (thread list, file tree, opened file, Browser). A panel of several parts has 1px `--list-line` lines between them (`<PanelBar line>`), each running through to an edge or another line.
 - **An opened file's actions** (rendered or source, word wrap, copy, and what its type adds) are a container in the bar as long as the path keeps enough room beside it: all of its text, or 200px if that is less, enough for the file's name and its folder. Below that they are the first items of ⋯, with their names and a check at what is on, and they come back 12px later. The width is the bar's own. The path is counted with all the actions the file type has, so another view does not move them; "Add selection" takes its 26px from the path. Nothing moves while the menu is open.
 - **Actions on content** elsewhere float over its top right (`PanelBarFloat`), 8px from its edges, or 4px where there is no bar above them (Terminal), opaque, and stay while it scrolls. Text goes around them or starts below them.
-- **Side lists:** a search in a bar of its own, then the rows: 8px corners, 4px from the edges, the first 8px under the search, or under the bar's line (`--side-list-space`). In the thread list it is 16px, as around its divider, and pages under a bar start there too (`--list-space`). A chosen row has the selected fill, a hovered one the hover fill, in every list.
+- **Side lists:** a search in a bar of its own, then the rows, with exactly the search's shape: 28px, 10px corners, 4px from the edges, the first 8px under the search, or under the bar's line (`--side-list-space`). In the thread list it is 16px, as around its divider, and pages under a bar start there too (`--list-space`). A chosen row has the selected fill, a hovered one the hover fill, in every list.
 - **Page bars:** in Mission Control, Tasks and Pull requests the top bar is 49px (`--page-bar-height`) on every page, so its line stays in place from one page to the next. The board's search and filter are centred under the window's Maximize and Close panel, 11px from the edge.
 
 | Panel | Bar, from left to right |
@@ -105,9 +105,9 @@ Every page is built from this list and nothing else, empty and error states incl
 | **Bar** (`PanelBar`) | a row of controls, see [Panel bars](#panel-bars) |
 | **Container** (`PanelBarGroup`, `PanelBarField`) | 28px, 10px corners, 1px line, control fill: a group of controls, a selector or a search |
 | **Wide selector** (`PanelBarSelector`) | a container that takes the width that is left: icon, name and muted detail at the start, chevron at the end. The detail shortens before the name, and all of it opens the menu, from its left edge |
-| **Bar button** (`PanelBarButton`) | 24px in a container and 28px on the bar itself, 8px corners, 16px icon, 13/20 medium; a fill only while hovered, pressed, open or on |
+| **Bar button** (`PanelBarButton`) | 24px with 8px corners in a container, 28px with 10px corners on the bar itself, 16px icon, 13/20 medium; a fill only while hovered, pressed, open or on |
 | **Main action** (`PanelBarButton primary`) | its own 28px button with 10px corners, accent fill, never in a container |
-| **Tabs** (`PanelBarTabs`) | 28px, 8px corners, 8px at the sides of the word, 4px apart, the chosen one filled; a count 11px muted |
+| **Tabs** (`PanelBarTabs`) | 28px, 10px corners, 8px at the sides of the word, 4px apart, the chosen one filled; a count 11px muted |
 | **Button** (`Button`) | outside a bar. On a detail page 28px with 10px corners, elsewhere a 32px pill; 1px line, control fill, 13/20 medium, 12px at the sides, optional 14px muted icon 6px before the words, a chevron after them when it opens a menu |
 | **Icon button** (`IconButton`) | a Button's height and corners, 1px line, control fill, 16px muted icon, tooltip. "⋯", filters, the file list, close |
 | **Inline icon button** (`InlineIconButton`) | 24px circle, no line, no fill, 14px muted icon. Only beside a value: edit, copy, add a reaction |
@@ -122,9 +122,9 @@ Every page is built from this list and nothing else, empty and error states incl
 | **Written text** (`Prose`) | 14/20 at most 760px wide, headings and bold medium, blocks 12px apart, code 12/20 in JetBrains Mono |
 
 - **Variants change colours only:** default, primary (accent fill), destructive. A choice that is on has the selected fill, one that is off has muted text. A button that cannot be used now keeps its place, loses its variant's colour, has text at 75% of muted, and says why in its tooltip.
-- **Hover** lays the hover fill over the control; a row gets it with 8px corners, 8px past the inset, a value that leads somewhere as a 24px pill. **Focus** is one 1px line around the control's own shape.
+- **Hover** lays the hover fill over the control; a row gets it with 10px corners, 8px past the inset, a value that leads somewhere 24px high with the same corners. **Focus** is one 1px line around the control's own shape.
 - **Text:** title 18/24 medium; property text, rows and written text 14/20; controls, tabs, breadcrumbs and secondary words 13/20; small print, counts and code 12/20. Regular and medium only.
-- **Corners:** pills and circles for badges and controls outside bars; 8px for rows, tabs, bar buttons and small boxes; 10px for containers, the main action and a detail page's buttons; 12px for cards, menus and text areas.
+- **Corners:** pills and circles for badges and controls outside bars; 10px for containers, rows, tabs, buttons on a bar and a detail page's buttons; 8px for what is inside a container or a menu, and for small boxes; 12px for cards, menus and text areas.
 - **Spacing** goes in steps of 4. Controls in a bar stand 4px apart, a form's buttons 8px. Two menu buttons never stand beside each other.
 - **One right edge:** "⋯", toolbar buttons, times, durations and agents' states end on the page's inset. Pages draw no scrollbar, so nothing moves from one tab to the next.
 
@@ -167,10 +167,10 @@ Every page is built from this list and nothing else, empty and error states incl
 ### Navigation
 
 - **Sections:** Dashboard; Infrastructure (Nodes, Routes, Firewall, Runners); Workloads (Tasks, Pull requests, Projects, Instances, Processes, Schedules, Databases); History (Operations, Activity); Extensions (AI router, while it is on). Only Tasks and Pull requests open in the lab.
-- **Sidebar, from 720px of panel width:** 208px with a line at its right, its own scroll. Rows are 32px with 8px corners, 4px from the panel's edge and from the line, 8px gap, 13/20, 14px icon. The current row has the selected fill, a hovered one the hover fill, as in the thread list. Headings 12/20 muted. Counts 12/20 muted at the row's end, with a 6px amber or red dot before them when the section has a problem.
+- **Sidebar, from 720px of panel width:** 208px with a line at its right, its own scroll. Rows are 32px with 10px corners, 4px from the panel's edge and from the line, 8px gap, 13/20, 14px icon. The current row has the selected fill, a hovered one the hover fill, as in the thread list. Headings 12/20 muted. Counts 12/20 muted at the row's end, with a 6px amber or red dot before them when the section has a problem.
 - **Bar, below 720px:** 49px with its line, 4px at the sides, 8px gap: a button (`list`) in a container that opens a 200px menu with the same sections, then the section's name, or the breadcrumbs on a detail page.
 - **Breadcrumbs:** `Tasks / ORB-303`, `Pull requests / #4893`; 13/20, in the 49px bar on top of the page. The first word is a muted link back to the list, the second medium. No database ID.
-- **Connection:** a live page says nothing. Only while it is not live, a 28px button with 8px corners and an amber `warning` icon stands at the right end of the top bar: "Reconnecting", or "Offline · 2m old" with the age of what is shown. It opens a 280px box with what happened and "Try again now". `state.mission-control.connection=live|reconnecting|offline`.
+- **Connection:** a live page says nothing. Only while it is not live, a 28px button with 10px corners and an amber `warning` icon stands at the right end of the top bar: "Reconnecting", or "Offline · 2m old" with the age of what is shown. It opens a 280px box with what happened and "Try again now". `state.mission-control.connection=live|reconnecting|offline`.
 
 ### Detail pages
 

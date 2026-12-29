@@ -86,13 +86,13 @@
   border-radius: var(--control-corner);
   background: var(--raised);
 }
-/* The rows have the thread list's shape; their names start under the search's icon. */
 .mcp-items-list button {
   display: block;
   width: 100%;
-  padding: 5px 10px 7px;
+  height: var(--bar-control);
+  padding: var(--panel-list-row-padding);
   overflow: hidden;
-  border-radius: var(--bar-radius);
+  border-radius: var(--control-corner);
   text-align: left;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -192,7 +192,7 @@
 }
 .mcp-item > .mcp-info {
   /* Its first line is level with the name in the first row beside it. */
-  padding-top: calc(var(--side-list-space) - var(--control-inset) + 5px);
+  padding-top: calc(var(--side-list-space) - var(--control-inset) + 3px);
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -554,6 +554,7 @@
   right: 3px;
   width: 24px;
   height: 24px;
+  border-radius: var(--control-inner-corner);
   transform: translateY(-50%);
 }
 .mcp-check {
