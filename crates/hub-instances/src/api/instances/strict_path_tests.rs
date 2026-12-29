@@ -76,6 +76,10 @@ fn answer(s: &mut crate::AppState, create: fn(&Value) -> Value) {
                 json!({"live": live, "old": old, "address": "10.253.0.9", "artifact": "sha256:0"})
             }
             action::INSTANCE_CREATE => create(params),
+            action::DATABASE_SERVER_CREATE => json!({
+                "addresses": [params["address"]], "lan_address": params["lan_address"],
+                "bridge_address": "10.253.0.1",
+            }),
             action::INSTANCE_DESTROY => {
                 return Err(orbit_proto::ActionError::from(
                     "a teardown step failed".to_owned(),
@@ -873,26 +877,31 @@ async fn attach_over_lan(s: &TestState, id: i64, slug: &str) {
     assert_eq!(done["status"], "succeeded", "{done}");
 }
 
-/// The node `data` moves from `.10` to `.41` on its LAN, and its server with it. The strict node `other`, with a server of its own on
-/// the same port, gets the address when it is `reused`.
-async fn renumber(s: &TestState, reused: bool) {
+/// The node of database server `slug` gets `.41` on its LAN in place of `last`, and the server is bound again as `node:converge`
+/// does it. The strict node `other`, with a server of its own on the same port, gets the old address when it is `reused`.
+async fn renumber(s: &TestState, slug: &str, last: u8, reused: bool) {
     let lan = |last: u8| Some([192, 168, 6, last].into());
-    db::node_settings::set_lan_ip("data", lan(41))
+    let server = ddb::get_server(slug).await.unwrap().unwrap();
+    db::node_settings::set_lan_ip(&server.node, lan(41))
         .await
         .unwrap();
-    let server = ddb::get_server("shop").await.unwrap().unwrap().id;
-    ddb::set_server_bindings(server, "10.44.0.10", None, Some("192.168.6.41"), Utc::now())
-        .await
-        .unwrap();
+    ddb::root_password(server.id, "synthetic").await.unwrap();
+    let op = operations::record(&server.node, "node.converge", json!({})).await;
+    let bound = server.clone();
+    let ran = operations::run_and_wait(s, op.unwrap(), move |state| async move {
+        orbit_hub_databases::api::databases::rebind_server(&state, &bound).await
+    });
+    assert_eq!(ran.await.unwrap().status, db::Status::Succeeded);
+    let now = ddb::get_server(slug).await.unwrap().unwrap().lan_address;
+    assert_eq!(now.as_deref(), Some("192.168.6.41"));
     if reused {
-        db::node_settings::set_lan_ip("other", lan(10))
+        db::node_settings::set_lan_ip("other", lan(last))
             .await
             .unwrap();
-        database("theirs", "other", 5432, "10.44.0.13", Some("192.168.6.10")).await;
-        s.bus
-            .agent()
-            .unwrap()
-            .keep_firewall("other", fake::Node::default());
+        let theirs = format!("192.168.6.{last}");
+        database("theirs", "other", 5432, "10.44.0.13", Some(&theirs)).await;
+        let agent = s.bus.agent().unwrap();
+        agent.keep_firewall("other", fake::Node::default());
         fake::announce_strict(s, "other").await;
     }
     refresh(s).await;
@@ -909,6 +918,7 @@ fn never_admitted_by_other(s: &TestState) {
         for consumer in [
             "192.168.6.11\"",
             "192.168.6.12\"",
+            "192.168.6.41\"",
             "10.44.0.11\"",
             "10.44.0.12\"",
         ] {
@@ -935,7 +945,7 @@ async fn a_deploy_never_takes_the_new_owner_of_an_address_for_its_database(app: 
     }
     refresh(&s).await;
     for reused in [false, true] {
-        renumber(&s, reused).await;
+        renumber(&s, "shop", 10, reused).await;
         for id in ids {
             let before = to_consumers(&s).len();
             let done = deploy(&s, id, COMMIT).await;
@@ -958,6 +968,70 @@ async fn a_deploy_never_takes_the_new_owner_of_an_address_for_its_database(app: 
     never_admitted_by_other(&s);
 }
 
+/// The server is on the Instance's own node, which needs no path to itself at an address that it has. At the one it had before, the
+/// connection leaves it for whoever has that now. The Instance next to it that uses the bridge goes on.
+#[laravel::test(app = app)]
+async fn a_deploy_does_not_leave_its_own_node_for_a_former_address(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, true).await;
+    s.bus
+        .agent()
+        .unwrap()
+        .keep_firewall("web", fake::Node::default());
+    fake::announce_strict(&s, "web").await;
+    database("shop", "web", 5432, "10.44.0.11", Some("192.168.6.11")).await;
+    let server = ddb::get_server("shop").await.unwrap().unwrap().id;
+    let bridge = Some("10.253.0.1");
+    ddb::set_server_bindings(
+        server,
+        "10.44.0.11",
+        bridge,
+        Some("192.168.6.11"),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let over_lan = [
+        instance_on("web", "shop", "laravel-app", "active").await,
+        production("single", None).await,
+    ];
+    let over_bridge = instance_on("web", "blog", "laravel-app", "active").await;
+    for id in over_lan {
+        attach_over_lan(&s, id, "shop").await;
+    }
+    let path = format!("/api/v1/instances/{over_bridge}/database-connections/shop");
+    let (status, res) = call(&s, Method::PUT, &path, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    let access = |kind: &str| {
+        let run = runs(&s).into_iter().rfind(|run| run.kind == kind).unwrap();
+        run.params["attachments"]["access"]["endpoints"][0]["address"].clone()
+    };
+    for (id, host) in [(over_lan[0], "192.168.6.11"), (over_bridge, "10.253.0.1")] {
+        let done = deploy(&s, id, COMMIT).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(access(action::INSTANCE_DEPLOY), host);
+    }
+    for reused in [false, true] {
+        renumber(&s, "shop", 11, reused).await;
+        for id in over_lan {
+            let before = to_consumers(&s).len();
+            let done = deploy(&s, id, NEXT).await;
+            refused(&s, &done, before).await;
+        }
+        let done = deploy(&s, over_bridge, NEXT).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        refresh(&s).await;
+        never_admitted_by_other(&s);
+    }
+    for id in over_lan {
+        attach_over_lan(&s, id, "shop").await;
+        let done = deploy(&s, id, NEXT).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+    }
+    never_admitted_by_other(&s);
+}
+
 /// With the server on a legacy node such a deploy goes on as before, and does not open the strict stranger either.
 #[laravel::test(app = app)]
 async fn a_stale_address_of_a_legacy_server_opens_no_stranger(app: Application) {
@@ -969,7 +1043,7 @@ async fn a_stale_address_of_a_legacy_server_opens_no_stranger(app: Application) 
     for id in [development, split] {
         attach_over_lan(&s, id, "shop").await;
     }
-    renumber(&s, true).await;
+    renumber(&s, "shop", 10, true).await;
     for id in [development, split] {
         let done = deploy(&s, id, COMMIT).await;
         assert_eq!(done["status"], "succeeded", "{done}");

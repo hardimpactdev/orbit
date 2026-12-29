@@ -56,14 +56,15 @@ pub struct Opening {
     pub port: u16,
     pub protocol: Protocol,
     pub path: Path,
-    /// The address the consumer dials, when its caller knows it. None is the node's own in the zone.
+    /// The address the consumer dials, when its caller knows it. None is the node's own in the zone. A consumer on the node itself
+    /// only names one that the node does not have.
     pub at: Option<IpAddr>,
 }
 
 impl Opening {
-    /// Whether it leads to another node. What a node has of itself it reaches without its own firewall.
+    /// Whether it leads away from its consumer. What a node has of itself it reaches without its own firewall.
     pub(super) fn leaves(&self) -> bool {
-        self.consumer.as_ref() != Some(&self.node)
+        self.consumer.as_ref() != Some(&self.node) || self.at.is_some()
     }
 
     /// Whether whoever gets in through `self` gets in through `other` too.
@@ -195,6 +196,7 @@ struct DatabaseServer {
     port: u16,
     address: Option<String>,
     lan_address: Option<String>,
+    bridge_address: Option<String>,
 }
 
 /// A node that runs an Instance, or its workers, with an attached database server.
@@ -343,7 +345,7 @@ impl Records {
         })
         .collect::<db::Result<_>>()?;
         let servers = sql(
-            "SELECT id, slug, (SELECT name FROM nodes WHERE id = node), port, address, lan_address FROM database_servers ORDER BY id",
+            "SELECT id, slug, (SELECT name FROM nodes WHERE id = node), port, address, lan_address, bridge_address FROM database_servers ORDER BY id",
         )?
         .select()
         .await?
@@ -356,6 +358,7 @@ impl Records {
                 port: r.try_get(3)?,
                 address: r.try_get(4)?,
                 lan_address: r.try_get(5)?,
+                bridge_address: r.try_get(6)?,
             })
         })
         .collect::<db::Result<_>>()?;
@@ -741,8 +744,8 @@ impl Records {
     /// The openings that a container on `consumer` needs for its whole `access` (`operations::attach::access`). An endpoint is an
     /// address and a port, which two Clusters can both use, so `known` names the nodes of those that a record or the change
     /// itself leads to, each of which has to let it through. Any other one is the nearest node there. What answers on the
-    /// consumer's own node is reached over its Instance bridge and needs none, and an address that no node has leads out of the
-    /// fleet.
+    /// consumer's own node is reached over its Instance bridge and needs none, unless a database is dialed there at an address that
+    /// the node lost. An address that no node has, and that `known` does not name, leads out of the fleet.
     #[must_use]
     pub fn endpoints(
         &self,
@@ -765,7 +768,9 @@ impl Records {
             } else {
                 known.into_iter().filter_map(|k| self.node(k)).collect()
             };
-            let others = nodes.into_iter().filter(|node| node.name != consumer);
+            let others = nodes
+                .into_iter()
+                .filter(|node| node.name != consumer || self.lost(node, at, port));
             out.extend(others.map(|node| {
                 let (service, path) = self
                     .answers(node, at, port)
@@ -781,6 +786,16 @@ impl Records {
             }));
         }
         out
+    }
+
+    /// Whether the database server on `port` of `node` is no longer there at `at`: neither the node nor its Instance bridge has that
+    /// address, as far as the server's record tells.
+    fn lost(&self, node: &Node, at: &str, port: u16) -> bool {
+        let mut servers = self.servers.iter();
+        let server = servers.find(|server| server.node == node.name && server.port == port);
+        Self::zone(node, at).is_none()
+            && self.publishes(node, at, port).is_none()
+            && server.is_some_and(|server| server.bridge_address.as_deref() != Some(at))
     }
 
     /// The nodes that `consumer` can mean by `at`: the nearest, and of those the ones where a record says that something answers
