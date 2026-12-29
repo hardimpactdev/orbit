@@ -57,6 +57,67 @@ impl Orbit<'_> {
         github.queue_event(self.number, json!({"__typename": "AddedToMergeQueueEvent"}));
     }
 
+    /// A `dequeued` event whose handling may fail, as when the request it leads to is lost.
+    async fn told(&self, head: &str, reason: &str) {
+        let project: i64 = db::sql("SELECT id FROM projects WHERE slug = 'probe-project'")
+            .unwrap()
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+        let event = MergeEvent::Dequeued {
+            number: self.number,
+            head: Commit::parse(head).unwrap(),
+            reason: Some(reason.to_owned()),
+        };
+        let queue = self.app.resolve::<dyn TaskMergeQueue>().await;
+        let _ = queue.github_event(project, event).await;
+        self.settle().await;
+    }
+
+    /// Upgrades a Hub whose release before this kept only `reason` for the live head, with `group` for one a destroyed
+    /// merge group left.
+    async fn upgraded(&self, reason: &str, group: Option<&str>) {
+        db::sql(
+            "INSERT INTO task_pull_state
+                (project_id, pull_request, dequeued_sha, dequeued_reason, dequeued_group_sha, dequeued_at)
+             SELECT id, ?1, ?2, ?3, ?4, '2026-12-28T10:00:00Z' FROM projects WHERE slug = 'probe-project'",
+        )
+        .unwrap()
+        .bind(i64::try_from(self.number).unwrap())
+        .bind(HEAD)
+        .bind(reason)
+        .bind(group)
+        .statement()
+        .await
+        .unwrap();
+        for undo in [
+            "DROP TABLE task_queue_memberships",
+            "DROP TABLE task_queue_dequeues",
+            "DROP TABLE task_queue_removals",
+            "DROP TABLE task_conflict_evictions",
+            "DROP TABLE task_conflict_reentries",
+            "DELETE FROM migrations WHERE migration = '2026_12_29_950000_create_task_conflict_evictions'",
+        ] {
+            sql(undo).await;
+        }
+        crate::app::migrate().await.unwrap();
+    }
+
+    /// What is recorded of `head` that would hold it, or that it failed CI.
+    async fn held_against(&self, head: &str) -> i64 {
+        db::sql(
+            "SELECT COUNT(*) FROM task_pull_state
+             WHERE failed_sha = ?1 OR (dequeued_sha = ?1 AND dequeued_reason <> 'MERGE_CONFLICT')",
+        )
+        .unwrap()
+        .bind(head)
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
     /// GitHub gives the newest removal its reason after all.
     fn explain(&self, reason: &str) {
         let mut github = self.github.lock().unwrap();
@@ -433,25 +494,191 @@ async fn orbit_holds_a_dequeue_without_a_reason_or_a_known_membership() {
     }
 }
 
-/// The delivery of the new head's eviction is ahead of GitHub's events, which still end with the earlier head's removal.
+/// The delivery of the new head's eviction is ahead of GitHub's events, which still end with the earlier head's removal,
+/// whether Orbit knew that one queued or not. The new head waits for its own and takes over neither hold nor failure.
 #[tokio::test]
-async fn orbit_counts_a_delivery_that_is_ahead_of_the_events() {
+async fn orbit_waits_for_the_events_behind_a_delivery() {
+    for entry in [Entry::Sweep, Entry::Trusted] {
+        for (known, reason) in [
+            (true, "QUEUE_CLEARED"),
+            (false, "MANUAL"),
+            (false, "CI_FAILURE"),
+        ] {
+            let github = MockGitHub::default();
+            let app = merge_app(Arc::clone(&github));
+            app.scope(async || {
+                let orbit = Orbit::new(&app, &github, entry).await;
+                if known {
+                    orbit.admit().await;
+                } else {
+                    orbit.queued_unseen();
+                }
+                let before = orbit.count();
+                orbit.evict(Some(reason), Some(HEAD));
+                orbit.push(MOVED).await;
+                orbit.dequeued(MOVED, "MERGE_CONFLICT").await;
+                orbit.held(PENDING_REASON).await;
+                assert_eq!(orbit.count(), before, "{entry:?}: {reason}");
+                assert!(spent().await.is_empty());
+                assert_eq!(orbit.held_against(MOVED).await, 0, "{entry:?}: {reason}");
+
+                orbit.queued_unseen();
+                orbit.evict(Some("MERGE_CONFLICT"), None);
+                orbit.admit().await;
+                assert_eq!(orbit.count(), before + 1, "{entry:?}: {reason}");
+                assert_eq!(spent().await, [pair(MOVED, BASE)]);
+                assert_eq!(orbit.held_against(MOVED).await, 0, "{entry:?}: {reason}");
+                orbit.conflict_evicts(MOVED, None).await;
+                orbit.held(CONFLICT).await;
+                assert_eq!(orbit.count(), before + 1);
+            })
+            .await;
+        }
+    }
+}
+
+/// Orbit saw no entry at all. The earlier head's own delivery, after the push, explains the only removal: the new head's
+/// first entry is an ordinary one and leaves it its recovery.
+#[tokio::test]
+async fn orbit_places_an_unseen_removal_by_the_earlier_heads_delivery() {
+    for entry in [Entry::Sweep, Entry::Trusted] {
+        for swept in [false, true] {
+            let github = MockGitHub::default();
+            let app = merge_app(Arc::clone(&github));
+            app.scope(async || {
+                let orbit = Orbit::new(&app, &github, entry).await;
+                orbit.queued_unseen();
+                orbit.evict(Some("MERGE_CONFLICT"), None);
+                orbit.push(MOVED).await;
+                if swept {
+                    orbit.held(PENDING_REASON).await;
+                    assert_eq!(orbit.count(), 0);
+                }
+                orbit.dequeued(HEAD, "MERGE_CONFLICT").await;
+                assert_eq!(orbit.count(), 1, "{entry:?}: {swept}");
+                assert!(spent().await.is_empty(), "{entry:?}: {swept}");
+
+                orbit.conflict_evicts(MOVED, None).await;
+                assert_eq!(orbit.count(), 2, "{entry:?}: {swept}");
+                assert_eq!(spent().await, [pair(MOVED, BASE)]);
+                orbit.conflict_evicts(MOVED, None).await;
+                orbit.held(CONFLICT).await;
+                assert_eq!(orbit.count(), 2);
+            })
+            .await;
+        }
+    }
+}
+
+/// An upgrade takes over the delivery the release before kept for the live head. Without a reason it holds until GitHub
+/// explains the exit. What a destroyed group left is no delivery.
+#[tokio::test]
+async fn orbit_keeps_an_unexplained_exit_through_an_upgrade() {
     for entry in [Entry::Sweep, Entry::Trusted] {
         let github = MockGitHub::default();
         let app = merge_app(Arc::clone(&github));
         app.scope(async || {
             let orbit = Orbit::new(&app, &github, entry).await;
+            orbit.queued_unseen();
+            orbit.evict(None, None);
+            orbit.upgraded("UNKNOWN_REMOVAL_REASON", None).await;
+            for _ in 0..2 {
+                orbit.held(PENDING_REASON).await;
+            }
+            assert_eq!(orbit.count(), 0, "{entry:?}");
+            assert!(spent().await.is_empty());
+
+            orbit.explain("MERGE_CONFLICT");
             orbit.admit().await;
-            orbit.evict(Some("QUEUE_CLEARED"), Some(HEAD));
-            orbit.push(MOVED).await;
-            orbit.dequeued(MOVED, "MERGE_CONFLICT").await;
-            assert_eq!(orbit.count(), 2, "{entry:?}");
-            assert_eq!(spent().await, [pair(MOVED, BASE)]);
-            orbit.conflict_evicts(MOVED, None).await;
+            assert_eq!(orbit.count(), 1, "{entry:?}");
+            assert_eq!(spent().await, [pair(HEAD, BASE)]);
+            orbit.conflict_evicts(HEAD, None).await;
             orbit.held(CONFLICT).await;
-            assert_eq!(orbit.count(), 2, "{entry:?}");
+            assert_eq!(orbit.count(), 1);
         })
         .await;
+
+        // The group's record for the live head, after a removal GitHub shows as another head's.
+        let github = MockGitHub::default();
+        let app = merge_app(Arc::clone(&github));
+        app.scope(async || {
+            let orbit = Orbit::new(&app, &github, entry).await;
+            orbit.queued_unseen();
+            orbit.evict(Some("MERGE_CONFLICT"), Some(MOVED));
+            orbit.upgraded("dequeued", Some(GROUP)).await;
+            orbit.admit().await;
+            assert_eq!(orbit.count(), 1, "{entry:?}");
+            assert!(spent().await.is_empty());
+        })
+        .await;
+    }
+}
+
+/// The one request after a conflict is lost: GitHub shows nothing new. That still spends the pair, also for a Hub started
+/// again on the same database. The conflict is one an upgrade took over, or one only its delivery could place.
+#[tokio::test]
+async fn orbit_never_repeats_a_lost_reentry_even_after_a_restart() {
+    for entry in [Entry::Sweep, Entry::Trusted] {
+        for upgraded in [true, false] {
+            let head = if upgraded { HEAD } else { MOVED };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("hub.db");
+            let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+            let github = MockGitHub::default();
+            let app = merge_app_at(Arc::clone(&github), &path, &key);
+            let (task, attempts) = app
+                .scope(async || {
+                    let orbit = Orbit::new(&app, &github, entry).await;
+                    if !upgraded {
+                        orbit.admit().await;
+                        orbit.evict(Some("QUEUE_CLEARED"), Some(HEAD));
+                        orbit.push(MOVED).await;
+                    }
+                    orbit.queued_unseen();
+                    orbit.evict(Some("MERGE_CONFLICT"), None);
+                    let before = orbit.count();
+                    if upgraded {
+                        orbit.upgraded("MERGE_CONFLICT", None).await;
+                        github.lock().unwrap().enqueue_lost = true;
+                        orbit.admit().await;
+                    } else {
+                        orbit.held(PENDING_REASON).await;
+                        github.lock().unwrap().enqueue_lost = true;
+                        orbit.told(MOVED, "MERGE_CONFLICT").await;
+                    }
+                    assert_eq!(orbit.count(), before + 1, "{entry:?}: {upgraded}");
+                    assert_eq!(spent().await, [pair(head, BASE)]);
+                    orbit.held(CONFLICT).await;
+                    (orbit.task, orbit.count())
+                })
+                .await;
+            drop(app);
+
+            let app = merge_app_at(Arc::clone(&github), &path, &key);
+            app.scope(async || {
+                let orbit = Orbit {
+                    app: &app,
+                    github: &github,
+                    s: state(&app).await,
+                    entry,
+                    task,
+                    number: if task.is_some() { 61 } else { 70 },
+                    pulls: HashMap::new(),
+                };
+                for _ in 0..2 {
+                    orbit.held(CONFLICT).await;
+                }
+                orbit.told(head, "MERGE_CONFLICT").await;
+                assert_eq!(orbit.count(), attempts, "{entry:?}: {upgraded}");
+                assert_eq!(spent().await, [pair(head, BASE)]);
+
+                github.lock().unwrap().enqueue_lost = false;
+                orbit.main_moves(TIP).await;
+                assert_eq!(orbit.count(), attempts + 1, "{entry:?}: {upgraded}");
+                assert_eq!(spent().await, [pair(head, BASE), pair(head, TIP)]);
+            })
+            .await;
+        }
     }
 }
 
@@ -470,12 +697,13 @@ async fn orbit_places_a_removal_after_an_earlier_heads_entry() {
                 orbit.push(MOVED).await;
                 orbit.queued_unseen();
                 orbit.evict(Some("MERGE_CONFLICT"), None);
-                if delivered {
-                    orbit.dequeued(MOVED, "MERGE_CONFLICT").await;
-                } else {
-                    orbit.admit().await;
-                    orbit.dequeued(MOVED, "MERGE_CONFLICT").await;
+                if !delivered {
+                    // Nothing says yet whose removal it is.
+                    orbit.held(PENDING_REASON).await;
+                    assert_eq!(orbit.count(), 1, "{entry:?}");
+                    assert!(spent().await.is_empty());
                 }
+                orbit.dequeued(MOVED, "MERGE_CONFLICT").await;
                 assert_eq!(orbit.count(), 2, "{entry:?}: {delivered}");
                 assert_eq!(spent().await, [pair(MOVED, BASE)]);
 

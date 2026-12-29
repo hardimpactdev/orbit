@@ -138,6 +138,8 @@ struct GitHub {
     enqueue_error: Option<Value>,
     /// GitHub queues the pull request but its answer names no entry, so Orbit cannot tell.
     enqueue_unclear: bool,
+    /// Each queue request is lost on its way: GitHub changes nothing and Orbit gets no usable answer.
+    enqueue_lost: bool,
     /// How GitHub answers the rules of the base branch, in place of the live ones.
     rules: Option<(StatusCode, String)>,
     /// How GitHub answers the base branch's own protection, in place of [`GitHub::required_checks`].
@@ -209,6 +211,34 @@ fn merge_app_on(
     reviewers: Option<&'static str>,
     remote: Option<std::path::PathBuf>,
 ) -> Application {
+    let api = serve(github);
+    let builder = crate::app::testing_builder(move |state| {
+        state.github_api = api.clone().into();
+        state.task_git_remote.clone_from(&remote);
+        state.bus = Arc::new(
+            bus::Bus::new(state.nats.clone(), &state.subject_prefix)
+                .with_agent(bus::fake::Agent::new(node_order)),
+        );
+    });
+    crate::app::testing_mcp_from(builder.with_envs(
+        reviewers.map(|value| (orbit_extension::task_merge::TRUSTED_REVIEWERS_ENV, value)),
+    ))
+}
+
+/// [`merge_app`] on the SQLite file `path`: two of them in turn are a Hub and the same Hub after a restart.
+fn merge_app_at(github: MockGitHub, path: &std::path::Path, key: &str) -> Application {
+    let api = serve(github);
+    crate::app::testing_mcp_from(crate::app::testing_on_builder(
+        path,
+        key,
+        bus::fake::Agent::new(node_order),
+        Arc::default(),
+        move |state| state.github_api = api.clone().into(),
+    ))
+}
+
+/// Serves `github` and answers its URL.
+fn serve(github: MockGitHub) -> String {
     let repo = Router::new()
         .route(
             "/installation",
@@ -280,17 +310,7 @@ fn merge_app_on(
     let api = format!("http://{}", listener.local_addr().unwrap());
     let listener = tokio::net::TcpListener::from_std(listener).unwrap();
     tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-    let builder = crate::app::testing_builder(move |state| {
-        state.github_api = api.clone().into();
-        state.task_git_remote.clone_from(&remote);
-        state.bus = Arc::new(
-            bus::Bus::new(state.nats.clone(), &state.subject_prefix)
-                .with_agent(bus::fake::Agent::new(node_order)),
-        );
-    });
-    crate::app::testing_mcp_from(builder.with_envs(
-        reviewers.map(|value| (orbit_extension::task_merge::TRUSTED_REVIEWERS_ENV, value)),
-    ))
+    api
 }
 
 async fn record_request(
@@ -842,6 +862,9 @@ async fn graphql(
     let input = &body["variables"]["input"];
     let number = pr_number(&input["pullRequestId"]);
     github.enqueues.push(number);
+    if github.enqueue_lost {
+        return Json(json!({"data": null}));
+    }
     if let Some(error) = &github.enqueue_error {
         return Json(json!({"errors": [error]}));
     }
