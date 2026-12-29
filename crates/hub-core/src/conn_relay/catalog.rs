@@ -77,6 +77,15 @@ impl Readiness {
         }
     }
 
+    /// Keeps under `new` what the host called `old` was sent.
+    pub(crate) fn rename(&self, old: &str, new: &str) {
+        let mut hosts = self.hosts.lock().expect("catalog deliveries");
+        hosts.remove(new);
+        if let Some(delivery) = hosts.remove(old) {
+            hosts.insert(new.to_owned(), delivery);
+        }
+    }
+
     // Include resolution in the delivery generation. A missing owner or key,
     // a failed query and a negative reply all leave the same work pending.
     async fn deliver_host(

@@ -1389,11 +1389,28 @@ fn with_zfs_lock(mut answer: Value, lock: replica::ZfsLock) -> Value {
 }
 
 fn run_step(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    run_step_in(ctx, params, |nested, cleanup| {
+        if cleanup {
+            Ok(Store::storage(ctx, nested))
+        } else {
+            Store::new(ctx, nested)
+        }
+    })
+}
+
+/// [`run_step`] in the storage that `open` gives for a nested default or not, and for a cleanup or not.
+fn run_step_in(
+    ctx: &Context,
+    params: &Value,
+    open: impl FnOnce(bool, bool) -> Result<Store, ActionError>,
+) -> Result<Value, ActionError> {
     let order: Order = super::parse(params)?;
-    if ctx.name != order.node() {
+    if !order.is_for(&ctx.node) {
         return Err(invalid());
     }
-    let Order { plan: p, action } = order;
+    let Order {
+        plan: p, action, ..
+    } = order;
     if p.source == p.destination
         || !super::valid_seed(&p.snapshot)
         || p.instance_id == 0
@@ -1412,11 +1429,7 @@ fn run_step(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
             | Step::RemoveRootStage
     );
     let _guard = claim(ctx, &p, cleanup)?;
-    let store = if cleanup {
-        Store::storage(ctx, p.nested.is_some())
-    } else {
-        Store::new(ctx, p.nested.is_some())?
-    };
+    let store = open(p.nested.is_some(), cleanup)?;
     match action {
         Step::Probe {
             inner_transfer,

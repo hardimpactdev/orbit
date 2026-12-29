@@ -498,6 +498,119 @@ async fn live_nats_the_node_is_online_over_its_present_connection_only(app: lara
         .expect("no connection stays behind");
 }
 
+/// The node gets another name after its agent moved, and another node takes the former one. The agent's connection is the one it had,
+/// each node's reports and departures are its own, and a Hub that starts anew finds it all the same.
+#[laravel::test(app = crate::testing::testing)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_renamed_node_keeps_its_connection_and_shares_nothing(
+    app: laravel::Application,
+) {
+    use futures::StreamExt as _;
+    let mut rig = Rig::start(&app).await;
+    let former = rig.as_name().await.unwrap();
+    rig.ask(&former).await.unwrap();
+    drop(former);
+    let agent = rig.as_identity().await.unwrap();
+    assert_eq!(rig.wire().await, MOVED);
+    crate::presence::start(&rig.state).await.unwrap();
+    let presence = rig.state.presence.clone();
+    let connection = presence.connection(NODE);
+    assert!(connection.is_some());
+    let own = rig.id.to_string();
+    let subject = subject::rpc(PREFIX, &own);
+    let mut calls = agent.subscribe(subject.clone()).await.unwrap();
+    agent.flush().await.unwrap();
+
+    let renaming = crate::node_rename::Renaming::begin(&rig.state).await;
+    let id = rig.id;
+    db::transaction(async move |_| renaming.rename(id, "studio").await)
+        .await
+        .unwrap();
+    assert_eq!(presence.connection("studio"), connection);
+    assert!(!presence.is_online(NODE));
+    assert_eq!(rig.users().await, [rig.user()]);
+    // What it may hear is what it could hear before, over the same connection.
+    rig.live
+        .hub
+        .publish(subject, "still here".into())
+        .await
+        .unwrap();
+    let heard = tokio::time::timeout(Duration::from_secs(5), calls.next()).await;
+    assert_eq!(&*heard.unwrap().unwrap().payload, b"still here");
+
+    // Another node is called what this one was.
+    let key = KeyPair::new_user();
+    crate::testing::ensure_node(NODE).await;
+    db::set_nats_key(NODE, &key.public_key()).await.unwrap();
+    let other_id = db::node_ids::require(NODE).await.unwrap().to_string();
+    assert_ne!(other_id, own);
+    let dial = async |token: &str| {
+        async_nats::ConnectOptions::with_nkey(key.seed().unwrap())
+            .custom_inbox_prefix(subject::inbox(token))
+            .name(client(token))
+            .connect(&rig.live.url)
+            .await
+    };
+    for token in [NODE, "studio", &own] {
+        assert!(refused(dial(token).await), "{token}");
+    }
+    let other = dial(&other_id).await.unwrap();
+    let until = async |what: &str, reached: &dyn Fn() -> bool| {
+        let wait = async {
+            while !reached() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(5), wait).await;
+        ended.unwrap_or_else(|_| panic!("{what}"));
+    };
+    until("the other node is online", &|| presence.is_online(NODE)).await;
+    assert_eq!(presence.connection("studio"), connection);
+    for (client, id) in [(&agent, &own), (&other, &other_id)] {
+        let report = json!({
+            "node": id, "observed_at": chrono::Utc::now(), "roles": {}, "tools": {}, "settings": id,
+        });
+        let js = async_nats::jetstream::new(client.clone());
+        let place = orbit_proto::kv::node_state_subject(PREFIX, id);
+        orbit_proto::kv::put(&js, place, serde_json::to_vec(&report).unwrap())
+            .await
+            .unwrap();
+    }
+    let said = |node: &str| {
+        rig.state
+            .node_states
+            .reported(node)
+            .map(|state| state.settings)
+    };
+    until("each reported", &|| {
+        said("studio").as_ref() == Some(&own) && said(NODE).as_ref() == Some(&other_id)
+    })
+    .await;
+
+    // The one that has the name goes, and then the one that had it.
+    drop((other, calls));
+    until("the other node left", &|| {
+        presence.connection(NODE).is_none()
+    })
+    .await;
+    assert_eq!(presence.connection("studio"), connection);
+    rig.restart(&app).await;
+    crate::presence::start(&rig.state).await.unwrap();
+    let presence = &rig.state.presence;
+    assert_eq!(presence.connection("studio"), connection);
+    drop(agent);
+    until("the renamed node left", &|| {
+        presence.connection("studio").is_none()
+    })
+    .await;
+    let log = std::fs::read_to_string(&rig.live.log).unwrap();
+    assert!(
+        ![rig.key.seed(), key.seed()]
+            .iter()
+            .any(|seed| log.contains(seed.as_ref().unwrap()))
+    );
+}
+
 /// The state that comes with an answer counts for the node only under who that is on the transport of the answer.
 #[test]
 fn an_answer_brings_the_state_of_its_own_node_only() {

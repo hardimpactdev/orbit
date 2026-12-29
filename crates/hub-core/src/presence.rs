@@ -42,11 +42,12 @@ use orbit_proto::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, mpsc, watch};
 
 use crate::{
     AppState,
     db::{self, SealKeyRecord},
+    node_rename::GivenUp,
 };
 
 /// Grace period after a node's last main NATS connection closes before marking it offline.
@@ -276,7 +277,15 @@ pub struct Presence {
     nodes: Arc<RwLock<HashMap<String, NodePresence>>>,
     grace: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
     changed: Arc<watch::Sender<u64>>,
+    /// Held from finding a node's name until what is known of the node is under it, and by a rename alone ([`Presence::names`]).
+    names: Arc<tokio::sync::RwLock<()>>,
+    /// Counts the renames.
+    renamed: Arc<watch::Sender<u64>>,
+    given_up: GivenUp,
 }
+
+/// While it lives no node gets another name.
+pub type Names = OwnedRwLockReadGuard<()>;
 
 impl Default for Presence {
     fn default() -> Self {
@@ -284,6 +293,9 @@ impl Default for Presence {
             nodes: Arc::default(),
             grace: Arc::default(),
             changed: Arc::new(watch::channel(0).0),
+            names: Arc::default(),
+            renamed: Arc::new(watch::channel(0).0),
+            given_up: GivenUp::default(),
         }
     }
 }
@@ -332,6 +344,50 @@ struct Reconciliation {
 }
 
 impl Presence {
+    /// Keeps every node's name as it is. An event names its node by its identity, its key or its connection: whoever takes one in
+    /// holds this from before it reads the name until the event is in memory and in the records. It must not wait meanwhile for a
+    /// claim on a node, which a rename holds, nor ask for this again, nor begin inside a transaction.
+    pub async fn names(&self) -> Names {
+        Arc::clone(&self.names).read_owned().await
+    }
+
+    /// Waits until nobody holds [`Self::names`], and keeps it so.
+    pub(crate) async fn renaming(&self) -> OwnedRwLockWriteGuard<()> {
+        Arc::clone(&self.names).write_owned().await
+    }
+
+    /// The names that nodes gave up.
+    pub(crate) fn given_up(&self) -> &GivenUp {
+        &self.given_up
+    }
+
+    /// A receiver that changes with every rename, once [`Self::names`] can be had again.
+    #[must_use]
+    pub fn renames(&self) -> watch::Receiver<u64> {
+        self.renamed.subscribe()
+    }
+
+    /// The node called `old` is called `new` now. It keeps its connections: it stays online, or as long in its grace as if it had
+    /// just begun. The caller holds [`Self::renaming`].
+    pub(crate) fn rename(&self, old: &str, new: &str) {
+        self.cancel_grace(old);
+        self.cancel_grace(new);
+        let leaving = {
+            let mut nodes = self.nodes.write().expect("presence lock poisoned");
+            nodes.remove(new);
+            nodes.remove(old).and_then(|entry| {
+                let leaving = entry.leaving.then_some(entry.conn_gen);
+                nodes.insert(new.to_owned(), entry);
+                leaving
+            })
+        };
+        if let Some(conn_gen) = leaving {
+            schedule_grace(self.clone(), new.to_owned(), conn_gen, DISCONNECT_GRACE);
+        }
+        self.renamed.send_modify(|n| *n = n.wrapping_add(1));
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
     /// Records a main NATS connection `conn` of `node` that started at `at`, cancelling any pending disconnect
     /// grace deadline. A buffered advisory can repeat a connection already seen in CONNZ.
     fn connect(&self, node: &str, conn: ConnId, at: DateTime<Utc>) -> ConnectionChange {
@@ -1276,6 +1332,8 @@ fn schedule_grace(presence: Presence, node: String, conn_gen: u64, delay: Durati
     let node_for_task = node.clone();
     let handle = laravel::task::spawn(async move {
         tokio::time::sleep(delay).await;
+        // A rename in between ends this task, and begins another under the new name.
+        let _names = presence_for_task.names().await;
         let at = Utc::now();
         if presence_for_task.expire_grace(&node_for_task, conn_gen, at) {
             went_offline(&node_for_task, at).await;
@@ -1370,6 +1428,7 @@ pub(crate) async fn apply_advisory(
         return;
     };
     let conn = ConnId::new(advisory.server.id, advisory.client.id);
+    let _names = state.presence.names().await;
     let node = if is_connect {
         resolve_main_node(user, client_name).await
     } else {
@@ -1836,6 +1895,7 @@ impl Follower {
     /// Takes one node state entry from a node the Hub knows. A seed (`queue_events` false)
     /// wakes nothing.
     async fn node_state(&self, entry: Entry, queue_events: bool) {
+        let _names = self.state.presence.names().await;
         let node = match db::node_wire::named(&entry.key).await {
             Ok(Some(node)) => node.name,
             // Left by a node that is gone, or that is somebody else on NATS now.
@@ -1881,6 +1941,7 @@ impl Follower {
         self.state.nats.flush().await?;
 
         let raw = fetch_connz(&self.state.nats, self.connz_page).await?;
+        let names = self.state.presence.names().await;
         let mut live: HashMap<String, Connections> = HashMap::new();
         for (conn, user, client_name, start) in raw {
             if let Some(node) = resolve_main_node(&user, &client_name).await {
@@ -1888,6 +1949,7 @@ impl Follower {
             }
         }
         apply_connz(&self.state, live, queue_events, self.grace).await;
+        drop(names);
 
         let (entries, state_seq) = snapshot(&self.node_states).await?;
         for entry in entries {
@@ -2171,6 +2233,8 @@ pub fn answer_nodes(state: &AppState) {
         let state = app.clone();
         async move {
             let report: NodeState = crate::asks::read(&payload)?;
+            // A node that was renamed since it was found by its identity is not found here, and tells it again.
+            let _names = state.presence.names().await;
             let id = db::node_ids::require(&node).await?.to_string();
             if report.node != id {
                 let why = "the report is about another node";
@@ -2240,7 +2304,7 @@ async fn tell_bus_change(state: &AppState, BusChange { node, what }: BusChange) 
 }
 
 /// What the bus tells of who is there, over one connection of the Hub after another. It takes all of it at once in memory, and
-/// answers what is left to do.
+/// answers what is left to do. The caller holds [`Presence::names`].
 struct BusView {
     /// The Hub's connection that the view is about.
     over: Option<Id>,
@@ -2257,6 +2321,14 @@ impl BusView {
             over,
             all: Some(HashMap::new()),
             stale: over.is_none(),
+        }
+    }
+
+    /// Nodes have other names now, by the ones they had.
+    fn renamed(&mut self, names: &HashMap<String, String>) {
+        if let Some(all) = self.all.take() {
+            let now = |node: String| names.get(&node).cloned().unwrap_or(node);
+            self.all = Some(all.into_iter().map(|(node, id)| (now(node), id)).collect());
         }
     }
 
@@ -2316,21 +2388,24 @@ pub async fn follow_bus(state: &AppState, bus: &Client, stop: impl Future<Output
     // The view never waits for the records or for whoever hears of a change. Otherwise a connection that is gone would count
     // until everything before it is written down.
     let tell = async {
-        while let Some(change) = queued.recv().await {
+        while let Some((change, _names)) = queued.recv().await {
             tell_bus_change(state, change).await;
         }
     };
     let follow = async move {
         let mut stop = std::pin::pin!(stop);
-        let tell = |new: Vec<BusChange>| {
+        // A node keeps its name until everything is told of it.
+        let tell = |new: Vec<BusChange>, names: Names| {
+            let names = Arc::new(names);
             for change in new {
                 // Its end outlives this.
-                let _ = changes.send(change);
+                let _ = changes.send((change, Arc::clone(&names)));
             }
         };
         loop {
             let ended = follow_feed(&state.presence, bus, stop.as_mut(), &tell).await;
-            tell(clear_bus(&state.presence, |_| false));
+            let names = state.presence.names().await;
+            tell(clear_bus(&state.presence, |_| false), names);
             let Err(error) = ended else { return };
             tracing::warn!(%error, "the message bus does not tell who is there; asking again");
             tokio::select! {
@@ -2382,12 +2457,41 @@ async fn named(
     })))
 }
 
+/// Gives the nodes in `names` and `view` the names they have now, once any node was renamed. The caller holds [`Presence::names`].
+///
+/// # Errors
+/// As [`named`].
+async fn follow_renames(
+    renames: &mut watch::Receiver<u64>,
+    names: &mut HashMap<String, String>,
+    view: &mut BusView,
+) -> Result<(), Error> {
+    if !renames.has_changed().unwrap_or(false) {
+        return Ok(());
+    }
+    let mut renamed = HashMap::new();
+    for (id, name) in names.iter_mut() {
+        let Ok(node) = id.parse() else { continue };
+        let now = db::node_ids::name(node).await.map_err(|error| {
+            tracing::warn!(node = %id, %error, "cannot look up a node on the message bus");
+            Error::Lost("the Hub cannot read its records".into())
+        })?;
+        // One that is gone from the records keeps its last name, under which it leaves.
+        if let Some(now) = now.filter(|now| now != name) {
+            renamed.insert(std::mem::replace(name, now.clone()), now);
+        }
+    }
+    view.renamed(&renamed);
+    renames.mark_unchanged();
+    Ok(())
+}
+
 /// Follows until `stop`.
 async fn follow_feed(
     presence: &Presence,
     bus: &Client,
     mut stop: std::pin::Pin<&mut impl Future<Output = ()>>,
-    tell: &impl Fn(Vec<BusChange>),
+    tell: &impl Fn(Vec<BusChange>, Names),
 ) -> Result<(), Error> {
     let connection = |status: &Status| status.connected.as_ref().map(|c| c.connection_id);
     let mut status = bus.status();
@@ -2397,6 +2501,7 @@ async fn follow_feed(
     };
     let mut view = BusView::new(connection(&status.borrow_and_update()));
     let mut names = HashMap::new();
+    let mut renames = presence.renames();
     loop {
         tokio::select! {
             // The Hub learns that it lost the bus before it learns anything over the next connection.
@@ -2404,15 +2509,19 @@ async fn follow_feed(
             () = &mut stop => return Ok(()),
             changed = status.changed() => {
                 changed.map_err(|_| Error::Lost("the client ended".into()))?;
+                let held = presence.names().await;
                 let now = connection(&status.borrow_and_update());
-                tell(view.connection(presence, now));
+                tell(view.connection(presence, now), held);
             }
             event = feed.next() => {
-                let Some(event) = named(&mut names, event?).await? else {
+                let event = event?;
+                let held = presence.names().await;
+                follow_renames(&mut renames, &mut names, &mut view).await?;
+                let Some(event) = named(&mut names, event).await? else {
                     continue;
                 };
                 let now = connection(&status.borrow());
-                tell(view.take(presence, event, now));
+                tell(view.take(presence, event, now), held);
             }
         }
     }
@@ -2666,6 +2775,29 @@ mod tests {
         tokio::time::advance(Duration::from_secs(2)).await;
         tokio::task::yield_now().await;
         assert!(!p.is_online("a"), "offline after 10 s grace");
+    }
+
+    /// A node that is renamed between two connections of its agent waits for the next one under its new name, and is offline
+    /// under that when none comes. The deadline under its former name never meets the node that has that by then.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_rename_takes_the_grace_along() {
+        let p = Presence::default();
+        let conn = ConnId::new("S1", 10);
+        p.connect("a", conn.clone(), Utc::now());
+        let conn_gen = p.disconnect("a", &conn).expect("grace armed");
+        let renaming = p.renaming().await;
+        // It is over while the rename runs, and waits for that.
+        schedule_grace(p.clone(), "a".into(), conn_gen, Duration::ZERO);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        p.rename("a", "b");
+        p.connect("a", ConnId::new("S1", 11), Utc::now());
+        drop(renaming);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(p.is_online("a") && p.is_online("b"));
+        let armed: Vec<String> = p.grace.lock().unwrap().keys().cloned().collect();
+        assert_eq!(armed, ["b"]);
+        assert!(p.expire_grace("b", conn_gen, Utc::now()));
+        assert!(p.is_online("a") && !p.is_online("b"));
     }
 
     const NATS: Option<Transport> = Some(Transport::Nats);

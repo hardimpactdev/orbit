@@ -70,6 +70,13 @@ sequenceDiagram
       %%> On failure:
       %%> - publishes no order, sets the role to `failed`, releases the node lock, and marks `node.role_add` as `failed`
     else node is online
+      opt app-dev, and another node runs the fleet's Mailpit
+        Note over GW: Open Mailpit to this node<br/>1025/tcp over WireGuard
+        %%> What it does:
+        %%> - the `mail-dev` node's firewall admits this node before its containers send their mail there
+        %%> - a `mail-dev` node with strict access has to confirm that first. Otherwise the Operation fails with `firewall.path_not_open`, no `role.add` order goes out and the role is `failed`
+        %%> - nothing waits when the `mail-dev` node has no strict access, or when this node runs Mailpit itself
+      end
       GW->>B: Publish role.add order<br/>orbit.agent.{node}.orders
       %%> What it does:
       %%> - publishes a sealed JetStream `Order` (`role.add`, 30-minute timeout) with step-keyed order ID `<operation>.role.add.<role>`

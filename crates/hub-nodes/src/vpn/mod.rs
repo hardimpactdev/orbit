@@ -253,6 +253,20 @@ pub async fn canonical_zone(
     Ok(zone_snapshot(settings, serving).await?.zone)
 }
 
+/// The first name of the node `name` at `address` that somebody else has in the zone, as the records of this transaction give it
+/// ([`zone::foreign_name`]). None while the fleet has no VPN.
+pub async fn foreign_name(
+    state: &AppState,
+    name: &str,
+    address: Option<Ipv4Addr>,
+) -> db::Result<Option<String>> {
+    let Some(settings) = store::settings().await? else {
+        return Ok(None);
+    };
+    let zone = canonical_zone(&settings, serving(state)).await?;
+    Ok(zone::foreign_name(&zone, name, &settings.domain, address))
+}
+
 async fn zone_snapshot(
     settings: &store::Settings,
     serving: Option<zone::Serving>,

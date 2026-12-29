@@ -199,7 +199,8 @@ pub(in crate::api::instances) async fn repair(
     let failure = requested(&body)?;
     let state = (*state).clone();
     // Runs to its end when the caller hangs up, so that the first turn of a task it created goes out.
-    let run = laravel::task::spawn(async move { repair_requested(&state, &id, &failure).await })
+    let repair = async move { repair_requested(&state, &id, &failure).await };
+    let run = laravel::task::spawn(orbit_hub_core::node_rename::carried(repair))
         .await
         .map_err(|error| ApiError::from(laravel::Error::msg(error.to_string())))??;
     Ok(data(run))

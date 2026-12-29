@@ -7,8 +7,8 @@
 
 use std::collections::BTreeSet;
 
-use orbit_proto::firewall::exposure::Access;
-use orbit_proto::rpc;
+use orbit_proto::firewall::exposure::{Access, Path, Protocol, Zone};
+use orbit_proto::{BUS_ROLE, MailTarget, rpc};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -25,6 +25,9 @@ use crate::operations::{self, JobError, db_err};
 pub const NOT_OPEN: &str = "firewall.path_not_open";
 /// Something outside an Operation asked for a path to a strict node. Nothing would close it.
 pub const NO_OPERATION: &str = "firewall.path_without_operation";
+
+/// The service of the staged broker store on the source of a `nats` relocation.
+pub const HANDOFF: &str = "broker-handoff";
 
 /// Makes sure that the running Operation can use `openings`: each strict node they lead to lets the connection through, by its
 /// own word. An operator's deny comes before an exposure.
@@ -246,6 +249,64 @@ fn proxy<'a>(
         unopened.extend(records.unrecorded_upstream(node, upstream));
     }
     Ok((openings, unopened))
+}
+
+/// Opens the fleet's Mailpit at `mail` for `sender`, before its containers send their mail there.
+///
+/// # Errors
+///
+/// As [`open`].
+pub async fn open_mail(state: &AppState, sender: &str, mail: MailTarget) -> Result<(), JobError> {
+    let records = Records::load(state, None).await?;
+    let openings = records.mail_opening(sender, mail).into_iter().collect();
+    open_by(state, records, openings, Vec::new()).await
+}
+
+/// Opens the ports of `role` on `to`, before it moves there, and keeps those of `from`. Only one of the two has the role on
+/// record at any time, and both are open until the relocation ends.
+///
+/// # Errors
+///
+/// As [`open`], and for a role whose ports nobody knows.
+pub async fn open_moving_role(
+    state: &AppState,
+    role: &str,
+    from: &str,
+    to: &str,
+) -> Result<(), JobError> {
+    let records = Records::load(state, None).await?;
+    let ports = |node| match role {
+        "nats" => Ok(records.broker_openings(node)),
+        BUS_ROLE => Ok(Records::bus_openings(node)),
+        _ => Err(format!("nobody knows the ports that move with role {role}")),
+    };
+    let (kept, opened) = (ports(from)?, ports(to)?);
+    keep(state, kept).await?;
+    open_by(state, records, opened, Vec::new()).await
+}
+
+/// Opens TCP `port` of `source` over WireGuard for the staged broker store ([`HANDOFF`]), and only for `destination`.
+///
+/// # Errors
+///
+/// As [`open`].
+pub async fn open_handoff(
+    state: &AppState,
+    source: &str,
+    destination: &str,
+    port: u16,
+) -> Result<(), JobError> {
+    let opening = Opening {
+        node: source.to_owned(),
+        consumer: Some(destination.to_owned()),
+        service: HANDOFF.into(),
+        zone: Zone::Wireguard,
+        port,
+        protocol: Protocol::Tcp,
+        path: Path::Host,
+        at: None,
+    };
+    open(state, vec![opening]).await
 }
 
 /// Closes the running Operation's paths to `service` before it ends. Their nodes close them with the next derivation, or, when

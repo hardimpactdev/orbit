@@ -196,7 +196,7 @@ pub async fn set_state(id: i64, state: State, now: DateTime<Utc>) -> Result<()> 
     Ok(())
 }
 
-pub async fn touch(id: i64, now: DateTime<Utc>) -> Result<()> {
+async fn touch(id: i64, now: DateTime<Utc>) -> Result<()> {
     sql("UPDATE clusters SET updated_at = ?2 WHERE id = ?1")?
         .bind(id)
         .bind(ts(now))

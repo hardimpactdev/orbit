@@ -59,6 +59,7 @@ pub mod managed;
 pub mod nats_auth;
 pub mod nats_config;
 pub mod node_id;
+pub mod node_rename;
 pub mod node_requests;
 pub mod node_wire;
 pub mod objects;

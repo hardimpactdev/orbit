@@ -11,6 +11,7 @@ use chrono::Utc;
 use laravel::Application;
 use orbit_bus_client::{Client, client::Serving};
 use orbit_bus_proto::{fleet, order::Order};
+use orbit_hub_core::firewall::{exposures::refresh, fake, paths};
 use orbit_proto::bus_role::BusRole;
 use orbit_proto::server_binary::BinaryPin;
 use orbit_proto::state::KnownRoles;
@@ -238,6 +239,88 @@ async fn a_source_lost_during_the_install_keeps_the_role(app: Application) {
     assert_eq!(done["status"], "failed", "{done}");
     assert_eq!(orders(&s), ["dst role.add", "dst role.remove"]);
     assert_eq!(holders().await, active("src"));
+}
+
+const PORT: &str = "bus-4470-udp-wireguard";
+
+/// `node` has strict access, and its agent takes snapshots and knows the role.
+async fn strict(s: &TestState, node: &str) {
+    s.bus
+        .agent()
+        .unwrap()
+        .keep_firewall(node, fake::Node::default());
+    fake::announce_strict(s, node).await;
+    let mut known = s.node_states.known_roles(node);
+    known.known_roles = Some(orbit_proto::ROLES.iter().map(|&r| r.to_owned()).collect());
+    s.node_states.record_known_roles(node, known);
+}
+
+/// Whether `node` holds a snapshot that opens the bus's port.
+fn open(s: &TestState, node: &str) -> bool {
+    let agent = s.bus.agent().unwrap();
+    let held = agent.firewall(node, |f| f.held.clone());
+    held.is_some_and(|held| held.exposures.iter().any(|e| e.name == PORT))
+}
+
+/// Both nodes admit the fleet to the bus until the relocation ends, whichever of them has the role on record.
+#[laravel::test(app = app::<WORKS>)]
+async fn a_strict_target_opens_its_port_first_and_a_strict_source_keeps_its_own(app: Application) {
+    let s = state(&app).await;
+    holds(&s, "src").await;
+    for node in ["src", "dst"] {
+        strict(&s, node).await;
+    }
+    refresh(&s).await;
+    assert!(open(&s, "src") && !open(&s, "dst"));
+    let agent = s.bus.agent().unwrap();
+    agent.hold_kind(action::ROLE_REMOVE);
+    let (status, reply) = request(&s, "dst", "src").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    agent.wait_for_held_receipt().await;
+    // Before the cutover: the target opened its port, and only then got the order to start its bus.
+    assert_eq!(holders().await, active("src"));
+    let ran = orders(&s);
+    let at = |order: &str| ran.iter().position(|ran| ran == order).unwrap();
+    assert!(
+        at("dst firewall.apply") < at("dst role.add"),
+        "the target opens first: {ran:?}"
+    );
+    assert!(open(&s, "src") && open(&s, "dst"));
+    // The role goes to the target for a trial, and back.
+    for (from, to) in [("src", "dst"), ("dst", "src")] {
+        super::move_role(from, to).await.unwrap();
+        refresh(&s).await;
+        assert!(open(&s, "src") && open(&s, "dst"), "the role is on {to}");
+    }
+    s.bus.release_held();
+    let done = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(holders().await, active("dst"));
+    refresh(&s).await;
+    assert!(!open(&s, "src") && open(&s, "dst"));
+}
+
+#[laravel::test(app = app::<WORKS>)]
+async fn a_strict_target_that_does_not_open_its_port_leaves_the_bus_where_it_is(app: Application) {
+    let s = state(&app).await;
+    holds(&s, "src").await;
+    for node in ["src", "dst"] {
+        strict(&s, node).await;
+    }
+    refresh(&s).await;
+    let agent = s.bus.agent().unwrap();
+    agent.firewall("dst", |f| f.fails = Some("firewall.apply_failed"));
+    let done = relocate(&s, "src").await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+    // Neither node got an order about the role, not even to take it off the target again.
+    let ran = orders(&s);
+    assert!(ran.iter().all(|r| r.contains(" firewall.")), "{ran:?}");
+    assert_eq!(holders().await, active("src"));
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+    agent.firewall("dst", |f| f.fails = None);
+    refresh(&s).await;
+    assert!(open(&s, "src") && !open(&s, "dst"));
 }
 
 /// The Hub is not root: its host lets it run exactly the command that stops the bus beside it. Refused, it keeps that bus.

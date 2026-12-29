@@ -7,6 +7,9 @@ use uuid::Uuid;
 
 use super::{Result, instances::Instance, json_list, node_ids, sql};
 
+/// The migration that gives the nodes of that moment their labels ([`labelled`]).
+pub const LABELS_MIGRATION: &str = "2026_12_29_120000_replica_node_labels";
+
 #[derive(Debug)]
 pub struct Replica {
     pub destination: String,
@@ -154,6 +157,24 @@ pub async fn recorded(plan: &Plan) -> Result<Plan> {
         source: node_ids::require(&plan.source).await?.to_string(),
         destination: node_ids::require(&plan.destination).await?.to_string(),
         ..plan.clone()
+    })
+}
+
+/// The [`recorded`] plan as the agents are told it: with the label of each node. An agent keeps the labels on its stages, and
+/// finds a stage by them, so they stay when a node gets another name. A node from before the labels has the name it had
+/// then, any other one its identity.
+pub async fn labelled(recorded: &Plan) -> Result<Plan> {
+    let label = async |node: &str| -> Result<String> {
+        let label = sql("SELECT label FROM replica_node_labels WHERE node = ?1")?
+            .bind(node)
+            .scalar::<String>()
+            .await?;
+        Ok(label.unwrap_or_else(|| node.to_owned()))
+    };
+    Ok(Plan {
+        source: label(&recorded.source).await?,
+        destination: label(&recorded.destination).await?,
+        ..recorded.clone()
     })
 }
 
@@ -348,9 +369,9 @@ pub async fn remember(verified: &Verified) -> Result<()> {
 
 pub struct Resource {
     pub stage: Option<Stage>,
-    /// What an agent is told, with the current names of the nodes, and the last ones of those that are gone.
+    /// With the current names of the nodes, and the last ones of those that are gone.
     pub plan: Plan,
-    /// The plan as the database keeps it ([`recorded`]).
+    /// The plan as the database keeps it ([`recorded`]). An agent is told it with the nodes' labels ([`labelled`]).
     pub recorded: Plan,
     /// Whether it is on the source.
     pub staging: bool,

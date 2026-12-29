@@ -53,8 +53,6 @@ pub struct Nats {
 /// What an action may need to know about the agent.
 pub struct Context {
     pub started_at: DateTime<Utc>,
-    /// What the node is called (`ORBIT_NODE`). An order that says which nodes it is about has their names.
-    pub name: String,
     /// Who the node is on the wire: its identity, or its name while the agent has none ([`crate::identity`]).
     pub node: String,
     /// Keys the digests the agent reports (see [`crate::observer::state`]).
@@ -441,7 +439,6 @@ pub(crate) mod tests {
             .into_owned();
         Context {
             started_at: Utc::now(),
-            name: "test".into(),
             node: "test".into(),
             session_key: crate::observer::state::SessionKey::new().unwrap(),
             agent_unit: "next-agent.service".into(),
