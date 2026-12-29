@@ -866,6 +866,20 @@ pub async fn instance_attachments(connection_id: i64) -> Result<i64> {
 
 // ---- Instance attachments (Orbit's database_connection_targets) ----
 
+/// Whether a failed create left the target `t` on record: it wrote the target last, and the Instance has not been active since. A
+/// retry, the next seed and the copies have to know of it, but nobody uses it, so it opens no firewall path. What a create that
+/// succeeded wrote, or an attachment to the active Instance, stays in use, also when the Instance's removal or a later create
+/// fails. A removal that runs uses it for its teardown steps.
+macro_rules! left_by_failed_create {
+    () => {
+        "EXISTS (SELECT 1 FROM instances x WHERE x.id = t.instance_id AND x.status IN ('creating', 'failed')
+             AND (SELECT o.status FROM operations o
+                  WHERE o.kind = 'instance.create' AND json_extract(o.params, '$.instance_id') = x.id
+                  AND o.created_at <= t.updated_at ORDER BY o.rowid DESC LIMIT 1) IN ('failed', 'cancelled'))"
+    };
+}
+pub(crate) use left_by_failed_create;
+
 /// The network selected for a database attachment.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -913,6 +927,23 @@ pub async fn targets(instance_id: i64) -> Result<Vec<Target>> {
         })
     })
     .collect()
+}
+
+/// The Instance's attachments that are in use, by prefix: the connection and the network.
+pub async fn targets_in_use(instance_id: i64) -> Result<Vec<(String, i64, Network)>> {
+    let left = sql(concat!(
+        "SELECT t.prefix FROM database_connection_targets t WHERE t.instance_id = ?1 AND ",
+        left_by_failed_create!()
+    ))?
+    .bind(instance_id)
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect::<std::result::Result<Vec<String>, _>>()?;
+    let targets = targets(instance_id).await?.into_iter();
+    let used = targets.filter(|target| !left.contains(&target.prefix));
+    Ok(used.map(|t| (t.prefix, t.database.id, t.network)).collect())
 }
 
 /// Records an active connection under `prefix`, replacing whatever the prefix named.

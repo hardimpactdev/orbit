@@ -366,12 +366,15 @@ async fn sync_environment_with(
             "environment": render_env(&web_env),
             "restart": [],
         });
+        let worker_env = super::attach::environment_on(i, worker_node)
+            .await
+            .map_err(db_err)?;
         let worker_params = json!({
             "flavor": "production",
             "role": ReleaseRole::Worker,
             "instance_id": i.id,
             "application": app,
-            "environment": render_env(&i.environment),
+            "environment": render_env(&worker_env),
             "restart": restart,
         });
         let web_step = format!("{prefix}-web");
