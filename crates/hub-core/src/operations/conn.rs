@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{JobResult, db_err, instances::instance_key, send_step};
+use super::{JobResult, db_err, instances::instance_key, order_id, send_step};
 use crate::{
     AppState,
     access::{
@@ -511,10 +511,11 @@ async fn lookup_host_session_ids(
     }
     let list: Vec<Value> = orbit_http::read_bounded_json(resp, HOST_BODY_LIMIT)
         .await
-        .map_err(|e| {
+        .map_err(|_| {
+            // The parser's error can quote the answer.
             TargetError::new(
                 Code::Rejected,
-                format!("invalid /api/auth/clients JSON at {url}: {e}"),
+                format!("/api/auth/clients at {url} answered no session list"),
             )
         })?;
     Ok(list
@@ -823,14 +824,8 @@ async fn revoke_instance_step(
     if defer_asleep && instance.power == idb::power::ASLEEP {
         return defer().await;
     }
-    let sent = send_step(
-        state,
-        &instance.node,
-        action::CONN_SESSION_REVOKE,
-        step,
-        json!({"instance_id": instance_id, "subjects": subjects}),
-    )
-    .await;
+    let order = order_id(action::CONN_SESSION_REVOKE, Some(step));
+    let sent = send_revoke(state, &instance.node, order, instance_id, &subjects).await;
     let out = match sent {
         // It fell asleep before the Hub recorded so.
         Err(error) if defer_asleep && error.code() == ENVIRONMENT_ASLEEP => return defer().await,
@@ -867,6 +862,42 @@ async fn pairing_revoke(
         }
     }
     (results, errors)
+}
+
+/// Sends `conn.session_revoke` as order `order`: every revoke on an Instance goes through here. The node's refusal can
+/// quote the server it asked, so only its code goes on ([`refused`]); a failure of the Hub's own keeps its text.
+async fn send_revoke(
+    state: &AppState,
+    node: &str,
+    order: String,
+    instance_id: i64,
+    subjects: &[&str],
+) -> JobResult {
+    super::send_order_receipt(
+        state,
+        node,
+        action::CONN_SESSION_REVOKE,
+        json!({"instance_id": instance_id, "subjects": subjects}),
+        order,
+    )
+    .await?
+    .into_result()
+    .map_err(|error| refused(error.code(), node, instance_id))
+}
+
+/// A node's refusal to revoke, in the Hub's own words. A `code` that is not dotted lowercase words is text too.
+fn refused(code: &str, node: &str, instance_id: i64) -> JobError {
+    let word =
+        |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    let code = if code.len() <= 64 && code.contains('.') && code.split('.').all(word) {
+        code
+    } else {
+        orbit_proto::ACTION_FAILED
+    };
+    JobError::coded(
+        code,
+        format_args!("{node} did not revoke the Conn sessions on Instance {instance_id}"),
+    )
 }
 
 /// A database failure in an Instance revocation step, coded so its target reports it as the Hub's own.
@@ -918,15 +949,12 @@ pub async fn revoke_transfer(
     revocations: &[cdb::Revocation],
 ) -> Result<(), crate::operations::JobError> {
     for (batch, rows) in revocations.chunks(256).enumerate() {
-        let subjects: Vec<_> = rows.iter().map(|r| &r.subject).collect();
-        send_step(
-            state,
-            node,
+        let subjects: Vec<_> = rows.iter().map(|r| r.subject.as_str()).collect();
+        let order = order_id(
             action::CONN_SESSION_REVOKE,
-            &format!("{step}-{batch}"),
-            json!({"instance_id": instance_id, "subjects": subjects}),
-        )
-        .await?;
+            Some(&format!("{step}-{batch}")),
+        );
+        send_revoke(state, node, order, instance_id, &subjects).await?;
     }
     Ok(())
 }
@@ -938,18 +966,13 @@ pub async fn revoke_pending(state: &AppState, instance: &idb::Instance) -> Resul
         .await
         .map_err(db_err)?;
     for batch in rows.chunks(256) {
-        let subjects: Vec<_> = batch.iter().map(|row| &row.subject).collect();
+        let subjects: Vec<_> = batch.iter().map(|row| row.subject.as_str()).collect();
         // A later wake or a resumed Operation can see a different batch of subjects.
         // Use a fresh order ID so an earlier receipt cannot acknowledge those subjects.
-        super::send_order(
-            state,
-            &instance.node,
-            action::CONN_SESSION_REVOKE,
-            json!({"instance_id": instance.id, "subjects": subjects}),
-            Uuid::new_v4().to_string(),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        let order = Uuid::new_v4().to_string();
+        send_revoke(state, &instance.node, order, instance.id, &subjects)
+            .await
+            .map_err(|e| e.to_string())?;
         cdb::delete_revocations(batch).await.map_err(db_err)?;
     }
     Ok(())
@@ -1164,6 +1187,25 @@ impl AccessRemovalHook for AccessRemoval {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_revoke_keeps_only_a_code_of_the_nodes_answer() {
+        for (code, kept) in [
+            ("conn.revocation_failed", "conn.revocation_failed"),
+            (ENVIRONMENT_ASLEEP, ENVIRONMENT_ASLEEP),
+            ("Bearer tok-synthetic", "operation.failed"),
+            ("synthetic", "operation.failed"),
+            ("conn.", "operation.failed"),
+            ("", "operation.failed"),
+        ] {
+            let error = refused(code, "sabre", 7);
+            assert_eq!(error.code(), kept, "{code:?}");
+            assert_eq!(
+                error.message(),
+                format!("{kept}: sabre did not revoke the Conn sessions on Instance 7")
+            );
+        }
+    }
 
     #[test]
     fn earlier_registrations_count_under_the_configured_and_built_in_labels() {

@@ -519,6 +519,162 @@ fn a_grant_or_identity_change_still_fails_on_an_asleep_instance() {
     });
 }
 
+/// Runs `test` as the only test of a child process that keeps its whole log, and answers that log. None in the parent,
+/// where the child's outcome is the test's: `tracing` caches process-wide whether anyone wants a log line, so tests
+/// that share a process can hide it.
+fn captured_log(name: &str, test: impl FnOnce()) -> Option<String> {
+    const CHILD: &str = "ORBIT_TEST_CAPTURED_LOG_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1", "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name} failed in its own process");
+        return None;
+    }
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(file.reopen().unwrap()))
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    test();
+    Some(std::fs::read_to_string(file.path()).unwrap())
+}
+
+/// A node's refusal can quote the server it asked. The Hub's log and Operations name the code, node and Instance of a
+/// failed revoke, and nothing the node wrote, wherever the revoke came from.
+#[test]
+fn a_failed_revoke_keeps_the_nodes_text_out_of_logs_and_operations() {
+    const REFUSED: &str = "orbit-held-conn.revocation_failed";
+    let log = captured_log(
+        "api::conn_tests::a_failed_revoke_keeps_the_nodes_text_out_of_logs_and_operations",
+        || {
+            with_agent(revoke_fails_by_subject, async |s, agent| {
+                let secrets = ["tok-synthetic", UPSTREAM_BODY];
+                let refuses = fleet(&agent).await;
+                let asleep = another_instance("asleep").await;
+                let moves = another_instance("moves").await;
+                operator("phone", PHONE).await;
+                holds(refuses, "phone", REFUSED).await;
+                for (uri, body) in [
+                    ("/api/v1/nodes/sabre/access/phone", None),
+                    (
+                        "/api/v1/nodes/phone",
+                        Some(json!({"offline": true, "force": true})),
+                    ),
+                ] {
+                    let (status, body) = call(&s, Method::DELETE, uri, body).await;
+                    assert_eq!(status, StatusCode::BAD_GATEWAY, "{uri}: {body}");
+                    assert_revoke_failures(
+                        &body,
+                        vec![failure(
+                            RevokeTargetKind::ConnInstance,
+                            "sabre",
+                            Some(refuses),
+                            RevokeFailureCode::Rejected,
+                        )],
+                        &secrets,
+                    );
+                }
+                let (_, listed) = call(
+                    &s,
+                    Method::GET,
+                    "/api/v1/operations?kind=conn.pairing_revoke",
+                    None,
+                )
+                .await;
+                let refusal = format!(
+                    "conn.revocation_failed: sabre did not revoke the Conn sessions on Instance {refuses}"
+                );
+                assert_eq!(listed["data"][0]["error"], refusal, "{listed}");
+                assert_eq!(pending(refuses).await, [(REFUSED.to_owned(), false)]);
+
+                // A hold first revokes what its caller left there.
+                db::access::add_grant("phone", "sabre", Utc::now())
+                    .await
+                    .unwrap();
+                let (status, body, _) = get(&s, PHONE).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+                let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+                assert_eq!(done["error_code"], "conn.revocation_failed", "{done}");
+
+                // A wake the node reports, one a caller asks for, and a restart.
+                deferred(asleep, "orbit-held-conn.revocation_failed.wake").await;
+                sleeps(asleep).await;
+                assert!(!notice_awake(&s, asleep).await);
+                let wake = format!("/api/v1/instances/{asleep}/wake");
+                let (status, body) = call(&s, Method::POST, &wake, None).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+                let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+                assert_eq!(done["status"], "failed", "{done}");
+                assert_eq!(power(asleep).await, idb::power::ASLEEP);
+                assert_eq!(pending(asleep).await.len(), 1);
+                ops::retry_revocations_after_restart(&s).await.unwrap();
+                assert!(!pending(refuses).await.is_empty());
+
+                cdb::reserve(moves, "sabre", "10.44.0.10", (3800, 3999), Utc::now())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                deferred(moves, "orbit-held-conn.revocation_failed.move").await;
+                let done = start_transfer(&s, moves, "shark").await;
+                assert_eq!(done["status"], "failed", "{done}");
+                assert_eq!(pending(moves).await.len(), 1);
+
+                assert_operations_hold_none_of(&secrets).await;
+            });
+        },
+    );
+    let Some(log) = log else { return };
+    for line in [
+        "record power notice",
+        "retry Conn revocations after restart",
+        "operation finished",
+    ] {
+        assert!(
+            log.lines()
+                .any(|l| l.contains(line) && l.contains("conn.revocation_failed")),
+            "{line}: {log}"
+        );
+    }
+    for secret in ["tok-synthetic", UPSTREAM_BODY] {
+        assert!(!log.contains(secret), "the log holds {secret}");
+    }
+}
+
+/// A host Conn Server's answer that is no session list is never quoted either.
+#[test]
+fn a_host_servers_unusable_answer_stays_out_of_the_log() {
+    let log = captured_log(
+        "api::conn_tests::a_host_servers_unusable_answer_stays_out_of_the_log",
+        || {
+            with_hosts(answer, async |s, agent, hosts| {
+                let (nick, _mini) = nick_serves_polar_and_holds_on_mini(&s, &agent, &hosts).await;
+                nick.lock().unwrap().garble_list = true;
+                let (status, body) =
+                    call(&s, Method::DELETE, "/api/v1/nodes/nick/access/polar", None).await;
+                assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+                assert_revoke_failures(
+                    &body,
+                    vec![failure(
+                        RevokeTargetKind::ConnHost,
+                        "nick",
+                        None,
+                        RevokeFailureCode::Rejected,
+                    )],
+                    &[UPSTREAM_BODY],
+                );
+            });
+        },
+    );
+    let Some(log) = log else { return };
+    assert!(log.contains("host Conn revocation failed"), "{log}");
+    assert!(!log.contains(UPSTREAM_BODY), "the log holds the body");
+}
+
 #[test]
 fn a_restart_revokes_what_is_pending_on_awake_instances_only() {
     with_agent(answer, async |s, agent| {
@@ -1328,6 +1484,8 @@ struct FakeHostConnState {
     logged_out_tokens: Vec<String>,
     /// The server answers every revoke with HTTP 500 and keeps the session.
     fail_revoke: bool,
+    /// The server answers its session list with a JSON string in place of the list.
+    garble_list: bool,
     /// Every request to a route the fake does not serve, such as `/api/auth/pairing-token` or `/oauth/token`: the
     /// Hub never mints a held session over HTTP.
     unserved: Vec<String>,
@@ -1530,6 +1688,9 @@ async fn start_fake_host_conn(
                     let guard = st.lock().unwrap();
                     if !guard.admin_tokens.contains_key(token) {
                         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+                    }
+                    if guard.garble_list {
+                        return (StatusCode::OK, Json(json!(UPSTREAM_BODY)));
                     }
                     let rows = guard
                         .admin_tokens
