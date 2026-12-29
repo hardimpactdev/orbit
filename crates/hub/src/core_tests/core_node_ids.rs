@@ -12,6 +12,7 @@ use rusqlite::{Connection, types::Value};
 use crate::app;
 
 const AT: &str = "2026-12-18 00:00:00+00:00";
+pub(super) const KEY: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 const BEFORE: &str = "2026-12-17 00:00:00+00:00";
 
 /// What replication made and has yet to remove, as its source and its destination are named.
@@ -47,13 +48,13 @@ const PLAIN: [(&str, &str); 22] = [
     ("vpn", "hub_node"),
 ];
 
-fn open(path: &Path) -> Connection {
+pub(super) fn open(path: &Path) -> Connection {
     let db = Connection::open(path).unwrap();
     db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
     db
 }
 
-fn texts(db: &Connection, query: &str) -> Vec<String> {
+pub(super) fn texts(db: &Connection, query: &str) -> Vec<String> {
     db.prepare(query)
         .unwrap()
         .query_map([], |row| row.get(0))
@@ -187,6 +188,10 @@ fn former(path: &Path) {
             laravel::db::default_connection().unwrap().close().await;
         }));
         let db = open(&path);
+        // These tests are about the identities alone. What builds on them has its own
+        // (`what_builds_on_the_identities_survives_the_way_back`).
+        let done = "INSERT INTO migrations (migration, batch) VALUES (?1, 0)";
+        db.execute(done, [app::ON_IDENTITIES]).unwrap();
         db.execute_batch(&format!(
             "INSERT INTO nodes (name, host, wireguard_ip, created_at) VALUES
                 ('n1', '10.44.0.5', '10.44.0.5', '{AT}'), ('n2', '10.44.0.6', '10.44.0.6', '{AT}'),
@@ -248,20 +253,17 @@ fn former(path: &Path) {
     std::fs::write(path, &*FORMER).unwrap();
 }
 
-fn hub(path: &Path) -> laravel::Application {
+pub(super) fn hub(path: &Path) -> laravel::Application {
     app::configure(
         "127.0.0.1:8080",
-        Env::from_iter([(
-            "APP_KEY",
-            "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
-        )]),
+        Env::from_iter([("APP_KEY", KEY)]),
         app::sqlite(path.to_str().unwrap()),
     )
     .create()
 }
 
 /// Starts the Hub's upgrade on `path`, as a deploy or a restart does.
-fn start(path: &Path) -> Result<(), String> {
+pub(super) fn start(path: &Path) -> Result<(), String> {
     laravel::testing::__run(hub(path).scope(async || {
         let result = app::migrate().await.map_err(|err| format!("{err:?}"));
         laravel::db::default_connection().unwrap().close().await;
@@ -270,7 +272,7 @@ fn start(path: &Path) -> Result<(), String> {
 }
 
 /// Goes back to the release before, as a deploy that does not stay does.
-fn undo(path: &Path) {
+pub(super) fn undo(path: &Path) {
     laravel::testing::__run(hub(path).scope(async || {
         let connection = laravel::db::default_connection().unwrap();
         connection
@@ -290,6 +292,299 @@ fn undo(path: &Path) {
             .unwrap();
         connection.close().await;
     }));
+}
+
+/// A deploy that does not stay undoes the identities with every later table in place. Their keys follow, back and forth.
+#[test]
+fn what_builds_on_the_identities_survives_the_way_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    former(&path);
+    let forget = "DELETE FROM migrations WHERE migration = ?1";
+    open(&path).execute(forget, [app::ON_IDENTITIES]).unwrap();
+    start(&path).unwrap();
+    let db = open(&path);
+    db.execute_batch(
+        "INSERT INTO node_roles (node, role, status, created_at)
+             SELECT id, 'proof', 'active', 't' FROM nodes WHERE name = 'n1';
+         INSERT INTO node_roles_served (node, role) SELECT id, 'proof' FROM nodes WHERE name = 'n1';
+         INSERT INTO websocket_apps (id, name, app_id, key, secret, credential_generation, created_at, revision)
+             SELECT 7001, 'chat', '1', 'k', 's', 1, 't', 1;
+         INSERT INTO websocket_app_targets (instance_id, websocket_app_id, created_at, updated_at)
+             SELECT MIN(id), 7001, 't', 't' FROM instances;
+         UPDATE websocket_app_targets SET listener_node = (SELECT id FROM nodes WHERE name = 'n1'),
+             worker_listener_node = (SELECT id FROM nodes WHERE name = 'n2');
+         INSERT INTO websocket_unresolved_listeners (instance_id, side)
+             SELECT instance_id, 'web' FROM websocket_app_targets;
+         INSERT INTO websocket_unattached_listeners (instance_id, side, listener_node)
+             SELECT instance_id, 'worker', listener_node FROM websocket_app_targets;",
+    )
+    .unwrap();
+    let rows = |db: &Connection| {
+        texts(
+            db,
+            "SELECT node || ' ' || role FROM node_roles_served WHERE role = 'proof'
+             UNION ALL SELECT listener_node || ' ' || worker_listener_node FROM websocket_app_targets
+             UNION ALL SELECT side FROM websocket_unresolved_listeners
+             UNION ALL SELECT listener_node || ' ' || side FROM websocket_unattached_listeners",
+        )
+    };
+    let sound = |db: &Connection| {
+        assert!(texts(db, "SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
+    };
+    let identified = rows(&db);
+    drop(db);
+    undo(&path);
+    let db = open(&path);
+    assert_eq!(rows(&db), ["n1 proof", "n1 n2", "web", "n1 worker"]);
+    sound(&db);
+    drop(db);
+    start(&path).unwrap();
+    let db = open(&path);
+    let ids = |names: &[String]| names.iter().map(|row| row.len()).collect::<Vec<_>>();
+    assert_eq!(ids(&rows(&db)), ids(&identified));
+    sound(&db);
+}
+
+/// A role that is not `active` when the Hub begins to remember which ones ran: its Operations tell.
+#[test]
+fn a_failed_role_counts_as_served_only_when_an_operation_shows_that_it_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    former(&path);
+    let db = open(&path);
+    db.execute(
+        "DELETE FROM migrations WHERE migration = ?1",
+        [app::ON_IDENTITIES],
+    )
+    .unwrap();
+    db.execute("DELETE FROM node_roles", []).unwrap();
+    // Each role on `n1` with its status, whether it ran, and its Operations: kind, node, status and params.
+    type Did = (&'static str, &'static str, &'static str, &'static str);
+    let add = |status| ("node.role_add", "n1", status, "{}");
+    let node: Did = ("node.add", "n1", "succeeded", r#"{"roles":["at-start"]}"#);
+    let removal = r#"{"previous":"active"}"#;
+    let roles: [(&str, &str, bool, Vec<Did>); 10] = [
+        ("runs", "active", true, vec![]),
+        // The node's own enrollment succeeded, and says nothing of a role that came later.
+        ("later", "failed", false, vec![node, add("failed")]),
+        ("at-start", "failed", true, vec![node, add("failed")]),
+        (
+            "stuck",
+            "failed",
+            true,
+            vec![("node.role_remove", "n1", "failed", removal)],
+        ),
+        (
+            "again",
+            "failed",
+            false,
+            vec![
+                add("succeeded"),
+                ("node.role_remove", "n1", "succeeded", removal),
+                add("failed"),
+            ],
+        ),
+        (
+            "moved-in",
+            "failed",
+            true,
+            vec![("node.role_relocate", "n1", "succeeded", r#"{"from":"n2"}"#)],
+        ),
+        (
+            "moved-out",
+            "failed",
+            false,
+            vec![
+                add("succeeded"),
+                ("node.role_relocate", "n2", "succeeded", r#"{"from":"n1"}"#),
+                add("failed"),
+            ],
+        ),
+        ("leaving", "removing", true, vec![]),
+        // Its removal says that it was `failed`, and nothing says that it ever ran.
+        (
+            "never-ran",
+            "removing",
+            false,
+            vec![
+                add("failed"),
+                (
+                    "node.role_remove",
+                    "n1",
+                    "running",
+                    r#"{"previous":"failed"}"#,
+                ),
+            ],
+        ),
+        ("never", "failed", false, vec![]),
+    ];
+    let mut count = 0;
+    for (role, status, _, operations) in &roles {
+        let insert =
+            "INSERT INTO node_roles (node, role, status, created_at) VALUES ('n1', ?1, ?2, ?3)";
+        db.execute(insert, [role, status, AT]).unwrap();
+        for (kind, on, status, params) in operations {
+            count += 1;
+            let mut params: serde_json::Value = serde_json::from_str(params).unwrap();
+            if *kind != "node.add" {
+                params["role"] = serde_json::json!(role);
+            }
+            db.execute(
+                "INSERT INTO operations (id, node, kind, params, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                [
+                    format!("op-{count}"),
+                    (*on).to_owned(),
+                    (*kind).to_owned(),
+                    params.to_string(),
+                    (*status).to_owned(),
+                    format!("2026-12-19 00:00:{count:02}+00:00"),
+                ],
+            )
+            .unwrap();
+        }
+    }
+    drop(db);
+    start(&path).unwrap();
+    let served = texts(
+        &open(&path),
+        "SELECT role FROM node_roles_served ORDER BY role",
+    );
+    let mut expected: Vec<&str> = roles.iter().filter(|r| r.2).map(|r| r.0).collect();
+    expected.sort_unstable();
+    assert_eq!(served, expected);
+}
+
+/// A converge names each node's outcome in `nodes`, as `operations::converge::finish` stores it: for one node as for many, and
+/// also when another node failed. A role is in `roles` when its node converged it, and in `unchanged` when it was in order.
+#[test]
+fn a_converge_shows_that_a_role_ran_on_its_own_node_alone() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    former(&path);
+    let db = open(&path);
+    let forget = "DELETE FROM migrations WHERE migration = ?1";
+    db.execute(forget, [app::ON_IDENTITIES]).unwrap();
+    db.execute("DELETE FROM node_roles", []).unwrap();
+    let converged = |roles: serde_json::Value, unchanged: serde_json::Value| {
+        json!({"status": "converged", "unchanged": unchanged, "observed_at": null, "roles": roles,
+            "duration_ms": 5})
+    };
+    let role = |role: &str, status: &str| json!({role: {"status": status, "steps": []}});
+    let one = json!({"nodes": {"n1": converged(role("single", "converged"), json!(["role:in-order"]))}, "duration_ms": 6});
+    let many = json!({"nodes": {
+        "n1": converged(role("batch", "unchanged"), json!(["role:batch-order", "tool:apt/jq"])),
+        "n2": converged(role("elsewhere", "converged"), json!(["role:elsewhere-order"])),
+    }, "duration_ms": 6});
+    // The batch failed for the other node.
+    let partly = json!({"nodes": {
+        "n1": converged(role("partly", "converged"), json!([])),
+        "n2": {"status": "failed", "error_code": "action.failed"},
+    }, "duration_ms": 6});
+    let lost = json!({"nodes": {"n1": {"status": "failed", "error_code": "action.failed"}}, "duration_ms": 6});
+    // An earlier node had the name `again`.
+    let earlier = json!({"nodes": {"again": converged(role("former", "converged"), json!([]))}, "duration_ms": 6});
+    let removed = json!({"role": "removed", "previous": "active"});
+    let batch = json!({"nodes": ["n1", "n2"], "full": true});
+    let single = json!({"roles": null, "full": false});
+    for (count, (kind, node, params, status, result, at)) in [
+        (
+            "node.converge",
+            "n1",
+            &single,
+            "succeeded",
+            &one,
+            "2026-12-19 00:00:01+00:00",
+        ),
+        (
+            "node.converge",
+            "*",
+            &batch,
+            "succeeded",
+            &many,
+            "2026-12-19 00:00:02+00:00",
+        ),
+        (
+            "node.converge",
+            "*",
+            &batch,
+            "failed",
+            &partly,
+            "2026-12-19 00:00:03+00:00",
+        ),
+        (
+            "node.converge",
+            "n1",
+            &single,
+            "failed",
+            &lost,
+            "2026-12-19 00:00:04+00:00",
+        ),
+        (
+            "node.converge",
+            "again",
+            &single,
+            "succeeded",
+            &earlier,
+            BEFORE,
+        ),
+        (
+            "node.converge",
+            "n1",
+            &single,
+            "succeeded",
+            &json!({"nodes": {"n1": converged(role("removed", "converged"), json!([]))}}),
+            "2026-12-19 00:00:05+00:00",
+        ),
+        (
+            "node.role_remove",
+            "n1",
+            &removed,
+            "succeeded",
+            &json!({}),
+            "2026-12-19 00:00:06+00:00",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = "INSERT INTO operations (id, node, kind, params, status, created_at, result) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+        let values = [
+            &format!("op-{count}"),
+            node,
+            kind,
+            &params.to_string(),
+            status,
+            at,
+            &result.to_string(),
+        ];
+        db.execute(row, values).unwrap();
+    }
+    let ran = ["batch", "batch-order", "in-order", "partly", "single"];
+    let never = [
+        "elsewhere",
+        "elsewhere-order",
+        "former",
+        "removed",
+        "unheard",
+    ];
+    for role in ran.iter().chain(&never) {
+        let row =
+            "INSERT INTO node_roles (node, role, status, created_at) VALUES (?1, ?2, 'failed', ?3)";
+        let node = if *role == "former" { "again" } else { "n1" };
+        db.execute(row, [node, role, AT]).unwrap();
+    }
+    db.execute(
+        "UPDATE node_roles SET status = 'removing' WHERE role IN ('single', 'in-order')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    start(&path).unwrap();
+    let served = "SELECT role FROM node_roles_served ORDER BY role";
+    assert_eq!(texts(&open(&path), served), ran);
 }
 
 /// Every row of every table, and every index, view and trigger.

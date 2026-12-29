@@ -4183,6 +4183,7 @@ dependencies = [
  "orbit-bus-proto",
  "orbit-command",
  "orbit-extension",
+ "orbit-firewall",
  "orbit-github-api",
  "orbit-github-pr",
  "orbit-http",

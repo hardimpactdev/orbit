@@ -582,7 +582,7 @@ async fn before_cutover<'a>(
         // The import installed the destination's `.env` and access and checked readiness before it pointed the
         // upstream at the release.
         let cluster = plan.lock_routes(state).await?;
-        move_records(plan, &container, &address, &dest_env).await?;
+        move_records(plan, &container, &address, &dest_env, &dest_access).await?;
         return Ok(cluster);
     }
     // Re-render `.env` and network access for the destination node before waking and cutting over traffic.
@@ -630,7 +630,7 @@ async fn before_cutover<'a>(
         super::instances::conn_publication(&i, &plan.destination, port).await?;
     }
     let cluster = plan.lock_routes(state).await?;
-    move_records(plan, &container, &address, &dest_env).await?;
+    move_records(plan, &container, &address, &dest_env, &dest_access).await?;
     Ok(cluster)
 }
 
@@ -1043,6 +1043,7 @@ async fn move_records(
     container: &str,
     address: &str,
     environment: &Map<String, Value>,
+    access: &Value,
 ) -> Result<(), JobError> {
     let conn_target = match plan.conn_to {
         Some(port) => Some((host(&plan.destination).await?, port)),
@@ -1053,6 +1054,8 @@ async fn move_records(
     let moved = db::transaction(async |_| {
         idb::move_to(plan.instance_id, &plan.destination, container, address, now).await?;
         idb::set_environment(plan.instance_id, environment, now).await?;
+        let web = db::websockets::Side::Web;
+        attach::bind_listener(plan.instance_id, web, &plan.destination, access).await?;
         // Only the live release moved: the destination keeps no `old` until its next deploy. For a split Instance this
         // clears `old` for both halves, so a paired rollback never selects a worker release whose web half stayed on
         // the source.

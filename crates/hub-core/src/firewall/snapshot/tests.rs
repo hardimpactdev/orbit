@@ -297,7 +297,9 @@ async fn revision_conflict_sends_nothing_until_an_operator_converges(app: Applic
     .statement()
     .await
     .unwrap();
-    fdb::number("n1", backup, None, None).await.unwrap();
+    fdb::number("n1", backup, Default::default(), None)
+        .await
+        .unwrap();
 
     let state = &restarted(state);
     let sent = orders(state);
@@ -867,7 +869,7 @@ async fn changed_lan_records_mark_the_snapshots_built_from_them(app: Application
             .unwrap();
         let ports = state.firewall_ports.transport();
         let first = Snapshot::new(1, Vec::new(), ports, Vec::new());
-        fdb::number(name, first.applied(), None, None)
+        fdb::number(name, first.applied(), Default::default(), None)
             .await
             .unwrap();
     }
@@ -883,7 +885,7 @@ async fn changed_lan_records_mark_the_snapshots_built_from_them(app: Application
             let numbered = numbered(name).await;
             if numbered.stale {
                 marked.push_str(name);
-                fdb::number(name, numbered.wanted.unwrap(), None, None)
+                fdb::number(name, numbered.wanted.unwrap(), Default::default(), None)
                     .await
                     .unwrap();
             }
@@ -1158,9 +1160,10 @@ async fn only_an_agent_that_renders_strict_access_gets_its_members(app: Applicat
     let updated = converge().await;
     assert_eq!(updated["access"], "legacy");
     assert_eq!(updated["lan_address"], "192.168.6.10");
-    for none in ["source_sets", "exposures"] {
-        assert!(updated.get(none).is_none(), "{none}");
-    }
+    // What the Hub's records give it, which a legacy node ignores.
+    let hub = json!({"admin": [crate::testing::SERVING_IP]});
+    assert_eq!(updated["source_sets"], hub);
+    assert!(updated.get("exposures").is_none());
     held(state, "a", "allow", "8081").await;
     let changed = sent(action::FIREWALL_APPLY, "snapshot");
     assert_eq!(changed["access"], "legacy");
@@ -1338,4 +1341,37 @@ async fn a_node_nobody_could_reach_is_told_its_first_address(app: Application) {
         applied.params["snapshot"]["revision"],
         json!(after.wanted.unwrap().revision)
     );
+}
+
+#[test]
+fn a_node_that_takes_nothing_is_tried_after_ten_seconds_and_at_most_five_minutes_apart() {
+    let seconds = |tries| wait(Duration::from_secs(10), tries).as_secs();
+    assert_eq!(
+        [1, 2, 3, 4, 5, 6, 7, 100].map(seconds),
+        [10, 20, 40, 80, 160, 300, 300, 300]
+    );
+}
+
+/// A number from records that were read before a LAN change would hide its mark, and with it the change.
+#[laravel::test(app = app)]
+async fn a_number_from_older_records_never_takes_a_mark_away(app: Application) {
+    let state = crate::testing::state(&app).await;
+    let now = chrono::Utc::now();
+    db::insert_node("n1", "10.0.0.5", &[], now).await.unwrap();
+    let ports = state.firewall_ports.transport();
+    let revision = |revision| Snapshot::new(revision, Vec::new(), ports, Vec::new()).applied();
+    fdb::number("n1", revision(1), Default::default(), None)
+        .await
+        .unwrap();
+    let read = numbered("n1").await;
+    let mark = "UPDATE nodes SET firewall_stale = 1 WHERE name = 'n1'";
+    db::sql(mark).unwrap().statement().await.unwrap();
+    let marked = numbered("n1").await;
+    let late = fdb::number_unless_changed("n1", &read, revision(2), Default::default(), None);
+    assert!(!late.await.unwrap());
+    assert_eq!(numbered("n1").await, marked);
+    let current = fdb::number_unless_changed("n1", &marked, revision(2), Default::default(), None);
+    assert!(current.await.unwrap());
+    let after = numbered("n1").await;
+    assert_eq!((after.wanted, after.stale), (Some(revision(2)), false));
 }

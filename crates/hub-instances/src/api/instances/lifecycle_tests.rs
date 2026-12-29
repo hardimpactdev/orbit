@@ -761,6 +761,11 @@ async fn transfer_rerenders_env_and_network_access_for_the_destination(app: Appl
     .await;
     assert_eq!(op["data"]["status"], "succeeded", "{op}");
 
+    let bound =
+        "SELECT (SELECT name FROM nodes WHERE id = listener_node) FROM websocket_app_targets";
+    let bound = db::sql(bound).unwrap().scalar::<String>().await.unwrap();
+    assert_eq!(bound.as_deref(), Some("b"), "its own listener there");
+
     // Verify action order and destination `.env` + network access payload.
     let runs = agent.runs();
     let kinds: Vec<(&str, &str)> = runs

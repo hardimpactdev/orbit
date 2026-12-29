@@ -482,6 +482,9 @@ pub fn serve(
                     let state = (*state).clone();
                     async move { crate::vpn::refresh_peers(&state).await }
                 });
+                laravel::task::spawn(orbit_hub_core::firewall::exposures::supervise(
+                    (*state).clone(),
+                ));
                 // A Cluster Router LAN change the restart interrupted finishes holding its Cluster, as its request did.
                 laravel::task::spawn(operations::clusters::resume_router_lan_changes(
                     (*state).clone(),
@@ -855,8 +858,13 @@ async fn migrate_to_former_names() -> laravel::Result<()> {
     migrate_without(&PRESENT_NAMES).await
 }
 
+/// What strict access needs, keyed by the identity of a node: no release before the identities had it.
+#[cfg(test)]
+pub(crate) const ON_IDENTITIES: &str = "2026_12_29_100000_firewall_exposures";
+
 /// Migrates as a release without the migrations `names` did, which had not given nodes their identities either, nor kept
-/// the transport of an order under them. Until [`to_present_names`], another [`migrate`] still leaves them out.
+/// what is keyed by them: the transport of an order, and what strict access needs. Until [`to_present_names`], another
+/// [`migrate`] still leaves them out.
 #[cfg(test)]
 pub(crate) async fn migrate_without(names: &[&'static str]) -> laravel::Result<()> {
     // Makes the `migrations` table and runs nothing.
@@ -871,6 +879,7 @@ pub(crate) async fn migrate_without(names: &[&'static str]) -> laravel::Result<(
         identities,
         "2026_12_28_990000_order_transports",
         orbit_hub_core::db::node_wire::MIGRATION,
+        ON_IDENTITIES,
     ];
     let names: std::collections::BTreeSet<_> = names.iter().copied().chain(left_out).collect();
     for name in names {

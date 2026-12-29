@@ -37,8 +37,13 @@ async fn only_a_node_whose_agent_may_know_itself_by_its_name_keeps_it() {
     for name in ["keyed", "sealed", "seen", "added", "phone", "left"] {
         node(name).await;
     }
+    // Every column, index and trigger. A later migration may have added columns too, so theirs need not come in the same order.
     let schema = async || {
-        sql("SELECT group_concat(name || coalesce(sql, ''), ';') FROM (SELECT name, sql FROM sqlite_schema ORDER BY name)")
+        sql("SELECT group_concat(line, ';') FROM (
+                 SELECT m.name || '.' || c.name || ' ' || c.type || ' ' || c.\"notnull\" || ' ' || ifnull(c.dflt_value, '') || ' ' || c.pk AS line
+                 FROM sqlite_schema m, pragma_table_info(m.name) c WHERE m.type = 'table'
+                 UNION ALL SELECT type || ' ' || name || ' ' || ifnull(sql, '') FROM sqlite_schema WHERE type <> 'table'
+                 ORDER BY line)")
             .unwrap()
             .scalar::<String>()
             .await

@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 use axum::http::{Method, StatusCode};
@@ -29,6 +30,7 @@ const WORKER_LAN: Ipv4Addr = Ipv4Addr::new(192, 168, 6, 10);
 const WEB_LAN: Ipv4Addr = Ipv4Addr::new(192, 168, 6, 12);
 const COMMIT_1: &str = "1111111111111111111111111111111111111111";
 const COMMIT_2: &str = "2222222222222222222222222222222222222222";
+const COMMIT_3: &str = "3333333333333333333333333333333333333333";
 
 #[derive(Clone, Default)]
 enum SplitWebFailure {
@@ -50,6 +52,8 @@ struct SplitFakeConfig {
     lost_settlements: usize,
     /// How many of the next reads of the web node fail once a settlement got lost.
     failed_readbacks: usize,
+    /// How many of the next changes of the worker's access get no answer.
+    lost_worker_access: Option<&'static AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -197,6 +201,7 @@ fn make_split_agent_with(config: SplitFakeConfig) -> Arc<Agent> {
             action::INSTANCE_SPLIT_WEB_DEPLOY => {
                 let commit = params["commit"].as_str().unwrap_or(COMMIT_1).to_owned();
                 let act = params["action"].as_str().unwrap_or("deploy");
+                st.web_unreachable_now = false;
                 match &st.config.web_failure {
                     SplitWebFailure::BeforeSwitch { action, commit: c }
                         if action == act && c == &commit =>
@@ -296,6 +301,15 @@ fn make_split_agent_with(config: SplitFakeConfig) -> Arc<Agent> {
                     "runtime": "refreshed",
                     "restarted": restarted,
                 }))
+            }
+            action::INSTANCE_CONNECTION_ENVIRONMENT
+                if node == "worker"
+                    && st.config.lost_worker_access.is_some_and(|lost| {
+                        lost.try_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+                            .is_ok()
+                    }) =>
+            {
+                Err(orbit_proto::ActionError::from("no answer in time"))
             }
             action::INSTANCE_CONNECTION_ENVIRONMENT => Ok(json!({
                 "environment": {
@@ -1610,6 +1624,53 @@ async fn every_split_deploy_and_rollback_ends_with_a_settlement_by_the_web_node(
     );
 }
 
+/// A release gives its containers the listener that each side picks then, and the Hub keeps that. A worker that a rollback
+/// wakes has the one of its own release.
+#[laravel::test(app = split_app)]
+async fn a_release_keeps_which_listener_each_side_got(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+    let id = setup_split_instance().await;
+    let _ = add_split_processes(id).await;
+    let now = Utc::now();
+    let listener = async |node: &str, address: &str| {
+        db::set_role(node, "websocket", "active", now)
+            .await
+            .unwrap();
+        let record = db::websockets::NodeRecord {
+            node: node.into(),
+            epoch: "e".into(),
+            revision: 1,
+            address: address.into(),
+            bridge_address: Some("10.253.0.1".into()),
+            applied_at: now,
+        };
+        db::websockets::record_node(&record).await.unwrap();
+    };
+    listener("dev", "10.44.0.10").await;
+    db::websockets::create("chat", "chat", "key", "synthetic", now)
+        .await
+        .unwrap()
+        .unwrap();
+    let chat = db::websockets::get("chat").await.unwrap().unwrap();
+    db::websockets::set_target(id, chat.id, now).await.unwrap();
+    let bound = async || {
+        let bound = "SELECT COALESCE((SELECT name FROM nodes WHERE id = listener_node) || ' '
+                     || (SELECT name FROM nodes WHERE id = worker_listener_node), '') FROM websocket_app_targets";
+        let bound = db::sql(bound).unwrap().scalar::<String>().await.unwrap();
+        bound.unwrap_or_default()
+    };
+    assert_eq!(bound().await, "");
+    assert_eq!(release(&s, id, Some(COMMIT_1)).await["status"], "succeeded");
+    assert_eq!(bound().await, "dev dev");
+    // The web node has a listener of its own now.
+    listener("web", "10.44.0.11").await;
+    assert_eq!(bound().await, "dev dev");
+    assert_eq!(release(&s, id, Some(COMMIT_2)).await["status"], "succeeded");
+    assert_eq!(bound().await, "web dev");
+}
+
 #[laravel::test(app = split_failing_web_app)]
 async fn an_abandoned_candidate_is_settled_by_the_release_that_still_serves(app: Application) {
     let s = state(&app).await;
@@ -1763,4 +1824,248 @@ async fn steady_reports_settle_a_lost_order_once_the_web_node_is_back(app: Appli
     let expected = [(1, 0), (1, 0), (1, 0), (2, 1), (2, 1), (2, 1), (3, 2)];
     assert_eq!(tries, expected);
     assert_eq!(settlements(agent).pop().unwrap().0, COMMIT_1);
+}
+
+/// A split production Instance and two nodes that can have the listener, `old` and `next`, all with their own address on
+/// WireGuard.
+struct Listening<'a> {
+    s: &'a orbit_hub_core::testing::TestState,
+    id: i64,
+}
+
+impl<'a> Listening<'a> {
+    async fn new(s: &'a orbit_hub_core::testing::TestState) -> Self {
+        let agent = s.bus.agent().unwrap();
+        setup_split_nodes(agent).await;
+        let id = setup_split_instance().await;
+        let _ = add_split_processes(id).await;
+        let now = Utc::now();
+        for node in ["old", "next"] {
+            db::insert_node(node, "h", &[], now).await.unwrap();
+        }
+        for (node, last) in [("web", 1), ("worker", 2), ("old", 3), ("next", 4)] {
+            let address = format!("10.44.0.{last}");
+            let row = "UPDATE nodes SET wireguard_ip = ?2, host = ?2 WHERE name = ?1";
+            let row = db::sql(row).unwrap().bind(node).bind(&address);
+            row.statement().await.unwrap();
+        }
+        db::websockets::create("chat", "chat", "key", "synthetic", now)
+            .await
+            .unwrap()
+            .unwrap();
+        let this = Self { s, id };
+        this.active("old", 3).await;
+        this
+    }
+
+    /// `node` serves the listener from now on.
+    async fn active(&self, node: &str, last: u8) -> db::websockets::NodeRecord {
+        let now = Utc::now();
+        db::set_role(node, "websocket", "active", now)
+            .await
+            .unwrap();
+        let record = db::websockets::NodeRecord {
+            node: node.into(),
+            epoch: "e".into(),
+            revision: 1,
+            address: format!("10.44.0.{last}"),
+            bridge_address: None,
+            applied_at: now,
+        };
+        db::websockets::record_node(&record).await.unwrap();
+        record
+    }
+
+    /// The listener is on `next`, and the one on `old` did not go.
+    async fn retire_old(&self) -> db::websockets::NodeRecord {
+        let next = self.active("next", 4).await;
+        db::fail_role_removal("old", "websocket", Utc::now())
+            .await
+            .unwrap();
+        next
+    }
+
+    async fn attach(&self) -> Value {
+        let uri = format!("/api/v1/instances/{}/websocket-apps/chat", self.id);
+        let (status, body) = call(self.s, Method::PUT, &uri, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        finished(self.s, body["data"]["id"].as_str().unwrap()).await
+    }
+
+    /// Who `old` and `next` let in to their listener, and the sides that are unresolved. All of it from the records alone, as
+    /// a Hub that starts again finds them.
+    async fn known(&self) -> (String, String, String) {
+        orbit_hub_core::operations::resume(self.s, |_, _| None)
+            .await
+            .unwrap();
+        let records = orbit_hub_core::firewall::exposures::Records::load(self.s, None).await;
+        let records = records.unwrap();
+        let admits = |node: &str| {
+            let derived = records.derive(records.node(node).unwrap());
+            let mut reverb = derived.exposures.into_iter();
+            let reverb = reverb.find(|declared| declared.exposure.name.starts_with("reverb"));
+            let consumers = reverb.and_then(|declared| declared.consumers);
+            consumers
+                .unwrap_or_default()
+                .into_keys()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let unresolved = db::websockets::unresolved_listeners().await.unwrap();
+        let sides: Vec<_> = unresolved.into_iter().map(|side| side.side).collect();
+        (admits("old"), admits("next"), sides.join(" "))
+    }
+}
+
+fn known(old: &str, next: &str, unresolved: &str) -> (String, String, String) {
+    (old.into(), next.into(), unresolved.into())
+}
+
+static FIRST_ATTACHMENT: AtomicUsize = AtomicUsize::new(1);
+
+fn lost_first_attachment_app() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = make_split_agent_with(SplitFakeConfig {
+            lost_worker_access: Some(&FIRST_ATTACHMENT),
+            ..Default::default()
+        });
+        s.bus = Arc::new(crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+/// The web side took the access of a first attachment, and the worker never answered. The attachment is not on record, and what
+/// the web side has for certain counts all the same.
+#[laravel::test(app = lost_first_attachment_app)]
+async fn a_first_attachment_that_fails_on_the_way_keeps_what_the_web_side_took(app: Application) {
+    let s = state(&app).await;
+    let listening = Listening::new(&s).await;
+    let id = listening.id;
+    assert_eq!(release(&s, id, Some(COMMIT_1)).await["status"], "succeeded");
+    assert_eq!(listening.known().await, known("", "", ""));
+    assert_eq!(listening.attach().await["status"], "failed");
+    assert!(db::websockets::target(id).await.unwrap().is_none());
+    assert_eq!(listening.known().await, known("web", "", "worker"));
+    // Also once that listener is retired, and the one that is active then lets nobody in for it.
+    listening.retire_old().await;
+    assert_eq!(listening.known().await, known("web", "", "worker"));
+    // The repeat gives both sides the active one for certain.
+    assert_eq!(listening.attach().await["status"], "succeeded");
+    assert_eq!(listening.known().await, known("", "web worker", ""));
+}
+
+static ROLLBACK_ACCESS: AtomicUsize = AtomicUsize::new(0);
+
+fn lost_rollback_access_app() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = make_split_agent_with(SplitFakeConfig {
+            lost_worker_access: Some(&ROLLBACK_ACCESS),
+            ..Default::default()
+        });
+        s.bus = Arc::new(crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+/// The worker that a rollback wakes still has the listener of its own time. It gets the one of today, and the Hub records that
+/// once the worker said so.
+#[laravel::test(app = lost_rollback_access_app)]
+async fn a_rollback_gives_the_woken_worker_the_listener_of_today(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    let listening = Listening::new(&s).await;
+    let id = listening.id;
+    let chat = db::websockets::get("chat").await.unwrap().unwrap();
+    db::websockets::set_target(id, chat.id, Utc::now())
+        .await
+        .unwrap();
+    for commit in [COMMIT_1, COMMIT_2] {
+        assert_eq!(release(&s, id, Some(commit)).await["status"], "succeeded");
+    }
+    assert_eq!(listening.known().await, known("web worker", "", ""));
+    // Reverb moves, which reaches the releases that serve. The retained ones keep what they had.
+    let next = listening.retire_old().await;
+    let instance = idb::get(id).await.unwrap().unwrap();
+    crate::operations::attach::rebind_websocket(&s, &instance, &[next], "move")
+        .await
+        .unwrap();
+    assert_eq!(listening.known().await, known("", "web worker", ""));
+
+    let before = agent.runs().len();
+    assert_eq!(release(&s, id, None).await["status"], "succeeded");
+    let runs = agent.runs().split_off(before);
+    let at = |is: &dyn Fn(&Run) -> bool| runs.iter().position(is).unwrap();
+    let activated = at(&|run| run.params["phase"] == "activate_candidate");
+    let refreshed =
+        at(&|run| run.node == "worker" && run.kind == action::INSTANCE_CONNECTION_ENVIRONMENT);
+    assert!(activated < refreshed);
+    let params = &runs[refreshed].params;
+    assert_eq!(params["role"], "worker");
+    assert_eq!(params["access"]["hosts"][0]["address"], "10.44.0.4");
+    assert_eq!(params["environment"], json!({"set": [], "remove": []}));
+    assert_eq!(listening.known().await, known("", "web worker", ""));
+
+    // Without its answer the rollback still serves. What the worker of the release before had is none of the woken one's, so it
+    // gets in nowhere until a later change reaches it.
+    ROLLBACK_ACCESS.store(1, SeqCst);
+    assert_eq!(release(&s, id, None).await["status"], "succeeded");
+    assert_eq!(listening.known().await, known("", "web", "worker"));
+    assert_eq!(release(&s, id, Some(COMMIT_3)).await["status"], "succeeded");
+    assert_eq!(listening.known().await, known("", "web worker", ""));
+}
+
+fn lost_readback_app() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = make_split_agent_with(SplitFakeConfig {
+            web_failure: SplitWebFailure::Unreachable {
+                action: "deploy".into(),
+                commit: COMMIT_2.into(),
+            },
+            failed_readbacks: 1,
+            ..Default::default()
+        });
+        s.bus = Arc::new(crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+/// Both sides said that they serve the first release, and only its readback got lost: that is proof enough. When the web node is
+/// lost during its switch nothing says which release serves, so each side is unresolved until a later release is confirmed.
+#[laravel::test(app = lost_readback_app)]
+async fn a_lost_readback_leaves_no_listener_stale(app: Application) {
+    let s = state(&app).await;
+    let listening = Listening::new(&s).await;
+    let id = listening.id;
+    let chat = db::websockets::get("chat").await.unwrap().unwrap();
+    db::websockets::set_target(id, chat.id, Utc::now())
+        .await
+        .unwrap();
+    let done = release(&s, id, Some(COMMIT_1)).await;
+    assert_eq!(
+        done["error_code"], "deployment.selection_unconfirmed",
+        "{done}"
+    );
+    listening.retire_old().await;
+    assert_eq!(listening.known().await, known("web worker", "", ""));
+
+    assert_eq!(release(&s, id, Some(COMMIT_2)).await["status"], "failed");
+    assert_eq!(
+        listening.known().await,
+        known("web worker", "", "web worker")
+    );
+    assert_eq!(release(&s, id, Some(COMMIT_3)).await["status"], "succeeded");
+    assert_eq!(listening.known().await, known("", "web worker", ""));
+}
+
+/// The web node did not switch, so both sides still have the listener they had, and nothing is in doubt.
+#[laravel::test(app = split_failing_web_app)]
+async fn a_release_that_never_served_changes_no_listener(app: Application) {
+    let s = state(&app).await;
+    let listening = Listening::new(&s).await;
+    let id = listening.id;
+    let chat = db::websockets::get("chat").await.unwrap().unwrap();
+    db::websockets::set_target(id, chat.id, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(release(&s, id, Some(COMMIT_1)).await["status"], "succeeded");
+    listening.retire_old().await;
+    assert_eq!(release(&s, id, Some(COMMIT_2)).await["status"], "failed");
+    assert_eq!(listening.known().await, known("web worker", "", ""));
 }

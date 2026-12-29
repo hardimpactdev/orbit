@@ -4,6 +4,7 @@ mod core_bus;
 mod core_bus_orders;
 mod core_encrypted_columns;
 mod core_laravel_upgrade;
+mod core_listener_history;
 mod core_nats_config;
 mod core_nats_websockets;
 mod core_node_asks;

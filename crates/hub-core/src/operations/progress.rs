@@ -354,6 +354,7 @@ mod tests {
                 db::node_ids::upgrade::MIGRATION,
                 "2026_12_28_990000_order_transports",
                 db::node_wire::MIGRATION,
+                "2026_12_29_100000_firewall_exposures",
             ]
         );
 
