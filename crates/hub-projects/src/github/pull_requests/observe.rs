@@ -1057,7 +1057,7 @@ impl PrObserver {
     /// Reads the merge queues of `work` again for the pull requests that webhooks named and those last read in such a queue,
     /// whose place a change to another one moves. They come from the open list, not one by one, with every other pull request
     /// of those base branches. What was read is taken out of `work`. Those that a [`Scan`] under way still looks for are left
-    /// to it: it reads them later than now.
+    /// to it, and out of `work` too: it reads them later than now, and together.
     async fn sync_queues(
         &self,
         to: Upstream<'_>,
@@ -1070,9 +1070,18 @@ impl PrObserver {
             let queued = store::queued_numbers(project_id, Some(branch)).await;
             waiting.extend(queued.map_err(|error| unlisted(project_id, &error))?);
         }
-        if let Some(scan) = self.queue().scans.get(&project_id) {
-            waiting.retain(|number| !scan.look.waiting.contains(number));
+        let mut pending = BTreeSet::new();
+        if let Some(scan) = self.queue().scans.get_mut(&project_id) {
+            pending.extend(waiting.extract_if(.., |number| {
+                scan.look.waiting.contains(number) || scan.again.contains(number)
+            }));
+            if !pending.is_empty() {
+                // After failures its next step can be far away, and this event is a reason to try before.
+                scan.due = scan.due.min(Instant::now() + HINT_WINDOW);
+            }
         }
+        work.named.retain(|number| !pending.contains(number));
+        self.defer(project_id, &pending, work, news);
         let mut look = Look {
             waiting,
             branches: work.queues.clone(),

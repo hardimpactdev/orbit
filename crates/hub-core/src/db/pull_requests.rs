@@ -300,7 +300,8 @@ pub async fn mark_rate_limited(
 }
 
 /// Records why GitHub left pull requests out of a tracked source's list, or that it did not. `refused_at` is the time of a
-/// list that it refused as a whole. Returns whether the error is new.
+/// list that it refused as a whole. Only a list without any error ends that: another failure proves no row. Returns whether
+/// the error is new.
 pub async fn set_merge_queue_error(
     project_id: i64,
     error: Option<&str>,
@@ -312,11 +313,15 @@ pub async fn set_merge_queue_error(
     .bind(error)
     .update()
     .await?;
-    sql("UPDATE pr_sources SET merge_queue_refused_at = ?2 WHERE project_id = ?1")?
-        .bind(project_id)
-        .bind(refused_at.map(ts))
-        .statement()
-        .await?;
+    sql(
+        "UPDATE pr_sources SET merge_queue_refused_at = CASE WHEN merge_queue_error IS NOT NULL
+            THEN COALESCE(?2, merge_queue_refused_at) END
+         WHERE project_id = ?1",
+    )?
+    .bind(project_id)
+    .bind(refused_at.map(ts))
+    .statement()
+    .await?;
     Ok(changed > 0)
 }
 
