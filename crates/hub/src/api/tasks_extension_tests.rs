@@ -7465,6 +7465,16 @@ async fn tasks_show_delivery_revisions_on_a_top_level_read_only(app: Application
         .await
         .unwrap();
     }
+
+    // Only the current revision waits for its review and checks while its pull request is open.
+    let shown = show(&s, &id).await;
+    let waiting = json!({"state": "pending", "detail": null, "url": null, "at": null});
+    let absent = json!({"state": "not_applicable", "detail": null, "url": null, "at": null});
+    for stage in ["review", "checks"] {
+        let stages = [0, 1].map(|n| &shown["delivery_revisions"][n]["stages"][stage]);
+        assert_eq!(stages, [&absent, &waiting], "{stage}");
+    }
+
     db::sql(
         "UPDATE tasks SET merged_at = '2026-12-20 12:00:00+00:00', merge_commit_sha = ?2 WHERE id = ?1",
     )
@@ -7498,7 +7508,9 @@ async fn tasks_show_delivery_revisions_on_a_top_level_read_only(app: Application
     assert_eq!(state(second, "merge"), "passed");
     assert_eq!(second["stages"]["merge"]["detail"], json!("c".repeat(40)));
     assert_eq!(state(second, "pr"), "passed");
-    assert_eq!(state(second, "preview"), "not_applicable");
+    for stage in ["review", "checks", "preview"] {
+        assert_eq!(state(second, stage), "not_applicable", "{stage}");
+    }
     assert_eq!(state(second, "deployment"), "pending");
     assert_eq!(state(second, "verification"), "pending");
 

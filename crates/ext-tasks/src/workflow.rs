@@ -8150,6 +8150,27 @@ impl Workflow {
         }
     }
 
+    /// The review under way: a turn with a candidate, which only a reviewer has, that Conn accepted and that is not
+    /// terminal. A queued or unacknowledged turn is none.
+    fn reviewing(&self) -> Option<Reviewing> {
+        match &self.step {
+            Step::Agent(ActiveAgent {
+                candidate: Some(commit),
+                turn:
+                    Turn::Accepted {
+                        terminal: false,
+                        accepted_at,
+                        ..
+                    },
+                ..
+            }) => Some(Reviewing {
+                commit: commit.clone(),
+                accepted_at: *accepted_at,
+            }),
+            _ => None,
+        }
+    }
+
     /// What works on the task now, but for whether its Operation still runs.
     fn work(&self) -> Work {
         let mut work = Work {
@@ -8197,6 +8218,22 @@ pub(crate) struct Work {
     pub next: bool,
     /// When the latest agent turn last showed progress, also once it ended.
     pub last_progress_at: Option<DateTime<Utc>>,
+}
+
+/// The commit a task's reviewer works on now, and when Conn accepted its turn.
+#[derive(Debug, Clone)]
+pub(crate) struct Reviewing {
+    pub commit: Commit,
+    /// `None` on a turn saved before the time was kept.
+    pub accepted_at: Option<DateTime<Utc>>,
+}
+
+/// The review under way on `task`, from its saved workflow only, for read views.
+pub(crate) async fn reviewing(task: i64) -> HostResult<Option<Reviewing>> {
+    Ok(store::workflows(&[task])
+        .await?
+        .iter()
+        .find_map(|(_, workflow)| workflow.reviewing()))
 }
 
 /// When the running agent turn of each task group in `tasks` last showed progress, as its workflow records it.

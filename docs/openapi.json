@@ -42393,7 +42393,7 @@
                           "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
                         }
                       },
-                      "description": "The latest independent review verdict for this exact commit: `passed` (approved), `failed` (changes requested), `blocked`, or `not_applicable` when none was recorded."
+                      "description": "The latest independent review verdict for this exact commit: `passed` (approved), `failed` (changes requested) or `blocked`. With none recorded, the current revision of an open pull request is `active` while a reviewer works on this commit and `pending` until then; any other revision is `not_applicable`."
                     },
                     "checks": {
                       "type": "object",
@@ -42439,7 +42439,7 @@
                           "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
                         }
                       },
-                      "description": "The commit's checks: a red GitHub check recorded on the current head is `failed`; otherwise the latest check the Hub ran on the delivered commit (`passed`, `failed`, or `pending` while unverified)."
+                      "description": "The commit's checks: a red GitHub check recorded on the current head is `failed`; otherwise the latest check the Hub ran on the delivered commit (`passed`, `failed`, or `pending` while unverified). With none recorded, the current revision of an open pull request is `pending` and any other is `not_applicable`."
                     },
                     "preview": {
                       "type": "object",
