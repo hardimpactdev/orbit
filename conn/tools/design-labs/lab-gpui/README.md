@@ -114,6 +114,7 @@ Every page is built from this list and nothing else, empty and error states incl
 | **Inline icon button** (`InlineIconButton`) | 24px circle, no line, no fill, 14px muted icon. Only beside a value: edit, copy, add a reaction |
 | **Menu** (`Menu`) | 12px corners, 4px padding, 4px under its button, 184 to 320px wide (264px when it hangs from a button's left edge); items 28px with 8px corners and 8px at the sides, 13/20; hints and headings 12/20 muted; a check at the end of a chosen item; a line with 4px around it between groups; what cannot be undone comes last, in red |
 | **Search** (`PanelBarSearch`) | a container with a 15px icon, 13/20; Escape empties it and leaves it. In a menu it is a 32px pill (`SearchField`) |
+| **Checkbox** (`Checkbox`) | 14px, 5px corners: a 1px muted line, or filled with the text colour and a 12px check. In a list or a form; a setting has a switch, and a task in written text shows its state icon |
 | **Text area** (`TextArea`) | 12px corners, 1px line, control fill, 8px and 12px padding, 14/20 |
 | **Checkbox** (`Checkbox`) | the icon of passed or waiting, 24px to click |
 | **Prompt** (`usePrompt`) | under the title: 12px corners, 1px line, 12px padding and gap, at most 560px wide; the question 14/20, then what it does (primary or destructive) and "Not now". Its result replaces it on one line, with a passed icon |

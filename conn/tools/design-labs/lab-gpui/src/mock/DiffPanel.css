@@ -4,7 +4,6 @@
   --diff-removed: var(--native-error);
   --diff-line: 70%;
   --diff-gutter: 60%;
-  --diff-highlight: color-mix(in srgb, var(--ink) 8%, transparent);
   container: lab-diff / inline-size;
   display: flex;
   flex-direction: column;
@@ -18,7 +17,6 @@
 .desktop[data-theme="light"] .lab-diff {
   --diff-line: 50%;
   --diff-gutter: 35%;
-  --diff-highlight: color-mix(in srgb, var(--ink) 6%, transparent);
 }
 
 /* One surface, as in Files: the lines divide it. */
@@ -187,27 +185,6 @@
   font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.diff-head button {
-  display: grid;
-  flex: none;
-  place-content: center;
-  box-sizing: border-box;
-  width: 16px;
-  height: 16px;
-  padding: 0;
-  border: 1px solid color-mix(in srgb, var(--muted) 45%, transparent);
-  border-radius: 5px;
-  background: var(--diff-highlight);
-  color: var(--native-messageActionForeground);
-}
-.diff-head button[aria-checked="true"] {
-  border-color: var(--native-messageAction);
-  background: var(--native-messageAction);
-}
-.diff-head button .icon {
-  width: 12px;
-  height: 12px;
 }
 .diff-note {
   padding: 12px 16px;

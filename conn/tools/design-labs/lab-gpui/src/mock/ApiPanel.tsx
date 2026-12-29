@@ -1,6 +1,7 @@
 // The API add-on (`apps/gpui/panels/api`): its request bar, editor and response, over the toolbar
 // Conn docks under it. Sends are answered by `apiFixture.ts`.
 import { useContext, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { Checkbox } from "./Checkbox";
 import { Icon } from "./Icon";
 import { LabProjectContext } from "./LabProjectContext";
 import { useLabChoice, writeChoice, type LabChoice } from "./labState";
@@ -102,8 +103,7 @@ function KeyValueRows({
     <div className="la-rows">
       {rows.map((row) => (
         <div key={row.id} className="la-row">
-          <input
-            type="checkbox"
+          <Checkbox
             checked={row.enabled}
             onChange={(event) => update(row.id, { enabled: event.target.checked })}
             aria-label={row.enabled ? `Disable ${noun}` : `Enable ${noun}`}

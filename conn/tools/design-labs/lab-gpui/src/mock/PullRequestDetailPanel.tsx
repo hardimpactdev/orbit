@@ -10,6 +10,7 @@ import { filteredChecks, type CheckFilter } from "../../../lab-ios/src/data/pull
 import { prKey, type PrFileChange } from "../../../lab-ios/src/data/pullRequests";
 import { requests, reviewSample, type LabPullRequest } from "./desktopPullRequests";
 import { tasks as desktopTasks } from "./fixtures";
+import { Checkbox } from "./Checkbox";
 import { Icon, Tool } from "./Icon";
 import { BreadcrumbTrail } from "./MissionControlBreadcrumb";
 import { Path } from "./MissionControlCode";
@@ -352,11 +353,10 @@ function PullRequestRecord({
                       <Path>{selected.path}</Path>
                     </strong>
                     <label>
-                      <input
-                        type="checkbox"
+                      <Checkbox
                         checked={viewed.has(selected.path)}
                         onChange={() => toggleViewed(selected.path)}
-                      />{" "}
+                      />
                       Viewed
                     </label>
                   </div>

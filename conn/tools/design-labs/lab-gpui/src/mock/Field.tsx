@@ -38,8 +38,8 @@ export function SearchField({
   );
 }
 
-/** On or off, drawn as the state it is, as the Objectives tab draws it. */
-export function Checkbox({ checked, onChange, label }: { checked: boolean; onChange: (box: HTMLElement) => void; label: string }) {
+/** A task's box in written text, drawn as the state it is, as the Objectives tab draws it. */
+export function StateToggle({ checked, onChange, label }: { checked: boolean; onChange: (box: HTMLElement) => void; label: string }) {
   return (
     <button
       type="button"

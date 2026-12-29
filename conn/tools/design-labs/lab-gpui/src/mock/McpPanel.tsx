@@ -19,6 +19,7 @@ import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
 import HighlightedCode from "../../../lab-ios/src/components/HighlightedCode";
 import { MarkdownText } from "../../../lab-ios/src/components/Markdown";
 import { formatMs } from "../../../lab-shared/formatMs";
+import { Checkbox } from "./Checkbox";
 import { Icon, Tool } from "./Icon";
 import { LabProjectContext } from "./LabProjectContext";
 import { useLabChoice, writeChoice, type LabChoice } from "./labState";
@@ -174,8 +175,7 @@ function PairEditor({
       <span>{field === "header" ? "Headers" : "Environment variables"}</span>
       {pairs.map((pair) => (
         <div key={pair.id} className="mcp-pair">
-          <input
-            type="checkbox"
+          <Checkbox
             aria-label={"Enable " + (pair.name || field)}
             checked={pair.enabled}
             onChange={(e) => patch(pair.id, { enabled: e.target.checked })}
@@ -210,7 +210,7 @@ function PairEditor({
       </button>
       {pairs.length > 0 && (
         <label className="mcp-check">
-          <input type="checkbox" checked={reveal} onChange={(e) => setReveal(e.target.checked)} />
+          <Checkbox checked={reveal} onChange={(e) => setReveal(e.target.checked)} />
           Show typed values
         </label>
       )}
@@ -373,8 +373,7 @@ function FieldInput({
   switch (field.type) {
     case "boolean":
       return (
-        <input
-          type="checkbox"
+        <Checkbox
           checked={value === "true"}
           onChange={(event) => onChange(String(event.target.checked))}
           aria-label={field.name}

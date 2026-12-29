@@ -420,7 +420,7 @@
 .mcp-lab .mcp-server input:not([type="checkbox"]) {
   margin-top: 4px;
 }
-.mcp-fields-form input[type="checkbox"] {
+.mcp-fields-form .lab-checkbox {
   justify-self: start;
   margin: 8px 0 0;
 }

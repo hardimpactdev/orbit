@@ -5,6 +5,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "rea
 import HighlightedCode from "../../../lab-ios/src/components/HighlightedCode";
 import { ALL, BASE, COMMITS, HEAD, REFS, TURNS, UNCOMMITTED, withoutWhitespace } from "./diffFixture";
 import type { DiffFile, DiffHunk, DiffLine } from "./diffFixture";
+import { Checkbox } from "./Checkbox";
 import { Icon } from "./Icon";
 import { useLabChoice } from "./labState";
 import { Menu, type MenuEntry } from "./Menu";
@@ -309,19 +310,15 @@ export function DiffPanel() {
                     <ZedFileIcon path={file.path} />
                     <strong>{file.path}</strong>
                     <Counts added={file.added} removed={file.removed} />
-                    <button
-                      type="button"
-                      role="checkbox"
-                      aria-checked={seen}
-                      aria-label={`Mark ${file.path} as ${seen ? "unviewed" : "viewed"}`}
-                      onClick={() => {
+                    <Checkbox
+                      checked={seen}
+                      aria-label={`Viewed: ${file.path}`}
+                      onChange={() => {
                         const next = new Set(viewed);
                         if (!next.delete(key)) next.add(key);
                         setViewed(next);
                       }}
-                    >
-                      {seen && <Icon name="check" />}
-                    </button>
+                    />
                   </div>
                   {file.hunks.length ? (
                     file.hunks.map((hunk) => <Hunk key={hunk.header} hunk={hunk} path={file.path} split={split} />)

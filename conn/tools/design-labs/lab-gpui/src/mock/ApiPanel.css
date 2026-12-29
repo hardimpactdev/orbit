@@ -88,14 +88,6 @@
 .la-row:hover {
   background: var(--la-hover);
 }
-.la-row input[type="checkbox"] {
-  width: 14px;
-  height: 14px;
-  margin: 0;
-  flex: none;
-  accent-color: var(--accent, var(--la-text));
-  cursor: pointer;
-}
 .la-field {
   flex: 1;
   min-width: 0;

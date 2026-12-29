@@ -9,6 +9,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentProps,
   type CSSProperties,
   type ReactNode,
   type RefObject,
@@ -16,6 +17,7 @@ import {
 import { observeResize } from "../../../lab-shared/observeResize";
 import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
 import { MarkdownText } from "../../../lab-ios/src/components/Markdown";
+import { Checkbox } from "./Checkbox";
 import { Icon } from "./Icon";
 import { LabProjectContext, useHasProject } from "./LabProjectContext";
 import { useLabChoice, useLabRoute, writeChoice } from "./labState";
@@ -51,6 +53,11 @@ export {
   type FileLocation,
   type FileSelection,
 } from "./filesFixture";
+
+/** The tasks of a rendered Markdown file. */
+const markdownParts: ComponentProps<typeof MarkdownText>["components"] & object = {
+  input: ({ checked = false }) => <Checkbox checked={checked} disabled readOnly />,
+};
 
 type Entry = { path: string; name: string; dir: boolean };
 
@@ -953,11 +960,11 @@ export function FilesPanel({
   else if (rendered && isOrbit)
     body = (
       <div className="lf-markdown">
-        <MarkdownText markdown={orbitDocument.before} />
+        <MarkdownText markdown={orbitDocument.before} components={markdownParts} />
         <button type="button" className="lf-picture" aria-label={"Preview " + orbitDocument.picture.name}>
           <img src={orbitDocument.picture.src} alt="" />
         </button>
-        <MarkdownText markdown={orbitDocument.after} />
+        <MarkdownText markdown={orbitDocument.after} components={markdownParts} />
       </div>
     );
   else if (rendered && kind === "mermaid")
@@ -969,7 +976,7 @@ export function FilesPanel({
   else if (rendered && kind === "markdown")
     body = (
       <div className="lf-markdown">
-        <MarkdownText markdown={source} />
+        <MarkdownText markdown={source} components={markdownParts} />
       </div>
     );
   else if (rendered) {
