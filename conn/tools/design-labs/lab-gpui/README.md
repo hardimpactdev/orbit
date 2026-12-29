@@ -77,14 +77,15 @@ Every panel's controls stand in the same bar (`PanelBar`): 28px containers with 
 
 - **In a container:** a group of icon buttons, a selector, a search, an address, a path. **Loose on the bar,** 28px high: tabs, and the main action as its own filled button. Titles, breadcrumbs, counts and states are plain text.
 - **Line:** none where a bar and its content are one part (thread list, file tree, opened file, Browser). A panel of several parts has 1px `--list-line` lines between them (`<PanelBar line>`), each running through to an edge or another line.
-- **Actions on content** float over its top right (`PanelBarFloat`), 8px from its edges, or 4px where there is no bar above them (Terminal), opaque, and stay while it scrolls. Text goes around them or starts below them.
+- **An opened file's actions** (rendered or source, word wrap, copy, and what its type adds) are a container in the bar as long as the path keeps 200px beside it, enough for the file's name and its folder. Below that they are the first items of ⋯, with their names and a check at what is on, and they come back at 212px. The width is the bar's own. The path is counted with all the actions the file type has, so another view does not move them; "Add selection" takes its 26px from the path. Nothing moves while the menu is open.
+- **Actions on content** elsewhere float over its top right (`PanelBarFloat`), 8px from its edges, or 4px where there is no bar above them (Terminal), opaque, and stay while it scrolls. Text goes around them or starts below them.
 - **Side lists:** a search in a bar of its own, then the rows: 8px corners, 4px from the edges, the first 8px under the search, or under the bar's line (`--side-list-space`). In the thread list it is 16px, as around its divider, and pages under a bar start there too (`--list-space`). A chosen row has the selected fill, a hovered one the hover fill, in every list.
 - **Page bars:** in Mission Control, Tasks and Pull requests the top bar is 49px (`--page-bar-height`) on every page, so its line stays in place from one page to the next. The board's search and filter are centred under the window's Maximize and Close panel, 11px from the edge.
 
 | Panel | Bar, from left to right |
 | --- | --- |
 | Browser | back, forward, reload; address; device, DevTools, open outside. Below the page the Orbit toolbar: request, measurements, Orbit |
-| Files | tree: search; refresh, expand. Opened file: path; more, file tree. Over the content: rendered or source, word wrap, copy; on a diagram also annotations, and its zoom at the bottom right |
+| Files | tree: search; refresh, expand. Opened file: path; rendered or source, word wrap, copy, on a diagram also annotations; more, file tree. In a narrow bar the second group is in more. A diagram's zoom floats at its bottom right |
 | Database | connection; refresh, disconnect; Run. Tables: search. Results: Rows, Structure |
 | Diff | scope and base; files and lines as text; refresh, whitespace, split, wrap, file list |
 | Terminal | no bar: the remote machine's name, clear and restart float over the first row |

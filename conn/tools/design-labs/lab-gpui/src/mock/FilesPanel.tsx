@@ -1,6 +1,6 @@
 // The Files panel, ported from GPUI `conn-panel-files`. The "Files" tab draws the tree; each file and
 // each Orbit document opens as its own right-panel tab (Panel.tsx). Conn's toolbar pills and the
-// controls that float over a file stand in the lab's shared bar.
+// controls it floats over a file stand in the lab's shared bar, or in the bar's menu when it is narrow.
 import {
   Fragment,
   useContext,
@@ -13,6 +13,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
+import { observeResize } from "../../../lab-shared/observeResize";
 import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
 import { MarkdownText } from "../../../lab-ios/src/components/Markdown";
 import { Icon } from "./Icon";
@@ -27,7 +28,6 @@ import {
   PanelBarSearch,
   PanelBarText,
   panelBarView,
-  useFloatClearOfScrollbar,
 } from "./PanelBar";
 import { ZedFileIcon, ZedFolderIcon } from "./ZedIcon";
 import {
@@ -277,7 +277,8 @@ const retryTree = () =>
     "files",
   );
 
-type RowMenu = { path: string; x: number; y: number };
+/** A file's actions: at the pointer on a row of the tree, else under the file bar's own button. */
+type RowMenu = { path: string; at?: { x: number; y: number } };
 type CrumbMenu = { root: string; directory: string; x: number; y: number };
 
 /** Closes a floating menu on a press outside it (`on_mouse_down_out`), but not on its own trigger. */
@@ -300,17 +301,70 @@ function useDismiss(open: boolean, close: () => void, ref: RefObject<HTMLElement
   }, [open, close, ref]);
 }
 
-function MenuItem({ icon, label, onClick, current, trailing, muted }: {
+/** What changes or takes an open file's content: a button in the bar, or a line in its menu. */
+interface ContentTool {
+  key: string;
+  icon: string;
+  label: string;
+  /** In the menu, where the button's label says what a press does. */
+  name?: string;
+  tip?: string;
+  /** A switch, and whether it is on. */
+  pressed?: boolean;
+  /** What it opens is on, or is open. */
+  on?: boolean;
+  expanded?: boolean;
+  run: () => void;
+}
+
+/** The path keeps this much beside a file's content tools: its name and its folder. */
+const PATH_MIN = 200;
+/** The tools come back this much later than they went, so a width at the limit does not switch them. */
+const PATH_SLACK = 12;
+
+/** A container of `count` icon buttons: 24px each, 2px apart and from its edge. */
+const containerWidth = (count: number) => count * 26 + 2;
+
+/**
+ * Whether `tools` buttons fit in the bar between the path and the `own` buttons it always has. Only the bar's
+ * width decides, not where they are now. While `held` (their menu is open) they stay where they are.
+ */
+function useToolsInBar(bar: RefObject<HTMLDivElement | null>, tools: number, own: number, file: string | null, held: boolean) {
+  const [inBar, setInBar] = useState(true);
+  const measured = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const element = bar.current;
+    if (!element || !tools || held) return;
+    const measure = () => {
+      // Before and after the path, the tools and its own buttons.
+      const gaps = 4 * Number.parseFloat(getComputedStyle(element).paddingLeft);
+      const path = element.getBoundingClientRect().width - gaps - containerWidth(tools) - containerWidth(own);
+      const fresh = measured.current !== file;
+      measured.current = file;
+      setInBar((was) => path >= PATH_MIN + (was || fresh ? 0 : PATH_SLACK));
+    };
+    measure();
+    return observeResize(element, measure);
+  }, [bar, tools, own, file, held]);
+  return inBar;
+}
+
+function MenuItem({ icon, label, onClick, current, trailing, muted, checked, marked = checked }: {
   icon: ReactNode;
   label: string;
   onClick: () => void;
   current?: boolean;
   trailing?: boolean;
   muted?: boolean;
+  /** A switch, and whether it is on. */
+  checked?: boolean | undefined;
+  marked?: boolean | undefined;
 }) {
   return (
     <button
       type="button"
+      role={checked === undefined ? "menuitem" : "menuitemcheckbox"}
+      aria-checked={checked}
       className="lf-menu-item"
       data-current={current || undefined}
       data-muted={muted || undefined}
@@ -318,6 +372,7 @@ function MenuItem({ icon, label, onClick, current, trailing, muted }: {
     >
       {icon}
       <span>{label}</span>
+      {marked && <Icon name="check" />}
       {trailing && (
         <span className="lf-menu-trailing">
           <Icon name="chevron-right" />
@@ -364,6 +419,7 @@ export function FilesPanel({
   const [rowMenu, setRowMenu] = useState<RowMenu | null>(null);
   const [crumbMenu, setCrumbMenu] = useState<CrumbMenu | null>(null);
   const editor = useRef<HTMLDivElement>(null);
+  const bar = useRef<HTMLDivElement>(null);
   const split = useRef<HTMLDivElement>(null);
   const rowMenuRef = useRef<HTMLDivElement>(null);
   const crumbMenuRef = useRef<HTMLDivElement>(null);
@@ -390,6 +446,7 @@ export function FilesPanel({
   // Lines are only in the source, so a link to them opens that.
   if (showing !== shownFile) {
     setShownFile(showing);
+    setRowMenu(null);
     setCrumbMenu(null);
     setSelection(null);
     setCopied(false);
@@ -514,7 +571,13 @@ export function FilesPanel({
     };
   }, [file]);
 
-  useFloatClearOfScrollbar(editor, !file);
+  const opensInBrowser = (kind === "html" && preview === "loaded") || preview === "document";
+  // All that this file can have at once in one of its views, so that another view does not move them.
+  // "Add selection" joins them for as long as text is selected.
+  const toolCount =
+    (preview === "loaded" ? 2 + (hasRenderedView(kind) ? 1 : 0) : 0) + (opensInBrowser ? 1 : 0);
+  const menuOpen = !!rowMenu && !rowMenu.at;
+  const toolsInBar = useToolsInBar(bar, toolCount, isOrbit || rootless ? 1 : 2, file, menuOpen);
 
   useDismiss(!!rowMenu, () => setRowMenu(null), rowMenuRef);
   useDismiss(!!crumbMenu, () => setCrumbMenu(null), crumbMenuRef);
@@ -584,7 +647,7 @@ export function FilesPanel({
         }}
         onContextMenu={(event) => {
           event.preventDefault();
-          setRowMenu({ path: row.path, x: event.clientX, y: event.clientY });
+          setRowMenu({ path: row.path, at: { x: event.clientX, y: event.clientY } });
         }}
         onClick={() => {
           if (!row.dir) return openFile(row.path);
@@ -613,14 +676,75 @@ export function FilesPanel({
     </div>
   );
 
-  const rowMenuCard = rowMenu && (
-    <div
-      ref={rowMenuRef}
-      className="lf-menu lf-row-menu"
-      role="menu"
-      aria-label="File actions"
-      style={{ left: Math.min(rowMenu.x, innerWidth - 228), top: Math.min(rowMenu.y, innerHeight - 330) }}
-    >
+  const switchControl = renderPreview
+    ? { icon: "code", label: "Show source" }
+    : kind === "markdown"
+      ? { icon: "show", label: "Preview Markdown" }
+      : kind === "mermaid"
+        ? { icon: "show", label: "Preview Mermaid" }
+        : { icon: "table", label: "Show table" };
+  // In Conn's order (`render_file_controls`).
+  const contentTools: ContentTool[] = [];
+  if (opensInBrowser) contentTools.push({ key: "browser", icon: "globe", label: "Open file in browser", run: () => {} });
+  if (activeSelection)
+    contentTools.push({ key: "selection", icon: "attach", label: "Add selection", run: () => onAddSelection(activeSelection) });
+  if (drawn && zoom !== null)
+    contentTools.push({
+      key: "annotations",
+      icon: "comment-text",
+      label: "Annotations",
+      tip: "Annotations (⌘⇧A to annotate)",
+      on: annotating,
+      expanded: queueOpen,
+      run: () => setQueueOpen(!queueOpen),
+    });
+  if (preview === "loaded" && hasRenderedView(kind))
+    contentTools.push({
+      key: "view",
+      ...switchControl,
+      run: () => {
+        setRenderPreview(!renderPreview);
+        setZoom(null);
+        setQueueOpen(false);
+        setAnnotating(false);
+        // Only a chart's view is remembered; Markdown and tables switch the open file alone.
+        if (kind === "mermaid") savePrefs({ ...prefs, mermaidPreview: !renderPreview });
+      },
+    });
+  if (preview === "loaded" && !rendered)
+    contentTools.push({
+      key: "wrap",
+      icon: "wrap-lines",
+      label: prefs.wordWrap ? "Disable word wrap" : "Enable word wrap",
+      name: "Wrap lines",
+      pressed: prefs.wordWrap,
+      run: () => savePrefs({ ...prefs, wordWrap: !prefs.wordWrap }),
+    });
+  if (preview === "loaded")
+    contentTools.push({
+      key: "copy",
+      icon: copied ? "check" : "copy",
+      label: copied ? "Copied" : "Copy contents",
+      run: async () => {
+        if (await copyFeedText(source)) setCopied(true);
+      },
+    });
+  const menuTools = toolsInBar ? [] : contentTools;
+  const menuButton = (
+    <PanelBarButton
+      icon="more-horizontal"
+      label="More actions"
+      aria-expanded={menuOpen}
+      data-menu-trigger
+      // Text stays selected for "Add selection".
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={() => setRowMenu(menuOpen ? null : { path: file! })}
+    />
+  );
+
+  /** Conn's own items (`render_entry_menu`), for a row of the tree and for the open file. */
+  const fileMenuItems = (path: string) => (
+    <>
       {/* These need the file on this Mac. */}
       {local && (
         <>
@@ -631,9 +755,9 @@ export function FilesPanel({
       )}
       {(
         [
-          ["Copy relative path", rowMenu.path],
-          ["Copy full path", `~/${hasProject ? "apps/" : ""}${project}/${rowMenu.path}`],
-          ["Copy mention", mention(rowMenu.path)],
+          ["Copy relative path", path],
+          ["Copy full path", `~/${hasProject ? "apps/" : ""}${project}/${path}`],
+          ["Copy mention", mention(path)],
         ] as const
       ).map(([label, text]) => (
         <MenuItem
@@ -650,10 +774,38 @@ export function FilesPanel({
         label="Add to chat"
         icon={<Icon name="comment-text" />}
         onClick={() => {
-          addToChat(mention(rowMenu.path));
+          addToChat(mention(path));
           setRowMenu(null);
         }}
       />
+    </>
+  );
+  const rowMenuCard = rowMenu && (
+    <div
+      ref={rowMenuRef}
+      className="lf-menu lf-row-menu"
+      role="menu"
+      aria-label="File actions"
+      data-under-button={menuOpen || undefined}
+      style={rowMenu.at && { left: Math.min(rowMenu.at.x, innerWidth - 228), top: Math.min(rowMenu.at.y, innerHeight - 330) }}
+      onMouseDown={(event) => event.preventDefault()}
+    >
+      {menuOpen &&
+        menuTools.map((tool) => (
+          <MenuItem
+            key={tool.key}
+            label={tool.name ?? tool.label}
+            icon={<Icon name={tool.icon} />}
+            checked={tool.pressed}
+            marked={tool.pressed ?? tool.on}
+            onClick={() => {
+              tool.run();
+              setRowMenu(null);
+            }}
+          />
+        ))}
+      {menuOpen && menuTools.length > 0 && !isOrbit && <div className="lf-menu-separator" />}
+      {!(menuOpen && isOrbit) && fileMenuItems(rowMenu.path)}
     </div>
   );
 
@@ -734,91 +886,19 @@ export function FilesPanel({
     );
   }
 
-  const opensInBrowser = (kind === "html" && preview === "loaded") || preview === "document";
-  const switchControl = renderPreview
-    ? { icon: "code", label: "Show source" }
-    : kind === "markdown"
-      ? { icon: "show", label: "Preview Markdown" }
-      : kind === "mermaid"
-        ? { icon: "show", label: "Preview Mermaid" }
-        : { icon: "table", label: "Show table" };
-  // What changes or takes the content floats over it, in Conn's order (`render_file_controls`).
-  const contentTools = [
-    opensInBrowser && <PanelBarButton key="browser" icon="globe" label="Open file in browser" />,
-    activeSelection && (
-      <PanelBarButton
-        key="selection"
-        icon="attach"
-        label="Add selection"
-        onMouseDown={(event) => event.preventDefault()}
-        onClick={() => onAddSelection(activeSelection)}
-      />
-    ),
-    drawn && zoom !== null && (
-      <PanelBarButton
-        key="annotations"
-        icon="comment-text"
-        label="Annotations"
-        data-tip="Annotations (⌘⇧A to annotate)"
-        data-on={annotating || undefined}
-        aria-expanded={queueOpen}
-        onClick={() => setQueueOpen(!queueOpen)}
-      />
-    ),
-    preview === "loaded" && hasRenderedView(kind) && (
-      <PanelBarButton
-        key="view"
-        icon={switchControl.icon}
-        label={switchControl.label}
-        onClick={() => {
-          setRenderPreview(!renderPreview);
-          setZoom(null);
-          setQueueOpen(false);
-          setAnnotating(false);
-          // Only a chart's view is remembered; Markdown and tables switch the open file alone.
-          if (kind === "mermaid") savePrefs({ ...prefs, mermaidPreview: !renderPreview });
-        }}
-      />
-    ),
-    preview === "loaded" && !rendered && (
-      <PanelBarButton
-        key="wrap"
-        icon="wrap-lines"
-        label={prefs.wordWrap ? "Disable word wrap" : "Enable word wrap"}
-        aria-pressed={prefs.wordWrap}
-        onClick={() => savePrefs({ ...prefs, wordWrap: !prefs.wordWrap })}
-      />
-    ),
-    preview === "loaded" && (
-      <PanelBarButton
-        key="copy"
-        icon={copied ? "check" : "copy"}
-        label={copied ? "Copied" : "Copy contents"}
-        onClick={async () => {
-          if (await copyFeedText(source)) setCopied(true);
-        }}
-      />
-    ),
-  ].filter((button) => !!button);
-  // What is about the file or the panel stays in the bar.
+  // What is about the file or the panel. An Orbit document has a menu only for the tools that do not fit.
   const fileActions = isOrbit ? (
-    <PanelBarButton
-      icon="refresh"
-      label={orbitState === "loading" || orbitState === "refreshing" ? "Refreshing from Orbit…" : "Refresh from Orbit"}
-      data-spinning={orbitState === "loading" || orbitState === "refreshing" || undefined}
-    />
+    <>
+      {menuTools.length > 0 && menuButton}
+      <PanelBarButton
+        icon="refresh"
+        label={orbitState === "loading" || orbitState === "refreshing" ? "Refreshing from Orbit…" : "Refresh from Orbit"}
+        data-spinning={orbitState === "loading" || orbitState === "refreshing" || undefined}
+      />
+    </>
   ) : (
     <>
-      <PanelBarButton
-        icon="more-horizontal"
-        label="More actions"
-        aria-expanded={!!rowMenu}
-        data-menu-trigger
-        onClick={(event) => {
-          const button = event.currentTarget.getBoundingClientRect();
-          setRowMenu(rowMenu ? null : { path: file, x: button.right - 220, y: button.bottom + 4 });
-        }}
-      />
+      {menuButton}
       {!rootless && (
         <PanelBarButton
           icon="file-tree"
@@ -855,7 +935,7 @@ export function FilesPanel({
     );
   else if (rendered && isOrbit)
     body = (
-      <div className="lf-markdown panel-bar-flow">
+      <div className="lf-markdown">
         <MarkdownText markdown={orbitDocument.before} />
         <button type="button" className="lf-picture" aria-label={"Preview " + orbitDocument.picture.name}>
           <img src={orbitDocument.picture.src} alt="" />
@@ -871,7 +951,7 @@ export function FilesPanel({
     );
   else if (rendered && kind === "markdown")
     body = (
-      <div className="lf-markdown panel-bar-flow">
+      <div className="lf-markdown">
         <MarkdownText markdown={source} />
       </div>
     );
@@ -944,7 +1024,7 @@ export function FilesPanel({
   return (
     <div className="lab-files" aria-label="Workspace files">
       <div className="lf-file" ref={split}>
-        <PanelBar label="File toolbar" className="lf-file-bar">
+        <PanelBar ref={bar} label="File toolbar" className="lf-file-bar">
           <PanelBarGroup className="lf-path">
           {isOrbit ? (
             <>
@@ -1017,12 +1097,26 @@ export function FilesPanel({
             </>
           )}
           </PanelBarGroup>
+          {toolsInBar && contentTools.length > 0 && (
+            <PanelBarGroup role="group" aria-label="File content">
+              {contentTools.map(({ key, icon, label, tip, pressed, on, expanded, run }) => (
+                <PanelBarButton
+                  key={key}
+                  icon={icon}
+                  label={label}
+                  data-tip={tip ?? label}
+                  data-on={on || undefined}
+                  aria-pressed={pressed}
+                  aria-expanded={expanded}
+                  onMouseDown={key === "selection" ? (event) => event.preventDefault() : undefined}
+                  onClick={run}
+                />
+              ))}
+            </PanelBarGroup>
+          )}
           <PanelBarGroup>{fileActions}</PanelBarGroup>
         </PanelBar>
-        <div
-          {...panelBarView(contentTools, "lf-viewport")}
-        >
-          {contentTools.length > 0 && <PanelBarFloat label="File content toolbar">{contentTools}</PanelBarFloat>}
+        <div {...panelBarView([], "lf-viewport")}>
           <div
             ref={editor}
             className="lf-preview"
@@ -1056,7 +1150,8 @@ export function FilesPanel({
               </button>
             </div>
           )}
-          {drawn && annotating && <div className="lf-annotating">Annotating diagram · click a step to comment</div>}
+          {/* The open queue says so itself. */}
+          {drawn && annotating && !queueOpen && <div className="lf-annotating">Annotating diagram · click a step to comment</div>}
           {drawn && zoom !== null && (
             <PanelBarFloat label="Diagram zoom" at="bottom">
                 <PanelBarButton icon="remove" label="Zoom out" data-tip="Zoom out (⌘−)" onClick={() => chart.current?.zoomOut()} />

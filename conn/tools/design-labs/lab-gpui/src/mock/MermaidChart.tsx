@@ -30,8 +30,7 @@ function page(path: string, source: string, dark: boolean, assets: Assets) {
     src: source,
     diagram: first === "sequenceDiagram" ? "sequence" : /^(flowchart|graph)(\s|;|$)/.test(first) ? "flowchart" : null,
     unsupported: "Conn previews Mermaid sequenceDiagram and flowchart files.",
-    // The top clears the buttons that float over the chart.
-    inset: { top: 44, edge: 12 },
+    inset: { top: 12, edge: 12 },
     interactive: true,
     reportHeight: false,
   };
