@@ -276,7 +276,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 [The card](http://127.0.0.1:5800/?thread=stalled-threads&details=1), over the thread.
 
 - **Place:** 4px from the top and the right edge of the thread's card, [also beside a panel](http://127.0.0.1:5800/?thread=stalled-threads&details=1&panel=diff). 280px wide, in a narrow thread the thread's width less 24px. It ends 16px before the card's bottom at the latest, then it scrolls.
-- **Look,** shared with the [hover card](#thread-hover-card): 10px corners, 1px line, control fill. Its shadow is 24px, 8px down, 20% black.
+- **Look,** shared with the [hover card](#thread-hover-card): 10px corners, 1px line, control fill, a shadow of 24px, 8px down, 20% black.
 - **Sections:** 8px at the top and the sides, 10px at the bottom, a line between two of them. A heading is a row in muted text, 4px above the first row.
 - **Rows:** 32px with 8px corners, 10px at the sides, a 16px muted icon, 10px, then 13/20 medium at 80% of the text colour. What stands at the end is muted. A row that does something has the hover fill. Automations and wakeups have two lines (14/20 over 11/16) and are 48px, subagents two (13/20 over 12/16) and 44px.
 - **Switch:** 34 by 20px, fully round.
@@ -298,7 +298,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 [The card](http://127.0.0.1:5800/?thread=server-cache&state.shell.pinHoverCard=on), kept open. Without `state.shell.pinHoverCard` it opens on hover.
 
 - **Place:** 4px right of the row's shape, level with its top; it moves up only as far as it must to stay 5px inside the window. As wide as its text, at most 320px.
-- **Look:** that of the [thread details](#thread-details), with a larger shadow (25px, 20px down, and 10px, 8px down, both 25% black), as in the app.
+- **Look:** that of the [thread details](#thread-details), its shadow included.
 - **Inside:** 13px from its edges the title, 14/17.5 medium on one line. 8px under it the rows, 15px from the edge: 13/20, 6px apart, a 12px icon, 8px, the text at 75% of the text colour: project, machine, branch (shortened in the middle), issues, model, subagents, where it came from, and an error in amber or red. Then a line and the pull requests with their state's icon and number; those without room under the row are left out.
 - **Timing:** it opens after 150ms, at once when another one was open less than 400ms ago, and closes as soon as the pointer leaves.
 
@@ -312,7 +312,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Keyboard:** Escape closes it. It never takes the focus, and does not open while a menu, a dialog or the thread details are open, or while something is dragged.
 
-**Unlike the app:** 14px corners there, and its own fill and line. Nothing else changes.
+**Unlike the app:** 14px corners there, its own fill and line, and a larger shadow. Nothing else changes.
 
 ### Settings
 

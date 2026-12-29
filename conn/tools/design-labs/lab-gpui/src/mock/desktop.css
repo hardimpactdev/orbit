@@ -1691,11 +1691,13 @@ dt {
     display: none;
   }
 }
-/* The two cards about a thread, its details and the one on hover, look like a bar's containers. */
+/* The two cards about a thread, its details and the one on hover, look like a bar's containers. They float, so they
+   have a shadow. */
 .thread-card {
   border: 1px solid var(--line);
   border-radius: var(--control-corner);
   background: var(--raised);
+  box-shadow: 0 8px 24px #0003;
 }
 .details-dismiss {
   position: fixed;
