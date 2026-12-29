@@ -1016,6 +1016,97 @@ async fn websocket_relocate_opens_the_listener_of_a_strict_target_for_both_sides
         .filter(|run| run.node == "source");
     let mut source = source.filter(|run| run.kind == action::FIREWALL_APPLY);
     assert!(source.all(|run| run.params["snapshot"].to_string().contains(reverb)));
+    let bound = "SELECT (SELECT name FROM nodes WHERE id = listener_node) || ' '
+                 || (SELECT name FROM nodes WHERE id = worker_listener_node) FROM websocket_app_targets";
+    let bound = db::sql(bound).unwrap().scalar::<String>().await.unwrap();
+    assert_eq!(bound.as_deref(), Some("target target"));
+}
+
+/// A relocation whose source does not answer the removal of its role.
+fn relocation_app_with_failed_retirement() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|kind, _| match kind {
+            orbit_proto::action::ROLE_REMOVE => Err("no answer in time".into()),
+            _ => Ok(json!({})),
+        });
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// The source, first by name, keeps the role `failed`, and nobody used it. An Instance that attaches later is let in on the
+/// new listener alone, also after a restart.
+#[laravel::test(app = relocation_app_with_failed_retirement)]
+async fn a_listener_that_failed_to_retire_admits_nobody_new(app: Application) {
+    use orbit_hub_core::firewall::exposures::refresh;
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    for (name, address, role) in [
+        ("a-old", "10.44.0.10", "websocket"),
+        ("z-new", "10.44.0.11", ""),
+        ("apps", "10.44.0.12", "app-prod"),
+    ] {
+        relocation_node(agent, name, address, role).await;
+        db::access::set_address(name, Some(address)).await.unwrap();
+    }
+    for (name, address) in [("a-old", "10.44.0.10"), ("z-new", "10.44.0.11")] {
+        strict_node(&state, name, address).await;
+    }
+    let now = Utc::now();
+    let registry = db::websockets::version().await.unwrap();
+    db::websockets::record_node(&db::websockets::NodeRecord {
+        node: "a-old".into(),
+        epoch: registry.epoch,
+        revision: registry.revision,
+        address: "10.44.0.10".into(),
+        bridge_address: None,
+        applied_at: now,
+    })
+    .await
+    .unwrap();
+    db::websockets::create("chat", "chat", "key", "secret", now)
+        .await
+        .unwrap()
+        .unwrap();
+    let body = json!({"force": true});
+    let (status, reply) = relocate(&state, "z-new", "websocket", body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    let role = async |node: &str| {
+        let role = db::get_role(node, "websocket").await.unwrap();
+        role.unwrap().status
+    };
+    assert_eq!(
+        (role("a-old").await, role("z-new").await),
+        ("failed".to_owned(), "active".to_owned())
+    );
+
+    let active = db::instances::status::ACTIVE;
+    let id = crate::api::tests::instance_on("apps", "shop", "laravel-app", active).await;
+    let uri = format!("/api/v1/instances/{id}/websocket-apps/chat");
+    let (status, reply) = call(&state, Method::PUT, &uri, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let admits = |node: &str| {
+        let held = agent.firewall(node, |f| f.held.clone()).unwrap();
+        let set = held.source_sets.get("reverb-8443-tcp-wireguard");
+        let set = set.into_iter().flatten();
+        set.map(ToString::to_string).collect::<Vec<_>>()
+    };
+    for restarted in [false, true] {
+        if restarted {
+            orbit_hub_core::operations::resume(&state, |_, _| None)
+                .await
+                .unwrap();
+        }
+        refresh(&state, None).await;
+        assert_eq!(admits("a-old"), Vec::<String>::new());
+        assert_eq!(admits("z-new"), ["10.44.0.12"]);
+    }
 }
 
 /// The new ingress node proxies to a Process on a strict node, which admitted only the former one.

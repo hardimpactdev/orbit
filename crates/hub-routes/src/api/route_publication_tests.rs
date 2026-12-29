@@ -2077,3 +2077,93 @@ fn an_upstream_on_a_shared_lan_address_asks_the_node_of_its_own_cluster() {
         }));
     }
 }
+
+/// The proxy is in no Cluster and has no LAN address on record, so nothing shows that it reaches the backend's LAN. The only
+/// Process at that address is on a strict node all the same, and that one lets it in only when it can tell who comes.
+#[test]
+fn a_proxy_without_a_lan_address_never_skips_the_strict_node_of_its_upstream() {
+    use orbit_hub_core::firewall::{exposures::refresh, fake, paths};
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let now = Utc::now();
+        for (name, last) in [("edge", 11), ("backend", 12)] {
+            let address = format!("10.44.0.{last}");
+            let settings = orbit_proto::RoleSettings::default();
+            db::insert_node_with_settings(name, &address, &[], &settings, Some(&address), now)
+                .await
+                .unwrap();
+            db::set_nats_key(name, &format!("synthetic-{name}"))
+                .await
+                .unwrap();
+            let seal = agent.seal_key(name);
+            db::record_seal_key(name, &seal).await.unwrap();
+            crate::presence::test_seen(name, "0.1.0", now)
+                .await
+                .unwrap();
+        }
+        db::set_role("edge", "app-prod", "active", now)
+            .await
+            .unwrap();
+        let lan = async |name: &str, last: u8| {
+            let address = Some([192, 168, 6, last].into());
+            db::node_settings::set_lan_ip(name, address).await.unwrap();
+        };
+        lan("backend", 40).await;
+        let spec = json!({"image": "example.test/a:1", "ports": ["192.168.6.40:3000:80"]});
+        let process = db::processes::NewProcess {
+            node: "backend".into(),
+            instance_id: None,
+            project_process_id: None,
+            name: "panel".into(),
+            runtime: "docker".into(),
+            spec: spec.as_object().unwrap().clone(),
+            desired_state: "running".into(),
+        };
+        db::processes::insert_process(&process, now).await.unwrap();
+        agent.keep_firewall("backend", fake::Node::default());
+        fake::announce_strict(&s, "backend").await;
+        refresh(&s, None).await;
+        let rule = db::firewall::NewRule {
+            node: "backend",
+            action: "deny",
+            port: "3000",
+            protocol: "tcp",
+            source: "any",
+            label: None,
+        };
+        let deny = db::firewall::insert(&rule, now).await.unwrap();
+        let hold = "UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1";
+        let query = db::sql(hold).unwrap().bind(deny);
+        query.statement().await.unwrap();
+        let create = async |domain: &str| {
+            let upstream = "http://192.168.6.40:3000";
+            let body = json!({"domain": domain, "node": "edge", "upstream": upstream});
+            let (status, res) = call(&s, Method::POST, "/api/v1/routes", Some(body)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            finished(&s, res["data"]["id"].as_str().unwrap()).await
+        };
+        let sent = || {
+            let runs = agent.runs();
+            let to_edge = runs.iter().filter(|r| r.node == "edge");
+            to_edge.filter(|r| r.kind.starts_with("route.")).count()
+        };
+        let refused = async |domain: &str| {
+            let done = create(domain).await;
+            assert_eq!(done["error_code"], paths::NOT_OPEN, "{domain}: {done}");
+            assert_eq!(sent(), 0);
+        };
+        refused("denied.orbit").await;
+        db::firewall::delete(deny).await.unwrap();
+        refused("nameless.orbit").await;
+        // With an address on that LAN the backend can admit it.
+        lan("edge", 30).await;
+        let done = create("known.orbit").await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+    }));
+}

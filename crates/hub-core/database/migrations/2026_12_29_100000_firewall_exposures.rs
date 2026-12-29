@@ -15,6 +15,8 @@ use laravel::db::Transaction;
 ///   are not `active` when this runs, the Operations tell: the last one that says whether the role ran decides.
 /// - `wireguard_address_waits`: a freed WireGuard address and each strict node that may still admit it, with the first
 ///   revision that leaves it out (NULL until the Hub numbered one). `former_node` had the address and can take it back.
+/// - `websocket_app_targets.listener_node` and `worker_listener_node`: the listener that the Instance's web and worker side
+///   were last given. It can be one that no new attachment chooses any more. NULL before a container got one.
 ///
 /// Additive only: a Hub rolled back to the previous release ignores all of it.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
@@ -75,6 +77,18 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             former_node TEXT REFERENCES nodes (id) ON DELETE SET NULL,
             PRIMARY KEY (address, node)
         )",
+        "ALTER TABLE websocket_app_targets ADD COLUMN listener_node TEXT REFERENCES nodes (id) ON DELETE SET NULL",
+        "ALTER TABLE websocket_app_targets ADD COLUMN worker_listener_node TEXT REFERENCES nodes (id) ON DELETE SET NULL",
+        // Until now every change gave an Instance the listener on its own node, or else the first active one by name.
+        "UPDATE websocket_app_targets AS t SET
+             listener_node = (SELECT w.node FROM websocket_nodes w JOIN nodes n ON n.id = w.node
+                 JOIN node_roles r ON r.node = w.node AND r.role = 'websocket' AND r.status = 'active'
+                 JOIN instances i ON i.id = t.instance_id
+                 ORDER BY w.node = i.node DESC, n.name LIMIT 1),
+             worker_listener_node = (SELECT w.node FROM websocket_nodes w JOIN nodes n ON n.id = w.node
+                 JOIN node_roles r ON r.node = w.node AND r.role = 'websocket' AND r.status = 'active'
+                 JOIN instances i ON i.id = t.instance_id AND i.worker_node IS NOT NULL
+                 ORDER BY w.node = i.worker_node DESC, n.name LIMIT 1)",
     ] {
         tx.query(sql).statement().await?;
     }

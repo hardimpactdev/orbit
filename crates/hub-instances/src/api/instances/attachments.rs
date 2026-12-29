@@ -420,6 +420,7 @@ async fn database_add_change(
         forget: Vec::new(),
         access,
         restore_autostart: false,
+        adds: attach::server_nodes(server).collect(),
     };
     Ok((
         change,
@@ -534,6 +535,7 @@ async fn database_remove_change(
         forget,
         access,
         restore_autostart: false,
+        adds: Vec::new(),
     };
     Ok((change, database_summary(i, d, prefix, None)))
 }
@@ -673,6 +675,7 @@ async fn websocket_add_change(
         forget: Vec::new(),
         access,
         restore_autostart: false,
+        adds: vec![attach::listener_node(listener)],
     };
     Ok((change, websocket_summary(i, a, "attach")))
 }
@@ -763,6 +766,7 @@ async fn websocket_remove_change(
         forget,
         access,
         restore_autostart: false,
+        adds: Vec::new(),
     };
     Ok((change, websocket_summary(i, a, "detach")))
 }

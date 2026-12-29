@@ -41,6 +41,7 @@ use crate::{
         routes as rdb, websockets as wdb,
     },
 };
+use orbit_hub_core::firewall::exposures::EndpointNode;
 
 /// One database to attach as part of `instance.create`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -624,6 +625,7 @@ async fn create_phases(
                 state,
                 &i.node,
                 &attachments.order["access"],
+                &attachments.nodes,
             )
             .await?;
             // The node serves the Instance's PHP and Bun minors before the container records them.
@@ -1029,6 +1031,8 @@ struct Attachments {
     /// What the Hub stores once the node made the container: each attachment and the `.env` values.
     targets: Vec<(String, i64)>,
     values: Map<String, Value>,
+    /// The nodes of the database servers.
+    nodes: Vec<EndpointNode>,
     /// One summary per attachment, key names only.
     summaries: Vec<Value>,
 }
@@ -1077,6 +1081,7 @@ async fn plan_attachments(
         order: Value::Null,
         targets: Vec::new(),
         values: Map::new(),
+        nodes: Vec::new(),
         summaries: Vec::new(),
     };
     if databases.is_empty() {
@@ -1123,6 +1128,7 @@ async fn plan_attachments(
         if !prefixes.contains(&spec.prefix) {
             prefixes.push(spec.prefix.clone());
         }
+        out.nodes.extend(attach::server_nodes(&server));
         out.targets.push((spec.prefix.clone(), d.id));
         out.summaries.push(json!({
             "instance_id": i.id,
@@ -1172,7 +1178,8 @@ async fn deploy_attachments(state: &AppState, i: &Instance) -> Result<Value, Job
     let access = attach::current_access_with_services(i, &state.domain_suffix, &services)
         .await
         .map_err(db_err)?;
-    orbit_hub_core::firewall::paths::open_access(state, &i.node, &access).await?;
+    let nodes = attach::endpoint_nodes(i.id).await.map_err(db_err)?;
+    orbit_hub_core::firewall::paths::open_access(state, &i.node, &access, &nodes).await?;
     Ok(json!({"environment": environment, "access": access}))
 }
 
@@ -1394,6 +1401,8 @@ async fn deploy_default(
                 } else {
                     None
                 };
+                let attachments = deploy_attachments(state, &i).await?;
+                let access = attachments["access"].clone();
                 let params = json!({
                     "runtime": runtime,
                     "instance_id": i.id,
@@ -1411,7 +1420,7 @@ async fn deploy_default(
                     "preserve_step_records": preserve_step_records,
                     "web": web(&i, &p),
                     "processes": jobs::instance_params(&plan.records),
-                    "attachments": deploy_attachments(state, &i).await?,
+                    "attachments": attachments,
                     "nested": nested_fleet(&i, &p).await?,
                 });
                 let answer = async {
@@ -1452,6 +1461,10 @@ async fn deploy_default(
                         });
                     if seed_changed {
                         idb::set_seed(id, &seed, &commit, now).await?;
+                    }
+                    if !access.is_null() {
+                        let web = crate::db::websockets::Side::Web;
+                        attach::bind_listener(i.id, web, &i.node, &access).await?;
                     }
                     let removed =
                         jobs::record_result(&plan, jobs::Outcome::Installed(&out["started"]))

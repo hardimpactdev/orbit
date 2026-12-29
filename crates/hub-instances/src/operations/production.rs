@@ -252,7 +252,8 @@ async fn plan(
     let access = super::attach::current_access(i, &state.domain_suffix)
         .await
         .map_err(db_err)?;
-    orbit_hub_core::firewall::paths::open_access(state, &i.node, &access).await?;
+    let nodes = super::attach::endpoint_nodes(i.id).await.map_err(db_err)?;
+    orbit_hub_core::firewall::paths::open_access(state, &i.node, &access, &nodes).await?;
     Ok(json!({
         "flavor": "production",
         "instance_id": i.id,
@@ -1007,8 +1008,9 @@ async fn release_split(
             peers.worker_peer_v4,
             &exposed_services,
         );
+        let nodes = super::attach::endpoint_nodes(i.id).await.map_err(db_err)?;
         for (node, access) in [(worker_node, &worker_access), (&*i.node, &web_base_access)] {
-            orbit_hub_core::firewall::paths::open_access(state, node, access).await?;
+            orbit_hub_core::firewall::paths::open_access(state, node, access, &nodes).await?;
         }
         let web_access = split_services::merge_web_access(
             web_base_access,
@@ -1567,9 +1569,27 @@ async fn record_readback(
     .await
 }
 
+/// Records the websocket listener that the release, which serves now, got with its access. A split rollback wakes the worker
+/// it kept with the access that one had.
+async fn bind_release(state: &AppState, ctx: &ReleaseFinish<'_>) -> crate::db::Result<()> {
+    use super::attach::{bind_listener, current_access_for_node};
+    use crate::db::websockets::Side;
+
+    let i = ctx.instance;
+    let worker = i.worker_node.as_ref();
+    let worker = worker.filter(|_| ctx.worker_activated == Some(true) && !ctx.is_rollback);
+    let sides =
+        std::iter::once((Side::Web, &i.node)).chain(worker.map(|node| (Side::Worker, node)));
+    for (side, node) in sides {
+        let access = current_access_for_node(i, node, &state.domain_suffix).await?;
+        bind_listener(i.id, side, node, &access).await?;
+    }
+    Ok(())
+}
+
 /// Records the readback (after success and failure alike) and the Processes in one transaction.
-async fn finish(state: &AppState, ctx: ReleaseFinish<'_>, res: JobResult) -> JobResult {
-    let read = match ctx.prefetched_read {
+async fn finish(state: &AppState, mut ctx: ReleaseFinish<'_>, res: JobResult) -> JobResult {
+    let read = match ctx.prefetched_read.take() {
         Some(read) => read,
         None => {
             super::cancel::settling(send_action(
@@ -1604,6 +1624,9 @@ async fn finish(state: &AppState, ctx: ReleaseFinish<'_>, res: JobResult) -> Job
     let removed = crate::db::transaction(async |_| {
         if let Some(r) = read_ok {
             record_readback(instance_id, r, Utc::now()).await?;
+            if r["live"].as_str() == Some(ctx.commit) {
+                bind_release(state, &ctx).await?;
+            }
         }
         jobs::record_result(ctx.prepared, outcome).await
     })

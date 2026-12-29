@@ -329,6 +329,33 @@ pub async fn set_target(instance_id: i64, app: i64, now: DateTime<Utc>) -> Resul
     Ok(())
 }
 
+/// One side of an Instance that reaches a listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// The Instance's own node.
+    Web,
+    /// Its worker node.
+    Worker,
+}
+
+/// Records which `listener` the `side` of an attached Instance has now, None when it has none.
+pub async fn bind(instance_id: i64, side: Side, listener: Option<&str>) -> Result<()> {
+    let update = match side {
+        Side::Web => {
+            "UPDATE websocket_app_targets SET listener_node = (SELECT id FROM nodes WHERE name = ?2) WHERE instance_id = ?1"
+        }
+        Side::Worker => {
+            "UPDATE websocket_app_targets SET worker_listener_node = (SELECT id FROM nodes WHERE name = ?2) WHERE instance_id = ?1"
+        }
+    };
+    sql(update)?
+        .bind(instance_id)
+        .bind(listener)
+        .update()
+        .await?;
+    Ok(())
+}
+
 /// Removes the Instance's attachment of `app`. Returns false when it held another app or none.
 pub async fn delete_target(instance_id: i64, app: i64) -> Result<bool> {
     let n =

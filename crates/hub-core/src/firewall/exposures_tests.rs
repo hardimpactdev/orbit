@@ -427,6 +427,7 @@ async fn reverb_admits_the_nodes_whose_instances_use_that_listener(app: Applicat
         ("live", 11, &["websocket"]),
         ("dev", 12, &[]),
         ("other", 13, &[]),
+        ("spare", 14, &[]),
     ] {
         node(name, last, roles).await;
     }
@@ -447,41 +448,75 @@ async fn reverb_admits_the_nodes_whose_instances_use_that_listener(app: Applicat
     let secret = db::encrypt("synthetic".to_owned()).await.unwrap();
     let query = sql(app_row).unwrap().bind(&secret).bind(db::ts(now));
     query.statement().await.unwrap();
-    for node in ["dev", "live"] {
+    let mut instances = BTreeMap::new();
+    for node in ["dev", "live", "other"] {
         let instance = instance_on(node, node, "laravel-app", "active").await;
-        db::websockets::set_target(instance, 1, now).await.unwrap();
+        instances.insert(node, instance);
     }
-    instance_on("other", "none", "laravel-app", "active").await;
+    for node in ["dev", "live"] {
+        db::websockets::set_target(instances[node], 1, now)
+            .await
+            .unwrap();
+    }
     // `live` has its own listener, and `dev` takes the first one.
-    let expected = [("reverb-8443-tcp-wireguard", "dev")];
-    assert_eq!(only(open(&state, "aws").await, "reverb"), pairs(&expected));
-    assert_eq!(only(open(&state, "live").await, "reverb"), []);
+    let to = |node: &str| pairs(&[("reverb-8443-tcp-wireguard", node)]);
+    let reverb = async |node: &str| only(open(&state, node).await, "reverb");
+    assert_eq!(reverb("aws").await, to("dev"));
+    assert_eq!(reverb("live").await, []);
 
-    // Reverb may run until its role is gone. The next choice is open meanwhile too.
+    // The role of `aws` cannot be removed, so Reverb may still run. An Instance that was given it keeps it. One that comes
+    // later picks the other listener and never had this one, whatever their order.
+    let web = db::websockets::Side::Web;
+    db::websockets::bind(instances["dev"], web, Some("aws"))
+        .await
+        .unwrap();
     let host = "UPDATE nodes SET host = '10.44.0.10' WHERE name = 'aws'";
     sql(host).unwrap().statement().await.unwrap();
     db::set_role("aws", "websocket", "removing", now)
         .await
         .unwrap();
-    for done in ["removing", "failed"] {
-        if done == "failed" {
-            db::fail_role_removal("aws", "websocket", now)
-                .await
-                .unwrap();
-        }
-        for listener in ["aws", "live"] {
-            let open = only(open(&state, listener).await, "reverb");
-            assert_eq!(open, pairs(&expected), "{listener} {done}");
-        }
-    }
-    db::delete_role("aws", "websocket").await.unwrap();
-    assert_eq!(only(open(&state, "aws").await, "reverb"), []);
+    assert_eq!(reverb("aws").await, to("dev"));
+    db::fail_role_removal("aws", "websocket", now)
+        .await
+        .unwrap();
+    db::websockets::set_target(instances["other"], 1, now)
+        .await
+        .unwrap();
+    db::websockets::bind(instances["other"], web, Some("live"))
+        .await
+        .unwrap();
+    assert_eq!(reverb("aws").await, to("dev"));
+    assert_eq!(reverb("live").await, to("dev,other"));
+    // A worker side counts for its own node.
+    let worker = db::websockets::Side::Worker;
+    db::instances::set_worker_node(instances["other"], Some("spare"), now)
+        .await
+        .unwrap();
+    db::websockets::bind(instances["other"], worker, Some("aws"))
+        .await
+        .unwrap();
+    assert_eq!(reverb("aws").await, to("dev,spare"));
+    db::websockets::delete_target(instances["other"], 1)
+        .await
+        .unwrap();
+    assert_eq!(reverb("aws").await, to("dev"));
+    // Its last Instance got the other listener.
+    db::websockets::bind(instances["dev"], web, Some("live"))
+        .await
+        .unwrap();
+    assert_eq!(reverb("aws").await, []);
+    assert_eq!(reverb("live").await, to("dev"));
+
     // One that never answered keeps nobody.
+    db::delete_role("aws", "websocket").await.unwrap();
     db::set_role("aws", "websocket", "pending", now)
         .await
         .unwrap();
+    db::websockets::bind(instances["dev"], web, Some("aws"))
+        .await
+        .unwrap();
     db::fail_role_add("aws", "websocket", now).await.unwrap();
-    assert_eq!(only(open(&state, "aws").await, "reverb"), []);
+    assert_eq!(reverb("aws").await, []);
 }
 
 /// Two Clusters use the same LAN addresses. An upstream there is the node of the Route's own Cluster, whatever the names.
@@ -522,12 +557,49 @@ async fn an_upstream_on_a_shared_lan_address_is_in_the_cluster_of_its_route(app:
     assert_eq!(to("proxy-two", 3000), named("", "z-backend"));
     assert_eq!(to("proxy-one", 9000), named("", "a-backend"));
     assert_eq!(to("proxy-two", 9000), named("", "z-backend"));
-    // From neither LAN the address is no node's.
+    // From neither LAN the address is no node's, unless a Process says that it is.
     assert_eq!(to("outside", 9000), named("", ""));
-    let access = json!({"endpoints": [{"address": "192.168.6.40", "port": 7000}]});
-    for (consumer, backend) in [("proxy-one", "a-backend"), ("proxy-two", "z-backend")] {
-        assert_eq!(records.endpoints(consumer, &access)[0].node, backend);
+    assert_eq!(to("outside", 3000), named("a-backend", ""));
+}
+
+/// Two Clusters have a service at the same LAN address and port: a database server in one, a Process in the other.
+#[laravel::test(app = app)]
+async fn an_endpoint_on_a_shared_lan_address_is_in_the_cluster_of_its_consumer(app: Application) {
+    let state = crate::testing::state(&app).await;
+    let now = Utc::now();
+    for (cluster, consumer, backend, last) in [
+        ("one", "dev-one", "a-cache", 10),
+        ("two", "dev-two", "z-service", 20),
+    ] {
+        let fields = Fields {
+            name: cluster.into(),
+            tld: Some(cluster.into()),
+        };
+        let cluster = db::clusters::insert(&fields, now).await.unwrap();
+        for (name, last, address) in [(consumer, last, 30), (backend, last + 1, 40)] {
+            node(name, last, &[]).await;
+            lan(name, address).await;
+            db::clusters::add_member(cluster, name, now).await.unwrap();
+        }
     }
+    database("a-cache", 6379, "10.44.0.11", Some("192.168.6.40")).await;
+    process("z-service", "service", &["192.168.6.40:6379:80"]).await;
+    let records = Records::load(&state, None).await.unwrap();
+    let access = json!({"endpoints": [{"address": "192.168.6.40", "port": 6379}]});
+    let found = |consumer: &str, known: &[EndpointNode]| {
+        let openings = records.endpoints(consumer, &access, known).into_iter();
+        openings.map(|o| (o.node, o.service)).collect::<Vec<_>>()
+    };
+    let at = |node: &str, service: &str| vec![(node.to_owned(), service.to_owned())];
+    assert_eq!(found("dev-one", &[]), at("a-cache", "database"));
+    assert_eq!(found("dev-two", &[]), at("z-service", "process"));
+    // What the attachment itself leads to comes first.
+    let known = EndpointNode {
+        node: "z-service".into(),
+        address: "192.168.6.40".into(),
+        port: 6379,
+    };
+    assert_eq!(found("dev-one", &[known]), at("z-service", "process"));
 }
 
 #[laravel::test(app = app)]

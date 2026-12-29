@@ -36,7 +36,7 @@
       "    %%> - Conn Server, `3773` TCP and UDP: from the nodes in `accessible_by`",
       "    %%> - extensions, while they are on: exporter ports for Prometheus and the Hub, the AI router's port for the nodes that send it requests and the Hub",
       "    %%> - the paths a running Operation holds, and those of an attachment that failed after it may have written the Instance's environment",
-      "    %%> - a role that is being added counts; one that is being removed or `failed` counts only when it was active before, and the websocket listener then keeps the nodes that chose it",
+      "    %%> - a role that is being added counts; one that is being removed or `failed` counts only when it was active before, and the websocket listener then keeps only the nodes whose Instances were given it",
       "    %%> - a node on its way out is in no set; a port nobody could use is left out",
       "    GW->>N: Read the audit<br/>firewall.audit",
       "    alt the agent answers",

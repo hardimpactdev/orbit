@@ -311,7 +311,13 @@ fn what_builds_on_the_identities_survives_the_way_back() {
              SELECT 'o', a.id, b.id, 's', 'wireguard', 1, 'tcp', 'host' FROM nodes a, nodes b
              WHERE a.name = 'n1' AND b.name = 'n2';
          INSERT INTO wireguard_address_waits (address, node, former_node)
-             SELECT '10.44.0.9', a.id, b.id FROM nodes a, nodes b WHERE a.name = 'n1' AND b.name = 'n2';",
+             SELECT '10.44.0.9', a.id, b.id FROM nodes a, nodes b WHERE a.name = 'n1' AND b.name = 'n2';
+         INSERT INTO websocket_apps (id, name, app_id, key, secret, credential_generation, created_at, revision)
+             SELECT 7001, 'chat', '1', 'k', 's', 1, 't', 1;
+         INSERT INTO websocket_app_targets (instance_id, websocket_app_id, created_at, updated_at)
+             SELECT MIN(id), 7001, 't', 't' FROM instances;
+         UPDATE websocket_app_targets SET listener_node = (SELECT id FROM nodes WHERE name = 'n1'),
+             worker_listener_node = (SELECT id FROM nodes WHERE name = 'n2');",
     )
     .unwrap();
     let rows = |db: &Connection| {
@@ -319,7 +325,8 @@ fn what_builds_on_the_identities_survives_the_way_back() {
             db,
             "SELECT node || ' ' || consumer_node FROM firewall_held_paths
              UNION ALL SELECT node || ' ' || former_node FROM wireguard_address_waits
-             UNION ALL SELECT node || ' ' || role FROM node_roles_served WHERE role = 'proof'",
+             UNION ALL SELECT node || ' ' || role FROM node_roles_served WHERE role = 'proof'
+             UNION ALL SELECT listener_node || ' ' || worker_listener_node FROM websocket_app_targets",
         )
     };
     let sound = |db: &Connection| {
@@ -329,7 +336,7 @@ fn what_builds_on_the_identities_survives_the_way_back() {
     drop(db);
     undo(&path);
     let db = open(&path);
-    assert_eq!(rows(&db), ["n1 n2", "n1 n2", "n1 proof"]);
+    assert_eq!(rows(&db), ["n1 n2", "n1 n2", "n1 proof", "n1 n2"]);
     sound(&db);
     drop(db);
     start(&path).unwrap();
@@ -337,6 +344,36 @@ fn what_builds_on_the_identities_survives_the_way_back() {
     let ids = |names: &[String]| names.iter().map(|row| row.len()).collect::<Vec<_>>();
     assert_eq!(ids(&rows(&db)), ids(&identified));
     sound(&db);
+}
+
+/// An Instance attached before the Hub kept its listener has the one every change gave it: that of its own node, or else the
+/// first active one by name.
+#[test]
+fn an_attached_instance_has_the_listener_it_was_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    former(&path);
+    let db = open(&path);
+    let forget = "DELETE FROM migrations WHERE migration = ?1";
+    db.execute(forget, [app::ON_IDENTITIES]).unwrap();
+    db.execute_batch(&format!(
+        "DELETE FROM node_removals; DELETE FROM node_roles; DELETE FROM websocket_nodes;
+         INSERT INTO websocket_apps (id, name, app_id, key, secret, credential_generation, created_at, revision)
+             SELECT 7001, 'chat', '1', 'k', 's', 1, 't', 1;
+         INSERT INTO websocket_app_targets (instance_id, websocket_app_id, created_at, updated_at)
+             SELECT MIN(id), 7001, 't', 't' FROM instances;
+         UPDATE instances SET node = 'n1', worker_node = 'n2';
+         INSERT INTO node_roles (node, role, status, created_at) VALUES
+             ('again', 'websocket', 'active', '{AT}'), ('n2', 'websocket', 'active', '{AT}');
+         INSERT INTO websocket_nodes (node, epoch, revision, address, applied_at) VALUES
+             ('again', 'e', 1, '10.44.0.8', '{AT}'), ('n2', 'e', 1, '10.44.0.6', '{AT}');"
+    ))
+    .unwrap();
+    drop(db);
+    start(&path).unwrap();
+    let bound = "SELECT (SELECT name FROM nodes WHERE id = listener_node) || ' '
+                 || (SELECT name FROM nodes WHERE id = worker_listener_node) FROM websocket_app_targets";
+    assert_eq!(texts(&open(&path), bound), ["again n2"]);
 }
 
 /// A role that is not `active` when the Hub begins to remember which ones ran: its Operations tell.

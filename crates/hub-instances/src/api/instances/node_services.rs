@@ -338,6 +338,7 @@ async fn access_change(
         forget: Vec::new(),
         access,
         restore_autostart,
+        adds: targets.iter().map(attach::service_node).collect(),
     }))
 }
 

@@ -1610,6 +1610,53 @@ async fn every_split_deploy_and_rollback_ends_with_a_settlement_by_the_web_node(
     );
 }
 
+/// A release gives its containers the listener that each side picks then, and the Hub keeps that. A worker that a rollback
+/// wakes has the one of its own release.
+#[laravel::test(app = split_app)]
+async fn a_release_keeps_which_listener_each_side_got(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+    let id = setup_split_instance().await;
+    let _ = add_split_processes(id).await;
+    let now = Utc::now();
+    let listener = async |node: &str, address: &str| {
+        db::set_role(node, "websocket", "active", now)
+            .await
+            .unwrap();
+        let record = db::websockets::NodeRecord {
+            node: node.into(),
+            epoch: "e".into(),
+            revision: 1,
+            address: address.into(),
+            bridge_address: Some("10.253.0.1".into()),
+            applied_at: now,
+        };
+        db::websockets::record_node(&record).await.unwrap();
+    };
+    listener("dev", "10.44.0.10").await;
+    db::websockets::create("chat", "chat", "key", "synthetic", now)
+        .await
+        .unwrap()
+        .unwrap();
+    let chat = db::websockets::get("chat").await.unwrap().unwrap();
+    db::websockets::set_target(id, chat.id, now).await.unwrap();
+    let bound = async || {
+        let bound = "SELECT COALESCE((SELECT name FROM nodes WHERE id = listener_node) || ' '
+                     || (SELECT name FROM nodes WHERE id = worker_listener_node), '') FROM websocket_app_targets";
+        let bound = db::sql(bound).unwrap().scalar::<String>().await.unwrap();
+        bound.unwrap_or_default()
+    };
+    assert_eq!(bound().await, "");
+    assert_eq!(release(&s, id, Some(COMMIT_1)).await["status"], "succeeded");
+    assert_eq!(bound().await, "dev dev");
+    // The web node has a listener of its own now.
+    listener("web", "10.44.0.11").await;
+    assert_eq!(bound().await, "dev dev");
+    assert_eq!(release(&s, id, Some(COMMIT_2)).await["status"], "succeeded");
+    assert_eq!(bound().await, "web dev");
+}
+
 #[laravel::test(app = split_failing_web_app)]
 async fn an_abandoned_candidate_is_settled_by_the_release_that_still_serves(app: Application) {
     let s = state(&app).await;

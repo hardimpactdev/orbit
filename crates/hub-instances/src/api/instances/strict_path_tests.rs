@@ -284,7 +284,7 @@ async fn a_restart_keeps_only_the_path_of_an_environment_that_may_be_written(app
         let input = json!({"instance_id": id, "slug": "shop", "prefix": "DB"});
         let kind = operations::attach::kind::DATABASE_ADD;
         let op = operations::record("web", kind, input).await.unwrap();
-        let openings = records.endpoints(consumer, &access);
+        let openings = records.endpoints(consumer, &access, &[]);
         assert_eq!(openings.len(), 1);
         held_paths::hold(op.id, &openings).await.unwrap();
         running.push(op.id);
@@ -318,7 +318,7 @@ async fn unfinished_environments_of_one_operation_stay_apart(app: Application) {
     let op = op.unwrap().id;
     let openings: Vec<_> = ["web", "other"]
         .iter()
-        .flat_map(|consumer| records.endpoints(consumer, &access))
+        .flat_map(|consumer| records.endpoints(consumer, &access, &[]))
         .collect();
     held_paths::hold(op, &openings).await.unwrap();
     let written = json!({"DB_HOST": "10.44.0.10"})
@@ -638,4 +638,98 @@ async fn a_service_on_record_for_another_instance_is_still_confirmed(app: Applic
     let (status, res) = attach(live, 0).await;
     assert_eq!(status, StatusCode::OK, "{res}");
     assert_eq!(attached().await.len(), 2);
+}
+
+/// Another Cluster has a cache at the same LAN address and port, on a node without strict access. The service attached here is
+/// the Process in the Instance's own Cluster, whose node denies it.
+#[laravel::test(app = app::<5>)]
+async fn a_service_on_a_shared_lan_address_is_judged_on_its_own_node(app: Application) {
+    let s = state(&app).await;
+    let live = fleet(&s).await;
+    let now = Utc::now();
+    for (cluster, members) in [
+        ("home", [("web", 30), ("data", 40)]),
+        ("away", [("worker", 30), ("other", 40)]),
+    ] {
+        let fields = db::clusters::Fields {
+            name: cluster.into(),
+            tld: Some(cluster.into()),
+        };
+        let cluster = db::clusters::insert(&fields, now).await.unwrap();
+        for (name, last) in members {
+            db::node_settings::set_lan_ip(name, Some([192, 168, 6, last].into()))
+                .await
+                .unwrap();
+            db::clusters::add_member(cluster, name, now).await.unwrap();
+        }
+    }
+    idb::set_worker_node(live, None, now).await.unwrap();
+    let cache = ddb::upsert_server("cache", "redis", "other", "8", 6379, now).await;
+    let cache = cache.unwrap().unwrap();
+    ddb::set_server_bindings(cache, "10.44.0.13", None, Some("192.168.6.40"), now)
+        .await
+        .unwrap();
+    let spec = json!({
+        "image": format!("service@sha256:{}", "a".repeat(64)), "ports": ["192.168.6.40:6379:80"],
+    });
+    let process = db::processes::NewProcess {
+        node: "data".into(),
+        instance_id: None,
+        project_process_id: None,
+        name: "service".into(),
+        runtime: "docker".into(),
+        spec: spec.as_object().unwrap().clone(),
+        desired_state: "running".into(),
+    };
+    let process = db::processes::insert_process(&process, now).await.unwrap();
+    let query = db::sql("UPDATE processes SET status = 'active'").unwrap();
+    query.statement().await.unwrap();
+    let waiting = instance_on("web", "later", "laravel-app", "active").await;
+    let query = db::sql("UPDATE instances SET container = NULL, release_live = NULL WHERE id = ?1");
+    let query = query.unwrap().bind(waiting);
+    query.statement().await.unwrap();
+    refresh(&s, None).await;
+    let rule = db::firewall::NewRule {
+        node: "data",
+        action: "deny",
+        port: "6379",
+        protocol: "tcp",
+        source: "192.168.6.30",
+        label: None,
+    };
+    let deny = db::firewall::insert(&rule, now).await.unwrap();
+    let hold = "UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1";
+    let query = db::sql(hold).unwrap().bind(deny);
+    query.statement().await.unwrap();
+
+    let path = |id: i64| format!("/api/v1/instances/{id}/node-service-targets");
+    let attach = async |id: i64| {
+        let body = json!({
+            "process_id": process.id, "port": 6379,
+            "host_env_key": "CACHE_HOST", "port_env_key": "CACHE_PORT",
+        });
+        call(&s, Method::POST, &path(id), Some(body)).await
+    };
+    let orders = || positions(&s, action::INSTANCE_CONNECTION_ENVIRONMENT).len();
+    let (status, res) = attach(waiting).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["address"], "192.168.6.40");
+    let before = orders();
+    let (status, res) = attach(live).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{res}");
+    let query = db::sql("SELECT error_code FROM operations ORDER BY rowid DESC LIMIT 1");
+    let code = query.unwrap().scalar::<String>().await.unwrap();
+    assert_eq!(code.as_deref(), Some(paths::NOT_OPEN));
+    assert_eq!(orders(), before);
+    assert_eq!(db::node_services::list(live).await.unwrap(), []);
+
+    db::firewall::delete(deny).await.unwrap();
+    let (status, res) = attach(live).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    s.presence.forget("data");
+    let target = format!("{}/{}", path(live), res["data"]["id"]);
+    let (status, res) = call(&s, Method::DELETE, &target, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
 }

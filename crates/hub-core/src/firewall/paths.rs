@@ -12,7 +12,7 @@ use orbit_proto::firewall::exposure::{Access, Path, Protocol, Zone};
 use orbit_proto::rpc;
 use serde_json::Value;
 
-use super::exposures::{Opening, Records};
+use super::exposures::{EndpointNode, Opening, Records};
 use super::{admission, snapshot};
 use crate::AppState;
 use crate::db::{self, held_paths};
@@ -97,15 +97,21 @@ async fn keep(openings: Vec<Opening>) -> Result<(), JobError> {
     }
 }
 
-/// Opens what a container on `consumer` needs for its whole `access` (`operations::attach::access`).
+/// Opens what a container on `consumer` needs for its whole `access` (`operations::attach::access`). `known` names the nodes
+/// that its attachments lead to.
 ///
 /// # Errors
 ///
 /// As [`open`].
-pub async fn open_access(state: &AppState, consumer: &str, access: &Value) -> Result<(), JobError> {
+pub async fn open_access(
+    state: &AppState,
+    consumer: &str,
+    access: &Value,
+    known: &[EndpointNode],
+) -> Result<(), JobError> {
     let records = Records::load(state, None).await?;
     let (recorded, new): (Vec<_>, Vec<_>) = records
-        .endpoints(consumer, access)
+        .endpoints(consumer, access, known)
         .into_iter()
         .partition(|opening| records.opens(opening));
     open_beside(state, new, recorded, &records).await

@@ -20,6 +20,7 @@
 //! A production Instance's change lands in its live release container; with no release yet the node defers it, and the
 //! first release takes the stored keys and the same access from its plan ([`current_access`]).
 
+use crate::firewall::exposures::EndpointNode;
 use crate::locks::{Claim, Key, ResourceKind};
 use std::future::Future;
 use std::net::Ipv4Addr;
@@ -470,6 +471,83 @@ pub struct Change {
     /// When true, asks the agent to clear `boot.autostart=false` on a running development default that became exempt
     /// (for example when a Node service target is attached).
     pub restore_autostart: bool,
+    /// The nodes of the endpoints this change adds. Those of the attachments on record are known ([`endpoint_nodes`]).
+    pub adds: Vec<EndpointNode>,
+}
+
+/// The nodes that the Instance's attachments on record lead to, at each address their node may be dialed at.
+pub async fn endpoint_nodes(instance_id: i64) -> crate::db::Result<Vec<EndpointNode>> {
+    let mut nodes = Vec::new();
+    for target in ddb::targets(instance_id).await? {
+        if let Some(server) = ddb::get_server_by_id(target.database.server_id).await? {
+            nodes.extend(server_nodes(&server));
+        }
+    }
+    let services = nsdb::list(instance_id).await?;
+    nodes.extend(services.iter().map(service_node));
+    Ok(nodes)
+}
+
+/// The node of a database server at each of its addresses.
+pub fn server_nodes(server: &Server) -> impl Iterator<Item = EndpointNode> {
+    let addresses = [&server.address, &server.lan_address].into_iter().flatten();
+    addresses.filter_map(|address| {
+        Some(EndpointNode {
+            node: server.node.clone(),
+            address: address.clone(),
+            port: u16::try_from(server.port).ok()?,
+        })
+    })
+}
+
+pub fn service_node(service: &nsdb::Target) -> EndpointNode {
+    EndpointNode {
+        node: service.node.clone(),
+        address: service.address.to_string(),
+        port: service.port,
+    }
+}
+
+/// The node of a websocket listener.
+pub fn listener_node(listener: &wdb::NodeRecord) -> EndpointNode {
+    EndpointNode {
+        node: listener.node.clone(),
+        address: listener.address.clone(),
+        port: REVERB_PORT,
+    }
+}
+
+/// Records which websocket listener the container of `side` on `node` has, now that it took `access`.
+pub async fn bind_listener(
+    instance_id: i64,
+    side: wdb::Side,
+    node: &str,
+    access: &Value,
+) -> crate::db::Result<()> {
+    let hosts = access["hosts"].as_array().into_iter().flatten();
+    let named = |host: &&Value| {
+        let name = host["name"].as_str();
+        name.is_some_and(|name| name.starts_with("reverb."))
+    };
+    let Some(address) = hosts.into_iter().find(named).map(|host| &host["address"]) else {
+        return wdb::bind(instance_id, side, None).await;
+    };
+    let mut records = wdb::every_node_record().await?;
+    records.retain(|listener| {
+        let bridge = listener.bridge_address.as_deref();
+        let at = server_address(node, &listener.node, Some(&listener.address), bridge);
+        at.is_some_and(|at| *address == at.to_string())
+    });
+    // The one it picks when two Clusters have one at that address.
+    match listener_for(node, &records) {
+        Some(listener) => wdb::bind(instance_id, side, Some(&listener.node)).await,
+        None => Ok(()),
+    }
+}
+
+/// Whether the node's answer says that a container took the access. A production Instance without a release has none yet.
+fn took_access(answer: &Value) -> bool {
+    answer["environment"]["status"] != "deferred"
 }
 
 impl Change {
@@ -543,6 +621,8 @@ impl Change {
         accesses: &[(&str, &Value)],
     ) -> Result<(), super::JobError> {
         let records = Records::load(state, None).await?;
+        let mut known = self.adds.clone();
+        known.extend(endpoint_nodes(i.id).await.map_err(db_err)?);
         let (mut openings, mut recorded) = (Vec::new(), Vec::new());
         for (consumer, access) in accesses {
             let before = current_access_for_node(i, consumer, &state.domain_suffix)
@@ -556,7 +636,7 @@ impl Change {
                     continue;
                 }
                 let access = json!({"endpoints": [endpoint]});
-                for opening in records.endpoints(consumer, &access) {
+                for opening in records.endpoints(consumer, &access, &known) {
                     if written || !records.opens(&opening) {
                         openings.push(opening);
                     } else {
@@ -724,6 +804,17 @@ pub async fn rebind_websocket(
         forget: Vec::new(),
         access: web_base_access.clone(),
         restore_autostart: false,
+        adds: std::iter::once(&i.node)
+            .chain(&i.worker_node)
+            .filter_map(|side| listener_for(side, listeners))
+            .map(listener_node)
+            .collect(),
+    };
+    let took = async |side, node: &str, access: &Value, answer: &Value| match took_access(answer) {
+        true => bind_listener(i.id, side, node, access)
+            .await
+            .map_err(db_err),
+        false => Ok(()),
     };
     if let Some(worker_node) = i.worker_node.as_deref() {
         require_online(state, worker_node).await?;
@@ -754,7 +845,8 @@ pub async fn rebind_websocket(
             change.params_for(&i.environment, &[], &web_access, Some(ReleaseRole::Web)),
         )
         .await?;
-        send_step(
+        took(wdb::Side::Web, &i.node, &change.access, &web_out).await?;
+        let worker_out = send_step(
             state,
             worker_node,
             action::INSTANCE_CONNECTION_ENVIRONMENT,
@@ -767,19 +859,22 @@ pub async fn rebind_websocket(
             ),
         )
         .await?;
+        took(wdb::Side::Worker, worker_node, &worker_access, &worker_out).await?;
         return Ok(web_out);
     }
     change
         .open_paths(state, i, &[(&i.node, &change.access)])
         .await?;
-    send_step(
+    let out = send_step(
         state,
         &i.node,
         action::INSTANCE_CONNECTION_ENVIRONMENT,
         step,
         change.params_for(&i.environment, &[], &change.access, None),
     )
-    .await
+    .await?;
+    took(wdb::Side::Web, &i.node, &change.access, &out).await?;
+    Ok(out)
 }
 
 /// Runs the change on the node, then records it with `record` and stores the keys in one transaction. Answers the node's
@@ -826,6 +921,7 @@ pub async fn rerender(state: &AppState, instance_id: i64, step: &str) -> JobResu
         forget: Vec::new(),
         access,
         restore_autostart: false,
+        adds: Vec::new(),
     };
     let summary = json!({"instance_id": instance_id});
     run_step(state.clone(), change, summary, step, || async { Ok(()) }).await
@@ -911,6 +1007,18 @@ where
             }
         }
     }
+    let took: Vec<_> = sides
+        .iter()
+        .zip(&answers)
+        .filter(|(_, answer)| took_access(answer))
+        .map(|((node, _, access, role), _)| {
+            let side = match role {
+                Some(ReleaseRole::Worker) => wdb::Side::Worker,
+                _ => wdb::Side::Web,
+            };
+            (side, node, access)
+        })
+        .collect();
     let mut answers = answers.into_iter();
     let (out, worker_out) = (answers.next().unwrap_or_default(), answers.next());
     let env = crate::db::transaction(async |_| {
@@ -932,6 +1040,9 @@ where
         held_paths::settle(change.instance_id, &keys).await?;
         env.extend(change.set);
         record().await?;
+        for (side, node, access) in took {
+            bind_listener(change.instance_id, side, node, access).await?;
+        }
         idb::set_environment(change.instance_id, &env, Utc::now()).await?;
         Ok(env)
     })
@@ -1160,6 +1271,7 @@ mod tests {
             forget: vec!["DB_PASSWORD".into(), "DB_HOST".into(), "DB_PORT".into()],
             access: json!({"endpoints": []}),
             restore_autostart: false,
+            adds: Vec::new(),
         };
         let p = change.params_for(&stored, &[], &change.access, None);
         assert_eq!(p["access"], json!({"endpoints": []}));

@@ -251,6 +251,10 @@ mod tests {
             ))
             .await;
         }
+        for column in ["worker_listener_node", "listener_node"] {
+            let drop = format!("ALTER TABLE websocket_app_targets DROP COLUMN {column}");
+            run(Box::leak(drop.into_boxed_str())).await;
+        }
         for table in [
             "node_roles_served",
             "wireguard_address_waits",
