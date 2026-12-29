@@ -317,7 +317,8 @@ interface ContentTool {
   run: () => void;
 }
 
-/** The path keeps this much beside a file's content tools: its name and its folder. */
+/** A long path keeps this much beside a file's content tools: its name and its folder. A short one keeps
+ *  what it needs. */
 const PATH_MIN = 200;
 /** The tools come back this much later than they went, so a width at the limit does not switch them. */
 const PATH_SLACK = 12;
@@ -325,11 +326,26 @@ const PATH_SLACK = 12;
 /** A container of `count` icon buttons: 24px each, 2px apart and from its edge. */
 const containerWidth = (count: number) => count * 26 + 2;
 
+/** What the path's container needs to show all of its text: the folders and the name, or an Orbit
+ *  document's title with its "Read-only". The title of a chart gives way first. */
+function fullPathWidth(container: HTMLElement) {
+  const text = container.firstElementChild!;
+  const parts = [...text.children];
+  const shown = parts.at(-1)!.getBoundingClientRect().right - parts[0]!.getBoundingClientRect().left;
+  const cut = parts.reduce((sum, part) => sum + part.scrollWidth - part.clientWidth, 0);
+  const lock = container.querySelector(".lf-read-only")?.getBoundingClientRect().width ?? 0;
+  const { marginLeft, marginRight, paddingLeft, paddingRight } = getComputedStyle(text);
+  const around = [marginLeft, marginRight, paddingLeft, paddingRight].reduce((sum, side) => sum + Number.parseFloat(side), 0);
+  const border = container.offsetWidth - container.clientWidth;
+  return Math.ceil(shown + cut + lock + around + border);
+}
+
 /**
  * Whether `tools` buttons fit in the bar between the path and the `own` buttons it always has. Only the bar's
- * width decides, not where they are now. While `held` (their menu is open) they stay where they are.
+ * width and the path's text decide, not where they are now. While `held` (their menu is open) they stay
+ * where they are.
  */
-function useToolsInBar(bar: RefObject<HTMLDivElement | null>, tools: number, own: number, file: string | null, held: boolean) {
+function useToolsInBar(bar: RefObject<HTMLDivElement | null>, tools: number, own: number, file: string, held: boolean) {
   const [inBar, setInBar] = useState(true);
   const measured = useRef<string | null>(null);
   useLayoutEffect(() => {
@@ -339,9 +355,10 @@ function useToolsInBar(bar: RefObject<HTMLDivElement | null>, tools: number, own
       // Before and after the path, the tools and its own buttons.
       const gaps = 4 * Number.parseFloat(getComputedStyle(element).paddingLeft);
       const path = element.getBoundingClientRect().width - gaps - containerWidth(tools) - containerWidth(own);
+      const needed = Math.min(PATH_MIN, fullPathWidth(element.querySelector<HTMLElement>(".lf-path")!));
       const fresh = measured.current !== file;
       measured.current = file;
-      setInBar((was) => path >= PATH_MIN + (was || fresh ? 0 : PATH_SLACK));
+      setInBar((was) => path >= needed + (was || fresh ? 0 : PATH_SLACK));
     };
     measure();
     return observeResize(element, measure);
@@ -577,7 +594,7 @@ export function FilesPanel({
   const toolCount =
     (preview === "loaded" ? 2 + (hasRenderedView(kind) ? 1 : 0) : 0) + (opensInBrowser ? 1 : 0);
   const menuOpen = !!rowMenu && !rowMenu.at;
-  const toolsInBar = useToolsInBar(bar, toolCount, isOrbit || rootless ? 1 : 2, file, menuOpen);
+  const toolsInBar = useToolsInBar(bar, toolCount, isOrbit || rootless ? 1 : 2, `${project}/${file}`, menuOpen);
 
   useDismiss(!!rowMenu, () => setRowMenu(null), rowMenuRef);
   useDismiss(!!crumbMenu, () => setCrumbMenu(null), crumbMenuRef);
