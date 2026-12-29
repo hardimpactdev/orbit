@@ -485,7 +485,7 @@ fn removing_a_node_fails_when_an_instance_that_is_not_asleep_keeps_its_session()
     });
 }
 
-/// Only a removal defers: a grant that ends and an identity that changes keep the node, and its rows with it.
+/// Only a removal defers: a grant that ends and an address that changes keep the node, and its rows with it.
 #[test]
 fn a_grant_or_identity_change_still_fails_on_an_asleep_instance() {
     with_agent(revoke_fails_by_subject, async |s, agent| {
@@ -499,7 +499,7 @@ fn a_grant_or_identity_change_still_fails_on_an_asleep_instance() {
             (
                 Method::PATCH,
                 "/api/v1/nodes/phone",
-                Some(json!({"name": "new-phone"})),
+                Some(json!({"wireguard_ip": "10.44.0.14"})),
             ),
         ] {
             let (status, body) = call(&s, method, uri, body).await;
@@ -746,8 +746,9 @@ fn enrolling_a_node_with_a_removed_name_does_not_inherit_its_conn_token() {
     });
 }
 
+/// A session is of the node, whatever it is called: it stays through a rename, and ends with the grant it came from.
 #[test]
-fn renaming_a_node_revokes_its_held_conn_session() {
+fn a_held_conn_session_outlives_the_rename_of_its_node() {
     with_agent(answer, async |s, agent| {
         let id = fleet(&agent).await;
         operator("phone", PHONE).await;
@@ -761,8 +762,19 @@ fn renaming_a_node_revokes_its_held_conn_session() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(cdb::open(id, "new-phone").await.unwrap().is_none());
-        assert_eq!(of(&agent.runs(), action::CONN_SESSION_REVOKE).len(), 1);
+        assert!(of(&agent.runs(), action::CONN_SESSION_REVOKE).is_empty());
+        let held = cdb::open(id, "new-phone").await.unwrap().unwrap();
+        assert_eq!(held.status, cdb::status::HELD);
+        let (status, body, _) = get(&s, PHONE).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["access_token"], token);
+        assert_eq!(of(&agent.runs(), action::CONN_SESSION_ISSUE).len(), 1);
+
+        // Another device with the former name has none of it.
+        operator("phone", DESKTOP).await;
+        assert!(cdb::open(id, "phone").await.unwrap().is_none());
+        assert_ne!(issue_token(&s, DESKTOP).await, token);
+
         let (status, body) = call(
             &s,
             Method::DELETE,
@@ -778,7 +790,7 @@ fn renaming_a_node_revokes_its_held_conn_session() {
     });
 }
 
-/// A name held for the Hub's own node is refused before the rename withdraws anything of the device that asked for it.
+/// A name held for the Hub's own node is refused, and withdraws nothing of the device that asked for it.
 #[test]
 fn a_refused_reserved_name_keeps_the_held_conn_session() {
     with_agent(answer, async |s, agent| {

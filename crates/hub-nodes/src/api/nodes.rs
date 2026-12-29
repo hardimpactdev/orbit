@@ -96,6 +96,7 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
     desired.runtimes = ctx.runtimes;
     let items = converge::items(&desired, newest.as_ref().map(|(s, _)| s), agent.as_ref());
     let mut out = json!({
+        "id": n.id.to_string(),
         "name": n.name,
         "host": n.host,
         "roles": n.roles,
@@ -444,6 +445,13 @@ async fn add(
         return Err(ApiError::validation(
             "name",
             "name must be 1 to 63 letters, digits, - or _",
+        ));
+    }
+    // The name was another node's when this request began.
+    if crate::node_rename::outdated(&body.name) {
+        return Err(ApiError::conflict(
+            "node.exists",
+            format!("node {} already exists", body.name),
         ));
     }
     let lan_ip = crate::lan::validate(body.lan_ip.as_deref())?;

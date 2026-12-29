@@ -1,7 +1,7 @@
 //! `orbit-hub hub-rename`: moves the Hub's serving node from the name `gateway` to `hub`, and the Hub's NATS user from
 //! `orbit-nats-user:gateway` to `orbit-nats-user:hub`.
 //!
-//! Both are identities a live fleet depends on, so `node:update` keeps refusing the rename (`node.rename_managed`) and
+//! Both are identities a live fleet depends on, so `node:update` refuses the rename (`node.serving_host`) and
 //! this command does it on the Hub's own host, as root, in steps that each leave a working Hub:
 //!
 //! 1. `check` reads everything that can refuse the move and changes nothing.

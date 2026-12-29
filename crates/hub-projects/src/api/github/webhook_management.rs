@@ -58,7 +58,8 @@ pub(super) async fn set(
         })));
     }
     // The local binding and GitHub update must settle even if the caller disconnects during the PATCH.
-    laravel::task::spawn(async move { set_webhook(&state, body).await })
+    let set = async move { set_webhook(&state, body).await };
+    laravel::task::spawn(orbit_hub_core::node_rename::carried(set))
         .await
         .map_err(|_| ApiError::from_status(StatusCode::INTERNAL_SERVER_ERROR))?
 }

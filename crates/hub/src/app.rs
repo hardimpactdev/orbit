@@ -864,12 +864,13 @@ async fn migrate_to_former_names() -> laravel::Result<()> {
     migrate_without(&PRESENT_NAMES).await
 }
 
-/// What strict access needs, keyed by the identity of a node: no release before the identities had it.
+/// What strict access and the replicas need, keyed by the identity of a node: no release before the identities had it.
 #[cfg(test)]
-pub(crate) const ON_IDENTITIES: [&str; 3] = [
+pub(crate) const ON_IDENTITIES: [&str; 4] = [
     "2026_12_29_100000_firewall_exposures",
     "2026_12_29_110000_wireguard_address_waits",
     "2026_12_29_120000_firewall_held_paths",
+    orbit_hub_core::db::replicas::LABELS_MIGRATION,
 ];
 
 /// Migrates as a release without the migrations `names` did, which had not given nodes their identities either, nor kept
