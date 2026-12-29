@@ -724,68 +724,288 @@ fn a_record_of_a_reused_name_follows_the_node_it_is_shown_to_mean() {
     }
 }
 
-/// The Mac in the encrypted spec of a Project schedule moves like a task's, and back.
-#[test]
-fn the_mac_of_a_project_schedule_moves_with_its_encrypted_spec() {
-    let dir = tempfile::tempdir().unwrap();
-    let schedule = |path: &Path, node: &str, updated: &str| {
-        laravel::testing::__run(hub(path).scope(async || {
-            let spec = serde_json::json!({"calendar": "hourly", "title": "t", "brief": "b", "objectives": [],
-                "runner": {"node": node, "vm_template": "base"}, "mode": "automated"});
-            orbit_hub_core::db::sql(
-                "INSERT INTO project_schedules (id, project_id, name, environments, spec, target_kind, created_at, updated_at)
-                 VALUES ('schedule', (SELECT id FROM projects), 'nightly', '[]', ?1, 'task', ?2, ?3)",
-            )
-            .unwrap()
-            .bind(orbit_hub_core::db::encrypt(spec).await.unwrap())
-            .bind(BEFORE)
-            .bind(updated)
-            .statement()
-            .await
-            .unwrap();
-            laravel::db::default_connection().unwrap().close().await;
-        }));
-    };
-    let stored = |path: &Path| -> String {
-        laravel::testing::__run(hub(path).scope(async || {
-            let row =
-                orbit_hub_core::db::sql("SELECT spec FROM project_schedules WHERE id = 'schedule'")
-                    .unwrap()
-                    .select_one()
-                    .await
-                    .unwrap()
-                    .unwrap();
-            let spec = orbit_hub_core::db::secret_map(&row, 0).unwrap();
-            laravel::db::default_connection().unwrap().close().await;
-            spec["runner"]["node"].as_str().unwrap().to_owned()
-        }))
-    };
-    let path = dir.path().join("moves.db");
-    former(&path);
-    schedule(&path, "n1", AT);
-    start(&path).unwrap();
-    assert_eq!(
-        [stored(&path)],
-        *texts(&open(&path), "SELECT id FROM nodes WHERE name = 'n1'")
+/// Another node had the name `mac` until the end of the 19th, and `mac` is older than that: it was renamed to a name that
+/// a removed node, or one renamed since, left. Each of these alone shows it.
+const VACATED: [&str; 3] = [
+    // Accepted on the 18th, and over only on the 20th.
+    "INSERT INTO operations (id, node, kind, params, status, created_at, finished_at) VALUES
+        ('removed', 'mac', 'node.remove', '{}', 'succeeded', '2026-12-18 01:00:00+00:00', '2026-12-20 00:00:00+00:00');",
+    "INSERT INTO activities (request_id, command, method, path, status, target_type, target_id, properties, created_at) VALUES
+        ('to', 'node:update', 'PATCH', '/', 'succeeded', 'node', 'spare', '{\"input\":{\"name\":\"Mac\"}}', '2026-12-20 00:00:00+00:00');",
+    "INSERT INTO activities (request_id, command, method, path, status, target_type, target_id, properties, created_at) VALUES
+        ('from', 'node:update', 'PATCH', '/', 'succeeded', 'node', 'mac', '{\"input\":{\"name\":\"moved\"}}', '2026-12-20 00:00:00+00:00');",
+];
+
+/// [`former`] with `mac`, which is as old as the other nodes.
+fn with_mac(path: &Path, more: &str) -> Connection {
+    former(path);
+    let db = open(path);
+    db.execute_batch(&format!(
+        "DELETE FROM node_removals;
+         INSERT INTO nodes (name, host, created_at) VALUES ('mac', 'h', '{AT}');
+         {more}"
+    ))
+    .unwrap();
+    db
+}
+
+/// Starts the upgrade, which `record` stops, and checks that nothing changed.
+fn assert_stopped(path: &Path, db: &Connection, record: &str) {
+    let before = contents(db);
+    let refused = start(path).unwrap_err();
+    assert!(
+        refused.contains(&format!("{record} names node \"mac\"")),
+        "{record}: {refused}"
     );
-    undo(&path);
-    assert_eq!(stored(&path), "n1");
-    // Nobody has the name, an earlier node may be meant, and an earlier one must be.
-    for (number, (node, updated)) in [("ghost", AT), ("again", AT), ("n1", BEFORE)]
+    assert_eq!(contents(db), before, "{record}");
+}
+
+/// A node may be older than what another one left under the name it was renamed to. None of it becomes its own: no Mac
+/// hint, no Metrics placement, no open work.
+#[test]
+fn a_node_renamed_to_a_vacated_name_gets_nothing_of_who_left_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = [
+        (
+            "UPDATE tasks SET runner_node = 'mac', created_at = '2026-12-19 00:00:00+00:00',
+                 updated_at = '2026-12-21 00:00:00+00:00'",
+            "tasks.runner_node",
+        ),
+        // The moment the name was given up is not after it.
+        (
+            "UPDATE tasks SET runner_node = 'mac', created_at = '2026-12-20 00:00:00+00:00'",
+            "tasks.runner_node",
+        ),
+        (
+            "UPDATE task_instances SET host = 'mac', slot_taken_at = '2026-12-19 00:00:00+00:00'",
+            "task_instances.host",
+        ),
+        (
+            "UPDATE task_project_runners SET node = 'mac'",
+            "task_project_runners.node",
+        ),
+        (
+            "UPDATE metrics_stack SET node = 'mac'",
+            "metrics_stack.node",
+        ),
+        (
+            "UPDATE analytics_stack SET node = 'mac'",
+            "analytics_stack.node",
+        ),
+        (
+            "UPDATE operations SET node = 'mac' WHERE id = 'copy'",
+            "operations.node",
+        ),
+        (
+            "UPDATE operations SET params = '{\"nodes\":[\"mac\"]}' WHERE id = 'many'",
+            "open Operation many",
+        ),
+    ];
+    for (evidence, vacated) in VACATED.into_iter().enumerate() {
+        for (number, (statement, record)) in left.into_iter().enumerate() {
+            let path = dir.path().join(format!("{evidence}-{number}.db"));
+            let db = with_mac(&path, &format!("{vacated} {statement};"));
+            assert_stopped(&path, &db, record);
+        }
+    }
+}
+
+/// A sign-in that the node which left the name had started is not finished by the one that took it. One that began
+/// after that is its own.
+#[test]
+fn a_pending_sign_in_is_of_the_node_that_had_the_name_when_it_began() {
+    let dir = tempfile::tempdir().unwrap();
+    for (evidence, vacated) in VACATED.into_iter().enumerate() {
+        // The sign-in is still open, so it all happens later.
+        let vacated = vacated.replace("2026-12-20 00:00:00", "2999-01-01 00:00:00");
+        for (number, (expires, own)) in
+            [("00:09:59", false), ("00:10:00", false), ("00:10:01", true)]
+                .into_iter()
+                .enumerate()
+        {
+            let path = dir.path().join(format!("{evidence}-{number}.db"));
+            let db = with_mac(
+                &path,
+                &format!(
+                    "{vacated} UPDATE github_oauth_states SET caller_node = 'mac',
+                         expires_at = '2999-01-01 {expires}+00:00';"
+                ),
+            );
+            if own {
+                start(&path).unwrap();
+                assert_eq!(
+                    texts(&db, "SELECT caller_node FROM github_oauth_states"),
+                    texts(&db, "SELECT id FROM nodes WHERE name = 'mac'")
+                );
+            } else {
+                assert_stopped(&path, &db, "github_oauth_states.caller_node");
+            }
+        }
+    }
+}
+
+/// What was made after the name was given up is of the node that has it, and an update that gave up no name says nothing.
+#[test]
+fn a_node_keeps_what_is_its_own_under_a_vacated_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let hint = "UPDATE tasks SET runner_node = 'mac'";
+    for (number, more) in VACATED
+        .map(|vacated| format!("{vacated} {hint}, created_at = '2026-12-20 00:00:01+00:00';"))
         .into_iter()
+        .chain([format!(
+            "INSERT INTO operations (id, node, kind, params, status, created_at) VALUES
+                ('kept', 'mac', 'node.remove', '{{}}', 'failed', '2026-12-20 00:00:00+00:00');
+             INSERT INTO activities (request_id, command, method, path, status, target_type, target_id, properties, created_at)
+             VALUES
+                ('refused', 'node:update', 'PATCH', '/', 'failed', 'node', 'mac', '{{\"input\":{{\"name\":\"moved\"}}}}', '2026-12-20 00:00:00+00:00'),
+                ('spelled', 'node:update', 'PATCH', '/', 'succeeded', 'node', 'mac', '{{\"input\":{{\"name\":\"MAC\"}}}}', '2026-12-20 00:00:00+00:00'),
+                ('platform', 'node:update', 'PATCH', '/', 'succeeded', 'node', 'mac', '{{\"input\":{{\"platform\":\"macos\"}}}}', '2026-12-20 00:00:00+00:00'),
+                ('unread', 'node:update', 'PATCH', '/', 'succeeded', 'node', 'mac', 'no JSON', '2026-12-20 00:00:00+00:00');
+             {hint};"
+        )])
         .enumerate()
     {
         let path = dir.path().join(format!("{number}.db"));
-        former(&path);
-        schedule(&path, node, updated);
+        let db = with_mac(&path, &more);
+        start(&path).unwrap();
+        assert_eq!(
+            texts(&db, "SELECT runner_node FROM tasks"),
+            texts(&db, "SELECT id FROM nodes WHERE name = 'mac'"),
+            "{more}"
+        );
+    }
+}
+
+/// Runs `work` in the application over `path`, and closes its database.
+fn within<T>(path: &Path, work: impl AsyncFnOnce() -> T) -> T {
+    laravel::testing::__run(hub(path).scope(async || {
+        let done = work().await;
+        laravel::db::default_connection().unwrap().close().await;
+        done
+    }))
+}
+
+/// Saves a Project schedule whose tasks ask for the Mac `node`, as the release before the identities did.
+fn save_schedule(path: &Path, node: &str, created: &str) {
+    within(path, async || {
+        let spec = serde_json::json!({"calendar": "hourly", "title": "t", "brief": "b", "objectives": [],
+            "runner": {"node": node, "vm_template": "base"}, "mode": "automated"});
+        orbit_hub_core::db::sql(
+            "INSERT INTO project_schedules (id, project_id, name, environments, spec, target_kind, created_at, updated_at)
+             VALUES ('schedule', (SELECT id FROM projects), 'nightly', '[]', ?1, 'task', ?2, ?2)",
+        )
+        .unwrap()
+        .bind(orbit_hub_core::db::encrypt(spec).await.unwrap())
+        .bind(created)
+        .statement()
+        .await
+        .unwrap();
+    });
+}
+
+/// The Mac that the stored spec names.
+fn stored_mac(path: &Path) -> String {
+    within(path, async || {
+        let row =
+            orbit_hub_core::db::sql("SELECT spec FROM project_schedules WHERE id = 'schedule'")
+                .unwrap()
+                .select_one()
+                .await
+                .unwrap()
+                .unwrap();
+        let spec = orbit_hub_core::db::secret_map(&row, 0).unwrap();
+        spec["runner"]["node"].as_str().unwrap().to_owned()
+    })
+}
+
+/// The Mac in the encrypted spec of a Project schedule moves when it can mean one node, follows that node, and goes back.
+#[test]
+fn the_mac_of_a_project_schedule_moves_with_its_encrypted_spec() {
+    use orbit_hub_core::db::schedules::{ProjectScheduleSpec, project_schedule_by_id};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("moves.db");
+    former(&path);
+    save_schedule(&path, "n1", AT);
+    start(&path).unwrap();
+    let db = open(&path);
+    let n1 = texts(&db, "SELECT id FROM nodes WHERE name = 'n1'");
+    assert_eq!([stored_mac(&path)], *n1);
+    // It is renamed, and another node takes the name.
+    db.execute_batch(
+        "UPDATE nodes SET name = 'renamed' WHERE name = 'n1';
+         INSERT INTO nodes (id, name, host, created_at)
+            VALUES ('0190a000-0000-4000-8000-000000000001', 'n1', 'h', '2026-12-20 00:00:00+00:00');",
+    )
+    .unwrap();
+    let shown = within(&path, async || {
+        let schedule = project_schedule_by_id("schedule").await.unwrap().unwrap();
+        match schedule.spec {
+            ProjectScheduleSpec::Task { task, .. } => task.runner.unwrap()["node"].clone(),
+            other => panic!("{other:?}"),
+        }
+    });
+    assert_eq!(shown, "renamed");
+    assert_eq!([stored_mac(&path)], *n1);
+    undo(&path);
+    assert_eq!(stored_mac(&path), "renamed");
+}
+
+/// Enabling or disabling a schedule chooses no Mac. The one it was saved for was renamed, which never reached the spec, and
+/// another one has the name: a younger one, or an older one that was renamed to it. Nor does a name nobody has mean one.
+#[test]
+fn a_toggled_project_schedule_does_not_choose_who_took_the_name_of_its_mac() {
+    let dir = tempfile::tempdir().unwrap();
+    let younger = "UPDATE nodes SET created_at = '2026-12-20 01:00:00+00:00' WHERE name = 'mac';";
+    for (number, (more, node, created)) in [
+        (younger.to_owned(), "mac", AT),
+        (format!("{} {younger}", VACATED[2]), "mac", AT),
+        (VACATED[0].to_owned(), "mac", AT),
+        (VACATED[1].to_owned(), "mac", AT),
+        (VACATED[2].to_owned(), "mac", AT),
+        (String::new(), "mac", BEFORE),
+        (String::new(), "ghost", AT),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = dir.path().join(format!("{number}.db"));
+        let db = with_mac(&path, &more);
+        save_schedule(&path, node, created);
+        for enabled in [false, true] {
+            within(&path, async || {
+                orbit_hub_core::db::schedules::set_project_schedule_enabled(
+                    "schedule",
+                    enabled,
+                    None,
+                    chrono::Utc::now(),
+                )
+                .await
+                .unwrap();
+            });
+        }
+        let toggled = "SELECT id FROM project_schedules WHERE julianday(updated_at) > julianday('2026-12-20 01:00:00')";
+        assert_eq!(texts(&db, toggled), ["schedule"]);
+        let before = contents(&db);
         let refused = start(&path).unwrap_err();
         assert!(
             refused.contains(&format!(
                 "the runner of Project schedule schedule names node \"{node}\""
             )),
-            "{refused}"
+            "{more}: {refused}"
         );
-        assert_eq!(stored(&path), node);
+        assert_eq!(contents(&db), before, "{more}");
+        assert_eq!(stored_mac(&path), node);
+    }
+    // One that was saved after the name was given up means who has it.
+    for (number, vacated) in VACATED.into_iter().enumerate() {
+        let path = dir.path().join(format!("own-{number}.db"));
+        let db = with_mac(&path, vacated);
+        save_schedule(&path, "mac", "2026-12-20 00:00:01+00:00");
+        start(&path).unwrap();
+        assert_eq!(
+            [stored_mac(&path)],
+            *texts(&db, "SELECT id FROM nodes WHERE name = 'mac'")
+        );
     }
 }
 

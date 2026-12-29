@@ -2,12 +2,13 @@
 //! release that does not stay (`hub_release::candidate`).
 //!
 //! A reference moves only when it can mean one node. A name names a node of today when a node has it and the reference was
-//! made since that node came: an older one belongs to an earlier node of the same name. A record that can change its node
-//! may be older than the node it names now, so other evidence of the assignment counts for it too. A record without a time
-//! needs that evidence when an earlier node had the name ([`Reference`]). An idempotency scope or a hold's consumer names
-//! a node when its address and creation time are both that node's. What still decides something (a placement, a
-//! reservation, an open Operation) and names no such node fails the whole migration, which leaves the database as it was.
-//! What only records the past keeps the name it has, which no identity equals.
+//! made since that node came, and since any other node gave up the name by its removal or a rename: an older one belongs
+//! to that other node. A record that can change its node may be older than the node it names now, so other evidence of the
+//! assignment counts for it too. A record without a time needs that evidence when another node had the name
+//! ([`Reference`]). An idempotency scope or a hold's consumer names a node when its address and creation time are both
+//! that node's. What still decides something (a placement, a reservation, an open Operation) and names no such node fails
+//! the whole migration, which leaves the database as it was. What only records the past keeps the name it has, which no
+//! identity equals.
 
 use laravel::db::{AssertSqlSafe, Row, Transaction};
 use serde_json::Value;
@@ -185,7 +186,9 @@ const NODES: &str = "CREATE TEMP TABLE identities (
         name TEXT NOT NULL,
         scope TEXT,
         created_at TEXT,
-        -- Whether an earlier node had the name: it left Operations from before this one.
+        -- When a node last gave up the name, by its removal or by a rename from or to it.
+        vacated_jd REAL,
+        -- Whether another node had the name: one gave it up, or left Operations from before this one.
         reused INTEGER NOT NULL DEFAULT 0
     )";
 
@@ -283,21 +286,28 @@ async fn has_table(tx: &mut Transaction<'_>, table: &str) -> Result<bool> {
     crate::db::hub_names::has_table(tx, table).await
 }
 
-/// The condition that identity `i` can be what a reference made at `since` names.
-fn no_younger(since: Option<&str>) -> String {
-    // A time that does not read tells nothing.
-    since.map_or_else(String::new, |since| {
-        format!(" AND COALESCE(julianday(i.created_at) <= julianday({since}), 1)")
-    })
+/// The condition that nobody else gave up the name of identity `i` at `since` or later. A node renamed to a name that
+/// another one left may be older than what that one left.
+fn not_vacated(since: &str) -> String {
+    format!("(i.vacated_jd IS NULL OR i.vacated_jd < julianday({since}))")
+}
+
+/// The condition that a reference made at `since` means identity `i`, which has the name in it now.
+fn made_since(since: &str) -> String {
+    // A time that does not read tells nothing, which is enough only for a name nobody gave up.
+    format!(
+        "(COALESCE(julianday(i.created_at) <= julianday({since}), 1) AND {})",
+        not_vacated(since)
+    )
 }
 
 /// The condition that identity `i`, which has the name in `reference`, is what it names.
 fn names(reference: &Reference) -> String {
-    let mut shown = vec![reference.since.map_or_else(
-        || "NOT i.reused".to_owned(),
-        // A time that does not read tells nothing.
-        |since| format!("COALESCE(julianday(i.created_at) <= julianday({since}), 1)"),
-    )];
+    let mut shown = vec![
+        reference
+            .since
+            .map_or_else(|| "NOT i.reused".to_owned(), made_since),
+    ];
     shown.extend(reference.proof.map(str::to_owned));
     shown.extend(
         reference.until.map(|until| {
@@ -340,12 +350,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> Result<()> {
             .statement()
             .await?;
     }
-    run(
-        tx,
-        "UPDATE identities SET reused = 1 WHERE EXISTS (SELECT 1 FROM operations o WHERE o.node = identities.name
-             AND o.kind <> 'node.add' AND julianday(o.created_at) < julianday(identities.created_at))",
-    )
-    .await?;
+    mark_reused(tx).await?;
     let mut references = Vec::new();
     for reference in &REFERENCES {
         if has_table(tx, reference.table).await? {
@@ -391,6 +396,42 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> Result<()> {
     move_schedules(tx, Way::ToIds).await?;
     rebuild(tx, Way::ToIds).await?;
     run(tx, "DROP TABLE identities").await
+}
+
+/// Finds the names in `identities` that another node had before. Only the activity log tells of a rename: it moved the
+/// name in the Operations, too. An activity has the time its request began, and the rename came before its end.
+async fn mark_reused(tx: &mut Transaction<'_>) -> Result<()> {
+    let renames = if has_table(tx, "activities").await? {
+        ", renames (old, new, at) AS MATERIALIZED (
+            SELECT lower(a.target_id),
+                   lower(CASE WHEN json_valid(a.properties) THEN json_extract(a.properties, '$.input.name') END),
+                   julianday(a.created_at) + COALESCE(a.duration_ms, 0) / 86400000.0
+            FROM activities a
+            WHERE a.command = 'node:update' AND a.target_type = 'node' AND a.status = 'succeeded'),
+         vacated (name, at) AS MATERIALIZED (
+            SELECT name, at FROM removals
+            UNION ALL SELECT old, at FROM renames WHERE old <> new
+            UNION ALL SELECT new, at FROM renames WHERE old <> new)"
+    } else {
+        ", vacated (name, at) AS (SELECT name, at FROM removals)"
+    };
+    run(
+        tx,
+        format!(
+            "WITH removals (name, at) AS (
+                SELECT lower(o.node), COALESCE(julianday(o.finished_at), julianday(o.created_at)) FROM operations o
+                WHERE o.kind = 'node.remove' AND o.status = 'succeeded'){renames}
+             UPDATE identities SET vacated_jd = (SELECT max(v.at) FROM vacated v WHERE v.name = lower(identities.name))"
+        ),
+    )
+    .await?;
+    run(
+        tx,
+        "UPDATE identities SET reused = 1 WHERE vacated_jd IS NOT NULL
+             OR EXISTS (SELECT 1 FROM operations o WHERE o.node = identities.name
+                 AND o.kind <> 'node.add' AND julianday(o.created_at) < julianday(identities.created_at))",
+    )
+    .await
 }
 
 /// Refuses a live reference that names no node of today.
@@ -449,7 +490,7 @@ async fn move_inputs(tx: &mut Transaction<'_>, way: Way) -> Result<()> {
     let (from, to) = way.columns();
     // Everything the way back meets was written since, or moved by the way there.
     let (made, scope, id) = match way {
-        Way::ToIds => (no_younger(Some("?2")), "scope", "id"),
+        Way::ToIds => (format!(" AND {}", made_since("?2")), "scope", "id"),
         Way::ToNames => (String::new(), "id", "scope"),
     };
     let node =
@@ -523,9 +564,10 @@ async fn move_inputs(tx: &mut Transaction<'_>, way: Way) -> Result<()> {
 async fn move_replicas(tx: &mut Transaction<'_>, way: Way) -> Result<()> {
     let (from, to) = way.columns();
     let made = match way {
-        Way::ToIds => no_younger(Some(
-            "(SELECT o.created_at FROM operations o WHERE o.id = ?2)",
-        )),
+        Way::ToIds => format!(
+            " AND {}",
+            made_since("(SELECT o.created_at FROM operations o WHERE o.id = ?2)")
+        ),
         Way::ToNames => String::new(),
     };
     let node =
@@ -574,19 +616,20 @@ async fn move_replicas(tx: &mut Transaction<'_>, way: Way) -> Result<()> {
     Ok(())
 }
 
-/// Moves the Mac that the tasks of a Project schedule ask for. It is in the encrypted spec, which only a save changes.
+/// Moves the Mac that the tasks of a Project schedule ask for, which is in the encrypted spec. Only its creation dates it:
+/// `updated_at` also moves when the schedule is enabled or disabled, and a rename never reached the spec.
 async fn move_schedules(tx: &mut Transaction<'_>, way: Way) -> Result<()> {
     let (from, to) = way.columns();
     let made = match way {
-        Way::ToIds => {
-            " AND (julianday(i.created_at) <= julianday(?2)
-                OR (julianday(i.created_at) <= julianday(?3) AND NOT i.reused))"
-        }
-        Way::ToNames => "",
+        Way::ToIds => format!(
+            " AND julianday(i.created_at) <= julianday(?2) AND {}",
+            not_vacated("?2")
+        ),
+        Way::ToNames => String::new(),
     };
     for row in rows(
         tx,
-        "SELECT id, spec, created_at, updated_at FROM project_schedules WHERE target_kind = 'task'",
+        "SELECT id, spec, created_at FROM project_schedules WHERE target_kind = 'task'",
     )
     .await?
     {
@@ -597,11 +640,10 @@ async fn move_schedules(tx: &mut Transaction<'_>, way: Way) -> Result<()> {
         };
         let found = tx
             .query(AssertSqlSafe(format!(
-                "SELECT i.{to} FROM identities i WHERE i.{from} = ?1 AND ?2 IS NOT NULL AND ?3 IS NOT NULL{made}"
+                "SELECT i.{to} FROM identities i WHERE i.{from} = ?1 AND ?2 IS NOT NULL{made}"
             )))
             .bind(&*node)
             .bind(row.try_get::<String>(2)?)
-            .bind(row.try_get::<String>(3)?)
             .scalar::<String>()
             .await?;
         match found {

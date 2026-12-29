@@ -238,6 +238,39 @@ mod tests {
         assert_eq!(parse_since("yesterday"), None);
     }
 
+    /// The upgrade to node identities learns from what a rename recorded here that another node may have had the name, and
+    /// then takes no record without a time for the one that has it now.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_recorded_rename_tells_the_upgrade_that_a_name_was_taken_over(app: Application) {
+        let s = state(&app).await;
+        crate::db::access::insert_operator_node("spare", "10.44.0.61", "macos", Utc::now())
+            .await
+            .unwrap();
+        let rename = Some(json!({"name": "mac"}));
+        let (status, body) = call(&s, Method::PATCH, "/api/v1/nodes/spare", rename).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        crate::db::sql(
+            "INSERT INTO metrics_stack (id, node, domain, deployment)
+             SELECT 1, id, 'metrics.orbit', 'fixture' FROM nodes WHERE name = 'mac'",
+        )
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+        orbit_hub_core::testing::before_node_ids().await;
+        let refused = format!("{:?}", crate::app::migrate().await.unwrap_err());
+        assert!(
+            refused.contains("metrics_stack.node names node \"mac\""),
+            "{refused}"
+        );
+        crate::db::sql("DELETE FROM activities")
+            .unwrap()
+            .delete()
+            .await
+            .unwrap();
+        crate::app::migrate().await.unwrap();
+    }
+
     #[laravel::test(app = crate::app::testing)]
     async fn calls_are_recorded_and_listed_newest_first(app: Application) {
         let s = state(&app).await;
