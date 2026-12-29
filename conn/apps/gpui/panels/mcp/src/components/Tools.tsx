@@ -1,167 +1,59 @@
-import { useId, useMemo, useEffect, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 
-import { ResponseView } from "./ResponseView";
-import { fieldsFromSchema, getOwn, prettyJson, type McpField } from "@/schema";
+import { record } from "@/catalog";
+import {
+  argumentsFromFields,
+  fieldsFromSchema,
+  getOwn,
+  prettyJson,
+  schemaNeedsJson,
+} from "@/schema";
 import { selectedToolOf, useMcpPanelStore } from "@/store";
 import type { McpTool } from "@/types";
 
-import { Empty, FieldLabel, FieldsList, Rail, Tabs, Tool } from "./Chrome";
+import { Argument, Arguments, CallForm, FieldsList } from "./Arguments";
+import {
+  Bar,
+  BarButton,
+  BarGroup,
+  BarSpacer,
+  Empty,
+  Notice,
+  Pill,
+  Play,
+  Rail,
+  Tabs,
+  type Tone,
+} from "./Chrome";
 import { Icon } from "./Icon";
-import { JsonCode } from "./JsonCode";
-import { record } from "@/catalog";
+import { JsonCode, TextBox } from "./JsonCode";
+import { ResponseView } from "./ResponseView";
 
-function Notice({ children }: { children: ReactNode }) {
-  return (
-    <p role="alert" className="mcp-notice">
-      {children}
-    </p>
-  );
-}
+const NO_ARGUMENTS = "This tool takes no arguments.";
+const ONLY_JSON = "This tool's arguments can only be edited as JSON.";
 
-function FieldInput({
-  field,
-  value,
-  onChange,
-}: {
-  field: McpField;
-  value: string;
-  onChange: (v: string) => void;
-}) {
-  const descId = useId();
-  const described = field.description ? descId : undefined;
-  let input: ReactNode;
-  switch (field.fieldType) {
-    case "boolean":
-      input = (
-        <input
-          type="checkbox"
-          aria-label={field.name}
-          aria-describedby={described}
-          checked={value === "true"}
-          onChange={(e) => onChange(String(e.target.checked))}
-        />
-      );
-      break;
-    case "enum":
-      input = (
-        <select
-          value={value}
-          aria-label={field.name}
-          aria-describedby={described}
-          onChange={(e) => onChange(e.target.value)}
-        >
-          <option value="">Choose…</option>
-          {field.options.map((option) => (
-            <option key={option} value={option}>
-              {option}
-            </option>
-          ))}
-        </select>
-      );
-      break;
-    case "json":
-      input = (
-        <textarea
-          rows={3}
-          placeholder="{}"
-          spellCheck={false}
-          value={value}
-          aria-label={field.name}
-          aria-describedby={described}
-          onChange={(e) => onChange(e.target.value)}
-        />
-      );
-      break;
-    default:
-      input = (
-        <input
-          inputMode={field.fieldType === "string" ? undefined : "decimal"}
-          spellCheck={false}
-          value={value}
-          aria-label={field.name}
-          aria-describedby={described}
-          aria-required={field.required}
-          onChange={(e) => onChange(e.target.value)}
-        />
-      );
-  }
-  return (
-    <label>
-      <FieldLabel
-        name={field.name}
-        type={field.fieldType}
-        required={field.required}
-        description={field.description}
-        descriptionId={descId}
-      />
-      {input}
-      {field.defaultDropped && (
-        <small className="mcp-field-warning">
-          Its default holds a number this page cannot send exactly, so none is filled in.
-        </small>
-      )}
-    </label>
-  );
-}
-
-function InvokeSection() {
+function Playground({ tool, form }: { tool: McpTool; form: string }) {
   const state = useMcpPanelStore();
-  const tool = selectedToolOf(state);
-  const fields = useMemo(() => fieldsFromSchema(tool?.inputSchema), [tool]);
-  const jsonId = useId();
-
-  if (state.connection.status !== "connected" || !tool) return null;
-  const running = state.invocation.status === "running";
-
+  const fields = useMemo(() => fieldsFromSchema(tool.inputSchema), [tool]);
+  const error = state.argumentError;
+  /** The argument the error is about; else it stands under all of them. */
+  const wrong =
+    error && state.mode === "form"
+      ? fields.find((field) => {
+          const one = argumentsFromFields([field], state.formValues);
+          return !one.ok && one.error === error;
+        })
+      : undefined;
   return (
-    <form
-      className="mcp-call"
-      onSubmit={(e) => {
-        e.preventDefault();
-        void state.invoke();
-      }}
-    >
-      <div className="mcp-call-toolbar">
-        <code>{tool.name}</code>
-        <span className="mcp-call-actions">
-          <Tool
-            className="mcp-editor-mode"
-            icon="code"
-            pressed={state.mode === "json"}
-            label={state.mode === "form" ? "Edit arguments as JSON" : "Edit arguments as a form"}
-            onClick={() => state.setMode(state.mode === "form" ? "json" : "form")}
-          />
-          <button type="submit" className="mcp-action" disabled={running}>
-            <Icon name="play" />
-            {running ? "Calling…" : "Call"}
-          </button>
-        </span>
-      </div>
-      {state.mode === "form" ? (
-        fields.length === 0 ? (
-          <p>This tool takes no arguments.</p>
-        ) : (
-          <div className="mcp-fields-form">
-            {fields.map((field) => (
-              <FieldInput
-                key={field.name}
-                field={field}
-                value={getOwn(state.formValues, field.name) ?? ""}
-                onChange={(value) => state.setFormValue(field.name, value)}
-              />
-            ))}
-          </div>
-        )
-      ) : (
-        <div className="mcp-json-editor">
-          <label htmlFor={jsonId}>Arguments (JSON object)</label>
-          <textarea
-            id={jsonId}
-            rows={8}
-            spellCheck={false}
+    <CallForm id={form} wrong={error} onRun={() => void state.invoke()}>
+      {state.mode === "json" ? (
+        <>
+          <TextBox
+            aria-label="Arguments (JSON object)"
             value={state.jsonText}
             onChange={(e) => state.setJsonText(e.target.value)}
           />
+          {error && <Notice>{error}</Notice>}
           {tool.inputSchema !== undefined && (
             <details className="mcp-input-examples">
               <summary>Input schema</summary>
@@ -170,7 +62,30 @@ function InvokeSection() {
               </pre>
             </details>
           )}
-        </div>
+        </>
+      ) : (
+        <>
+          {fields.length === 0 ? (
+            <p className="mcp-no-arguments">{NO_ARGUMENTS}</p>
+          ) : (
+            <Arguments>
+              {fields.map((field) => (
+                <Argument
+                  key={field.name}
+                  field={field}
+                  value={getOwn(state.formValues, field.name) ?? ""}
+                  error={field === wrong ? error! : undefined}
+                  warning={
+                    field.defaultDropped &&
+                    "Its default holds a number this page cannot send exactly, so none is filled in."
+                  }
+                  onChange={(value) => state.setFormValue(field.name, value)}
+                />
+              ))}
+            </Arguments>
+          )}
+          {error && !wrong && <Notice>{error}</Notice>}
+        </>
       )}
       {state.editorNote && (
         <p role="status" className="mcp-field-warning">
@@ -180,8 +95,7 @@ function InvokeSection() {
       {Object.entries(state.heldDrafts).map(([name, text]) => (
         <div key={name} className="mcp-held">
           <span>
-            Unfinished <code>{name}</code>, kept aside as typed (enter a valid value or discard
-            it):
+            Unfinished <code>{name}</code>, kept aside as typed (enter a valid value or discard it):
           </span>
           <pre>{text}</pre>
           <button type="button" className="mcp-action" onClick={() => state.discardHeld(name)}>
@@ -189,31 +103,44 @@ function InvokeSection() {
           </button>
         </div>
       ))}
-      {state.argumentError && <Notice>{state.argumentError}</Notice>}
-    </form>
+    </CallForm>
   );
 }
 
-function ResultSection() {
+function ToolResult() {
   const invocation = useMcpPanelStore((s) => s.invocation);
-  if (invocation.status === "idle") return <Empty>Call the tool to see its result.</Empty>;
-  if (invocation.status === "running") return <Empty>Running…</Empty>;
-  if (invocation.status === "error") return <Notice>{invocation.error}</Notice>;
+  if (invocation.status === "done")
+    return (
+      <ResponseView
+        value={invocation.raw}
+        rawReply={invocation.rawReply}
+        durationMs={invocation.durationMs}
+      />
+    );
   return (
-    <ResponseView
-      value={invocation.raw}
-      rawReply={invocation.rawReply}
-      durationMs={invocation.durationMs}
-    />
+    <ResponseView failed={invocation.status === "error"}>
+      {invocation.status === "error" ? (
+        <Notice>{invocation.error}</Notice>
+      ) : (
+        <Empty>
+          {invocation.status === "running" ? "Running…" : "Call the tool to see its result."}
+        </Empty>
+      )}
+    </ResponseView>
   );
 }
 
-const HINTS = [
-  ["readOnlyHint", "read-only", "Reads data without making changes."],
-  ["destructiveHint", "destructive", "May remove or overwrite data."],
-  ["idempotentHint", "idempotent", "Repeating the same call has no additional effect."],
-  ["openWorldHint", "open world", "May interact with external systems."],
-] as const;
+const HINTS: readonly [
+  "readOnlyHint" | "destructiveHint" | "idempotentHint" | "openWorldHint",
+  string,
+  string,
+  Tone,
+][] = [
+  ["readOnlyHint", "read-only", "Reads data without making changes.", "success"],
+  ["destructiveHint", "destructive", "May remove or overwrite data.", "warning"],
+  ["idempotentHint", "idempotent", "Repeating the same call has no additional effect.", "neutral"],
+  ["openWorldHint", "open world", "May interact with external systems.", "neutral"],
+];
 
 /** Distinct example values as compact JSON, in schema order. */
 function examplesOf(value: unknown): string[] {
@@ -222,7 +149,15 @@ function examplesOf(value: unknown): string[] {
     : [];
 }
 
-function Overview({ tool }: { tool: McpTool }) {
+function Overview({
+  tool,
+  examplesOpen,
+  setExamplesOpen,
+}: {
+  tool: McpTool;
+  examplesOpen: boolean;
+  setExamplesOpen: (open: boolean) => void;
+}) {
   const hints = tool.annotations ?? {};
   const fields = fieldsFromSchema(tool.inputSchema);
   const schema = record(tool.inputSchema) ? tool.inputSchema : {};
@@ -232,43 +167,43 @@ function Overview({ tool }: { tool: McpTool }) {
     : [];
   const title = tool.title || hints.title;
   return (
-    <div className="mcp-info mcp-scroll">
+    <div className="mcp-overview mcp-scroll">
       <div className="mcp-item-summary">
         <div className="mcp-item-title">
           <strong>{title || tool.name}</strong>
           {title && <code>{tool.name}</code>}
           {HINTS.map(
-            ([hint, label, description]) =>
+            ([hint, label, description, tone]) =>
               hints[hint] === true && (
-                <span className="mcp-hint" data-hint={hint} data-tip={description} key={hint}>
+                <Pill tone={tone} tip={description} key={hint}>
                   {label}
-                </span>
+                </Pill>
               ),
           )}
         </div>
         {tool.description && <p>{tool.description}</p>}
       </div>
-      {!!fields.length && (
+      {fields.length > 0 ? (
         <FieldsList
-          fields={fields.map((f) => {
-            const prop = props[f.name];
-            return {
-              name: f.name,
-              type: f.fieldType,
-              required: f.required,
-              description: f.description,
-              options: f.options,
-              examples: record(prop) ? examplesOf(prop.examples) : [],
-            };
+          fields={fields.map((field) => {
+            const prop = props[field.name];
+            return { ...field, examples: record(prop) ? examplesOf(prop.examples) : [] };
           })}
         />
+      ) : (
+        <p className="mcp-part-none">
+          {schemaNeedsJson(tool.inputSchema) ? ONLY_JSON : NO_ARGUMENTS}
+        </p>
       )}
-      {!!examples.length && (
-        <details className="mcp-input-examples">
-          <summary>Example inputs ({examples.length})</summary>
-          {examples.map((v) => (
-            <pre key={v}>
-              <JsonCode code={v} />
+      {examples.length > 0 && (
+        <details open={examplesOpen} onToggle={(e) => setExamplesOpen(e.currentTarget.open)}>
+          <summary className="mcp-part-name">
+            Example inputs <small>{examples.length}</small>
+            <Icon name="chevron-right" />
+          </summary>
+          {examples.map((example) => (
+            <pre key={example}>
+              <JsonCode code={example} />
             </pre>
           ))}
         </details>
@@ -276,8 +211,12 @@ function Overview({ tool }: { tool: McpTool }) {
     </div>
   );
 }
+
 export function Tools({ play, setPlay }: { play: boolean; setPlay: (v: boolean) => void }) {
   const s = useMcpPanelStore();
+  const form = useId();
+  /** The example inputs are open until they are closed, for every tool. */
+  const [examplesOpen, setExamplesOpen] = useState(true);
   const items = s.tools.status === "ready" ? s.tools.value : [];
   const tool = selectedToolOf(s);
   const first = items[0]?.name;
@@ -301,19 +240,41 @@ export function Tools({ play, setPlay }: { play: boolean; setPlay: (v: boolean) 
       />
       {tool ? (
         <section className="mcp-item">
-          <Tabs
-            label="Item detail"
-            items={[{ id: "Overview" }, { id: "Playground" }]}
-            active={play ? "Playground" : "Overview"}
-            onSelect={(t) => setPlay(t === "Playground")}
-          />
+          <Bar line underLine label="Item toolbar">
+            <Tabs
+              label="Item detail"
+              items={[{ id: "Overview" }, { id: "Playground" }]}
+              active={play ? "Playground" : "Overview"}
+              onSelect={(t) => setPlay(t === "Playground")}
+            />
+            {play && (
+              <>
+                <BarSpacer />
+                <BarGroup>
+                  <BarButton
+                    icon="code"
+                    label={
+                      s.mode === "form" ? "Edit arguments as JSON" : "Edit arguments as a form"
+                    }
+                    aria-pressed={s.mode === "json"}
+                    onClick={() => s.setMode(s.mode === "form" ? "json" : "form")}
+                  />
+                </BarGroup>
+                <Play
+                  form={form}
+                  label="Call tool"
+                  running={s.invocation.status === "running" && "Calling…"}
+                />
+              </>
+            )}
+          </Bar>
           {play ? (
             <>
-              <InvokeSection />
-              <ResultSection key={s.invocation.status === "idle" ? "idle" : s.invocation.id} />
+              <Playground tool={tool} form={form} />
+              <ToolResult key={s.invocation.status === "idle" ? "idle" : s.invocation.id} />
             </>
           ) : (
-            <Overview tool={tool} />
+            <Overview tool={tool} examplesOpen={examplesOpen} setExamplesOpen={setExamplesOpen} />
           )}
         </section>
       ) : (
