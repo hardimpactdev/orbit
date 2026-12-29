@@ -8,7 +8,7 @@ use orbit_hub_core::firewall::exposures::Records;
 use orbit_hub_core::operations::attach;
 use serde_json::{Value, json};
 
-use super::core_node_ids::{KEY, hub, open, start, texts};
+use super::core_node_ids::{KEY, hub, open, start, texts, undo};
 use crate::app;
 
 /// The hour `hour` of the day the fixtures are about.
@@ -341,28 +341,169 @@ fn an_upgrade_after_a_failed_removal_keeps_its_consumers_and_admits_nobody_new()
     );
 }
 
-/// An upgrade that leaves both sides open, with a listener that failed to go and another one active: neither lets anyone in
-/// until a change gives a side one for certain. That counts for this side alone.
+/// An upgrade that leaves both sides open, with a listener that failed to go and another one active. Each side had the first one
+/// for certain, and keeps it while in doubt. The other one lets nobody in until a change gives a side that for certain, and then
+/// this side alone.
 #[test]
-fn an_ambiguous_upgrade_opens_no_listener_until_it_is_settled() {
+fn an_ambiguous_upgrade_keeps_the_last_certain_listener_and_opens_no_other() {
+    let roles = [("a", "failed", 1), ("b", "active", 1)];
+    let upgraded = |attached: Did| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let history = [
+            added("a", 1),
+            added("b", 1),
+            attached,
+            removed("a", 5, "failed"),
+            change("instance.database_add", 7, "failed"),
+        ];
+        before(&path, &roles, &history);
+        start(&path).unwrap();
+        (dir, path)
+    };
+    let (_dir, path) = upgraded(attached(2));
+    let both = "1 web,1 worker";
+    assert_eq!(admitted(&path, None), sets("web worker", "", both));
+    let b = json!({"hosts": [{"name": "reverb.test", "address": "10.44.0.11"}]});
+    let settled = sets("worker", "web", "1 worker");
+    assert_eq!(admitted(&path, Some((1, "web", &b))), settled);
+    // Without a change that surely gave it one there is none to keep.
+    let (_dir, path) = upgraded(change("instance.deploy", 2, "failed"));
+    assert_eq!(admitted(&path, None), sets("", "", both));
+}
+
+/// Writes what an earlier release does: it knows neither the listener columns nor the mark of an Operation. `ids` is whether it
+/// has the identities of the nodes.
+fn earlier(path: &Path, ids: bool, history: &[Did]) {
+    let db = open(path);
+    let node = |name: &str| match ids {
+        true => texts(&db, &format!("SELECT id FROM nodes WHERE name = '{name}'")).remove(0),
+        false => name.to_owned(),
+    };
+    for did in history {
+        let count = texts(&db, "SELECT CAST(COUNT(*) AS TEXT) FROM operations").remove(0);
+        let mut input = did.input.clone();
+        if let Some(from) = input["from"].as_str().map(node) {
+            input["from"] = json!(from);
+        }
+        let row = "INSERT INTO operations (id, node, kind, params, status, result, created_at, finished_at)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+        let ended = at(did.hour).replace(":00:00+", ":30:00+");
+        let values = [
+            &format!("00000000-0000-4000-9000-{count:0>12}"),
+            &node(did.node),
+            did.kind,
+            &input.to_string(),
+            did.status,
+            &did.result.to_string(),
+            &at(did.hour),
+            &ended,
+        ];
+        db.execute(row, values).unwrap();
+    }
+}
+
+/// The development default 2 on `new`, which attaches nothing.
+fn default_on_new(path: &Path) {
+    let row = format!(
+        "INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
+             VALUES (2, 1, 'new', 'default', 'active', '{t}', '{t}')",
+        t = at(0),
+    );
+    open(path).execute(&row, []).unwrap();
+}
+
+/// Attaches Instance 2 as an earlier release records it.
+fn attach_2(path: &Path, hour: u8) -> Did {
+    let row = "INSERT INTO websocket_app_targets (instance_id, websocket_app_id, created_at, updated_at) VALUES (2, 7001, ?1, ?1)";
+    let since = at(hour).replace(":00:00+", ":20:00+");
+    open(path).execute(row, [&since]).unwrap();
+    Did {
+        result: json!({"node": {"environment": {"status": "changed"}, "access": {"changed": true}}}),
+        ..did(
+            "instance.websocket_add",
+            "new",
+            hour,
+            json!({"instance_id": 2, "name": "chat"}),
+            "succeeded",
+        )
+    }
+}
+
+/// A release that does not stay leaves the upgrade in place, and the one before serves on: what that one attaches is found by the
+/// next start, on the only listener it can have given. What was on record stays.
+#[test]
+fn an_attachment_from_after_a_rollback_is_taken_in_by_the_next_upgrade() {
+    for identities_undone in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        before(&path, &[("b", "active", 1)], &[added("b", 1), attached(2)]);
+        default_on_new(&path);
+        start(&path).unwrap();
+        assert_eq!(admitted(&path, None), sets("", "web worker", ""));
+        if identities_undone {
+            undo(&path);
+        }
+        let attached = attach_2(&path, 8);
+        earlier(&path, !identities_undone, &[attached]);
+        start(&path).unwrap();
+        let known = sets("", "new web worker", "");
+        assert_eq!(admitted(&path, None), known, "{identities_undone}");
+        // The next start has nothing left to take in.
+        let marks =
+            "SELECT listeners_kept || ' ' || COUNT(*) FROM operations GROUP BY listeners_kept";
+        assert_eq!(texts(&open(&path), marks), ["2 3"]);
+        start(&path).unwrap();
+        assert_eq!(admitted(&path, None), known);
+    }
+}
+
+/// What an earlier release did while it served can also leave a side open, and it can bring a role to an end or not.
+#[test]
+fn ambiguous_work_from_after_a_rollback_is_unresolved_and_keeps_what_was_certain() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hub.db");
-    let roles = [("a", "failed", 1), ("b", "active", 1)];
-    let history = [
-        added("a", 1),
-        added("b", 1),
-        attached(2),
+    let roles = [("a", "active", 1), ("b", "active", 1)];
+    before(&path, &roles, &[added("a", 1), added("b", 1), attached(2)]);
+    default_on_new(&path);
+    start(&path).unwrap();
+    assert_eq!(admitted(&path, None), sets("web worker", "", ""));
+    undo(&path);
+    // The listener on `a` fails to go, while Instance 2 attaches. Then a change of Instance 1 fails on the way. Another role
+    // comes and fails to go.
+    open(&path)
+        .execute_batch(&format!(
+            "UPDATE node_roles SET status = 'failed' WHERE node = 'a' AND role = 'websocket';
+             DELETE FROM websocket_nodes WHERE node = 'a';
+             INSERT INTO node_roles (node, role, status, created_at) VALUES ('b', 'mail-dev', 'failed', '{}');",
+            at(5),
+        ))
+        .unwrap();
+    let mail = json!({"role": "mail-dev"});
+    let gone = json!({"role": "mail-dev", "previous": "active"});
+    let attached = attach_2(&path, 5);
+    let work = [
         removed("a", 5, "failed"),
+        attached,
+        did("node.role_add", "b", 5, mail, "succeeded"),
+        did("node.role_remove", "b", 6, gone, "failed"),
         change("instance.database_add", 7, "failed"),
     ];
-    before(&path, &roles, &history);
+    earlier(&path, false, &work);
+    // This one was recorded before the rollback, and the earlier release ended it.
+    let begun = "UPDATE operations SET listeners_kept = 1 WHERE kind = 'instance.database_add'";
+    open(&path).execute(begun, []).unwrap();
     start(&path).unwrap();
-    assert_eq!(admitted(&path, None), sets("", "", "1 web,1 worker"));
+    let open_sides = "1 web,1 worker,2 web";
+    assert_eq!(admitted(&path, None), sets("web worker", "", open_sides));
+    let ran = "SELECT n.name || ' ' || s.role FROM node_roles_served s JOIN nodes n ON n.id = s.node WHERE s.role = 'mail-dev'";
+    assert_eq!(texts(&open(&path), ran), ["b mail-dev"]);
+    // A change that this Hub finishes settles it, whatever the history says.
     let b = json!({"hosts": [{"name": "reverb.test", "address": "10.44.0.11"}]});
-    assert_eq!(
-        admitted(&path, Some((1, "web", &b))),
-        sets("", "web", "1 worker")
-    );
+    let settled = sets("web worker", "new", "1 web,1 worker");
+    assert_eq!(admitted(&path, Some((2, "new", &b))), settled);
+    start(&path).unwrap();
+    assert_eq!(admitted(&path, None), settled);
 }
 
 fn sets(a: &str, b: &str, unresolved: &str) -> [String; 3] {

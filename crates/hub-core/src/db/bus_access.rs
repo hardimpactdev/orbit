@@ -247,6 +247,7 @@ mod tests {
         // The later columns of the same table, so that all come back in their order.
         run("ALTER TABLE nodes DROP COLUMN firewall_exposures").await;
         run("ALTER TABLE nodes DROP COLUMN firewall_access").await;
+        run("ALTER TABLE operations DROP COLUMN listeners_kept").await;
         run("DROP TABLE websocket_unresolved_listeners").await;
         run("DROP TABLE websocket_unattached_listeners").await;
         run("ALTER TABLE websocket_app_targets DROP COLUMN worker_listener_node").await;

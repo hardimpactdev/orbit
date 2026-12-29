@@ -1489,3 +1489,28 @@ async fn one_turn_asks_each_extension_once_for_all_nodes(app: Application) {
     refresh(&state).await;
     assert_eq!((asked(), revisions().await), (1, vec![3, 3, 5]));
 }
+
+/// An earlier release that served for a while gave the node another number, without exposures. The node gets them again.
+#[laravel::test(app = app)]
+async fn a_number_from_an_earlier_release_carries_no_exposures(app: Application) {
+    let state = crate::testing::state(&app).await;
+    record_serving().await;
+    connected(&state, "data", 10, Access::Legacy).await;
+    refresh(&state).await;
+    let node = async || db::get_node("data").await.unwrap().unwrap().firewall;
+    let first = node().await;
+    assert!(first.exposures.is_some());
+    let number = "UPDATE nodes SET firewall_revision = firewall_revision + 1 WHERE name = 'data'";
+    sql(number).unwrap().statement().await.unwrap();
+    assert_eq!(node().await.exposures, None);
+    refresh(&state).await;
+    let after = node().await;
+    assert_eq!(after.exposures, first.exposures);
+    assert_eq!(
+        after.wanted.unwrap().revision,
+        first.wanted.unwrap().revision + 2
+    );
+    let agent = state.bus.agent().unwrap();
+    let held = agent.firewall("data", |f| f.held.clone()).unwrap();
+    assert!(!held.source_sets.is_empty());
+}

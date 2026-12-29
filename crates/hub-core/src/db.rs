@@ -34,6 +34,7 @@ pub mod hub_names;
 pub mod hub_rename;
 pub mod idempotency;
 pub mod instances;
+pub(crate) mod kept_access;
 pub(crate) mod listener_history;
 pub mod nats_user;
 pub mod nested_fleets;
@@ -418,7 +419,8 @@ fn numbered(r: &Row) -> Result<firewall::Numbered> {
         access: firewall::access(&r.try_get::<String>(22)?)?,
         exposures: r
             .try_get::<Option<String>>(23)?
-            .map(|digest| digest.parse())
+            // An earlier release gives numbers too, without exposures.
+            .and_then(|of| of.strip_prefix(&format!("{revision} ")).map(str::parse))
             .transpose()
             .map_err(|e: &str| invalid(&e))?,
     })
@@ -1171,14 +1173,15 @@ pub async fn insert_operation(op: &Operation) -> Result<()> {
 }
 
 /// The Operation's record and, for a keyed request, its Idempotency-Key ([`idempotency::admitting`]). `orders_pinned` says
-/// that this Hub saves the transport of each of its orders ([`order_transports`]).
+/// that this Hub saves the transport of each of its orders ([`order_transports`]), and `listeners_kept` that it keeps what its
+/// containers were given ([`kept_access`]).
 /// Returns the SQLite `rowid` assigned to this Operation (its stable Hub acceptance sequence).
 async fn store_operation(op: &Operation) -> Result<i64> {
     let (node, input) = node_ids::store(op).await?;
     let rowid = sql(
         "INSERT INTO operations (id, node, kind, params, status, result, error, created_at, finished_at, error_code,
-                                 orders_pinned)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1)
+                                 orders_pinned, listeners_kept)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11)
          RETURNING rowid",
     )?
     .bind(op.id.to_string())
@@ -1191,6 +1194,7 @@ async fn store_operation(op: &Operation) -> Result<i64> {
     .bind(ts(op.created_at))
     .bind(op.finished_at.map(ts))
     .bind(&op.error_code)
+    .bind(kept_access::RECORDED)
     .insert_returning_id()
     .await?
     .ok_or_else(|| laravel::Error::msg("insert operation returned no rowid"))?;
@@ -1280,7 +1284,8 @@ pub async fn finish_operation(op: &Operation) -> Result<()> {
 
 /// Records an Operation's outcome in the caller's transaction.
 pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
-    let updated = sql("UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5, error_code = ?6
+    let updated = sql("UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5, error_code = ?6,
+                           listeners_kept = ?7
                        WHERE id = ?1 AND status IN ('queued', 'running')")?
         .bind(op.id.to_string())
         .bind(op.status.as_str())
@@ -1288,6 +1293,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         .bind(&op.error)
         .bind(op.finished_at.map(ts))
         .bind(&op.error_code)
+        .bind(kept_access::KEPT)
         .update()
         .await?;
     if updated == 0 {

@@ -272,7 +272,7 @@ pub(super) fn start(path: &Path) -> Result<(), String> {
 }
 
 /// Goes back to the release before, as a deploy that does not stay does.
-fn undo(path: &Path) {
+pub(super) fn undo(path: &Path) {
     laravel::testing::__run(hub(path).scope(async || {
         let connection = laravel::db::default_connection().unwrap();
         connection

@@ -450,7 +450,7 @@ pub async fn number(
         .bind(wanted.digest.to_string())
         .bind(&change)
         .bind(&addresses)
-        .bind(exposures.map(|digest| digest.to_string()))
+        .bind(exposures.map(|digest| format!("{revision} {digest}")))
         .update()
         .await?;
         super::realtime::updated(super::realtime::Record::Node(node)).await
