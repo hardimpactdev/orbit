@@ -123,8 +123,9 @@ function audit(view, tones) {
     if (!walker.currentNode.data.trim() || seen.has(element) || !visible(element)) continue;
     seen.add(element);
     const text = textOf(getComputedStyle(element));
-    // A count beside a bar button's word, such as a tab's, is small print of its own.
-    if (!allowed.test(text) && !(element.matches(".panel-bar-button small") && text === "11/20 500")) fail("text", text, element);
+    // A count beside a bar button's word, such as a tab's, is small print of its own. A task's title on the board is
+    // as large as the words in the search over it, over two lines.
+    if (!allowed.test(text) && !(element.matches(".panel-bar-button small") && text === "11/20 500") && !(element.matches(".board-card-title") && text === "13/19 400")) fail("text", text, element);
   }
 
   // Controls: a bar's button or tab, a Button, an Icon button, an Inline icon button, a field; or a menu item, a row
@@ -482,6 +483,9 @@ function audit(view, tones) {
       const line = card ? card.querySelector(".mark").getBoundingClientRect().left : lanes[i].left + 12;
       if (i === 0 && Math.abs(line - magnifier.left - magnifier.width / 8) > 0.5) fail("board", `the first column starts ${round(line - magnifier.left - magnifier.width / 8)}px from the search's icon`, lane);
       const over = i === 0 || all ? cells.filter((_, at) => at % inRow === i).flatMap((cell) => [cell.querySelector(".board-metric-label"), cell.querySelector("strong")]) : [];
+      const size = getComputedStyle(root.querySelector(".task-board .panel-bar-field input")).fontSize;
+      for (const name of [lane.querySelector("header"), ...lane.querySelectorAll(".board-card-title"), ...(i === 0 ? root.querySelectorAll(".board-metric-label") : [])])
+        if (getComputedStyle(name).fontSize !== size) fail("board", `a name of ${getComputedStyle(name).fontSize}, not ${size} as the search`, name);
       const own = [lane.querySelector("header").firstChild, ...[...lane.querySelectorAll(".board-card-title, .board-card-meta")].map((words) => words.firstChild)];
       for (const words of [...own, ...over.map((element) => element.firstChild)])
         if (words && visible(words.parentElement) && Math.abs(start(words) - line) > 0.5) fail("board", `starts ${round(start(words) - line)}px from its column's line`, words.parentElement);

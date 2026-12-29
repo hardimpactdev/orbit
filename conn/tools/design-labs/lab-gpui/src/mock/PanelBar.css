@@ -104,7 +104,7 @@
   outline: 0;
   background: none;
   color: var(--ink);
-  font-size: 13px;
+  font-size: var(--field-text);
   font-weight: 400;
   line-height: 20px;
   text-overflow: ellipsis;

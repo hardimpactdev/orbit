@@ -76,6 +76,7 @@ textarea:focus-visible {
   --field-pad: 10px;
   --field-icon: 15px;
   --field-gap: 6px;
+  --field-text: 13px;
   /* A row with a 16px mark under a search: the mark has its centre under that of the search's icon, and the
      words start under the search's. From the row's shape, which is as wide as the containers. */
   --row-mark: 16px;
@@ -2399,6 +2400,7 @@ dt {
      which stands 3px further into its line. */
   margin-block-end: 6px;
   color: var(--muted);
+  font-size: var(--field-text);
   /* Its title starts and its count ends where the cards' words do. */
   padding: 0 var(--card-pad) 0 calc(var(--card-pad) - var(--letter-start));
 }
@@ -2430,6 +2432,11 @@ dt {
 .board-card-title,
 .board-card-meta {
   margin-inline-start: calc(-1 * var(--letter-start));
+}
+/* The names on the board are as large as the words in its search: an insight's, a lane's and a task's. */
+.board-card-title {
+  font-size: var(--field-text);
+  line-height: round(calc(1em * 20 / 14), 1px);
 }
 /* The card is a click target; its open button carries the keyboard focus and the card's name. */
 .board-card {
