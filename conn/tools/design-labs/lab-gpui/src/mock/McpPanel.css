@@ -133,7 +133,7 @@
   align-content: start;
   gap: var(--panel-list-row-gap);
   min-height: 0;
-  padding: calc(var(--list-space) - var(--control-inset)) var(--control-inset) var(--control-inset);
+  padding: calc(var(--side-list-space) - var(--control-inset)) var(--control-inset) var(--control-inset);
   overflow: auto;
 }
 .mcp-items-list > div {
@@ -192,7 +192,7 @@
 }
 .mcp-item > .mcp-info {
   /* Its first line is level with the name in the first row beside it. */
-  padding-top: calc(var(--list-space) - var(--control-inset) + 5px);
+  padding-top: calc(var(--side-list-space) - var(--control-inset) + 5px);
   display: flex;
   flex: 1;
   flex-direction: column;

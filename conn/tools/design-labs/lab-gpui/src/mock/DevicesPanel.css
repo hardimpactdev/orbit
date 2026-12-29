@@ -1836,7 +1836,7 @@
 .devices-panel .panel-bar .panel-bar-box > :is(.dev-bar-title, .panel-bar-button):first-child {
   padding-left: calc(var(--dev-gutter) - var(--control-inset));
 }
-/* The page starts as far under the bar as a list does. */
+/* The page starts as far under the bar as a thread does. */
 .devices-panel .panel-bar + .dev-scroll {
   padding-top: calc(var(--list-space) - var(--control-inset));
 }

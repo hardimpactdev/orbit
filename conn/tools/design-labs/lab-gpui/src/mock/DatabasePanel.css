@@ -120,11 +120,13 @@
 }
 .lab-db-table-list {
   display: grid;
+  /* Rows keep their height and scroll. */
+  grid-auto-rows: max-content;
   align-content: start;
   gap: var(--panel-list-row-gap);
   overflow: auto;
-  /* 16px under the search, rows as far from the edges as it is. */
-  padding: calc(var(--list-space) - var(--control-inset)) var(--control-inset) var(--control-inset);
+  /* Rows are as far from the edges as the search is. */
+  padding: calc(var(--side-list-space) - var(--control-inset)) var(--control-inset) var(--control-inset);
 }
 .lab-db-table-list button {
   display: block;

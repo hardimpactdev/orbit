@@ -75,9 +75,12 @@ textarea:focus-visible {
   --control-inner-corner: calc(var(--control-corner) - 2px);
   /* Rows, tabs and single buttons. */
   --bar-radius: 8px;
-  /* From the containers to the first row's shape, and from a row's shape to the line between two groups.
-     A list under a bar has it as its own space, less the bar's inset, so rows scroll up to the bar. */
+  /* The thread list: from the containers to the first row's shape, and from a row's shape to the line
+     between two groups. A page under a bar starts as far below it. A list under a bar has it as its own
+     space, less the bar's inset, so rows scroll up to the bar. */
   --list-space: 16px;
+  /* The same in a panel's side list, which has no such line. */
+  --side-list-space: 8px;
   /* The top bar of every page in Mission Control, Tasks and Pull requests, its line included. */
   --page-bar-height: 49px;
   /* The right panel's buttons in the window's top bar, from the card's outer edge. */

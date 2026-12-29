@@ -100,8 +100,7 @@
 .diff-files {
   flex: none;
   box-sizing: border-box;
-  /* As far below the bar's line as a thread is below the list's divider. */
-  padding: var(--list-space) var(--control-inset) var(--control-inset);
+  padding: var(--side-list-space) var(--control-inset) var(--control-inset);
   overflow-y: auto;
   scrollbar-width: none;
 }

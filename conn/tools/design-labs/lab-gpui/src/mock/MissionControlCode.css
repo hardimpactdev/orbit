@@ -6,7 +6,7 @@
 }
 .mc-code nav .mc-rows {
   margin: 0;
-  padding: var(--list-space) calc(var(--page-pad) - 8px) var(--control-inset);
+  padding: var(--side-list-space) calc(var(--page-pad) - 8px) var(--control-inset);
 }
 .mc-code nav .mc-rows > li::before {
   display: none;

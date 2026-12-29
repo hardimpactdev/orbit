@@ -212,8 +212,7 @@
 .pr-detail-files {
   flex: 0 0 min(36%, 224px);
   min-width: 0;
-  /* As far below the bar's line as in the Diff panel. */
-  padding: var(--list-space) var(--control-inset) var(--control-inset);
+  padding: var(--side-list-space) var(--control-inset) var(--control-inset);
   border-right: 1px solid var(--list-line);
 }
 .pr-detail-files button {

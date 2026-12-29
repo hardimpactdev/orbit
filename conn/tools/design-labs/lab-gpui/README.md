@@ -73,12 +73,12 @@ The light values of lines, hover and selected are set so that they stand out abo
 
 ### Panel bars
 
-Every panel's controls stand in the same bar (`PanelBar`): 28px containers with 10px corners, 4px from the card's edges and from each other, so their corners run parallel to the card's 14px. What reacts inside a container is 24px with 8px corners. The values are at the top of `desktop.css` (`--control-inset`, `--bar-control`, `--control-corner`, `--bar-radius`, `--list-space`).
+Every panel's controls stand in the same bar (`PanelBar`): 28px containers with 10px corners, 4px from the card's edges and from each other, so their corners run parallel to the card's 14px. What reacts inside a container is 24px with 8px corners. The values are at the top of `desktop.css` (`--control-inset`, `--bar-control`, `--control-corner`, `--bar-radius`, `--list-space`, `--side-list-space`).
 
 - **In a container:** a group of icon buttons, a selector, a search, an address, a path. **Loose on the bar,** 28px high: tabs, and the main action as its own filled button. Titles, breadcrumbs, counts and states are plain text.
 - **Line:** none where a bar and its content are one part (thread list, file tree, opened file, Browser). A panel of several parts has 1px `--list-line` lines between them (`<PanelBar line>`), each running through to an edge or another line.
 - **Actions on content** float over its top right (`PanelBarFloat`), 8px from its edges, or 4px where there is no bar above them (Terminal), opaque, and stay while it scrolls. Text goes around them or starts below them.
-- **Side lists:** a search in a bar of its own, then the rows: 8px corners, 4px from the edges, the first 16px under the search, or under the bar's line. A chosen row has the selected fill, a hovered one the hover fill, in every list.
+- **Side lists:** a search in a bar of its own, then the rows: 8px corners, 4px from the edges, the first 8px under the search, or under the bar's line (`--side-list-space`). In the thread list it is 16px, as around its divider, and pages under a bar start there too (`--list-space`). A chosen row has the selected fill, a hovered one the hover fill, in every list.
 - **Page bars:** in Mission Control, Tasks and Pull requests the top bar is 49px (`--page-bar-height`) on every page, so its line stays in place from one page to the next. The board's search and filter are centred under the window's Maximize and Close panel, 11px from the edge.
 
 | Panel | Bar, from left to right |

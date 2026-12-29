@@ -68,7 +68,7 @@
 .la-editor-body {
   min-height: 0;
   overflow-y: auto;
-  /* As far under its bar as a list is. */
+  /* As far under its bar as a page is. */
   padding-top: calc(var(--list-space) - var(--control-inset));
   padding-bottom: 8px;
 }
@@ -189,7 +189,7 @@
   min-height: 0;
   overflow: auto;
 }
-/* The response's headers are a list, and start under their bar as the request's do. */
+/* The response's headers start as far under their bar as the request's do. */
 .la-response-body:has(> .la-header-row) {
   padding-top: calc(var(--list-space) - var(--control-inset));
 }

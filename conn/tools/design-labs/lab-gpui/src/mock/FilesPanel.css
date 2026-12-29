@@ -64,9 +64,9 @@
   width: 16px;
   height: 16px;
 }
-/* The tree and its bar are one surface, spaced as the thread list. */
+/* The tree and its bar are one surface. */
 .panel-bar + .lf-tree {
-  padding-top: calc(var(--list-space) - var(--control-inset));
+  padding-top: calc(var(--side-list-space) - var(--control-inset));
 }
 .lab-files [data-spinning] > .icon {
   animation: lf-spin 1s linear infinite;
