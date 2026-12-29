@@ -491,9 +491,11 @@ dt {
   display: flex;
   flex-direction: column;
   gap: var(--timeline-block-gap);
-  width: calc(100% - 96px);
-  max-width: 736px;
-  margin: auto;
+  /* Its text starts where the composer's does. Measured from the card, not the scroller, so a
+     scrollbar does not move it off the composer. */
+  --column: calc(min(var(--thread-column), 100cqw - 2 * var(--composer-edge)) - 2 * var(--composer-text));
+  width: var(--column);
+  margin: auto 0 auto calc((100cqw - var(--column)) / 2);
   padding: var(--timeline-start-gap) 0;
   padding-block-end: calc(var(--timeline-end-gap) + var(--chat-dock-height, 0px));
   font-size: 14px;
@@ -591,7 +593,7 @@ dt {
   flex-wrap: wrap;
   gap: 6px;
   min-width: 0;
-  padding: 0 6px 14px;
+  padding: 0 calc(var(--composer-text) - 6px) 14px;
 }
 .staged-images .attachment-cell {
   flex: none;
@@ -687,14 +689,13 @@ dt {
   margin-left: 6px;
 }
 .composer-wrap {
-  width: calc(100% - 96px);
-  max-width: 736px;
+  width: min(var(--thread-column), 100cqw - 2 * var(--composer-edge));
   margin: auto auto 0;
-  padding: 0 0 16px;
+  padding: 0 0 var(--composer-edge);
 }
 .composer {
   position: relative;
-  padding: 14px 8px 8px;
+  padding: 10px 5px 5px;
   border-radius: var(--composer-radius);
   border: 1px solid var(--line);
   background: var(--raised);
@@ -709,8 +710,9 @@ dt {
   width: 100%;
   resize: none;
   height: 44px;
-  margin-bottom: 6px;
-  padding: 0 8px;
+  margin-bottom: 4px;
+  /* Its line and the box's padding are the other 6px. */
+  padding: 0 calc(var(--composer-text) - 6px);
   outline: 0;
   font-size: 14px;
   line-height: 22px;
@@ -721,6 +723,11 @@ dt {
   align-items: center;
   gap: 6px;
 }
+/* The attach glyph stands where the text above it starts. */
+.composer-tools {
+  gap: 4px;
+  padding-left: 4px;
+}
 .composer-attach {
   display: inline-flex;
   align-items: center;
@@ -728,6 +735,13 @@ dt {
   width: 28px;
   height: 28px;
   margin-right: auto;
+}
+.composer :is(.composer-attach, .composer-mic, .model-button) {
+  border-radius: var(--control-inner-corner);
+  cursor: pointer;
+}
+.composer :is(.composer-attach, .composer-mic, .model-button):hover {
+  background: var(--hover);
 }
 .model-button {
   padding: 4px 6px;
@@ -1362,9 +1376,9 @@ dt {
 }
 /* GPUI `render_send_button`: the primary role (`messageAction`) and its foreground. */
 .composer .tool[data-send] {
-  width: 32px;
-  height: 32px;
-  border-radius: 50%;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--control-inner-corner);
   background: var(--native-messageAction);
   color: var(--native-messageActionForeground);
 }
@@ -1378,9 +1392,9 @@ dt {
 }
 /* While a turn runs and the prompt is empty: Stop (`render_stop_button`), 90% destructive. */
 .composer .tool[data-stop] {
-  width: 32px;
-  height: 32px;
-  border-radius: 50%;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--control-inner-corner);
   background: color-mix(in srgb, var(--native-error) 90%, transparent);
   color: var(--native-errorForeground);
 }
@@ -1623,17 +1637,10 @@ dt {
   position: relative;
   container: thread / inline-size;
 }
-/* A thread squeezed toward `--thread-min` beside a wide right panel: narrower gutters, the
+/* A thread squeezed toward `--thread-min` beside a wide right panel: the
    header drops the project crumb so the title truncates, and the composer drops the effort label
    so its model picker and send button stay inside the box. */
 @container thread (max-width: 360px) {
-  .messages,
-  .messages.messages-layout-shift,
-  .composer-wrap,
-  .composer-context,
-  .draft-heading {
-    width: calc(100% - 32px);
-  }
   .conversation > header > .icon[data-glyph="folder"],
   .conversation > header > .project-name,
   .conversation > header > .project-name + .slash {
@@ -2008,9 +2015,8 @@ dt {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: 0 auto 8px;
-  width: calc(100% - 96px);
-  max-width: 736px;
+  margin: 0 auto var(--composer-edge);
+  width: calc(min(var(--thread-column), 100cqw - 2 * var(--composer-edge)) - 2 * var(--composer-text));
   color: var(--muted);
 }
 .mark-wrap .icon {
@@ -2585,8 +2591,7 @@ dt {
   padding-bottom: 0;
 }
 .draft-heading {
-  width: calc(100% - 96px);
-  max-width: 736px;
+  width: min(var(--thread-column), 100cqw - 2 * var(--composer-edge));
   margin: 0 auto;
   padding-bottom: 16px;
   text-align: center;
@@ -2627,8 +2632,14 @@ dt {
 /* The `/goal` strip above the composer (GPUI `chat/goal_banner.rs`). The status colours are
    conn-theme's non-themed `info` (Tailwind blue-500) and `success` (emerald-500). */
 .desktop {
-  /* The composer's corner; the goal strip above it shares it. */
-  --composer-radius: 16px;
+  /* The composer's corner is a control's; what is attached to it shares it. */
+  --composer-radius: var(--control-corner);
+  /* The thread's column: the composer's box at its widest, and how far in from its edge text starts, in
+     the composer and in the messages. The box keeps `--control-inset` from the card's edges, of which
+     `--composer-edge` is inside the card's own line. */
+  --thread-column: 736px;
+  --composer-text: 16px;
+  --composer-edge: calc(var(--control-inset) - var(--card-edge));
   --status-info: oklch(0.623 0.214 259.815);
   --status-success: oklch(0.696 0.17 162.48);
   /* Goal: Tailwind pink-400 (2026-12-06). No conn-theme token yet. */
@@ -2799,19 +2810,19 @@ dt {
   padding: 15px 0 0;
   border: 1px solid var(--line);
   border-top: 0;
-  border-radius: 0 0 16px 16px;
+  border-radius: 0 0 var(--composer-radius) var(--composer-radius);
 }
 .goal-strip .queue-rows {
   max-height: none;
 }
 .goal-strip .queue-band:last-child > .queue-row {
-  border-radius: 0 0 15px 15px;
+  border-radius: 0 0 calc(var(--composer-radius) - 1px) calc(var(--composer-radius) - 1px);
 }
 .goal-strip .queue-band:first-child > .queue-row {
   border-radius: 0;
 }
 .goal-strip .queue-band:only-child > .queue-row {
-  border-radius: 0 0 15px 15px;
+  border-radius: 0 0 calc(var(--composer-radius) - 1px) calc(var(--composer-radius) - 1px);
 }
 .goal-row {
   height: 34px;
