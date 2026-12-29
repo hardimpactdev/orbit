@@ -458,15 +458,6 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-:is(.mcp-output, .mcp-input-examples) .hljs-attr {
-  color: light-dark(#395c95, #81a9dc);
-}
-:is(.mcp-output, .mcp-input-examples) .hljs-string {
-  color: light-dark(#427329, #98c379);
-}
-:is(.mcp-output, .mcp-input-examples) :is(.hljs-number, .hljs-literal) {
-  color: light-dark(#995620, #dca778);
-}
 .mcp-message-role {
   display: inline-block;
   margin-bottom: 6px;

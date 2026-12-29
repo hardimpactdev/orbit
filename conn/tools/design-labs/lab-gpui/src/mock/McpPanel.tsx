@@ -58,6 +58,7 @@ import {
   type Pair,
   type Transport,
 } from "./mcpFixture";
+import "./DataSyntax.css";
 import "./McpPanel.css";
 
 type Section = Catalog | "Log" | "Server";
@@ -332,7 +333,7 @@ function Result({ result, failed }: { result: Exchange; failed: boolean }) {
       </PanelBar>
       <div {...panelBarView(tools, "mcp-result")}>
       <PanelBarFloat label="Response content toolbar">{tools}</PanelBarFloat>
-      <div className="mcp-output panel-bar-flow panel-bar-scroller">
+      <div className="mcp-output data-syntax panel-bar-flow panel-bar-scroller">
         {!showJson && resource && (
           <p>
             {resource.uri} · {resource.mimeType}

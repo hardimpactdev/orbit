@@ -1,6 +1,7 @@
 // The API add-on (`apps/gpui/panels/api`): its request bar, editor and response, over the toolbar
 // Conn docks under it. Sends are answered by `apiFixture.ts`.
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import HighlightedCode from "../../../lab-ios/src/components/HighlightedCode";
 import { Icon } from "./Icon";
 import { LabProjectContext } from "./LabProjectContext";
 import { useLabChoice, writeChoice, type LabChoice } from "./labState";
@@ -11,11 +12,13 @@ import {
   PanelBarButton,
   PanelBarField,
   PanelBarDivider,
+  PanelBarFloat,
   PanelBarGroup,
   PanelBarPlay,
   PanelBarSpacer,
   PanelBarTabs,
   PanelBarText,
+  panelBarView,
 } from "./PanelBar";
 import {
   API_METHODS,
@@ -35,6 +38,7 @@ import {
 } from "./apiFixture";
 import type { Request } from "./browserFixture";
 import { initialProcesses, WebToolbar, type PanelId } from "./WebToolbar";
+import "./DataSyntax.css";
 import "./ApiPanel.css";
 
 type EditorTab = "headers" | "body" | "params" | "auth";
@@ -265,6 +269,15 @@ function formatResponseBody(response: ApiResponse): string {
   }
 }
 
+/** What the shared highlighter colours the body as. Other types stay plain, and so does a body that would take
+ *  it long: a quarter of a megabyte is about 12,000 lines. */
+function bodyLanguage(response: ApiResponse): string {
+  if (response.bodyEncoding === "base64" || response.body.length > 250_000) return "";
+  const type = response.headers.find((header) => header.name.toLowerCase() === "content-type")?.value ?? "";
+  if (/html|xml/.test(type)) return "xml";
+  return type.includes("json") || /^\s*[[{]/.test(response.body) ? "json" : "";
+}
+
 const statusTone = (status: number) =>
   status >= 500 ? "error" : status >= 400 ? "warning" : status >= 300 ? "info" : "success";
 
@@ -272,13 +285,37 @@ function ResponseView({ response, sending }: { response: ApiResponse | null; sen
   const [tab, setTab] = useState<"body" | "headers">("body");
   const [raw, setRaw] = useState(false);
   const [copied, setCopied] = useState(false);
+  const formatted = useMemo(() => (response ? formatResponseBody(response) : ""), [response]);
+  const tabs = (
+    <PanelBarTabs
+      underline
+      label="Response sections"
+      tabs={[
+        response && !response.error
+          ? {
+              id: "Response",
+              count: response.status,
+              tone: statusTone(response.status),
+              label: `Response, status ${response.status}`,
+            }
+          : { id: "Response" },
+        { id: "Headers", count: response?.headers.length || undefined },
+      ]}
+      active={tab === "body" ? "Response" : "Headers"}
+      onPick={(name) => setTab(name === "Response" ? "body" : "headers")}
+    />
+  );
   if (!response)
     return (
-      <div className="la-empty" role="status">
-        {sending ? "Sending…" : "Send the request to see the response."}
+      <div className="la-response">
+        <PanelBar line label="Response sections">
+          {tabs}
+        </PanelBar>
+        <div className="la-empty" role="status">
+          {sending ? "Sending…" : "Send the request to see the response."}
+        </div>
       </div>
     );
-  const formatted = formatResponseBody(response);
   const empty = formatted === "" && !response.error;
   const hasRaw = response.bodyEncoding === "text" && !empty && formatted !== response.body;
   const shown = raw && hasRaw ? response.body : formatted;
@@ -286,46 +323,40 @@ function ResponseView({ response, sending }: { response: ApiResponse | null; sen
     ...(response.error ? [response.error] : []),
     ...(response.truncated ? ["The body is larger than 20 MB; the panel shows the first 20 MB."] : []),
   ];
+  const tools =
+    tab === "body" && !empty && formatted
+      ? [
+          hasRaw && (
+            <PanelBarButton
+              key="raw"
+              icon="code"
+              label={raw ? "Show formatted" : "Show raw"}
+              aria-pressed={raw}
+              onClick={() => setRaw(!raw)}
+            />
+          ),
+          <PanelBarButton
+            key="copy"
+            icon={copied ? "check" : "copy"}
+            label={copied ? "Copied" : "Copy response"}
+            onClick={() => {
+              void navigator.clipboard?.writeText(shown).then(() => {
+                setCopied(true);
+                window.setTimeout(() => setCopied(false), 1400);
+              });
+            }}
+          />,
+        ].filter(Boolean)
+      : [];
   return (
-    <div className="la-response" data-tab={tab}>
+    <div className="la-response">
       <PanelBar line label="Response sections">
-        <PanelBarTabs
-          underline
-          label="Response sections"
-          tabs={[{ id: "Response" }, { id: "Headers", count: response.headers.length || undefined }]}
-          active={tab === "body" ? "Response" : "Headers"}
-          onPick={(name) => setTab(name === "Response" ? "body" : "headers")}
-        />
+        {tabs}
         {response.error ? null : (
           <PanelBarText className="la-meta">
-            <span className="la-badge" data-tone={statusTone(response.status)}>
-              {response.status}
-            </span>
-            <span data-about="body">{formatMs(response.durationMs)}</span>
-            <span data-about="body">{formatBytes(response.size)}</span>
+            <span>{formatMs(response.durationMs)}</span>
+            <span>{formatBytes(response.size)}</span>
           </PanelBarText>
-        )}
-        {!empty && formatted && (
-          <PanelBarGroup role="group" aria-label="Response body" data-about="body">
-            {hasRaw && (
-              <PanelBarButton
-                icon="code"
-                label={raw ? "Show formatted" : "Show raw"}
-                aria-pressed={raw}
-                onClick={() => setRaw(!raw)}
-              />
-            )}
-            <PanelBarButton
-              icon={copied ? "check" : "copy"}
-              label={copied ? "Copied" : "Copy response"}
-              onClick={() => {
-                void navigator.clipboard?.writeText(shown).then(() => {
-                  setCopied(true);
-                  window.setTimeout(() => setCopied(false), 1400);
-                });
-              }}
-            />
-          </PanelBarGroup>
         )}
       </PanelBar>
       <div className="la-response-content">
@@ -335,21 +366,26 @@ function ResponseView({ response, sending }: { response: ApiResponse | null; sen
             <span>{notice}</span>
           </div>
         ))}
-        <div className="la-response-body panel-bar-scroller">
-          {tab === "headers" ? (
-            response.headers.map((header, index) => (
-              <div key={`${header.name}-${index}`} className="la-header-row">
-                <span>{header.name}</span>
-                <span>{header.value}</span>
-              </div>
-            ))
-          ) : empty ? (
-            <p className="la-note">
-              {response.status} {response.statusText}: the response has no body.
-            </p>
-          ) : (
-            <pre>{shown}</pre>
-          )}
+        <div {...panelBarView(tools, "la-response-view")}>
+          {tools.length > 0 && <PanelBarFloat label="Response actions">{tools}</PanelBarFloat>}
+          <div className="la-response-body panel-bar-scroller">
+            {tab === "headers" ? (
+              response.headers.map((header, index) => (
+                <div key={`${header.name}-${index}`} className="la-header-row">
+                  <span>{header.name}</span>
+                  <span>{header.value}</span>
+                </div>
+              ))
+            ) : empty ? (
+              <p className="la-note">
+                {response.status} {response.statusText}: the response has no body.
+              </p>
+            ) : (
+              <pre className="data-syntax">
+                <HighlightedCode code={shown} language={bodyLanguage(response)} />
+              </pre>
+            )}
+          </div>
         </div>
       </div>
     </div>

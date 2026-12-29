@@ -1,0 +1,13 @@
+/* The colours of JSON, HTML and XML from `HighlightedCode`: MCP's results and examples, API's responses. */
+.data-syntax :is(.hljs-attr, .hljs-name) {
+  color: light-dark(#395c95, #81a9dc);
+}
+.data-syntax .hljs-string {
+  color: light-dark(#427329, #98c379);
+}
+.data-syntax :is(.hljs-number, .hljs-literal) {
+  color: light-dark(#995620, #dca778);
+}
+.data-syntax :is(.hljs-comment, .hljs-meta) {
+  color: var(--muted);
+}

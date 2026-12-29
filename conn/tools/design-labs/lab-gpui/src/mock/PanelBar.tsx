@@ -71,8 +71,9 @@ export function PanelBarTabs<T extends string>({
 }: {
   label: string;
   underline?: boolean;
-  /** `name` is what a tab shows where that is not its `id`. */
-  tabs: readonly { id: T; name?: string; count?: number | string | undefined }[];
+  /** `name` is what a tab shows where that is not its `id`, `tone` marks its count for a colour, and `label`
+   *  says both in full where the count alone does not. */
+  tabs: readonly { id: T; name?: string; count?: number | string | undefined; tone?: string | undefined; label?: string | undefined }[];
   active: T;
   onPick: (tab: T) => void;
 }) {
@@ -100,18 +101,18 @@ export function PanelBarTabs<T extends string>({
         event.currentTarget.querySelectorAll("button")[next]?.focus();
       }}
     >
-      {tabs.map(({ id, name = id, count }) => (
+      {tabs.map(({ id, name = id, count, tone, label = count === undefined ? name : `${name} ${count}` }) => (
         <PanelBarButton
           key={id}
           role="tab"
-          label={count === undefined ? name : `${name} ${count}`}
+          label={label}
           aria-selected={id === active}
           aria-pressed={id === active}
           tabIndex={id === active ? 0 : -1}
           onClick={() => onPick(id)}
         >
           {name}
-          {count !== undefined && <small>{count}</small>}
+          {count !== undefined && <small data-tone={tone}>{count}</small>}
         </PanelBarButton>
       ))}
     </span>

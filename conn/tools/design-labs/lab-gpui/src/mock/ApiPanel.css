@@ -107,7 +107,8 @@
   flex: 1;
   min-height: 0;
 }
-.la-response-content {
+.la-response-content,
+.la-response-view {
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -168,31 +169,29 @@
   color: var(--la-warning);
 }
 /* Badges */
-.la-badge {
+/* The status in its tab: a badge in the place of a count, in its colour also while the other tab is open. */
+.la-response .panel-bar-tabs small[data-tone] {
   display: inline-flex;
-  align-items: center;
   flex: none;
+  align-items: center;
   height: 18px;
   padding-inline: 6px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--la-badge-color) 14%, transparent);
-  color: var(--la-badge-color);
-  font-family: var(--la-mono);
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 18px;
+  background: color-mix(in srgb, var(--la-status) 14%, transparent);
+  color: var(--la-status);
+  font: 600 11px/18px var(--la-mono);
 }
-.la-badge[data-tone="success"] {
-  --la-badge-color: var(--la-success);
+.la-response small[data-tone="success"] {
+  --la-status: var(--la-success);
 }
-.la-badge[data-tone="info"] {
-  --la-badge-color: var(--la-info);
+.la-response small[data-tone="info"] {
+  --la-status: var(--la-info);
 }
-.la-badge[data-tone="warning"] {
-  --la-badge-color: var(--la-warning);
+.la-response small[data-tone="warning"] {
+  --la-status: var(--la-warning);
 }
-.la-badge[data-tone="error"] {
-  --la-badge-color: var(--la-error);
+.la-response small[data-tone="error"] {
+  --la-status: var(--la-error);
 }
 
 .la-notice .icon {
@@ -237,16 +236,9 @@
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  min-width: 48px;
+  min-width: 0;
   height: 20px;
-  padding-right: 4px;
+  /* As far from the edge as what is in a container under it. */
+  padding-right: var(--field-pad);
   font-variant-numeric: tabular-nums;
-}
-/* As high as the text beside it, so it stays centred without any. */
-.la-meta > .la-badge {
-  margin-block: 1px;
-}
-/* The headers' tab has nothing to do with the body. Its places stay, so nothing moves. */
-.la-response[data-tab="headers"] [data-about="body"] {
-  visibility: hidden;
 }
