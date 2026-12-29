@@ -721,3 +721,49 @@ async fn a_node_with_a_name_on_nats_moves_artifacts_as_its_identity_on_the_bus(
         );
     }
 }
+
+/// A create that an earlier Hub began has its seed archive under the node's name, and this Hub hands it over again under the identity.
+/// Once the node has it, neither is left, and nobody gets a ticket for it, before the node gives its name up and after.
+#[laravel::test(app = crate::testing::testing)]
+async fn a_discarded_seed_is_gone_from_the_name_and_the_identity(app: laravel::Application) {
+    use crate::objects::{discard_seed, hand_over_seed};
+
+    const SEED: &str = "seed-0001";
+    let state = (*crate::testing::state(&app).await).clone();
+    node("a", "10.44.0.2", None).await;
+    db::node_wire::test_legacy("a", None).await;
+    let id = db::node_ids::require("a").await.unwrap().to_string();
+    test_ready(&state, &["a"]).await;
+    let store = &state.artifacts;
+    let data = &mut &b"seed"[..];
+    let put = store.put(Place::SeedArchives, SEED, Kind::SeedArchive, data, 9);
+    put.await.unwrap();
+    store.link_seed("a", SEED).unwrap();
+    know_names(&state).await.unwrap();
+    let carried = hand_over_seed(&state, "a", SEED).await;
+    assert_eq!(carried, Ok(Carrier::Bulk));
+    let places = ["a", &id].map(|node| store.test_root().join("in").join(node).join(SEED));
+    assert!(places.iter().all(|place| place.exists()), "{places:?}");
+    for node in ["a", &id] {
+        hub_ticket_for(&state, (node, &id), SEED, Direction::Download).await;
+    }
+
+    discard_seed(&state, Some(Carrier::Bulk), "a", SEED).await;
+    assert!(places.iter().all(|place| !place.exists()), "{places:?}");
+    assert!(store.open(Place::SeedArchives, SEED).is_err());
+    for adopted in [false, true] {
+        if adopted {
+            store.adopt_node("a", &id).unwrap();
+        }
+        for node in ["a", &id] {
+            let request = Request::Ticket {
+                artifact: SEED.into(),
+                direction: Direction::Download,
+            };
+            let Reply::Refused { code, .. } = answer(Some(&state), node, &id, request).await else {
+                panic!("{node} gets a ticket for what is gone, adopted: {adopted}");
+            };
+            assert_eq!(code, orbit_bulk::code::MISSING, "{node} {adopted}");
+        }
+    }
+}

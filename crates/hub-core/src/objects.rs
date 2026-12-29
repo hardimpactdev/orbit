@@ -87,6 +87,7 @@ pub(crate) async fn adopt_in_bucket(
     id: crate::node_id::NodeId,
 ) -> Result<(), String> {
     use futures::TryStreamExt as _;
+    use jetstream::object_store::InfoErrorKind;
 
     let (from, to) = (
         object::in_bucket(&state.subject_prefix, name),
@@ -111,7 +112,20 @@ pub(crate) async fn adopt_in_bucket(
         if target.info(name).await.is_ok_and(|info| !info.deleted) {
             continue;
         }
-        copy_to_node(&state.nats, &store, false, &from, to.clone(), name).await?;
+        let copied = copy_to_node(&state.nats, &store, false, &from, to.clone(), name).await;
+        // Whoever deleted it meanwhile began here, and was too early for the copy. From now on they find that too.
+        let deleted = match store.info(name).await {
+            Ok(info) => info.deleted,
+            Err(e) if e.kind() == InfoErrorKind::NotFound => true,
+            Err(e) => return Err(failed(&e)),
+        };
+        if deleted {
+            if target.info(name).await.is_ok_and(|info| !info.deleted) {
+                target.delete(name).await.map_err(|e| failed(&e))?;
+            }
+            continue;
+        }
+        copied?;
         let copy = target.info(name).await.map_err(|e| failed(&e))?;
         if (copy.size, &copy.digest) != (object.size, &object.digest) {
             drop_object(&target, name).await;
@@ -880,6 +894,7 @@ pub async fn take_verified_node_object(
 
 /// Deletes object `name` from `place`; a failure is only logged, as the object leaves after [`MAX_AGE`] anyway.
 pub async fn delete(state: &AppState, place: Place<'_>, name: &str) {
+    delete_former(state, place, name).await;
     let source = match place.bucket(state).await {
         Ok(source) => source,
         Err(error) => {
@@ -891,7 +906,6 @@ pub async fn delete(state: &AppState, place: Place<'_>, name: &str) {
     if let Some(agent) = state.bus.agent() {
         agent.delete_object(&source, name);
         agent.object_moved(format!("{source} -> deleted: {name}"));
-        delete_former(state, place, name).await;
         return;
     }
     match bucket(&state.nats, source).await {
@@ -900,10 +914,10 @@ pub async fn delete(state: &AppState, place: Place<'_>, name: &str) {
             tracing::warn!(%err, object = name, "object delete failed; it expires in a day");
         }
     }
-    delete_former(state, place, name).await;
 }
 
-/// Deletes object `name` from where a Hub from before the identities stored what `place` is now, if one is there.
+/// Deletes object `name` from where a Hub from before the identities stored what `place` is now, if one is there. It goes from there
+/// first, so that [`adopt_in_bucket`] does not bring it back.
 async fn delete_former(state: &AppState, place: Place<'_>, name: &str) {
     let Place::In(node) = place else { return };
     let Ok(Some(former)) = crate::node_wire::former(node).await else {
@@ -919,11 +933,11 @@ async fn delete_former(state: &AppState, place: Place<'_>, name: &str) {
 
 /// [`delete`] for an object that may never have been there: it makes no bucket and writes nothing for an absent one.
 pub async fn delete_present(state: &AppState, place: Place<'_>, name: &str) {
+    delete_former(state, place, name).await;
     // A node that is nobody on NATS has no bucket there.
     if let Ok(source) = place.bucket(state).await {
         drop_present(state, &source, name).await;
     }
-    delete_former(state, place, name).await;
 }
 
 /// Deletes object `name` from the bucket `source` if both exist.
@@ -1015,12 +1029,11 @@ pub fn answer_nodes(state: &AppState, credentials: Credentials) {
                 id: &id,
                 former: former.as_deref(),
             };
-            let chunk = read_chunk(nats, prefix, owner, &request)
+            let chunk = read_on_bus(nats, prefix, owner, &request)
                 .await
                 .map_err(|Missing| {
                     Refusal::new(object::BUS_MISSING, "the object is not there for the node")
-                })?
-                .map(|(seq, bytes)| object::BusChunk { seq, bytes });
+                })?;
             Ok::<_, Failure>(object::BusChunk::encode(chunk.as_ref()))
         }
     });
@@ -1121,7 +1134,11 @@ pub async fn answer(
         msg.reply.direct_get_to(target, &stream, &window).await?;
         return Ok(None);
     }
-    match read_chunk(nats, prefix, owner, &request).await {
+    let chunk = async {
+        let (bucket, info) = own_object(nats, prefix, owner, &request).await?;
+        next_chunk(nats, &bucket, &info, request.after).await
+    };
+    match chunk.await {
         Ok(Some((seq, payload))) => {
             let mut h = HeaderMap::new();
             h.insert(object::SEQ_HEADER, seq.to_string().as_str());
@@ -1151,31 +1168,64 @@ impl Owner<'_> {
     }
 }
 
-/// The bucket and metadata of the object that `owner` asks for. A deleted object or a link to another one is missing. An object can be
-/// in both buckets for a while, and a node that is half through it goes on in the one it began in: only that has the chunk it read last.
+/// Set in each place that a read over the message bus gets in the bucket of an identity. Without it, a place is one in the bucket of a
+/// name: a Hub from before the identities gave it out, or this one for an object that is only there. The two buckets count their chunks
+/// apart, so a place in one says nothing about the other. No bucket counts this far.
+const UNDER_THE_IDENTITY: u64 = 1 << 62;
+
+/// The next chunk of the object that `owner` asks for over the message bus. Its place names the bucket it is from, and the read goes on
+/// in that one, whatever happens to the object's other copy meanwhile.
+async fn read_on_bus(
+    nats: &async_nats::Client,
+    prefix: &str,
+    owner: Owner<'_>,
+    request: &object::ReadRequest,
+) -> Result<Option<object::BusChunk>, Missing> {
+    let own = Some((object::in_bucket(prefix, owner.id), UNDER_THE_IDENTITY));
+    let former = owner
+        .former
+        .map(|name| (object::in_bucket(prefix, name), 0));
+    let places = match request.after {
+        // The metadata comes last, so what the identity has is whole.
+        0 => [own, former],
+        after if after & UNDER_THE_IDENTITY != 0 => [own, None],
+        _ => [former, None],
+    };
+    for (bucket, mark) in places.into_iter().flatten() {
+        if let Some(info) = look_up(nats, &bucket, &request.name).await? {
+            let chunk = next_chunk(nats, &bucket, &info, request.after & !UNDER_THE_IDENTITY);
+            return Ok(chunk.await?.map(|(seq, bytes)| object::BusChunk {
+                seq: seq | mark,
+                bytes,
+            }));
+        }
+    }
+    Err(Missing)
+}
+
+/// The bucket and metadata of the object that `owner` asks for over NATS. A deleted object or a link to another one is missing.
+///
+/// A place there is the bare sequence of its bucket, for `nats-server` sends a window itself. So the choice cannot depend on it: while the
+/// object is under the node's name it is read there from start to end, unless this Hub stored another one for the identity since.
 async fn own_object(
     nats: &async_nats::Client,
     prefix: &str,
     owner: Owner<'_>,
     request: &object::ReadRequest,
 ) -> Result<(String, jetstream::object_store::ObjectInfo), Missing> {
-    let mut found = Vec::new();
-    for bucket in owner.buckets(prefix) {
-        if let Some(info) = look_up(nats, &bucket, &request.name).await? {
-            if request.after == 0 {
-                return Ok((bucket, info));
-            }
-            found.push((bucket, info));
+    let own = object::in_bucket(prefix, owner.id);
+    let stored = look_up(nats, &own, &request.name).await?;
+    if let Some(name) = owner.former {
+        let former = object::in_bucket(prefix, name);
+        if let Some(info) = look_up(nats, &former, &request.name).await?
+            && stored
+                .as_ref()
+                .is_none_or(|own| (own.size, &own.digest) == (info.size, &info.digest))
+        {
+            return Ok((former, info));
         }
     }
-    if found.len() > 1 {
-        for (bucket, info) in &found {
-            if has_chunk(nats, bucket, &info.nuid, request.after).await {
-                return Ok((bucket.clone(), info.clone()));
-            }
-        }
-    }
-    found.into_iter().next().ok_or(Missing)
+    stored.map(|info| (own, info)).ok_or(Missing)
 }
 
 /// How often the relay asks a broker that does not answer, before the node hears that its object is not there: that fails its order.
@@ -1221,17 +1271,6 @@ async fn look_up(
     Err(Missing)
 }
 
-/// Whether the message at `seq` in `bucket` is a chunk of the object `nuid`.
-async fn has_chunk(nats: &async_nats::Client, bucket: &str, nuid: &str, seq: u64) -> bool {
-    let js = jetstream::new(nats.clone());
-    let Ok(stream) = js.get_stream(format!("OBJ_{bucket}")).await else {
-        return false;
-    };
-    let chunk = object::chunk_subject(bucket, nuid);
-    let message = stream.direct_get(seq).await;
-    message.is_ok_and(|message| message.subject.as_str() == chunk)
-}
-
 /// The direct get for the chunks `nuid` of `bucket` from stream sequence `from` on, within the relay's caps. NATS reads
 /// a 0 as no limit, so neither cap may be one.
 fn window(
@@ -1249,25 +1288,23 @@ fn window(
     })
 }
 
-/// The first chunk of the object that `owner` asks for, stored after `request.after`, with its stream sequence; None past the last
-/// chunk.
-async fn read_chunk(
+/// The first chunk of the object `info` of `bucket` that is stored after `after`, with its stream sequence; None past the last chunk.
+async fn next_chunk(
     nats: &async_nats::Client,
-    prefix: &str,
-    owner: Owner<'_>,
-    request: &object::ReadRequest,
+    bucket: &str,
+    info: &jetstream::object_store::ObjectInfo,
+    after: u64,
 ) -> Result<Option<(u64, axum::body::Bytes)>, Missing> {
-    let (name, info) = own_object(nats, prefix, owner, request).await?;
     let stream = jetstream::new(nats.clone())
-        .get_stream(format!("OBJ_{name}"))
+        .get_stream(format!("OBJ_{bucket}"))
         .await
         .map_err(|_| Missing)?;
     // No stream sequence follows `u64::MAX`: the read is past the last chunk, never back at the first.
-    let Some(from) = first_after(request.after) else {
+    let Some(from) = first_after(after) else {
         return Ok(None);
     };
     match stream
-        .direct_get_next_for_subject(format!("$O.{name}.C.{}", info.nuid), Some(from))
+        .direct_get_next_for_subject(object::chunk_subject(bucket, &info.nuid), Some(from))
         .await
     {
         Ok(message) => Ok(Some((message.sequence, message.payload))),

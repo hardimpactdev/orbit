@@ -137,6 +137,11 @@ impl Store {
         if has(&own) {
             return own;
         }
+        self.former_shelf(names, place).filter(has).unwrap_or(own)
+    }
+
+    /// The shelf that `place` was for a Hub from before the identities, while its node still has a name.
+    fn former_shelf(&self, names: &Names, place: Place<'_>) -> Option<Shelf> {
         let former = |id: &str| {
             let mut named = names.iter();
             named.find_map(|(name, named)| (named.id == id).then_some(name.as_str()))
@@ -146,8 +151,7 @@ impl Store {
             Place::Out(id) => former(id).map(Place::Out),
             Place::SeedArchives => None,
         };
-        let former = former.map(|place| self.shelf(place)).filter(has);
-        former.unwrap_or(own)
+        former.map(|place| self.shelf(place))
     }
 
     fn shelf(&self, place: Place<'_>) -> Shelf {
@@ -390,17 +394,28 @@ impl Store {
     }
 
     /// Removes artifact `name`. The name of an upload stays used until the sweep takes it. A connection that writes the
-    /// upload right now cannot complete it, and its files go when that connection ends.
+    /// upload right now cannot complete it, and its files go when that connection ends. One that an earlier Hub kept under the node's
+    /// name goes with it, also when this Hub stored it for the identity since.
     ///
     /// # Errors
     /// [`Error::Local`].
     pub fn remove(&self, place: Place<'_>, name: &str) -> Result<(), Error> {
         let names = self.names();
-        let shelf = self.shelf_with(&names, place, name);
-        if !matches!(place, Place::Out(_)) {
-            return shelf.remove(name);
+        for shelf in [self.former_shelf(&names, place), Some(self.shelf(place))]
+            .into_iter()
+            .flatten()
+        {
+            if matches!(place, Place::Out(_)) {
+                self.delete_upload(&shelf.dir(name)?)?;
+            } else {
+                shelf.remove(name)?;
+            }
         }
-        let dir = shelf.dir(name)?;
+        Ok(())
+    }
+
+    /// Deletes the upload in `dir` if there is one, and keeps its name used.
+    fn delete_upload(&self, dir: &Path) -> Result<(), Error> {
         let writing = lock(&self.writing);
         if !dir.exists() {
             return Ok(());
@@ -408,10 +423,10 @@ impl Store {
         if !dir.join(DELETED).exists() {
             write_json(&dir.join(DELETED), &())?;
         }
-        if writing.contains(&dir) {
+        if writing.contains(dir) {
             return Ok(());
         }
-        clear_deleted(&dir)
+        clear_deleted(dir)
     }
 
     /// Removes what was kept for or taken from a node that is gone.

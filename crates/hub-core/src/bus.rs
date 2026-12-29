@@ -394,9 +394,9 @@ impl Bus {
         Ok(())
     }
 
-    /// Deletes what the broker keeps under a token that is no node's any more: its orders and their consumer, the bucket it wrote into
-    /// and its reported state. What the Hub stored for it is not among that ([`crate::objects`]). Whoever still waits for a receipt from it gives up. What is not there is skipped; any
-    /// other failure is reported, so that a repeat finishes the rest.
+    /// Deletes what the broker keeps under a token that is no node's any more: its orders and their consumer, both its object buckets
+    /// and its reported state. What the Hub stores under a node's identity is under another token, and stays. Whoever still waits for a
+    /// receipt from it gives up. What is not there is skipped; any other failure is reported, so that a repeat finishes the rest.
     pub async fn forget_node(&self, client: &async_nats::Client, node: &str) -> Result<(), String> {
         let name = stream::node_consumer(node);
         let orders = self
@@ -414,12 +414,16 @@ impl Bus {
             Err(e) if missing_consumer(&e) => {}
             Err(e) => return Err(format!("consumer {name}: {e}")),
         }
-        let bucket = orbit_proto::object::out_bucket(&self.prefix, node);
-        if self.has_bucket(&bucket).await? {
-            self.js
-                .delete_object_store(&bucket)
-                .await
-                .map_err(|e| format!("delete object bucket {bucket}: {e}"))?;
+        for bucket in [
+            orbit_proto::object::in_bucket(&self.prefix, node),
+            orbit_proto::object::out_bucket(&self.prefix, node),
+        ] {
+            if self.has_bucket(&bucket).await? {
+                self.js
+                    .delete_object_store(&bucket)
+                    .await
+                    .map_err(|e| format!("delete object bucket {bucket}: {e}"))?;
+            }
         }
         self.drop_orders(node).await?;
         self.consumers.lock().expect("consumers").remove(node);

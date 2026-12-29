@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use orbit_proto::object;
+
 use super::*;
 
 /// The name the Hub had.
@@ -31,6 +33,8 @@ struct Fake {
     /// Whether the Hub admitted an Operation on the node while the Agent was awaited.
     admitted: Vec<bool>,
     fail: Option<&'static str>,
+    /// A real broker, which is cleaned up as the command does it.
+    broker: Option<System>,
     legacy: Vec<String>,
     orders: u64,
     calls: Vec<String>,
@@ -111,7 +115,25 @@ impl Host for Fake {
         self.call("consumer", node)
     }
     async fn forget_node(&mut self, node: &str) -> Result<()> {
-        self.call("forget", node)
+        self.call("forget", node)?;
+        let Some(broker) = &mut self.broker else {
+            return Ok(());
+        };
+        broker.forget_node(node).await?;
+        for bucket in [
+            object::in_bucket("alt", node),
+            object::out_bucket("alt", node),
+        ] {
+            assert!(!broker.has_bucket(&bucket).await, "{bucket}");
+        }
+        // The name is free only after that.
+        let reserved: String = rusqlite::Connection::open(&self.database)?.query_row(
+            "SELECT reserved_name FROM hub_rename",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(reserved, node);
+        Ok(())
     }
     async fn await_agent(&mut self, tokens: &[String], nats_key: &str) -> Result<()> {
         assert_eq!(nats_key, AGENT_KEY);
@@ -220,8 +242,12 @@ impl Fixture {
     }
 
     fn prepared() -> Self {
+        run(Self::prepared_here())
+    }
+
+    async fn prepared_here() -> Self {
         let mut f = Self::new();
-        run(f.rename.prepare()).unwrap();
+        f.rename.prepare().await.unwrap();
         f.rename.host.calls.clear();
         f
     }
@@ -886,6 +912,70 @@ fn a_serving_node_of_another_name_keeps_it_and_only_the_user_rotates() {
     run(f.rename.start()).unwrap();
     run(f.rename.confirm()).unwrap();
     assert_eq!(f.phase(), Phase::Retired);
+}
+
+impl System {
+    async fn has_bucket(&mut self, bucket: &str) -> bool {
+        let (client, _) = self.bus().await.unwrap();
+        let js = async_nats::jetstream::new(client);
+        js.get_stream(format!("OBJ_{bucket}")).await.is_ok()
+    }
+}
+
+/// The name that the serving node leaves is free only once a real broker has nothing under it, whichever way the move ends. What is
+/// under the name that the node has then, and under its identity, stays.
+#[test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+fn live_nats_the_name_that_is_left_has_no_bucket_when_it_is_free() {
+    use orbit_hub_core::nats_auth::tests::{Live, SEED, keys};
+
+    const ID: &str = "00000000-0000-4000-8000-000000000001";
+    run(async {
+        for (confirmed, left, kept) in [(true, FORMER, "hub"), (false, "hub", FORMER)] {
+            let mut f = Fixture::prepared_here().await;
+            let users = keys().in_phase(Phase::Admitted).server_config();
+            let live = Live::start_with_authorization(&[], &users).await;
+            let broker = System {
+                database: PathBuf::new(),
+                broker: EffectiveBroker::from_env_values(Some(live.url.clone()), None),
+                seed: zeroize::Zeroizing::new(SEED.into()),
+                subject_prefix: "alt".into(),
+                health_url: String::new(),
+            };
+            let (client, bus) = broker.bus().await.unwrap();
+            bus.setup().await.unwrap();
+            for node in [left, kept, ID] {
+                for bucket in [
+                    object::in_bucket("alt", node),
+                    object::out_bucket("alt", node),
+                ] {
+                    orbit_hub_core::objects::bucket(&client, bucket)
+                        .await
+                        .unwrap();
+                }
+            }
+            f.rename.host.broker = Some(broker);
+            f.rename.start().await.unwrap();
+            f.rename.host.calls.clear();
+            if confirmed {
+                f.rename.confirm().await.unwrap();
+            } else {
+                f.rename.rollback().await.unwrap();
+            }
+            let calls = &f.rename.host.calls;
+            assert_eq!(*calls.last().unwrap(), format!("forget {left}"));
+            assert_eq!(f.one("SELECT count(*) || '' FROM hub_rename"), "0");
+            let broker = f.rename.host.broker.as_mut().unwrap();
+            for node in [kept, ID] {
+                for bucket in [
+                    object::in_bucket("alt", node),
+                    object::out_bucket("alt", node),
+                ] {
+                    assert!(broker.has_bucket(&bucket).await, "{bucket}");
+                }
+            }
+        }
+    });
 }
 
 /// The guard before the Hub changes its user, against a real broker: it holds until the broker runs with both users.

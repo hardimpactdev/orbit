@@ -1049,3 +1049,152 @@ async fn live_nats_the_running_lane_follows_a_move_that_was_repeated(app: larave
         assert!(!state.artifacts.test_root().join(side).join(NODE).exists());
     }
 }
+
+/// One chunk of `copy-0001` that the node reads over the message bus, from the place `after` on.
+async fn over_bus(rig: &Rig, after: u64) -> Result<Option<object::BusChunk>, String> {
+    let request = json!({"name": "copy-0001", "after": after}).to_string();
+    let asked = rig
+        .state
+        .asks
+        .test_ask(orbit_proto::ask::OBJECT, NODE, request);
+    let answer = asked.await.map_err(|failure| format!("{failure:?}"))?;
+    Ok(object::BusChunk::decode(&answer).unwrap())
+}
+
+/// The object `copy-0001` from the place `after` on to its end, added to `text`.
+async fn rest_over_bus(rig: &Rig, mut after: u64, text: &mut Vec<u8>) {
+    while let Some(chunk) = over_bus(rig, after).await.unwrap() {
+        assert!(chunk.seq > after, "a read only goes on");
+        after = chunk.seq;
+        text.extend_from_slice(&chunk.bytes);
+    }
+}
+
+/// An order on the message bus is half through an object under the node's name while the object goes to the identity, where the same
+/// sequences are other chunks of it. `ahead` and `ahead_of_copy` objects came before it in the two buckets.
+async fn a_read_goes_on(app: &laravel::Application, ahead: usize, ahead_of_copy: usize) {
+    let rig = Rig::start(app).await;
+    laravel::task::spawn(crate::objects::serve(rig.live.hub.clone(), PREFIX.into()));
+    crate::objects::answer_nodes(&rig.state, |_, _, _| {
+        Box::pin(async { orbit_proto::github_credentials::Reply::Unavailable })
+    });
+    let (id, large) = (rig.id.to_string(), large());
+    let js = async_nats::jetstream::new(rig.live.hub.clone());
+    let (from, to) = (
+        object::in_bucket(PREFIX, NODE),
+        object::in_bucket(PREFIX, &id),
+    );
+    for (bucket, ahead) in [(&from, ahead), (&to, ahead_of_copy)] {
+        for n in 0..ahead {
+            let (name, bucket) = (format!("early-{n:04}"), bucket.clone());
+            crate::objects::put_in(&rig.live.hub, bucket, &name, &mut &b"x"[..])
+                .await
+                .unwrap();
+        }
+    }
+    for n in 0..ahead {
+        let store = js.get_object_store(&from).await.unwrap();
+        store.delete(format!("early-{n:04}")).await.unwrap();
+    }
+    stored_by_the_hub_before(&rig, "copy-0001", &large).await;
+
+    let order = format!("firewall-{}", uuid::Uuid::new_v4());
+    let bus = Some(Transport::Bus);
+    db::order_transports::pin(&order, NODE, bus).await.unwrap();
+    let until = chrono::Utc::now() + chrono::Duration::minutes(5);
+    db::order_transports::begin(&order, NODE, "firewall", until, false)
+        .await
+        .unwrap();
+    let (mut text, mut after) = (Vec::new(), 0);
+    for _ in 0..4 {
+        let chunk = over_bus(&rig, after).await.unwrap().unwrap();
+        after = chunk.seq;
+        text.extend_from_slice(&chunk.bytes);
+    }
+
+    assert!(refused(rig.as_identity().await), "an order is under way");
+    let copied = async || {
+        let Ok(store) = js.get_object_store(&to).await else {
+            return false;
+        };
+        store.info("copy-0001").await.is_ok()
+    };
+    eventually("the copy ends", copied).await;
+    // The place is one of a chunk in either bucket, and not of the same one.
+    let mut chunk_at = Vec::new();
+    for bucket in [&from, &to] {
+        let store = js.get_object_store(bucket).await.unwrap();
+        let info = store.info("copy-0001").await.unwrap();
+        let stream = js.get_stream(format!("OBJ_{bucket}")).await.unwrap();
+        let message = stream.direct_get(after).await.unwrap();
+        let chunks = object::chunk_subject(bucket, &info.nuid);
+        assert_eq!(message.subject.as_str(), chunks);
+        chunk_at.push(message.payload);
+    }
+    assert!(chunk_at[0] != chunk_at[1]);
+
+    // Another read begins now, and is half through when the name's bucket goes.
+    let late = over_bus(&rig, 0).await.unwrap().unwrap();
+    rest_over_bus(&rig, after, &mut text).await;
+    assert!(text == large, "{} of {} bytes", text.len(), large.len());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        js.get_object_store(&from).await.is_ok(),
+        "the order is open"
+    );
+    assert!(refused(rig.as_identity().await));
+
+    db::order_transports::ended(&order, NODE, None)
+        .await
+        .unwrap();
+    let gone = async || js.get_object_store(&from).await.is_err();
+    eventually("nothing holds the bucket of the name", gone).await;
+    let mut text = late.bytes.to_vec();
+    rest_over_bus(&rig, late.seq, &mut text).await;
+    assert!(text == large, "{} of {} bytes", text.len(), large.len());
+
+    let agent = rig.as_identity().await.unwrap();
+    assert_eq!(rig.wire().await, MOVED);
+    // A place in a bucket that is gone is nowhere, and never a place in the other one.
+    let lost = over_bus(&rig, after).await.unwrap_err();
+    assert!(lost.contains(object::BUS_MISSING), "{lost}");
+    assert!(read(&agent, &id, "copy-0001").await == large);
+}
+
+#[laravel::test(app = crate::testing::testing)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_read_goes_on_while_its_object_moves_to_earlier_places(
+    app: laravel::Application,
+) {
+    a_read_goes_on(&app, 1, 0).await;
+}
+
+#[laravel::test(app = crate::testing::testing)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_read_goes_on_while_its_object_moves_to_later_places(
+    app: laravel::Application,
+) {
+    a_read_goes_on(&app, 0, 1).await;
+}
+
+/// An object that is deleted while the task is about to copy it is gone for the identity too, and holds nothing up.
+#[laravel::test(app = crate::testing::testing)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_an_object_deleted_on_its_way_does_not_come_back(app: laravel::Application) {
+    let rig = Rig::start(&app).await;
+    let id = rig.id.to_string();
+    stored_by_the_hub_before(&rig, "gone-0001", &large()).await;
+    stored_by_the_hub_before(&rig, "stay-0001", b"stay").await;
+    rig.state.wires.test_slow.send_replace(true);
+    assert!(refused(rig.as_identity().await), "it is still on its way");
+    crate::objects::delete_present(&rig.state, crate::objects::Place::In(NODE), "gone-0001").await;
+    rig.state.wires.test_slow.send_replace(false);
+    let js = async_nats::jetstream::new(rig.live.hub.clone());
+    let from = object::in_bucket(PREFIX, NODE);
+    let gone = async || js.get_object_store(&from).await.is_err();
+    eventually("the same task ends", gone).await;
+    let to = js.get_object_store(object::in_bucket(PREFIX, &id)).await;
+    let to = to.unwrap();
+    assert!(!to.info("gone-0001").await.is_ok_and(|info| !info.deleted));
+    assert!(to.info("stay-0001").await.is_ok_and(|info| !info.deleted));
+}

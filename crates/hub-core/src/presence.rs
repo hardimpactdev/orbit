@@ -3863,8 +3863,14 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(bus.unfinished_orders("a").await.unwrap(), (1, 0));
-            let out = orbit_proto::object::out_bucket("alt", "a");
-            crate::objects::bucket(&hub, out.clone()).await.unwrap();
+            let own = [
+                orbit_proto::object::in_bucket("alt", "a"),
+                orbit_proto::object::out_bucket("alt", "a"),
+            ];
+            let other = orbit_proto::object::in_bucket("alt", "b");
+            for name in own.iter().chain([&other]) {
+                crate::objects::bucket(&hub, name.clone()).await.unwrap();
+            }
             let state = bucket(&hub, "alt").await.unwrap();
             for node in ["a", "b"] {
                 state.put(node, "{}".into()).await.unwrap();
@@ -3872,7 +3878,10 @@ mod tests {
             for _ in 0..2 {
                 bus.forget_node(&hub, "a").await.unwrap();
                 assert_eq!(bus.unfinished_orders("a").await.unwrap(), (0, 0));
-                assert!(js.get_object_store(&out).await.is_err());
+                for name in &own {
+                    assert!(js.get_object_store(name).await.is_err(), "{name}");
+                }
+                assert!(js.get_object_store(&other).await.is_ok());
                 assert!(state.entry("a").await.unwrap().is_none());
                 assert!(state.entry("b").await.unwrap().is_some());
             }
