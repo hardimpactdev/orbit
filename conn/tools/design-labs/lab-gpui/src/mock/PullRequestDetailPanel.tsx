@@ -10,8 +10,11 @@ import { filteredChecks, type CheckFilter } from "../../../lab-ios/src/data/pull
 import { prKey, type PrFileChange } from "../../../lab-ios/src/data/pullRequests";
 import { requests, reviewSample, type LabPullRequest } from "./desktopPullRequests";
 import { tasks as desktopTasks } from "./fixtures";
+import { Checkbox } from "./Checkbox";
 import { Icon, Tool } from "./Icon";
-import "./DetailTabs.css";
+import { BreadcrumbTrail } from "./MissionControlBreadcrumb";
+import { Path } from "./MissionControlCode";
+import { PanelBar, PanelBarButton, PanelBarFloat, PanelBarGroup, PanelBarSpacer, PanelBarTabs, PanelBarText } from "./PanelBar";
 import "./PullRequestDetailPanel.css";
 
 type Props = {
@@ -123,6 +126,13 @@ function PullRequestRecord({
   const filterId = useId();
   const checks = pr.totalChecks === null ? null : filteredChecks(pr, checkFilter);
 
+  const order = (
+    <PanelBarButton key="order" label={newest ? "Newest first" : "Oldest first"} onClick={() => setNewest(!newest)}>
+      {newest ? "Newest first" : "Oldest first"}
+      <Icon name="device-rotate" />
+    </PanelBarButton>
+  );
+
   function navigate(next: Section, nextFile?: string) {
     if (onNavigate) onNavigate(next, nextFile);
     else setLocalRoute({ section: next, file: nextFile });
@@ -137,13 +147,10 @@ function PullRequestRecord({
   }
   return (
     <section className="pr-detail" aria-label={`Pull request #${pr.number}`}>
-      <nav className="pr-detail-nav" aria-label="Pull request breadcrumb">
-        <button onClick={onBack}>
-          <Icon name="chevron-left" /> Pull requests
-        </button>
-        <span aria-hidden="true">/</span>
-        <span aria-current="page">#{pr.number}</span>
-      </nav>
+      <div className="pr-detail-nav">
+        <BreadcrumbTrail list="Pull requests" current={`#${pr.number}`} onBack={onBack} />
+      </div>
+      <div className="pr-detail-page">
       <div className="pr-detail-title">
         <h2 data-tip={pr.title}>{pr.title}</h2>
         <span className="pr-detail-state" data-state={pr.state}>
@@ -230,13 +237,15 @@ function PullRequestRecord({
           )}
         </dl>
       )}
-      <nav className="detail-tabs" aria-label="Pull request sections">
-        {(Object.keys(sections) as Section[]).map((tab) => (
-          <button key={tab} aria-pressed={tab === active} onClick={() => navigate(tab)}>
-            {sections[tab]}
-          </button>
-        ))}
-      </nav>
+      <PanelBar line label="Pull request sections">
+        <PanelBarTabs
+          underline
+          label="Pull request sections"
+          tabs={(Object.keys(sections) as Section[]).map((id) => ({ id, name: sections[id] }))}
+          active={active}
+          onPick={(tab) => navigate(tab)}
+        />
+      </PanelBar>
       {active === "summary" && (
         <div className="pr-detail-description">
           <p>{pr.body}</p>
@@ -245,14 +254,17 @@ function PullRequestRecord({
       )}
       {active === "checks" && (
         <section className="pr-detail-activity" aria-label="Checks">
-          <div className="pr-detail-toolbar">
-            <div className="pr-activity-heading">
+          <PanelBar line label="Checks filter">
+            <span className="pr-activity-heading">
               <strong>Checks</strong>
               <small>{checks?.summary ?? pr.checks}</small>
-            </div>
+            </span>
+            <PanelBarSpacer />
             {checks && (
               <>
-                <Tool icon="filter" label="Filter checks" popoverTarget={filterId} />
+                <PanelBarGroup className="pr-check-button">
+                  <PanelBarButton icon="filter" label="Filter checks" popoverTarget={filterId} />
+                </PanelBarGroup>
                 <div
                   id={filterId}
                   popover="auto"
@@ -276,7 +288,7 @@ function PullRequestRecord({
                 </div>
               </>
             )}
-          </div>
+          </PanelBar>
           {checks ? (
             <div className="pr-activity-body">
               <CheckRows runs={checks.visible} />
@@ -288,44 +300,37 @@ function PullRequestRecord({
       )}
       {active === "timeline" && (
         <section
-          className="pr-detail-activity pr-activity-body pr-timeline"
+          className="panel-bar-view pr-detail-activity pr-activity-body pr-timeline"
           aria-label="Pull request timeline"
         >
-          <button type="button" className="pr-timeline-order" onClick={() => setNewest(!newest)}>
-            {newest ? "Newest first" : "Oldest first"}
-            <Icon name="device-rotate" />
-          </button>
+          <PanelBarFloat label="Timeline order">{order}</PanelBarFloat>
           <PullRequestTimeline pr={pr} comment={sample?.comment} newestFirst={newest} />
         </section>
       )}
       {active === "code" && !sample && <p>File patches are unavailable in this preview.</p>}
       {active === "code" && sample && (
         <section className="pr-detail-code-section" aria-label="Pull request code">
-          <div className="pr-detail-toolbar">
-            <strong>
+          <PanelBar line label="Code toolbar">
+            <PanelBarText className="pr-detail-total">
               {sample.files.length} changed {sample.files.length === 1 ? "file" : "files"}
-            </strong>
-            <span>
+            </PanelBarText>
+            <PanelBarText>
               {viewed.size}/{sample.files.length} viewed
-            </span>
-            <div className="pr-detail-tools">
-              <Tool
+            </PanelBarText>
+            <PanelBarSpacer />
+            <PanelBarGroup>
+              <PanelBarButton
                 icon="files"
                 label="Show changed file list"
                 aria-pressed={treeOpen}
                 onClick={() => setTreeOpen(!treeOpen)}
               />
-              <Tool
-                icon="wrap-lines"
-                label="Wrap diff lines"
-                aria-pressed={wrap}
-                onClick={() => setWrap(!wrap)}
-              />
-            </div>
-          </div>
+              <PanelBarButton icon="wrap-lines" label="Wrap diff lines" aria-pressed={wrap} onClick={() => setWrap(!wrap)} />
+            </PanelBarGroup>
+          </PanelBar>
           <div className="pr-detail-code">
             {treeOpen && (
-              <nav className="pr-detail-files" aria-label="Changed files">
+              <nav className="pr-detail-files side-list" aria-label="Changed files">
                 {sample.files.map((entry) => (
                   <button
                     key={entry.path}
@@ -335,9 +340,7 @@ function PullRequestRecord({
                     onClick={() => navigate("code", entry.path)}
                   >
                     <Icon name={viewed.has(entry.path) ? "check" : "file-diff"} />
-                    <span dir="rtl">
-                      <bdi>{entry.path}</bdi>
-                    </span>
+                    <Path>{entry.path}</Path>
                     <Counts added={entry.additions} removed={entry.deletions} />
                   </button>
                 ))}
@@ -347,13 +350,14 @@ function PullRequestRecord({
               {selected ? (
                 <>
                   <div className="pr-detail-file-head">
-                    <strong>{selected.path}</strong>
+                    <strong>
+                      <Path>{selected.path}</Path>
+                    </strong>
                     <label>
-                      <input
-                        type="checkbox"
+                      <Checkbox
                         checked={viewed.has(selected.path)}
                         onChange={() => toggleViewed(selected.path)}
-                      />{" "}
+                      />
                       Viewed
                     </label>
                   </div>
@@ -366,6 +370,7 @@ function PullRequestRecord({
           </div>
         </section>
       )}
+      </div>
     </section>
   );
 }

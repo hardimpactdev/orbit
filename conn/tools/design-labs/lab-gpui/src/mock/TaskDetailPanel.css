@@ -337,6 +337,32 @@
   clip-path: inset(50%);
   white-space: nowrap;
 }
+/* The Tasks panel's own page (Mission Control's shipped one, `.mc-task`, keeps the Mac app's look): the
+   left edge, the breadcrumbs and the bar's height of the pull request's page, and one weight for lines. */
+.td:not(.mc-task) {
+  --td-pad: calc(var(--control-inset) + 8px);
+}
+.td:not(.mc-task) .td-nav {
+  min-height: var(--page-bar-height);
+  box-sizing: border-box;
+  padding: 0 var(--td-pad);
+  border-color: var(--list-line);
+}
+.td:not(.mc-task) .td-meta {
+  padding-inline: var(--td-pad);
+}
+.td-nav > .mc-trail {
+  flex: 0 1 auto;
+}
+.td:not(.mc-task) :is(.td-db-id, .td-pr-link) {
+  border-radius: var(--control-corner);
+}
+.td:not(.mc-task) .td-button {
+  border-radius: var(--control-corner);
+}
+.desktop .td .td-tabs {
+  padding-inline: calc(var(--td-pad) - 8px);
+}
 .td-unavailable {
   display: flex;
   flex: 1;

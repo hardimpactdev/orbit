@@ -1,0 +1,89 @@
+/* The AI router page's own rules, each under a class of its own (`.mcx-ai-router-…`). */
+.mcx-ai-router-provider {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  vertical-align: middle;
+}
+.mcx-ai-router-provider > .icon {
+  width: 14px;
+  height: 14px;
+}
+
+/* A line per quota window; the lines of two columns stand beside each other. */
+.mcx-ai-router-lines {
+  display: grid;
+  gap: 2px;
+  padding: 4px 0;
+  font-variant-numeric: tabular-nums;
+}
+.mcx-ai-router-quota {
+  display: grid;
+  grid-template-columns: minmax(34px, max-content) minmax(24px, 1fr) 36px;
+  align-items: center;
+  gap: 8px;
+  max-width: 360px;
+  color: var(--muted);
+}
+.mcx-ai-router-quota > span:last-child {
+  color: var(--ink);
+  text-align: right;
+}
+.mcx-ai-router-quota > i {
+  position: relative;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--line);
+}
+.mcx-ai-router-quota b {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--muted);
+}
+/* The even pace: a line through the track, cut out of it. */
+.mcx-ai-router-quota u {
+  position: absolute;
+  top: -3px;
+  width: 2px;
+  height: 10px;
+  margin-left: -1px;
+  background: var(--ink);
+  box-shadow: 0 0 0 1px var(--side);
+}
+.mcx-ai-router-quota[data-behind] > span:last-child {
+  color: var(--state-warning);
+}
+.mcx-ai-router-quota[data-behind] b {
+  background: var(--state-warning);
+}
+.mcx-ai-router-switch {
+  display: inline-flex;
+  vertical-align: middle;
+}
+.mcx-ai-router-error {
+  color: var(--state-bad);
+}
+.mcx-ai-router-none {
+  color: var(--muted);
+}
+.mcx .mcx-ai-router-foot {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 16px;
+  margin: 0;
+  padding: 0 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.mcx .mcx-cards > .mcx-ai-router-foot {
+  padding: 0 var(--mcx-text);
+}
+/* A provider has no tabs: its accounts stand as far under the properties as those would. */
+.mcx-ai-router-parts {
+  padding-top: 16px;
+}
+.mcx-ai-router-code {
+  font: 12px/20px "JetBrains Mono", ui-monospace, monospace;
+}

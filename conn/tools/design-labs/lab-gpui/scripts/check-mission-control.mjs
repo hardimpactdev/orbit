@@ -29,8 +29,8 @@ const EXCEPTIONS = [
   },
   {
     rule: "two menus",
-    selector: "[aria-label='Filter by project'], [aria-label^='Project: ']",
-    reason: "Project and Author are two filters of the overview's toolbar, and each says its name.",
+    selector: ".panel-bar-filter",
+    reason: "The filters of a page's bar stand in one container with a line between them, and each says what it filters.",
   },
 ];
 
@@ -123,10 +123,12 @@ function audit(view, tones) {
     if (!walker.currentNode.data.trim() || seen.has(element) || !visible(element)) continue;
     seen.add(element);
     const text = textOf(getComputedStyle(element));
-    if (!allowed.test(text)) fail("text", text, element);
+    // A count beside a bar button's word, such as a tab's, is small print of its own. A task's title on the board is
+    // as large as the words in the search over it, over two lines.
+    if (!allowed.test(text) && !(element.matches(".panel-bar-button small") && text === "11/20 500") && !(element.matches(".board-card-title") && text === "13/19 400")) fail("text", text, element);
   }
 
-  // Controls: a Button, an Icon button, an Inline icon button, a field; or a tab, a menu item, a row
+  // Controls: a bar's button or tab, a Button, an Icon button, an Inline icon button, a field; or a menu item, a row
   // or a link, which are not drawn as controls.
   const controls = [...root.querySelectorAll("button, a[href], input, textarea, select, summary, [role=button]")];
   const shown = controls.filter(visible);
@@ -146,11 +148,14 @@ function audit(view, tones) {
     }
     if (element.matches("input, textarea")) {
       const field = bordered ? element : (element.closest("label") ?? element);
+      const inBar = element.closest(".panel-bar-field");
       const outer = getComputedStyle(field);
       const area = field.getBoundingClientRect();
       const want = element.matches("textarea")
         ? { text: "14/20 400", shape: radii(outer, area).every((r) => r === 12) }
-        : { text: "13/20 400", shape: isPill(outer, area) && round(area.height) === 32 };
+        : inBar
+          ? { text: "13/20 400", shape: radii(outer, area).every((r) => r === 10) && round(area.height) === 28 }
+          : { text: "13/20 400", shape: isPill(outer, area) && round(area.height) === 32 };
       if (
         !want.shape ||
         parseFloat(outer.borderTopWidth) !== 1 ||
@@ -169,24 +174,69 @@ function audit(view, tones) {
         fail("menu", `item ${round(box.height)}px high, ${round(radii(style, box)[0])}px radius, ${textOf(style)}`, element);
       continue;
     }
-    if (element.matches("[role=tab]")) {
-      if (bordered || filled || textOf(style) !== "13/20 500") fail("control", `tab ${textOf(style)}`, element);
+    // An underlined tab: as high as its row, without corners or a fill, and the chosen one has its 2px line.
+    if (element.matches(".panel-bar-tabs[data-underline] > .panel-bar-button")) {
+      const line = getComputedStyle(element, "::after");
+      const chosen = element.ariaSelected === "true";
+      if (
+        bordered ||
+        (filled && !element.matches(":hover")) ||
+        round(box.height) !== 37 ||
+        radii(style, box).some((r) => r !== 0) ||
+        textOf(style) !== "13/20 500" ||
+        (chosen ? line.height !== "2px" || line.content === "none" : line.content !== "none")
+      )
+        fail("control", `underlined tab ${size}, ${textOf(style)}, ${chosen ? "chosen" : "at rest"}`, element);
+      continue;
+    }
+    // A bar's button: 24px in a container, 28px on the bar itself, without a line or a fill until it is
+    // pressed, open or chosen. Only the main action is filled at rest; on hold it looks like a container.
+    if (element.matches(".panel-bar-button")) {
+      const main = element.hasAttribute("data-primary");
+      const high = !main && element.closest(".panel-bar-group, .panel-bar-field") ? 24 : 28;
+      const off = element.ariaDisabled === "true";
+      const on = element.matches("[aria-pressed=true], [aria-expanded=true], [aria-selected=true], [data-on=true], :hover");
+      const icon = icons[0]?.getBoundingClientRect().width;
+      const look = main
+        ? fills[style.backgroundColor] === (off ? "control" : "accent")
+        : !bordered && (on || !filled) && (element.ariaSelected !== "true" || filled);
+      if (
+        !look ||
+        round(box.height) !== high ||
+        radii(style, box).some((r) => r !== (high === 24 ? 8 : 10)) ||
+        (!words && !main && round(box.width) !== high) ||
+        (words && textOf(style) !== "13/20 500") ||
+        (icon && icon !== 16)
+      )
+        fail(
+          "control",
+          `${element.role === "tab" ? "tab" : main ? "main action" : "bar button"} ${size}, ${round(radii(style, box)[0])}px radius, ${textOf(style)}, ${fills[style.backgroundColor] ?? (filled ? "a" : "no")} fill${icon ? `, ${icon}px icon` : ""}`,
+          element,
+        );
+      continue;
+    }
+    // Below 720px the section menu's button stands in a container of its own.
+    if (element.closest(".mc-bar-sections")) {
+      if (size !== "24×24" || radii(style, box).some((r) => r !== 8) || bordered || icons[0]?.getBoundingClientRect().width !== 16)
+        fail("control", `section menu button ${size}`, element);
       continue;
     }
     if (element.closest("nav[aria-label='Mission Control']")) {
-      if (round(box.height) !== 32 || !isPill(style, box)) fail("control", `navigation row ${size}`, element);
+      if (round(box.height) !== 32 || radii(style, box).some((r) => r !== 10)) fail("control", `navigation row ${size}`, element);
       continue;
     }
-    // A row fills its list, or it is a card; its words start at the left.
+    // A row fills its list, or it is a card; its words start at the left. A card's own button fills all of its inside.
     const parent = element.parentElement;
     const room = parent.getBoundingClientRect().width;
+    const isCard = element.matches(".board-card-open") && !bordered && !filled && Math.abs(room - 2 * parseFloat(getComputedStyle(parent).paddingLeft) - box.width) < 1;
     const isRow =
-      !element.closest("dd, nav[aria-label=Breadcrumb]") &&
-      !bordered &&
-      ["left", "start"].includes(style.textAlign) &&
-      ((box.width >= 160 && box.width >= room * 0.9) || box.height >= 100);
+      isCard ||
+      (!element.closest("dd, nav[aria-label=Breadcrumb]") &&
+        !bordered &&
+        ["left", "start"].includes(style.textAlign) &&
+        ((box.width >= 160 && box.width >= room * 0.9) || box.height >= 100));
     if (isRow) {
-      if (radii(style, box).some((r) => r !== 0 && r !== 8)) fail("control", `row with a ${round(radii(style, box)[0])}px radius`, element);
+      if (radii(style, box).some((r) => r !== 0 && r !== 10)) fail("control", `row with a ${round(radii(style, box)[0])}px radius`, element);
       continue;
     }
     if (bordered || filled) {
@@ -194,11 +244,18 @@ function audit(view, tones) {
       const facts = `${words ? round(box.height) + "px high" : size}, ${isPill(style, box) ? "pill" : round(radii(style, box)[0]) + "px radius"}, ${style.borderTopWidth} border, ${fills[style.backgroundColor] ?? "other"} fill`;
       const fill = fills[style.backgroundColor];
       const edge = fill === "control" ? style.borderTopColor === line : clear(style.borderTopColor);
-      const frame = isPill(style, box) && parseFloat(style.borderTopWidth) === 1 && fill && edge;
+      // A Button is a 32px pill. On a detail page and in a bar it is as high as the containers there,
+      // with their corners.
+      // What a popover holds is not part of the bar it opens from.
+      const inBar = element.closest(".panel-bar, .mc-crumbs, .mc-bar") && !element.closest("[popover]");
+      const corner = inBar || element.closest(".mc-detail") ? 10 : 0;
+      const tall = corner ? 28 : 32;
+      const shaped = corner ? radii(style, box).every((r) => r === corner) : isPill(style, box);
+      const frame = shaped && parseFloat(style.borderTopWidth) === 1 && fill && edge;
       if (words) {
-        if (!frame || round(box.height) !== 32 || textOf(style) !== "13/20 500" || (icon && icon !== 14))
+        if (!frame || round(box.height) !== tall || textOf(style) !== "13/20 500" || (icon && icon !== 14))
           fail("control", `text button ${facts}, ${textOf(style)}${icon ? `, ${icon}px icon` : ""}`, element);
-      } else if (!frame || size !== "32×32" || (icon && icon !== 16) || fill !== "control")
+      } else if (!frame || size !== `${tall}×${tall}` || (icon && icon !== 16) || fill !== "control")
         fail("control", `icon button ${facts}${icon ? `, ${icon}px icon` : ""}`, element);
       continue;
     }
@@ -216,6 +273,45 @@ function audit(view, tones) {
     // What is left is a link: words without a box.
     const high = element.closest("nav[aria-label=Breadcrumb]") ? 28 : 24;
     if (box.height > high && !element.closest("[data-prose]")) fail("control", `text button without a border or a fill, ${round(box.height)}px high`, element);
+  }
+
+  // A bar's containers: a group of controls, a selector or a search.
+  for (const element of root.querySelectorAll(".panel-bar-group, .panel-bar-field, .mc-bar-sections")) {
+    if (!visible(element) || element.closest("[popover]")) continue;
+    const style = getComputedStyle(element);
+    const box = element.getBoundingClientRect();
+    if (
+      round(box.height) !== 28 ||
+      radii(style, box).some((r) => r !== 10) ||
+      style.borderTopWidth !== "1px" ||
+      style.borderTopColor !== line ||
+      style.backgroundColor !== control
+    )
+      fail("control", `container ${round(box.height)}px high, ${round(radii(style, box)[0])}px radius, ${style.borderTopWidth} border`, element);
+  }
+
+  // Every page's top bar is a panel's bar with its line, so nothing jumps from page to page: what it holds is
+  // 28px high and stands 4px from its edges. A narrow list has two rows, 4px from each other, and so has a board
+  // where its search would be less than 160px wide beside the filters. A breadcrumb's
+  // link reaches 4px past its word, which starts 12px in.
+  for (const bar of root.querySelectorAll(".mc-bar, .mc-crumbs, .task-board > .panel-bar, .pr-list-tools")) {
+    if (!visible(bar)) continue;
+    const box = bar.getBoundingClientRect();
+    const beside = bar.querySelector(".board-filters");
+    const rows = bar.matches(".pr-list-tools") ? (root.querySelector(".pr-list").clientWidth < 520 ? 2 : 1) : beside && beside.getBoundingClientRect().width + 172 > box.width ? 2 : 1;
+    if (beside && bar.querySelector(".panel-bar-field").getBoundingClientRect().width < 160) fail("toolbar", "the search is less than 160px wide", bar);
+    if (round(box.height) !== 5 + rows * 32) fail("toolbar", `the page's bar is ${round(box.height)}px high, not ${5 + rows * 32}px`, bar);
+    const held = [...bar.querySelectorAll(".panel-bar-group, .panel-bar-field, .mc-bar-sections, .mc-connection > button, .mc-trail > a")]
+      .filter((element) => visible(element) && !element.closest("[popover]"));
+    if (!held.length) fail("toolbar", "the page's bar holds nothing", bar);
+    for (const element of held) {
+      const { top, height } = element.getBoundingClientRect();
+      if (round(height) !== 28 || round(top - box.top - 4) % 32 !== 0) fail("toolbar", `${round(height)}px high, ${round(top - box.top)}px under the top of the page's bar`, element);
+    }
+    const start = round(Math.min(...held.map((element) => element.getBoundingClientRect().left)) - box.left);
+    if (start !== (bar.matches(".mc-crumbs") ? 8 : 4)) fail("toolbar", `the page's bar starts ${start}px in`, bar);
+    const end = round(box.right - Math.max(...held.map((element) => element.getBoundingClientRect().right)));
+    if (bar.matches(".panel-bar") && end !== 4) fail("toolbar", `the page's bar ends ${end}px before the edge`, bar);
   }
 
   // Being live is normal, so nothing says it. Not being live shows once.
@@ -362,13 +458,51 @@ function audit(view, tones) {
         fail("two menus", `beside "${nameOf(second)}"`, first);
     }
 
-  // Radii: pills and circles, 8px, 12px.
+  // The board's lanes stand as the containers of the bar do: 4px from the statistics, the edges and each other.
+  const board = root.querySelector(".board-lanes");
+  if (board && visible(board)) {
+    const edge = board.getBoundingClientRect();
+    const lanes = [...board.querySelectorAll("section")].map((lane) => lane.getBoundingClientRect());
+    const gaps = [lanes[0].left - edge.left + board.scrollLeft, lanes[0].top - edge.top, edge.bottom - lanes[0].bottom, ...lanes.slice(1).map((lane, i) => lane.left - lanes[i].right)];
+    if (gaps.some((gap) => round(gap) !== 4)) fail("board", `gaps around the lanes: ${gaps.map(round).join(", ")}px, not 4px`, board);
+    // One left line per column: the project's marks, the lane's title and its tasks', and the insights' over them. In
+    // the first it is the drawn edge of the magnifier in the bar, 2/16 into its box. With as many insights in a row as
+    // there are lanes, and room for all lanes, they follow in every column; otherwise in the first.
+    // A letter is drawn about 0.055em into its box, so the box starts that much before the line.
+    const start = (element) => {
+      const words = document.createRange();
+      words.selectNodeContents(element);
+      return words.getBoundingClientRect().left + 0.055 * parseFloat(getComputedStyle(element.parentElement ?? element).fontSize);
+    };
+    const magnifier = root.querySelector(".task-board .panel-bar-field > .icon").getBoundingClientRect();
+    const cells = [...root.querySelectorAll(".board-insights-grid > button")];
+    const inRow = cells.filter((cell) => cell.offsetTop === cells[0].offsetTop).length;
+    const all = inRow === lanes.length && board.scrollWidth <= board.clientWidth;
+    for (const [i, lane] of [...board.querySelectorAll("section")].entries()) {
+      const card = lane.querySelector(".board-card");
+      const line = card ? card.querySelector(".mark").getBoundingClientRect().left : lanes[i].left + 12;
+      if (i === 0 && Math.abs(line - magnifier.left - magnifier.width / 8) > 0.5) fail("board", `the first column starts ${round(line - magnifier.left - magnifier.width / 8)}px from the search's icon`, lane);
+      const over = i === 0 || all ? cells.filter((_, at) => at % inRow === i).flatMap((cell) => [cell.querySelector(".board-metric-label"), cell.querySelector("strong")]) : [];
+      const size = getComputedStyle(root.querySelector(".task-board .panel-bar-field input")).fontSize;
+      for (const name of [lane.querySelector("header"), ...lane.querySelectorAll(".board-card-title"), ...(i === 0 ? root.querySelectorAll(".board-metric-label") : [])])
+        if (getComputedStyle(name).fontSize !== size) fail("board", `a name of ${getComputedStyle(name).fontSize}, not ${size} as the search`, name);
+      const own = [lane.querySelector("header").firstChild, ...[...lane.querySelectorAll(".board-card-title, .board-card-meta")].map((words) => words.firstChild)];
+      for (const words of [...own, ...over.map((element) => element.firstChild)])
+        if (words && visible(words.parentElement) && Math.abs(start(words) - line) > 0.5) fail("board", `starts ${round(start(words) - line)}px from its column's line`, words.parentElement);
+    }
+  }
+
+  // Radii: pills and circles, 8px, 12px; 10px for a bar's containers, what is as high as they are, rows,
+  // links, a detail page's buttons and the board's lanes, which run parallel to the panel's corners, with the cards
+  // that fill them.
+  const tens =
+    ".panel-bar-group, .panel-bar-field, .mc-bar-sections, .panel-bar-button, .mc-connection > .lab-button, .mc-detail .lab-button, .mc-detail .lab-icon-button, .mc-row, .mc-nav-group button, .mc-trail > a, .mc-property-link, .board-lanes > section, .board-card";
   for (const element of root.querySelectorAll("*")) {
     if (element instanceof SVGElement) continue;
     const style = getComputedStyle(element);
     if ((style.borderTopLeftRadius === "0px" && style.borderBottomRightRadius === "0px") || !visible(element)) continue;
     const box = element.getBoundingClientRect();
-    if (!isPill(style, box) && radii(style, box).some((r) => r !== 0 && r !== 8 && r !== 12))
+    if (!isPill(style, box) && radii(style, box).some((r) => r !== 0 && r !== 8 && r !== 12 && !(r === 10 && element.matches(tens))))
       fail("radius", `${round(Math.max(...radii(style, box)))}px`, element);
   }
 
@@ -425,7 +559,7 @@ function audit(view, tones) {
       owner && (!clear(ownerStyle.backgroundColor) || (parseFloat(ownerStyle.borderTopWidth) > 0 && !clear(ownerStyle.borderTopColor)));
     // An icon of a button, a menu, a field or an empty page is not a state.
     const inRow = owner && owner.getBoundingClientRect().width >= 160;
-    if (svg.closest("[popover], [role=menu], label, .lab-empty") || (boxed && !inRow) || (owner && !owner.innerText.trim())) continue;
+    if (svg.closest("[popover], [role=menu], label, .lab-empty, .panel-bar") || (boxed && !inRow) || (owner && !owner.innerText.trim())) continue;
     const isLabel = svg.closest("dt") !== null;
     if (!isLabel && !STATE.has(glyph)) continue;
     const animations = svg.closest("[data-glyph]").getAnimations({ subtree: true });
@@ -492,7 +626,10 @@ function audit(view, tones) {
   const tabs = page.querySelector("[role=tablist]");
   if (view.kind === "detail" && tabs) {
     const strip = tabs.getBoundingClientRect();
-    const right = strip.right - parseFloat(getComputedStyle(tabs).paddingRight);
+    const detail = page.querySelector(".mc-detail");
+    const edges = detail.getBoundingClientRect();
+    // Words end 12px from the page's edge, containers 4px, as in every bar.
+    const right = edges.right - 12;
     const content = page.querySelector(".mc-detail-content");
     const tool = [...content.querySelectorAll("button")].find((button) => /^(filter|show changed file)/i.test(button.ariaLabel ?? "") && visible(button));
     if (tool) {
@@ -512,7 +649,8 @@ function audit(view, tones) {
           fail("toolbar", `button ${round(y + height / 2 - middle)}px under the tab's toolbar`, button);
       }
     }
-    const paths = [...content.querySelectorAll("[data-tip]")].filter((element) => visible(element) && element.dataset.tip.includes("/") && element.textContent === element.dataset.tip);
+    // The open file's head names it once more, as a diff's does.
+    const paths = [...content.querySelectorAll("[data-tip]")].filter((element) => visible(element) && element.dataset.tip.includes("/") && element.textContent === element.dataset.tip && !element.closest(".mc-file-head"));
     for (const path of paths)
       if (paths.find((other) => other.dataset.tip === path.dataset.tip) !== path) fail("twice", "a file's name stands twice on the tab", path);
     const ends = [page.querySelector("button[aria-label$=' actions']"), tool, ...content.querySelectorAll("time, .mc-row-end")];
@@ -521,8 +659,20 @@ function audit(view, tones) {
       // The words themselves: a box can reach the edge while its words do not.
       const words = document.createRange();
       words.selectNodeContents(end);
-      const off = (end.matches("button") ? end : words).getBoundingClientRect().right - right;
-      if (Math.abs(off) > 0.5 && Math.abs(off) < 48) fail("right edge", `${round(off)}px from the page's inset`, end);
+      // A button in a container ends where its container does.
+      const shape = end.closest(".panel-bar-group") ?? (end.matches("button") ? end : words);
+      const off = shape.getBoundingClientRect().right - (shape === words ? right : edges.right - 4);
+      if (Math.abs(off) > 0.5 && Math.abs(off) < 48) fail("right edge", `${round(off)}px from where ${shape === words ? "words" : "containers"} end`, end);
+    }
+    // One left line: the breadcrumb, the title, the properties' icons, the tabs' words and a toolbar's, 12px in.
+    const starts = [page.querySelector(".mc-crumbs a"), page.querySelector("h2"), ...page.querySelectorAll("dl dt [data-glyph]"), tabs.querySelector("[role=tab]"), content.querySelector("[role=toolbar] .panel-bar-text")];
+    for (const start of starts) {
+      if (!start || !visible(start)) continue;
+      // The letters: a title that can be edited has a box around them. An icon has none, and a wider box.
+      const words = document.createRange();
+      words.selectNodeContents(document.createTreeWalker(start, NodeFilter.SHOW_TEXT).nextNode() ?? start);
+      const at = start.matches("[data-glyph]") ? start.getBoundingClientRect().left + (start.getBoundingClientRect().width - 12) / 2 : words.getBoundingClientRect().left;
+      if (Math.abs(at - edges.left - 12) > 0.75) fail("left edge", `starts ${round(at - edges.left)}px from the page's edge, not 12px`, start);
     }
     // Words that do not fit end in an ellipsis on the inset, they do not run past it.
     for (const element of page.querySelectorAll("dd span, .mc-row span, [aria-label=Delivery] li")) {
@@ -536,10 +686,12 @@ function audit(view, tones) {
       const icon = item.querySelector("svg, img");
       if (!icon || !visible(item) || item.closest("[data-prose]") || item.closest("[popover], [role=menu]")) continue;
       const { height } = item.getBoundingClientRect();
-      if (height < 56 && Math.abs(height - 44) > 0.5) fail("row", `${round(height)}px high, not 44px`, item);
+      // The changed files are rows as in the Diff panel.
+      const want = item.closest(".mc-code nav") ? 28 : 44;
+      if (height < 56 && Math.abs(height - want) > 0.5) fail("row", `${round(height)}px high, not ${want}px`, item);
     }
     facts.tabs = [...tabs.querySelectorAll("[role=tab]")].map((tab) => {
-      const count = tab.querySelector("span");
+      const count = tab.querySelector("small");
       const style = count && getComputedStyle(count);
       const number = document.createRange();
       if (count) number.selectNodeContents(count);
@@ -559,9 +711,11 @@ function audit(view, tones) {
     facts.summary = content.innerText.split("\n")[0];
     facts.rows = content.querySelectorAll(".mc-row").length;
     facts.overflow = tabs.scrollWidth - tabs.clientWidth;
+    const chosen = tabs.querySelector("[aria-selected=true]").getBoundingClientRect();
+    facts.chosenInView = chosen.left >= strip.left - 0.5 && chosen.right <= strip.right + 0.5;
     facts.scrolls = getComputedStyle(tabs).overflowX;
-    // The words of two tabs stand 24px apart, or closer by the same amount when the row is short.
-    const ends24 = [...tabs.querySelectorAll("[role=tab]")].map((tab) => {
+    // Each tab is its words with 8px at each side, 8px from the next.
+    const boxes = [...tabs.querySelectorAll("[role=tab]")].map((tab) => {
       // The letters, not the boxes around them.
       const letters = [];
       const texts = document.createTreeWalker(tab, NodeFilter.SHOW_TEXT);
@@ -572,13 +726,13 @@ function audit(view, tones) {
       }
       return { tab, words: { x: letters[0].x, right: letters.at(-1).right }, box: tab.getBoundingClientRect() };
     });
-    const gaps = ends24.slice(1).map((next, k) => next.words.x - ends24[k].words.right);
-    const short = tabs.lastElementChild.getBoundingClientRect().right > right - 1;
-    gaps.forEach((gap, k) => {
-      if (Math.abs(gap - (short ? gaps[0] : 24)) > 0.5) fail("tabs", `${round(gap)}px after it, not ${short ? round(gaps[0]) : 24}px`, ends24[k].tab);
+    boxes.slice(1).forEach((next, k) => {
+      const gap = next.box.x - boxes[k].box.right;
+      if (Math.abs(gap - 8) > 0.5) fail("tabs", `${round(gap)}px after it, not 8px`, boxes[k].tab);
     });
-    for (const { tab, words, box } of ends24)
-      if (Math.abs(words.right - box.right) > 0.5 || Math.abs(words.x - box.x) > 0.5) fail("tabs", `${round(box.width - words.right + words.x)}px wider than its words, and its underline too`, tab);
+    for (const { tab, words, box } of boxes)
+      if (Math.abs(words.x - box.x - 8) > 0.5 || Math.abs(box.right - words.right - 8) > 0.5)
+        fail("tabs", `${round(words.x - box.x)}px before its words and ${round(box.right - words.right)}px after, not 8px`, tab);
   }
   if (root.scrollWidth > root.clientWidth || page.scrollWidth > page.clientWidth) fail("overflow", "the page is wider than its panel", page);
   return { problems: problems.map(({ element, ...rest }) => rest), counts, table, facts, said, matched: problems.map((p) => p.element) };
@@ -704,7 +858,8 @@ async function openPage() {
     };
     window.press = async (label) => {
       const button = [...document.querySelectorAll(".mc-page button, .mc-bar button")].filter((b) => b.checkVisibility())
-        .find((b) => b.ariaLabel === label || b.ariaLabel?.startsWith(label + ",") || b.innerText.trim() === label);
+        // A tab also answers to its word without its count.
+        .find((b) => b.ariaLabel === label || b.ariaLabel?.startsWith(label + ",") || b.innerText.trim() === label || (b.role === "tab" && b.firstChild.textContent.trim() === label));
       if (button) { button.click(); await settle(); }
       return !!button;
     }; 0`);
@@ -927,6 +1082,140 @@ async function visitQueue(page) {
   expect("the board card", has(await around(".board-card"), "ORB-297", "4887"), []);
 }
 
+/** The board's search is always there, beside its filter, and the two combine. */
+async function visitSearch(page) {
+  await page.size(1200);
+  const expect = expectations("search");
+  const field = `document.querySelector(".mc-page input")`;
+  const state = `(() => {
+    const lanes = [...document.querySelectorAll(".board-lanes section")];
+    const cards = [...document.querySelectorAll(".board-card")].filter((card) => card.checkVisibility());
+    return { text: ${field}.value, clear: !!document.querySelector(".mc-page [aria-label='Clear search']"), lanes: lanes.map((lane) => lane.querySelector("header").firstChild.data), others: cards.filter((card) => !card.innerText.includes("ORB-28")).length, any: cards.length > 0 };
+  })()`;
+  const type = async (text) => {
+    await page.evaluate(`${field}.focus()`);
+    await page.call("Input.insertText", { text });
+    await page.evaluate("settle()");
+  };
+  const toggle = async (entry) => {
+    await page.evaluate(`press("Lanes")`);
+    await page.evaluate(`[...document.querySelectorAll(":popover-open button")].find((button) => button.innerText.trim() === "${entry}").click()`);
+    await page.evaluate(`document.querySelectorAll(":popover-open").forEach((menu) => menu.hidePopover()); settle()`);
+  };
+  await page.evaluate(`go("panel=mission-control&view=tasks")`);
+  const all = await page.evaluate(state);
+  expect("a heading names the page", await page.evaluate(`[...document.querySelectorAll(".mc-page h2")].map((h) => h.textContent)[0]`), "Tasks");
+  expect("the search is there from the start", await page.evaluate(`${field}.checkVisibility() && ${field}.ariaLabel`), "Search tasks");
+  expect("an empty search has nothing to clear", [all.text, all.clear, all.others > 0], ["", false, true]);
+  await type("ORB-28");
+  const found = await page.evaluate(state);
+  expect("it leaves what matches, in every lane", found, { ...all, text: "ORB-28", clear: true, others: 0 });
+  await toggle("Backlog");
+  const both = await page.evaluate(state);
+  await toggle("Backlog");
+  expect("the filter hides a lane and the search stays", both, { ...found, lanes: all.lanes.filter((lane) => lane !== "Backlog") });
+  await page.evaluate(`press("Clear search")`);
+  expect("its X clears it and leaves the cursor in it", [await page.evaluate(state), await page.evaluate(`document.activeElement === ${field}`)], [all, true]);
+  await type("ORB-28");
+  for (const event of ["keyDown", "keyUp"]) await page.call("Input.dispatchKeyEvent", { type: event, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.evaluate("settle()");
+  expect("Escape clears it", await page.evaluate(state), all);
+}
+
+/** The board's three filters: what each holds, says and leaves out, and that it is remembered. */
+async function visitFilters(page) {
+  await page.size(1200);
+  const expect = expectations("filters");
+  const button = (name) => `[...document.querySelectorAll(".mc-page .panel-bar-filter")].find((b) => b.ariaLabel.startsWith("${name},"))`;
+  const open = () => page.evaluate(`go("panel=mission-control&view=tasks")`);
+  const menu = () => page.evaluate(`[...document.querySelectorAll("[role=menu]:popover-open button")].map((b) => (b.ariaChecked === "true" ? "✓" : "") + b.querySelector("span").innerText.trim())`);
+  const pick = (entry) => page.evaluate(`(async () => { [...document.querySelectorAll("[role=menu]:popover-open button")].find((b) => b.innerText.trim() === "${entry}").click(); await settle(); })()`);
+  const close = () => page.evaluate(`document.querySelectorAll(":popover-open").forEach((menu) => menu.hidePopover()); settle()`);
+  const says = () => page.evaluate(`[...document.querySelectorAll(".mc-page .panel-bar-filter")].map((b) => [...b.querySelectorAll(":scope > :is(span, small):not(.icon)")].filter((word) => word.checkVisibility()).map((word) => word.innerText.trim()).join(" ") + (b.dataset.on === "true" ? " used" : ""))`);
+  const board = () => page.evaluate(`[[...document.querySelectorAll(".board-lanes section > header")].map((lane) => lane.firstChild.data), document.querySelectorAll(".board-scroll > :first-child [aria-label*=' · Last ']").length]`);
+  const lanes = ["Backlog", "To do", "In progress", "Done"];
+  const insights = ["Tasks completed", "Tokens spent", "Tokens per task", "Wasted tokens", "Delivery time", "PR first pass", "Merge wait", "Review rounds"];
+  const periods = ["Last hour", "Last 3 hours", "Last 6 hours", "Last 12 hours", "Last 24 hours", "Last 7 days", "Last 30 days"];
+  const all = (list) => list.map((entry) => "✓" + entry);
+  await open();
+  expect("each says what it shows", await says(), ["Lanes 4", "Insights 8", "Last 30 days"]);
+  expect("the board shows all of it", await board(), [lanes, 8]);
+  await page.evaluate(`press("Lanes")`);
+  expect("the lanes' menu", await menu(), all(lanes));
+  const under = await page.evaluate(`(() => { const b = (${button("Lanes")}).getBoundingClientRect(), m = document.querySelector("[role=menu]:popover-open").getBoundingClientRect(); return [Math.round(m.top - b.bottom), Math.abs(m.right - b.right) < 1 || Math.abs(m.left - b.left) < 1]; })()`);
+  expect("it opens under its own button", under, [4, true]);
+  await pick("Backlog");
+  await pick("Done");
+  expect("it stays open while lanes are ticked", await menu(), ["Backlog", "✓To do", "✓In progress", "Done"]);
+  await pick("To do");
+  expect("one lane always stays", await page.evaluate(`[...document.querySelectorAll("[role=menu]:popover-open button")].filter((b) => b.disabled).map((b) => b.innerText.trim())`), ["In progress"]);
+  await pick("To do");
+  await close();
+  await page.evaluate(`press("Insights")`);
+  expect("the insights' menu", await menu(), all(insights));
+  await pick("Merge wait");
+  expect("it stays open too", (await menu()).length, 8);
+  await close();
+  await page.evaluate(`press("Insights period")`);
+  expect("the period's menu", await menu(), [...periods.slice(0, -1), "✓Last 30 days"]);
+  await pick("Last hour");
+  expect("one period is chosen, so its menu closes", await menu(), []);
+  const changed = [["Lanes 2 used", "Insights 7", "Last hour"], [["To do", "In progress"], 7]];
+  expect("only a hidden lane tints its filter", [await says(), await board()], changed);
+  await open();
+  expect("the choices are remembered", [await says(), await board()], changed);
+  await page.size(500);
+  expect("in a narrow bar the words go first", await says(), ["2 used", "7", "1h"]);
+  await page.size(1200);
+  for (const [name, entries] of [["Lanes", ["Backlog", "Done"]], ["Insights", ["Merge wait"]], ["Insights period", ["Last 30 days"]]]) {
+    await page.evaluate(`press("${name}")`);
+    for (const entry of entries) await pick(entry);
+    await close();
+  }
+  expect("everything comes back", [await says(), await board()], [["Lanes 4", "Insights 8", "Last 30 days"], [lanes, 8]]);
+}
+
+/** Open and Closed are a switch: a press on the other one only switches, and Open's menu needs one more. */
+async function visitSwitch(page) {
+  await page.size(1200);
+  const expect = expectations("switch");
+  const group = `document.querySelector(".mc-page [role=group][aria-label='Pull request state']")`;
+  const state = `(() => {
+    const [open, closed] = ${group}.querySelectorAll(":scope > button");
+    return { open: open.ariaPressed, closed: closed.ariaPressed, menu: !!document.querySelector("[role=menu]:popover-open"), width: ${group}.getBoundingClientRect().width, search: document.querySelector(".mc-page input").getBoundingClientRect().x, name: open.ariaLabel };
+  })()`;
+  // `end` is how far from the button's right edge the mouse is.
+  const click = async (index, end = 60) => {
+    const [x, y] = await page.evaluate(`(() => { const r = ${group}.querySelectorAll(":scope > button")[${index}].getBoundingClientRect(); return [r.right - ${end}, r.y + r.height / 2]; })()`);
+    for (const type of ["mousePressed", "mouseReleased"]) await page.call("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+    await page.evaluate("settle()");
+  };
+  const close = () => page.evaluate(`document.querySelectorAll(":popover-open").forEach((menu) => menu.hidePopover()); settle()`);
+  for (const [section, name] of [["", "Open, "], ["&section=checks-failed", "Checks failed, "]]) {
+    await page.evaluate(`go("panel=mission-control&view=pull-requests${section}")`);
+    const open = await page.evaluate(state);
+    expect(`${name}is chosen and says so`, [open.open, open.closed, open.menu, open.name.startsWith(name)], ["true", "false", false, true]);
+    await click(1, 20);
+    const closed = { ...open, open: "false", closed: "true" };
+    expect(`${name}closed: a press switches, and nothing moves`, await page.evaluate(state), closed);
+    await click(0, 12);
+    expect(`${name}closed: the chevron opens the menu and does not switch`, await page.evaluate(state), { ...closed, menu: true });
+    await close();
+    await click(0);
+    expect(`${name}closed: a press on Open only switches back`, await page.evaluate(state), open);
+    await click(0);
+    expect(`${name}another one opens the menu`, await page.evaluate(state), { ...open, menu: true });
+    await close();
+  }
+  // The words go before the icons, first that of the state that is not chosen.
+  const words = `[...${group}.querySelectorAll(":scope > button")].map((button) => [button.querySelector(":scope > span:not(.icon)").checkVisibility(), button.querySelector(".icon").checkVisibility(), button.dataset.tip ?? ""])`;
+  for (const [width, open, closed] of [[500, [true, true, ""], [true, true, ""]], [380, [true, true, ""], [false, true, "Closed"]], [280, [false, true, "Open"], [false, true, "Closed"]]]) {
+    await page.size(width);
+    await page.evaluate(`go("panel=mission-control&view=pull-requests")`);
+    expect(`the switch at ${width}px`, await page.evaluate(words), [open, closed]);
+  }
+}
+
 /** The title and the description, edited with a real mouse and real keys. */
 async function visitEditing(page) {
   await page.size(1200);
@@ -1065,13 +1354,19 @@ try {
     connections: visitConnections,
     editing: visitEditing,
     queue: visitQueue,
+    // One after the other: both hide a lane, which every page of the lab then remembers.
+    search: async (page) => {
+      await visitSearch(page);
+      await visitFilters(page);
+    },
+    switch: visitSwitch,
     shell: visitShell,
     board: (page) =>
       visitList(page, {
         view: "tasks",
         name: "board",
         states: ["", ...["none", "loading", "no access", "turned off", "unavailable"].map((state) => `&state.tasks.data=${state}`)],
-        menus: ["Board settings", "Sections"],
+        menus: ["Lanes", "Insights", "Insights period", "Sections"],
         searches: ["ORB-28", "nothing like it"],
       }),
     overview: (page) =>
@@ -1153,10 +1448,11 @@ const spoken = results.flatMap((view) => (view.said ?? []).map(([word, tone, whe
 for (const { word, tone, where, view } of spoken) if (tone !== TONES[word]) complain("state colour", `"${word}" is ${tone}, not ${TONES[word]}`, where, view);
 const countStyle = common(tabbed.flatMap((view) => view.facts.tabs.map((tab) => tab.style).filter(Boolean)));
 for (const view of tabbed) {
-  const { tabs, checks, files, summary, rows, overflow, scrolls } = view.facts;
+  const { tabs, checks, files, summary, rows, overflow, chosenInView, scrolls } = view.facts;
   for (const tab of tabs) if (tab.style && tab.style !== countStyle) complain("tabs", `counter: ${tab.style}; elsewhere: ${countStyle}`, tab.label, view);
   const count = (label) => tabs.find((tab) => tab.label === label)?.count;
-  if (overflow > 0) complain("tabs", `the tabs are ${overflow}px too wide`, "tabs", view);
+  // Only at 360px may they scroll, and then the chosen one stays in view.
+  if (overflow > 0 && (view.width > 360 || !chosenInView)) complain("tabs", `the tabs are ${overflow}px too wide`, "tabs", view);
   if (scrolls !== "auto") complain("tabs", "the tabs do not scroll sideways when they must", "tabs", view);
   // A counter is the number of rows its tab shows; Objectives counts up to it.
   const counted = { objectives: "Objectives", agents: "Agents", evidence: "Evidence" }[view.tab];

@@ -1,0 +1,398 @@
+/* A bar of controls (`PanelBar.tsx`). The containers stand `--control-inset` from the card's edges and from
+   each other, with `--control-corner` corners, parallel to the card's. What reacts in one stands 2px inside
+   it, its border included, with corners to match (`--control-inner*`). */
+.panel-bar {
+  --bar-hover: color-mix(in oklab, var(--raised) 88%, var(--ink));
+  display: flex;
+  flex: none;
+  box-sizing: border-box;
+  align-items: center;
+  min-width: 0;
+  padding: var(--control-inset);
+  color: var(--ink);
+}
+.panel-bar[data-line][data-edge="top"] {
+  border-bottom: 1px solid var(--list-line);
+}
+.panel-bar[data-line][data-edge="bottom"] {
+  border-top: 1px solid var(--list-line);
+}
+
+/* Separate panels: a card with a bar has no edge around it, and its bars stand on the thread list's
+   surface. What follows a top bar is one surface with it. */
+.desktop[data-panels="separate"] .panel-body:has(.panel-bar:not([hidden] *)) {
+  border: 0;
+  background: var(--side);
+}
+:where(.desktop[data-panels="separate"]) .panel-bar {
+  background: var(--side);
+}
+.desktop[data-panels="separate"] .panel-bar[data-edge="top"] + * {
+  background: var(--side);
+}
+/* Mission Control, Tasks and Pull requests are one surface too, on every page: the sidebar, the page's bar and
+   what is below it. There `--bg`, in which a sticky head or the edge of a badge is drawn, is that surface. */
+.desktop[data-panels="separate"] .panel > .panel-body:has(.mc, .task-board, .td) {
+  border: var(--shell-edge);
+  background: var(--side) border-box;
+}
+.desktop[data-panels="separate"] :is(.mc, .task-board, .td, .pr-list, .pr-detail) {
+  --bg: var(--side);
+}
+
+.panel-bar-box {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: var(--control-inset);
+  min-width: 0;
+}
+.panel-bar-spacer {
+  flex: 1;
+  margin-left: calc(-1 * var(--control-inset));
+}
+.panel-bar-text {
+  min-width: 0;
+  padding: 0 8px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The containers. */
+.panel-bar-group,
+.panel-bar-field {
+  display: flex;
+  box-sizing: border-box;
+  align-items: center;
+  min-width: 0;
+  height: var(--bar-control);
+  border: 1px solid var(--line);
+  border-radius: var(--control-corner);
+  background: var(--raised);
+}
+/* A group also stands alone, in a row of content: its buttons look and react as in a bar. */
+.panel-bar-group {
+  --bar-hover: color-mix(in oklab, var(--raised) 88%, var(--ink));
+  flex: none;
+  gap: 2px;
+  padding: 0 1px;
+}
+.panel-bar-group[data-wide] {
+  flex: 1;
+}
+.panel-bar-field {
+  flex: 1;
+  gap: var(--field-gap);
+  padding: 0 calc(var(--field-pad) - 1px);
+  cursor: text;
+}
+.panel-bar .panel-bar-field > .icon {
+  width: var(--field-icon);
+  height: var(--field-icon);
+  color: var(--muted);
+}
+.panel-bar .panel-bar-field input {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: none;
+  color: var(--ink);
+  font-size: var(--field-text);
+  font-weight: 400;
+  line-height: 20px;
+  text-overflow: ellipsis;
+}
+.panel-bar .panel-bar-field input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+/* A button at its end stands in it as in a group. */
+.panel-bar-field:has(> .panel-bar-button) {
+  padding-right: 1px;
+}
+.panel-bar-field:has(> input:disabled) {
+  opacity: 0.5;
+  cursor: default;
+}
+.panel-bar-field:focus-within,
+.panel-bar-group:has(> .panel-bar-field:focus-within) {
+  outline: 1px solid var(--native-focus);
+}
+/* A field in a group shares its container. */
+.panel-bar-group > .panel-bar-field {
+  height: 100%;
+  border: 0;
+  outline: 0;
+  background: none;
+}
+
+/* The controls. */
+:is(.panel-bar, .panel-bar-group) .panel-bar-button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: var(--control-inner);
+  height: var(--control-inner);
+  padding: 0;
+  border-radius: var(--control-inner-corner);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  white-space: nowrap;
+}
+:is(.panel-bar, .panel-bar-group) .panel-bar-button[data-text] {
+  padding: 0 8px;
+}
+:is(.panel-bar, .panel-bar-group) .panel-bar-button:enabled:is(:hover, :active, [aria-expanded="true"], [aria-pressed="true"]) {
+  background: var(--bar-hover);
+  color: var(--ink);
+}
+/* A setting that is changed from its default. */
+.panel-bar .panel-bar-button[data-on="true"] {
+  background: color-mix(in srgb, var(--native-messageAction) 16%, transparent);
+  color: var(--ink);
+}
+
+/* A count behind a button's word. */
+.panel-bar-group > .panel-bar-button > small {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+/* A filter's words give way in a narrow bar, not its icons. */
+.panel-bar .panel-bar-group:has(> .panel-bar-filter),
+.panel-bar .panel-bar-filter {
+  flex: 0 1 auto;
+}
+.panel-bar .panel-bar-filter {
+  min-width: var(--control-inner);
+}
+.panel-bar-filter > span:not(.icon) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The line between a selector and the text beside it, and between two filters: 8px from the drawn chevron, which leaves 4px of its box
+   free, and 8px from the text. What reacts on either side ends 2px before it. */
+.panel-bar-divider {
+  flex: none;
+  width: 1px;
+  height: 14px;
+  background: var(--line);
+}
+.panel-bar .panel-bar-button[data-text]:has(~ .panel-bar-divider) {
+  padding-right: 2px;
+}
+.panel-bar .panel-bar-text:has(~ .panel-bar-divider) {
+  padding-right: 6px;
+}
+.panel-bar .panel-bar-divider + :is(.panel-bar-field, .panel-bar-button) {
+  padding-left: 6px;
+}
+
+/* A selector as wide as a field. Its text starts where a field's does. */
+.panel-bar-selector {
+  position: relative;
+}
+.panel-bar .panel-bar-selector > .panel-bar-button {
+  flex: 1;
+  justify-content: flex-start;
+  min-width: 0;
+  color: var(--ink);
+}
+/* It is pressed on the container's line and padding too. */
+.panel-bar-selector > .panel-bar-button::after {
+  position: absolute;
+  inset: -1px;
+  content: "";
+}
+.panel-bar-selector > .panel-bar-button > :is(.icon, img) {
+  flex: none;
+}
+.panel-bar-selector-text {
+  display: flex;
+  flex: 1;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-align: left;
+}
+.panel-bar-selector-text > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.panel-bar-selector-text > span {
+  flex: none;
+  max-width: 100%;
+}
+.panel-bar-selector-text > small {
+  min-width: 0;
+  color: var(--muted);
+  font-size: inherit;
+  font-weight: 400;
+}
+
+/* Tabs and single buttons stand on the bar itself, as high as the containers and with their corners. The
+   chosen one is a soft grey, a hovered one half of that. */
+.panel-bar-tabs {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: var(--control-inset);
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.panel-bar-tabs small {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.panel-bar :is(.panel-bar-tabs, .panel-bar-box) > .panel-bar-button {
+  --bar-hover: color-mix(in oklab, var(--side) 88%, var(--ink));
+  min-width: var(--bar-control);
+  height: var(--bar-control);
+  border-radius: var(--control-corner);
+}
+.panel-bar :is(.panel-bar-tabs, .panel-bar-box) > .panel-bar-button:hover:not([aria-pressed="true"], [aria-expanded="true"]) {
+  --bar-hover: color-mix(in oklab, var(--side) 94%, var(--ink));
+}
+/* `underline`: the colours and the line of the tabs in Conn's pull request panel (`.detail-tabs`), in the size of
+   what stands in a field. A tab is as wide as a filled one, so its line starts under the first container of the
+   bar above. The chosen one's 2px cover the bar's own line. The row has one more inset at its top than others, except
+   a nested one, right under a line. */
+.panel-bar:has(.panel-bar-tabs[data-underline]):not([data-under-line]) {
+  padding-top: calc(2 * var(--control-inset));
+}
+.panel-bar-tabs[data-underline] {
+  gap: 8px;
+  margin-block: calc(-1 * var(--control-inset)) calc(-1 * var(--control-inset) - 1px);
+}
+.panel-bar .panel-bar-tabs[data-underline] > .panel-bar-button[aria-selected] {
+  position: relative;
+  flex: none;
+  min-width: 0;
+  height: calc(var(--bar-control) + 2 * var(--control-inset) + 1px);
+  padding: 0 8px 1px;
+  border-radius: 0;
+  background: none;
+}
+.panel-bar .panel-bar-tabs[data-underline] > .panel-bar-button[aria-selected]:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: -2px;
+}
+.panel-bar-tabs[data-underline] > [aria-selected="true"]::after {
+  position: absolute;
+  inset: auto 0 0;
+  height: 2px;
+  background: color-mix(in srgb, var(--ink) 80%, transparent);
+  content: "";
+}
+.panel-bar-tabs[data-underline] small {
+  font-size: inherit;
+  font-weight: 400;
+}
+/* One line, 8px before the containers. What has no room wraps out of sight. */
+.panel-bar .panel-bar-figures {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  justify-content: flex-end;
+  gap: 8px;
+  height: 20px;
+  padding-right: 4px;
+  font-variant-numeric: tabular-nums;
+}
+/* The line's first item, without a width: a figure can only wrap away behind another. */
+.panel-bar-figures::before {
+  width: 0;
+  height: 20px;
+  margin-right: -8px;
+  content: "";
+}
+.panel-bar .panel-bar-box > .panel-bar-button[data-primary] {
+  background: var(--native-messageAction);
+  color: var(--native-messageActionForeground);
+}
+.panel-bar .panel-bar-box > .panel-bar-button[data-primary][data-text] {
+  padding: 0 11px 0 9px;
+}
+/* `PanelBarPlay`: the triangle's weight is at its left, so it stands a little to the right. */
+.panel-bar-button[data-primary] > [data-glyph="play"] {
+  translate: 1px;
+}
+.panel-bar .panel-bar-box > .panel-bar-button[data-primary]:disabled {
+  opacity: 0.35;
+}
+/* While it waits it is as it was, with a spinner. */
+.panel-bar .panel-bar-box > .panel-bar-button[data-primary][aria-busy="true"] {
+  opacity: 1;
+}
+.panel-bar-button[aria-busy="true"] > .icon {
+  animation: panel-bar-spin 1s linear infinite;
+}
+/* A button that works is not dimmed as one that is off. */
+.panel-bar-button[aria-busy="true"] {
+  opacity: 1;
+}
+@keyframes panel-bar-spin {
+  to {
+    rotate: 360deg;
+  }
+}
+.panel-bar .panel-bar-box > .panel-bar-button[data-primary]:enabled:is(:hover, :active):not([aria-disabled="true"]) {
+  background: color-mix(in oklab, var(--native-messageAction) 88%, var(--ink));
+  color: var(--native-messageActionForeground);
+}
+/* On hold it still says why, so it is not disabled. */
+.panel-bar .panel-bar-box > .panel-bar-button[data-primary][aria-disabled="true"] {
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  background: var(--raised);
+  color: color-mix(in srgb, var(--muted) 75%, transparent);
+  cursor: default;
+}
+
+/* A container that floats over content (`PanelBarFloat`), as far from its edges as a bar's from the panel's. */
+.panel-bar-view {
+  --float-inset: var(--control-inset);
+  position: relative;
+}
+.desktop .panel-bar-view > .panel-bar-float {
+  position: absolute;
+  z-index: 1;
+  right: var(--float-inset);
+  padding: 0;
+  background: none;
+}
+/* Conn's thin scrollbar, for what scrolls in a panel. */
+.panel-bar-scroller::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.panel-bar-scroller::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--muted) 28%, transparent) content-box;
+}
+.panel-bar-scroller::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--muted) 48%, transparent) content-box;
+}
+.panel-bar-float[data-at="top"] {
+  top: var(--float-inset);
+}
+.panel-bar-float[data-at="bottom"] {
+  bottom: var(--float-inset);
+}

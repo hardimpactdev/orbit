@@ -1,0 +1,497 @@
+/* The parts of Mission Control's pages beyond Tasks and Pull requests. Bars are `PanelBar`'s. Lists and cards
+   stand `--control-inset` from the page's edges, and words start 12px from them. */
+.mcx {
+  --mcx-text: calc(12px - var(--control-inset));
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  background: var(--side);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 20px;
+}
+.mcx-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.mcx-bar-connection:empty {
+  display: none;
+}
+/* Narrow, the shell's bar already says it. */
+@container mc (max-width: 719px) {
+  .mcx-bar-connection,
+  .mcx .mcx-title-bar {
+    display: none;
+  }
+}
+/* Narrow, a filter is its icon and chevron, and its name the tooltip, so that the search keeps its place. */
+.mcx > .panel-bar .panel-bar-field {
+  min-width: 120px;
+}
+@container mc-page (max-width: 559.98px) {
+  .mcx > .panel-bar .panel-bar-filter > span:not(.icon) {
+    display: none;
+  }
+}
+/* The page's name starts 12px from the edge, as a breadcrumb does, in a bar as high as any. */
+.mcx .mcx-title-bar .panel-bar-box {
+  min-height: var(--bar-control);
+}
+.mcx .mcx-title-bar .panel-bar-box > .panel-bar-text:first-child {
+  padding-left: var(--mcx-text);
+  color: var(--ink);
+}
+/* No scrollbar: it would take the content off the bar's edges. */
+.mcx-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  overflow: hidden auto;
+  padding: var(--control-inset) 0;
+  scrollbar-width: none;
+}
+.mcx-body > * {
+  flex: none;
+}
+/* A level between the list and the page, in the breadcrumbs: a link like the list's. */
+.mc-trail > .mc-trail-via {
+  padding: 0;
+  color: inherit;
+  font: inherit;
+}
+.mc-trail > .mc-trail-via:hover {
+  color: var(--ink);
+}
+/* No button is fully rounded; switches are. */
+.mcx :is(.lab-button, .lab-icon-button, .lab-inline-button),
+.mcx-dialog .lab-button {
+  height: var(--bar-control);
+  border-radius: var(--control-corner);
+}
+.mcx .lab-icon-button {
+  width: var(--bar-control);
+}
+.mcx .lab-inline-button {
+  height: 24px;
+  border-radius: var(--control-inner-corner);
+}
+
+/* The table: rows in the list shape, 2px apart. */
+.mcx-table {
+  min-width: 0;
+  padding: 0 var(--control-inset);
+}
+.mcx .mcx-table table {
+  width: 100%;
+  margin: 0;
+  border-collapse: separate;
+  border-spacing: 0 var(--side-list-gap);
+  font: inherit;
+}
+.mcx .mcx-table :is(th, td) {
+  max-width: 320px;
+  padding: 0 var(--mcx-text);
+  overflow: hidden;
+  border: 0;
+  background: none;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Its text does not count towards the column's width, so it cannot push the others out. */
+.mcx .mcx-table td[data-flex] {
+  max-width: 0;
+}
+.mcx .mcx-table th {
+  height: 24px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.mcx .mcx-table td {
+  height: var(--bar-control);
+}
+.mcx .mcx-table [data-align="end"] {
+  text-align: right;
+}
+.mcx-table td[data-mono] {
+  font: 12px/20px "JetBrains Mono", ui-monospace, monospace;
+}
+.mcx-table td[data-muted] {
+  color: var(--muted);
+}
+.mcx .mcx-table th button {
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: inherit;
+  font: inherit;
+}
+.mcx-table th button .icon {
+  width: 12px;
+  height: 12px;
+}
+.mcx-table tr[data-opens] {
+  cursor: pointer;
+}
+.mcx .mcx-table tr[data-opens]:hover td {
+  background: var(--hover);
+}
+.mcx .mcx-table tr[aria-selected] td {
+  background: var(--selected);
+}
+.mcx-table td:first-child {
+  border-radius: var(--control-corner) 0 0 var(--control-corner);
+}
+.mcx-table td:last-child {
+  border-radius: 0 var(--control-corner) var(--control-corner) 0;
+}
+.mcx-table td:only-child {
+  border-radius: var(--control-corner);
+}
+.mcx .mcx-open {
+  max-width: 100%;
+  padding: 0;
+  overflow: hidden;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mcx-row-detail {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+}
+/* With its second line a row is 44px. */
+.mcx .mcx-table td:has(> .mcx-row-detail) {
+  padding-block: 4px;
+}
+.mcx-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  vertical-align: middle;
+}
+.mcx-meter > i {
+  width: 48px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--line);
+}
+.mcx-meter b {
+  display: block;
+  height: 100%;
+  background: var(--muted);
+}
+.mcx-meter[data-tone="warning"] {
+  color: var(--state-warning);
+}
+.mcx-meter[data-tone="warning"] b {
+  background: var(--state-warning);
+}
+.mcx-meter[data-tone="bad"] {
+  color: var(--state-bad);
+}
+.mcx-meter[data-tone="bad"] b {
+  background: var(--state-bad);
+}
+.mcx .mcx-nothing,
+.mcx-loading {
+  margin: 0;
+  padding: 4px var(--mcx-text);
+  color: var(--muted);
+}
+.mcx-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 12px;
+}
+
+/* Cards, as in the Devices list. */
+.mcx-cards {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+  padding: 0 var(--control-inset);
+}
+.mc-detail .mcx-cards {
+  padding-top: var(--control-inset);
+}
+@container mc-page (min-width: 720px) {
+  .mcx-cards[data-columns] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .mcx-cards[data-columns] > [data-wide] {
+    grid-column: 1 / -1;
+  }
+}
+.mcx-cards[data-columns] {
+  align-items: stretch;
+}
+/* Two beside each other are equally high. */
+.mcx-cards[data-columns] > .mcx-group > .mcx-card {
+  flex: 1;
+}
+.mcx-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.mcx-group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--bar-control);
+  padding-left: var(--mcx-text);
+}
+.mcx .mcx-group-head h3 {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mcx-group-head small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.mcx-group-actions {
+  display: flex;
+  gap: var(--control-inset);
+  margin-left: auto;
+}
+/* 16px corners: what stands 6px inside them, rows and buttons, has 10px ones. */
+.mcx-card {
+  min-width: 0;
+  overflow: hidden;
+  padding: 5px;
+  border: 1px solid var(--list-line);
+  border-radius: calc(var(--control-corner) + 6px);
+  background: light-dark(var(--native-surface, #fff), color-mix(in oklab, var(--side) 96%, var(--ink)));
+}
+.mcx-card .mcx-table {
+  padding: 0;
+}
+.mcx .mcx-card .mcx-table table {
+  margin-block: calc(-1 * var(--side-list-gap));
+}
+.mcx-card .mc-properties {
+  padding: 4px 6px;
+}
+
+/* Status: grey words; a problem's in its colour. */
+.mcx-table .mcx-status {
+  max-width: 100%;
+  vertical-align: top;
+}
+/* The drawn icon starts where the words of the column do. */
+.mcx-table .mcx-status > .state-icon {
+  flex: none;
+  margin-inline-start: -2px;
+}
+.mcx-status > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Without properties the head's space is the tabs' space too. */
+.desktop .mcx .mc-detail-head + .mc-detail-tabs {
+  margin-top: 0;
+}
+.mcx-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--muted);
+}
+.mcx-status[data-state-tone="bad"] > span:last-child {
+  color: var(--state-bad);
+}
+.mcx-status[data-state-tone="warning"] > span:last-child {
+  color: var(--state-warning);
+}
+
+/* The log. */
+.mcx-log {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.mcx-log > .panel-bar {
+  background: none;
+}
+.mcx .mcx-log pre {
+  max-height: 420px;
+  margin: 0 var(--control-inset);
+  padding: 6px var(--mcx-text);
+  overflow: auto;
+  border: 1px solid var(--list-line);
+  border-radius: var(--control-corner);
+  font: 12px/18px "JetBrains Mono", ui-monospace, monospace;
+}
+.mcx .mcx-log-note {
+  margin: 0;
+  padding: 2px 12px 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+/* In a card, the card is the only edge. */
+.mcx .mcx-card .mcx-log pre {
+  margin: 0;
+  border: 0;
+}
+.mcx-log pre[data-wrap] {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.mcx-log [data-level="error"] {
+  color: var(--state-bad);
+}
+.mcx-log [data-level="warning"] {
+  color: var(--state-warning);
+}
+.mcx-log [data-level="empty"] {
+  color: var(--muted);
+}
+
+/* The confirmation over the page. */
+.mcx-dialog {
+  box-sizing: border-box;
+  width: min(420px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: calc(var(--control-corner) + 6px);
+  background: var(--native-surfaceOverlay, var(--side));
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 20px;
+}
+.mcx-dialog[data-wide] {
+  width: min(720px, calc(100vw - 32px));
+}
+.mcx-dialog::backdrop {
+  background: rgb(0 0 0 / 0.4);
+}
+.panel .mcx-dialog h3 {
+  margin: 0 0 8px;
+  padding: 0;
+  border: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.panel .mcx-dialog .mcx-dialog-error {
+  margin: 8px 0 0;
+  padding: 0;
+  color: var(--state-bad, var(--native-errorForeground));
+}
+.mcx-dialog .mcx-field > span,
+.mcx-dialog .mcx-field > small {
+  padding-inline: 0;
+}
+.mcx-dialog-busy {
+  display: inline-flex;
+}
+.mcx-dialog-busy .icon {
+  width: 14px;
+  height: 14px;
+  animation: mcx-spin 1s linear infinite;
+}
+@keyframes mcx-spin {
+  to {
+    rotate: 360deg;
+  }
+}
+.mcx-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--control-inset);
+  margin-top: 16px;
+}
+
+/* Forms. */
+.mcx-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 4px 0;
+}
+.mcx-field > span,
+.mcx-field > small {
+  padding: 0 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.mcx-field > small[data-error] {
+  color: var(--state-bad);
+}
+.mcx-select {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: var(--bar-control);
+  padding: 0 calc(var(--field-pad) - 1px);
+  border: 1px solid var(--line);
+  border-radius: var(--control-corner);
+  background: var(--raised);
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+}
+.mcx-switch {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  width: 30px;
+  height: 18px;
+  padding: 2px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 55%, transparent);
+}
+.mcx-switch[aria-checked="true"] {
+  background: var(--native-messageAction);
+}
+.mcx-switch > i {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--native-messageActionForeground, #fff);
+  transition: translate 120ms;
+}
+.mcx-switch[aria-checked="true"] > i {
+  translate: 12px;
+}

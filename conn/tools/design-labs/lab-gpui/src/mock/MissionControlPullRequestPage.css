@@ -8,3 +8,10 @@
   margin: 0;
   padding: 0;
 }
+
+/* A bar button that has lost its word is square. */
+@container mc-page (max-width: 559.98px) {
+  .mc-detail .panel-bar .panel-bar-button[data-text]:has(> .lab-if-wide) {
+    padding: 0;
+  }
+}

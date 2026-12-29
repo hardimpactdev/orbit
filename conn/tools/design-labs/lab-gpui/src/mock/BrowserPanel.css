@@ -1,0 +1,117 @@
+/* The panel is its bar, the page and the toolbar; the bars are `PanelBar`'s. */
+.lab-br {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--ink);
+}
+.br-page {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+/* The panel's own colour would bleed into the bars' outermost pixel. */
+.desktop[data-panels="separate"] .lab-br {
+  background: var(--side);
+}
+
+/* The page of the invented app. */
+.lab-br .br-site :is(header, main, h1, p, table, th, td) {
+  height: auto;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.lab-br .br-site {
+  color-scheme: inherit;
+  min-height: 100%;
+  background: light-dark(#fafaf9, #18181b);
+  color: light-dark(#1c1917, #e7e5e4);
+  font-size: 14px;
+  line-height: 20px;
+}
+.lab-br .br-site[data-scheme="dark"] {
+  color-scheme: dark;
+}
+.lab-br .br-site[data-scheme="light"] {
+  color-scheme: light;
+}
+.lab-br .br-site nav {
+  display: flex;
+  gap: 20px;
+  padding: 14px 24px;
+  border-bottom: 1px solid light-dark(#e7e5e4, #2e2e33);
+  color: light-dark(#78716c, #a8a29e);
+}
+.lab-br .br-site nav b,
+.lab-br .br-site nav [aria-current] {
+  color: light-dark(#1c1917, #fafaf9);
+}
+.lab-br .br-site nav b {
+  margin-right: 8px;
+}
+.lab-br .br-site main {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 24px;
+}
+.lab-br .br-site header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.lab-br .br-site h1 {
+  margin: 0;
+  font-size: 22px;
+  line-height: 28px;
+}
+.lab-br .br-site p {
+  margin: 2px 0 0;
+  color: light-dark(#78716c, #a8a29e);
+}
+.lab-br .br-site-button {
+  padding: 6px 12px;
+  border-radius: 6px;
+  background: light-dark(#1c1917, #e7e5e4);
+  color: light-dark(#fafaf9, #1c1917);
+  font-weight: 500;
+}
+.lab-br .br-site-search {
+  display: block;
+  margin: 16px 0;
+  padding: 7px 12px;
+  border: 1px solid light-dark(#d6d3d1, #3f3f46);
+  border-radius: 6px;
+  color: light-dark(#a8a29e, #78716c);
+}
+.lab-br .br-site table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+.lab-br .br-site th,
+.lab-br .br-site td {
+  padding: 9px 8px;
+  border: 0;
+  border-bottom: 1px solid light-dark(#e7e5e4, #2e2e33);
+}
+.lab-br .br-site th {
+  font-size: 12px;
+  font-weight: 500;
+  color: light-dark(#78716c, #a8a29e);
+}
+.lab-br .br-site em {
+  font-style: normal;
+  color: light-dark(#047857, #34d399);
+}
+.lab-br .br-site em[data-status="Due"] {
+  color: light-dark(#78716c, #a8a29e);
+}
+.lab-br .br-site em[data-status="Overdue"] {
+  color: light-dark(#b91c1c, #f87171);
+}

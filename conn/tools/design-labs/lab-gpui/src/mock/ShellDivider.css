@@ -1,0 +1,20 @@
+/* Decoration: the window is dragged and the panels are resized through it. */
+.shell-divider {
+  display: none;
+  position: absolute;
+  /* 16px in the middle of the 44px bar, on the middle of the gap. */
+  top: 14px;
+  right: calc((var(--panel-gap) - 1px) / 2);
+  width: 1px;
+  height: 16px;
+  background: var(--shell-divider-header);
+  pointer-events: none;
+}
+/* Only between two panels that stand side by side: from 760px, with the panel at the right open, and
+   not while it fills the window. Joined columns (`panels=current`) have their own full-height line. */
+@media (min-width: 760px) {
+  .desktop[data-panels="separate"][data-max-panel="false"] .sidebar > .shell-divider,
+  .desktop[data-panels="separate"][data-max-panel="false"][data-panel="true"] .conversation > .shell-divider {
+    display: block;
+  }
+}

@@ -6,6 +6,7 @@ import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
 import { StatusRing } from "../../../lab-ios/src/components/Icon";
+import { Checkbox } from "./Checkbox";
 import { Icon, Tool } from "./Icon";
 import {
   checksSummary,
@@ -608,8 +609,7 @@ function Code({
                 <strong>{active.path}</strong>
                 <small>{active.change}</small>
                 <label>
-                  <input
-                    type="checkbox"
+                  <Checkbox
                     checked={viewed.includes(active.path)}
                     onChange={() =>
                       setViewed(
@@ -618,7 +618,7 @@ function Code({
                           : [...viewed, active.path],
                       )
                     }
-                  />{" "}
+                  />
                   Viewed
                 </label>
               </div>

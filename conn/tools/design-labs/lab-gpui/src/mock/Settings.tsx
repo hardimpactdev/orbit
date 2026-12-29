@@ -1,5 +1,6 @@
 import { useRef, useLayoutEffect, useState } from "react";
 import { Icon, Tool } from "./Icon";
+import { PanelBar, PanelBarSearch } from "./PanelBar";
 import { themes } from "./themes";
 import catalog from "./model-catalog.json";
 
@@ -115,28 +116,24 @@ export function Settings({
       </header>
       <div className="settings-body">
         <nav>
-          <label className="search">
-            <Icon name="search" />
-            <input
-              aria-label="Search settings"
-              placeholder="Search settings"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-          </label>
-          {Object.entries(pages).map(([label, icon]) => (
-            <button
-              key={label}
-              aria-pressed={!q && label === page}
-              onClick={() => {
-                setQuery("");
-                setPage(label);
-              }}
-            >
-              <Icon name={icon} />
-              {label}
-            </button>
-          ))}
+          <PanelBar role="search" label="Search settings">
+            <PanelBarSearch label="Search settings" value={query} onChange={setQuery} />
+          </PanelBar>
+          <div>
+            {Object.entries(pages).map(([label, icon]) => (
+              <button
+                key={label}
+                aria-pressed={!q && label === page}
+                onClick={() => {
+                  setQuery("");
+                  setPage(label);
+                }}
+              >
+                <Icon name={icon} />
+                {label}
+              </button>
+            ))}
+          </div>
         </nav>
         <div className="settings-content">
           <div>

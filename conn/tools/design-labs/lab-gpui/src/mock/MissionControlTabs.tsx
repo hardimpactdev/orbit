@@ -1,5 +1,5 @@
 // The tabs of a task and of a pull request.
-import { Fragment } from "react";
+import { PanelBar, PanelBarTabs } from "./PanelBar";
 import "./MissionControlTabs.css";
 
 export interface DetailTab {
@@ -23,16 +23,18 @@ export function DetailTabs({
   onSelect: (id: string) => void;
 }) {
   return (
-    <div className="mc-tabs" role="tablist" aria-label={label}>
-      {tabs.map((tab, index) => (
-        <Fragment key={tab.id}>
-          {index > 0 && <i aria-hidden="true" />}
-          <button type="button" role="tab" aria-selected={tab.id === active} onClick={() => onSelect(tab.id)}>
-            {tab.label}
-            {tab.of ? <span>{`${tab.count}/${tab.of}`}</span> : !!tab.count && <span>{tab.count}</span>}
-          </button>
-        </Fragment>
-      ))}
-    </div>
+    <PanelBar line label={`${label} toolbar`} className="mc-detail-tabs">
+      <PanelBarTabs
+        underline
+        label={label}
+        active={active}
+        onPick={onSelect}
+        tabs={tabs.map((tab) => ({
+          id: tab.id,
+          name: tab.label,
+          count: tab.of ? `${tab.count}/${tab.of}` : tab.count || undefined,
+        }))}
+      />
+    </PanelBar>
   );
 }

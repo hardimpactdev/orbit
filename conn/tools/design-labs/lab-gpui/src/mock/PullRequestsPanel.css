@@ -11,44 +11,26 @@
   color: var(--ink);
 }
 
-/* Toolbar: open choices, Closed, search over the rest, Project, Author and Clear. */
-.pr-list-tools {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 8px;
-  padding: 8px;
-  border-bottom: 1px solid var(--line);
+/* Toolbar: `PanelBar`'s, with its line over the rows: Open and Closed as a switch, the search over
+   the rest, Project and Author, and Clear. */
+.pr-list .panel-bar-box > .panel-bar-field {
+  min-width: 92px;
 }
-.pr-list-views,
-.pr-list-filters {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-}
-.pr-list-views {
-  flex: none;
-  gap: 6px;
+/* Lighter than the chosen one, so that it is still seen which one that is. */
+.panel-bar .pr-list-views > .panel-bar-button[aria-pressed="false"]:not([aria-expanded="true"]) {
+  --bar-hover: color-mix(in oklab, var(--raised) 94%, var(--ink));
 }
 .pr-list-filters {
-  gap: 8px;
-}
-/* The words give way, not the icons. */
-.pr-list-filters > .lab-button {
+  display: flex;
   flex: 0 1 auto;
-}
-.pr-list-filters > .lab-button > span:not(.icon) {
+  align-items: center;
+  gap: var(--control-inset);
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
-.pr-list-tools > .lab-field {
-  min-width: 140px;
-}
-.pr-list-count {
-  color: var(--muted);
-  font-weight: 400;
-  font-variant-numeric: tabular-nums;
+/* A button on its own is as high as the containers, with their corners. */
+.pr-list .panel-bar .pr-list-clear {
+  height: var(--bar-control);
+  border-radius: var(--control-corner);
 }
 
 /* Rows: flat, edge to edge, one hairline between them. Only the list scrolls. */
@@ -62,7 +44,7 @@
   list-style: none;
 }
 .pr-list-rows > li + li {
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--list-line);
 }
 .pr-list-row {
   --badge-behind: var(--bg);
@@ -223,8 +205,11 @@
 .pr-list-fact [data-state-tone] {
   color: var(--tone);
 }
+/* It fills what the rows would. */
 .pr-list-empty {
   display: grid;
+  flex: 1;
+  align-content: start;
   justify-items: center;
   gap: 12px;
   padding: 32px 8px;
@@ -232,19 +217,21 @@
   font-size: 14px;
   line-height: 20px;
 }
-@container pr-list (max-width: 639.98px) {
-  .pr-list-tools {
+@container pr-list (max-width: 519.98px) {
+  /* Two rows, as close to each other as to the sides. */
+  .pr-list .panel-bar-box {
     display: grid;
-    grid-template: "search search" 32px "views filters" 32px / auto minmax(0, 1fr);
+    grid-template: "search search" auto "views filters" auto / auto minmax(0, 1fr);
   }
   .pr-list-views {
     grid-area: views;
   }
-  .pr-list-tools > .lab-field {
+  .pr-list .panel-bar-box > .panel-bar-field {
     grid-area: search;
   }
   .pr-list-filters {
     grid-area: filters;
+    justify-content: flex-end;
   }
 }
 @container pr-list (max-width: 599.98px) {
@@ -274,19 +261,27 @@
     display: none;
   }
 }
-/* An unused filter is an Icon button; a used one keeps only its value. */
-@container pr-list (max-width: 399.98px) {
-  .pr-list-filters > .lab-button[data-active="false"] {
-    flex: none;
-    width: 32px;
+/* An unused filter is its icon alone; a used one keeps only its value. */
+@container pr-list (max-width: 299.98px) {
+  .pr-list-views > .panel-bar-button > span:not(.icon) {
+    display: none;
+  }
+  .pr-list .pr-list-views > .panel-bar-button[data-text]:last-child {
     padding: 0;
   }
-  .pr-list-filters > .lab-button[data-active="false"] > .icon {
-    width: 16px;
-    height: 16px;
+}
+@container pr-list (max-width: 399.98px) {
+  .pr-list-views > .panel-bar-button[aria-pressed="false"] > span:not(.icon) {
+    display: none;
   }
-  .pr-list-filters > .lab-button[data-active="false"] > :not(.icon:first-child),
-  .pr-list-filters > .lab-button[data-active="true"] > .icon {
+  .pr-list .pr-list-views > .panel-bar-button[aria-pressed="false"]:last-child {
+    padding: 0;
+  }
+  .pr-list .panel-bar .pr-filter[data-on="false"] {
+    padding: 0;
+  }
+  .pr-filter[data-on="false"] > :not(.icon:first-child),
+  .pr-filter[data-on="true"] > .icon:first-child {
     display: none;
   }
 }

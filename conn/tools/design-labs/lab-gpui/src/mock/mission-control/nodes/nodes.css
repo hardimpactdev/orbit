@@ -1,0 +1,251 @@
+/* The Nodes page's own rules, each under a class of its own (`.mcx-nodes-…`). */
+.mcx-nodes-none {
+  color: var(--muted);
+}
+
+/* Tables that stand over each other line up: what is not as wide as its column says shares the rest evenly. */
+.mcx .mcx-nodes-even .mcx-table table {
+  table-layout: fixed;
+}
+.mcx-nodes-even .mcx-table th[style*="%"] {
+  width: auto !important;
+}
+@container mc-page (min-width: 640px) {
+  .mcx-nodes-list .mcx-table th:first-child {
+    width: 148px !important;
+  }
+}
+.mcx-nodes-list .mcx-meter {
+  display: flex;
+}
+.mcx-nodes-list .mcx-meter > i {
+  flex: 1;
+}
+.mcx-nodes-list .mcx-meter > span:last-child {
+  min-width: 4ch;
+}
+/* A narrow list has room for the figures, not for their tracks, and its bar for the filters' words. */
+@container mc-page (max-width: 639.98px) {
+  .mcx-nodes-list .mcx-meter > i {
+    display: none;
+  }
+  .mcx-nodes-list .mcx-table th:nth-child(2) {
+    width: 100px !important;
+  }
+  .mcx-nodes-list[data-tracked] .mcx-table th[style*="%"]:not(:first-child) {
+    width: 46px !important;
+  }
+}
+@container mc-page (max-width: 419.98px) {
+  .mcx-nodes-filter > small {
+    display: none;
+  }
+}
+@container mc-page (max-width: 479.98px) {
+  .mcx-nodes-when {
+    display: none;
+  }
+}
+
+/* The load: two columns of meters that end together, over the whole card. */
+.mcx-nodes-load {
+  display: grid;
+  gap: 12px;
+  padding: 7px var(--mcx-text);
+}
+.mcx-nodes-load > div {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 20px;
+}
+@container mc-page (max-width: 419.98px) {
+  .mcx-nodes-load > div:last-child {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.mcx-nodes-load .mcx-meter {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) max-content;
+  line-height: 20px;
+}
+.mcx-nodes-load .mcx-meter > i {
+  width: auto;
+}
+.mcx-nodes-load .mcx-meter > span:last-child {
+  min-width: 4ch;
+  text-align: right;
+}
+.mcx-nodes-load > div:last-child .mcx-meter > span:last-child {
+  min-width: 80px;
+}
+
+/* Words in a card, at the x of its rows' words. */
+.panel :is(.mcx-nodes-line, .mcx-nodes-foot) {
+  margin: 0;
+  padding: 4px var(--mcx-text);
+}
+.panel .mcx-nodes-line[data-quiet] {
+  color: var(--muted);
+}
+.panel .mcx-nodes-foot {
+  padding-top: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+/* What a tab says about its reading, between its toolbar and its cards. */
+.panel .mcx-nodes-note {
+  max-width: 760px;
+  margin: 0;
+  padding: 8px 12px;
+  color: var(--muted);
+}
+.mcx-nodes-note strong {
+  color: var(--state-warning);
+  font-weight: 500;
+}
+.mcx-nodes-scan [data-warn] {
+  color: var(--state-warning);
+}
+.mcx-nodes-actions {
+  display: inline-flex;
+}
+.mcx-table [data-differs] {
+  color: var(--state-warning);
+}
+.mcx .mcx-nodes-adopt > button:not(:hover) {
+  color: var(--muted);
+}
+.mcx-nodes-adopt[data-off] {
+  opacity: 0.35;
+  pointer-events: none;
+}
+
+/* Dialogs. */
+.panel .mcx-nodes-lead {
+  margin: 0;
+  padding: 4px 0;
+  color: var(--muted);
+}
+.mcx-nodes-install {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.desktop[data-panels] .mcx-dialog .mcx-nodes-install.mcx-nodes-install > * {
+  background: none;
+}
+/* The tabs' line runs from edge to edge, their words from the title's x. */
+.mcx-nodes-install > .panel-bar {
+  margin: 0 -16px;
+  padding-inline: 8px;
+}
+.mcx-nodes-results {
+  max-height: 45vh;
+  margin: 0;
+  padding: 0;
+  overflow: hidden auto;
+  list-style: none;
+  scrollbar-width: none;
+}
+.mcx-nodes-results > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+.mcx-nodes-results > li > div:first-child {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.panel .mcx-nodes-results p {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 8px;
+  margin: 0;
+  padding: 0;
+  color: var(--muted);
+}
+.mcx-nodes-results strong {
+  color: var(--ink);
+  font-weight: 500;
+}
+.mcx-nodes-results code {
+  font: 12px/20px "JetBrains Mono", ui-monospace, monospace;
+}
+.mcx-nodes-result-actions {
+  display: flex;
+  gap: var(--control-inset);
+  margin-left: auto;
+}
+.mcx-nodes-exact {
+  display: flex;
+  justify-content: flex-end;
+}
+.mcx-nodes-managers {
+  max-height: 42vh;
+  margin: 4px 0 12px;
+  padding: 0;
+  overflow: hidden auto;
+  list-style: none;
+  scrollbar-width: none;
+}
+.mcx-nodes-managers > li {
+  display: flex;
+  align-items: center;
+  height: 32px;
+  border-top: 1px solid var(--line);
+}
+.mcx-nodes-managers > li > small {
+  width: 24px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.mcx-nodes-managers > li > span {
+  flex: 1;
+  min-width: 0;
+}
+.mcx-nodes-managers > li[data-muted] > span {
+  color: var(--muted);
+}
+.mcx-nodes-managers label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 8px;
+  color: var(--muted);
+}
+
+/* The form of a new node: its labels and fields at the title's x. */
+.mcx-nodes-form {
+  max-width: 560px;
+  font-size: 13px;
+  padding: 0 12px;
+}
+.mcx-nodes-form .mcx-field > :is(span, small) {
+  padding-inline: 0;
+}
+.mcx-nodes-roles {
+  display: grid;
+  gap: 4px;
+}
+.mcx-nodes-roles > label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+}
+.mcx-nodes-roles small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.mcx-nodes-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+}

@@ -8,20 +8,21 @@
   background: var(--bg);
   font-size: 13px;
   container-type: inline-size;
+  /* Where the first tab's label and the results' first column start. */
+  --db-text-x: calc(var(--control-inset) + 8px);
 }
-.lab-db-toolbar {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 8px;
-  height: 49px;
-  padding: 8px;
-  border-bottom: 1px solid var(--line);
+/* The bars are `PanelBar`'s. */
+.lab-db-picker {
+  anchor-name: --lab-db-picker;
 }
-.lab-db-picker,
-.lab-db-toolbar .tool,
-.lab-db-search,
-.lab-db-run,
+.lab-db-menu small {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .lab-db-form-actions button {
   display: inline-flex;
   align-items: center;
@@ -31,44 +32,6 @@
   background: var(--raised);
   border: 1px solid var(--line);
   border-radius: 999px;
-}
-.lab-db-picker {
-  anchor-name: --lab-db-picker;
-  padding: 0 10px;
-  height: 32px;
-  max-width: 100%;
-}
-.lab-db-picker strong,
-.lab-db-picker > span:not(.icon),
-.lab-db-menu small {
-  text-overflow: ellipsis;
-  overflow: hidden;
-  white-space: nowrap;
-  min-width: 0;
-}
-.lab-db-picker strong {
-  font-weight: 500;
-}
-.lab-db-picker > span:not(.icon),
-.lab-db-menu small {
-  color: var(--muted);
-}
-.lab-db-picker .icon,
-.lab-db-toolbar .tool .icon,
-.lab-db-search .icon,
-.lab-db-run .icon {
-  width: 14px;
-  height: 14px;
-  flex: none;
-}
-.lab-db-toolbar .tool ~ .tool {
-  margin-inline-start: 0;
-}
-.lab-db-toolbar .tool {
-  margin-inline-start: auto;
-  width: 32px;
-  height: 32px;
-  flex: none;
 }
 .lab-db-picker img,
 .lab-db-menu img {
@@ -82,7 +45,7 @@
   inset: auto;
   left: anchor(left);
   top: anchor(bottom);
-  margin: 6px 0 0;
+  margin: 4px 0 0;
   padding: 5px;
   width: max-content;
   max-width: min(350px, 90vw);
@@ -105,9 +68,7 @@
 }
 .lab-db-menu button:hover,
 .lab-db-table-list button:hover,
-.lab-db-form-actions button:hover,
-.lab-db-run:hover:enabled,
-.lab-db-toolbar button:hover {
+.lab-db-form-actions button:hover {
   background: var(--hover);
 }
 .lab-db-menu button {
@@ -135,45 +96,28 @@
   flex-direction: column;
   flex: 0 0 clamp(100px, 29%, 208px);
   min-width: 0;
-  border-right: 1px solid var(--line);
-}
-.lab-db-search {
-  justify-content: flex-start;
-  margin: 8px var(--panel-list-inline-inset) var(--panel-search-list-gap);
-  padding-inline: 9px;
-  height: 32px;
-  flex: none;
-  color: var(--muted);
-}
-.lab-db-search input {
-  width: 100%;
-  min-width: 0;
-  border: 0;
-  background: transparent;
-  outline: none;
-  color: var(--ink);
-}
-.lab-db-search:focus-within {
-  outline: 1px solid var(--native-focus);
+  border-right: 1px solid var(--list-line);
 }
 .lab-db-table-list {
-  display: grid;
-  align-content: start;
-  gap: var(--panel-list-row-gap);
   overflow: auto;
-  padding: 0 var(--panel-list-inline-inset) 8px;
+  /* Rows are as far from the edges as the search is. */
+  padding: calc(var(--side-list-space) - var(--control-inset)) var(--control-inset) var(--control-inset);
 }
 .lab-db-table-list button {
   display: block;
   width: 100%;
+  height: var(--bar-control);
   line-height: 20px;
   padding: var(--panel-list-row-padding);
+  text-align: left;
+  color: var(--muted);
+  border-radius: var(--control-corner);
+}
+.lab-db-table-list button > span {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
-  text-align: left;
   white-space: nowrap;
-  color: var(--muted);
-  border-radius: 8px;
 }
 .lab-db-table-list button[aria-pressed="true"] {
   background: var(--selected);
@@ -186,111 +130,23 @@
   min-width: 0;
   min-height: 0;
 }
-.lab-db-editor {
-  position: relative;
-  flex: 0 0 96px;
-  border-bottom: 1px solid var(--line);
-  min-width: 0;
-}
-.lab-db-editor pre,
-.lab-db-editor textarea {
-  box-sizing: border-box;
-  position: absolute;
-  inset: 0;
-  margin: 0;
-  padding: 12px 16px;
-  border: 0;
-  width: 100%;
-  height: 100%;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+/* The query's box is level with the tables' search and never takes the larger part of a low panel. The row under
+   it brings 8px of its own. */
+.lab-db-main > .text-box {
+  --code-font: "JetBrains Mono", ui-monospace, monospace;
   tab-size: 4;
-  font:
-    12px/18px "JetBrains Mono",
-    ui-monospace,
-    monospace;
-  scrollbar-width: none;
+  max-height: 45%;
+  margin: var(--control-inset);
 }
-.lab-db-editor:has(.lab-db-duration) :is(pre, textarea) {
-  height: calc(100% - 20px);
-}
-.lab-db-editor pre {
-  pointer-events: none;
-  overflow: hidden;
-  color: var(--ink);
-}
-.lab-db-editor textarea {
-  resize: none;
-  overflow: auto;
-  color: transparent;
-  caret-color: var(--ink);
-  background: transparent;
-}
-.lab-db-editor textarea::placeholder {
-  color: var(--muted);
-}
-.lab-db-editor textarea::selection {
-  background: color-mix(in srgb, var(--native-focus) 25%, transparent);
-}
-.lab-db-editor .hljs-keyword,
-.lab-db-editor .hljs-built_in {
+.lab-db-main .code-field .hljs-keyword,
+.lab-db-main .code-field .hljs-built_in {
   color: light-dark(#8340a1, #c792dc);
 }
-.lab-db-editor .hljs-string {
+.lab-db-main .code-field .hljs-string {
   color: light-dark(#427329, #98c379);
 }
-.lab-db-editor .hljs-number {
+.lab-db-main .code-field .hljs-number {
   color: light-dark(#995620, #dca778);
-}
-.lab-db-resultbar {
-  display: flex;
-  align-items: center;
-  flex: none;
-  gap: 8px;
-  min-height: 44px;
-  padding: 0 8px 0 12px;
-  border-bottom: 1px solid var(--line);
-}
-.lab-db-resultbar nav {
-  display: flex;
-  gap: 10px;
-  align-self: stretch;
-  min-width: 0;
-  overflow: auto;
-  scrollbar-width: none;
-}
-.lab-db-resultbar nav button {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  white-space: nowrap;
-  color: var(--muted);
-  padding: 0;
-}
-.lab-db-resultbar nav button[aria-pressed="true"] {
-  box-shadow: inset 0 -2px var(--ink);
-  color: var(--ink);
-}
-.lab-db-resultbar small {
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-}
-.lab-db-duration {
-  position: absolute;
-  inset-inline-end: 12px;
-  bottom: 4px;
-  color: var(--muted);
-  font:
-    11px/16px ui-monospace,
-    monospace;
-  pointer-events: none;
-  white-space: nowrap;
-}
-.lab-db-run {
-  height: 32px;
-  padding: 0 8px;
-  font-size: 12px;
-  flex: none;
 }
 .lab-db-results {
   flex: 1;
@@ -317,7 +173,10 @@
   padding: 10px 12px;
   text-align: left;
   border: 0;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--list-line);
+}
+.lab-db .lab-db-results :is(th, td):first-child {
+  padding-left: var(--db-text-x);
 }
 .lab-db .lab-db-results th {
   position: sticky;
@@ -326,6 +185,10 @@
   color: var(--muted);
   height: 32px;
   font-weight: 500;
+}
+/* The stuck header has the surface under it. */
+.desktop[data-panels="separate"] .lab-db .lab-db-results th {
+  background: var(--side);
 }
 .lab-db-results tr:hover {
   background: var(--hover);
@@ -347,8 +210,8 @@
   display: grid;
   grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
   gap: 12px;
-  border-bottom: 1px solid var(--line);
-  padding: 8px 16px;
+  border-bottom: 1px solid var(--list-line);
+  padding: 8px 16px 8px var(--db-text-x);
 }
 .lab-db .lab-db-results :is(dt, dd) {
   width: auto;
@@ -367,9 +230,13 @@
   width: 12px;
   height: 12px;
 }
-.lab-db-results .lab-db-notice {
-  margin: 8px;
-  padding: 8px 12px;
+.lab-db .lab-db-results > p {
+  margin: 0;
+  padding: 12px var(--db-text-x);
+}
+.lab-db .lab-db-results > p.lab-db-notice {
+  margin: 8px var(--control-inset);
+  padding: 8px;
   border-radius: 6px;
   color: var(--native-warningForeground);
   background: color-mix(in srgb, var(--native-warningForeground) 10%, transparent);
@@ -483,15 +350,6 @@
 .lab-db-form-actions button {
   min-height: 30px;
   padding-inline: 12px;
-}
-@container (max-width: 450px) {
-  .lab-db-resultbar {
-    gap: 4px;
-    padding: 0 4px 0 8px;
-  }
-  .lab-db-resultbar nav {
-    gap: 8px;
-  }
 }
 /* GPUI #403 (`panels/database/views.rs`): a 340px menu, at most 420px tall, with a 41px search row
    on top, a scrolling list under "Connections" and "Vault", and the actions fixed at the bottom. */

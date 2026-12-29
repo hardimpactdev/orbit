@@ -2,62 +2,48 @@
 // Mirrors `lib.rs`, `ui.rs`, `setup.rs`, `hosts.rs`, `workspace.rs`, `stream.rs`,
 // `vm_screen.rs`, `vm_stream.rs`, and `logic.rs` using local fixtures in `devicesFixture.ts`.
 
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Icon } from "./Icon";
 import { useLabChoice } from "./labState";
 import {
-  ANDROID_PERMISSIONS,
-  COLOR_FILTERS,
+  PanelBar,
+  PanelBarButton,
+  PanelBarGroup,
+  PanelBarSearch,
+  PanelBarSelector,
+  PanelBarSpacer,
+  PanelBarText,
+} from "./PanelBar";
+import {
   DEVICES_STATES,
   INITIAL_ANNOTATIONS,
   INITIAL_DEVICES,
-  INITIAL_DEVICE_SETTINGS,
   INITIAL_EVENT_LOG,
   INITIAL_HOSTS,
   INITIAL_ORBIT_DEVICES,
   INITIAL_ORBIT_NODES,
   INITIAL_VMS,
-  IOS_PERMISSIONS,
-  LOCATION_PRESETS,
-  ORIENTATIONS,
-  TEXT_SIZES,
   devicePlatformIcon,
   groupDevicesByPlatform,
   hostBadgeLabel,
   isDevicesState,
-  runsHostCommands,
   vmPlatformIcon,
   type DeviceAnnotationPin,
-  type DeviceColorFilter,
   type DeviceHost,
-  type DeviceOrientation,
-  type DeviceSettings,
   type DeviceSummary,
-  type DeviceTextSize,
   type DevicesStateId,
   type OrbitMacNode,
   type PlatformAvailability,
   type VmCandidate,
 } from "./devicesFixture";
 import iosScreenDark from "./device-screens/ios-screen-dark.svg";
-import iosScreenLight from "./device-screens/ios-screen-light.svg";
 import androidScreenDark from "./device-screens/android-screen-dark.svg";
-import androidScreenLight from "./device-screens/android-screen-light.svg";
 import macosVmScreen from "./device-screens/macos-vm-screen.svg";
 import "./DevicesPanel.css";
 
 type SetupStep = 0 | 1 | 2;
 type HostEditorKind = "overview" | "ssh" | "eas" | "simlock";
-type WorkspaceMenu =
-  | "rail-rotate"
-  | "rail-text-size"
-  | "rail-more"
-  | "tools-text-size"
-  | "tools-color-filter"
-  | "tools-orientation"
-  | "tools-location"
-  | "tools-permission"
-  | "annotations-queue";
+type WorkspaceMenu = "vm-target" | "annotations-queue";
 
 const SETUP_STEPS: readonly { step: SetupStep; label: string }[] = [
   { step: 0, label: "Device hub" },
@@ -143,6 +129,9 @@ function HostAvailabilityRow({ platforms }: { platforms: PlatformAvailability[] 
   );
 }
 
+/** The kind of tile an icon stands in. */
+const KIND_BY_ICON: Record<string, string> = { apple: "ios", android: "android", phone: "mac", desktop: "mac" };
+
 function DeviceLoadingView({
   icon = "phone",
   name,
@@ -163,7 +152,7 @@ function DeviceLoadingView({
   return (
     <div className="dev-loading-view">
       <div className="dev-loading-inner">
-        <span className="dev-tile" data-size="lg">
+        <span className="dev-tile" data-size="lg" data-kind={KIND_BY_ICON[icon]}>
           <Icon name={icon} />
         </span>
         <div className="dev-loading-title-block">
@@ -203,7 +192,8 @@ function DeviceLoadingView({
 
 type StatusTone = "success" | "warning" | "error" | "muted" | "progress";
 
-/** Colored dot + colored label on no fill. `dotOnly` keeps the label for assistive tech. */
+/** A problem is a colored dot and label on no fill; a normal state is grey words. `dotOnly` is the dot alone, its
+ *  label for assistive tech. */
 function StatusLabel({
   tone,
   label,
@@ -229,7 +219,7 @@ function StatusLabel({
   }
   return (
     <span className="dev-status" data-tone={tone}>
-      <span className="dev-dot" aria-hidden="true" />
+      {tone !== "success" && tone !== "muted" && <span className="dev-dot" aria-hidden="true" />}
       <span>{label}</span>
     </span>
   );
@@ -275,7 +265,10 @@ function SectionHeader({
   status,
   actions,
   wrap,
+  column,
 }: {
+  /** Its buttons stand in the column of the buttons in the rows under it. */
+  column?: boolean;
   icon?: string;
   title: string;
   meta?: string | undefined;
@@ -284,7 +277,7 @@ function SectionHeader({
   wrap?: boolean;
 }) {
   return (
-    <div className="dev-section-head" data-wrap={wrap || undefined}>
+    <div className="dev-section-head" data-wrap={wrap || undefined} data-column={column || undefined}>
       {icon && (
         <span className="dev-section-icon">
           <Icon name={icon} />
@@ -336,25 +329,69 @@ function Banner({
   );
 }
 
+/** What a row is doing, and what it says while it does. */
+type RowAction = "start" | "open" | "off" | "refresh";
+const ROW_ACTION_WORDS: Record<RowAction, string> = { start: "Starting…", open: "Opening…", off: "Powering off…", refresh: "Refreshing…" };
+
+/** A row says its state under its name. `about`, what it is and where it runs, is its tooltip and is read. */
+const rowAbout = (name: string, about: string, state: string) => ({
+  role: "group",
+  "aria-label": `${name}, ${about}, ${state}`,
+  "data-tip": about,
+});
+
+const deviceAbout = (device: DeviceSummary, mac: string) =>
+  `${device.platform === "ios" ? "Simulator" : "Emulator"} · ${device.version} · ${mac}`;
+
+/** A row's action: an icon, as in a bar. While it works, a spinner stands in its place. */
+function RowButton({
+  icon,
+  label,
+  busy,
+  disabled,
+  onClick,
+}: {
+  icon: string;
+  label: string;
+  busy?: boolean;
+  disabled?: boolean;
+  onClick?: () => void;
+}) {
+  return (
+    <PanelBarButton
+      icon={busy ? "spinner" : icon}
+      label={label}
+      aria-busy={busy || undefined}
+      disabled={busy || disabled}
+      onClick={onClick}
+    />
+  );
+}
+
 /** One device row: tile, name + subtitle, Open/Start (grouped with Power off when running). */
 function DeviceRow({
   device,
+  about,
   subtitle,
   canPowerOff,
+  busy,
   onOpen,
   onPowerOff,
 }: {
   device: DeviceSummary;
+  /** Its type and Mac, where the second line does not say them. */
+  about?: string;
   subtitle: string;
   canPowerOff: boolean;
+  busy?: RowAction | undefined;
   onOpen: () => void;
   onPowerOff: () => void;
 }) {
   const openLabel = device.booted ? "Open" : "Start";
   const openIcon = device.booted ? "arrow-up-right" : "play";
   return (
-    <div className="dev-row">
-      <span className="dev-tile">
+    <div className="dev-row" {...(about && rowAbout(device.name, about, subtitle))}>
+      <span className="dev-tile" data-kind={device.platform}>
         <Icon name={devicePlatformIcon(device.platform)} />
       </span>
       <div className="dev-row-copy">
@@ -362,28 +399,24 @@ function DeviceRow({
         <div className="dev-row-sub">{subtitle}</div>
       </div>
       <div className="dev-row-actions">
-        {canPowerOff ? (
-          <div className="dev-btn-group" role="group" aria-label={`${device.name} actions`}>
-            <button
-              type="button"
-              className="dev-icon-btn"
-              aria-label="Power off device"
-              data-tip="Power off device"
+        <PanelBarGroup {...(canPowerOff && { role: "group", "aria-label": `${device.name} actions` })}>
+          {canPowerOff && (
+            <RowButton
+              icon="power"
+              label={`Power off ${device.name}`}
+              busy={busy === "off"}
+              disabled={!!busy}
               onClick={onPowerOff}
-            >
-              <Icon name="power" />
-            </button>
-            <button type="button" className="dev-btn" data-variant="ghost" onClick={onOpen}>
-              <Icon name={openIcon} />
-              {openLabel}
-            </button>
-          </div>
-        ) : (
-          <button type="button" className="dev-btn" onClick={onOpen}>
-            <Icon name={openIcon} />
-            {openLabel}
-          </button>
-        )}
+            />
+          )}
+          <RowButton
+            icon={openIcon}
+            label={`${openLabel} ${device.name}`}
+            busy={busy === "open" || busy === "start"}
+            disabled={!!busy}
+            onClick={onOpen}
+          />
+        </PanelBarGroup>
       </div>
     </div>
   );
@@ -412,21 +445,21 @@ function LabeledSwitch({
 }
 
 /** Screen row: the Mac's own desktop, opened in the Mac screen view (`vm_screen.rs`). */
-function ScreenRow({ sub, onOpen }: { sub: string; onOpen: () => void }) {
+function ScreenRow({ mac, busy, onOpen }: { mac: string; busy?: boolean; onOpen: () => void }) {
+  const state = busy ? ROW_ACTION_WORDS.open : "Ready";
   return (
-    <div className="dev-row">
-      <span className="dev-tile">
+    <div className="dev-row" {...rowAbout("Screen", `Mac desktop · ${mac}`, state)}>
+      <span className="dev-tile" data-kind="mac">
         <Icon name="desktop" />
       </span>
       <div className="dev-row-copy">
         <div className="dev-row-title">Screen</div>
-        <div className="dev-row-sub">{sub}</div>
+        <div className="dev-row-sub">{state}</div>
       </div>
       <div className="dev-row-actions">
-        <button type="button" className="dev-btn" onClick={onOpen}>
-          <Icon name="arrow-up-right" />
-          Open
-        </button>
+        <PanelBarGroup>
+          <RowButton icon="arrow-up-right" label={`Open ${mac} screen`} busy={!!busy} onClick={onOpen} />
+        </PanelBarGroup>
       </div>
     </div>
   );
@@ -459,7 +492,7 @@ function VmSection({ vms, onOpen }: { vms: VmCandidate[]; onOpen: (vm: VmCandida
               data-interactive="true"
               onClick={() => onOpen(vm)}
             >
-              <span className="dev-tile">
+              <span className="dev-tile" data-kind="mac">
                 <Icon name={vmPlatformIcon(vm)} />
               </span>
               <span className="dev-row-copy">
@@ -477,47 +510,19 @@ function VmSection({ vms, onOpen }: { vms: VmCandidate[]; onOpen: (vm: VmCandida
   );
 }
 
-/** Segmented control: darker track, lighter selected segment, 2px even inset. */
-function Segmented<T extends string>({
-  options,
-  value,
-  onChange,
-  label,
-}: {
-  options: readonly { value: T; label: string }[];
-  value: T;
-  onChange: (value: T) => void;
-  label: string;
-}) {
-  return (
-    <div className="dev-seg" role="group" aria-label={label}>
-      {options.map((opt) => (
-        <button
-          key={opt.value}
-          type="button"
-          aria-pressed={value === opt.value}
-          onClick={() => onChange(opt.value)}
-        >
-          {opt.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
 type Status = { tone: StatusTone; label: string };
 
 /** Screen switch (Remote Control of the Mac's desktop). */
 function screenStatus(node: OrbitMacNode): Status {
   if (!node.screen) return { tone: "muted", label: "Off" };
-  if (!node.online) return { tone: "muted", label: "Offline" };
+  if (!node.online) return { tone: "warning", label: "Offline" };
   return { tone: "success", label: "Ready" };
 }
 
 /** Simulators switch: iOS needs Xcode; Android needs the SDK. */
 function simulatorsStatus(node: OrbitMacNode): Status {
   if (!node.simulators) return { tone: "muted", label: "Off" };
-  if (!node.online) return { tone: "muted", label: "Offline" };
+  if (!node.online) return { tone: "warning", label: "Offline" };
   if (!node.iosReady) return { tone: "warning", label: "Needs Xcode" };
   if (!node.androidReady) return { tone: "warning", label: "Android SDK missing" };
   return { tone: "success", label: "Ready" };
@@ -526,12 +531,76 @@ function simulatorsStatus(node: OrbitMacNode): Status {
 /** One label for a Mac's section header: the worst of its switches. */
 function nodeStatus(node: OrbitMacNode): Status {
   if (!node.screen && !node.simulators) return { tone: "muted", label: "Off" };
-  if (!node.online) return { tone: "muted", label: "Offline" };
+  if (!node.online) return { tone: "warning", label: "Offline" };
   const sims = simulatorsStatus(node);
   return sims.tone === "warning" ? sims : { tone: "success", label: "Ready" };
 }
 
 type ScreenTarget = { key: string; label: string; kind: "mac" | "vm" };
+
+/** Whether every word of the search is in what a row says about itself: its name, type, state and Mac. */
+function searcher(query: string) {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  return (...said: string[]) => {
+    const text = said.join(" ").toLowerCase();
+    return words.every((word) => text.includes(word));
+  };
+}
+
+const stateWords = (device: DeviceSummary, busy: RowAction | undefined) =>
+  busy ? ROW_ACTION_WORDS[busy] : device.booted ? "Running" : "Stopped";
+
+const deviceWords = (device: DeviceSummary) => [
+  device.name,
+  device.platform === "ios" ? "iOS simulator" : "Android emulator",
+  device.booted ? "Running" : "Stopped",
+];
+
+/** The list's bar: the search, refresh and Manage. The panel's heading is read, not drawn. */
+function ListBar({
+  query,
+  onQuery,
+  disabled,
+}: {
+  query: string;
+  onQuery: (query: string) => void;
+  /** There is nothing to search. */
+  disabled?: boolean;
+}) {
+  return (
+    <>
+      <h2 className="dev-sr">Devices</h2>
+      <PanelBar label="Devices toolbar">
+        <PanelBarSearch
+          label="Search devices"
+          value={disabled ? "" : query}
+          onChange={onQuery}
+          disabled={!!disabled}
+          clearable
+        />
+        <PanelBarGroup>
+          <PanelBarButton icon="refresh" label="Refresh devices" />
+          <PanelBarButton
+            icon="settings"
+            label="Manage device nodes"
+            data-tip="Manage"
+            onClick={() => navigateDevicesState("manage")}
+          >
+            <span className="dev-collapse">Manage</span>
+          </PanelBarButton>
+        </PanelBarGroup>
+      </PanelBar>
+    </>
+  );
+}
+
+function NoMatch({ query }: { query: string }) {
+  return (
+    <p className="dev-note" role="status">
+      No devices match “{query.trim()}”
+    </p>
+  );
+}
 
 export function DevicesPanel() {
   const urlState = useSyncExternalStore(subscribeDevicesUrl, readDevicesStateParam);
@@ -576,6 +645,70 @@ export function DevicesPanel() {
     view === "loading",
   );
 
+  // What `vm_screen.rs` and `workspace.rs` can be in while open.
+  const vmConnection = useLabChoice(
+    "Devices",
+    "vmConnection",
+    "Connection",
+    ["connected", "connecting", "disconnected", "TCC required"],
+    "connected",
+    view === "vm-stream",
+  ) as VmConnection;
+  const vmNotice = useLabChoice(
+    "Devices",
+    "vmNotice",
+    "Notice",
+    ["none", "screen locked", "secure text field"],
+    "none",
+    view === "vm-stream",
+  );
+  const vmKeyboard = useLabChoice(
+    "Devices",
+    "vmKeyboard",
+    "Keyboard access",
+    ["granted", "missing"],
+    "granted",
+    view === "vm-stream",
+  );
+  const inputState = useLabChoice(
+    "Devices",
+    "input",
+    "Input",
+    ["connected", "disconnected"],
+    "connected",
+    view === "stream" || view === "stream-tools",
+  );
+
+  // What the list is searched for. It stays while a device or a Mac is open.
+  const [search, setSearch] = useState("");
+  const found = searcher(search);
+
+  // Starting, opening and powering off take a moment, which the row shows.
+  const [busy, setBusy] = useState<Record<string, RowAction>>({});
+  const timers = useRef<number[]>([]);
+  function work(key: string, action: RowAction, done: () => void) {
+    setBusy((rows) => ({ ...rows, [key]: action }));
+    timers.current.push(
+      window.setTimeout(() => {
+        setBusy((rows) => {
+          const rest = { ...rows };
+          delete rest[key];
+          return rest;
+        });
+        done();
+      }, 1200),
+    );
+  }
+  // Another view drops what was still under way.
+  useEffect(
+    () => () => {
+      timers.current.forEach(window.clearTimeout);
+      timers.current = [];
+      setBusy({});
+    },
+    [view],
+  );
+
   // Orbit-managed Mac node state (new model)
   const [orbitNodes, setOrbitNodes] = useState<OrbitMacNode[]>(INITIAL_ORBIT_NODES);
   const [orbitDevices, setOrbitDevices] = useState<DeviceSummary[]>(INITIAL_ORBIT_DEVICES);
@@ -593,7 +726,6 @@ export function DevicesPanel() {
     label: INITIAL_VMS[0]!.label,
     kind: "vm",
   });
-  const [vmAgentAccess, setVmAgentAccess] = useState<Record<string, boolean>>({});
   const [hubEnabled, setHubEnabled] = useState(true);
   const [agentAccess, setAgentAccess] = useState(true);
 
@@ -609,27 +741,17 @@ export function DevicesPanel() {
   const [setupAgentAccess, setSetupAgentAccess] = useState(false);
 
   // Active workspace (`workspace.rs`)
-  const [settings, setSettings] = useState<DeviceSettings>(INITIAL_DEVICE_SETTINGS);
   const [landscape, setLandscape] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(view === "stream-tools");
   const [menu, setMenu] = useState<WorkspaceMenu | null>(null);
   const [annotating, setAnnotating] = useState(false);
   const [annotations] = useState<DeviceAnnotationPin[]>(INITIAL_ANNOTATIONS);
   const [screenshotNotice, setScreenshotNotice] = useState<string | null>(null);
-  const [eventLogOpen, setEventLogOpen] = useState(true);
-
-  // Tools drawer inputs
-  const [urlInput, setUrlInput] = useState("");
+  const [eventLogOpen, setEventLogOpen] = useState(false);
   const [launchInput, setLaunchInput] = useState("");
-  const [latInput, setLatInput] = useState("37.7749");
-  const [lonInput, setLonInput] = useState("-122.4194");
-  const [permAppInput, setPermAppInput] = useState("");
-  const [selectedPerm, setSelectedPerm] = useState("Camera");
-  const [pushInput, setPushInput] = useState("");
 
-  // Mac VM screen (`vm_screen.rs`)
-  const [vmDynamic, setVmDynamic] = useState(true);
-  const [vmHasControl, setVmHasControl] = useState(true);
+  // Mac screen (`vm_screen.rs`)
+  const [parked, setParked] = useState<string[]>([]);
 
   // Hosts config screen (`hosts.rs`)
   const [hostEditor, setHostEditor] = useState<HostEditorKind>("overview");
@@ -659,7 +781,6 @@ export function DevicesPanel() {
   const activeHost = hosts.find((h) => h.id === activeDevice.hostId);
   const activeHostLabel =
     activeOrbitNode?.name ?? activeOrbitVm?.label ?? activeHost?.label ?? "Device host";
-  const activeHostKind = activeOrbitNode || activeOrbitVm ? "ssh" : activeHost?.kind;
 
   function openDevice(device: DeviceSummary) {
     setSelectedDeviceId(device.id);
@@ -781,7 +902,7 @@ export function DevicesPanel() {
                   <div className="dev-setup-section-title">Check simulator support</div>
                   <div className="dev-card dev-card-inset">
                     <div className="dev-row" data-align="start">
-                      <span className="dev-tile">
+                      <span className="dev-tile" data-kind="ios">
                         <Icon name="apple" />
                       </span>
                       <div className="dev-row-copy">
@@ -797,7 +918,7 @@ export function DevicesPanel() {
                       </div>
                     </div>
                     <div className="dev-row" data-align="start">
-                      <span className="dev-tile">
+                      <span className="dev-tile" data-kind="android">
                         <Icon name="android" />
                       </span>
                       <div className="dev-row-copy">
@@ -1332,7 +1453,8 @@ export function DevicesPanel() {
   }
 
   // 2b. Orbit first-run & enabling (`no-devices`, `enabling`): Screen + Simulators per Mac.
-  if (view === "no-devices" || view === "enabling") {
+  const allOff = view === "list" && orbitNodes.every((node) => !node.screen && !node.simulators);
+  if (view === "no-devices" || view === "enabling" || allOff) {
     const isEnabling = view === "enabling";
     const progressLabel =
       enablingStage === "starting" ? "Starting device tools…" : "Installing device tools…";
@@ -1343,16 +1465,17 @@ export function DevicesPanel() {
 
     return (
       <div className="devices-panel">
+        <ListBar query={search} onQuery={setSearch} disabled />
         <div className="dev-scroll" data-center="true">
           <div className="dev-hero">
-            <span className="dev-tile" data-size="lg" aria-hidden="true">
+            <span className="dev-tile" data-size="lg" data-kind="mac" aria-hidden="true">
               <Icon name="desktop" />
             </span>
             <div className="dev-hero-copy">
               <h2 className="dev-hero-title">Turn on a Mac</h2>
               <p className="dev-hero-desc">
-                Screen lets you see and control the Mac. Simulators runs iOS simulators, connected
-                iPhones and Android emulators on it, right beside your thread.
+                Screen lets you see and control the Mac. Simulators runs iOS simulators and Android
+                emulators on it, right beside your thread.
               </p>
             </div>
 
@@ -1363,17 +1486,13 @@ export function DevicesPanel() {
                 return (
                   <div key={node.id} className="dev-row-block" role="listitem">
                     <div className="dev-row" data-stack="narrow">
-                      <span className="dev-tile">
+                      <span className="dev-tile" data-kind="mac">
                         <Icon name="apple" />
                       </span>
                       <div className="dev-row-copy">
-                        <div className="dev-inline">
-                          <span className="dev-row-title">{node.name}</span>
-                          <span className="dev-meta">{node.model}</span>
-                        </div>
+                        <div className="dev-row-title">{node.name}</div>
                         <div className="dev-row-sub">
                           <StatusLabel tone="success" label="Online" />
-                          {node.note ? ` · ${node.note}` : ""}
                         </div>
                       </div>
                       <div className="dev-row-actions dev-switches">
@@ -1382,7 +1501,9 @@ export function DevicesPanel() {
                           checked={screenOn}
                           label={`Screen on ${node.name}`}
                           onToggle={() =>
-                            setOnboardScreen((prev) => ({ ...prev, [node.id]: !prev[node.id] }))
+                            allOff
+                              ? toggleOrbitNodeSwitch(node.id, "screen")
+                              : setOnboardScreen((prev) => ({ ...prev, [node.id]: !prev[node.id] }))
                           }
                         />
                         <LabeledSwitch
@@ -1429,7 +1550,8 @@ export function DevicesPanel() {
             </div>
 
             <p className="dev-note">
-              Orbit sets everything up. Simulators needs Xcode on that Mac.
+              Orbit sets everything up. Simulators needs Xcode on that Mac. Only a device with Hub
+              access can change these switches.
             </p>
           </div>
         </div>
@@ -1446,29 +1568,18 @@ export function DevicesPanel() {
       (d) => d.hostId === "node-3" && d.platform === "android",
     );
 
+    const xcode = found(studioNode.name, "iOS simulator", "Needs Xcode");
+    const screen = studioNode.screen && found(studioNode.name, "Screen Mac desktop", "Ready");
+    const working = studioAndroid.filter((device) => found(studioNode.name, ...deviceWords(device)));
+
     return (
       <div className="devices-panel">
-        <Toolbar
-          back={{ label: "Devices", onClick: () => navigateDevicesState("list") }}
-          title={studioNode.name}
-          meta={studioNode.model}
-          status={<StatusLabel {...simulatorsStatus(studioNode)} />}
-        >
-          <button
-            type="button"
-            className="dev-btn"
-            data-size="lg"
-            data-collapse="true"
-            data-tip="Manage"
-            onClick={() => navigateDevicesState("manage")}
-          >
-            <Icon name="settings" />
-            <span className="dev-btn-label">Manage</span>
-          </button>
-        </Toolbar>
+        <ListBar query={search} onQuery={setSearch} />
 
-        <div className="dev-scroll">
+        <div className="dev-scroll" data-list>
           <div className="dev-stack">
+            {!xcode && !screen && !working.length && <NoMatch query={search} />}
+            {xcode && (
             <div className="dev-card" role="region" aria-label="Xcode required">
               <div className="dev-row" data-align="start">
                 <span className="dev-tile" data-tone="warning">
@@ -1511,34 +1622,45 @@ export function DevicesPanel() {
                     >
                       Manage nodes
                     </button>
+                    <button type="button" className="dev-btn" onClick={() => navigateDevicesState("list")}>
+                      Back to devices
+                    </button>
                   </div>
                 </div>
               </div>
             </div>
+            )}
 
+            {(screen || working.length > 0) && (
             <section className="dev-section" aria-label={`Still working on ${studioNode.name}`}>
               <SectionHeader icon="apple" title={`Still working on ${studioNode.name}`} />
               <div className="dev-card">
-                {studioNode.screen && (
+                {screen && (
                   <ScreenRow
-                    sub="Mac desktop · Ready"
+                    mac={studioNode.name}
+                    busy={!!busy[`screen:${studioNode.id}`]}
                     onOpen={() =>
-                      openScreen({ key: studioNode.id, label: studioNode.name, kind: "mac" })
+                      work(`screen:${studioNode.id}`, "open", () =>
+                        openScreen({ key: studioNode.id, label: studioNode.name, kind: "mac" }),
+                      )
                     }
                   />
                 )}
-                {studioAndroid.map((device) => (
+                {working.map((device) => (
                   <DeviceRow
                     key={device.id}
                     device={device}
-                    subtitle={`Emulator · ${device.version} · ${device.booted ? "Running" : "Stopped"}`}
+                    about={deviceAbout(device, studioNode.name)}
+                    subtitle={stateWords(device, busy[device.id])}
                     canPowerOff={device.booted}
-                    onOpen={() => openDevice(device)}
-                    onPowerOff={() => powerOffDevice(device)}
+                    busy={busy[device.id]}
+                    onOpen={() => work(device.id, device.booted ? "open" : "start", () => openDevice(device))}
+                    onPowerOff={() => work(device.id, "off", () => powerOffDevice(device))}
                   />
                 ))}
               </div>
             </section>
+            )}
           </div>
         </div>
       </div>
@@ -1549,20 +1671,20 @@ export function DevicesPanel() {
   if (view === "manage") {
     return (
       <div className="devices-panel">
-        <Toolbar
-          back={{ label: "Devices", onClick: () => navigateDevicesState("list") }}
-          title="Manage device nodes"
-        />
+        <PanelBar line label="Devices toolbar">
+          <BackButton />
+          <PanelBarText className="dev-bar-title">Manage device nodes</PanelBarText>
+        </PanelBar>
 
-        <div className="dev-scroll">
+        <div className="dev-scroll" data-list>
           <div className="dev-stack">
             <section className="dev-section" aria-label="Orbit Mac nodes">
               <div className="dev-section-intro">
                 <SectionHeader title="Orbit Mac nodes" />
                 <p className="dev-note">
-                  Turn on Screen to see and control a Mac, and Simulators to run iOS simulators,
-                  iPhones and Android emulators on it. Orbit sets everything up; Simulators needs
-                  Xcode. Orbit Mac VMs always have both on.
+                  Turn on Screen to see and control a Mac, and Simulators to run iOS simulators and
+                  Android emulators on it. Orbit sets everything up; Simulators needs Xcode. Only a
+                  device with Hub access can change these switches.
                 </p>
               </div>
 
@@ -1572,20 +1694,18 @@ export function DevicesPanel() {
                 return (
                   <div key={node.id} className="dev-card">
                     <div className="dev-row">
-                      <span className="dev-tile">
+                      <span className="dev-tile" data-kind="mac">
                         <Icon name="apple" />
                       </span>
                       <div className="dev-row-copy">
-                        <div className="dev-inline">
-                          <span className="dev-row-title">{node.name}</span>
-                          <span className="dev-meta">{node.model}</span>
-                        </div>
+                        <div className="dev-row-title">{node.name}</div>
                         <div className="dev-row-sub">
                           <StatusLabel
-                            tone={node.online ? "success" : "muted"}
-                            label={node.online ? "Online" : `Offline · ${node.lastSeen ?? ""}`}
+                            tone={node.online ? "success" : "warning"}
+                            label={
+                              node.online ? "Online" : `Offline · last seen ${node.lastSeen ?? ""}`
+                            }
                           />
-                          {node.note ? ` · ${node.note}` : ""}
                         </div>
                       </div>
                     </div>
@@ -1630,9 +1750,9 @@ export function DevicesPanel() {
                                 {node.androidReady ? "Android ready" : "Android SDK missing"}
                               </span>
                             </div>
-                            <div className="dev-row-sub dev-mono dev-versions">
-                              <span>expo-device-hub {node.tools.deviceHubVersion}</span>
-                              <span>agent-device {node.tools.agentDeviceVersion}</span>
+                            <div className="dev-row-sub dev-mono" data-wrap="true">
+                              expo-device-hub {node.tools.deviceHubVersion} · agent-device{" "}
+                              {node.tools.agentDeviceVersion}
                             </div>
                             {!node.iosReady && (
                               <div className="dev-actions">
@@ -1661,7 +1781,7 @@ export function DevicesPanel() {
                         <div className="dev-row-copy">
                           <div className="dev-row-title">Allow agents to use devices</div>
                           <div className="dev-row-sub" data-wrap="true">
-                            Let agent sessions boot, inspect, and control simulators on {node.name}.
+                            Let agent sessions start and control simulators and emulators on {node.name}.
                           </div>
                         </div>
                         <Switch
@@ -1681,61 +1801,118 @@ export function DevicesPanel() {
     );
   }
 
-  // 3. Mac VM desktop screen (`vm_screen.rs`)
+  // 3. Mac screen (`vm_screen.rs`): a Mac's own desktop or a Mac VM's.
   if (view === "vm-stream") {
+    const targets: ScreenTarget[] = [
+      ...orbitNodes
+        .filter((n) => n.screen && n.online)
+        .map((n) => ({ key: n.id, label: n.name, kind: "mac" as const })),
+      ...vms.map((vm) => ({ key: vm.key, label: vm.label, kind: "vm" as const })),
+    ];
+    const connected = vmConnection === "connected";
+    const notice =
+      vmConnection === "TCC required"
+        ? { text: "Screen Recording is not allowed for Orbit on this Mac.", error: true }
+        : vmConnection === "disconnected"
+          ? { text: "The Mac closed the connection.", error: true }
+          : vmNotice === "screen locked" && connected
+            ? { text: "The remote Mac's screen is locked.", error: false }
+            : vmNotice === "secure text field"
+              ? { text: "A secure text field on the VM is blocking typed input.", error: false }
+              : null;
     return (
-      <div className="devices-panel">
-        <div className="dev-vm-screen">
-          <div className="dev-toolbar dev-vm-toolbar" role="toolbar" aria-label="VM screen toolbar">
-            <div className="dev-btn-group dev-vm-title" data-size="lg">
-              <StatusLabel tone="success" label="Connected" dotOnly />
-              <span className="dev-vm-platform-icon">
-                <Icon name="apple" />
-              </span>
-              <span className="dev-vm-name">{screenTarget.label}</span>
-            </div>
-
-            <label className="dev-btn-group dev-vm-display" data-size="lg">
-              <span>Dynamic</span>
-              <Switch
-                checked={vmDynamic}
-                size="small"
-                label="Dynamic display mode"
-                onToggle={() => setVmDynamic((v) => !v)}
-              />
-            </label>
-
-            <div className="dev-btn-group" data-size="lg">
-              {!vmHasControl && (
-                <button
-                  type="button"
-                  className="dev-btn"
-                  data-variant="ghost"
-                  onClick={() => setVmHasControl(true)}
-                >
-                  Take control
-                </button>
-              )}
-              <button
-                type="button"
-                className="dev-icon-btn"
-                aria-label="Disconnect"
-                data-tip="Disconnect"
-                onClick={() => navigateDevicesState("list")}
+      <div className="devices-panel" onClick={() => menu && setMenu(null)}>
+        <PanelBar line label="VM screen toolbar">
+          {/* The screen under the bar shows the state; screen readers get it from here. */}
+          <span className="dev-bar-state" role="status">
+            {VM_STATUS[vmConnection]}
+          </span>
+          <PanelBarSelector
+            className="dev-bar-identity"
+            label={screenTarget.label}
+            name={screenTarget.label}
+            aria-expanded={menu === "vm-target"}
+            onClick={(e) => {
+              e.stopPropagation();
+              setMenu(menu === "vm-target" ? null : "vm-target");
+            }}
+          >
+            {menu === "vm-target" && (
+              <div
+                className="dev-menu"
+                data-anchor="below-start"
+                role="menu"
+                onClick={(e) => e.stopPropagation()}
               >
-                <Icon name="unplug" />
-              </button>
-            </div>
+                {targets.map((target) => (
+                  <button
+                    key={target.key}
+                    type="button"
+                    role="menuitem"
+                    className="dev-menu-row"
+                    data-checked={target.key === screenTarget.key || undefined}
+                    onClick={() => {
+                      if (target.key !== screenTarget.key)
+                        setParked((all) => [
+                          ...all.filter((key) => key !== target.key),
+                          screenTarget.key,
+                        ]);
+                      setScreenTarget(target);
+                      setMenu(null);
+                    }}
+                  >
+                    <Icon name="desktop" />
+                    <span className="dev-menu-row-label">{target.label}</span>
+                    {parked.includes(target.key) && target.key !== screenTarget.key && (
+                      <span className="dev-menu-row-detail">Parked</span>
+                    )}
+                    {target.key === screenTarget.key && (
+                      <span className="dev-menu-row-check">
+                        <Icon name="check" />
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            )}
+          </PanelBarSelector>
+          {vmConnection === "disconnected" && (
+            <PanelBarButton label="Reconnect">Reconnect</PanelBarButton>
+          )}
+          <PanelBarGroup>
+            {vmKeyboard === "missing" && (
+              <PanelBarButton
+                icon="keyboard"
+                label="Allow full keyboard control"
+                data-tip="Allow Accessibility so every key goes to the viewed Mac"
+              />
+            )}
+            <PanelBarButton
+              icon="unplug"
+              label="Disconnect"
+              onClick={() => navigateDevicesState("list")}
+            />
+          </PanelBarGroup>
+        </PanelBar>
+        {notice && (
+          <div className="dev-vm-notice" role="status" data-tone={notice.error ? "error" : undefined}>
+            {notice.text}
           </div>
-
-          <div className="dev-vm-viewport" aria-label="Mac desktop">
+        )}
+        <div className="dev-vm-viewport" aria-label="Mac desktop">
+          {connected ? (
             <img
               className="dev-vm-img"
-              data-mode={vmDynamic ? "dynamic" : "fit"}
               src={macosVmScreen}
               alt={`${screenTarget.label} macOS desktop screen`}
             />
-          </div>
+          ) : (
+            <p className="dev-vm-message">
+              {vmConnection === "disconnected"
+                ? "The Mac closed the connection."
+                : "Connecting to the VM's screen…"}
+            </p>
+          )}
         </div>
       </div>
     );
@@ -1746,39 +1923,24 @@ export function DevicesPanel() {
     if (loadingVariant === "connecting video") {
       return (
         <div className="devices-panel">
-          <div className="dev-workspace">
-            <div className="dev-stage">
-              <div className="dev-screen-area">
-                <div className="dev-viewport">
-                  <DeviceLoadingView
-                    icon={devicePlatformIcon(activeDevice.platform)}
-                    name={activeDevice.name}
-                    description={`${activeHostLabel} · ${activeDevice.version}`}
-                    stage="stream"
-                    message="Connecting video…"
-                  />
-                </div>
-                <ControlsRail
-                  device={activeDevice}
-                  hostKind={activeHostKind}
-                  settings={settings}
-                  toolsOpen={false}
-                  menu={null}
-                  annotating={false}
-                  annotations={annotations}
-                  streaming={false}
-                  onMenu={setMenu}
-                  onToggleTools={() => {}}
-                  onToggleAppearance={() => {}}
-                  onSetTextSize={() => {}}
-                  onRotate={() => {}}
-                  onScreenshot={() => {}}
-                  onToggleAnnotating={() => {}}
-                  onSwitchDevice={() => navigateDevicesState("list")}
-                  onPowerOff={() => navigateDevicesState("list")}
-                />
-              </div>
-            </div>
+          <DeviceBar
+            device={activeDevice}
+            toolsOpen={false}
+            menu={null}
+            annotating={false}
+            annotations={annotations}
+            streaming={false}
+            inputConnected={false}
+            onSwitchDevice={() => navigateDevicesState("list")}
+          />
+          <div className="dev-viewport">
+            <DeviceLoadingView
+              icon={devicePlatformIcon(activeDevice.platform)}
+              name={activeDevice.name}
+              description={`${activeHostLabel} · ${activeDevice.platform === "ios" ? "iOS" : "Android"}`}
+              stage="stream"
+              message="Connecting video…"
+            />
           </div>
         </div>
       );
@@ -1787,203 +1949,153 @@ export function DevicesPanel() {
     const isStarting = loadingVariant === "starting device";
     return (
       <div className="devices-panel">
+        {loadingVariant === "finding devices" && <ListBar query={search} onQuery={setSearch} disabled />}
         <DeviceLoadingView
           icon={isStarting ? "apple" : "phone"}
           name={isStarting ? "iPhone 16 Pro" : "Devices"}
           description={isStarting ? "node-2 · iOS 27" : undefined}
           stage="opening"
-          message={isStarting ? "Starting device…" : "Finding devices…"}
+          message={
+            isStarting
+              ? "Starting device… The first start can take a few minutes."
+              : "Finding devices…"
+          }
+          action={
+            isStarting ? (
+              <button type="button" className="dev-btn" onClick={() => navigateDevicesState("list")}>
+                Back to devices
+              </button>
+            ) : undefined
+          }
         />
       </div>
     );
   }
 
-  // 5. Active Device Workspace (`stream`, `stream-tools`, `stream-error`)
+  // 5. The open device (`workspace.rs`): its screen under the controls and, when open, Tools.
   if (view === "stream" || view === "stream-tools" || view === "stream-error") {
     const isIos = activeDevice.platform === "ios";
     const isStreamError = view === "stream-error";
-    const screenSrc = isIos
-      ? settings.appearance === "dark"
-        ? iosScreenDark
-        : iosScreenLight
-      : settings.appearance === "dark"
-        ? androidScreenDark
-        : androidScreenLight;
-    const foregroundAppId = isIos ? "dev.hardimpact.conn" : "dev.hardimpact.orders";
-
+    const inputConnected = !isStreamError && inputState === "connected";
     return (
       <div className="devices-panel" onClick={() => menu && setMenu(null)}>
         <div className="dev-workspace">
           <div className="dev-stage">
-            {screenshotNotice && (
-              <div className="dev-stage-notice">{screenshotNotice}</div>
-            )}
-            <div className="dev-screen-area">
-              <div
-                className="dev-viewport"
-                data-annotating={annotating || undefined}
-                aria-label="Device screen"
-              >
-                {!isStreamError && (
-                  <div className="dev-screen-frame">
-                    <img
-                      className="dev-screen-img"
-                      data-landscape={landscape || undefined}
-                      src={screenSrc}
-                      alt={`${activeDevice.name} live screen`}
-                    />
-                    {annotating &&
-                      annotations.map((pin) => (
-                        <span
-                          key={pin.id}
-                          className="dev-pin"
-                          style={{ left: `${pin.xPct}%`, top: `${pin.yPct}%` }}
-                          title={pin.comment}
-                        >
-                          {pin.number}
-                        </span>
-                      ))}
-                  </div>
-                )}
-
-                {isStreamError && (
-                  <div className="dev-stream-overlay">
-                    <DeviceLoadingView
-                      icon={devicePlatformIcon(activeDevice.platform)}
-                      name={activeDevice.name}
-                      description={`${activeHostLabel} · ${activeDevice.version}`}
-                      stage="stream"
-                      message="Video stream disconnected: device hub closed the connection."
-                      isError
-                      action={
-                        <button
-                          type="button"
-                          className="dev-btn"
-                          onClick={() => navigateDevicesState("stream")}
-                        >
-                          Reconnect
-                        </button>
-                      }
-                    />
-                  </div>
-                )}
-              </div>
-
-              <ControlsRail
-                device={activeDevice}
-                hostKind={activeHostKind}
-                settings={settings}
-                toolsOpen={toolsOpen}
-                menu={menu}
-                annotating={annotating}
-                annotations={annotations}
-                streaming={!isStreamError}
-                onMenu={(next) => setMenu((cur) => (cur === next ? null : next))}
-                onToggleTools={() => {
-                  setToolsOpen((v) => !v);
-                  setMenu(null);
-                }}
-                onToggleAppearance={() =>
-                  setSettings((s) => ({
-                    ...s,
-                    appearance: s.appearance === "dark" ? "light" : "dark",
-                  }))
-                }
-                onSetTextSize={(textSize) => {
-                  setSettings((s) => ({ ...s, textSize }));
-                  setMenu(null);
-                }}
-                onRotate={() => {
-                  setLandscape((v) => !v);
-                  setMenu(null);
-                }}
-                onScreenshot={() =>
-                  setScreenshotNotice(
-                    `Saved screenshot to ~/Desktop/${activeDevice.name.replaceAll(" ", "-")}.png`,
-                  )
-                }
-                onToggleAnnotating={() => {
-                  setAnnotating((v) => !v);
-                  setMenu(null);
-                }}
-                onSwitchDevice={() => {
-                  setMenu(null);
-                  navigateDevicesState("list");
-                }}
-                onPowerOff={() => {
-                  setMenu(null);
-                  powerOffDevice(activeDevice);
-                  navigateDevicesState("list");
-                }}
-              />
+            <DeviceBar
+              device={activeDevice}
+              toolsOpen={toolsOpen}
+              menu={menu}
+              annotating={annotating}
+              annotations={annotations}
+              streaming={!isStreamError}
+              inputConnected={inputConnected}
+              onMenu={(next) => setMenu((cur) => (cur === next ? null : next))}
+              onToggleTools={() => {
+                setToolsOpen((v) => !v);
+                setMenu(null);
+              }}
+              onRotate={() => setLandscape((v) => !v)}
+              onScreenshot={() =>
+                setScreenshotNotice(
+                  `Saved screenshot to ${activeDevice.name.replaceAll(" ", "-")}.png`,
+                )
+              }
+              onToggleAnnotating={() => {
+                setAnnotating((v) => !v);
+                setMenu(null);
+              }}
+              onSwitchDevice={() => {
+                setMenu(null);
+                navigateDevicesState("list");
+              }}
+              onPowerOff={() => {
+                setMenu(null);
+                powerOffDevice(activeDevice);
+                navigateDevicesState("list");
+              }}
+            />
+            {screenshotNotice && <div className="dev-stage-notice">{screenshotNotice}</div>}
+            <div
+              className="dev-viewport"
+              data-annotating={annotating || undefined}
+              aria-label="Device screen"
+            >
+              {!isStreamError && (
+                <div className="dev-screen-frame">
+                  <img
+                    className="dev-screen-img"
+                    data-landscape={landscape || undefined}
+                    src={isIos ? iosScreenDark : androidScreenDark}
+                    alt={`${activeDevice.name} live screen`}
+                  />
+                  {annotating &&
+                    annotations.map((pin) => (
+                      <span
+                        key={pin.id}
+                        className="dev-pin"
+                        style={{ left: `${pin.xPct}%`, top: `${pin.yPct}%` }}
+                        title={pin.comment}
+                      >
+                        {pin.number}
+                      </span>
+                    ))}
+                </div>
+              )}
+              {!isStreamError && !inputConnected && (
+                <div className="dev-input-banner">Input disconnected, reconnecting…</div>
+              )}
+              {isStreamError && (
+                <div className="dev-stream-overlay">
+                  <DeviceLoadingView
+                    icon={devicePlatformIcon(activeDevice.platform)}
+                    name={activeDevice.name}
+                    description={`${activeHostLabel} · ${isIos ? "iOS" : "Android"}`}
+                    stage="stream"
+                    message="Video stream disconnected: device hub closed the connection."
+                    isError
+                    action={
+                      <button
+                        type="button"
+                        className="dev-btn"
+                        onClick={() => navigateDevicesState("stream")}
+                      >
+                        Reconnect
+                      </button>
+                    }
+                  />
+                </div>
+              )}
             </div>
           </div>
 
           {toolsOpen && (
             <aside className="dev-tools" aria-label="Device tools">
-              <div className="dev-tools-header">
-                <span className="dev-tools-title">
-                  <Icon name={devicePlatformIcon(activeDevice.platform)} />
-                  <span>Tools</span>
-                </span>
-                <button
-                  type="button"
-                  className="dev-icon-btn"
-                  aria-label="Close tools"
-                  data-tip="Close tools"
-                  onClick={() => {
-                    setToolsOpen(false);
-                    setMenu(null);
-                  }}
-                >
-                  <Icon name="close" />
-                </button>
-              </div>
-
+              <PanelBar line label="Tools">
+                <PanelBarText className="dev-bar-title">Tools</PanelBarText>
+                <PanelBarSpacer />
+                <PanelBarButton icon="close" label="Close tools" onClick={() => setToolsOpen(false)} />
+              </PanelBar>
               <div className="dev-tools-scroll">
-                {/* 1. App section */}
-                <section className="dev-tools-section">
+                <section className="dev-tools-section" data-last={!isIos || undefined}>
                   <div className="dev-tools-section-title">App</div>
-                  <div className="dev-tools-row">
-                    <span>Foreground</span>
-                    <span className="dev-tools-fg-app dev-mono" title={foregroundAppId}>
-                      {foregroundAppId}
-                    </span>
-                  </div>
-                  <div className="dev-btn-group" role="group" aria-label="Foreground app">
-                    <button type="button" className="dev-btn" data-variant="ghost">
-                      Terminate
-                    </button>
-                    <button type="button" className="dev-btn" data-variant="ghost">
-                      Relaunch
-                    </button>
-                  </div>
+                  {isIos && (
+                    <div className="dev-tools-row">
+                      <span className="dev-tools-label">Foreground</span>
+                      <span className="dev-mono dev-tools-fg-app">dev.example.app</span>
+                    </div>
+                  )}
                   <div className="dev-tools-inline">
                     <input
                       className="dev-input dev-mono"
-                      value={urlInput}
-                      placeholder="https://… or myapp://"
-                      onChange={(e) => setUrlInput(e.target.value)}
-                    />
-                    <button
-                      type="button"
-                      className="dev-btn"
-                      disabled={!urlInput.trim()}
-                      onClick={() => setUrlInput("")}
-                    >
-                      Open
-                    </button>
-                  </div>
-                  <div className="dev-tools-inline">
-                    <input
-                      className="dev-input dev-mono"
+                      aria-label="Bundle ID or package name"
+                      placeholder="Bundle ID or package name"
                       value={launchInput}
-                      placeholder={isIos ? "Bundle ID to launch" : "Package name to launch"}
                       onChange={(e) => setLaunchInput(e.target.value)}
                     />
                     <button
                       type="button"
                       className="dev-btn"
+                      data-size="sm"
                       disabled={!launchInput.trim()}
                       onClick={() => setLaunchInput("")}
                     >
@@ -1991,445 +2103,30 @@ export function DevicesPanel() {
                     </button>
                   </div>
                 </section>
-
-                {/* 2. Simulator / Emulator section */}
-                <section className="dev-tools-section">
-                  <div className="dev-tools-section-title">
-                    {isIos ? "Simulator" : "Emulator"}
-                  </div>
-                  <div className="dev-tools-row">
-                    <span>Appearance</span>
-                    <Segmented
-                      label="Appearance"
-                      value={settings.appearance}
-                      options={[
-                        { value: "light", label: "Light" },
-                        { value: "dark", label: "Dark" },
-                      ]}
-                      onChange={(appearance) => setSettings((s) => ({ ...s, appearance }))}
-                    />
-                  </div>
-
-                  <div className="dev-tools-row">
-                    <span>Text size</span>
-                    <div className="dev-select-wrap" onClick={(e) => e.stopPropagation()}>
-                      <button
-                        type="button"
-                        className="dev-select-trigger"
-                        onClick={() =>
-                          setMenu((m) => (m === "tools-text-size" ? null : "tools-text-size"))
-                        }
-                      >
-                        <span>
-                          {TEXT_SIZES.find((t) => t.value === settings.textSize)?.label ??
-                            "Default"}
-                        </span>
-                        <Icon name="chevron-down" />
-                      </button>
-                      {menu === "tools-text-size" && (
-                        <div className="dev-menu" data-anchor="below-end">
-                          {TEXT_SIZES.map((opt) => (
-                            <button
-                              key={opt.value}
-                              type="button"
-                              className="dev-menu-row"
-                              data-checked={settings.textSize === opt.value || undefined}
-                              onClick={() => {
-                                setSettings((s) => ({ ...s, textSize: opt.value }));
-                                setMenu(null);
-                              }}
-                            >
-                              <span className="dev-menu-row-label">{opt.label}</span>
-                              {settings.textSize === opt.value && (
-                                <span className="dev-menu-row-check">
-                                  <Icon name="check" />
-                                </span>
-                              )}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  {isIos ? (
-                    <>
-                      <div className="dev-tools-row">
-                        <span>Liquid Glass</span>
-                        <Segmented
-                          label="Liquid Glass"
-                          value={settings.liquidGlass}
-                          options={[
-                            { value: "clear", label: "Clear" },
-                            { value: "tinted", label: "Tinted" },
-                          ]}
-                          onChange={(liquidGlass) => setSettings((s) => ({ ...s, liquidGlass }))}
-                        />
-                      </div>
-
-                      <div className="dev-tools-row">
-                        <span>Color filter</span>
-                        <div className="dev-select-wrap" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            type="button"
-                            className="dev-select-trigger"
-                            onClick={() =>
-                              setMenu((m) =>
-                                m === "tools-color-filter" ? null : "tools-color-filter",
-                              )
-                            }
-                          >
-                            <span>
-                              {COLOR_FILTERS.find((c) => c.value === settings.colorFilter)?.label ??
-                                "None"}
-                            </span>
-                            <Icon name="chevron-down" />
-                          </button>
-                          {menu === "tools-color-filter" && (
-                            <div className="dev-menu" data-anchor="below-end">
-                              {COLOR_FILTERS.map((opt) => (
-                                <button
-                                  key={opt.value}
-                                  type="button"
-                                  className="dev-menu-row"
-                                  data-checked={settings.colorFilter === opt.value || undefined}
-                                  onClick={() => {
-                                    setSettings((s) => ({
-                                      ...s,
-                                      colorFilter: opt.value as DeviceColorFilter,
-                                    }));
-                                    setMenu(null);
-                                  }}
-                                >
-                                  <span className="dev-menu-row-label">{opt.label}</span>
-                                  {settings.colorFilter === opt.value && (
-                                    <span className="dev-menu-row-check">
-                                      <Icon name="check" />
-                                    </span>
-                                  )}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    </>
-                  ) : (
-                    <div className="dev-tools-row">
-                      <span>Orientation</span>
-                      <div className="dev-select-wrap" onClick={(e) => e.stopPropagation()}>
-                        <button
-                          type="button"
-                          className="dev-select-trigger"
-                          data-placeholder="true"
-                          onClick={() =>
-                            setMenu((m) =>
-                              m === "tools-orientation" ? null : "tools-orientation",
-                            )
-                          }
-                        >
-                          <span>Rotate to…</span>
-                          <Icon name="chevron-down" />
-                        </button>
-                        {menu === "tools-orientation" && (
-                          <div className="dev-menu" data-anchor="below-end">
-                            {ORIENTATIONS.map((opt) => (
-                              <button
-                                key={opt.value}
-                                type="button"
-                                className="dev-menu-row"
-                                onClick={() => {
-                                  setLandscape(
-                                    opt.value === "landscape-left" ||
-                                      opt.value === "landscape-right",
-                                  );
-                                  setMenu(null);
-                                }}
-                              >
-                                <span className="dev-menu-row-label">{opt.label}</span>
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="dev-tools-row">
-                    <span>Reduce Motion</span>
-                    <Switch
-                      checked={settings.reduceMotion}
-                      size="small"
-                      label="Reduce Motion"
-                      onToggle={() => setSettings((s) => ({ ...s, reduceMotion: !s.reduceMotion }))}
-                    />
-                  </div>
-                  {isIos ? (
-                    <>
-                      <div className="dev-tools-row">
-                        <span>Increase Contrast</span>
-                        <Switch
-                          checked={settings.increaseContrast}
-                          size="small"
-                          label="Increase Contrast"
-                          onToggle={() =>
-                            setSettings((s) => ({ ...s, increaseContrast: !s.increaseContrast }))
-                          }
-                        />
-                      </div>
-                      <div className="dev-tools-row">
-                        <span>Reduce Transparency</span>
-                        <Switch
-                          checked={settings.reduceTransparency}
-                          size="small"
-                          label="Reduce Transparency"
-                          onToggle={() =>
-                            setSettings((s) => ({
-                              ...s,
-                              reduceTransparency: !s.reduceTransparency,
-                            }))
-                          }
-                        />
-                      </div>
-                      <div className="dev-tools-row">
-                        <span>Show Borders</span>
-                        <Switch
-                          checked={settings.showBorders}
-                          size="small"
-                          label="Show Borders"
-                          onToggle={() =>
-                            setSettings((s) => ({ ...s, showBorders: !s.showBorders }))
-                          }
-                        />
-                      </div>
-                      <div className="dev-tools-row">
-                        <span>VoiceOver</span>
-                        <Switch
-                          checked={settings.voiceOver}
-                          size="small"
-                          label="VoiceOver"
-                          onToggle={() => setSettings((s) => ({ ...s, voiceOver: !s.voiceOver }))}
-                        />
-                      </div>
-                      <div className="dev-actions">
-                        <button type="button" className="dev-btn">
-                          Shake gesture
-                        </button>
-                      </div>
-                    </>
-                  ) : (
-                    <div className="dev-tools-row">
-                      <span>Network</span>
-                      <Switch
-                        checked={settings.networkEnabled}
-                        size="small"
-                        label="Network"
-                        onToggle={() =>
-                          setSettings((s) => ({ ...s, networkEnabled: !s.networkEnabled }))
-                        }
-                      />
-                    </div>
-                  )}
-                </section>
-
-                {/* 3. Accessibility section */}
-                <section className="dev-tools-section">
-                  <div className="dev-tools-section-title">Accessibility</div>
-                  <div className="dev-tools-row">
-                    <span>Overlay element frames</span>
-                    <Switch
-                      checked={false}
-                      disabled
-                      size="small"
-                      label="Overlay element frames"
-                      onToggle={() => {}}
-                    />
-                  </div>
-                </section>
-
-                {/* 4. Location section */}
-                <section className="dev-tools-section">
-                  <div className="dev-tools-section-title">Location</div>
-                  <div className="dev-tools-inline">
-                    <input
-                      className="dev-input dev-mono"
-                      value={latInput}
-                      placeholder="Latitude"
-                      onChange={(e) => setLatInput(e.target.value)}
-                    />
-                    <input
-                      className="dev-input dev-mono"
-                      value={lonInput}
-                      placeholder="Longitude"
-                      onChange={(e) => setLonInput(e.target.value)}
-                    />
-                  </div>
-                  <div className="dev-tools-wrap">
-                    <div className="dev-select-wrap" onClick={(e) => e.stopPropagation()}>
-                      <button
-                        type="button"
-                        className="dev-select-trigger"
-                        data-placeholder="true"
-                        onClick={() =>
-                          setMenu((m) => (m === "tools-location" ? null : "tools-location"))
-                        }
-                      >
-                        <span>Preset…</span>
-                        <Icon name="chevron-down" />
-                      </button>
-                      {menu === "tools-location" && (
-                        <div className="dev-menu" data-anchor="below-start">
-                          {LOCATION_PRESETS.map((loc) => (
-                            <button
-                              key={loc.label}
-                              type="button"
-                              className="dev-menu-row"
-                              onClick={() => {
-                                setLatInput(String(loc.lat));
-                                setLonInput(String(loc.lon));
-                                setMenu(null);
-                              }}
-                            >
-                              <span className="dev-menu-row-label">{loc.label}</span>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                    <div className="dev-btn-group" role="group" aria-label="Location">
-                      <button
-                        type="button"
-                        className="dev-btn"
-                        data-variant="ghost"
-                        disabled={!latInput.trim() || !lonInput.trim()}
-                      >
-                        Set
-                      </button>
-                      {isIos && (
-                        <button
-                          type="button"
-                          className="dev-btn"
-                          data-variant="ghost"
-                          onClick={() => {
-                            setLatInput("");
-                            setLonInput("");
-                          }}
-                        >
-                          Clear
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </section>
-
-                {/* 5. Permissions section */}
-                <section className="dev-tools-section" data-last={!isIos || undefined}>
-                  <div className="dev-tools-section-title">Permissions</div>
-                  <input
-                    className="dev-input dev-mono"
-                    value={permAppInput}
-                    placeholder={foregroundAppId}
-                    onChange={(e) => setPermAppInput(e.target.value)}
-                  />
-                  <div className="dev-tools-wrap">
-                    <div className="dev-select-wrap" onClick={(e) => e.stopPropagation()}>
-                      <button
-                        type="button"
-                        className="dev-select-trigger"
-                        onClick={() =>
-                          setMenu((m) => (m === "tools-permission" ? null : "tools-permission"))
-                        }
-                      >
-                        <span>{selectedPerm}</span>
-                        <Icon name="chevron-down" />
-                      </button>
-                      {menu === "tools-permission" && (
-                        <div className="dev-menu" data-anchor="below-start">
-                          {(isIos ? IOS_PERMISSIONS : ANDROID_PERMISSIONS).map((perm) => (
-                            <button
-                              key={perm}
-                              type="button"
-                              className="dev-menu-row"
-                              data-checked={selectedPerm === perm || undefined}
-                              onClick={() => {
-                                setSelectedPerm(perm);
-                                setMenu(null);
-                              }}
-                            >
-                              <span className="dev-menu-row-label">{perm}</span>
-                              {selectedPerm === perm && (
-                                <span className="dev-menu-row-check">
-                                  <Icon name="check" />
-                                </span>
-                              )}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                    <div className="dev-btn-group" role="group" aria-label="Permission">
-                      <button type="button" className="dev-btn" data-variant="ghost">
-                        Grant
-                      </button>
-                      <button type="button" className="dev-btn" data-variant="ghost">
-                        Revoke
-                      </button>
-                      {isIos && (
-                        <button type="button" className="dev-btn" data-variant="ghost">
-                          Reset
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </section>
-
-                {/* 6 & 7. Push notification & Event log (iOS only) */}
                 {isIos && (
-                  <>
-                    <section className="dev-tools-section">
-                      <div className="dev-tools-section-title">Push notification</div>
-                      <div className="dev-tools-inline">
-                        <input
-                          className="dev-input dev-mono"
-                          value={pushInput}
-                          placeholder="Alert text"
-                          onChange={(e) => setPushInput(e.target.value)}
-                        />
-                        <button
-                          type="button"
-                          className="dev-btn"
-                          disabled={!pushInput.trim()}
-                          onClick={() => setPushInput("")}
-                        >
-                          Send
-                        </button>
+                  <div>
+                    <button
+                      type="button"
+                      className="dev-event-log-toggle"
+                      aria-expanded={eventLogOpen}
+                      onClick={() => setEventLogOpen((v) => !v)}
+                    >
+                      <span>Event log</span>
+                      <Icon name={eventLogOpen ? "chevron-down" : "chevron-left"} />
+                    </button>
+                    {eventLogOpen && (
+                      <div className="dev-event-log-list dev-mono">
+                        {INITIAL_EVENT_LOG.map((entry) => (
+                          <div key={entry.timestamp} className="dev-event-log-entry">
+                            <span className="dev-event-log-time">
+                              {entry.timestamp.slice(11, 19)}
+                            </span>
+                            <span className="dev-event-log-msg">{entry.summary}</span>
+                          </div>
+                        ))}
                       </div>
-                    </section>
-
-                    <div>
-                      <button
-                        type="button"
-                        className="dev-event-log-toggle"
-                        aria-expanded={eventLogOpen}
-                        onClick={() => setEventLogOpen((v) => !v)}
-                      >
-                        <span>Event log</span>
-                        <Icon name={eventLogOpen ? "chevron-down" : "chevron-left"} />
-                      </button>
-                      {eventLogOpen && (
-                        <div className="dev-event-log-list dev-mono">
-                          {INITIAL_EVENT_LOG.map((entry) => (
-                            <div key={entry.timestamp} className="dev-event-log-entry">
-                              <span className="dev-event-log-time">
-                                {entry.timestamp.slice(11, 19)}
-                              </span>
-                              <span className="dev-event-log-msg">{entry.summary}</span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </>
+                    )}
+                  </div>
                 )}
               </div>
             </aside>
@@ -2451,99 +2148,110 @@ export function DevicesPanel() {
       return node;
     });
     const activeNodes = displayNodes.filter((n) => n.screen || n.simulators);
-    const offNodes = displayNodes.filter((n) => !n.screen && !n.simulators);
 
-    const deviceSubtitle = (device: DeviceSummary) => {
-      const kind = device.physical
-        ? "Physical iPhone"
-        : device.platform === "ios"
-          ? "Simulator"
-          : "Emulator";
-      const state = device.physical ? "Connected" : device.booted ? "Running" : "Stopped";
-      return `${kind} · ${device.version} · ${state}`;
-    };
     const devicesOn = (hostId: string) =>
       orbitDevices
-        .filter((d) => d.hostId === hostId)
+        .filter((d) => d.hostId === hostId && !d.physical)
         .sort((a, b) => {
           if (a.booted !== b.booted) return a.booted ? -1 : 1;
           return a.name.localeCompare(b.name);
         });
-    const deviceRows = (hostId: string) =>
-      devicesOn(hostId).map((device) => (
-        <DeviceRow
-          key={device.id}
-          device={device}
-          subtitle={deviceSubtitle(device)}
-          canPowerOff={device.booted && !device.physical}
-          onOpen={() => openDevice(device)}
-          onPowerOff={() => powerOffDevice(device)}
-        />
-      ));
+    const deviceRow = (device: DeviceSummary) => (
+      <DeviceRow
+        key={device.id}
+        device={device}
+        about={deviceAbout(device, orbitNodes.find((node) => node.id === device.hostId)!.name)}
+        subtitle={stateWords(device, busy[device.id])}
+        canPowerOff={device.booted}
+        busy={busy[device.id]}
+        onOpen={() => work(device.id, device.booted ? "open" : "start", () => openDevice(device))}
+        onPowerOff={() => work(device.id, "off", () => powerOffDevice(device))}
+      />
+    );
 
-    const sectionMenu = (
-      id: string,
-      name: string,
-      items: { agentAccess: boolean; onAgents: () => void; node?: OrbitMacNode },
-    ) => {
-      const menuOpen = openNodeMenu === id;
-      const node = items.node;
+    // What the search leaves: each Mac's rows and the virtual machines.
+    const shownNodes = activeNodes
+      .map((node) => ({
+        node,
+        away:
+          !node.online &&
+          found(
+            node.name,
+            "Offline",
+            node.screen ? "Mac desktop" : "",
+            node.simulators ? "iOS simulator Android emulator" : "",
+          ),
+        xcode: node.online && node.simulators && !node.iosReady && found(node.name, "iOS simulator", "Needs Xcode"),
+        screen: node.online && node.screen && found(node.name, "Screen Mac desktop", "Ready"),
+        devices:
+          node.online && node.simulators
+            ? devicesOn(node.id).filter(
+                (device) =>
+                  (node.iosReady || device.platform === "android") && found(node.name, ...deviceWords(device)),
+              )
+            : [],
+      }))
+      .filter((shown) => shown.away || shown.xcode || shown.screen || shown.devices.length || found(shown.node.name));
+    const shownVms = vms.filter((vm) =>
+      found(vm.label, "Mac desktop virtual machine screen", "Ready", vm.host, vm.current ? "this thread" : ""),
+    );
+
+    const sectionMenu = (node: OrbitMacNode) => {
+      const menuOpen = openNodeMenu === node.id;
       return (
         <div className="dev-anchor" onClick={(e) => e.stopPropagation()}>
           <button
             type="button"
             className="dev-icon-btn"
-            aria-label={`${name} actions`}
+            aria-label={`${node.name} actions`}
             aria-expanded={menuOpen}
             data-tip={menuOpen ? undefined : "Options"}
-            onClick={() => setOpenNodeMenu((cur) => (cur === id ? null : id))}
+            onClick={() => setOpenNodeMenu((cur) => (cur === node.id ? null : node.id))}
           >
             <Icon name="more-horizontal" />
           </button>
           {menuOpen && (
             <div className="dev-menu dev-node-menu" data-anchor="below-end" role="menu">
-              {(!node || node.simulators) && (
-                <button
-                  type="button"
-                  className="dev-menu-row"
-                  role="menuitemcheckbox"
-                  aria-checked={items.agentAccess}
-                  onClick={items.onAgents}
-                >
-                  <Icon name="agent" />
-                  <span className="dev-menu-row-label">Allow agents to use devices</span>
-                  <span className="dev-menu-row-check">
-                    {items.agentAccess && <Icon name="check" />}
-                  </span>
-                </button>
-              )}
-              {node && (
+              {node.simulators && (
                 <>
-                  {node.simulators && <div className="dev-menu-sep" />}
-                  {(["screen", "simulators"] as const).map((which) => {
-                    const on = node[which];
-                    const label = which === "screen" ? "Screen" : "Simulators";
-                    return (
-                      <button
-                        key={which}
-                        type="button"
-                        className="dev-menu-row"
-                        role="menuitem"
-                        data-destructive={on || undefined}
-                        onClick={() => {
-                          setOpenNodeMenu(null);
-                          toggleOrbitNodeSwitch(node.id, which);
-                        }}
-                      >
-                        <Icon name={on ? "power" : which === "screen" ? "desktop" : "phone"} />
-                        <span className="dev-menu-row-label">
-                          {on ? `Turn off ${label}` : `Turn on ${label}`}
-                        </span>
-                      </button>
-                    );
-                  })}
+                  <button
+                    type="button"
+                    className="dev-menu-row"
+                    role="menuitemcheckbox"
+                    aria-checked={node.agentAccess}
+                    onClick={() => toggleOrbitNodeAgents(node.id)}
+                  >
+                    <Icon name="agent" />
+                    <span className="dev-menu-row-label">Allow agents to use devices</span>
+                    <span className="dev-menu-row-check">
+                      {node.agentAccess && <Icon name="check" />}
+                    </span>
+                  </button>
+                  <div className="dev-menu-sep" />
                 </>
               )}
+              {(["screen", "simulators"] as const).map((which) => {
+                const on = node[which];
+                const label = which === "screen" ? "Screen" : "Simulators";
+                return (
+                  <button
+                    key={which}
+                    type="button"
+                    className="dev-menu-row"
+                    role="menuitem"
+                    data-destructive={on || undefined}
+                    onClick={() => {
+                      setOpenNodeMenu(null);
+                      toggleOrbitNodeSwitch(node.id, which);
+                    }}
+                  >
+                    <Icon name={on ? "power" : which === "screen" ? "desktop" : "phone"} />
+                    <span className="dev-menu-row-label">
+                      {on ? `Turn off ${label}` : `Turn on ${label}`}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>
@@ -2552,39 +2260,20 @@ export function DevicesPanel() {
 
     return (
       <div className="devices-panel" onClick={() => openNodeMenu && setOpenNodeMenu(null)}>
-        <Toolbar title="Devices">
-          <div className="dev-btn-group" data-size="lg" role="group" aria-label="Devices">
-            <button
-              type="button"
-              className="dev-icon-btn"
-              aria-label="Refresh devices"
-              data-tip="Refresh devices"
-            >
-              <Icon name="refresh" />
-            </button>
-            <button
-              type="button"
-              className="dev-btn"
-              data-variant="ghost"
-              onClick={() => navigateDevicesState("manage")}
-            >
-              <Icon name="settings" />
-              Manage
-            </button>
-          </div>
-        </Toolbar>
+        <ListBar query={search} onQuery={setSearch} />
 
-        <div className="dev-scroll" aria-label="Device list">
+        <div className="dev-scroll" data-list aria-label="Device list">
           <div className="dev-stack">
-            {activeNodes.map((node) => {
+            {!shownNodes.length && !shownVms.length && <NoMatch query={search} />}
+            {shownNodes.map(({ node, away, xcode, screen, devices }) => {
               const status = nodeStatus(node);
               const on = [node.screen && "Screen", node.simulators && "simulators"].filter(Boolean);
               return (
                 <section key={node.id} className="dev-section" aria-label={node.name}>
                   <SectionHeader
+                    column
                     icon="apple"
                     title={node.name}
-                    meta={node.model}
                     status={
                       <StatusLabel
                         tone={status.tone}
@@ -2592,18 +2281,14 @@ export function DevicesPanel() {
                         dotOnly={status.tone === "success"}
                       />
                     }
-                    actions={sectionMenu(node.id, node.name, {
-                      node,
-                      agentAccess: node.agentAccess,
-                      onAgents: () => toggleOrbitNodeAgents(node.id),
-                    })}
+                    actions={sectionMenu(node)}
                   />
 
                   <div className="dev-card">
-                    {!node.online ? (
+                    {away ? (
                       // Collapsed: one row while the Mac is away.
                       <div className="dev-row">
-                        <span className="dev-tile">
+                        <span className="dev-tile" data-tone="warning">
                           <Icon name="unplug" />
                         </span>
                         <div className="dev-row-copy">
@@ -2616,40 +2301,43 @@ export function DevicesPanel() {
                       </div>
                     ) : (
                       <>
-                        {node.screen && (
-                          <ScreenRow
-                            sub="Mac desktop · Ready"
-                            onOpen={() => openScreen({ key: node.id, label: node.name, kind: "mac" })}
-                          />
-                        )}
-                        {node.simulators &&
-                          (!node.iosReady ? (
-                            // Collapsed: one warning row until Xcode is installed.
-                            <div className="dev-row">
-                              <span className="dev-tile" data-tone="warning">
-                                <Icon name="warning" />
-                              </span>
-                              <div className="dev-row-copy">
-                                <div className="dev-row-title" data-wrap="true">
-                                  Install Xcode to use iOS simulators
-                                </div>
-                                <div className="dev-row-sub" data-wrap="true">
-                                  Open it once on {node.name} to finish setup.
-                                </div>
+                        {xcode && (
+                          <div className="dev-row">
+                            <span className="dev-tile" data-tone="warning">
+                              <Icon name="warning" />
+                            </span>
+                            <div className="dev-row-copy">
+                              <div className="dev-row-title" data-wrap="true">
+                                Install Xcode to use iOS simulators
                               </div>
-                              <div className="dev-row-actions">
-                                <button
-                                  type="button"
-                                  className="dev-btn"
+                              <div className="dev-row-sub" data-wrap="true">
+                                Open it once on {node.name} to finish setup.
+                              </div>
+                            </div>
+                            <div className="dev-row-actions">
+                              <PanelBarGroup>
+                                <PanelBarButton
+                                  label={`Fix Xcode on ${node.name}`}
                                   onClick={() => navigateDevicesState("needs-xcode")}
                                 >
                                   Fix
-                                </button>
-                              </div>
+                                </PanelBarButton>
+                              </PanelBarGroup>
                             </div>
-                          ) : (
-                            deviceRows(node.id)
-                          ))}
+                          </div>
+                        )}
+                        {screen && (
+                          <ScreenRow
+                            mac={node.name}
+                            busy={!!busy[`screen:${node.id}`]}
+                            onOpen={() =>
+                              work(`screen:${node.id}`, "open", () =>
+                                openScreen({ key: node.id, label: node.name, kind: "mac" }),
+                              )
+                            }
+                          />
+                        )}
+                        {devices.map(deviceRow)}
                       </>
                     )}
                   </div>
@@ -2657,58 +2345,62 @@ export function DevicesPanel() {
               );
             })}
 
-            {/* Macs with both switches off stay below the others. */}
-            {offNodes.length > 0 && (
-              <div className="dev-card" data-variant="dashed">
-                {offNodes.map((node) => (
-                  <div key={node.id} className="dev-row">
-                    <span className="dev-tile">
-                      <Icon name="apple" />
+            {/* Mac VMs have no switches: a running one shares its screen. */}
+            {shownVms.length > 0 && (
+            <section className="dev-section" aria-label="Virtual Machines">
+              <SectionHeader
+                column
+                icon="desktop"
+                title="Virtual Machines"
+                actions={
+                  <button
+                    type="button"
+                    className="dev-icon-btn"
+                    aria-label="Refresh virtual machines"
+                    aria-busy={!!busy["vm-refresh"] || undefined}
+                    data-tip="Refresh virtual machines"
+                    onClick={() => !busy["vm-refresh"] && work("vm-refresh", "refresh", () => {})}
+                  >
+                    {busy["vm-refresh"] ? (
+                      <span className="dev-spin">
+                        <Icon name="spinner" />
+                      </span>
+                    ) : (
+                      <Icon name="refresh" />
+                    )}
+                  </button>
+                }
+              />
+              <div className="dev-card">
+                {shownVms.map((vm) => {
+                  const state = [busy[vm.key] ? ROW_ACTION_WORDS.open : "Ready", vm.current && "this thread"]
+                    .filter(Boolean)
+                    .join(" · ");
+                  return (
+                  <div key={vm.key} className="dev-row" {...rowAbout(vm.label, `Mac virtual machine · ${vm.host}`, state)}>
+                    <span className="dev-tile" data-kind="mac">
+                      <Icon name="desktop" />
                     </span>
                     <div className="dev-row-copy">
-                      <div className="dev-row-title">Turn on {node.name}</div>
-                      <div className="dev-row-sub">
-                        {node.model}
-                        {node.note ? ` · ${node.note}` : ""} · Online
-                      </div>
+                      <div className="dev-row-title">{vm.label}</div>
+                      <div className="dev-row-sub">{state}</div>
                     </div>
                     <div className="dev-row-actions">
-                      <button
-                        type="button"
-                        className="dev-btn"
-                        onClick={() => navigateDevicesState("manage")}
-                      >
-                        Enable
-                      </button>
+                      <PanelBarGroup>
+                        <RowButton
+                          icon="arrow-up-right"
+                          label={`Open ${vm.label}`}
+                          busy={!!busy[vm.key]}
+                          onClick={() => work(vm.key, "open", () => openVm(vm))}
+                        />
+                      </PanelBarGroup>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
+            </section>
             )}
-
-            {/* Orbit Mac VMs: Screen and Simulators always on, no switches. */}
-            {vms.map((vm) => {
-              const agentAccess = vmAgentAccess[vm.key] ?? true;
-              return (
-                <section key={vm.key} className="dev-section" aria-label={vm.label}>
-                  <SectionHeader
-                    icon="apple"
-                    title={vm.label}
-                    meta={`VM on ${vm.host}${vm.current ? " · this thread" : ""}`}
-                    status={<StatusLabel tone="success" label="Ready" dotOnly />}
-                    actions={sectionMenu(vm.key, vm.label, {
-                      agentAccess,
-                      onAgents: () =>
-                        setVmAgentAccess((prev) => ({ ...prev, [vm.key]: !agentAccess })),
-                    })}
-                  />
-                  <div className="dev-card">
-                    <ScreenRow sub="VM desktop · Ready" onOpen={() => openVm(vm)} />
-                    {deviceRows(vm.key)}
-                  </div>
-                </section>
-              );
-            })}
           </div>
         </div>
       </div>
@@ -2943,19 +2635,17 @@ export function DevicesPanel() {
   );
 }
 
-function ControlsRail({
+/** The open device's controls (`workspace.rs` render_controls_rail), in the rail's order. */
+function DeviceBar({
   device,
-  hostKind,
-  settings,
   toolsOpen,
   menu,
   annotating,
   annotations,
   streaming,
+  inputConnected,
   onMenu,
   onToggleTools,
-  onToggleAppearance,
-  onSetTextSize,
   onRotate,
   onScreenshot,
   onToggleAnnotating,
@@ -2963,255 +2653,74 @@ function ControlsRail({
   onPowerOff,
 }: {
   device: DeviceSummary;
-  hostKind: DeviceHost["kind"] | undefined;
-  settings: DeviceSettings;
   toolsOpen: boolean;
   menu: WorkspaceMenu | null;
   annotating: boolean;
   annotations: DeviceAnnotationPin[];
   streaming: boolean;
-  onMenu: (menu: WorkspaceMenu) => void;
-  onToggleTools: () => void;
-  onToggleAppearance: () => void;
-  onSetTextSize: (size: DeviceTextSize) => void;
-  onRotate: (orientation?: DeviceOrientation) => void;
-  onScreenshot: () => void;
-  onToggleAnnotating: () => void;
+  inputConnected: boolean;
+  onMenu?: (menu: WorkspaceMenu) => void;
+  onToggleTools?: () => void;
+  onRotate?: () => void;
+  onScreenshot?: () => void;
+  onToggleAnnotating?: () => void;
   onSwitchDevice: () => void;
-  onPowerOff: () => void;
+  onPowerOff?: () => void;
 }) {
-  const isAndroid = device.platform === "android";
-  const isSimlock = hostKind === "simlock";
-  const hostCommands = runsHostCommands(hostKind);
-  const inputDisabled = !streaming;
-
+  const queue =
+    annotations.length > 0 ? `Annotations queue (${annotations.length} waiting)` : "Annotations queue";
   return (
-    <div className="dev-rail-wrap">
-      <div className="dev-rail-pill" onClick={(e) => e.stopPropagation()}>
-        <button
-          type="button"
-          className="dev-rail-btn"
-          aria-label="Home"
-          data-tip="Home"
-          disabled={inputDisabled}
-        >
-          <Icon name="home" />
-        </button>
-
-        {isAndroid ? (
+    <PanelBar line label="Device controls" onClick={(e) => e.stopPropagation()}>
+      <PanelBarGroup>
+        <PanelBarButton icon="home" label="Home" disabled={!inputConnected} />
+        {device.platform === "android" ? (
           <>
-            <button
-              type="button"
-              className="dev-rail-btn"
-              aria-label="Back"
-              data-tip="Back"
-              disabled={inputDisabled}
-            >
-              <Icon name="chevron-left" />
-            </button>
-            <button
-              type="button"
-              className="dev-rail-btn"
-              aria-label="Recents"
-              data-tip="Recents"
-              disabled={inputDisabled}
-            >
-              <Icon name="stop" />
-            </button>
-            {hostCommands && (
-              <div className="dev-rail-anchor">
-                <button
-                  type="button"
-                  className="dev-rail-btn"
-                  aria-label="Rotate device"
-                  data-tip="Rotate device"
-                  aria-pressed={menu === "rail-rotate"}
-                  disabled={inputDisabled}
-                  onClick={() => onMenu("rail-rotate")}
-                >
-                  <Icon name="retry" />
-                </button>
-                {menu === "rail-rotate" && (
-                  <div className="dev-menu" data-anchor="left-of-rail">
-                    <button
-                      type="button"
-                      className="dev-menu-row"
-                      onClick={() => onRotate("portrait")}
-                    >
-                      <span className="dev-menu-row-label">Portrait</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="dev-menu-row"
-                      onClick={() => onRotate("landscape-left")}
-                    >
-                      <span className="dev-menu-row-label">Landscape</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
+            <PanelBarButton icon="chevron-left" label="Back" disabled={!inputConnected} />
+            <PanelBarButton icon="stop" label="Recents" disabled={!inputConnected} />
           </>
         ) : (
-          !isSimlock && (
-            <button
-              type="button"
-              className="dev-rail-btn"
-              aria-label="Rotate device"
-              data-tip="Rotate device"
-              disabled={inputDisabled}
-              onClick={() => onRotate()}
-            >
-              <Icon name="retry" />
-            </button>
-          )
+          <PanelBarButton
+            icon="retry"
+            label="Rotate device"
+            disabled={!inputConnected}
+            onClick={onRotate}
+          />
         )}
-
-        {hostCommands && (
-          <>
-            <div className="dev-rail-divider" />
-            <button
-              type="button"
-              className="dev-rail-btn"
-              aria-label={
-                settings.appearance === "dark"
-                  ? "Switch device to light mode"
-                  : "Switch device to dark mode"
-              }
-              data-tip={
-                settings.appearance === "dark"
-                  ? "Switch device to light mode"
-                  : "Switch device to dark mode"
-              }
-              disabled={inputDisabled}
-              onClick={onToggleAppearance}
-            >
-              <Icon name={settings.appearance === "dark" ? "theme-light" : "theme-dark"} />
-            </button>
-
-            <div className="dev-rail-anchor">
-              <button
-                type="button"
-                className="dev-rail-btn"
-                aria-label="Device text size"
-                data-tip="Device text size"
-                aria-pressed={menu === "rail-text-size"}
-                disabled={inputDisabled}
-                onClick={() => onMenu("rail-text-size")}
-              >
-                <Icon name="type" />
-              </button>
-              {menu === "rail-text-size" && (
-                <div className="dev-menu" data-anchor="left-of-rail">
-                  {TEXT_SIZES.map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      className="dev-menu-row"
-                      data-checked={settings.textSize === opt.value || undefined}
-                      onClick={() => onSetTextSize(opt.value)}
-                    >
-                      <span className="dev-menu-row-label">{opt.label}</span>
-                      {settings.textSize === opt.value && (
-                        <span className="dev-menu-row-check">
-                          <Icon name="check" />
-                        </span>
-                      )}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <button
-              type="button"
-              className="dev-rail-btn"
-              aria-label="Device tools"
-              data-tip="Device tools"
-              aria-pressed={toolsOpen}
-              onClick={onToggleTools}
-            >
-              <Icon name="adjust" />
-            </button>
-          </>
-        )}
-
-        {!isSimlock && (
-          <button
-            type="button"
-            className="dev-rail-btn"
-            aria-label="Save screenshot"
-            data-tip="Save screenshot"
-            disabled={!streaming}
-            onClick={onScreenshot}
-          >
-            <Icon name="camera" />
-          </button>
-        )}
-
-        <div className="dev-rail-anchor">
-          <button
-            type="button"
-            className="dev-rail-btn"
-            aria-label="More device actions"
-            data-tip="More device actions"
-            aria-pressed={menu === "rail-more"}
-            onClick={() => onMenu("rail-more")}
-          >
-            <Icon name="more-horizontal" />
-          </button>
-          {menu === "rail-more" && (
-            <div className="dev-menu" data-anchor="left-of-rail">
-              <button type="button" className="dev-menu-row" onClick={onSwitchDevice}>
-                <Icon name="phone" />
-                <span className="dev-menu-row-label">Switch device</span>
-              </button>
-              <button type="button" className="dev-menu-row" onClick={onSwitchDevice}>
-                <Icon name="close" />
-                <span className="dev-menu-row-label">Close device panel</span>
-              </button>
-              <div className="dev-menu-sep" />
-              <button
-                type="button"
-                className="dev-menu-row"
-                data-destructive="true"
-                onClick={onPowerOff}
-              >
-                <Icon name="power" />
-                <span className="dev-menu-row-label">
-                  {isSimlock ? "Return device to the pool" : "Power off device"}
-                </span>
-              </button>
-            </div>
-          )}
-        </div>
-
-        <div className="dev-rail-divider" />
-        <button
-          type="button"
-          className="dev-rail-btn"
-          aria-label={annotating ? "Stop annotating screen" : "Annotate screen"}
-          data-tip={annotating ? "Stop annotating screen" : "Annotate screen"}
+      </PanelBarGroup>
+      <PanelBarGroup>
+        <PanelBarButton
+          icon="adjust"
+          label="Device tools"
+          aria-pressed={toolsOpen}
+          onClick={onToggleTools}
+        />
+        <PanelBarButton
+          icon="camera"
+          label="Save screenshot"
+          disabled={!streaming}
+          onClick={onScreenshot}
+        />
+        <PanelBarButton icon="phone" label="Switch device" onClick={onSwitchDevice} />
+        <PanelBarButton icon="power" label="Power off device" onClick={onPowerOff} />
+      </PanelBarGroup>
+      <PanelBarSpacer />
+      <PanelBarGroup>
+        <PanelBarButton
+          icon="comment-text"
+          label={annotating ? "Stop annotating screen" : "Annotate screen"}
           aria-pressed={annotating}
           onClick={onToggleAnnotating}
-        >
-          <Icon name="comment-text" />
-        </button>
-
-        <div className="dev-rail-anchor">
-          <button
-            type="button"
-            className="dev-rail-btn"
-            aria-label={`Annotations queue (${annotations.length} waiting)`}
-            data-tip={`Annotations queue (${annotations.length} waiting)`}
-            aria-pressed={menu === "annotations-queue"}
-            onClick={() => onMenu("annotations-queue")}
+        />
+        <span className="dev-anchor">
+          <PanelBarButton
+            icon="checklist"
+            label={queue}
+            data-tip={queue}
+            aria-expanded={menu === "annotations-queue"}
+            onClick={() => onMenu?.("annotations-queue")}
           >
-            <Icon name="checklist" />
-          </button>
-          {annotations.length > 0 && (
-            <span className="dev-rail-badge">{annotations.length}</span>
-          )}
+            {annotations.length > 0 ? <span className="dev-rail-badge">{annotations.length}</span> : null}
+          </PanelBarButton>
           {menu === "annotations-queue" && (
             <div className="dev-ann-popover">
               <div className="dev-ann-popover-head">
@@ -3234,28 +2743,29 @@ function ControlsRail({
               ))}
             </div>
           )}
-        </div>
-
-        <div className="dev-rail-divider" />
-        <button
-          type="button"
-          className="dev-rail-btn"
-          aria-label="3D view"
-          data-tip="3D view"
-          disabled
-        >
-          <Icon name="package" />
-        </button>
-        <button
-          type="button"
-          className="dev-rail-btn"
-          aria-label="Flat view"
-          data-tip="Flat view"
-          aria-pressed="true"
-        >
-          <Icon name="phone" />
-        </button>
-      </div>
-    </div>
+        </span>
+      </PanelBarGroup>
+    </PanelBar>
   );
 }
+
+/** Goes from a Devices page back to the list. */
+function BackButton() {
+  return (
+    <PanelBarButton
+      icon="chevron-left"
+      label="Back to devices"
+      onClick={() => navigateDevicesState("list")}
+    >
+      Devices
+    </PanelBarButton>
+  );
+}
+
+const VM_STATUS = {
+  connected: "Connected",
+  connecting: "Connecting",
+  disconnected: "Disconnected",
+  "TCC required": "TCC required",
+} as const;
+type VmConnection = keyof typeof VM_STATUS;

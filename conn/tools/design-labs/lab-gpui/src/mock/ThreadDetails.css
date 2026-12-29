@@ -1,19 +1,18 @@
+/* A container in the corner of the thread's card, which is under the 44px header and `--shell-inset`, or
+   `--panel-gap` beside a panel, from the thread's right side. It floats over messages, so it has a shadow. */
 .thread-inspector {
   position: absolute;
   z-index: 4;
-  top: 56px;
-  right: 12px;
+  top: calc(44px + var(--control-inset));
+  right: calc(var(--shell-inset) + var(--control-inset));
   width: min(280px, calc(100% - 24px));
   max-height: calc(100% - 68px);
   overflow: auto;
   outline: none;
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  background: var(--raised);
   box-shadow: 0 8px 24px #0003;
 }
-.desktop[data-theme="light"] .thread-inspector {
-  background: var(--pop);
+.desktop[data-panel="true"] .thread-inspector {
+  right: calc(var(--panel-gap) + var(--control-inset));
 }
 .thread-inspector section {
   padding: 8px 8px 10px;
@@ -31,7 +30,7 @@
   gap: 10px;
   margin: 0;
   padding: 0 10px;
-  border-radius: 8px;
+  border-radius: var(--control-inner-corner);
   font:
     500 13px/20px -apple-system,
     BlinkMacSystemFont,
@@ -104,7 +103,7 @@
   width: 24px;
   height: 24px;
   padding: 0;
-  border-radius: 8px;
+  border-radius: var(--control-inner-corner);
 }
 .thread-inspector .inspector-icon-button .icon {
   width: 14px;
@@ -172,9 +171,9 @@
   right: -5px;
   width: 10px;
   height: 10px;
-  border: 2px solid var(--native-surfaceOverlay);
+  border: 2px solid var(--raised);
   border-radius: 50%;
-  background: color-mix(in srgb, var(--native-mutedForeground) 45%, var(--native-surfaceOverlay));
+  background: color-mix(in srgb, var(--native-mutedForeground) 45%, var(--raised));
 }
 .inspector-dot[data-state="running"] {
   background: oklch(0.623 0.214 259.815);
@@ -185,7 +184,8 @@
 .inspector-dot[data-state="failed"] {
   background: var(--native-error);
 }
-/* `pill_switch`: 34×20 track, 16px thumb, 2px inset; on is the primary 70% toward the foreground. */
+/* `pill_switch`: 34×20 track, 16px thumb, 2px inset; on is the primary 70% toward the foreground.
+   A toggle is fully round everywhere, also among controls with smaller corners. */
 .inspector-switch {
   display: flex;
   flex: none;
@@ -221,11 +221,6 @@
   background:
     linear-gradient(var(--ring), var(--ring)) border-box,
     var(--raised) border-box;
-}
-.desktop[data-theme="light"] .inspector-badge-host .status-badge {
-  background:
-    linear-gradient(var(--ring), var(--ring)) border-box,
-    var(--pop) border-box;
 }
 .inspector-row:hover .inspector-badge-host .status-badge {
   --ring: var(--hover);

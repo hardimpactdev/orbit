@@ -53,7 +53,9 @@ function Trend({ metric, expanded = false }: { metric: Metric; expanded?: boolea
   const values = points.map((point) => point.value);
   const low = Math.min(...values),
     high = Math.max(...values);
-  const x = (i: number) => 1 + (98 * i) / Math.max(1, points.length - 1);
+  // The small one fills its box; the opened one leaves room for half of the line that shows a point.
+  const inset = expanded ? 1 : 0;
+  const x = (i: number) => inset + ((100 - 2 * inset) * i) / Math.max(1, points.length - 1);
   const y = (v: number) => (high === low ? 50 : 92 - (84 * (v - low)) / (high - low));
   const line = points.map((p, i) => x(i) + "," + y(p.value)).join(" ");
   const inspected = hover === null ? null : points[hover];
@@ -105,7 +107,7 @@ function Trend({ metric, expanded = false }: { metric: Metric; expanded?: boolea
               vectorEffect="non-scaling-stroke"
             />
           ))}
-        <polygon points={`1,100 ${line} 99,100`} fill={`url(#${gradient})`} />
+        <polygon points={`${inset},100 ${line} ${100 - inset},100`} fill={`url(#${gradient})`} />
         <polyline
           points={line}
           fill="none"
@@ -164,7 +166,7 @@ export function TaskInsights({ period, hidden }: { period: Period; hidden: reado
           className="board-insights-grid"
           style={
             {
-              gridTemplateColumns: `repeat(${columns}, minmax(130px,1fr))`,
+              gridTemplateColumns: `repeat(${columns}, minmax(132px,1fr))`,
               // A lone row stretches to 210px, so its sparklines take 42px more.
               "--spark-height": cards.length <= 2 ? "70px" : "53.75px",
             } as CSSProperties
@@ -175,6 +177,7 @@ export function TaskInsights({ period, hidden }: { period: Period; hidden: reado
               key={card.id}
               type="button"
               data-column-divider={i % columns !== 0 || undefined}
+              data-column-end={i % columns === columns - 1 || i === cards.length - 1 || undefined}
               data-row-divider={i >= columns || undefined}
               data-tip={[periods[period], ...card.providers].join(" · ")}
               aria-label={card.label + ", " + card.value + " · " + periods[period]}

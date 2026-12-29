@@ -6,6 +6,7 @@ import { TextArea } from "./Field";
 import { Menu, type MenuEntry } from "./Menu";
 import { MissionControlBreadcrumb } from "./MissionControlBreadcrumb";
 import { Nothing } from "./MissionControlRows";
+import { PanelBar } from "./PanelBar";
 import { StateIcon } from "./StateIcon";
 import "./MissionControlPage.css";
 
@@ -25,6 +26,7 @@ export function DetailPage({
   ...place
 }: Place & {
   title: ReactNode;
+  /** A bar's parts: the main action, then the groups of icon buttons. */
   actions?: ReactNode;
   notices?: ReactNode;
   properties?: ReactNode;
@@ -37,7 +39,11 @@ export function DetailPage({
       <div className="mc-detail-head">
         <div className="mc-detail-title">
           {title}
-          {actions && <div className="mc-detail-actions">{actions}</div>}
+          {actions && (
+            <PanelBar label={`${place.current} actions`} className="mc-title-bar">
+              {actions}
+            </PanelBar>
+          )}
         </div>
         {notices}
       </div>

@@ -1,7 +1,6 @@
 import {
   lazy,
   Suspense,
-  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -11,12 +10,10 @@ import { Icon, Tool } from "./Icon";
 import { LabActiveContext, useLabChoice, writeChoice } from "./labState";
 import { EmptyState } from "./EmptyState";
 import { panels, type Panel } from "./fixtures";
-import { useHasProject } from "./LabProjectContext";
 import { ZedFileIcon } from "./ZedIcon";
 import "./PanelTabs.css";
 import { prProjectMark } from "./pullRequestBadge";
-import { IconButton } from "./Button";
-import { SearchField } from "./Field";
+import { PanelBar, PanelBarDivider, PanelBarFilter, PanelBarGroup, PanelBarSearch } from "./PanelBar";
 import { Menu } from "./Menu";
 import { ConnectionStatus } from "./MissionControlConnection";
 import { ordinal } from "./pullRequestFixture";
@@ -36,6 +33,7 @@ import {
 import { taskInstance, useInstanceState } from "./TaskInstance";
 import { ErrorCallout } from "./ErrorCallout";
 import { FilesPanel, type FileLocation, type FileSelection } from "./FilesPanel";
+import { ORBIT_DOCUMENT } from "./filesFixture";
 import { MissionControlPanel, type MissionControlRoute } from "./MissionControlPanel";
 import { PullRequestsPanel } from "./PullRequestsPanel";
 import { PullRequestDetailPanel } from "./PullRequestDetailPanel";
@@ -50,7 +48,19 @@ const DatabasePanel = lazy(async () => ({
 const DevicesPanel = lazy(async () => ({
   default: (await import("./DevicesPanel")).DevicesPanel,
 }));
+const BrowserPanel = lazy(async () => ({
+  default: (await import("./BrowserPanel")).BrowserPanel,
+}));
+const DiffPanel = lazy(async () => ({
+  default: (await import("./DiffPanel")).DiffPanel,
+}));
+const TerminalPanel = lazy(async () => ({
+  default: (await import("./TerminalPanel")).TerminalPanel,
+}));
 const workspacePanels = {
+  Browser: BrowserPanel,
+  Terminal: TerminalPanel,
+  Diff: DiffPanel,
   Devices: DevicesPanel,
   Database: DatabasePanel,
   MCP: McpPanel,
@@ -59,7 +69,10 @@ const workspacePanels = {
 
 const panelIcons: Record<Panel, string> = {
   Tasks: "checklist",
+  Browser: "globe",
+  Terminal: "terminal-window",
   Files: "files",
+  Diff: "file-diff",
   "Pull requests": "pull-request",
   Devices: "phone",
   Database: "database",
@@ -70,7 +83,6 @@ const panelIcons: Record<Panel, string> = {
 
 type Surface = Panel | `file:${string}`;
 const isFile = (tab: Surface): tab is `file:${string}` => tab.startsWith("file:");
-const needsProject = (panel: Panel) => panel === "Files" || panel === "MCP" || panel === "API";
 
 export function SidePanel({
   panel,
@@ -78,6 +90,7 @@ export function SidePanel({
   onMaximize,
   item,
   section,
+  sub,
   file,
   reveal,
   onAddSelection,
@@ -96,6 +109,7 @@ export function SidePanel({
   onMaximize: () => void;
   item: string;
   section: string;
+  sub: string;
   file: string;
   reveal: FileLocation | undefined;
   onFile: (location: FileLocation | null) => void;
@@ -110,33 +124,23 @@ export function SidePanel({
   onPanel: (panel: Panel) => void;
   onClose: () => void;
 }) {
-  const hasProject = useHasProject();
-  // Files, MCP and API belong to a project; a thread without one never offers them.
-  const available = panels.filter((p) => hasProject || !needsProject(p));
-  const blocked = !available.includes(panel);
-  const shown = blocked ? available[0]! : panel;
-  // Moves the URL off a panel this thread cannot show
-  useEffect(() => {
-    if (blocked) onPanel(available[0]!);
-  }, [blocked]);
   // A file opens as its own tab (`PanelSurface::File`) next to the Files tree tab.
-  const activeFile = shown === "Files" && reveal ? reveal.path : null;
-  const active: Surface = activeFile ? `file:${activeFile}` : shown;
-  const [openTabs, setOpenTabs] = useState<Surface[]>(() => (activeFile ? ["Files", active] : [shown]));
-  const missing = [shown, active].filter((tab, i, all) => all.indexOf(tab) === i && !openTabs.includes(tab));
+  const activeFile = panel === "Files" && reveal ? reveal.path : null;
+  const active: Surface = activeFile ? `file:${activeFile}` : panel;
+  const [openTabs, setOpenTabs] = useState<Surface[]>(() => (activeFile ? ["Files", active] : [panel]));
+  const missing = [panel, active].filter((tab, i, all) => all.indexOf(tab) === i && !openTabs.includes(tab));
   if (missing.length) setOpenTabs([...openTabs, ...missing]);
-  const tabs = openTabs.filter((tab) => (isFile(tab) ? hasProject : available.includes(tab)));
   const [menu, setMenu] = useState(false);
   function select(tab: Surface) {
     if (tab === active) return;
-    if (isFile(tab)) onFile({ path: tab.slice(5), start: 1, end: 1 });
+    if (isFile(tab)) onFile({ path: tab.slice(5), start: 0, end: 0 });
     else onPanel(tab);
   }
   function close(tab: Surface) {
     const remaining = openTabs.filter((t) => t !== tab);
     setOpenTabs(remaining);
     if (tab !== active) return;
-    const next = remaining.filter((t) => tabs.includes(t)).at(-1);
+    const next = remaining.at(-1);
     if (next) select(next);
     else onClose();
   }
@@ -145,9 +149,12 @@ export function SidePanel({
       {seam}
       <header>
         <div className="panel-tabs" role="tablist" aria-label="Right panel tabs">
-          {tabs.map((tab) => {
-            const label = isFile(tab) ? tab.slice(5).split("/").at(-1)! : tab;
-            const file = isFile(tab) ? tab.slice(5) : undefined;
+          {openTabs.map((tab) => {
+            const path = isFile(tab) ? tab.slice(5) : undefined;
+            // An Orbit document goes by its project and number, with the panel's own icon.
+            const document = path?.startsWith(ORBIT_DOCUMENT) ? path.slice(ORBIT_DOCUMENT.length) : undefined;
+            const file = document ? undefined : path;
+            const label = document ?? file?.split("/").at(-1) ?? tab;
             return (
               <div
                 key={tab}
@@ -178,7 +185,7 @@ export function SidePanel({
                   }}
                 >
                   <span className="panel-tab-glyph">
-                    {file ? <ZedFileIcon path={file} /> : <Icon name={panelIcons[tab as Panel]} />}
+                    {file ? <ZedFileIcon path={file} /> : <Icon name={panelIcons[document ? "Files" : (tab as Panel)]} />}
                   </span>
                   <span className="panel-tab-x">
                     <Icon name="close" />
@@ -199,11 +206,11 @@ export function SidePanel({
         <Tool icon="sidebar-right" label="Close panel" onClick={onClose} />
         {menu && (
           <div className="menu">
-            {available.map((p) => (
+            {panels.map((p) => (
               <button
                 key={p}
                 onClick={() => {
-                  if (p !== shown || activeFile) onPanel(p);
+                  if (p !== panel || activeFile) onPanel(p);
                   setMenu(false);
                 }}
               >
@@ -215,7 +222,7 @@ export function SidePanel({
         )}
       </header>
       <div className="panel-body">
-        {shown === "Tasks" &&
+        {panel === "Tasks" &&
           (item ? (
             <TaskDetailPanel
               key={item}
@@ -228,7 +235,7 @@ export function SidePanel({
           ) : (
             <TaskBoard onTask={onTask} onPr={onPr} />
           ))}
-        {shown === "Pull requests" &&
+        {panel === "Pull requests" &&
           (item ? (
             <PullRequestDetailPanel
               key={item}
@@ -242,8 +249,9 @@ export function SidePanel({
           ) : (
             <PullRequestsPanel onOpen={onPr} view={section} onView={onSection} />
           ))}
-        {shown === "Mission Control" && (
+        {panel === "Mission Control" && (
           <MissionControlPanel
+            sub={sub}
             view={view}
             item={item}
             section={section}
@@ -252,16 +260,15 @@ export function SidePanel({
             board={(open) => <TaskBoard {...open} />}
           />
         )}
-        {shown === "Files" && (
+        {panel === "Files" && (
           <FilesPanel file={activeFile} reveal={reveal} onOpen={onFile} onAddSelection={onAddSelection} />
         )}
-        {tabs.map((tab) => {
-          if (tab !== "Devices" && tab !== "Database" && tab !== "MCP" && tab !== "API")
-            return null;
-          const Workspace = workspacePanels[tab];
+        {openTabs.map((tab) => {
+          if (!(tab in workspacePanels)) return null;
+          const Workspace = workspacePanels[tab as keyof typeof workspacePanels];
           return (
-            <div key={tab} hidden={tab !== shown} className="panel-workspace">
-              <LabActiveContext value={tab === shown}>
+            <div key={tab} hidden={tab !== panel} className="panel-workspace">
+              <LabActiveContext value={tab === panel}>
                 <Suspense fallback={null}>
                   <Workspace />
                 </Suspense>
@@ -496,56 +503,99 @@ function TaskBoard({
       [key]: hidden.includes(id) ? hidden.filter((v) => v !== id) : [...hidden, id],
     });
   }
+  const lanes = boardLanes.filter((lane) => !preferences.lanes.includes(lane));
+  const insights = metricOptions.length - preferences.metrics.length;
   return (
     <div className="task-board" ref={boardRef}>
       <ErrorCallout root={boardRef} />
-      <header>
-        <SearchField label="Search tasks" value={filter} onChange={setFilter} />
-        <ConnectionStatus />
-        <Menu
-          label="Board settings"
-          entries={[
-            { heading: "Lanes" },
-            ...boardLanes.map((lane) => {
-              const shown = !preferences.lanes.includes(lane);
-              return {
-                label: lane,
-                checked: shown,
+      <h2 className="board-sr">Tasks</h2>
+      <PanelBar line label="Tasks toolbar" className="board-bar">
+        <PanelBarSearch clearable label="Search tasks" value={filter} onChange={setFilter} />
+        <span className="board-filters">
+          <ConnectionStatus />
+          <PanelBarGroup>
+            <Menu
+              label="Lanes"
+              entries={boardLanes.map((lane) => {
+                const shown = !preferences.lanes.includes(lane);
+                return {
+                  label: lane,
+                  checked: shown,
+                  keepOpen: true,
+                  // One lane always stays.
+                  disabled: shown && lanes.length === 1,
+                  run: () => toggle("lanes", lane),
+                };
+              })}
+            >
+              {(opener) => (
+                <PanelBarFilter
+                  icon="diff-split"
+                  name="Lanes"
+                  label={`Lanes, ${lanes.length} of ${boardLanes.length}`}
+                  count={lanes.length}
+                  used={lanes.length < boardLanes.length}
+                  {...opener}
+                >
+                  <span>Lanes</span>
+                </PanelBarFilter>
+              )}
+            </Menu>
+            <PanelBarDivider />
+            <Menu
+              label="Insights"
+              entries={metricOptions.map(({ id, label }) => ({
+                label,
+                checked: !preferences.metrics.includes(id),
                 keepOpen: true,
-                // One lane always stays.
-                disabled: shown && preferences.lanes.length === boardLanes.length - 1,
-                run: () => toggle("lanes", lane),
-              };
-            }),
-            "separator",
-            { heading: "Insights" },
-            ...metricOptions.map(({ id, label }) => ({
-              label,
-              checked: !preferences.metrics.includes(id),
-              keepOpen: true,
-              run: () => toggle("metrics", id),
-            })),
-            "separator",
-            { heading: "Insights period" },
-            ...Object.entries(periods).map(([key, label]) => ({
-              label,
-              checked: preferences.period === key,
-              keepOpen: true,
-              run: () => update({ ...preferences, period: key as Period }),
-            })),
-          ]}
-        >
-          {(opener) => <IconButton icon="filter" label="Board settings" {...opener} />}
-        </Menu>
-      </header>
+                run: () => toggle("metrics", id),
+              }))}
+            >
+              {(opener) => (
+                <PanelBarFilter
+                  icon="chart"
+                  name="Insights"
+                  label={`Insights, ${insights} of ${metricOptions.length}`}
+                  count={insights}
+                  {...opener}
+                >
+                  <span>Insights</span>
+                </PanelBarFilter>
+              )}
+            </Menu>
+            <PanelBarDivider />
+            <Menu
+              label="Insights period"
+              entries={Object.entries(periods).map(([key, label]) => ({
+                label,
+                checked: preferences.period === key,
+                run: () => update({ ...preferences, period: key as Period }),
+              }))}
+            >
+              {(opener) => (
+                <PanelBarFilter
+                  icon="clock"
+                  name="Insights period"
+                  label={`Insights period, ${periods[preferences.period]}`}
+                  {...opener}
+                >
+                  <span>{periods[preferences.period]}</span>
+                  <span className="board-period">{preferences.period}</span>
+                </PanelBarFilter>
+              )}
+            </Menu>
+          </PanelBarGroup>
+        </span>
+      </PanelBar>
       {data !== "tasks" ? (
-        <TaskNotice data={data} />
+        <div className="board-notice">
+          <TaskNotice data={data} />
+        </div>
       ) : (
       <div className="board-scroll">
         <TaskInsights period={preferences.period} hidden={preferences.metrics} />
         <div className="board-lanes">
-          {boardLanes
-            .filter((lane) => !preferences.lanes.includes(lane))
+          {lanes
             .map((lane) => {
               const items = BOARD_TASKS.filter((t) => t.lane === lane && matchesTask(t, filter));
               return (
@@ -617,7 +667,7 @@ function TaskBoard({
                                 </span>
                               </span>
                             </small>
-                            {t.title}
+                            <span className="board-card-title">{t.title}</span>
                           </button>
                           <CardMeta task={t} id={`board-card-meta-${t.id}`} onPr={onPr} />
                         </div>

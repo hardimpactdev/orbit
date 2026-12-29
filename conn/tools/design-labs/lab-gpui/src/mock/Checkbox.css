@@ -1,0 +1,52 @@
+/* An empty box with a line around it, or a filled one with a 12px check, as in Conn. `[type]` is there for
+   the panels that take the line and fill off all their inputs. */
+.lab-checkbox {
+  position: relative;
+  display: inline-block;
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+.lab-checkbox > input[type="checkbox"] {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  border: 1px solid var(--muted);
+  border-radius: 5px;
+  appearance: none;
+  cursor: pointer;
+}
+.lab-checkbox > input[type="checkbox"]:hover {
+  border-color: var(--ink);
+  background: var(--hover);
+}
+.lab-checkbox > input[type="checkbox"]:checked {
+  border-color: transparent;
+  background: var(--ink) border-box;
+}
+.lab-checkbox > input[type="checkbox"]:checked:hover {
+  background: color-mix(in oklab, var(--ink) 85%, var(--side)) border-box;
+}
+.lab-checkbox > input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--native-focus);
+  outline-offset: 1px;
+}
+.lab-checkbox > input[type="checkbox"]:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+/* A panel sizes its own icons; this one belongs to the box. */
+.lab-checkbox.lab-checkbox > .icon.icon {
+  position: absolute;
+  inset: 1px;
+  display: block;
+  width: 12px;
+  height: 12px;
+  color: var(--side);
+  pointer-events: none;
+}
+.lab-checkbox > input[type="checkbox"]:not(:checked) + .icon {
+  visibility: hidden;
+}

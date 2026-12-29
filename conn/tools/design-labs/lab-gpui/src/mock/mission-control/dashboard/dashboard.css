@@ -1,0 +1,85 @@
+/* The Dashboard page's own rules, each under a class of its own (`.mcx-dashboard-…`). */
+
+/* One screen from 720px of page width: the panes share the height that is left under the nodes, and each
+   scrolls its own rows. Narrower, they stand under each other, about nine rows high at most. */
+.mcx-dashboard {
+  display: grid;
+  gap: 12px;
+  padding: 0 var(--control-inset);
+}
+.mcx-dashboard .mcx-group {
+  min-height: 0;
+}
+.mcx-dashboard .mcx-card {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 306px;
+  padding: 0;
+}
+.mcx-dashboard-pane {
+  --more: 0px;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden auto;
+  padding: 5px;
+  scrollbar-width: none;
+  scroll-padding-block: 28px 24px;
+  mask-image: linear-gradient(to bottom, #000 calc(100% - var(--more)), transparent);
+}
+.mcx-dashboard-pane[data-more] {
+  --more: 24px;
+}
+@container mc-page (min-width: 720px) {
+  .mcx-dashboard {
+    flex: 1 1 0;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-template-rows: auto repeat(3, minmax(168px, 1fr));
+    min-height: 720px;
+  }
+  .mcx-dashboard[data-quiet] {
+    grid-template-rows: auto repeat(2, minmax(168px, 1fr)) auto;
+  }
+  /* A fleet with nothing in it has no rows to make room for. */
+  .mcx-dashboard[data-empty] {
+    flex: none;
+    grid-template-rows: none;
+    min-height: 0;
+  }
+  .mcx-dashboard > * {
+    grid-column: span 3;
+  }
+  .mcx-dashboard > :nth-child(1) {
+    grid-column: span 4;
+  }
+  .mcx-dashboard > :nth-child(2) {
+    grid-column: span 2;
+  }
+  .mcx-dashboard > :nth-child(7) {
+    grid-column: 1 / -1;
+  }
+  .mcx-dashboard .mcx-card {
+    max-height: none;
+  }
+}
+
+/* Columns take their share of a pane, so what is long shortens and nothing scrolls sideways. The headers stay. */
+.mcx :is(.mcx-dashboard, .mcx-dashboard-issues) .mcx-table table {
+  table-layout: fixed;
+}
+.mcx .mcx-dashboard-pane .mcx-table th {
+  position: sticky;
+  z-index: 1;
+  top: -5px;
+  background: light-dark(var(--native-surface, #fff), color-mix(in oklab, var(--side) 96%, var(--ink)));
+}
+
+/* A meter gives way in a narrow pane, its reading does not. */
+.mcx-dashboard .mcx-meter {
+  display: flex;
+}
+.mcx-dashboard .mcx-meter > i {
+  flex: 0 1 48px;
+  min-width: 0;
+}

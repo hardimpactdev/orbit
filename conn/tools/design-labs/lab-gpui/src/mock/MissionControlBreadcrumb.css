@@ -17,7 +17,7 @@
   margin: 0 -4px;
   padding: 4px;
   overflow: hidden;
-  border-radius: 8px;
+  border-radius: var(--control-corner);
   color: inherit;
   text-decoration: none;
   text-overflow: ellipsis;
@@ -39,16 +39,17 @@
   font-weight: 500;
   text-overflow: ellipsis;
 }
-/* The bar has the page's own inset (`--page-pad`), so the first word lines up with the title and what
-   stands at its end with the title's actions. Below 720px the section bar has the breadcrumbs instead. */
+/* As high as a panel's bar, its first word 12px from the edge as that of a tab, what stands at its end as far
+   as a container. Below 720px the section bar has the breadcrumbs instead. */
 .mc-crumbs {
   display: flex;
   flex: none;
   align-items: center;
   gap: 8px;
-  min-height: 49px;
-  padding: 8px var(--page-pad);
-  border-bottom: 1px solid var(--line);
+  box-sizing: border-box;
+  height: var(--page-bar-height);
+  padding: var(--control-inset) var(--control-inset) var(--control-inset) calc(var(--control-inset) + 8px);
+  border-bottom: 1px solid var(--list-line);
 }
 @container mc (max-width: 719.98px) {
   .mc-crumbs {
