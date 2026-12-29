@@ -52,7 +52,7 @@ use crate::locks::{Claim, Key, ResourceKind};
 use crate::operations::{
     self, JobError, JobResult, OrderReceiptOutcome, call, cancel, db_err, require_online,
 };
-use crate::presence::ConnId;
+use crate::presence::Connection;
 
 /// The node holds a snapshot this Hub never sent it, or rules it has no record of.
 pub const REVISION_CONFLICT: &str = "firewall.revision_conflict";
@@ -62,9 +62,9 @@ pub const REVISION_MISMATCH: &str = "firewall.revision_mismatch";
 pub const UNSUPPORTED: &str = "firewall.snapshot_unsupported";
 
 /// The last delivery the Hub tried per node: over which connection of its agent, and which revision. A report makes the
-/// Hub try each pair once. Orders go over NATS, also to a node that is on the message bus, so its connection there is the
-/// one that counts: each new one is another try. A node that stays connected and did not take a revision is tried again
-/// after a growing wait ([`outstanding`]): the revision can be the one that takes access away.
+/// Hub try each pair once. The connection is the one that reaches the node, over which a new order goes: each new one is
+/// another try. A node that stays connected and did not take a revision is tried again after a growing wait
+/// ([`outstanding`]): the revision can be the one that takes access away.
 #[derive(Clone)]
 pub struct Attempts {
     tried: Arc<Mutex<HashMap<String, Attempt>>>,
@@ -76,7 +76,7 @@ pub struct Attempts {
 
 #[derive(Clone)]
 struct Attempt {
-    connection: Option<ConnId>,
+    connection: Option<Connection>,
     revision: u64,
     at: Instant,
     /// How often this revision went out over this connection.
@@ -106,7 +106,7 @@ impl Default for Attempts {
 
 impl Attempts {
     fn made(&self, state: &AppState, node: &str, revision: u64) -> bool {
-        let connection = state.presence.nats_connection(node);
+        let connection = state.presence.connection(node);
         self.last(node)
             .is_some_and(|last| (last.connection, last.revision) == (connection, revision))
     }
@@ -123,7 +123,7 @@ impl Attempts {
             0
         };
         let attempt = Attempt {
-            connection: state.presence.nats_connection(node),
+            connection: state.presence.connection(node),
             revision,
             at: Instant::now(),
             tries: tries.saturating_add(1),

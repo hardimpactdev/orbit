@@ -5,6 +5,9 @@ use super::reconcile::{auto_merge_project, owner, standalone, tick};
 use super::webhook::{accepted, admission_refusal, operations};
 use super::*;
 
+#[path = "eviction.rs"]
+mod eviction;
+
 const REFUSED: &str = "tasks.pr_merge.direct_merge_refused";
 
 fn enqueues(github: &MockGitHub) -> Vec<u64> {
@@ -1578,7 +1581,9 @@ impl<'a> Orbit<'a> {
                 (None, 70)
             }
             Entry::Dependency => {
-                let tasks = group(&s, github, None).await.map(|(task, _)| task);
+                let tasks = group(&s, github, Some(super::webhook::SECRET))
+                    .await
+                    .map(|(task, _)| task);
                 register(app, &tasks).await.unwrap();
                 (Some(tasks[0]), 61)
             }
@@ -1639,6 +1644,11 @@ impl<'a> Orbit<'a> {
             }
             Entry::Sweep | Entry::Trusted | Entry::App => tick().await,
         }
+        self.settle().await;
+    }
+
+    /// Waits until every admission that started ended.
+    async fn settle(&self) {
         let host = self.app.resolve::<dyn Host>().await;
         for kind in ["tasks.pr_merge", "tasks.dependency_merge"] {
             for op in operations(kind).await {
@@ -2229,6 +2239,16 @@ async fn other_repositories_keep_their_answers_to_unread_and_hidden_rules() {
 /// Everything `work` logs.
 async fn logged(work: impl Future<Output = ()>) -> String {
     use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    // With a single subscriber alive, a line first written by another test's thread counts as one nobody wants, for good.
+    // A second one that stays makes `tracing` ask them all.
+    static ANOTHER: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::filter::LevelFilter::INFO)
+            .into()
+    });
+    std::sync::LazyLock::force(&ANOTHER);
 
     #[derive(Clone, Default)]
     struct Sink(Arc<Mutex<Vec<u8>>>);
@@ -2253,6 +2273,19 @@ async fn logged(work: impl Future<Output = ()>) -> String {
     work.with_subscriber(subscriber).await;
     let logs = sink.0.lock().unwrap().clone();
     String::from_utf8(logs).unwrap()
+}
+
+#[tokio::test]
+async fn a_line_another_thread_writes_first_is_still_logged() {
+    fn write() {
+        tracing::warn!("written elsewhere first");
+    }
+    let logs = logged(async {
+        std::thread::spawn(write).join().unwrap();
+        write();
+    })
+    .await;
+    assert_eq!(logs.matches("written elsewhere first").count(), 1, "{logs}");
 }
 
 /// The cause of the problem `task:show` gives the task, or null.
@@ -2393,13 +2426,20 @@ async fn orbit_manual_admission_shows_and_ends_an_unread_policy() {
         let orbit = Orbit::new(&app, &github, Entry::Manual).await;
         let task = orbit.task.unwrap();
         rules_unavailable(&mut github.lock().unwrap());
-        github.lock().unwrap().queued = vec![61];
+        {
+            let mut github = github.lock().unwrap();
+            github.queued.push(61);
+            github.queue_event(61, json!({"__typename": "AddedToMergeQueueEvent"}));
+        }
         orbit.admit().await;
         assert_eq!(orbit.reason().await.unwrap(), UNREAD);
         tick().await;
         assert_eq!(cause(&orbit.s, task).await, Value::Null);
 
-        github.lock().unwrap().queued.clear();
+        github
+            .lock()
+            .unwrap()
+            .evict(61, Some("QUEUE_CLEARED"), None);
         orbit.admit().await;
         assert_eq!(cause(&orbit.s, task).await, UNREAD_CAUSE);
         assert_eq!(admission_refusal(&orbit.s, task).await, UNREAD);

@@ -565,11 +565,14 @@ async fn before_cutover<'a>(
                 import["conn"] =
                     super::instances::conn_publication(&i, &plan.destination, port).await?;
             }
-            // The destination serves the Instance's PHP and Bun minors before its container starts there.
-            let selection = super::instances::runtime_selection(&i).await?;
-            crate::operations::ensure_runtimes_for(state, &plan.destination, Some(&selection))
-                .await?;
-            record_step(STEP_IMPORT_STARTED, &json!({})).await?;
+            // The destination serves the Instance's PHP and Bun minors before its container starts there. An import that began
+            // before the Hub restarted found them, and gets a cancellation before anything else is sent.
+            if load_step(STEP_IMPORT_STARTED).await?.is_none() {
+                let selection = super::instances::runtime_selection(&i).await?;
+                crate::operations::ensure_runtimes_for(state, &plan.destination, Some(&selection))
+                    .await?;
+                record_step(STEP_IMPORT_STARTED, &json!({})).await?;
+            }
             let out = send_step(
                 state,
                 &plan.destination,

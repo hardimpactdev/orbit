@@ -453,6 +453,7 @@ pub async fn copy_export(
     #[cfg(any(test, feature = "test-fixtures"))]
     if let Some(agent) = state.bus.agent() {
         agent.object_moved(format!("{source} -> {target} (kept): {name}"));
+        agent.copied().await;
         return Ok(());
     }
     let target_store = bucket(&state.nats, target.clone()).await?;

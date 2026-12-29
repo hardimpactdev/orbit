@@ -478,10 +478,10 @@ mod tests {
         )
     }
 
-    /// [`schema`] without what later migrations added on top of the identities. A Hub that gives way leaves those tables
-    /// and columns, and the previous one, which never names them, ignores them.
-    fn schema_given_back(database: &Path) -> Vec<String> {
-        const ADDED: [&str; 11] = [
+    /// [`schema`] after a switch back, without what the upgrade only added on top of the identities: the previous Hub ignores
+    /// the transports of the orders and what strict access needs, and the next upgrade still finds them.
+    fn returned(database: &Path) -> Vec<String> {
+        const ACCESS: [&str; 11] = [
             "firewall_held_paths.",
             "index firewall_held_paths_operation ",
             "index firewall_held_paths_unfinished ",
@@ -494,12 +494,16 @@ mod tests {
             "nodes.firewall_exposures ",
             "nodes.firewall_sources ",
         ];
-        let mut schema = schema(database);
-        for added in ADDED {
-            assert!(schema.iter().any(|line| line.starts_with(added)), "{added}");
+        let (transports, known): (Vec<_>, Vec<_>) =
+            schema(database).into_iter().partition(|line| {
+                line.contains("order_transports") || line.starts_with("operations.orders_pinned ")
+            });
+        assert_eq!(transports.len(), 10, "{transports:?}");
+        for added in ACCESS {
+            assert!(known.iter().any(|line| line.starts_with(added)), "{added}");
         }
-        schema.retain(|line| !ADDED.iter().any(|added| line.starts_with(added)));
-        schema
+        let access = |line: &String| ACCESS.iter().any(|added| line.starts_with(added));
+        known.into_iter().filter(|line| !access(line)).collect()
     }
 
     /// A database as the previous Hub left it when its updater started this one for `operation`, with a finished rollout
@@ -676,7 +680,7 @@ mod tests {
                                 .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))
                         },
                         async |plan| {
-                            assert_eq!(schema_given_back(database), former, "the database first");
+                            assert_eq!(returned(database), former, "the database first");
                             Ok(put_back(plan))
                         },
                     )
@@ -763,7 +767,7 @@ mod tests {
                             return Ok(());
                         }
                     }
-                    assert_eq!(schema_given_back(database), former);
+                    assert_eq!(returned(database), former);
                     assert_eq!(previous_reads(database), reads);
                     Ok::<_, laravel::Error>(())
                 })

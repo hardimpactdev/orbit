@@ -72,6 +72,75 @@ pub fn request<C: Call>(
     )
 }
 
+/// One call as it travels on the message bus, which only the Hub may call a node on. It is not sealed: QUIC encrypts it on
+/// the wire, and the bus keeps nothing. Its params are wiped when it is dropped, and never shown.
+#[derive(Serialize, Deserialize)]
+pub struct Request {
+    pub kind: String,
+    pub params: serde_json::Value,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        crate::seal::zeroize_value(&mut self.params);
+    }
+}
+
+impl Request {
+    /// The request for `call`.
+    ///
+    /// # Errors
+    /// The call is no JSON.
+    pub fn new<C: Call>(call: &C) -> serde_json::Result<Self> {
+        Ok(Self {
+            kind: C::KIND.to_owned(),
+            params: serde_json::to_value(call)?,
+        })
+    }
+
+    /// Its bytes, wiped when they are dropped.
+    ///
+    /// # Errors
+    /// The call is no JSON.
+    pub fn encode(&self) -> serde_json::Result<zeroize::Zeroizing<Vec<u8>>> {
+        serde_json::to_vec(self).map(zeroize::Zeroizing::new)
+    }
+}
+
+/// Asks what became of an order the node got over the message bus earlier. It starts nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderOutcome {
+    pub id: String,
+    /// How long to wait for an order that still runs. Zero answers at once.
+    pub wait_seconds: u64,
+}
+
+impl Call for OrderOutcome {
+    const KIND: &'static str = "order.outcome";
+    type Reply = OrderOutcomeReply;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderOutcomeReply {
+    /// It ended, and this is its result.
+    Ended(crate::ActionResult),
+    /// It runs now.
+    Running,
+    /// It began, and the agent stopped before it ended. The order must come again to settle it.
+    Interrupted,
+    /// The node never began it.
+    Unknown,
+}
+
 pub const CANCELLED: &str = "operation.cancelled";
 
 /// Reads the root lockfiles in an Instance's workspace (the live release for production).
@@ -86,7 +155,7 @@ impl Call for DependencyScan {
     type Reply = crate::dependencies::Inventory;
 }
 
-/// Signals cancellation for one exact JetStream order.
+/// Signals cancellation for one exact order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CancelOrder {
     pub id: String,

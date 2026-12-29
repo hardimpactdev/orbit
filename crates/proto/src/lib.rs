@@ -15,7 +15,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod action_codes;
 mod action_error;
+pub use action_codes::{ACTION_CODES, ACTION_STEPS, is_action_code, is_action_step};
 pub use action_error::{ACTION_FAILED, ActionError};
 pub mod ingress;
 
@@ -1322,6 +1324,10 @@ pub struct Receipt {
     pub order: String,
     pub result: ActionResult,
 }
+
+/// The refusal of an order on the message bus that a node cannot take, or cannot tell the result of, right now. The Hub sends
+/// the same order again.
+pub const ORDER_UNAVAILABLE: &str = "order.unavailable";
 
 /// One phase of a running whole action: `running` when it starts, then `done`, `skipped` (its result was already there)
 /// or `failed`, with its seconds. Values never hold secrets.

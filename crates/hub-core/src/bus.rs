@@ -1,4 +1,5 @@
-//! The Hub on NATS JetStream (Orbit's ADR 0271, without signed orders or the receipt plan).
+//! The Hub on NATS JetStream (Orbit's ADR 0271, without signed orders or the receipt plan). The orders of a node on the message
+//! bus go there instead ([`crate::bus_orders`]).
 //! An action is one order on the node's subject of the orders stream; the agent answers with one
 //! receipt on the receipts stream. Both streams keep a message until it is acknowledged, so an
 //! order waits for a node that is down and a receipt waits for a Hub that restarts.
@@ -683,7 +684,7 @@ async fn settle_receipt(message: &impl Acknowledge, verdict: Verdict, order: &st
 
 /// Adds 0..25% jitter on top of `base` so concurrent callers retrying during an agent swap do not
 /// stampede the agent at the exact same millisecond.
-fn jittered_backoff(base: Duration) -> Duration {
+pub(crate) fn jittered_backoff(base: Duration) -> Duration {
     let max_jitter_ms = (base.as_millis() / 4) as u64;
     if max_jitter_ms == 0 {
         return base;
@@ -834,6 +835,8 @@ pub mod fake {
         receipt_held: Notify,
         /// Each object the Hub moved between buckets, as `<from> -> <to>: <name>` ([`crate::objects`]).
         objects: Mutex<Vec<String>>,
+        /// Whether a copy of an export takes until this is false again ([`Agent::hold_copies`]).
+        copies_held: tokio::sync::watch::Sender<bool>,
         /// In-memory object bytes keyed by `(bucket, name)` for offline transfer tests.
         object_store: Mutex<HashMap<(String, String), Vec<u8>>>,
         /// Remaining RPC calls to answer with `CallError::NoResponders` before replying normally.
@@ -918,6 +921,7 @@ pub mod fake {
                 pending: Mutex::default(),
                 receipt_held: Notify::new(),
                 objects: Mutex::default(),
+                copies_held: tokio::sync::watch::Sender::new(false),
                 object_store: Mutex::default(),
                 call_no_responders: AtomicUsize::new(0),
                 checkouts: Mutex::default(),
@@ -1019,6 +1023,16 @@ pub mod fake {
                 .lock()
                 .expect("fake agent lock poisoned")
                 .push(entry);
+        }
+
+        /// Makes each copy of an export take until `held` is false again.
+        pub fn hold_copies(&self, held: bool) {
+            self.copies_held.send_replace(held);
+        }
+
+        pub(crate) async fn copied(&self) {
+            let mut held = self.copies_held.subscribe();
+            let _ = held.wait_for(|held| !held).await;
         }
 
         /// The object moves so far, as [`Self::object_moved`] recorded them.
