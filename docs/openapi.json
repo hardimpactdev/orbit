@@ -30040,6 +30040,16 @@
                 }
               }
             }
+          },
+          "502": {
+            "description": "GitHub did not answer, or did not tell the merge queue status of an open pull request (`github.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -30130,7 +30140,7 @@
         "tags": [
           "Pull Requests"
         ],
-        "description": "Reads normalized pull request detail, activity, unified diff (up to 8 MiB or paged), or changed file contents via the Hub's installation ReadCache and short-TTL DetailCache.",
+        "description": "Reads normalized pull request detail, activity, unified diff (up to 8 MiB or paged), or changed file contents via the Hub's installation ReadCache and short-TTL DetailCache. The detail has `isInMergeQueue`, and `mergeQueuePosition` while the pull request is queued, as in the list.",
         "parameters": [
           {
             "name": "project",
@@ -30249,6 +30259,16 @@
           },
           "429": {
             "description": "GitHub API rate limit reached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "GitHub did not answer, or did not tell the merge queue status of an open pull request (`github.unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -47442,6 +47462,14 @@
             ],
             "description": "Whether GitHub can merge it."
           },
+          "isInMergeQueue": {
+            "type": "boolean",
+            "description": "Whether it waits in the merge queue of its base branch, with or without an Orbit task. Left out until the Hub has read it."
+          },
+          "mergeQueuePosition": {
+            "type": "integer",
+            "description": "GitHub's position in the merge queue. Left out when the pull request is not queued."
+          },
           "additions": {
             "type": "integer",
             "minimum": 0,
@@ -47557,7 +47585,7 @@
               },
               "degraded": {
                 "type": "boolean",
-                "description": "Whether a Project is rate limited or could not be verified."
+                "description": "Whether a Project is rate limited or could not be verified, or its merge queue could not be read."
               },
               "notice": {
                 "type": "string",

@@ -144,6 +144,13 @@ pub struct HubPullRequestEntry {
     /// Normalized mergeability (`mergeable`, `conflicting`, `unknown`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mergeability: Option<String>,
+    /// Whether it waits in the merge queue of its base branch, for any pull request, with or without a task. Left out
+    /// until the Hub has read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_in_merge_queue: Option<bool>,
+    /// GitHub's position in that queue. Left out when it is not queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_queue_position: Option<i64>,
     /// Added line count.
     pub additions: i64,
     /// Deleted line count.
@@ -183,7 +190,7 @@ pub struct HubPullRequestsSyncStatus {
     /// Most recent successful sync timestamp across tracked projects, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_synced_at: Option<String>,
-    /// True when at least one project is rate-limited or degraded.
+    /// True when at least one project is rate-limited or degraded, or its merge queue could not be read.
     pub degraded: bool,
     /// Human-readable notice when degraded or missing webhook events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,10 +279,16 @@ mod tests {
         });
         let entry: HubPullRequestEntry = serde_json::from_value(plain.clone())?;
         assert_eq!((entry.check_counts, &entry.task), (None, &None));
+        assert_eq!(
+            (entry.is_in_merge_queue, entry.merge_queue_position),
+            (None, None)
+        );
         assert_eq!(serde_json::to_value(&entry)?, plain);
 
         let mut full = plain;
         full["checkCounts"] = json!({"passed": 4, "total": 7});
+        full["isInMergeQueue"] = json!(true);
+        full["mergeQueuePosition"] = json!(2);
         full["task"] = json!({"id": 1238, "number": 12, "projectCode": "SH", "tokens": 1237});
         let entry: HubPullRequestEntry = serde_json::from_value(full.clone())?;
         assert_eq!(serde_json::to_value(&entry)?, full);
