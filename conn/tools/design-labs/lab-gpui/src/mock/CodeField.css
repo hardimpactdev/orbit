@@ -3,12 +3,9 @@
    colours the letters are the textarea's own. */
 .code-field {
   --row: 18px;
-  --row-inset: 9px;
-  /* 1px lower than centred: so a search beside it shares its baseline in the Mac's system font, which stands that
-     much lower than a stand-in font measures. */
-  --row-drop: 1px;
-  /* The text starts where the words of the tabs over and under it do. */
-  --text-x: calc(var(--control-inset) + 8px);
+  /* With its box's line, the first row stands as the text in a 28px field does, 1px under the centre: so the two
+     share a baseline in the Mac's system font, which stands that much lower than a stand-in font measures. */
+  --row-inset: 5px;
   display: grid;
   /* As high as the text, also where the block is lower. */
   grid-auto-rows: minmax(max-content, 1fr);
@@ -17,7 +14,7 @@
   max-height: calc(12 * var(--row) + 2 * var(--row-inset));
   overflow: hidden auto;
   /* The cursor's row keeps the space around it also where the text scrolls. */
-  scroll-padding-block: calc(var(--row-inset) + var(--row-drop)) calc(var(--row-inset) - var(--row-drop));
+  scroll-padding-block: var(--row-inset);
 }
 .code-field > :is(pre, textarea[spellcheck]) {
   display: block;
@@ -27,7 +24,7 @@
   min-width: 0;
   min-height: calc(3 * var(--row) + 2 * var(--row-inset));
   margin: 0;
-  padding: calc(var(--row-inset) + var(--row-drop)) var(--text-x) calc(var(--row-inset) - var(--row-drop));
+  padding: var(--row-inset) calc(var(--field-pad) - 1px);
   overflow: hidden;
   color: var(--ink);
   font: 12px/var(--row) var(--code-font, "SF Mono", ui-monospace, Menlo, monospace);
@@ -37,7 +34,7 @@
 .code-field > pre {
   pointer-events: none;
 }
-/* The cursor shows that it has the focus, or the container it is in does. */
+/* Its box shows the focus. */
 .code-field > textarea[spellcheck] {
   position: relative;
   field-sizing: content;

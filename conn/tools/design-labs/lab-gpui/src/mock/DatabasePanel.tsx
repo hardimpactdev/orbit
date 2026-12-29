@@ -16,8 +16,8 @@ import {
   type LabQueryReply,
 } from "./databaseFixture";
 import { LabProjectContext } from "./LabProjectContext";
-import { CodeField } from "./CodeField";
 import { Icon } from "./Icon";
+import { TextBox } from "./TextBox";
 import { PanelBar, PanelBarButton, PanelBarFigures, PanelBarGroup, PanelBarPlay, PanelBarSearch, PanelBarSelector, PanelBarTabs } from "./PanelBar";
 import { EmptyState, EmptyStateList } from "./EmptyState";
 import { useLabAction, useLabChoice } from "./labState";
@@ -523,14 +523,14 @@ function DatabaseWorkspace({
           </div>
         </aside>
         <div className="lab-db-main">
-          <CodeField
+          <TextBox
             language="sql"
             aria-label="SQL query"
             placeholder="select * from users limit 100"
             value={sql}
             onChange={(e) => setSql(e.target.value)}
           />
-          <PanelBar line underLine label="Database result toolbar">
+          <PanelBar line label="Database result toolbar">
             <PanelBarTabs
               underline
               label="Database result sections"

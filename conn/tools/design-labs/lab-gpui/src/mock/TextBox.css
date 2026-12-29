@@ -3,7 +3,7 @@
   display: flex;
   box-sizing: border-box;
   flex: 0 1 auto;
-  min-height: calc(3 * 18px + 16px);
+  min-height: calc(3 * 18px + 12px);
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: var(--control-corner);
@@ -13,9 +13,6 @@
   outline: 1px solid var(--native-focus);
 }
 .text-box > .code-field {
-  --row-inset: 7px;
-  --row-drop: 0px;
-  --text-x: calc(var(--field-pad) - 1px);
   flex: 1;
 }
 .text-box textarea::placeholder {

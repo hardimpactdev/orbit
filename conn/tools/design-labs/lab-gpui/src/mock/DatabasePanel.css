@@ -8,7 +8,7 @@
   background: var(--bg);
   font-size: 13px;
   container-type: inline-size;
-  /* Where the query, the first tab's label and the results' first column start. */
+  /* Where the first tab's label and the results' first column start. */
   --db-text-x: calc(var(--control-inset) + 8px);
 }
 /* The bars are `PanelBar`'s. */
@@ -130,15 +130,13 @@
   min-width: 0;
   min-height: 0;
 }
-/* The whole block over the tabs is the query, never the larger part of a low panel. Its first row's text is level
-   with the tables' search. It draws no scrollbar. */
-.lab-db-main > .code-field {
+/* The query's box is level with the tables' search and never takes the larger part of a low panel. The row under
+   it brings 8px of its own. */
+.lab-db-main > .text-box {
   --code-font: "JetBrains Mono", ui-monospace, monospace;
   tab-size: 4;
-  min-height: calc(3 * var(--row) + 2 * var(--row-inset) + 1px);
-  max-height: min(45%, 12 * var(--row) + 2 * var(--row-inset) + 1px);
-  border-bottom: 1px solid var(--list-line);
-  scrollbar-width: none;
+  max-height: 45%;
+  margin: var(--control-inset);
 }
 .lab-db-main .code-field .hljs-keyword,
 .lab-db-main .code-field .hljs-built_in {
