@@ -2,7 +2,7 @@
 //!
 //! [`open`] saves a path that no record gives for the running Operation and, for each `strict` node it leads to, waits until
 //! that node said it applied the snapshot that opens it. The path ends with the Operation (`db::held_paths`); by then the Hub's records
-//! name what the Operation set up. A `legacy` node admits the path anyway, so nothing waits for it, and it gets the
+//! name what the Operation set up, or the attachment it left unfinished has the path. A `legacy` node admits the path anyway, so nothing waits for it, and it gets the
 //! exposure with the next derivation. A path that ended closes with the next derivation too.
 
 use std::collections::BTreeSet;
@@ -43,7 +43,8 @@ pub async fn open(state: &AppState, openings: Vec<Opening>) -> Result<(), JobErr
     open_by(state, records, openings).await
 }
 
-async fn open_by(
+/// [`open`] by `records`, which gave the `openings`.
+pub(crate) async fn open_by(
     state: &AppState,
     records: Records,
     openings: Vec<Opening>,
@@ -218,11 +219,15 @@ async fn hold(
     let Some(operation) = operation else {
         return Ok(());
     };
-    let used = |o: &&Opening| o.leaves() && records.sources(o).is_ok();
-    let used: Vec<Opening> = openings.iter().filter(used).cloned().collect();
-    held_paths::hold(operation, &used)
+    held_paths::hold(operation, &used(records, openings))
         .await
         .map_err(|error| db_err(error).into())
+}
+
+/// Those of `openings` that need a path and let someone in.
+pub(crate) fn used(records: &Records, openings: &[Opening]) -> Vec<Opening> {
+    let used = |o: &&Opening| o.leaves() && records.sources(o).is_ok();
+    openings.iter().filter(used).cloned().collect()
 }
 
 fn not_open(node: &str, why: &str) -> JobError {

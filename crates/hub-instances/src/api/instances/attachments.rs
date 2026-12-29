@@ -4,7 +4,9 @@
 //! As in Orbit, an add that would change stored keys needs `replace` (databases), an add that changes nothing is skipped
 //! (`changed: false`, no Operation), and a remove of something not attached is `*.attachment_missing`. Unlike Orbit, a
 //! change writes `.env` at once (slice 2): it answers 202 with a short Operation, and records the attachment only after
-//! the node wrote the file, with the container's access to its servers ([`attach::access`]). Left out: `shared` (copies take no attachment along) and `public` (no public Reverb paths).
+//! the node wrote the file, with the container's access to its servers ([`attach::access`]). One that failed after the node may
+//! have written the file can be removed as well: it is on no record, but its values are ([`held_paths::unfinished`]).
+//! Left out: `shared` (copies take no attachment along) and `public` (no public Reverb paths).
 
 use axum::{
     Extension,
@@ -25,6 +27,7 @@ use crate::{
     db::Operation,
     db::{
         databases::{self as ddb, Database, Server},
+        held_paths,
         instances::{self as idb, Instance, status},
         websockets as wdb,
     },
@@ -150,7 +153,7 @@ fn env_after(
 }
 
 /// The container's whole access after a change ([`attach::access`]): `prefixes` are the database attachments and
-/// `websocket` the app attached after the change. It needs a configured listener on an active websocket node.
+/// `websocket` the app attached after the change.
 async fn access_after(
     i: &Instance,
     prefixes: &[String],
@@ -159,11 +162,7 @@ async fn access_after(
     suffix: &str,
 ) -> ApiResult<Value> {
     let listener = match websocket {
-        Some(app) => Some(
-            websocket_listener(i)
-                .await?
-                .ok_or_else(|| listener_unavailable(app))?,
-        ),
+        Some(_) => websocket_listener(i).await?,
         None => None,
     };
     Ok(attach::access(
@@ -303,6 +302,8 @@ async fn database_add(
             .find(|t| t.prefix == prefix);
         if recorded.as_ref().is_some_and(|t| t.database.id == d.id && t.network == body.network)
             && attach::stored(&i.environment, &values)
+            // A failed change of these keys may have left other values in the file.
+            && !left(i.id, |left| values.keys().any(|key| left.contains_key(key))).await?
         {
             let mut s = database_summary(&i, &d, &prefix, Some((host, server.port)));
             s["code"] = json!("database.attachment_unchanged");
@@ -351,6 +352,19 @@ async fn database_add(
     }
 }
 
+/// Whether an attachment that failed may have left an environment in the Instance that `is` true of.
+async fn left(instance: i64, is: impl Fn(&Map<String, Value>) -> bool) -> ApiResult<bool> {
+    let unfinished = held_paths::unfinished(instance).await?;
+    Ok(unfinished.iter().any(is))
+}
+
+/// `keys` as [`Change::forget`] and [`Change::restore`] take them out again: all of an `attached` service are Orbit's own. When a
+/// failed attach left them, one that was stored before gets that value back.
+fn taken_out(i: &Instance, keys: Vec<String>, attached: bool) -> (Vec<String>, Vec<String>) {
+    keys.into_iter()
+        .partition(|key| attached || !i.environment.contains_key(key))
+}
+
 /// What an attachment change reports beside the node's answer.
 fn database_summary(
     i: &Instance,
@@ -382,6 +396,11 @@ async fn database_add_change(
         after.push(prefix.to_owned());
     }
     let websocket = wdb::target(i.id).await?;
+    if let Some(app) = &websocket
+        && websocket_listener(i).await?.is_none()
+    {
+        return Err(listener_unavailable(app));
+    }
     let access = access_after(
         i,
         &after,
@@ -390,6 +409,8 @@ async fn database_add_change(
         &state.domain_suffix,
     )
     .await?;
+    let port = u16::try_from(server.port)
+        .map_err(|_| ApiError::from_status(StatusCode::INTERNAL_SERVER_ERROR))?;
     let change = Change {
         instance_id: i.id,
         node: i.node.clone(),
@@ -399,6 +420,8 @@ async fn database_add_change(
         forget: Vec::new(),
         access,
         restore_autostart: false,
+        restore: Vec::new(),
+        adds: vec![attach::server_nodes(server, (host, port))],
     };
     Ok((
         change,
@@ -435,7 +458,12 @@ async fn database_remove(
             .await?
             .iter()
             .any(|t| t.prefix == prefix && t.database.id == d.id);
-        if !attached {
+        let unfinished = left(i.id, |left| {
+            let named = |suffix: &str| left.get(&format!("{prefix}_{suffix}"));
+            named("DATABASE") == Some(&json!(d.database))
+                && named("USERNAME") == Some(&json!(d.username))
+        });
+        if !attached && !unfinished.await? {
             return Err(ApiError::new(
                 StatusCode::NOT_FOUND,
                 "database.attachment_missing",
@@ -445,7 +473,7 @@ async fn database_remove(
                 ),
             ));
         }
-        let plan = database_remove_change(&state, &i, application, &d, &prefix).await?;
+        let plan = database_remove_change(&state, &i, application, &d, &prefix, attached).await?;
         let mut input = json!({"instance_id": i.id, "slug": d.slug, "prefix": prefix});
         if let Some(worker) = i.worker_node.as_deref() {
             input["worker_node"] = json!(worker);
@@ -466,26 +494,28 @@ async fn database(slug: &str) -> ApiResult<Database> {
         .ok_or_else(|| ApiError::not_found(format!("database {slug} not found")))
 }
 
-/// The node's change for detaching `d` from `prefix`, and its summary.
+/// The node's change for detaching `d` from `prefix`, and its summary. When it is not `attached`, the change takes back what a
+/// failed attach left and keeps every attachment on record, one under the same prefix included.
 async fn database_remove_change(
     state: &AppState,
     i: &Instance,
     application: String,
     d: &Database,
     prefix: &str,
+    attached: bool,
 ) -> ApiResult<(Change, Value)> {
-    let keys = attach::database_keys(prefix);
+    let (forget, restore) = taken_out(i, attach::database_keys(prefix), attached);
     // The rule to the server stays while another attachment of the Instance uses the same server.
     let after: Vec<String> = prefixes(i)
         .await?
         .into_iter()
-        .filter(|p| p != prefix)
+        .filter(|p| !attached || p != prefix)
         .collect();
     let websocket = wdb::target(i.id).await?;
     let access = access_after(
         i,
         &after,
-        &env_after(&i.environment, &Map::new(), &keys),
+        &env_after(&i.environment, &Map::new(), &forget),
         websocket.as_ref(),
         &state.domain_suffix,
     )
@@ -496,9 +526,11 @@ async fn database_remove_change(
         production: i.is_production(),
         application,
         set: Default::default(),
-        forget: keys,
+        forget,
         access,
         restore_autostart: false,
+        restore,
+        adds: Vec::new(),
     };
     Ok((change, database_summary(i, d, prefix, None)))
 }
@@ -574,7 +606,10 @@ async fn websocket_add(
         let application = settled_application(&state, &i).await?;
         let values = attach::reverb_values(&a, &state.domain_suffix);
         let held = wdb::target(i.id).await?;
-        if held.as_ref().is_some_and(|h| h.id == a.id) && attach::stored(&i.environment, &values) {
+        if held.as_ref().is_some_and(|h| h.id == a.id)
+            && attach::stored(&i.environment, &values)
+            && !left(i.id, |left| left.contains_key("REVERB_APP_ID")).await?
+        {
             let mut s = websocket_summary(&i, &a, "attach");
             s["code"] = json!("websocket.attachment_unchanged");
             return Ok(Admit::Unchanged(unchanged(s, &i)));
@@ -635,6 +670,9 @@ async fn websocket_add_change(
         forget: Vec::new(),
         access,
         restore_autostart: false,
+        restore: Vec::new(),
+        // Each side has a listener of its own, which its access names.
+        adds: Vec::new(),
     };
     Ok((change, websocket_summary(i, a, "attach")))
 }
@@ -663,14 +701,20 @@ async fn websocket_remove(
         let a = app(&name).await?;
         let (i, application) = settled_instance_tx(&state, &id).await?;
         let held = wdb::target(i.id).await?;
-        if !held.is_some_and(|h| h.id == a.id) {
+        let attached = held.as_ref().is_some_and(|h| h.id == a.id);
+        let unfinished = left(i.id, |left| {
+            left.get("REVERB_APP_ID") == Some(&json!(a.app_id))
+        });
+        if !attached && !unfinished.await? {
             return Err(ApiError::new(
                 StatusCode::NOT_FOUND,
                 "websocket.attachment_missing",
                 format!("websocket app {name} is not on instance {}", i.id),
             ));
         }
-        let plan = websocket_remove_change(&state, &i, application, &a).await?;
+        let kept = held.filter(|_| !attached);
+        let plan =
+            websocket_remove_change(&state, &i, application, &a, attached, kept.as_ref()).await?;
         let mut input = json!({"instance_id": i.id, "name": a.name});
         if let Some(worker) = i.worker_node.as_deref() {
             input["worker_node"] = json!(worker);
@@ -685,19 +729,22 @@ async fn websocket_remove(
     Ok(accepted(op))
 }
 
-/// The node's change for detaching app `a`, and its summary.
+/// The node's change for detaching app `a`, and its summary. When it is not `attached`, the change takes back what a failed attach
+/// left, and the Instance keeps the app `kept` that it has on record.
 async fn websocket_remove_change(
     state: &AppState,
     i: &Instance,
     application: String,
     a: &wdb::App,
+    attached: bool,
+    kept: Option<&wdb::App>,
 ) -> ApiResult<(Change, Value)> {
-    let forget = attach::REVERB_KEYS.map(str::to_owned).to_vec();
+    let (forget, restore) = taken_out(i, attach::REVERB_KEYS.map(str::to_owned).into(), attached);
     let access = access_after(
         i,
         &prefixes(i).await?,
         &env_after(&i.environment, &Map::new(), &forget),
-        None,
+        kept,
         &state.domain_suffix,
     )
     .await?;
@@ -710,6 +757,8 @@ async fn websocket_remove_change(
         forget,
         access,
         restore_autostart: false,
+        restore,
+        adds: Vec::new(),
     };
     Ok((change, websocket_summary(i, a, "detach")))
 }

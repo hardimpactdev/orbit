@@ -431,6 +431,18 @@ async fn unresolve(instance_id: i64, side: Side) -> Result<()> {
 /// record, and the side is unresolved unless they are the same. So whatever becomes of the order or of this Hub, nobody takes
 /// the former listener for certain. [`bind`] settles it, or [`keep`].
 pub async fn doubt(instance_id: i64, side: Side, binding: &Binding) -> Result<()> {
+    crate::db::transaction(async |_| {
+        let recorded = last_listener(instance_id, side).await?;
+        if recorded.map_or(Binding::None, Binding::To) != *binding {
+            unresolve(instance_id, side).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// The node of the listener that the `side` of an Instance was given last for certain.
+pub async fn last_listener(instance_id: i64, side: Side) -> Result<Option<String>> {
     let recorded = match side {
         Side::Web => "SELECT n.name FROM nodes n WHERE n.id = COALESCE(
                           (SELECT listener_node FROM websocket_app_targets WHERE instance_id = ?1),
@@ -439,14 +451,7 @@ pub async fn doubt(instance_id: i64, side: Side, binding: &Binding) -> Result<()
                              (SELECT worker_listener_node FROM websocket_app_targets WHERE instance_id = ?1),
                              (SELECT listener_node FROM websocket_unattached_listeners WHERE instance_id = ?1 AND side = 'worker'))",
     };
-    crate::db::transaction(async |_| {
-        let recorded = sql(recorded)?.bind(instance_id).scalar::<String>().await?;
-        if recorded.map_or(Binding::None, Binding::To) != *binding {
-            unresolve(instance_id, side).await?;
-        }
-        Ok(())
-    })
-    .await
+    sql(recorded)?.bind(instance_id).scalar().await
 }
 
 /// Records that another container serves `side` now, which came back with a listener of its own time that no record tells. The one on

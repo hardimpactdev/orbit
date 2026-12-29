@@ -5,7 +5,7 @@
 //! Instance's `environment`, as Orbit's `InstanceEnvironmentStore`. Orbit stores and leaves the file to `env:sync`; slice
 //! 2 writes `.env` at once, so each change is a short Operation: the node runs `instance.connection_environment` (the
 //! container's access to its servers, the keys in `.env`, the units restarted), then the Hub records the attachment
-//! and the stored keys. A failed run records nothing, so the same call can run again.
+//! and the stored keys. A failed run records no attachment, so the same call can run again.
 //!
 //! The container's access is the whole set after the change ([`access`]): one ACL rule per attached server (its address
 //! and port), and for the websocket app the hosts line `reverb.<suffix>` and the authority that signed Reverb's listener.
@@ -15,12 +15,16 @@
 //! ([`WorkerView`]).
 //!
 //! A server or listener on a node with strict access admits a consumer only once its firewall says so. The way opens with
-//! `firewall::paths::open_access`, for which [`endpoint_nodes`] and [`listener_node`] name the node behind each endpoint.
+//! `firewall::paths`, for which [`endpoint_nodes`] and [`listener_node`] name the node behind each endpoint. A change opens what
+//! is new to its Instance before either side gets an order ([`Change::open_paths`]). An environment that a failed change may have
+//! written stays on record with its values (`db::held_paths`): its paths stay open, and the next change of the same keys finds the
+//! lines to take out.
 //!
 //! A production Instance's change lands in its live release container; with no release yet the node defers it, and the
 //! first release takes the stored keys and the same access from its plan ([`current_access`]).
 
 use crate::locks::{Claim, Key, ResourceKind};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::net::Ipv4Addr;
 
@@ -31,15 +35,17 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{JobResult, db_err, require_online};
-use crate::firewall::exposures::EndpointNode;
+use crate::firewall::exposures::{EndpointNode, Opening};
 use crate::{
     AppState,
     db::{
         databases::{self as ddb, Database, Server},
+        held_paths,
         instances::{self as idb, Instance},
         node_services as nsdb,
         websockets::{self as wdb, App},
     },
+    firewall::{exposures::Records, paths},
     split_services,
 };
 
@@ -254,6 +260,14 @@ impl WorkerView {
         let mut hosts = self.hosts.iter();
         let found = hosts.find(|(stored, at, _)| stored == host && *at == port);
         found.map(|(_, _, there)| there.as_str())
+    }
+
+    /// The endpoint of `node` as the worker reaches it.
+    fn node(&self, mut node: EndpointNode) -> EndpointNode {
+        if let Some(there) = self.host(&node.address, node.port.into()) {
+            node.address = there.to_owned();
+        }
+        node
     }
 
     /// `env` with the host of the database under each of `prefixes` as the worker reaches it.
@@ -512,6 +526,13 @@ pub fn stored(stored: &Map<String, Value>, values: &Map<String, Value>) -> bool 
     values.iter().all(|(k, v)| stored.get(k) == Some(v))
 }
 
+/// `stored` with the values that a change writes.
+fn set_over(stored: &Map<String, Value>, set: &Map<String, Value>) -> Map<String, Value> {
+    let mut env = stored.clone();
+    env.extend(set.clone());
+    env
+}
+
 /// The SHA-256 of a `.env` line `KEY=value`: how the node finds the line Orbit wrote without the value.
 pub fn fingerprint(key: &str, rendered: &str) -> String {
     Sha256::digest(format!("{key}={rendered}").as_bytes())
@@ -537,24 +558,39 @@ pub struct Change {
     /// When true, asks the agent to clear `boot.autostart=false` on a running development default that became exempt
     /// (for example when a Node service target is attached).
     pub restore_autostart: bool,
+    /// Keys that an unfinished change wrote over ([`held_paths::unfinished`]). Each gets its stored value back, unless somebody
+    /// changed its line since.
+    pub restore: Vec<String>,
+    /// The node behind each endpoint that this change adds, as the web side reaches it. Those of the attachments on record are
+    /// known ([`endpoint_nodes`]).
+    pub adds: Vec<EndpointNode>,
 }
 
 /// The nodes behind the endpoints that the Instance's databases and services on record give its containers on `consumer`
 /// ([`current_access_for_node`]).
 pub async fn endpoint_nodes(i: &Instance, consumer: &str) -> crate::db::Result<Vec<EndpointNode>> {
     let env = environment_on(i, consumer).await?;
+    let mut nodes = database_nodes(&ddb::targets(i.id).await?, &env).await?;
+    let services = nsdb::list(i.id).await?;
+    nodes.extend(services.iter().map(service_node));
+    Ok(nodes)
+}
+
+/// The node of each database in `targets`, where a container with `env` dials it.
+async fn database_nodes(
+    targets: &[ddb::Target],
+    env: &Map<String, Value>,
+) -> crate::db::Result<Vec<EndpointNode>> {
     let mut nodes = Vec::new();
-    for target in ddb::targets(i.id).await? {
+    for target in targets {
         let server = ddb::get_server_by_id(target.database.server_id).await?;
-        let dialed = database_endpoint(&env, &target.prefix);
+        let dialed = database_endpoint(env, &target.prefix);
         nodes.extend(
             server
                 .zip(dialed)
                 .map(|(server, at)| server_nodes(&server, at)),
         );
     }
-    let services = nsdb::list(i.id).await?;
-    nodes.extend(services.iter().map(service_node));
     Ok(nodes)
 }
 
@@ -670,29 +706,47 @@ async fn bind_answered(
 /// the listener it has then.
 async fn send_access(
     state: &AppState,
-    (instance_id, side): (i64, wdb::Side),
+    side: (i64, wdb::Side),
     node: &str,
     access: &Value,
     step: &str,
     params: Value,
 ) -> JobResult {
+    let sent = write_environment(state, side, node, access, step, params).await;
+    sent.map_err(|(error, _)| error)
+}
+
+/// [`send_access`]. A failure says whether the node left the environment as it was: it never started, or its receipt says that it
+/// wrote nothing. Any other one can come after the file changed. That says nothing about the listener: the container may have
+/// taken the access all the same.
+async fn write_environment(
+    state: &AppState,
+    (instance_id, side): (i64, wdb::Side),
+    node: &str,
+    access: &Value,
+    step: &str,
+    params: Value,
+) -> Result<Value, (super::JobError, bool)> {
+    let unknown = |error: laravel::Error| (db_err(error).into(), false);
     let kind = action::INSTANCE_CONNECTION_ENVIRONMENT;
     let id = super::step_order_id(kind, step);
     doubt_listener(instance_id, side, node, access)
         .await
-        .map_err(db_err)?;
-    match super::send_order_receipt_outcome(state, node, kind, params, id).await? {
+        .map_err(unknown)?;
+    let sent = super::send_order_receipt_outcome(state, node, kind, params, id).await;
+    match sent.map_err(|error| (error, false))? {
         super::OrderReceiptOutcome::Receipt(receipt) => {
-            let answer = receipt.into_result()?;
+            let unwritten = receipt.output[orbit_proto::instance::ENVIRONMENT_WRITTEN] == false;
+            let answer = receipt.into_result().map_err(|error| (error, unwritten))?;
             bind_answered(instance_id, side, node, access, &answer)
                 .await
-                .map_err(db_err)?;
+                .map_err(unknown)?;
             Ok(answer)
         }
         // The node says that it never started.
         super::OrderReceiptOutcome::FencedPreStart => {
-            wdb::keep(instance_id, side).await.map_err(db_err)?;
-            Err(orbit_proto::rpc::cancelled())
+            wdb::keep(instance_id, side).await.map_err(unknown)?;
+            Err((orbit_proto::rpc::cancelled(), true))
         }
     }
 }
@@ -709,7 +763,7 @@ pub async fn refresh_worker(
         .await
         .map_err(db_err)?;
     let change = access_only(i, access).await?;
-    let params = change.params_for(&i.environment, &change.access, Some(ReleaseRole::Worker));
+    let params = change.access_params(&change.access, Some(ReleaseRole::Worker));
     let worker = (i.id, wdb::Side::Worker);
     send_access(state, worker, worker_node, &change.access, step, params)
         .await
@@ -731,61 +785,85 @@ async fn access_only(i: &Instance, access: Value) -> Result<Change, super::JobEr
         forget: Vec::new(),
         access,
         restore_autostart: false,
+        restore: Vec::new(),
+        adds: Vec::new(),
     })
 }
 
+/// What one side of an Instance gets from a change, and the order that takes it there.
+struct Order {
+    side: wdb::Side,
+    node: String,
+    step: String,
+    role: Option<ReleaseRole>,
+    access: Value,
+    /// The values to write, and those on record, as this side has them.
+    set: Map<String, Value>,
+    stored: Map<String, Value>,
+    /// [`Change::adds`], as this side reaches them.
+    adds: Vec<EndpointNode>,
+}
+
+impl Order {
+    /// Where the values to write have the app dial a database.
+    fn written(&self) -> Vec<(Ipv4Addr, u16)> {
+        let env = set_over(&self.stored, &self.set);
+        let prefix = |key: &String| {
+            let prefix = key.strip_suffix("_HOST").or(key.strip_suffix("_PORT"))?;
+            Some(prefix.to_owned())
+        };
+        let prefixes = self.set.keys().filter_map(prefix);
+        prefixes
+            .filter_map(|prefix| database_endpoint(&env, &prefix))
+            .collect()
+    }
+}
+
 impl Change {
-    /// The node's params. Values to remove travel as fingerprints only.
-    fn params(&self, stored: &Map<String, Value>) -> Value {
-        self.params_for(stored, &self.access, None)
+    /// The params of a change that only sets the access.
+    fn access_params(&self, access: &Value, role: Option<ReleaseRole>) -> Value {
+        self.params(&Map::new(), &Map::new(), &[], access, role)
     }
 
-    fn params_for(
-        &self,
-        stored: &Map<String, Value>,
-        access: &Value,
-        role: Option<ReleaseRole>,
-    ) -> Value {
-        self.params_with(&self.set, stored, access, role)
-    }
-
-    /// The params of the worker's order: the values to write, and those it has, as `view` gives them to it. `targets` are the
-    /// attachments on record, before the change.
-    fn worker_params(
-        &self,
-        view: &WorkerView,
-        targets: &[ddb::Target],
-        stored: &Map<String, Value>,
-        access: &Value,
-    ) -> Value {
-        let mut after = stored.clone();
-        after.extend(self.set.clone());
-        let written = self.set.keys().filter_map(|key| key.strip_suffix("_HOST"));
-        let after = view.environment(&after, written);
-        let set = after
-            .into_iter()
-            .filter(|(key, _)| self.set.contains_key(key));
-        let had = view.environment(stored, targets.iter().map(|t| t.prefix.as_str()));
-        self.params_with(&set.collect(), &had, access, Some(ReleaseRole::Worker))
-    }
-
-    fn params_with(
+    /// The node's params, with the values to write and those on `stored` record as the side has them. Values to remove travel as
+    /// fingerprints only: those stored, and those that an unfinished change may have `left` in the file.
+    fn params(
         &self,
         set: &Map<String, Value>,
         stored: &Map<String, Value>,
+        left: &[Map<String, Value>],
         access: &Value,
         role: Option<ReleaseRole>,
     ) -> Value {
-        let set: Vec<Value> = set
+        let line =
+            |key: &str, value: &Value| fingerprint(key, &super::instances::render_value(value));
+        let lines = |key: &str, envs: &mut dyn Iterator<Item = &Map<String, Value>>| {
+            let lines: BTreeSet<String> = envs
+                .filter_map(|env| env.get(key))
+                .map(|value| line(key, value))
+                .collect();
+            lines
+        };
+        let mut set: Vec<Value> = set
             .iter()
             .map(|(k, v)| json!({"key": k, "value": super::instances::render_value(v)}))
             .collect();
-        let remove: Vec<Value> = self
-            .forget
+        let former = self
+            .restore
             .iter()
-            .filter_map(|k| stored.get(k).map(|v| (k, v)))
-            .map(|(k, v)| json!({"key": k, "fingerprint": fingerprint(k, &super::instances::render_value(v))}))
-            .collect();
+            .filter_map(|k| Some((k, stored.get(k)?)));
+        set.extend(former.map(|(k, v)| {
+            json!({"key": k, "value": super::instances::render_value(v), "instead_of": lines(k, &mut left.iter())})
+        }));
+        let mut remove = Vec::new();
+        for key in &self.forget {
+            let lines = lines(key, &mut std::iter::once(stored).chain(left));
+            remove.extend(
+                lines
+                    .iter()
+                    .map(|line| json!({"key": key, "fingerprint": line})),
+            );
+        }
         let mut params = json!({
             "instance_id": self.instance_id,
             "application": self.application,
@@ -803,77 +881,215 @@ impl Change {
         }
         params
     }
+
+    /// Whether this change is about the websocket app. Any other one leaves each side the listener it has.
+    fn is_about_websocket(&self) -> bool {
+        const KEY: &str = "REVERB_APP_ID";
+        self.set.contains_key(KEY) || self.forget.iter().any(|key| key == KEY)
+    }
+
+    /// The orders for the sides of `i`, the web side first, named after `step`.
+    async fn orders(
+        &self,
+        state: &AppState,
+        i: &Instance,
+        step: &str,
+    ) -> Result<Vec<Order>, super::JobError> {
+        let suffix = &state.domain_suffix;
+        let kept = !self.is_about_websocket() && wdb::target(i.id).await.map_err(db_err)?.is_some();
+        let mut web = Order {
+            side: wdb::Side::Web,
+            node: self.node.clone(),
+            step: step.to_owned(),
+            role: None,
+            access: self.access.clone(),
+            set: self.set.clone(),
+            stored: i.environment.clone(),
+            adds: self.adds.clone(),
+        };
+        if kept {
+            let listener = kept_listener(i.id, web.side, &web.node).await?;
+            web.access = with_listener(&web.node, web.access, suffix, listener.as_ref());
+        }
+        let Some(worker_node) = i.worker_node.as_deref() else {
+            return Ok(vec![web]);
+        };
+        web.step = format!("{step}-web");
+        web.role = Some(ReleaseRole::Web);
+        let view = WorkerView::load(&self.node, worker_node)
+            .await
+            .map_err(db_err)?;
+        let targets = ddb::targets(i.id).await.map_err(db_err)?;
+        let side = wdb::Side::Worker;
+        let listener = if kept {
+            kept_listener(i.id, side, worker_node).await?
+        } else {
+            let active = wdb::node_records().await.map_err(db_err)?;
+            listener_for(worker_node, &active).cloned()
+        };
+        let mut access = view.access(self.access.clone());
+        if kept || reverb_address(&access).is_some() {
+            access = with_listener(worker_node, access, suffix, listener.as_ref());
+        }
+        let after = set_over(&i.environment, &self.set);
+        let written = self.set.keys().filter_map(|key| key.strip_suffix("_HOST"));
+        let mut set = view.environment(&after, written);
+        set.retain(|key, _| self.set.contains_key(key));
+        let worker = Order {
+            side,
+            node: worker_node.to_owned(),
+            step: format!("{step}-worker"),
+            role: Some(ReleaseRole::Worker),
+            access,
+            set,
+            stored: view.environment(&i.environment, targets.iter().map(|t| t.prefix.as_str())),
+            adds: self
+                .adds
+                .iter()
+                .cloned()
+                .map(|add| view.node(add))
+                .collect(),
+        };
+        Ok(vec![web, worker])
+    }
+
+    /// Opens the way from the node of each of `orders` to every endpoint that this change writes or adds, or that is new to the
+    /// Instance, also when another Instance has it on record. What the Instance had already is in use and needs nothing, so a
+    /// change that only takes something out opens nothing. Answers the paths that it uses.
+    async fn open_paths(
+        &self,
+        state: &AppState,
+        i: &Instance,
+        orders: &[Order],
+    ) -> Result<Vec<Opening>, super::JobError> {
+        if self.set.is_empty() && self.adds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let records = Records::load(state, None).await?;
+        let mut openings = Vec::new();
+        for order in orders {
+            let consumer = order.node.as_str();
+            let before = current_access_for_node(i, consumer, &state.domain_suffix)
+                .await
+                .map_err(db_err)?;
+            let before = before["endpoints"].as_array();
+            let on_record = endpoint_nodes(i, consumer).await.map_err(db_err)?;
+            let listener = listener_node(consumer, &order.access)
+                .await
+                .map_err(db_err)?;
+            let written = order.written();
+            for endpoint in order.access["endpoints"].as_array().into_iter().flatten() {
+                let is_at = |node: &&EndpointNode| {
+                    endpoint["address"] == *node.address && endpoint["port"] == node.port
+                };
+                let mut known: Vec<_> = order.adds.iter().filter(is_at).cloned().collect();
+                let is_listener = endpoint["port"] == REVERB_PORT
+                    && endpoint["address"].as_str() == reverb_address(&order.access);
+                if is_listener && self.is_about_websocket() {
+                    known.extend(listener.clone());
+                }
+                let is_written = written.iter().any(|(host, port)| {
+                    endpoint["address"] == host.to_string() && endpoint["port"] == *port
+                });
+                let had = match is_listener {
+                    true => !self.is_about_websocket(),
+                    false => before.is_some_and(|before| before.contains(endpoint)),
+                };
+                if known.is_empty() && !is_written && had {
+                    continue;
+                }
+                // What the change names there counts alone: an attachment on record can have the same address on another LAN.
+                if known.is_empty() {
+                    known.extend(on_record.iter().filter(is_at).cloned());
+                }
+                let access = json!({"endpoints": [endpoint]});
+                openings.extend(records.endpoints(consumer, &access, &known));
+            }
+        }
+        let used = paths::used(&records, &openings);
+        paths::open_by(state, records, openings).await?;
+        Ok(used)
+    }
+
+    /// Records, as `step`, what `orders` may leave in the environment before the first of them is sent, with the `openings` it
+    /// needs. None for a change that writes no value.
+    async fn begin(
+        &self,
+        orders: &[Order],
+        openings: &[Opening],
+        step: &str,
+    ) -> Result<Option<i64>, super::JobError> {
+        let Some(operation) = super::running_operation().filter(|_| !self.set.is_empty()) else {
+            return Ok(None);
+        };
+        let mut written: Vec<_> = orders.iter().map(|order| order.set.clone()).collect();
+        written.dedup();
+        let begun = crate::db::transaction(async |_| {
+            let id = held_paths::begin(operation, self.instance_id, &written, openings).await?;
+            super::record_step(step, &json!(id))
+                .await
+                .map_err(laravel::Error::msg)?;
+            Ok(id)
+        });
+        Ok(Some(begun.await.map_err(db_err)?))
+    }
 }
 
-/// Adapts a web-side `Access` document to `worker_node`: preserves all database and node-service
-/// endpoints while substituting `worker_node`'s preferred Reverb listener if `reverb.<suffix>` is present.
-async fn worker_access_from(
-    worker_node: &str,
-    web_base_access: &Value,
-    suffix: &str,
-) -> Result<Value, super::JobError> {
-    let reverb_host = format!("reverb.{suffix}");
-    let old_reverb_addr = web_base_access
-        .get("hosts")
-        .and_then(Value::as_array)
-        .and_then(|hosts| {
-            hosts.iter().find_map(|h| {
-                (h.get("name").and_then(Value::as_str) == Some(reverb_host.as_str()))
-                    .then(|| h.get("address").and_then(Value::as_str).map(str::to_owned))
-                    .flatten()
-            })
-        });
-    let Some(old_addr) = old_reverb_addr else {
-        return Ok(web_base_access.clone());
-    };
-    let records = wdb::node_records().await.map_err(db_err)?;
-    let Some(listener) = listener_for(worker_node, &records) else {
-        return Ok(web_base_access.clone());
-    };
-    let Some(new_addr) = server_address(
-        worker_node,
-        &listener.node,
-        Some(&listener.address),
-        listener.bridge_address.as_deref(),
-    ) else {
-        return Ok(web_base_access.clone());
-    };
-    let new_addr_str = new_addr.to_string();
-    if new_addr_str == old_addr {
-        return Ok(web_base_access.clone());
+/// The listener that the container of `side` on `node` keeps through a change that is not about the websocket app: the one it was
+/// given last for certain, whatever became of that listener's role. One that never got any takes the one it would pick.
+async fn kept_listener(
+    instance_id: i64,
+    side: wdb::Side,
+    node: &str,
+) -> Result<Option<wdb::NodeRecord>, super::JobError> {
+    if let Some(last) = wdb::last_listener(instance_id, side)
+        .await
+        .map_err(db_err)?
+        && let Some(record) = wdb::node_record(&last).await.map_err(db_err)?
+    {
+        return Ok(Some(record));
     }
-    let mut out = web_base_access.clone();
-    if let Some(obj) = out.as_object_mut() {
-        let mut endpoints: Vec<Value> = obj
-            .get("endpoints")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|e| {
-                !(e.get("address").and_then(Value::as_str) == Some(old_addr.as_str())
-                    && e.get("port").and_then(Value::as_u64) == Some(u64::from(REVERB_PORT)))
-            })
-            .collect();
-        endpoints.push(json!({"address": new_addr_str, "port": REVERB_PORT}));
-        endpoints.sort_by_key(Value::to_string);
-        endpoints.dedup();
-        obj.insert("endpoints".into(), Value::Array(endpoints));
+    let active = wdb::node_records().await.map_err(db_err)?;
+    Ok(listener_for(node, &active).cloned())
+}
 
-        let mut hosts: Vec<Value> = obj
-            .get("hosts")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|h| h.get("name").and_then(Value::as_str) != Some(reverb_host.as_str()))
-            .collect();
-        hosts.push(json!({"address": new_addr_str, "name": reverb_host}));
-        hosts.sort_by_key(Value::to_string);
-        hosts.dedup();
-        obj.insert("hosts".into(), Value::Array(hosts));
+/// `access` with Reverb's name at `listener`, as a container on `node` reaches it, in place of any other. Without one that it
+/// reaches it stays as it is.
+fn with_listener(
+    node: &str,
+    mut access: Value,
+    suffix: &str,
+    listener: Option<&wdb::NodeRecord>,
+) -> Value {
+    let at = listener.and_then(|l| {
+        let bridge = l.bridge_address.as_deref();
+        server_address(node, &l.node, Some(&l.address), bridge)
+    });
+    let Some(at) = at.map(|at| at.to_string()) else {
+        return access;
+    };
+    let former = reverb_address(&access).map(str::to_owned);
+    if former.as_ref() == Some(&at) {
+        return access;
     }
-    Ok(out)
+    let list = |value: &mut Value| match value.take() {
+        Value::Array(list) => list,
+        _ => Vec::new(),
+    };
+    let mut endpoints = list(&mut access["endpoints"]);
+    endpoints.retain(|e| e["port"] != REVERB_PORT || e["address"].as_str() != former.as_deref());
+    endpoints.push(json!({"address": at, "port": REVERB_PORT}));
+    let mut hosts = list(&mut access["hosts"]);
+    let name = format!("reverb.{suffix}");
+    hosts.retain(|h| h["name"] != *name);
+    hosts.push(json!({"address": at, "name": name}));
+    for list in [&mut endpoints, &mut hosts] {
+        list.sort_by_key(Value::to_string);
+        list.dedup();
+    }
+    access["endpoints"] = endpoints.into();
+    access["hosts"] = hosts.into();
+    access
 }
 
 /// Preserves a live split Instance's web-side SSR/Nightwatch `Access` (worker host + proxy
@@ -942,11 +1158,10 @@ pub async fn rebind_websocket(
         )
         .await?;
         let worker_access = access_on(worker_node).await?;
-        let web_params = change.params_for(&i.environment, &web_access, Some(ReleaseRole::Web));
+        let web_params = change.access_params(&web_access, Some(ReleaseRole::Web));
         let web_step = format!("{step}-web");
         let web_out = send_access(state, web, &i.node, &web_access, &web_step, web_params).await?;
-        let worker_params =
-            change.params_for(&i.environment, &worker_access, Some(ReleaseRole::Worker));
+        let worker_params = change.access_params(&worker_access, Some(ReleaseRole::Worker));
         let worker_step = format!("{step}-worker");
         send_access(
             state,
@@ -959,7 +1174,7 @@ pub async fn rebind_websocket(
         .await?;
         return Ok(web_out);
     }
-    let params = change.params(&i.environment);
+    let params = change.access_params(&change.access, None);
     send_access(state, web, &i.node, &change.access, step, params).await
 }
 
@@ -975,7 +1190,7 @@ where
     R: Future<Output = crate::db::Result<()>> + Send,
 {
     let step = format!("instance-{}", change.instance_id);
-    run_step(state, change, summary, &step, record).await
+    Box::pin(run_step(state, change, summary, &step, record)).await
 }
 
 /// Renders an attached Instance's `.env` keys and whole container access again for its own node from what it attaches
@@ -998,6 +1213,16 @@ pub async fn rerender(state: &AppState, instance_id: i64, step: &str) -> JobResu
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("Instance {} has no Project", i.id))?;
+    // Only the databases whose host or port changed. The others stay where the Instance dials them already.
+    let mut moved = ddb::targets(i.id).await.map_err(db_err)?;
+    moved.retain(|target| {
+        ["HOST", "PORT"]
+            .iter()
+            .any(|field| set.contains_key(&format!("{}_{field}", target.prefix)))
+    });
+    let adds = database_nodes(&moved, &set_over(&i.environment, &set))
+        .await
+        .map_err(db_err)?;
     let change = Change {
         instance_id,
         node: i.node.clone(),
@@ -1007,12 +1232,15 @@ pub async fn rerender(state: &AppState, instance_id: i64, step: &str) -> JobResu
         forget: Vec::new(),
         access,
         restore_autostart: false,
+        restore: Vec::new(),
+        adds,
     };
     let summary = json!({"instance_id": instance_id});
-    run_step(state.clone(), change, summary, step, || async { Ok(()) }).await
+    let record = || async { Ok(()) };
+    Box::pin(run_step(state.clone(), change, summary, step, record)).await
 }
 
-/// [`run`] with the orders named after `step`.
+/// [`run`] with the orders named after `step`. Its future is large, and a move holds it deep in its own: box it.
 async fn run_step<R>(
     state: AppState,
     change: Change,
@@ -1028,81 +1256,75 @@ where
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("instance {} was removed", change.instance_id))?;
-    let web_node = change.node.clone();
     let id = change.instance_id;
-    let (out, web_access, worker) = if let Some(worker_node) = current.worker_node.as_deref() {
+    if let Some(worker_node) = current.worker_node.as_deref() {
         require_online(&state, worker_node).await?;
-        let read_step = format!("{step}-worker-read");
-        let web_access = web_access_with_split_services(
-            &state,
-            &current,
-            worker_node,
-            change.access.clone(),
-            &read_step,
-        )
-        .await?;
-        let view = WorkerView::load(&change.node, worker_node)
-            .await
-            .map_err(db_err)?;
-        let worker_access = view.access(change.access.clone());
-        let worker_access =
-            worker_access_from(worker_node, &worker_access, &state.domain_suffix).await?;
-        let targets = ddb::targets(id).await.map_err(db_err)?;
-        let web_step = format!("{step}-web");
-        let worker_step = format!("{step}-worker");
-        let web_out = send_access(
-            &state,
-            (id, wdb::Side::Web),
-            &change.node,
-            &web_access,
-            &web_step,
-            change.params_for(&current.environment, &web_access, Some(ReleaseRole::Web)),
-        )
-        .await?;
-        let worker_out = send_access(
-            &state,
-            (id, wdb::Side::Worker),
-            worker_node,
-            &worker_access,
-            &worker_step,
-            change.worker_params(&view, &targets, &current.environment, &worker_access),
-        )
-        .await?;
-        let worker = (worker_node.to_owned(), worker_access, worker_out);
-        (web_out, web_access, Some(worker))
-    } else {
-        let out = send_access(
-            &state,
-            (id, wdb::Side::Web),
-            &change.node,
-            &change.access,
-            step,
-            change.params(&current.environment),
-        )
-        .await?;
-        (out, change.access.clone(), None)
+    }
+    let left = held_paths::unfinished(id).await.map_err(db_err)?;
+    let mut orders = change.orders(&state, &current, step).await?;
+    // An Operation that goes on after a Hub restart had its paths open before it sent anything.
+    let began = format!("{step}-unfinished");
+    let begun = super::load_step(&began).await?.and_then(|id| id.as_i64());
+    let openings = match begun {
+        Some(_) => Vec::new(),
+        None => Box::pin(change.open_paths(&state, &current, &orders)).await?,
     };
+    if let Some(worker_node) = current.worker_node.as_deref() {
+        // The worker's own services open with its release, not here.
+        let read_step = format!("{step}-worker-read");
+        let access = orders[0].access.take();
+        orders[0].access =
+            web_access_with_split_services(&state, &current, worker_node, access, &read_step)
+                .await?;
+    }
+    let unfinished = match begun {
+        Some(_) => begun,
+        None => change.begin(&orders, &openings, &began).await?,
+    };
+    let mut answers = Vec::new();
+    for order in &orders {
+        let (access, role) = (&order.access, order.role);
+        let params = change.params(&order.set, &order.stored, &left, access, role);
+        let side = (id, order.side);
+        let sent = write_environment(&state, side, &order.node, access, &order.step, params);
+        match Box::pin(sent).await {
+            Ok(answer) => answers.push(answer),
+            Err((error, unwritten)) => {
+                // Nothing of the change is in any file.
+                if let Some(unfinished) = unfinished.filter(|_| unwritten && answers.is_empty()) {
+                    held_paths::abandon(unfinished).await.map_err(db_err)?;
+                }
+                return Err(error);
+            }
+        }
+    }
     let env = crate::db::transaction(async |_| {
-        let mut env = idb::get(change.instance_id)
+        let mut env = idb::get(id)
             .await?
-            .ok_or_else(|| {
-                laravel::Error::msg(format!("instance {} was removed", change.instance_id))
-            })?
+            .ok_or_else(|| laravel::Error::msg(format!("instance {id} was removed")))?
             .environment;
         for key in &change.forget {
             env.remove(key);
         }
+        let keys = change
+            .set
+            .keys()
+            .chain(&change.forget)
+            .chain(&change.restore);
+        let keys: Vec<&str> = keys.map(String::as_str).collect();
+        held_paths::settle(id, &keys).await?;
         env.extend(change.set);
         record().await?;
-        bind_answered(id, wdb::Side::Web, &web_node, &web_access, &out).await?;
-        if let Some((node, access, answer)) = &worker {
-            bind_answered(id, wdb::Side::Worker, node, access, answer).await?;
+        for (order, answer) in orders.iter().zip(&answers) {
+            bind_answered(id, order.side, &order.node, &order.access, answer).await?;
         }
-        idb::set_environment(change.instance_id, &env, Utc::now()).await?;
+        idb::set_environment(id, &env, Utc::now()).await?;
         Ok(env)
     })
     .await
     .map_err(db_err)?;
+    let mut answers = answers.into_iter();
+    let (out, worker) = (answers.next().unwrap_or_default(), answers.next());
     let mut result = summary;
     result["key_count"] = json!(env.len());
     let changed_of = |report: &Value| {
@@ -1112,14 +1334,9 @@ where
         ) || report["access"]["changed"] == true
     };
     // `deferred`: no release serves yet, so the stored keys are the change.
-    result["changed"] = json!(
-        changed_of(&out)
-            || worker
-                .as_ref()
-                .is_some_and(|(.., answer)| changed_of(answer))
-    );
+    result["changed"] = json!(changed_of(&out) || worker.as_ref().is_some_and(changed_of));
     result["node"] = out;
-    if let Some((.., worker)) = worker {
+    if let Some(worker) = worker {
         result["worker"] = worker;
     }
     Ok(result)
@@ -1331,13 +1548,18 @@ mod tests {
             forget: vec!["DB_PASSWORD".into(), "DB_HOST".into(), "DB_PORT".into()],
             access: json!({"endpoints": []}),
             restore_autostart: false,
+            restore: Vec::new(),
+            adds: Vec::new(),
         };
-        let p = change.params(&stored);
+        let params = |change: &Change, left: &[Map<String, Value>]| {
+            change.params(&change.set, &stored, left, &change.access, None)
+        };
+        let p = params(&change, &[]);
         assert_eq!(p["access"], json!({"endpoints": []}));
         // A development container is the node's default target; a production Instance names its flavor.
         assert!(p.get("flavor").is_none());
         change.production = true;
-        assert_eq!(change.params(&stored)["flavor"], "production");
+        assert_eq!(params(&change, &[])["flavor"], "production");
         assert_eq!(
             p["environment"]["set"],
             json!([{"key": "REVERB_HOST", "value": "reverb.orbit"}])
@@ -1356,5 +1578,24 @@ mod tests {
             fingerprint("A", "1"),
             "f1d316d330440dea46d96ad43f6562ff9411c1b84700794dcd584f18146a18f6"
         );
+
+        // What an unfinished change may have left goes too, once for each line. A key to restore names the lines it replaces.
+        let left: Map<String, Value> = serde_json::from_value(
+            json!({"DB_PASSWORD": "half pw", "DB_HOST": "127.0.0.1", "DB_PORT": "5432"}),
+        )
+        .unwrap();
+        let p = params(&change, &[left.clone(), left.clone()]);
+        let removed = p["environment"]["remove"].as_array().unwrap();
+        let of = |key: &str| removed.iter().filter(|line| line["key"] == key).count();
+        assert_eq!((of("DB_PASSWORD"), of("DB_HOST"), of("DB_PORT")), (2, 1, 1));
+        change.forget.clear();
+        change.restore = vec!["DB_PASSWORD".into()];
+        let p = params(&change, &[left]);
+        assert_eq!(
+            p["environment"]["set"][1],
+            json!({"key": "DB_PASSWORD", "value": "\"old pw\"",
+                   "instead_of": [fingerprint("DB_PASSWORD", "\"half pw\"")]})
+        );
+        assert!(!p.to_string().contains("half pw"));
     }
 }

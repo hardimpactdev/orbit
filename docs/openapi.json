@@ -7377,7 +7377,7 @@
             }
           },
           "409": {
-            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive` for a sleeping development Instance, `websocket.runtime_unavailable`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive` for a sleeping development Instance, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {

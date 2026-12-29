@@ -866,10 +866,11 @@ async fn migrate_to_former_names() -> laravel::Result<()> {
 
 /// What strict access and the replicas need, keyed by the identity of a node: no release before the identities had it.
 #[cfg(test)]
-pub(crate) const ON_IDENTITIES: [&str; 4] = [
+pub(crate) const ON_IDENTITIES: [&str; 5] = [
     "2026_12_29_100000_firewall_exposures",
     "2026_12_29_110000_wireguard_address_waits",
     "2026_12_29_120000_firewall_held_paths",
+    "2026_12_29_130000_unfinished_environments",
     orbit_hub_core::db::replicas::LABELS_MIGRATION,
 ];
 

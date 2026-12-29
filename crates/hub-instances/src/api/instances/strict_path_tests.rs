@@ -1,11 +1,12 @@
-//! Services on a node with strict access: its firewall opens the path before a create, a deploy or a release sends its order.
+//! Services on a node with strict access: its firewall opens the path before a create, a deploy, a release or an attachment sends its
+//! order.
 
 use std::sync::Arc;
 
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
-use orbit_hub_core::firewall::exposures::refresh;
+use orbit_hub_core::firewall::exposures::{Reason, Records, refresh};
 use orbit_hub_core::firewall::{fake, paths, snapshot};
 use orbit_proto::action;
 use orbit_proto::firewall::Snapshot;
@@ -1397,4 +1398,840 @@ async fn an_operation_that_goes_on_does_not_ask_for_its_open_paths_again(app: Ap
     .await
     .unwrap();
     assert_eq!(ran.status, db::Status::Succeeded, "{ran:?}");
+}
+
+/// How a side fails `instance.connection_environment`.
+#[derive(Clone, Copy, PartialEq)]
+enum Fails {
+    /// Before it wrote anything, as its receipt says. The code says nothing about that.
+    Unwritten,
+    /// After it may have written.
+    Late,
+}
+use Fails::{Late, Unwritten};
+
+/// What the web and the worker side of the test `N` do.
+static SIDES: [std::sync::Mutex<[Option<Fails>; 2]>; 8] =
+    [const { std::sync::Mutex::new([None, None]) }; 8];
+
+fn fails<const N: usize>(web: Option<Fails>, worker: Option<Fails>) {
+    *SIDES[N].lock().unwrap() = [web, worker];
+}
+
+/// Every node carries out an attachment change, but for the sides that [`fails`] names.
+fn attaching_app<const N: usize>() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = Agent::new(|kind, params| {
+            let side = usize::from(params["role"] == "worker");
+            let fails = SIDES[N].lock().unwrap()[side];
+            match fails.filter(|_| kind == action::INSTANCE_CONNECTION_ENVIRONMENT) {
+                Some(fails) => {
+                    let error = orbit_proto::ActionError::from("refused by the test".to_owned());
+                    let member = orbit_proto::instance::ENVIRONMENT_WRITTEN;
+                    Err(match fails {
+                        Unwritten => error.with_details(json!({member: false})),
+                        Late => error,
+                    })
+                }
+                None => {
+                    Ok(json!({"environment": {"status": "changed"}, "access": {"changed": true}}))
+                }
+            }
+        });
+        s.bus = Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+/// The database `shop` on the strict node `data`, and an Instance with its web side on `web` and its workers on `worker`.
+async fn split_fleet(s: &TestState) -> i64 {
+    fleet(s, true).await;
+    database("shop", "data", 5432, "10.44.0.10", None).await;
+    let id = instance_on("web", "shop", "laravel-app", "active").await;
+    idb::set_worker_node(id, Some("worker"), Utc::now())
+        .await
+        .unwrap();
+    id
+}
+
+const BOTH: [&str; 2] = ["10.44.0.11", "10.44.0.12"];
+
+/// Attaches or detaches `what`, such as `database-connections/shop`.
+async fn change(s: &TestState, method: Method, id: i64, what: &str, body: Value) -> Value {
+    let uri = format!("/api/v1/instances/{id}/{what}");
+    let body = (!body.is_null()).then_some(body);
+    let (status, res) = call(s, method, &uri, body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    finished(s, res["data"]["id"].as_str().unwrap()).await
+}
+
+const SHOP: &str = "database-connections/shop";
+
+async fn attach(s: &TestState, id: i64) -> Value {
+    change(s, Method::PUT, id, SHOP, Value::Null).await
+}
+
+async fn detach(s: &TestState, id: i64) -> Value {
+    change(s, Method::DELETE, id, SHOP, Value::Null).await
+}
+
+/// Whether a snapshot of `data` opens a path for an attachment that failed on its way.
+async fn unfinished(s: &TestState) -> bool {
+    let records = Records::load(s, None).await.unwrap();
+    let derived = records.derive(records.node("data").unwrap());
+    let mut reasons = derived.exposures.iter().flat_map(|e| &e.reasons);
+    reasons.any(|reason| matches!(reason, Reason::Unfinished(_)))
+}
+
+/// Where the orders that change an environment stand.
+fn written(s: &TestState) -> Vec<usize> {
+    positions(s, action::INSTANCE_CONNECTION_ENVIRONMENT)
+}
+
+/// The operator rules, which no attachment changes.
+async fn rules() -> usize {
+    db::firewall::list(None).await.unwrap().len()
+}
+
+#[laravel::test(app = attaching_app::<0>)]
+async fn attach_opens_the_path_before_writing_the_environment(app: Application) {
+    let s = state(&app).await;
+    let id = split_fleet(&s).await;
+    let opened = positions(&s, action::FIREWALL_APPLY).len();
+    let done = attach(&s, id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    // Both sides of the Instance, before either of them gets any order. The node that has nothing to do with it stays out.
+    let applied = positions(&s, action::FIREWALL_APPLY);
+    assert!(applied.len() > opened && written(&s).len() == 2);
+    assert!(applied.last() < to_consumers(&s).first(), "{:?}", runs(&s));
+    let last = &runs(&s)[*applied.last().unwrap()].params["snapshot"];
+    let last: Snapshot = serde_json::from_value(last.clone()).unwrap();
+    let ports: Vec<_> = last.exposures.iter().map(|e| e.port.get()).collect();
+    assert_eq!(
+        (admitted(&s), ports),
+        (BOTH.map(str::to_owned).into(), vec![5432])
+    );
+
+    // The attachment itself keeps the path now, until its last user is gone.
+    assert_eq!(held_paths::list().await.unwrap(), []);
+    let other = instance_on("web", "blog", "laravel-app", "active").await;
+    let done = attach(&s, other).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    refresh(&s).await;
+    assert_eq!(admitted(&s), BOTH);
+    let done = detach(&s, id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    refresh(&s).await;
+    assert_eq!(admitted(&s), BOTH[..1]);
+    let done = detach(&s, other).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    refresh(&s).await;
+    assert_eq!((admitted(&s), rules().await), (Vec::new(), 0));
+    assert!(held(&s).unwrap().exposures.is_empty());
+}
+
+#[laravel::test(app = attaching_app::<0>)]
+async fn attach_fails_with_a_code_when_the_strict_node_does_not_apply(app: Application) {
+    let s = state(&app).await;
+    let id = split_fleet(&s).await;
+    let agent = s.bus.agent().unwrap();
+    let refuse = async || {
+        let done = attach(&s, id).await;
+        refused(&s, &done, 0).await;
+        assert_eq!(held_paths::unfinished(id).await.unwrap(), []);
+        assert_eq!(ddb::targets(id).await.unwrap(), []);
+    };
+    agent.firewall("data", |f| f.fails = Some("firewall.apply_failed"));
+    refuse().await;
+    agent.firewall("data", |f| f.fails = None);
+    s.presence.forget("data");
+    refuse().await;
+
+    // Back online, the node gets nothing of either try. An operator's deny for one side stops both.
+    back("data").await;
+    refresh(&s).await;
+    assert_eq!(admitted(&s), Vec::<String>::new());
+    let rule = deny(&s, "5432", "10.44.0.12").await;
+    refuse().await;
+    allow(&s, rule).await;
+    let done = attach(&s, id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    refresh(&s).await;
+    assert_eq!(admitted(&s), BOTH);
+}
+
+/// The database is on the Instance's own node, which reaches it over the Instance bridge. Only the worker comes over the network.
+#[laravel::test(app = attaching_app::<0>)]
+async fn a_local_database_opens_nothing_and_its_worker_needs_a_path(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, true).await;
+    let agent = s.bus.agent().unwrap();
+    agent.keep_firewall("web", fake::Node::default());
+    fake::announce_strict(&s, "web").await;
+    refresh(&s).await;
+    database("shop", "web", 5432, "10.44.0.11", None).await;
+    let server = ddb::get_server("shop").await.unwrap().unwrap().id;
+    let bridge = Some("10.253.0.1");
+    ddb::set_server_active(server, "10.44.0.11", bridge, Utc::now())
+        .await
+        .unwrap();
+    let id = instance_on("web", "shop", "laravel-app", "active").await;
+    let web = || agent.firewall("web", |f| f.held.clone()).unwrap();
+    let before = web();
+    let done = attach(&s, id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    refresh(&s).await;
+    assert_eq!(web(), before);
+    let done = detach(&s, id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+
+    idb::set_worker_node(id, Some("worker"), Utc::now())
+        .await
+        .unwrap();
+    let rule = deny_on(&s, "web", "5432", "10.44.0.12").await;
+    let before = written(&s).len();
+    let done = attach(&s, id).await;
+    assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+    assert_eq!(written(&s).len(), before);
+    db::firewall::delete(rule).await.unwrap();
+    let done = attach(&s, id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let sets = web().source_sets;
+    let users: Vec<_> = sets.iter().filter(|(name, _)| *name != "admin").collect();
+    assert_eq!(users.len(), 1);
+    assert_eq!(json!(users[0].1), json!(["10.44.0.12"]));
+}
+
+/// The environment of the worker names the private address of a server that the web side reaches over the bridge. After a failure the
+/// detach finds the lines of each side, also once the server's node has another address.
+#[laravel::test(app = attaching_app::<1>)]
+async fn a_detach_finds_what_each_side_may_have_got(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, true).await;
+    database("shop", "web", 5432, "10.44.0.11", None).await;
+    let server = ddb::get_server("shop").await.unwrap().unwrap().id;
+    let bridge = Some("10.253.0.1");
+    ddb::set_server_active(server, "10.44.0.11", bridge, Utc::now())
+        .await
+        .unwrap();
+    let id = instance_on("web", "shop", "laravel-app", "active").await;
+    idb::set_worker_node(id, Some("worker"), Utc::now())
+        .await
+        .unwrap();
+    let mut files = Files::new("APP_NAME=Shop\n");
+    fails::<1>(None, Some(Late));
+    let done = attach(&s, id).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    files.follow(&s, &[]);
+    assert!(files.web.contains("DB_HOST=10.253.0.1\n"), "{files:?}");
+    assert!(files.worker.contains("DB_HOST=10.44.0.11\n"), "{files:?}");
+    ddb::set_server_active(server, "10.44.0.21", bridge, Utc::now())
+        .await
+        .unwrap();
+    fails::<1>(None, None);
+    let done = detach(&s, id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    files.follow(&s, &[]);
+    assert_eq!([&files.web, &files.worker], ["APP_NAME=Shop\n"; 2]);
+}
+
+/// Another Instance of the node has the service on record without an order, because nothing of it runs yet. That says nothing of
+/// whether the service's node opened the way, so a running Instance waits for it.
+#[laravel::test(app = attaching_app::<0>)]
+async fn a_service_on_record_for_another_instance_is_still_confirmed(app: Application) {
+    let s = state(&app).await;
+    let live = split_fleet(&s).await;
+    let mut services = Vec::new();
+    for port in [8080, 8081, 8082] {
+        services.push(service(&format!("10.44.0.10:{port}:80")).await);
+    }
+    let waiting = waiting_instance().await;
+    let attach = async |id: i64, at: usize| node_service(&s, id, services[at], 8080 + at).await;
+    for at in [1, 2] {
+        let (status, res) = attach(live, at).await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+    }
+    let attached = async || nsdb::list(live).await.unwrap();
+    let kept = attached().await;
+    assert_eq!(kept.len(), 2);
+
+    s.presence.forget("data");
+    let (status, res) = attach(waiting, 0).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    refresh(&s).await;
+    let before = written(&s);
+    let (status, res) = attach(live, 0).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{res}");
+    assert_eq!(last_failure().await.as_deref(), Some(paths::NOT_OPEN));
+    assert_eq!((written(&s), attached().await), (before, kept.clone()));
+
+    // A detach leaves the other service as it is and asks nothing of its node.
+    let gone = format!("node-service-targets/{}", kept[0].id);
+    let done = change(&s, Method::DELETE, live, &gone, Value::Null).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+
+    // Back again it takes the revision, but a deny comes first. Without that the attachment goes through.
+    back("data").await;
+    refresh(&s).await;
+    let rule = deny(&s, "8080", "10.44.0.11").await;
+    let before = written(&s);
+    let (status, res) = attach(live, 0).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{res}");
+    assert_eq!(last_failure().await.as_deref(), Some(paths::NOT_OPEN));
+    assert_eq!((written(&s), attached().await.len()), (before, 1));
+    assert_eq!(held_paths::list().await.unwrap(), []);
+    allow(&s, rule).await;
+    let (status, res) = attach(live, 0).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(attached().await.len(), 2);
+}
+
+/// A Docker Process that runs on `data` and publishes `ports`.
+async fn service(ports: &str) -> i64 {
+    let spec = json!({"image": format!("service@sha256:{}", "a".repeat(64)), "ports": [ports]});
+    let process = db::processes::NewProcess {
+        node: "data".into(),
+        instance_id: None,
+        project_process_id: None,
+        name: format!("service-{}", ports.replace([':', '.'], "-")),
+        runtime: "docker".into(),
+        spec: spec.as_object().unwrap().clone(),
+        desired_state: "running".into(),
+    };
+    let process = db::processes::insert_process(&process, Utc::now())
+        .await
+        .unwrap();
+    let query = db::sql("UPDATE processes SET status = 'active'").unwrap();
+    query.statement().await.unwrap();
+    process.id
+}
+
+/// An Instance on `web` of which nothing runs yet.
+async fn waiting_instance() -> i64 {
+    let id = instance_on("web", "later", "laravel-app", "active").await;
+    let query = db::sql("UPDATE instances SET container = NULL, release_live = NULL WHERE id = ?1");
+    query.unwrap().bind(id).statement().await.unwrap();
+    id
+}
+
+async fn node_service(s: &TestState, id: i64, process: i64, port: usize) -> (StatusCode, Value) {
+    let body = json!({
+        "process_id": process, "port": port,
+        "host_env_key": format!("S{port}_HOST"), "port_env_key": format!("S{port}_PORT"),
+    });
+    let path = format!("/api/v1/instances/{id}/node-service-targets");
+    call(s, Method::POST, &path, Some(body)).await
+}
+
+/// How the last Operation failed.
+async fn last_failure() -> Option<String> {
+    let query = db::sql("SELECT error_code FROM operations ORDER BY rowid DESC LIMIT 1");
+    query.unwrap().scalar().await.unwrap()
+}
+
+/// Another Cluster has a cache at the same LAN address and port, on a node without strict access. The service attached here is the
+/// Process in the Instance's own Cluster, whose node denies it.
+#[laravel::test(app = attaching_app::<0>)]
+async fn a_service_on_a_shared_lan_address_is_judged_on_its_own_node(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, true).await;
+    same_lan_twice().await;
+    let there = Some("192.168.6.40");
+    database("cache", "other", 6379, "10.44.0.13", there).await;
+    let live = instance_on("web", "shop", "laravel-app", "active").await;
+    let process = service("192.168.6.40:6379:80").await;
+    let waiting = waiting_instance().await;
+    refresh(&s).await;
+    let rule = deny(&s, "6379", "192.168.6.30").await;
+    let (status, res) = node_service(&s, waiting, process, 6379).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["address"], "192.168.6.40");
+    let (status, res) = node_service(&s, live, process, 6379).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{res}");
+    assert_eq!(last_failure().await.as_deref(), Some(paths::NOT_OPEN));
+    assert_eq!(written(&s), Vec::<usize>::new());
+    assert_eq!(nsdb::list(live).await.unwrap(), []);
+
+    allow(&s, rule).await;
+    let (status, res) = node_service(&s, live, process, 6379).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    s.presence.forget("data");
+    let gone = format!("node-service-targets/{}", res["data"]["id"]);
+    let done = change(&s, Method::DELETE, live, &gone, Value::Null).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+}
+
+/// `node` serves Reverb at `address`, and the app `chat` is there to attach.
+async fn listener(node: &str, address: &str) {
+    let now = Utc::now();
+    db::set_role(node, "websocket", "active", now)
+        .await
+        .unwrap();
+    let listener = db::websockets::NodeRecord {
+        node: node.into(),
+        epoch: "e".into(),
+        revision: 1,
+        address: address.into(),
+        bridge_address: None,
+        applied_at: now,
+    };
+    db::websockets::record_node(&listener).await.unwrap();
+    if db::websockets::get("chat").await.unwrap().is_none() {
+        let chat = db::websockets::create("chat", "chat", "key", "synthetic", now);
+        chat.await.unwrap().unwrap();
+    }
+}
+
+const CHAT: &str = "websocket-apps/chat";
+
+/// As with a database: the way to the listener opens first or nothing changes, a half-written attachment keeps it, and a detach
+/// closes it. Which listener a side has stays in doubt when its receipt says only that no environment was written.
+#[laravel::test(app = attaching_app::<2>)]
+async fn a_websocket_app_opens_keeps_and_closes_its_path(app: Application) {
+    let s = state(&app).await;
+    let id = split_fleet(&s).await;
+    listener("data", "10.44.0.10").await;
+    refresh(&s).await;
+    let put = async || change(&s, Method::PUT, id, CHAT, Value::Null).await;
+    let rule = deny(&s, "8443", "10.44.0.12").await;
+    refused(&s, &put().await, 0).await;
+    assert_eq!(held_paths::unfinished(id).await.unwrap(), []);
+    allow(&s, rule).await;
+
+    fails::<2>(Some(Unwritten), None);
+    assert_eq!(put().await["status"], "failed");
+    assert_eq!(held_paths::list().await.unwrap(), []);
+    assert_eq!(held_paths::unfinished(id).await.unwrap(), []);
+    let doubts = db::websockets::unresolved_listeners().await.unwrap();
+    assert_eq!((doubts.len(), doubts[0].side.as_str()), (1, "web"));
+
+    fails::<2>(None, Some(Late));
+    assert_eq!(put().await["status"], "failed");
+    refresh(&s).await;
+    assert_eq!(
+        (admitted(&s), unfinished(&s).await),
+        (BOTH.map(str::to_owned).into(), true)
+    );
+    let applied = positions(&s, action::FIREWALL_APPLY);
+    assert!(applied.iter().any(|at| Some(at) < written(&s).first()));
+
+    fails::<2>(None, None);
+    let done = change(&s, Method::DELETE, id, CHAT, Value::Null).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    refresh(&s).await;
+    assert_eq!((admitted(&s), unfinished(&s).await), (Vec::new(), false));
+
+    let done = put().await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    refresh(&s).await;
+    assert_eq!(
+        (admitted(&s), unfinished(&s).await),
+        (BOTH.map(str::to_owned).into(), false)
+    );
+    s.presence.forget("data");
+    let done = change(&s, Method::DELETE, id, CHAT, Value::Null).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    back("data").await;
+    refresh(&s).await;
+    assert_eq!(admitted(&s), Vec::<String>::new());
+}
+
+/// Another listener comes first now, on a node that nobody asked, and later none is active. A change of a database is no reason to
+/// move the Instance there, or to fail.
+#[laravel::test(app = attaching_app::<0>)]
+async fn a_database_change_leaves_the_websocket_listener_alone(app: Application) {
+    let s = state(&app).await;
+    let id = split_fleet(&s).await;
+    listener("other", "10.44.0.13").await;
+    let done = change(&s, Method::PUT, id, CHAT, Value::Null).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    listener("data", "10.44.0.10").await;
+    refresh(&s).await;
+    let rule = deny(&s, "8443", "any").await;
+    let at = || {
+        let runs = runs(&s).into_iter().rev();
+        let sent = runs.filter(|run| run.kind == action::INSTANCE_CONNECTION_ENVIRONMENT);
+        let hosts = sent
+            .take(2)
+            .map(|run| run.params["access"]["hosts"][0]["address"].clone());
+        hosts.collect::<Vec<_>>()
+    };
+    let done = attach(&s, id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(at(), ["10.44.0.13", "10.44.0.13"]);
+    allow(&s, rule).await;
+    for node in ["other", "data"] {
+        db::set_role(node, "websocket", "failed", Utc::now())
+            .await
+            .unwrap();
+    }
+    let done = detach(&s, id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(at(), ["10.44.0.13", "10.44.0.13"]);
+}
+
+#[laravel::test(app = attaching_app::<3>)]
+async fn a_failure_after_the_web_environment_was_written_keeps_the_path(app: Application) {
+    let s = state(&app).await;
+    let id = split_fleet(&s).await;
+    let failed = async || {
+        let done = attach(&s, id).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        refresh(&s).await;
+    };
+    // The web side refused before it wrote anything.
+    fails::<3>(Some(Unwritten), None);
+    failed().await;
+    assert_eq!((admitted(&s), unfinished(&s).await), (Vec::new(), false));
+    assert!(held_paths::unfinished(id).await.unwrap().is_empty());
+    // The same words without that say nothing, so what it may have written counts.
+    fails::<3>(Some(Late), None);
+    failed().await;
+    assert_eq!(
+        (admitted(&s), unfinished(&s).await),
+        (BOTH.map(str::to_owned).into(), true)
+    );
+    // A repeat that wrote nothing takes back nothing of that.
+    fails::<3>(Some(Unwritten), None);
+    failed().await;
+    assert_eq!(held_paths::unfinished(id).await.unwrap().len(), 1);
+    assert_eq!(admitted(&s), BOTH);
+
+    // The web side has the environment, and the worker side says that it does not. All that is left are unfinished paths.
+    fails::<3>(None, Some(Unwritten));
+    failed().await;
+    assert_eq!(admitted(&s), BOTH);
+    let left = held_paths::list().await.unwrap();
+    assert!(left.len() == 4 && left.iter().all(|held| held.unfinished == Some(id)));
+    assert!(ddb::targets(id).await.unwrap().is_empty());
+
+    // A repeat that succeeds makes it an attachment like any other.
+    fails::<3>(None, None);
+    let done = attach(&s, id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    refresh(&s).await;
+    assert_eq!(
+        (admitted(&s), unfinished(&s).await),
+        (BOTH.map(str::to_owned).into(), false)
+    );
+    assert_eq!(held_paths::list().await.unwrap(), []);
+    let done = detach(&s, id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    refresh(&s).await;
+    assert_eq!(admitted(&s), Vec::<String>::new());
+}
+
+/// The `.env` of each side after the orders it carried out, through the agent's own checks and editor.
+#[derive(Debug)]
+struct Files {
+    web: String,
+    worker: String,
+    seen: usize,
+}
+
+impl Files {
+    fn new(before: &str) -> Self {
+        Self {
+            web: before.into(),
+            worker: before.into(),
+            seen: 0,
+        }
+    }
+
+    /// Carries out the orders since the last time, but those of the roles in `stopped`, which wrote nothing.
+    fn follow(&mut self, s: &TestState, stopped: &[&str]) {
+        use orbit_host::{DotenvPair, DotenvWritten, dotenv_check, dotenv_edit};
+
+        let runs = runs(s);
+        for run in &runs[self.seen..] {
+            let role = run.params["role"].as_str().unwrap_or("web");
+            if run.kind != action::INSTANCE_CONNECTION_ENVIRONMENT || stopped.contains(&role) {
+                continue;
+            }
+            let file = match role {
+                "worker" => &mut self.worker,
+                _ => &mut self.web,
+            };
+            let edit = |list: &str| run.params["environment"][list].clone();
+            let set: Vec<DotenvPair> = serde_json::from_value(edit("set")).unwrap();
+            let remove: Vec<DotenvWritten> = serde_json::from_value(edit("remove")).unwrap();
+            dotenv_check(&set, &remove).unwrap();
+            let (edited, _) = dotenv_edit(file.as_bytes(), &set, &remove).unwrap();
+            if let Some(edited) = edited {
+                *file = String::from_utf8(edited).unwrap();
+            }
+        }
+        self.seen = runs.len();
+    }
+}
+
+/// Two keys of the Instance's own that the attachment replaces come back, but not over what somebody wrote since. The rest goes,
+/// and a line that somebody changed stays.
+#[laravel::test(app = attaching_app::<4>)]
+async fn a_detach_takes_an_unfinished_attachment_out_again(app: Application) {
+    let s = state(&app).await;
+    let id = split_fleet(&s).await;
+    fails::<4>(None, Some(Unwritten));
+    let mut env = idb::get(id).await.unwrap().unwrap().environment;
+    env.insert("DB_CONNECTION".into(), json!("sqlite"));
+    env.insert("DB_DATABASE".into(), json!("local"));
+    idb::set_environment(id, &env, Utc::now()).await.unwrap();
+    let before = "APP_NAME=Shop\nDB_CONNECTION=sqlite\nDB_DATABASE=local\n";
+    let mut files = Files::new(before);
+    let replace = json!({"replace": true});
+    let done = change(&s, Method::PUT, id, SHOP, replace).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    files.follow(&s, &["worker"]);
+    assert!(files.web.contains("DB_PASSWORD=synthetic"));
+    assert!(files.web.contains("DB_CONNECTION=pgsql"));
+    assert!(unfinished(&s).await);
+    files.web = files
+        .web
+        .replace("DB_DATABASE=shop", "DB_DATABASE=mine")
+        .replace("DB_USERNAME=shop", "DB_USERNAME=me");
+    files.worker = files
+        .worker
+        .replace("DB_CONNECTION=sqlite", "DB_CONNECTION=mysql");
+
+    // It needs no strict node either.
+    fails::<4>(None, None);
+    s.presence.forget("data");
+    let done = detach(&s, id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    files.follow(&s, &[]);
+    let (web, worker) = (files.web.as_str(), files.worker.as_str());
+    let kept = "APP_NAME=Shop\nDB_CONNECTION=sqlite\nDB_DATABASE=mine\nDB_USERNAME=me\n";
+    assert_eq!(web, kept);
+    assert_eq!(worker, before.replace("sqlite", "mysql"));
+    back("data").await;
+    refresh(&s).await;
+    assert_eq!((admitted(&s), unfinished(&s).await), (Vec::new(), false));
+    assert_eq!(idb::get(id).await.unwrap().unwrap().environment, env);
+
+    // With nothing left there is nothing to detach.
+    let uri = format!("/api/v1/instances/{id}/{SHOP}");
+    let (status, res) = call(&s, Method::DELETE, &uri, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{res}");
+    assert_eq!(res["error"]["code"], "database.attachment_missing");
+}
+
+/// Database `blog` takes the place of `shop` under the same prefix and reaches the web side only. A detach of `blog` brings `shop`
+/// back, and one of `shop`, which is on record, clears both sides.
+#[laravel::test(app = attaching_app::<5>)]
+async fn a_detach_after_a_partial_replacement_clears_both_sides(app: Application) {
+    let s = state(&app).await;
+    let id = split_fleet(&s).await;
+    database("blog", "data", 5433, "10.44.0.10", None).await;
+    let before = "APP_NAME=Shop\n";
+    let mut files = Files::new(before);
+    let ports = async || {
+        refresh(&s).await;
+        let mut ports: Vec<_> = held(&s)
+            .unwrap()
+            .exposures
+            .iter()
+            .map(|e| e.port.get())
+            .collect();
+        ports.sort_unstable();
+        ports
+    };
+    let blog = "database-connections/blog";
+    for by in [blog, SHOP] {
+        fails::<5>(None, None);
+        let uri = format!("/api/v1/instances/{id}/{SHOP}");
+        call(&s, Method::PUT, &uri, None).await;
+        operations_end().await;
+        files.follow(&s, &[]);
+        let whole = [files.web.clone(), files.worker.clone()];
+        assert!(whole.iter().all(|file| file.contains("DB_DATABASE=shop")));
+
+        fails::<5>(None, Some(Unwritten));
+        let done = change(&s, Method::PUT, id, blog, json!({"replace": true})).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        files.follow(&s, &["worker"]);
+        assert!(files.web.contains("DB_DATABASE=blog"), "{files:?}");
+        assert!(files.worker.contains("DB_DATABASE=shop"), "{files:?}");
+        assert_eq!(ports().await, [5432, 5433]);
+
+        fails::<5>(None, None);
+        let done = change(&s, Method::DELETE, id, by, Value::Null).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        files.follow(&s, &[]);
+        let left = [files.web.clone(), files.worker.clone()];
+        if by == blog {
+            assert_eq!(left, whole);
+            assert_eq!(ports().await, [5432]);
+            assert_eq!(ddb::targets(id).await.unwrap().len(), 1);
+        } else {
+            assert_eq!(left, [before, before]);
+            assert_eq!(ports().await, Vec::<u16>::new());
+        }
+        assert!(held_paths::unfinished(id).await.unwrap().is_empty());
+    }
+}
+
+/// Until no Operation runs any more.
+async fn operations_end() {
+    while !db::running_operations().await.unwrap().is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// A detach needs no node to open anything: it works while the strict node is away, and that one closes the path later.
+#[laravel::test(app = attaching_app::<0>)]
+async fn a_detach_works_while_the_strict_node_is_away(app: Application) {
+    let s = state(&app).await;
+    let id = split_fleet(&s).await;
+    for body in [json!({}), json!({"prefix": "REPORTS"})] {
+        let done = change(&s, Method::PUT, id, SHOP, body).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+    }
+    s.presence.forget("data");
+    // Another attachment of the same server stays.
+    let done = detach(&s, id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    back("data").await;
+    refresh(&s).await;
+    assert_eq!(admitted(&s), BOTH);
+    s.presence.forget("data");
+    let last = json!({"prefix": "REPORTS"});
+    let done = change(&s, Method::DELETE, id, SHOP, last).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(admitted(&s), BOTH);
+    back("data").await;
+    refresh(&s).await;
+    assert_eq!(admitted(&s), Vec::<String>::new());
+}
+
+/// The way of `consumer` to the database on `data`.
+async fn way(s: &TestState, consumer: &str) -> Vec<orbit_hub_core::firewall::exposures::Opening> {
+    let records = Records::load(s, None).await.unwrap();
+    let access = json!({"endpoints": [{"address": "10.44.0.10", "port": 5432}]});
+    let openings = records.endpoints(consumer, &access, &[]);
+    assert_eq!(openings.len(), 1);
+    openings
+}
+
+fn host() -> [serde_json::Map<String, Value>; 1] {
+    let written = json!({"DB_HOST": "10.44.0.10"});
+    [written.as_object().unwrap().clone()]
+}
+
+/// Two attachments run: that of `other` opened its path and wrote nothing yet, that of `web` may have written.
+async fn two_running(s: &TestState, id: i64) {
+    for consumer in ["other", "web"] {
+        let input = json!({"instance_id": id, "slug": "shop", "prefix": "DB"});
+        let kind = operations::attach::kind::DATABASE_ADD;
+        let op = operations::record("web", kind, input).await.unwrap();
+        let openings = way(s, consumer).await;
+        held_paths::hold(op.id, &openings).await.unwrap();
+        if consumer == "web" {
+            let begun = held_paths::begin(op.id, id, &host(), &openings).await;
+            begun.unwrap();
+        }
+    }
+    refresh(s).await;
+    assert_eq!(admitted(s), ["10.44.0.11", "10.44.0.13"]);
+}
+
+/// The Hub starts again, more than once. Only the unfinished path is left, on record and in the snapshot, until it is settled.
+async fn restarts(s: &TestState, id: i64) {
+    for _start in 0..2 {
+        operations::resume(s, |_, _| None).await.unwrap();
+        refresh(s).await;
+        assert_eq!(admitted(s), ["10.44.0.11"]);
+        let left = held_paths::list().await.unwrap();
+        assert_eq!((left.len(), left[0].unfinished), (1, Some(id)));
+        let records = Records::load(s, None).await.unwrap();
+        let derived = records.derive(records.node("data").unwrap());
+        let reasons: Vec<_> = derived.exposures.iter().flat_map(|e| &e.reasons).collect();
+        assert_eq!(reasons, [&Reason::Unfinished(id)]);
+    }
+    held_paths::settle(id, &["DB_HOST"]).await.unwrap();
+    refresh(s).await;
+    assert_eq!(admitted(s), Vec::<String>::new());
+}
+
+#[laravel::test(app = attaching_app::<0>)]
+async fn a_restart_keeps_only_the_path_of_an_environment_that_may_be_written(app: Application) {
+    let s = state(&app).await;
+    let id = split_fleet(&s).await;
+    two_running(&s, id).await;
+    restarts(&s, id).await;
+}
+
+/// A restored database holds what ran when its backup was taken. Those Operations do not run again.
+#[laravel::test(app = attaching_app::<0>)]
+async fn a_restored_database_keeps_only_the_paths_of_an_unfinished_environment(app: Application) {
+    let s = state(&app).await;
+    let id = split_fleet(&s).await;
+    two_running(&s, id).await;
+    // What the restore writes for the Operations the backup held running.
+    let code = operations::interrupt::RESTORE_CODE;
+    let restored =
+        "UPDATE operations SET status = 'failed', error = ?1, error_code = ?1, finished_at = NULL
+                    WHERE status = 'running'";
+    let query = db::sql(restored).unwrap().bind(code);
+    query.statement().await.unwrap();
+    restarts(&s, id).await;
+}
+
+/// One Operation can change several Instances and try one again. Each keeps only its own paths, also two on one node with the same
+/// port, and a try that wrote nothing takes back nothing an earlier one wrote.
+#[laravel::test(app = attaching_app::<0>)]
+async fn unfinished_environments_of_one_operation_stay_apart(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, true).await;
+    database("shop", "data", 5432, "10.44.0.10", None).await;
+    for (first_settles, [one, two, three]) in [
+        (true, ["ada", "bea", "cleo"]),
+        (false, ["dora", "eve", "faye"]),
+    ] {
+        let first = instance_on("web", one, "laravel-app", "active").await;
+        let second = instance_on("web", two, "laravel-app", "active").await;
+        let third = instance_on("other", three, "laravel-app", "active").await;
+        let op = operations::record("data", "proof.moves", json!({})).await;
+        let op = op.unwrap().id;
+        let begin = async |instance: i64, consumer: &str| {
+            let openings = way(&s, consumer).await;
+            held_paths::hold(op, &openings).await.unwrap();
+            let begun = held_paths::begin(op, instance, &host(), &openings).await;
+            begun.unwrap()
+        };
+        begin(first, "web").await;
+        let retried = begin(first, "web").await;
+        held_paths::abandon(retried).await.unwrap();
+        begin(second, "web").await;
+        // The third one opened its path and wrote nothing.
+        held_paths::hold(op, &way(&s, "other").await).await.unwrap();
+        let kept = async || {
+            let held = held_paths::list().await.unwrap().into_iter();
+            let kept = held.map(|held| (held.unfinished, held.opening.consumer.unwrap()));
+            let mut kept: Vec<_> = kept.collect();
+            kept.sort();
+            kept
+        };
+        let web = |owner| (owner, "web".to_owned());
+        let expected = [
+            (None, "other".to_owned()),
+            web(None),
+            web(Some(first)),
+            web(Some(second)),
+        ];
+        assert_eq!(kept().await, expected);
+        assert!(held_paths::unfinished(third).await.unwrap().is_empty());
+
+        // One is done, while the Operation runs. What the other needs is still open after a restart.
+        let (done, left) = match first_settles {
+            true => (first, second),
+            false => (second, first),
+        };
+        held_paths::settle(done, &["DB_HOST"]).await.unwrap();
+        operations::resume(&s, |_, _| None).await.unwrap();
+        assert_eq!(kept().await, [web(Some(left))]);
+        refresh(&s).await;
+        assert_eq!(admitted(&s), ["10.44.0.11"]);
+        held_paths::settle(left, &["DB_HOST"]).await.unwrap();
+        refresh(&s).await;
+        assert_eq!(admitted(&s), Vec::<String>::new());
+    }
 }

@@ -22,6 +22,7 @@ const CORE_TABLES: &[EncryptedTable] = &[
     EncryptedTable::new("database_users", &[Text("password")]),
     EncryptedTable::new("websocket_apps", &[Text("secret")]),
     EncryptedTable::new("instance_environment", &[Text("value")]),
+    EncryptedTable::new("instance_unfinished_environments", &[Json("written")]),
     EncryptedTable::new("project_setup_steps", &[Text("command")]),
     EncryptedTable::new("instance_deploy_steps", &[Text("command")]),
     EncryptedTable::new("schedules", &[Text("command")]),
@@ -134,13 +135,14 @@ mod tests {
     use crate::db::{self, databases as ddb, instances as idb, processes as pdb, projects, sql};
 
     /// Each secret column with a distinct plain value, written through the Hub's own code.
-    const PLAIN: [&str; 6] = [
+    const PLAIN: [&str; 7] = [
         "db-password-plain",
         "user-password-plain",
         "ws-secret-plain",
         "env-app-key-plain",
         "process-env-plain",
         "project-env-plain",
+        "unfinished-env-plain",
     ];
 
     /// Writes one row per secret column through the Hub's code. Answers the database slug.
@@ -215,6 +217,10 @@ mod tests {
         )
         .await
         .unwrap();
+        let written = Map::from_iter([("DB_PASSWORD".into(), json!(PLAIN[6]))]);
+        db::held_paths::begin(uuid::Uuid::nil(), instance.id, &[written], &[])
+            .await
+            .unwrap();
         let spec = |value: &str| {
             json!({"command": ["x"], "environment": {"API_KEY": value}})
                 .as_object()
@@ -259,6 +265,7 @@ mod tests {
             "SELECT value FROM instance_environment",
             "SELECT spec FROM processes",
             "SELECT spec FROM project_processes",
+            "SELECT written FROM instance_unfinished_environments",
         ] {
             for row in sql(select).unwrap().select().await.unwrap() {
                 out.push(row.try_get::<String>(0).unwrap());
@@ -273,6 +280,7 @@ mod tests {
         let user = ddb::list_users(d.id).await.unwrap().remove(0);
         let app = db::websockets::get("chat").await.unwrap().unwrap();
         let instance = idb::by_name(1, idb::DEFAULT).await.unwrap().unwrap();
+        let unfinished = db::held_paths::unfinished(instance.id).await.unwrap();
         let process = pdb::get_process(1).await.unwrap().unwrap();
         let project_process = projects::get_project_process(1, "worker")
             .await
@@ -291,6 +299,7 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .to_owned(),
+            unfinished[0]["DB_PASSWORD"].as_str().unwrap().to_owned(),
         ]
     }
 

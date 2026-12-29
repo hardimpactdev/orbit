@@ -38,6 +38,11 @@ sequenceDiagram
     %%> - records `instance.websocket_add` as `running`; does not save the attachment or keys yet
     D-->>G: Operation ID
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    Note over G: Open the way to the listener<br/>firewall.path_not_open
+    %%> What it does:
+    %%> - records the path from each node of the Instance, its worker node included, to the listener that this side gets for as long as the Operation runs. A side on that node itself needs none
+    %%> - a listener node with strict access has to admit both sides by then, also when another Instance uses it already. Otherwise the Operation fails with `firewall.path_not_open`, sends no order and leaves no path
+    %%> - then saves the keys and values as an unfinished environment, encrypted, with these paths
     G->>N: Publish instance.connection_environment order<br/>orbit.agent.{node}.orders · <op>.instance.connection-environment.instance-<id>
     %%> What it does:
     %%> - chooses Reverb's listener (own node's bridge address if it serves Reverb, else first `websocket` node's private address) and publishes ACL endpoint, hosts line, listener CA, and the seven Reverb keys as a sealed NATS JetStream order, adding `flavor: "production"` for production Instances (5 min timeout)
@@ -79,6 +84,8 @@ sequenceDiagram
       G->>D: Mark Operation failed<br/>nothing recorded
       %%> Result:
       %%> - records no attachment or keys, so the caller can run the same call again
+      %%> - when the first node says in its receipt that it wrote nothing (`environment_written: false`), the unfinished environment and its paths go
+      %%> - after any other failure, a lost answer or a Hub restart they stay, because the running app may use them, until a repeat succeeds or a detach takes the values out
       %%> - keeps which side of a split Instance took the listener for certain, and marks one whose order got no answer as unresolved, until a change of the Instance succeeds
     end
     loop poll_after_seconds (2–15 s) until terminal

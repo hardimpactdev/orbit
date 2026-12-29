@@ -142,12 +142,33 @@ fn target(
     }
 }
 
-/// Params [`Params`]. Answers `{environment: {status, written, added, kept, unchanged, removed}, access, restarted}`:
-/// key names, never a value. `status` is `changed`, `unchanged`, or `deferred` for a production Instance with no
-/// release yet.
+/// [`change`]. A failure before the first byte of `.env` was written says so
+/// ([`orbit_proto::instance::ENVIRONMENT_WRITTEN`]), so the Hub knows that the running app got nothing new.
 pub fn connection_environment(
     ctx: &Context,
     params: &Value,
+) -> Result<Value, orbit_proto::ActionError> {
+    let mut written = false;
+    change(ctx, params, &mut written).map_err(|error| unwritten(error, written))
+}
+
+/// `error` with what became of the environment, unless something of it may be `written`.
+fn unwritten(error: orbit_proto::ActionError, written: bool) -> orbit_proto::ActionError {
+    if written {
+        return error;
+    }
+    let mut details = error.details().cloned().unwrap_or_else(|| json!({}));
+    details[orbit_proto::instance::ENVIRONMENT_WRITTEN] = json!(false);
+    error.with_details(details)
+}
+
+/// Params [`Params`]. Answers `{environment: {status, written, added, kept, unchanged, removed}, access, restarted}`:
+/// key names, never a value. `status` is `changed`, `unchanged`, or `deferred` for a production Instance with no
+/// release yet. `written` turns true before `.env` can change.
+fn change(
+    ctx: &Context,
+    params: &Value,
+    written: &mut bool,
 ) -> Result<Value, orbit_proto::ActionError> {
     let p: Params = parse(params)?;
     if !in_workspace(&p.application) {
@@ -194,6 +215,7 @@ pub fn connection_environment(
         &p.application,
         &p.environment.set,
         &p.environment.remove,
+        written,
     )?;
     let restarted = if changed {
         refresh_for_role(s, &project, &name, &p.application, p.role)?
@@ -211,13 +233,14 @@ pub fn connection_environment(
 }
 
 /// Edits the container's `.env` in `application` with Orbit's `.env` editor and writes it back when it changed, keeping
-/// its owner and mode. Answers whether it changed and what changed, by key name.
+/// its owner and mode. Answers whether it changed and what changed, by key name. `written` turns true before it can change.
 fn edit_env(
     project: &str,
     name: &str,
     application: &str,
     set: &[Pair],
     remove: &[Written],
+    written: &mut bool,
 ) -> Result<(bool, orbit_host::DotenvReport), String> {
     if set.is_empty() && remove.is_empty() {
         return Ok((false, orbit_host::DotenvReport::default()));
@@ -229,6 +252,7 @@ fn edit_env(
     let (changed, report) = dotenv_edit(&bytes, set, remove)
         .map_err(|e| format!("env.configuration_invalid: {file}: {e}"))?;
     if let Some(content) = &changed {
+        *written = true;
         push_file(
             project,
             name,
@@ -284,7 +308,7 @@ pub(super) fn apply(
 ) -> Result<Value, String> {
     let project = project_of(s, instance_id)?;
     let reached = converge(s, instance_id, &project, name, &a.access)?;
-    let (changed, report) = edit_env(&project, name, application, &a.environment, &[])?;
+    let (changed, report) = edit_env(&project, name, application, &a.environment, &[], &mut false)?;
     let mut environment = serde_json::to_value(&report).map_err(|e| e.to_string())?;
     environment["status"] = json!(if changed { "changed" } else { "unchanged" });
     Ok(json!({
@@ -304,7 +328,7 @@ pub(super) fn withdraw(
     a: &Attachments,
 ) -> Result<(), String> {
     let project = project_of(s, instance_id)?;
-    edit_env(&project, name, application, &[], &a.written())?;
+    edit_env(&project, name, application, &[], &a.written(), &mut false)?;
     converge(s, instance_id, &project, name, &Access::default()).map(drop)
 }
 
@@ -545,9 +569,54 @@ mod tests {
     #[test]
     fn access_only_attachments_do_not_need_a_dotenv_file() {
         assert_eq!(
-            edit_env("unused", "unused", "/srv/workspace", &[], &[]).unwrap(),
+            edit_env("unused", "unused", "/srv/workspace", &[], &[], &mut false).unwrap(),
             (false, orbit_host::DotenvReport::default())
         );
+    }
+
+    /// What a failure before the write tells the Hub survives the receipt, whatever the failure was. One that can come after it
+    /// says nothing.
+    #[test]
+    fn a_failure_before_the_write_says_so_through_the_receipt() {
+        let kind = orbit_proto::action::INSTANCE_CONNECTION_ENVIRONMENT;
+        let told = |error: orbit_proto::ActionError| {
+            let sent = crate::orders::finalize(uuid::Uuid::nil(), kind, Err(error));
+            let wire = serde_json::to_vec(&sent).unwrap();
+            let read: orbit_proto::ActionResult = serde_json::from_slice(&wire).unwrap();
+            assert!(!read.ok);
+            read.output
+                .get(orbit_proto::instance::ENVIRONMENT_WRITTEN)
+                .cloned()
+        };
+        // Refused by the checks, before any container is asked for.
+        let ctx = crate::executor::tests::ctx();
+        let params = json!({"instance_id": 7, "application": "/srv/workspace", "access": {},
+            "environment": {"set": [{"key": "DB HOST", "value": "10.44.0.10"}]}});
+        let refused = connection_environment(&ctx, &params).unwrap_err();
+        assert_eq!(told(refused), Some(json!(false)));
+
+        // No such container: the first read of `.env` fails.
+        let set = [Pair {
+            key: "DB_HOST".into(),
+            value: "10.44.0.10".into(),
+            instead_of: None,
+        }];
+        let mut written = false;
+        let error = edit_env(
+            "unused",
+            "unused",
+            "/srv/workspace",
+            &set,
+            &[],
+            &mut written,
+        )
+        .unwrap_err();
+        assert!(!written);
+        assert_eq!(
+            told(unwritten(error.clone().into(), false)),
+            Some(json!(false))
+        );
+        assert_eq!(told(unwritten(error.into(), true)), None);
     }
 
     /// The lines a create's attachments wrote are found again by the Hub's fingerprint of `KEY=value`, so the
@@ -596,6 +665,7 @@ mod tests {
                 a.environment.push(Pair {
                     key: "DB_PASSWORD".into(),
                     value: "test-db-secret".into(),
+                    instead_of: None,
                 });
                 a.access.endpoints.insert(access::Endpoint {
                     address: "10.253.0.1".parse().unwrap(),
