@@ -242,12 +242,8 @@ impl Fixture {
     }
 
     fn prepared() -> Self {
-        run(Self::prepared_here())
-    }
-
-    async fn prepared_here() -> Self {
         let mut f = Self::new();
-        f.rename.prepare().await.unwrap();
+        run(f.rename.prepare()).unwrap();
         f.rename.host.calls.clear();
         f
     }
@@ -930,9 +926,9 @@ fn live_nats_the_name_that_is_left_has_no_bucket_when_it_is_free() {
     use orbit_hub_core::nats_auth::tests::{Live, SEED, keys};
 
     const ID: &str = "00000000-0000-4000-8000-000000000001";
-    run(async {
-        for (confirmed, left, kept) in [(true, FORMER, "hub"), (false, "hub", FORMER)] {
-            let mut f = Fixture::prepared_here().await;
+    for (confirmed, left, kept) in [(true, FORMER, "hub"), (false, "hub", FORMER)] {
+        let mut f = Fixture::prepared();
+        run(async {
             let users = keys().in_phase(Phase::Admitted).server_config();
             let live = Live::start_with_authorization(&[], &users).await;
             let broker = System {
@@ -974,8 +970,8 @@ fn live_nats_the_name_that_is_left_has_no_bucket_when_it_is_free() {
                     assert!(broker.has_bucket(&bucket).await, "{bucket}");
                 }
             }
-        }
-    });
+        });
+    }
 }
 
 /// The guard before the Hub changes its user, against a real broker: it holds until the broker runs with both users.

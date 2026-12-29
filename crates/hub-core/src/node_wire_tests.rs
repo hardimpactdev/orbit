@@ -1198,3 +1198,153 @@ async fn live_nats_an_object_deleted_on_its_way_does_not_come_back(app: laravel:
     assert!(!to.info("gone-0001").await.is_ok_and(|info| !info.deleted));
     assert!(to.info("stay-0001").await.is_ok_and(|info| !info.deleted));
 }
+
+/// The agent that is `token` on NATS takes its orders to publish logs and answers each; `lists` gets the streams of each.
+async fn takes_logs(client: Client, token: String, key: Arc<SealKey>, lists: Lists) {
+    use futures::StreamExt as _;
+
+    let js = async_nats::jetstream::new(client);
+    let consumer: async_nats::jetstream::consumer::PullConsumer = js
+        .get_consumer_from_stream(stream::node_consumer(&token), stream::orders(PREFIX))
+        .await
+        .unwrap();
+    let mut orders = consumer.messages().await.unwrap();
+    while let Some(Ok(message)) = orders.next().await {
+        let order: orbit_proto::Order = serde_json::from_slice(&message.payload).unwrap();
+        assert_eq!(order.kind, action::LOG_STREAMS_APPLY);
+        let list = order.open(&token, &key).unwrap()["streams"].take();
+        let ids = list.as_array().unwrap().iter();
+        let ids = ids.map(|stream| stream["id"].as_str().unwrap().to_owned());
+        lists.lock().unwrap().push(ids.collect());
+        let receipt = orbit_proto::Receipt {
+            order: order.id,
+            result: ActionResult::success(uuid::Uuid::nil(), json!({})),
+        };
+        let receipt = serde_json::to_vec(&receipt).unwrap();
+        let stored = js.publish(subject::receipts(PREFIX, &token), receipt.into());
+        stored.await.unwrap().await.unwrap();
+        message.double_ack().await.unwrap();
+    }
+}
+
+type Lists = Arc<Mutex<Vec<Vec<String>>>>;
+
+/// The agent that is `token` publishes the line `text` of `stream`.
+async fn publishes(client: &Client, token: &str, stream: &str, text: &str) {
+    let frame = json!({"event": "log.lines", "data": {"stream": stream, "lines": [text]}});
+    let subject = subject::log_stream(PREFIX, token, stream);
+    client
+        .publish(subject, frame.to_string().into())
+        .await
+        .unwrap();
+    client.flush().await.unwrap();
+}
+
+/// The next frame of an open HTTP response; none at its end.
+async fn next_frame(log: &mut axum::body::BodyDataStream) -> Option<serde_json::Value> {
+    let next = tokio::time::timeout(Duration::from_secs(10), futures::StreamExt::next(log));
+    let line = next.await.expect("a frame, or the end")?;
+    Some(serde_json::from_slice(&line.unwrap()).unwrap())
+}
+
+/// A live log is open while its node's agent moves to the identity, between two renewals and without a message bus. It ends as soon as
+/// the name is worth nothing, nobody renews it any more, and the next one opens under the identity. Another node's goes on.
+#[laravel::test(app = crate::testing::testing)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_live_log_ends_when_its_node_moves_to_its_identity(app: laravel::Application) {
+    const OTHER: &str = "other";
+    let rig = Rig::start(&app).await;
+    let (state, id) = (&rig.state, rig.id.to_string());
+    let receipts = state.bus.setup().await.unwrap();
+    let bus = Arc::clone(&state.bus);
+    laravel::task::spawn(async move {
+        let keep = |_| async { crate::bus::ReceiptFate::Keep };
+        let _ = bus.route_receipts(receipts, keep).await;
+    });
+    let seal = Arc::new(SealKey::generate());
+    let other_key = KeyPair::new_user();
+    crate::testing::ensure_node(OTHER).await;
+    db::set_nats_key(OTHER, &other_key.public_key())
+        .await
+        .unwrap();
+    test_legacy(OTHER, None).await;
+    for node in [NODE, OTHER] {
+        db::sql("UPDATE nodes SET seal_key = ?2 WHERE name = ?1")
+            .unwrap()
+            .bind(node)
+            .bind(seal.public())
+            .statement()
+            .await
+            .unwrap();
+    }
+    let agent = async |client: &Client, token: &str| {
+        state.bus.ensure_node(token).await.unwrap();
+        let lists = Lists::default();
+        let (client, token) = (client.clone(), token.to_owned());
+        laravel::task::spawn(takes_logs(client, token, seal.clone(), lists.clone()));
+        lists
+    };
+    let former = rig.as_name().await.unwrap();
+    let other = async_nats::ConnectOptions::with_nkey(other_key.seed().unwrap())
+        .custom_inbox_prefix(subject::inbox(OTHER))
+        .name(client(OTHER))
+        .connect(&rig.live.url)
+        .await
+        .unwrap();
+    let (applied, others) = (agent(&former, NODE).await, agent(&other, OTHER).await);
+    let open = async |node: &'static str| {
+        let log = crate::logs::follow(state, node, json!({}), 5, Vec::new(), "logs_failed").await;
+        log.unwrap().into_body().into_data_stream()
+    };
+    let lines = |frame: Option<serde_json::Value>| frame.unwrap()["data"]["lines"].take();
+
+    let (mut log, mut stays) = (open(NODE).await, open(OTHER).await);
+    let stream = applied.lock().unwrap()[0][0].clone();
+    let other_stream = others.lock().unwrap()[0][0].clone();
+    publishes(&former, NODE, &stream, "one").await;
+    publishes(&other, OTHER, &other_stream, "one").await;
+    assert_eq!(lines(next_frame(&mut log).await), json!(["one"]));
+    assert_eq!(lines(next_frame(&mut stays).await), json!(["one"]));
+
+    // The log is no work that keeps the agent. While that only knows its identity, the log goes on.
+    let learned = async || rig.ask(&former).await.is_ok();
+    eventually("the agent learns its identity", learned).await;
+    publishes(&former, NODE, &stream, "two").await;
+    assert_eq!(lines(next_frame(&mut log).await), json!(["two"]));
+    let mut waits = Box::pin(open(NODE));
+    tokio::select! {
+        _ = &mut waits => panic!("no log opens while the agent moves"),
+        () = tokio::time::sleep(Duration::from_millis(100)) => {}
+    }
+    drop(waits);
+
+    let moved = rig.as_identity().await.unwrap();
+    assert_eq!(rig.wire().await, MOVED);
+    assert_eq!(
+        next_frame(&mut log).await.unwrap(),
+        json!({"event": "log.ended", "data": {"stream": stream, "reason": "source_unavailable"}})
+    );
+    assert_eq!(next_frame(&mut log).await, None);
+    assert!(state.log_streams.list(NODE).is_empty(), "no viewer is left");
+
+    let now = agent(&moved, &id).await;
+    let mut next = open(NODE).await;
+    let next_stream = now.lock().unwrap()[0][0].clone();
+    publishes(&moved, &id, &next_stream, "three").await;
+    assert_eq!(lines(next_frame(&mut next).await), json!(["three"]));
+    // One that was about to renew the old log when the node moved.
+    let stale = json!({"streams": [{"id": stream}]});
+    let stale =
+        operations::send_action_over_nats(state, NODE, NODE, action::LOG_STREAMS_APPLY, stale);
+    assert_eq!(stale.await.unwrap_err().code(), MOVING);
+    let (until, renewed) = (applied.lock().unwrap().len(), others.lock().unwrap().len());
+    tokio::time::sleep(crate::logs::RENEW * 3).await;
+    assert_eq!(applied.lock().unwrap().len(), until);
+    assert_eq!(state.bus.unfinished_orders(NODE).await.unwrap(), (0, 0));
+    let lists = now.lock().unwrap().clone();
+    assert!(lists.len() > 1, "the new log is renewed");
+    assert!(lists.iter().all(|list| *list == [next_stream.as_str()]));
+    assert!(others.lock().unwrap().len() > renewed);
+    publishes(&other, OTHER, &other_stream, "two").await;
+    assert_eq!(lines(next_frame(&mut stays).await), json!(["two"]));
+}

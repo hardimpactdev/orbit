@@ -59,7 +59,7 @@ const CARRY: Duration = Duration::from_secs(if cfg!(any(test, feature = "test-fi
 /// The refusal of what a node cannot get while its agent moves.
 pub const MOVING: &str = "node.identity_moving";
 
-fn moving(node: &str) -> JobError {
+pub(crate) fn moving(node: &str) -> JobError {
     JobError::coded(
         MOVING,
         format_args!(
@@ -78,6 +78,8 @@ pub struct Wires {
     holds: Mutex<HashMap<NodeId, usize>>,
     /// The release that started this Hub may still switch back to the one before.
     provisional: watch::Sender<bool>,
+    /// Changes after each step of a move that gave a node another token, or none.
+    changed: watch::Sender<u64>,
     /// The nodes whose objects are on their way from the name to the identity ([`carry`]).
     carried: Mutex<HashSet<NodeId>>,
     /// Tests: each object waits here while this is true.
@@ -110,6 +112,12 @@ impl Wires {
     /// This Hub stays.
     pub fn stay(&self) {
         self.provisional.send_replace(false);
+    }
+
+    /// A receiver that changes whenever a node is somebody else on NATS than before, after the records say so.
+    #[must_use]
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
     }
 
     fn is_provisional(&self) -> bool {
@@ -495,6 +503,7 @@ pub(crate) async fn cut_over(state: &AppState, wire: &Wire, legacy: &str) -> any
         "the release may still switch back"
     );
     records::begin_cutover(wire.id).await.map_err(read)?;
+    state.wires.changed.send_modify(|step| *step += 1);
     // The name opens nothing on the lane from here on.
     let id = wire.id.to_string();
     state.artifacts.close_name(legacy, &id);
@@ -527,6 +536,7 @@ pub(crate) async fn cut_over(state: &AppState, wire: &Wire, legacy: &str) -> any
             .map_err(read)?,
         "the records of the node changed meanwhile"
     );
+    state.wires.changed.send_modify(|step| *step += 1);
     tracing::info!(node = %wire.name, id = %wire.id, "the node's agent moved to the node's identity");
     // The node hears of its policy under its identity from now on.
     state.egress_changed.notify_one();

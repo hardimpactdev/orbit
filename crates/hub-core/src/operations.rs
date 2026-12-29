@@ -1523,17 +1523,22 @@ pub(crate) async fn send_action_over(
     Ok((output, sent))
 }
 
-/// [`send_action`] for what belongs to NATS whatever reaches the node: the streams an agent publishes there.
+/// [`send_action`] for what belongs to NATS whatever reaches the node, and to who the node is there: the streams an agent publishes as
+/// `token`. It is sent to nobody once the node is another one.
 pub(crate) async fn send_action_over_nats(
     state: &AppState,
     node: &str,
+    token: &str,
     kind: &str,
     params: Value,
 ) -> JobResult {
     let id = order_id(kind, None);
     let pinned = db::order_transports::pin(&id, node, Some(Transport::Nats)).await;
     pinned.map_err(db_err)?;
-    send_order(state, node, kind, params, id).await
+    match send_order_to(state, node, Some(token), kind, params, id).await? {
+        OrderReceiptOutcome::Receipt(receipt) => receipt.into_result(),
+        OrderReceiptOutcome::FencedPreStart => Err(rpc::cancelled()),
+    }
 }
 
 /// Sends one action as the job's step `step` (letters, digits and `-`): its order id stays the same however many sends
@@ -1634,6 +1639,18 @@ pub async fn send_order_receipt_outcome(
     params: Value,
     id: String,
 ) -> Result<OrderReceiptOutcome, JobError> {
+    send_order_to(state, node, None, kind, params, id).await
+}
+
+/// [`send_order_receipt_outcome`]. With `token`, the order goes over NATS only to the node as that.
+async fn send_order_to(
+    state: &AppState,
+    node: &str,
+    token: Option<&str>,
+    kind: &str,
+    params: Value,
+    id: String,
+) -> Result<OrderReceiptOutcome, JobError> {
     let mut params = ZeroizingParams(params);
     // The agent drops an order whose id it cannot journal without a receipt; refuse it here instead of waiting it out.
     if !orbit_proto::is_order_id(&id) {
@@ -1654,6 +1671,9 @@ pub async fn send_order_receipt_outcome(
         // The params are sealed to the node's key: no secret is ever plain text on NATS.
         Route::Nats { recipient } => {
             let open = crate::node_wire::hold(state, node).await?;
+            if token.is_some_and(|token| token != open.token) {
+                return Err(crate::node_wire::moving(node));
+            }
             // The time it may take begins when it can go out.
             let expires_at = Utc::now() + timeout;
             let sealed = Order::sealed(

@@ -39,6 +39,7 @@ sequenceDiagram
     G->>D: cutting_over
     %%> - before anything else, so neither the name nor the identity gets in from here on, whatever happens to the Hub
     G->>N: End every session of the name, and see that none is left
+    %%> - a live log that is open on NATS under the name ends with `log.ended` (`source_unavailable`), and the next one opens under the identity
     G->>N: Remove what the name has
     %%> - its orders and their consumer, the bucket it writes into, reported state and internet policy
     %%> - nothing that the Hub stores for the node goes: the Hub keeps that under the identity from the start, on its disk and in NATS, and only the Hub names where it is. So an upload goes on through the move, and its order finds it

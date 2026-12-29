@@ -734,9 +734,9 @@ async fn a_live_log_ends_with_its_reader_its_node_or_the_bus(app: Application) {
     };
     let nats_log = open(&s, "old", json!({})).await;
     assert_eq!(over_nats().await, ["old"]);
-    assert_eq!(s.log_streams.list("old").len(), 1);
+    assert_eq!(s.log_streams.list(&identity("old").await).len(), 1);
     drop(nats_log);
-    eventually(async || s.log_streams.list("old").is_empty()).await;
+    eventually(async || s.log_streams.list(&identity("old").await).is_empty()).await;
     let nats_calls = over_nats().await;
 
     let mut left = open(&s, "a", json!({})).await;
@@ -1004,12 +1004,12 @@ async fn live_nats_a_log_on_nats_ends_when_its_node_moves_to_the_bus(app: Applic
         agent.flush().await.unwrap();
     };
     let mut read = open(&s, "moves", json!({})).await;
-    let first = s.log_streams.list("moves")[0].clone();
+    let first = s.log_streams.list(&identity("moves").await)[0].clone();
     let mut unread = open(&s, "moves", json!({})).await;
     let mut other = open(&s, "stays", json!({})).await;
-    let others = s.log_streams.list("stays")[0].clone();
+    let others = s.log_streams.list(&identity("stays").await)[0].clone();
     s.nats.flush().await.unwrap();
-    for stream in s.log_streams.list("moves") {
+    for stream in s.log_streams.list(&identity("moves").await) {
         // More than waits for a client.
         let lines = if stream == first { 1 } else { 200 };
         publish("moves", &stream, lines).await;
@@ -1047,7 +1047,10 @@ async fn live_nats_a_log_on_nats_ends_when_its_node_moves_to_the_bus(app: Applic
         json!({"stream": first["id"], "reason": "source_unavailable"})
     );
     assert_eq!(frame(&mut read).await, None);
-    assert!(s.log_streams.list("moves").is_empty(), "no viewer is left");
+    assert!(
+        s.log_streams.list(&identity("moves").await).is_empty(),
+        "no viewer is left"
+    );
     let mut lines = 0;
     while let Some(frame) = frame(&mut unread).await {
         lines += usize::from(frame["event"] == "log.lines");
@@ -1073,7 +1076,7 @@ async fn live_nats_a_log_on_nats_ends_when_its_node_moves_to_the_bus(app: Applic
         frame(&mut other).await.unwrap()["data"]["lines"],
         json!(["one"])
     );
-    assert_eq!(s.log_streams.list("stays").len(), 1);
+    assert_eq!(s.log_streams.list(&identity("stays").await).len(), 1);
 }
 
 /// Every live log the Hub may follow stands still. Calls go on meanwhile, and one log more is refused. The logs that nobody
