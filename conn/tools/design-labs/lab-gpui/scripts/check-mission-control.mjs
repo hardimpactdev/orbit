@@ -788,7 +788,9 @@ const fixture = async (name) => {
 };
 const browser = spawn(
   chrome,
-  ["--headless", "--no-sandbox", "--disable-gpu", "--no-proxy-server", "--remote-debugging-port=0", `--user-data-dir=${join(scratch, "chrome")}`, "about:blank"],
+  // Chrome ignores the address changes of a page beyond 200 in 10 seconds, and a quick run makes more: the last
+  // item would stay and be checked as the next one.
+  ["--headless", "--no-sandbox", "--disable-gpu", "--disable-ipc-flooding-protection", "--no-proxy-server", "--remote-debugging-port=0", `--user-data-dir=${join(scratch, "chrome")}`, "about:blank"],
   { stdio: ["ignore", "ignore", "pipe"] },
 );
 const socket = new WebSocket(
@@ -854,7 +856,9 @@ async function openPage() {
     window.go = async (query) => {
       // Through the page of an unknown item, so nothing of the last view stays.
       for (const search of ["panel=mission-control&view=tasks&item=0", query]) {
-        history.pushState(null, "", "?" + search);
+        const target = new URL("?" + search, location.href).href;
+        history.pushState(null, "", target);
+        if (location.href !== target) throw new Error("the browser did not take the address ?" + search);
         dispatchEvent(new PopStateEvent("popstate"));
         await new Promise((done) => setTimeout(done, 0));
       }
