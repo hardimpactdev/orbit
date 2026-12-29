@@ -1801,10 +1801,6 @@
   object-position: left top;
 }
 
-.dev-vm-img[data-mode="fit"] {
-  object-fit: contain;
-}
-
 .devices-panel .dev-vm-message {
   padding: 0 24px;
   color: var(--dev-muted);
@@ -1841,7 +1837,7 @@
   padding-top: calc(var(--list-space) - var(--control-inset));
 }
 /* The count stands beside its icon, not on it. */
-.devices-panel .panel-bar .dev-anchor .panel-bar-button[data-text] {
+.devices-panel .panel-bar .dev-anchor .panel-bar-button:has(> .dev-rail-badge) {
   gap: 3px;
   padding: 0 4px;
 }
@@ -1851,26 +1847,38 @@
   height: 14px;
 }
 
-/* What stands in the bars: a page's title, the screen's state and its Dynamic switch. */
+/* What stands in the bars: a page's title, and the screen's state and name. */
 .panel-bar .dev-bar-title {
   color: var(--ink);
   font-size: 14px;
   font-weight: 600;
 }
 
-.panel-bar .dev-bar-identity {
-  flex: 0 1 auto;
-}
-
+/* The Mac's selector takes the bar's width: the name at the start, the chevron at the end. The whole
+   container opens the menu, which starts at its left edge. */
 .panel-bar .dev-bar-identity .dev-anchor {
   display: flex;
+  flex: 1;
   min-width: 0;
 }
 
 .panel-bar .dev-bar-identity .panel-bar-button {
-  flex: 0 1 auto;
+  position: relative;
+  flex: 1;
+  justify-content: space-between;
   min-width: 0;
   color: var(--ink);
+}
+
+/* Over the container's line and padding too. */
+.panel-bar .dev-bar-identity .panel-bar-button::after {
+  position: absolute;
+  inset: -2px;
+  content: "";
+}
+
+.panel-bar .dev-bar-identity .dev-menu[data-anchor="below-start"] {
+  left: -2px;
 }
 
 /* Read, not drawn: it takes no room in the bar. */
@@ -1881,19 +1889,6 @@
   overflow: hidden;
   clip-path: inset(50%);
   white-space: nowrap;
-}
-
-.dev-bar-switch {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 8px;
-  height: var(--bar-control);
-  padding: 0 8px;
-  color: var(--muted);
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
 }
 
 .dev-menu-row-detail {
@@ -1954,9 +1949,8 @@
   }
 }
 
-/* A narrow panel keeps the names readable: a switch and a button lose their words first. */
+/* A narrow panel keeps the names readable: a button loses its words first. */
 @container devices (max-width: 480px) {
-  .dev-bar-switch > span,
   .dev-collapse {
     display: none;
   }

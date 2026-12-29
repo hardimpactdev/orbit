@@ -608,7 +608,6 @@ export function DevicesPanel() {
   const [launchInput, setLaunchInput] = useState("");
 
   // Mac screen (`vm_screen.rs`)
-  const [vmDynamic, setVmDynamic] = useState(true);
   const [parked, setParked] = useState<string[]>([]);
 
   // Hosts config screen (`hosts.rs`)
@@ -1677,7 +1676,7 @@ export function DevicesPanel() {
           <span className="dev-bar-state" role="status">
             {VM_STATUS[vmConnection]}
           </span>
-          <PanelBarGroup className="dev-bar-identity">
+          <PanelBarGroup wide className="dev-bar-identity">
             <span className="dev-anchor" onClick={(e) => e.stopPropagation()}>
               <PanelBarButton
                 label={screenTarget.label}
@@ -1722,17 +1721,6 @@ export function DevicesPanel() {
               )}
             </span>
           </PanelBarGroup>
-          <PanelBarSpacer />
-          <label className="dev-bar-switch" data-tip="Dynamic">
-            <span>Dynamic</span>
-            <Switch
-              checked={vmDynamic}
-              size="small"
-              disabled={!connected}
-              label="Dynamic"
-              onToggle={() => setVmDynamic((v) => !v)}
-            />
-          </label>
           {vmConnection === "disconnected" && (
             <PanelBarButton label="Reconnect">Reconnect</PanelBarButton>
           )}
@@ -1760,7 +1748,6 @@ export function DevicesPanel() {
           {connected ? (
             <img
               className="dev-vm-img"
-              data-mode={vmDynamic ? "dynamic" : "fit"}
               src={macosVmScreen}
               alt={`${screenTarget.label} macOS desktop screen`}
             />
