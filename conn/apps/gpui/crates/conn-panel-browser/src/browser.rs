@@ -58,7 +58,7 @@ use conn_annotations::{AnnotationAction, AnnotationSubject, AnnotationUiState, M
 use conn_panel_proto::{ColorScheme, IconName, opens_in_system_browser};
 #[cfg(feature = "panel-web-toolbar")]
 use conn_panel_web_toolbar::{WebToolbar, host_script};
-use conn_ui::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
+use conn_ui::chrome::{self, BarButtonState, ConnTooltipExt as _, FloatingSurfaceExt as _};
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
 
@@ -72,13 +72,6 @@ use self::visits::{Visit, VisitTracker, now_ms};
 
 const UI_TEXT_PX: f32 = 13.0;
 const UI_LINE_HEIGHT_PX: f32 = 20.0;
-const TOOLBAR_PAD_Y_PX: f32 = 7.5;
-const TOOLBAR_PAD_START_PX: f32 = 8.0;
-const TOOLBAR_PAD_END_PX: f32 = TOOLBAR_PAD_START_PX;
-const TOOLBAR_HEIGHT_PX: f32 = 32.0;
-const TOOLBAR_INNER_PADDING_PX: f32 = 3.0;
-const TOOLBAR_BUTTON_SIZE_PX: f32 = 24.0;
-const NAV_ICON_SIZE_PX: f32 = 14.0;
 const DEFAULT_URL_ENV: &str = "CONN_GPUI_BROWSER_URL";
 const DEFAULT_FALLBACK_URL: &str = "about:blank";
 /// `PreviewChromeRow`'s address placeholder.
@@ -472,6 +465,7 @@ impl BrowserPanel {
             let clip = card_clip.clone();
             WebToolbar::new(tokens.clone(), view.clone(), last_bounds.clone(), cx)
                 .with_frame_corners(move |bounds| clip.frame_corners(bounds))
+                .docked()
         });
 
         // The history is shared by every panel and window: a page another panel records, titles
@@ -3307,93 +3301,56 @@ impl BrowserPanel {
     }
 
     fn render_nav_toolbar_group(&self, cx: &mut Context<'_, Self>) -> gpui_kit::Div {
-        let fg = to_hsla(self.tokens.foreground);
-        let muted = to_hsla(self.tokens.muted_foreground);
-        let hover_bg = to_hsla(self.tokens.shell_highlight);
-        let control_bg = to_hsla(self.tokens.shell_control);
-        let border = to_hsla(self.tokens.shell_divider_header);
-
-        let back_color = if self.can_go_back() { fg } else { muted };
-        let forward_color = if self.can_go_forward() { fg } else { muted };
-
-        let back_btn = div()
-            .id("browser-nav-back")
-            .a11y_button("browser.nav.back", "Back")
-            .size(px(TOOLBAR_BUTTON_SIZE_PX))
-            .rounded(px(9999.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .on_click(cx.listener(|this, _, _, cx| this.go_back(cx)))
-            .child(superhero_icon(
-                "superhero/arrow-left.svg",
-                NAV_ICON_SIZE_PX,
-                back_color,
-            ));
-
-        let forward_btn = div()
-            .id("browser-nav-forward")
-            .a11y_button("browser.nav.forward", "Forward")
-            .size(px(TOOLBAR_BUTTON_SIZE_PX))
-            .rounded(px(9999.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .on_click(cx.listener(|this, _, _, cx| this.go_forward(cx)))
-            .child(superhero_icon(
-                "superhero/arrow-right.svg",
-                NAV_ICON_SIZE_PX,
-                forward_color,
-            ));
-
-        // Web's `RefreshIcon` spins while the page loads (`motion-safe:visible-animate-spin`,
-        // one linear turn per second). GPUI's animation stays still under Reduce Motion.
-        let loading = self.is_loading();
-        let reload_icon = superhero_icon("superhero/refresh.svg", NAV_ICON_SIZE_PX, fg);
-        let reload_icon = if loading {
-            reload_icon
-                .with_animation(
-                    "browser-reload-spin",
-                    Animation::new(Duration::from_secs(1)).repeat(),
-                    |icon, delta| {
-                        icon.with_transformation(Transformation::rotate(percentage(delta)))
-                    },
-                )
-                .into_any_element()
-        } else {
-            reload_icon.into_any_element()
+        let state = |available| {
+            if available {
+                BarButtonState::Idle
+            } else {
+                BarButtonState::Disabled
+            }
         };
-
-        let reload_btn = div()
-            .id("browser-nav-reload")
-            .a11y_button("browser.nav.reload", "Reload")
-            .size(px(TOOLBAR_BUTTON_SIZE_PX))
-            .rounded(px(9999.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
-            .child(reload_icon);
-
-        h_flex()
-            .flex_shrink_0()
-            .h(px(TOOLBAR_HEIGHT_PX))
-            .px(px(TOOLBAR_INNER_PADDING_PX))
-            .gap(px(2.0))
-            .items_center()
-            .rounded(px(9999.0))
-            .bg(control_bg)
-            .border_1()
-            .border_color(border)
-            .child(back_btn)
-            .child(forward_btn)
-            .child(reload_btn)
+        let back = state(self.can_go_back());
+        let forward = state(self.can_go_forward());
+        chrome::bar_group(&self.tokens)
+            .child(
+                chrome::bar_button("browser-nav-back", &self.tokens, back)
+                    .test_support()
+                    .a11y_button("browser.nav.back", "Back")
+                    .on_click(cx.listener(|this, _, _, cx| this.go_back(cx)))
+                    .child(chrome::bar_icon(
+                        "browser-nav-back",
+                        "superhero/arrow-left.svg",
+                        &self.tokens,
+                        back,
+                    )),
+            )
+            .child(
+                chrome::bar_button("browser-nav-forward", &self.tokens, forward)
+                    .test_support()
+                    .a11y_button("browser.nav.forward", "Forward")
+                    .on_click(cx.listener(|this, _, _, cx| this.go_forward(cx)))
+                    .child(chrome::bar_icon(
+                        "browser-nav-forward",
+                        "superhero/arrow-right.svg",
+                        &self.tokens,
+                        forward,
+                    )),
+            )
+            .child(
+                chrome::bar_button("browser-nav-reload", &self.tokens, BarButtonState::Idle)
+                    .test_support()
+                    .a11y_button("browser.nav.reload", "Reload")
+                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+                    .child(bar_spinning_icon(
+                        "browser-reload-spin",
+                        chrome::bar_icon(
+                            "browser-nav-reload",
+                            "superhero/refresh.svg",
+                            &self.tokens,
+                            BarButtonState::Idle,
+                        ),
+                        self.is_loading(),
+                    )),
+            )
     }
 
     fn render_vault_logins_popover(
@@ -3610,7 +3567,12 @@ impl BrowserPanel {
             }
         }
 
-        let top_px = if self.hide_toolbar { 4.0 } else { 42.0 };
+        // 4px under the bar's containers, or under the edge of a page whose panel draws the bar.
+        let top_px = if self.hide_toolbar {
+            4.0
+        } else {
+            chrome::BAR_INSET_PX + chrome::BAR_CONTROL_PX + 4.0
+        };
         Some(
             div()
                 .absolute()
@@ -3628,30 +3590,25 @@ impl BrowserPanel {
         if !passkey_active && !is_https {
             return None;
         }
-        let fg = to_hsla(self.tokens.foreground);
         let muted = to_hsla(self.tokens.muted_foreground);
-        let vault_hover = to_hsla(self.tokens.shell_highlight);
-
+        let state = if self.vault_logins.open {
+            BarButtonState::Open
+        } else {
+            BarButtonState::Idle
+        };
         let vault_btn = is_https.then(|| {
-            div()
-                .id("browser-vault-logins-btn")
+            chrome::bar_button("browser-vault-logins-btn", &self.tokens, state)
+                .test_support()
                 .a11y_button("browser.vault.open", "Vault logins")
-                .size(px(22.0))
-                .rounded(px(9999.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .when(self.vault_logins.open, |el| el.bg(vault_hover))
-                .hover(move |s| s.bg(vault_hover))
                 .conn_tooltip("Fill login from Vault", &self.tokens)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_vault_logins_popover(false, cx);
                 }))
-                .child(superhero_icon(
+                .child(chrome::bar_icon(
+                    "browser-vault-logins-btn",
                     "superhero/key.svg",
-                    13.0,
-                    if self.vault_logins.open { fg } else { muted },
+                    &self.tokens,
+                    state,
                 ))
         });
 
@@ -3674,49 +3631,38 @@ impl BrowserPanel {
     }
 
     fn action_buttons(&self, cx: &mut Context<'_, Self>) -> [impl gpui_kit::Element; 3] {
-        let hover = to_hsla(self.tokens.shell_highlight);
-        let button = |id: &'static str, icon, tooltip: &'static str, enabled: bool| {
-            let color = if enabled {
-                self.tokens.foreground
-            } else {
-                self.tokens.muted_foreground
-            };
-            div()
-                .id(id)
+        let button = |id: &'static str, icon, tooltip: &'static str, state: BarButtonState| {
+            chrome::bar_button(id, &self.tokens, state)
                 .test_support()
                 .a11y_button(id, tooltip)
-                .size(px(TOOLBAR_BUTTON_SIZE_PX))
-                .rounded(px(9999.0))
-                .flex()
-                .items_center()
-                .justify_center()
                 .conn_tooltip(tooltip, &self.tokens)
-                .when(enabled, |el| {
-                    el.cursor_pointer().hover(move |s| s.bg(hover))
-                })
-                .when(!enabled, |el| {
+                .when(state == BarButtonState::Disabled, |el| {
                     el.a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
                 })
-                .child(superhero_icon(
-                    icon_asset(icon),
-                    NAV_ICON_SIZE_PX,
-                    to_hsla(color),
-                ))
+                .child(chrome::bar_icon(id, icon_asset(icon), &self.tokens, state))
+        };
+        let enabled = |enabled| {
+            if enabled {
+                BarButtonState::Idle
+            } else {
+                BarButtonState::Disabled
+            }
         };
         let (icon, tooltip) = self.color_scheme.toggle_presentation();
-        let appearance = button("browser.appearance.toggle", icon, tooltip, true)
-            .when(self.color_scheme != ColorScheme::System, |el| {
-                el.bg(conn_ui::chrome::alpha(self.tokens.primary, 0.16))
-            })
-            .on_click(
-                cx.listener(|this, _, _, cx| this.set_color_scheme(this.color_scheme.next(), cx)),
-            );
+        let scheme = if self.color_scheme == ColorScheme::System {
+            BarButtonState::Idle
+        } else {
+            BarButtonState::On
+        };
+        let appearance = button("browser.appearance.toggle", icon, tooltip, scheme).on_click(
+            cx.listener(|this, _, _, cx| this.set_color_scheme(this.color_scheme.next(), cx)),
+        );
         let has_view = self.view.borrow().is_some();
         let devtools = button(
             "browser.nav.devtools",
             IconName::Code,
             "Open DevTools",
-            has_view,
+            enabled(has_view),
         )
         .when(has_view, |el| {
             el.on_click(cx.listener(|this, _, _, _| this.open_dev_tools()))
@@ -3726,7 +3672,7 @@ impl BrowserPanel {
             "browser.nav.external",
             IconName::ExternalLink,
             "Open in system browser",
-            can_open,
+            enabled(can_open),
         )
         .when(can_open, |el| {
             el.on_click(cx.listener(|this, _, _, cx| {
@@ -3740,17 +3686,7 @@ impl BrowserPanel {
     }
 
     fn render_actions_toolbar_group(&self, cx: &mut Context<'_, Self>) -> gpui_kit::Div {
-        h_flex()
-            .flex_shrink_0()
-            .h(px(TOOLBAR_HEIGHT_PX))
-            .px(px(TOOLBAR_INNER_PADDING_PX))
-            .gap(px(2.0))
-            .items_center()
-            .rounded(px(9999.0))
-            .bg(to_hsla(self.tokens.shell_control))
-            .border_1()
-            .border_color(to_hsla(self.tokens.shell_divider_header))
-            .children(self.action_buttons(cx))
+        chrome::bar_group(&self.tokens).children(self.action_buttons(cx))
     }
 }
 
@@ -3777,9 +3713,6 @@ impl Render for BrowserPanel {
             self.report_title(cx);
         }
 
-        let field_bg = to_hsla(self.tokens.shell_field);
-        let field_border = to_hsla(self.tokens.shell_divider_header);
-        let divider = to_hsla(self.tokens.shell_divider);
         let muted = to_hsla(self.tokens.muted_foreground);
         let fg = to_hsla(self.tokens.foreground);
         let tile_bg = to_hsla(self.tokens.shell_tile);
@@ -3907,6 +3840,7 @@ impl Render for BrowserPanel {
 
             let mut container = div()
                 .id("browser-page-viewport")
+                .test_support()
                 .a11y(
                     gpui_kit::Role::Document,
                     "browser.viewport",
@@ -4003,7 +3937,7 @@ impl Render for BrowserPanel {
             .laravel_toolbar
             .read(cx)
             .is_visible()
-            .then(|| self.laravel_toolbar.clone());
+            .then(|| WebToolbar::element(&self.laravel_toolbar, cx));
         #[cfg(not(feature = "panel-web-toolbar"))]
         let laravel_bar: Option<gpui_kit::AnyElement> = None;
         let context_menu = self.context_menu.as_ref().and_then(|menu| {
@@ -4042,7 +3976,7 @@ impl Render for BrowserPanel {
         let vault_slot = self.render_vault_slot(cx);
         let completions = render_completions(
             &self.completion,
-            TOOLBAR_HEIGHT_PX,
+            chrome::BAR_CONTROL_PX,
             &self.tokens,
             Self::choose_completion,
             cx,
@@ -4052,65 +3986,39 @@ impl Render for BrowserPanel {
             .relative()
             .size_full()
             .child(
-                div()
+                chrome::bar(&self.tokens, chrome::BarEdge::Top)
                     .id("browser-toolbar")
+                    .test_support()
                     .a11y(
                         gpui_kit::Role::Toolbar,
                         "browser.toolbar",
                         "Browser toolbar",
                     )
-                    .flex()
-                    .flex_row()
-                    .w_full()
-                    .pt(px(TOOLBAR_PAD_Y_PX))
-                    .pb(px(TOOLBAR_PAD_Y_PX))
-                    .pl(px(TOOLBAR_PAD_START_PX))
-                    .pr(px(TOOLBAR_PAD_END_PX))
-                    .gap(px(8.0))
-                    .items_center()
                     .child(self.render_nav_toolbar_group(cx))
                     .child(
-                        div()
-                            .id("browser-url-bar")
-                            .a11y_group("browser.url-bar", format!("Address bar: {}", self.url))
-                            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
-                                this.step_completion(false, window, cx);
-                            }))
-                            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
-                                this.step_completion(true, window, cx);
-                            }))
-                            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                                this.dismiss_completion(window, cx);
-                            }))
-                            .relative()
-                            .flex()
-                            .flex_row()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(TOOLBAR_HEIGHT_PX))
-                            .rounded(px(9999.0))
-                            .bg(field_bg)
-                            .border_1()
-                            .border_color(field_border)
-                            .pl(px(8.0))
-                            .pr(px(6.0))
-                            .gap(px(6.0))
-                            .items_center()
-                            .child(superhero_icon("superhero/globe.svg", 14.0, muted))
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&self.url_input)
-                                        .appearance(false)
-                                        .px_0()
-                                        .text_size(px(UI_TEXT_PX)),
-                                ),
-                            )
-                            .children(vault_slot)
-                            .children(completions),
+                        chrome::bar_field(
+                            &self.tokens,
+                            self.url_input.focus_handle(cx).is_focused(window),
+                            "superhero/globe.svg",
+                            bar_input(&self.url_input),
+                            vault_slot,
+                        )
+                        .id("browser-url-bar")
+                        .test_support()
+                        .a11y_group("browser.url-bar", format!("Address bar: {}", self.url))
+                        .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                            this.step_completion(false, window, cx);
+                        }))
+                        .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                            this.step_completion(true, window, cx);
+                        }))
+                        .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                            this.dismiss_completion(window, cx);
+                        }))
+                        .children(completions),
                     )
                     .child(self.render_actions_toolbar_group(cx)),
             )
-            .child(div().w_full().h(px(1.0)).bg(divider))
             .child(body)
             .children(laravel_bar)
             .children(vault_popover)
@@ -4118,6 +4026,33 @@ impl Render for BrowserPanel {
             .children(context_menu)
             .children(prompt_dialog)
     }
+}
+
+/// `icon` of a bar button, turning once a second while `spinning`. GPUI's animation stays still
+/// under Reduce Motion.
+pub(crate) fn bar_spinning_icon(
+    animation: impl Into<gpui_kit::ElementId>,
+    icon: gpui_kit::Svg,
+    spinning: bool,
+) -> gpui_kit::AnyElement {
+    if !spinning {
+        return icon.into_any_element();
+    }
+    icon.with_animation(
+        animation,
+        Animation::new(Duration::from_secs(1)).repeat(),
+        |icon, delta| icon.with_transformation(Transformation::rotate(percentage(delta))),
+    )
+    .into_any_element()
+}
+
+/// The text of a `chrome::bar_field`.
+pub(crate) fn bar_input(state: &Entity<InputState>) -> Input {
+    Input::new(state)
+        .appearance(false)
+        .h(px(chrome::BAR_BUTTON_PX))
+        .px_0()
+        .text_size(px(UI_TEXT_PX))
 }
 
 /// What the host makes for a Browser tab: its page in the shared Browser profile, new windows as
@@ -4415,6 +4350,57 @@ fn snapshot_of_image(generation: u64, image: &RenderImage) -> Option<conn_web::F
     )
 }
 
+/// A docked toolbar at the top of a panel: navigation, the address, and the actions, with the
+/// shared controls' bounds. Both Browser panels draw it.
+#[cfg(test)]
+pub(crate) fn assert_docked_toolbar(
+    window: &Window,
+    bar: &'static str,
+    navigation: [&'static str; 3],
+    field: &'static str,
+    actions: [&'static str; 3],
+) {
+    use gpui_kit::test::TestWindowExt as _;
+    let at = |id: &'static str| {
+        let bounds = window.find(id).bounds();
+        [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()].map(f32::from)
+    };
+    let [left, top, right, bottom] = at(bar);
+    assert_eq!(
+        bottom - top,
+        37.0,
+        "28px controls, 4px around them, and the line"
+    );
+    // A group's buttons are 2px inside it and apart.
+    let group = |start: f32| {
+        [0.0, 26.0, 52.0].map(|x| [start + x, top + 6.0, start + x + 24.0, top + 30.0])
+    };
+    let width = 80.0;
+    assert_eq!(navigation.map(at), group(left + 6.0));
+    assert_eq!(actions.map(at), group(right - 4.0 - width + 2.0));
+    assert_eq!(
+        at(field),
+        [
+            left + 8.0 + width,
+            top + 4.0,
+            right - 8.0 - width,
+            top + 32.0
+        ],
+        "the address takes what is left"
+    );
+}
+
+/// The completions hang from `field`, as wide as it is inside its line.
+#[cfg(test)]
+pub(crate) fn assert_completions_under(window: &Window, field: &'static str) {
+    use gpui_kit::test::TestWindowExt as _;
+    let field = window.find(field).bounds();
+    let list = window.find("browser-completions").bounds();
+    assert_eq!(list.left(), field.left() + px(1.0));
+    assert_eq!(list.right(), field.right() - px(1.0));
+    assert!(list.top() > field.bottom() && list.top() < field.bottom() + px(8.0));
+}
+
 #[cfg(test)]
 mod surface_tests {
     use super::*;
@@ -4466,6 +4452,32 @@ mod surface_tests {
             })
             .expect("legacy Browser window")
         });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_docked_toolbar(
+                window,
+                "browser-toolbar",
+                [
+                    "browser-nav-back",
+                    "browser-nav-forward",
+                    "browser-nav-reload",
+                ],
+                "browser-url-bar",
+                [
+                    "browser.appearance.toggle",
+                    "browser.nav.devtools",
+                    "browser.nav.external",
+                ],
+            );
+            assert_eq!(window.find("browser-nav-back").label(), Some("Back"));
+            assert_eq!(window.find("browser-nav-reload").label(), Some("Reload"));
+            // The page runs from edge to edge under the bar's line.
+            let page = window.find("browser-page-viewport").bounds();
+            let bar = window.find("browser-toolbar").bounds();
+            assert_eq!((page.left(), page.right()), (bar.left(), bar.right()));
+            assert_eq!(page.top(), bar.bottom());
+        })
+        .expect("the docked toolbar");
         for (url, can_open) in [
             ("about:blank", false),
             ("file:///tmp/report.html", false),
@@ -4518,6 +4530,118 @@ mod surface_tests {
             cx.read(|cx| panel.read(cx).color_scheme()),
             ColorScheme::Dark
         );
+
+        // The address field takes the keyboard, and its completions hang from it.
+        const PAGE: &str = "https://dock.test/page";
+        cx.update_window(window, |_, w, cx| {
+            panel.update(cx, |page, cx| {
+                page.set_history_context(Some("dock".into()), None, cx);
+                page.navigate(PAGE, cx);
+                page.load_for_test(PAGE, 200);
+                page.navigate("about:blank", cx);
+            });
+            w.activate_window();
+            w.render_frame(cx);
+        })
+        .expect("a visited page");
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            panel.update(cx, |page, cx| page.focus_address(w, cx));
+            w.input("dock", cx);
+        })
+        .expect("typing");
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert_completions_under(w, "browser-url-bar");
+            w.click("browser-completion-0", cx);
+            assert_eq!(panel.read(cx).target_url(), PAGE);
+        })
+        .expect("completions");
+    }
+
+    /// With a panel pinned under it, a page that moves to one without data has its whole area
+    /// back, and a press where the panel and the bar were reaches that point of the page.
+    #[cfg(feature = "panel-web-toolbar")]
+    #[gpui_kit::test]
+    fn a_page_without_data_takes_back_the_area_of_a_pinned_dock(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+        let (window, panel) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let tokens = crate::shots::tokens_for("dark-ocean");
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| BrowserPanel::new(tokens, Default::default(), window, cx))
+            })
+            .expect("a window")
+        });
+        let press = |cx: &mut gpui_kit::TestAppContext, at: Point<Pixels>| {
+            cx.update_window(window, |_, w, cx| {
+                w.pointer_move(at, None, cx);
+                w.pointer_down(at, MouseButton::Left, cx);
+                w.pointer_up(at, MouseButton::Left, cx);
+                w.render_frame(cx);
+                panel
+                    .read(cx)
+                    .sent_pointer_for_test()
+                    .iter()
+                    .filter(|(kind, ..)| *kind == "down")
+                    .map(|(_, x, y)| (*x, *y))
+                    .collect::<Vec<_>>()
+            })
+            .expect("window")
+        };
+        let page = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                w.find("browser-page-viewport").bounds()
+            })
+            .expect("window")
+        };
+        cx.update(|cx| {
+            panel.update(cx, |page, cx| page.navigate("https://dock.test/data", cx));
+        });
+        let full = page(cx);
+        cx.update(|cx| {
+            panel.read(cx).laravel_toolbar().update(cx, |bar, cx| {
+                let data = serde_json::json!({
+                    "request_id": "r1", "profiler": {},
+                    "request": {"method": "GET", "uri": "/data"},
+                });
+                let data = serde_json::from_value(data).expect("a payload");
+                bar.on_page_data(Some(data), "https://dock.test/data", cx);
+            });
+        });
+        let docked = page(cx);
+        assert_eq!(full.bottom() - docked.bottom(), px(chrome::BAR_HEIGHT_PX));
+        assert_eq!(full.origin, docked.origin, "the page's own origin stays");
+        cx.update_window(window, |_, w, cx| {
+            w.click("laravel-toolbar-item-timings", cx);
+            let sheet = w.find("laravel-toolbar-sheet").bounds();
+            assert_eq!(sheet.bottom(), docked.bottom());
+            assert_eq!(sheet.left(), docked.left() + px(4.0));
+            assert_eq!(sheet.right(), docked.right() - px(4.0));
+        })
+        .expect("a pinned panel");
+        let under_sheet = gpui_kit::point(px(40.0), docked.bottom() - px(20.0));
+        let on_bar = gpui_kit::point(px(40.0), docked.bottom() + px(18.0));
+        assert_eq!(press(cx, under_sheet), [], "the panel takes its own input");
+
+        cx.update(|cx| panel.update(cx, |page, cx| page.load_start_for_test(cx)));
+        assert_eq!(page(cx), full, "no strip is left");
+        let rect = cx
+            .read(|cx| panel.read(cx).last_bounds.get())
+            .expect("page bounds");
+        assert_eq!(
+            (rect.y, rect.height),
+            (f32::from(full.top()), f32::from(full.size.height)),
+            "the view gets the same area"
+        );
+        press(cx, under_sheet);
+        let expected = [under_sheet, on_bar].map(|at| {
+            let at = at - full.origin;
+            (f32::from(at.x) as i32, f32::from(at.y) as i32)
+        });
+        assert_eq!(press(cx, on_bar), expected);
     }
 
     fn pixels(dy: f32, phase: TouchPhase) -> ScrollEvent {

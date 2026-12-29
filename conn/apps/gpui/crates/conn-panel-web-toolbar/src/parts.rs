@@ -11,6 +11,7 @@ use gpui_kit::{
 
 use super::WebToolbar;
 use conn_ui::a11y::{ConnA11yExt as _, ListRowIds};
+use conn_ui::chrome;
 use conn_ui::icons;
 use conn_ui::theme::{hsla, hsla_alpha};
 use gpui_kit::TestSupportExt as _;
@@ -115,26 +116,14 @@ fn tone_fill(tokens: &Tokens, tone: Tone) -> Rgba {
 
 /// A `Badge`: a small tinted pill with its tone's text colour (`outline` has a border only).
 pub(super) fn badge(tokens: &Tokens, tone: Option<Tone>, label: &str, mono: bool) -> Div {
-    let base = div()
-        .flex()
-        .items_center()
-        .h(px(20.0))
-        .px(px(6.0))
-        .rounded(px(4.0))
-        .flex_shrink_0()
-        .text_size(px(TEXT_PX))
-        .line_height(px(16.0))
-        .child(label.to_owned());
-    let base = if mono { base.font_family(MONO) } else { base };
-    match tone {
-        Some(tone) => base
-            .bg(hsla_alpha(tone_fill(tokens, tone), 0.14))
-            .text_color(tone_color(tokens, tone)),
-        None => base
-            .border_1()
-            .border_color(hsla(tokens.border))
-            .text_color(hsla(tokens.foreground)),
-    }
+    let tint = tone.map(|tone| {
+        (
+            hsla_alpha(tone_fill(tokens, tone), 0.14),
+            tone_color(tokens, tone),
+        )
+    });
+    let badge = chrome::bar_badge(tokens, tint).child(label.to_owned());
+    if mono { badge.font_family(MONO) } else { badge }
 }
 
 /// `StatusBadge`: 5xx error, 4xx warning, 3xx info, else success.
@@ -379,6 +368,7 @@ pub(super) fn source_link(
     let size = if small { 11.0 } else { TEXT_PX };
     let text = div()
         .id(SharedString::from(format!("source-{id}")))
+        .test_support()
         .truncate()
         .font_family(MONO)
         .text_size(px(size))

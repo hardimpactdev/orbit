@@ -37,14 +37,13 @@ use conn_ui::theme::MONO_FONT;
 use conn_web::{NewTabRequest, Rect as WebRect};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{
-    Escape, Input, InputEditsEvent, InputEvent, InputState, MoveDown, MoveUp,
+    Escape, InputEditsEvent, InputEvent, InputState, MoveDown, MoveUp,
 };
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, Context, Entity, EventEmitter, Focusable as _,
-    FontWeight, IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task,
-    Transformation, Window, div, percentage, px,
+    AnyElement, App, Context, Entity, EventEmitter, Focusable as _, IntoElement, ParentElement,
+    Render, SharedString, Styled, Subscription, Task, Window, div, px,
 };
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::Command;
@@ -52,15 +51,16 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::JoinHandle;
 
 use super::address_completion::{AddressCompletion, render_completions};
-use super::browser::{BrowserChromeSnapshot, BrowserPanel, BrowserTabEvent, Navigation};
+use super::browser::{
+    BrowserChromeSnapshot, BrowserPanel, BrowserTabEvent, Navigation, bar_input, bar_spinning_icon,
+};
 use crate::preview_host::{BrowserHandle, Handles, PageFacts};
 use conn_annotations::AnnotationAction;
 #[cfg(feature = "panel-web-toolbar")]
 use conn_panel_web_toolbar::WebToolbarEvent;
 use conn_ui::a11y::ConnA11yExt as _;
-use conn_ui::chrome::{self, ConnTooltipExt as _};
+use conn_ui::chrome::{self, BarButtonState, ConnTooltipExt as _};
 use conn_ui::color::to_hsla;
-use conn_ui::icons::superhero_icon;
 
 const ENV_ENABLE: &str = "CONN_DECLARATIVE_BROWSER";
 const ENV_BIN: &str = "CONN_DECLARATIVE_BROWSER_BIN";
@@ -79,12 +79,6 @@ const DEFAULT_HIDDEN_BOUNDS: WebRect = WebRect {
     width: 900.0,
     height: 700.0,
 };
-
-const TOOLBAR_HEIGHT_PX: f32 = 32.0;
-const TOOLBAR_INNER_PADDING_PX: f32 = 3.0;
-const TOOLBAR_BUTTON_SIZE_PX: f32 = 24.0;
-const NAV_ICON_SIZE_PX: f32 = 14.0;
-const UI_TEXT_PX: f32 = 13.0;
 
 /// Events emitted by [`DeclarativeBrowserPanel`] so `RightPanel` and `ConnMacApp` keep the tab strip,
 /// saved thread layout, annotations queue, Laravel SQL handoff, and `preview_host` in sync.
@@ -1993,32 +1987,31 @@ impl DeclarativeBrowserPanel {
                 border_bottom,
                 children,
             } => {
-                let mut row = h_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(*gap))
-                    .pl(px(*padding_x))
-                    .pr(px(*padding_x))
-                    .py(px(*padding_y));
-                if *border_bottom {
-                    row = row
-                        .border_b_1()
-                        .border_color(to_hsla(self.tokens.shell_divider));
-                }
+                let row = if *border_bottom {
+                    chrome::bar(&self.tokens, chrome::BarEdge::Top)
+                } else {
+                    h_flex().w_full().flex_shrink_0().items_center()
+                };
+                let mut row = row.gap(px(*gap)).px(px(*padding_x)).py(px(*padding_y));
                 for child in children {
                     row = row.child(self.render_node(child, false, window, cx));
                 }
-                row.into_any_element()
+                if *border_bottom {
+                    row.id("decl-toolbar")
+                        .test_support()
+                        .a11y(
+                            gpui_kit::Role::Toolbar,
+                            "declarative-browser.toolbar",
+                            "Browser toolbar",
+                        )
+                        .into_any_element()
+                } else {
+                    row.into_any_element()
+                }
             }
             UiNode::PillGroup { children } => self.render_pill_group(children, window, cx),
             UiNode::Spacer => div().flex_1().into_any_element(),
-            UiNode::Divider => div()
-                .w(px(1.0))
-                .h(px(16.0))
-                .flex_shrink_0()
-                .bg(to_hsla(self.tokens.shell_divider))
-                .into_any_element(),
+            UiNode::Divider => chrome::bar_divider(&self.tokens).into_any_element(),
             UiNode::IconButton {
                 id,
                 icon,
@@ -2063,8 +2056,8 @@ impl DeclarativeBrowserPanel {
                     to_hsla(self.tokens.foreground)
                 };
                 let mut el = div()
-                    .text_size(px(chrome::XS_TEXT_PX))
-                    .line_height(px(chrome::XS_LINE_HEIGHT_PX))
+                    .text_size(px(chrome::UI_TEXT_PX))
+                    .line_height(px(chrome::UI_LINE_HEIGHT_PX))
                     .text_color(color)
                     .child(text.clone());
                 if *mono {
@@ -2072,17 +2065,7 @@ impl DeclarativeBrowserPanel {
                 }
                 el.into_any_element()
             }
-            UiNode::Badge { text } => div()
-                .flex_shrink_0()
-                .px(px(7.0))
-                .py(px(2.0))
-                .rounded(px(chrome::PILL_RADIUS_PX))
-                .bg(to_hsla(self.tokens.shell_control))
-                .border_1()
-                .border_color(to_hsla(self.tokens.shell_divider_header))
-                .text_size(px(11.0))
-                .line_height(px(14.0))
-                .text_color(to_hsla(self.tokens.muted_foreground))
+            UiNode::Badge { text } => chrome::bar_badge(&self.tokens, None)
                 .child(text.clone())
                 .into_any_element(),
             UiNode::BrowserSlot { surface_id } => self.render_browser_slot(surface_id, window, cx),
@@ -2095,25 +2078,11 @@ impl DeclarativeBrowserPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let control_bg = to_hsla(self.tokens.shell_control);
-        let default_border = to_hsla(self.tokens.shell_divider_header);
-
-        let mut pill = h_flex()
-            .flex_shrink_0()
-            .h(px(TOOLBAR_HEIGHT_PX))
-            .px(px(TOOLBAR_INNER_PADDING_PX))
-            .gap(px(2.0))
-            .items_center()
-            .rounded(px(9999.0))
-            .bg(control_bg)
-            .border_1()
-            .border_color(default_border);
-
+        let mut group = chrome::bar_group(&self.tokens);
         for child in children {
-            pill = pill.child(self.render_node(child, false, window, cx));
+            group = group.child(self.render_node(child, false, window, cx));
         }
-
-        pill.into_any_element()
+        group.into_any_element()
     }
 
     fn render_host_slot(
@@ -2141,47 +2110,25 @@ impl DeclarativeBrowserPanel {
         spinning: bool,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let fg = to_hsla(self.tokens.foreground);
-        let muted = to_hsla(self.tokens.muted_foreground);
-        let hover = to_hsla(self.tokens.shell_highlight);
-        let primary = to_hsla(self.tokens.primary);
-        let icon_color = if active {
-            primary
-        } else if disabled {
-            muted
+        let state = if disabled {
+            BarButtonState::Disabled
+        } else if active {
+            BarButtonState::On
         } else {
-            fg
+            BarButtonState::Idle
         };
-        let icon_svg = superhero_icon(icon_asset(icon), NAV_ICON_SIZE_PX, icon_color);
-        let icon_el = if spinning {
-            icon_svg
-                .with_animation(
-                    SharedString::from(format!("decl-icon-spin-{id}")),
-                    Animation::new(Duration::from_secs(1)).repeat(),
-                    |icon, delta| {
-                        icon.with_transformation(Transformation::rotate(percentage(delta)))
-                    },
-                )
-                .into_any_element()
-        } else {
-            icon_svg.into_any_element()
-        };
-
         let ax_label = tooltip.unwrap_or(id).to_owned();
         let el_id = SharedString::from(format!("decl-icon-{id}"));
         let ax_id = SharedString::from(format!("declarative-browser.{id}"));
-        let mut btn = div()
-            .id(el_id)
+        let icon = chrome::bar_icon(el_id.clone(), icon_asset(icon), &self.tokens, state);
+        let mut btn = chrome::bar_button(el_id, &self.tokens, state)
             .test_support()
             .a11y_button(ax_id, ax_label)
-            .flex()
-            .flex_shrink_0()
-            .size(px(TOOLBAR_BUTTON_SIZE_PX))
-            .items_center()
-            .justify_center()
-            .rounded(px(9999.0))
-            .when(active, |el| el.bg(chrome::alpha(self.tokens.primary, 0.16)))
-            .child(icon_el);
+            .child(bar_spinning_icon(
+                SharedString::from(format!("decl-icon-spin-{id}")),
+                icon,
+                spinning,
+            ));
 
         if let Some(tip) = tooltip {
             btn = btn.conn_tooltip(tip.to_owned(), &self.tokens);
@@ -2192,12 +2139,10 @@ impl DeclarativeBrowserPanel {
                 .into_any_element()
         } else {
             let click_id = id.to_owned();
-            btn.cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .on_click(cx.listener(move |this, _, _, _cx| {
-                    this.send_ui_event(click_id.clone(), UiEventKind::Click);
-                }))
-                .into_any_element()
+            btn.on_click(cx.listener(move |this, _, _, _cx| {
+                this.send_ui_event(click_id.clone(), UiEventKind::Click);
+            }))
+            .into_any_element()
         }
     }
 
@@ -2209,45 +2154,33 @@ impl DeclarativeBrowserPanel {
         disabled: bool,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let fg = to_hsla(self.tokens.foreground);
-        let muted = to_hsla(self.tokens.muted_foreground);
-        let hover = to_hsla(self.tokens.shell_highlight);
-        let active_bg = to_hsla(self.tokens.shell_control_raised);
-        let active_border = to_hsla(self.tokens.shell_control_raised_border);
-        let el_id = SharedString::from(format!("decl-btn-{id}"));
-        let ax_id = SharedString::from(format!("declarative-browser.{id}"));
-
-        let mut btn = h_flex()
-            .id(el_id)
-            .a11y_button(ax_id, label.to_owned())
-            .flex_shrink_0()
-            .h(px(24.0))
-            .px(px(8.0))
-            .items_center()
-            .rounded(px(chrome::CONTROL_RADIUS_PX))
-            .text_size(px(chrome::XS_TEXT_PX))
-            .line_height(px(chrome::XS_LINE_HEIGHT_PX))
-            .text_color(if active { fg } else { muted })
-            .when(active, |el| {
-                el.bg(active_bg)
-                    .border_1()
-                    .border_color(active_border)
-                    .font_weight(FontWeight::MEDIUM)
-            })
-            .child(label.to_owned());
-
-        if disabled {
-            btn.opacity(0.45).into_any_element()
+        let state = if disabled {
+            BarButtonState::Disabled
+        } else if active {
+            BarButtonState::Open
         } else {
-            let click_id = id.to_owned();
-            btn = btn
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover).text_color(fg))
-                .on_click(cx.listener(move |this, _, _, _cx| {
-                    this.send_ui_event(click_id.clone(), UiEventKind::Click);
-                }));
-            btn.into_any_element()
+            BarButtonState::Idle
+        };
+        let button = chrome::bar_button(
+            SharedString::from(format!("decl-btn-{id}")),
+            &self.tokens,
+            state,
+        )
+        .a11y_button(
+            SharedString::from(format!("declarative-browser.{id}")),
+            label.to_owned(),
+        )
+        .px(px(8.0))
+        .child(label.to_owned());
+        if disabled {
+            return button.into_any_element();
         }
+        let click_id = id.to_owned();
+        button
+            .on_click(cx.listener(move |this, _, _, _cx| {
+                this.send_ui_event(click_id.clone(), UiEventKind::Click);
+            }))
+            .into_any_element()
     }
 
     #[expect(
@@ -2265,74 +2198,51 @@ impl DeclarativeBrowserPanel {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let state = self.ensure_input(id, value, placeholder, submit_id, window, cx);
-        let muted = to_hsla(self.tokens.muted_foreground);
-        let field_bg = to_hsla(self.tokens.shell_field);
-        let field_border = to_hsla(self.tokens.shell_divider_header);
+        let focused = state.focus_handle(cx).is_focused(window);
         let trailing = trailing_slot.and_then(|kind| self.render_host_slot(kind, cx));
         let completions = self.inputs.get(id).and_then(|entry| {
             render_completions(
                 &entry.completion,
-                TOOLBAR_HEIGHT_PX,
+                chrome::BAR_CONTROL_PX,
                 &self.tokens,
                 Self::choose_completion,
                 cx,
             )
         });
 
-        div()
-            .id(SharedString::from(format!("decl-input-{id}")))
-            .a11y_group(
-                SharedString::from(format!("declarative-browser.{id}")),
-                if placeholder.is_empty() {
-                    id.to_owned()
-                } else {
-                    placeholder.to_owned()
-                },
-            )
-            .when(id == ADDRESS_INPUT_ID, |field| {
-                field
-                    .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
-                        this.step_completion(false, window, cx);
-                    }))
-                    .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
-                        this.step_completion(true, window, cx);
-                    }))
-                    .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                        if this.dismiss_completion(ADDRESS_INPUT_ID, window, cx) {
-                            cx.stop_propagation();
-                        }
-                    }))
-            })
-            .relative()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_w_0()
-            .h(px(TOOLBAR_HEIGHT_PX))
-            .rounded(px(9999.0))
-            .bg(field_bg)
-            .border_1()
-            .border_color(field_border)
-            .pl(px(8.0))
-            .pr(px(6.0))
-            .gap(px(6.0))
-            .items_center()
-            .child(superhero_icon(
-                "superhero/globe.svg",
-                NAV_ICON_SIZE_PX,
-                muted,
-            ))
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&state)
-                        .appearance(false)
-                        .px_0()
-                        .text_size(px(UI_TEXT_PX)),
-                ),
-            )
-            .children(trailing)
-            .children(completions)
-            .into_any_element()
+        chrome::bar_field(
+            &self.tokens,
+            focused,
+            "superhero/globe.svg",
+            bar_input(&state),
+            trailing,
+        )
+        .id(SharedString::from(format!("decl-input-{id}")))
+        .test_support()
+        .a11y_group(
+            SharedString::from(format!("declarative-browser.{id}")),
+            if placeholder.is_empty() {
+                id.to_owned()
+            } else {
+                placeholder.to_owned()
+            },
+        )
+        .when(id == ADDRESS_INPUT_ID, |field| {
+            field
+                .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                    this.step_completion(false, window, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                    this.step_completion(true, window, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                    if this.dismiss_completion(ADDRESS_INPUT_ID, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+        })
+        .children(completions)
+        .into_any_element()
     }
 
     fn render_browser_slot(
@@ -2395,9 +2305,9 @@ impl DeclarativeBrowserPanel {
             gap: 0.0,
             children: vec![
                 UiNode::Row {
-                    gap: 8.0,
-                    padding_x: 8.0,
-                    padding_y: 7.5,
+                    gap: chrome::BAR_INSET_PX,
+                    padding_x: chrome::BAR_INSET_PX,
+                    padding_y: chrome::BAR_INSET_PX,
                     border_bottom: true,
                     children: vec![
                         UiNode::PillGroup {
@@ -2824,8 +2734,28 @@ mod tests {
         cx.update_window(window, |_, w, cx| w.render_frame(cx))
             .unwrap_or_else(|err| panic!("render frame 1 failed: {err}"));
 
+        let docked = |window: &Window| {
+            crate::browser::assert_docked_toolbar(
+                window,
+                "decl-toolbar",
+                [
+                    "decl-icon-nav.back",
+                    "decl-icon-nav.forward",
+                    "decl-icon-nav.reload",
+                ],
+                "decl-input-url.input",
+                [
+                    "decl-icon-appearance.toggle",
+                    "decl-icon-nav.devtools",
+                    "decl-icon-nav.external",
+                ],
+            );
+        };
         let (tx, mut clicks) = mpsc::unbounded_channel();
         cx.update_window(window, |_, w, cx| {
+            docked(w);
+            assert_eq!(w.find("decl-icon-nav.back").label(), Some("Back"));
+            assert_eq!(w.find("decl-icon-nav.reload").label(), Some("Reload"));
             panel.update(cx, |p, _| p.set_inbound_observer_for_test(tx));
             assert_eq!(
                 w.find("decl-icon-nav.devtools").label(),
@@ -2877,7 +2807,12 @@ mod tests {
 
         cx.update(|cx| {
             panel.update(cx, |p, cx| {
-                p.handle_child_outbound(PanelOutbound::Render { tree: sample_tree }, cx);
+                p.handle_child_outbound(
+                    PanelOutbound::Render {
+                        tree: sample_tree.clone(),
+                    },
+                    cx,
+                );
             });
         });
         cx.update_window(window, |_, w, cx| w.render_frame(cx))
@@ -2925,6 +2860,24 @@ mod tests {
                 "exact live BrowserPanel entity must survive child restart"
             );
         });
+
+        // The restarted child's tree has the same bar, and what was typed is still in its field.
+        cx.update_window(window, |_, w, cx| {
+            panel.update(cx, |p, cx| {
+                p.handle_child_outbound(PanelOutbound::Render { tree: sample_tree }, cx);
+            });
+            w.render_frame(cx);
+            docked(w);
+            panel.update(cx, |p, cx| p.focus_address(w, cx));
+            w.render_frame(cx);
+            assert!(panel.read(cx).has_keyboard(w, cx));
+            let field = panel.read(cx).address_input_for_test().expect("a field");
+            assert_eq!(
+                field.read(cx).value().as_ref(),
+                "https://example.com/typing"
+            );
+        })
+        .expect("the restarted toolbar");
     }
 
     #[gpui_kit::test]
@@ -3360,6 +3313,10 @@ mod tests {
 
         keys(cx, "S");
         assert_eq!(field(cx), shows("Site.test/two", "ite.test/two", true));
+        cx.update_window(window, |_, w, _| {
+            crate::browser::assert_completions_under(w, "decl-input-url.input");
+        })
+        .expect("window");
         keys(cx, "i");
         assert_eq!(field(cx), shows("Site.test/two", "te.test/two", true));
         // The child's trees: made before it read the last key, then after it.
