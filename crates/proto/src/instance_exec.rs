@@ -119,6 +119,49 @@ impl Exec {
     }
 }
 
+/// What the agent knows about the command of a failed `instance.exec`, as the step that failed.
+pub mod failed_step {
+    /// The command was never started.
+    pub const NOTHING_RAN: &str = "nothing_ran";
+    /// It may have run, and nothing of it is left.
+    pub const STOPPED: &str = "command_stopped";
+    /// Nobody could confirm that everything it started has stopped.
+    pub const STOP_UNCONFIRMED: &str = "stop_unconfirmed";
+}
+
+/// What an `instance.exec` that failed with `code` at `step` means for its caller, in fixed words: the agent's own could quote the
+/// command. `timed_out` says how the command itself ended, when that is known. None for any other code.
+#[must_use]
+pub fn failure_text(
+    code: &str,
+    step: Option<&str>,
+    timed_out: Option<bool>,
+) -> Option<&'static str> {
+    Some(match (code, step, timed_out) {
+        (error_code::TIMEOUT, ..) => "The command ran out of time and was killed.",
+        (error_code::FAILED, Some(failed_step::STOP_UNCONFIRMED), Some(true)) => {
+            "The command ran out of time, but it could not be confirmed stopped; processes it started may still run."
+        }
+        (error_code::FAILED, Some(failed_step::STOP_UNCONFIRMED), Some(false)) => {
+            "The command ended, but processes it started could not be confirmed stopped and may still run."
+        }
+        (error_code::FAILED, Some(failed_step::STOP_UNCONFIRMED), None) => {
+            "Contact with the command was lost; it may have run, and processes it started may still run."
+        }
+        (error_code::FAILED, Some(failed_step::NOTHING_RAN), _) => {
+            "Could not start the command in the Instance; nothing ran."
+        }
+        (error_code::FAILED, Some(failed_step::STOPPED), _) => {
+            "Contact with the command was lost; it may have run and was stopped."
+        }
+        (error_code::FAILED, ..) => {
+            "The command's outcome is unknown; it may have run, and processes it started may still run."
+        }
+        (error_code::INTERRUPTED, ..) => "The Orbit Agent stopped while the command ran.",
+        _ => return None,
+    })
+}
+
 /// How the command ended, with the redacted tail of each output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

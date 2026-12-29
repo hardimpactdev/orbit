@@ -963,6 +963,30 @@ pub async fn last_role_relocation(
     .transpose()
 }
 
+/// The relocation of `role` from `source` to `target` that the last ones only continued, as the first of them sent the source its
+/// orders. None without one before the Operation `but`.
+pub async fn continued_role_relocation(
+    source: &str,
+    target: &str,
+    role: &str,
+    but: Uuid,
+) -> Result<Option<Uuid>> {
+    let id = sql(
+        "SELECT id FROM operations WHERE kind = 'node.role_relocate' AND node = ?1
+           AND json_extract(params, '$.from') = ?2 AND json_extract(params, '$.role') = ?3
+           AND coalesce(json_extract(params, '$.continued'), 0) = 0 AND id <> ?4
+         ORDER BY rowid DESC LIMIT 1",
+    )?
+    .bind(target)
+    .bind(source)
+    .bind(role)
+    .bind(but.to_string())
+    .scalar::<String>()
+    .await?;
+    id.map(|id| id.parse().map_err(laravel::Error::from))
+        .transpose()
+}
+
 /// Marks a role whose removal failed after the agent may have changed the host as `failed` and
 /// drops its routing record (`websocket_nodes` for `websocket`) in one transaction (ported from
 /// Orbit's `NodeRoleRemovalProjection`).

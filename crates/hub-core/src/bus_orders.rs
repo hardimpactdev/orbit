@@ -226,13 +226,19 @@ pub async fn send(
 ) -> Result<ActionResult, ActionError> {
     // From before the records say that it may run, so that nobody else asks about it meanwhile.
     let _waits = link.wait_for(&order.id, node);
-    let secrets =
-        db::order_transports::begin(&order.id, node, order.expires_at, order.secrets).await;
+    let secrets = db::order_transports::begin(
+        &order.id,
+        node,
+        &order.kind,
+        order.expires_at,
+        order.secrets,
+    )
+    .await;
     let secrets = secrets.map_err(db_err)?;
     let mut result = deliver(link, node, order, wait, resend).await?;
     ended(&order.id, node, None).await;
     if secrets {
-        withhold(node, &order.id, &mut result);
+        withhold(node, &order.id, &order.kind, &mut result);
     }
     Ok(result)
 }
@@ -392,11 +398,16 @@ pub async fn recall(
     };
     ended(id, node, None).await;
     // Records that cannot be read say nothing about it.
-    if db::order_transports::held_secrets(id, node)
+    let sent = db::order_transports::sent(id, node)
         .await
-        .unwrap_or(true)
-    {
-        withhold(node, id, &mut result);
+        .unwrap_or_default();
+    if !sent.plain {
+        withhold(
+            node,
+            id,
+            sent.kind.as_deref().unwrap_or_default(),
+            &mut result,
+        );
     }
     Ok(Some(result))
 }

@@ -88,30 +88,51 @@ pub struct Unfinished {
 ///
 /// # Errors
 /// The records cannot be written, or the order is not pinned. Nothing may be sent then.
-pub async fn begin(id: &str, node: &str, until: DateTime<Utc>, secrets: bool) -> Result<bool> {
+pub async fn begin(
+    id: &str,
+    node: &str,
+    kind: &str,
+    until: DateTime<Utc>,
+    secrets: bool,
+) -> Result<bool> {
     let held = sql("UPDATE order_transports
-         SET unfinished_until = max(coalesce(unfinished_until, 0), ?3), secrets = max(secrets, ?4)
+         SET unfinished_until = max(coalesce(unfinished_until, 0), ?3), secrets = max(secrets, ?4), kind = ?5
          WHERE order_id = ?1 AND node = ?2 AND transport = 'bus' RETURNING secrets")?
     .bind(id)
     .bind(node)
     .bind(until.timestamp())
     .bind(secrets)
+    .bind(kind)
     .scalar::<bool>()
     .await?;
     held.ok_or_else(|| laravel::Error::msg(format!("order {id} is not pinned to the message bus")))
 }
 
-/// Whether the order `id` of `node` may ever have held a secret. So may one that the records do not know.
+/// What the records know of an order that was sent over the bus.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sent {
+    /// Its action.
+    pub kind: Option<String>,
+    /// It never held anything that may be secret.
+    pub plain: bool,
+}
+
+/// What the order `id` of `node` was. One that the records do not know may have held a secret.
 ///
 /// # Errors
 /// The records cannot be read.
-pub async fn held_secrets(id: &str, node: &str) -> Result<bool> {
-    let held = sql("SELECT secrets FROM order_transports WHERE order_id = ?1 AND node = ?2")?
+pub async fn sent(id: &str, node: &str) -> Result<Sent> {
+    let row = sql("SELECT kind, secrets FROM order_transports WHERE order_id = ?1 AND node = ?2")?
         .bind(id)
         .bind(node)
-        .scalar::<bool>()
+        .select_one()
         .await?;
-    Ok(held.unwrap_or(true))
+    let sent = row.map(|row| {
+        let (kind, secrets): (Option<String>, bool) = (row.try_get(0)?, row.try_get(1)?);
+        let plain = kind.is_some() && !secrets;
+        Ok::<_, laravel::Error>(Sent { kind, plain })
+    });
+    Ok(sent.transpose()?.unwrap_or_default())
 }
 
 /// Notes that the order `id` of `node` ended, or never begins. With `until`, only if it was not sent again since.
@@ -268,7 +289,7 @@ mod tests {
         pin(&id, "n1", ON_BUS).await.unwrap();
         pin(&nats, "n1", ON_NATS).await.unwrap();
         assert!(
-            begin(&nats, "n1", now, false).await.is_err(),
+            begin(&nats, "n1", "ping", now, false).await.is_err(),
             "it is on NATS"
         );
         assert_eq!(
@@ -276,14 +297,20 @@ mod tests {
             0,
             "nothing was sent"
         );
-        assert!(!begin(&id, "n1", now, false).await.unwrap());
-        assert!(!held_secrets(&id, "n1").await.unwrap());
+        assert!(!begin(&id, "n1", "ping", now, false).await.unwrap());
+        let plain = Sent {
+            kind: Some("ping".into()),
+            plain: true,
+        };
+        assert_eq!(sent(&id, "n1").await.unwrap(), plain);
+        assert_eq!(sent("op.x.0", "n1").await.unwrap(), Sent::default());
         assert!(
-            begin(&id, "n1", now + TimeDelta::hours(1), true)
+            begin(&id, "n1", "ping", now + TimeDelta::hours(1), true)
                 .await
                 .unwrap()
         );
-        assert!(begin(&id, "n1", now, false).await.unwrap());
+        assert!(begin(&id, "n1", "ping", now, false).await.unwrap());
+        assert!(!sent(&id, "n1").await.unwrap().plain, "it held one once");
         let until = (now + TimeDelta::hours(1)).timestamp();
         let open = Unfinished {
             id: id.clone(),
@@ -312,7 +339,7 @@ mod tests {
         );
         ended(&id, "n1", None).await.unwrap();
         assert_eq!(unfinished_on("n1", now).await.unwrap(), 0);
-        assert!(begin(&id, "n1", now, false).await.unwrap());
+        assert!(begin(&id, "n1", "ping", now, false).await.unwrap());
         assert_eq!(unfinished_on("n1", now).await.unwrap(), 1);
     }
 

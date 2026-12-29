@@ -205,6 +205,7 @@ conn.host_conn_server_unreachable
 conn.host_conn_server_unverified
 conn.host_session_issue
 conn.host_url_invalid
+conn.invalid_base
 conn.invalid_cursor
 conn.invalid_limit
 conn.invalid_run
@@ -425,6 +426,7 @@ file.input_invalid
 file.source_link
 file.source_missing
 file.source_not_file
+firewall.admin_set_empty
 firewall.allow
 firewall.allow_unavailable
 firewall.apply
@@ -455,9 +457,12 @@ firewall.rule_limit
 firewall.rule_overlap
 firewall.snapshot
 firewall.source_invalid
+firewall.source_set_unknown
 firewall.store_failed
+firewall.strict
 firewall.unconfirmed
 firewall.verify_failed
+firewall.zone_unresolved
 firewall_audit.docker_inactive
 firewall_audit.docker_unavailable
 firewall_audit.not_restored

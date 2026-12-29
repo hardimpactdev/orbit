@@ -71,10 +71,24 @@ fn every_code_of_the_agent_is_known() {
     let code = regex::Regex::new(r#""([a-z][a-z0-9_]*(?:\.[a-z0-9_-]+)+)(?:"|: )"#).unwrap();
     // The tests within a source file are at its end.
     let tests = regex::Regex::new(r"#\[cfg\(test\)\]\nmod \w+ \{").unwrap();
+    // The phases of an Instance's action and a Schedule's, as `phases.run("clone", ..)`, and the steps an error names itself.
+    let step =
+        regex::Regex::new(r#"(?:\.run|with_step|in_phase|\bfailed)\(\s*"([a-z_-]+)""#).unwrap();
     let mut codes = BTreeSet::new();
+    let mut unknown_steps = BTreeSet::new();
     for file in files {
+        let phased = file.components().any(|part| {
+            ["instance", "vmpal", "schedules"]
+                .iter()
+                .any(|name| part.as_os_str() == *name)
+        });
         let text = std::fs::read_to_string(file).unwrap();
         let text = tests.split(&text).next().unwrap();
+        for found in step.captures_iter(text).filter(|_| phased) {
+            if !orbit_proto::is_action_step(&found[1]) {
+                unknown_steps.insert(found[1].to_owned());
+            }
+        }
         for found in code.captures_iter(text) {
             let found = found[1].to_owned();
             if !NO_CODES.contains(&found.rsplit('.').next().unwrap()) {
@@ -91,6 +105,10 @@ fn every_code_of_the_agent_is_known() {
     ] {
         assert!(codes.contains(code), "{code}");
     }
+    assert!(
+        unknown_steps.is_empty(),
+        "add {unknown_steps:?} to ACTION_STEPS"
+    );
     let list = codes
         .into_iter()
         .map(|code| code + "\n")

@@ -27,6 +27,8 @@ const WORKS: u8 = 0;
 const NEVER_STARTS: u8 = 1;
 const STAYS_ONCE: u8 = 2;
 const NO_BUILD: u8 = 3;
+/// The source neither says that its bus stopped nor starts it again.
+const BROKEN: u8 = 4;
 
 /// What `sudo` answers and was given on each test's Hub, by its bus.
 static HOSTS: Mutex<Vec<(usize, bool, Vec<String>)>> = Mutex::new(Vec::new());
@@ -64,7 +66,10 @@ fn ran(state: &AppState) -> Vec<String> {
 fn app<const MODE: u8>() -> Application {
     crate::app::testing_with(|state| {
         let removes = AtomicUsize::new(0);
-        let agent = Agent::new_with_node(move |_, kind, _| match kind {
+        let agent = Agent::new_with_node(move |node, kind, _| match kind {
+            action::ROLE_ADD | action::ROLE_REMOVE if MODE == BROKEN && node == "src" => {
+                Err(ActionError::coded("bus.service_failed", "systemd is gone"))
+            }
             action::ROLE_ADD if MODE == NEVER_STARTS => Err(ActionError::coded(
                 "bus.service_failed",
                 "it does not listen",
@@ -720,7 +725,7 @@ async fn a_restarted_hub_finishes_the_move_from_a_bus_that_stopped(app: Applicat
     assert!(orders(&s).is_empty());
 }
 
-/// Nobody heard that. The source's bus may run, so the next Hub waits for it, and moves nothing before it answers.
+/// Nobody heard that. The source's bus may run, so the next Hub waits for it at first, and finds it.
 #[laravel::test(app = app::<WORKS>)]
 async fn a_restarted_hub_waits_for_a_bus_that_did_not_say_it_stops(app: Application) {
     let s = state(&app).await;
@@ -740,6 +745,112 @@ async fn a_restarted_hub_waits_for_a_bus_that_did_not_say_it_stops(app: Applicat
     let done = within("the relocation", finished(&s, &op.id.to_string())).await;
     assert_eq!(done["status"], "succeeded", "{done}");
     assert_eq!(came.orders.lock().unwrap()[0].1, retires(&op));
+}
+
+/// The source stopped its bus while no Hub listened. So the next Hub never hears it, and finds the source on the target's bus.
+#[laravel::test(app = app::<WORKS>)]
+async fn a_restarted_hub_finds_a_source_that_stopped_unheard(app: Application) {
+    let s = state(&app).await;
+    let op = left_behind(&s).await;
+    let _source = LiveBus::down(&s, "10.44.0.2").await;
+    let mut target = LiveBus::down(&s, "10.44.0.5").await;
+    target.start().await;
+    laravel::task::spawn(bus_link::follow((*s).clone()));
+    let came = Came::default();
+    let (done, _agent) = within("the relocation", async {
+        operations::resume(&s).await.unwrap();
+        tokio::join!(
+            operations::wait_settled(&s, op.id, LIMIT),
+            follows(&s, &target, &came)
+        )
+    })
+    .await;
+    let done = done.unwrap();
+    assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
+    assert_eq!(holders().await, active("dst"));
+    let sent = came.orders.lock().unwrap().clone();
+    assert!(!sent.is_empty() && sent.iter().all(|(_, id)| *id == retires(&op)));
+    assert!(orders(&s).is_empty());
+}
+
+/// The source stopped its bus, noted that, and lost its way to the target for longer than the Hub looks for it. The target's bus is
+/// the only one left. It stays, and the role with it. Once the source is there, the Hub learns from its first order what became of
+/// it, and a new request ends well with that.
+#[laravel::test(app = app::<WORKS>)]
+async fn the_last_bus_stays_until_a_lost_source_is_back(app: Application) {
+    let s = state(&app).await;
+    let mut live = live(&s, true).await;
+    let (done, ()) = tokio::join!(relocates_slowly(&s), async {
+        live.came.stopping.notified().await;
+        live.source.stop().await;
+    });
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(done["error_code"], "bus.source_unconfirmed", "{done}");
+    assert_eq!(holders().await, active("dst"));
+    usable(&s, "10.44.0.5").await;
+    let gone = |orders: Vec<String>| orders.iter().any(|order| order == "dst role.remove");
+    assert!(
+        !gone(orders(&s)) && !gone(live.came.names()),
+        "the target's bus stays"
+    );
+    let now = Utc::now();
+    let unfinished = async || {
+        db::order_transports::unfinished_on("src", now)
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        unfinished().await,
+        1,
+        "nobody knows what became of the order"
+    );
+
+    // It is back, and its journal has the first order.
+    let _agent = serves(&s, &live.target, "src", false, &live.came).await;
+    let again = within("the next relocation", relocate(&s, "src")).await;
+    assert_eq!(again["status"], "succeeded", "{again}");
+    assert_eq!(again["result"]["source"]["removed"], true, "{again}");
+    assert_eq!(holders().await, active("dst"));
+    assert_eq!(unfinished().await, 0);
+    let came = live.came.orders.lock().unwrap().clone();
+    let first = &came
+        .iter()
+        .find(|(name, _)| name == "src role.remove")
+        .unwrap()
+        .1;
+    assert!(first.starts_with(done["id"].as_str().unwrap()));
+    assert!(
+        came.iter()
+            .all(|(name, id)| name != "src role.remove" || id == first),
+        "{came:?}"
+    );
+    assert!(!gone(orders(&s)) && !gone(live.came.names()));
+}
+
+/// A source on NATS cannot say that its bus stopped, nor start it again. Nobody knows whether it runs, so the target's bus stays.
+#[laravel::test(app = app::<BROKEN>)]
+async fn a_source_that_is_not_back_leaves_the_bus_to_the_target(app: Application) {
+    let s = state(&app).await;
+    holds(&s, "src").await;
+    let done = relocate(&s, "src").await;
+    assert_eq!(done["error_code"], "bus.service_failed", "{done}");
+    assert!(
+        done["error"]
+            .as_str()
+            .unwrap()
+            .contains("bus.source_not_restored"),
+        "{done}"
+    );
+    assert_eq!(holders().await, active("dst"));
+    assert_eq!(
+        orders(&s),
+        ["dst role.add", "src role.remove", "src role.add"]
+    );
+    // A new request goes on with the source alone.
+    let again = relocate(&s, "src").await;
+    assert_eq!(again["error_code"], "bus.service_failed", "{again}");
+    assert_eq!(holders().await, active("dst"));
+    assert_eq!(orders(&s)[3..], ["src role.remove"]);
 }
 
 /// Without another bus the node could never answer, nor get another order. So nothing is stopped, and the request says why at

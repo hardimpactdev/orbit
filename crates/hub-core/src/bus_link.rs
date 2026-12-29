@@ -587,8 +587,20 @@ async fn note_shutdowns(state: &AppState, client: &Client) {
 /// Whether the bus that the records name, which said that it stops, is gone: true once the Hub dialed it for [`GONE`] and found
 /// nobody, and false when it is back, as after a restart. The time in which the Hub still goes there from another bus does not count.
 pub async fn stays_away(state: &AppState) -> bool {
+    away_for(state, GONE).await
+}
+
+/// Returns once the Hub dialed the bus that the records name for `limit` without a connection in all that time. That says nothing
+/// about the bus: the network may be gone.
+pub async fn unreached(state: &AppState, limit: Duration) {
+    while !away_for(state, limit).await {
+        tokio::time::sleep(GONE / 20).await;
+    }
+}
+
+async fn away_for(state: &AppState, limit: Duration) -> bool {
     let mut since = Instant::now();
-    while since.elapsed() < GONE {
+    while since.elapsed() < limit {
         tokio::time::sleep(GONE / 20).await;
         let dialed = state.bus_link.client();
         let named = endpoint(state).await.ok().flatten();

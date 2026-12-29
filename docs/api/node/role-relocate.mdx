@@ -156,7 +156,9 @@ orbit-hub ALL=(root) NOPASSWD: /usr/bin/systemctl disable --now orbit-bus.servic
 
 When the command fails, the Operation fails with `bus.source_not_stopped`, and the Hub's Node keeps the role. The Hub can't start the unit: if it stopped halfway, run `systemctl enable --now orbit-bus.service` as root.
 
-A source with an Orbit Agent stops its own bus and answers over NATS. A source that is on nothing but its own bus can't answer while no bus runs for it. Orbit waits until the source's bus itself says that it stops and stays away, then moves the role for a trial. A lost network connection alone moves nothing. The source confirms over the destination's bus that it stopped, and only then does the Operation succeed. Without that answer within 2 minutes, the role goes back to the source and Orbit looks for it there again. After 30 minutes the Operation fails with `bus.source_unconfirmed`, and the source keeps the role.
+A source with an Orbit Agent stops its own bus and answers over NATS. A source that is on nothing but its own bus can't answer while no bus runs for it. Orbit moves the role for a trial once the source's bus says that it stops, or once nobody is reached there for 2 minutes. The source confirms over the destination's bus that it stopped, and only then does the Operation succeed. Without that answer within 2 minutes, the role goes back and Orbit checks whether the source's bus runs after all, as when only the network was gone. After 30 minutes the Operation fails with `bus.source_unconfirmed`, and the destination keeps the role because its bus is the one Orbit reaches. Send the same request again once the source is back: it finishes the relocation with the source's answer to the first order.
+
+Orbit removes the bus from the destination after a failure only when the source confirmed that its own runs again. Otherwise the destination keeps the bus and the role, and the message names `bus.source_not_restored`.
 
 Don't let the Hub's unit name `orbit-bus.service` in `Wants=` or `Requires=`: a restart of the Hub would start the old bus again. `After=` is enough.
 

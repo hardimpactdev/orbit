@@ -4,7 +4,7 @@ use laravel::db::Transaction;
 ///
 /// - `order_transports`: the transport of an order for a node, saved before the order is sent for the first time. For one on the
 ///   bus also until when, in Unix seconds, its node may begin it, as long as nobody knows that it ended (`unfinished_until`),
-///   and whether it was ever sent with parameters that may be secret (`secrets`).
+///   its action (`kind`), and whether it was ever sent with parameters that may be secret (`secrets`).
 /// - `operations.orders_pinned`: whether the Hub that recorded the Operation saves that for its orders. Without it an order
 ///   that has no transport saved may have gone out over NATS already, as every order did before.
 ///
@@ -16,6 +16,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             order_id TEXT NOT NULL,
             node TEXT NOT NULL REFERENCES nodes (name) ON DELETE CASCADE ON UPDATE CASCADE,
             transport TEXT NOT NULL CHECK (transport IN ('nats', 'bus')),
+            kind TEXT,
             unfinished_until INTEGER,
             secrets INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (order_id, node)
