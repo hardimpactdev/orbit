@@ -864,20 +864,55 @@ async fn migrate_to_former_names() -> laravel::Result<()> {
     migrate_without(&PRESENT_NAMES).await
 }
 
-/// What strict access and the replicas need, keyed by the identity of a node: no release before the identities had it.
+/// The first migration that the release before the nodes' identities did not have.
 #[cfg(test)]
-pub(crate) const ON_IDENTITIES: [&str; 4] = [
-    "2026_12_29_100000_firewall_exposures",
-    "2026_12_29_110000_wireguard_address_waits",
-    "2026_12_29_120000_firewall_held_paths",
-    orbit_hub_core::db::replicas::LABELS_MIGRATION,
-];
+const IDENTITIES: &str = orbit_hub_core::db::node_ids::upgrade::MIGRATION;
 
-/// Migrates as a release without the migrations `names` did, which had not given nodes their identities either, nor kept
-/// what is keyed by them: the transport of an order, and what strict access needs. Until [`to_present_names`], another
-/// [`migrate`] still leaves them out.
+/// What the upgrade adds on top of the identities, in the order it runs: every migration after them, except the two that go
+/// with them on the way back (`hub_release::candidate`). A new migration belongs here by its name alone.
+#[cfg(test)]
+pub(crate) fn built_on_identities() -> Vec<&'static str> {
+    let undone = [
+        IDENTITIES,
+        orbit_hub_core::db::node_wire::MIGRATION,
+        orbit_hub_core::db::replicas::LABELS_MIGRATION,
+    ];
+    let mut names = names_from(&migrations(), IDENTITIES);
+    names.retain(|name| !undone.contains(name));
+    names
+}
+
+/// The migrations of `all` from `boundary` on, in the order they run.
+#[cfg(test)]
+fn names_from(all: &laravel::db::Migrations, boundary: &str) -> Vec<&'static str> {
+    use laravel_database::db::migrations::MigrationsInternals as _;
+    let all = all.by_name();
+    assert!(all.contains_key(boundary), "no migration `{boundary}`");
+    all.into_keys().filter(|name| *name >= boundary).collect()
+}
+
+/// Migrates as a release without the migrations `names` did. It is from before [`IDENTITIES`], so it had none of the
+/// migrations from there on either. Until [`to_present_names`], another [`migrate`] still leaves them out.
 #[cfg(test)]
 pub(crate) async fn migrate_without(names: &[&'static str]) -> laravel::Result<()> {
+    leave_out_former(&migrations(), names).await?;
+    migrate().await
+}
+
+/// Leaves out of `all` what the release of [`migrate_without`] did not have.
+#[cfg(test)]
+async fn leave_out_former(
+    all: &laravel::db::Migrations,
+    names: &[&'static str],
+) -> laravel::Result<()> {
+    let mut left_out = names_from(all, IDENTITIES);
+    left_out.extend(names.iter().filter(|name| **name < IDENTITIES));
+    leave_out(&left_out).await
+}
+
+/// Has a new database count the migrations `names` as done, so that [`migrate`] leaves them out until [`to_present_names`].
+#[cfg(test)]
+pub(crate) async fn leave_out(names: &[&'static str]) -> laravel::Result<()> {
     // Makes the `migrations` table and runs nothing.
     laravel_database::db::migrations::Migrator {
         connection: laravel::db::default_connection()?,
@@ -885,25 +920,13 @@ pub(crate) async fn migrate_without(names: &[&'static str]) -> laravel::Result<(
     }
     .migrate(|_| {})
     .await?;
-    let identities = orbit_hub_core::db::node_ids::upgrade::MIGRATION;
-    let left_out = [
-        identities,
-        "2026_12_28_990000_order_transports",
-        orbit_hub_core::db::node_wire::MIGRATION,
-    ];
-    let names: std::collections::BTreeSet<_> = names
-        .iter()
-        .copied()
-        .chain(left_out)
-        .chain(ON_IDENTITIES)
-        .collect();
     for name in names {
         crate::db::sql("INSERT INTO migrations (migration, batch) VALUES (?1, 0)")?
-            .bind(name)
+            .bind(*name)
             .statement()
             .await?;
     }
-    migrate().await
+    Ok(())
 }
 
 /// Leaves the database [`migrate_without`] made exactly as that release did: the next [`migrate`] upgrades it.
@@ -2126,6 +2149,77 @@ mod tests {
         }));
         std::fs::remove_dir_all(dir).unwrap();
         schema
+    }
+
+    /// The former release is the one before a boundary, so a new migration is left out of it by its name, and one that
+    /// release had is not.
+    #[test]
+    fn a_later_migration_is_left_out_of_the_former_release_by_its_name() {
+        use laravel::db::{__Migration, __Step, __StepFuture, Migrations, Transaction};
+
+        const LATER: &str = "9999_12_31_000000_later";
+        const REQUIRED: &str = "2026_12_28_980000_node_reports";
+        fn later<'a>(tx: &'a mut Transaction<'_>) -> __StepFuture<'a> {
+            Box::pin(async move {
+                let table = "CREATE TABLE later (id INTEGER PRIMARY KEY)";
+                tx.query(table).statement().await.map(drop)
+            })
+        }
+        /// The migrations the former release ran, and the schema once `all` upgraded its database.
+        fn upgrade(name: &str, all: &Migrations) -> (Vec<String>, String) {
+            let (dir, app) = scratch(name);
+            let result = laravel::testing::__run(app.scope(async || {
+                let run = async || {
+                    laravel_database::db::migrations::Migrator {
+                        connection: laravel::db::default_connection().unwrap(),
+                        migrations: all,
+                    }
+                    .migrate(|_| {})
+                    .await
+                    .unwrap();
+                };
+                leave_out_former(all, &PRESENT_NAMES).await.unwrap();
+                run().await;
+                let ran = "SELECT migration FROM migrations WHERE batch > 0 ORDER BY migration";
+                let ran = crate::db::sql(ran).unwrap().select().await.unwrap();
+                let ran = ran.iter().map(|row| row.try_get(0).unwrap()).collect();
+                to_present_names().await.unwrap();
+                run().await;
+                (ran, schema().await)
+            }));
+            std::fs::remove_dir_all(dir).unwrap();
+            result
+        }
+
+        let registered = migrations();
+        let registered = registered.by_name();
+        let set = |keep: &dyn Fn(&str) -> bool| {
+            let kept = registered.iter().filter(|(name, _)| keep(name));
+            kept.map(|(_, migration)| **migration).collect::<Vec<_>>()
+        };
+        let former: Vec<_> = registered
+            .keys()
+            .filter(|name| **name < IDENTITIES && !PRESENT_NAMES.contains(name))
+            .copied()
+            .collect();
+        assert!(former.contains(&REQUIRED));
+        let fresh = fresh_schema("boundary-fresh");
+
+        let mut all = set(&|_| true);
+        all.push(__Migration::__new(LATER, __Step::Transaction(later)));
+        let (ran, upgraded) = upgrade("boundary-later", &Migrations::__new(0, false, all));
+        assert_eq!(ran, former);
+        let (added, kept): (Vec<_>, Vec<_>) = upgraded
+            .lines()
+            .partition(|line| line.starts_with("later."));
+        assert_eq!(added, ["later.id INTEGER 0 - 1"]);
+        assert_eq!(kept.join("\n"), fresh);
+
+        // Without one that the former release had, neither its database nor the upgraded one is right.
+        let all = Migrations::__new(0, false, set(&|name| name != REQUIRED));
+        let (ran, upgraded) = upgrade("boundary-required", &all);
+        assert_ne!(ran, former);
+        assert_ne!(upgraded, fresh);
     }
 
     /// A database the release before the present names left keeps every record under its present name, and ends with
