@@ -29,7 +29,6 @@
   --dev-card-radius: 12px;
   --dev-field-radius: 8px;
   --dev-pill: 9999px;
-  --dev-rail-width: 56px;
 
   /* Surfaces (dark): conn-theme `shell_*` derivations from the sidebar and foreground. */
   --dev-bg: var(--bg);
@@ -132,8 +131,7 @@
   white-space: nowrap;
 }
 
-.dev-anchor,
-.dev-rail-anchor {
+.dev-anchor {
   position: relative;
 }
 
@@ -455,49 +453,6 @@
 
 .dev-input:focus {
   border-color: var(--native-focus, var(--ink));
-}
-
-.dev-select-wrap {
-  position: relative;
-  flex: none;
-}
-
-.dev-select-trigger {
-  display: inline-flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  min-width: 112px;
-  height: 28px;
-  padding: 0 10px 0 12px;
-  border-radius: var(--dev-pill);
-  background: var(--dev-control);
-  border: 1px solid var(--dev-control-border);
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--dev-text);
-  cursor: pointer;
-}
-
-.dev-select-trigger[data-placeholder="true"] {
-  color: var(--dev-muted);
-}
-
-.dev-select-trigger:hover:not(:disabled) {
-  background: var(--dev-control-hover);
-}
-
-.dev-select-trigger span:first-child {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.dev-select-trigger .icon {
-  width: 12px;
-  height: 12px;
-  color: var(--dev-muted);
 }
 
 /* ── Menus and popovers (`ui.rs` device_dropdown_menu) ────────────────────────────────── */
@@ -1140,21 +1095,6 @@
   color: var(--dev-success);
 }
 
-.dev-versions {
-  display: flex;
-  flex-wrap: wrap;
-  column-gap: 6px;
-  white-space: normal;
-}
-
-.dev-versions > span {
-  white-space: nowrap;
-}
-
-.dev-versions > span:not(:last-child)::after {
-  content: " ·";
-}
-
 /* Prose inside a card row (needs-xcode): title, body and numbered steps on one text edge. */
 .dev-prose {
   gap: 8px;
@@ -1568,15 +1508,6 @@
   color: var(--dev-muted);
 }
 
-.dev-screen-area {
-  position: relative;
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  width: 100%;
-}
-
 .dev-viewport {
   position: relative;
   display: flex;
@@ -1586,7 +1517,7 @@
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  padding: var(--dev-gutter) calc(var(--dev-rail-width) + 8px) var(--dev-gutter) var(--dev-gutter);
+  padding: var(--dev-gutter);
 }
 
 .dev-viewport[data-annotating="true"] {
@@ -1639,76 +1570,20 @@
 .dev-stream-overlay {
   position: absolute;
   inset: 0;
-  right: var(--dev-rail-width);
   display: flex;
   background: var(--dev-bg);
 }
 
-/* Floating controls rail (`workspace.rs` render_controls_rail) */
-
-.dev-rail-wrap {
+/* The banner over the screen while input is lost (`workspace.rs`). */
+.dev-input-banner {
   position: absolute;
-  top: 0;
-  bottom: 0;
-  right: 0;
-  width: var(--dev-rail-width);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  padding: 12px 8px 12px 0;
-  pointer-events: none;
-}
-
-.dev-rail-pill {
-  pointer-events: auto;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  padding: 3px;
-  border-radius: var(--dev-pill);
-  border: 1px solid var(--dev-control-border);
-  background: var(--dev-control);
-}
-
-.dev-rail-divider {
-  width: 16px;
-  height: 1px;
-  margin: 4px 0;
-  flex: none;
-  background: var(--dev-control-border);
-}
-
-.dev-rail-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: var(--dev-pill);
+  bottom: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--native-canvas) 85%, transparent);
+  font-size: 12px;
+  line-height: 16px;
   color: var(--dev-muted);
-  cursor: pointer;
-}
-
-.dev-rail-btn:hover:not(:disabled) {
-  background: var(--dev-highlight);
-  color: var(--dev-text);
-}
-
-.dev-rail-btn[aria-pressed="true"] {
-  background: var(--dev-seg-selected);
-  color: var(--dev-text);
-}
-
-.dev-rail-btn:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-.dev-rail-btn .icon {
-  width: 16px;
-  height: 16px;
 }
 
 .dev-rail-badge {
@@ -1731,8 +1606,8 @@
 
 .dev-ann-popover {
   position: absolute;
-  top: 0;
-  right: 36px;
+  top: calc(100% + 4px);
+  right: 0;
   z-index: 20;
   width: 264px;
   padding: 12px;
@@ -1790,36 +1665,8 @@
   flex: none;
   height: 100%;
   min-height: 0;
-  border-left: 1px solid var(--dev-card-border);
-  background: var(--dev-card);
-}
-
-.dev-tools-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 49px;
-  flex: none;
-  padding: 8px 12px 8px var(--dev-gutter);
-  border-bottom: 1px solid var(--dev-divider);
-}
-
-.dev-tools-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  font-size: 14px;
-  line-height: 20px;
-  font-weight: 600;
-  color: var(--dev-text);
-}
-
-.dev-tools-title .icon {
-  width: 16px;
-  height: 16px;
-  color: var(--dev-muted);
+  border-left: 1px solid var(--list-line);
+  background: var(--dev-bg);
 }
 
 .dev-tools-scroll {
@@ -1833,7 +1680,7 @@
   flex-direction: column;
   gap: 8px;
   padding: 12px var(--dev-gutter);
-  border-bottom: 1px solid var(--dev-divider);
+  border-bottom: 1px solid var(--list-line);
 }
 
 .dev-tools-section[data-last="true"] {
@@ -1858,10 +1705,6 @@
   color: var(--dev-text);
 }
 
-.dev-tools-row .dev-select-trigger {
-  width: 144px;
-}
-
 .dev-tools-fg-app {
   min-width: 0;
   overflow: hidden;
@@ -1882,20 +1725,13 @@
   width: 100%;
 }
 
-.dev-tools-wrap {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
 .dev-event-log-toggle {
   display: flex;
   align-items: center;
   width: 100%;
   gap: 8px;
   padding: 12px var(--dev-gutter);
-  border-bottom: 1px solid var(--dev-divider);
+  border-bottom: 1px solid var(--list-line);
   font-size: 13px;
   line-height: 20px;
   font-weight: 600;
@@ -1943,52 +1779,7 @@
 
 /* ── Mac VM screen (`vm_screen.rs`): toolbar groups on the panel toolbar grid ──────────── */
 
-.dev-vm-screen {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-height: 0;
-  width: 100%;
-  height: 100%;
-}
-
-.dev-vm-title {
-  flex: 1 1 auto;
-  min-width: 0;
-  gap: 8px;
-  padding: 0 12px;
-}
-
-.dev-vm-display {
-  gap: 8px;
-  padding: 0 7px 0 12px;
-  font-size: 13px;
-  line-height: 20px;
-  cursor: pointer;
-}
-
-.dev-vm-platform-icon {
-  display: inline-flex;
-  flex: none;
-  color: var(--dev-muted);
-}
-
-.dev-vm-platform-icon .icon {
-  width: 14px;
-  height: 14px;
-}
-
-.dev-vm-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 13px;
-  line-height: 20px;
-  font-weight: 500;
-  color: var(--dev-text);
-}
-
+/* The Mac screen (`vm_screen.rs`): the desktop runs from the bar to the card's edges. */
 .dev-vm-viewport {
   position: relative;
   display: flex;
@@ -1998,7 +1789,7 @@
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  background: var(--dev-bg);
+  background: var(--native-canvas);
 }
 
 .dev-vm-img {
@@ -2006,11 +1797,120 @@
   width: 100%;
   height: 100%;
   object-fit: cover;
+  /* A narrow panel cuts the drawn desktop on the right, not through its menu bar. */
+  object-position: left top;
 }
 
 .dev-vm-img[data-mode="fit"] {
   object-fit: contain;
-  padding: 12px;
+}
+
+.devices-panel .dev-vm-message {
+  padding: 0 24px;
+  color: var(--dev-muted);
+  font-size: 14px;
+  text-align: center;
+}
+
+.dev-vm-notice {
+  flex: none;
+  padding: 6px 12px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dev-muted);
+}
+
+.dev-vm-notice[data-tone="error"] {
+  color: var(--dev-error);
+}
+
+/* A notice under the bar is a part of its own. */
+.devices-panel :is(.dev-vm-notice, .dev-stage-notice) {
+  border-bottom: 1px solid var(--list-line);
+}
+/* The screen keeps its own surface under the bar. */
+.desktop[data-panels="separate"] .devices-panel > .panel-bar + .dev-vm-viewport {
+  background: var(--native-canvas);
+}
+/* A title or a way back starts where the page under it does. */
+.devices-panel .panel-bar .panel-bar-box > :is(.dev-bar-title, .panel-bar-button):first-child {
+  padding-left: calc(var(--dev-gutter) - var(--control-inset));
+}
+/* The page starts as far under the bar as a list does. */
+.devices-panel .panel-bar + .dev-scroll {
+  padding-top: calc(var(--list-space) - var(--control-inset));
+}
+/* The count stands beside its icon, not on it. */
+.devices-panel .panel-bar .dev-anchor .panel-bar-button[data-text] {
+  gap: 3px;
+  padding: 0 4px;
+}
+.devices-panel .panel-bar .dev-rail-badge {
+  position: static;
+  min-width: 14px;
+  height: 14px;
+}
+
+/* What stands in the bars: a page's title, the screen's status dot and its Dynamic switch. */
+.panel-bar .dev-bar-title {
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.panel-bar .dev-bar-identity {
+  flex: 0 1 auto;
+}
+
+.panel-bar .dev-bar-identity .dev-anchor {
+  display: flex;
+  min-width: 0;
+}
+
+.panel-bar .dev-bar-identity .panel-bar-button {
+  flex: 0 1 auto;
+  min-width: 0;
+  color: var(--ink);
+}
+
+.dev-bar-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin: 0 4px 0 8px;
+  border-radius: 50%;
+  background: var(--dev-muted);
+}
+
+.dev-bar-dot[data-tone="success"] {
+  background: var(--dev-success);
+}
+
+.dev-bar-dot[data-tone="warning"] {
+  background: var(--dev-warning);
+}
+
+.dev-bar-dot[data-tone="error"] {
+  background: var(--dev-error);
+}
+
+.dev-bar-switch {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: var(--bar-control);
+  padding: 0 8px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.dev-menu-row-detail {
+  flex: none;
+  color: var(--dev-muted);
+  font-size: 12px;
 }
 
 /* ── Narrow panel (≤ 480): keep one line per row ───────────────────────────────────────── */
@@ -2024,14 +1924,6 @@
   .dev-toolbar .dev-btn[data-collapse="true"] {
     width: 32px;
     padding: 0;
-  }
-
-  .dev-toolbar .dev-btn[data-collapse="true"] > .dev-btn-label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
   }
 
   .dev-section-head[data-wrap="true"] > .dev-section-actions {
@@ -2073,19 +1965,24 @@
   }
 }
 
-/* The tools drawer floats over the screen, beside the rail, when the stage gets too narrow. */
-@container devices (max-width: 560px) {
+/* A narrow panel keeps the names readable: a switch and a button lose their words first. */
+@container devices (max-width: 480px) {
+  .dev-bar-switch > span,
+  .dev-collapse {
+    display: none;
+  }
+}
+
+/* As in Conn, Tools stands beside the screen, which scales into the rest. Only where the controls no
+   longer fit beside it does it lie over the screen, under the controls that close it again. */
+@container devices (max-width: 539px) {
   .dev-tools {
     position: absolute;
-    top: 8px;
-    bottom: 8px;
-    right: var(--dev-rail-width);
+    top: calc(var(--bar-control) + 2 * var(--control-inset) + 1px);
+    right: 0;
+    bottom: 0;
     z-index: 5;
-    width: min(288px, calc(100% - var(--dev-rail-width) - 8px));
+    width: min(288px, 100%);
     height: auto;
-    border: 1px solid var(--dev-card-border);
-    border-radius: var(--dev-card-radius);
-    box-shadow: var(--dev-dropdown-shadow);
-    overflow: hidden;
   }
 }

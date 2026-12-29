@@ -21,6 +21,11 @@ export const walkthroughReveal: FileLocation = { path: viewPath, start: 8, end: 
 const classDefinition: FileLocation = { path: modelPath, start: 8, end: 8 };
 const totalDefinition: FileLocation = { path: modelPath, start: 14, end: 17 };
 
+/** Longer than the table preview reads. */
+const orderItems =
+  "order,product,quantity,price_cents\n" +
+  Array.from({ length: 1200 }, (_, i) => `${1001 + (i >> 1)},Product ${(i * 7) % 90},${(i % 4) + 1},${250 + ((i * 35) % 4000)}\n`).join("");
+
 export const fileSources: Record<string, string> = {
   [controllerPath]: `<?php
 
@@ -143,6 +148,7 @@ Questions? Ask in the thread, or see \`app/Models/Order.php\`.
 1002,Grace Hopper,1,1250
 1003,Alan Turing,5,8920
 1004,Katherine Johnson,2,3300
+1005,"North Pier Books, Ltd.",12,20400
 `,
   "public/welcome.html": `<!doctype html>
 <html lang="en">
@@ -154,13 +160,118 @@ Questions? Ask in the thread, or see \`app/Models/Order.php\`.
   </body>
 </html>
 `,
+  "docs/flows/order/place.mmd": `sequenceDiagram
+  %% command: order:place
+  %% kind: order.place
+  %% status: reviewed
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane A icon=hub pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as Customer<br/>Browser
+  participant A as Orders app<br/>OrderController
+  participant D as Database<br/>orders
+  C->>A: Place the order<br/>POST /orders/{order}/place
+  %%> Request:
+  %%> - the order's number is in the path
+  Note over A: Is it still a draft?<br/>Order::isDraft()
+  A->>D: Set the time it was placed<br/>placed_at
+  %%> What it does:
+  %%> - a placed order never becomes a draft again
+  D-->>A: Saved
+  alt placed
+    A-->>C: Back to the order<br/>302 · the receipt is queued
+  else already placed
+    A--xC: Refused<br/>409
+    %%> Errors:
+    %%> - \`409\`: this order was already placed
+  end
+`,
+  ".env": `APP_NAME=Orders
+APP_ENV=local
+DB_CONNECTION=sqlite
+`,
+  "storage/logs/laravel.log": `[2026-12-28 09:21:07] local.INFO: Receipt queued {"order":1042}
+[2026-12-28 09:21:09] local.WARNING: Mail driver is log, nothing was sent
+`,
+  "database/order_items.csv": orderItems,
   "mock/main.tsx": mainSource,
   "mock/fixtures.ts": fixturesSource,
+};
+
+/** What a thread without a project browses: the folder its agent runs in. */
+export const scratchFolder = "scratch";
+export const scratchSources: Record<string, string> = {
+  "check-links.sh": `#!/usr/bin/env bash
+set -euo pipefail
+
+# Every link in the notes still answers.
+grep -rhoE 'https?://[^ )]+' notes | sort -u | while read -r url; do
+  curl --fail --silent --head "$url" > /dev/null || echo "gone: $url"
+done
+`,
+  "notes/questions.md": `# Open questions
+
+- Who answers when a delivery is late?
+- Does a refund send a second receipt?
+`,
+  "notes/release-plan.md": `# Release plan
+
+1. Freeze the branch on **Thursday**.
+2. Run the link check: \`./check-links.sh\`
+3. Send the notes round.
+
+| Step | Owner | State |
+| --- | --- | --- |
+| Freeze | dev-one | done |
+| Link check | dev-two | open |
+`,
+  "visits.csv": `day,visits,orders
+Monday,1204,31
+Tuesday,1377,44
+Wednesday,1291,38
+`,
 };
 
 /** Images the preview paints, by path, and files only the Browser panel shows (PDFs). */
 export const fileImages: Record<string, string> = { "public/images/logo.png": logo };
 export const fileDocuments = new Set(["docs/invoice.pdf"]);
+/** What Git ignores: muted in the tree. */
+const ignored = [".env", "storage"];
+export const isIgnored = (path: string) => ignored.some((entry) => path === entry || path.startsWith(entry + "/"));
+
+/** A document of an Orbit project, opened as a tab of its own. Its path is `<prefix><project>/<entry>`. */
+export const ORBIT_DOCUMENT = "orbit-document://";
+export const orbitDocument = {
+  file: ORBIT_DOCUMENT + "orders/341",
+  project: "orders",
+  entry: 341,
+  path: "Guides/Placing orders.md",
+  revision: 12,
+  picture: { name: "The mark on a receipt", src: logo },
+  before: `# Placing orders
+
+A customer places a draft order once. From then on its lines and prices are fixed, and a receipt goes
+out by email.
+
+## What happens
+
+1. The app checks that the order is still a **draft**.
+2. It saves the time in \`placed_at\`.
+3. It queues the receipt.
+
+## The receipt
+
+Every receipt starts with the shop's mark:
+`,
+  after: `The total uses the order's own currency.
+
+| Problem | Answer |
+| --- | --- |
+| The order was already placed | \`409\` |
+| The email bounces | The order stays placed |
+`,
+};
 
 export function definitionFor(path: string, token: string) {
   if (path !== controllerPath) return undefined;

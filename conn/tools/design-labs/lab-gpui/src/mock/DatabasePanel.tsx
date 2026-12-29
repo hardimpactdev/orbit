@@ -17,7 +17,8 @@ import {
   type LabQueryReply,
 } from "./databaseFixture";
 import { LabProjectContext } from "./LabProjectContext";
-import { Icon, Tool } from "./Icon";
+import { Icon } from "./Icon";
+import { PanelBar, PanelBarButton, PanelBarGroup, PanelBarSearch, PanelBarSpacer, PanelBarTabs } from "./PanelBar";
 import { EmptyState, EmptyStateList } from "./EmptyState";
 import { useLabAction, useLabChoice } from "./labState";
 import "./DatabasePanel.css";
@@ -233,23 +234,20 @@ function ProjectDatabase({ project, scenario }: { project: string; scenario: Sce
   }
   const connectionTools = (
     <>
-      <button
-        type="button"
+      <PanelBarButton
         className="lab-db-picker"
         popoverTarget="lab-db-connections"
-        aria-label="Database connection"
+        label="Database connection"
+        caret
+        icon={
+          connection?.source === "vault" ? <img src={vaultIcon} alt="Vault" /> : "database"
+        }
       >
-        {connection?.source === "vault" ? (
-          <img src={vaultIcon} alt="Vault" />
-        ) : (
-          <Icon name="database" />
-        )}
         <strong>{connection?.name ?? "Choose a connection"}</strong>
         {connection && connection.source !== "vault" && (
           <span>{connectionTarget(connection)}</span>
         )}
-        <Icon name="chevron-down" />
-      </button>
+      </PanelBarButton>
       <div
         popover="auto"
         ref={menu}
@@ -321,18 +319,26 @@ function ProjectDatabase({ project, scenario }: { project: string; scenario: Sce
           )}
         </div>
       </div>
-      {connection ? (
-        <Tool icon="refresh" label="Refresh" onClick={() => setTables(tableNames(connection))} />
-      ) : (
-        <Tool icon="add" label="Add connection" onClick={() => edit(true)} />
-      )}
     </>
+  );
+  // With nothing open there is nothing to reload: the same slot adds a connection.
+  const reload = connection ? (
+    <PanelBarButton icon="refresh" label="Refresh" onClick={() => setTables(tableNames(connection))} />
+  ) : (
+    <PanelBarButton icon="add" label="Add connection" onClick={() => edit(true)} />
+  );
+  const toolbar = (
+    <PanelBar label="Database toolbar">
+      <PanelBarGroup className="lab-db-source">{connectionTools}</PanelBarGroup>
+      <PanelBarSpacer />
+      {reload}
+    </PanelBar>
   );
   return (
     <section className="lab-db" aria-label="Database panel">
       {editing ? (
         <>
-          <header className="lab-db-toolbar">{connectionTools}</header>
+          {toolbar}
           <ConnectionEditor
             key={editing.id}
             initial={editing}
@@ -349,7 +355,7 @@ function ProjectDatabase({ project, scenario }: { project: string; scenario: Sce
         </>
       ) : !connection ? (
         <>
-          <header className="lab-db-toolbar">{connectionTools}</header>
+          {toolbar}
           <NoConnection
             known={[...envList, ...state.saved]}
             vault={vaultList}
@@ -361,6 +367,7 @@ function ProjectDatabase({ project, scenario }: { project: string; scenario: Sce
         <DatabaseWorkspace
           key={connection.id}
           connectionTools={connectionTools}
+          reload={reload}
           onDisconnect={() => select("")}
           tableList={tables}
           connection={connection}
@@ -411,6 +418,7 @@ function NoConnection({
 }
 function DatabaseWorkspace({
   connectionTools,
+  reload,
   onDisconnect,
   tableList,
   connection,
@@ -419,6 +427,7 @@ function DatabaseWorkspace({
 }: {
   connection: DatabaseConnection;
   connectionTools: ReactNode;
+  reload: ReactNode;
   onDisconnect: () => void;
   tableList: readonly string[];
   sql: string;
@@ -478,14 +487,23 @@ function DatabaseWorkspace({
   const result = reply && "result" in reply ? reply.result : null;
   return (
     <>
-      <header className="lab-db-toolbar">
-        {connectionTools}
-        <button className="lab-db-run" disabled={running || !sql.trim()} onClick={() => run(sql)}>
-          <Icon name="play" />
+      <PanelBar line label="Database toolbar">
+        <PanelBarGroup className="lab-db-source">{connectionTools}</PanelBarGroup>
+        <PanelBarSpacer />
+        <PanelBarGroup>
+          {reload}
+          <PanelBarButton icon="unplug" label="Disconnect" onClick={onDisconnect} />
+        </PanelBarGroup>
+        <PanelBarButton
+          primary
+          icon="play"
+          label="Run"
+          disabled={running || !sql.trim()}
+          onClick={() => run(sql)}
+        >
           Run
-        </button>
-        <Tool icon="unplug" label="Disconnect" onClick={onDisconnect} />
-      </header>
+        </PanelBarButton>
+      </PanelBar>
       <div
         className="lab-db-workspace"
         onKeyDown={(e) => {
@@ -496,15 +514,9 @@ function DatabaseWorkspace({
         }}
       >
         <aside className="lab-db-tables" aria-label="Database tables">
-          <label className="lab-db-search">
-            <Icon name="search" />
-            <input
-              aria-label="Filter tables"
-              placeholder="Tables"
-              value={filter}
-              onChange={(e) => setFilter(e.target.value)}
-            />
-          </label>
+          <PanelBar role="search" label="Filter tables">
+            <PanelBarSearch label="Filter tables" placeholder="Tables" value={filter} onChange={setFilter} />
+          </PanelBar>
           <div className="lab-db-table-list">
             {tables.map((name) => (
               <button
@@ -546,18 +558,17 @@ function DatabaseWorkspace({
               </small>
             )}
           </div>
-          <div className="lab-db-resultbar">
-            <nav aria-label="Database result sections">
-              {(["Rows", "Structure"] as const).map((name) => (
-                <button key={name} aria-pressed={name === tab} onClick={() => setTab(name)}>
-                  {name}{" "}
-                  <small>
-                    {name === "Rows" ? result?.rows.length : selected ? columns.length : ""}
-                  </small>
-                </button>
-              ))}
-            </nav>
-          </div>
+          <PanelBar line label="Database result toolbar">
+            <PanelBarTabs
+              label="Database result sections"
+              tabs={[
+                { id: "Rows", count: result?.rows.length },
+                { id: "Structure", count: selected ? columns.length : undefined },
+              ]}
+              active={tab}
+              onPick={setTab}
+            />
+          </PanelBar>
           <div className="lab-db-results" aria-live="polite" aria-busy={running}>
             {tab === "Structure" ? (
               selected ? (

@@ -14,12 +14,36 @@ export interface ApiHeaderRow {
   readonly enabled: boolean;
 }
 
+export type BodyMode = "json" | "raw" | "form" | "none";
+export interface ApiAuth {
+  readonly type: "none" | "bearer" | "basic" | "apikey";
+  readonly token: string;
+  readonly username: string;
+  readonly password: string;
+  readonly apiKeyName: string;
+  readonly apiKeyValue: string;
+  readonly apiKeyIn: "header" | "query";
+}
+export const noAuth = (): ApiAuth => ({
+  type: "none",
+  token: "",
+  username: "",
+  password: "",
+  apiKeyName: "X-API-Key",
+  apiKeyValue: "",
+  apiKeyIn: "header",
+});
+
 export interface ApiRequestDraft {
   readonly id: string;
   readonly method: string;
   readonly url: string;
   readonly headers: readonly ApiHeaderRow[];
   readonly body: string;
+  readonly bodyMode?: BodyMode;
+  readonly auth?: ApiAuth;
+  /** Query rows switched off: the URL holds the others. */
+  readonly offParams?: readonly ApiHeaderRow[];
 }
 
 export interface ToolbarQuery {

@@ -8,7 +8,12 @@ export function fixtureId() {
 export const protocol = "2025-06-18";
 export const demoUrl = "https://orbit.example/mcp";
 export const demoCommand = "orbit mcp serve";
-export const serverInfo = { name: "orbit", title: "Orbit", version: "1.0.0" };
+export const serverInfo = {
+  name: "orbit",
+  title: "Orbit",
+  version: "1.0.0",
+  instructions: "Look a task up before you change it. Numbers are unique across projects.",
+};
 
 export type Catalog = "Tools" | "Resources" | "Prompts";
 export type Transport = "HTTP" | "STDIO" | "SSE";
@@ -43,6 +48,7 @@ export interface ToolAnnotations {
 
 export interface Entry {
   name: string;
+  title?: string;
   description: string;
   field?: { name: string; type: "integer" | "string"; description: string };
   uri?: string;
@@ -181,6 +187,7 @@ export interface Exchange {
   params: object;
   result?: object;
   error?: string;
+  stderr?: string;
 }
 export function listings(): Exchange[] {
   return [
@@ -239,8 +246,10 @@ export function listings(): Exchange[] {
     },
   ];
 }
-export function handshake(): Exchange[] {
+/** A local command also writes to stderr while it starts. */
+export function handshake(local = false): Exchange[] {
   return [
+    ...(local ? [{ method: "", params: {}, stderr: "orbit mcp: ready on stdio" }] : []),
     {
       method: "initialize",
       params: {
@@ -250,7 +259,8 @@ export function handshake(): Exchange[] {
       },
       result: {
         protocolVersion: protocol,
-        serverInfo,
+        serverInfo: { name: serverInfo.name, title: serverInfo.title, version: serverInfo.version },
+        instructions: serverInfo.instructions,
         capabilities: { tools: {}, resources: {}, prompts: {}, logging: {} },
       },
     },
@@ -408,7 +418,8 @@ export interface Traffic {
   key: string;
   time: string;
   label: string;
-  direction: "Sent" | "Received" | "Closed";
+  direction: "Sent" | "Received" | "Closed" | "Stderr";
+  failed?: boolean;
   rpc?: number;
   payload?: object;
 }
@@ -462,8 +473,12 @@ export function record(server: Draft, exchanges: Exchange[]): Draft {
         prLabels = prLabels.filter((current) => current.toLowerCase() !== target);
       }
     }
-    const id = ++seq;
     const time = new Date().toISOString().slice(11, 23);
+    if (exchange.stderr) {
+      rows.push({ key: fixtureId(), time, label: exchange.stderr, direction: "Stderr" });
+      continue;
+    }
+    const id = ++seq;
     rows.push(
       {
         key: id + "-out",
@@ -478,6 +493,7 @@ export function record(server: Draft, exchanges: Exchange[]): Draft {
         time,
         label: exchange.method + " result",
         direction: "Received",
+        failed: !!exchange.error,
         rpc: id,
         payload: {
           jsonrpc: "2.0",

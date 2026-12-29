@@ -1,7 +1,4 @@
 .mcp-lab {
-  --mcp-field-height: 32px;
-  --mcp-bar-inset: 8px;
-  --mcp-bar-height: calc(var(--mcp-field-height) + 2 * var(--mcp-bar-inset) + 1px);
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -13,18 +10,21 @@
   font-size: 13px;
   line-height: 20px;
 }
+/* One surface, as in Files: the lines divide it. */
+.desktop[data-panels="separate"] .mcp-lab {
+  background: var(--side);
+}
 .mcp-lab :is(button, input, select) {
   color: inherit;
   font: inherit;
 }
-.mcp-lab .icon {
+.mcp-lab :not(.panel-bar-button, .panel-bar-field, .lab-field) > .icon {
   width: 15px;
   height: 15px;
   flex: none;
 }
 .mcp-lab code,
-.mcp-lab pre,
-.mcp-lab .mcp-endpoint {
+.mcp-lab pre {
   font:
     12px/18px ui-monospace,
     monospace;
@@ -34,183 +34,84 @@
   margin: 6px 0;
   color: var(--muted);
 }
-.mcp-toolbar,
-.mcp-search-bar {
-  display: flex;
-  align-items: center;
-  padding: var(--mcp-bar-inset);
-}
-.mcp-toolbar {
-  min-height: var(--mcp-bar-height);
-  gap: 8px;
-  flex: none;
-  border-bottom: 1px solid var(--line);
-}
-.mcp-search-bar {
-  padding-inline: var(--panel-list-inline-inset);
-  padding-bottom: var(--panel-search-list-gap);
-}
-.mcp-endpoint,
-.mcp-tools,
-.mcp-toolbar .mcp-action,
-.mcp-search,
-.mcp-action {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  background: var(--raised);
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  min-height: var(--mcp-field-height);
-}
-.mcp-action {
-  padding: 0 9px;
-  justify-content: center;
-}
-.mcp-server-picker {
-  position: relative;
-  flex: none;
-}
-.mcp-toolbar .mcp-action {
-  width: 32px;
-  padding: 0;
-}
-.mcp-endpoint,
-.mcp-search {
-  min-width: 0;
-  padding: 0 8px;
-}
-.mcp-endpoint {
-  flex: 1;
-}
-.mcp-endpoint select {
-  min-width: 0;
-  max-width: 35%;
-  border: 0;
-  background: var(--raised);
-}
-.mcp-endpoint input,
-.mcp-search input {
-  flex: 1;
-  min-width: 0;
-  width: 100%;
-  background: transparent;
-  border: 0;
-  outline: 0;
-}
-.mcp-endpoint:focus-within,
-.mcp-search:focus-within {
-  outline: 1px solid var(--native-focus);
-}
-.mcp-tools {
-  gap: 1px;
-  padding: 2px;
-}
-.mcp-tools .tool {
-  width: 26px;
-  height: 26px;
-  border-radius: 50%;
-}
-.mcp-menu {
-  position: absolute;
-  z-index: 3;
-  top: calc(100% + 3px);
-  left: 0;
-  min-width: 180px;
-  max-width: 240px;
-  background: var(--pop);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 4px;
-  box-shadow: 0 4px 16px #0003;
-}
-.mcp-menu button,
-.mcp-items button {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-  padding: 4px 8px;
-  text-align: left;
-  border-radius: 5px;
-  overflow-wrap: anywhere;
-}
-.mcp-items button {
-  padding: var(--panel-list-row-padding);
-  border-radius: 8px;
-}
-.mcp-menu button:hover,
-.mcp-items button:hover,
-.mcp-action:hover {
-  background: var(--hover);
-}
-.mcp-menu button[aria-pressed="true"],
-.mcp-items button[aria-pressed="true"] {
-  background: var(--selected);
-}
-.mcp-menu span,
-.mcp-menu small,
-.mcp-items small {
-  color: var(--muted);
-  font-size: 11px;
-}
-.mcp-menu small,
-.mcp-items small {
-  display: block;
-  padding: 4px 8px;
-}
-.mcp-menu hr {
-  border: 0;
-  border-top: 1px solid var(--line);
-}
-.mcp-tabs {
-  display: flex;
-  align-items: stretch;
-  gap: 16px;
-  padding: 0 16px;
-  min-height: var(--mcp-bar-height);
-  flex: none;
-  overflow-x: auto;
-  scrollbar-width: none;
-  border-bottom: 1px solid var(--line);
-}
-.mcp-tabs > button:not(.tool) {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  padding: 0;
-  border-radius: 0;
-  white-space: nowrap;
-  color: var(--muted);
-}
-.mcp-tabs > button[aria-pressed="true"] {
-  box-shadow: inset 0 -2px var(--ink);
+.panel-bar .mcp-transport.mcp-transport {
   color: var(--ink);
 }
-.mcp-tabs button span,
-.mcp-tabs small {
-  color: var(--muted);
-  font-size: 11px;
+.mcp-lab .panel-bar-field input[data-saved]::placeholder {
+  color: var(--ink);
 }
-.mcp-tabs > .tool,
-.mcp-tabs > .mcp-connected {
-  margin-left: auto;
-  align-self: center;
+/* Connected: the plug itself turns green, without a fill. */
+.panel-bar .mcp-connect.mcp-connect[data-live] {
+  color: var(--native-successForeground, #54ae83);
 }
-.mcp-connected {
+.mcp-connect[aria-busy] > .icon {
+  animation: mcp-spin 0.9s linear infinite;
+}
+@keyframes mcp-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+.panel-bar .mcp-connected {
   display: flex;
   align-items: center;
   gap: 6px;
-  white-space: nowrap;
 }
 .mcp-connected::before {
-  content: "";
-  background: var(--native-successForeground, #54ae83);
+  flex: none;
   width: 6px;
   height: 6px;
   border-radius: 50%;
+  background: var(--native-successForeground, #54ae83);
+  content: "";
+}
+.panel-bar .mcp-call-status {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.mcp-call-status > span {
+  color: var(--native-errorForeground);
+}
+/* A form's own button, as high and round as the bars' containers. */
+.mcp-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: var(--bar-control);
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--control-corner);
+  background: var(--raised);
+}
+/* The rows have the thread list's shape; their names start under the search's icon. */
+.mcp-items-list button {
+  display: block;
+  width: 100%;
+  padding: 5px 10px 7px;
+  overflow: hidden;
+  border-radius: var(--bar-radius);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mcp-items-list button:hover,
+.mcp-action:hover {
+  background: var(--hover);
+}
+.mcp-items-list button[aria-pressed="true"] {
+  background: var(--selected);
+}
+.mcp-items-list small {
+  display: block;
+  padding: 4px 10px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.mcp-items-list > p {
+  padding: 0 10px;
 }
 .mcp-catalog {
   flex: 1;
@@ -219,20 +120,37 @@
   min-height: 0;
 }
 .mcp-items {
+  display: flex;
+  flex-direction: column;
   min-width: 0;
-  overflow: auto;
-  border-right: 1px solid var(--line);
+  min-height: 0;
+  border-right: 1px solid var(--list-line);
 }
 .mcp-items-list {
   display: grid;
-  gap: var(--panel-list-row-gap);
-  padding: 0 var(--panel-list-inline-inset) 6px;
-}
-.mcp-search {
-  display: flex;
   flex: 1;
-  padding-inline: 9px;
-  color: var(--muted);
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: var(--panel-list-row-gap);
+  min-height: 0;
+  padding: calc(var(--list-space) - var(--control-inset)) var(--control-inset) var(--control-inset);
+  overflow: auto;
+}
+.mcp-items-list > div {
+  min-width: 0;
+}
+.mcp-items-list > .mcp-items-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--raised);
+  color: var(--native-errorForeground);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
 }
 .mcp-item {
   display: flex;
@@ -246,10 +164,10 @@
   min-height: 0;
 }
 .mcp-info,
-.mcp-call,
+.mcp-call-body,
 .mcp-output,
 .mcp-server {
-  padding: 12px 16px;
+  padding: 12px;
 }
 .mcp-info strong {
   font-weight: 550;
@@ -273,6 +191,8 @@
   margin-top: 6px;
 }
 .mcp-item > .mcp-info {
+  /* Its first line is level with the name in the first row beside it. */
+  padding-top: calc(var(--list-space) - var(--control-inset) + 5px);
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -351,8 +271,9 @@
 .mcp-fields-list p {
   margin: 0;
 }
+/* Lines inside a part are not heavier than those between the parts. */
 .mcp-fields-list > div {
-  border-block: 1px solid var(--line);
+  border-block: 1px solid var(--list-line);
 }
 .mcp-fields-list > div > div {
   display: flex;
@@ -362,7 +283,7 @@
   overflow-wrap: anywhere;
 }
 .mcp-fields-list > div > div + div {
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--list-line);
 }
 .mcp-field-name {
   display: flex;
@@ -375,38 +296,82 @@
 }
 .mcp-call {
   display: flex;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 50%;
+}
+.mcp-call-body {
+  display: flex;
   flex-direction: column;
   gap: 12px;
   min-height: 0;
-  max-height: 50%;
   overflow: auto;
-  border-bottom: 1px solid var(--line);
 }
-.mcp-call p {
+.mcp-call-body p {
   margin: 0;
 }
-.mcp-call-toolbar {
+/* The first line stands beside the floating button, what follows starts under it. */
+.mcp-call[data-float] > .mcp-call-body > :first-child {
+  padding-inline-end: calc(var(--float-room) - 12px);
+}
+.mcp-call[data-float] > .mcp-call-body > .mcp-json-editor {
+  padding: 0;
+}
+/* The result starts at a line. */
+.mcp-call {
+  border-bottom: 1px solid var(--list-line);
+}
+.mcp-result {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
 }
-.mcp-call-toolbar code {
-  overflow: hidden;
+.mcp-output {
+  --flow-pad: 12px;
+  flex: 1;
+}
+.mcp-json-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.mcp-form-title,
+.mcp-json-editor > label {
   color: var(--muted);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.mcp-call-toolbar .mcp-action {
-  min-height: 24px;
-  border-color: transparent;
-  border-radius: 6px;
-  background: transparent;
   font-size: 12px;
 }
-.mcp-call-toolbar .mcp-action:hover {
+.mcp-lab .mcp-field-warning {
+  color: var(--native-warningForeground);
+  font-size: 12px;
+  line-height: 18px;
+}
+.mcp-held {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid color-mix(in srgb, var(--native-warningForeground) 40%, transparent);
+  border-radius: 8px;
+  color: var(--native-warningForeground);
+  font-size: 12px;
+  line-height: 18px;
+}
+.mcp-held pre {
+  align-self: stretch;
+  margin: 0;
+  padding: 8px;
+  border-radius: 6px;
   background: var(--raised);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.mcp-held .mcp-action {
+  min-height: 28px;
+  color: var(--ink);
 }
 .mcp-fields-form {
   display: grid;
@@ -437,7 +402,8 @@
   font-size: 12px;
 }
 .mcp-lab .mcp-server input:not([type="checkbox"]),
-.mcp-lab .mcp-fields-form :is(input:not([type="checkbox"]), textarea, select) {
+.mcp-lab .mcp-fields-form :is(input:not([type="checkbox"]), textarea, select),
+.mcp-lab .mcp-json-editor textarea {
   display: block;
   box-sizing: border-box;
   width: 100%;
@@ -458,7 +424,8 @@
   justify-self: start;
   margin: 8px 0 0;
 }
-.mcp-fields-form textarea {
+.mcp-fields-form textarea,
+.mcp-json-editor textarea {
   resize: vertical;
 }
 .mcp-empty {
@@ -470,36 +437,26 @@
 .mcp-notice {
   padding: 8px 12px;
   color: var(--native-errorForeground);
-  background: var(--raised);
+  overflow-wrap: anywhere;
+}
+.mcp-call-body .mcp-notice {
+  padding: 0;
+}
+.mcp-item > .mcp-notice {
+  padding-block: 12px;
+}
+/* Between the panel's bars it is a part of its own. */
+.mcp-lab > .mcp-notice {
+  border-bottom: 1px solid var(--list-line);
+}
+.mcp-notice[data-quiet] {
+  color: var(--muted);
 }
 .mcp-output pre,
 .mcp-log pre {
   margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-.mcp-call-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  margin-inline-start: auto;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-}
-.mcp-call-status > span {
-  color: var(--native-errorForeground);
-}
-.mcp-result-body {
-  position: relative;
-  display: flex;
-  flex: 1;
-  min-height: 0;
-  flex-direction: column;
-}
-.mcp-result-actions {
-  position: absolute;
-  z-index: 1;
-  inset: 8px 8px auto auto;
 }
 :is(.mcp-output, .mcp-input-examples) .hljs-attr {
   color: light-dark(#395c95, #81a9dc);
@@ -512,38 +469,52 @@
 }
 .mcp-message-role {
   display: inline-block;
+  margin-bottom: 6px;
   padding: 0 5px;
   border: 1px solid var(--line);
   border-radius: 5px;
   color: var(--muted);
   font-size: 12px;
 }
-.mcp-log details {
-  border-bottom: 1px solid var(--line);
+.mcp-log details,
+.mcp-log-row {
+  border-bottom: 1px solid var(--list-line);
 }
-.mcp-log summary {
+.mcp-log summary,
+.mcp-log-row {
   display: flex;
   align-items: center;
   gap: 8px;
-  cursor: pointer;
-  padding: 10px 14px;
+  padding: 10px 12px;
   font:
     12px/18px ui-monospace,
     monospace;
 }
+.mcp-log summary {
+  cursor: pointer;
+}
 .mcp-log summary:hover {
   background: var(--hover);
 }
-.mcp-log summary span {
+.mcp-log :is(summary, .mcp-log-row) > span:not(.icon) {
   flex: 1;
 }
 .mcp-log time,
-.mcp-log summary code {
+.mcp-log :is(summary, .mcp-log-row) > code {
   color: var(--muted);
   font-size: 11px;
 }
+.mcp-log small {
+  padding: 0 4px;
+  border: 1px solid currentColor;
+  border-radius: 5px;
+  color: var(--native-errorForeground);
+  font:
+    11px/17px ui-monospace,
+    monospace;
+}
 .mcp-log pre {
-  padding: 8px 16px;
+  padding: 8px 12px;
   background: var(--raised);
 }
 .mcp-server {
@@ -553,7 +524,7 @@
 }
 .mcp-server > .mcp-info {
   padding: 0 0 12px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--list-line);
 }
 .mcp-pairs {
   display: flex;
@@ -570,18 +541,35 @@
   grid-template-columns: auto 1fr 1fr auto;
   gap: 5px;
 }
-@container (max-width:440px) {
-  .mcp-tabs {
-    padding-inline: 10px;
-    gap: 12px;
+.mcp-secret {
+  position: relative;
+  min-width: 0;
+}
+.mcp-lab .mcp-secret[data-clearable] input {
+  padding-right: 30px;
+}
+.mcp-secret .tool {
+  position: absolute;
+  top: calc(50% + 2px);
+  right: 3px;
+  width: 24px;
+  height: 24px;
+  transform: translateY(-50%);
+}
+.mcp-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+@container (max-width: 440px) {
+  .panel-bar .mcp-connected {
+    display: none;
   }
-  .mcp-info,
-  .mcp-server,
-  .mcp-output,
-  .mcp-call {
-    padding-inline: 10px;
+  /* Both tabs and the call's button fit beside the side list. */
+  .mcp-item .panel-bar [data-primary] {
+    padding: 0 10px;
   }
-  .mcp-tabs > .mcp-connected {
+  .mcp-item [data-primary] > .icon {
     display: none;
   }
 }

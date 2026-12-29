@@ -1,4 +1,15 @@
-import { useContext, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+// The MCP panel (`?panel=mcp`), from Conn's MCP add-on (`apps/gpui/panels/mcp`): its controls in their
+// order, labels and states, with its rounded toolbars in the lab's shared bar. The server is a fixture.
+import {
+  useContext,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import {
   argumentsFromFields,
   fieldsFromSchema,
@@ -10,6 +21,21 @@ import { MarkdownText } from "../../../lab-ios/src/components/Markdown";
 import { formatMs } from "../../../lab-shared/formatMs";
 import { Icon, Tool } from "./Icon";
 import { LabProjectContext } from "./LabProjectContext";
+import { useLabChoice, writeChoice, type LabChoice } from "./labState";
+import { Menu, type MenuEntry } from "./Menu";
+import {
+  PanelBar,
+  PanelBarButton,
+  PanelBarField,
+  PanelBarFloat,
+  PanelBarGroup,
+  PanelBarSearch,
+  PanelBarSpacer,
+  PanelBarTabs,
+  PanelBarText,
+  panelBarView,
+  useFloatClearOfScrollbar,
+} from "./PanelBar";
 import {
   catalog,
   demoCommand,
@@ -32,14 +58,38 @@ import {
 } from "./mcpFixture";
 import "./McpPanel.css";
 
-type Tab = Catalog | "Log" | "Server";
-const tabs: Tab[] = ["Tools", "Resources", "Prompts", "Log", "Server"];
-const transports: Transport[] = ["HTTP", "STDIO", "SSE"];
+type Section = Catalog | "Log" | "Server";
+const sections: Section[] = ["Tools", "Resources", "Prompts", "Log", "Server"];
+const transports: Record<Transport, string> = { STDIO: "Local command", HTTP: "Streamable HTTP", SSE: "Legacy SSE" };
 const action = { Tools: "Call", Resources: "Read", Prompts: "Get" };
 const nouns = { Tools: "tool", Resources: "resource", Prompts: "prompt" };
-const label = (s: Draft) =>
-  s.name.trim() || (s.transport === "STDIO" ? s.command : s.url).trim() || "New server";
+const target = (s: Draft) => (s.transport === "STDIO" ? s.command : s.url).trim();
+const label = (s: Draft) => s.name.trim() || target(s) || "New server";
 const json = (data: unknown) => JSON.stringify(data, null, 2);
+
+const choice = (key: string, name: string, options: readonly string[]): LabChoice => ({
+  kind: "choice",
+  section: "MCP",
+  key,
+  label: name,
+  options,
+  fallback: options[0]!,
+});
+const connectionChoice = choice("connection", "Connection", [
+  "connected",
+  "not connected",
+  "connecting",
+  "error",
+  "session replaced",
+  "no host",
+]);
+const listsChoice = choice("lists", "Lists", ["filled", "loading", "empty", "error", "tools only"]);
+const callChoice = choice("call", "Call", ["as called", "running", "refused", "tool error"]);
+const sectionChoice = choice("section", "Section", sections);
+const detailChoice = choice("detail", "Item detail", ["Overview", "Playground"]);
+const useChoice = ({ section, key, label, options, fallback }: LabChoice) =>
+  useLabChoice(section, key, label, options, fallback);
+
 type Workspace = { servers: Draft[]; selected: string };
 const projects = new Map<string, Workspace>();
 function initialWorkspace(project: string) {
@@ -48,6 +98,61 @@ function initialWorkspace(project: string) {
   const first = initialServer();
   return { servers: [first], selected: first.id };
 }
+
+/** A saved value: typing replaces it, Enter or leaving the field saves, Escape keeps the old one.
+ *  A target and a secret show only as the placeholder; the host never sends them back as text. */
+function useEdit(value: string, onSave: (value: string) => void) {
+  const [typed, setTyped] = useState<string | null>(null);
+  const cancelled = useRef(false);
+  return {
+    value: typed ?? value,
+    onChange: (event: { target: { value: string } }) => setTyped(event.target.value),
+    onBlur: () => {
+      if (!cancelled.current && typed !== null) onSave(typed);
+      cancelled.current = false;
+      setTyped(null);
+    },
+    onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => {
+      if (event.key === "Escape") cancelled.current = true;
+      else if (event.key !== "Enter" || event.metaKey || event.ctrlKey) return;
+      event.preventDefault();
+      event.currentTarget.blur();
+    },
+  };
+}
+function Edit({
+  name,
+  value,
+  placeholder,
+  secret,
+  onSave,
+}: {
+  name: string;
+  value: string;
+  placeholder: string;
+  secret?: boolean;
+  onSave: (value: string) => void;
+}) {
+  return (
+    <input
+      aria-label={name}
+      type={secret ? "password" : "text"}
+      autoComplete="off"
+      placeholder={placeholder}
+      {...useEdit(value, onSave)}
+    />
+  );
+}
+const Empty = ({ children }: { children: ReactNode }) => (
+  <div className="mcp-empty" role="status">
+    {children}
+  </div>
+);
+const Notice = ({ children }: { children: ReactNode }) => (
+  <div className="mcp-notice" role="alert">
+    {children}
+  </div>
+);
 
 function PairEditor({
   pairs,
@@ -58,6 +163,7 @@ function PairEditor({
   field: "header" | "variable";
   change: (pairs: Pair[]) => void;
 }) {
+  const [reveal, setReveal] = useState(false);
   function patch(id: string, edit: Partial<Pair>) {
     change(pairs.map((row) => (row.id === id ? { ...row, ...edit } : row)));
   }
@@ -68,49 +174,59 @@ function PairEditor({
         <div key={pair.id} className="mcp-pair">
           <input
             type="checkbox"
-            aria-label={"Enable " + field}
+            aria-label={"Enable " + (pair.name || field)}
             checked={pair.enabled}
             onChange={(e) => patch(pair.id, { enabled: e.target.checked })}
           />
-          <input
-            aria-label={field + " name"}
-            placeholder="Name"
-            value={pair.name}
-            onChange={(e) => patch(pair.id, { name: e.target.value })}
-          />
-          <input
-            aria-label={field + " value"}
-            placeholder="Value"
-            value={pair.value}
-            onChange={(e) => patch(pair.id, { value: e.target.value })}
-          />
+          <Edit name={field + " name"} placeholder="Name" value={pair.name} onSave={(name) => patch(pair.id, { name })} />
+          <span className="mcp-secret" data-clearable={!!pair.value || undefined}>
+            <Edit
+              name={"Replace value for " + (pair.name || field)}
+              placeholder={pair.value ? "Saved value" : "Value"}
+              value=""
+              secret={!reveal}
+              onSave={(value) => patch(pair.id, { value })}
+            />
+            {pair.value && (
+              <Tool label="Clear saved value" icon="clear-circle" onClick={() => patch(pair.id, { value: "" })} />
+            )}
+          </span>
           <Tool
-            label={"Remove " + field}
+            label={"Remove " + (pair.name || field)}
             icon="close"
             onClick={() => change(pairs.filter((p) => p.id !== pair.id))}
           />
         </div>
       ))}
       <button
+        type="button"
         className="mcp-action"
         onClick={() => change([...pairs, { id: fixtureId(), name: "", value: "", enabled: true }])}
       >
         <Icon name="add" />
         Add {field}
       </button>
+      {pairs.length > 0 && (
+        <label className="mcp-check">
+          <input type="checkbox" checked={reveal} onChange={(e) => setReveal(e.target.checked)} />
+          Show typed values
+        </label>
+      )}
     </div>
   );
 }
 function ServerView({
   server,
+  live,
   change,
 }: {
   server: Draft;
+  live: boolean;
   change: (patch: Partial<Draft>) => void;
 }) {
   return (
     <div className="mcp-server mcp-scroll">
-      {server.connected && (
+      {live && (
         <section className="mcp-info">
           <strong>{serverInfo.title}</strong> <code>{serverInfo.version}</code>{" "}
           <small>{protocol}</small>
@@ -119,24 +235,22 @@ function ServerView({
               <small key={c}>{c}</small>
             ))}
           </div>
+          <p>{serverInfo.instructions}</p>
         </section>
       )}
       <label>
         Name
-        <input
+        <Edit
+          name="name"
           value={server.name}
           placeholder={label({ ...server, name: "" })}
-          onChange={(e) => change({ name: e.target.value })}
+          onSave={(name) => change({ name })}
         />
       </label>
       {server.transport === "STDIO" && (
         <label>
           Folder on this machine
-          <input
-            value={server.cwd}
-            placeholder="Project folder"
-            onChange={(e) => change({ cwd: e.target.value })}
-          />
+          <Edit name="cwd" value={server.cwd} placeholder="Project folder" onSave={(cwd) => change({ cwd })} />
         </label>
       )}
       {server.transport === "STDIO" ? (
@@ -151,10 +265,20 @@ function ServerView({
     </div>
   );
 }
-function Result({ result }: { result: Exchange }) {
-  const [showJson, setShowJson] = useState(false);
-  const [rawMarkdown, setRawMarkdown] = useState(false);
+
+const isJson = (text: string) => {
+  try {
+    return typeof JSON.parse(text) === "object";
+  } catch {
+    return false;
+  }
+};
+function Result({ result, failed }: { result: Exchange; failed: boolean }) {
+  const [view, setView] = useState<"Result" | "JSON">("Result");
+  const [raw, setRaw] = useState(false);
   const [copied, setCopied] = useState(false);
+  const output = useRef<HTMLDivElement>(null);
+  useFloatClearOfScrollbar(output);
   const payload = result.result as
     | {
         content?: { text: string }[];
@@ -167,69 +291,70 @@ function Result({ result }: { result: Exchange }) {
     payload?.contents?.[0]?.text ??
     payload?.messages?.[0]?.content.text ??
     "";
-  const text = showJson ? json(result.result) : content;
-  const isPrompt = !!payload?.messages?.length;
+  const showJson = view === "JSON";
+  const text = showJson ? json(failed ? { ...result.result, isError: true } : result.result) : content;
+  const formats = !!content && !isJson(content);
+  const role = payload?.messages?.[0]?.role;
   const resource = payload?.contents?.[0];
+  const tools = [
+    formats && !showJson && (
+      <PanelBarButton
+        key="raw"
+        label={raw ? "Show formatted" : "Show raw Markdown"}
+        aria-pressed={raw}
+        icon={raw ? "list" : "file-code"}
+        onClick={() => setRaw(!raw)}
+      />
+    ),
+    <PanelBarButton
+      key="copy"
+      label={copied ? "Copied" : showJson ? "Copy JSON" : "Copy raw text"}
+      icon={copied ? "check" : "copy"}
+      onClick={async () => setCopied(await copyFeedText(text))}
+    />,
+  ].filter((button) => !!button);
   return (
     <>
-      <nav className="mcp-tabs" aria-label="Call result">
-        {["Result", "JSON"].map((name, i) => (
-          <button
-            key={name}
-            aria-pressed={showJson === !!i}
-            onClick={() => {
-              setShowJson(!!i);
-              setCopied(false);
-            }}
-          >
-            {name}
-          </button>
-        ))}
-        <span className="mcp-call-status">
-          {result.error && <span>Error</span>}
+      <PanelBar label="Response toolbar">
+        <PanelBarTabs
+          label="Response"
+          tabs={[{ id: "Result" }, { id: "JSON" }]}
+          active={view}
+          onPick={(next) => {
+            setView(next);
+            setCopied(false);
+          }}
+        />
+        <PanelBarSpacer />
+        <PanelBarText className="mcp-call-status">
+          {failed && <span role="alert">Error</span>}
           {result.durationMs !== undefined && formatMs(result.durationMs)}
-        </span>
-      </nav>
-      {result.error ? (
-        <div className="mcp-notice" role="alert">
-          {result.error}
-        </div>
-      ) : (
-        <div className="mcp-result-body">
-          <div className="mcp-result-actions mcp-tools">
-            {isPrompt && !showJson && (
-              <Tool
-                label={rawMarkdown ? "Show formatted" : "Show raw Markdown"}
-                aria-pressed={rawMarkdown}
-                icon={rawMarkdown ? "list" : "file-code"}
-                onClick={() => setRawMarkdown(!rawMarkdown)}
-              />
-            )}
-            <Tool
-              label={copied ? "Copied" : showJson ? "Copy JSON" : "Copy raw text"}
-              icon={copied ? "check" : "copy"}
-              onClick={async () => setCopied(await copyFeedText(text))}
-            />
-          </div>
-          <div className="mcp-output">
-            {!showJson && resource && (
-              <p>
-                {resource.uri} · {resource.mimeType}
-              </p>
-            )}
-            {!showJson && isPrompt ? (
-              <>
-                <span className="mcp-message-role">{payload.messages?.[0]?.role}</span>
-                {rawMarkdown ? <pre>{text}</pre> : <MarkdownText markdown={text} />}
-              </>
-            ) : (
-              <pre>
-                <HighlightedCode code={text} language="json" />
-              </pre>
-            )}
-          </div>
-        </div>
-      )}
+        </PanelBarText>
+      </PanelBar>
+      <div {...panelBarView(tools, "mcp-result")}>
+      <PanelBarFloat label="Response content toolbar">{tools}</PanelBarFloat>
+      <div className="mcp-output panel-bar-flow" ref={output}>
+        {!showJson && resource && (
+          <p>
+            {resource.uri} · {resource.mimeType}
+          </p>
+        )}
+        {!showJson && role && <span className="mcp-message-role">{role}</span>}
+        {!showJson && !text ? (
+          <p>The server returned no content.</p>
+        ) : !showJson && formats ? (
+          raw ? (
+            <pre>{text}</pre>
+          ) : (
+            <MarkdownText markdown={text} />
+          )
+        ) : (
+          <pre>
+            <HighlightedCode code={text} language="json" />
+          </pre>
+        )}
+      </div>
+      </div>
     </>
   );
 }
@@ -366,496 +491,623 @@ function FieldsList({
   );
 }
 
-function ItemDetail({
-  item,
-  kind,
-  play,
-  setPlay,
-  fields,
-  form,
-  run,
-  error,
-  result,
-}: {
-  item: Entry;
-  kind: Catalog;
-  play: boolean;
-  setPlay: (value: boolean) => void;
-  fields: readonly McpField[];
-  form: ReactNode;
-  run: () => void;
-  error: string;
-  result: ReactNode;
-}) {
+function Overview({ item, kind, fields }: { item: Entry; kind: Catalog; fields: readonly McpField[] }) {
   const exampleInputs = [...new Set(item.inputSchema?.examples?.map(json))];
-  function submit(event: FormEvent) {
-    event.preventDefault();
-    run();
-  }
-
   return (
-    <div className="mcp-item">
-      <nav className="mcp-tabs" aria-label="Item detail">
-        {["Overview", "Playground"].map((name, i) => (
-          <button key={name} aria-pressed={play === !!i} onClick={() => setPlay(!!i)}>
-            {name}
-          </button>
-        ))}
-      </nav>
-      {!play ? (
-        <div className="mcp-info mcp-scroll">
-          <div className="mcp-item-summary">
-            <div className="mcp-item-title">
-              <strong>{item.name}</strong>
-              {toolHints.map(
-                ([hint, label, description]) =>
-                  item.annotations?.[hint] === true && (
-                    <span className="mcp-hint" data-hint={hint} data-tip={description} key={hint}>
-                      {label}
-                    </span>
-                  ),
-              )}
-              {kind === "Resources" && <small>application/json</small>}
-            </div>
-            <p>{item.description}</p>
-          </div>
-          {item.uri && <code>{item.uri}</code>}
-          {kind !== "Resources" && fields.length > 0 && (
-            <FieldsList fields={fields} schema={item.inputSchema} />
+    <div className="mcp-info mcp-scroll">
+      <div className="mcp-item-summary">
+        <div className="mcp-item-title">
+          <strong>{item.title ?? item.name}</strong>
+          {item.title && kind !== "Resources" && <code>{item.name}</code>}
+          {toolHints.map(
+            ([hint, label, description]) =>
+              item.annotations?.[hint] === true && (
+                <span className="mcp-hint" data-hint={hint} data-tip={description} key={hint}>
+                  {label}
+                </span>
+              ),
           )}
-          {exampleInputs.length > 0 && (
-            <details key={item.name} className="mcp-input-examples">
-              <summary>Example inputs ({exampleInputs.length})</summary>
-              {exampleInputs.map((example) => (
-                <pre key={example}>
-                  <HighlightedCode code={example} language="json" />
-                </pre>
-              ))}
-            </details>
-          )}
+          {kind === "Resources" && <small>application/json</small>}
         </div>
-      ) : (
-        <>
-          <form
-            className="mcp-call"
-            data-mcp-call
-            onSubmit={submit}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) submit(event);
-            }}
-          >
-            <div className="mcp-call-toolbar">
-              <code>{item.name}</code>
-              <button className="mcp-action" type="submit">
-                <Icon name="play" />
-                {action[kind]}
-              </button>
-            </div>
-            {form ?? <p>This {nouns[kind]} takes no arguments.</p>}
-            {error && (
-              <span role="alert" className="mcp-notice">
-                {error}
-              </span>
-            )}
-          </form>
-          {result}
-        </>
+        <p>{item.description}</p>
+      </div>
+      {item.uri && <code>{item.uri}</code>}
+      {kind !== "Resources" && fields.length > 0 && <FieldsList fields={fields} schema={item.inputSchema} />}
+      {exampleInputs.length > 0 && (
+        <details key={item.name} className="mcp-input-examples">
+          <summary>Example inputs ({exampleInputs.length})</summary>
+          {exampleInputs.map((example) => (
+            <pre key={example}>
+              <HighlightedCode code={example} language="json" />
+            </pre>
+          ))}
+        </details>
       )}
     </div>
+  );
+}
+
+function schemaOf(item: Entry) {
+  return (
+    item.inputSchema ??
+    (item.field && { properties: { [item.field.name]: item.field }, required: [item.field.name] })
+  );
+}
+/** The JSON editor's text. What the form holds that is no value yet is kept aside, as typed. */
+function toJson(fields: readonly McpField[], values: Readonly<Record<string, string>>) {
+  const held: Record<string, string> = {};
+  const args: Record<string, unknown> = {};
+  for (const field of fields) {
+    const one = argumentsFromFields([{ ...field, required: false }], values);
+    if ("error" in one) held[field.name] = values[field.name] ?? "";
+    else Object.assign(args, one.arguments);
+  }
+  return { text: json(args), held };
+}
+function fromJson(text: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+const NOT_AN_OBJECT = "Arguments must be a JSON object.";
+
+/** The form and the result. The call's own button stands in the bar above, with the tabs: it submits `id`. */
+function Playground({
+  id,
+  item,
+  kind,
+  fields,
+  server,
+  change,
+  calling,
+  setCalling,
+}: {
+  id: string;
+  item: Entry;
+  kind: Catalog;
+  fields: readonly McpField[];
+  server: Draft;
+  change: (patch: Partial<Draft>) => void;
+  calling: boolean;
+  setCalling: (calling: boolean) => void;
+}) {
+  const call = useChoice(callChoice);
+  const editor = useId();
+  const [error, setError] = useState("");
+  const [text, setText] = useState<string | null>(null);
+  const [held, setHeld] = useState<Record<string, string>>({});
+  const timer = useRef(0);
+  const body = useRef<HTMLDivElement>(null);
+  useFloatClearOfScrollbar(body);
+  useEffect(
+    () => () => {
+      clearTimeout(timer.current);
+      setCalling(false);
+    },
+    [setCalling],
+  );
+  const key = kind + ":" + item.name;
+  const values = server.values[key] ?? {};
+  const running = calling || call === "running";
+  const latest = useRef(server);
+  latest.current = server;
+
+  const setValues = (next: Record<string, string>) => {
+    setError("");
+    change({ values: { ...server.values, [key]: next } });
+  };
+  function toggleEditor() {
+    setError("");
+    if (text === null) {
+      const next = toJson(fields, values);
+      setText(next.text);
+      setHeld(next.held);
+      return;
+    }
+    const args = fromJson(text);
+    if (!args) return setError(NOT_AN_OBJECT);
+    setValues({
+      ...Object.fromEntries(
+        fields.map(({ name, type }) => [
+          name,
+          args[name] === undefined ? "" : type === "json" ? json(args[name]) : String(args[name]),
+        ]),
+      ),
+      ...held,
+    });
+    setHeld({});
+    setText(null);
+  }
+  function run(event: FormEvent) {
+    event.preventDefault();
+    if (running) return;
+    let args: Record<string, unknown> | undefined;
+    if (text !== null) {
+      args = fromJson(text);
+      if (!args) return setError(NOT_AN_OBJECT);
+      if (Object.keys(held).length) return setError(`Fix or discard the unfinished values first: ${Object.keys(held).join(", ")}.`);
+    } else {
+      const missing = fields.find((field) => field.required && !(values[field.name] ?? field.defaultText).trim());
+      if (missing) return setError(missing.name + " is required.");
+      const parsed = argumentsFromFields(fields, values);
+      if ("error" in parsed) return setError(parsed.error);
+      args = parsed.arguments;
+    }
+    const input = item.inputSchema ? JSON.stringify(args) : item.field ? String(args[item.field.name] ?? "") : "";
+    setError("");
+    setCalling(true);
+    timer.current = window.setTimeout(() => {
+      const next = invoke(kind, item, input);
+      setCalling(false);
+      if (call !== "as called") writeChoice(callChoice, "as called");
+      change({ ...record(latest.current, [next]), calls: { ...latest.current.calls, [key]: next } });
+    }, 300);
+  }
+
+  const sample = () => invoke(kind, item, item.inputSchema?.examples ? JSON.stringify(item.inputSchema.examples[0]) : "476");
+  const result = call === "tool error" ? (server.calls[key]?.result ? server.calls[key] : sample()) : server.calls[key];
+  const refused = call === "refused" ? "MCP error -32602: The arguments do not match the tool's schema." : result?.error;
+  const tools =
+    kind === "Tools"
+      ? [
+          <PanelBarButton
+            key="editor"
+            icon="code"
+            label={text === null ? "Edit arguments as JSON" : "Edit arguments as a form"}
+            aria-pressed={text !== null}
+            onClick={toggleEditor}
+          />,
+        ]
+      : [];
+  return (
+    <>
+      <form
+        id={id}
+        {...panelBarView(tools, "mcp-call")}
+        data-mcp-call
+        onSubmit={run}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) run(event);
+        }}
+      >
+        {tools.length > 0 && <PanelBarFloat label="Arguments toolbar">{tools}</PanelBarFloat>}
+        <div className="mcp-call-body" ref={body}>
+          {text !== null ? (
+            <div className="mcp-json-editor">
+              <label htmlFor={editor}>Arguments (JSON object)</label>
+              <textarea
+                id={editor}
+                rows={8}
+                spellCheck={false}
+                value={text}
+                onChange={(event) => {
+                  setText(event.target.value);
+                  setError("");
+                }}
+              />
+              {item.inputSchema && (
+                <details className="mcp-input-examples">
+                  <summary>Input schema</summary>
+                  <pre>
+                    <HighlightedCode code={json(item.inputSchema)} language="json" />
+                  </pre>
+                </details>
+              )}
+            </div>
+          ) : fields.length > 0 ? (
+            <>
+              <span className="mcp-form-title">Arguments</span>
+              <FieldsForm fields={fields} values={values} onChange={setValues} />
+            </>
+          ) : (
+            <p>This {nouns[kind]} takes no arguments.</p>
+          )}
+          {Object.keys(held).length > 0 && (
+            <p role="status" className="mcp-field-warning">
+              Unfinished values are kept aside as typed ({Object.keys(held).join(", ")}): fix them or discard them
+              before calling.
+            </p>
+          )}
+          {Object.entries(held).map(([name, typed]) => (
+            <div key={name} className="mcp-held">
+              <span>
+                Unfinished <code>{name}</code>, kept aside as typed (enter a valid value or discard it):
+              </span>
+              <pre>{typed}</pre>
+              <button
+                type="button"
+                className="mcp-action"
+                onClick={() => setHeld(Object.fromEntries(Object.entries(held).filter(([other]) => other !== name)))}
+              >
+                Discard {name}
+              </button>
+            </div>
+          ))}
+          {error && <Notice>{error}</Notice>}
+        </div>
+      </form>
+      {running ? (
+        <Empty>Running…</Empty>
+      ) : refused ? (
+        <Notice>{refused}</Notice>
+      ) : result ? (
+        <Result key={key + server.seq} result={result} failed={call === "tool error"} />
+      ) : (
+        <Empty>
+          {kind === "Tools"
+            ? "Call the tool to see its result."
+            : kind === "Resources"
+              ? "Read the resource to see its contents."
+              : "Get the prompt to see its messages."}
+        </Empty>
+      )}
+    </>
   );
 }
 
 function CatalogView({
   kind,
-  item,
+  lists,
+  chosen,
   select,
-  play,
-  setPlay,
   server,
   change,
 }: {
   kind: Catalog;
-  item: Entry;
+  lists: string;
+  chosen: Entry | undefined;
   select: (entry: Entry) => void;
-  play: boolean;
-  setPlay: (value: boolean) => void;
   server: Draft;
   change: (patch: Partial<Draft>) => void;
 }) {
+  const detail = useChoice(detailChoice);
+  const call = useChoice(callChoice);
+  const form = useId();
+  const [calling, setCalling] = useState(false);
+  const running = calling || call === "running";
   const [search, setSearch] = useState("");
-  const [error, setError] = useState("");
-  const items = catalog[kind].filter((x) =>
-    (x.name + " " + x.description).toLowerCase().includes(search.toLowerCase()),
-  );
-  const key = kind + ":" + item.name;
-  const fields = fieldsFromSchema(
-    item.inputSchema ??
-      (item.field && {
-        properties: { [item.field.name]: item.field },
-        required: [item.field.name],
-      }),
-  );
-  const values = server.values[key] ?? {};
-  const result = server.calls[key];
-
-  function run() {
-    const missing = fields.find(
-      (field) => field.required && !(values[field.name] ?? field.defaultText).trim(),
-    );
-    if (missing) {
-      setError(missing.name + " is required.");
-      return;
-    }
-    const parsed = argumentsFromFields(fields, values);
-    if ("error" in parsed) {
-      setError(parsed.error);
-      return;
-    }
-    const input = item.inputSchema
-      ? JSON.stringify(parsed.arguments)
-      : item.field
-        ? String(parsed.arguments[item.field.name])
-        : "";
-    const next = invoke(kind, item, input);
-    setError("");
-    change({ ...record(server, [next]), calls: { ...server.calls, [key]: next } });
-  }
+  const listed = lists === "filled" || lists === "tools only" ? catalog[kind] : [];
+  const needle = search.trim().toLowerCase();
+  const items = listed.filter((x) => `${x.title ?? ""} ${x.name} ${x.description}`.toLowerCase().includes(needle));
+  const item = listed.length ? (chosen ?? listed[0]) : undefined;
+  const lower = kind.toLowerCase();
+  const fields = item ? fieldsFromSchema(schemaOf(item)) : [];
   return (
     <div className="mcp-catalog">
       <aside className="mcp-items">
-        <div className="mcp-search-bar">
-          <label className="mcp-search">
-            <Icon name="search" />
-            <input
-              aria-label={"Filter " + kind.toLowerCase()}
-              placeholder={kind}
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-          </label>
-        </div>
-        <div className="mcp-items-list">
-          {items.length === 0 && <p>No {kind.toLowerCase()}</p>}
+        <PanelBar role="search" label={"Filter " + lower}>
+          <PanelBarSearch label={"Filter " + lower} placeholder={kind} value={search} onChange={setSearch} />
+        </PanelBar>
+        <div className="mcp-items-list" role="group" aria-label={kind}>
+          {lists === "error" && (
+            <p className="mcp-items-error" role="alert">
+              <Icon name="error-circle" />
+              <span>MCP error -32603: Internal error</span>
+            </p>
+          )}
           {items.map((entry) => (
             <div key={entry.name}>
-              {kind === "Resources" && entry.field && !search && <small>Templates</small>}
-              <button
-                aria-pressed={entry === item}
-                onClick={() => {
-                  select(entry);
-                  setError("");
-                }}
-              >
-                {entry.name}
+              {kind === "Resources" && entry.field && !needle && <small>Templates</small>}
+              <button type="button" aria-pressed={entry === item} onClick={() => select(entry)}>
+                {entry.title ?? entry.name}
               </button>
             </div>
           ))}
+          {!items.length && <p>{lists === "loading" ? "Loading…" : needle ? "No matches" : `No ${lower}`}</p>}
         </div>
       </aside>
-      <ItemDetail
-        item={item}
-        kind={kind}
-        play={play}
-        setPlay={setPlay}
-        fields={fields}
-        form={
-          fields.length > 0 ? (
-            <FieldsForm
-              fields={fields}
-              values={values}
-              onChange={(next) => {
-                setError("");
-                change({ values: { ...server.values, [key]: next } });
-              }}
+      {item ? (
+        <section className="mcp-item">
+          <PanelBar label="Item toolbar">
+            <PanelBarTabs
+              label="Item detail"
+              tabs={[{ id: "Overview" }, { id: "Playground" }]}
+              active={detail as "Overview" | "Playground"}
+              onPick={(next) => writeChoice(detailChoice, next)}
             />
-          ) : null
-        }
-        run={run}
-        error={error}
-        result={
-          result ? (
-            <Result key={key + server.seq} result={result} />
+            {detail === "Playground" && (
+              <>
+                <PanelBarSpacer />
+                <PanelBarButton type="submit" form={form} primary icon="play" label={action[kind]} disabled={running}>
+                  {running && kind === "Tools" ? "Calling…" : action[kind]}
+                </PanelBarButton>
+              </>
+            )}
+          </PanelBar>
+          {detail === "Overview" ? (
+            <Overview item={item} kind={kind} fields={fields} />
           ) : (
-            <div className="mcp-empty">
-              {kind === "Tools"
-                ? "Call the tool to see its result."
-                : kind === "Resources"
-                  ? "Read the resource to see its contents."
-                  : "Get the prompt to see its messages."}
-            </div>
-          )
-        }
-      />
+            <Playground
+              key={item.name}
+              id={form}
+              item={item}
+              kind={kind}
+              fields={fields}
+              server={server}
+              change={change}
+              calling={calling}
+              setCalling={setCalling}
+            />
+          )}
+        </section>
+      ) : (
+        <Empty>
+          {lists === "loading"
+            ? `Listing ${lower}…`
+            : lists === "error"
+              ? kind === "Tools"
+                ? "Tools unavailable."
+                : `The ${lower} list is unavailable.`
+              : `This server has no ${lower}.`}
+        </Empty>
+      )}
     </div>
+  );
+}
+
+const logIcons = { Sent: "arrow-up", Received: "chevron-down", Closed: "plug", Stderr: "terminal-window" };
+function Log({ server }: { server: Draft }) {
+  if (!server.log.length) return <Empty>Messages between the panel and the server appear here.</Empty>;
+  return (
+    <section className="mcp-log mcp-scroll" aria-label="Protocol log">
+      {server.log.map((row) => {
+        const line = (
+          <>
+            <Icon name={logIcons[row.direction]} />
+            <span>{row.label}</span>
+            {row.failed && <small>error</small>}
+            <code>{row.rpc && "#" + row.rpc}</code>
+            <time>{row.time}</time>
+          </>
+        );
+        return row.payload ? (
+          <details key={row.key}>
+            <summary>{line}</summary>
+            <pre>{json(row.payload)}</pre>
+          </details>
+        ) : (
+          <div key={row.key} className="mcp-log-row">
+            {line}
+          </div>
+        );
+      })}
+    </section>
+  );
+}
+
+function Address({ server, disabled, change }: { server: Draft; disabled: boolean; change: (patch: Partial<Draft>) => void }) {
+  const stdio = server.transport === "STDIO";
+  const edit = useEdit("", (value) => change(stdio ? { command: value } : { url: value }));
+  return (
+    <PanelBarField
+      aria-label={stdio ? "Replace command" : "Replace URL"}
+      placeholder={target(server) || (stdio ? "Command" : "URL")}
+      data-saved={!!target(server) || undefined}
+      autoComplete="off"
+      disabled={disabled}
+      {...edit}
+    />
   );
 }
 
 function WorkspacePanel({ project }: { project: string }) {
   const [workspace, setWorkspace] = useState(() => initialWorkspace(project));
-  const [tab, setTab] = useState<Tab>("Tools");
-  const [play, setPlay] = useState(false);
+  const status = useChoice(connectionChoice);
+  const lists = useChoice(listsChoice);
+  const requested = useChoice(sectionChoice) as Section;
   const [chosen, setChosen] = useState<Partial<Record<Catalog, Entry>>>({});
-  const [menu, setMenu] = useState(false);
-  const serverMenuId = useId();
-  const menuButton = useRef<HTMLButtonElement>(null);
+  const timer = useRef(0);
+  useEffect(() => () => clearTimeout(timer.current), []);
   const { servers, selected } = workspace;
   const server = servers.find((s) => s.id === selected) ?? servers[0]!;
+  const live = status === "connected";
+  const opening = status === "connecting";
+  const blocked = status === "no host";
+
+  /** Edits the newest workspace, since a connect or a call answers later. */
+  const latest = useRef(workspace);
+  latest.current = workspace;
   function save(next: Workspace) {
+    latest.current = next;
     projects.set(project, next);
     setWorkspace(next);
   }
   function change(patch: Partial<Draft>) {
     save({
-      ...workspace,
-      servers: servers.map((s) => (s.id === server.id ? { ...s, ...patch } : s)),
+      ...latest.current,
+      servers: latest.current.servers.map((s) => (s.id === server.id ? { ...s, ...patch } : s)),
     });
   }
+  const setStatus = (next: string) => {
+    clearTimeout(timer.current);
+    writeChoice(connectionChoice, next);
+  };
   function switchServer(next: Draft[], id: string) {
-    save({ servers: next, selected: id });
-    setMenu(false);
-    setPlay(false);
+    save({
+      servers: next.map((s) => (s.id === server.id ? { ...s, connected: live } : s)),
+      selected: id,
+    });
+    setStatus(id === server.id ? status : next.find((s) => s.id === id)?.connected ? "connected" : "not connected");
     setChosen({});
-    menuButton.current?.focus();
   }
-  function add(s: Draft) {
-    switchServer([...servers, s], s.id);
-  }
+  const add = (s: Draft) => switchServer([...servers, s], s.id);
   function toggle() {
-    if (server.connected) {
-      change({
-        connected: false,
-        error: "",
-        calls: {},
-        log: [
-          ...server.log,
-          {
-            key: fixtureId(),
-            time: new Date().toISOString().slice(11, 23),
-            direction: "Closed",
-            label: "Connection closed",
-          },
-        ],
-      });
-      return;
+    if (blocked) return;
+    const closed = { key: fixtureId(), time: new Date().toISOString().slice(11, 23), direction: "Closed", label: "Connection closed" } as const;
+    if (live || opening) {
+      if (live) change({ error: "", calls: {}, log: [...server.log, closed] });
+      return setStatus("not connected");
     }
     const stdio = server.transport === "STDIO";
-    const address = (stdio ? server.command : server.url).trim();
-    if (address !== (stdio ? demoCommand : demoUrl)) {
+    setStatus("connecting");
+    timer.current = window.setTimeout(() => {
+      if (target(server) === (stdio ? demoCommand : demoUrl)) {
+        change({ ...record(latest.current.servers.find((s) => s.id === server.id)!, handshake(stdio)), error: "" });
+        return setStatus("connected");
+      }
       change({
-        error: !address
+        error: !target(server)
           ? stdio
-            ? "Enter the command that starts the server."
-            : "Enter the server URL."
-          : "No fixture is available for this " + (stdio ? "command." : "URL."),
+            ? "This server has no command."
+            : "This server has no URL."
+          : `Could not connect to ${target(server)}: ${stdio ? "the command was not found" : "connection refused"}`,
       });
-      return;
-    }
-    change(record({ ...server, connected: true, error: "" }, handshake()));
+      setStatus("error");
+    }, 900);
   }
+
+  const offered = (kind: Section) => !live || lists !== "tools only" || (kind !== "Resources" && kind !== "Prompts");
+  const count = (kind: Section) =>
+    kind === "Log"
+      ? server.log.length
+      : kind === "Server" || !live || lists === "loading" || lists === "error"
+        ? undefined
+        : lists === "empty"
+          ? 0
+          : catalog[kind].length;
+  const tabs = sections.filter(offered).map((id) => ({ id, count: count(id) }));
+  const tab = offered(requested) ? requested : "Log";
+
+  const serverEntries: MenuEntry[] = [
+    ...servers.map((s) => ({
+      label: label(s),
+      hint: s.transport,
+      checked: s === server,
+      disabled: opening,
+      run: () => switchServer(servers, s.id),
+    })),
+    ...(servers.some((s) => s.id === "project:orbit")
+      ? []
+      : [
+          { heading: "From .mcp.json" },
+          {
+            label: "Orbit CLI",
+            hint: "STDIO",
+            disabled: opening,
+            run: () => add({ ...draft("Orbit CLI", "STDIO"), id: "project:orbit", command: demoCommand }),
+          },
+        ]),
+    "separator",
+    { label: "New server", disabled: opening, run: () => add(draft("", "STDIO")) },
+    {
+      label: "Duplicate",
+      disabled: opening,
+      run: () =>
+        add({
+          ...draft(label(server) + " copy", server.transport, server.url),
+          command: server.command,
+          cwd: server.cwd,
+          env: server.env.map((row) => ({ ...row })),
+          headers: server.headers.map((row) => ({ ...row })),
+        }),
+    },
+    {
+      label: "Delete",
+      disabled: opening,
+      run: () => {
+        const at = servers.indexOf(server);
+        const remaining = servers.filter((s) => s !== server);
+        if (!remaining.length) remaining.push(draft("", "STDIO"));
+        switchServer(remaining, remaining[Math.min(at, remaining.length - 1)]!.id);
+      },
+    },
+  ];
+  const problem = blocked
+    ? "Waiting for the Conn host. Open this panel in Conn to use MCP servers."
+    : status === "error"
+      ? server.error || `Could not connect to ${target(server) || "the server"}: connection refused`
+      : "";
   return (
     <section
       className="mcp-lab"
-      aria-label="MCP inspector"
+      aria-label="MCP Client"
       onKeyDown={(e) => {
-        if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !server.connected) {
+        if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !live) {
           e.preventDefault();
           toggle();
         }
       }}
     >
-      <form
-        className="mcp-toolbar"
-        onSubmit={(e) => {
-          e.preventDefault();
-          toggle();
-        }}
-      >
-        <div
-          className="mcp-server-picker"
-          onBlur={(e) => {
-            if (!e.currentTarget.contains(e.relatedTarget)) setMenu(false);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") {
-              setMenu(false);
-              menuButton.current?.focus();
-            }
-          }}
+      <PanelBar line label="MCP toolbar">
+        <PanelBarGroup>
+          <Menu label="Servers" align="start" entries={serverEntries}>
+            {(opener) => <PanelBarButton icon="list" label="Servers" {...opener} />}
+          </Menu>
+        </PanelBarGroup>
+        <PanelBarGroup wide>
+        <Menu
+          label="Transport"
+          align="start"
+          entries={(Object.keys(transports) as Transport[]).map((transport) => ({
+            label: transport,
+            hint: transports[transport],
+            checked: transport === server.transport,
+            run: () => change({ transport }),
+          }))}
         >
-          <button
-            ref={menuButton}
-            type="button"
-            className="mcp-action"
-            aria-label="Servers"
-            aria-expanded={menu}
-            aria-controls={serverMenuId}
-            onClick={() => setMenu(!menu)}
-          >
-            <Icon name="list" />
-          </button>
-          {menu && (
-            <div className="mcp-menu" id={serverMenuId}>
-              {servers.map((s) => (
-                <button
-                  type="button"
-                  key={s.id}
-                  aria-pressed={s === server}
-                  onClick={() => switchServer(servers, s.id)}
-                >
-                  {label(s)}
-                  <span>{s.transport}</span>
-                </button>
-              ))}
-              {!servers.some((s) => s.id === "project:orbit") && (
-                <>
-                  <small>From .mcp.json</small>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      add({
-                        ...draft("Orbit CLI", "STDIO"),
-                        id: "project:orbit",
-                        command: demoCommand,
-                      })
-                    }
-                  >
-                    Orbit CLI <span>STDIO</span>
-                  </button>
-                </>
-              )}
-              <hr />
-              <button type="button" onClick={() => add(draft("", "HTTP", demoUrl))}>
-                New server
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  add({
-                    ...draft(label(server) + " copy", server.transport, server.url),
-                    command: server.command,
-                    cwd: server.cwd,
-                    env: server.env.map((row) => ({ ...row })),
-                    headers: server.headers.map((row) => ({ ...row })),
-                  })
-                }
-              >
-                Duplicate
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const remaining = servers.filter((s) => s.id !== server.id);
-                  if (!remaining.length) remaining.push(draft("", "HTTP", demoUrl));
-                  switchServer(remaining, remaining[0]!.id);
-                }}
-              >
-                Delete
-              </button>
-            </div>
+          {(opener) => (
+            <PanelBarButton className="mcp-transport" label={"Transport: " + server.transport} caret disabled={opening} {...opener}>
+              {server.transport}
+            </PanelBarButton>
           )}
-        </div>
-        <div className="mcp-endpoint">
-          <select
-            aria-label="Transport"
-            value={server.transport}
-            onChange={(e) => change({ transport: e.target.value as Transport })}
-          >
-            {transports.map((t) => (
-              <option key={t}>{t}</option>
-            ))}
-          </select>
-          <input
-            aria-label={server.transport === "STDIO" ? "Command" : "Server URL"}
-            placeholder={server.transport === "STDIO" ? demoCommand : demoUrl}
-            value={server.transport === "STDIO" ? server.command : server.url}
-            onChange={(e) =>
-              change(
-                server.transport === "STDIO"
-                  ? { command: e.target.value }
-                  : { url: e.target.value },
-              )
-            }
-          />
-        </div>
-        <div className="mcp-tools">
-          {server.connected && (
-            <Tool
+        </Menu>
+        <Address key={server.id + server.transport} server={server} disabled={opening} change={change} />
+        </PanelBarGroup>
+        <PanelBarGroup>
+          {live && (
+            <PanelBarButton
               icon="refresh"
-              label="Reload lists"
+              label="Reload tools, resources and prompts"
               onClick={() => change(record(server, listings()))}
             />
           )}
-          <Tool
-            icon="plug"
-            type="submit"
-            aria-pressed={server.connected}
-            label={server.connected ? "Disconnect" : "Connect"}
+          <PanelBarButton
+            className="mcp-connect"
+            icon={opening ? "spinner" : "plug"}
+            label={live ? "Disconnect" : opening ? "Cancel" : "Connect"}
+            data-live={live || undefined}
+            aria-busy={opening || undefined}
+            disabled={blocked}
+            onClick={toggle}
           />
-        </div>
-      </form>
-      {server.error && (
-        <div role="alert" className="mcp-notice">
-          {server.error}
+        </PanelBarGroup>
+      </PanelBar>
+      {problem && <Notice>{problem}</Notice>}
+      {status === "session replaced" && (
+        <div className="mcp-notice" role="status" data-quiet>
+          The host replaced this server's session. Connect again to use it.
         </div>
       )}
-      <nav className="mcp-tabs" aria-label="MCP sections">
-        {tabs.map((t) => (
-          <button key={t} aria-pressed={tab === t} onClick={() => setTab(t)}>
-            {t}
-            {t === "Log" ? (
-              <span>{server.log.length}</span>
-            ) : t !== "Server" && server.connected ? (
-              <span>{catalog[t].length}</span>
-            ) : null}
-          </button>
-        ))}
+      <PanelBar line label="Section toolbar">
+        <PanelBarTabs label="MCP sections" tabs={tabs} active={tab} onPick={(next) => writeChoice(sectionChoice, next)} />
+        <PanelBarSpacer />
         {tab === "Log" && server.log.length > 0 ? (
-          <Tool label="Clear log" icon="clean" onClick={() => change({ log: [] })} />
-        ) : server.connected ? (
-          <small className="mcp-connected">{serverInfo.title}</small>
+          <PanelBarGroup>
+            <PanelBarButton label="Clear log" icon="clean" onClick={() => change({ log: [] })} />
+          </PanelBarGroup>
+        ) : live ? (
+          <PanelBarText className="mcp-connected">{serverInfo.title}</PanelBarText>
         ) : null}
-      </nav>
+      </PanelBar>
       {tab === "Server" ? (
-        <ServerView server={server} change={change} />
+        <ServerView key={server.id} server={server} live={live} change={change} />
       ) : tab === "Log" ? (
-        <div className="mcp-log mcp-scroll">
-          {server.log.length ? (
-            server.log.map((row) => (
-              <details key={row.key}>
-                <summary>
-                  <Icon
-                    name={
-                      row.direction === "Sent"
-                        ? "arrow-up"
-                        : row.direction === "Closed"
-                          ? "plug"
-                          : "chevron-down"
-                    }
-                  />
-                  <span>{row.label}</span>
-                  <code>{row.rpc && "#" + row.rpc}</code>
-                  <time>{row.time}</time>
-                </summary>
-                {row.payload && <pre>{json(row.payload)}</pre>}
-              </details>
-            ))
-          ) : (
-            <div className="mcp-empty">Messages between the panel and the server appear here.</div>
-          )}
-        </div>
-      ) : server.connected ? (
+        <Log server={server} />
+      ) : live ? (
         <CatalogView
           key={server.id + tab}
           kind={tab}
-          item={chosen[tab] ?? catalog[tab][0]!}
+          lists={lists}
+          chosen={chosen[tab]}
           select={(item) => setChosen({ ...chosen, [tab]: item })}
-          play={play}
-          setPlay={setPlay}
           server={server}
           change={change}
         />
       ) : (
-        <div className="mcp-empty">Connect to the server to see its {tab.toLowerCase()}.</div>
+        <Empty>{opening ? "Connecting…" : `Connect to the server to see its ${tab.toLowerCase()}.`}</Empty>
       )}
     </section>
   );

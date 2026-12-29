@@ -1,5 +1,6 @@
-// The Files panel, ported from GPUI `panels/files.rs`, `files/navigator.rs` and `files/view_prefs.rs`.
-// The "Files" tab draws the tree; each file opens as its own right-panel tab (Panel.tsx).
+// The Files panel, ported from GPUI `conn-panel-files`. The "Files" tab draws the tree; each file and
+// each Orbit document opens as its own right-panel tab (Panel.tsx). Conn's toolbar pills and the
+// controls that float over a file stand in the lab's shared bar.
 import {
   Fragment,
   useContext,
@@ -14,9 +15,20 @@ import {
 } from "react";
 import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
 import { MarkdownText } from "../../../lab-ios/src/components/Markdown";
-import { Icon, Tool } from "./Icon";
-import { LabProjectContext } from "./LabProjectContext";
-import { useLabChoice, writeChoice } from "./labState";
+import { Icon } from "./Icon";
+import { LabProjectContext, useHasProject } from "./LabProjectContext";
+import { useLabChoice, useLabRoute, writeChoice } from "./labState";
+import { MermaidChart, chartTitle, type ChartControls } from "./MermaidChart";
+import {
+  PanelBar,
+  PanelBarButton,
+  PanelBarFloat,
+  PanelBarGroup,
+  PanelBarSearch,
+  PanelBarText,
+  panelBarView,
+  useFloatClearOfScrollbar,
+} from "./PanelBar";
 import { ZedFileIcon, ZedFolderIcon } from "./ZedIcon";
 import {
   definitionFor,
@@ -26,6 +38,10 @@ import {
   type FileLocation,
   type FileSelection,
   iconShowcaseFiles,
+  isIgnored,
+  orbitDocument,
+  scratchFolder,
+  scratchSources,
 } from "./filesFixture";
 import "./FilesPanel.css";
 
@@ -45,15 +61,24 @@ function ancestors(path: string) {
   return parts.slice(1).map((_, i) => parts.slice(0, i + 1).join("/"));
 }
 
-const files = [...Object.keys(fileSources), ...Object.keys(fileImages), ...fileDocuments, ...iconShowcaseFiles];
-const folders = new Set(files.flatMap(ancestors));
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
-const entries: Entry[] = [
-  ...[...folders].map((path) => ({ path, name: nameOf(path), dir: true })),
-  ...files.map((path) => ({ path, name: nameOf(path), dir: false })),
-];
+type Workspace = { folders: ReadonlySet<string>; entries: readonly Entry[]; sources: Record<string, string> };
+function workspaceOf(sources: Record<string, string>, others: readonly string[] = []): Workspace {
+  const files = [...Object.keys(sources), ...others];
+  const folders = new Set(files.flatMap(ancestors));
+  return {
+    folders,
+    entries: [
+      ...[...folders].map((path) => ({ path, name: nameOf(path), dir: true })),
+      ...files.map((path) => ({ path, name: nameOf(path), dir: false })),
+    ],
+    sources,
+  };
+}
+const projectWorkspace = workspaceOf(fileSources, [...Object.keys(fileImages), ...fileDocuments, ...iconShowcaseFiles]);
+const scratchWorkspace = workspaceOf(scratchSources);
 /** A folder's children: folders first, then by name (`compare_entries`, `breadcrumb_children`). */
-function childrenOf(dir: string) {
+function childrenOf({ entries }: Workspace, dir: string) {
   return entries
     .filter((entry) => parentOf(entry.path) === dir)
     .sort((a, b) => Number(b.dir) - Number(a.dir) || collator.compare(a.name, b.name));
@@ -61,13 +86,13 @@ function childrenOf(dir: string) {
 
 type Row = Entry & { depth: number; expanded: boolean };
 /** `FileTreeState::visible_rows`: expanded folders, or every match with its folders while searching. */
-function visibleRows(expanded: ReadonlySet<string>, query: string) {
+function visibleRows(workspace: Workspace, expanded: ReadonlySet<string>, query: string) {
   const needle = query.trim().toLowerCase();
-  const matches = needle ? entries.filter((e) => e.path.toLowerCase().includes(needle)) : [];
+  const matches = needle ? workspace.entries.filter((e) => e.path.toLowerCase().includes(needle)) : [];
   const shown = new Set(matches.flatMap((e) => [e.path, ...ancestors(e.path)]));
   const rows: Row[] = [];
   const walk = (dir: string, depth: number) => {
-    for (const entry of childrenOf(dir)) {
+    for (const entry of childrenOf(workspace, dir)) {
       if (needle && !shown.has(entry.path)) continue;
       const open = entry.dir && (needle ? matches.some((m) => m.path.startsWith(entry.path + "/")) : expanded.has(entry.path));
       rows.push({ ...entry, depth, expanded: open });
@@ -78,20 +103,44 @@ function visibleRows(expanded: ReadonlySet<string>, query: string) {
   return rows;
 }
 
-type PreviewKind = "text" | "markdown" | "table" | "html" | "pdf" | "image";
+type PreviewKind = "text" | "markdown" | "mermaid" | "table" | "html" | "pdf" | "image";
 function previewKind(path: string): PreviewKind {
   const ext = path.toLowerCase().split(".").at(-1);
-  if (ext === "md" || ext === "mdx" || ext === "markdown") return "markdown";
+  if (["md", "mdx", "markdown", "mdown", "mkd"].includes(ext!)) return "markdown";
+  if (ext === "mmd" || ext === "mermaid") return "mermaid";
   if (ext === "csv" || ext === "tsv") return "table";
   if (ext === "html" || ext === "htm") return "html";
   if (ext === "pdf") return "pdf";
   if (path in fileImages) return "image";
   return "text";
 }
-const hasRenderedView = (kind: PreviewKind) => kind === "markdown" || kind === "table";
+const hasRenderedView = (kind: PreviewKind) => kind === "markdown" || kind === "mermaid" || kind === "table";
 
-/** Markdown preview and word wrap follow the user from file to file (`view_prefs.rs`). */
-type ViewPrefs = { markdownPreview: boolean; wordWrap: boolean };
+const MAX_TABLE_ROWS = 1000;
+/** `file_kind::parse_delimited`: a quoted field may hold the delimiter, line breaks and `""`. */
+function parseDelimited(source: string, delimiter: string) {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  const field = new RegExp(`"((?:[^"]|"")*)"|([^${delimiter}\\r\\n]*)`, "y");
+  for (let at = 0; at < source.length && rows.length < MAX_TABLE_ROWS; ) {
+    field.lastIndex = at;
+    const match = field.exec(source)!;
+    row.push(match[1]?.replaceAll('""', '"') ?? match[2]!);
+    at = field.lastIndex;
+    if (source[at] === delimiter) {
+      at += 1;
+      continue;
+    }
+    at += source.startsWith("\r\n", at) ? 2 : 1;
+    rows.push(row);
+    row = [];
+  }
+  return rows;
+}
+
+/** Whether charts open drawn, and word wrap, follow the user from file to file (`view_prefs.rs`).
+ *  Markdown and tables always open rendered. */
+type ViewPrefs = { mermaidPreview: boolean; wordWrap: boolean };
 type NavigatorPrefs = { open: boolean; width: number };
 function readStored<T>(key: string, fallback: T): T {
   try {
@@ -178,8 +227,50 @@ function tokensFor(line: string) {
   return tokens;
 }
 
-const treeStates = ["files", "loading", "error", "empty folder"] as const;
-const previewStates = ["file", "loading", "error", "truncated"] as const;
+const treeStates = [
+  "files",
+  "loading",
+  "error",
+  "empty folder",
+  "connecting",
+  "waiting for the folder",
+  "no thread",
+  "folder refused",
+] as const;
+const previewStates = ["file", "loading", "error", "truncated", "lines changed"] as const;
+/** What the tree waits for; without a folder there is no explorer beside a file either. */
+const waiting: Record<string, string> = {
+  connecting: "Connecting to this thread's server…",
+  "waiting for the folder": "Waiting for this thread's folder…",
+  "no thread": "Open a thread to browse its files.",
+  "folder refused": "This thread's folder binding is not valid.",
+};
+const orbitErrors: Record<string, string> = {
+  "not found": "This Orbit document does not exist. It may have been archived or deleted.",
+  unreachable: "The Orbit Hub is unreachable: connection refused",
+};
+/** One file of each kind, for the inspector. */
+const scratchSamples: Record<string, string | null> = {
+  tree: null,
+  code: "check-links.sh",
+  Markdown: "notes/release-plan.md",
+  table: "visits.csv",
+  "Orbit document": orbitDocument.file,
+  "missing file": "notes/budget.md",
+};
+const projectSamples: Record<string, string | null> = {
+  tree: null,
+  code: "app/Models/Order.php",
+  Markdown: "README.md",
+  table: "database/orders.csv",
+  "long table": "database/order_items.csv",
+  diagram: "docs/flows/order/place.mmd",
+  image: "public/images/logo.png",
+  "web page": "public/welcome.html",
+  PDF: "docs/invoice.pdf",
+  "Orbit document": orbitDocument.file,
+  "missing file": "app/Models/Invoice.php",
+};
 const retryTree = () =>
   writeChoice(
     { kind: "choice", section: "Files", key: "tree", label: "Tree", options: treeStates, fallback: "files" },
@@ -200,7 +291,12 @@ function useDismiss(open: boolean, close: () => void, ref: RefObject<HTMLElement
       close();
     };
     document.addEventListener("pointerdown", onDown, true);
-    return () => document.removeEventListener("pointerdown", onDown, true);
+    // A press in a chart's frame only takes the focus away.
+    window.addEventListener("blur", close);
+    return () => {
+      document.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("blur", close);
+    };
   }, [open, close, ref]);
 }
 
@@ -243,14 +339,24 @@ export function FilesPanel({
   onOpen: (location: FileLocation | null) => void;
   onAddSelection: (selection: FileSelection) => void;
 }) {
-  const project = useContext(LabProjectContext);
+  const ownProject = useContext(LabProjectContext);
+  const hasProject = useHasProject();
+  const workspace = hasProject ? projectWorkspace : scratchWorkspace;
+  const { folders, sources } = workspace;
+  /** The name of the folder the agent runs in: the project's, or that of a thread without one. */
+  const project = !hasProject ? scratchFolder : ownProject === "No project" ? "orders" : ownProject;
+  const samples = hasProject ? projectSamples : scratchSamples;
   const treeState = useLabChoice("Files", "tree", "Tree", treeStates);
-  const previewState = useLabChoice("Files", "preview", "Preview", previewStates);
+  const isOrbit = file === orbitDocument.file;
+  const previewState = useLabChoice("Files", "preview", "File", previewStates, "file", !!file && !isOrbit);
+  const orbitState = useLabChoice("Files", "orbit", "Orbit document", ["read", "loading", "refreshing", "not found", "unreachable"], "read", isOrbit);
+  const folderMenu = useLabChoice("Files", "folder", "Folder menu", ["files", "loading", "error"], "files", !!file && !isOrbit);
+  const local = useLabChoice("Files", "machine", "Files are on", ["this Mac", "node-2"]) === "this Mac";
   const [query, setQuery] = useState("");
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const [selected, setSelected] = useState<string | null>(null);
   const [shownFile, setShownFile] = useState<string | null>(null);
-  const [prefs, setPrefs] = useState(() => readStored<ViewPrefs>(viewKey, { markdownPreview: false, wordWrap: false }));
+  const [prefs, setPrefs] = useState(() => readStored<ViewPrefs>(viewKey, { mermaidPreview: false, wordWrap: false }));
   const [renderPreview, setRenderPreview] = useState(false);
   const [navigator, setNavigator] = useState(() => readStored<NavigatorPrefs>(navigatorKey, { open: true, width: 256 }));
   const [copied, setCopied] = useState(false);
@@ -262,33 +368,71 @@ export function FilesPanel({
   const rowMenuRef = useRef<HTMLDivElement>(null);
   const crumbMenuRef = useRef<HTMLDivElement>(null);
   const crumbScroll = useRef<HTMLDivElement>(null);
+  const chart = useRef<ChartControls>(null);
+  const [zoom, setZoom] = useState<number | null>(null);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [annotating, setAnnotating] = useState(false);
+  useLabRoute(
+    "Files",
+    "view",
+    "Open",
+    Object.keys(samples),
+    Object.keys(samples).find((name) => samples[name] === file) ?? "",
+    (name) => onOpen(samples[name] ? { path: samples[name], start: 0, end: 0 } : null),
+  );
 
-  // `open_file`: a newly shown file expands its folders, is selected, and resets its view.
-  if (file !== shownFile) {
-    setShownFile(file);
+  // A plain open (tree, tab) has no `start`; a source link or definition reveals its lines.
+  const revealed =
+    reveal && reveal.path === file && new URLSearchParams(location.search).has("start") ? reveal : null;
+  const showing = file && `${file}:${revealed ? `${revealed.start}-${revealed.end}` : ""}`;
+
+  // `open_file`: a newly shown file expands its folders, is selected, and opens in its own view.
+  // Lines are only in the source, so a link to them opens that.
+  if (showing !== shownFile) {
+    setShownFile(showing);
     setCrumbMenu(null);
     setSelection(null);
     setCopied(false);
+    setZoom(null);
+    setQueueOpen(false);
+    setAnnotating(false);
     if (file) {
-      setExpanded(new Set([...expanded, ...ancestors(file)]));
-      setSelected(file);
-      const kind = previewKind(file);
-      setRenderPreview(kind === "table" || (kind === "markdown" && prefs.markdownPreview));
+      const opens = previewKind(isOrbit ? orbitDocument.path : file);
+      setRenderPreview(!revealed && (opens === "mermaid" ? prefs.mermaidPreview : hasRenderedView(opens)));
+      if (!isOrbit) {
+        setExpanded(new Set([...expanded, ...ancestors(file)]));
+        setSelected(file);
+      }
     }
   }
 
-  const kind = file ? previewKind(file) : "text";
-  const known = !!file && (file in fileSources || file in fileImages || fileDocuments.has(file));
+  const kind = file ? previewKind(isOrbit ? orbitDocument.path : file) : "text";
+  const rootless = treeState in waiting && treeState !== "connecting";
+  const known = !!file && (file in sources || (hasProject && (file in fileImages || fileDocuments.has(file))));
+  const failure = isOrbit
+    ? orbitErrors[orbitState]
+    : treeState === "folder refused"
+      ? waiting[treeState]
+      : previewState === "error" || rootless
+        ? "Not connected to server."
+        : known
+          ? undefined
+          : "This file does not exist.";
+  const loading = isOrbit ? orbitState === "loading" : previewState === "loading";
   const preview =
-    !file ? "empty" : !known || previewState === "error" ? "error" : previewState === "loading" ? "loading" : kind === "pdf" ? "document" : kind === "image" ? "image" : "loaded";
-  const truncated = previewState === "truncated";
-  const source = file && file in fileSources ? fileSources[file]! : "";
+    !file ? "empty" : failure ? "error" : loading ? "loading" : kind === "pdf" ? "document" : kind === "image" ? "image" : "loaded";
+  const truncated = previewState === "truncated" && !isOrbit;
+  const linesChanged = previewState === "lines changed" && !isOrbit;
+  const source = isOrbit
+    ? `${orbitDocument.before}\n![${orbitDocument.picture.name}](receipt-mark.png)\n\n${orbitDocument.after}`
+    : file && file in sources
+      ? sources[file]!
+      : "";
   const lines = useMemo(() => source.replace(/\n$/, "").split("\n"), [source]);
   const code = useMemo(() => lines.map(tokensFor), [lines]);
   const rendered = hasRenderedView(kind) && renderPreview;
-  // A plain open (tree, tab) has no `start`; a source link or definition reveals its lines.
-  const highlight =
-    reveal && reveal.path === file && new URLSearchParams(location.search).has("start") ? reveal : null;
+  const highlight = linesChanged ? null : revealed;
+  const drawn = preview === "loaded" && rendered && kind === "mermaid" && !truncated;
   const activeSelection = selection?.path === file ? selection : null;
 
   function savePrefs(next: ViewPrefs) {
@@ -303,7 +447,7 @@ export function FilesPanel({
     setSelected(path);
     setRowMenu(null);
     setCrumbMenu(null);
-    onOpen({ path, start: 1, end: 1 });
+    onOpen({ path, start: 0, end: 0 });
   }
   /** `reveal_folder`: show the tree with the folder and its parents expanded, and select it. */
   function revealFolder(folder: string) {
@@ -348,69 +492,65 @@ export function FilesPanel({
     if (!scroller) return;
     const sync = () => {
       scroller.toggleAttribute("data-fade-start", scroller.scrollLeft > 0.5);
-      scroller.toggleAttribute("data-fade-end", scroller.scrollWidth - scroller.clientWidth - scroller.scrollLeft > 0.5);
+      scroller.toggleAttribute("data-fade-end", scroller.scrollWidth - scroller.clientWidth - scroller.scrollLeft > 1);
     };
-    scroller.scrollLeft = scroller.scrollWidth;
-    sync();
-    scroller.addEventListener("scroll", sync, { passive: true });
-    const observer = new ResizeObserver(sync);
+    let atEnd = true;
+    const scrolled = () => {
+      atEnd = scroller.scrollWidth - scroller.clientWidth - scroller.scrollLeft < 1;
+      sync();
+    };
+    // A control that joins the bar takes room from the path; the file's name stays in view.
+    const resized = () => {
+      if (atEnd) scroller.scrollLeft = scroller.scrollWidth;
+      sync();
+    };
+    resized();
+    scroller.addEventListener("scroll", scrolled, { passive: true });
+    const observer = new ResizeObserver(resized);
     observer.observe(scroller);
     return () => {
       observer.disconnect();
-      scroller.removeEventListener("scroll", sync);
+      scroller.removeEventListener("scroll", scrolled);
     };
   }, [file]);
+
+  useFloatClearOfScrollbar(editor, !file);
 
   useDismiss(!!rowMenu, () => setRowMenu(null), rowMenuRef);
   useDismiss(!!crumbMenu, () => setCrumbMenu(null), crumbMenuRef);
 
-  const rows = useMemo(() => visibleRows(expanded, query), [expanded, query]);
+  const rows = useMemo(() => visibleRows(workspace, expanded, query), [workspace, expanded, query]);
   const treeLoaded = treeState === "files";
   const knownFolders = treeLoaded ? [...folders] : [];
   const allExpanded = knownFolders.length > 0 && knownFolders.every((f) => expanded.has(f));
 
+  const refreshing = treeState === "loading";
   const treeToolbar = (
-    <div className="lf-toolbar">
-      <label
-        className="lf-search"
-        onKeyDown={(event) => {
-          // `FileSearchField`: Escape clears the search and leaves the field.
-          if (event.key !== "Escape") return;
-          setQuery("");
-          (event.target as HTMLElement).blur();
-        }}
-      >
-        <Icon name="search" />
-        <input
-          aria-label="Search files"
-          placeholder="Search files"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
-      </label>
-      <div className="lf-group">
-        <Tool
+    <PanelBar label="Files toolbar">
+      <PanelBarSearch label="Search files" value={query} onChange={setQuery} />
+      <PanelBarGroup>
+        <PanelBarButton
           icon="refresh"
-          label={treeState === "loading" ? "Refreshing…" : "Refresh files"}
-          aria-label="Refresh workspace files"
-          data-spinning={treeState === "loading" || undefined}
+          label={refreshing ? "Refreshing…" : "Refresh files"}
+          data-spinning={refreshing || undefined}
           onClick={() => {
             if (treeState === "error") retryTree();
           }}
         />
         {knownFolders.length > 0 && (
-          <Tool
+          <PanelBarButton
             icon={allExpanded ? "chevrons-down-up" : "chevrons-up-down"}
             label={allExpanded ? "Collapse all folders" : "Expand all folders"}
             onClick={() => setExpanded(allExpanded ? new Set() : new Set(folders))}
           />
         )}
-      </div>
-    </div>
+      </PanelBarGroup>
+    </PanelBar>
   );
 
   let treeBody: ReactNode;
-  if (treeState === "loading") treeBody = <p className="lf-status lf-status-loading">Loading files…</p>;
+  if (waiting[treeState]) treeBody = <p className="lf-status">{waiting[treeState]}</p>;
+  else if (treeState === "loading") treeBody = <p className="lf-status lf-status-loading">Loading files…</p>;
   else if (treeState === "error")
     treeBody = (
       <button type="button" className="lf-tree-error" aria-label="Retry loading files" onClick={retryTree}>
@@ -429,7 +569,8 @@ export function FilesPanel({
         aria-label={row.name}
         aria-expanded={row.dir ? row.expanded : undefined}
         data-selected={selected === row.path || undefined}
-        style={{ paddingLeft: 8 + row.depth * 19 }}
+        data-ignored={isIgnored(row.path) || undefined}
+        style={{ paddingLeft: `calc(${16 + row.depth * 19}px - var(--control-inset))` }}
         draggable
         onDragStart={(event) => {
           // The chip that follows the pointer toward the composer (`MentionDragPreview`).
@@ -480,21 +621,18 @@ export function FilesPanel({
       aria-label="File actions"
       style={{ left: Math.min(rowMenu.x, innerWidth - 228), top: Math.min(rowMenu.y, innerHeight - 330) }}
     >
-      {(
-        [
-          ["Open", "external-link"],
-          ["Reveal in Finder", "folder"],
-          ["Open with VS Code", "code"],
-          ["Open with Zed", "code"],
-        ] as const
-      ).map(([label, icon]) => (
-        <MenuItem key={label} label={label} icon={<Icon name={icon} />} onClick={() => setRowMenu(null)} />
-      ))}
-      <div className="lf-menu-separator" />
+      {/* These need the file on this Mac. */}
+      {local && (
+        <>
+          <MenuItem label="Open" icon={<Icon name="external-link" />} onClick={() => setRowMenu(null)} />
+          <MenuItem label="Reveal in Finder" icon={<Icon name="folder" />} onClick={() => setRowMenu(null)} />
+          <div className="lf-menu-separator" />
+        </>
+      )}
       {(
         [
           ["Copy relative path", rowMenu.path],
-          ["Copy full path", `~/apps/${project}/${rowMenu.path}`],
+          ["Copy full path", `~/${hasProject ? "apps/" : ""}${project}/${rowMenu.path}`],
           ["Copy mention", mention(rowMenu.path)],
         ] as const
       ).map(([label, text]) => (
@@ -543,7 +681,7 @@ export function FilesPanel({
     const canGoBack =
       crumbMenu.directory !== crumbMenu.root &&
       (crumbMenu.root === "" || parent === crumbMenu.root || parent.startsWith(crumbMenu.root + "/"));
-    const children = childrenOf(crumbMenu.directory);
+    const children = childrenOf(workspace, crumbMenu.directory);
     crumbMenuCard = (
       <div
         ref={crumbMenuRef}
@@ -562,93 +700,145 @@ export function FilesPanel({
             <div className="lf-menu-separator" />
           </>
         )}
-        {!children.length && <p className="lf-menu-status">This folder is empty.</p>}
-        {children.map((child) => (
+        {folderMenu === "loading" ? (
+          <p className="lf-menu-status">Loading folder…</p>
+        ) : folderMenu === "error" ? (
           <MenuItem
-            key={child.path}
-            label={child.name}
-            icon={child.dir ? <ZedFolderIcon path={child.path} open={false} /> : <FileTypeIcon path={child.path} muted />}
-            trailing={child.dir}
-            current={!child.dir && child.path === file}
+            label="Retry loading folder"
+            icon={<Icon name="refresh" />}
             onClick={() =>
-              child.dir ? setCrumbMenu({ ...crumbMenu, directory: child.path }) : openFile(child.path)
+              writeChoice(
+                { kind: "choice", section: "Files", key: "folder", label: "Folder menu", options: [], fallback: "files" },
+                "files",
+              )
             }
           />
-        ))}
+        ) : children.length ? (
+          children.map((child) => (
+            <MenuItem
+              key={child.path}
+              label={child.name}
+              icon={child.dir ? <ZedFolderIcon path={child.path} open={false} /> : <FileTypeIcon path={child.path} />}
+              trailing={child.dir}
+              muted={isIgnored(child.path)}
+              current={!child.dir && child.path === file}
+              onClick={() =>
+                child.dir ? setCrumbMenu({ ...crumbMenu, directory: child.path }) : openFile(child.path)
+              }
+            />
+          ))
+        ) : (
+          <p className="lf-menu-status">This folder is empty.</p>
+        )}
       </div>
     );
   }
 
   const opensInBrowser = (kind === "html" && preview === "loaded") || preview === "document";
-  const previewActions = (opensInBrowser || activeSelection) && (
-    <div className="lf-group">
-      {opensInBrowser && <Tool icon="globe" label="Open file in browser" />}
-      {activeSelection && (
-        <Tool
-          icon="attach"
-          label="Add selection"
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={() => onAddSelection(activeSelection)}
-        />
-      )}
-    </div>
-  );
-
-  const switchControl =
-    kind === "markdown" && !renderPreview
+  const switchControl = renderPreview
+    ? { icon: "code", label: "Show source" }
+    : kind === "markdown"
       ? { icon: "show", label: "Preview Markdown" }
-      : kind === "table" && !renderPreview
-        ? { icon: "table", label: "Show table" }
-        : hasRenderedView(kind)
-          ? { icon: "code", label: "Show source" }
-          : null;
-  const fileControls = (preview === "loaded" || preview === "document") && (
-    <div className="lf-group lf-file-controls">
-      {preview === "loaded" && switchControl && (
-        <Tool
-          icon={switchControl.icon}
-          label={switchControl.label}
-          aria-pressed={renderPreview}
-          onClick={() => {
-            setRenderPreview(!renderPreview);
-            if (kind === "markdown") savePrefs({ ...prefs, markdownPreview: !renderPreview });
-          }}
-        />
-      )}
-      {preview === "loaded" && !rendered && (
-        <Tool
-          icon="wrap-lines"
-          label={prefs.wordWrap ? "Disable word wrap" : "Enable word wrap"}
-          aria-pressed={prefs.wordWrap}
-          onClick={() => savePrefs({ ...prefs, wordWrap: !prefs.wordWrap })}
-        />
-      )}
-      {preview === "loaded" && (
-        <Tool
-          icon={copied ? "check" : "copy"}
-          label={copied ? "Copied" : "Copy contents"}
-          aria-pressed={copied}
-          onClick={async () => {
-            if (await copyFeedText(source)) setCopied(true);
-          }}
-        />
-      )}
-      <Tool
+      : kind === "mermaid"
+        ? { icon: "show", label: "Preview Mermaid" }
+        : { icon: "table", label: "Show table" };
+  // What changes or takes the content floats over it, in Conn's order (`render_file_controls`).
+  const contentTools = [
+    opensInBrowser && <PanelBarButton key="browser" icon="globe" label="Open file in browser" />,
+    activeSelection && (
+      <PanelBarButton
+        key="selection"
+        icon="attach"
+        label="Add selection"
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() => onAddSelection(activeSelection)}
+      />
+    ),
+    drawn && zoom !== null && (
+      <PanelBarButton
+        key="annotations"
+        icon="comment-text"
+        label="Annotations"
+        data-tip="Annotations (⌘⇧A to annotate)"
+        data-on={annotating || undefined}
+        aria-expanded={queueOpen}
+        onClick={() => setQueueOpen(!queueOpen)}
+      />
+    ),
+    preview === "loaded" && hasRenderedView(kind) && (
+      <PanelBarButton
+        key="view"
+        icon={switchControl.icon}
+        label={switchControl.label}
+        onClick={() => {
+          setRenderPreview(!renderPreview);
+          setZoom(null);
+          setQueueOpen(false);
+          setAnnotating(false);
+          // Only a chart's view is remembered; Markdown and tables switch the open file alone.
+          if (kind === "mermaid") savePrefs({ ...prefs, mermaidPreview: !renderPreview });
+        }}
+      />
+    ),
+    preview === "loaded" && !rendered && (
+      <PanelBarButton
+        key="wrap"
+        icon="wrap-lines"
+        label={prefs.wordWrap ? "Disable word wrap" : "Enable word wrap"}
+        aria-pressed={prefs.wordWrap}
+        onClick={() => savePrefs({ ...prefs, wordWrap: !prefs.wordWrap })}
+      />
+    ),
+    preview === "loaded" && (
+      <PanelBarButton
+        key="copy"
+        icon={copied ? "check" : "copy"}
+        label={copied ? "Copied" : "Copy contents"}
+        onClick={async () => {
+          if (await copyFeedText(source)) setCopied(true);
+        }}
+      />
+    ),
+  ].filter((button) => !!button);
+  // What is about the file or the panel stays in the bar.
+  const fileActions = isOrbit ? (
+    <PanelBarButton
+      icon="refresh"
+      label={orbitState === "loading" || orbitState === "refreshing" ? "Refreshing from Orbit…" : "Refresh from Orbit"}
+      data-spinning={orbitState === "loading" || orbitState === "refreshing" || undefined}
+    />
+  ) : (
+    <>
+      <PanelBarButton
         icon="more-horizontal"
         label="More actions"
-        aria-pressed={!!rowMenu}
+        aria-expanded={!!rowMenu}
         data-menu-trigger
-        onMouseDown={(event) => setRowMenu({ path: file, x: event.clientX, y: event.clientY })}
+        onClick={(event) => {
+          const button = event.currentTarget.getBoundingClientRect();
+          setRowMenu(rowMenu ? null : { path: file, x: button.right - 220, y: button.bottom + 4 });
+        }}
       />
-    </div>
+      {!rootless && (
+        <PanelBarButton
+          icon="file-tree"
+          label={navigator.open ? "Hide file explorer" : "Show file explorer"}
+          aria-expanded={navigator.open}
+          onClick={() => saveNavigator({ ...navigator, open: !navigator.open })}
+        />
+      )}
+    </>
   );
+  const orbitRead = orbitState === "read" || orbitState === "refreshing";
+  const title = drawn && file ? chartTitle(file, source) : null;
 
   let body: ReactNode;
-  if (preview === "loading") body = <p className="lf-message lf-centered">Loading {file}…</p>;
+  if (preview === "loading")
+    body = <p className="lf-message lf-centered">{isOrbit ? "Loading Orbit document…" : `Loading ${file}…`}</p>;
   else if (preview === "error")
     body = (
       <p className="lf-message lf-centered lf-wide">
-        Could not read {file}: {known ? "The server did not answer." : "File not found."}
+        {isOrbit ? failure : `Could not read ${file}: ${failure}`}
       </p>
     );
   else if (preview === "document")
@@ -663,14 +853,30 @@ export function FilesPanel({
         <img src={fileImages[file]} alt="" />
       </div>
     );
+  else if (rendered && isOrbit)
+    body = (
+      <div className="lf-markdown panel-bar-flow">
+        <MarkdownText markdown={orbitDocument.before} />
+        <button type="button" className="lf-picture" aria-label={"Preview " + orbitDocument.picture.name}>
+          <img src={orbitDocument.picture.src} alt="" />
+        </button>
+        <MarkdownText markdown={orbitDocument.after} />
+      </div>
+    );
+  else if (rendered && kind === "mermaid")
+    body = truncated ? (
+      <p className="lf-message lf-wide">The file is too large to preview as a complete diagram.</p>
+    ) : (
+      <MermaidChart ref={chart} path={file} source={source} onZoom={setZoom} />
+    );
   else if (rendered && kind === "markdown")
     body = (
-      <div className="lf-markdown">
+      <div className="lf-markdown panel-bar-flow">
         <MarkdownText markdown={source} />
       </div>
     );
   else if (rendered) {
-    const table = lines.filter((line) => line.length).map((line) => line.split(file.endsWith(".tsv") ? "\t" : ","));
+    const table = parseDelimited(source, file.endsWith(".tsv") ? "\t" : ",");
     const columns = Math.max(0, ...table.map((row) => row.length));
     body = !columns ? (
       <p className="lf-message lf-centered">This file is empty.</p>
@@ -683,11 +889,15 @@ export function FilesPanel({
             ))}
           </div>
         ))}
+        {table.length >= MAX_TABLE_ROWS && <p className="lf-table-note">Showing the first {MAX_TABLE_ROWS} rows.</p>}
       </div>
     );
   } else
     body = (
       <>
+        {linesChanged && (
+          <p className="lf-message">The requested lines are missing or their contents have changed.</p>
+        )}
         {truncated && <p className="lf-message">File preview was truncated.</p>}
         <div className="lf-lines" data-wrap={prefs.wordWrap} aria-label={file}>
           {code.map((tokens, i) => {
@@ -733,8 +943,26 @@ export function FilesPanel({
   const navigatorWidth = Math.min(Math.max(navigator.width, NAVIGATOR_MIN), NAVIGATOR_MAX);
   return (
     <div className="lab-files" aria-label="Workspace files">
-      <div className="lf-toolbar">
-        <div className="lf-path-field">
+      <div className="lf-file" ref={split}>
+        <PanelBar label="File toolbar" className="lf-file-bar">
+          <PanelBarGroup className="lf-path">
+          {isOrbit ? (
+            <>
+              <span
+                className="lf-orbit-title"
+                role="group"
+                aria-label={`${orbitDocument.project} · ${orbitRead ? `${orbitDocument.path} · rev ${orbitDocument.revision}` : `#${orbitDocument.entry}`}`}
+              >
+                <span>{orbitDocument.project} ·&nbsp;</span>
+                <b>{orbitRead ? orbitDocument.path : `#${orbitDocument.entry}`}</b>
+                {orbitRead && <span>&nbsp;· rev {orbitDocument.revision}</span>}
+              </span>
+              <PanelBarText className="lf-read-only" data-tip="Read-only">
+                <Icon name="lock" />
+                <span>Read-only</span>
+              </PanelBarText>
+            </>
+          ) : (
           <div className="lf-crumbs" ref={crumbScroll} role="group" aria-label="File path">
             {crumbs.map((crumb, index) => (
               <Fragment key={crumb.path || "/"}>
@@ -769,31 +997,78 @@ export function FilesPanel({
               </Fragment>
             ))}
           </div>
-        </div>
-        {previewActions}
-        <Tool
-          icon="file-tree"
-          label={navigator.open ? "Hide file explorer" : "Show file explorer"}
-          aria-expanded={navigator.open}
-          data-shape="circle"
-          onClick={() => saveNavigator({ ...navigator, open: !navigator.open })}
-        />
-      </div>
-      <div className="lf-split" ref={split}>
-        <div className="lf-viewport">
+          )}
+          {title && (
+            <>
+              <span
+                className="lf-chart-title"
+                role="group"
+                aria-label={`Flow ${title.kind}`}
+                data-tip={`Flow ${title.kind}${title.status ? ", " + title.status : ""}. Click a step for details · ↑ ↓ move`}
+              >
+                <b>Flow</b>
+                <code>{title.kind}</code>
+              </span>
+              {title.status && (
+                <span className="lf-chart-status" data-status={title.status}>
+                  {title.status}
+                </span>
+              )}
+            </>
+          )}
+          </PanelBarGroup>
+          <PanelBarGroup>{fileActions}</PanelBarGroup>
+        </PanelBar>
+        <div
+          {...panelBarView(contentTools, "lf-viewport")}
+        >
+          {contentTools.length > 0 && <PanelBarFloat label="File content toolbar">{contentTools}</PanelBarFloat>}
           <div
             ref={editor}
             className="lf-preview"
-            data-kind={preview === "loaded" && !rendered ? "source" : preview}
+            data-kind={preview === "loaded" && !rendered ? "source" : drawn ? "chart" : preview}
             role="group"
             aria-label="File preview"
             tabIndex={-1}
           >
             {body}
           </div>
-          {fileControls}
+          {drawn && queueOpen && (
+            <div className="lf-annotations" role="group" aria-label="Annotations queue">
+              <header>
+                <span>Annotations</span>
+                <button type="button" aria-label="Close annotations queue" onClick={() => setQueueOpen(false)}>
+                  <Icon name="close" />
+                </button>
+              </header>
+              <p>No annotations yet. Turn on Annotate, then click anywhere on the diagram.</p>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={annotating}
+                onClick={() => {
+                  chart.current?.setAnnotating(!annotating);
+                  setAnnotating(!annotating);
+                }}
+              >
+                Annotate
+                <i />
+              </button>
+            </div>
+          )}
+          {drawn && annotating && <div className="lf-annotating">Annotating diagram · click a step to comment</div>}
+          {drawn && zoom !== null && (
+            <PanelBarFloat label="Diagram zoom" at="bottom">
+                <PanelBarButton icon="remove" label="Zoom out" data-tip="Zoom out (⌘−)" onClick={() => chart.current?.zoomOut()} />
+                <span className="lf-zoom" role="status" aria-label={`Zoom ${zoom}%`}>
+                  {zoom}%
+                </span>
+                <PanelBarButton icon="add" label="Zoom in" data-tip="Zoom in (⌘+)" onClick={() => chart.current?.zoomIn()} />
+                <PanelBarButton icon="fit-scan" label="Fit diagram" data-tip="Fit diagram (⌘0)" onClick={() => chart.current?.fit()} />
+            </PanelBarFloat>
+          )}
         </div>
-        {navigator.open && (
+        {navigator.open && !rootless && !isOrbit && (
           <div className="lf-navigator" role="group" aria-label="File explorer" style={{ width: navigatorWidth } as CSSProperties}>
             {treeToolbar}
             {treeColumn}
