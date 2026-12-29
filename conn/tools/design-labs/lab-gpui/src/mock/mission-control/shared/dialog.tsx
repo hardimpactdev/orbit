@@ -48,6 +48,8 @@ export function Dialog({
   useEffect(() => {
     const element = dialog.current!;
     element.showModal();
+    // A form starts in its first text field; `autoFocus` would run before the dialog is open
+    element.querySelector<HTMLElement>("input:not([type=checkbox], [type=radio], :disabled), textarea:enabled")?.focus();
     return () => element.close();
   }, []);
   const ask = () => !busy && onClose();
