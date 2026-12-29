@@ -39,6 +39,8 @@ pub(super) fn converge(ctx: &Context, params: &Value) -> Result<Value, ActionErr
         return Err(invalid("invalid WireGuard interface"));
     }
     let _guard = EXPORTER.lock().expect("metrics exporter lock");
+    let docker_available = docker_available();
+    check_docker(&input, docker_available)?;
     // Before the unit, which an exporter at another port can already use: when Caddy does not take the change, that one serves on.
     let caddy_metrics_configured = set_caddy(&settings, input.caddy_metrics)?;
     let dropin = dropin(&settings);
@@ -61,9 +63,20 @@ pub(super) fn converge(ctx: &Context, params: &Value) -> Result<Value, ActionErr
         },
     ])?;
     Ok(json!(ExporterConverged {
-        docker_available: docker_available(),
+        docker_available,
         caddy_metrics_configured,
     }))
+}
+
+/// Refuses an order for a node without Docker when Docker answers: the Hub has cAdvisor to prepare first.
+fn check_docker(input: &ExporterConverge, answers: bool) -> Result<(), ActionError> {
+    if input.without_docker && answers {
+        return Err(ActionError::coded(
+            "metrics.docker_answers",
+            "Docker did not answer the Hub before and does now; nothing changed, try again",
+        ));
+    }
+    Ok(())
 }
 
 /// Whether Docker answers on the node.
@@ -182,6 +195,25 @@ mod tests {
                 "ExecStart=/usr/bin/prometheus-node-exporter --web.listen-address=10.6.0.8:9100\n"
             )
         );
+    }
+
+    #[test]
+    fn an_order_without_docker_is_refused_when_docker_answers() {
+        let order = |more: Value| {
+            let mut order = json!({"wireguard_ip": "10.6.0.8"});
+            order
+                .as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            ExporterConverge::deserialize(order).unwrap()
+        };
+        let without = order(json!({"without_docker": true}));
+        let refused = check_docker(&without, true).unwrap_err();
+        assert_eq!(refused.code(), "metrics.docker_answers");
+        assert!(check_docker(&without, false).is_ok());
+        for answers in [true, false] {
+            assert!(check_docker(&order(json!({})), answers).is_ok());
+        }
     }
 
     #[test]

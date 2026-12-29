@@ -19,6 +19,10 @@ pub struct ExporterConverge {
     #[serde(default = "node_exporter_port")]
     pub port: u16,
     pub caddy_metrics: Option<CaddyMetricsListener>,
+    /// Docker did not answer when the Hub asked, so cAdvisor is not prepared. The agent refuses the order before any change when
+    /// Docker answers by now: the exporter that the order would move keeps serving.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub without_docker: bool,
 }
 
 const fn node_exporter_port() -> u16 {

@@ -15,7 +15,7 @@ sequenceDiagram
       G->>N: Ask whether Docker answers
       %%> The order below moves the node's `prometheus-node-exporter` unit to the new port, and an external exporter can be that very unit. So what cAdvisor needs comes first. An older agent cannot tell, and the Operation fails with `metrics.agent_upgrade_required`.
       Note over G: With Docker, open the cAdvisor port<br/>and converge cAdvisor as below
-      %%> When either fails, the Operation fails before the order. The earlier exporter still serves and keeps its record, its scrape targets and its ports.
+      %%> When either fails, the Operation fails before the order. The earlier exporter still serves and keeps its record, its scrape targets and its ports. When Docker did not answer, the order says so, and the agent refuses it before any change if Docker answers by then.
     end
     G->>N: Sealed metrics.exporter_converge order
     alt Linux
@@ -36,6 +36,7 @@ sequenceDiagram
     Note over G: Record the host exporter selection
     opt Docker is reachable
       G->>N: Remove Docker node_exporter Process if present
+      %%> When a switch from Docker mode cannot remove it and it still runs, the Operation fails and the Docker exporters stay the recorded ones.
       N->>D: Remove Docker node_exporter container if present
       Note over G: Open the cAdvisor port<br/>to Prometheus and the Hub
       %%> The port stays open until the Operation ends, also while cAdvisor is replaced, and after that once a cAdvisor container was made. When none is made, for example because its image does not come, the Operation fails and port 19102 closes. A native exporter that is already recorded stays enrolled.
@@ -69,10 +70,11 @@ sequenceDiagram
     G->>N: Probe HTTP /metrics on the registered WireGuard address
     N-->>G: Prometheus or OpenMetrics text
     opt Orbit's own exporters were enrolled before
-      G->>N: Clear the Caddy metrics listener of a native exporter
+      G->>N: Remove cAdvisor
+      %%> When this fails, the Operation fails and the enrolled exporters stay as they are.
       Note over G: Record the external exporter
-      G->>N: Remove the Docker Processes and a native exporter
-      %%> A native exporter is removed only when there is one: after host mode, or when an earlier switch could not remove it. Such a leftover goes before anything else changes, so a refusal keeps the enrolled exporters. When a removal fails after the external exporter is recorded, the Operation fails and the external exporter serves. A repeat or `metrics:exporter:disable` finishes the removal.
+      G->>N: Remove the Docker node_exporter or the native exporter
+      %%> A native exporter is removed only when there is one: after host mode, or when an earlier switch could not remove it. Such a leftover goes before anything else changes. When the removal fails, the Operation fails. If the earlier node_exporter still serves, it is the recorded one again. Otherwise the external exporter stays recorded, and a repeat or `metrics:exporter:disable` finishes the removal.
     end
   else docker
     Note over G: Open both exporter ports<br/>to Prometheus and the Hub

@@ -430,18 +430,64 @@ async fn select_external(
         return store::select_exporters(db, &selected).await;
     };
     selected.deployment.clone_from(&old.deployment);
-    if same_managed_endpoint.is_none() && old.mode == ExporterMode::Host {
-        if old.caddy_metrics_port.is_some() {
-            host.metrics_caddy_configure(node, None).await?;
+    // First while the old selection is on record: a refusal leaves all of it.
+    remove_process(host, &selected, Exporter::Cadvisor).await?;
+    hand_over(host, db, old, &mut selected).await
+}
+
+/// Records `next`, which serves, and then removes the node exporter of `old`. So the one on record serves at any time. When the
+/// removal fails and `old` still serves, that is the one on record again: the switch failed.
+async fn hand_over(
+    host: &dyn Host,
+    db: &Connection,
+    old: &Exporters,
+    next: &mut Exporters,
+) -> HostResult<()> {
+    let native = old.mode == ExporterMode::Host;
+    if native {
+        next.docker_available = true;
+    }
+    store::select_exporters(db, next).await?;
+    let removed = if native {
+        finish_switch(host, db, Some(next)).await
+    } else {
+        remove_process(host, old, Exporter::Node).await
+    };
+    let Err(error) = removed else {
+        return Ok(());
+    };
+    if old.enabled && old.address == next.address && still_serves(host, old).await? {
+        let mut kept = old.clone();
+        if !native {
+            // The native exporter that was to take over is there now.
+            kept.docker_available = next.mode == ExporterMode::Host;
         }
-        selected.docker_available = true;
+        store::select_exporters(db, &kept).await?;
     }
-    // It answers, so it is the one on record before what it replaces goes. A repeat or a disable finishes what fails here.
-    store::select_exporters(db, &selected).await?;
-    for exporter in Exporter::ALL {
-        remove_process(host, &selected, exporter).await?;
+    Err(error)
+}
+
+/// Whether the node exporter of `old` survived a removal that failed.
+async fn still_serves(host: &dyn Host, old: &Exporters) -> HostResult<bool> {
+    match old.mode {
+        ExporterMode::Host => {
+            let client = probe_client(Duration::from_secs(5), Duration::from_secs(5))?;
+            let endpoint = SocketAddrV4::new(old.address, old.port);
+            Ok(matches!(probe(&client, endpoint).await, Runtime::Running))
+        }
+        ExporterMode::Docker => {
+            let process = host.process(&old.node, &Exporter::Node.name(old)).await?;
+            let Some(process) = process else {
+                return Ok(false);
+            };
+            // A Docker that does not answer removed nothing that the Hub knows of.
+            Ok(host
+                .docker_process_state(&process)
+                .await
+                .map_or(true, |state| state.as_deref() == Some("running")))
+        }
+        ExporterMode::External => Ok(false),
     }
-    finish_switch(host, db, Some(&mut selected)).await
 }
 
 async fn install_docker(
@@ -555,7 +601,8 @@ async fn converge_host(
         let same = old.mode == ExporterMode::Host && old.port == port;
         old.enabled && old.address == address && !same
     });
-    let prepared = takes_over && facts.platform == "linux" && host.docker_available(node).await?;
+    let asked = takes_over && facts.platform == "linux";
+    let prepared = asked && host.docker_available(node).await?;
     if prepared {
         ensure_cadvisor(host, db, &selected, running_cadvisor).await?;
     }
@@ -566,16 +613,23 @@ async fn converge_host(
                 wireguard_ip: address,
                 port,
                 caddy_metrics,
+                // Docker can answer by now. The agent refuses the order then, before it moves the unit.
+                without_docker: asked && !prepared,
             },
         )
         .await?;
     verify_native_exporter(node, SocketAddrV4::new(address, port)).await?;
-    selected.docker_available = prepared || result.docker_available;
+    // What was settled before the order holds: nothing that can be refused comes after it.
+    selected.docker_available = if asked {
+        prepared
+    } else {
+        result.docker_available
+    };
     selected.caddy_metrics_port = selected
         .caddy_metrics_port
         .filter(|_| result.caddy_metrics_configured);
     if selected.docker_available
-        && !prepared
+        && !asked
         && existing.as_ref().is_some_and(|old| {
             old.address != address || (old.mode == ExporterMode::Host && !old.docker_available)
         })
@@ -584,7 +638,13 @@ async fn converge_host(
     }
     // Record the native listener before reconciling optional Docker workloads. A failed
     // Docker pull can be retried, and the native service can still be managed.
-    store::select_exporters(db, &selected).await?;
+    match &existing {
+        // Without Docker its exporters do not serve either.
+        Some(old) if prepared && old.mode == ExporterMode::Docker => {
+            hand_over(host, db, old, &mut selected).await?;
+        }
+        _ => store::select_exporters(db, &selected).await?,
+    }
     if facts.serves_routes {
         let current = listener(scraper(host, db).await?);
         if current != caddy_metrics {
@@ -593,7 +653,7 @@ async fn converge_host(
     }
     if selected.docker_available {
         remove_process(host, &selected, Exporter::Node).await?;
-        if !prepared {
+        if !asked {
             ensure_cadvisor(host, db, &selected, running_cadvisor).await?;
         }
     } else {

@@ -1053,8 +1053,19 @@ async fn a_cadvisor_that_never_started_opens_nothing(app: Application) {
     server.abort();
 }
 
+/// Docker takes too long to answer.
+const SILENT: &str = "silent";
+
 /// A Linux node with Docker and Caddy, whose agent fails the `nth` order of a kind (from 1) with a code, for each of `failures`.
 fn exporters_failing(failures: &'static [(&'static str, usize, &'static str)]) -> Application {
+    failing_node(failures, None)
+}
+
+/// [`exporters_failing`], where the converge order moves `unit` to its port.
+fn failing_node(
+    failures: &'static [(&'static str, usize, &'static str)],
+    unit: Option<&'static AtomicU16>,
+) -> Application {
     crate::app::testing_mcp_with(move |state| {
         state.node_http_address = Some((SERVING_IP, 8080).into());
         let sent = Mutex::new(std::collections::HashMap::<String, usize>::new());
@@ -1066,11 +1077,23 @@ fn exporters_failing(failures: &'static [(&'static str, usize, &'static str)]) -
                 *nth
             };
             if let Some((_, _, code)) = failures.iter().find(|f| (f.0, f.1) == (kind, nth)) {
+                if *code == SILENT {
+                    return Ok(json!(false));
+                }
                 return Err(orbit_proto::ActionError::coded(*code, "synthetic failure"));
             }
-            if kind == action::METRICS_EXPORTER_CONVERGE {
+            // As the agent does: Docker answers here, and the order says that it does not.
+            if params["without_docker"] == true {
+                return Err(orbit_proto::ActionError::coded(
+                    "metrics.docker_answers",
+                    "nothing changed",
+                ));
+            }
+            if let Some(unit) = unit
+                && kind == action::METRICS_EXPORTER_CONVERGE
+            {
                 let port = params["port"].as_u64().unwrap();
-                UNIT.store(port.try_into().unwrap(), Ordering::Relaxed);
+                unit.store(port.try_into().unwrap(), Ordering::Relaxed);
             }
             match kind {
                 action::PROCESS_CREATE => Ok(json!({"state": "running"})),
@@ -1161,14 +1184,18 @@ async fn enrolled_exporter(app: &Application, body: Value) {
     settled(app, &accepted(&put), "metrics.exporter_enable").await;
 }
 
-/// The port that the node's one exporter unit listens on. The converge order moves it there, whoever set it up.
+/// The port that the node's one exporter unit listens on, whoever set it up. It belongs to the one test on [`moving_the_unit`].
 static UNIT: AtomicU16 = AtomicU16::new(0);
 
 fn moving_the_unit() -> Application {
-    // The first two creates are the stack's.
-    let app = exporters_failing(&[(action::PROCESS_CREATE, 3, "process.converge_failed")]);
-    UNIT.store(0, Ordering::Relaxed);
-    app
+    failing_node(
+        &[
+            (rpc::kind::DOCKER_AVAILABLE, 1, SILENT),
+            // The first two creates are the stack's.
+            (action::PROCESS_CREATE, 3, "process.converge_failed"),
+        ],
+        Some(&UNIT),
+    )
 }
 
 /// A port of the node that answers while the unit listens there.
@@ -1229,13 +1256,18 @@ async fn a_failed_switch_to_host_mode_keeps_the_exporter_that_works(app: Applica
         deny
     };
     let rule = deny().await;
+    // Docker is silent when the Hub asks, and answers by the time of the order.
+    let late = refused_exporter(&app, json!({"port": native})).await;
+    assert!(late.error.unwrap().contains("nothing changed"));
+    keeps("external", &earlier, external).await;
     let refused = refused_exporter(&app, json!({"port": native})).await;
     assert_eq!(refused.error_code.as_deref(), Some(paths::NOT_OPEN));
     keeps("external", &earlier, external).await;
     db::firewall::delete(rule).await.unwrap();
     // The port opens now, and the image does not come.
     refused_exporter(&app, json!({"port": native})).await;
-    assert_eq!(orders(&app, action::METRICS_EXPORTER_CONVERGE).await, 0);
+    // Only the one that the agent refused.
+    assert_eq!(orders(&app, action::METRICS_EXPORTER_CONVERGE).await, 1);
     keeps("external", &earlier, external).await;
 
     enrolled_exporter(&app, json!({"port": native})).await;
@@ -1358,6 +1390,7 @@ fn refusing_removals() -> Application {
         (action::METRICS_EXPORTER_REMOVE, 1, REFUSED),
         (action::METRICS_EXPORTER_REMOVE, 2, REFUSED),
         (action::METRICS_EXPORTER_REMOVE, 4, REFUSED),
+        (action::METRICS_EXPORTER_REMOVE, 5, REFUSED),
     ])
 }
 
@@ -1393,17 +1426,72 @@ async fn a_switch_from_docker_to_external_keeps_an_exporter_that_serves(app: App
     assert_eq!((removals().await, left().await), (3, Some(0)));
     serves(&app, &[("node-exporter", port)]).await;
 
-    // From native straight to external: the one that answers is on record before the native one goes. Disabling finishes that.
+    // From native to external the same: one that cannot be removed and still answers stays the one on record. cAdvisor went first,
+    // and a repeat of host mode brings it back.
     enrolled_exporter(&app, json!({"port": native})).await;
     refused_exporter(&app, external()).await;
     assert_eq!(removals().await, 4);
+    serves(&app, &[("node-exporter", native)]).await;
+    enrolled_exporter(&app, json!({"port": native})).await;
+    serves(&app, &[("cadvisor", 19102), ("node-exporter", native)]).await;
+    // One that is gone all the same leaves the external one on record, and disabling finishes the removal.
+    unit.abort();
+    let _ = unit.await;
+    refused_exporter(&app, external()).await;
+    assert_eq!(removals().await, 5);
     serves(&app, &[("node-exporter", port)]).await;
     for _ in 0..2 {
         let disable = app.request(Method::DELETE, EXPORTERS).await;
         settled(&app, &accepted(&disable), "metrics.exporter_disable").await;
-        assert_eq!(removals().await, 5);
+        assert_eq!(removals().await, 6);
         serves(&app, &[]).await;
     }
+    server.abort();
+}
+
+fn refusing_destroys() -> Application {
+    const REFUSED: &str = "process.converge_failed";
+    exporters_failing(&[
+        (action::PROCESS_DESTROY, 1, REFUSED),
+        (action::PROCESS_DESTROY, 3, REFUSED),
+        (action::PROCESS_DESTROY, 5, REFUSED),
+    ])
+}
+
+/// Docker exporters that a switch cannot remove still run, so they stay the ones on record.
+#[laravel::test(app = refusing_destroys)]
+async fn docker_exporters_that_cannot_be_removed_stay_enrolled(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let (port, server) = start_exporter("text/plain").await;
+    let (native, unit) = start_exporter("text/plain").await;
+    let external = || json!({"mode": "external", "port": port});
+    let keeps = async |mode: &str, exporters: &[(&str, u16)]| {
+        serves(&app, exporters).await;
+        app.get(METRICS_STATUS)
+            .await
+            .assert_json_path("data.exporters.0.mode", mode);
+    };
+    let both = [("cadvisor", 19102), ("node-exporter", 19100)];
+    enrolled_exporter(&app, json!({"mode": "docker"})).await;
+    keeps("docker", &both).await;
+    // The first removal fails, so nothing is gone.
+    refused_exporter(&app, external()).await;
+    keeps("docker", &both).await;
+    // The second one fails: the node exporter is left.
+    refused_exporter(&app, external()).await;
+    keeps("docker", &[("node-exporter", 19100)]).await;
+    enrolled_exporter(&app, external()).await;
+    keeps("external", &[("node-exporter", port)]).await;
+    assert_eq!(orders(&app, action::METRICS_EXPORTER_REMOVE).await, 0);
+
+    // The same on the way to host mode. The native exporter that was to take over goes when Docker mode is asked for again.
+    enrolled_exporter(&app, json!({"mode": "docker"})).await;
+    refused_exporter(&app, json!({"port": native})).await;
+    keeps("docker", &both).await;
+    enrolled_exporter(&app, json!({"mode": "docker"})).await;
+    assert_eq!(orders(&app, action::METRICS_EXPORTER_REMOVE).await, 1);
+    enrolled_exporter(&app, json!({"port": native})).await;
+    keeps("host", &[("cadvisor", 19102), ("node-exporter", native)]).await;
     server.abort();
     unit.abort();
 }

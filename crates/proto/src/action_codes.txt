@@ -761,6 +761,7 @@ memory.swap.current
 memory.swap.max
 metrics.caddy_configure
 metrics.caddy_discovery
+metrics.docker_answers
 metrics.exporter_action_failed
 metrics.exporter_converge
 metrics.exporter_remove
