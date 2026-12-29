@@ -16,7 +16,7 @@ use orbit_bus_client::client::{Delivery, Event, Feed, Serving};
 use orbit_bus_client::link::STREAM_WINDOW;
 use orbit_bus_client::{Client, Credentials};
 use orbit_bus_proto::{Refusal, fleet};
-use orbit_hub_core::logs::{MAX_FOLLOWS, follow};
+use orbit_hub_core::logs::{MAX_FOLLOWS, MAX_NODE_FOLLOWS, RENEW, follow};
 use serde_json::{Value, json};
 
 use crate::api::tests::{SERVING_IP, SERVING_NODE, state};
@@ -759,7 +759,7 @@ async fn a_live_log_ends_with_its_reader_its_node_or_the_bus(app: Application) {
     // The bus stops, and then the network to it goes: every log on it ends, and none keeps its place.
     for stops in [true, false] {
         let mut logs = vec![stays];
-        while logs.len() < MAX_FOLLOWS {
+        while logs.len() < MAX_NODE_FOLLOWS {
             let mut log = open(&s, "b", json!({})).await;
             frame(&mut log).await.unwrap();
             logs.push(log);
@@ -797,6 +797,272 @@ async fn a_live_log_ends_with_its_reader_its_node_or_the_bus(app: Application) {
     assert_eq!(over_nats().await, nats_calls);
 }
 
+/// How much each log of [`full_logs`] sent, by the number its source has.
+type Sent = Arc<[AtomicUsize; MAX_FOLLOWS]>;
+
+/// Serves the logs of `node`, each as fast as it is taken, and answers its calls. A source of null is a quiet log: a short line
+/// every 50 ms.
+async fn full_logs(
+    agent: &Client,
+    node: &str,
+    running: &Arc<AtomicUsize>,
+    sent: &Sent,
+) -> [Serving; 2] {
+    let (running, sent) = (Arc::clone(running), Arc::clone(sent));
+    let subject = fleet::to_node(node, fleet::LOG);
+    let logs = agent.serve_logs(&subject, move |request, log| {
+        let (alive, sent) = (Alive::new(&running), Arc::clone(&sent));
+        async move {
+            let _alive = alive;
+            let request: Value = serde_json::from_slice(&request.payload).unwrap();
+            let number = request["source"].as_u64();
+            let number = number.map(|n| usize::try_from(n).unwrap());
+            let line = "x".repeat(if number.is_some() { 60_000 } else { 1 });
+            let frame = json!({"event": "log.lines", "data": {"lines": [line]}});
+            let mut next = Bytes::new();
+            loop {
+                let size = next.len();
+                if log.send(next).await.is_err() {
+                    return Ok(());
+                }
+                match number {
+                    Some(n) => drop(sent[n].fetch_add(size, Ordering::SeqCst)),
+                    None => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+                next = frame.to_string().into();
+            }
+        }
+    });
+    let logs = logs.await.unwrap();
+    let subject = fleet::to_node(node, fleet::RPC);
+    let calls = agent.serve_calls(&subject, async |_| {
+        Ok(json!({"ok": {"managers": []}}).to_string().into())
+    });
+    [logs, calls.await.unwrap()]
+}
+
+/// Opens the log `n` of `node` and reads a line now and then until `leave`. That is far less than the log has, so it stands still,
+/// and is not lost however long that takes.
+fn slow_reader(
+    s: &AppState,
+    node: &'static str,
+    n: usize,
+    leave: &Arc<AtomicBool>,
+) -> impl Future<Output = BodyDataStream> + use<> {
+    let (s, leave) = (s.clone(), Arc::clone(leave));
+    let read = laravel::task::spawn(async move {
+        let mut log = open(&s, node, json!(n)).await;
+        while !leave.load(Ordering::SeqCst) {
+            assert!(log.next().await.unwrap().is_ok());
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        log
+    });
+    async { read.await.unwrap() }
+}
+
+/// Waits until the logs `n` have all on their way that fits: to the bus, and from there to the Hub.
+async fn full(sent: &Sent, logs: std::ops::Range<usize>) {
+    let full = |sent: &AtomicUsize| sent.load(Ordering::SeqCst) >= 2 * STREAM_WINDOW;
+    let all = async {
+        while !sent[logs.clone()].iter().all(full) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT * 3, all).await.unwrap();
+}
+
+/// Waits until none of the logs `sent` goes on, as everything on their way is full: more than one window each, so also the one
+/// between the node and the bus.
+async fn stands_still(sent: &[AtomicUsize]) {
+    let now = || -> Vec<_> {
+        sent.iter()
+            .map(|sent| sent.load(Ordering::SeqCst))
+            .collect()
+    };
+    let mut last = now();
+    let still = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let now = now();
+            if now == last && now.iter().sum::<usize>() > 0 {
+                return;
+            }
+            last = now;
+        }
+    };
+    tokio::time::timeout(LIMIT, still).await.unwrap();
+    let on_the_way: usize = now()
+        .iter()
+        .map(|sent| sent.saturating_sub(STREAM_WINDOW))
+        .sum();
+    println!("{} MiB wait between the node and the bus", on_the_way >> 20);
+    assert!(
+        on_the_way > sent.len().min(8) * STREAM_WINDOW / 2,
+        "{:?}",
+        now()
+    );
+}
+
+/// One agent sends as many logs as it may over its one connection, on a bus with the limits of production. Nobody reads all but
+/// one. That one goes on, and so do calls, and the room is there again once the readers left.
+#[laravel::test(app = crate::app::testing)]
+async fn the_logs_of_one_node_leave_room_on_its_connection(app: Application) {
+    let s: AppState = (*state(&app).await).clone();
+    let bus = LiveBus::serving(&s).await;
+    let agent = agent(&s, &bus, "busy", 31).await;
+    let (running, sent) = (Arc::default(), Sent::default());
+    let _served = full_logs(&agent, "busy", &running, &sent).await;
+    let stalled = MAX_NODE_FOLLOWS - 1;
+
+    // More at once than there is room for: exactly the room is taken.
+    let race = (0..MAX_FOLLOWS).map(|n| follow(&s, "busy", json!(n), 5, Vec::new(), "logs_failed"));
+    let race = futures::future::join_all(race).await;
+    let (taken, refused): (Vec<_>, Vec<_>) = race.into_iter().partition(Result::is_ok);
+    assert_eq!(taken.len(), MAX_NODE_FOLLOWS);
+    for refused in refused {
+        assert_eq!(refused.unwrap_err().code, "log.limit");
+    }
+    runs(&running, MAX_NODE_FOLLOWS).await;
+    drop(taken);
+    runs(&running, 0).await;
+
+    // The second time shows that the first one gave everything back.
+    for _ in 0..2 {
+        sent.iter().for_each(|sent| sent.store(0, Ordering::SeqCst));
+        let mut unread = Vec::new();
+        for n in 0..stalled {
+            unread.push(open(&s, "busy", json!(n)).await);
+        }
+        stands_still(&sent[..stalled]).await;
+        let mut healthy = open(&s, "busy", Value::Null).await;
+        let over = follow(&s, "busy", json!(0), 5, Vec::new(), "logs_failed").await;
+        assert_eq!(over.unwrap_err().code, "log.limit");
+        for _ in 0..20 {
+            let line = frame(&mut healthy).await.unwrap();
+            assert_eq!(line["data"]["lines"], json!(["x"]));
+            let scan = orbit_proto::rpc::ToolScan {};
+            let answer = operations::call(&s, "busy", &scan);
+            let answer = tokio::time::timeout(Duration::from_secs(4), answer).await;
+            assert!(answer.expect("the call stands still too").is_ok());
+        }
+        let left = running.load(Ordering::SeqCst);
+        assert_eq!(left, MAX_NODE_FOLLOWS, "an unread log ended before that");
+        drop(unread);
+        runs(&running, 1).await;
+        drop(healthy);
+        runs(&running, 0).await;
+    }
+}
+
+/// An agent restarts on the bus alone while its logs on NATS are open: one that is read, one that nobody reads, and an order that
+/// nobody answers any more. Both end soon, their list goes nowhere else, and the next log opens on the bus. A node that stays on
+/// NATS notices nothing.
+#[laravel::test(app = with_nats_agent)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_log_on_nats_ends_when_its_node_moves_to_the_bus(app: Application) {
+    const APPLY: &str = orbit_proto::action::LOG_STREAMS_APPLY;
+    let nats = crate::bus::test_nats::Nats::start().await;
+    let mut s: AppState = (*state(&app).await).clone();
+    s.nats = nats.connect().await;
+    let bus = LiveBus::serving(&s).await;
+    let fake = Arc::clone(s.bus.agent().unwrap());
+    for (n, node) in (1..).zip(["moves", "stays"]) {
+        db::insert_node(node, node, &[], Utc::now()).await.unwrap();
+        let address = format!("10.44.0.{}", 30 + n);
+        db::access::set_address(node, Some(&address)).await.unwrap();
+        db::record_seal_key(node, &fake.seal_key(node))
+            .await
+            .unwrap();
+        let connection = crate::presence::ConnId::new("test", n);
+        crate::presence::test_connect(&s, node, connection, Utc::now()).await;
+    }
+    let applied = |node: &str| {
+        let runs = fake.runs().into_iter();
+        runs.filter(|run| run.kind == APPLY && run.node == node)
+            .count()
+    };
+    let agent = nats.connect().await;
+    let publish = async |node: &str, stream: &Value, lines: usize| {
+        let stream = stream["id"].as_str().unwrap();
+        let subject = orbit_proto::subject::log_stream(&s.subject_prefix, node, stream);
+        let frame = json!({"event": "log.lines", "data": {"stream": stream, "lines": ["one"]}});
+        for _ in 0..lines {
+            let frame = frame.to_string().into();
+            agent.publish(subject.clone(), frame).await.unwrap();
+        }
+        agent.flush().await.unwrap();
+    };
+    let mut read = open(&s, "moves", json!({})).await;
+    let first = s.log_streams.list("moves")[0].clone();
+    let mut unread = open(&s, "moves", json!({})).await;
+    let mut other = open(&s, "stays", json!({})).await;
+    let others = s.log_streams.list("stays")[0].clone();
+    s.nats.flush().await.unwrap();
+    for stream in s.log_streams.list("moves") {
+        // More than waits for a client.
+        let lines = if stream == first { 1 } else { 200 };
+        publish("moves", &stream, lines).await;
+    }
+    publish("stays", &others, 1).await;
+    for log in [&mut read, &mut other] {
+        assert_eq!(frame(log).await.unwrap()["data"]["lines"], json!(["one"]));
+    }
+    let before = applied("moves");
+    eventually(async || applied("moves") > before && applied("stays") > 1).await;
+    // The agent goes with an order it took.
+    fake.hold_kind(APPLY);
+    tokio::time::sleep(RENEW * 2).await;
+
+    crate::presence::test_go_offline(&s, "moves", Utc::now()).await;
+    let silent = tokio::time::timeout(Duration::from_millis(300), read.next()).await;
+    assert!(silent.is_err(), "it may come back on NATS");
+    let moved = bus.join(&s, "moves").await;
+    let orders = Arc::new(AtomicUsize::new(0));
+    let ordered = Arc::clone(&orders);
+    let _orders = moved
+        .serve_calls(&fleet::to_node("moves", fleet::ORDER), move |_| {
+            ordered.fetch_add(1, Ordering::SeqCst);
+            async { Err(Refusal::new("order.invalid", "no order is expected")) }
+        })
+        .await
+        .unwrap();
+    let ended = frame(&mut read).await.unwrap();
+    assert_eq!(ended["event"], "log.ended");
+    assert_eq!(
+        ended["data"],
+        json!({"stream": first["id"], "reason": "source_unavailable"})
+    );
+    assert_eq!(frame(&mut read).await, None);
+    assert!(s.log_streams.list("moves").is_empty(), "no viewer is left");
+    let mut lines = 0;
+    while let Some(frame) = frame(&mut unread).await {
+        lines += usize::from(frame["event"] == "log.lines");
+    }
+    assert!((64..200).contains(&lines), "{lines}");
+
+    fake.hold(false);
+    let left = applied("moves");
+    s.bus.release_held();
+    let stayed = applied("stays");
+    eventually(async || applied("stays") > stayed + 2).await;
+    assert_eq!(applied("moves"), left, "nobody renews it");
+    assert_eq!(orders.load(Ordering::SeqCst), 0, "its list came to the bus");
+    let running = Arc::default();
+    let _logs = quiet_logs(&moved, "moves", "on the bus", &running).await;
+    let mut next = open(&s, "moves", json!({})).await;
+    assert_eq!(
+        frame(&mut next).await.unwrap()["data"]["lines"],
+        json!(["on the bus"])
+    );
+    publish("stays", &others, 1).await;
+    assert_eq!(
+        frame(&mut other).await.unwrap()["data"]["lines"],
+        json!(["one"])
+    );
+    assert_eq!(s.log_streams.list("stays").len(), 1);
+}
+
 /// Every live log the Hub may follow stands still. Calls go on meanwhile, and one log more is refused. The logs that nobody
 /// reads any more end at their source, and the one that is read goes on.
 #[laravel::test(app = crate::app::testing)]
@@ -805,63 +1071,17 @@ async fn logs_nobody_reads_end_and_hold_nothing_up(app: Application) {
     let s: AppState = (*state(&app).await).clone();
     let bus = LiveBus::serving(&s).await;
     let running = Arc::new(AtomicUsize::new(0));
-    let sent: Arc<[AtomicUsize; MAX_FOLLOWS]> = Arc::default();
+    let sent: Sent = Arc::default();
     let mut agents = Vec::new();
     for (n, node) in (31..).zip(NODES) {
         let agent = agent(&s, &bus, node, n).await;
-        let (running, sent) = (Arc::clone(&running), Arc::clone(&sent));
-        let logs = agent
-            .serve_logs(&fleet::to_node(node, fleet::LOG), move |request, log| {
-                let (alive, sent) = (Alive::new(&running), Arc::clone(&sent));
-                async move {
-                    let _alive = alive;
-                    let request: Value = serde_json::from_slice(&request.payload).unwrap();
-                    let n = usize::try_from(request["source"].as_u64().unwrap()).unwrap();
-                    let lines = [&*"x".repeat(60_000)];
-                    let frame = json!({"event": "log.lines", "data": {"lines": lines}});
-                    let mut next = Bytes::new();
-                    loop {
-                        let size = next.len();
-                        if log.send(next).await.is_err() {
-                            return Ok(());
-                        }
-                        sent[n].fetch_add(size, Ordering::SeqCst);
-                        next = frame.to_string().into();
-                    }
-                }
-            })
-            .await
-            .unwrap();
-        let calls = agent
-            .serve_calls(&fleet::to_node(node, fleet::RPC), async |_| {
-                Ok(json!({"ok": {"managers": []}}).to_string().into())
-            })
-            .await
-            .unwrap();
-        agents.push((agent, logs, calls));
+        let served = full_logs(&agent, node, &running, &sent).await;
+        agents.push((agent, served));
     }
-    // A line now and then is far less than a log has. It stands still, and is not lost however long the calls take.
     let leave = Arc::new(AtomicBool::new(false));
-    let slow = (0..MAX_FOLLOWS).map(|n| {
-        let (s, leave) = (s.clone(), Arc::clone(&leave));
-        laravel::task::spawn(async move {
-            let mut log = open(&s, NODES[n % 3], json!(n)).await;
-            while !leave.load(Ordering::SeqCst) {
-                assert!(log.next().await.unwrap().is_ok());
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            log
-        })
-    });
+    let slow = (0..MAX_FOLLOWS).map(|n| slow_reader(&s, NODES[n % 3], n, &leave));
     let slow: Vec<_> = slow.collect();
-    // What a log has on its way to the bus and from there to the Hub.
-    let full = async {
-        let full = |sent: &AtomicUsize| sent.load(Ordering::SeqCst) >= 2 * STREAM_WINDOW;
-        while !sent.iter().all(full) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
-    tokio::time::timeout(LIMIT * 3, full).await.unwrap();
+    full(&sent, 0..MAX_FOLLOWS).await;
     let refused = follow(&s, "a", json!(0), 5, Vec::new(), "logs_failed").await;
     assert_eq!(refused.unwrap_err().code, "log.limit");
     for node in NODES {
@@ -872,7 +1092,7 @@ async fn logs_nobody_reads_end_and_hold_nothing_up(app: Application) {
     assert_eq!(running.load(Ordering::SeqCst), MAX_FOLLOWS);
 
     leave.store(true, Ordering::SeqCst);
-    let mut logs = futures::future::try_join_all(slow).await.unwrap();
+    let mut logs = futures::future::join_all(slow).await;
     let (read, _unread) = logs.split_first_mut().unwrap();
     let ended = async {
         while running.load(Ordering::SeqCst) > 1 {
@@ -922,12 +1142,12 @@ async fn a_log_that_never_opens_is_given_up(app: Application) {
         })
         .await
         .unwrap();
-    let tries = (0..MAX_FOLLOWS).map(|_| {
+    let tries = (0..MAX_NODE_FOLLOWS).map(|_| {
         let silent = follow(&s, "beast", json!({}), 5, Vec::new(), "logs_failed");
         async { silent.await.unwrap_err().code }
     });
     let tries = tokio::time::timeout(LIMIT, futures::future::join_all(tries)).await;
-    assert_eq!(tries.unwrap(), ["logs_failed"; MAX_FOLLOWS]);
+    assert_eq!(tries.unwrap(), ["logs_failed"; MAX_NODE_FOLLOWS]);
     runs(&running, 0).await;
 }
 

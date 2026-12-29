@@ -1507,6 +1507,19 @@ pub async fn send_action(state: &AppState, node: &str, kind: &str, params: Value
     send_order(state, node, kind, params, order_id(kind, None)).await
 }
 
+/// [`send_action`] for what belongs to NATS whatever reaches the node: the streams an agent publishes there.
+pub(crate) async fn send_action_over_nats(
+    state: &AppState,
+    node: &str,
+    kind: &str,
+    params: Value,
+) -> JobResult {
+    let id = order_id(kind, None);
+    let pinned = db::order_transports::pin(&id, node, Some(Transport::Nats)).await;
+    pinned.map_err(db_err)?;
+    send_order(state, node, kind, params, id).await
+}
+
 /// Sends one action as the job's step `step` (letters, digits and `-`): its order id stays the same however many sends
 /// of `kind` the job skips on a later run.
 pub async fn send_step(

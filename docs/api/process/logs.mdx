@@ -36,7 +36,7 @@ Use `process:logs` to read what a Process wrote recently without SSH access to i
 | `409` | `process.target_unavailable` | The Process belongs to a production Instance that has no release yet; its logs exist once the first release installs it. |
 | `409` | `process.target_inactive` | The owning Instance is asleep, or its container is not running on the node. A `failed` Instance still shows its logs. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `lines` is outside 1 to 1000, or the path is invalid (per-field messages in `error.details`). |
-| `429` | `log.limit` | With `follow=true`: the Hub follows 16 live logs over the message bus already, or the node serves as many as it may. Close one and try again. |
+| `429` | `log.limit` | With `follow=true`: the Hub follows 16 live logs over the message bus already, or 6 of this node, or the node serves as many as it may. Close one and try again. |
 | `502` | `process.logs_failed` | The agent could not read the logs (such as `process.not_found` or `process.target_unavailable`) or timed out. |
 | `503` | `node.unavailable` | The Process's node is offline or not connected. |
 | `500` | `internal` | Internal database error. |
