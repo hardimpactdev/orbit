@@ -53,7 +53,9 @@ const look = () => {
   for (const bar of document.querySelectorAll(".mc-bar, .mc-page .mc-crumbs, .mc-page .mcx > .panel-bar")) {
     if (!visible(bar)) continue;
     const box = bar.getBoundingClientRect();
-    if (Math.abs(box.height - 37) > 0.5) fail("bar", `${box.height}px high, not 37`, bar);
+    // A bar has a line under it, but for the one that is one surface with its table's headings.
+    const want = bar.matches('.mcx[aria-label="Routes"] > .panel-bar') ? 36 : 37;
+    if (Math.abs(box.height - want) > 0.5) fail("bar", `${box.height}px high, not ${want}`, bar);
     const held = [...bar.querySelectorAll(".panel-bar-group, .panel-bar-field, .mc-bar-sections")]
       .filter((element) => visible(element) && !element.parentElement.closest(".panel-bar-group, .panel-bar-field"))
       .map((element) => element.getBoundingClientRect())

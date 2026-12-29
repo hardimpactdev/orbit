@@ -93,6 +93,7 @@ export default function RoutesPage({ item, open }: PageProps) {
   return (
     <Page
       label="Routes"
+      line={false}
       search={search}
       onSearch={setSearch}
       filters={

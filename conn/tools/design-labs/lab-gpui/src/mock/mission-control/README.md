@@ -76,9 +76,9 @@ option has. Several tables that sort as one take `order` and `onOrder`. A page w
 its name in the bar from 720px.
 `selected` marks a row, `align: "end"` is for figures. `roomy` gives a row 12px (`--mcx-space`) over
 and under its words, starts them under the search's drawn icon and sets the headings in capitals. A page's
-own roomy table starts at the bar's line and its headings stick there. Routes and the Dashboard have it, to
-be judged there. A main action is a `PanelBarPlay` or a
-`PanelBarButton primary` in `actions`.
+own roomy table starts where the bar ends and its headings stick there; `<Page line={false}>` leaves out the
+line between the two, as Routes does. Routes and the Dashboard have `roomy`, to be judged there. A main
+action is a `PanelBarPlay` or a `PanelBarButton primary` in `actions`.
 
 **Detail page.** Breadcrumb, title, actions, properties and tabs, as a task's.
 
