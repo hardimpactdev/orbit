@@ -8,9 +8,10 @@
 //!
 //! - [`Timeline`] is what one node's role can have been at any time, from its Operations and its status now.
 //! - [`Evidence::picks`] is every listener that a change in some span of time can have chosen.
-//! - [`Evidence::given`] follows the containers of one Instance through its changes ([`Container`]). A split Instance's worker has
-//!   two of them, the release that serves and the retained one, and a rollback trades their places. What is on record holds up to
-//!   the last change that a Hub finished which keeps it.
+//! - [`Evidence::given`] follows the containers of one Instance through its changes. A split Instance's worker has two, the
+//!   [`Release`] that serves and the retained one, and a rollback trades their places. Where a change can have ended in more than
+//!   one way, every way is followed ([`Course`]) until a later one names the releases it found. What is on record holds up to the
+//!   last change that a Hub finished which keeps it.
 //!
 //! One possible listener is an answer. Several are not: [`recover`] records that side as unresolved, and nobody guesses. The last
 //! listener that it had for certain, and can still have, stays on record beside that.
@@ -185,6 +186,22 @@ struct Did {
     attached: bool,
     /// How much of it a Hub did that keeps listeners.
     kept: i64,
+    /// Of a release or a rollback: what is recorded of the releases it was about.
+    releases: Releases,
+}
+
+/// What a release or a rollback of a production Instance left on record of the commits it was about.
+#[derive(Debug, Default)]
+struct Releases {
+    /// The one it was to put into service.
+    target: Option<String>,
+    /// The one on record as serving when it began.
+    from: Option<String>,
+    /// What the web node read back after a success: the release that serves then, and the retained one.
+    live: Option<String>,
+    old: Option<String>,
+    /// The web side switched, and the worker did not follow for certain.
+    worker_failed: bool,
 }
 
 impl Did {
@@ -276,9 +293,9 @@ struct Attached {
     since: DateTime<Utc>,
     node: String,
     worker: Option<String>,
-    /// A production Instance without a release on record.
-    unreleased: bool,
     production: bool,
+    /// The release on record as serving, of a production Instance.
+    release: Option<String>,
     /// What is on record of the web side and of the worker.
     sides: [Known; 2],
 }
@@ -296,82 +313,308 @@ struct Known {
 #[derive(Debug, Clone)]
 struct Container {
     can: BTreeSet<Listener>,
-    /// The last one it had for certain.
+    /// The last one that this very container had for certain.
     last: Option<Listener>,
-    /// `last` is from the release before it. It stays while this one is in doubt, and is none of its own when it comes back.
-    inherited: bool,
     /// Nothing tells what it was given at all.
     unknown: bool,
 }
 
 impl Container {
+    /// It surely has this one.
     fn with(listener: Listener) -> Self {
+        Self::given(BTreeSet::from([listener]))
+    }
+
+    /// A new one, which surely took one of `gave`.
+    fn given(gave: BTreeSet<Listener>) -> Self {
         Self {
-            can: BTreeSet::from([listener.clone()]),
-            last: Some(listener),
-            inherited: false,
+            last: gave.first().filter(|_| gave.len() == 1).cloned(),
+            can: gave,
             unknown: false,
         }
     }
 
-    /// It surely took one of `gave`.
-    fn takes(&mut self, gave: BTreeSet<Listener>) {
-        if gave.len() == 1 {
-            self.last = gave.first().cloned();
-            self.inherited = false;
-        } else {
-            self.last = self.last.take().filter(|last| gave.contains(last));
+    fn unknown() -> Self {
+        Self {
+            can: BTreeSet::from([None]),
+            last: None,
+            unknown: true,
         }
-        self.can = gave;
-        self.unknown = false;
+    }
+
+    /// It surely took one of `gave`.
+    fn takes(&mut self, gave: &BTreeSet<Listener>) {
+        let last = self.last.take().filter(|last| gave.contains(last));
+        *self = Self::given(gave.clone());
+        self.last = self.last.take().or(last);
     }
 
     /// It may have taken one of `gave`. Then nothing is certain any more when it has to `forget`.
-    fn may_take(&mut self, gave: BTreeSet<Listener>, forget: bool) {
-        self.can.extend(gave);
+    fn may_take(&mut self, gave: &BTreeSet<Listener>, forget: bool) {
+        self.can.extend(gave.iter().cloned());
         if forget {
             self.last = None;
         }
     }
 
-    /// The release that serves in place of this one, and surely took one of `gave`.
-    fn succeeded_by(&self, gave: BTreeSet<Listener>) -> Self {
-        let mut next = self.clone();
-        next.inherited = true;
-        next.takes(gave);
-        next
-    }
-
-    /// Either of two. What one of them had for certain is only certain when both had it.
-    fn or(&self, other: &Self) -> Self {
-        let both = |one: &Self| one.last.clone().filter(|_| !one.inherited);
+    /// Either of two. What they had for certain is only certain when both had it.
+    fn or(self, other: Self) -> Self {
         Self {
-            can: self.can.union(&other.can).cloned().collect(),
-            last: both(self).filter(|last| both(other).as_ref() == Some(last)),
-            inherited: false,
+            can: self.can.into_iter().chain(other.can).collect(),
+            last: self.last.filter(|last| other.last.as_ref() == Some(last)),
             unknown: self.unknown || other.unknown,
         }
     }
 
-    /// As it comes back into service.
-    fn revived(mut self) -> Self {
-        if self.inherited {
-            (self.last, self.inherited) = (None, false);
-        }
-        self
+    fn certain(&self) -> Option<&Listener> {
+        let only = self.can.first().filter(|_| self.can.len() == 1);
+        only.filter(|_| !self.unknown)
+    }
+}
+
+/// A release of a production Instance on one side, or the one container of a development Instance.
+#[derive(Debug, Clone)]
+struct Release {
+    /// None while nothing names it.
+    commit: Option<String>,
+    container: Container,
+}
+
+impl Release {
+    /// Whether it can be `commit`, which nothing named may be.
+    fn can_be(&self, commit: Option<&String>) -> bool {
+        commit.is_none() || self.commit.is_none() || self.commit.as_ref() == commit
     }
 
-    fn known(self) -> Known {
-        let unresolved = self.unknown || self.can.len() > 1;
-        let can = &self.can;
-        let last = self.last.filter(|last| can.contains(last)).flatten();
+    /// It is `commit`, as a later change says.
+    fn is(&mut self, commit: Option<&String>) {
+        if let Some(commit) = commit {
+            self.commit = Some(commit.clone());
+        }
+    }
+
+    fn or(self, other: Self) -> Self {
+        Self {
+            commit: self
+                .commit
+                .filter(|commit| other.commit.as_ref() == Some(commit)),
+            container: self.container.or(other.container),
+        }
+    }
+}
+
+/// The releases of one side at some point: the one that serves, and the retained one.
+#[derive(Debug, Clone)]
+struct State {
+    live: Release,
+    retained: Option<Release>,
+}
+
+/// Every way the changes of one side can have gone.
+#[derive(Debug)]
+struct Course {
+    /// At least one. No two name the same releases.
+    states: Vec<State>,
+    /// The last listener that the side had for certain. It stays while the side is in doubt, whichever release serves, and goes
+    /// when another release surely serves that has one of its own time.
+    confirmed: Option<Listener>,
+}
+
+/// With more ways than this, those are taken together that only differ in the retained release.
+const WAYS: usize = 64;
+
+impl Course {
+    fn with(container: Container) -> Self {
+        let confirmed = container.certain().cloned();
+        let live = Release {
+            commit: None,
+            container,
+        };
+        let states = vec![State {
+            live,
+            retained: None,
+        }];
+        Self { states, confirmed }
+    }
+
+    /// What the container that serves can have, whichever way it went.
+    fn live(&self) -> Container {
+        let mut lives = self.states.iter().map(|state| state.live.container.clone());
+        let first = lives.next().expect("a course has a state");
+        lives.fold(first, Container::or)
+    }
+
+    /// The side has one for certain again, if it has.
+    fn confirm(&mut self) {
+        if let Some(listener) = self.live().certain() {
+            self.confirmed = Some(listener.clone());
+        }
+    }
+
+    /// The container that serves surely took one of `gave`.
+    fn takes(&mut self, gave: &BTreeSet<Listener>) {
+        for state in &mut self.states {
+            state.live.container.takes(gave);
+        }
+        self.confirm();
+    }
+
+    fn may_take(&mut self, gave: &BTreeSet<Listener>, forget: bool) {
+        for state in &mut self.states {
+            state.live.container.may_take(gave, forget);
+        }
+        if forget {
+            self.confirmed = None;
+        }
+        self.confirm();
+    }
+
+    fn takes_or_may(&mut self, surely: bool, gave: &BTreeSet<Listener>, forget: bool) {
+        if surely {
+            self.takes(gave);
+        } else {
+            self.may_take(gave, forget);
+        }
+    }
+
+    /// What is on record of the container that serves.
+    fn is_on_record(&mut self, known: &Known) {
+        let mut container = Container::with(known.listener.clone());
+        container.unknown = known.unresolved;
+        for state in &mut self.states {
+            state.live.container = container.clone();
+        }
+        self.confirmed = Some(known.listener.clone());
+    }
+
+    /// Goes on with `states`, each pair of releases once.
+    fn go_on(&mut self, states: Vec<State>) {
+        let name = |release: &Release| release.commit.clone();
+        let merge = |states: Vec<State>, by_live: bool| {
+            let mut merged: BTreeMap<_, State> = BTreeMap::new();
+            for state in states {
+                let retained = state.retained.as_ref().map(name).filter(|_| !by_live);
+                let key = (name(&state.live), state.retained.is_some(), retained);
+                let either = match merged.remove(&key) {
+                    Some(other) => State {
+                        live: other.live.or(state.live),
+                        retained: other.retained.zip(state.retained).map(|(a, b)| a.or(b)),
+                    },
+                    None => state,
+                };
+                merged.insert(key, either);
+            }
+            merged.into_values().collect::<Vec<_>>()
+        };
+        self.states = merge(states, false);
+        if self.states.len() > WAYS {
+            self.states = merge(std::mem::take(&mut self.states), true);
+        }
+    }
+
+    /// A release whose container took one of `gave`. It `surely` serves now, or may.
+    fn released(&mut self, exists: bool, surely: bool, gave: &BTreeSet<Listener>, of: &Releases) {
+        let former = std::mem::take(&mut self.states);
+        let next = Release {
+            commit: of.live.clone().or_else(|| of.target.clone()),
+            container: Container::given(gave.clone()),
+        };
+        // A success names the release that served before it, which tells how the changes before that ended.
+        let named = of.old.as_ref().filter(|_| surely);
+        let possible = |state: &State| state.live.can_be(named);
+        let mut before: Vec<State> = former.iter().filter(|s| possible(s)).cloned().collect();
+        if before.is_empty() {
+            let unknown = Release {
+                commit: None,
+                container: Container::unknown(),
+            };
+            before.push(State {
+                live: unknown,
+                retained: None,
+            });
+        }
+        let switched = before.into_iter().map(|mut state| {
+            state.live.is(named);
+            // None before the first release, and none when the success says so.
+            let none = !exists || surely && of.live.is_some() && named.is_none();
+            State {
+                live: next.clone(),
+                retained: (!none).then_some(state.live),
+            }
+        });
+        let mut states: Vec<_> = switched.collect();
+        if !surely {
+            states.extend(former);
+        }
+        self.go_on(states);
+        self.confirm();
+    }
+
+    /// The retained release of a worker comes back with what it was given itself, and it `surely` serves now, or may. This release
+    /// of the Hub also gives it `today` then, which can fail.
+    fn rolled_back(
+        &mut self,
+        surely: bool,
+        today: Option<&BTreeSet<Listener>>,
+        forget: bool,
+        of: &Releases,
+    ) {
+        let former = std::mem::take(&mut self.states);
+        let target = of.live.as_ref().or(of.target.as_ref());
+        let named = of.old.as_ref().filter(|_| surely);
+        let possible = |state: &&State| {
+            state.live.can_be(named) && state.retained.as_ref().is_none_or(|old| old.can_be(target))
+        };
+        let traded = |state: &State| {
+            let State { mut live, retained } = state.clone();
+            live.is(named);
+            let mut woken = retained.unwrap_or_else(|| Release {
+                commit: None,
+                container: Container::unknown(),
+            });
+            woken.is(target);
+            if let Some(today) = today {
+                woken.container.may_take(today, true);
+            }
+            State {
+                live: woken,
+                retained: Some(live),
+            }
+        };
+        let mut states: Vec<_> = former.iter().filter(possible).map(traded).collect();
+        if states.is_empty() {
+            // No way there is leads to this release.
+            states.push(State {
+                live: Release {
+                    commit: target.cloned(),
+                    container: Container::unknown(),
+                },
+                retained: None,
+            });
+        }
+        if surely {
+            self.go_on(states);
+            self.confirmed = self.live().last;
+        } else {
+            states.extend(former);
+            self.go_on(states);
+            if forget {
+                self.confirmed = None;
+            }
+        }
+        self.confirm();
+    }
+
+    fn known(&self) -> Known {
+        let live = self.live();
+        let certain = live.certain();
+        let last = self
+            .confirmed
+            .as_ref()
+            .filter(|last| live.can.contains(last));
         Known {
-            listener: if unresolved {
-                last
-            } else {
-                self.can.into_iter().next().flatten()
-            },
-            unresolved,
+            listener: certain.or(last).cloned().flatten(),
+            unresolved: certain.is_none(),
         }
     }
 }
@@ -445,6 +688,26 @@ impl Evidence {
         nodes
     }
 
+    /// Which of `ours`, the newest first, surely put its release into service: a success, and a failure after which its target is on
+    /// record as serving. The Hub only records there what the web node read back.
+    fn switched(attached: &Attached, ours: &[&Did]) -> Vec<bool> {
+        let mut recorded = attached.release.as_ref();
+        let mut out = Vec::with_capacity(ours.len());
+        for did in ours {
+            let releases =
+                [kinds::instances::DEPLOY, kinds::INSTANCE_ROLLBACK].contains(&did.kind.as_str());
+            if !(attached.production && releases) {
+                out.push(did.succeeded);
+                continue;
+            }
+            let Releases { target, from, .. } = &did.releases;
+            let since = target.is_some() && recorded == target.as_ref() && from != target;
+            out.push(did.succeeded || since);
+            recorded = from.as_ref();
+        }
+        out
+    }
+
     /// What the container that serves `side` was given last. None when no Operation is left to take in that says anything about
     /// it, unless this is the `first` time.
     fn given(&self, attached: &Attached, side: Side, first: bool) -> Option<Known> {
@@ -461,10 +724,11 @@ impl Evidence {
             .collect();
         let nodes = Self::web_nodes(attached, &ours);
 
+        let switched = Self::switched(attached, &ours);
+
         // Before its first attachment it had none. A production Instance has no container before its first release.
-        let mut live = Container::with(None);
-        let mut retained: Option<Container> = None;
-        let mut exists = !(attached.production && attached.unreleased);
+        let mut course = Course::with(Container::with(None));
+        let mut exists = !attached.production || attached.release.is_some();
         // Whether the attachment was on record, as far as the changes say so.
         let mut attachment = false;
         // Without the Operation that attached it, nothing says when it got the one it has, only that it was attached since.
@@ -478,7 +742,7 @@ impl Evidence {
         let since = (attached.since, DateTime::<Utc>::MAX_UTC);
         let (mut news, mut on_record) = (first, first);
 
-        for (did, web) in ours.iter().zip(&nodes).rev() {
+        for ((did, web), switched) in ours.iter().zip(&nodes).zip(&switched).rev() {
             let consumer = match (side, &attached.worker) {
                 (Side::Worker, Some(worker)) => worker.as_str(),
                 _ => web,
@@ -486,7 +750,7 @@ impl Evidence {
             if untold && did.span.0 > attached.since {
                 untold = false;
                 if exists {
-                    live.takes(self.picks(consumer, &self.roles(since)));
+                    course.takes(&self.picks(consumer, &self.roles(since)));
                 }
             }
             attachment |= attached.recorded && did.span.1 >= attached.since;
@@ -494,10 +758,7 @@ impl Evidence {
             // release, which only the changes tell.
             if did.kept < KEPT && !on_record {
                 on_record = true;
-                live = Container {
-                    unknown: known.unresolved,
-                    ..Container::with(known.listener.clone())
-                };
+                course.is_on_record(known);
             }
             let gives = |attachment: bool| {
                 if attachment {
@@ -512,13 +773,10 @@ impl Evidence {
             let mut relevant = true;
             match did.kind.as_str() {
                 attach::kind::WEBSOCKET_REMOVE => {
-                    let gave = BTreeSet::from([None]);
                     if did.succeeded {
                         attachment = attached.recorded && did.span.0 > attached.since;
-                        live.takes(gave);
-                    } else {
-                        live.may_take(gave, past);
                     }
+                    course.takes_or_may(did.succeeded, &BTreeSet::from([None]), past);
                 }
                 attach::kind::WEBSOCKET_ADD
                 | attach::kind::DATABASE_ADD
@@ -532,10 +790,8 @@ impl Evidence {
                     // No release served yet, so no container took it.
                     if !exists || environment.as_deref() == Some("deferred") {
                         relevant = false;
-                    } else if did.succeeded {
-                        live.takes(gave);
                     } else {
-                        live.may_take(gave, past);
+                        course.takes_or_may(did.succeeded, &gave, past);
                     }
                 }
                 // Without an attachment on record it carries no access, and the container keeps what it has.
@@ -546,93 +802,54 @@ impl Evidence {
                 }
                 // The same container goes on.
                 kinds::instances::DEPLOY if !attached.production => {
-                    if did.succeeded {
-                        live.takes(gives(attachment));
-                    } else {
-                        live.may_take(gives(attachment), past);
-                    }
+                    course.takes_or_may(did.succeeded, &gives(attachment), past);
                 }
                 kinds::instances::DEPLOY => {
-                    let next = live.succeeded_by(gives(attachment));
-                    let before = exists.then(|| live.clone());
+                    let surely = *switched && !(side == Side::Worker && did.releases.worker_failed);
+                    course.released(exists, surely, &gives(attachment), &did.releases);
                     exists = true;
-                    if did.succeeded {
-                        (live, retained) = (next, before);
-                    } else {
-                        // It can have switched before it failed.
-                        retained = match (retained, before) {
-                            (Some(former), Some(before)) => Some(former.or(&before)),
-                            (_, before) => before,
-                        };
-                        live.may_take(next.can, past);
-                    }
                 }
+                // The web side of the release that comes back gets the access of that day.
                 kinds::INSTANCE_ROLLBACK if side == Side::Web => {
-                    if did.succeeded {
-                        live.takes(gives(attachment));
-                    } else {
-                        live.may_take(gives(attachment), past);
-                    }
+                    course.takes_or_may(*switched, &gives(attachment), past);
                 }
                 kinds::INSTANCE_ROLLBACK => {
-                    // The retained worker comes back with what it was given itself.
-                    let mut woken = match retained.take() {
-                        Some(retained) => retained.revived(),
-                        None => Container {
-                            last: None,
-                            unknown: true,
-                            ..live.clone()
-                        },
-                    };
-                    // This release gives it the access of today then, which can fail.
-                    if ![0, TAKEN_IN].contains(&did.kept) {
-                        woken.may_take(gives(attachment), true);
-                    }
-                    if did.succeeded {
-                        retained = Some(std::mem::replace(&mut live, woken));
-                    } else {
-                        let either = live.or(&woken);
-                        live.may_take(woken.can, past);
-                        live.unknown |= woken.unknown;
-                        retained = Some(either);
-                    }
+                    let surely = *switched && !did.releases.worker_failed;
+                    let today = ![0, TAKEN_IN].contains(&did.kept);
+                    let today = today.then(|| gives(attachment));
+                    course.rolled_back(surely, today.as_ref(), past, &did.releases);
                 }
                 kinds::INSTANCE_TRANSFER if side == Side::Web => {
-                    if did.succeeded {
-                        live.takes(gives(attachment));
-                    } else {
-                        live.may_take(gives(attachment), past);
-                    }
+                    course.takes_or_may(did.succeeded, &gives(attachment), past);
                 }
                 // The worker stays, and keeps no release to go back to.
                 kinds::INSTANCE_TRANSFER => {
                     relevant = false;
                     if did.succeeded {
-                        retained = None;
+                        let mut states = std::mem::take(&mut course.states);
+                        states.iter_mut().for_each(|state| state.retained = None);
+                        course.go_on(states);
                     }
                 }
                 // It moves only what is attached.
                 kinds::ROLE_RELOCATE if did.is_for(ROLE) => {
                     match self.relocated(side, (web, consumer), did) {
-                        Some((gave, true)) if attachment => live.takes(gave),
-                        Some((gave, false)) if attachment => live.may_take(gave, past),
+                        Some((gave, surely)) if attachment => {
+                            course.takes_or_may(surely, &gave, past);
+                        }
                         _ => relevant = false,
                     }
                 }
                 // A node's Instances that move with their role.
                 kinds::ROLE_RELOCATE if side == Side::Web && !did.is_for("database") => {
-                    if did.succeeded {
-                        live.takes(gives(attachment));
-                    } else {
-                        live.may_take(gives(attachment), past);
-                    }
+                    course.takes_or_may(did.succeeded, &gives(attachment), past);
                 }
                 // Not every Instance they name is certain to have taken its access again.
                 kinds::ROLE_RELOCATE | kinds::databases::SERVER_TRANSFER => {
-                    live.may_take(gives(attachment), past);
+                    course.may_take(&gives(attachment), past);
                 }
                 kinds::WEBSOCKET_APP_ROTATE if attached.production => {
-                    live.may_take(gives(attachment), past);
+                    course.may_take(&gives(attachment), past);
                 }
                 _ => relevant = false,
             }
@@ -643,9 +860,9 @@ impl Evidence {
                 (Side::Worker, Some(worker)) => worker.as_str(),
                 _ => attached.node.as_str(),
             };
-            live.takes(self.picks(consumer, &self.roles(since)));
+            course.takes(&self.picks(consumer, &self.roles(since)));
         }
-        news.then(|| live.known())
+        news.then(|| course.known())
     }
 
     /// What a relocation of the listener itself gave `side`, and whether it surely did. An earlier release moved only the web side of
@@ -713,7 +930,7 @@ fn span(row: &Row, started: usize, finished: usize) -> Result<Span> {
 
 async fn attached(tx: &mut Transaction<'_>) -> Result<Vec<Attached>> {
     tx.query(
-        "SELECT i.id, t.instance_id IS NOT NULL, t.created_at, i.node, i.worker_node, i.kind = 'production', i.release_live IS NULL,
+        "SELECT i.id, t.instance_id IS NOT NULL, t.created_at, i.node, i.worker_node, i.kind = 'production', i.release_live,
                 COALESCE(t.listener_node, (SELECT listener_node FROM websocket_unattached_listeners WHERE instance_id = i.id AND side = 'web')),
                 COALESCE(t.worker_listener_node, (SELECT listener_node FROM websocket_unattached_listeners WHERE instance_id = i.id AND side = 'worker')),
                 EXISTS (SELECT 1 FROM websocket_unresolved_listeners WHERE instance_id = i.id AND side = 'web'),
@@ -746,8 +963,8 @@ async fn attached(tx: &mut Transaction<'_>) -> Result<Vec<Attached>> {
             since: since.unwrap_or(DateTime::<Utc>::MIN_UTC),
             node: row.try_get(3)?,
             worker: row.try_get(4)?,
-            unreleased: production && row.try_get::<i64>(6)? != 0,
             production,
+            release: row.try_get::<Option<String>>(6)?.filter(|_| production),
             sides: [side(7, 9)?, side(8, 10)?],
         })
     })
@@ -757,22 +974,27 @@ async fn attached(tx: &mut Transaction<'_>) -> Result<Vec<Attached>> {
 async fn evidence(tx: &mut Transaction<'_>) -> Result<Evidence> {
     let rows = tx
         .query(
-            "SELECT id, node, kind, params, status, created_at, finished_at,
-                    CASE WHEN json_valid(result) THEN json_extract(result, '$.node.environment.status') END,
-                    CASE WHEN json_valid(result) THEN json_extract(result, '$.worker.environment.status') END,
-                    CASE WHEN json_valid(result) THEN json_extract(result, '$.phases.attach.state') = 'done' END,
-                    listeners_kept
-             FROM operations
-             WHERE status <> 'queued' AND json_valid(params) AND (
-                 kind IN ('node.add', 'node.remove', 'node.role_add', 'node.role_remove', 'node.role_relocate', 'node.converge')
-                 OR (kind LIKE 'instance.%' OR kind IN ('websocket.app_rotate', 'database_server.transfer'))
-                    AND (json_type(params, '$.instance_ids') = 'array' OR json_extract(params, '$.instance_id') IN (
+            "WITH o AS (SELECT rowid AS seq, *, CASE WHEN json_valid(result) THEN result END AS answer,
+                       CASE WHEN json_valid(result) AND kind IN ('instance.deploy', 'instance.rollback') THEN result END AS release
+                       FROM operations)
+             SELECT o.id, o.node, o.kind, o.params, o.status, o.created_at, o.finished_at,
+                    json_extract(o.answer, '$.node.environment.status'), json_extract(o.answer, '$.worker.environment.status'),
+                    json_extract(o.answer, '$.phases.attach.state') = 'done', o.listeners_kept,
+                    COALESCE(d.target_commit, CASE json_type(o.release, '$.commit') WHEN 'text' THEN o.release ->> '$.commit' END,
+                             CASE json_type(o.params, '$.commit') WHEN 'text' THEN o.params ->> '$.commit' END),
+                    d.from_commit, CASE json_type(o.release, '$.live') WHEN 'text' THEN o.release ->> '$.live' END,
+                    CASE json_type(o.release, '$.old') WHEN 'text' THEN o.release ->> '$.old' END, o.error LIKE '%worker activation failed%'
+             FROM o LEFT JOIN deployments d ON d.operation = o.id
+             WHERE o.status <> 'queued' AND json_valid(o.params) AND (
+                 o.kind IN ('node.add', 'node.remove', 'node.role_add', 'node.role_remove', 'node.role_relocate', 'node.converge')
+                 OR (o.kind LIKE 'instance.%' OR o.kind IN ('websocket.app_rotate', 'database_server.transfer'))
+                    AND (json_type(o.params, '$.instance_ids') = 'array' OR json_extract(o.params, '$.instance_id') IN (
                          SELECT instance_id FROM websocket_app_targets
                          UNION SELECT instance_id FROM websocket_unattached_listeners
                          UNION SELECT instance_id FROM websocket_unresolved_listeners
                          UNION SELECT json_extract(a.params, '$.instance_id') FROM operations a
                          WHERE a.kind = 'instance.websocket_add' AND json_valid(a.params))))
-             ORDER BY julianday(created_at) DESC, rowid DESC",
+             ORDER BY julianday(o.created_at) DESC, o.seq DESC",
         )
         .select()
         .await?;
@@ -789,6 +1011,13 @@ async fn evidence(tx: &mut Transaction<'_>) -> Result<Evidence> {
             environment: [row.try_get(7)?, row.try_get(8)?],
             attached: row.try_get::<Option<i64>>(9)? == Some(1),
             kept: row.try_get(10)?,
+            releases: Releases {
+                target: row.try_get(11)?,
+                from: row.try_get(12)?,
+                live: row.try_get(13)?,
+                old: row.try_get(14)?,
+                worker_failed: row.try_get::<Option<i64>>(15)? == Some(1),
+            },
         });
     }
     let mut names = BTreeMap::new();

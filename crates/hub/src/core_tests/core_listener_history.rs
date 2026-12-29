@@ -24,6 +24,9 @@ struct Did {
     input: Value,
     status: &'static str,
     result: Value,
+    error: Option<&'static str>,
+    /// Its row in the history of releases: the commit it was to release, and the one on record as serving then.
+    release: Option<(&'static str, Option<&'static str>)>,
 }
 
 fn did(
@@ -40,6 +43,8 @@ fn did(
         input,
         status,
         result: json!({}),
+        error: None,
+        release: None,
     }
 }
 
@@ -63,6 +68,49 @@ fn removed(node: &'static str, hour: u8, status: &'static str) -> Did {
 /// A change of Instance 1 on `web`.
 fn change(kind: &'static str, hour: u8, status: &'static str) -> Did {
     did(kind, "web", hour, json!({"instance_id": 1}), status)
+}
+
+const C1: &str = "1111111111111111111111111111111111111111";
+const C2: &str = "2222222222222222222222222222222222222222";
+const C3: &str = "3333333333333333333333333333333333333333";
+
+/// A release of `commit` in place of `from`, which the web node read back as retained.
+fn released(hour: u8, commit: &'static str, from: Option<&'static str>) -> Did {
+    Did {
+        result: json!({"instance_id": 1, "action": "deploy", "commit": commit, "live": commit, "old": from}),
+        release: Some((commit, from)),
+        ..change("instance.deploy", hour, "succeeded")
+    }
+}
+
+/// A rollback from `from` to `commit`.
+fn returned(hour: u8, commit: &'static str, from: &'static str) -> Did {
+    Did {
+        kind: "instance.rollback",
+        ..released(hour, commit, Some(from))
+    }
+}
+
+/// A release of `commit` that failed, which leaves no result.
+fn failed(hour: u8, commit: &'static str, from: &'static str, error: &'static str) -> Did {
+    Did {
+        status: "failed",
+        result: Value::Null,
+        error: Some(error),
+        ..released(hour, commit, Some(from))
+    }
+}
+
+/// Writes the row of `did` in the history of releases, for its Operation `id`.
+fn write_release(db: &rusqlite::Connection, did: &Did, id: &str) {
+    let Some((target, from)) = did.release else {
+        return;
+    };
+    let kind = did.kind.trim_start_matches("instance.");
+    let row = "INSERT INTO deployments (instance_id, operation, kind, origin, target_commit, from_commit, status, started_at)
+               VALUES (1, ?1, ?2, 'manual', ?3, ?4, ?5, ?6)";
+    let values = rusqlite::params![id, kind, target, from, did.status, at(did.hour)];
+    db.execute(row, values).unwrap();
 }
 
 fn attached(hour: u8) -> Did {
@@ -114,18 +162,21 @@ fn before(path: &Path, roles: &[(&str, &str, u8)], history: &[Did]) {
         }
     }
     for (count, did) in history.iter().enumerate() {
-        let row = "INSERT INTO operations (id, node, kind, params, status, result, created_at, finished_at)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+        let row = "INSERT INTO operations (id, node, kind, params, status, result, created_at, finished_at, error)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
         let ended = at(did.hour).replace(":00:00+", ":30:00+");
-        let values = [
-            &format!("00000000-0000-4000-8000-{count:012}"),
+        let id = format!("00000000-0000-4000-8000-{count:012}");
+        write_release(&db, did, &id);
+        let values = rusqlite::params![
+            id,
             did.node,
             did.kind,
-            &did.input.to_string(),
+            did.input.to_string(),
             did.status,
-            &did.result.to_string(),
-            &at(did.hour),
-            &ended,
+            did.result.to_string(),
+            at(did.hour),
+            ended,
+            did.error,
         ];
         db.execute(row, values).unwrap();
     }
@@ -387,18 +438,21 @@ fn earlier(path: &Path, ids: bool, history: &[Did]) {
         if let Some(from) = input["from"].as_str().map(node) {
             input["from"] = json!(from);
         }
-        let row = "INSERT INTO operations (id, node, kind, params, status, result, created_at, finished_at)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+        let row = "INSERT INTO operations (id, node, kind, params, status, result, created_at, finished_at, error)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
         let ended = at(did.hour).replace(":00:00+", ":30:00+");
-        let values = [
-            &format!("00000000-0000-4000-9000-{count:0>12}"),
-            &node(did.node),
+        let id = format!("00000000-0000-4000-9000-{count:0>12}");
+        write_release(&db, did, &id);
+        let values = rusqlite::params![
+            id,
+            node(did.node),
             did.kind,
-            &input.to_string(),
+            input.to_string(),
             did.status,
-            &did.result.to_string(),
-            &at(did.hour),
-            &ended,
+            did.result.to_string(),
+            at(did.hour),
+            ended,
+            did.error,
         ];
         db.execute(row, values).unwrap();
     }
@@ -625,6 +679,121 @@ fn a_superseded_release_gives_a_woken_worker_no_listener() {
     before(&path, &[("a", "active", 4), ("b", "active", 1)], &history);
     start(&path).unwrap();
     assert_eq!(admitted(&path, None), sets("web worker", "", "1 worker"));
+}
+
+const STEP: &str = "after_activation step 1 (cache-warm) failed";
+
+/// The commit on record as serving, as the last readback left it.
+fn serves(path: &Path, commit: &str) {
+    let row = "UPDATE instances SET release_live = ?1 WHERE id = 1";
+    open(path).execute(row, [commit]).unwrap();
+}
+
+/// The second release switched to the listener `a` and failed after that. The third one replaced it, and a rollback brought it
+/// back. The results name the release that served before the third and the one that came back, so nothing is open: the first
+/// release, which had `b`, was discarded.
+#[test]
+fn a_release_that_failed_after_its_switch_comes_back_with_its_own_listener() {
+    let two = [("a", "active", 4), ("b", "active", 1)];
+    let first = || vec![added("b", 1), attached(2), released(3, C1, None)];
+    let rest = || {
+        vec![
+            added("a", 4),
+            failed(5, C2, C1, STEP),
+            released(6, C3, Some(C2)),
+            returned(7, C2, C3),
+        ]
+    };
+    let both = sets("web worker", "", "");
+    let fresh = || {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        (dir, path)
+    };
+    let again = |path: &Path| {
+        assert_eq!(admitted(path, None), both);
+        start(path).unwrap();
+        assert_eq!(admitted(path, None), both, "after another start");
+    };
+    // The results of the releases alone are enough, for a history that was cut short.
+    for history_of_releases in [true, false] {
+        let (_dir, path) = fresh();
+        let mut all = first();
+        all.extend(rest());
+        for did in &mut all {
+            did.release = did.release.filter(|_| history_of_releases);
+        }
+        before(&path, &two, &all);
+        serves(&path, C2);
+        start(&path).unwrap();
+        again(&path);
+    }
+    // The first release is on record, and the earlier release of the Hub did the rest after a switch back.
+    let (_dir, path) = fresh();
+    before(&path, &[("b", "active", 1)], &first());
+    serves(&path, C1);
+    start(&path).unwrap();
+    assert_eq!(admitted(&path, None), sets("", "web worker", ""));
+    undo(&path);
+    open(&path)
+        .execute_batch(&format!(
+            "INSERT INTO node_roles (node, role, status, created_at) VALUES ('a', 'websocket', 'active', '{t}');
+             INSERT INTO websocket_nodes (node, epoch, revision, address, applied_at) VALUES ('a', 'e', 1, '10.44.0.10', '{t}');",
+            t = at(4),
+        ))
+        .unwrap();
+    earlier(&path, false, &rest());
+    serves(&path, C2);
+    start(&path).unwrap();
+    again(&path);
+}
+
+/// What is on record after a failed release tells whether it switched, and the results of later ones do too.
+#[test]
+fn the_releases_on_record_tell_how_a_failed_one_ended() {
+    let two = [("a", "active", 4), ("b", "active", 1)];
+    let upgraded = |rest: Vec<Did>, serving: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let mut history = vec![
+            added("b", 1),
+            attached(2),
+            released(3, C1, None),
+            added("a", 4),
+        ];
+        history.extend(rest);
+        before(&path, &two, &history);
+        serves(&path, serving);
+        start(&path).unwrap();
+        admitted(&path, None)
+    };
+    // It is on record as serving: it switched.
+    let switched = vec![failed(5, C2, C1, STEP)];
+    assert_eq!(upgraded(switched, C2), sets("web worker", "", ""));
+    // The worker did not follow for certain, and keeps what it had meanwhile.
+    let error = "web switched to 2222 but worker activation failed (worker diverged): no answer";
+    let diverged = vec![failed(5, C2, C1, error)];
+    assert_eq!(upgraded(diverged, C2), sets("web", "worker", "1 worker"));
+    // Nothing says that it switched, nor that it did not.
+    let open = vec![failed(5, C2, C1, "public HTTPS returned 502")];
+    assert_eq!(upgraded(open, C1), sets("", "web worker", "1 web,1 worker"));
+    // The third release found the first one serving, and the rollback went back to it.
+    let never = vec![
+        failed(5, C2, C1, "public HTTPS returned 502"),
+        released(6, C3, Some(C1)),
+        returned(7, C1, C3),
+    ];
+    assert_eq!(upgraded(never, C1), sets("web", "worker", ""));
+    // Several in a row, of which the last one that switched comes back.
+    let several = vec![
+        failed(5, C2, C1, STEP),
+        failed(6, C3, C2, "public HTTPS returned 502"),
+        returned(7, C1, C2),
+    ];
+    assert_eq!(upgraded(several, C1), sets("web", "worker", ""));
+    // The release that came back is none that the records lead to, so nothing tells what its worker has.
+    let stranger = vec![released(6, C3, Some(C1)), returned(7, C2, C3)];
+    assert_eq!(upgraded(stranger, C2), sets("web", "", "1 worker"));
 }
 
 fn sets(a: &str, b: &str, unresolved: &str) -> [String; 3] {
