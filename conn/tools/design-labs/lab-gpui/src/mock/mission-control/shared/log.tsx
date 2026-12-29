@@ -8,12 +8,20 @@ export function LogPane({
   lines,
   actions,
   empty = "No lines yet.",
+  note,
+  loading = false,
+  error,
 }: {
   label: string;
   lines: readonly string[];
   /** More `PanelBarButton`s, before wrap and copy. */
   actions?: ReactNode;
   empty?: string;
+  /** Quiet words under the log: "live", "42 lines". */
+  note?: ReactNode;
+  loading?: boolean;
+  /** In place of the lines: why there are none. */
+  error?: string | undefined;
 }) {
   const [filter, setFilter] = useState("");
   const [wrap, setWrap] = useState(false);
@@ -43,13 +51,18 @@ export function LogPane({
           atEnd.current = at.scrollHeight - at.scrollTop - at.clientHeight < 8;
         }}
       >
-        {shown.map((line, index) => (
+        {error ? (
+          <div data-level="error" role="alert">{error}</div>
+        ) : loading ? (
+          <div data-level="empty" role="status">Loading…</div>
+        ) : shown.map((line, index) => (
           <div key={index} data-level={/\berror\b|\bfailed\b/i.test(line) ? "error" : /\bwarn/i.test(line) ? "warning" : undefined}>
             {line}
           </div>
         ))}
-        {!shown.length && <div data-level="empty">{filter ? "No line matches." : empty}</div>}
+        {!error && !loading && !shown.length && <div data-level="empty">{filter ? "No line matches." : empty}</div>}
       </pre>
+      {note && <p className="mcx-log-note">{note}</p>}
     </section>
   );
 }

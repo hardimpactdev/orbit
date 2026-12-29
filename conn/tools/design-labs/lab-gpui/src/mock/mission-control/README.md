@@ -53,7 +53,7 @@ and direct links work by themselves. Your component stays mounted between list a
 Import everything from `../shared`. It also re-exports the lab's parts: `PanelBar…`, `PanelBarTabs`,
 `PropertyList`, `Property`, `PropertyLink`, `StateIcon`, `Menu`, `EmptyState`, `Nothing`,
 `DetailNotice`, `Checkbox`, `Pill`, `TextBox`, `TextLine`, `Button`, `IconButton`,
-`InlineIconButton`, `Icon`, `usePrompt`, `useLabChoice`, `useLabRoute`.
+`InlineIconButton`, `Icon`, `Rows`, `Row`, `PanelBarDivider`, `PanelBarFilter`, `usePrompt`, `useLabChoice`, `useLabRoute`.
 
 **List page.**
 
@@ -71,9 +71,11 @@ Import everything from `../shared`. It also re-exports the lab's parts: `PanelBa
 </Page>
 ```
 
-`from` is the table's width below which a column is left out: keep two or three without it.
+`from` is the table's width below which a column is left out: keep two or three without it. Give a
+column of long text `flex: true`, or it pushes the others out of a narrow panel.
 `detail={(r) => …}` adds a quiet second line while a column is left out, so nothing is lost when narrow.
-`Filter` takes `find="Find a command"` for a long list. A page without search, filters or actions has
+`Filter` takes `find="Find a command"` for a long list and `counts={{ failed: 3 }}` for how many each
+option has. Several tables that sort as one take `order` and `onOrder`. A page without search, filters or actions has
 its name in the bar from 720px.
 `selected` marks a row, `align: "end"` is for figures. A main action is a `PanelBarPlay` or a
 `PanelBarButton primary` in `actions`.
@@ -119,7 +121,8 @@ empty part of one. Offer them in the lab's inspector:
 `{prompt.view}` in a detail's `notices`.
 
 **Log.** `<LogPane label="Deployment log" lines={lines} actions={…} />`: filter, wrap, copy, and it
-follows its end. Lines with "error" or "failed" are red, "warn" amber.
+follows its end. Lines with "error" or "failed" are red, "warn" amber. `note` is a quiet line under it,
+`loading` and `error="Access was revoked."` stand in place of the lines.
 
 **Confirm.**
 

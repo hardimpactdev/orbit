@@ -13,10 +13,17 @@ export interface Column<Row> {
   readonly from?: number;
   /** A CSS width. Without one a column is as wide as what is in it. */
   readonly width?: string;
+  /** For long text: the column takes the room the others leave and ends in "…". Two or more share it. */
+  readonly flex?: boolean;
   readonly align?: "end";
   readonly mono?: boolean;
   /** Quiet words. */
   readonly muted?: boolean;
+}
+
+export interface Order {
+  readonly key: string;
+  readonly descending?: boolean;
 }
 
 export function Table<Row>({
@@ -28,6 +35,8 @@ export function Table<Row>({
   selected,
   detail,
   sortedBy,
+  order: given,
+  onOrder,
   empty = "Nothing here yet.",
 }: {
   label: string;
@@ -41,12 +50,17 @@ export function Table<Row>({
   /** A second, quiet line in the first cell, shown only while a column is left out. */
   detail?: (row: Row) => ReactNode;
   /** The column and direction at first, for columns with `sort`. */
-  sortedBy?: { key: string; descending?: boolean };
+  sortedBy?: Order;
+  /** With `onOrder`, the page holds the order: several tables then sort as one. */
+  order?: Order | undefined;
+  onOrder?: (order: Order) => void;
   empty?: ReactNode;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(10_000);
-  const [order, setOrder] = useState(sortedBy);
+  const [own, setOwn] = useState(sortedBy);
+  const order = onOrder ? given : own;
+  const setOrder = onOrder ?? setOwn;
   // Which columns there is room for
   useLayoutEffect(() => {
     const observer = new ResizeObserver(([entry]) => setWidth(entry!.contentRect.width));
@@ -54,6 +68,7 @@ export function Table<Row>({
     return () => observer.disconnect();
   }, []);
   const shown = columns.filter((column) => !column.from || width >= column.from);
+  const share = `${100 / shown.filter((column) => column.flex).length}%`;
   const by = columns.find((column) => column.key === order?.key)?.sort;
   const sorted = by
     ? [...rows].sort((a, b) => {
@@ -70,7 +85,7 @@ export function Table<Row>({
             {shown.map((column) => (
               <th
                 key={column.key}
-                style={{ width: column.width }}
+                style={{ width: column.flex ? share : column.width }}
                 data-align={column.align}
                 aria-sort={order?.key === column.key ? (order.descending ? "descending" : "ascending") : undefined}
               >
@@ -106,6 +121,7 @@ export function Table<Row>({
                 <td
                   key={column.key}
                   data-align={column.align}
+                  data-flex={column.flex || undefined}
                   data-mono={column.mono || undefined}
                   data-muted={column.muted || undefined}
                 >

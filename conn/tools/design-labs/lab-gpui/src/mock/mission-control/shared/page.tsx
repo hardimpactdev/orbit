@@ -81,6 +81,7 @@ export function Filter({
   icon = "filter",
   all = "All",
   find,
+  counts,
 }: {
   label: string;
   value: string;
@@ -90,6 +91,8 @@ export function Filter({
   all?: string;
   /** Puts a search over a long list of options, with this placeholder. */
   find?: string;
+  /** How many each option has, at its row's end. */
+  counts?: Readonly<Record<string, number>>;
 }) {
   return (
     <Menu
@@ -97,7 +100,12 @@ export function Filter({
       {...(find && { find })}
       entries={[
         { label: all, checked: !value, run: () => onChange("") },
-        ...options.map((option) => ({ label: option, checked: option === value, run: () => onChange(option) })),
+        ...options.map((option) => ({
+          label: option,
+          checked: option === value,
+          run: () => onChange(option),
+          ...(counts && { hint: String(counts[option] ?? 0) }),
+        })),
       ]}
     >
       {(opener) => (

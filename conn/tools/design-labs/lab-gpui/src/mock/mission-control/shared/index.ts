@@ -21,10 +21,12 @@ export { Icon } from "../../Icon";
 export { Menu, type MenuEntry } from "../../Menu";
 export { DetailNotice, usePrompt, type Prompt } from "../../MissionControlPage";
 export { Property, PropertyLink, PropertyList } from "../../MissionControlProperties";
-export { Nothing } from "../../MissionControlRows";
+export { Nothing, Row, Rows } from "../../MissionControlRows";
 export {
   PanelBar,
   PanelBarButton,
+  PanelBarDivider,
+  PanelBarFilter,
   PanelBarGroup,
   PanelBarPlay,
   PanelBarSearch,
