@@ -1297,7 +1297,7 @@ fn prompt(group: &Row, instruction: &str, facts: &Facts) -> String {
         let _ = write!(
             prompt,
             "\n{}",
-            context::objectives(items, facts.candidate.as_ref())
+            context::objectives(items, facts.candidate.as_ref(), facts.selectors())
         );
     }
     let _ = write!(prompt, "\n{}", context::render(facts));
@@ -3578,7 +3578,8 @@ async fn remind(
     // Give the new handoff the same checklist and evidence rules as a fresh turn.
     let group = tasks::find(task).await?;
     let items = crate::objective::require(group.objectives.as_deref())?;
-    let mut checklist = context::objectives(items, active.candidate.as_ref());
+    let selectors = context::selectors(group.project_id).await?;
+    let mut checklist = context::objectives(items, active.candidate.as_ref(), selectors);
     if active.candidate.is_some() {
         context::unresolved(&mut checklist, inventory);
     }

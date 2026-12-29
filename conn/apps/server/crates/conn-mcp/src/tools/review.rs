@@ -27,7 +27,7 @@ pub(crate) fn catalog() -> Value {
             "handoff_id":text,"commit":text,
             "verdict":{"type":"string","enum":["approved","changes_requested"],
                 "description":"approved requires title, body and empty blocking_findings. changes_requested requires at least one new blocking finding or still_blocking outcome. Omit title and body unless approved."},
-            "objective_evidence":{"type":"array","description":"For tasks with objectives, independently assess every ID before approval. Negative verdicts may cover a subset.",
+            "objective_evidence":{"type":"array","description":"For tasks with objectives, give your own evidence for every ID before approval, assessed as the review prompt directs. An implementer's claim alone is not evidence. Negative verdicts may cover a subset.",
                 "items":{"type":"object","additionalProperties":false,"required":["id","evidence"],
                     "properties":{"id":{"type":"string","maxLength":64,"pattern":"^[a-z0-9]+(-[a-z0-9]+)*$"},"evidence":{"type":"string","pattern":"\\S"}}}},
             "finding_outcomes":{"type":"array","description":"Required when the review lists unresolved findings: exactly one entry for each listed ID. resolved means its resolution condition holds on this commit. Orbit keeps a still_blocking finding with its original criteria.",
@@ -1110,7 +1110,7 @@ fn review_prompt(
     incoming: Option<&str>,
 ) -> String {
     let scope_guidance = if repair.is_empty() {
-        "Use orbit_review_read with view files then diff for each available scope through next_offset null. Then trace changed names and files to callers and consumers outside the diff, within the scope of this review"
+        "Use orbit_review_read with view files then diff for each available scope through next_offset null. Then trace changed names and files to callers and consumers outside the diff, as far as the review policy above asks"
     } else {
         "Start with orbit_review_read on the repair scope (view files then diff through next_offset null). It is what changed since the last reviewed commit; inspect the task or round scope, callers and base files only as needed to check the repair"
     };
@@ -1213,6 +1213,17 @@ mod tests {
         bad["handoff_id"] = json!("wrong");
         assert_eq!(error(&bad).0, "review_unavailable");
         let schema = &catalog()["tools"][0]["inputSchema"];
+        // How to assess them is the prompt's to say. The tool only keeps a claim from standing in for evidence.
+        let evidence = schema["properties"]["objective_evidence"]["description"]
+            .as_str()
+            .unwrap();
+        for expected in [
+            "your own evidence for every ID before approval",
+            "as the review prompt directs",
+            "claim alone is not evidence",
+        ] {
+            assert!(evidence.contains(expected), "{evidence}");
+        }
         assert_eq!(
             schema["properties"]["blocking_findings"]["items"]["properties"]["category"]["enum"]
                 .as_array()
