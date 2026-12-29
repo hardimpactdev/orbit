@@ -688,10 +688,14 @@ dt {
   color: #71a9e8;
   margin-left: 6px;
 }
+/* The whole stack stands on the card's own surface, the space around it and between its parts included:
+   messages show only above it, under the composer's soft shadow. */
 .composer-wrap {
-  width: min(var(--thread-column), 100cqw - 2 * var(--composer-edge));
+  width: min(var(--thread-column) + 2 * var(--composer-edge), 100cqw);
   margin: auto auto 0;
-  padding: 0 0 var(--composer-edge);
+  padding: 0 var(--composer-edge) var(--composer-edge);
+  background: var(--side);
+  pointer-events: auto;
 }
 .composer {
   position: relative;
@@ -2015,8 +2019,11 @@ dt {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: 0 auto var(--composer-edge);
-  width: calc(min(var(--thread-column), 100cqw - 2 * var(--composer-edge)) - 2 * var(--composer-text));
+  margin: 0 auto;
+  width: min(var(--thread-column) + 2 * var(--composer-edge), 100cqw);
+  padding: 0 calc(var(--composer-edge) + var(--composer-text)) var(--composer-edge);
+  background: var(--side);
+  pointer-events: auto;
   color: var(--muted);
 }
 .mark-wrap .icon {
