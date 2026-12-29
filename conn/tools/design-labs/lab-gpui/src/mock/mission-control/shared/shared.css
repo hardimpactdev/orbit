@@ -2,6 +2,8 @@
    stand `--control-inset` from the page's edges, and words start 12px from them. */
 .mcx {
   --mcx-text: calc(12px - var(--control-inset));
+  /* A table's outer cells, from where the table starts. */
+  --mcx-edge: 12px;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -83,16 +85,16 @@
   border-radius: var(--control-inner-corner);
 }
 
-/* The table: rows in the list shape, 2px apart. */
+/* The table: from edge to edge of its page or card, a line under the headings and between the rows. */
 .mcx-table {
+  --row-line: var(--list-line);
   min-width: 0;
-  padding: 0 var(--control-inset);
 }
 .mcx .mcx-table table {
   width: 100%;
   margin: 0;
   border-collapse: separate;
-  border-spacing: 0 var(--side-list-gap);
+  border-spacing: 0;
   font: inherit;
 }
 .mcx .mcx-table :is(th, td) {
@@ -100,6 +102,7 @@
   padding: 0 8px;
   overflow: hidden;
   border: 0;
+  border-bottom: 1px solid var(--row-line);
   background: none;
   text-align: left;
   text-overflow: ellipsis;
@@ -109,12 +112,15 @@
 .mcx .mcx-table td[data-flex] {
   max-width: 0;
 }
-/* The outer cells' words stand on the container's line. */
+/* The outer cells' words stand on the page's line. */
 .mcx .mcx-table :is(th, td):first-child {
-  padding-left: var(--mcx-text);
+  padding-left: var(--mcx-edge);
 }
 .mcx .mcx-table :is(th, td):last-child {
-  padding-right: var(--mcx-text);
+  padding-right: var(--mcx-edge);
+}
+.mcx .mcx-table tbody tr:last-child td {
+  border-bottom: 0;
 }
 .mcx .mcx-table th {
   height: 24px;
@@ -155,14 +161,12 @@
 .mcx .mcx-table tr[aria-selected] td {
   background: var(--selected);
 }
-.mcx-table td:first-child {
-  border-radius: var(--control-corner) 0 0 var(--control-corner);
+/* The row with the focus is tinted as a whole, as a hovered one is. */
+.mcx .mcx-table tbody tr:has(:focus-visible) td {
+  background: var(--hover);
 }
-.mcx-table td:last-child {
-  border-radius: 0 var(--control-corner) var(--control-corner) 0;
-}
-.mcx-table td:only-child {
-  border-radius: var(--control-corner);
+.mcx .mcx-open:focus-visible {
+  outline: none;
 }
 .mcx .mcx-open {
   max-width: 100%;
@@ -221,6 +225,9 @@
 }
 .mcx-meter[data-tone="bad"] b {
   background: var(--state-bad);
+}
+.mcx .mcx-table > .mcx-nothing {
+  padding-inline: var(--mcx-edge);
 }
 .mcx .mcx-nothing,
 .mcx-loading {
@@ -295,23 +302,29 @@
   gap: var(--control-inset);
   margin-left: auto;
 }
-/* 16px corners: what stands 6px inside them, rows and buttons, has 10px ones. */
+/* A table in a card reaches its edges, and its corners clip the rows. Words start on the page's line: 4px of
+   page, the card's line, 7px. */
 .mcx-card {
+  --mcx-text: 7px;
+  --mcx-edge: 7px;
+  --mcx-card: light-dark(var(--native-surface, #fff), color-mix(in oklab, var(--side) 96%, var(--ink)));
   min-width: 0;
   overflow: hidden;
-  padding: 5px;
+  padding: 4px 0;
   border: 1px solid var(--list-line);
   border-radius: calc(var(--control-corner) + 6px);
-  background: light-dark(var(--native-surface, #fff), color-mix(in oklab, var(--side) 96%, var(--ink)));
+  background: var(--mcx-card);
 }
+.mcx-card > :last-child:is(.mcx-table, :has(.mcx-table)) {
+  margin-bottom: -4px;
+}
+/* A line on a card is the same step from it as `--list-line` is from the page. */
 .mcx-card .mcx-table {
-  padding: 0;
+  --row-line: light-dark(color-mix(in srgb, var(--mcx-card) 91.5%, var(--ink)), color-mix(in srgb, var(--mcx-card) 94%, var(--ink)));
 }
-.mcx .mcx-card .mcx-table table {
-  margin-block: calc(-1 * var(--side-list-gap));
-}
-.mcx-card .mc-properties {
-  padding: 4px 6px;
+/* A property's icon is drawn 2px into its box. */
+.mcx .mcx-card .mc-properties {
+  padding: 4px 7px 4px 5px;
 }
 
 /* `lane`: a lane of the Tasks board. Its title and count stand in it, as a lane's do, and its content in a
@@ -348,14 +361,18 @@
   margin-left: 0;
 }
 .mcx .mcx-group[data-lane] > .mcx-card {
+  --mcx-text: calc(var(--field-pad) + 2px);
+  --mcx-edge: calc(var(--field-pad) + 2px);
+  --mcx-card: var(--board-card);
   flex: none;
+  padding: 0;
   border: 0;
   border-radius: var(--control-corner);
   background: var(--board-card);
 }
 /* Its rows end with the container, so that a short table does not read as one that scrolls. */
-.mcx .mcx-group[data-lane] > .mcx-card .mcx-table table {
-  margin-block: 0;
+.mcx .mcx-group[data-lane] > .mcx-card > :last-child:is(.mcx-table, :has(.mcx-table)) {
+  margin-bottom: 0;
 }
 /* As far apart as the board's lanes, and as far from the page's edges. */
 .mcx-cards[data-lanes] {

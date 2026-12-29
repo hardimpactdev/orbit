@@ -171,7 +171,9 @@ The lab's, not the real panel's.
 - **Text:** words start and end 12px from the page's edges; 13/20 in lists, muted 12px for column
   headers and hints. A detail page's text is the task page's.
 - **Surface:** the panel's (`--side`). Do not give a page a background.
-- **Lists:** rows 28px with 10px corners for hover and selection, 4px from the edges, 2px apart.
+- **Tables:** rows 28px, from edge to edge of the page or card, with a 1px line under the headings and
+  between the rows, none under the last. Hover, focus and selection tint the whole row. A side list with a
+  chosen row (a file tree, documents) keeps the lab's rounded rows without lines.
 - **Cards:** 16px corners, 4px from the edges, 12px between groups.
 - **Buttons:** never fully rounded. Only switches are.
 - **Colour:** a normal state is grey words; only a problem has a colour.
