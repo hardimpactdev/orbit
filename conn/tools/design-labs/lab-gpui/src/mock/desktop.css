@@ -1905,9 +1905,10 @@ dt {
   overflow: auto;
   border-radius: 14px 0 0 14px;
 }
-.settings-body nav .search {
-  margin: 0 0 8px;
-  height: 32px;
+/* The window's own 8px around the list are the bar's space too. */
+.settings-body nav .panel-bar {
+  margin-bottom: var(--side-list-space);
+  padding: 0;
 }
 .settings-body nav button {
   width: 100%;
