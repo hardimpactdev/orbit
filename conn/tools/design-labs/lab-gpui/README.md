@@ -116,7 +116,7 @@ Every page is built from this list and nothing else, empty and error states incl
 | **Menu** (`Menu`) | 12px corners, 4px padding, 4px under its button, 184 to 320px wide (264px when it hangs from a button's left edge); items 28px with 8px corners and 8px at the sides, 13/20; hints and headings 12/20 muted; a check at the end of a chosen item; a line with 4px around it between groups; what cannot be undone comes last, in red |
 | **Search** (`PanelBarSearch`) | a container with a 15px icon, 13/20; Escape empties it and leaves it. In a menu it is a 32px pill (`SearchField`) |
 | **Names with values** (`NameValueRows`) | every row is a container, 4px from the sides and from the next: checkbox, name (40%), value, with a line between them, and a button that removes the row while it is hovered or has the focus. The button that adds one is on the bar over it |
-| **Text box** (`TextBox`), **text line** (`TextLine`) | text in a container of its own, 12px monospace, 10px from its edge: 3 to 12 rows high with its text, or one line of 28px under its label. |
+| **Text box** (`TextBox`), **text line** (`TextLine`) | text in a container of its own, 12px monospace, 10px from its edge: 3 to 12 rows high with its text, or one line of 28px under its label |
 | **Checkbox** (`Checkbox`) | 14px, 5px corners: a 1px muted line, or filled with the text colour and a 12px check. In a list or a form; a setting has a switch, and a task in written text shows its state icon |
 | **Text area** (`TextArea`) | 12px corners, 1px line, control fill, 8px and 12px padding, 14/20 |
 | **Task box** (`StateToggle`) | the icon of passed or waiting, 24px to click |

@@ -1,4 +1,4 @@
-import { type ReactNode, useContext, useEffect, useRef, useState } from "react";
+import { type ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   browseTableSql,
   connectionTarget,
@@ -18,7 +18,6 @@ import {
 } from "./databaseFixture";
 import { LabProjectContext } from "./LabProjectContext";
 import { Icon } from "./Icon";
-import { TextBox } from "./TextBox";
 import { PanelBar, PanelBarButton, PanelBarFigures, PanelBarGroup, PanelBarPlay, PanelBarSearch, PanelBarSelector, PanelBarTabs } from "./PanelBar";
 import { EmptyState, EmptyStateList } from "./EmptyState";
 import { useLabAction, useLabChoice } from "./labState";
@@ -448,6 +447,13 @@ function DatabaseWorkspace({
     };
   });
   const worker = useRef<Worker | null>(null);
+  const field = useRef<HTMLTextAreaElement>(null);
+  const colours = useRef<HTMLPreElement>(null);
+  // The query's colours lie under its textarea and scroll with it.
+  const follow = () => {
+    if (colours.current) colours.current.scrollTop = field.current!.scrollTop;
+  };
+  useLayoutEffect(follow);
   // Dispose the query worker when its connection leaves the panel.
   useEffect(() => () => worker.current?.terminate(), []);
   function run(statement: string) {
@@ -524,19 +530,28 @@ function DatabaseWorkspace({
           </div>
         </aside>
         <div className="lab-db-main">
-          <TextBox
-            aria-label="SQL query"
-            placeholder="select * from users limit 100"
-            value={sql}
-            highlight={<HighlightedCode language="sql" code={sql} />}
-            onChange={(e) => setSql(e.target.value)}
-          />
-          <PanelBar line label="Database result toolbar">
+          <div className="lab-db-editor">
+            <pre ref={colours} aria-hidden="true">
+              <HighlightedCode language="sql" code={sql} />
+              {"\u200b"}
+            </pre>
+            <textarea
+              ref={field}
+              aria-label="SQL query"
+              spellCheck={false}
+              placeholder="select * from users limit 100"
+              value={sql}
+              onScroll={follow}
+              onChange={(e) => setSql(e.target.value)}
+            />
+          </div>
+          <PanelBar line underLine label="Database result toolbar">
             <PanelBarTabs
               underline
               label="Database result sections"
               tabs={[
-                { id: "Rows", count: result?.rows.length },
+                // A cut result says how many rows it has beside the tabs, where a narrow panel has room for that once.
+                { id: "Rows", count: result?.truncated ? undefined : result?.rows.length },
                 { id: "Structure", count: selected ? columns.length : undefined },
               ]}
               active={tab}
