@@ -5,17 +5,17 @@
   height: 100%;
   min-height: 0;
   overflow: hidden;
-  background: var(--bg);
+  background: var(--side);
   color: var(--ink);
 }
+/* The page stands in a `content-box`. */
 .br-page {
   flex: 1;
-  min-height: 0;
   overflow: auto;
 }
-/* The panel's own colour would bleed into the bars' outermost pixel. */
-.desktop[data-panels="separate"] .lab-br {
-  background: var(--side);
+/* What opens from the toolbar stands on the box's lower edge, so it takes the box's corners. */
+.lab-br .wt-sheet {
+  border-radius: var(--control-corner);
 }
 
 /* The page of the invented app. */

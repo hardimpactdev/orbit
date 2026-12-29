@@ -6,6 +6,7 @@ import { APP } from "./browserFixture";
 import { PanelBar, PanelBarButton, PanelBarField, PanelBarGroup } from "./PanelBar";
 import { useLabChoice, writeChoice, type LabChoice } from "./labState";
 import { initialProcesses, PANEL_IDS, WebToolbar, type PanelId } from "./WebToolbar";
+import "./ContentBox.css";
 import "./BrowserPanel.css";
 
 const toolbarOptions = ["closed", ...PANEL_IDS] as const;
@@ -129,7 +130,7 @@ export function BrowserPanel() {
           <PanelBarButton icon="external-link" label="Open in system browser" />
         </PanelBarGroup>
       </PanelBar>
-      <div className="br-page" ref={page}>
+      <div className="br-page content-box" ref={page}>
         <Page key={loads} scheme={scheme} />
       </div>
       {/* Without the bridge the page reports no data, and Conn draws no bar at all. */}
