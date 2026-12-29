@@ -280,7 +280,8 @@ fn exposed(placement: &Exporters, on: &[Exporter], scraper: Option<&str>) -> Vec
         Exporter::Node => expose("node-exporter", placement.port, true),
         Exporter::Cadvisor => expose("cadvisor", CADVISOR_PORT, true),
     });
-    let caddy = placement.caddy_metrics_port;
+    let host = placement.mode == ExporterMode::Host;
+    let caddy = placement.caddy_metrics_port.filter(|_| host);
     exporters
         .chain(caddy.map(|port| expose("caddy-metrics", port, false)))
         .collect()
@@ -537,6 +538,8 @@ async fn replace(
 ) -> HostResult<()> {
     if old.mode == ExporterMode::Host && next.mode != ExporterMode::Host {
         next.docker_available = true;
+        // The host enrollment had succeeded, so its unit stops, also when only a repeat gets to it.
+        next.caddy_metrics_port = (!old.gives_back()).then_some(CADDY_METRICS_PORT);
     }
     publish(host, db, next).await?;
     retire(host, db, old, next).await
@@ -573,6 +576,7 @@ async fn remove_former(
         host.metrics_exporter_remove(&old.node, unit_after(old))
             .await?;
         next.docker_available = false;
+        next.caddy_metrics_port = None;
         store::select_exporters(db, next).await?;
     }
     if next.mode != ExporterMode::Docker {
@@ -598,9 +602,9 @@ async fn bring_back(
     old: &Exporters,
     next: &Exporters,
 ) -> HostResult<()> {
-    let caddy_metrics = match old.caddy_metrics_port {
-        Some(_) => listener(scraper(host, db).await?),
-        None => None,
+    let caddy_metrics = match (old.mode, old.caddy_metrics_port) {
+        (ExporterMode::Host, Some(_)) => listener(scraper(host, db).await?),
+        _ => None,
     };
     let endpoint = SocketAddrV4::new(old.address, old.port);
     let answers = async || -> HostResult<bool> {
@@ -717,9 +721,10 @@ async fn finish_switch(
     let Some(selected) = left else {
         return Ok(());
     };
-    host.metrics_exporter_remove(&selected.node, ExporterUnit::GiveBack)
+    host.metrics_exporter_remove(&selected.node, unit_after(selected))
         .await?;
     selected.docker_available = false;
+    selected.caddy_metrics_port = None;
     store::select_exporters(db, selected).await
 }
 
@@ -800,9 +805,19 @@ async fn converge_host(
     }
     // A node that converges enrolls by itself, and tries again by itself. One that was asked for is known from here on, so a
     // disable removes what a failure leaves, and it stays disabled until somebody asks again.
-    if existing.is_none() && running_cadvisor == RunningProcess::ReconcileSpec {
+    if running_cadvisor == RunningProcess::ReconcileSpec
+        && existing
+            .as_ref()
+            .is_none_or(|old| old.mode == ExporterMode::Host && !old.enabled)
+    {
+        if let Some(old) = existing.as_ref().filter(|old| !old.gives_back()) {
+            // Its disable may not have got to the node. What is left of that enrollment is no unit that somebody else runs.
+            uninstall(host, old).await?;
+        }
         let begun = Exporters {
             enabled: false,
+            docker_available: true,
+            caddy_metrics_port: None,
             ..selected.clone()
         };
         store::select_exporters(db, &begun).await?;
@@ -1058,12 +1073,12 @@ async fn remove_process(
     Ok(())
 }
 
-/// What becomes of the native exporter's unit when `placement` goes. Only a host enrollment that succeeded made it Orbit's to stop.
+/// What becomes of the native exporter's unit when `placement` goes.
 fn unit_after(placement: &Exporters) -> ExporterUnit {
-    if placement.mode == ExporterMode::Host && placement.enabled {
-        ExporterUnit::Stop
-    } else {
+    if placement.gives_back() {
         ExporterUnit::GiveBack
+    } else {
+        ExporterUnit::Stop
     }
 }
 

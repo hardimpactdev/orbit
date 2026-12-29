@@ -2249,6 +2249,71 @@ async fn disabling_a_first_enrollment_that_failed_gives_the_unit_back(app: Appli
     second.abort();
 }
 
+static RETRIED: Machine = Machine::new();
+
+fn refusing_the_removal() -> Application {
+    failing_node(
+        &[
+            (action::METRICS_EXPORTER_REMOVE, 1, "node.offline"),
+            (action::METRICS_EXPORTER_REMOVE, 4, "node.offline"),
+        ],
+        Some(&RETRIED),
+    )
+}
+
+/// A host enrollment that succeeded made the unit Orbit's to stop, also one that ran before, and also when the node was away the
+/// first time.
+#[laravel::test(app = refusing_the_removal)]
+async fn a_repeated_removal_stops_a_unit_that_was_enrolled(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let (before, first) = unit_port(&RETRIED).await;
+    let (port, second) = unit_port(&RETRIED).await;
+    let host = [("cadvisor", 19102), ("node-exporter", port)];
+    let stopped = async |removals: usize| {
+        assert_eq!(
+            orders(&app, action::METRICS_EXPORTER_REMOVE).await,
+            removals
+        );
+        assert_eq!(RETRIED.unit.load(Ordering::Relaxed), 0);
+        assert!(!RETRIED.taken.load(Ordering::Relaxed));
+        let state = state(&app).await;
+        let runs = state.bus.agent().unwrap().runs();
+        let last = runs
+            .iter()
+            .rfind(|run| run.kind == action::METRICS_EXPORTER_REMOVE);
+        assert_eq!(last.unwrap().params, json!({}));
+    };
+    RETRIED.unit.store(before, Ordering::Relaxed);
+    enrolled_exporter(&app, json!({"port": port})).await;
+    serves(&app, &host).await;
+    let disable = accepted(&app.request(Method::DELETE, EXPORTERS).await);
+    let failed = outcome(&app, &disable, "metrics.exporter_disable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    assert_eq!(RETRIED.unit.load(Ordering::Relaxed), port);
+    stays_disabled(&app).await;
+    stopped(2).await;
+    let agent = state(&app).await;
+    let caddy = metrics_exposures(agent.bus.agent().unwrap());
+    assert_eq!(caddy, []);
+
+    // The same when Docker took over from it, and it neither went nor answers any more.
+    RETRIED.unit.store(before, Ordering::Relaxed);
+    enrolled_exporter(&app, json!({"port": port})).await;
+    serves(&app, &host).await;
+    RETRIED.cut.store(true, Ordering::Relaxed);
+    let docker = || json!({"mode": "docker"});
+    refused_exporter(&app, docker()).await;
+    RETRIED.cut.store(false, Ordering::Relaxed);
+    let successors = [("cadvisor", 19102), ("node-exporter", 19100)];
+    serves(&app, &successors).await;
+    assert_eq!(RETRIED.unit.load(Ordering::Relaxed), port);
+    enrolled_exporter(&app, docker()).await;
+    stopped(5).await;
+    serves(&app, &successors).await;
+    first.abort();
+    second.abort();
+}
+
 static CUTOVER: Machine = Machine::new();
 
 fn cutting_over() -> Application {

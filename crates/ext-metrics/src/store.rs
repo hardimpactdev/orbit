@@ -37,9 +37,11 @@ pub(super) struct Exporters {
     pub enabled: bool,
     pub mode: ExporterMode,
     pub port: u16,
-    /// In host mode, whether Docker answered on the node. In the other modes, whether Orbit gave the node's exporter unit an
+    /// While host mode is enabled, whether Docker answered on the node. Otherwise, whether Orbit gave the node's exporter unit an
     /// order that is still to be undone ([`Self::native`]).
     pub docker_available: bool,
+    /// The port of Caddy's metrics listener. In a mode other than host, one is only on record while the exporter of a host
+    /// enrollment that had succeeded is still to be removed ([`Self::gives_back`]).
     pub caddy_metrics_port: Option<u16>,
 }
 
@@ -47,6 +49,13 @@ impl Exporters {
     /// Whether the node has a native exporter of Orbit, or may still have one.
     pub(super) fn native(&self) -> bool {
         self.mode == ExporterMode::Host || self.docker_available
+    }
+
+    /// Whether that exporter's unit runs on as it did before Orbit took it over: the host enrollment that did so never
+    /// succeeded. After one that had, the unit is Orbit's to stop.
+    pub(super) fn gives_back(&self) -> bool {
+        let enrolled = self.mode == ExporterMode::Host && self.enabled;
+        !enrolled && self.docker_available && self.caddy_metrics_port.is_none()
     }
 }
 
@@ -134,7 +143,8 @@ pub(super) async fn select_exporters(db: &Connection, selected: &Exporters) -> H
 }
 
 pub(super) async fn reject_exporters(db: &Connection, node: &str) -> HostResult<()> {
-    db.query("UPDATE metrics_exporters SET enabled = 0 WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
+    // A host enrollment that had succeeded leaves no order to undo: its unit stops, also when only a repeat gets to it.
+    db.query("UPDATE metrics_exporters SET enabled = 0, docker_available = CASE WHEN mode = 'host' AND enabled = 1 THEN 0 ELSE docker_available END WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
         .bind(node)
         .statement()
         .await
