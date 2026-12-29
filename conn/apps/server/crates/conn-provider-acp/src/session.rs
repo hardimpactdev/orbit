@@ -2521,8 +2521,15 @@ impl Inner {
         }
     }
 
+    /// Counts a prompt's usage and queues the running turn that shows it.
+    fn record_prompt_usage(self: &Arc<Self>, state: &mut State<DynEnv>, usage: &Value) {
+        let outs = state.mapper.record_prompt_usage(usage);
+        let _ = self.queue_outs(state, outs, false);
+    }
+
+    /// The caller drains the events this queues.
     fn finish_superseded_prompt(
-        &self,
+        self: &Arc<Self>,
         state: &mut State<DynEnv>,
         request_id: i64,
         result: &Result<Value, CallError>,
@@ -2542,7 +2549,7 @@ impl Inner {
                 && usage["inputTokens"].as_u64().is_some()
                 && usage["outputTokens"].as_u64().is_some()
             {
-                state.mapper.record_prompt_usage(usage);
+                self.record_prompt_usage(state, usage);
             } else {
                 state.incomplete_turn_usage = true;
             }
@@ -3799,12 +3806,12 @@ impl Inner {
                 && usage["inputTokens"].as_u64().is_some()
                 && usage["outputTokens"].as_u64().is_some()
             {
-                state.mapper.record_prompt_usage(&usage);
+                self.record_prompt_usage(&mut state, &usage);
             } else {
                 state.incomplete_turn_usage = true;
             }
         } else if let Some(usage) = usage {
-            state.mapper.record_prompt_usage(&usage);
+            self.record_prompt_usage(&mut state, &usage);
         }
         let outcome = state.mapper.prompt_outcome(outcome);
         if let Some(timer) = state.prompt_watchdog.take() {
@@ -3867,6 +3874,8 @@ impl Inner {
                 cancelling: false,
                 pre_terminal_outs: Vec::new(),
             });
+            drop(state);
+            self.drain_events(false).await;
             return;
         }
         self.finish_settled_turn_queued(&mut state, generation, outcome, Vec::new(), false);
@@ -4342,6 +4351,8 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                                         state.generation,
                                         Some((id, Ok(reply))),
                                     );
+                                    drop(state);
+                                    inner.drain_events(false).await;
                                     continue;
                                 }
                                 (id, Ok(reply))
@@ -4380,21 +4391,16 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                         // While `interrupt_turn` is awaiting wire cancels (`pending.cancelling`),
                         // record late usage/delivery only and let `interrupt_turn` or teardown
                         // flush the cancelling hold after `session/cancel` goes out.
-                        let should_drain = if state.superseded_requests.is_empty()
+                        if state.superseded_requests.is_empty()
                             && state
                                 .pending_superseded_settle
                                 .as_ref()
                                 .is_some_and(|pending| !pending.cancelling)
                         {
                             inner.flush_pending_superseded_settle_queued(&mut state, false, false);
-                            true
-                        } else {
-                            false
-                        };
-                        drop(state);
-                        if should_drain {
-                            inner.drain_events(false).await;
                         }
+                        drop(state);
+                        inner.drain_events(false).await;
                         continue;
                     } else {
                         continue;
@@ -4630,6 +4636,8 @@ async fn handle_permission(inner: &Arc<Inner>, generation: u64, id: RequestId, p
                 && let Some(steer) = state.pending_steer.take()
             {
                 inner.accept_steer(&mut state, steer, true);
+                drop(state);
+                inner.drain_events(false).await;
             }
         }
     }

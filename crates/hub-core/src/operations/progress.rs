@@ -328,13 +328,25 @@ mod tests {
     /// An Operation runs while the Hub is updated. Its phases stay as they are, and its orders go on reporting.
     #[laravel::test(app = crate::testing::testing)]
     async fn the_orders_of_a_phase_join_the_phases_there_are(_app: laravel::Application) {
-        const MIGRATION: &str = "2026_12_28_990000_firewall_peer_addresses";
-        // The newest one comes after every migration a running Hub may have.
-        let later = sql("SELECT count(*) FROM migrations WHERE migration > ?1")
-            .unwrap()
-            .bind(MIGRATION)
-            .scalar::<i64>();
-        assert_eq!(later.await.unwrap(), Some(0));
+        const MIGRATION: &str = "2026_12_28_980000_node_reports";
+        // It comes after every migration a running Hub may have had before it. Only newer ones follow.
+        let later: Vec<String> =
+            sql("SELECT migration FROM migrations WHERE migration > ?1 ORDER BY migration")
+                .unwrap()
+                .bind(MIGRATION)
+                .select()
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.try_get(0).unwrap())
+                .collect();
+        assert_eq!(
+            later,
+            [
+                "2026_12_28_990000_conn_pending_instance_revocations",
+                "2026_12_28_990000_firewall_peer_addresses",
+            ]
+        );
 
         db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
         let op = operations::record("n1", "instance.create", json!({}))

@@ -84,6 +84,25 @@ fn first_revoke_fails(kind: &str, params: &Value) -> Result<Value, orbit_proto::
     answer(kind, params)
 }
 
+/// What a failed revoke's node could quote from the server it asked.
+const UPSTREAM_BODY: &str = "synthetic-upstream-body";
+
+/// A revoke fails with the code its first subject names (`orbit-held-<code>`), if it names one.
+fn revoke_fails_by_subject(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
+    if kind == action::CONN_SESSION_REVOKE
+        && let Some(code) = params["subjects"][0]
+            .as_str()
+            .and_then(|subject| subject.strip_prefix("orbit-held-"))
+        && code.contains('.')
+    {
+        return Err(orbit_proto::ActionError::coded(
+            code.to_owned(),
+            format_args!("Bearer tok-synthetic {UPSTREAM_BODY}"),
+        ));
+    }
+    answer(kind, params)
+}
+
 /// One expected entry of a 502 `node_access.revoke_failed` response's `details.failures`.
 fn failure(
     kind: RevokeTargetKind,
@@ -284,6 +303,431 @@ fn retrying_node_removal_finishes_revoking_sessions_after_the_grant_is_gone() {
         assert_eq!(done["status"], "succeeded", "{done}");
         assert_eq!(of(&agent.runs(), action::CONN_SESSION_REVOKE).len(), 2);
         assert!(db::get_node("phone").await.unwrap().is_none());
+    });
+}
+
+/// Another active Instance on sabre.
+async fn another_instance(project: &str) -> i64 {
+    orbit_hub_test_support::instance_on("sabre", project, "laravel-app", idb::status::ACTIVE).await
+}
+
+async fn sleeps(id: i64) {
+    idb::set_power(id, idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+}
+
+/// A session `consumer` holds on the Instance.
+async fn holds(instance: i64, consumer: &str, subject: &str) -> i64 {
+    let now = Utc::now();
+    let held = cdb::insert_issuing(instance, consumer, subject, now)
+        .await
+        .unwrap();
+    cdb::set_held(held, "session", "fixture-token", now)
+        .await
+        .unwrap();
+    held
+}
+
+/// A session of a removed node, still to revoke on the Instance.
+async fn deferred(instance: i64, subject: &str) {
+    let now = Utc::now();
+    let held = holds(instance, "shark", subject).await;
+    cdb::mark_held_revoking(held, now).await.unwrap();
+    cdb::defer_instance_revocations(instance, &[held], now)
+        .await
+        .unwrap();
+}
+
+/// The Instance's subjects still to revoke, each with whether it is deferred.
+async fn pending(instance: i64) -> Vec<(String, bool)> {
+    cdb::transfer_revocations(instance)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.subject, r.deferred))
+        .collect()
+}
+
+async fn notice_awake(s: &TestState, id: i64) -> bool {
+    let payload = serde_json::to_vec(&orbit_proto::PowerNotice {
+        instance_id: id.unsigned_abs(),
+        power: orbit_proto::PowerState::Awake,
+        observed_at: Utc::now(),
+    })
+    .unwrap();
+    crate::power_notices::answer(s, "sabre", &payload).await.ok
+}
+
+async fn power(id: i64) -> String {
+    idb::get(id).await.unwrap().unwrap().power
+}
+
+/// An asleep Instance never holds up a removal, whether the Hub recorded its sleep or its node says so. Its sessions
+/// outlive the node, and go once the next wake revoked them, or with the Instance.
+#[test]
+fn removing_a_node_defers_its_sessions_on_asleep_instances() {
+    with_agent(revoke_fails_by_subject, async |s, agent| {
+        const FROZEN: &str = "orbit-held-conn.environment_asleep";
+        let recorded = fleet(&agent).await;
+        let frozen = another_instance("frozen").await;
+        let awake = another_instance("awake").await;
+        operator("phone", PHONE).await;
+        sleeps(recorded).await;
+        for (instance, subject) in [
+            (recorded, "orbit-held-recorded"),
+            (frozen, FROZEN),
+            (awake, "orbit-held-awake"),
+        ] {
+            holds(instance, "phone", subject).await;
+        }
+
+        let done = remove_phone(&s).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(db::get_node("phone").await.unwrap().is_none());
+        // The Instance recorded asleep got no order.
+        let mut asked: Vec<_> = of(&agent.runs(), action::CONN_SESSION_REVOKE)
+            .iter()
+            .map(|run| run["instance_id"].as_i64().unwrap())
+            .collect();
+        asked.sort_unstable();
+        assert_eq!(asked, [frozen, awake]);
+        assert_eq!(
+            pending(recorded).await,
+            [("orbit-held-recorded".to_owned(), true)]
+        );
+        assert_eq!(pending(frozen).await, [(FROZEN.to_owned(), true)]);
+        assert!(pending(awake).await.is_empty());
+        assert_operations_hold_none_of(&["fixture-token", UPSTREAM_BODY]).await;
+
+        // A wake waits for the revoke, and forgets the subject only once the node confirmed it.
+        agent.hold_kind(action::CONN_SESSION_REVOKE);
+        let mut notice = laravel::task::spawn({
+            let s = s.clone();
+            async move { notice_awake(&s, recorded).await }
+        });
+        tokio::select! {
+            () = agent.wait_for_held_receipt() => {}
+            ok = &mut notice => panic!("the notice settled before the revocation: {ok:?}"),
+        }
+        assert_eq!(power(recorded).await, idb::power::ASLEEP);
+        assert_eq!(pending(recorded).await.len(), 1);
+        agent.hold(false);
+        s.bus.release_held();
+        assert!(notice.await.unwrap());
+        assert_eq!(
+            of(&agent.runs(), action::CONN_SESSION_REVOKE).last(),
+            Some(&json!({"instance_id": recorded, "subjects": ["orbit-held-recorded"]}))
+        );
+        assert_eq!(power(recorded).await, idb::power::AWAKE);
+        assert!(pending(recorded).await.is_empty());
+
+        // A revoke that fails keeps the subject and the recorded sleep.
+        sleeps(frozen).await;
+        assert!(!notice_awake(&s, frozen).await);
+        assert_eq!(power(frozen).await, idb::power::ASLEEP);
+        assert_eq!(pending(frozen).await, [(FROZEN.to_owned(), true)]);
+
+        idb::delete(frozen).await.unwrap();
+        assert!(pending(frozen).await.is_empty());
+    });
+}
+
+/// A removal fails for every Instance that is not asleep, and defers nothing there.
+#[test]
+fn removing_a_node_fails_when_an_instance_that_is_not_asleep_keeps_its_session() {
+    with_agent(revoke_fails_by_subject, async |s, agent| {
+        let refuses = fleet(&agent).await;
+        let offline = another_instance("offline").await;
+        let silent = another_instance("silent").await;
+        operator("phone", PHONE).await;
+        let targets = [
+            (
+                refuses,
+                "orbit-held-conn.revocation_failed",
+                RevokeFailureCode::Rejected,
+            ),
+            (
+                offline,
+                "orbit-held-node.offline",
+                RevokeFailureCode::Unreachable,
+            ),
+            (
+                silent,
+                "orbit-held-operation.timed_out",
+                RevokeFailureCode::Timeout,
+            ),
+        ];
+        for (instance, subject, _) in targets {
+            holds(instance, "phone", subject).await;
+        }
+        let (status, body) = call(
+            &s,
+            Method::DELETE,
+            "/api/v1/nodes/phone",
+            Some(json!({"offline": true, "force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_revoke_failures(
+            &body,
+            targets
+                .map(|(id, _, code)| {
+                    failure(RevokeTargetKind::ConnInstance, "sabre", Some(id), code)
+                })
+                .to_vec(),
+            &["fixture-token", UPSTREAM_BODY],
+        );
+        assert!(db::get_node("phone").await.unwrap().is_some());
+        for (instance, subject, _) in targets {
+            assert_eq!(pending(instance).await, [(subject.to_owned(), false)]);
+        }
+    });
+}
+
+/// Only a removal defers: a grant that ends and an identity that changes keep the node, and its rows with it.
+#[test]
+fn a_grant_or_identity_change_still_fails_on_an_asleep_instance() {
+    with_agent(revoke_fails_by_subject, async |s, agent| {
+        const FROZEN: &str = "orbit-held-conn.environment_asleep";
+        let id = fleet(&agent).await;
+        operator("phone", PHONE).await;
+        sleeps(id).await;
+        holds(id, "phone", FROZEN).await;
+        for (method, uri, body) in [
+            (Method::DELETE, "/api/v1/nodes/sabre/access/phone", None),
+            (
+                Method::PATCH,
+                "/api/v1/nodes/phone",
+                Some(json!({"name": "new-phone"})),
+            ),
+        ] {
+            let (status, body) = call(&s, method, uri, body).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{uri}: {body}");
+            assert_revoke_failures(
+                &body,
+                vec![failure(
+                    RevokeTargetKind::ConnInstance,
+                    "sabre",
+                    Some(id),
+                    RevokeFailureCode::Unreachable,
+                )],
+                &["fixture-token", UPSTREAM_BODY],
+            );
+            assert_eq!(pending(id).await, [(FROZEN.to_owned(), false)]);
+        }
+    });
+}
+
+/// Runs `test` as the only test of a child process that keeps its whole log, and answers that log. None in the parent,
+/// where the child's outcome is the test's: `tracing` caches process-wide whether anyone wants a log line, so tests
+/// that share a process can hide it.
+fn captured_log(name: &str, test: impl FnOnce()) -> Option<String> {
+    const CHILD: &str = "ORBIT_TEST_CAPTURED_LOG_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1", "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name} failed in its own process");
+        return None;
+    }
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(file.reopen().unwrap()))
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    test();
+    Some(std::fs::read_to_string(file.path()).unwrap())
+}
+
+/// A node's refusal can quote the server it asked. The Hub's log and Operations name the code, node and Instance of a
+/// failed revoke, and nothing the node wrote, wherever the revoke came from.
+#[test]
+fn a_failed_revoke_keeps_the_nodes_text_out_of_logs_and_operations() {
+    const REFUSED: &str = "orbit-held-conn.revocation_failed";
+    let log = captured_log(
+        "api::conn_tests::a_failed_revoke_keeps_the_nodes_text_out_of_logs_and_operations",
+        || {
+            with_agent(revoke_fails_by_subject, async |s, agent| {
+                let secrets = ["tok-synthetic", UPSTREAM_BODY];
+                let refuses = fleet(&agent).await;
+                let asleep = another_instance("asleep").await;
+                let moves = another_instance("moves").await;
+                operator("phone", PHONE).await;
+                holds(refuses, "phone", REFUSED).await;
+                for (uri, body) in [
+                    ("/api/v1/nodes/sabre/access/phone", None),
+                    (
+                        "/api/v1/nodes/phone",
+                        Some(json!({"offline": true, "force": true})),
+                    ),
+                ] {
+                    let (status, body) = call(&s, Method::DELETE, uri, body).await;
+                    assert_eq!(status, StatusCode::BAD_GATEWAY, "{uri}: {body}");
+                    assert_revoke_failures(
+                        &body,
+                        vec![failure(
+                            RevokeTargetKind::ConnInstance,
+                            "sabre",
+                            Some(refuses),
+                            RevokeFailureCode::Rejected,
+                        )],
+                        &secrets,
+                    );
+                }
+                let (_, listed) = call(
+                    &s,
+                    Method::GET,
+                    "/api/v1/operations?kind=conn.pairing_revoke",
+                    None,
+                )
+                .await;
+                let refusal = format!(
+                    "conn.revocation_failed: sabre did not revoke the Conn sessions on Instance {refuses}"
+                );
+                assert_eq!(listed["data"][0]["error"], refusal, "{listed}");
+                assert_eq!(pending(refuses).await, [(REFUSED.to_owned(), false)]);
+
+                // A hold first revokes what its caller left there.
+                db::access::add_grant("phone", "sabre", Utc::now())
+                    .await
+                    .unwrap();
+                let (status, body, _) = get(&s, PHONE).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+                let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+                assert_eq!(done["error_code"], "conn.revocation_failed", "{done}");
+
+                // A wake the node reports, one a caller asks for, and a restart.
+                deferred(asleep, "orbit-held-conn.revocation_failed.wake").await;
+                sleeps(asleep).await;
+                assert!(!notice_awake(&s, asleep).await);
+                let wake = format!("/api/v1/instances/{asleep}/wake");
+                let (status, body) = call(&s, Method::POST, &wake, None).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+                let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+                assert_eq!(done["status"], "failed", "{done}");
+                assert_eq!(power(asleep).await, idb::power::ASLEEP);
+                assert_eq!(pending(asleep).await.len(), 1);
+                ops::retry_revocations_after_restart(&s).await.unwrap();
+                assert!(!pending(refuses).await.is_empty());
+
+                cdb::reserve(moves, "sabre", "10.44.0.10", (3800, 3999), Utc::now())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                deferred(moves, "orbit-held-conn.revocation_failed.move").await;
+                let done = start_transfer(&s, moves, "shark").await;
+                assert_eq!(done["status"], "failed", "{done}");
+                assert_eq!(pending(moves).await.len(), 1);
+
+                assert_operations_hold_none_of(&secrets).await;
+            });
+        },
+    );
+    let Some(log) = log else { return };
+    for line in [
+        "record power notice",
+        "retry Conn revocations after restart",
+        "operation finished",
+    ] {
+        assert!(
+            log.lines()
+                .any(|l| l.contains(line) && l.contains("conn.revocation_failed")),
+            "{line}: {log}"
+        );
+    }
+    for secret in ["tok-synthetic", UPSTREAM_BODY] {
+        assert!(!log.contains(secret), "the log holds {secret}");
+    }
+}
+
+/// A host Conn Server's answer that is no session list is never quoted either.
+#[test]
+fn a_host_servers_unusable_answer_stays_out_of_the_log() {
+    let log = captured_log(
+        "api::conn_tests::a_host_servers_unusable_answer_stays_out_of_the_log",
+        || {
+            with_hosts(answer, async |s, agent, hosts| {
+                let (nick, _mini) = nick_serves_polar_and_holds_on_mini(&s, &agent, &hosts).await;
+                nick.lock().unwrap().garble_list = true;
+                let (status, body) =
+                    call(&s, Method::DELETE, "/api/v1/nodes/nick/access/polar", None).await;
+                assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+                assert_revoke_failures(
+                    &body,
+                    vec![failure(
+                        RevokeTargetKind::ConnHost,
+                        "nick",
+                        None,
+                        RevokeFailureCode::Rejected,
+                    )],
+                    &[UPSTREAM_BODY],
+                );
+            });
+        },
+    );
+    let Some(log) = log else { return };
+    assert!(log.contains("host Conn revocation failed"), "{log}");
+    assert!(!log.contains(UPSTREAM_BODY), "the log holds the body");
+}
+
+#[test]
+fn a_restart_revokes_what_is_pending_on_awake_instances_only() {
+    with_agent(answer, async |s, agent| {
+        let held = fleet(&agent).await;
+        let left = another_instance("left").await;
+        let asleep = another_instance("asleep").await;
+        let row = holds(held, "shark", "orbit-held-revoking").await;
+        cdb::mark_held_revoking(row, Utc::now()).await.unwrap();
+        deferred(left, "orbit-held-left").await;
+        deferred(asleep, "orbit-held-asleep").await;
+        sleeps(asleep).await;
+
+        ops::retry_revocations_after_restart(&s).await.unwrap();
+
+        let mut revoked = of(&agent.runs(), action::CONN_SESSION_REVOKE);
+        revoked.sort_by_key(|run| run["instance_id"].as_i64());
+        assert_eq!(
+            revoked,
+            [
+                json!({"instance_id": held, "subjects": ["orbit-held-revoking"]}),
+                json!({"instance_id": left, "subjects": ["orbit-held-left"]}),
+            ]
+        );
+        assert!(pending(held).await.is_empty());
+        assert!(pending(left).await.is_empty());
+        assert_eq!(
+            pending(asleep).await,
+            [("orbit-held-asleep".to_owned(), true)]
+        );
+    });
+}
+
+#[test]
+fn a_transfer_revokes_the_sessions_a_removed_node_left() {
+    with_agent(answer, async |s, agent| {
+        let id = fleet(&agent).await;
+        let row = holds(id, "shark", "orbit-held-revoking").await;
+        cdb::mark_held_revoking(row, Utc::now()).await.unwrap();
+        deferred(id, "orbit-held-left").await;
+
+        let done = start_transfer(&s, id, "shark").await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let runs = agent.runs();
+        let revokes: Vec<_> = runs
+            .iter()
+            .filter(|r| r.kind == action::CONN_SESSION_REVOKE)
+            .map(|r| (r.node.as_str(), r.params["subjects"].clone()))
+            .collect();
+        assert_eq!(
+            revokes,
+            [("shark", json!(["orbit-held-revoking", "orbit-held-left"]))]
+        );
+        assert!(pending(id).await.is_empty());
     });
 }
 
@@ -1040,6 +1484,8 @@ struct FakeHostConnState {
     logged_out_tokens: Vec<String>,
     /// The server answers every revoke with HTTP 500 and keeps the session.
     fail_revoke: bool,
+    /// The server answers its session list with a JSON string in place of the list.
+    garble_list: bool,
     /// Every request to a route the fake does not serve, such as `/api/auth/pairing-token` or `/oauth/token`: the
     /// Hub never mints a held session over HTTP.
     unserved: Vec<String>,
@@ -1242,6 +1688,9 @@ async fn start_fake_host_conn(
                     let guard = st.lock().unwrap();
                     if !guard.admin_tokens.contains_key(token) {
                         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+                    }
+                    if guard.garble_list {
+                        return (StatusCode::OK, Json(json!(UPSTREAM_BODY)));
                     }
                     let rows = guard
                         .admin_tokens
@@ -2185,7 +2634,7 @@ fn a_removal_whose_revocation_fails_releases_its_claim() {
 /// names only what is still left.
 #[test]
 fn a_removal_names_each_failed_host_and_instance_target_and_retries_only_those() {
-    with_hosts(one_conn_server_is_unavailable, async |s, agent, hosts| {
+    with_hosts(revoke_fails_by_subject, async |s, agent, hosts| {
         let (_nick, mini) = nick_serves_polar_and_holds_on_mini(&s, &agent, &hosts).await;
         let unavailable = fleet(&agent).await;
         let active = orbit_hub_test_support::instance_on(
@@ -2198,7 +2647,7 @@ fn a_removal_names_each_failed_host_and_instance_target_and_retries_only_those()
         let now = Utc::now();
         db::access::add_grant("nick", "sabre", now).await.unwrap();
         for (instance, subject) in [
-            (unavailable, "orbit-held-unavailable"),
+            (unavailable, "orbit-held-conn.revocation_failed"),
             (active, "orbit-held-active"),
         ] {
             let held = cdb::insert_issuing(instance, "nick", subject, now)
@@ -2228,7 +2677,7 @@ fn a_removal_names_each_failed_host_and_instance_target_and_retries_only_those()
             RevokeTargetKind::ConnInstance,
             "sabre",
             Some(unavailable),
-            RevokeFailureCode::Unreachable,
+            RevokeFailureCode::Rejected,
         );
         assert_revoke_failures(
             &body,
@@ -2245,7 +2694,7 @@ fn a_removal_names_each_failed_host_and_instance_target_and_retries_only_those()
                 "fixture-token",
                 "admin-mini",
                 "admin-nick",
-                "frozen",
+                UPSTREAM_BODY,
                 "127.0.0.1",
             ],
         );
@@ -2256,7 +2705,7 @@ fn a_removal_names_each_failed_host_and_instance_target_and_retries_only_those()
         assert!(pending[0].token.is_none());
         assert_eq!(mini.lock().unwrap().held_sessions.len(), 1);
 
-        // The host answers again; the asleep Instance still does not. Only it is named, and the revoked sibling is
+        // The host answers again; the Instance still refuses. Only it is named, and the revoked sibling is
         // not revoked a second time.
         mini.lock().unwrap().fail_revoke = false;
         let (status, body) = call(&s, Method::DELETE, "/api/v1/nodes/nick", Some(removal)).await;

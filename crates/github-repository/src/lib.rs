@@ -99,6 +99,8 @@ pub struct RepositoryClient {
     caller: &'static str,
     priority: Priority,
     api: Url,
+    owner: String,
+    name: String,
     repository: Url,
     graphql: Url,
     authorization: Arc<RwLock<String>>,
@@ -143,8 +145,9 @@ impl RepositoryClient {
             .filter(|(owner, name)| valid_repository_part(owner) && valid_repository_part(name))
             .ok_or(Error::Invalid("repository"))?;
         let authorization = validate_token(installation_token)?;
+        let (owner, name) = (owner.to_owned(), name.to_owned());
 
-        let repository = path(&api, &["repos", owner, name])?;
+        let repository = path(&api, &["repos", &owner, &name])?;
         let mut graphql = path(&api, &["graphql"])?;
         if let Some(prefix) = api.path().trim_end_matches('/').strip_suffix("/api/v3") {
             graphql.set_path(&format!("{prefix}/api/graphql"));
@@ -154,6 +157,8 @@ impl RepositoryClient {
             caller: "github_repository",
             priority: Priority::Critical,
             api,
+            owner,
+            name,
             repository,
             graphql,
             authorization: Arc::new(RwLock::new(authorization)),
@@ -370,16 +375,17 @@ impl RepositoryClient {
         Ok(bot)
     }
 
-    /// Reads active status check rulesets applicable to the base branch, including inherited rules.
-    /// GitHub can deny rulesets on private repositories without a paid plan. Treat 403 and 404
-    /// as no rulesets and still read classic branch protection separately.
+    /// Reads the active rulesets applicable to the base branch, including inherited rules. `None` when GitHub does
+    /// not show them (403 or 404), as on a private repository without a paid plan: that says nothing about the rules,
+    /// so the caller decides whether it may go on. Classic branch protection is read separately.
     ///
     /// # Errors
     /// Returns an error for any other failure to read the complete rules.
-    pub async fn ruleset_checks(&self, branch: &str) -> Result<Vec<RequiredCheck>> {
+    pub async fn ruleset(&self, branch: &str) -> Result<Option<Ruleset>> {
         #[derive(Deserialize)]
         #[serde(tag = "type", rename_all = "snake_case")]
         enum Rule {
+            MergeQueue,
             RequiredStatusChecks {
                 parameters: Parameters,
             },
@@ -395,17 +401,21 @@ impl RepositoryClient {
         let rules = match self.pages(url, |rules: Vec<Rule>| Ok((rules, None))).await {
             Ok(rules) => rules,
             Err(Error::Http(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)) => {
-                return Ok(Vec::new());
+                return Ok(None);
             }
             Err(error) => return Err(error),
         };
-        let mut checks = Vec::new();
+        let mut ruleset = Ruleset::default();
         for rule in rules {
-            if let Rule::RequiredStatusChecks { parameters } = rule {
-                checks.extend(parameters.required_status_checks);
+            match rule {
+                Rule::MergeQueue => ruleset.merge_queue = true,
+                Rule::RequiredStatusChecks { parameters } => {
+                    ruleset.checks.extend(parameters.required_status_checks);
+                }
+                Rule::Other => {}
             }
         }
-        Ok(checks)
+        Ok(Some(ruleset))
     }
 
     /// Reads classic branch protection with Contents access, without an Administration grant.
@@ -654,6 +664,110 @@ impl RepositoryClient {
             QueueState::Available
         } else {
             QueueState::Unavailable
+        })
+    }
+
+    /// Reads the pull request with node ID `id` and this repository's merge queue for `branch` in one request, so both
+    /// answers are from the same moment. Requires Pull requests read.
+    ///
+    /// # Errors
+    ///
+    /// Returns the read error with the first GraphQL error when supplied. A missing field is an error, never an absent
+    /// queue.
+    pub async fn queue_target(
+        &self,
+        id: &str,
+        branch: &str,
+    ) -> std::result::Result<QueueTarget, QueueError> {
+        #[derive(Serialize)]
+        struct Request<'a> {
+            query: &'static str,
+            variables: Variables<'a>,
+        }
+        #[derive(Serialize)]
+        struct Variables<'a> {
+            id: &'a str,
+            owner: &'a str,
+            name: &'a str,
+            branch: &'a str,
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            repository: Option<Repository>,
+            node: Option<Pull>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Repository {
+            name_with_owner: String,
+            #[serde(deserialize_with = "Option::deserialize")]
+            default_branch_ref: Option<Named>,
+            #[serde(deserialize_with = "Option::deserialize")]
+            merge_queue: Option<QueueNode>,
+        }
+        #[derive(Deserialize)]
+        struct Named {
+            name: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Base {
+            name_with_owner: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Pull {
+            state: String,
+            is_draft: bool,
+            head_ref_oid: String,
+            base_ref_name: String,
+            #[serde(deserialize_with = "Option::deserialize")]
+            base_repository: Option<Base>,
+            #[serde(deserialize_with = "Option::deserialize")]
+            merge_queue: Option<QueueNode>,
+            #[serde(deserialize_with = "Option::deserialize")]
+            merge_queue_entry: Option<QueueNode>,
+        }
+
+        let body = Request {
+            query:
+                "query QueueTarget($id: ID!, $owner: String!, $name: String!, $branch: String!) {
+                repository(owner: $owner, name: $name) {
+                    nameWithOwner defaultBranchRef { name } mergeQueue(branch: $branch) { id }
+                }
+                node(id: $id) { ... on PullRequest {
+                    state isDraft headRefOid baseRefName baseRepository { nameWithOwner }
+                    mergeQueue { id } mergeQueueEntry { id }
+                } }
+            }",
+            variables: Variables {
+                id,
+                owner: &self.owner,
+                name: &self.name,
+                branch,
+            },
+        };
+        let request = self
+            .request(Method::POST, &self.graphql)
+            .json_body(&body)
+            .map_err(|_| Error::Invalid("GraphQL request"))?;
+        let data = self.queue_data::<Data>(request).await?;
+        let (repository, pull) = data.repository.zip(data.node).ok_or(Error::Response)?;
+        let node = |node: Option<QueueNode>| match node {
+            Some(node) if node.id.is_empty() => Err(Error::Response),
+            node => Ok(node.map(|node| node.id)),
+        };
+        Ok(QueueTarget {
+            repository: repository.name_with_owner,
+            default_branch: repository.default_branch_ref.map(|branch| branch.name),
+            branch_queue: node(repository.merge_queue)?,
+            base_repository: pull.base_repository.map(|base| base.name_with_owner),
+            base_branch: pull.base_ref_name,
+            head: pull.head_ref_oid,
+            open: pull.state == "OPEN",
+            draft: pull.is_draft,
+            pull_queue: node(pull.merge_queue)?,
+            queued: node(pull.merge_queue_entry)?.is_some(),
         })
     }
 
@@ -994,6 +1108,16 @@ pub struct Actor {
     pub kind: String,
 }
 
+/// The active rules of one branch that decide what merges into it.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct Ruleset {
+    /// Whether a rule makes every merge go through a merge queue.
+    pub merge_queue: bool,
+    /// The status checks the rules require.
+    pub checks: Vec<RequiredCheck>,
+}
+
 /// A required context, optionally restricted to its reporting GitHub App.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RequiredCheck {
@@ -1128,6 +1252,32 @@ pub enum QueueState {
     Available,
     /// The pull request's base branch has no GitHub merge queue enabled.
     Unavailable,
+}
+
+/// A pull request and one branch's merge queue, as GitHub shows both at the same moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct QueueTarget {
+    /// The queried repository in GitHub's own owner/name form.
+    pub repository: String,
+    /// The repository's default branch, if it has one.
+    pub default_branch: Option<String>,
+    /// The ID of the queried branch's merge queue, if it has one.
+    pub branch_queue: Option<String>,
+    /// The repository the pull request merges into, absent when GitHub can no longer resolve it.
+    pub base_repository: Option<String>,
+    /// The branch the pull request merges into.
+    pub base_branch: String,
+    /// The pull request's head commit SHA.
+    pub head: String,
+    /// Whether the pull request is open.
+    pub open: bool,
+    /// Whether the pull request is a draft.
+    pub draft: bool,
+    /// The ID of the merge queue the pull request would enter, if its base branch has one.
+    pub pull_queue: Option<String>,
+    /// Whether the pull request is in that merge queue.
+    pub queued: bool,
 }
 
 /// A merge queue request failure with bounded, redacted diagnostics from GitHub.

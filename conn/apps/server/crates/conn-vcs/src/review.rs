@@ -171,6 +171,12 @@ impl TrackedDiff {
 /// A throwaway index file, removed on drop.
 pub(crate) struct TempIndex(PathBuf);
 
+impl TempIndex {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
 impl Drop for TempIndex {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
@@ -198,7 +204,7 @@ pub(crate) enum Untracked {
 impl Untracked {
     pub(crate) fn index(&self) -> Option<&Path> {
         match self {
-            Untracked::Index(temp) => Some(temp.0.as_path()),
+            Untracked::Index(temp) => Some(temp.path()),
             _ => None,
         }
     }
@@ -318,7 +324,15 @@ pub(crate) async fn prepare_untracked(
             return Ok(Untracked::Unavailable);
         }
     }
+    Ok(Untracked::Index(
+        index_with_untracked(cwd, &untracked).await?,
+    ))
+}
 
+/// A private copy of the index of the checkout at `cwd` that also names the `untracked` files
+/// (relative to `cwd`), without their content: a diff run with it reads them from disk, and the
+/// checkout's own index stays as it is.
+pub(crate) async fn index_with_untracked(cwd: &Path, untracked: &[String]) -> VcsResult<TempIndex> {
     let real_index = git(
         "GitVcsDriver.prepareReviewIndex",
         cwd,
@@ -362,7 +376,7 @@ pub(crate) async fn prepare_untracked(
     .run()
     .await?;
     let mut list = Vec::new();
-    for path in &untracked {
+    for path in untracked {
         list.extend_from_slice(path.as_bytes());
         list.push(0);
     }
@@ -389,7 +403,7 @@ pub(crate) async fn prepare_untracked(
     .stdin(list)
     .run()
     .await?;
-    Ok(Untracked::Index(temp))
+    Ok(temp)
 }
 
 fn prepare_error(cwd: &Path) -> VcsError {

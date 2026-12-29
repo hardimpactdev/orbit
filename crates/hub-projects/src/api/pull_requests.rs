@@ -87,6 +87,11 @@ pub fn routes(route: &mut Api<'_>) {
 fn map_write_error(error: PrWriteError) -> ApiError {
     match error {
         PrWriteError::Conflict(msg) => ApiError::new(StatusCode::CONFLICT, "github.conflict", msg),
+        PrWriteError::QueueOnly => ApiError::new(
+            StatusCode::CONFLICT,
+            "pull_request.merge_queue_required",
+            PrWriteError::QueueOnly.to_string(),
+        ),
         PrWriteError::Forbidden(msg) => {
             ApiError::new(StatusCode::FORBIDDEN, "github.forbidden", msg)
         }

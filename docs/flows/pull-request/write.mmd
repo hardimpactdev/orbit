@@ -14,6 +14,10 @@ sequenceDiagram
   Note over G: Verify caller can_write_github, PR ownership & expected_head<br/>403 · 409 · 422
   G->>D: Resolve caller's personal GitHub auth (OAuth ghu_ or personal auth)
   D-->>G: Decrypted user token (never leaves Hub)
+  alt merge of hardimpactdev/orbit
+    G-->>C: 409 pull_request.merge_queue_required<br/>only the merge queue of main merges it
+    %%> - No GitHub write is sent. A repository name GitHub resolves to `hardimpactdev/orbit` is refused too.
+  end
   G->>GH: Execute mutation on GitHub as @viewer
   GH-->>G: Mutation result
   Note over G: Evict DetailCache & enqueue PrObserver re-sync
