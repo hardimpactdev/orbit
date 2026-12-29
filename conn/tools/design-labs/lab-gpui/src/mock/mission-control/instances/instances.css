@@ -1,1 +1,79 @@
 /* The Instances page's own rules, each under a class of its own (`.mcx-instances-…`). */
+
+/* The list. Wide, the name has a column of its own; narrow, it stands behind the project's, and the second line
+   takes the room there is instead of making its column wider. */
+@container mc-page (min-width: 640px) {
+  .mcx-instances-name {
+    display: none;
+  }
+}
+.mcx-instances-list .mcx-row-detail {
+  width: 0;
+  min-width: 100%;
+}
+/* How many of all are shown. Narrow, the button that resets it says so in its tooltip. */
+@container mc-page (max-width: 639.98px) {
+  .mcx-instances-count {
+    display: none;
+  }
+}
+/* `Scroller`: the head of its table stays, and it fades where there is more. */
+.mcx-instances-scroll {
+  --more: 0px;
+  max-height: 260px;
+  overflow: hidden auto;
+  scrollbar-width: none;
+  scroll-padding-block: 28px 24px;
+  mask-image: linear-gradient(to bottom, #000 calc(100% - var(--more)), transparent);
+}
+.mcx-instances-scroll[data-more] {
+  --more: 24px;
+}
+/* A count of failed jobs, in the switch over them. */
+.mcx .panel-bar-button > small.mcx-instances-failed {
+  color: var(--state-bad);
+}
+/* Quiet words under a table or a dialog's title. */
+.panel .mcx-instances-note {
+  margin: 0;
+  padding: 4px 8px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 20px;
+  text-wrap: pretty;
+}
+.panel .mcx-instances-warning > p {
+  padding: 4px 8px;
+  color: var(--state-warning);
+}
+.mcx-instances-log {
+  padding-top: 16px;
+}
+/* The profile: what it says and shows starts where the dialog's title does. */
+.mcx-dialog .mcx-instances-profile-note {
+  margin: 0;
+  padding: 0;
+  color: var(--muted);
+}
+.mcx-dialog .mcx-instances-profile > h4 {
+  margin: 16px 0 4px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 20px;
+}
+/* A slot starts 2px early, so the shape in it stands under the title. */
+.mcx-dialog .mcx-instances-profile .mc-properties {
+  gap: 0 12px;
+  margin-left: -2px;
+  padding: 0;
+}
+.mcx-instances-profile > pre {
+  max-height: 260px;
+  margin: 0;
+  padding: 7px 10px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--control-corner);
+  font: 12px/18px "JetBrains Mono", ui-monospace, monospace;
+}
