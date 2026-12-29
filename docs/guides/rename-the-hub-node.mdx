@@ -3,7 +3,7 @@ title: "Rename the Hub's node"
 description: "Move the Hub's serving node from the name gateway to hub and give the Hub its new NATS user with orbit-hub hub-rename, check the result, and roll back or confirm."
 ---
 
-`orbit-hub hub-rename` gives the Hub's serving node the name `hub` when it is called `gateway`, and moves the Hub's NATS user from `orbit-nats-user:gateway` to `orbit-nats-user:hub`. Agents and the message bus know the Hub by both, so [`node:update`](/api/node/update) refuses the rename with `node.rename_managed` and you run this command on the Hub's host instead.
+`orbit-hub hub-rename` gives the Hub's serving node the name `hub` when it is called `gateway`, and moves the Hub's NATS user from `orbit-nats-user:gateway` to `orbit-nats-user:hub`. Agents and the message bus know the Hub by both, so [`node:update`](/api/node/update) refuses the rename with `node.serving_host` and you run this command on the Hub's host instead.
 
 The node keeps its roles, grants, address, keys and records. A serving node with any other name keeps that name, and only the NATS user changes.
 

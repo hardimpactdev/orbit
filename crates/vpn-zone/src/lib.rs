@@ -89,7 +89,7 @@ pub struct Zone {
     /// Exact names and their address. [`WITHHELD`] keeps a name in the zone without an address, over any suffix.
     #[serde(default)]
     pub records: BTreeMap<String, Ipv4Addr>,
-    /// Suffixes and their address: each answers itself and every name below it.
+    /// Suffixes and their address: each answers itself and every name below it. [`WITHHELD`] keeps all of them without one.
     #[serde(default)]
     pub suffixes: BTreeMap<String, Ipv4Addr>,
     /// `WireGuard` source address → the node that asks from it.
@@ -100,7 +100,7 @@ pub struct Zone {
     pub overrides: BTreeMap<String, BTreeMap<String, Ipv4Addr>>,
 }
 
-/// The address of a record whose name must not resolve, not even through a suffix that covers it: the question gets
+/// The address of a record or suffix whose names must not resolve, not even through a suffix that covers it: the question gets
 /// [`Answer::NoData`]. It has the wire form of any record, so a server that does not know it answers an address that
 /// names no host, and still never the suffix's.
 pub const WITHHELD: Ipv4Addr = Ipv4Addr::UNSPECIFIED;

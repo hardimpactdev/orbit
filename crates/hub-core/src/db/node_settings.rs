@@ -126,19 +126,6 @@ pub async fn set_tags(node: &str, tags: &[String]) -> Result<()> {
     realtime::updated(Record::Node(node)).await
 }
 
-/// Whether an open Operation is on node `id` or names it in its input.
-pub async fn has_open_operation(id: NodeId) -> Result<bool> {
-    Ok(sql("SELECT 1 FROM operations
-         WHERE status IN ('queued', 'running')
-           AND (node = ?1 OR EXISTS (SELECT 1 FROM json_tree(CASE WHEN json_valid(params) THEN params ELSE '{}' END)
-                                     WHERE atom = ?1))
-         LIMIT 1")?
-    .bind(id.to_string())
-    .scalar::<i64>()
-    .await?
-    .is_some())
-}
-
 /// Gives node `id` the name `new`, in the caller's transaction. Only `nodes.name` holds a node's name: whatever refers to
 /// the node holds its identity, and shows the new name from here on.
 pub async fn rename(id: NodeId, new: &str) -> Result<()> {
@@ -167,7 +154,6 @@ pub async fn rename(id: NodeId, new: &str) -> Result<()> {
         }
     }
     for cluster in super::clusters::referencing_node(new).await? {
-        super::clusters::touch(cluster, chrono::Utc::now()).await?;
         if let Some(cluster) = super::clusters::get(cluster).await? {
             realtime::cluster_changed(&cluster, realtime::ClusterChange::Updated).await?;
         }

@@ -155,11 +155,28 @@ async fn send<T: DeserializeOwned>(
     p: &Plan,
     action: Step,
 ) -> Result<T, JobError> {
+    let recorded = replicas::recorded(p).await.map_err(db_err)?;
+    send_recorded(state, action.end(p), &recorded, action).await
+}
+
+/// Sends a step of the [`replicas::recorded`] plan to the node that carries it out, which is called `node` now. Another node that has
+/// the name by then gets nothing.
+async fn send_recorded<T: DeserializeOwned>(
+    state: &AppState,
+    node: &str,
+    recorded: &Plan,
+    action: Step,
+) -> Result<T, JobError> {
+    let wire = db::node_wire::of(node).await.map_err(db_err)?;
+    let wire = wire
+        .filter(|wire| wire.id.to_string() == action.end(recorded))
+        .ok_or_else(stale)?;
     let order = Order {
-        plan: p.clone(),
+        node: wire.agent(),
+        plan: replicas::labelled(recorded).await.map_err(db_err)?,
         action,
     };
-    let result = send_action(state, order.node(), action::INSTANCE_REPLICA, json!(order)).await?;
+    let result = send_action(state, node, action::INSTANCE_REPLICA, json!(order)).await?;
     serde_json::from_value(result)
         .map_err(|_| JobError::coded("instance.replica_invalid", "Invalid replication receipt."))
 }
@@ -622,7 +639,7 @@ async fn cleanup_one(state: &AppState, node: &str, r: replicas::Resource) -> db:
     if !r.deliverable().await? {
         return Ok(true);
     }
-    match send::<Value>(state, p, step).await {
+    match send_recorded::<Value>(state, node, &r.recorded, step).await {
         Ok(receipt)
             if receipt["generation"] == p.generation.to_string()
                 && match r.stage {

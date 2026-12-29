@@ -1095,10 +1095,7 @@ async fn a_new_address_keeps_the_caller_and_gives_the_next_node_there_nothing(ap
     .await;
     assert_eq!(status, StatusCode::OK, "{moved}");
     assert_eq!(moved["data"]["wireguard_ip"], "10.44.0.50");
-    assert!(
-        moved["data"].get("id").is_none(),
-        "no answer shows the identity yet"
-    );
+    assert_eq!(moved["data"]["id"], before.node_id.to_string());
     assert_eq!(caller(old).await, None, "nobody is at the address it left");
     let after = caller(new).await.unwrap();
     assert_eq!(

@@ -21,7 +21,7 @@ use orbit_proto::firewall::exposure::{
     ADMIN_SET, Destination, Exposure, Path, Protocol, Source, Zone,
 };
 use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
-use orbit_proto::{BUS_ROLE, HUB_ROLE, MAILPIT_SMTP_PORT, is_hub_role};
+use orbit_proto::{BUS_ROLE, HUB_ROLE, MAILPIT_SMTP_PORT, MailTarget, is_hub_role};
 use uuid::Uuid;
 
 use super::HubPorts;
@@ -274,6 +274,8 @@ pub struct Records {
     listener_uses: BTreeSet<(String, String)>,
     unresolved: Vec<UnresolvedListener>,
     conn_servers: BTreeSet<String>,
+    /// The node whose broker the fleet still dials while a `nats` relocation has yet to finish its handoff.
+    former_broker: Option<String>,
     ports: HubPorts,
     extensions: Vec<(Reason, orbit_extension::NodeExposure)>,
     /// What the private DNS answers. None while the fleet has no VPN.
@@ -445,6 +447,7 @@ impl Records {
                 .into_iter()
                 .map(|server| server.node)
                 .collect(),
+            former_broker: db::broker::handoff_source().await?,
             ports: state.firewall_ports,
             extensions: Vec::new(),
             names,
@@ -866,8 +869,16 @@ impl Records {
         address(self.node(&opening.node)?, opening.zone)
     }
 
+    /// The way of `sender` to the fleet's Mailpit at `mail`.
+    pub(super) fn mail_opening(&self, sender: &str, mail: MailTarget) -> Option<Opening> {
+        let at = Some(IpAddr::V4(mail.address));
+        let mut nodes = self.fleet.nodes.iter();
+        let holder = nodes.find(|node| address(node, Zone::Wireguard) == at)?;
+        Some(self::mail(&holder.name, sender))
+    }
+
     /// The transport ports of the broker, from everyone on WireGuard.
-    fn broker_openings(&self, node: &str) -> Vec<Opening> {
+    pub(super) fn broker_openings(&self, node: &str) -> Vec<Opening> {
         let ports = self.ports.transport();
         let ports: BTreeSet<u16> = [Some(ports.nats), Some(ports.agent_nats), ports.realtime]
             .into_iter()
@@ -881,7 +892,7 @@ impl Records {
     }
 
     /// The port of the message bus, from everyone on WireGuard.
-    fn bus_openings(node: &str) -> Vec<Opening> {
+    pub(super) fn bus_openings(node: &str) -> Vec<Opening> {
         let port = orbit_proto::firewall::BUS_PORT.get();
         vec![everyone(node, "bus", Zone::Wireguard, port, Protocol::Udp)]
     }
@@ -1047,7 +1058,9 @@ fn dns(records: &Records, node: &Node) -> Vec<Entry> {
         .into()
 }
 
-/// The broker, on the node with its role or on the Hub's own host while it runs there, and the message bus.
+/// The broker, on the node with its role or on the Hub's own host while it runs there, and the message bus. The cutover of a
+/// `nats` relocation moves the role first: its source has the broker that the Hub dials until the handoff finished, also when
+/// the relocation failed in between.
 fn broker(records: &Records, node: &Node) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut open = |openings: Vec<Opening>, role: &str| {
@@ -1058,6 +1071,9 @@ fn broker(records: &Records, node: &Node) -> Vec<Entry> {
         open(records.broker_openings(&node.name), "nats");
     } else if records.holds(node, HUB_ROLE) && !records.ports.broker_external() {
         open(records.broker_openings(&node.name), HUB_ROLE);
+    }
+    if records.former_broker.as_ref() == Some(&node.name) {
+        open(records.broker_openings(&node.name), "nats");
     }
     if records.holds(node, BUS_ROLE) {
         open(Records::bus_openings(&node.name), BUS_ROLE);

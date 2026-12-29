@@ -10,6 +10,7 @@ mod core_nats_websockets;
 mod core_node_asks;
 mod core_node_ids;
 mod core_node_params;
+mod core_node_rename;
 mod core_operations;
 mod core_pki;
 mod core_realtime;

@@ -259,13 +259,17 @@ async fn admit_caller(
     request: Request,
     next: Next,
 ) -> laravel::http::Response {
-    match authorize_caller(&state, &request).await {
-        Ok(()) => next.run(request).await,
-        Err(err) if request.uri().path() == "/mcp" => {
-            laravel::http::Response::from_http(crate::mcp::record_refusal(request, err).await)
+    // Whoever is authorized here is whom the names of the request mean until it ends.
+    let handled = async {
+        match authorize_caller(&state, &request).await {
+            Ok(()) => next.run(request).await,
+            Err(err) if request.uri().path() == "/mcp" => {
+                laravel::http::Response::from_http(crate::mcp::record_refusal(request, err).await)
+            }
+            Err(err) => laravel::http::Response::from_http(err.into_response()),
         }
-        Err(err) => laravel::http::Response::from_http(err.into_response()),
-    }
+    };
+    orbit_hub_core::node_rename::request(&state, handled).await
 }
 
 async fn authorize_caller(state: &AppState, request: &Request) -> ApiResult<()> {

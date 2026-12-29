@@ -140,6 +140,18 @@ impl Attempts {
         tried.insert(node.to_owned(), attempt);
     }
 
+    /// Keeps under `new` what is known of the node that was called `old`.
+    pub(crate) fn rename(&self, old: &str, new: &str) {
+        fn move_key<T>(map: &mut HashMap<String, T>, old: &str, new: &str) {
+            map.remove(new);
+            if let Some(value) = map.remove(old) {
+                map.insert(new.to_owned(), value);
+            }
+        }
+        move_key(&mut self.tried.lock().expect("firewall attempts"), old, new);
+        move_key(&mut self.took.lock().expect("firewall answers"), old, new);
+    }
+
     /// Keeps what `node` answered that it applied; None once its report counts.
     fn take(&self, node: &str, applied: Option<Applied>) {
         let mut took = self.took.lock().expect("firewall answers");

@@ -79,4 +79,5 @@ These codes appear inside a failed `node.role_add` Operation's `error`, read wit
 | --- | --- |
 | `role.os_unsupported` | `/etc/os-release` does not name Ubuntu 26.04 (`resolute`). Checked first on every host-mutating role before any host change. |
 | `instance.host_unavailable` | On `app-dev` / `app-prod`: the ZFS parent dataset does not exist, `<zfs_parent_dataset>/<pool>` already exists without being Orbit's owned Incus pool, a real node has no existing Incus pool and no `zfs_parent_dataset`, a nested node's pool folder is not on btrfs, no `/24` in `10.253.0.0/16` is free for the bridge, or the `orbit-proxy.service` egress proxy did not come up. |
+| `firewall.path_not_open` | On `app-dev`: the `mail-dev` node has strict access and did not [open Mailpit](/architecture#what-the-hub-declares) to this node. The node gets no order. |
 | `instance.pool_driver_unsupported` | The existing Incus storage pool does not use `zfs` or `btrfs`. |

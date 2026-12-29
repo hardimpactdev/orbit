@@ -22,7 +22,7 @@
       "  %%> - the host, binary, environment file or Agent is not the serving node's (`hub_rename.other_host`, `other_build`, `no_environment_file`, `no_agent`)",
       "  %%> - the `nats` role is moving (`hub_rename.broker_moving`)",
       "  %%> - the serving node is the WireGuard hub (`hub_rename.vpn_hub`): the `vpn` role and `vpn.hub_node` name their node, and stay as they are",
-      "  %%> `node:update` keeps refusing this rename (`409 node.rename_managed`)",
+      "  %%> `node:update` refuses this rename (`409 node.serving_host`)",
       "  C->>B: prepare: admit orbit-nats-user:hub<br/>beside orbit-nats-user:gateway",
       "  %%> What it does:",
       "  %%> - the broker restarts, because `nats-server` cannot reload the users its auth callout lets in",
