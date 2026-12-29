@@ -281,10 +281,11 @@ fn exposed(placement: &Exporters, on: &[Exporter], scraper: Option<&str>) -> Vec
         .collect()
 }
 
-/// Whether `node` has the Process `name` and its container was made. One whose image never came has nothing to reach.
+/// Whether `node` has the Process `name` and its container was made. One whose image never came has no runtime state, and nothing
+/// to reach. A later change that failed keeps the state it had: its container can still run.
 async fn made(host: &dyn Host, node: &str, name: &str) -> HostResult<bool> {
     let process = host.process(node, name).await?;
-    Ok(process.is_some_and(|process| process.status == "active"))
+    Ok(process.is_some_and(|process| process.runtime_status.is_some()))
 }
 
 /// The ports that `placement` serves on its node, of which `facts` are what the Hub knows now: those of a native or external
@@ -425,6 +426,9 @@ async fn select_external(
     }
     if let Some(old) = &existing {
         if same_managed_endpoint.is_none() {
+            if old.caddy_metrics_port.is_some() {
+                host.metrics_caddy_configure(node, None).await?;
+            }
             uninstall(host, old).await?;
         }
         selected.deployment.clone_from(&old.deployment);
@@ -441,11 +445,8 @@ async fn install_docker(
 ) -> HostResult<()> {
     let mut selected = placement(node, address, ExporterMode::Docker, DOCKER_PORT);
     open(host, db, &selected, &Exporter::ALL).await?;
-    let mut native = false;
     if let Some(old) = &existing {
-        if old.address == address {
-            native = old.mode == ExporterMode::Host;
-        } else {
+        if old.address != address {
             store::reject_exporters(db, node).await?;
             uninstall(host, old).await?;
         }
@@ -465,11 +466,19 @@ async fn install_docker(
         };
         ensure_process(host, &selected, exporter, running).await?;
     }
-    // The native exporter has a port of its own, so it serves until its successors do.
-    if native {
+    // The native exporter has a port of its own, so it serves until its successors do. Its Caddy listener goes while it is
+    // still the one on record, and it stops only once they are: whatever fails, the recorded exporter serves.
+    if let Some(old) = &existing
+        && old.mode == ExporterMode::Host
+    {
+        host.metrics_caddy_configure(node, None).await?;
+    }
+    store::select_exporters(db, &selected).await?;
+    // Whatever was selected before: an earlier switch may have failed and left a native exporter behind.
+    if existing.is_some() {
         host.metrics_exporter_remove(node).await?;
     }
-    store::select_exporters(db, &selected).await
+    Ok(())
 }
 
 pub(super) async fn scraper(host: &dyn Host, db: &Connection) -> HostResult<Option<Ipv4Addr>> {
@@ -518,8 +527,19 @@ async fn converge_host(
         None
     };
     selected.caddy_metrics_port = caddy_metrics.map(|listener| listener.port);
-    // Before the order, which moves a native exporter that already serves to the new settings.
-    open(host, db, &selected, &[Exporter::Node]).await?;
+    let earlier = existing
+        .as_ref()
+        .filter(|old| old.enabled && old.address == address);
+    // The order moves a native exporter that already serves to the new port, so all that can be refused comes before it.
+    let moves = earlier.is_some_and(|old| {
+        old.mode == ExporterMode::Host && old.docker_available && old.port != port
+    });
+    let ports = if moves {
+        &Exporter::ALL[..]
+    } else {
+        &[Exporter::Node]
+    };
+    open(host, db, &selected, ports).await?;
     let result = host
         .metrics_exporter_converge(
             node,
@@ -542,7 +562,12 @@ async fn converge_host(
     {
         remove_process(host, &selected, Exporter::Cadvisor).await?;
     }
-    // Record the native listener before reconciling optional Docker workloads. A failed
+    // An external or Docker exporter that works stays the one on record until all of its successor does.
+    let replaces = earlier.is_some_and(|old| old.mode != ExporterMode::Host);
+    if replaces && result.docker_available {
+        ensure_cadvisor(host, db, &selected, running_cadvisor).await?;
+    }
+    // Otherwise record the native listener before reconciling optional Docker workloads. A failed
     // Docker pull can be retried, and the native service can still be managed.
     store::select_exporters(db, &selected).await?;
     if facts.serves_routes {
@@ -553,8 +578,9 @@ async fn converge_host(
     }
     if result.docker_available {
         remove_process(host, &selected, Exporter::Node).await?;
-        open(host, db, &selected, &[Exporter::Cadvisor]).await?;
-        ensure_process(host, &selected, Exporter::Cadvisor, running_cadvisor).await?;
+        if !replaces {
+            ensure_cadvisor(host, db, &selected, running_cadvisor).await?;
+        }
     } else {
         for exporter in Exporter::ALL {
             if let Err(error) = remove_process(host, &selected, exporter).await {
@@ -563,6 +589,17 @@ async fn converge_host(
         }
     }
     Ok(())
+}
+
+/// Opens the port of cAdvisor on a node with a native exporter, and gets it to run.
+async fn ensure_cadvisor(
+    host: &dyn Host,
+    db: &Connection,
+    selected: &Exporters,
+    running: RunningProcess,
+) -> HostResult<()> {
+    open(host, db, selected, &[Exporter::Cadvisor]).await?;
+    ensure_process(host, selected, Exporter::Cadvisor, running).await
 }
 
 async fn configure_listener(
@@ -706,12 +743,14 @@ async fn remove_process(
     Ok(())
 }
 
+/// Removes what Orbit runs for `placement`. The native exporter goes last, so it still serves when a step before it fails. One can
+/// be left beside Docker exporters, from a switch that failed.
 async fn uninstall(host: &dyn Host, placement: &Exporters) -> HostResult<()> {
-    if placement.mode == ExporterMode::Host {
-        host.metrics_exporter_remove(&placement.node).await?;
-    }
     for exporter in Exporter::ALL.into_iter().rev() {
         remove_process(host, placement, exporter).await?;
+    }
+    if placement.mode != ExporterMode::External {
+        host.metrics_exporter_remove(&placement.node).await?;
     }
     Ok(())
 }
@@ -861,6 +900,8 @@ pub(super) async fn runtime(
     })
 }
 
+/// Whether the container of `exporter` ran when the Hub last heard of it, also when a later change to it failed. Prometheus says
+/// itself whether it still answers.
 pub(super) async fn is_registered(
     host: &dyn Host,
     placement: &Exporters,
@@ -869,8 +910,7 @@ pub(super) async fn is_registered(
     Ok(host
         .process(&placement.node, &exporter.name(placement))
         .await?
-        .as_ref()
-        .is_some_and(Workload::running))
+        .is_some_and(|process| process.runtime_status.as_deref() == Some("running")))
 }
 
 #[cfg(test)]

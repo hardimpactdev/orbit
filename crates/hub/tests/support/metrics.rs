@@ -944,6 +944,7 @@ fn failing_cadvisor() -> Application {
                 action::METRICS_EXPORTER_CONVERGE => Ok(json!({
                     "docker_available": true, "caddy_metrics_configured": false,
                 })),
+                action::METRICS_CADDY_CONFIGURE => Ok(json!({"caddy_metrics_configured": false})),
                 _ => Ok(json!({})),
             }
         });
@@ -1048,6 +1049,271 @@ async fn a_cadvisor_that_never_started_opens_nothing(app: Application) {
     settled(&app, &accepted(&disable), "metrics.exporter_disable").await;
     refresh(&state).await;
     assert_eq!(metrics_exposures(agent), []);
+    server.abort();
+}
+
+/// A Linux node with Docker and Caddy, whose agent fails the `nth` order of a kind (from 1) with a code, for each of `failures`.
+fn exporters_failing(failures: &'static [(&'static str, usize, &'static str)]) -> Application {
+    crate::app::testing_mcp_with(move |state| {
+        state.node_http_address = Some((SERVING_IP, 8080).into());
+        let sent = Mutex::new(std::collections::HashMap::<String, usize>::new());
+        let agent = Agent::new(move |kind, params| {
+            let nth = {
+                let mut sent = sent.lock().unwrap();
+                let nth = sent.entry(kind.to_owned()).or_default();
+                *nth += 1;
+                *nth
+            };
+            if let Some((_, _, code)) = failures.iter().find(|f| (f.0, f.1) == (kind, nth)) {
+                return Err(orbit_proto::ActionError::coded(*code, "synthetic failure"));
+            }
+            match kind {
+                action::PROCESS_CREATE => Ok(json!({"state": "running"})),
+                action::PROCESS_UPDATE => Ok(json!({"outcome": "applied", "state": "running"})),
+                rpc::kind::DOCKER_PROCESS_STATE => Ok(json!("running")),
+                action::METRICS_EXPORTER_CONVERGE => Ok(json!({
+                    "docker_available": true,
+                    "caddy_metrics_configured": !params["caddy_metrics"].is_null(),
+                })),
+                action::METRICS_CADDY_CONFIGURE => Ok(json!({
+                    "caddy_metrics_configured": !params["caddy_metrics"].is_null(),
+                })),
+                _ => Ok(json!({})),
+            }
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// Metrics on `NODE`, and `EXPORTER` with strict access and no exporter yet.
+async fn strict_fleet(app: &Application) -> Grafana {
+    let grafana = Grafana::start(app, false).await;
+    seed_metrics_node(app).await;
+    seed_node(app, EXPORTER, Ipv4Addr::LOCALHOST).await;
+    let stack = tool(app, "metrics-enable", json!({"node": NODE})).await;
+    settled(app, &stack["operation"], "metrics.enable").await;
+    strict_node(&*state(app).await, EXPORTER).await;
+    grafana
+}
+
+/// What `EXPORTER` serves by the Hub's records, now and after a Hub restart: the exporters that Prometheus discovers, and with
+/// them the ones that admit it and the Hub.
+async fn serves(app: &Application, exporters: &[(&str, u16)]) {
+    let state = state(app).await;
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+    for restarted in [false, true] {
+        if restarted {
+            orbit_hub_core::operations::resume(&state, |_, _| None)
+                .await
+                .unwrap();
+        }
+        orbit_hub_core::firewall::exposures::refresh(&state).await;
+        let both = vec![SERVING_IP.to_string(), NODE_IP.to_string()];
+        let mut open = metrics_exposures(state.bus.agent().unwrap());
+        open.retain(|(name, _)| !name.starts_with("caddy-metrics"));
+        let expected = exporters.iter().map(|(service, port)| {
+            let name = format!("{service}-{port}-tcp-wireguard");
+            (name, both.clone())
+        });
+        assert_eq!(open, expected.collect::<Vec<_>>(), "{restarted}");
+
+        let groups = app.get(DISCOVERY).with_ip(NODE_IP).await.json();
+        let groups = groups.as_array().unwrap().iter();
+        let mut targets: Vec<_> = groups
+            .filter(|group| group["labels"]["node"] == EXPORTER)
+            .filter(|group| group["labels"]["job"] != "caddy")
+            .map(|group| group["targets"][0].as_str().unwrap().to_owned())
+            .collect();
+        targets.sort_unstable();
+        let expected = exporters
+            .iter()
+            .map(|(_, port)| format!("127.0.0.1:{port}"));
+        let mut expected: Vec<_> = expected.collect();
+        expected.sort_unstable();
+        assert_eq!(targets, expected, "{restarted}");
+    }
+}
+
+async fn refused_exporter(app: &Application, body: Value) -> db::Operation {
+    let put = app.request(Method::PUT, EXPORTERS).json(body).await;
+    let refused = accepted(&put);
+    let failed = outcome(app, &refused, "metrics.exporter_enable").await;
+    assert_eq!(failed, OperationStatus::Failed);
+    let id = refused["id"].as_str().unwrap().parse().unwrap();
+    db::get_operation(id).await.unwrap().unwrap()
+}
+
+async fn enrolled_exporter(app: &Application, body: Value) {
+    let put = app.request(Method::PUT, EXPORTERS).json(body).await;
+    settled(app, &accepted(&put), "metrics.exporter_enable").await;
+}
+
+fn failing_third_create() -> Application {
+    // The first two are the stack's.
+    exporters_failing(&[(action::PROCESS_CREATE, 3, "process.converge_failed")])
+}
+
+/// A switch to host mode takes over from an exporter that works only once cAdvisor runs as well.
+#[laravel::test(app = failing_third_create)]
+async fn a_failed_switch_to_host_mode_keeps_the_exporter_that_works(app: Application) {
+    use orbit_hub_core::firewall::paths;
+
+    let _grafana = strict_fleet(&app).await;
+    let (external, first) = start_exporter("text/plain").await;
+    let (native, second) = start_exporter("text/plain").await;
+    let (moved, third) = start_exporter("text/plain").await;
+    enrolled_exporter(&app, json!({"mode": "external", "port": external})).await;
+    let earlier = [("node-exporter", external)];
+    serves(&app, &earlier).await;
+
+    let hub = SERVING_IP.to_string();
+    let deny = async || {
+        let rule = db::firewall::NewRule {
+            node: EXPORTER,
+            action: "deny",
+            port: "19102",
+            protocol: "tcp",
+            source: &hub,
+            label: None,
+        };
+        let deny = db::firewall::insert(&rule, Utc::now()).await.unwrap();
+        db::sql("UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1")
+            .unwrap()
+            .bind(deny)
+            .statement()
+            .await
+            .unwrap();
+        deny
+    };
+    let rule = deny().await;
+    let refused = refused_exporter(&app, json!({"port": native})).await;
+    assert_eq!(refused.error_code.as_deref(), Some(paths::NOT_OPEN));
+    serves(&app, &earlier).await;
+    db::firewall::delete(rule).await.unwrap();
+    // The port opens now, and the image does not come.
+    refused_exporter(&app, json!({"port": native})).await;
+    serves(&app, &earlier).await;
+
+    enrolled_exporter(&app, json!({"port": native})).await;
+    let host = [("cadvisor", 19102), ("node-exporter", native)];
+    serves(&app, &host).await;
+    // To another port as well: the order that moves the native exporter comes after what can be refused.
+    let rule = deny().await;
+    let state = state(&app).await;
+    let converged = || {
+        let runs = state.bus.agent().unwrap().runs();
+        let orders = runs.iter();
+        orders
+            .filter(|run| run.kind == action::METRICS_EXPORTER_CONVERGE)
+            .count()
+    };
+    let before = converged();
+    let refused = refused_exporter(&app, json!({"port": moved})).await;
+    assert_eq!(refused.error_code.as_deref(), Some(paths::NOT_OPEN));
+    assert_eq!(converged(), before);
+    db::firewall::delete(rule).await.unwrap();
+    serves(&app, &host).await;
+    for server in [first, second, third] {
+        server.abort();
+    }
+}
+
+fn failing_updates() -> Application {
+    exporters_failing(&[
+        // Docker does not answer before anything changed, as the agent says it.
+        (action::PROCESS_UPDATE, 1, "process.invalid"),
+        // Nobody knows what became of the container.
+        (action::PROCESS_UPDATE, 2, "process.converge_failed"),
+    ])
+}
+
+/// An update of cAdvisor that fails takes nothing from the container that ran before.
+#[laravel::test(app = failing_updates)]
+async fn a_failed_cadvisor_update_keeps_the_running_one(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let (port, server) = start_exporter("text/plain").await;
+    enrolled_exporter(&app, json!({"port": port})).await;
+    let host = [("cadvisor", 19102), ("node-exporter", port)];
+    serves(&app, &host).await;
+
+    let owner = db::processes::Owner::Node(EXPORTER.into());
+    let cadvisor = async || {
+        let processes = db::processes::list_processes(&owner, None, 10).await;
+        let mut processes = processes.unwrap().into_iter();
+        processes
+            .find(|p| p.name.starts_with("metrics-cadvisor-"))
+            .unwrap()
+    };
+    let made = cadvisor().await;
+    let mut older = made.spec.clone();
+    older["startup"]
+        .as_object_mut()
+        .unwrap()
+        .remove("healthcheck_command");
+    db::processes::set_spec(made.id, &older, Utc::now())
+        .await
+        .unwrap();
+    for status in ["active", "failed"] {
+        refused_exporter(&app, json!({"port": port})).await;
+        let kept = cadvisor().await;
+        assert_eq!(
+            (kept.id, kept.status.as_str(), &kept.spec),
+            (made.id, status, &older)
+        );
+        serves(&app, &host).await;
+    }
+    server.abort();
+}
+
+fn failing_removal() -> Application {
+    exporters_failing(&[
+        (
+            action::METRICS_CADDY_CONFIGURE,
+            1,
+            "metrics.listener_unavailable",
+        ),
+        (action::METRICS_EXPORTER_REMOVE, 1, "systemd.stop_failed"),
+    ])
+}
+
+/// The exporter on record serves whichever step of the switch from native to Docker fails, and a repeat finishes the removal.
+#[laravel::test(app = failing_removal)]
+async fn a_failed_switch_to_docker_leaves_an_exporter_that_serves(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let (port, server) = start_exporter("text/plain").await;
+    enrolled_exporter(&app, json!({"port": port})).await;
+    let host = [("cadvisor", 19102), ("node-exporter", port)];
+    serves(&app, &host).await;
+    let state = state(&app).await;
+    let removals = || {
+        let runs = state.bus.agent().unwrap().runs();
+        let orders = runs.iter();
+        orders
+            .filter(|run| run.kind == action::METRICS_EXPORTER_REMOVE)
+            .count()
+    };
+
+    // Caddy keeps its listener: both Docker Processes run, and the native exporter was not told to stop.
+    let docker = || json!({"mode": "docker"});
+    refused_exporter(&app, docker()).await;
+    let running =
+        "SELECT COUNT(*) FROM processes WHERE name LIKE 'metrics-%' AND runtime_status = 'running'
+                   AND node = (SELECT id FROM nodes WHERE name = 'app-dev')";
+    let running = db::sql(running).unwrap().scalar::<i64>().await.unwrap();
+    assert_eq!((running, removals()), (Some(2), 0));
+    serves(&app, &host).await;
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.node_exporter", "running");
+
+    // The native exporter may have stopped by the time its removal fails, so its successors are on record before.
+    refused_exporter(&app, docker()).await;
+    assert_eq!(removals(), 1);
+    let successors = [("cadvisor", 19102), ("node-exporter", 19100)];
+    serves(&app, &successors).await;
+    enrolled_exporter(&app, docker()).await;
+    assert_eq!(removals(), 2);
+    serves(&app, &successors).await;
     server.abort();
 }
 
@@ -2099,6 +2365,7 @@ fn testing_cadvisor_reconcile() -> Application {
                 "docker_available": true,
                 "caddy_metrics_configured": !params["caddy_metrics"].is_null(),
             })),
+            action::METRICS_CADDY_CONFIGURE => Ok(json!({"caddy_metrics_configured": false})),
             _ => Ok(json!({})),
         });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));

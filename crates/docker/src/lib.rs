@@ -41,7 +41,7 @@ pub enum Previous {
     /// No verified outcome for a previous container.
     #[default]
     Unknown,
-    /// Docker refused the candidate before touching the previous container.
+    /// It failed before touching the previous container.
     Unchanged,
     /// The previous container was restored and passed readback.
     Restored,

@@ -184,7 +184,12 @@ pub async fn converge_verified(
     check_current: impl FnOnce(&ContainerMeta) -> Result<(), Failure>,
     verify: fn(&ContainerMeta) -> Result<(), Failure>,
 ) -> Result<(u32, Option<Held>), Failure> {
-    let Some(found) = client.inspect(name).await? else {
+    // A failure up to here, and of the candidate's create below, leaves a previous container as it was.
+    let unchanged = |error| Failure {
+        previous: Previous::Unchanged,
+        ..error
+    };
+    let Some(found) = client.inspect(name).await.map_err(unchanged)? else {
         let id = client.create(name, spec).await?;
         let started = async {
             if state == State::Running {
@@ -199,7 +204,7 @@ pub async fn converge_verified(
         }
         return Ok((1, None));
     };
-    check_current(&found)?;
+    check_current(&found).map_err(unchanged)?;
     if found.image == spec.image && owns(&found, &spec.labels) {
         if state.matches(&found.status) {
             verify(&found)?;
@@ -215,10 +220,7 @@ pub async fn converge_verified(
     let candidate = client
         .create(&format!("{name}.candidate-{suffix}"), spec)
         .await
-        .map_err(|error| Failure {
-            previous: Previous::Unchanged,
-            ..error
-        })?;
+        .map_err(unchanged)?;
     if matches!(found.status.as_str(), "running" | "restarting" | "paused")
         && let Err(error) = client.stop(&found.id).await
     {

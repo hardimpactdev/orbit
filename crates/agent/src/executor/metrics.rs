@@ -72,6 +72,8 @@ pub(super) fn converge(ctx: &Context, params: &Value) -> Result<Value, ActionErr
 pub(super) fn remove(ctx: &Context) -> Result<Value, String> {
     let settings = ctx.roles.effective();
     let _guard = EXPORTER.lock().expect("metrics exporter lock");
+    // First, while the exporter still serves: when Caddy does not take the change, everything stays as it was.
+    set_caddy(&settings, None)?;
     let path = dropin(&settings);
     if Path::new(&path)
         .try_exists()
@@ -89,7 +91,6 @@ pub(super) fn remove(ctx: &Context) -> Result<Value, String> {
         .map_err(|error| error.to_string())?;
         roles::run(&[roles::Step::Remove { path }])?;
     }
-    set_caddy(&settings, None)?;
     Ok(json!({}))
 }
 
