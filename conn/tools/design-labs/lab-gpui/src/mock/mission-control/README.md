@@ -74,6 +74,7 @@ Import everything from `../shared`. It also re-exports the lab's parts: `PanelBa
 `from` is the table's width below which a column is left out: keep two or three without it. Give a
 column of long text `flex: true`, or it pushes the others out of a narrow panel.
 `detail={(r) => …}` adds a quiet second line while a column is left out, so nothing is lost when narrow.
+Below 560px of page width a filter in the bar shows its icon alone.
 `Filter` takes `find="Find a command"` for a long list and `counts={{ failed: 3 }}` for how many each
 option has. Several tables that sort as one take `order` and `onOrder`. A page without search, filters or actions has
 its name in the bar from 720px.

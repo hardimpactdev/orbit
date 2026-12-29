@@ -29,6 +29,15 @@
     display: none;
   }
 }
+/* Narrow, a filter is its icon and chevron, and its name the tooltip, so that the search keeps its place. */
+.mcx > .panel-bar .panel-bar-field {
+  min-width: 120px;
+}
+@container mc-page (max-width: 559.98px) {
+  .mcx > .panel-bar .panel-bar-filter > span:not(.icon) {
+    display: none;
+  }
+}
 /* The page's name starts 12px from the edge, as a breadcrumb does, in a bar as high as any. */
 .mcx .mcx-title-bar .panel-bar-box {
   min-height: var(--bar-control);
@@ -300,7 +309,19 @@
 
 /* Status: grey words; a problem's in its colour. */
 .mcx-table .mcx-status {
+  max-width: 100%;
   vertical-align: top;
+}
+/* The drawn icon starts where the words of the column do. */
+.mcx-table .mcx-status > .state-icon {
+  flex: none;
+  margin-inline-start: -2px;
+}
+.mcx-status > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 /* Without properties the head's space is the tabs' space too. */
 .desktop .mcx .mc-detail-head + .mc-detail-tabs {
