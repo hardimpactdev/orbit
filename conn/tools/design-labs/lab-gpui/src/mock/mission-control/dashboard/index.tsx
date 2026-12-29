@@ -204,27 +204,27 @@ function Overview({ fleet, state, open }: { fleet: Fleet; state: string; open: P
   const attention = waiting || clear ? [] : pick(fleet.attention);
   return (
     <div className="mcx-dashboard" data-quiet={!attention.length || undefined} data-empty={empty || undefined}>
-      <Card title="Nodes" count={workers.length}>
+      <Card lane title="Nodes" count={workers.length}>
         <Pane>
           <Table label="Nodes" columns={workerColumns} rows={workers} rowId={id} detail={workerDetail} onOpen={(row) => open({ view: "nodes", item: row.id })} empty="No nodes." />
         </Pane>
       </Card>
-      <Card title="Clients" count={clients.length}>
+      <Card lane title="Clients" count={clients.length}>
         <Pane>
           <Table label="Clients" columns={clientColumns} rows={clients} rowId={id} onOpen={(row) => open({ view: "nodes", item: row.id })} empty="No clients." />
         </Pane>
       </Card>
-      <Card title="Projects" count={projects.length}>
+      <Card lane title="Projects" count={projects.length}>
         <Pane>
           <Table label="Projects" columns={projectColumns} rows={projects} rowId={id} onOpen={(row) => open({ view: "projects", item: row.id })} empty="No projects." />
         </Pane>
       </Card>
-      <Card title="Instances" count={instances.length}>
+      <Card lane title="Instances" count={instances.length}>
         <Pane>
           <Table label="Instances" columns={instanceColumns} rows={instances} rowId={id} onOpen={(row) => open({ view: "instances", item: row.id })} empty="No instances." />
         </Pane>
       </Card>
-      <Card title="Processes" {...(!waiting && { count: processes.length })}>
+      <Card lane title="Processes" {...(!waiting && { count: processes.length })}>
         <Pane>
           <Table
             label="Processes"
@@ -237,12 +237,12 @@ function Overview({ fleet, state, open }: { fleet: Fleet; state: string; open: P
           />
         </Pane>
       </Card>
-      <Card title="Schedules" count={schedules.length}>
+      <Card lane title="Schedules" count={schedules.length}>
         <Pane>
           <Table label="Schedules" columns={scheduleColumns} rows={schedules} rowId={id} detail={scheduleDetail} onOpen={(row) => open({ view: "schedules", item: row.id })} empty="No schedules." />
         </Pane>
       </Card>
-      <Card title="Needs attention" {...(!waiting && { count: attention.length })}>
+      <Card lane title="Needs attention" {...(!waiting && { count: attention.length })}>
         <Pane>
           <Table
             label="Needs attention"

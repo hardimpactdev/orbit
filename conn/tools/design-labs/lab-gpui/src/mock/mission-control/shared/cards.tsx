@@ -1,12 +1,17 @@
-// Groups of cards, as in the Devices list: 16px corners, 4px from the page's edges, 12px apart.
-import type { ReactNode } from "react";
+// Groups of cards, as in the Devices list: 16px corners, 4px from the page's edges, 12px apart. Or `lane`s, as on
+// the Tasks board.
+import { createContext, useContext, type ReactNode } from "react";
 import "./shared.css";
 
-/** Stacks cards. `columns` puts them side by side from 720px of page width. */
-export const Cards = ({ columns, children }: { columns?: boolean; children: ReactNode }) => (
-  <div className="mcx-cards" data-columns={columns || undefined}>
-    {children}
-  </div>
+const InLanes = createContext(false);
+
+/** Stacks cards. `columns` puts them side by side from 720px of page width, `lanes` makes every one a lane. */
+export const Cards = ({ columns, lanes = false, children }: { columns?: boolean; lanes?: boolean; children: ReactNode }) => (
+  <InLanes value={lanes}>
+    <div className="mcx-cards" data-columns={columns || undefined} data-lanes={lanes || undefined}>
+      {children}
+    </div>
+  </InLanes>
 );
 
 export function Card({
@@ -15,6 +20,7 @@ export function Card({
   count,
   actions,
   wide,
+  lane,
   children,
 }: {
   title?: string;
@@ -25,10 +31,13 @@ export function Card({
   actions?: ReactNode;
   /** Takes both columns. */
   wide?: boolean;
+  /** As a lane on the Tasks board: the title inside, the content in a container against its edges. */
+  lane?: boolean;
   children: ReactNode;
 }) {
+  const inLanes = useContext(InLanes);
   return (
-    <section className="mcx-group" aria-label={label} data-wide={wide || undefined}>
+    <section className="mcx-group" aria-label={label} data-wide={wide || undefined} data-lane={lane || inLanes || undefined}>
       {title && (
         <div className="mcx-group-head">
           <h3>{title}</h3>

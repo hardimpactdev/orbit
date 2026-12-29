@@ -97,7 +97,7 @@
 }
 .mcx .mcx-table :is(th, td) {
   max-width: 320px;
-  padding: 0 var(--mcx-text);
+  padding: 0 8px;
   overflow: hidden;
   border: 0;
   background: none;
@@ -108,6 +108,13 @@
 /* Its text does not count towards the column's width, so it cannot push the others out. */
 .mcx .mcx-table td[data-flex] {
   max-width: 0;
+}
+/* The outer cells' words stand on the container's line. */
+.mcx .mcx-table :is(th, td):first-child {
+  padding-left: var(--mcx-text);
+}
+.mcx .mcx-table :is(th, td):last-child {
+  padding-right: var(--mcx-text);
 }
 .mcx .mcx-table th {
   height: 24px;
@@ -305,6 +312,54 @@
 }
 .mcx-card .mc-properties {
   padding: 4px 6px;
+}
+
+/* `lane`: a lane of the Tasks board. Its title and count stand in it, as a lane's do, and its content in a
+   container with a card's colour, against the lane's left, right and bottom edge. Words start at one x. */
+.mcx .mcx-group[data-lane] {
+  --mcx-text: calc(var(--field-pad) + 2px);
+  gap: 0;
+  overflow: clip;
+  padding-top: 3px;
+  border-radius: var(--control-corner);
+  background: var(--board-lane);
+}
+.mcx .mcx-group[data-lane] > .mcx-group-head {
+  flex: none;
+  height: 28px;
+  min-height: 28px;
+  margin-block-end: 6px;
+  padding: 0 var(--mcx-text) 0 calc(var(--mcx-text) - var(--letter-start));
+  color: var(--muted);
+  font-size: var(--field-text);
+}
+.mcx .mcx-group[data-lane] > .mcx-group-head h3 {
+  color: inherit;
+  font: inherit;
+  line-height: 20px;
+}
+/* The count ends where the cards' words do, or before the heading's buttons. */
+.mcx .mcx-group[data-lane] > .mcx-group-head > small {
+  margin-left: auto;
+  color: inherit;
+  font-size: inherit;
+}
+.mcx .mcx-group[data-lane] > .mcx-group-head > small + .mcx-group-actions {
+  margin-left: 0;
+}
+.mcx .mcx-group[data-lane] > .mcx-card {
+  flex: none;
+  border: 0;
+  border-radius: var(--control-corner);
+  background: var(--board-card);
+}
+/* Its rows end with the container, so that a short table does not read as one that scrolls. */
+.mcx .mcx-group[data-lane] > .mcx-card .mcx-table table {
+  margin-block: 0;
+}
+/* As far apart as the board's lanes, and as far from the page's edges. */
+.mcx-cards[data-lanes] {
+  gap: var(--control-inset);
 }
 
 /* Status: grey words; a problem's in its colour. */

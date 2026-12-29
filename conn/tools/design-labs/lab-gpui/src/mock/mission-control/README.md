@@ -110,6 +110,10 @@ as it is.
 </Cards>
 ```
 
+**Lanes.** `<Card lane …>`, or `<Cards lanes>` for all of them: a block like a lane of the Tasks board,
+with its title and count inside and its content in a container of a card's colour against its left, right
+and bottom edge. Lanes stand 4px apart, and side by side they are equally high. The Dashboard has them.
+
 **States.** `<Status state="attention">Offline</Status>` (a `StateIcon` state, or none for plain
 words). `<Loading />`, `<Failed title="Routes not loaded" message="…" retry={load} />`,
 `<EmptyState icon="route" title="No routes">…</EmptyState>` for a page with nothing, `Nothing` for an
