@@ -717,7 +717,7 @@ pub async fn check_linux_task_placement(
         return match db::get_node(&copy.node).await? {
             Some(node) if copy.status == status::FAILED => {
                 let nested = db::nested_fleets::instance(copy.id).await?.is_some();
-                enforce_pinned_linux_task_capacity(state, &node, nested).await
+                enforce_pinned_linux_task_capacity(state, p.id, &node, nested).await
             }
             // Admitted already, or for the attempt itself to refuse.
             _ => Ok(()),
@@ -767,6 +767,8 @@ async fn select_linux_task_placement(
 struct TaskNodes {
     seed: Instance,
     nested: bool,
+    /// The `task_slots` a copy takes.
+    needed: usize,
     seed_node: Option<db::Node>,
     replica_nodes: Vec<db::Node>,
 }
@@ -791,6 +793,7 @@ impl TaskNodes {
         }
         Ok(Self {
             nested: db::nested_fleets::instance(seed.id).await?.is_some(),
+            needed: db::nested_fleets::slot_weight(p.id).await?,
             seed_node: db::get_node(&seed.node).await?,
             seed,
             replica_nodes,
@@ -811,7 +814,9 @@ impl TaskNodes {
     }
 
     /// The nodes that take task copies, and their slots, without `excluded`: the managed Linux `app-dev` nodes with
-    /// `task_instances = true` and `task_slots >= 1`, or, while no node's settings say so, the default's node alone.
+    /// `task_instances = true` and `task_slots >= 1`, or, while no node's settings say so, the default's node alone. A
+    /// start that leaves a failed node waits for free slots, never for a higher ceiling, so with `excluded` a node whose
+    /// `task_slots` are fewer than one copy takes is no candidate.
     fn candidates(&self, excluded: Option<&str>) -> Vec<(&db::Node, u16)> {
         let explicit = self.explicit();
         let replicas = self.replica_nodes.iter().filter(|_| explicit);
@@ -822,7 +827,9 @@ impl TaskNodes {
             .filter(|n| !explicit || n.settings.task_instances == Some(true))
             .filter_map(|n| {
                 let slots = n.settings.task_slots.or((!explicit).then_some(u16::MAX));
-                Some((n, slots.filter(|&s| s >= 1)?))
+                let fits =
+                    |s: &u16| *s >= 1 && (excluded.is_none() || usize::from(*s) >= self.needed);
+                Some((n, slots.filter(fits)?))
             })
             .collect()
     }
@@ -916,19 +923,7 @@ async fn linux_task_node(
             nested_ready(state, &node)?;
         }
         refuse_held_up_task_node(state, &node).await?;
-        if let Some(cap) = node.settings.task_slots {
-            let occupied = crate::extensions::taken_linux_task_slots(&node.name).await?;
-            if occupied >= usize::from(cap) {
-                return Err(ApiError::new(
-                    axum::http::StatusCode::TOO_MANY_REQUESTS,
-                    orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
-                    format!(
-                        "Node {} is at its Linux task slot ceiling ({occupied}/{cap}); the start will wait for free capacity.",
-                        node.name
-                    ),
-                ));
-            }
-        }
+        refuse_full_task_node(&node, nodes.needed).await?;
         node
     } else {
         // Explicit opt-in mode, or a start that left a node: only the candidates are eligible.
@@ -972,14 +967,14 @@ async fn linux_task_node(
             {
                 continue;
             }
-            let occupied = crate::extensions::taken_linux_task_slots(&node.name).await?;
-            if occupied >= usize::from(cap) {
+            let slots = task_slots(&node.name, nodes.needed).await?;
+            if !slots.fit(cap) {
                 continue;
             }
             ready.push(ReadyTaskCandidate {
                 is_default: node.name == nodes.seed.node,
                 node: node.clone(),
-                occupied,
+                occupied: slots.used,
                 cap,
             });
         }
@@ -988,8 +983,8 @@ async fn linux_task_node(
                 axum::http::StatusCode::TOO_MANY_REQUESTS,
                 orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
                 format!(
-                    "Every eligible Linux task node for project {} is currently full, offline, or waiting on a ready replica.",
-                    p.slug
+                    "Every eligible Linux task node for project {} currently has fewer than {} free task slots, is offline, or waits on a ready replica.",
+                    p.slug, nodes.needed
                 ),
             ));
         }
@@ -1008,6 +1003,34 @@ async fn linux_task_node(
     };
 
     Ok((selected, nodes.seed, nodes.nested))
+}
+
+/// What a copy that needs `needed` of Linux node `node`'s `task_slots` finds there.
+async fn task_slots(node: &str, needed: usize) -> ApiResult<orbit_extension::TaskSlots> {
+    Ok(orbit_extension::TaskSlots {
+        used: crate::extensions::taken_linux_task_slots(node, None).await?,
+        needed,
+    })
+}
+
+/// Refuses `needed` more of `node`'s `task_slots` when they are not free (`429 instance.task_capacity_reached`). A node
+/// without the setting has no ceiling.
+pub(crate) async fn refuse_full_task_node(node: &db::Node, needed: usize) -> ApiResult<()> {
+    let Some(cap) = node.settings.task_slots else {
+        return Ok(());
+    };
+    let slots = task_slots(&node.name, needed).await?;
+    if slots.fit(cap) {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
+        format!(
+            "Linux task node {} has {} of its {cap} task slots taken and {needed} more are needed.",
+            node.name, slots.used
+        ),
+    ))
 }
 
 /// Makes a Linux task start wait while `node` takes no new work: an app-dev relocation empties it, or it could not
@@ -1035,11 +1058,11 @@ async fn refuse_held_up_task_node(state: &AppState, node: &db::Node) -> ApiResul
     Ok(())
 }
 
-/// Enforces live readiness and `task_slots` capacity (awake task Instances) on the pinned node before retrying a
-/// `failed` restricted Linux copy (`status::FAILED -> status::CREATING`). A copy already in
+/// Enforces live readiness and `task_slots` capacity on the pinned node before retrying a `failed` restricted Linux copy (`status::FAILED -> status::CREATING`). A copy already in
 /// `creating` or `active` already holds its slot and replays without calling this.
 async fn enforce_pinned_linux_task_capacity(
     state: &AppState,
+    project: i64,
     node: &db::Node,
     nested: bool,
 ) -> ApiResult<()> {
@@ -1064,20 +1087,7 @@ async fn enforce_pinned_linux_task_capacity(
         ));
     }
     refuse_held_up_task_node(state, node).await?;
-    if let Some(cap) = node.settings.task_slots {
-        let occupied = crate::extensions::taken_linux_task_slots(&node.name).await?;
-        if occupied >= usize::from(cap) {
-            return Err(ApiError::new(
-                axum::http::StatusCode::TOO_MANY_REQUESTS,
-                orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
-                format!(
-                    "Pinned Linux task node {} is at its Linux task slot ceiling ({occupied}/{cap}); the start will wait for free capacity.",
-                    node.name
-                ),
-            ));
-        }
-    }
-    Ok(())
+    refuse_full_task_node(node, db::nested_fleets::slot_weight(project).await?).await
 }
 
 /// Admits a macOS runner: its template name is valid, no Linux-only create field comes with it, its Project names the
@@ -1780,7 +1790,7 @@ async fn create_instance(
                     }
                     let source = retry_source(state, &existing, &node.name).await?;
                     if linux_restricted {
-                        enforce_pinned_linux_task_capacity(state, &node, nested).await?;
+                        enforce_pinned_linux_task_capacity(state, p.id, &node, nested).await?;
                     } else if nested {
                         nested_ready(state, &node)?;
                     }

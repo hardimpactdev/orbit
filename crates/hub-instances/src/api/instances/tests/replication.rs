@@ -1556,11 +1556,11 @@ async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replic
         assert_eq!(st, StatusCode::ACCEPTED, "{body}");
         assert_eq!(done(&s, &body["data"]).await["status"], "succeeded");
     }
-    assert_eq!(idb::awake_task_copy_count("dev").await.unwrap(), 0);
+    assert_eq!(idb::awake_linux_task_slots("dev").await.unwrap(), 0);
     for name in ["held-a", "held-b"] {
         task_holder(project, default_id, "dev", name).await;
     }
-    assert_eq!(idb::awake_task_copy_count("dev").await.unwrap(), 2);
+    assert_eq!(idb::awake_linux_task_slots("dev").await.unwrap(), 2);
     let (task1_id, task1_op) = super::super::clone_restricted(&s, restricted(project, "task-r1"))
         .await
         .unwrap();
@@ -1609,12 +1609,12 @@ async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replic
         assert_eq!(st, StatusCode::ACCEPTED, "{body}");
         assert_eq!(done(&s, &body["data"]).await["status"], "succeeded");
     }
-    assert_eq!(idb::awake_task_copy_count("dev").await.unwrap(), 2);
+    assert_eq!(idb::awake_linux_task_slots("dev").await.unwrap(), 2);
     let mut extra_ids = Vec::new();
     for name in ["held-c", "held-d"] {
         extra_ids.push(task_holder(project, default_id, "dev", name).await);
     }
-    assert_eq!(idb::awake_task_copy_count("dev").await.unwrap(), 4);
+    assert_eq!(idb::awake_linux_task_slots("dev").await.unwrap(), 4);
     let err = super::super::clone_restricted(&s, restricted(project, "task-over"))
         .await
         .unwrap_err();
@@ -1623,7 +1623,7 @@ async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replic
     idb::set_power(extra_ids[0], idb::power::ASLEEP, Utc::now())
         .await
         .unwrap();
-    assert_eq!(idb::awake_task_copy_count("dev").await.unwrap(), 3);
+    assert_eq!(idb::awake_linux_task_slots("dev").await.unwrap(), 3);
     let err = super::super::clone_restricted(&s, restricted(project, "task-at-cap"))
         .await
         .unwrap_err();
@@ -1632,7 +1632,7 @@ async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replic
     idb::set_power(extra_ids[1], idb::power::ASLEEP, Utc::now())
         .await
         .unwrap();
-    assert_eq!(idb::awake_task_copy_count("dev").await.unwrap(), 2);
+    assert_eq!(idb::awake_linux_task_slots("dev").await.unwrap(), 2);
     let (admitted_id, admitted_op) =
         super::super::clone_restricted(&s, restricted(project, "task-under-cap"))
             .await

@@ -14,7 +14,7 @@ use orbit_extension::{
     Host, HostLock, HostResult, InstanceFacts, LinuxTaskNode, NodeFacts, OperationFacts,
     OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal,
     RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, TaskPageAsk, TaskPageFacts,
-    TaskTurnStatus, Transactions, live::PendingEvent, task_groups::TaskEnd,
+    TaskSlots, TaskTurnStatus, Transactions, live::PendingEvent, task_groups::TaskEnd,
 };
 use orbit_proto::instance::AgentHomeFile;
 use orbit_proto::instance_check::{Check, Checked, Commit};
@@ -329,18 +329,20 @@ fn classify_metrics_reply(
     }
 }
 
-/// Counts reserved Linux task slots on `node` (awake task copies + incoming task transfers) plus
-/// sleeping Linux restricted task copies that currently have an open (`queued`/`running`)
-/// `instance.wake` Operation, so wakes in flight and incoming transfers are never oversubscribed
-/// by concurrent wakes or `queue::drain_linux`.
-async fn occupied_linux_task_slots(node: &str) -> HostResult<usize> {
-    let awake = instances::reserved_linux_task_slots(node)
+/// The slots of its node that the wake of Linux task Instance `instance` needs, beside those taken without it.
+async fn wake_task_slots(instance: i64) -> HostResult<TaskSlots> {
+    let copy = instances::get(instance)
         .await
-        .map_err(db_error)?;
-    let waking = instances::waking_linux_task_slots(node, &[])
-        .await
-        .map_err(db_error)?;
-    Ok(awake.saturating_add(waking))
+        .map_err(db_error)?
+        .ok_or_else(|| Refusal::new(404, "not_found", "The task Instance does not exist."))?;
+    Ok(TaskSlots {
+        used: crate::extensions::taken_linux_task_slots(&copy.node, Some(instance))
+            .await
+            .map_err(db_error)?,
+        needed: db::nested_fleets::slot_weight(copy.project_id)
+            .await
+            .map_err(db_error)?,
+    })
 }
 
 pub fn outside_transaction() -> HostResult<()> {
@@ -1279,8 +1281,8 @@ impl<S: Resources> Host for HubHost<S> {
         })
     }
 
-    fn awake_task_copy_count<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<usize>> {
-        Box::pin(async move { occupied_linux_task_slots(node).await })
+    fn wake_task_slots(&self, instance: i64) -> BoxFuture<'_, HostResult<TaskSlots>> {
+        Box::pin(async move { wake_task_slots(instance).await })
     }
 
     fn mac_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<NodeFacts>>> {
@@ -2118,7 +2120,7 @@ mod tests {
     }
 
     #[laravel::test(app = crate::testing::testing)]
-    async fn occupied_linux_task_slots_counts_sleeping_copy_with_open_wake_operation(
+    async fn taken_linux_task_slots_count_a_sleeping_copy_with_open_wake_operation(
         _app: laravel::Application,
     ) {
         let now = chrono::Utc::now();
@@ -2146,13 +2148,23 @@ mod tests {
             .await
             .unwrap();
         instances::restrict_guest(copy.id).await.unwrap();
-        assert_eq!(occupied_linux_task_slots("beast").await.unwrap(), 1);
+        assert_eq!(
+            crate::extensions::taken_linux_task_slots("beast", None)
+                .await
+                .unwrap(),
+            1
+        );
 
         // Parked (asleep) with no open wake -> 0 occupied slots.
         instances::set_power(copy.id, instances::power::ASLEEP, now)
             .await
             .unwrap();
-        assert_eq!(occupied_linux_task_slots("beast").await.unwrap(), 0);
+        assert_eq!(
+            crate::extensions::taken_linux_task_slots("beast", None)
+                .await
+                .unwrap(),
+            0
+        );
 
         // Sleeping copy with a queued/running `instance.wake` operation -> 1 occupied slot.
         let mut wake_op = db::Operation {
@@ -2168,7 +2180,12 @@ mod tests {
             finished_at: None,
         };
         db::insert_operation(&wake_op).await.unwrap();
-        assert_eq!(occupied_linux_task_slots("beast").await.unwrap(), 1);
+        assert_eq!(
+            crate::extensions::taken_linux_task_slots("beast", None)
+                .await
+                .unwrap(),
+            1
+        );
 
         // Once the wake fails while still asleep -> back to 0 occupied slots.
         wake_op.status = db::Status::Failed;
@@ -2176,6 +2193,11 @@ mod tests {
         wake_op.error_code = Some("node.offline".into());
         wake_op.finished_at = Some(now);
         db::finish_operation(&wake_op).await.unwrap();
-        assert_eq!(occupied_linux_task_slots("beast").await.unwrap(), 0);
+        assert_eq!(
+            crate::extensions::taken_linux_task_slots("beast", None)
+                .await
+                .unwrap(),
+            0
+        );
     }
 }

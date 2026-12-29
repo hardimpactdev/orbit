@@ -1397,7 +1397,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         _ => None,
     };
     // A pre-cutover failure/cancellation of a restricted Linux task transfer frees the slot that
-    // `incoming_task_transfer_count` reserved on the destination node; wake queued Linux tasks once
+    // `incoming_linux_task_slots` reserved on the destination node; wake queued Linux tasks once
     // this transaction commits and holds have been released.
     let released_incoming_task_slot = if op.kind == crate::operations::kinds::INSTANCE_TRANSFER
         && op.status != Status::Succeeded
