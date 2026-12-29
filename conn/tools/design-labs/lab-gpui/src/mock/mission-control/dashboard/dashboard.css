@@ -13,7 +13,45 @@
 }
 /* The grid's lines reach the bar's and the page's edges. */
 .mcx .mcx-body:has(> .mcx-dashboard) {
+  gap: 0;
   padding-block: 0;
+}
+/* The statistics: equal cells with a line between two and one under the last row, the grid showing through its
+   gaps. Eight in a row where no name is cut, else four, else two, so that no row is short. Words start as far from
+   a cell's left line as the sections' do, and stand as far under the line over them as over the one under them. */
+.mcx .mcx-dashboard-statistics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  border-bottom: 1px solid var(--list-line);
+  background: var(--list-line);
+  list-style: none;
+}
+.mcx-dashboard-statistics > li {
+  display: grid;
+  min-width: 0;
+  margin: 0;
+  background: var(--side);
+}
+.mcx-dashboard-statistics .statistic-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 8px 10px calc(var(--control-inset) + var(--dashboard-words));
+  color: inherit;
+  text-decoration: none;
+}
+@container mc-page (min-width: 560px) {
+  .mcx .mcx-dashboard-statistics {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@container mc-page (min-width: 1040px) {
+  .mcx .mcx-dashboard-statistics {
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+  }
 }
 /* Sections with a line between two, which is the grid showing through its gaps. From 720px of page width they
    share the height under the nodes, each scrolling its own rows, but none shows fewer than five: then the page

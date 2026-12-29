@@ -17,8 +17,12 @@ import {
   type Column,
   type PageProps,
 } from "../shared";
+import { OPEN_TASKS } from "../../MissionControlNav";
+import { StatisticText } from "../../Statistic";
+import { ROUTES } from "../routes/fixture";
 import {
   HUB,
+  startedToday,
   useFleet,
   type AttentionRow,
   type Fleet,
@@ -242,6 +246,49 @@ export default function DashboardPage({ section, open }: PageProps) {
 
 const id = (row: { readonly id: string }) => row.id;
 
+interface Statistic {
+  readonly view: string;
+  readonly label: string;
+  readonly note?: string;
+  /** What is read out before the number. */
+  readonly name?: string;
+  /** Absent while it is not known. */
+  readonly value: number | undefined;
+}
+
+/** The page's address with a section of Mission Control open. */
+function pageHref(view: string) {
+  const url = new URL(location.href);
+  for (const key of ["item", "section", "sub", "file"]) url.searchParams.delete(key);
+  url.searchParams.set("view", view);
+  return url.href;
+}
+
+/** How many there are of each kind of record, each a link to its page. */
+function Statistics({ statistics, open }: { statistics: readonly Statistic[]; open: PageProps["open"] }) {
+  return (
+    <ul className="mcx-dashboard-statistics" aria-label="Fleet statistics">
+      {statistics.map(({ view, label, note, name = label, value }) => (
+        <li key={view}>
+          <a
+            className="statistic-cell"
+            href={pageHref(view)}
+            aria-label={`${name}, ${value ?? "not known"}`}
+            onClick={(event) => {
+              // A modified click opens the page elsewhere, as any link does.
+              if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              open({ view });
+            }}
+          >
+            <StatisticText label={label} {...(note && { note })} value={value ?? "–"} />
+          </a>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function Overview({ fleet, state, open }: { fleet: Fleet; state: string; open: PageProps["open"] }) {
   const empty = state === "empty";
   const clear = state === "all clear";
@@ -257,48 +304,61 @@ function Overview({ fleet, state, open }: { fleet: Fleet; state: string; open: P
   const processes = waiting ? [] : well(fleet.processes, "Active");
   const schedules = pick(fleet.schedules).map((row) => (clear && row.lastRun.state ? { ...row, lastRun: { words: "Succeeded" } } : row));
   const attention = waiting || clear ? [] : pick(fleet.attention);
+  const statistics: readonly Statistic[] = [
+    { view: "nodes", label: "Nodes", value: workers.length },
+    { view: "projects", label: "Projects", value: projects.length },
+    { view: "instances", label: "Instances", value: instances.length },
+    { view: "routes", label: "Routes", value: empty ? 0 : ROUTES.length },
+    { view: "processes", label: "Processes", value: waiting ? undefined : processes.length },
+    { view: "schedules", label: "Schedules", value: schedules.length },
+    { view: "tasks", label: "Tasks", name: "Open tasks", value: empty ? 0 : OPEN_TASKS },
+    { view: "operations", label: "Operations", note: "24h", name: "Operations in the past 24 hours", value: empty ? 0 : startedToday() },
+  ];
   return (
-    <div className="mcx-dashboard" data-quiet={!attention.length || undefined} data-empty={empty || undefined}>
-      <Section title="Nodes" count={workers.length}>
-        <Table roomy label="Nodes" columns={workerColumns} rows={workers} rowId={id} detail={workerDetail} onOpen={(row) => open({ view: "nodes", item: row.id })} empty="No nodes." />
-      </Section>
-      <Section title="Clients" count={clients.length}>
-        <Table roomy label="Clients" columns={clientColumns} rows={clients} rowId={id} detail={clientDetail} onOpen={(row) => open({ view: "nodes", item: row.id })} empty="No clients." />
-      </Section>
-      <Section title="Projects" count={projects.length}>
-        <Table roomy label="Projects" columns={projectColumns} rows={projects} rowId={id} onOpen={(row) => open({ view: "projects", item: row.id })} empty="No projects." />
-      </Section>
-      <Section title="Instances" count={instances.length}>
-        <Table roomy label="Instances" columns={instanceColumns} rows={instances} rowId={id} onOpen={(row) => open({ view: "instances", item: row.id })} empty="No instances." />
-      </Section>
-      <Section title="Processes" {...(!waiting && { count: processes.length })}>
-        <Table
-          roomy
-          label="Processes"
-          columns={processColumns}
-          rows={processes}
-          rowId={id}
-          detail={processDetail}
-          onOpen={(row) => open({ view: "processes", item: row.id })}
-          empty={waiting ? "Checking processes…" : "No processes."}
-        />
-      </Section>
-      <Section title="Schedules" count={schedules.length}>
-        <Table roomy label="Schedules" columns={scheduleColumns} rows={schedules} rowId={id} detail={scheduleDetail} onOpen={(row) => open({ view: "schedules", item: row.id })} empty="No schedules." />
-      </Section>
-      <Section title="Needs attention" {...(!waiting && { count: attention.length })}>
-        <Table
-          roomy
-          label="Needs attention"
-          columns={attentionColumns}
-          rows={attention}
-          rowId={id}
-          detail={attentionDetail}
-          onOpen={(row) => open(row.to)}
-          empty={waiting ? "Checking processes…" : "Nothing needs attention."}
-        />
-      </Section>
-    </div>
+    <>
+      <Statistics statistics={statistics} open={open} />
+      <div className="mcx-dashboard" data-quiet={!attention.length || undefined} data-empty={empty || undefined}>
+        <Section title="Nodes" count={workers.length}>
+          <Table roomy label="Nodes" columns={workerColumns} rows={workers} rowId={id} detail={workerDetail} onOpen={(row) => open({ view: "nodes", item: row.id })} empty="No nodes." />
+        </Section>
+        <Section title="Clients" count={clients.length}>
+          <Table roomy label="Clients" columns={clientColumns} rows={clients} rowId={id} detail={clientDetail} onOpen={(row) => open({ view: "nodes", item: row.id })} empty="No clients." />
+        </Section>
+        <Section title="Projects" count={projects.length}>
+          <Table roomy label="Projects" columns={projectColumns} rows={projects} rowId={id} onOpen={(row) => open({ view: "projects", item: row.id })} empty="No projects." />
+        </Section>
+        <Section title="Instances" count={instances.length}>
+          <Table roomy label="Instances" columns={instanceColumns} rows={instances} rowId={id} onOpen={(row) => open({ view: "instances", item: row.id })} empty="No instances." />
+        </Section>
+        <Section title="Processes" {...(!waiting && { count: processes.length })}>
+          <Table
+            roomy
+            label="Processes"
+            columns={processColumns}
+            rows={processes}
+            rowId={id}
+            detail={processDetail}
+            onOpen={(row) => open({ view: "processes", item: row.id })}
+            empty={waiting ? "Checking processes…" : "No processes."}
+          />
+        </Section>
+        <Section title="Schedules" count={schedules.length}>
+          <Table roomy label="Schedules" columns={scheduleColumns} rows={schedules} rowId={id} detail={scheduleDetail} onOpen={(row) => open({ view: "schedules", item: row.id })} empty="No schedules." />
+        </Section>
+        <Section title="Needs attention" {...(!waiting && { count: attention.length })}>
+          <Table
+            roomy
+            label="Needs attention"
+            columns={attentionColumns}
+            rows={attention}
+            rowId={id}
+            detail={attentionDetail}
+            onOpen={(row) => open(row.to)}
+            empty={waiting ? "Checking processes…" : "Nothing needs attention."}
+          />
+        </Section>
+      </div>
+    </>
   );
 }
 

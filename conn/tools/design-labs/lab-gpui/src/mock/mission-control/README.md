@@ -109,6 +109,10 @@ as it is.
 </Cards>
 ```
 
+**Statistics.** `StatisticText` in `../Statistic.tsx` is a number under its name, shared with the Tasks
+page's insights; a `statistic-cell` takes their hover and focus. The Dashboard has eight at its top, each a link
+to its page, with "–" for a count that is not known. Eight stand in a row, then four, then two.
+
 **Sections.** The Dashboard's own `Section`: a line between two, each a title and count on the page and one
 container of a lane's colour with a `roomy` table. A section shows at least five whole rows; when the window
 is too low for that, the page scrolls. Rows that don't fit run to the line under the section and scroll under
