@@ -16,18 +16,18 @@ interface Section {
   readonly label: string;
   readonly icon: string;
   readonly count?: number;
-  /** A dot before the total: something in the section needs a look. */
+  /** A dot, before the total where there is one: the worst state on the section's page, by `health.ts`. */
   readonly problem?: "warning" | "error";
 }
 const groups: readonly { readonly heading?: string; readonly sections: readonly Section[] }[] = [
-  { sections: [{ id: "dashboard", label: "Dashboard", icon: "apps" }] },
+  { sections: [{ id: "dashboard", label: "Dashboard", icon: "apps", problem: "error" }] },
   {
     heading: "Infrastructure",
     sections: [
-      { id: "nodes", label: "Nodes", icon: "server", count: 4, problem: "warning" },
+      { id: "nodes", label: "Nodes", icon: "server", count: 4, problem: "error" },
       { id: "routes", label: "Routes", icon: "route", count: 24, problem: "error" },
-      { id: "firewall", label: "Firewall", icon: "shield" },
-      { id: "runners", label: "Runners", icon: "workflow" },
+      { id: "firewall", label: "Firewall", icon: "shield", problem: "error" },
+      { id: "runners", label: "Runners", icon: "workflow", problem: "error" },
     ],
   },
   {
@@ -50,7 +50,7 @@ const groups: readonly { readonly heading?: string; readonly sections: readonly 
       { id: "instances", label: "Instances", icon: "package", count: INSTANCES.length, problem: "error" },
       { id: "processes", label: "Processes", icon: "cpu", count: 30, problem: "error" },
       { id: "schedules", label: "Schedules", icon: "scheduled", count: 15, problem: "error" },
-      { id: "databases", label: "Databases", icon: "database", count: 6 },
+      { id: "databases", label: "Databases", icon: "database", count: 6, problem: "error" },
     ],
   },
   {
@@ -61,7 +61,7 @@ const groups: readonly { readonly heading?: string; readonly sections: readonly 
     ],
   },
   // Shown while the extension is on.
-  { heading: "Extensions", sections: [{ id: "ai-router", label: "AI router", icon: "ai" }] },
+  { heading: "Extensions", sections: [{ id: "ai-router", label: "AI router", icon: "ai", problem: "error" }] },
 ];
 const sections = groups.flatMap((group) => group.sections);
 
@@ -77,7 +77,7 @@ function Row({ section, current, onOpen }: { section: Section; current: string; 
     >
       <Icon name={section.icon} />
       <span className="mc-nav-label">{section.label}</span>
-      {section.count !== undefined && (
+      {(section.count !== undefined || section.problem) && (
         <span className="mc-nav-count">
           {section.problem && (
             <i data-tone={section.problem} role="img" aria-label="Needs attention" data-tip="Needs attention" />

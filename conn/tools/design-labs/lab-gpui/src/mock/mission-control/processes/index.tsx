@@ -27,7 +27,7 @@ import {
   type PageProps,
 } from "../shared";
 import { More } from "../../MissionControlProperties";
-import { awayReason, healthOf, isProblem, isRunning, LAST_WORDS, logOf, PROCESSES, type Process } from "./fixture";
+import { awayReason, isProblem, isRunning, LAST_WORDS, logOf, processState, PROCESSES, type Process } from "./fixture";
 import {
   before,
   clock,
@@ -47,18 +47,12 @@ import {
   useOutcome,
 } from "./workload";
 
-/** Hub's words for the state of a process. */
-const statusOf = (process: Process) => {
-  const word = process.status ?? "not observed";
-  return word[0]!.toUpperCase() + word.slice(1);
-};
+const statusOf = (process: Process) => processState(process).words;
 const ProcessStatus = ({ process }: { process: Process }) => {
-  const health = healthOf(process);
+  const { words, state } = processState(process);
   return (
     <span className="mcx-processes-status" data-tip={isProblem(process) ? `Desired state: ${process.desired}` : undefined}>
-      <Status {...(health === "failed" ? { state: "failed" } : isProblem(process) ? { state: "attention" } : {})}>
-        {statusOf(process)}
-      </Status>
+      <Status state={state}>{words}</Status>
     </span>
   );
 };
@@ -76,9 +70,9 @@ const COLUMNS: readonly Column<Process>[] = [
     sort: (process) => ownerName(process.owner),
   },
   { key: "runtime", label: "Runtime", width: "14%", from: 600, muted: true, cell: (process) => process.runtime, sort: (process) => process.runtime },
-  { key: "status", label: "Status", width: "136px", cell: (process) => <ProcessStatus process={process} />, sort: statusOf },
+  { key: "status", label: "Status", width: "184px", cell: (process) => <ProcessStatus process={process} />, sort: statusOf },
   { key: "cpu", label: "CPU", width: "72px", align: "end", from: 600, cell: cpuOf, sort: (process) => process.cpu ?? -1 },
-  { key: "memory", label: "MEM", width: "72px", align: "end", from: 600, cell: memoryOf, sort: (process) => process.memory ?? -1 },
+  { key: "memory", label: "Mem", width: "72px", align: "end", from: 600, cell: memoryOf, sort: (process) => process.memory ?? -1 },
 ];
 
 /** What a link to the page can ask for: `section` of the list. */
@@ -204,7 +198,6 @@ function ProcessPage({
           <PropertyList>
             <Property icon="circle-dot" label="Runtime status">
               <ProcessStatus process={process} />
-              {isProblem(process) && <More>desired {process.desired}</More>}
             </Property>
             <Property icon="package" label="Owner">
               <OwnerLink owner={process.owner} open={open} />
@@ -344,7 +337,7 @@ export default function ProcessesPage({ item, section, open }: PageProps) {
       {state === "loading" ? (
         <Loading label="Connecting to the Orbit Hub…" />
       ) : state === "error" && failed ? (
-        <Failed title="Processes not loaded" message="The Orbit Hub did not answer." retry={() => setFailed(false)} />
+        <Failed title="Processes not loaded" message="The Hub did not answer in time." retry={() => setFailed(false)} />
       ) : state === "empty" ? (
         <EmptyState icon="cpu" title="No processes">
           Nothing runs on the nodes of this fleet.

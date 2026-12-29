@@ -1,4 +1,5 @@
 // The processes of the shared fleet: what runs on a node, for an instance or for the node itself. Invented.
+import { healthState } from "../shared/health";
 import { INSTANCES, nodeById } from "../shared/fleet";
 import { ownerName, ownerNode, type Owner } from "./workload";
 
@@ -118,6 +119,18 @@ export function healthOf(process: Process): Health {
   return isRunning(process) ? "unexpected" : "healthy";
 }
 export const isProblem = (process: Process) => ["failed", "stopped", "unexpected"].includes(healthOf(process));
+/** Its state in words and colour. What runs against its wish says what was wished. */
+export function processState(process: Process) {
+  const word = process.status ?? "not observed";
+  const words = word[0]!.toUpperCase() + word.slice(1);
+  const health = healthOf(process);
+  if (health === "stopped") return { words: `${words}, wanted running`, state: healthState("broken") };
+  if (health === "unexpected") return { words: `${words}, wanted stopped`, state: healthState("look") };
+  if (health === "failed") return { words, state: healthState("broken") };
+  // Where its instance sleeps, on purpose, there is nothing to observe
+  if (health === "not observed" && !ASLEEP.has(process.owner.id)) return { words, state: healthState("look") };
+  return { words, state: undefined };
+}
 /** Why nothing can be done with a process now, if so. */
 export function awayReason({ owner }: Process) {
   if (!ownerNode(owner).online) return `${ownerNode(owner).name} is offline.`;

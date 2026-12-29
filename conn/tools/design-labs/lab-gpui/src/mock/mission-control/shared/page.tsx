@@ -18,6 +18,7 @@ export function Page({
   searchLabel = `Search ${label.toLowerCase()}`,
   filters,
   actions,
+  line = true,
   children,
 }: {
   /** The page's name: a heading that is read, not drawn. */
@@ -30,6 +31,8 @@ export function Page({
   filters?: ReactNode;
   /** `PanelBarButton`s; they share one container. */
   actions?: ReactNode;
+  /** A line under the bar. Without it a `roomy` table's headings stand in one surface with the bar. */
+  line?: boolean;
   children: ReactNode;
 }) {
   return (
@@ -37,7 +40,7 @@ export function Page({
       <h2 className="mcx-sr">{label}</h2>
       {!(onSearch || filters || actions) ? (
         // Nothing to press: the page's name, so that it starts where every page does. Narrow, the shell's bar says it.
-        <PanelBar line label={`${label} toolbar`} className="mcx-title-bar">
+        <PanelBar line={line} label={`${label} toolbar`} className="mcx-title-bar">
           <PanelBarText aria-hidden="true">{label}</PanelBarText>
           <PanelBarSpacer />
           <span className="mcx-bar-connection">
@@ -45,7 +48,7 @@ export function Page({
           </span>
         </PanelBar>
       ) : (
-        <PanelBar line label={`${label} toolbar`}>
+        <PanelBar line={line} label={`${label} toolbar`}>
           {onSearch ? (
             <PanelBarSearch label={searchLabel} value={search} onChange={onSearch} clearable />
           ) : (

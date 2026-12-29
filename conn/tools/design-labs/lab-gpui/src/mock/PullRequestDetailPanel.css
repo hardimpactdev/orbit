@@ -208,7 +208,7 @@
 .pr-detail-files {
   flex: 0 0 min(36%, 224px);
   min-width: 0;
-  padding: var(--side-list-space) var(--control-inset) var(--control-inset);
+  padding: var(--control-inset);
   border-right: 1px solid var(--list-line);
 }
 .pr-detail-files button {
@@ -248,9 +248,9 @@
   top: 0;
   align-items: center;
   gap: 8px;
-  min-height: 32px;
+  min-height: var(--file-head);
   box-sizing: border-box;
-  padding: 0 12px;
+  padding: var(--file-head-pad) 12px 0;
   border-bottom: 1px solid var(--list-line);
   background: var(--bg);
 }
@@ -329,7 +329,6 @@
     flex: none;
     max-height: 148px;
     overflow: auto;
-    padding-top: var(--control-inset);
     border-right: 0;
     border-bottom: 1px solid var(--list-line);
   }

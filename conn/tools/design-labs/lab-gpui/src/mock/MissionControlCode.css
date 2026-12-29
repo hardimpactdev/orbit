@@ -4,7 +4,7 @@
   /* The row's 6px before the slot are in its column, so the names start where a property's label does. */
   grid-template-columns: 22px minmax(0, 1fr) auto;
   margin: 0;
-  padding: var(--side-list-space) calc(var(--page-pad) - 8px) var(--control-inset);
+  padding: var(--control-inset) calc(var(--page-pad) - 8px);
 }
 .mc-code nav .mc-rows > li::before {
   display: none;
@@ -22,13 +22,13 @@
   display: flex;
   position: sticky;
   z-index: 1;
-  /* Under the breadcrumbs and the tabs. */
-  top: calc(var(--page-bar-height) + var(--bar-control) + 3 * var(--control-inset) + 1px);
+  /* Under the breadcrumbs and the tabs, a line of its own under theirs. */
+  top: calc(var(--page-bar-height) + var(--bar-control) + 3 * var(--control-inset) + 1px - var(--line-over, 0px));
   align-items: center;
   gap: 8px;
   box-sizing: border-box;
-  height: 32px;
-  padding: 0 var(--page-pad);
+  height: var(--file-head);
+  padding: var(--file-head-pad) var(--page-pad) 0;
   border-bottom: 1px solid var(--list-line);
   background: var(--bg);
   font-size: 13px;
@@ -44,7 +44,7 @@
 }
 @container mc (max-width: 719.98px) {
   .mc-file-head {
-    top: calc(var(--bar-control) + 3 * var(--control-inset) + 1px);
+    top: calc(var(--bar-control) + 3 * var(--control-inset) + 1px - var(--line-over, 0px));
   }
 }
 .mc-open-file {
@@ -100,7 +100,9 @@
 @container mc-page (max-width: 879.98px) {
   /* Under the list it needs a line of its own above it. */
   .mc-file-head {
-    border-top: 1px solid var(--list-line);
+    --line-over: 1px;
+    height: calc(var(--file-head) + var(--line-over));
+    border-top: var(--line-over) solid var(--list-line);
   }
   .mc-code[data-listed] h3 {
     display: block;

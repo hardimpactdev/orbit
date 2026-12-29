@@ -19,12 +19,6 @@
   border-color: var(--state-bad);
 }
 
-.mcx-projects-last {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  vertical-align: top;
-}
 
 /* A sum or a commit. */
 .mc-properties .mcx-projects-hash {
