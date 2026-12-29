@@ -28,6 +28,7 @@
       "    %%> What it does:",
       "    %%> - `bus` holds `endpoints`, `root` (the Fleet Root CA certificate, PEM) and `subject` (`conn.events`), only while the Hub is connected to the bus the records name and that bus holds the list of who may connect",
       "    %%> - `bus` is `null` when no node holds the `bus` role and `ORBIT_BUS_ENDPOINT` is unset, while the bus is down, while it did not confirm a change of that list, while it still runs under a Fleet Root CA that was replaced, and once its certificate ended",
+      "    %%> - while it can be used, each committed change goes out on both transports: the event on NATS, and a notice of what changed on `conn.events`. Neither waits for the other or fails with it",
       "    %%> - reads what the Hub's background link knows: it never waits for the bus, and the other fields never depend on it",
       "    %%> Not included:",
       "    %%> - no database write, no node contact, no Operation, no NATS order",

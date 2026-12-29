@@ -19,7 +19,9 @@ use super::{Family, Protocol, ct_state, ct_status_dnat, ifname, l4, nfproto, val
 use orbit_proto::firewall::audit::{self, FlowPath};
 
 use crate::Failure;
-use crate::nft::{Chain, CmpOp, CtKey, Element, Expr, Hook, MetaKey, REG32, Rule, Ruleset, Set};
+use crate::nft::{
+    Chain, CmpOp, CtKey, Element, Expr, Hook, MetaKey, REG32, Rule, Ruleset, Set, SetKind,
+};
 use crate::rules::DOCKER_BRIDGES;
 use crate::store::{self, Live, Netfilter};
 
@@ -173,7 +175,7 @@ pub fn ruleset(table: &str, interface: &str, since: u64) -> Result<Ruleset, Fail
                 key_len: KEY_LEN,
                 size: CAPACITY.into(),
                 timeout_ms: TIMEOUT_MS,
-                dynamic: true,
+                kind: SetKind::Dynamic,
             })
             .collect(),
         elements: Vec::new(),

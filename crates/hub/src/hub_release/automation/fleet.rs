@@ -715,16 +715,19 @@ async fn active_order_wait(app_state: &AppState, rollout: &Rollout) -> Option<Du
     }
     // A resent duplicate can remain unacknowledged for up to ACK_WAIT (30 s)
     // after the check finishes, adding at most two extra polls.
-    let counts = futures::future::join_all(
-        last.nodes
-            .keys()
-            .map(|name| app_state.bus.unfinished_orders(name)),
-    )
+    let works = futures::future::join_all(last.nodes.keys().map(|name| async move {
+        let on_bus = orbit_hub_core::db::order_transports::unfinished_on(name, Utc::now()).await;
+        if matches!(on_bus, Ok(1..)) {
+            return true;
+        }
+        // Nobody on NATS works on nothing.
+        let Ok(Some(token)) = orbit_hub_core::db::node_wire::token(name).await else {
+            return false;
+        };
+        matches!(app_state.bus.unfinished_orders(&token).await, Ok((_, 1..)))
+    }))
     .await;
-    if counts
-        .into_iter()
-        .all(|count| matches!(count, Ok((_, 1..))))
-    {
+    if works.into_iter().all(|works| works) {
         return until_due(limit, Utc::now()).map(|left| left.min(ACTIVE_ORDER_RETRY_DELAY));
     }
     None
@@ -893,7 +896,10 @@ pub(super) async fn wait_until_available(app_state: &AppState, names: &[String])
     loop {
         let mut busy = false;
         for name in names {
-            if app_state.locks.has_node_claim(name) || db::has_running_node_operation(name).await? {
+            let claimed = db::node_ids::find(name)
+                .await?
+                .is_some_and(|id| app_state.locks.has_node_claim(id));
+            if claimed || db::has_running_node_operation(name).await? {
                 busy = true;
                 break;
             }
@@ -1022,7 +1028,11 @@ async fn macos_node_busy_with(
     except_op: Option<Uuid>,
     scope: MacosBusyScope,
 ) -> Result<bool> {
-    if (lock_check == NodeLockCheck::Include && app_state.locks.has_exclusive_node(node, except_op))
+    let exclusive = lock_check == NodeLockCheck::Include
+        && db::node_ids::find(node)
+            .await?
+            .is_some_and(|id| app_state.locks.has_exclusive_node(id, except_op));
+    if exclusive
         || app_state
             .locks
             .held(&Key::new(ResourceKind::MacosSigning, node))
@@ -1067,7 +1077,7 @@ async fn macos_node_busy_with(
     let active_ci_assignment: Option<i64> = db::sql(
         "SELECT 1
          FROM ci_scaleset_macos_assignments
-         WHERE node = ?1
+         WHERE node = (SELECT id FROM nodes WHERE name = ?1)
            AND phase NOT IN ('cleaned', 'quarantined')
          LIMIT 1",
     )?
@@ -1080,7 +1090,7 @@ async fn macos_node_busy_with(
     let active_ci_set: Option<i64> = db::sql(
         "SELECT 1
          FROM ci_scaleset_macos_sets
-         WHERE node = ?1
+         WHERE node = (SELECT id FROM nodes WHERE name = ?1)
            AND phase NOT IN ('cleaned', 'quarantined')
          LIMIT 1",
     )?
@@ -1184,7 +1194,7 @@ async fn load_macos_target_ops(node: &str, sha: &str) -> Result<Vec<Operation>> 
     let rows = db::sql(
         "SELECT id
          FROM operations
-         WHERE node = ?1
+         WHERE node = (SELECT id FROM nodes WHERE name = ?1)
            AND kind = ?2
            AND json_extract(params, '$.manager') IN (?3, ?4)
            AND json_extract(params, '$.package') = ?5
@@ -1617,21 +1627,18 @@ struct Batch {
 /// fleet behind `tool.agent_update_busy`.
 async fn active_replica_source_nodes() -> Result<HashSet<String>> {
     let rows = db::sql(
-        "SELECT DISTINCT json_extract(params, '$.source')
-         FROM operations
-         WHERE kind = ?1
-           AND status IN ('queued', 'running')
-           AND json_extract(params, '$.enabled') = 1
-           AND json_extract(params, '$.source') IS NOT NULL",
+        "SELECT DISTINCT n.name
+         FROM operations o JOIN nodes n ON n.id = json_extract(o.params, '$.source')
+         WHERE o.kind = ?1
+           AND o.status IN ('queued', 'running')
+           AND json_extract(o.params, '$.enabled') = 1",
     )?
     .bind(orbit_proto::action::INSTANCE_REPLICA)
     .select()
     .await?;
     let mut sources = HashSet::with_capacity(rows.len());
     for row in rows {
-        if let Ok(Some(node)) = row.try_get::<Option<String>>(0) {
-            sources.insert(node);
-        }
+        sources.insert(row.try_get::<String>(0)?);
     }
     Ok(sources)
 }
@@ -2050,7 +2057,7 @@ where
                 .await;
                 match admitted {
                     Ok(Some((id, op, deferred))) => {
-                        let held = vec![Key::new(ResourceKind::Node, &agent.node)];
+                        let held = vec![Key::node(db::node_ids::require(&agent.node).await?)];
                         if let Some(deferred) = deferred {
                             let op_id = op.id;
                             let node_name = agent.node.clone();
@@ -2239,7 +2246,7 @@ where
             }
             Some(Err(err)) => {
                 // Preserve `operation.target_busy` precedence before reporting a pin error.
-                crate::api::nodes::ensure_no_node_claim(app_state, &rollout.nodes)?;
+                crate::api::nodes::ensure_no_node_claim(app_state, &rollout.nodes).await?;
                 for node in &rollout.nodes {
                     crate::api::nodes::ensure_no_running_node_operation(node).await?;
                 }

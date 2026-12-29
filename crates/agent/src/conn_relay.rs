@@ -262,6 +262,13 @@ impl<I: Instances> Relay<I> {
         if call.run_id.as_deref().is_some_and(|run| !file_id(run)) {
             return Err("conn.invalid_run: the run ID is invalid".into());
         }
+        if call
+            .base_commit
+            .as_deref()
+            .is_some_and(|base| orbit_proto::instance_check::Commit::parse(base).is_none())
+        {
+            return Err("conn.invalid_base: the base commit is not a full commit ID".into());
+        }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         let session = tokio::time::timeout_at(
             deadline,
@@ -274,6 +281,7 @@ impl<I: Instances> Relay<I> {
                 &self.http,
                 &call.thread_id,
                 call.run_id.as_deref(),
+                call.base_commit.as_deref(),
                 deadline.saturating_duration_since(tokio::time::Instant::now()),
             )
             .await)
@@ -2109,6 +2117,7 @@ mod tests {
             instance_id: 7,
             thread_id: "t1".into(),
             run_id: Some("run:t1:1".into()),
+            base_commit: None,
         };
         let progress = Some("2026-12-17T22:58:00.123Z");
         let relay = Relay::new(
@@ -2169,6 +2178,63 @@ mod tests {
         let reply = relay.task_metrics(call()).await.unwrap();
         assert!(reply.usage.is_ok());
         assert!(reply.activity.is_none());
+    }
+
+    /// The base commit reaches Conn Server's line diff as `?base=`, and only there. A call without one
+    /// asks as before, and a base that is no commit ID never leaves the agent.
+    #[tokio::test]
+    async fn a_metrics_call_forwards_its_base_commit_to_the_line_diff() {
+        use axum::{Json, Router, extract::RawQuery, routing::get};
+        use serde_json::json;
+
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let router = Router::new().route(
+            "/api/orbit/threads/t1/{kind}",
+            get(
+                move |axum::extract::Path(kind): axum::extract::Path<String>,
+                      RawQuery(query): RawQuery| async move {
+                    seen.lock().unwrap().push((kind, query));
+                    Json(
+                        json!({"threadId": "t1", "turns": 0, "files": 2, "additions": 3,
+                        "deletions": 1}),
+                    )
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let relay = Relay::new(Observing(origin), "/srv/workspace").unwrap();
+        let call = |base: Option<&str>| TaskMetrics {
+            instance_id: 7,
+            thread_id: "t1".into(),
+            run_id: None,
+            base_commit: base.map(str::to_owned),
+        };
+
+        let base = "0123456789abcdef0123456789abcdef01234567";
+        for (base, query) in [(None, None), (Some(base), Some(format!("base={base}")))] {
+            let reply = relay.task_metrics(call(base)).await.unwrap();
+            assert_eq!(reply.line_diff.unwrap().additions, 3);
+            let mut routes = std::mem::take(&mut *asked.lock().unwrap());
+            routes.sort();
+            assert_eq!(
+                routes,
+                [("line-diff".to_owned(), query), ("usage".to_owned(), None)]
+            );
+        }
+        for invalid in [
+            "",
+            "main",
+            "--output=/tmp/x",
+            "0123456",
+            &format!("{base}&x=1"),
+        ] {
+            let error = relay.task_metrics(call(Some(invalid))).await.unwrap_err();
+            assert!(error.starts_with("conn.invalid_base: "), "{error}");
+        }
+        assert!(asked.lock().unwrap().is_empty());
     }
 
     /// A Conn Server whose `GET /api/orbit/work` answers `status` with `body`, checking the

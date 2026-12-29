@@ -1346,10 +1346,13 @@ async fn max5_pruner_preserves_pins_in_flight_grace_and_deletes_reverse_commit_o
             .expect("update r4 published_at");
 
         // Pin r2 via an open `running` operation.
+        db::insert_node("mini", "10.0.0.9", &[], prune_now)
+            .await
+            .expect("insert the signing host");
         let open_op_id = Uuid::new_v4();
         db::sql(
             "INSERT INTO operations (id, node, kind, params, status, created_at)
-             VALUES (?1, 'mini', 'macos.app_sign', ?2, 'running', ?3)",
+             VALUES (?1, (SELECT id FROM nodes WHERE name = 'mini'), 'macos.app_sign', ?2, 'running', ?3)",
         )
         .expect("sql")
         .bind(open_op_id.to_string())
@@ -1364,7 +1367,7 @@ async fn max5_pruner_preserves_pins_in_flight_grace_and_deletes_reverse_commit_o
             .await
             .expect("node");
         db::sql(
-            "UPDATE tools SET release = ?1 WHERE node = 'nick' AND manager = 'orbit' AND package = 'orbit-agent'",
+            "UPDATE tools SET release = ?1 WHERE node = (SELECT id FROM nodes WHERE name = 'nick') AND manager = 'orbit' AND package = 'orbit-agent'",
         )
             .expect("sql")
             .bind(
@@ -1461,6 +1464,9 @@ async fn local_prune_retained_preserves_adr0229_nofollow_and_runs_when_s3_unconf
         // S3 intentionally NOT configured!
         assert!(config::load_config().await.expect("load").is_none());
 
+        db::insert_node("mini", "10.0.0.9", &[], Utc::now())
+            .await
+            .expect("insert the signing host");
         let mut op_ids = Vec::new();
         let mut commits = Vec::new();
         for idx in 1u8..=7 {
@@ -1474,7 +1480,7 @@ async fn local_prune_retained_preserves_adr0229_nofollow_and_runs_when_s3_unconf
             let now_str = db::ts(Utc::now());
             db::sql(
                 "INSERT INTO operations (id, node, kind, params, status, created_at, finished_at)
-                 VALUES (?1, 'mini', 'macos.app_sign', ?2, 'succeeded', ?3, ?3)",
+                 VALUES (?1, (SELECT id FROM nodes WHERE name = 'mini'), 'macos.app_sign', ?2, 'succeeded', ?3, ?3)",
             )
             .expect("sql")
             .bind(op_id.to_string())

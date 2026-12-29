@@ -96,6 +96,7 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
     desired.runtimes = ctx.runtimes;
     let items = converge::items(&desired, newest.as_ref().map(|(s, _)| s), agent.as_ref());
     let mut out = json!({
+        "id": n.id.to_string(),
         "name": n.name,
         "host": n.host,
         "roles": n.roles,
@@ -446,6 +447,13 @@ async fn add(
             "name must be 1 to 63 letters, digits, - or _",
         ));
     }
+    // The name was another node's when this request began.
+    if crate::node_rename::outdated(&body.name) {
+        return Err(ApiError::conflict(
+            "node.exists",
+            format!("node {} already exists", body.name),
+        ));
+    }
     let lan_ip = crate::lan::validate(body.lan_ip.as_deref())?;
     let network = access::WireGuardNetwork::configured();
     let wireguard_ip = network
@@ -602,17 +610,34 @@ async fn add(
     // A struct of strings, numbers and booleans always serializes.
     let input = serde_json::to_value(&target).expect("node.add input serializes");
     let name = target.name.clone();
-    ensure_no_node_claim(&state, std::slice::from_ref(&name))?;
+    ensure_no_node_claim(&state, std::slice::from_ref(&name)).await?;
     // node.add issues the node's NATS key and installs its seed over SSH. A node that never
     // checked in (no heartbeat, seal key, or version, no active role, no WireGuard key, Linux
     // platform) can be re-enrolled in place (ported from Orbit's `ProvisionNodeRequest`), and the
     // serving host's existing agentless record can adopt Orbit Agent in place.
     let (op, revoke_old_identity) = super::transaction(async || {
-        ensure_no_node_claim(&state, std::slice::from_ref(&name))?;
+        ensure_no_node_claim(&state, std::slice::from_ref(&name)).await?;
         let existing = check_enrollment(&state, &name, &wireguard_ip, &target.roles).await?;
         let revoke_old = existing
             .as_ref()
             .is_some_and(|e| e.wireguard_ip.as_deref() != Some(&wireguard_ip));
+        // The Operation holds the node's identity, so a new node has to have one first.
+        if existing.is_none()
+            && !db::insert_node_with_settings(
+                &name,
+                host,
+                &target.roles,
+                &target.settings,
+                Some(&wireguard_ip),
+                now,
+            )
+            .await?
+        {
+            return Err(ApiError::conflict(
+                "node.exists",
+                format!("node {name} already exists"),
+            ));
+        }
         let op = operations::record(&name, kind::NODE_ADD, input.clone()).await?;
         if !revoke_old {
             if existing.is_some() && is_serving {
@@ -627,20 +652,6 @@ async fn add(
                     now,
                 )
                 .await?;
-            } else if !db::insert_node_with_settings(
-                &name,
-                host,
-                &target.roles,
-                &target.settings,
-                Some(&wireguard_ip),
-                now,
-            )
-            .await?
-            {
-                return Err(ApiError::conflict(
-                    "node.exists",
-                    format!("node {name} already exists"),
-                ));
             }
             if let Some(lan_ip) = lan_ip {
                 db::node_settings::set_lan_ip(&name, Some(lan_ip)).await?;
@@ -803,6 +814,12 @@ pub(super) async fn check_address_available(node: &str, address: &str) -> ApiRes
             "The WireGuard address conflicts with a staged VPN peer or hub.",
         ));
     }
+    let waiting = db::address_waits::waiting(address, node).await?;
+    if !waiting.is_empty() {
+        let message = db::address_waits::held(address, &waiting);
+        return Err(ApiError::conflict("node.wireguard_ip_held", message)
+            .with_details(json!({"address": address, "waiting_nodes": waiting})));
+    }
     Ok(())
 }
 
@@ -901,15 +918,20 @@ fn check_agent_rekey_eligible(node: &db::Node) -> ApiResult<()> {
 /// verifier eligibility (`409 node.agent_rekey_ineligible`) inside the admission transaction.
 async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Response> {
     find_node(&node).await?;
-    let _claim = claim_node_operation(&state, std::slice::from_ref(&node))?;
-    let (updated, nats_seed) = super::transaction(async || {
+    let _claim = claim_node_operation(&state, std::slice::from_ref(&node)).await?;
+    let (updated, nats_seed, wire) = super::transaction(async || {
         ensure_no_running_node_operation(&node).await?;
         let current = find_node(&node).await?;
         check_agent_rekey_eligible(&current)?;
         let (nats_key, nats_seed) = nats_auth::issue_node_key();
         db::set_nats_key(&node, &nats_key).await?;
         let updated = find_node(&node).await?;
-        Ok((updated, nats_seed))
+        let wire = db::node_wire::of(&node).await?;
+        Ok((
+            updated,
+            nats_seed,
+            wire.ok_or_else(|| ApiError::not_found("Node not found."))?,
+        ))
     })
     .await?;
     // The node's seal key is gone; its next state put records the one its agent holds now.
@@ -917,11 +939,11 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
     state.node_states.forget(&node);
     // Connections admitted with the old key keep their JWTs until they expire. End them now: the old key no longer
     // passes the auth callout, so only the agent holding the new seed reconnects.
-    if let Err(error) = nats_auth::disconnect_node(&state, &node).await {
+    if let Err(error) = nats_auth::disconnect_node(&state, &wire).await {
         tracing::warn!(%node, %error, "disconnecting the node's NATS connections after a key rotation failed");
     }
     bus_link::changed(&state, "a node's new key").await;
-    if let Err(error) = crate::presence::purge_node_state(&state, &node).await {
+    if let Err(error) = crate::presence::purge_node_state(&state, &wire.ever()).await {
         tracing::warn!(%node, %error, "purging the node's state key after a key rotation failed");
     }
     let tools = db::tools::list(&updated.name).await?;
@@ -966,6 +988,7 @@ async fn whoami(state: Inject<AppState>, caller: Option<Extension<access::Caller
     let n = find_node(&caller.node).await?;
     let ip = n.wireguard_ip.clone().unwrap_or_else(|| n.host.clone());
     Ok(data(json!({
+        "id": n.id.to_string(),
         "node": n.name,
         "ip": ip,
         "platform": n.platform,
@@ -1031,23 +1054,26 @@ async fn self_enroll(
     let caller = require_peer_caller(caller)?;
     let reenroll = bool_flags(&body, &["reenroll"])?[0];
     let node_name = caller.node.clone();
-    let _claim = claim_node_operation(&state, std::slice::from_ref(&node_name))?;
-    let (updated, nats_seed, rotated_key) = super::transaction(async || {
+    let _claim = claim_node_operation(&state, std::slice::from_ref(&node_name)).await?;
+    let (updated, nats_seed, rotated) = super::transaction(async || {
         ensure_no_running_node_operation(&node_name).await?;
         let current = find_node(&node_name).await?;
         check_self_enroll_platform(&current)?;
         check_self_enrollment(&state, &caller, &current, reenroll).await?;
-        let rotated_key = current.nats_key.is_some();
+        let rotated = match current.nats_key {
+            Some(_) => db::node_wire::of(&node_name).await?,
+            None => None,
+        };
         let (nats_key, nats_seed) = nats_auth::issue_node_key();
         db::enable_node_agent(&node_name, &nats_key).await?;
         let updated = find_node(&node_name).await?;
-        Ok((updated, nats_seed, rotated_key))
+        Ok((updated, nats_seed, rotated))
     })
     .await?;
     state.presence.forget(&node_name);
     state.node_states.forget(&node_name);
-    if rotated_key {
-        if let Err(error) = nats_auth::disconnect_node(&state, &node_name).await {
+    if let Some(wire) = rotated {
+        if let Err(error) = nats_auth::disconnect_node(&state, &wire).await {
             tracing::warn!(
                 node = %node_name,
                 %error,
@@ -1055,7 +1081,7 @@ async fn self_enroll(
             );
         }
         bus_link::changed(&state, "a node that enrolled again").await;
-        if let Err(error) = crate::presence::purge_node_state(&state, &node_name).await {
+        if let Err(error) = crate::presence::purge_node_state(&state, &wire.ever()).await {
             tracing::warn!(
                 node = %node_name,
                 %error,
@@ -1070,6 +1096,7 @@ async fn self_enroll(
     Ok(with_credentials(
         StatusCode::OK,
         json!({
+            "id": updated.id.to_string(),
             "node": updated.name,
             "ip": ip,
             "platform": updated.platform,
@@ -1101,7 +1128,7 @@ async fn bus_certificate(
     let unavailable = |why| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "bus.unavailable", why);
     let Extension(ConnectInfo(peer)) = peer.ok_or_else(refused)?;
     let Json(request) = body?;
-    if request.node != caller.node {
+    if request.node != db::node_ids::require(&caller.node).await?.to_string() {
         return Err(refused());
     }
     let certified = bus_link::certify(&state, &request, peer.ip(), Utc::now())
@@ -1350,9 +1377,9 @@ async fn remove(
     }
     let Removal { offline, force } = removal(&body)?;
     find_node(&node).await?;
-    ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+    ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
     let op = super::transaction(async || {
-        ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+        ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
         ensure_no_running_node_operation(&node).await?;
         validate_removal_target(&state, &node, offline, force).await?;
         Ok(operations::record(
@@ -1404,9 +1431,9 @@ async fn remove_agent(state: Inject<AppState>, Path(node): Path<String>) -> ApiR
     super::require_online_at_request(&state, &n, || {
         ApiError::conflict("node.unreachable", "The Node does not answer.")
     })?;
-    ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+    ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
     let op = super::transaction(async || {
-        ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+        ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
         ensure_no_running_node_operation(&node).await?;
         let current = find_node(&node).await?;
         if !current.agent || current.platform != "linux" {
@@ -1470,12 +1497,12 @@ async fn role_add(
             format!("node {node} already has role {role}"),
         ));
     }
-    ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+    ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
     // Re-check under the transaction so concurrent node Operations, platform edits,
     // or cross-node singleton claims cannot race past admission.
     let settings_patch = body.settings.clone();
     let op = super::transaction(async || {
-        ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+        ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
         ensure_no_running_node_operation(&node).await?;
         let current_node = find_node(&node).await?;
         check_managed_node_eligible(
@@ -1637,9 +1664,9 @@ async fn role_remove(
     if let Some(refused) = db::node_removal::role_refusal(&node, &role).await? {
         return Err(ApiError::conflict(refused.code, refused.message));
     }
-    ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+    ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
     let (op, previous) = super::transaction(async || {
-        ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+        ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
         ensure_no_running_node_operation(&node).await?;
         let current_node = find_node(&node).await?;
         check_managed_node_eligible(&current_node, "Role removal requires a managed Linux Node.")?;
@@ -1726,9 +1753,9 @@ async fn pool_expand(
     let size = body.size;
     let n = find_node(&node).await?;
     check_managed_node_eligible(&n, "Pool expansion requires a managed Linux Node.")?;
-    ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+    ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
     let op = super::transaction(async || {
-        ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+        ensure_no_node_claim(&state, std::slice::from_ref(&node)).await?;
         if db::has_open_node_lifecycle_operation(&node).await? {
             return Err(ApiError::conflict(
                 "operation.target_busy",
@@ -1755,26 +1782,35 @@ async fn pool_expand(
 /// Holds every node in `nodes` for a non-Operation node claim (settings rename, credentials,
 /// cluster membership), matching Orbit's per-node `OperationStore::lockKey('node', id)`
 /// (`409 operation.target_busy`).
-pub fn claim_node_operation(state: &AppState, nodes: &[String]) -> ApiResult<crate::locks::Claim> {
-    state
-        .locks
-        .try_claim_all(crate::locks::ResourceKind::Node, nodes)
-        .map_err(|_| {
-            ApiError::conflict(
-                "operation.target_busy",
-                "Another Operation owns this target.",
-            )
-        })
+pub async fn claim_node_operation(
+    state: &AppState,
+    nodes: &[String],
+) -> ApiResult<crate::locks::Claim> {
+    let mut ids = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        ids.push(find_node(node).await?.id);
+    }
+    state.locks.try_claim_nodes(ids).map_err(|_| {
+        ApiError::conflict(
+            "operation.target_busy",
+            "Another Operation owns this target.",
+        )
+    })
 }
 
 /// Refuses an admission when a synchronous in-memory [`Claim`] (such as PKI, cluster mutation, or
 /// node rename) currently holds any node in `nodes` (`409 operation.target_busy`).
-pub fn ensure_no_node_claim(state: &AppState, nodes: &[String]) -> ApiResult<()> {
-    if nodes.iter().any(|n| state.locks.has_node_claim(n)) {
-        return Err(ApiError::conflict(
-            "operation.target_busy",
-            "Another Operation owns this target.",
-        ));
+pub async fn ensure_no_node_claim(state: &AppState, nodes: &[String]) -> ApiResult<()> {
+    for node in nodes {
+        // A node that is not there yet, as `node:add` checks, is claimed by nothing.
+        if let Some(id) = db::node_ids::find(node).await?
+            && state.locks.has_node_claim(id)
+        {
+            return Err(ApiError::conflict(
+                "operation.target_busy",
+                "Another Operation owns this target.",
+            ));
+        }
     }
     Ok(())
 }
@@ -2134,6 +2170,8 @@ mod tests {
         who.assert_ok();
         let who_json: serde_json::Value = who.json();
         assert_eq!(who_json["data"]["node"], "mac-op");
+        let mac = crate::db::node_ids::require("mac-op").await.unwrap();
+        assert_eq!(who_json["data"]["id"], mac.to_string());
         assert_eq!(who_json["data"]["ip"], "10.44.0.42");
         assert_eq!(who_json["data"]["platform"], "macos");
         assert_eq!(who_json["data"]["agent"], false);
@@ -2165,6 +2203,12 @@ mod tests {
             enrolled.assert_ok();
             let enrolled_json: serde_json::Value = enrolled.json();
             assert_eq!(enrolled_json["data"]["node"], name);
+            let id = crate::db::node_ids::require(name)
+                .await
+                .unwrap()
+                .to_string();
+            assert_eq!(enrolled_json["data"]["id"], id);
+            assert_eq!(crate::db::node_wire::token(name).await.unwrap(), Some(id));
             assert_eq!(enrolled_json["data"]["agent"], true);
             assert_eq!(enrolled_json["data"]["nats_url"], "nats://127.0.0.1:4222");
             assert_eq!(enrolled_json["data"]["hub_public_key"], hub_key);
@@ -2209,7 +2253,15 @@ mod tests {
             (answer.status().as_u16(), answer.json(), kept)
         };
         let now = chrono::Utc::now().timestamp();
-        let own = Certify::sign(&key, "beast", TLS_KEY, now);
+        let id = async |name: &str| {
+            crate::db::node_ids::require(name)
+                .await
+                .unwrap()
+                .to_string()
+        };
+        let (beast, other) = (&*id("beast").await, &*id("other").await);
+        let nobody = &*orbit_hub_core::node_id::NodeId::new().to_string();
+        let own = Certify::sign(&key, beast, TLS_KEY, now);
 
         let (status, body, _) = ask(&own, 5).await;
         assert_eq!(
@@ -2232,30 +2284,32 @@ mod tests {
         let refused = [
             ("another node's address", own.clone(), 6),
             (
-                "another node's name",
-                Certify::sign(&key, "other", TLS_KEY, now),
+                "another node's identity",
+                Certify::sign(&key, other, TLS_KEY, now),
                 5,
             ),
             (
-                "another node's name and address",
-                Certify::sign(&key, "other", TLS_KEY, now),
+                "another node's identity and address",
+                Certify::sign(&key, other, TLS_KEY, now),
                 6,
             ),
             (
                 "another key",
-                Certify::sign(&stranger, "beast", TLS_KEY, now),
+                Certify::sign(&stranger, beast, TLS_KEY, now),
                 5,
             ),
             (
                 "an old request",
-                Certify::sign(&key, "beast", TLS_KEY, now - 3600),
+                Certify::sign(&key, beast, TLS_KEY, now - 3600),
                 5,
             ),
             (
                 "an unknown node",
-                Certify::sign(&key, "nobody", TLS_KEY, now),
+                Certify::sign(&key, nobody, TLS_KEY, now),
                 5,
             ),
+            // The bus knows no names, also of a node that still has one on NATS.
+            ("its name", Certify::sign(&key, "beast", TLS_KEY, now), 5),
             ("another TLS key", changed(|r| r.public_key.push('\n')), 5),
             ("another time", changed(|r| r.issued_at += 1), 5),
             ("no signature", changed(|r| r.signature.clear()), 5),
@@ -2270,7 +2324,7 @@ mod tests {
             (status, body["error"]["code"].as_str()),
             (403, Some("peer.identity_unknown"))
         );
-        let garbled = Certify::sign(&key, "beast", "no key", now);
+        let garbled = Certify::sign(&key, beast, "no key", now);
         let (status, body, _) = ask(&garbled, 5).await;
         assert_eq!(
             (status, body["error"]["code"].as_str()),
@@ -2284,7 +2338,7 @@ mod tests {
         let hub = orbit_proto::bulk::parse_hub_key(&hub).unwrap();
         let certified: Certified = serde_json::from_value(body["data"].clone()).unwrap();
         assert!(certified.verify(&hub, &own, now));
-        assert!(!certified.verify(&hub, &Certify::sign(&key, "other", TLS_KEY, now), now));
+        assert!(!certified.verify(&hub, &Certify::sign(&key, other, TLS_KEY, now), now));
         assert_eq!(certified.endpoints, ["quic://10.44.0.6:4470"]);
         assert!(
             crate::db::bus_access::certified_at("beast")

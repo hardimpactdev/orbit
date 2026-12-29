@@ -8,6 +8,7 @@ use orbit_firewall::nft::Ruleset;
 use orbit_firewall::ufw_shim::{ClusterLanStep, ClusterLanSync};
 use orbit_proto::firewall::ClusterLanProtocol;
 
+use super::super::grants::{End, Tuple};
 use super::super::tests::{TestKernel, lan, only, rule, settings, snapshot, test_ports};
 use super::super::*;
 use super::Hub;
@@ -18,7 +19,7 @@ fn no_answer(_: Applied) -> Result<(), String> {
 }
 
 /// A default-drop node that holds revision 1 with one deny, and the `kernel` it runs on.
-fn enforced<'a>(
+pub(in super::super) fn enforced<'a>(
     kernel: &'a TestKernel,
     roles: &'a roles::Settings,
 ) -> HostFirewall<'a, &'a TestKernel> {
@@ -28,7 +29,7 @@ fn enforced<'a>(
     let first = snapshot(1, vec![deny(1, "5432")], Vec::new());
     let (mode, held) = host.configured().unwrap();
     host.hold(&transaction::render(
-        held.with(&first).unwrap(),
+        held.with(&first, host.zones).unwrap(),
         host.facts(mode),
         None,
     ))
@@ -36,7 +37,7 @@ fn enforced<'a>(
     host
 }
 
-fn deny(id: u64, port: &str) -> FirewallRule {
+pub(in super::super) fn deny(id: u64, port: &str) -> FirewallRule {
     rule(id, orbit_proto::firewall::Verdict::Deny, port)
 }
 
@@ -44,6 +45,13 @@ fn mark(roles: &roles::Settings, role: &str) -> PathBuf {
     let mark = Path::new(&roles.role_marks()).join(role);
     fs::write(&mark, "installed").unwrap();
     mark
+}
+
+/// The SSH ports that the node tells the Hub, in its state report and in its answer alike.
+fn ssh_ports(host: &HostFirewall<'_, &TestKernel>) -> Vec<u16> {
+    let state = host.observe(|| Ok(PolicyMode::Enforce)).unwrap().unwrap();
+    assert_eq!(host.list().unwrap().ssh_ports, state.ssh_ports);
+    state.ssh_ports.unwrap().into_iter().collect()
 }
 
 fn standing(host: &HostFirewall<'_, &TestKernel>) -> Option<Unconfirmed> {
@@ -139,6 +147,7 @@ fn failed_role_removal_and_changed_ssh_port_stay_reverted_after_a_reboot() {
         host.repair(|| Some(PolicyMode::Enforce)).unwrap();
         assert_eq!(kernel.ruleset(), before);
         assert_eq!(standing(&host), Some(Unconfirmed::Reverted));
+        assert_eq!(ssh_ports(&host), [22], "the table's, not what `sshd` says");
     }
 }
 
@@ -488,6 +497,7 @@ fn a_failed_role_order_with_another_snapshot_waits_for_a_converge() {
             .unwrap();
         let text = orbit_firewall::format::ruleset(&kernel.ruleset());
         assert!(text.contains("tcp dport 2222 counter accept"), "{text}");
+        assert_eq!(ssh_ports(&host), [22, 2222]);
         let table = kernel.ruleset();
         assert!(opens(&table, "floor:bus") && opens(&table, "floor:role-https"));
         assert_eq!(standing(&host), Some(Unconfirmed::Reverted), "{how}");
@@ -819,8 +829,9 @@ fn a_grant_requested_while_pending_is_applied_after_it() {
         });
         let host = enforced(&kernel, &roles);
         let next = only(snapshot(2, vec![deny(2, "25")], Vec::new()));
-        let peer = LanPeerPort {
-            source: "192.168.6.11".parse().unwrap(),
+        let peer = Tuple {
+            source: [192, 168, 6, 11].into(),
+            destination: [192, 168, 6, 10].into(),
             port: NonZeroU16::new(8444).unwrap(),
         };
         std::thread::scope(|scope| {
@@ -833,18 +844,18 @@ fn a_grant_requested_while_pending_is_applied_after_it() {
                 let (kernel, roles) = (&kernel, &roles);
                 move || {
                     start.send(()).unwrap();
-                    kernel.set_lan_peer(roles, "bulk:1:a", Some(peer))
+                    kernel.grant(roles, "bulk:1", &[peer], End::Unsettled)
                 }
             });
             started.recv().unwrap();
-            assert!(!opens(&kernel.ruleset(), "floor:lan-peer"));
-            assert!(!host.lan_peers_path().exists());
+            assert!(kernel.grants().is_empty());
+            assert!(!host.grants_path().exists());
             answer.send(()).unwrap();
             assert_eq!(change.join().unwrap().is_ok(), confirms);
-            assert_eq!(grant.join().unwrap().unwrap(), Some(peer));
+            grant.join().unwrap().unwrap();
         });
         let table = kernel.ruleset();
-        assert!(opens(&table, "floor:lan-peer"));
+        assert_eq!(kernel.grants(), [(peer, None)]);
         assert_eq!(opens(&table, "orbit:rule-2"), confirms);
         assert_eq!(opens(&table, "orbit:rule-1"), !confirms);
     }
@@ -1697,6 +1708,15 @@ fn a_host_that_is_shared_no_more_leaves_none_of_its_rules_in_ufw() {
     let look = || host.observe(|| Ok(PolicyMode::Enforce)).unwrap().unwrap();
     assert_eq!(look().mode, PolicyMode::Enforce);
     assert!(look().repairs_itself());
+    // Before the network starts the table comes back alone: `ufw` can take its time, and the network would wait for it.
+    let confirmed = kernel.ruleset();
+    kernel.reboot();
+    let early = HostFirewall {
+        sync_ufw_cluster_lan: |_, _, _, _| panic!("ufw is not asked"),
+        ..kernel.host(&roles)
+    };
+    assert_eq!(early.restore_saved(), Ok(true));
+    assert_eq!(kernel.ruleset(), confirmed);
     kernel.reboot();
     assert_eq!(start(&host, &roles), "the connection");
     assert!(look().repairs_itself());

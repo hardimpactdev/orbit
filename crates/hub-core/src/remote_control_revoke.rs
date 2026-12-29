@@ -258,8 +258,8 @@ mod tests {
 
     async fn node(name: &str, ip: &str, platform: &str, agent: bool) {
         db::sql(
-            "INSERT INTO nodes (name, host, wireguard_ip, platform, agent, created_at)
-             VALUES (?1, ?2, ?2, ?3, ?4, ?5)",
+            "INSERT INTO nodes (id, name, host, wireguard_ip, platform, agent, created_at)
+             VALUES (?6, ?1, ?2, ?2, ?3, ?4, ?5)",
         )
         .unwrap()
         .bind(name)
@@ -267,6 +267,7 @@ mod tests {
         .bind(platform)
         .bind(agent)
         .bind(db::ts(Utc::now()))
+        .bind(crate::node_id::NodeId::new().to_string())
         .update()
         .await
         .unwrap();

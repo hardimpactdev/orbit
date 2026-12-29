@@ -221,6 +221,49 @@ async fn a_refused_action_never_reaches_a_github_write(app: Application) {
     }
 }
 
+/// Orbit's own repository merges only through its merge queue: the action never writes, whatever it asks for.
+#[laravel::test(app = crate::app::testing)]
+async fn orbit_refuses_direct_action(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::writable().await;
+    project("orbit", "OR", "HardImpactDev/Orbit", "github_app").await;
+    let refused = async |path: &str, body: &Value| {
+        let (status, res) = post(&s, path, body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path} {body}: {res}");
+        assert_eq!(res["error"]["code"], "pull_request.merge_queue_required");
+        let message = res["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("merge queue of main") && message.contains("administrator"),
+            "{message}"
+        );
+    };
+    let merges = [
+        json!({"action": "merge"}),
+        json!({"action": " merge "}),
+        json!({"action": "merge", "mergeMethod": "merge", "expectedHead": HEAD_SHA}),
+        json!({"action": "merge", "mergeMethod": "rebase"}),
+        json!({"action": "merge", "mergeMethod": "squash", "expectedHead": BASE_SHA}),
+    ];
+    for body in &merges {
+        refused("orbit/12/actions", body).await;
+        assert_eq!(github.sent(), [], "{body}");
+    }
+    // The other actions still work there.
+    let (status, res) = post(&s, "orbit/12/actions", json!({"action": "draft"})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(sent_by_user(&github)[1].0, "OrbitPrDraft");
+
+    // A Project on a name GitHub now resolves to Orbit's repository only looks the pull request up.
+    github.rename("hardimpactdev/orbit");
+    for body in &merges {
+        refused("shop/12/actions", body).await;
+        assert_eq!(sent_by_user(&github), [pr_id(PULL)], "{body}");
+    }
+    github.rename(REPOSITORY);
+    write(&s, "actions", json!({"action": "merge"})).await;
+    assert_eq!(sent_by_user(&github)[1].0, rest("PUT", "pulls/12/merge"));
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn a_write_needs_the_nodes_grant_and_a_github_account(app: Application) {
     let s = state(&app).await;

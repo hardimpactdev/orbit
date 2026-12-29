@@ -1,11 +1,15 @@
 //! Operator firewall rules: one allow or deny per node, port, protocol and source, with its lifecycle status and the
 //! drift last read from the node.
 
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr};
+
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
 use serde::{Deserialize, Serialize};
 
-use orbit_proto::firewall::Applied;
+use orbit_proto::firewall::exposure::Access;
+use orbit_proto::firewall::{Applied, Digest, Snapshot};
 use uuid::Uuid;
 
 use super::{Result, opt_time, sql, time, ts};
@@ -43,6 +47,136 @@ pub struct Numbered {
     /// The node said it holds something this Hub never sent it. That stands, whatever the node says before or after, until
     /// an operator's converge gives out a higher number.
     pub conflict: bool,
+    /// The node's addresses that `wanted` named for its peers, none of them while no peer could reach it. Its digest leaves
+    /// them out ([`orbit_proto::firewall::Snapshot::digest`]). None while its agent takes none.
+    pub peer_addresses: Option<BTreeSet<Ipv4Addr>>,
+    /// The access the Hub gives the node.
+    pub access: Access,
+    /// The [`Snapshot::strict_digest`] of `wanted`. None while the node's agent takes no exposures.
+    pub exposures: Option<Digest>,
+    /// What `wanted` held without the paths of running Operations.
+    pub recorded: Option<Recorded>,
+    /// What the Hub that a restore stopped gave the node after the backup, until this one decided about it.
+    pub ahead: Option<Ahead>,
+    /// The WireGuard addresses in the source sets of `wanted`. None while the node's agent takes no exposures.
+    pub sources: Option<BTreeSet<IpAddr>>,
+}
+
+/// The number that a node got after the backup this database was restored from (`hub_release::backup`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Ahead {
+    #[serde(flatten)]
+    pub applied: Applied,
+    /// As [`Numbered::exposures`].
+    pub exposures: Option<Digest>,
+    /// As [`Numbered::peer_addresses`].
+    pub peer_addresses: Option<BTreeSet<Ipv4Addr>>,
+    /// As [`Numbered::sources`].
+    pub sources: Option<BTreeSet<IpAddr>>,
+    pub recorded: Recorded,
+}
+
+/// Leaves the number of `node` from the backup as it is, and forgets the one it got since.
+pub async fn forget_ahead(node: &str) -> Result<()> {
+    sql("UPDATE nodes SET firewall_ahead = NULL WHERE name = ?1")?
+        .bind(node)
+        .update()
+        .await?;
+    Ok(())
+}
+
+/// The policy that a node's records alone give it. The paths that running Operations opened come and go with them, so two
+/// numbers with the same one differ in nothing that anybody decided about the node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Recorded {
+    /// The digest of what every node uses: the operator rules, the transport ports and the Cluster LAN.
+    pub common: Digest,
+    /// The [`Snapshot::strict_digest`]. None while the node's agent takes no exposures.
+    pub strict: Option<Digest>,
+}
+
+impl std::fmt::Display for Recorded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.common)?;
+        self.strict
+            .iter()
+            .try_for_each(|strict| write!(f, " {strict}"))
+    }
+}
+
+impl<'de> Deserialize<'de> for Recorded {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl std::str::FromStr for Recorded {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> std::result::Result<Self, Self::Err> {
+        let (common, strict) = match text.split_once(' ') {
+            Some((common, strict)) => (common, Some(strict)),
+            None => (text, None),
+        };
+        Ok(Self {
+            common: common.parse()?,
+            strict: strict.map(str::parse).transpose()?,
+        })
+    }
+}
+
+/// `nodes.firewall_sources`: [`Numbered::sources`], and the revision they are of. An earlier release gives numbers too, without
+/// them.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Sources {
+    pub revision: u64,
+    pub addresses: BTreeSet<IpAddr>,
+}
+
+/// The access a node's row names.
+pub(super) fn access(name: &str) -> Result<Access> {
+    match name {
+        "legacy" => Ok(Access::Legacy),
+        "strict" => Ok(Access::Strict),
+        other => Err(laravel::Error::msg(format!(
+            "stored firewall access {other:?}"
+        ))),
+    }
+}
+
+/// Gives `node` another access. No route does yet.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub async fn set_access(node: &str, access: Access) -> Result<()> {
+    let name = match access {
+        Access::Legacy => "legacy",
+        Access::Strict => "strict",
+    };
+    sql("UPDATE nodes SET firewall_access = ?2 WHERE name = ?1")?
+        .bind(node)
+        .bind(name)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+impl Numbered {
+    /// Whether `wanted` is the number of this `content`.
+    #[must_use]
+    pub fn names(&self, content: &Snapshot) -> bool {
+        let addresses = self.peer_addresses.iter().flatten();
+        addresses.eq(&content.peer_addresses)
+            // An agent that takes no exposures misses none.
+            && content
+                .strict_digest()
+                .is_none_or(|exposures| self.exposures == Some(exposures))
+            && self
+                .wanted
+                .is_some_and(|wanted| wanted.digest == content.digest())
+    }
 }
 
 /// A rule change sent to a node, saved before its order.
@@ -106,11 +240,16 @@ pub enum Lan<'a> {
     Node(&'a str),
     /// Every member of every Cluster.
     All,
+    /// No Cluster: only the addresses at which nodes reach each other.
+    Peers,
 }
 
 /// Marks the snapshots of the nodes in `lan` as built from other Cluster LAN records than the current ones, in the
 /// transaction that changes them. Such a node is not in sync until the Hub numbered what it wants now. That happens once
 /// the change is committed, or with the node's next report, whatever becomes of the VPN's own publication.
+///
+/// The addresses a node's peers dial depend on what every other node can reach, so each of these changes marks every node
+/// whose agent takes them, also one that nobody could reach so far.
 ///
 /// A change that takes a member away calls this before it does.
 pub async fn lan_changed(lan: Lan<'_>) -> Result<()> {
@@ -118,22 +257,25 @@ pub async fn lan_changed(lan: Lan<'_>) -> Result<()> {
         Lan::Cluster(id) => (Some(id), None, None),
         Lan::Around(node) => (None, Some(node), Some(node)),
         Lan::Node(node) => (None, None, Some(node)),
-        Lan::All => (None, None, None),
+        Lan::All | Lan::Peers => (None, None, None),
     };
     let marked = sql(
         "WITH lan (node, cluster_id) AS (
              SELECT node, cluster_id FROM cluster_nodes UNION SELECT node, cluster_id FROM cluster_departures
          )
-         UPDATE nodes SET firewall_stale = 1 WHERE firewall_digest IS NOT NULL AND name IN (
-             SELECT node FROM lan WHERE cluster_id = ?1
-                 OR cluster_id IN (SELECT cluster_id FROM lan WHERE node = ?2)
-                 OR node = ?3
-                 OR (?1 IS NULL AND ?2 IS NULL AND ?3 IS NULL)
+         UPDATE nodes SET firewall_stale = 1 WHERE firewall_digest IS NOT NULL AND (
+             firewall_peer_addresses IS NOT NULL OR id IN (
+                 SELECT node FROM lan WHERE cluster_id = ?1
+                     OR cluster_id IN (SELECT cluster_id FROM lan WHERE node = (SELECT id FROM nodes WHERE name = ?2))
+                     OR node = (SELECT id FROM nodes WHERE name = ?3)
+                     OR ?4
+             )
          ) RETURNING name",
     )?
     .bind(cluster)
     .bind(around)
     .bind(node)
+    .bind(i64::from(matches!(lan, Lan::All)))
     .select()
     .await?
     .iter()
@@ -182,7 +324,7 @@ pub struct Rule {
 macro_rules! select {
     ($tail:literal) => {
         concat!(
-            "SELECT id, node, label, action, source, protocol, port, status, error_code, drift, drift_at, created_at, \
+            "SELECT id, (SELECT name FROM nodes WHERE id = node), label, action, source, protocol, port, status, error_code, drift, drift_at, created_at, \
              updated_at, held FROM firewall_rules ",
             $tail
         )
@@ -210,20 +352,22 @@ fn row(r: &Row) -> Result<Rule> {
 
 /// The rule `id` of `node`.
 pub async fn get(node: &str, id: i64) -> Result<Option<Rule>> {
-    sql(select!("WHERE node = ?1 AND id = ?2"))?
-        .bind(node)
-        .bind(id)
-        .select_one()
-        .await?
-        .as_ref()
-        .map(row)
-        .transpose()
+    sql(select!(
+        "WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND id = ?2"
+    ))?
+    .bind(node)
+    .bind(id)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(row)
+    .transpose()
 }
 
 /// The node's rules on this port and source, any protocol: the rules a new rule's identity meets.
 pub async fn on_port(node: &str, port: &str, source: &str) -> Result<Vec<Rule>> {
     sql(select!(
-        "WHERE node = ?1 AND port = ?2 AND source = ?3 ORDER BY id"
+        "WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND port = ?2 AND source = ?3 ORDER BY id"
     ))?
     .bind(node)
     .bind(port)
@@ -237,7 +381,7 @@ pub async fn on_port(node: &str, port: &str, source: &str) -> Result<Vec<Rule>> 
 
 /// Every rule of `node`, or of every node, by node then id.
 pub async fn list(node: Option<&str>) -> Result<Vec<Rule>> {
-    sql(select!("WHERE ?1 IS NULL OR node = ?1 ORDER BY node, id"))?
+    sql(select!("WHERE ?1 IS NULL OR node = (SELECT id FROM nodes WHERE name = ?1) ORDER BY (SELECT name FROM nodes WHERE id = node), id"))?
         .bind(node)
         .select()
         .await?
@@ -259,7 +403,7 @@ pub struct NewRule<'a> {
 pub async fn insert(r: &NewRule<'_>, now: DateTime<Utc>) -> Result<i64> {
     let now = ts(now);
     sql("INSERT INTO firewall_rules (node, action, port, protocol, source, label, status, drift, created_at, updated_at, held)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, 0) RETURNING id")?
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, 0) RETURNING id")?
     .bind(r.node)
     .bind(r.action)
     .bind(r.port)
@@ -312,40 +456,105 @@ pub async fn fail(id: i64, code: &str) -> Result<()> {
 /// How many revisions back a node may still hold one and have it confirmed. It misses as many changes in a row before.
 const FORMER_REVISIONS: i64 = 100;
 
-/// Gives `node` the number `wanted`, and saves the rule change it carries out.
-pub async fn number(node: &str, wanted: Applied, change: Option<&Change>) -> Result<()> {
+/// What a numbered snapshot holds that a legacy digest leaves out.
+#[derive(Debug, Clone, Default)]
+pub struct Beside<'a> {
+    /// The addresses its peers dial. None while the node's agent takes none.
+    pub peer_addresses: Option<&'a BTreeSet<Ipv4Addr>>,
+    /// The [`Snapshot::strict_digest`]. None while the node's agent takes no exposures.
+    pub exposures: Option<Digest>,
+    /// None when nobody said.
+    pub recorded: Option<Recorded>,
+    /// The WireGuard addresses in its source sets. None while the node's agent takes no exposures.
+    pub sources: Option<BTreeSet<IpAddr>>,
+}
+
+/// [`number`], unless the row of `node` is no longer as it was `read`: a change of the LAN records can have marked it since, and a
+/// number built from older records would take that mark away. Answers whether it gave the number.
+pub async fn number_unless_changed(
+    node: &str,
+    read: &Numbered,
+    wanted: Applied,
+    beside: Beside<'_>,
+    change: Option<&Change>,
+) -> Result<bool> {
+    super::transaction(async |_| {
+        let now = super::get_node(node).await?;
+        if now.is_none_or(|now| now.firewall != *read) {
+            return Ok(false);
+        }
+        number(node, wanted, beside, change).await?;
+        Ok(true)
+    })
+    .await
+}
+
+/// Gives `node` the number `wanted`, with what lies `beside` its digest, and saves the rule change it carries out.
+pub async fn number(
+    node: &str,
+    wanted: Applied,
+    beside: Beside<'_>,
+    change: Option<&Change>,
+) -> Result<()> {
+    let Beside {
+        peer_addresses,
+        exposures,
+        recorded,
+        sources,
+    } = beside;
+    let sources = sources
+        .map(|addresses| {
+            serde_json::to_string(&Sources {
+                revision: wanted.revision,
+                addresses,
+            })
+        })
+        .transpose()
+        .map_err(|e| laravel::Error::msg(format!("serialize the firewall sources: {e}")))?;
     let revision = i64::try_from(wanted.revision)
         .map_err(|_| laravel::Error::msg("the firewall revision is out of range"))?;
     let change = change
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| laravel::Error::msg(format!("serialize the firewall change: {e}")))?;
+    let addresses = peer_addresses
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| laravel::Error::msg(format!("serialize the peer addresses: {e}")))?;
     super::transaction(async |_| {
         // The same number comes again with the same content only.
         sql(
             "INSERT INTO firewall_revisions (node, revision, digest)
-             SELECT name, firewall_revision, firewall_digest FROM nodes WHERE name = ?1 AND firewall_digest IS NOT NULL
+             SELECT id, firewall_revision, firewall_digest FROM nodes WHERE name = ?1 AND firewall_digest IS NOT NULL
              ON CONFLICT (node, revision) DO NOTHING",
         )?
         .bind(node)
         .statement()
         .await?;
-        sql("DELETE FROM firewall_revisions WHERE node = ?1 AND revision < ?2")?
+        sql("DELETE FROM firewall_revisions WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND revision < ?2")?
             .bind(node)
             .bind(revision.saturating_sub(FORMER_REVISIONS))
             .delete()
             .await?;
+        // What the last snapshot names and nobody has, before this one takes its place.
+        super::address_waits::unowned(node).await?;
         sql(
             "UPDATE nodes SET firewall_revision = ?2, firewall_digest = ?3, firewall_change = ?4, firewall_stale = 0,
-                 firewall_conflict = 0
+                 firewall_conflict = 0, firewall_peer_addresses = ?5, firewall_exposures = ?6,
+                 firewall_recorded = ?7, firewall_ahead = NULL, firewall_sources = ?8
              WHERE name = ?1",
         )?
         .bind(node)
         .bind(revision)
         .bind(wanted.digest.to_string())
         .bind(&change)
+        .bind(&addresses)
+        .bind(exposures.map(|digest| format!("{revision} {digest}")))
+        .bind(recorded.map(|recorded| format!("{revision} {recorded}")))
+        .bind(&sources)
         .update()
         .await?;
+        super::address_waits::numbered(node).await?;
         super::realtime::updated(super::realtime::Record::Node(node)).await
     })
     .await
@@ -359,7 +568,7 @@ pub async fn issued(node: &str, applied: Applied) -> Result<bool> {
     Ok(sql(
         "SELECT 1 FROM nodes WHERE name = ?1 AND nats_key IS NOT NULL
          AND ((firewall_revision = ?2 AND firewall_digest = ?3)
-             OR EXISTS (SELECT 1 FROM firewall_revisions WHERE node = ?1 AND revision = ?2 AND digest = ?3))",
+             OR EXISTS (SELECT 1 FROM firewall_revisions WHERE node = nodes.id AND revision = ?2 AND digest = ?3))",
     )?
     .bind(node)
     .bind(revision)
@@ -385,7 +594,7 @@ pub async fn set_conflict(node: &str) -> Result<()> {
 /// The running rule changes of `node`: each Operation and the rule it names.
 async fn running(node: &str) -> Result<Vec<(String, Option<i64>)>> {
     sql(
-        "SELECT id, json_extract(params, '$.rule_id') FROM operations WHERE node = ?1 AND status = 'running'
+        "SELECT id, json_extract(params, '$.rule_id') FROM operations WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND status = 'running'
          AND kind IN ('firewall.allow', 'firewall.deny', 'firewall.remove')",
     )?
     .bind(node)
@@ -492,7 +701,7 @@ pub async fn delete(id: i64) -> Result<()> {
 
 /// The published ports of the database servers on `node`.
 pub async fn database_ports(node: &str) -> Result<Vec<u16>> {
-    sql("SELECT port FROM database_servers WHERE node = ?1 ORDER BY port")?
+    sql("SELECT port FROM database_servers WHERE node = (SELECT id FROM nodes WHERE name = ?1) ORDER BY port")?
         .bind(node)
         .select()
         .await?
@@ -508,7 +717,7 @@ pub async fn database_ports(node: &str) -> Result<Vec<u16>> {
 /// Whether a firewall Operation (`firewall.allow`, `firewall.deny`, `firewall.remove`) still runs on `node`.
 pub async fn change_running(node: &str) -> Result<bool> {
     Ok(sql(
-        "SELECT 1 FROM operations WHERE node = ?1 AND status = 'running'
+        "SELECT 1 FROM operations WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND status = 'running'
          AND kind IN ('firewall.allow', 'firewall.deny', 'firewall.remove') LIMIT 1",
     )?
     .bind(node)
@@ -520,7 +729,7 @@ pub async fn change_running(node: &str) -> Result<bool> {
 /// The input of the node's newest `node.add` Operation, where node add recorded its SSH port.
 pub async fn node_add_input(node: &str) -> Result<serde_json::Value> {
     let params = sql(
-        "SELECT params FROM operations WHERE node = ?1 AND kind = 'node.add' ORDER BY created_at DESC LIMIT 1",
+        "SELECT params FROM operations WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND kind = 'node.add' ORDER BY created_at DESC LIMIT 1",
     )?
     .bind(node)
     .scalar::<String>()
@@ -544,7 +753,7 @@ pub async fn protected(
     ports.wireguard = state
         .node_states
         .newest(&node.name)
-        .and_then(|(obs, _)| obs.firewall?.wireguard_listen_port);
+        .and_then(|(obs, _)| obs.firewall.as_ref()?.wireguard_listen_port);
     Ok(crate::firewall::protected(
         &roles,
         state.firewall_ports,

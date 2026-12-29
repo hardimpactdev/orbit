@@ -178,7 +178,7 @@ fn row(r: &SqlRow) -> Result<Row> {
             .map(crate::objective::from_stored)
             .transpose()?,
         issue: r.try_get(8)?,
-        runner: crate::runner::Runner::from_columns(r.try_get(17)?, r.try_get(18)?),
+        runner: crate::runner::Runner::from_columns(r.try_get(36)?, r.try_get(17)?, r.try_get(18)?),
         mode,
         attention,
         ready_at: opt_time(r, 12)?,
@@ -220,9 +220,10 @@ macro_rules! select {
     ($tail:expr, $brief:literal, $deliverables:literal, $objectives:literal) => {
         sql(concat!(
             "SELECT id, project_id, parent_id, position, title, ", $brief, ", status, ", $deliverables, ", issue, \
-             attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, runner_node, runner_template, mode, merged_at, admission_refusal, archived_at, \
+             attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, \
+             COALESCE((SELECT name FROM node_names WHERE id = runner_node), runner_node), runner_template, mode, merged_at, admission_refusal, archived_at, \
              merge_commit_sha, deployed_at, deploy_commit, deploy_release_id, deploy_outcome, ", $objectives, ", number, todo_since, \
-             admission_refused_at, admission_refused_head, merge_hold, merge_hold_at, merge_hold_head FROM tasks ",
+             admission_refused_at, admission_refused_head, merge_hold, merge_hold_at, merge_hold_head, runner_node FROM tasks ",
             $tail
         ))
     };
@@ -425,7 +426,7 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
     .bind(new.issue)
     .bind(new.ready_at.map(ts))
     .bind(ts(now))
-    .bind(new.runner.and_then(|r| r.hint_node.as_deref()))
+    .bind(new.runner.and_then(|r| r.hint_id.as_deref()))
     .bind(new.runner.map(|r| r.vm_template.as_str()))
     .bind(new.mode.and_then(stored_mode))
     .bind(objectives_text(new.objectives))
@@ -458,7 +459,7 @@ pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     .bind(&r.status)
     .bind(r.ready_at.map(ts))
     .bind(ts(now))
-    .bind(r.runner.as_ref().and_then(|r| r.hint_node.as_deref()))
+    .bind(r.runner.as_ref().and_then(|r| r.hint_id.as_deref()))
     .bind(r.runner.as_ref().map(|r| r.vm_template.as_str()))
     .bind(stored_mode(r.mode))
     .bind(objectives_text(r.objectives.as_deref()))
@@ -631,7 +632,10 @@ pub(crate) async fn hold_merge(
     .bind(task)
     .bind(hold.as_str())
     .bind(ts(now))
-    .bind(decision != Decision::BaseRepair)
+    .bind(!matches!(
+        decision,
+        Decision::BaseRepair | Decision::Policy
+    ))
     .update()
     .await?
         > 0)
@@ -761,7 +765,8 @@ pub(crate) async fn task_instance(task: i64) -> Result<Option<TaskInstance>> {
 pub(crate) async fn start_record(task: i64) -> Result<Option<TaskInstance>> {
     sql(
         "SELECT name, instance_id, waiting_code, waiting_message, waiting_since,
-            start_requested_at IS NOT NULL AS requested, host, slot_taken_at IS NOT NULL AS slot_held, start_requested_at, reserved
+            start_requested_at IS NOT NULL AS requested,
+            COALESCE((SELECT name FROM node_names WHERE id = task_starts.host), task_starts.host), slot_taken_at IS NOT NULL AS slot_held, start_requested_at, reserved
          FROM task_starts WHERE task_id = ?1 ORDER BY reserved DESC LIMIT 1",
     )?
     .bind(task)
@@ -1216,7 +1221,7 @@ pub(crate) async fn park_start(
     now: DateTime<Utc>,
 ) -> Result<Option<String>> {
     let freed = sql(
-        "SELECT host FROM task_instances WHERE task_id = ?1 AND instance_id IS NULL AND slot_taken_at IS NOT NULL",
+        "SELECT COALESCE((SELECT name FROM node_names WHERE id = task_instances.host), task_instances.host) FROM task_instances WHERE task_id = ?1 AND instance_id IS NULL AND slot_taken_at IS NOT NULL",
     )?
     .bind(task)
     .scalar::<Option<String>>()
@@ -1471,7 +1476,7 @@ pub(crate) async fn claim_vm_slot(task: i64, instance: i64, node: &NodeFacts) ->
     let free = slots_held(&node.name).await? < i64::from(node.max_concurrent_vms);
     Ok(sql(
         "UPDATE task_instances SET slot_taken_at = COALESCE(slot_taken_at, ?4)
-            WHERE task_id = ?1 AND instance_id = ?2 AND host = ?3
+            WHERE task_id = ?1 AND instance_id = ?2 AND host = (SELECT id FROM nodes WHERE name = ?3)
               AND (slot_taken_at IS NOT NULL OR ?5)",
     )?
     .bind(task)
@@ -1531,7 +1536,7 @@ pub(crate) async fn reconcile_parked_slots(node: Option<&str>) -> Result<()> {
     let rows = sql("SELECT b.task_id, b.instance_id FROM task_instances b
           JOIN instances i ON i.id = b.instance_id AND i.node = b.host
           WHERE b.slot_taken_at IS NOT NULL AND i.power = 'asleep'
-            AND (?1 IS NULL OR b.host = ?1)")?
+            AND (?1 IS NULL OR b.host = (SELECT id FROM nodes WHERE name = ?1))")?
     .bind(node)
     .select()
     .await?;
@@ -1545,9 +1550,11 @@ pub(crate) async fn reconcile_parked_slots(node: Option<&str>) -> Result<()> {
 /// no new task. A queued one waits in the Mac FIFO and holds nothing. An ordinary converge or
 /// provider CLI install never claims task capacity.
 async fn maintenance_held(host: &str) -> Result<bool> {
-    Ok(sql("SELECT EXISTS(SELECT 1 FROM operations WHERE node = ?1
+    Ok(sql(
+        "SELECT EXISTS(SELECT 1 FROM operations WHERE node = (SELECT id FROM nodes WHERE name = ?1)
         AND kind = 'node.converge' AND status = 'running'
-        AND json_type(params, '$.provider_template') = 'object')")?
+        AND json_type(params, '$.provider_template') = 'object')",
+    )?
     .bind(host)
     .scalar()
     .await?
@@ -1559,7 +1566,7 @@ async fn maintenance_held(host: &str) -> Result<bool> {
 async fn held_templates(nodes: &[NodeFacts]) -> Result<Vec<String>> {
     let mut templates = Vec::new();
     for held in sql(
-        "SELECT node, json_extract(params, '$.provider_template.name') FROM operations
+        "SELECT COALESCE((SELECT name FROM node_names WHERE id = node), node), json_extract(params, '$.provider_template.name') FROM operations
          WHERE kind = 'node.converge' AND status = 'running'
            AND json_type(params, '$.provider_template') = 'object'",
     )?
@@ -1674,7 +1681,7 @@ fn takes_tasks(node: &NodeFacts, template: &String) -> bool {
 /// The queued template refreshes in FIFO order: Operation, Mac, template and request time.
 async fn queued_refreshes() -> Result<Vec<(String, String, String, String)>> {
     sql(
-        "SELECT id, node, json_extract(params, '$.provider_template.name'), created_at FROM operations
+        "SELECT id, COALESCE((SELECT name FROM node_names WHERE id = node), node), json_extract(params, '$.provider_template.name'), created_at FROM operations
          WHERE kind = 'node.converge' AND status = 'queued'
            AND json_type(params, '$.provider_template') = 'object'
          ORDER BY created_at, rowid",
@@ -1692,7 +1699,7 @@ async fn queued_refreshes() -> Result<Vec<(String, String, String, String)>> {
 /// the VM. An Instance with an open Operation is not settled yet.
 async fn failed_vm_remains(node: &str) -> Result<bool> {
     Ok(sql("SELECT EXISTS(SELECT 1 FROM instances i JOIN instance_vm_templates v ON v.instance_id = i.id
-         WHERE i.node = ?1 AND i.status = 'failed'
+         WHERE i.node = (SELECT id FROM nodes WHERE name = ?1) AND i.status = 'failed'
            AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.status IN ('queued','running')
                  AND json_extract(o.params, '$.instance_id') = i.id)
            AND NOT COALESCE((SELECT o.status IN ('failed','cancelled') AND o.error_code NOT IN
@@ -1726,15 +1733,15 @@ pub(crate) async fn provider_template_idle(node: &NodeFacts) -> orbit_extension:
     let busy = sql(
         "SELECT EXISTS(
         SELECT 1 FROM task_instances b LEFT JOIN instances i ON i.id = b.instance_id
-        WHERE i.node = ?1 OR (b.host = ?1 AND (b.slot_taken_at IS NOT NULL OR b.instance_id IS NOT NULL
+        WHERE i.node = (SELECT id FROM nodes WHERE name = ?1) OR (b.host = (SELECT id FROM nodes WHERE name = ?1) AND (b.slot_taken_at IS NOT NULL OR b.instance_id IS NOT NULL
             OR b.start_requested_at IS NOT NULL OR b.wake_requested_at IS NOT NULL OR b.wake_operation_id IS NOT NULL))
         UNION ALL SELECT 1 FROM instances i JOIN instance_vm_templates v ON v.instance_id = i.id
-        WHERE i.node = ?1 AND (i.status != 'failed' OR EXISTS (
+        WHERE i.node = (SELECT id FROM nodes WHERE name = ?1) AND (i.status != 'failed' OR EXISTS (
             SELECT 1 FROM operations o WHERE o.status IN ('queued','running')
               AND json_extract(o.params, '$.instance_id') = i.id))
         UNION ALL SELECT 1 FROM operations o WHERE o.status IN ('queued','running')
-          AND ((o.node = ?1 AND o.kind IN ('instance.create','instance.wake'))
-            OR EXISTS (SELECT 1 FROM capacity_reservations c WHERE c.operation_id = o.id AND c.node = ?1))
+          AND ((o.node = (SELECT id FROM nodes WHERE name = ?1) AND o.kind IN ('instance.create','instance.wake'))
+            OR EXISTS (SELECT 1 FROM capacity_reservations c WHERE c.operation_id = o.id AND c.node = (SELECT id FROM nodes WHERE name = ?1)))
         )",
     )?
     .bind(&node.name)
@@ -1748,7 +1755,7 @@ pub(crate) async fn provider_template_idle(node: &NodeFacts) -> orbit_extension:
 /// Counts the slots held on `host`.
 async fn slots_held(host: &str) -> Result<i64> {
     Ok(
-        sql("SELECT COUNT(*) FROM task_instances WHERE host = ?1 AND slot_taken_at IS NOT NULL")?
+        sql("SELECT COUNT(*) FROM task_instances WHERE host = (SELECT id FROM nodes WHERE name = ?1) AND slot_taken_at IS NOT NULL")?
             .bind(host)
             .scalar::<i64>()
             .await?
@@ -1785,8 +1792,17 @@ pub(crate) async fn select_mac_task_placement<'a>(
 }
 
 pub(crate) async fn take_slot(task: i64, host: &str, now: DateTime<Utc>) -> Result<()> {
-    sql("UPDATE task_instances SET host = ?2, queued_at = COALESCE(queued_at, ?3), slot_taken_at = ?3
-         WHERE task_id = ?1")?.bind(task).bind(host).bind(ts(now)).statement().await?;
+    let taken = sql("UPDATE task_instances SET host = n.id, queued_at = COALESCE(queued_at, ?3), slot_taken_at = ?3
+         FROM nodes n WHERE task_id = ?1 AND n.name = ?2")?
+        .bind(task)
+        .bind(host)
+        .bind(ts(now))
+        .update()
+        .await?;
+    // A slot without its Mac would be held and never given back.
+    if taken == 0 {
+        return Err(laravel::Error::msg(format!("task {task} took no slot on node {host}")).into());
+    }
     Ok(())
 }
 
@@ -1824,6 +1840,8 @@ pub(crate) async fn spillover(
 pub(crate) async fn mac_waiters() -> Result<Vec<(i64, String, Option<Runner>)>> {
     sql("SELECT b.task_id, COALESCE(b.queued_at, b.start_requested_at),
             CASE WHEN t.runner_template IS NULL THEN r.node ELSE t.runner_node END,
+            CASE WHEN t.runner_template IS NULL THEN COALESCE((SELECT name FROM node_names WHERE id = r.node), r.node)
+                 ELSE COALESCE((SELECT name FROM node_names WHERE id = t.runner_node), t.runner_node) END,
             CASE WHEN e.execution = 'web_lab' OR (e.execution = 'mac_runner' AND r.vm_template IS NULL)
                  THEN NULL ELSE COALESCE(t.runner_template, r.vm_template) END
          FROM task_starts b JOIN tasks t ON t.id = b.task_id
@@ -1836,7 +1854,7 @@ pub(crate) async fn mac_waiters() -> Result<Vec<(i64, String, Option<Runner>)>> 
                 WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))
          ORDER BY b.queued_at, b.task_id")?
         .bind(INSTANCE_VM_LIMIT_REACHED).select().await?.iter()
-        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, Runner::from_columns(r.try_get(2)?,r.try_get(3)?))))
+        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, Runner::from_columns(r.try_get(2)?, r.try_get(3)?, r.try_get(4)?))))
         .collect()
 }
 
@@ -1868,7 +1886,7 @@ pub(crate) async fn admit(
     now: DateTime<Utc>,
 ) -> Result<Admission> {
     if let Some(host) =
-        sql("SELECT host FROM task_instances WHERE task_id = ?1 AND slot_taken_at IS NOT NULL")?
+        sql("SELECT COALESCE((SELECT name FROM node_names WHERE id = task_instances.host), task_instances.host) FROM task_instances WHERE task_id = ?1 AND slot_taken_at IS NOT NULL")?
             .bind(task)
             .scalar::<String>()
             .await?
@@ -1944,7 +1962,7 @@ pub(crate) async fn give_back_slot(task: i64) -> Result<bool> {
 /// whether a slot was released.
 pub(crate) async fn release_destroyed_slot(project: i64, name: &str, node: &str) -> Result<bool> {
     Ok(sql("UPDATE task_instances SET slot_taken_at = NULL
-         WHERE name = ?2 AND host = ?3 AND slot_taken_at IS NOT NULL
+         WHERE name = ?2 AND host = (SELECT id FROM nodes WHERE name = ?3) AND slot_taken_at IS NOT NULL
             AND task_id IN (SELECT id FROM tasks WHERE project_id = ?1)")?
     .bind(project)
     .bind(name)

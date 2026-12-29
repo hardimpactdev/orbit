@@ -3,7 +3,7 @@ title: "Rename the Hub's node"
 description: "Move the Hub's serving node from the name gateway to hub and give the Hub its new NATS user with orbit-hub hub-rename, check the result, and roll back or confirm."
 ---
 
-`orbit-hub hub-rename` gives the Hub's serving node the name `hub` when it is called `gateway`, and moves the Hub's NATS user from `orbit-nats-user:gateway` to `orbit-nats-user:hub`. Agents and the message bus know the Hub by both, so [`node:update`](/api/node/update) refuses the rename with `node.rename_managed` and you run this command on the Hub's host instead.
+`orbit-hub hub-rename` gives the Hub's serving node the name `hub` when it is called `gateway`, and moves the Hub's NATS user from `orbit-nats-user:gateway` to `orbit-nats-user:hub`. Agents and the message bus know the Hub by both, so [`node:update`](/api/node/update) refuses the rename with `node.serving_host` and you run this command on the Hub's host instead.
 
 The node keeps its roles, grants, address, keys and records. A serving node with any other name keeps that name, and only the NATS user changes.
 
@@ -75,7 +75,7 @@ Each refusal starts with one of these codes and changes nothing, unless the tabl
 | `hub_rename.name_taken` | Something listed in the message already uses the name, or another node holds the Hub's role. |
 | `hub_rename.vpn_hub` | The serving node is also the WireGuard hub. |
 | `hub_rename.operations_open` | The listed Operations involve the node, move a role, or release the Hub. |
-| `hub_rename.orders_open` | The Agent has not finished every order it was sent. |
+| `hub_rename.orders_open` | The Agent has not finished every order it was sent, over NATS or the message bus. An order from the message bus counts until the Hub has heard from the Agent that it ended, so let the Hub run and try again. |
 | `hub_rename.broker_moving` | The `nats` role is moving to another node. |
 | `hub_rename.not_prepared`, `hub_rename.nats_not_admitted` | The broker does not admit the new NATS user yet. |
 | `hub_rename.broker_failed` | The broker did not take its new configuration. Run the same step again. |

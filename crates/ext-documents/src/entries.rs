@@ -174,7 +174,8 @@ pub(super) enum Precondition {
 macro_rules! entry_columns {
     () => {
         "e.id, e.kind, e.parent_id, e.name, e.revision, e.archived_at, e.created_at, e.updated_at,
-         v.id, v.number, v.media_type, v.size_bytes, v.sha256, v.created_at, v.created_by_node, v.storage_key"
+         v.id, v.number, v.media_type, v.size_bytes, v.sha256, v.created_at,
+         (SELECT name FROM nodes WHERE id = v.created_by_node), v.storage_key"
     };
 }
 
@@ -313,7 +314,7 @@ pub(super) async fn version(
     entry.require_file()?;
     if let Some(version) = version {
         positive("version", version)?;
-        let row = db.query("SELECT number, media_type, size_bytes, sha256, created_at, created_by_node, storage_key
+        let row = db.query("SELECT number, media_type, size_bytes, sha256, created_at, (SELECT name FROM nodes WHERE id = created_by_node), storage_key
                             FROM project_document_versions WHERE entry_id = ?1 AND id = ?2")
             .bind(entry.id).bind(version).select_one().await.map_err(database_error)?
             .ok_or_else(not_found)?;
@@ -348,7 +349,7 @@ pub(super) async fn versions(
         })
         .transpose()?;
     let rows = db
-        .query("SELECT id, number, media_type, size_bytes, sha256, created_at, created_by_node, storage_key
+        .query("SELECT id, number, media_type, size_bytes, sha256, created_at, (SELECT name FROM nodes WHERE id = created_by_node), storage_key
                 FROM project_document_versions WHERE entry_id = ?1 AND (?2 IS NULL OR number < ?2)
                 ORDER BY number DESC LIMIT ?3")
         .bind(entry.id)
@@ -519,7 +520,7 @@ async fn insert_version(
     let size = i64::try_from(version.size_bytes).map_err(|_| internal())?;
     db.query("INSERT INTO project_document_versions
               (entry_id, number, media_type, size_bytes, sha256, storage_key, created_by_node, created_at)
-              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING id")
+              VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE((SELECT id FROM nodes WHERE name = ?7), ?7), ?8) RETURNING id")
         .bind(entry).bind(number).bind(version.media_type).bind(size).bind(version.sha256)
         .bind(version.storage_key).bind(version.author).bind(now)
         .scalar::<i64>().await.map_err(database_error)?.ok_or_else(internal)

@@ -201,7 +201,10 @@ async fn watch_registry(
     let client =
         async_nats::ConnectOptions::with_nkey(credentials::nats_seed(&config.nats_credentials)?)
             .custom_inbox_prefix(subject::inbox(&config.node))
-            .name(format!("orbit-agent {} websocket apps", config.node))
+            .name(orbit_proto::identity::side_client(
+                &config.node,
+                orbit_proto::identity::WEBSOCKET_APPS,
+            ))
             .ping_interval(Duration::from_secs(5))
             .retry_on_initial_connect()
             .event_callback(move |event| {

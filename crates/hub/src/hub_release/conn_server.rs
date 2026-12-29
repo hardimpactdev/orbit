@@ -30,8 +30,6 @@ use orbit_hub_core::converge::{
     ConnServerRollout, conn_server_rollout, host_conn_server_rollout, host_provider_pending,
 };
 use orbit_hub_core::db::{self, Status, activities::NewActivity};
-#[cfg(test)]
-use orbit_hub_core::locks::ResourceKind;
 use orbit_hub_core::release_storage::{
     ArtifactKey, MULTIPART_CHUNK_BYTES, PruneOptions, PublicationRecord, PublishOutcome,
     PublishRequest, ReleaseStorageConfig, config, http_client, publish_artifact_with_options,
@@ -1395,7 +1393,7 @@ where
             continue;
         }
 
-        if app_state.locks.has_node_claim(&node.name) {
+        if app_state.locks.has_node_claim(node.id) {
             report.skipped_busy.push(node.name);
             merge_retry(&mut report.retry_after, BUSY_RETRY_DELAY);
             continue;
@@ -1764,6 +1762,10 @@ pub(super) mod tests {
                     in_sync: Some(true),
                     unconfirmed: None,
                     emergency_open: None,
+                    unsettled: Default::default(),
+                    revoking: false,
+                    ssh_ports: None,
+                    boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
                     wireguard_listen_port: None,
                     applied: None,
                 }),
@@ -2021,7 +2023,7 @@ pub(super) mod tests {
         // Hold node lock on dev-busy so rollout skips it cleanly.
         let _busy_claim = state
             .locks
-            .try_claim_all(ResourceKind::Node, &["dev-busy".to_owned()])
+            .try_claim([orbit_hub_core::testing::node_lock("dev-busy").await])
             .expect("claim dev-busy");
 
         // Pre-compute the exact tarball identity so dev-converged can report it up front.

@@ -76,6 +76,79 @@ pub mod testing {
         }
     }
 
+    /// The identity a test without the Hub's nodes gives the one called `name`, always the same.
+    #[must_use]
+    pub fn node_id(name: &str) -> String {
+        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+        let mut hash = DefaultHasher::new();
+        name.hash(&mut hash);
+        format!(
+            "00000000-0000-4000-8000-{:012x}",
+            hash.finish() & 0xffff_ffff_ffff
+        )
+    }
+
+    /// The node `name` as a caller, with its [`node_id`].
+    #[must_use]
+    pub fn caller(name: &str) -> crate::Caller {
+        crate::Caller::Node {
+            id: node_id(name),
+            name: name.to_owned(),
+        }
+    }
+
+    /// The Hub's nodes as an extension's queries read them: who each one is (`id`) and what it is called.
+    pub const NODES: [&str; 2] = [
+        "CREATE TABLE nodes (id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
+        "CREATE VIEW node_names (id, name) AS SELECT id, name FROM nodes",
+    ];
+
+    /// Makes the keys to `nodes` in the tables an extension's migrations just made reference `nodes.id`, as the Hub's
+    /// `node_ids` migration does. The tables are still empty.
+    ///
+    /// # Errors
+    ///
+    /// When the database refuses a statement.
+    pub async fn reference_node_ids(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
+        let read = async |tx: &mut laravel::db::Transaction<'_>, sql: &'static str| {
+            tx.query(sql)
+                .select()
+                .await?
+                .iter()
+                .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+                .collect::<laravel::Result<Vec<(String, String)>>>()
+        };
+        let tables = read(
+            tx,
+            "SELECT name, sql FROM sqlite_schema WHERE type = 'table'
+             AND (sql LIKE '%REFERENCES nodes (name)%' OR sql LIKE '%REFERENCES nodes(name)%')",
+        )
+        .await?;
+        let others = read(
+            tx,
+            "SELECT tbl_name, sql FROM sqlite_schema WHERE type IN ('index', 'trigger') AND sql IS NOT NULL",
+        )
+        .await?;
+        for (table, sql) in &tables {
+            let made = sql
+                .replace("nodes (name)", "nodes (id)")
+                .replace("nodes(name)", "nodes(id)");
+            let again = others
+                .iter()
+                .filter(|(of, _)| of == table)
+                .map(|(_, sql)| sql.clone());
+            for statement in [format!("DROP TABLE {table}"), made]
+                .into_iter()
+                .chain(again)
+            {
+                tx.query(laravel::db::AssertSqlSafe(statement))
+                    .statement()
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Binds [`TestTransactions`] for [`crate::transaction`].
     pub fn register(services: &mut Registrar) {
         services.singleton_as(|_| async {

@@ -646,7 +646,7 @@ async fn an_old_mac_agent_never_wakes_a_task_for_a_review_on_unrefreshed_tools()
         db::node_settings::set_platform(NODE, "macos").await.unwrap();
         db::instances::set_vm_template(copy, "base").await.unwrap();
         db::instances::set_power(copy, "asleep", Utc::now()).await.unwrap();
-        set("UPDATE task_instances SET host = 'correction-node', slot_taken_at = NULL WHERE task_id = ?1", &task).await;
+        set("UPDATE task_instances SET host = (SELECT id FROM nodes WHERE name = 'correction-node'), slot_taken_at = NULL WHERE task_id = ?1", &task).await;
 
         let sent = conn.deliveries().len();
         let checks = show(&s, &task).await["evidence"]["checks"].clone();

@@ -107,6 +107,7 @@ words!(pub(crate) HoldReason {
     DraftBranch = "draft_branch",
     DraftMoved = "draft_moved",
     Redrafted = "redrafted",
+    PolicyUnread = "policy_unread",
 });
 
 words!(pub TaskMode {
@@ -204,6 +205,8 @@ pub(crate) enum HoldReason {
     DraftMoved,
     /// A person turned the ready pull request back into a draft: their choice, never a problem.
     Redrafted,
+    /// GitHub did not answer what `main` of Orbit's own repository requires. The next complete read ends it.
+    PolicyUnread,
 }
 
 impl AttentionReason {

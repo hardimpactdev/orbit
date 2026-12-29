@@ -22,6 +22,8 @@ async fn live_nats_websocket_registry_has_role_scoped_push_and_private_snapshot_
         .unwrap();
     let seal = SealKey::generate();
     db::record_seal_key("ws", &seal.public()).await.unwrap();
+    // The test's agent knows itself by its node's name, as one from before the identities does.
+    db::node_wire::test_legacy("ws", None).await;
     db::websockets::create(
         "gateway",
         "reserved",

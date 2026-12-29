@@ -36,6 +36,7 @@ use crate::{
     db::{self, Operation},
     locks::Claim,
 };
+use orbit_hub_core::firewall::paths;
 
 pub use orbit_hub_core::operations::kinds::ROLE_RELOCATE as KIND;
 
@@ -105,8 +106,9 @@ pub(crate) trait Playbook: Sync {
     }
 
     /// Whether the engine puts the role on the target with [`Self::install`] (by default `role.add`) while it prepares,
-    /// and takes it off with `role.remove` in a rollback. A playbook that stages its target itself answers false: the engine then never
-    /// sends either order, so a rollback cannot remove what the target held before.
+    /// and takes it off with `role.remove` in a rollback, once an order may have reached the target. A
+    /// playbook that stages its target itself answers false: the engine then never sends either order, so a rollback
+    /// cannot remove what the target held before.
     fn installs_role(&self) -> bool {
         true
     }
@@ -270,9 +272,6 @@ pub(super) fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
     if playbook(role).is_none() || from == op.node {
         return None;
     }
-    if state.locks.has_node_claim(from) || state.locks.has_node_claim(&op.node) {
-        return None;
-    }
     let job_fut: super::Job = Box::pin(job(state.clone(), op.clone()));
     Some(Resumed::from(job_fut))
 }
@@ -382,6 +381,10 @@ impl Movement {
                 require_online(state, from).await?;
             }
             require_online(state, to).await?;
+            if self.playbook.moves_row() {
+                // Before the first step: a resumed job may reach neither node while the fleet is between the two.
+                paths::open_moving_role(state, role, from, to).await?;
+            }
         }
         record_step(PREPARING, &json!({})).await?;
         let target = if self.playbook.installs_role() {
@@ -435,7 +438,13 @@ impl Movement {
                 return Ok(());
             }
             self.playbook.rollback(self).await?;
-            if !self.playbook.installs_role() {
+            // Its install is the first order that the target gets. Without one there is nothing to take off, and a
+            // `role.remove` would clean up a host that the relocation never touched.
+            if !self.playbook.installs_role()
+                || !db::order_transports::may_have_reached(self.id, &self.to)
+                    .await
+                    .map_err(db_err)?
+            {
                 return Ok(());
             }
             let mut out = send_step(
@@ -455,7 +464,7 @@ impl Movement {
         // goes: a `failed` row left behind would block `node:converge` and a retry. Only a rollback that may have
         // left the role on the host keeps it, `failed`, for an operator to remove.
         match rollback {
-            // A moved row never reached the target: the source keeps it.
+            // The source keeps a moved row, or has it again.
             Ok(()) if self.playbook.moves_row() => {}
             Ok(()) => db::delete_role(&self.to, self.role).await.map_err(db_err)?,
             Err(cleanup) if self.playbook.moves_row() => {

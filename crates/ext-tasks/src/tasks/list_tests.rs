@@ -96,7 +96,7 @@ async fn a_page_runs_the_same_queries_for_0_1_and_100_rows(_app: Application) {
     }));
     let reader = Reader {
         host: &*host,
-        caller: &Caller::Node("operator".into()),
+        caller: &orbit_extension::testing::caller("operator"),
     };
     for number in 1..=100 {
         let running = seed(1, "todo", None, TaskMode::Automated).await;
@@ -205,7 +205,7 @@ async fn summaries_match_full_rows_for_both_access_levels(_app: Application) {
     observed(done, 42).await;
 
     for node in ["operator", "stranger"] {
-        let caller = Caller::Node(node.into());
+        let caller = orbit_extension::testing::caller(node);
         let reader = Reader {
             host: &*host,
             caller: &caller,
@@ -292,7 +292,7 @@ async fn lane_filters_and_counts_share_the_board_scope(_app: Application) {
     let host = fake("awake").await;
     let reader = Reader {
         host: &*host,
-        caller: &Caller::Node("stranger".into()),
+        caller: &orbit_extension::testing::caller("stranger"),
     };
     let lanes = [
         ("backlog", vec!["backlog"]),
@@ -369,7 +369,7 @@ async fn approved_summaries_reuse_page_records(_app: Application) {
     }));
     let reader = Reader {
         host: &*host,
-        caller: &Caller::Node("operator".into()),
+        caller: &orbit_extension::testing::caller("operator"),
     };
     for instance in [41, 42] {
         let task = seed(1, "todo", None, TaskMode::Automated).await;

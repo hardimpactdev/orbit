@@ -1018,12 +1018,7 @@ async fn a_removal_runs_its_hooks_in_the_transaction_and_revokes_after(app: Appl
         (
             Method::PATCH,
             "/api/v1/nodes/nick",
-            json!({"name": "new-nick"}),
-        ),
-        (
-            Method::PATCH,
-            "/api/v1/nodes/nick",
-            json!({"wireguard_ip": "10.44.0.36"}),
+            json!({"name": "new-nick", "wireguard_ip": "10.44.0.36"}),
         ),
         (
             Method::POST,
@@ -1071,6 +1066,14 @@ async fn a_removal_runs_its_hooks_in_the_transaction_and_revokes_after(app: Appl
             Some("10.44.0.37")
         );
     }
+    // Another name alone leaves who the node is as it was, so it asks nobody to revoke anything.
+    SEEN.lock().unwrap().as_mut().unwrap().fail_revoke = true;
+    for (node, name) in [("nick", "new-nick"), ("new-nick", "nick")] {
+        let uri = format!("/api/v1/nodes/{node}");
+        let (status, body) = call(&s, Method::PATCH, &uri, Some(json!({"name": name}))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["name"], name);
+    }
     // The failed removal released its claim, so the node takes records again until a repeat claims it.
     assert!(!db::node_removal::claimed("nick").await.unwrap());
     SEEN.lock().unwrap().as_mut().unwrap().fail_revoke = false;
@@ -1085,10 +1088,7 @@ async fn a_removal_runs_its_hooks_in_the_transaction_and_revokes_after(app: Appl
     let seen = SEEN.lock().unwrap().take().unwrap();
     assert_eq!(seen.removed, vec![pair.clone(), pair.clone()]);
     assert_eq!(seen.revoked, vec![pair.clone(), pair.clone(), pair]);
-    assert_eq!(
-        seen.revoked_identities,
-        ["nick", "nick", "sabre", "nick", "nick"]
-    );
+    assert_eq!(seen.revoked_identities, ["nick", "sabre", "nick", "nick"]);
 }
 
 #[laravel::test(app = crate::app::testing)]

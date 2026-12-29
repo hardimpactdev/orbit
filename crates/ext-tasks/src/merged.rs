@@ -423,6 +423,8 @@ pub(crate) async fn after_close(host: Arc<dyn Host>, task: i64) -> HostResult<()
             Ok(())
         }
         _ => {
+            // The cancel can be held: a read of the task must not wait for a closed pull request meanwhile.
+            crate::pulls::state::closed(row.project_id, number).await?;
             let worker = Arc::clone(&host);
             host.start_internal_operation_with_input(
                 lifecycle::CANCEL,

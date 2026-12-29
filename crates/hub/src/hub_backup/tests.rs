@@ -151,7 +151,10 @@ async fn a_second_run_is_skipped_while_one_is_in_progress() {
 async fn snapshots_committed_wal_data_and_publishes_only_encrypted_objects() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("live.db");
-    let app = app::tool(path.to_str().unwrap(), None);
+    let app = app::tool(
+        path.to_str().unwrap(),
+        orbit_hub_core::access::WireGuardNetwork::testing(),
+    );
     let store = MemoryStore::default();
     app.scope(async || {
         app::migrate().await?;
@@ -261,7 +264,10 @@ fn hub_backup_status_persists_across_restarts() {
 fn backup_status_persists(name: &str) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(name);
-    let first = app::tool(path.to_str().unwrap(), None);
+    let first = app::tool(
+        path.to_str().unwrap(),
+        orbit_hub_core::access::WireGuardNetwork::testing(),
+    );
     let store = MemoryStore::default();
     store.fail_puts.store(true, Ordering::Relaxed);
     laravel::testing::__run(first.scope(async || {
@@ -273,7 +279,10 @@ fn backup_status_persists(name: &str) {
     }));
     drop(first);
 
-    let second = app::tool(path.to_str().unwrap(), None);
+    let second = app::tool(
+        path.to_str().unwrap(),
+        orbit_hub_core::access::WireGuardNetwork::testing(),
+    );
     laravel::testing::__run(second.scope(async || {
         let status = read_status()
             .await
@@ -293,7 +302,10 @@ fn backup_status_persists(name: &str) {
     }));
     drop(second);
 
-    let third = app::tool(path.to_str().unwrap(), None);
+    let third = app::tool(
+        path.to_str().unwrap(),
+        orbit_hub_core::access::WireGuardNetwork::testing(),
+    );
     laravel::testing::__run(third.scope(async || {
         let status = read_status().await.unwrap().expect("row");
         assert!(status.last_success_at.is_some());

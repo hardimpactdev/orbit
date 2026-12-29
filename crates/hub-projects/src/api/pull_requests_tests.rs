@@ -480,10 +480,14 @@ async fn oauth_pkce_state_node_grants_and_pr_write_guards_work(app: Application)
     let challenge = pkce_s256_challenge("test-verifier-12345");
     assert!(!challenge.is_empty());
     let state_hash = hash_state("random-state-token");
+    orbit_hub_core::testing::ensure_node("mac").await;
+    let mac = crate::db::node_ids::require("mac")
+        .await
+        .expect("the caller");
     github_auth::insert_oauth_state(
         &state_hash,
         7,
-        "mac",
+        mac,
         "test-verifier-12345",
         OAUTH_CALLBACK_URL,
         now + TimeDelta::minutes(10),
@@ -496,7 +500,7 @@ async fn oauth_pkce_state_node_grants_and_pr_write_guards_work(app: Application)
         .expect("take state")
         .expect("present once");
     assert_eq!(first.profile_id, 7);
-    assert_eq!(first.caller_node, "mac");
+    assert_eq!(first.caller, Some(mac));
     assert_eq!(first.pkce_verifier.as_str(), "test-verifier-12345");
     assert_eq!(first.redirect_uri, OAUTH_CALLBACK_URL);
     assert!(
@@ -600,10 +604,11 @@ async fn oauth_pkce_state_node_grants_and_pr_write_guards_work(app: Application)
     .expect("comment posted");
     assert_eq!(comment_res["id"], 99);
 
+    // Orbit's own repository refuses every direct merge, so another one shows the stale head.
     let conflict = writes::run_pr_action(
         s.github_api.as_ref(),
         "ghp_valid_personal_token",
-        &repo,
+        &crate::github::Repository::parse("acme/shop").unwrap(),
         383,
         "merge",
         Some("squash"),

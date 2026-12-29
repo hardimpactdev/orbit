@@ -1519,7 +1519,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "A node with this name already exists (`node.exists`), the Hub's own node may need the name back (`node.name_reserved`), another node lifecycle, role or converge Operation holds this node name (`operation.target_busy`, `Another Operation owns this target.`), or `Idempotency-Key` belongs to another `node.add` request (`operation.idempotency_conflict`).",
+            "description": "A node with this name already exists (`node.exists`), the Hub's own node may need the name back (`node.name_reserved`), another node uses the WireGuard address (`node.wireguard_ip_taken`), a node with strict access may still admit the address as a former node's (`node.wireguard_ip_held`; `error.details.waiting_nodes` names those nodes), another node lifecycle, role or converge Operation holds this node name (`operation.target_busy`, `Another Operation owns this target.`), or `Idempotency-Key` belongs to another `node.add` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1671,7 +1671,7 @@
             }
           },
           "502": {
-            "description": "The node identity could not be revoked (`node_access.revoke_failed`). `details.failures` names each target that still holds credentials. Its grants stay removed, the removal does not start and its claim is released, so the node stays usable. Retry the request to finish.",
+            "description": "The node identity could not be revoked (`node_access.revoke_failed`). `details.failures` names each target that still holds credentials. Its grants stay removed, the removal does not start and its claim is released, so the node stays usable. Retry the request to finish. Sessions on an asleep Instance do not fail the removal: they are revoked before the Instance is recorded awake.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1688,7 +1688,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Changes a node's name, platform, LAN address, operator-device WireGuard public key, per-node role settings, or private resolver override. Answers at once; no Operation runs. A `dns_server_override` change re-converges only that node's WireGuard peer before answering.",
+        "description": "Changes a node's name, platform, LAN address, operator-device WireGuard public key, per-node role settings, or private resolver override. Answers at once; no Operation runs. A new name is saved whole or not at all, and changes only what the node is called: its `id`, credentials, connections, roles, grants and records stay as they are, and its agent does not restart. Its private DNS names, `<name>.<domain>` and every name below it, move to the new name, and the former ones stop answering. A `dns_server_override` change re-converges only that node's WireGuard peer before answering.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -1705,8 +1705,8 @@
                 "properties": {
                   "name": {
                     "type": "string",
-                    "pattern": "^[A-Za-z0-9_-]{1,63}$",
-                    "description": "A new name. Only for a node whose agent never connected."
+                    "pattern": "^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$",
+                    "description": "A new name that no node has in any spelling, and that nothing else claims or answers in the private DNS. It is one DNS label, so it has no `_`. The private DNS answers it in lower case. It needs Hub access. The Hub's own node, the node with the `vpn` role and a node that is being removed keep their names."
                   },
                   "platform": {
                     "type": "string",
@@ -1805,7 +1805,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Operation holds the node (`operation.target_busy`), its identity is changing (`node.busy`), or the serving node is being renamed or assigned an address (`node.serving_host`). Platform and name changes can be refused with `node.platform_managed`, `node.rename_managed` or `node.name_reserved`. WireGuard key changes can be refused with `node.wireguard_key_managed`, `node.wireguard_key_hub`, or `node.wireguard_key_taken`. Changing an app-dev storage setting on a node where that role is active, pending, or removing returns `node.role_active`. A duplicate LAN address within a Cluster returns `cluster.lan_ip_conflict`. A member of an active Cluster in Router mode, other than its Router, changes its `lan_ip` and `wireguard_ip` while the Cluster stays active, and the active Router changes its own `lan_ip`; a Route owner without a resulting WireGuard address keeps its `lan_ip`, and the active Router keeps its `lan_ip` while a member that serves private Routes has no WireGuard address (`cluster.lan_ip_required`). `cluster.router_change_required` refuses any address or Caddy port change while a Router change is unfinished or in an active direct-mode Cluster, a Caddy port change in an active Cluster with a Router (also beside an address change), and a `wireguard_ip` change of the active Router (also beside a `lan_ip`). A Linux node whose agent manages its WireGuard address refuses a `wireguard_ip` (`node.wireguard_ip_managed`). `cluster.router_busy` means another routing or membership change of the Cluster is running. A `dns_server_override` change needs exactly one active `dns` node (`dns.owner_missing`, `dns.owner_ambiguous`) and a managed Linux VPN peer (`node.dns_server_override_unmanaged`); a `lan_ip` resolver needs the node online (`node.offline`). The `dns` node keeps its `lan_ip` while a node resolves there (`node.dns_server_override_in_use`). Enabling Remote Control while an Instance or transfer reserves port 3780 on the Mac returns `remote_control.port_in_use`. Enabling `devices` while one reserves port 3790 returns `devices.port_in_use`. The existing route stays in place until the reservation is released.",
+            "description": "Another Operation holds the node (`operation.target_busy`), its identity is changing (`node.busy`), or the serving node is being renamed or assigned an address (`node.serving_host`). A platform change can be refused with `node.platform_managed`. A name change is refused while an Operation that is on the node or names it, moves a role or releases the Hub is queued or running (`operation.target_busy`), when the node holds the `vpn` role (`node.vpn_hub`) or is being removed (`node.removing`), when the node's agent does not connect by the node's `id` yet (`node.identity_not_migrated`), when the name is reserved for the Hub's own node (`node.name_reserved`), and when a VPN peer, Route or private DNS record already claims it, or the private DNS would answer something else for it, such as a Cluster's Router or the holder of a role (`node.name_conflict`). WireGuard key changes can be refused with `node.wireguard_key_managed`, `node.wireguard_key_hub`, or `node.wireguard_key_taken`. Changing an app-dev storage setting on a node where that role is active, pending, or removing returns `node.role_active`. A duplicate LAN address within a Cluster returns `cluster.lan_ip_conflict`. A member of an active Cluster in Router mode, other than its Router, changes its `lan_ip` and `wireguard_ip` while the Cluster stays active, and the active Router changes its own `lan_ip`; a Route owner without a resulting WireGuard address keeps its `lan_ip`, and the active Router keeps its `lan_ip` while a member that serves private Routes has no WireGuard address (`cluster.lan_ip_required`). `cluster.router_change_required` refuses any address or Caddy port change while a Router change is unfinished or in an active direct-mode Cluster, a Caddy port change in an active Cluster with a Router (also beside an address change), and a `wireguard_ip` change of the active Router (also beside a `lan_ip`). A Linux node whose agent manages its WireGuard address refuses a `wireguard_ip` (`node.wireguard_ip_managed`). The change is also refused for an address that another node uses (`node.wireguard_ip_taken`) or that a node with strict access may still admit as a former node's (`node.wireguard_ip_held`; `error.details.waiting_nodes` names those nodes). `cluster.router_busy` means another routing or membership change of the Cluster is running. A `dns_server_override` change needs exactly one active `dns` node (`dns.owner_missing`, `dns.owner_ambiguous`) and a managed Linux VPN peer (`node.dns_server_override_unmanaged`); a `lan_ip` resolver needs the node online (`node.offline`). The `dns` node keeps its `lan_ip` while a node resolves there (`node.dns_server_override_in_use`). Enabling Remote Control while an Instance or transfer reserves port 3780 on the Mac returns `remote_control.port_in_use`. Enabling `devices` while one reserves port 3790 returns `devices.port_in_use`. The existing route stays in place until the reservation is released.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8419,6 +8419,16 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "429": {
+            "description": "With `follow=true`: the Hub follows as many live logs over the message bus as it may, or the node serves as many as it may (`log.limit`). Close one and try again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "502": {
             "description": "The agent could not read the logs (`process.logs_failed`).",
@@ -23309,6 +23319,16 @@
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
           },
+          "429": {
+            "description": "With `follow=true`: the Hub follows as many live logs over the message bus as it may, or the node serves as many as it may (`log.limit`). Close one and try again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "502": {
             "description": "The node could not read the log or refused the stream (`instance.logs_failed`).",
             "content": {
@@ -29288,6 +29308,7 @@
                     "data": {
                       "type": "object",
                       "required": [
+                        "id",
                         "node",
                         "ip",
                         "platform",
@@ -29298,6 +29319,11 @@
                         "hub_public_key"
                       ],
                       "properties": {
+                        "id": {
+                          "type": "string",
+                          "format": "uuid",
+                          "description": "The node's identity, which never changes. The agent is this on NATS and to the other nodes, and takes it as `ORBIT_NODE_ID`."
+                        },
                         "node": {
                           "type": "string"
                         },
@@ -29377,6 +29403,7 @@
                     "data": {
                       "type": "object",
                       "required": [
+                        "id",
                         "node",
                         "ip",
                         "platform",
@@ -29386,6 +29413,11 @@
                         "hub_public_key"
                       ],
                       "properties": {
+                        "id": {
+                          "type": "string",
+                          "format": "uuid",
+                          "description": "The node's identity, which never changes. The agent is this on NATS and to the other nodes, and takes it as `ORBIT_NODE_ID`."
+                        },
                         "node": {
                           "type": "string"
                         },
@@ -29444,7 +29476,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "For `orbit-agent` only. The node signs the request with its own key and gets a certificate for the message bus that lasts 24 hours, or until the root ends when that is sooner, the Fleet Root CA certificate, and where the bus is, also while the bus is down. The certificate counts only while the node keeps that key and its name. NATS serves the fleet beside the bus for now, so a node without a certificate loses nothing.",
+        "description": "For `orbit-agent` only. The node signs the request with its own key and gets a certificate for the message bus that lasts 24 hours, or until the root ends when that is sooner, the Fleet Root CA certificate, and where the bus is, also while the bus is down. The certificate counts only while the node keeps that key. NATS serves the fleet beside the bus for now, so a node without a certificate loses nothing.",
         "requestBody": {
           "required": true,
           "content": {
@@ -29461,7 +29493,7 @@
                 "properties": {
                   "node": {
                     "type": "string",
-                    "description": "The calling node's name."
+                    "description": "The calling node's identity (`nodes.id`)."
                   },
                   "public_key": {
                     "type": "string",
@@ -30878,7 +30910,7 @@
         "tags": [
           "Pull Requests"
         ],
-        "description": "Execute a pull request lifecycle action (merge, ready, draft, close, reopen, delete-branch, update-branch). Requires can_write_github on the calling device and a connected GitHub viewer on Hub.",
+        "description": "Execute a pull request lifecycle action (merge, ready, draft, close, reopen, delete-branch, update-branch). Requires can_write_github on the calling device and a connected GitHub viewer on Hub. Orbit's own repository `hardimpactdev/orbit` merges only through its merge queue: there `merge` answers 409 `pull_request.merge_queue_required` and sends nothing to GitHub.",
         "parameters": [
           {
             "name": "project",
@@ -33716,9 +33748,14 @@
             ],
             "description": "Whether the OS reports that a reboot is required. Null when the node has not reported state yet."
           },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The node's identity. The Hub sets it once. It stays the same when the node gets another name, address or key, and no other node ever has it."
+          },
           "name": {
             "type": "string",
-            "description": "Unique node name."
+            "description": "What the node is called. No two nodes share a name, and `node-update` can change it."
           },
           "host": {
             "type": "string",
@@ -42356,7 +42393,7 @@
                           "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
                         }
                       },
-                      "description": "The latest independent review verdict for this exact commit: `passed` (approved), `failed` (changes requested), `blocked`, or `not_applicable` when none was recorded."
+                      "description": "The latest independent review verdict for this exact commit: `passed` (approved), `failed` (changes requested) or `blocked`. With none recorded, the current revision of an open pull request is `active` while a reviewer works on this commit and `pending` until then; any other revision is `not_applicable`."
                     },
                     "checks": {
                       "type": "object",
@@ -42402,7 +42439,7 @@
                           "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
                         }
                       },
-                      "description": "The commit's checks: a red GitHub check recorded on the current head is `failed`; otherwise the latest check the Hub ran on the delivered commit (`passed`, `failed`, or `pending` while unverified)."
+                      "description": "The commit's checks: a red GitHub check recorded on the current head is `failed`; otherwise the latest check the Hub ran on the delivered commit (`passed`, `failed`, or `pending` while unverified). With none recorded, the current revision of an open pull request is `pending` and any other is `not_applicable`."
                     },
                     "preview": {
                       "type": "object",

@@ -33,10 +33,11 @@ use orbit_proto::{Order, action, instance_exec::Exec, rpc};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::bus::Callee;
 use crate::{
-    AppState,
+    AppState, bus_orders,
     db::{self, Operation, Status},
-    presence::Liveness,
+    presence::{Liveness, Transport},
 };
 
 /// How long the Hub waits for an agent to answer an action.
@@ -421,6 +422,8 @@ tokio::task_local! {
     pub(crate) static RESUMED: bool;
     /// The step scope of the sub-job the current job runs ([`in_step_scope`]).
     static STEP_SCOPE: String;
+    /// The Operation of a job that sends no orders of its own ([`run_local`]).
+    static LOCAL: Uuid;
 }
 
 /// Runs `job` in the step scope `scope` (letters, digits and `-`): its recorded steps ([`load_step`], [`record_step`])
@@ -444,9 +447,7 @@ pub async fn in_step_scope<F: Future>(scope: &str, job: F) -> F::Output {
 
 /// The key `step` takes in the current step scope: `step` itself outside any scope.
 pub fn scoped_step(step: &str) -> String {
-    STEP_SCOPE
-        .try_with(|scope| format!("{scope}.{step}"))
-        .unwrap_or_else(|_| step.to_owned())
+    scoped_with('.', step)
 }
 
 /// Whether the current job ran before the Hub restarted: the Hub that ran it, of this or an earlier release, may have
@@ -464,6 +465,11 @@ pub async fn run_part<F: Future>(began: bool, part: F) -> F::Output {
 /// The Operation the current job runs for; none outside an Operation.
 pub fn current_operation() -> Option<Uuid> {
     STEPS.try_with(|s| s.operation).ok()
+}
+
+/// [`current_operation`], or the one a job of [`run_local`] runs for.
+pub fn running_operation() -> Option<Uuid> {
+    current_operation().or_else(|| LOCAL.try_with(|id| *id).ok())
 }
 
 /// The result of `step` previously recorded for the current Operation, if it already finished.
@@ -491,31 +497,44 @@ pub async fn record_step(step: &str, result: &Value) -> Result<(), String> {
 /// The order id of `kind`'s send named `step`, or of its next counted send; a random one outside an Operation.
 /// In a step scope both take the scope as a prefix, and the count is the scope's own.
 fn order_id(kind: &str, step: Option<&str>) -> String {
-    let scope = STEP_SCOPE.try_with(Clone::clone).ok();
-    STEPS
-        .try_with(|s| {
-            let step = step.map_or_else(
-                || {
-                    let mut sent = s.sent.lock().expect("sent orders");
-                    let counter = match &scope {
-                        Some(scope) => format!("{scope} {kind}"),
-                        None => kind.to_owned(),
-                    };
-                    let n = sent.entry(counter).or_default();
-                    *n += 1;
-                    (*n - 1).to_string()
-                },
-                str::to_owned,
-            );
-            let step = match &scope {
-                Some(scope) => format!("{scope}-{step}"),
-                None => step,
-            };
-            let id = format!("{}.{}.{step}", s.operation, kind.replace('_', "-"));
-            debug_assert!(orbit_proto::is_order_id(&id), "invalid order id {id}");
-            id
-        })
-        .unwrap_or_else(|_| Uuid::new_v4().to_string())
+    step.map_or_else(
+        || counted_order_id(kind, 1),
+        |step| job_order_id(kind, step),
+    )
+}
+
+/// The id that the job's next [`send_action`] of `kind` takes. Unlike the send itself this does not count.
+pub fn next_order_id(kind: &str) -> String {
+    counted_order_id(kind, 0)
+}
+
+/// The id of `kind`'s next counted send, of which `sends` are made now.
+fn counted_order_id(kind: &str, sends: u32) -> String {
+    let counter = scoped_with(' ', kind);
+    let n = STEPS.try_with(|s| {
+        let mut sent = s.sent.lock().expect("sent orders");
+        let n = sent.entry(counter).or_default();
+        *n += sends;
+        *n - sends
+    });
+    job_order_id(kind, &n.unwrap_or_default().to_string())
+}
+
+fn job_order_id(kind: &str, step: &str) -> String {
+    let Some(operation) = current_operation() else {
+        return Uuid::new_v4().to_string();
+    };
+    let step = scoped_with('-', step);
+    let id = format!("{operation}.{}.{step}", kind.replace('_', "-"));
+    debug_assert!(orbit_proto::is_order_id(&id), "invalid order id {id}");
+    id
+}
+
+/// `name` after the current step scope and `separator`; `name` itself outside any scope.
+fn scoped_with(separator: char, name: &str) -> String {
+    STEP_SCOPE
+        .try_with(|scope| format!("{scope}{separator}{name}"))
+        .unwrap_or_else(|_| name.to_owned())
 }
 
 /// The id of the first order of `kind` that Operation `operation` sends with [`send_action`] outside a step scope: the
@@ -593,6 +612,20 @@ pub async fn waits_for_mac(op: &Operation) -> crate::db::Result<bool> {
         && db::operation_step(op.id, kinds::PROVIDER_TEMPLATE_DISPATCH)
             .await?
             .is_none())
+}
+
+/// The Hub FIFO keys of `op`: the lock of each node it owns ([`node_ownership`]), by the node's identity.
+async fn node_keys(
+    op: &Operation,
+) -> crate::db::Result<Option<(crate::locks::Mode, Vec<crate::locks::Key>)>> {
+    let Some((mode, nodes)) = node_ownership(op) else {
+        return Ok(None);
+    };
+    let nodes = db::node_ids::locked(&nodes).await?;
+    Ok(Some((
+        mode,
+        nodes.into_iter().map(crate::locks::Key::node).collect(),
+    )))
 }
 
 /// The Hub FIFO node ownership `(mode, target_nodes)` of `op`, if any.
@@ -777,7 +810,7 @@ pub(crate) async fn hold_at(op: &Operation, rowid: i64) -> crate::db::Result<boo
         return Ok(true);
     }
     let resource_keys = held_keys(&op.kind, &op.input);
-    let node_plan = node_ownership(op);
+    let node_plan = node_keys(op).await?;
     if resource_keys.is_empty() && node_plan.is_none() {
         return Ok(true);
     }
@@ -787,11 +820,7 @@ pub(crate) async fn hold_at(op: &Operation, rowid: i64) -> crate::db::Result<boo
     };
     let seq = u64::try_from(rowid).ok();
     let granted = match node_plan {
-        Some((mode, nodes)) => {
-            let fifo_keys: Vec<crate::locks::Key> = nodes
-                .into_iter()
-                .map(|n| crate::locks::Key::new(crate::locks::ResourceKind::Node, n))
-                .collect();
+        Some((mode, fifo_keys)) => {
             state
                 .locks
                 .enqueue_operation(op.id, &op.kind, seq, mode, &fifo_keys, &resource_keys)
@@ -851,7 +880,7 @@ where
 /// Takes exclusive ownership of `node` for the current Operation `id` in the Hub FIFO, waiting
 /// for earlier holders. The Operation keeps it until its outcome is stored.
 pub async fn hold_node(state: &AppState, id: Uuid, kind: &str, node: &str) -> Result<(), JobError> {
-    let key = crate::locks::Key::new(crate::locks::ResourceKind::Node, node);
+    let key = crate::locks::Key::node(db::node_ids::require(node).await.map_err(db_err)?);
     if !state
         .locks
         .enqueue_operation(id, kind, None, crate::locks::Mode::Exclusive, &[key], &[])
@@ -1005,7 +1034,7 @@ pub fn run_local(
     laravel::task::spawn(async move {
         let _op_lock = OperationLockGuard { locks, id };
         let _guard = guard;
-        finish(&mut op, job.await, settle_release).await;
+        finish(&mut op, LOCAL.scope(id, job).await, settle_release).await;
     });
 }
 
@@ -1268,18 +1297,15 @@ pub async fn resume(
     state: &AppState,
     resumable: fn(&AppState, &Operation) -> Option<Resumed>,
 ) -> crate::db::Result<()> {
-    interrupt::release_restored().await?;
+    interrupt::release_restored(state).await?;
+    db::held_paths::end_left().await?;
     db::conn::release_orphaned_node_ports().await?;
     let running = db::open_operations_ordered().await?;
     // Every open Operation restores its per-resource holds and persisted FIFO node order
     // (`rowid ASC`) before any job starts; one that cannot resume releases them when marked failed.
     for (rowid, op) in &running {
         let resource_keys = held_keys(&op.kind, &op.input);
-        if let Some((mode, nodes)) = node_ownership(op) {
-            let fifo_keys: Vec<crate::locks::Key> = nodes
-                .into_iter()
-                .map(|n| crate::locks::Key::new(crate::locks::ResourceKind::Node, n))
-                .collect();
+        if let Some((mode, fifo_keys)) = node_keys(op).await? {
             let _ = state.locks.enqueue_operation(
                 op.id,
                 &op.kind,
@@ -1309,11 +1335,19 @@ pub async fn resume(
                 .zip(op.input["package"].as_str())
                 .is_some_and(|(m, p)| db::tools::is_core_tool(m, p))
             && op.input.get("deferred_update").is_some();
-        let job = if DURABLE.contains(&op.kind.as_str()) || resumable_queued_agent_update {
-            resumable(state, &op)
-        } else {
-            None
-        };
+        // A node add, a converge, a relocation and an agent update give way to a claim that took one of their nodes since.
+        let claimed = matches!(
+            op.kind.as_str(),
+            kind::NODE_ADD | kind::NODE_CONVERGE | kinds::ROLE_RELOCATE | kinds::tools::UPDATE
+        ) && node_keys(&op)
+            .await?
+            .is_some_and(|(_, keys)| keys.iter().any(|key| state.locks.has_claim(key)));
+        let job =
+            if !claimed && (DURABLE.contains(&op.kind.as_str()) || resumable_queued_agent_update) {
+                resumable(state, &op)
+            } else {
+                None
+            };
         if let Some(job) = job {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "resuming operation");
             let work = RESUMED.scope(op.status == Status::Running, job.job);
@@ -1379,8 +1413,51 @@ pub async fn wait_settled(
 }
 
 /// Whether the node is online by the presence view; None when it is not known.
-pub async fn online(state: &AppState, node: &str) -> Result<Option<bool>, String> {
-    Ok(node_liveness(state, node).await?.map(Liveness::is_online))
+///
+/// A job that runs right after a start of the Hub is ahead of the bus: NATS said at the start who is there, and the bus does only
+/// once the Hub found it. So for a node that is known from the bus the job waits until it shows up, for a short time after the start
+/// ([`crate::bus_link::Link::first_look`]), instead of taking it for offline. Everybody else gets the answer at once.
+///
+/// A cancellation ends that wait at once only when no order of the job may still run. Otherwise it goes to those orders as soon as
+/// their node is back ([`cancel::stop_open`]), and until then the job keeps what it holds.
+///
+/// # Errors
+/// The records cannot be read, or a cancellation meanwhile: `operation.cancelled` once nothing runs, or why nobody can tell.
+pub async fn online(state: &AppState, node: &str) -> Result<Option<bool>, JobError> {
+    let online = async || {
+        let liveness = node_liveness(state, node).await?;
+        Ok::<_, JobError>(liveness.map(Liveness::is_online))
+    };
+    let now = online().await?;
+    let Some(operation) = current_operation().filter(|_| now == Some(false)) else {
+        return Ok(now);
+    };
+    if !crate::bus_link::may_show_up(state, node)
+        .await
+        .map_err(db_err)?
+    {
+        return Ok(now);
+    }
+    tracing::info!(%node, "waiting for a node of the message bus after the start");
+    let open = db::order_transports::open(operation).await;
+    let mut open = open.map_err(db_err)?;
+    // Whoever waits for one already takes the cancellation to it.
+    open.retain(|order| !state.bus_link.waits(&order.id, &order.node));
+    let shows_up = crate::bus_link::shows_up(state, node);
+    if open.is_empty() {
+        cancel::wait(async {
+            shows_up.await;
+            Ok(())
+        })
+        .await?;
+        return online().await;
+    }
+    shows_up.await;
+    let now = online().await?;
+    if now == Some(true) && cancel::pending() {
+        cancel::stop_open(state, &open).await?;
+    }
+    Ok(now)
 }
 
 pub async fn require_online(
@@ -1389,22 +1466,39 @@ pub async fn require_online(
 ) -> Result<(), crate::operations::JobError> {
     match online(state, node).await? {
         None => Err(JobError::from(format!("node {node} not found")).with_code("node.not_found")),
-        Some(false) => {
-            Err(JobError::from(format!("node {node} is offline")).with_code("node.offline"))
-        }
+        Some(false) => Err(offline(node)),
         Some(true) => Ok(()),
     }
 }
 
-/// Sends one action to a node over NATS and returns its output.
-/// Makes `node` serve the PHP and Bun minors its Instances run before an Instance create or deploy sends a selection:
-/// converges the node's app roles when the runtime set it reports differs ([`crate::state::ConvergeRuntimes`]).
-pub async fn ensure_runtimes(state: &AppState, node: &str) -> Result<(), JobError> {
-    ensure_runtimes_for(state, node, None).await
+fn offline(node: &str) -> JobError {
+    JobError::from(format!("node {node} is offline")).with_code("node.offline")
 }
 
-/// [`ensure_runtimes`], also serving `arriving`: the selection of an Instance whose records move to `node` only after
-/// the node holds its container (a transfer's destination).
+/// Makes `nodes` serve the PHP and Bun minors their Instances run before the job sends the order `before` (its node and its id)
+/// with a selection: converges the app roles of a node when the runtime set it reports differs
+/// ([`crate::state::ConvergeRuntimes`]).
+///
+/// An order that went out already, before the Hub restarted, had its nodes prepared then. It may run, so the job goes on to it
+/// with nothing in between: a cancellation is for that order, and a new converge would take it instead.
+pub async fn ensure_runtimes(
+    state: &AppState,
+    nodes: &[&str],
+    before: (&str, &str),
+) -> Result<(), JobError> {
+    let (node, id) = before;
+    let sent = db::order_transports::pinned(id, node).await;
+    if sent.map_err(db_err)?.is_some() {
+        return Ok(());
+    }
+    for node in nodes {
+        ensure_runtimes_for(state, node, None).await?;
+    }
+    Ok(())
+}
+
+/// Makes `node` serve them now, and `arriving`: the selection of an Instance whose records move to `node` only after the node
+/// holds its container (a transfer's destination).
 pub async fn ensure_runtimes_for(
     state: &AppState,
     node: &str,
@@ -1416,8 +1510,43 @@ pub async fn ensure_runtimes_for(
     }
 }
 
+/// Sends one action to a node and returns its output.
 pub async fn send_action(state: &AppState, node: &str, kind: &str, params: Value) -> JobResult {
     send_order(state, node, kind, params, order_id(kind, None)).await
+}
+
+/// [`send_action`], and over which transport the node got the order.
+pub(crate) async fn send_action_over(
+    state: &AppState,
+    node: &str,
+    kind: &str,
+    params: Value,
+) -> Result<(Value, Transport), JobError> {
+    let id = order_id(kind, None);
+    let output = send_order(state, node, kind, params, id.clone()).await?;
+    let sent = db::order_transports::pinned(&id, node)
+        .await
+        .map_err(db_err)?;
+    let sent = sent.ok_or_else(|| format!("the transport of order {id} is not saved"))?;
+    Ok((output, sent))
+}
+
+/// [`send_action`] for what belongs to NATS whatever reaches the node, and to who the node is there: the streams an agent publishes as
+/// `token`. It is sent to nobody once the node is another one.
+pub(crate) async fn send_action_over_nats(
+    state: &AppState,
+    node: &str,
+    token: &str,
+    kind: &str,
+    params: Value,
+) -> JobResult {
+    let id = order_id(kind, None);
+    let pinned = db::order_transports::pin(&id, node, Some(Transport::Nats)).await;
+    pinned.map_err(db_err)?;
+    match send_order_to(state, node, Some(token), kind, params, id).await? {
+        OrderReceiptOutcome::Receipt(receipt) => receipt.into_result(),
+        OrderReceiptOutcome::FencedPreStart => Err(rpc::cancelled()),
+    }
 }
 
 /// Sends one action as the job's step `step` (letters, digits and `-`): its order id stays the same however many sends
@@ -1432,46 +1561,41 @@ pub async fn send_step(
     send_order(state, node, kind, params, order_id(kind, Some(step))).await
 }
 
-/// Retry budget for transient NATS `NoResponders` on `node`.
+/// Retry budget for transient `NoResponders` on `node`.
 ///
 /// Returns [`crate::bus::NO_RESPONDERS_RETRY_BUDGET`] while the node is online in presence (e.g.
 /// mid-restart within the 15 s presence TTL) or has an active node-level lock (such as an in-flight
 /// `tool.update`, `tool.converge`, or `node.converge`). Genuinely offline idle nodes fail fast.
-pub fn call_retry_window(state: &AppState, node: &str) -> Duration {
-    let node_lock = crate::locks::Key::new(crate::locks::ResourceKind::Node, node);
-    if state.presence.is_online(node) || state.locks.held(&node_lock) {
+pub async fn call_retry_window(state: &AppState, node: &str) -> crate::db::Result<Duration> {
+    let held = async || -> crate::db::Result<bool> {
+        Ok(db::node_ids::find(node)
+            .await?
+            .is_some_and(|id| state.locks.held(&crate::locks::Key::node(id))))
+    };
+    Ok(if state.presence.is_online(node) || held().await? {
         crate::bus::NO_RESPONDERS_RETRY_BUDGET
     } else {
         Duration::ZERO
-    }
+    })
 }
 
-/// Asks `node` one call ([`orbit_proto::rpc`]) and returns its reply, within [`call_timeout`]. The call is sealed to the
-/// node's key, as an order is.
+/// Asks `node` one call ([`orbit_proto::rpc`]) over the transport that reaches it ([`crate::bus::Callee`]) and returns its
+/// reply, within [`call_timeout`].
 pub async fn call<C: rpc::Call>(
     state: &AppState,
     node: &str,
     call: &C,
 ) -> Result<C::Reply, String> {
-    let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
-        None => return Err(format!("node {node} not found")),
-        Some(None) => {
-            return Err(format!(
-                "node {node} has no seal key yet: its agent sends one with its first heartbeat"
-            ));
-        }
-        Some(Some(key)) => key,
+    let Some(seal_key) = db::node_seal_key(node).await.map_err(db_err)? else {
+        return Err(format!("node {node} not found"));
     };
-    state
-        .bus
-        .call_retrying(
-            node,
-            &recipient,
-            call,
-            call_timeout(C::KIND),
-            call_retry_window(state, node),
-        )
-        .await
+    let Some(callee) = Callee::new(state, node, seal_key) else {
+        return Err(format!(
+            "node {node} has no seal key yet: its agent sends one with its first heartbeat"
+        ));
+    };
+    let retry = call_retry_window(state, node).await.map_err(db_err)?;
+    callee.call(state, call, call_timeout(C::KIND), retry).await
 }
 
 /// Sends one action as order `id` ([`step_order_id`]) and returns its output.
@@ -1523,6 +1647,18 @@ pub async fn send_order_receipt_outcome(
     params: Value,
     id: String,
 ) -> Result<OrderReceiptOutcome, JobError> {
+    send_order_to(state, node, None, kind, params, id).await
+}
+
+/// [`send_order_receipt_outcome`]. With `token`, the order goes over NATS only to the node as that.
+async fn send_order_to(
+    state: &AppState,
+    node: &str,
+    token: Option<&str>,
+    kind: &str,
+    params: Value,
+    id: String,
+) -> Result<OrderReceiptOutcome, JobError> {
     let mut params = ZeroizingParams(params);
     // The agent drops an order whose id it cannot journal without a receipt; refuse it here instead of waiting it out.
     if !orbit_proto::is_order_id(&id) {
@@ -1539,39 +1675,198 @@ pub async fn send_order_receipt_outcome(
         .configure_order(kind, &mut params.0, snapshot)?;
     crate::bulk::configure_order(kind, &mut params.0).await?;
     let timeout = order_timeout(kind, &params.0);
-    // Every order's params are sealed to the node's key: no secret is ever plain text on NATS.
-    let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
-        None => return Err(format!("node {node} not found").into()),
-        Some(None) => {
-            return Err(format!(
-                "node {node} has no seal key yet: its agent sends one with its first heartbeat"
-            )
-            .into());
+    let order = match route(state, node, &id, bus_work(kind, &params.0)).await? {
+        // The params are sealed to the node's key: no secret is ever plain text on NATS.
+        Route::Nats { recipient } => {
+            let open = crate::node_wire::hold(state, node).await?;
+            if token.is_some_and(|token| token != open.token) {
+                return Err(crate::node_wire::moving(node));
+            }
+            // The time it may take begins when it can go out.
+            let expires_at = Utc::now() + timeout;
+            let sealed = Order::sealed(
+                id,
+                kind.into(),
+                &open.token,
+                &params.0,
+                expires_at,
+                &recipient,
+            );
+            cancel::Dispatch::Nats {
+                order: sealed.map_err(|err| format!("seal the order for node {node}: {err}"))?,
+                open,
+                recipient,
+            }
         }
-        Some(Some(key)) => key,
+        Route::Bus => {
+            bus_orders::fits(timeout)?;
+            let expires_at = Utc::now() + timeout;
+            let to = db::node_ids::require(node).await.map_err(db_err)?;
+            let signed = bus_orders::sign(to, id, kind, &params.0, expires_at).await?;
+            cancel::Dispatch::Bus(signed)
+        }
     };
-    let order = Order::sealed(
-        id,
-        kind.into(),
-        node,
-        &params.0,
-        Utc::now() + timeout,
-        &recipient,
-    )
-    .map_err(|err| format!("seal the order for node {node}: {err}"))?;
     // Zeroize and release plaintext JSON params before awaiting the potentially long order run.
     drop(params);
     // Keep the order and cancellation RPC futures off the stack of multi-step jobs.
-    let retry_budget = call_retry_window(state, node);
+    let retry_budget = call_retry_window(state, node).await.map_err(db_err)?;
     Box::pin(cancel::send_outcome(
-        &state.bus,
+        state,
         node,
-        &recipient,
         &order,
         timeout,
         retry_budget,
     ))
     .await
+}
+
+/// The transport an order is pinned to ([`db::order_transports`]), with what it needs there.
+enum Route {
+    Nats {
+        /// The node's public seal key.
+        recipient: String,
+    },
+    Bus,
+}
+
+/// What an order does to the message bus that the node may run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BusWork {
+    None,
+    /// It starts the bus or restarts it, which can fail.
+    Starts,
+    /// It stops the bus for good.
+    Stops,
+}
+
+fn bus_work(kind: &str, params: &Value) -> BusWork {
+    let bus = |role: &Value| role.as_str() == Some(orbit_proto::BUS_ROLE);
+    match kind {
+        action::ROLE_REMOVE if bus(&params["role"]) => BusWork::Stops,
+        action::ROLE_ADD if bus(&params["role"]) => BusWork::Starts,
+        action::NODE_CONVERGE
+            if params["roles"]
+                .as_array()
+                .is_some_and(|roles| roles.iter().any(bus)) =>
+        {
+            BusWork::Starts
+        }
+        _ => BusWork::None,
+    }
+}
+
+/// The transport a new order for `node` takes: the one that reaches it ([`crate::presence::Presence::transport`]), except that
+/// the bus must live as long as the order.
+///
+/// - An order that stops the bus which its node runs would never be answered there, so it goes over NATS, or not at all. Only a
+///   caller with another bus ready sends it over the bus ([`stops_its_own_bus`]).
+/// - One that starts or restarts that bus goes over NATS when that has the node.
+/// - The bus counts only while the records name one. While its role is being removed the nodes may still be on it.
+///
+/// None when nobody reaches the node: then its last order says where it comes back.
+async fn choose(
+    state: &AppState,
+    node: &str,
+    work: BusWork,
+) -> Result<Option<Transport>, JobError> {
+    let reached = state.presence.transport(node);
+    let on_nats = state.presence.on_nats(node);
+    let runs_it = work != BusWork::None
+        && db::get_role(node, orbit_proto::BUS_ROLE)
+            .await
+            .map_err(db_err)?
+            .is_some();
+    if runs_it && work == BusWork::Stops && reached == Some(Transport::Bus) && !on_nats {
+        return Err(JobError::coded(
+            "bus.node_not_on_nats",
+            format_args!(
+                "node {node} runs the message bus and is not on NATS, so it could not answer once the bus stopped"
+            ),
+        ));
+    }
+    // A holder without a usable address is no bus either.
+    let named = matches!(crate::bus_link::endpoint(state).await, Ok(Some(_)));
+    Ok(match reached {
+        Some(Transport::Bus) if on_nats && (runs_it || !named) => Some(Transport::Nats),
+        None if !named || runs_it => Some(Transport::Nats),
+        reached => reached,
+    })
+}
+
+/// The way order `id` goes to `node`, saved before anything of it is sent. It never changes afterwards: when the node cannot be
+/// reached there, the order fails there.
+async fn route(state: &AppState, node: &str, id: &str, work: BusWork) -> Result<Route, JobError> {
+    let Some(seal_key) = db::node_seal_key(node).await.map_err(db_err)? else {
+        return Err(format!("node {node} not found").into());
+    };
+    let unsealed = || {
+        JobError::from(format!(
+            "node {node} has no seal key yet: its agent sends one with its first heartbeat"
+        ))
+    };
+    let pinned = db::order_transports::pinned(id, node).await;
+    let pinned = match pinned.map_err(db_err)? {
+        Some(pinned) => pinned,
+        None => {
+            let chosen = choose(state, node, work).await?;
+            if seal_key.is_none() && chosen != Some(Transport::Bus) {
+                // Nothing can be sent, so nothing is decided either. An order on the bus needs no key.
+                return Err(unsealed());
+            }
+            let pinned = db::order_transports::pin(id, node, chosen).await;
+            pinned.map_err(db_err)?
+        }
+    };
+    match pinned {
+        Transport::Nats => Ok(Route::Nats {
+            recipient: seal_key.ok_or_else(unsealed)?,
+        }),
+        Transport::Bus => Ok(Route::Bus),
+    }
+}
+
+/// Whether the order with which the job tells `node`, as its step `step`, to stop the message bus it runs goes over that very bus.
+/// Decides it, so for a caller that has another bus ready: a node that is on NATS gets the order there and answers there. One that is
+/// on nothing but its own bus gets it over that, and cannot answer until it is on another one. The order stays pinned to the bus,
+/// also to the next one, and never goes over NATS.
+///
+/// # Errors
+/// The records cannot be read or written.
+pub async fn stops_its_own_bus(state: &AppState, node: &str, step: &str) -> Result<bool, JobError> {
+    let id = step_order_id(action::ROLE_REMOVE, step);
+    let pinned = db::order_transports::pinned(&id, node).await;
+    let mut pinned = pinned.map_err(db_err)?;
+    if pinned.is_none()
+        && state.presence.transport(node) == Some(Transport::Bus)
+        && !state.presence.on_nats(node)
+    {
+        let bus = db::order_transports::pin(&id, node, Some(Transport::Bus)).await;
+        pinned = Some(bus.map_err(db_err)?);
+    }
+    Ok(pinned == Some(Transport::Bus))
+}
+
+/// Tells `node` to cancel one of its orders, over the transport the order is pinned to. Each try takes up to `wait`, and the Hub
+/// tries again for `retry` while nobody answers.
+pub async fn cancel_order(
+    state: &AppState,
+    node: &str,
+    order: &rpc::CancelOrder,
+    wait: Duration,
+    retry: Duration,
+) -> Result<rpc::CancelOrderReply, String> {
+    let route = route(state, node, &order.id, BusWork::None).await;
+    match route.map_err(|error| error.to_string())? {
+        Route::Nats { recipient } => {
+            let wire = crate::node_wire::token(node).await;
+            let wire = wire.map_err(|error| error.to_string())?;
+            let sent = state
+                .bus
+                .call_retrying(node, &wire, &recipient, order, wait, retry);
+            sent.await
+        }
+        Route::Bus => bus_orders::cancel(&state.bus_link, node, order, wait, retry).await,
+    }
 }
 
 /// Waits up to `timeout` for a receipt of an already-dispatched `order_id` on `node` without
@@ -1588,13 +1883,30 @@ pub async fn wait_order_receipt(
             format_args!("order id {order_id} is not 1 to 100 letters, digits, '-' or '.'"),
         ));
     }
-    state.bus.wait_receipt(node, order_id, timeout).await
+    let chosen = choose(state, node, BusWork::None).await?;
+    let pinned = db::order_transports::pin(order_id, node, chosen).await;
+    match pinned.map_err(db_err)? {
+        Transport::Nats => {
+            let open = crate::node_wire::hold(state, node).await?;
+            let waited = state
+                .bus
+                .wait_receipt(node, &open.token, order_id, timeout)
+                .await;
+            own_result(node, &open.token, waited)
+        }
+        Transport::Bus => {
+            let own = on_bus(node).await?;
+            let waited = bus_orders::wait_receipt(&state.bus_link, node, order_id, timeout).await;
+            own_result(node, &own, waited)
+        }
+    }
 }
 
 /// Recalls a finished order's authoritative result from the Orbit Agent's durable journal without
 /// ever executing or replaying the action. Sends an already-expired, secret-free empty-params
 /// order under the exact persisted `(order_id, kind)` so the agent's journal answers stored
-/// results directly and refuses execution if no journal entry exists.
+/// results directly and refuses execution if no journal entry exists. On the message bus the Hub asks the
+/// journal itself ([`rpc::OrderOutcome`]), and an order without a result is `operation.no_result`.
 pub async fn recall_order_journal(
     state: &AppState,
     node: &str,
@@ -1608,27 +1920,57 @@ pub async fn recall_order_journal(
             format_args!("order id {order_id} is not 1 to 100 letters, digits, '-' or '.'"),
         ));
     }
-    let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
-        None => return Err(format!("node {node} not found").into()),
-        Some(None) => {
-            return Err(format!(
-                "node {node} has no seal key yet: its agent sends one with its first heartbeat"
-            )
-            .into());
+    let recipient = match route(state, node, order_id, BusWork::None).await? {
+        Route::Nats { recipient } => recipient,
+        Route::Bus => {
+            let retry = call_retry_window(state, node)
+                .await
+                .map_err(db_err)?
+                .min(timeout);
+            let own = on_bus(node).await?;
+            let recalled =
+                bus_orders::recall(&state.bus_link, node, order_id, timeout, retry).await?;
+            let recalled = recalled.map(|result| own_result(node, &own, Ok(result)));
+            return recalled.transpose()?.ok_or_else(|| {
+                JobError::coded(
+                    "operation.no_result",
+                    format_args!("node {node} has no result of order {order_id}"),
+                )
+            });
         }
-        Some(Some(key)) => key,
     };
     let expired_at = Utc::now() - chrono::Duration::seconds(60);
+    let open = crate::node_wire::hold(state, node).await?;
     let probe = Order::sealed(
         order_id.to_owned(),
         kind.to_owned(),
-        node,
+        &open.token,
         &serde_json::json!({}),
         expired_at,
         &recipient,
     )
     .map_err(|err| format!("seal journal recall probe for node {node}: {err}"))?;
-    state.bus.send(node, &probe, timeout).await
+    let recalled = state.bus.send(node, &open.token, &probe, timeout).await;
+    own_result(node, &open.token, recalled)
+}
+
+/// Who `node` is on the message bus.
+async fn on_bus(node: &str) -> Result<String, JobError> {
+    let id = db::node_ids::require(node).await;
+    Ok(id.map_err(db_err)?.to_string())
+}
+
+/// What `node` answered to an order over a transport where it is `wire`, with its state under the node's name
+/// ([`crate::node_wire::own_state`]).
+fn own_result(
+    node: &str,
+    wire: &str,
+    result: Result<orbit_proto::ActionResult, JobError>,
+) -> Result<orbit_proto::ActionResult, JobError> {
+    result.map(|mut result| {
+        crate::node_wire::own_state(node, wire, &mut result);
+        result
+    })
 }
 
 #[cfg(test)]
@@ -1703,6 +2045,22 @@ mod tests {
         ] {
             assert!(budget(kind) >= confirm::TURN + ACTION_TIMEOUT, "{kind}");
         }
+    }
+
+    /// Every kind with the params that let it take longest.
+    #[test]
+    fn no_order_takes_longer_than_a_node_lets_it_on_the_bus() {
+        let longest = json!({
+            "nested": {}, "seed_archive": {}, "runtime": "docker", "phase": "deliver",
+            "timeout_seconds": u64::MAX, "cleanup_timeout_seconds": u64::MAX,
+            "restart": vec!["unit"; 32], "databases": vec!["db"; 34], "users": vec!["login"; 3],
+        });
+        for kind in action::ALL {
+            let budget = order_timeout(kind, &longest);
+            assert!(bus_orders::fits(budget).is_ok(), "{kind}: {budget:?}");
+        }
+        let late = bus_orders::fits(Duration::from_hours(24));
+        assert_eq!(late.unwrap_err().code(), "operation.too_long");
     }
 
     #[test]
@@ -2179,7 +2537,7 @@ mod run_held_tests {
             let op = record("n1", kind::ACTION, json!({})).await.unwrap();
             let claim = s
                 .locks
-                .try_claim_all(ResourceKind::Node, &["n1".to_owned()])
+                .try_claim([crate::testing::node_lock("n1").await])
                 .unwrap();
             let (go, wait) = tokio::sync::oneshot::channel::<()>();
             run_held(&s, op.clone(), claim, move |_| async move {
@@ -2187,18 +2545,12 @@ mod run_held_tests {
                 Ok(json!({"done": true}))
             });
             // The job runs: the node stays held.
-            assert!(
-                s.locks
-                    .try_claim_all(ResourceKind::Node, &["n1".to_owned()])
-                    .is_err()
-            );
+            let lock = crate::testing::node_lock("n1").await;
+            assert!(s.locks.try_claim([lock.clone()]).is_err());
             go.send(()).unwrap();
             let next = s
                 .locks
-                .claim(
-                    [Key::new(ResourceKind::Node, "n1")],
-                    Some(Duration::from_secs(10)),
-                )
+                .claim([lock], Some(Duration::from_secs(10)))
                 .await
                 .unwrap();
             let stored = crate::db::get_operation(op.id).await.unwrap().unwrap();
@@ -2292,7 +2644,7 @@ mod run_held_tests {
             .locks
             .claim(
                 [
-                    Key::new(ResourceKind::Node, "n1"),
+                    crate::testing::node_lock("n1").await,
                     Key::new(ResourceKind::Extension("resume-guard"), "n1"),
                 ],
                 Some(Duration::from_secs(10)),
@@ -2302,6 +2654,44 @@ mod run_held_tests {
         let stored = crate::db::get_operation(op.id).await.unwrap().unwrap();
         assert_eq!(stored.status, Status::Succeeded, "{stored:?}");
         drop(next);
+    }
+
+    /// A claim that took the node before the resume stops an Operation that works on the node alone, and only that one.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_node_operation_gives_way_to_a_claim_at_the_resume(app: laravel::Application) {
+        let s = crate::api::tests::state(&app).await;
+        for name in ["n1", "n2"] {
+            crate::db::insert_node(name, "h", &[], Utc::now())
+                .await
+                .unwrap();
+        }
+        let mut ops = Vec::new();
+        for (node, kind) in [
+            ("n1", kind::NODE_ADD),
+            ("n2", kind::NODE_ADD),
+            ("n1", kind::NODE_CONVERGE),
+            ("n1", kinds::instances::DEPLOY),
+        ] {
+            let op = record(node, kind, json!({"instance_id": 1})).await.unwrap();
+            s.locks.release(op.id);
+            ops.push(op.id);
+        }
+        let held = s
+            .locks
+            .try_claim([crate::testing::node_lock("n1").await])
+            .unwrap();
+        resume(&s, |_, _| {
+            Some(Resumed::from(Box::pin(std::future::pending()) as Job))
+        })
+        .await
+        .unwrap();
+        let mut ended = Vec::new();
+        for id in ops {
+            let op = crate::db::get_operation(id).await.unwrap().unwrap();
+            ended.push(!op.status.is_open());
+        }
+        assert_eq!(ended, [true, false, true, false]);
+        drop(held);
     }
 
     /// `wait_settled` on a `run_local` Operation holding an extension `HostLock(Claim)` never
@@ -2350,6 +2740,9 @@ mod run_held_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod transport_tests;
 
 #[cfg(test)]
 mod order_id_tests {
@@ -2433,10 +2826,21 @@ mod order_id_tests {
                     run: Default::default(),
                 },
                 async {
-                    (
-                        order_id(action::INSTANCE_CHECK, None),
-                        order_id(action::INSTANCE_CHECK, None),
-                    )
+                    let next = next_order_id(action::INSTANCE_CHECK);
+                    assert_eq!(next, next_order_id(action::INSTANCE_CHECK));
+                    let first = order_id(action::INSTANCE_CHECK, None);
+                    assert_eq!(next, first, "to look does not count");
+                    let next = next_order_id(action::INSTANCE_CHECK);
+                    let second = order_id(action::INSTANCE_CHECK, None);
+                    assert_eq!(next, second);
+                    let scoped = in_step_scope("one", async {
+                        let next = next_order_id(action::INSTANCE_CHECK);
+                        (next, order_id(action::INSTANCE_CHECK, None))
+                    });
+                    let scoped = scoped.await;
+                    assert_eq!(scoped.0, scoped.1);
+                    assert!(scoped.0.ends_with(".instance.check.one-0"));
+                    (first, second)
                 },
             )
             .await;
@@ -2555,7 +2959,7 @@ mod order_id_tests {
             .unwrap();
 
         // Offline idle node gets zero retry budget and fails fast on NoResponders.
-        assert_eq!(call_retry_window(&s, "nick"), Duration::ZERO);
+        assert_eq!(call_retry_window(&s, "nick").await.unwrap(), Duration::ZERO);
         agent.fail_next_calls_with_no_responders(2);
         let err = call(&s, "nick", &rpc::ToolScan {}).await.unwrap_err();
         assert!(
@@ -2567,10 +2971,10 @@ mod order_id_tests {
         // presence is currently offline, and recovers cleanly from transient NoResponders.
         let node_claim = s
             .locks
-            .try_claim_all(crate::locks::ResourceKind::Node, &["nick".to_owned()])
+            .try_claim([crate::testing::node_lock("nick").await])
             .unwrap();
         assert_eq!(
-            call_retry_window(&s, "nick"),
+            call_retry_window(&s, "nick").await.unwrap(),
             crate::bus::NO_RESPONDERS_RETRY_BUDGET
         );
         agent.fail_next_calls_with_no_responders(2);
@@ -2579,12 +2983,12 @@ mod order_id_tests {
             .expect("node with active swap lock recovers from transient NoResponders");
         assert!(reply.managers.is_empty());
         drop(node_claim);
-        assert_eq!(call_retry_window(&s, "nick"), Duration::ZERO);
+        assert_eq!(call_retry_window(&s, "nick").await.unwrap(), Duration::ZERO);
 
         // Online node gets the retry window and recovers cleanly from transient NoResponders.
         s.presence.test_heartbeat("nick", Utc::now()).await.unwrap();
         assert_eq!(
-            call_retry_window(&s, "nick"),
+            call_retry_window(&s, "nick").await.unwrap(),
             crate::bus::NO_RESPONDERS_RETRY_BUDGET
         );
         agent.fail_next_calls_with_no_responders(2);

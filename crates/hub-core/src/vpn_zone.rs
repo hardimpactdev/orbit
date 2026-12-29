@@ -4,6 +4,8 @@
 //! `hub.orbit`, and `gateway.orbit` until every fleet has moved to it, are reserved for the Hub's serving host
 //! (`ORBIT_SERVING_NODE`): no role, Route, import or node name can claim them. That host is not the WireGuard VPN hub,
 //! the holder of the `vpn` role.
+//! A node answers `<node>.<domain>` and every name below it that no Route or Cluster has. A Route below it that has no answer
+//! of its own is withheld, so the node never stands in for it.
 //! The zone omits records and overrides already covered by the same answer from the most specific suffix.
 
 use std::collections::BTreeSet;
@@ -11,9 +13,10 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use serde::Serialize;
 
+use crate::db;
 use orbit_vpn_zone::suffix_of;
 /// The zone's shape, names and lookup, shared with the hub's agent (`orbit-agent-vpn`).
-pub use orbit_vpn_zone::{Published, WITHHELD, Zone, normalize, valid_name};
+pub use orbit_vpn_zone::{Answer, Published, WITHHELD, Zone, normalize, valid_name};
 
 /// The zone digest an agent answers for a `vpn.converge` (`{"address", "dns"}`) or `dns.converge` ([`Published`])
 /// order: SHA-256 of the envelope it saves. `None` when the order carries no zone. The Hub compares the reply with it,
@@ -105,13 +108,15 @@ pub struct Serving {
 /// Everything the zone is built from.
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
-    /// The VPN domain: each node answers as `<node>.<domain>`.
+    /// The VPN domain: each node answers as `<node>.<domain>`, and every name below that.
     pub domain: String,
     pub nodes: Vec<NodeFacts>,
     /// Hub peers that are no node: name and address.
     pub peers: Vec<(String, Ipv4Addr)>,
     /// Served Routes (pending or active): domain and node.
     pub routes: Vec<(String, String)>,
+    /// The domains of the Routes on members of active Clusters. They answer only through the Cluster's stored answers.
+    pub through_cluster: Vec<String>,
     /// Active Routes a singleton role owns under a reserved name, such as the fleet's Mailpit. Each name wins over every
     /// wildcard, imported answer and other Cluster.
     pub managed: Vec<ManagedRoute>,
@@ -122,6 +127,34 @@ pub struct Facts {
     pub imported: Vec<Imported>,
     /// The serving host. Without one the zone has none of [`HUB_NAMES`].
     pub serving: Option<Serving>,
+}
+
+/// The first name of the node `name` at `address` that somebody else has in `zone`, which was built with it: `<name>.<domain>`,
+/// everything below that, or the bare `<name>` that a node answers its sites under. A node without an address has no name in the
+/// zone, and nobody else may have one of them either.
+#[must_use]
+pub fn foreign_name(
+    zone: &Zone,
+    name: &str,
+    domain: &str,
+    address: Option<Ipv4Addr>,
+) -> Option<String> {
+    let (bare, full) = (normalize(name), normalize(&format!("{name}.{domain}")));
+    let other = |found: Option<&Ipv4Addr>| found.is_some_and(|found| Some(*found) != address);
+    if other(zone.records.get(&full)) {
+        return Some(full);
+    }
+    if other(zone.suffixes.get(&full)) {
+        return Some(format!("*.{full}"));
+    }
+    // Every node with an address has it as a suffix, unless a Router or a wildcard covers the whole domain.
+    if zone.suffixes.get(&full).copied() != address {
+        return Some(full);
+    }
+    if other(zone.records.get(&bare)) || other(zone.suffixes.get(&bare)) {
+        return Some(bare);
+    }
+    None
 }
 
 /// The Hub's private name, answered only by the serving host.
@@ -152,6 +185,93 @@ pub fn serving(node: Option<&str>, listener: Option<std::net::SocketAddr>) -> Op
             IpAddr::V4(address) => Some(address),
             IpAddr::V6(_) => None,
         }),
+    })
+}
+
+/// The zone, and what only its records say.
+pub struct FromRecords {
+    pub zone: Zone,
+    pub imported_peers: Vec<db::vpn::Peer>,
+    pub routes: Vec<db::vpn::PrivateRoute>,
+}
+
+/// The one zone of the fleet, from the Hub's records: the `nodes` that stay, the `clusters`, and the rest as it is on
+/// record. The DNS publishers send it, and the firewall looks up in it what a Route's name leads to.
+///
+/// A member of an active Cluster answers its private names only through the Cluster's stored answers: its Router's, or the
+/// proved direct answers `cluster:mode:set` recorded. Without either (no Router, a failed or forcibly cleared one), its Routes
+/// publish nothing rather than an unproved direct route, and no name of a node that covers them answers instead.
+///
+/// # Errors
+///
+/// When a record does not read.
+pub async fn read(
+    domain: &str,
+    nodes: impl Iterator<Item = &db::Node>,
+    clusters: &[db::clusters::Cluster],
+    serving: Option<Serving>,
+) -> db::Result<FromRecords> {
+    let imported_peers = db::vpn::peers().await?;
+    let routes = db::vpn::private_routes().await?;
+    let active = |cluster: &&db::clusters::Cluster| cluster.state == db::clusters::State::Active;
+    let answered: BTreeSet<&String> = clusters
+        .iter()
+        .filter(active)
+        .flat_map(|cluster| &cluster.nodes)
+        .collect();
+    let zone = build(&Facts {
+        domain: domain.to_owned(),
+        nodes: nodes
+            .map(|n| NodeFacts {
+                name: n.name.clone(),
+                address: n.wireguard_ip.as_deref().and_then(|ip| ip.parse().ok()),
+                roles: n
+                    .roles
+                    .iter()
+                    .map(|r| (r.role.clone(), r.status.clone()))
+                    .collect(),
+            })
+            .collect(),
+        peers: imported_peers
+            .iter()
+            .map(|p| (p.name.clone(), p.address))
+            .collect(),
+        routes: routes
+            .iter()
+            .filter(|r| !r.fleet_mailpit && !answered.contains(&r.node))
+            .map(|r| (r.domain.clone(), r.node.clone()))
+            .collect(),
+        through_cluster: routes
+            .iter()
+            .filter(|r| !r.fleet_mailpit && answered.contains(&r.node))
+            .map(|r| r.domain.clone())
+            .collect(),
+        managed: routes
+            .iter()
+            .filter(|r| r.fleet_mailpit)
+            .map(|r| ManagedRoute {
+                domain: r.domain.clone(),
+                node: r.node.clone(),
+                cluster: clusters
+                    .iter()
+                    .filter(active)
+                    .find(|c| c.nodes.contains(&r.node))
+                    .map(|c| c.id),
+            })
+            .collect(),
+        clusters: db::vpn::cluster_answers().await?,
+        direct: db::vpn::direct_answers().await?,
+        clustered_nodes: clusters
+            .iter()
+            .flat_map(|c| c.nodes.iter().cloned())
+            .collect(),
+        imported: db::vpn::imported().await?,
+        serving,
+    });
+    Ok(FromRecords {
+        zone,
+        imported_peers,
+        routes,
     })
 }
 
@@ -231,10 +351,16 @@ pub fn build(facts: &Facts) -> Zone {
             }
         }
     }
+    let mut node_names = BTreeSet::new();
     for n in &facts.nodes {
         if let Some(a) = n.address {
-            zone.records
-                .insert(normalize(&format!("{}.{}", n.name, facts.domain)), a);
+            let name = normalize(&format!("{}.{}", n.name, facts.domain));
+            // The Hub's names are the serving host's alone, and nobody has any below them.
+            if !HUB_NAMES.contains(&name.as_str()) {
+                zone.suffixes.insert(name.clone(), a);
+                node_names.insert(name.clone());
+            }
+            zone.records.insert(name, a);
         }
     }
     for n in &facts.nodes {
@@ -334,6 +460,23 @@ pub fn build(facts: &Facts) -> Zone {
                 if !routed_names.contains(&name) {
                     zone.records.insert(name, address);
                 }
+            }
+        }
+    }
+    // What only a node's own name covers by now is a Route that nothing stands for yet.
+    let covered_by_node = |zone: &Zone, name: &str| {
+        suffix_of(&zone.suffixes, name)
+            .is_some_and(|suffix| node_names.contains(suffix) && !routed_suffixes.contains(suffix))
+    };
+    for domain in &facts.through_cluster {
+        if let Some(suffix) = domain.strip_prefix("*.").map(normalize) {
+            if covered_by_node(&zone, &suffix) {
+                zone.suffixes.insert(suffix, WITHHELD);
+            }
+        } else {
+            let name = normalize(domain);
+            if !zone.records.contains_key(&name) && covered_by_node(&zone, &name) {
+                zone.records.insert(name, WITHHELD);
             }
         }
     }
@@ -506,6 +649,7 @@ mod tests {
                 ("Docs.Example.com.".into(), "dev".into()),
                 ("gone.alt".into(), "fresh".into()),
             ],
+            through_cluster: vec![],
             managed: vec![],
             clusters: vec![],
             direct: vec![],
@@ -521,8 +665,8 @@ mod tests {
     #[test]
     fn nodes_routes_and_platform_names_answer_with_wireguard_addresses() {
         let z = build(&facts());
-        assert_eq!(z.records["gw.orbit"], ip("10.44.0.2"));
-        assert_eq!(z.records["dev.orbit"], ip("10.44.0.3"));
+        assert_eq!(z.suffixes["gw.orbit"], ip("10.44.0.2"));
+        assert_eq!(z.suffixes["dev.orbit"], ip("10.44.0.3"));
         assert_eq!(z.records["gateway.orbit"], ip("10.44.0.2"));
         assert_eq!(z.records["reverb.orbit"], ip("10.44.0.3"));
         assert_eq!(z.records["shop.alt"], ip("10.44.0.3"));
@@ -564,6 +708,148 @@ mod tests {
         );
         assert_eq!(z.records["detached.test"], ip("10.44.0.3"));
         assert_eq!(z.suffixes["direct.test"], ip("10.44.0.3"));
+    }
+
+    const ASKING: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 250));
+
+    #[test]
+    fn a_node_answers_every_name_below_its_own_that_nobody_else_has() {
+        let edge = Answer::Address(ip("10.44.0.5"));
+        let other = Answer::Address(ip("10.44.0.6"));
+        let mut f = Facts {
+            domain: "orbit".into(),
+            nodes: vec![
+                node("Edge", "10.44.0.5", &[("app-prod", "active")]),
+                node("other", "10.44.0.6", &[]),
+                node("hub", "10.44.0.7", &[]),
+            ],
+            routes: vec![("api.edge.orbit".into(), "other".into())],
+            ..Facts::default()
+        };
+        let z = build(&f);
+        for name in [
+            "edge.orbit",
+            "site.edge.orbit",
+            "a.b.edge.orbit",
+            "site.edge",
+        ] {
+            assert_eq!(z.answer(name, true, ASKING), edge, "{name}");
+        }
+        assert_eq!(z.answer("api.edge.orbit", true, ASKING), other);
+        assert_eq!(z.answer("site.other.orbit", true, ASKING), other);
+        // The Hub's name is the serving host's, and there is none.
+        for name in ["hub.orbit", "site.hub.orbit"] {
+            assert_eq!(z.answer(name, true, ASKING), Answer::Forward, "{name}");
+        }
+
+        // The same in a Cluster, whatever its roles. Only its Routes answer through the Cluster, or not at all: neither its own
+        // name nor another node's stands in for one.
+        f.clustered_nodes.insert("Edge".into());
+        f.through_cluster = [
+            "app.edge.orbit",
+            "*.apps.edge.orbit",
+            "app.other.orbit",
+            "app.example.com",
+        ]
+        .map(String::from)
+        .into();
+        for roles in [&["app-prod"][..], &["app-prod", "app-dev"], &[]] {
+            f.nodes[0].roles = roles
+                .iter()
+                .map(|role| ((*role).into(), "active".into()))
+                .collect();
+            let z = build(&f);
+            for name in ["edge.orbit", "site.edge.orbit"] {
+                assert_eq!(z.answer(name, true, ASKING), edge, "{name}: {roles:?}");
+            }
+            for name in [
+                "app.edge.orbit",
+                "apps.edge.orbit",
+                "x.apps.edge.orbit",
+                "app.other.orbit",
+            ] {
+                assert_eq!(z.answer(name, true, ASKING), Answer::NoData, "{name}");
+            }
+            assert_eq!(z.answer("api.edge.orbit", true, ASKING), other);
+            assert_eq!(z.answer("app.example.com", true, ASKING), Answer::Forward);
+            assert_eq!(
+                foreign_name(&z, "Edge", "orbit", Some(ip("10.44.0.5"))),
+                None
+            );
+            z.validate().unwrap();
+        }
+        // The Router stands for them once it is there.
+        let router = Answer::Address(ip("10.44.0.9"));
+        f.clusters.push(ClusterAnswer {
+            cluster_id: 1,
+            tld: Some("lab".into()),
+            names: vec!["app.edge.orbit".into(), "*.apps.edge.orbit".into()],
+            router_address: ip("10.44.0.9"),
+        });
+        let z = build(&f);
+        for name in ["app.edge.orbit", "x.apps.edge.orbit"] {
+            assert_eq!(z.answer(name, true, ASKING), router, "{name}");
+        }
+        for name in ["edge.orbit", "site.edge.orbit"] {
+            assert_eq!(z.answer(name, true, ASKING), edge, "{name}");
+        }
+    }
+
+    /// A wildcard Route of a member for everything below the member itself withholds all of that, and leaves the node its name.
+    #[test]
+    fn a_withheld_wildcard_on_a_nodes_own_name_leaves_the_name() {
+        let z = build(&Facts {
+            domain: "orbit".into(),
+            nodes: vec![node("edge", "10.44.0.5", &[])],
+            clustered_nodes: ["edge".into()].into(),
+            through_cluster: vec!["*.edge.orbit".into()],
+            ..Facts::default()
+        });
+        let own = Answer::Address(ip("10.44.0.5"));
+        assert_eq!(z.answer("edge.orbit", true, ASKING), own);
+        assert_eq!(z.answer("site.edge.orbit", true, ASKING), Answer::NoData);
+    }
+
+    #[test]
+    fn a_name_in_the_zone_is_foreign_when_anybody_else_answers_it() {
+        let named = |name: &str| Facts {
+            domain: "orbit".into(),
+            nodes: vec![
+                node(name, "10.44.0.5", &[("app-prod", "active")]),
+                node("services", "10.44.0.6", &[("websocket", "pending")]),
+            ],
+            ..Facts::default()
+        };
+        let router = |tld: &str, names: &[&str]| ClusterAnswer {
+            cluster_id: 1,
+            tld: Some(tld.into()),
+            names: names.iter().map(|name| (*name).into()).collect(),
+            router_address: ip("10.44.0.9"),
+        };
+        let foreign = |facts: &Facts| {
+            let node = &facts.nodes[0];
+            foreign_name(&build(facts), &node.name, "orbit", node.address)
+        };
+        assert_eq!(foreign(&named("Edge")), None);
+        assert_eq!(foreign(&named("Reverb")).as_deref(), Some("reverb.orbit"));
+        assert_eq!(foreign(&named("hub")).as_deref(), Some("hub.orbit"));
+        for (tld, names, name) in [
+            ("edge", &[][..], "edge"),
+            ("edge.orbit", &[], "*.edge.orbit"),
+            ("orbit", &[], "edge.orbit"),
+            ("test", &["edge.orbit"], "edge.orbit"),
+            ("test", &["*.edge.orbit"], "*.edge.orbit"),
+        ] {
+            let mut facts = named("edge");
+            facts.clusters.push(router(tld, names));
+            assert_eq!(foreign(&facts).as_deref(), Some(name), "{tld} {names:?}");
+        }
+        // A node without an address claims nothing, and takes nothing of anybody.
+        let mut facts = named("edge");
+        facts.nodes[0].address = None;
+        assert_eq!(foreign(&facts), None);
+        facts.nodes[0].name = "reverb".into();
+        assert_eq!(foreign(&facts).as_deref(), Some("reverb.orbit"));
     }
 
     #[test]
@@ -625,7 +911,7 @@ mod tests {
         // omit: seven names it itself, everyone else gets the suffix's 10.0.0.1.
         assert_eq!(
             z.records.keys().collect::<Vec<_>>(),
-            ["keep.example.test", "seven.orbit", "specific.example.test"]
+            ["keep.example.test", "specific.example.test"]
         );
         // seven's own override for omit equals its suffix override: dropped.
         assert_eq!(
@@ -800,7 +1086,8 @@ mod tests {
 
     #[test]
     fn the_built_zone_serializes_as_before_and_passes_the_agents_validation() {
-        // Captured from `build` before the zone moved to `orbit-vpn-zone` (91abb4f2), with `hub.orbit` added since: IPv4
+        // Captured from `build` before the zone moved to `orbit-vpn-zone` (91abb4f2), with `hub.orbit` added and the nodes'
+        // names answered with everything below them since: IPv4
         // requesters, same bytes.
         let mut f = facts();
         f.clusters.push(ClusterAnswer {
@@ -812,7 +1099,7 @@ mod tests {
         let z = build(&f);
         assert_eq!(
             serde_json::to_string(&z).unwrap(),
-            r#"{"records":{"dev.orbit":"10.44.0.3","docs.example.com":"10.44.0.3","gateway.orbit":"10.44.0.2","gw.orbit":"10.44.0.2","hub.orbit":"10.44.0.2","member.orbit":"10.44.0.5","reverb.orbit":"10.44.0.3","router.orbit":"10.44.0.4","shop.alt":"10.44.0.3","shop.example.net":"10.44.0.4"},"suffixes":{"dev":"10.44.0.3","member":"10.44.0.5","router":"10.44.0.4","test":"10.44.0.4"},"requesters":{"10.44.0.2":"gw","10.44.0.3":"dev","10.44.0.4":"router","10.44.0.5":"member","10.44.0.9":"prod-1"},"overrides":{}}"#
+            r#"{"records":{"docs.example.com":"10.44.0.3","gateway.orbit":"10.44.0.2","hub.orbit":"10.44.0.2","reverb.orbit":"10.44.0.3","shop.alt":"10.44.0.3","shop.example.net":"10.44.0.4"},"suffixes":{"dev":"10.44.0.3","dev.orbit":"10.44.0.3","gw.orbit":"10.44.0.2","member":"10.44.0.5","member.orbit":"10.44.0.5","router":"10.44.0.4","router.orbit":"10.44.0.4","test":"10.44.0.4"},"requesters":{"10.44.0.2":"gw","10.44.0.3":"dev","10.44.0.4":"router","10.44.0.5":"member","10.44.0.9":"prod-1"},"overrides":{}}"#
         );
         assert!(z.validate().is_ok());
         assert!(z.requesters.keys().all(IpAddr::is_ipv4));
@@ -832,7 +1119,7 @@ mod tests {
             ..Facts::default()
         });
         assert!(!masked.records.contains_key("gateway.orbit"));
-        assert_eq!(masked.records["vpn.orbit"], ip("10.44.0.1"));
+        assert_eq!(masked.suffixes["vpn.orbit"], ip("10.44.0.1"));
         assert_eq!(masked.records["reverb.orbit"], ip("10.44.0.20"));
 
         // With a distinct domain (`mesh`), ordinary host answers (`<node>.mesh`) stay separate from the platform
@@ -858,11 +1145,11 @@ mod tests {
             }),
             ..Facts::default()
         });
-        assert_eq!(split.records["gateway.mesh"], ip("10.44.0.7"));
-        assert_eq!(split.records["control-host.mesh"], ip("10.44.0.8"));
-        assert_eq!(split.records["vpn.mesh"], ip("10.44.0.1"));
-        assert_eq!(split.records["services.mesh"], ip("10.44.0.20"));
-        assert_eq!(split.records["beast.mesh"], ip("10.44.0.5"));
+        assert_eq!(split.suffixes["gateway.mesh"], ip("10.44.0.7"));
+        assert_eq!(split.suffixes["control-host.mesh"], ip("10.44.0.8"));
+        assert_eq!(split.suffixes["vpn.mesh"], ip("10.44.0.1"));
+        assert_eq!(split.suffixes["services.mesh"], ip("10.44.0.20"));
+        assert_eq!(split.suffixes["beast.mesh"], ip("10.44.0.5"));
         assert_eq!(split.records["reverb.orbit"], ip("10.44.0.20"));
         assert_eq!(split.records["gateway.orbit"], ip("10.44.0.8"));
         assert_eq!(split.suffixes["lab"], ip("10.44.0.20"));
@@ -885,7 +1172,7 @@ mod tests {
             ..Facts::default()
         };
         let role_only = build(&facts(None));
-        assert_eq!(role_only.records["control.orbit"], ip("10.44.0.9"));
+        assert_eq!(role_only.suffixes["control.orbit"], ip("10.44.0.9"));
         assert!(!role_only.records.contains_key("gateway.orbit"));
         assert_eq!(
             build(&facts(Some("hub"))).records["gateway.orbit"],

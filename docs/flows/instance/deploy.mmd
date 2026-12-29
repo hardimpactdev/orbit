@@ -50,6 +50,13 @@ sequenceDiagram
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the running `instance.deploy` Operation (`poll_after_seconds` starts at `2` s, grows by `1` s every `10` s after `10` s, caps at `15`, and is `null` once finished)
+    opt The default attaches databases, services or a websocket app
+      Note over G: Open the way to each of them<br/>firewall.path_not_open
+      %%> What it does:
+      %%> - before any order goes out, because the deploy steps can use what the default attaches
+      %%> - a stored database host always means the server that is attached. When that server's node no longer has the address, a node with strict access cannot admit it, and whoever has the address now opens nothing. The same goes for a server on the Instance's own node
+      %%> - each one on another node with strict access has to admit the default's node by then, also when its path is on record already. Otherwise the deploy fails with `firewall.path_not_open`, sends no order and leaves a sleeping default asleep
+    end
     opt Default is asleep
       G->>N: Publish instance.wake order<br/>&lt;op&gt;.instance.wake.deploy-wake · web: false
       N->>A: Resume frozen or boot stopped container
@@ -61,6 +68,7 @@ sequenceDiagram
     G->>N: Publish instance.deploy order<br/>orbit.agent.{node}.orders
     %%> What it does:
     %%> - confirms the node is online and publishes one sealed whole-action `instance.deploy` order (`<op>.instance.deploy.0`, 90 min timeout) with its `boot_autostart` policy (`false` for non-exempt defaults, restored to default when `never_sleep` is set)
+    %%> - carries the default's attachments: their `.env` keys and its network access, which the agent applies also when nothing else changed. Without attachments the order carries neither, and the container keeps its access. When a first `instance:websocket:add` failed on the way, the order carries the access of no attachments, which takes away a Reverb listener that may be left
     N->>A: Deliver order<br/>journal check first
     Note over A: Start, fetch, probe<br/>Incus running · boot.autostart · mirror · workspace
     %%> What it does:

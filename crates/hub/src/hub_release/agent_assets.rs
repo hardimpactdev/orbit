@@ -1096,6 +1096,8 @@ mod tests {
         db::record_seal_key(SIGNING_HOST, &agent.seal_key(SIGNING_HOST))
             .await
             .unwrap();
+        // The fake agent names its buckets by the node's name, as an agent from before the identities does.
+        db::node_wire::test_legacy(SIGNING_HOST, None).await;
         crate::presence::test_heartbeat(SIGNING_HOST, chrono::Utc::now())
             .await
             .unwrap();
@@ -1613,7 +1615,7 @@ mod tests {
         let failed_sibling = uuid::Uuid::new_v4();
         db::sql(
             "INSERT INTO operations (id, node, kind, params, status, error_code, error, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'failed', ?5, 'codesign failed', ?6)",
+             VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, 'failed', ?5, 'codesign failed', ?6)",
         )
         .unwrap()
         .bind(failed_sibling.to_string())
@@ -1642,7 +1644,7 @@ mod tests {
         let running_sibling = uuid::Uuid::new_v4();
         db::sql(
             "INSERT INTO operations (id, node, kind, params, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'running', ?5)",
+             VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, 'running', ?5)",
         )
         .unwrap()
         .bind(running_sibling.to_string())
@@ -2023,6 +2025,8 @@ mod tests {
         db::record_seal_key(SIGNING_HOST, &agent.seal_key(SIGNING_HOST))
             .await
             .unwrap();
+        // The fake agent names its buckets by the node's name, as an agent from before the identities does.
+        db::node_wire::test_legacy(SIGNING_HOST, None).await;
         let mut signing_state = (*crate::api::tests::state(&app).await).clone();
         signing_state.bus = Arc::new(
             Bus::new(signing_state.nats.clone(), &signing_state.subject_prefix)

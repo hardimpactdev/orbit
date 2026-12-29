@@ -69,7 +69,7 @@ impl InstanceCredentials {
             "SELECT i.id, i.status = 'destroying', c.credential_sha256,
                     c.issued_at IS NULL AND c.revoked_at IS NULL
              FROM instances i LEFT JOIN ai_router_instance_credentials c ON c.instance_id = i.id
-             WHERE i.node = ?1 AND i.kind <> 'production'",
+             WHERE i.node = (SELECT id FROM nodes WHERE name = ?1) AND i.kind <> 'production'",
         )
         .map_err(|_| unavailable())?
         .bind(&node.name)

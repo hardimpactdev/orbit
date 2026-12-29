@@ -15,7 +15,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod action_codes;
 mod action_error;
+pub use action_codes::{ACTION_CODES, ACTION_STEPS, is_action_code, is_action_step};
 pub use action_error::{ACTION_FAILED, ActionError};
 pub mod ingress;
 
@@ -38,6 +40,7 @@ pub mod github_credentials;
 pub mod health_check;
 pub mod host_link;
 pub mod hub_switch;
+pub mod identity;
 pub mod instance;
 pub mod instance_check;
 pub mod instance_exec;
@@ -245,6 +248,16 @@ pub const BULK_LANE_CAPABILITY: &str = "bulk.lane";
 /// applied ([`firewall::FirewallState::applied`]). It refuses the orders that changed one rule at a time.
 pub const FIREWALL_SNAPSHOT_CAPABILITY: &str = "firewall.snapshot";
 
+/// The agent renders named source sets, exposures and strict access from a firewall snapshot
+/// ([`firewall::exposure::Access`]). An agent without it refuses a snapshot with a member it does not know, so the Hub
+/// sends it none of these.
+pub const FIREWALL_STRICT_CAPABILITY: &str = "firewall.strict";
+
+/// The agent takes the addresses its peers reach it at from a firewall snapshot ([`firewall::Snapshot::peer_addresses`]),
+/// serves its artifacts on these alone, and opens grants to them. It keeps the grants of a split worker release until the
+/// Hub settles them ([`production::SplitCutoverPhase::SettleGrants`]). The Hub sends neither to an agent without it.
+pub const FIREWALL_GRANTS_CAPABILITY: &str = "firewall.grants";
+
 /// The agent runs a docker Process with the `command` its order carries, in place of the image's `CMD`. An older agent
 /// would drop the member, or read a confined order that has one as a systemd unit, so the Hub sends it no such order.
 pub const PROCESS_DOCKER_COMMAND_CAPABILITY: &str = "process.docker_command";
@@ -257,6 +270,8 @@ pub const CAPABILITIES: &[&str] = &[
     HUB_KEY_PIN_CAPABILITY,
     BULK_LANE_CAPABILITY,
     FIREWALL_SNAPSHOT_CAPABILITY,
+    FIREWALL_STRICT_CAPABILITY,
+    FIREWALL_GRANTS_CAPABILITY,
     PROCESS_DOCKER_COMMAND_CAPABILITY,
 ];
 
@@ -1310,6 +1325,10 @@ pub struct Receipt {
     pub order: String,
     pub result: ActionResult,
 }
+
+/// The refusal of an order on the message bus that a node cannot take, or cannot tell the result of, right now. The Hub sends
+/// the same order again.
+pub const ORDER_UNAVAILABLE: &str = "order.unavailable";
 
 /// One phase of a running whole action: `running` when it starts, then `done`, `skipped` (its result was already there)
 /// or `failed`, with its seconds. Values never hold secrets.

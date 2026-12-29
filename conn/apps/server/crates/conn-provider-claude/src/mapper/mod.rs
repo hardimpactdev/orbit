@@ -344,6 +344,12 @@ struct Turn {
     tailing: Vec<String>,
     tool_order: Vec<String>,
     usage: Option<(String, Usage, u64)>,
+    /// The latest usage of every main-agent API call of the turn, by message id. Their sum is
+    /// what the running turn used so far ([`live_token_usage`]).
+    calls: HashMap<String, Usage>,
+    /// The model of the latest streamed message. It names the first call's usage until a whole
+    /// frame fills `models`.
+    stream_model: Option<String>,
     model: Option<String>,
     models: Vec<String>,
     cursor: Option<String>,
@@ -743,6 +749,8 @@ impl<E: Env> Mapper<E> {
             tailing: Vec::new(),
             tool_order: Vec::new(),
             usage: None,
+            calls: HashMap::new(),
+            stream_model: None,
             model: None,
             models: Vec::new(),
             cursor: None,
@@ -941,7 +949,11 @@ impl<E: Env> Mapper<E> {
                 complete_retry(turn, &now, out);
                 turn.message_id = Some(message.id.clone());
                 turn.stream_blocks.clear();
+                if message.model.is_some() {
+                    turn.stream_model = message.model;
+                }
                 if let Some(usage) = message.usage {
+                    turn.calls.insert(message.id.clone(), usage.clone());
                     turn.usage = Some((message.id, usage, now_ms));
                     let max = turn.context_tokens(&self.context_windows);
                     emit_usage(turn, max, &now, out);
@@ -950,18 +962,14 @@ impl<E: Env> Mapper<E> {
                 }
             }
             StreamEvent::MessageDelta { usage: Some(delta) } => {
+                if let Some(message_id) = &turn.message_id {
+                    turn.calls
+                        .entry(message_id.clone())
+                        .or_default()
+                        .update(delta.clone());
+                }
                 if let Some((_, usage, _)) = &mut turn.usage {
-                    usage.input_tokens = delta.input_tokens.unwrap_or(usage.input_tokens);
-                    usage.cache_creation_input_tokens = delta
-                        .cache_creation_input_tokens
-                        .or(usage.cache_creation_input_tokens);
-                    usage.cache_read_input_tokens = delta
-                        .cache_read_input_tokens
-                        .or(usage.cache_read_input_tokens);
-                    usage.output_tokens = delta.output_tokens.unwrap_or(usage.output_tokens);
-                    if delta.iterations.is_some() {
-                        usage.iterations = delta.iterations;
-                    }
+                    usage.update(delta);
                     let max = turn.context_tokens(&self.context_windows);
                     emit_usage(turn, max, &now, out);
                 }
@@ -1146,6 +1154,10 @@ impl<E: Env> Mapper<E> {
         turn.limits.assistant_window = rejected_window(&msg).is_some();
         turn.limits.assistant = blocked_assistant_limit(&msg);
         if let Some(usage) = msg.message.usage.filter(|_| model != "<synthetic>") {
+            // A streamed call already has its counts: a whole frame repeats the first of them.
+            turn.calls
+                .entry(message_id.clone())
+                .or_insert_with(|| usage.clone());
             let same = turn
                 .usage
                 .as_ref()
@@ -2804,7 +2816,37 @@ fn provider_turn(turn: &Turn, status: &str, completed_at: Option<&str>, settled:
     if let Some(model) = &turn.model {
         value["model"] = json!(model);
     }
+    if status == "running"
+        && let Some(usage) = live_token_usage(turn)
+    {
+        value["turnTokenUsage"] = usage;
+    }
     value
+}
+
+/// The `turnTokenUsage` of a running turn: its API calls so far, each counted once. Every
+/// `running` row carries it, since a row replaces the one before. `None` until Claude reports a
+/// token. The result's own usage replaces it when the turn ends ([`turn_token_usage`]).
+fn live_token_usage(turn: &Turn) -> Option<Value> {
+    let total = turn
+        .calls
+        .values()
+        .fold(Usage::default(), |sum, call| sum.plus(call));
+    if total.input_total() + total.output_tokens == 0 {
+        return None;
+    }
+    let mut usage = json!({
+        "usageScope": "main_agent",
+        "hasSubagents": turn.had_subagents,
+        "usageStatus": "partial",
+    });
+    if !turn.models.is_empty() {
+        usage["models"] = json!(turn.models);
+    } else if let Some(model) = &turn.stream_model {
+        usage["models"] = json!([model]);
+    }
+    set_token_counts(&mut usage, &total);
+    Some(usage)
 }
 
 /// `emitContextUsage` → `provider_turn.updated` with `tokenUsage`.
@@ -3454,6 +3496,21 @@ fn elicitation_acceptance(req: &Elicitation) -> Option<Value> {
     (response["action"] == "accept" && response["content"].is_object()).then_some(response)
 }
 
+/// The token counts of a `turnTokenUsage`.
+fn set_token_counts(usage: &mut Value, u: &Usage) {
+    usage["cachedInputTokens"] = json!(u.cache_read_input_tokens.unwrap_or(0));
+    usage["cacheCreationTokens"] = json!(u.cache_creation_input_tokens.unwrap_or(0));
+    if let Some(thinking) = u
+        .output_tokens_details
+        .as_ref()
+        .and_then(|d| d.thinking_tokens)
+    {
+        usage["reasoningTokens"] = json!(thinking.min(u.output_tokens));
+    }
+    usage["inputTokens"] = json!(u.input_total());
+    usage["outputTokens"] = json!(u.output_tokens);
+}
+
 /// `normalizeClaudeTurnTokenUsage` (`provider/ClaudeTurnTokenUsage.ts`). `ledger` is the
 /// process ledger's growth over the turn's results; what the result leaves out (subagents,
 /// compaction) becomes `otherUsage`.
@@ -3485,17 +3542,7 @@ fn turn_token_usage(
         usage["usageStatus"] = json!("unavailable");
         return usage;
     }
-    usage["cachedInputTokens"] = json!(u.cache_read_input_tokens.unwrap_or(0));
-    usage["cacheCreationTokens"] = json!(u.cache_creation_input_tokens.unwrap_or(0));
-    if let Some(thinking) = u
-        .output_tokens_details
-        .as_ref()
-        .and_then(|d| d.thinking_tokens)
-    {
-        usage["reasoningTokens"] = json!(thinking.min(u.output_tokens));
-    }
-    usage["inputTokens"] = json!(u.input_total());
-    usage["outputTokens"] = json!(u.output_tokens);
+    set_token_counts(&mut usage, u);
     if let Some(ledger) =
         ledger.filter(|l| l.input >= u.input_total() && l.output >= u.output_tokens)
     {

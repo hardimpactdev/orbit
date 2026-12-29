@@ -94,6 +94,7 @@ sequenceDiagram
       S-->>GW: Receipt · sha256 · bytes
       alt bulk lane
         GW->>S: bulk.offer order<br/><op>.bulk.offer.bulk · signed ticket for this export and this destination
+        %%> - the source opens port 4460 on its own peer addresses to the destination alone, until the ticket ends. The release closes it early, unless another transfer needs the same
         GW->>D: bulk.fetch order<br/><op>.bulk.fetch.bulk · read the export from the source, port 4460
         %%> - a broken connection resumes at the last checked block, also after an agent restart; a fetch that fails leaves nothing on the destination
         GW->>S: bulk.release order<br/><op>.bulk.release.bulk · drop the source copy
@@ -163,6 +164,7 @@ sequenceDiagram
       S-->>GW: Receipt · sha256 · bytes
       alt bulk lane
         GW->>S: bulk.offer order<br/><op>.bulk.offer.bulk · signed ticket for this export and this destination
+        %%> - the source opens port 4460 on its own peer addresses to the destination alone, until the ticket ends. The release closes it early, unless another transfer needs the same
         GW->>D: bulk.fetch order<br/><op>.bulk.fetch.bulk · read the export from the source, port 4460
         %%> - a broken connection resumes at the last checked block, also after an agent restart; a fetch that fails leaves nothing on the destination
         GW->>S: bulk.release order<br/><op>.bulk.release.bulk · drop the source copy
@@ -237,6 +239,7 @@ sequenceDiagram
       S-->>GW: Receipt · sha256 · bytes
       alt bulk lane
         GW->>S: bulk.offer order<br/><op>.bulk.offer.bulk · signed ticket for this export and this destination
+        %%> - the source opens port 4460 on its own peer addresses to the destination alone, until the ticket ends. The release closes it early, unless another transfer needs the same
         GW->>D: bulk.fetch order<br/><op>.bulk.fetch.bulk · read the export from the source, port 4460
         %%> - a broken connection resumes at the last checked block, also after an agent restart; a fetch that fails leaves nothing on the destination
         GW->>S: bulk.release order<br/><op>.bulk.release.bulk · drop the source copy
@@ -245,7 +248,7 @@ sequenceDiagram
       end
       GW->>W: instance.split_worker_cutover order (quiesce_previous, exposed_services)<br/><op>.instance.split-worker-cutover.worker-rebind
       %%> What it does:
-      %%> - binds the worker's SSR and Nightwatch proxy devices to its address toward the destination with the same host ports, and points their LAN firewall rules at the destination only
+      %%> - binds the worker's SSR and Nightwatch proxy devices to its address toward the destination with the same host ports, and lets the destination reach them. The source keeps its grant until the Hub settles the move
       W-->>GW: Receipt
       GW->>D: instance.transfer_import order (flavor: production, split_web)<br/><op>.instance.transfer-import.0
       D->>GW: Require a current egress snapshot including the incoming Instance
@@ -265,6 +268,11 @@ sequenceDiagram
       %%> What it does:
       %%> - restarts, once, the units the quiesce stopped that were enabled or running before it
       W-->>GW: Receipt · restored_work
+      GW->>W: instance.split_worker_cutover order (settle_grants)<br/><op>.instance.split-worker-cutover.worker-grants-settle
+      %%> What it does:
+      %%> - after reading the release the destination serves (`instance.release_read`), makes the destination's grants permanent and ends the source's with their connections
+      %%> - only for a worker whose agent announces `firewall.grants`. A failure is logged and no reason to fail: the grants stay open, and the worker's next report brings the Hub back to them
+      W-->>GW: Receipt · settled
       GW->>S: instance.destroy order (flavor: production)<br/><op>.instance.destroy.0 · retire source web release state
       S-->>GW: Receipt
       alt every step succeeded
@@ -282,6 +290,9 @@ sequenceDiagram
           GW->>W: instance.split_worker_cutover order (restore_quiesced, exposed_services)<br/><op>.instance.split-worker-cutover.rollback-worker-restore
           %%> What it does:
           %%> - binds the worker's services to the source again, then restarts its stopped work once
+          W-->>GW: Receipt
+          GW->>W: instance.split_worker_cutover order (settle_grants)<br/><op>.instance.split-worker-cutover.rollback-worker-grants-settle
+          %%> - the source keeps its grants for good, and the destination's end
           W-->>GW: Receipt
         end
         Note over GW: Operation failed<br/>Instance stays on source

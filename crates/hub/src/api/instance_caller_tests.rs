@@ -33,6 +33,8 @@ struct Call<'a> {
 struct Fleet {
     key: nkeys::KeyPair,
     prefix: String,
+    /// What the agent on `sabre` signs its proofs as.
+    wire: String,
     shop: i64,
     cafe: i64,
     secret: i64,
@@ -40,7 +42,7 @@ struct Fleet {
 
 impl Fleet {
     fn proof(&self) -> String {
-        orbit_ai_forwarder::node_proof(&self.key, &self.prefix, "sabre").unwrap()
+        orbit_ai_forwarder::node_proof(&self.key, &self.prefix, &self.wire).unwrap()
     }
 
     /// A call vouched for `instance` with `sabre`'s proof.
@@ -86,6 +88,7 @@ async fn vouching_fleet(app: &Application) -> Fleet {
     Fleet {
         key,
         prefix,
+        wire: orbit_hub_core::testing::wire("sabre").await,
         shop: instance_of("shop").await,
         cafe,
         secret: instance_of("secret").await,
@@ -267,9 +270,12 @@ async fn count_annotations() -> i64 {
 async fn vouched_forged_header_without_proof_is_refused(app: Application) {
     let f = vouching_fleet(&app).await;
     let forger = nkeys::KeyPair::new_user();
-    let forged = orbit_ai_forwarder::node_proof(&forger, &f.prefix, "sabre").unwrap();
-    let wrong_node = orbit_ai_forwarder::node_proof(&f.key, &f.prefix, "shark").unwrap();
-    for proof in [forged, wrong_node, "not-a-proof".to_owned()] {
+    let forged = orbit_ai_forwarder::node_proof(&forger, &f.prefix, &f.wire).unwrap();
+    let shark = orbit_hub_core::testing::wire("shark").await;
+    let wrong_node = orbit_ai_forwarder::node_proof(&f.key, &f.prefix, &shark).unwrap();
+    // The node's name is what people call it, never what its agent signs as.
+    let named = orbit_ai_forwarder::node_proof(&f.key, &f.prefix, "sabre").unwrap();
+    for proof in [forged, wrong_node, named, "not-a-proof".to_owned()] {
         let call = Call {
             instance: Some(f.shop.to_string()),
             proof: Some(proof),
@@ -290,6 +296,34 @@ async fn vouched_forged_header_without_proof_is_refused(app: Application) {
         .header(NODE_PROOF, f.proof())
         .await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
+}
+
+/// A node's proof is signed as the one token its agent connects under: the name from before the identities until the
+/// cutover starts, nothing during it, and the identity ever after.
+#[laravel::test(app = crate::app::testing)]
+async fn vouched_proof_is_signed_as_the_nodes_one_wire_token(app: Application) {
+    use db::node_wire::{Phase, test_legacy};
+
+    let f = vouching_fleet(&app).await;
+    let get = async |signed: &str| {
+        let proof = orbit_ai_forwarder::node_proof(&f.key, &f.prefix, signed).unwrap();
+        let call = Call {
+            instance: Some(f.shop.to_string()),
+            proof: Some(proof),
+            ..Call::default()
+        };
+        send(&app, Method::GET, T1, call).await
+    };
+    assert_eq!(get(&f.wire).await.0, StatusCode::OK);
+    refused(&get("sabre").await);
+    for phase in [None, Some(Phase::Migrating)] {
+        test_legacy("sabre", phase).await;
+        assert_eq!(get("sabre").await.0, StatusCode::OK);
+        refused(&get(&f.wire).await);
+    }
+    test_legacy("sabre", Some(Phase::CuttingOver)).await;
+    refused(&get("sabre").await);
+    refused(&get(&f.wire).await);
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -1351,7 +1385,7 @@ async fn devices_vouch_refuses_an_instance_its_host_cannot_vouch_for(app: Applic
     let token = token_of("mini", "agent");
     let routes = [(Method::GET, DEVICE_NODES), (Method::POST, token.as_str())];
     let forged =
-        orbit_ai_forwarder::node_proof(&nkeys::KeyPair::new_user(), &f.prefix, "sabre").unwrap();
+        orbit_ai_forwarder::node_proof(&nkeys::KeyPair::new_user(), &f.prefix, &f.wire).unwrap();
     for (method, uri) in &routes {
         for proof in [None, Some(forged.clone())] {
             let call = Call {
@@ -1367,7 +1401,7 @@ async fn devices_vouch_refuses_an_instance_its_host_cannot_vouch_for(app: Applic
 
     // The Instance moves to another host, then back.
     let place = async |node: &str| {
-        db::sql("UPDATE instances SET node = ?2 WHERE id = ?1")
+        db::sql("UPDATE instances SET node = (SELECT id FROM nodes WHERE name = ?2) WHERE id = ?1")
             .unwrap()
             .bind(f.shop)
             .bind(node)
@@ -1405,7 +1439,7 @@ async fn devices_vouch_refuses_an_instance_its_host_cannot_vouch_for(app: Applic
 #[laravel::test(app = crate::app::testing)]
 async fn devices_vouch_admits_a_linux_host_only(app: Application) {
     let f = device_fleet(&app).await;
-    db::sql("DELETE FROM node_roles WHERE node = 'sabre'")
+    db::sql("DELETE FROM node_roles WHERE node = (SELECT id FROM nodes WHERE name = 'sabre')")
         .unwrap()
         .statement()
         .await

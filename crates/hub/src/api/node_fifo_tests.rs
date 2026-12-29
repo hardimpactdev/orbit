@@ -877,13 +877,17 @@ async fn cancel_queued_exclusive_and_tx_rollback_release_slot_without_mutating_p
         )
         .await
         .unwrap();
-        assert!(s.locks.has_exclusive_node("shark", None));
+        assert!(
+            s.locks
+                .has_exclusive_node(crate::db::node_ids::require("shark").await.unwrap(), None)
+        );
         Err(laravel::Error::msg("simulated admission failure"))
     })
     .await;
     assert!(rollback_err.is_err());
     assert!(
-        !s.locks.has_exclusive_node("shark", None),
+        !s.locks
+            .has_exclusive_node(crate::db::node_ids::require("shark").await.unwrap(), None),
         "rolled-back admission must release its FIFO entry"
     );
     let (st, shark_conv) = call(&s, Method::POST, "/api/v1/nodes/shark/converge", None).await;
@@ -977,7 +981,7 @@ async fn restart_recovery_preserves_rowid_fifo_order_and_deferred_fleet_pin(app:
     };
     db::sql(
         "INSERT INTO operations (id, node, kind, params, status, created_at)
-         VALUES (?1, 'beast', 'node.converge', ?2, 'running', ?3)",
+         VALUES (?1, (SELECT id FROM nodes WHERE name = 'beast'), 'node.converge', ?2, 'running', ?3)",
     )
     .unwrap()
     .bind(w1_id.to_string())
@@ -1035,6 +1039,107 @@ async fn restart_recovery_preserves_rowid_fifo_order_and_deferred_fleet_pin(app:
             .runs()
             .iter()
             .any(|r| r.node == "shark" && r.kind == action::NODE_CONVERGE)
+    );
+}
+
+/// A fleet repin that waits behind shared work keeps the identities of its nodes when its pin joins its input, so the
+/// busy checks see each of them and a restart holds each of them again. Answers name them.
+#[laravel::test(app = fifo_app)]
+async fn a_deferred_fleet_pin_keeps_the_identities_of_its_nodes(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_node(&s, "beast", "10.44.0.10", &["app-dev"], None).await;
+    setup_node(&s, "shark", "10.44.0.11", &["app-dev"], None).await;
+    let names = ["beast".to_owned(), "shark".to_owned()];
+    let ids = db::node_ids::require_all(&names).await.unwrap();
+    let tools = [
+        tdb::find("beast", tdb::ORBIT_MANAGER, tdb::AGENT_PACKAGE)
+            .await
+            .unwrap()
+            .unwrap(),
+        tdb::find("shark", tdb::ORBIT_MANAGER, tdb::AGENT_PACKAGE)
+            .await
+            .unwrap()
+            .unwrap(),
+    ];
+    let earlier = crate::operations::record(
+        "shark",
+        crate::operations::kinds::instances::DEPLOY,
+        json!({"instance_id": 106, "commit": COMMIT_B}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(earlier.status, db::Status::Running);
+    let pin = crate::operations::converge::DeferredAgentPin {
+        sha: COMMIT_B.into(),
+        release: tdb::Release {
+            url: "https://releases.example.com/orbit-agent.tar.gz".into(),
+            sha256: SHA_NEW.into(),
+            source: "orbit-agent".into(),
+            unit: None,
+            manifest: None,
+        },
+    };
+    let admitted = db::transaction(async |_| {
+        Ok(crate::api::converge::admit_fleet(&s, &names, &tools, Some(pin.clone())).await)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let fleet = admitted.operation.clone();
+    assert_eq!(fleet.status, db::Status::Queued);
+    assert_eq!(fleet.input["nodes"], json!(names));
+    assert_eq!(fleet.input["deferred_agent_pin"], json!(pin));
+
+    let stored = db::sql("SELECT params FROM operations WHERE id = ?1")
+        .unwrap()
+        .bind(fleet.id.to_string())
+        .scalar::<String>()
+        .await
+        .unwrap()
+        .unwrap();
+    let stored: Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(
+        stored,
+        json!({"nodes": ids.iter().map(ToString::to_string).collect::<Vec<_>>(), "full": false,
+            "agent_fleet": true, "deferred_agent_pin": pin})
+    );
+    for name in &names {
+        assert!(
+            db::has_running_node_operation(name).await.unwrap(),
+            "{name}"
+        );
+    }
+    let shown = |id: uuid::Uuid| format!("/api/v1/operations/{id}");
+    let (_, body) = call(&s, Method::GET, &shown(fleet.id), None).await;
+    let read = db::get_operation(fleet.id).await.unwrap().unwrap();
+    assert_eq!(
+        orbit_hub_core::api::operations::public_input(&read)["nodes"],
+        json!(names)
+    );
+    for id in &ids {
+        assert!(!body.to_string().contains(&id.to_string()), "{body}");
+    }
+
+    // The Hub stops with both open, and starts again without any lock.
+    drop(admitted);
+    s.locks.release(fleet.id);
+    s.locks.release(earlier.id);
+    agent.hold_kind(action::NODE_CONVERGE);
+    crate::operations::resume(&s).await.unwrap();
+    wait_for_order(&s, "beast", action::NODE_CONVERGE).await;
+    for (name, id) in names.iter().zip(&ids) {
+        assert!(s.locks.has_exclusive_node(*id, None), "{name}");
+    }
+    for tool in &tools {
+        let pinned = tdb::get(tool.id).await.unwrap().unwrap();
+        assert_eq!(pinned.desired_version.as_deref(), Some(COMMIT_B));
+    }
+    agent.hold(false);
+    s.bus.release_held();
+    assert_eq!(
+        finished(&s, &fleet.id.to_string()).await["status"],
+        "succeeded"
     );
 }
 
@@ -1235,7 +1340,7 @@ async fn node_remove_under_concurrent_claim_leaves_no_partial_state(app: Applica
     // 1. Concurrent Claim (PKI/maintenance) holds `beast`: DELETE refuses cleanly with ZERO partial state.
     let pki_claim = s
         .locks
-        .try_claim_all(crate::locks::ResourceKind::Node, &["beast".into()])
+        .try_claim([orbit_hub_core::testing::node_lock("beast").await])
         .unwrap();
     let (st, refused) = call(
         &s,
@@ -1299,7 +1404,7 @@ async fn node_remove_under_concurrent_claim_leaves_no_partial_state(app: Applica
     assert!(!db::node_removal::claimed("temp").await.unwrap());
     assert!(
         s.locks
-            .try_claim_all(crate::locks::ResourceKind::Node, &["temp".into()])
+            .try_claim([orbit_hub_core::testing::node_lock("temp").await])
             .is_err(),
         "concurrent PKI/maintenance Claim must be refused while node.remove is queued"
     );
@@ -1330,7 +1435,7 @@ async fn queued_relocate_continuation_survives_restart_and_only_retires(app: App
     let cont_id = uuid::Uuid::new_v4();
     db::sql(
         "INSERT INTO operations (id, node, kind, params, status, created_at)
-         VALUES (?1, 'dst', 'node.role_relocate', ?2, 'queued', ?3)",
+         VALUES (?1, (SELECT id FROM nodes WHERE name = 'dst'), 'node.role_relocate', ?2, 'queued', ?3)",
     )
     .unwrap()
     .bind(cont_id.to_string())
@@ -1608,7 +1713,7 @@ async fn queued_manual_agent_update_resumes_in_original_fifo_place_while_running
     // rowid 1: W1 (`node.converge` on beast, Running)
     db::sql(
         "INSERT INTO operations (id, node, kind, params, status, created_at)
-         VALUES (?1, 'beast', 'node.converge', ?2, 'running', ?3)",
+         VALUES (?1, (SELECT id FROM nodes WHERE name = 'beast'), 'node.converge', ?2, 'running', ?3)",
     )
     .unwrap()
     .bind(w1_id.to_string())
@@ -1634,7 +1739,7 @@ async fn queued_manual_agent_update_resumes_in_original_fifo_place_while_running
     };
     db::sql(
         "INSERT INTO operations (id, node, kind, params, status, created_at)
-         VALUES (?1, 'beast', 'tool.update', ?2, 'queued', ?3)",
+         VALUES (?1, (SELECT id FROM nodes WHERE name = 'beast'), 'tool.update', ?2, 'queued', ?3)",
     )
     .unwrap()
     .bind(w2_id.to_string())
@@ -1671,7 +1776,7 @@ async fn queued_manual_agent_update_resumes_in_original_fifo_place_while_running
     // Negative control: an already-Running `tool.update` on `shark` MUST NOT replay!
     db::sql(
         "INSERT INTO operations (id, node, kind, params, status, created_at)
-         VALUES (?1, 'shark', 'tool.update', ?2, 'running', ?3)",
+         VALUES (?1, (SELECT id FROM nodes WHERE name = 'shark'), 'tool.update', ?2, 'running', ?3)",
     )
     .unwrap()
     .bind(running_update_id.to_string())

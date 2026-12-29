@@ -3961,7 +3961,7 @@ async fn a_member_without_routes_changes_its_wireguard_address_without_a_router_
     assert!(zone["requesters"].get("10.44.0.20").is_none(), "{zone}");
     assert_eq!(zone["suffixes"]["prod"], "10.44.0.10", "{zone}");
     assert_eq!(zone["overrides"], json!({}), "{zone}");
-    assert_eq!(zone["records"]["mac.orbit"], "10.44.0.21", "{zone}");
+    assert_eq!(zone["suffixes"]["mac.orbit"], "10.44.0.21", "{zone}");
     let cluster = clusters::get(1).await.unwrap().unwrap();
     assert_eq!(cluster.state, clusters::State::Active);
     assert_eq!(cluster.active_router(), Some("router"));
@@ -4902,7 +4902,7 @@ async fn lan_dns_override_gone_zone_matches_wireguard_answers(app: Application) 
     router_lan_cluster(&s).await;
     let zone = zone_answer(&s).await;
     assert_eq!(zone["records"]["shop.orbit"], "10.44.0.10");
-    assert_eq!(zone["records"]["existing.orbit"], "10.44.0.11");
+    assert_eq!(zone["suffixes"]["existing.orbit"], "10.44.0.11");
     assert_eq!(zone["suffixes"]["prod"], "10.44.0.10");
     assert_eq!(zone["overrides"], json!({}));
     for node in ["existing", "joining", "router"] {
@@ -4923,7 +4923,7 @@ async fn lan_dns_override_gone_pending_dns_cutover_does_not_block_next_change(ap
     db::sql(
         r#"INSERT INTO cluster_router_lan_changes
         (cluster_id, node, obsolete, published_lan, dns_published, created_at)
-        VALUES (1, 'router', '["192.168.5.10"]', '192.168.5.10', 0, CURRENT_TIMESTAMP)"#,
+        VALUES (1, (SELECT id FROM nodes WHERE name = 'router'), '["192.168.5.10"]', '192.168.5.10', 0, CURRENT_TIMESTAMP)"#,
     )
     .unwrap()
     .statement()

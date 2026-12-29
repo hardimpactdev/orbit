@@ -169,6 +169,17 @@ CI must pass on **that same SHA**. Every check run must finish with `success`, `
 
 Orbit sends the reviewed SHA to the base branch’s merge queue. Only when the default branch has no queue and GitHub confirms the head is mergeable can Orbit squash-merge it directly. A queue error stops admission. With `auto_merge` off, a person merges.
 
+`hardimpactdev/orbit` itself is never merged directly. Its pull requests only enter the merge queue of `main`, and Orbit reads the pull request, rules, checks and queue again right before it asks. [`task:show`](/api/task/show) says why a pull request stays out:
+
+| Refusal | Cause | Who repairs it |
+| --- | --- | --- |
+| `tasks.pr_merge.orbit_project` | The Project does not use `hardimpactdev/orbit` with the default branch `main`. | Whoever manages the Hub |
+| `tasks.pr_merge.orbit_base` | The pull request does not target `main` in that repository. | The pull request's author |
+| `tasks.pr_merge.orbit_default` | GitHub does not show `main` as the repository's default branch. | A repository administrator |
+| `tasks.pr_merge.orbit_queue` | `main` has no merge queue, or the pull request belongs to another one. | A repository administrator |
+| `tasks.pr_merge.orbit_policy` | GitHub does not show the rules of `main`, or they lack the merge queue or `Required checks` from GitHub Actions. | A repository administrator |
+| `tasks.pr_merge.orbit_policy_unread` | GitHub failed to answer the rules of `main` or answered them incompletely. | Nobody at first: Orbit reads them again by itself. A repository administrator if it stays |
+
 The same rule covers a pull request that no task published, if it targets the default branch from a branch in the same repository. It must be open and ready, with no queue hold and green CI on its head. Its author must be the trusted account (GitHub ID 18613261), or the Orbit GitHub App with a trusted reviewer's approval of that exact head. Orbit queues it, or squash-merges it directly when the default branch has no queue and GitHub confirms the head is mergeable.
 
 If GitHub refuses a direct merge, Orbit does not try that head again until you push a new commit or reopen the pull request.
@@ -263,6 +274,15 @@ The helper refuses a handoff ID that cannot be one file name (`/`, `\`, `..`, sp
 
 When the work settles, the Hub asks the task instance's node for the receipt under each handoff ID of the step's dispatches, newest first, one exact file per call (`task.receipt`). It takes the newest usable one. An automated delivery is usable only if it names the current `HEAD`. The call carries only the Instance and the handoff ID, a UUID, so it names one file in the receipts folder and never a path. It runs before the Hub's database transaction; a workflow that moved on meanwhile is left as it is. A node that does not answer fails the settle's observation, which comes back later; it never reads as a missing receipt. Without a usable receipt it sends one reminder, a new dispatch with its own handoff ID, saying why: no receipt under the handoff ID, invalid JSON or the field that failed, each objective whose evidence is missing, blank, repeated or unknown, a file over 128 KiB, or a receipt that names another commit, with both SHAs. A second settle without one flags `missing_receipt` with the same diagnosis. An interactive turn may end without a receipt.
 
+#### Acceptance proof in the Orbit project
+
+For tasks of the `orbit` Project, the brief's Proof section and each objective's `verify_note` define the proof, and both roles work from it:
+
+- **The implementer** extends and runs the targeted Rust operation proofs, confirms that the filter matched tests, and fixes failures until they pass. Each delivery and repair reports the command, match count and result for every objective ID. Required native and offline checks still run. Live Bun lifecycle proofs run only on request, and deployment checks stay with their owner.
+- **The reviewer** checks that proof on the exact candidate. The prompt shows what the matching delivery claims, bounded and redacted, as untrusted claims apart from Orbit's verified observations. A required proof that failed, is missing, or was skipped, empty or stale blocks approval, and so does a weakened test or guard. Pending hosted checks, style, extra coverage and unrelated defects do not.
+
+Other Projects keep the common rules, and receipts keep the same fields.
+
 #### Assumptions
 
 When a brief leaves a minor, reversible choice open, the implementer picks a sensible default, continues and lists it in the receipt's optional `assumptions`, such as `["Sorted the list by name."]`. It asks a question only for a real product decision or a choice that cannot be undone. The reviewer's prompt and the pull request text show the assumptions of the delivery they are about.
@@ -290,7 +310,7 @@ Orbit sends no correction when it cannot safely ask for one, and flags `unsaved_
 
 Describe the problem, expected outcome and guardrails. Put the proof for each outcome in its [objective](/api/task/create#objectives). Keep secrets out of the brief, commands and evidence. Orbit passes that text to agents.
 
-Orbit injects one **Project policy v1** block into each new role prompt. The rules come from fixed text selected by role, exact Project slug and check configuration. They cover the task branch, secrets, verification and the role’s receipt. With a configured [Project check](/api/project/update), the implementer runs targeted checks and leaves the full check to Orbit. The `orbit` Project also gets Linux build, changed-path and CI retry rules.
+Orbit injects one **Project policy v1** block into each new role prompt. The rules come from fixed text selected by role, exact Project slug and check configuration. They cover the task branch, secrets, verification and the role’s receipt. With a configured [Project check](/api/project/update), the implementer runs targeted checks and leaves the full check to Orbit. The `orbit` Project also gets its [acceptance proof](#acceptance-proof-in-the-orbit-project) and CI retry rules.
 
 Hub accepts no free-form policy format. It ignores [Project instructions](/api/project/create), even valid Markdown, and never fetches Recall or Project Documents for task prompts. Unknown or invalid Project selectors add no rules. If the block would exceed 4 KiB, Hub keeps the complete common rules. The header `Project policy v1 (sha256:…)` identifies the exact UTF-8 bytes of the rules below it, including the final line feed. Task text, evidence and handoff IDs do not affect that digest.
 

@@ -216,7 +216,7 @@ async fn live_nats_realtime_hud_and_conn_use_http_grants_over_fleet_root_wss(app
 
     let now = Utc::now().timestamp();
     let (expired, _) = s.nats_keys.mint_realtime_grant(
-        node,
+        crate::db::node_ids::require(node).await.unwrap(),
         peer,
         &s.subject_prefix,
         now - 900,

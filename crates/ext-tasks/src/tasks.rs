@@ -802,7 +802,7 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
         }
     };
     // A runner refusal keeps its own `validation.failed` code, so it does not join the field errors.
-    let runner = runner::field(map)?.and_then(runner::Change::runner);
+    let mut runner = runner::field(map)?.and_then(runner::Change::runner);
     let objectives = crate::objective::parse(&mut e, map.get("objectives"));
     if objectives.is_none() && !map.contains_key("objectives") {
         e.add("objectives", "is required");
@@ -844,7 +844,7 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
             }
             return created(task).await;
         }
-        if let Some(runner) = &runner {
+        if let Some(runner) = &mut runner {
             runner::check_override(project_id, runner).await?;
         }
         let id = insert_task(NewTask {
@@ -1322,8 +1322,8 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
                 "The task's runner changes only in backlog or todo.",
             ));
         }
-        let runner = change.runner();
-        if let Some(runner) = &runner {
+        let mut runner = change.runner();
+        if let Some(runner) = &mut runner {
             runner::check_override(task.project_id, runner).await?;
         }
         task.runner = runner;

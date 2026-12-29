@@ -10,7 +10,7 @@ use futures::{Stream, StreamExt as _};
 use orbit_proto::rpc::{ModelCatalog, ModelCatalogDeliver};
 use tokio::sync::broadcast;
 
-use crate::{AppState, db, presence};
+use crate::{AppState, bus::Callee, db, presence};
 
 #[derive(Clone)]
 enum Scope {
@@ -74,6 +74,15 @@ impl Readiness {
             && delivery.generation == generation
         {
             delivery.retry = !acknowledged;
+        }
+    }
+
+    /// Keeps under `new` what the host called `old` was sent.
+    pub(crate) fn rename(&self, old: &str, new: &str) {
+        let mut hosts = self.hosts.lock().expect("catalog deliveries");
+        hosts.remove(new);
+        if let Some(delivery) = hosts.remove(old) {
+            hosts.insert(new.to_owned(), delivery);
         }
     }
 
@@ -249,14 +258,14 @@ async fn destinations(scope: &Scope) -> db::Result<Vec<laravel::db::Row>> {
         Scope::Instance(id, owner) => (owner.as_deref(), Some(*id), false),
     };
     db::sql(
-        "SELECT node, environment_id, NULL FROM conn_node_environments h
-         WHERE (?1 IS NULL OR node = ?1) AND ?2 IS NULL
+        "SELECT (SELECT name FROM nodes WHERE id = node), environment_id, NULL FROM conn_node_environments h
+         WHERE (?1 IS NULL OR node = (SELECT id FROM nodes WHERE name = ?1)) AND ?2 IS NULL
            AND NOT EXISTS (SELECT 1 FROM conn_environments WHERE environment_id = h.environment_id)
          UNION ALL
-         SELECT e.node, e.environment_id, e.instance_id FROM conn_environments e
+         SELECT COALESCE((SELECT name FROM node_names WHERE id = e.node), e.node), e.environment_id, e.instance_id FROM conn_environments e
          JOIN instances i ON i.id = e.instance_id AND i.node = e.node
          WHERE i.status = 'active' AND i.power = 'awake' AND i.kind != 'production'
-           AND e.environment_id IS NOT NULL AND (?1 IS NULL OR e.node = ?1)
+           AND e.environment_id IS NOT NULL AND (?1 IS NULL OR e.node = (SELECT id FROM nodes WHERE name = ?1))
            AND NOT EXISTS (SELECT 1 FROM conn_node_environments WHERE environment_id = e.environment_id)
            AND (?2 IS NULL OR e.instance_id = ?2) AND NOT ?3",
     )?
@@ -323,7 +332,7 @@ async fn send_one(
     {
         return Ok(false);
     }
-    let Some(seal) = db::node_seal_key(node).await?.flatten() else {
+    let Some(callee) = Callee::find(state, node).await? else {
         return Ok(false);
     };
     let call = ModelCatalogDeliver {
@@ -331,15 +340,9 @@ async fn send_one(
         environment_id,
         catalog: catalog.clone(),
     };
-    let answer = state
-        .bus
-        .call_retrying(
-            node,
-            &seal,
-            &call,
-            super::PROMPT_TIMEOUT,
-            crate::operations::call_retry_window(state, node),
-        )
+    let retry = crate::operations::call_retry_window(state, node).await?;
+    let answer = callee
+        .call(state, &call, super::PROMPT_TIMEOUT, retry)
         .await;
     // A peer can return arbitrary error text. Only acknowledge the requested revision.
     let acknowledged = answer.is_ok_and(|ack| ack.revision == catalog.revision);
@@ -376,6 +379,8 @@ mod tests {
             .await
             .unwrap();
         db::set_nats_key(name, &format!("U{name}")).await.unwrap();
+        // Its reports below name it as the agents from before the identities do.
+        db::node_wire::test_legacy(name, None).await;
         db::record_seal_key(name, &state.bus.agent().unwrap().seal_key(name))
             .await
             .unwrap();
@@ -461,7 +466,7 @@ mod tests {
                 .await
                 .unwrap();
             let wrong = guest("n1", "foreign").await;
-            db::sql("UPDATE conn_environments SET node='n2', port=9000 WHERE instance_id=?1")
+            db::sql("UPDATE conn_environments SET node=(SELECT id FROM nodes WHERE name = 'n2'), port=9000 WHERE instance_id=?1")
                 .unwrap()
                 .bind(wrong)
                 .update()

@@ -7,6 +7,9 @@
 
 use super::*;
 
+/// The roles whose sites the node's Caddy serves on its HTTP and HTTPS ports.
+const WEB_ROLES: [&str; 4] = ["ingress", "app-dev", "app-prod", "websocket"];
+
 /// The facts of one node, as they were read together.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Facts {
@@ -33,6 +36,10 @@ struct Tunnel {
     hub: bool,
     /// The node is about to be the hub: its own listener needs handshakes before the role is there.
     switching: bool,
+    /// The node is neither, so it forwards nothing between peers. Facts from before this was told apart say no: that
+    /// release forwarded on every node, and what it confirmed stays until this table is confirmed in its place.
+    #[serde(default)]
+    isolated: bool,
 }
 
 /// The Hub's `WireGuard` port that a step took on ahead of the snapshot it came with.
@@ -158,6 +165,7 @@ impl Facts {
                 listen_port,
                 hub,
                 switching,
+                isolated: !(hub || switching),
             },
             roles,
         }
@@ -225,8 +233,14 @@ impl Facts {
         }
     }
 
-    /// The host policy these facts give with the Hub's transport `ports`, of which a step can have `moved` one already.
-    pub(super) fn policy(&self, ports: Option<TransportPorts>, moved: Option<Moved>) -> HostPolicy {
+    /// The host policy these facts give with the Hub's transport `ports`, of which a step can have `moved` one already, and
+    /// with the `strict` half of its snapshot.
+    pub(super) fn policy(
+        &self,
+        ports: Option<TransportPorts>,
+        strict: Option<&Strict>,
+        moved: Option<Moved>,
+    ) -> HostPolicy {
         if self.mode == PolicyMode::Coexist {
             return HostPolicy::coexist();
         }
@@ -250,6 +264,11 @@ impl Facts {
             .iter()
             .any(|role| role == orbit_proto::BUS_ROLE)
             .then(|| ports.bus.unwrap_or(BUS_PORT).get());
+        let mut bridge_input_ports = self.bridge_input_ports.clone();
+        // Instances visit the node's own Caddy over the bridge. Legacy access has its ports open on every interface.
+        if strict.is_some() && self.roles.iter().any(|role| serves_web(role)) {
+            bridge_input_ports.extend([self.http_port, self.https_port]);
+        }
         HostPolicy {
             mode: PolicyMode::Enforce,
             confined_process_ports: false,
@@ -259,12 +278,13 @@ impl Facts {
             protected_wireguard_ports: number(protected_wireguard_ports),
             bus_port,
             incus_bridge: Some(self.incus_bridge.clone()),
-            bridge_input_ports: self.bridge_input_ports.clone(),
+            bridge_input_ports,
             role_ports: self.role_ports(ports),
             lan_databases: Vec::new(),
-            lan_peers: Vec::new(),
             lan_dns: self.lan_dns.clone(),
             cluster_lan_allows: Vec::new(),
+            isolates_peers: tunnel.isolated,
+            strict: strict.cloned(),
         }
     }
 
@@ -294,7 +314,7 @@ impl Facts {
                         }
                     }
                 }
-                "ingress" | "app-dev" | "app-prod" | "websocket" => {
+                role if serves_web(role) => {
                     open("http", Protocol::Tcp, self.http_port);
                     open("https", Protocol::Tcp, self.https_port);
                     open("https-quic", Protocol::Udp, self.https_port);
@@ -307,4 +327,8 @@ impl Facts {
         }
         out
     }
+}
+
+fn serves_web(role: &str) -> bool {
+    WEB_ROLES.contains(&role)
 }

@@ -253,6 +253,20 @@ pub async fn canonical_zone(
     Ok(zone_snapshot(settings, serving).await?.zone)
 }
 
+/// The first name of the node `name` at `address` that somebody else has in the zone, as the records of this transaction give it
+/// ([`zone::foreign_name`]). None while the fleet has no VPN.
+pub async fn foreign_name(
+    state: &AppState,
+    name: &str,
+    address: Option<Ipv4Addr>,
+) -> db::Result<Option<String>> {
+    let Some(settings) = store::settings().await? else {
+        return Ok(None);
+    };
+    let zone = canonical_zone(&settings, serving(state)).await?;
+    Ok(zone::foreign_name(&zone, name, &settings.domain, address))
+}
+
 async fn zone_snapshot(
     settings: &store::Settings,
     serving: Option<zone::Serving>,
@@ -260,61 +274,14 @@ async fn zone_snapshot(
     let mut nodes = db::list_nodes(None, usize::MAX >> 1).await?;
     let removing = store::removing_nodes().await?;
     nodes.retain(|node| !removing.contains(&node.name));
-    let imported_peers = store::peers().await?;
-    let routes = store::private_routes().await?;
     let clusters = db::clusters::list().await?;
-    // A member of an active Cluster answers its private names only through the Cluster's stored answers: its Router's,
-    // or the proved direct answers `cluster:mode:set` recorded. Without either (no Router, a failed or forcibly
-    // cleared one), its Routes publish nothing rather than an unproved direct route.
-    let routed_members = cluster_members(&clusters);
-    let answers = store::cluster_answers().await?;
-    let direct = store::direct_answers().await?;
-    let dns = zone::build(&zone::Facts {
-        domain: settings.domain.clone(),
-        nodes: nodes
-            .iter()
-            .map(|n| zone::NodeFacts {
-                name: n.name.clone(),
-                address: n.wireguard_ip.as_deref().and_then(|ip| ip.parse().ok()),
-                roles: n
-                    .roles
-                    .iter()
-                    .map(|r| (r.role.clone(), r.status.clone()))
-                    .collect(),
-            })
-            .collect(),
-        peers: imported_peers
-            .iter()
-            .map(|p| (p.name.clone(), p.address))
-            .collect(),
-        routes: routes
-            .iter()
-            .filter(|r| !r.fleet_mailpit && !routed_members.contains(&r.node))
-            .map(|r| (r.domain.clone(), r.node.clone()))
-            .collect(),
-        managed: routes
-            .iter()
-            .filter(|r| r.fleet_mailpit)
-            .map(|r| zone::ManagedRoute {
-                domain: r.domain.clone(),
-                node: r.node.clone(),
-                cluster: clusters
-                    .iter()
-                    .find(|c| c.state == db::clusters::State::Active && c.nodes.contains(&r.node))
-                    .map(|c| c.id),
-            })
-            .collect(),
-        clusters: answers,
-        direct,
-        clustered_nodes: clusters
-            .iter()
-            .flat_map(|c| c.nodes.iter().cloned())
-            .collect(),
-        imported: store::imported().await?,
-        serving,
-    });
+    let zone::FromRecords {
+        zone,
+        imported_peers,
+        routes,
+    } = zone::read(&settings.domain, nodes.iter(), &clusters, serving).await?;
     Ok(ZoneSnapshot {
-        zone: dns,
+        zone,
         nodes,
         imported_peers,
         routes,
@@ -479,15 +446,6 @@ fn cluster_lan_peers(
         }
     }
     out
-}
-
-/// The members of active Clusters, whose private Routes only a stored Cluster answer may publish.
-fn cluster_members(clusters: &[db::clusters::Cluster]) -> BTreeSet<&String> {
-    clusters
-        .iter()
-        .filter(|cluster| cluster.state == db::clusters::State::Active)
-        .flat_map(|cluster| &cluster.nodes)
-        .collect()
 }
 
 /// The active `dns` holder. Zero or several holders are refused, never replaced by the hub's address.

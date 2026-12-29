@@ -1408,12 +1408,16 @@ mod tests {
         for folder in [&source, &plan.snapshot] {
             std::fs::create_dir_all(folder).unwrap();
         }
-        let app = crate::app::tool(plan.database.to_str().unwrap(), None);
+        let app = crate::app::tool(
+            plan.database.to_str().unwrap(),
+            orbit_hub_core::access::WireGuardNetwork::testing(),
+        );
         app.scope(async || {
             let write = async |sql: &'static str| {
                 crate::db::sql(sql).unwrap().statement().await.unwrap();
             };
             crate::app::migrate().await.unwrap();
+            orbit_hub_core::testing::ensure_node("hub").await;
             write("CREATE TABLE sample (n INTEGER)").await;
             backup::vacuum(&source.join(backup::DATABASE))
                 .await
@@ -1426,7 +1430,7 @@ mod tests {
                     previous: &plan.previous,
                     restore_from: Some(source.clone()),
                 };
-                let (op, _) = records::admit("gateway", admission).await.unwrap();
+                let (op, _) = records::admit("hub", admission).await.unwrap();
                 let bridged = journal(&plan.root, plan.operation);
                 std::fs::rename(bridged, journal(&plan.root, op.id)).unwrap();
                 plan.operation = op.id;
@@ -1451,7 +1455,10 @@ mod tests {
         }
         install::flip(&plan.target_layout().root, &plan.target).unwrap();
         // The target starts, and only then answers healthy.
-        let app = crate::app::tool(plan.database.to_str().unwrap(), None);
+        let app = crate::app::tool(
+            plan.database.to_str().unwrap(),
+            orbit_hub_core::access::WireGuardNetwork::testing(),
+        );
         app.scope(async || {
             backup::hold_original(&plan.database).await.unwrap();
             laravel::db::default_connection().unwrap().close().await;
@@ -1601,7 +1608,10 @@ mod tests {
             let mut plan = bridge(&layouts, true);
             let source = dir.path().join("backup");
             std::fs::create_dir(&source).unwrap();
-            let app = crate::app::tool(plan.database.to_str().unwrap(), None);
+            let app = crate::app::tool(
+                plan.database.to_str().unwrap(),
+                orbit_hub_core::access::WireGuardNetwork::testing(),
+            );
             app.scope(async || {
                 crate::app::migrate().await.unwrap();
                 backup::vacuum(&source.join(backup::DATABASE))

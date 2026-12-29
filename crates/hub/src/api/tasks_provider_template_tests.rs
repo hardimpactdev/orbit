@@ -188,7 +188,7 @@ async fn provider_template_refuses_ineligible_and_waits_for_a_parked_task(app: A
     assert_eq!(again["data"]["id"], body["data"]["id"]);
     held(&id).await;
     // The parked task keeps its placement and the refresh sends nothing until it is gone.
-    db::sql("UPDATE task_instances SET slot_taken_at = NULL WHERE host = 'nick'")
+    db::sql("UPDATE task_instances SET slot_taken_at = NULL WHERE host = (SELECT id FROM nodes WHERE name = 'nick')")
         .unwrap()
         .statement()
         .await
@@ -199,10 +199,10 @@ async fn provider_template_refuses_ineligible_and_waits_for_a_parked_task(app: A
     crate::extensions::settle_background().await;
     assert_eq!(sent(&s, action::PROVIDER_TEMPLATE_INSPECT), 0);
     assert_eq!(
-        count("SELECT COUNT(*) FROM task_instances WHERE host='nick' AND instance_id=901").await,
+        count("SELECT COUNT(*) FROM task_instances WHERE host=(SELECT id FROM nodes WHERE name = 'nick') AND instance_id=901").await,
         1
     );
-    db::sql("DELETE FROM task_instances WHERE host = 'nick'")
+    db::sql("DELETE FROM task_instances WHERE host = (SELECT id FROM nodes WHERE name = 'nick')")
         .unwrap()
         .statement()
         .await
@@ -879,7 +879,7 @@ fn provider_template_restart_keeps_the_place_and_sends_the_set_approved_now() {
             // The earlier task leaves the queue and the running one ends. Without the template in
             // the report the refresh takes no turn, and the later task does not overtake it.
             cancel(&second, &s, &earlier).await;
-            db::sql("DELETE FROM task_instances WHERE host = 'nick'")
+            db::sql("DELETE FROM task_instances WHERE host = (SELECT id FROM nodes WHERE name = 'nick')")
                 .unwrap()
                 .statement()
                 .await

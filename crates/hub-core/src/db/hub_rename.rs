@@ -1,23 +1,22 @@
 //! The records `orbit-hub hub-rename` reads and writes: what stands in the way of the Hub's serving node taking another
 //! name, the rename itself, and what holds while it can still be undone.
 //!
-//! The node's name is a NATS subject and the agent's identity, so `node:update` refuses it for a node whose agent has
-//! connected (`node.rename_managed`). This is the one way around that, for the serving node alone and only while the Hub
-//! is stopped.
+//! `node:update` refuses the serving node (`node.serving_host`): the Hub's own environment names it. This is the one way to
+//! rename it, and only while the Hub is stopped. What claims a name ([`name_claims`]) and what a rename has to wait for
+//! ([`open_operations`]) are the same for both.
 //!
 //! From [`begin`] to [`finish`] one row of `hub_rename` reserves the name the node does not have: a rollback needs it
 //! back, and the broker may still keep state under it. While the row says so, no Operation that involves the node is
 //! admitted. Triggers enforce both ([`SCHEMA`]); the API answers `node.name_reserved` and `hub_rename.in_progress`.
 //!
-//! The WireGuard hub is out of bounds: a serving node that holds the `vpn` role or is `vpn.hub_node` is not renamed,
-//! because both records name their node.
+//! The WireGuard hub is out of bounds: a serving node that holds the `vpn` role or is `vpn.hub_node` is not renamed.
 
 use orbit_proto::{HUB_ROLE, LEGACY_HUB_ROLE};
 
 use super::{
     Result,
     nats_user::{self, Phase},
-    node_settings, sql,
+    node_ids, node_settings, sql,
 };
 use crate::vpn_zone::HUB_NAMES;
 
@@ -29,6 +28,13 @@ pub const NAME_RESERVED_MESSAGE: &str =
 /// The code of an Operation that has to wait for the rename, as the trigger raises it.
 pub const IN_PROGRESS: &str = "hub_rename.in_progress";
 
+/// The table the `node_ids` migration drops.
+pub(crate) const HISTORY: &str = "CREATE TABLE hub_rename_history (
+        source TEXT NOT NULL,
+        record TEXT NOT NULL,
+        PRIMARY KEY (source, record)
+    )";
+
 /// The tables and triggers, as the `hub_rename` migration makes them. [`OPERATIONS_TRIGGER`] has since replaced the last.
 pub const SCHEMA: [&str; 5] = [
     "CREATE TABLE hub_rename (
@@ -37,12 +43,8 @@ pub const SCHEMA: [&str; 5] = [
         reserved_name TEXT NOT NULL,
         paused INTEGER NOT NULL CHECK (paused IN (0, 1))
     )",
-    // The records a former node of the new name left, which a rollback must not take along.
-    "CREATE TABLE hub_rename_history (
-        source TEXT NOT NULL,
-        record TEXT NOT NULL,
-        PRIMARY KEY (source, record)
-    )",
+    // The records a former node of the new name left. Gone since records hold node identities ([`HISTORY`]).
+    HISTORY,
     "CREATE TRIGGER nodes_insert_reserved_name BEFORE INSERT ON nodes
      WHEN EXISTS (SELECT 1 FROM hub_rename WHERE lower(reserved_name) = lower(NEW.name))
      BEGIN SELECT RAISE(ABORT, 'node.name_reserved'); END",
@@ -58,14 +60,24 @@ pub const SCHEMA: [&str; 5] = [
      BEGIN SELECT RAISE(ABORT, 'hub_rename.in_progress'); END",
 ];
 
-/// Refuses the same Operations as [`open_operations`] finds. The `hub_release_names` migration puts it in place.
-pub(crate) const OPERATIONS_TRIGGER: &str =
+/// What refused Operations while they held node names. The `hub_release_names` migration puts it in place.
+pub(crate) const FORMER_OPERATIONS_TRIGGER: &str =
     "CREATE TRIGGER operations_insert_hub_rename BEFORE INSERT ON operations
      WHEN NEW.status IN ('queued', 'running') AND EXISTS (
          SELECT 1 FROM hub_rename WHERE paused = 1 AND (
              NEW.node = current_name OR NEW.kind IN ('node.role_relocate', 'hub.release')
              OR EXISTS (SELECT 1 FROM json_tree(CASE WHEN json_valid(NEW.params) THEN NEW.params ELSE '{}' END)
                         WHERE atom = current_name)))
+     BEGIN SELECT RAISE(ABORT, 'hub_rename.in_progress'); END";
+
+/// Refuses the same Operations as [`open_operations`] finds. The `node_ids` migration puts it in place.
+pub(crate) const OPERATIONS_TRIGGER: &str =
+    "CREATE TRIGGER operations_insert_hub_rename BEFORE INSERT ON operations
+     WHEN NEW.status IN ('queued', 'running') AND EXISTS (
+         SELECT 1 FROM hub_rename h LEFT JOIN nodes n ON n.name = h.current_name WHERE h.paused = 1 AND (
+             NEW.node = n.id OR NEW.kind IN ('node.role_relocate', 'hub.release')
+             OR EXISTS (SELECT 1 FROM json_tree(CASE WHEN json_valid(NEW.params) THEN NEW.params ELSE '{}' END)
+                        WHERE atom IN (n.id, n.name))))
      BEGIN SELECT RAISE(ABORT, 'hub_rename.in_progress'); END";
 
 /// The serving node as the rename finds it.
@@ -81,7 +93,7 @@ pub struct Serving {
 /// The serving node `name`, or `None` when there is no such node.
 pub async fn serving(name: &str) -> Result<Option<Serving>> {
     sql("SELECT n.agent, n.nats_key, n.wireguard_ip,
-                (SELECT r.role FROM node_roles r WHERE r.node = n.name AND r.role IN (?2, ?3)
+                (SELECT r.role FROM node_roles r WHERE r.node = n.id AND r.role IN (?2, ?3)
                  ORDER BY r.status = 'active' DESC LIMIT 1)
          FROM nodes n WHERE n.name = ?1")?
     .bind(name)
@@ -109,33 +121,56 @@ pub async fn name_at(address: &str) -> Result<Option<String>> {
         .await
 }
 
-/// Everything that already claims the name `to`, or holds the Hub's role beside `from`. The Hub's own private names are
-/// no claim where they answer with `address`, the serving host.
-pub async fn conflicts(from: &str, to: &str, address: &str) -> Result<Vec<String>> {
-    let mut found: Vec<String> = sql("WITH names (name) AS (
-             SELECT lower(?2) UNION SELECT lower(?2 || '.' || domain) FROM vpn
-             UNION SELECT ?4 UNION SELECT ?5)
-         SELECT 'node ' || name FROM nodes WHERE lower(name) = lower(?2)
-         UNION ALL
-         SELECT 'the VPN peer ' || name FROM vpn_peers WHERE lower(name) = lower(?2)
+/// Whether `name` is one the Hub's serving node has or takes, whatever node asks for it: `<name>.orbit` answers the Hub alone.
+#[must_use]
+pub fn is_hub_name(name: &str) -> bool {
+    [HUB_ROLE, LEGACY_HUB_ROLE]
+        .iter()
+        .any(|hub| hub.eq_ignore_ascii_case(name))
+}
+
+/// The VPN peers, Routes and private DNS records that already claim the node name `to`: as it is, under the VPN's domain, or
+/// as one of the domains in `also`. A private DNS record that answers with `address`, where the node is, is no claim.
+pub async fn name_claims(to: &str, also: &[&str], address: Option<&str>) -> Result<Vec<String>> {
+    sql("WITH names (name) AS (
+             SELECT lower(?1) UNION SELECT lower(?1 || '.' || domain) FROM vpn
+             UNION SELECT lower(value) FROM json_each(?2))
+         SELECT 'the VPN peer ' || name FROM vpn_peers WHERE lower(name) = lower(?1)
          UNION ALL
          SELECT 'the Route ' || domain FROM routes WHERE lower(domain) IN (SELECT name FROM names)
          UNION ALL
          SELECT 'the private DNS ' || kind || ' ' || name FROM private_dns_records
-         WHERE lower(rtrim(name, '.')) IN (SELECT name FROM names) AND address <> ?3
-         UNION ALL
-         SELECT 'the ' || role || ' role of node ' || node FROM node_roles
-         WHERE role IN (?6, ?7) AND node <> ?1
+         WHERE lower(rtrim(name, '.')) IN (SELECT name FROM names) AND address IS NOT ?3")?
+    .bind(to)
+    .bind(super::json_list(also)?)
+    .bind(address)
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect()
+}
+
+/// Everything that already claims the name `to`, or holds the Hub's role beside `from`. The Hub's own private names are
+/// no claim where they answer with `address`, the serving host.
+pub async fn conflicts(from: &str, to: &str, address: &str) -> Result<Vec<String>> {
+    let mut found: Vec<String> =
+        sql("SELECT 'node ' || name FROM nodes WHERE lower(name) = lower(?1)")?
+            .bind(to)
+            .select()
+            .await?
+            .iter()
+            .map(|r| r.try_get(0))
+            .collect::<Result<_>>()?;
+    found.extend(name_claims(to, &HUB_NAMES, Some(address)).await?);
+    let roles: Vec<String> = sql("SELECT 'the ' || role || ' role of node ' || (SELECT name FROM nodes WHERE id = node) FROM node_roles
+         WHERE role IN (?2, ?3) AND node IS NOT (SELECT id FROM nodes WHERE name = ?1)
          UNION ALL
          SELECT 'the unfinished rename of the role on node ' || ?1
-         WHERE (SELECT COUNT(*) FROM node_roles WHERE role IN (?6, ?7) AND node = ?1) > 1
+         WHERE (SELECT COUNT(*) FROM node_roles WHERE role IN (?2, ?3) AND node = (SELECT id FROM nodes WHERE name = ?1)) > 1
          UNION ALL
-         SELECT 'the pending removal of node ' || node FROM node_removals WHERE node = ?1")?
+         SELECT 'the pending removal of node ' || ?1 FROM node_removals WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
     .bind(from)
-    .bind(to)
-    .bind(address)
-    .bind(HUB_NAMES[0])
-    .bind(HUB_NAMES[1])
     .bind(HUB_ROLE)
     .bind(LEGACY_HUB_ROLE)
     .select()
@@ -143,27 +178,15 @@ pub async fn conflicts(from: &str, to: &str, address: &str) -> Result<Vec<String
     .iter()
     .map(|r| r.try_get(0))
     .collect::<Result<_>>()?;
-    if found.is_empty() {
-        found = leftovers(to).await?;
-    }
+    found.extend(roles);
     Ok(found)
-}
-
-/// The records other than history that name a node `name` nobody has. They would become the serving node's, and could
-/// not be told apart again.
-pub async fn leftovers(name: &str) -> Result<Vec<String>> {
-    Ok(node_settings::tables_naming(name)
-        .await?
-        .into_iter()
-        .map(|table| format!("a record in {table}"))
-        .collect())
 }
 
 /// Whether `node` is the WireGuard hub, by its role in any status or by the VPN settings.
 pub async fn is_vpn_hub(node: &str) -> Result<bool> {
     Ok(sql(
-        "SELECT EXISTS (SELECT 1 FROM node_roles WHERE role = 'vpn' AND node = ?1)
-                 OR EXISTS (SELECT 1 FROM vpn WHERE hub_node = ?1)",
+        "SELECT EXISTS (SELECT 1 FROM node_roles WHERE role = 'vpn' AND node = (SELECT id FROM nodes WHERE name = ?1))
+                 OR EXISTS (SELECT 1 FROM vpn WHERE hub_node = (SELECT id FROM nodes WHERE name = ?1))",
     )?
     .bind(node)
     .scalar::<bool>()
@@ -177,9 +200,9 @@ pub async fn open_operations(node: &str) -> Result<Vec<String>> {
     sql(
         "SELECT kind || ' ' || id FROM operations
          WHERE status IN ('queued', 'running')
-           AND (node = ?1 OR kind IN ('node.role_relocate', ?2)
+           AND (node = (SELECT id FROM nodes WHERE name = ?1) OR kind IN ('node.role_relocate', ?2)
                 OR EXISTS (SELECT 1 FROM json_tree(CASE WHEN json_valid(params) THEN params ELSE '{}' END)
-                           WHERE atom = ?1))
+                           WHERE atom IN (?1, (SELECT id FROM nodes WHERE name = ?1))))
          ORDER BY created_at, id",
     )?
     .bind(node)
@@ -243,28 +266,14 @@ pub async fn reserves(name: &str) -> Result<bool> {
 
 /// Ends the reservation: nothing needs the name any more, and the broker keeps nothing under it.
 pub async fn finish() -> Result<()> {
-    crate::db::transaction(async |_| {
-        for statement in ["DELETE FROM hub_rename", "DELETE FROM hub_rename_history"] {
-            sql(statement)?.statement().await?;
-        }
-        Ok(())
-    })
-    .await
-}
-
-/// Which way [`apply`] renames the node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Way {
-    Forth,
-    Back,
+    sql("DELETE FROM hub_rename")?.statement().await?;
+    Ok(())
 }
 
 /// Gives the serving node `from`, at `address`, the name `to`, its Hub role the name `role`, and the Hub its NATS user,
 /// in one transaction that keeps the other name reserved and Operations on the node waiting, until its agent is back
-/// and [`resume`] admits them. [`Way::Back`] leaves the history of a former node of the name
-/// `from` under that name.
+/// and [`resume`] admits them.
 pub async fn apply(
-    way: Way,
     from: &str,
     to: &str,
     address: &str,
@@ -292,30 +301,18 @@ pub async fn apply(
         if is_vpn_hub(from).await? {
             return refuse(format!("{from} is the WireGuard hub"));
         }
-        let left = leftovers(to).await?;
-        if !left.is_empty() {
-            return refuse(left.join(", "));
-        }
-        if way == Way::Forth {
-            node_settings::history_of(to, async |source, record| {
-                sql("INSERT OR IGNORE INTO hub_rename_history (source, record) VALUES (?1, ?2)")?
-                    .bind(source)
-                    .bind(record)
-                    .statement()
-                    .await?;
-                Ok(())
-            })
-            .await?;
-        }
         // The reservation gives way to the node it was made for, and turns to the name the node leaves.
         sql("DELETE FROM hub_rename")?.statement().await?;
-        node_settings::rename(from, to).await?;
+        node_settings::rename(node_ids::require(from).await?, to).await?;
+        // An agent that still knows itself by its node's name takes the new one from `ORBIT_NODE`. One that moved to its
+        // identity has no name on NATS, and gets none back (`db::node_wire`).
+        sql("UPDATE nodes SET legacy_wire_name = ?1 WHERE name = ?1 AND legacy_wire_name IS NOT NULL")?
+            .bind(to)
+            .statement()
+            .await?;
         hold(to, from, true).await?;
-        if way == Way::Back {
-            node_settings::restore_history(from).await?;
-        }
         if let Some(role) = role {
-            sql("UPDATE node_roles SET role = ?2 WHERE node = ?1 AND role IN (?3, ?4)")?
+            sql("UPDATE node_roles SET role = ?2 WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND role IN (?3, ?4)")?
                 .bind(to)
                 .bind(role)
                 .bind(HUB_ROLE)

@@ -51,8 +51,8 @@ fn sample_request(key: &str) -> SignReleaseRequest {
 async fn register_mini(agent: &Agent, platform: &str, managed_agent: bool, online: bool) {
     let seal = agent.seal_key(SIGNING_HOST);
     db::sql(
-        "INSERT INTO nodes (name, host, wireguard_ip, platform, agent, seal_key, created_at)
-         VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO nodes (id, name, host, wireguard_ip, platform, agent, seal_key, created_at)
+         VALUES (?7, ?1, ?2, ?2, ?3, ?4, ?5, ?6)",
     )
     .expect("prepare mini insert")
     .bind(SIGNING_HOST)
@@ -61,13 +61,44 @@ async fn register_mini(agent: &Agent, platform: &str, managed_agent: bool, onlin
     .bind(i64::from(managed_agent))
     .bind(seal)
     .bind(db::ts(Utc::now()))
+    .bind(crate::node_id::NodeId::new().to_string())
     .statement()
     .await
     .expect("insert mini node");
+    // The fake agent names its buckets by the node's name, as an agent from before the identities does.
+    db::node_wire::test_legacy(SIGNING_HOST, None).await;
     if online {
         crate::presence::test_heartbeat(SIGNING_HOST, Utc::now())
             .await
             .expect("heartbeat mini");
+    }
+}
+
+/// A signed artifact is verified again long after its Mac moved to the node's identity. Its receipt still names the bucket the
+/// Mac had then, and no other one.
+#[laravel::test(app = crate::testing::testing)]
+async fn a_stored_receipt_counts_after_its_mac_moved_to_its_identity(app: Application) {
+    let (state, agent) = state_with_agent(&app, Agent::new(|_, _| Ok(json!({})))).await;
+    register_mini(&agent, "macos", true, true).await;
+    let prefix = &state.subject_prefix;
+    let id = db::node_ids::require(SIGNING_HOST).await.unwrap();
+    let (former, present) = (
+        object::out_bucket(prefix, SIGNING_HOST),
+        object::out_bucket(prefix, &id.to_string()),
+    );
+    let mut op = operations::record(SIGNING_HOST, action::MACOS_APP_SIGN, json!({}))
+        .await
+        .unwrap();
+    db::node_wire::begin_cutover(id).await.unwrap();
+    let moved = db::node_wire::finish_cutover(id, SIGNING_HOST);
+    assert!(moved.await.unwrap());
+    for (named, expected) in [
+        (&*former, &former),
+        (&*present, &present),
+        ("orbit-out-other", &present),
+    ] {
+        op.result = Some(json!({"receipt": {"output": {"bucket": named}}}));
+        assert_eq!(answered_bucket(&state, &op).await.unwrap(), *expected);
     }
 }
 
@@ -119,10 +150,9 @@ fn happy_mini_handler(
 ) -> impl Fn(&Agent, &str, &AppSignOrder) -> Result<Value, ActionError> + Send + Sync + 'static {
     move |agent, node, order| {
         assert_eq!(node, SIGNING_HOST);
-        let in_bucket = object::in_bucket(prefix, node);
         let out_bucket = object::out_bucket(prefix, node);
         let input_bytes = agent
-            .get_object(&in_bucket, order.input.object.as_str())
+            .sent(order.input.object.as_str())
             .expect("Hub staged input ZIP in mini in-bucket");
         assert_eq!(input_bytes.len() as u64, order.input.bytes);
         assert_eq!(sha256_hex(&input_bytes), order.input.sha256);
@@ -546,11 +576,13 @@ async fn hub_only_authorization_refuses_wrong_identities_and_non_control_plane_g
         .expect("lookup")
         .expect("mini caller");
     let forged_hub = Caller {
+        node_id: crate::node_id::NodeId::new(),
         node: SERVING_NODE.into(),
         idempotency_scope: "10.44.0.99 forged".into(),
         generation: Default::default(),
     };
     let unknown_caller = Caller {
+        node_id: crate::node_id::NodeId::new(),
         node: "stranger".into(),
         idempotency_scope: "10.44.0.99 2026-01-01".into(),
         generation: Default::default(),
@@ -600,21 +632,110 @@ async fn hub_only_authorization_refuses_wrong_identities_and_non_control_plane_g
     assert_eq!(hub_caller(&s).await.expect("hub caller"), serving);
 }
 
+/// A Mac that is on the message bus while it still has a name on NATS signs as its identity there, and its receipt says so. One that
+/// names the bucket of the name, or anybody else's, is no receipt of that order. An order that went over NATS is the other way round.
+#[laravel::test(app = crate::testing::testing)]
+async fn a_receipt_names_the_mac_as_it_is_where_it_got_the_order(app: Application) {
+    use orbit_bus_proto::{fleet, order::Order};
+
+    use crate::live_bus::LiveBus;
+
+    // What the Mac calls itself in its receipt.
+    let says: Arc<Mutex<String>> = Arc::default();
+    let store = state(&app).await.artifacts.clone();
+    let id: Arc<std::sync::OnceLock<String>> = Arc::default();
+    let signs = {
+        let (says, id) = (Arc::clone(&says), Arc::clone(&id));
+        move |order: &AppSignOrder| {
+            assert_eq!(order.input.carrier, Carrier::Bulk);
+            let id = id.get().expect("the node's identity");
+            store.uploaded(id, order.output_object.as_str(), SIGNED_ZIP);
+            let receipt = AppSignReceipt {
+                bundle: order.bundle.clone(),
+                bundle_id: order.expected_bundle_id.clone(),
+                team_id: TRUSTED_TEAM_ID.into(),
+                signed_helpers: order.helpers.clone(),
+                signed_cef_runtime: order.signed_cef_runtime.clone(),
+                sha256: sha256_hex(SIGNED_ZIP),
+                bytes: SIGNED_ZIP.len() as u64,
+                output: OutputObjectRef {
+                    bucket: object::out_bucket("orbit", &says.lock().unwrap()),
+                    object: order.output_object.clone(),
+                },
+            };
+            serde_json::to_value(receipt).expect("serialize receipt")
+        }
+    };
+    let over_nats = signs.clone();
+    let agent = make_agent(move |_, _, order| Ok(over_nats(order)));
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let own = db::node_ids::require(SIGNING_HOST)
+        .await
+        .unwrap()
+        .to_string();
+    id.set(own.clone()).unwrap();
+    crate::bulk::test_ready(&s, &[SIGNING_HOST]).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+    let sign = async |key: &str, name: &str| {
+        name.clone_into(&mut says.lock().unwrap());
+        let signed = sign_release_bytes(&s, &caller, sample_request(key), UNSIGNED_ZIP).await;
+        signed
+            .map(|signed| signed.archive)
+            .map_err(|error| error.code().to_owned())
+    };
+    let bad = Err(error_code::BAD_RECEIPT.to_owned());
+
+    assert_eq!(sign("nats-name", SIGNING_HOST).await.unwrap(), SIGNED_ZIP);
+    assert_eq!(sign("nats-identity", &own).await, bad);
+    let sent = agent.runs().len();
+
+    let bus = LiveBus::serving(&s).await;
+    let mac = bus.join(&s, SIGNING_HOST).await;
+    db::node_wire::test_legacy(SIGNING_HOST, None).await;
+    let hub = db::hub_key::signing_key().await.unwrap().verifying_key();
+    let orders = {
+        let own = own.clone();
+        mac.serve_calls(
+            &fleet::to_node(&own.clone(), fleet::ORDER),
+            move |request| {
+                let now = Utc::now().timestamp();
+                let order = Order::verify(&request.payload, hub.as_bytes(), &own, now);
+                let answer = order.map(|order| {
+                    let order: AppSignOrder = serde_json::from_slice(&order.params).unwrap();
+                    orbit_proto::ActionResult::success(uuid::Uuid::nil(), signs(&order))
+                });
+                async move { Ok(serde_json::to_vec(&answer?).unwrap().into()) }
+            },
+        )
+        .await
+        .unwrap()
+    };
+    assert_eq!(sign("bus-identity", &own).await.unwrap(), SIGNED_ZIP);
+    for (key, stranger) in [("bus-name", SIGNING_HOST), ("bus-other", "other")] {
+        assert_eq!(sign(key, stranger).await, bad, "{stranger}");
+    }
+    assert_eq!(agent.runs().len(), sent, "the others went over the bus");
+    drop(orders);
+}
+
 /// What carries a signing's archives follows the signing node. A ready one gets them from the Hub's store and uploads
 /// there; one that pinned no key goes on over NATS; one with another Hub's key signs nothing.
 #[laravel::test(app = crate::testing::testing)]
 async fn signing_archives_take_the_way_the_signing_node_is_ready_for(app: Application) {
     let store = state(&app).await.artifacts.clone();
+    let id: Arc<std::sync::OnceLock<String>> = Arc::default();
     let over_nats = happy_mini_handler("orbit", SIGNED_ZIP);
     let agent = make_agent({
-        let store = store.clone();
+        let (store, id) = (store.clone(), Arc::clone(&id));
         move |agent, node, order| {
             if order.input.carrier == Carrier::Nats {
                 return over_nats(agent, node, order);
             }
-            let input = store.open(Place::In(node), order.input.object.as_str());
+            let id = id.get().expect("the node's identity");
+            let input = store.open(Place::In(id), order.input.object.as_str());
             assert_eq!(input.expect("a staged input").1.bytes, order.input.bytes);
-            store.uploaded(node, order.output_object.as_str(), SIGNED_ZIP);
+            store.uploaded(id, order.output_object.as_str(), SIGNED_ZIP);
             let receipt = AppSignReceipt {
                 bundle: order.bundle.clone(),
                 bundle_id: order.expected_bundle_id.clone(),
@@ -633,6 +754,11 @@ async fn signing_archives_take_the_way_the_signing_node_is_ready_for(app: Applic
     });
     let (s, agent) = state_with_agent(&app, agent).await;
     register_mini(&agent, "macos", true, true).await;
+    let own = db::node_ids::require(SIGNING_HOST)
+        .await
+        .unwrap()
+        .to_string();
+    id.set(own.clone()).unwrap();
     let caller = hub_caller(&s).await.expect("hub caller");
     let sign =
         async |key: &str| sign_release_bytes(&s, &caller, sample_request(key), UNSIGNED_ZIP).await;
@@ -645,8 +771,8 @@ async fn signing_archives_take_the_way_the_signing_node_is_ready_for(app: Applic
     assert!(agent.object_moves().is_empty());
     let order: AppSignOrder = serde_json::from_value(agent.runs()[0].params.clone()).unwrap();
     for (place, name) in [
-        (Place::In(SIGNING_HOST), order.input.object.as_str()),
-        (Place::Out(SIGNING_HOST), order.output_object.as_str()),
+        (Place::In(&own), order.input.object.as_str()),
+        (Place::Out(&own), order.output_object.as_str()),
     ] {
         assert!(s.artifacts.open(place, name).is_err(), "{place:?}");
     }
@@ -1709,12 +1835,11 @@ fn happy_unified_mini_handler(
 ) -> impl Fn(&Agent, &str, &SignOrder) -> Result<Value, ActionError> + Send + Sync + 'static {
     move |agent, node, order| {
         assert_eq!(node, SIGNING_HOST);
-        let in_bucket = object::in_bucket(prefix, node);
         let out_bucket = object::out_bucket(prefix, node);
         match order {
             SignOrder::App(app) => {
                 let input_bytes = agent
-                    .get_object(&in_bucket, app.input.object.as_str())
+                    .sent(app.input.object.as_str())
                     .expect("Hub staged unsigned ZIP in mini in-bucket");
                 assert_eq!(input_bytes.len() as u64, app.input.bytes);
                 assert_eq!(sha256_hex(&input_bytes), app.input.sha256);
@@ -1737,7 +1862,7 @@ fn happy_unified_mini_handler(
             }
             SignOrder::Binary(bin) => {
                 let input_bytes = agent
-                    .get_object(&in_bucket, bin.input.object.as_str())
+                    .sent(bin.input.object.as_str())
                     .expect("Hub staged unsigned tar.gz in mini in-bucket");
                 assert_eq!(input_bytes.len() as u64, bin.input.bytes);
                 assert_eq!(sha256_hex(&input_bytes), bin.input.sha256);
@@ -1771,7 +1896,7 @@ fn happy_unified_mini_handler(
             }
             SignOrder::Chromium(cef) => {
                 let input_bytes = agent
-                    .get_object(&in_bucket, cef.input.object.as_str())
+                    .sent(cef.input.object.as_str())
                     .expect("Hub staged unsigned CEF tar.bz2 in mini in-bucket");
                 assert_eq!(input_bytes.len() as u64, cef.input.bytes);
                 assert_eq!(sha256_hex(&input_bytes), cef.input.sha256);
@@ -4204,8 +4329,29 @@ async fn lookup_retained_darwin_agent_verifies_archive_vs_binary_digest_signatur
     assert_eq!(found.into_archive(), SIGNED_TAR_GZ);
     assert_eq!(agent.runs().len(), 1, "lookup must never dispatch to mini");
 
+    // A release retained before nodes had identities names the Hub's node by its address and creation time.
+    let binding = std::fs::read_dir(&store)
+        .expect("read the store")
+        .map(|entry| entry.expect("read an entry").path().join("binding.json"))
+        .find(|path| path.is_file())
+        .expect("the retained binding");
+    let recorded = std::fs::read_to_string(&binding).expect("read binding.json");
+    assert!(recorded.contains(&caller.node_id.to_string()));
+    let former = db::node_ids::former_scope(caller.node_id)
+        .await
+        .expect("read the node")
+        .expect("the serving node has an address");
+    for (scope, reads) in [(former.as_str(), true), ("10.44.0.99 2026-01-01", false)] {
+        let binding_of = recorded.replace(&caller.idempotency_scope, scope);
+        std::fs::write(&binding, binding_of).expect("write binding.json");
+        let found = lookup_retained_darwin_agent(&s, &caller, SAMPLE_COMMIT, &store).await;
+        assert_eq!(matches!(found, Ok(Some(_))), reads, "{scope}");
+    }
+    std::fs::write(&binding, &recorded).expect("restore binding.json");
+
     // Unauthorized caller (non-control-plane peer) is refused with 403.
     let non_hub = Caller {
+        node_id: crate::node_id::NodeId::new(),
         node: SIGNING_HOST.into(),
         idempotency_scope: "10.44.0.20 2026-01-01".into(),
         generation: Default::default(),
@@ -4341,7 +4487,7 @@ async fn lookup_retained_darwin_agent_ignores_other_products_commits_and_missing
             let id = Uuid::new_v4();
             db::sql(
                 "INSERT INTO operations (id, node, kind, params, status, error_code, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, ?5, ?6, ?7)",
             )
             .expect("prepare insert")
             .bind(id.to_string())
@@ -4831,7 +4977,7 @@ async fn lookup_retained_darwin_agent_rejects_conflicting_records_for_same_sourc
         let active_id = Uuid::new_v4();
         db::sql(
             "INSERT INTO operations (id, node, kind, params, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, ?5, ?6)",
         )
         .expect("insert active sibling")
         .bind(active_id.to_string())
@@ -4885,7 +5031,7 @@ async fn lookup_retained_darwin_agent_rejects_conflicting_records_for_same_sourc
         let non_auth_id = Uuid::new_v4();
         db::sql(
             "INSERT INTO operations (id, node, kind, params, status, error_code, error, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'prior failed attempt', ?7)",
+             VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, ?5, ?6, 'prior failed attempt', ?7)",
         )
         .expect("insert non-authoritative sibling")
         .bind(non_auth_id.to_string())
@@ -4925,7 +5071,7 @@ async fn lookup_retained_darwin_agent_rejects_conflicting_records_for_same_sourc
     let ambiguous_id = Uuid::new_v4();
     db::sql(
         "INSERT INTO operations (id, node, kind, params, status, result, error_code, error, created_at)
-         VALUES (?1, ?2, ?3, ?4, 'failed', ?5, ?6, ?7, ?8)",
+         VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, 'failed', ?5, ?6, ?7, ?8)",
     )
     .expect("insert ambiguous recoverable sibling")
     .bind(ambiguous_id.to_string())
@@ -5227,42 +5373,47 @@ async fn resolves_generic_signing_node_by_advertised_target_and_selector_and_sig
     assert_eq!(err.code(), "node.not_found");
 
     // Helper to register a managed macOS node with tags and known roles.
-    let register_node =
-        async |name: &str, ip: &str, tags: &[&str], targets: &[&str], online: bool| {
-            let seal = agent.seal_key(name);
-            db::sql(
-                "INSERT INTO nodes (name, host, wireguard_ip, platform, agent, seal_key, created_at)
-             VALUES (?1, ?2, ?2, 'macos', 1, ?3, ?4)",
+    let register_node = async |name: &str,
+                               ip: &str,
+                               tags: &[&str],
+                               targets: &[&str],
+                               online: bool| {
+        let seal = agent.seal_key(name);
+        db::sql(
+                "INSERT INTO nodes (id, name, host, wireguard_ip, platform, agent, seal_key, created_at)
+             VALUES (?5, ?1, ?2, ?2, 'macos', 1, ?3, ?4)",
             )
             .expect("insert node")
             .bind(name)
             .bind(ip)
             .bind(&seal)
             .bind(db::ts(Utc::now()))
+            .bind(crate::node_id::NodeId::new().to_string())
             .statement()
             .await
             .expect("insert node");
-            let tag_vec: Vec<String> = tags.iter().map(|t| (*t).to_owned()).collect();
-            db::node_settings::set_tags(name, &tag_vec)
-                .await
-                .expect("set tags");
-            s.node_states.record_known_roles(
-                name,
-                KnownRoles {
-                    known_roles: None,
-                    capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
-                    apple_signing_team_id: Some("TEAM123456".into()),
-                    apple_signing_targets: targets.iter().map(|t| (*t).to_owned()).collect(),
-                    app_install_targets: vec![],
-                    ios_delivery_targets: Default::default(),
-                },
-            );
-            if online {
-                let mut hb = crate::presence::test_beat(name);
-                hb.seal_key = seal;
-                s.presence.test_put(hb, Utc::now());
-            }
-        };
+        db::node_wire::test_legacy(name, None).await;
+        let tag_vec: Vec<String> = tags.iter().map(|t| (*t).to_owned()).collect();
+        db::node_settings::set_tags(name, &tag_vec)
+            .await
+            .expect("set tags");
+        s.node_states.record_known_roles(
+            name,
+            KnownRoles {
+                known_roles: None,
+                capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
+                apple_signing_team_id: Some("TEAM123456".into()),
+                apple_signing_targets: targets.iter().map(|t| (*t).to_owned()).collect(),
+                app_install_targets: vec![],
+                ios_delivery_targets: Default::default(),
+            },
+        );
+        if online {
+            let mut hb = crate::presence::test_beat(name);
+            hb.seal_key = seal;
+            s.presence.test_put(hb, Utc::now());
+        }
+    };
 
     // 2. Register two macOS nodes: `workstation-mac` (no acme-app target) and `signing-mac`
     //    (advertises `macos.app_sign` + `acme-app` + tag `signing-pool`).

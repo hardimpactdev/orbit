@@ -45,7 +45,10 @@ use orbit_agent::conn_relay::{Access, Relay, Session};
 use orbit_agent::lane::{HubKey, Lane};
 
 pub struct MacContext {
+    /// What the Hub calls the node in the orders that name it.
     pub node: String,
+    /// Who the agent is on NATS and to the other nodes ([`orbit_agent::identity`]).
+    pub wire: String,
     pub state_dir: String,
     /// The Hub's public key this Mac pinned. An order may pin the first one.
     pub(crate) hub_key: HubKey,
@@ -154,7 +157,7 @@ impl MacContext {
             kernel: None,
             time: None,
             dns: None,
-            node: self.node.clone(),
+            node: self.wire.clone(),
             observed_at: Utc::now(),
             roles: BTreeMap::new(),
             tools,
@@ -285,7 +288,7 @@ impl MacContext {
             kernel: None,
             time: None,
             dns: None,
-            node: self.node.clone(),
+            node: self.wire.clone(),
             observed_at: Utc::now(),
             roles: BTreeMap::new(),
             tools,
@@ -1634,7 +1637,7 @@ pub async fn reconcile_task_orphans(
             vmpal::try_exclusive()?,
             &sweep,
             &prefix,
-            &ctx.node,
+            &ctx.wire,
             |topic, payload| {
                 tokio::runtime::Handle::current()
                     .block_on(request_inventory(&client, topic, payload, &stop, deadline))
@@ -1863,6 +1866,30 @@ impl InFlight {
             order: order.to_owned(),
             cancel,
         })
+    }
+
+    /// Takes no more orders for good, and waits up to `limit` for those that run: the agent starts again as its node's
+    /// identity.
+    pub(super) async fn close(&self, limit: Duration) {
+        let guard = self.fence_guard();
+        if let Err(orders) = self.drain_and_seal(Some(guard.generation), limit).await {
+            tracing::warn!(
+                orders,
+                "the agent starts again before all of its orders ended"
+            );
+        }
+        // Opened again when dropped.
+        std::mem::forget(guard);
+    }
+
+    /// Whether no order runs and none waits for a swap.
+    pub(super) fn is_idle(&self) -> bool {
+        let state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.orders.is_empty() && state.draining.is_none()
     }
 
     fn fence_guard(&self) -> FenceGuard {
@@ -2200,7 +2227,7 @@ impl MacOrderHandler {
                 client: self.client.clone(),
                 runtime: tokio::runtime::Handle::current(),
                 prefix: self.prefix.clone(),
-                node: self.ctx.node.clone(),
+                node: self.ctx.wire.clone(),
             }),
             Carrier::Bulk => Box::new(vmpal::LaneSink(Arc::clone(&self.lane))),
         }
@@ -2208,7 +2235,7 @@ impl MacOrderHandler {
 
     /// Where an order with `params` reads the input it names and writes its output.
     fn signing_objects(&self, params: &Value) -> Box<dyn app_sign::ObjectChannel + Send> {
-        let (prefix, node) = (self.prefix.clone(), self.ctx.node.clone());
+        let (prefix, node) = (self.prefix.clone(), self.ctx.wire.clone());
         match carrier_of(&params["input"]) {
             Carrier::Nats => Box::new(app_sign::JetStreamObjectChannel {
                 client: self.client.clone(),
@@ -2374,7 +2401,7 @@ impl OrderHandler for MacOrderHandler {
         let sink = self.bundle_sink(&request.params);
         let signing_objects = self.signing_objects(&request.params);
         let credentials =
-            orbit_ai_forwarder::CredentialClient::new(self.client.clone(), &self.prefix, &ctx.node);
+            orbit_ai_forwarder::CredentialClient::new(self.client.clone(), &self.prefix, &ctx.wire);
         let signing_controls = app_sign::RunControls {
             cancel: Some(claim.cancel_flag()),
             expires_at: Some(expires_at),
@@ -2513,10 +2540,10 @@ pub async fn run_orders(
         Err(err) => tracing::warn!(%err, "journal prune failed"),
     }
     let consumer = Arc::new(OrderConsumer {
-        node: ctx.node.clone(),
+        node: ctx.wire.clone(),
         journal,
         seal,
-        receipts: JetStreamReceipts::new(js.clone(), prefix.clone(), ctx.node.clone()),
+        receipts: JetStreamReceipts::new(js.clone(), prefix.clone(), ctx.wire.clone()),
         handler: MacOrderHandler {
             client,
             prefix: prefix.clone(),
@@ -2581,6 +2608,7 @@ pub(super) mod tests {
         let lan_peers_trigger = wireguard.tunnel_up_notify();
         MacContext {
             node: "mac".into(),
+            wire: "mac".into(),
             hub_key: HubKey::default(),
             sync,
             state_dir,
@@ -2918,7 +2946,7 @@ pub(super) mod tests {
             .unwrap();
         let handler = |node: &str, hub_key: Option<[u8; 32]>| {
             let mut ctx = ctx();
-            ctx.node = node.into();
+            ctx.wire = node.into();
             MacOrderHandler {
                 client: client.clone(),
                 prefix: "orbit".into(),
@@ -2955,7 +2983,7 @@ pub(super) mod tests {
             let objects = handler.signing_objects(&sign(carrier));
             assert_eq!(
                 objects.out_bucket(),
-                format!("orbit-out-{}", handler.ctx.node)
+                format!("orbit-out-{}", handler.ctx.wire)
             );
             let (to, expected): (_, Stored) = (dir.path().join(to), stored.clone());
             let read = move || objects.download("sign-in-0000001", &to, &expected);
@@ -3774,6 +3802,7 @@ pub(super) mod tests {
         let lan_peers_trigger = wireguard.tunnel_up_notify();
         let ctx = MacContext {
             node: "nick".into(),
+            wire: "nick".into(),
             state_dir,
             hub_key: HubKey::default(),
             primary_user: None,

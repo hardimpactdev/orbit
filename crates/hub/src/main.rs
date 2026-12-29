@@ -414,7 +414,7 @@ fn bus_config() -> anyhow::Result<zeroize::Zeroizing<String>> {
         .context("ORBIT_SERVING_NODE and ORBIT_SERVING_ADDRESS are required")?;
     let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
     orbit_hub_core::state::refuse_competing_database(db_path.as_ref())?;
-    let app = app::tool(&db_path, Some(network));
+    let app = app::tool(&db_path, network);
     bus_config_in(app, &serving, db_path.as_ref())
 }
 
@@ -536,7 +536,7 @@ fn fleet_ca(args: Vec<String>) -> anyhow::Result<()> {
         .collect();
     let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
     orbit_hub_core::state::refuse_competing_database(db_path.as_ref())?;
-    let app = app::tool(&db_path, Some(access::WireGuardNetwork::from_env()?));
+    let app = app::tool(&db_path, access::WireGuardNetwork::from_env()?);
     let ready = orbit_hub_core::nats_config::holds_roots(db_path.as_ref());
     let run = |work: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Option<pki::Summary>, pki::Error>>>,

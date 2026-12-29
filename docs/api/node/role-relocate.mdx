@@ -156,6 +156,10 @@ orbit-hub ALL=(root) NOPASSWD: /usr/bin/systemctl disable --now orbit-bus.servic
 
 When the command fails, the Operation fails with `bus.source_not_stopped`, and the Hub's Node keeps the role. The Hub can't start the unit: if it stopped halfway, run `systemctl enable --now orbit-bus.service` as root.
 
+A source with an Orbit Agent stops its own bus and answers over NATS. A source that is on nothing but its own bus can't answer while no bus runs for it. Orbit moves the role for a trial once the source's bus says that it stops, or once nobody is reached there for 2 minutes. The source confirms over the destination's bus that it stopped, and only then does the Operation succeed. Without that answer within 2 minutes, the role goes back and Orbit checks whether the source's bus runs after all, as when only the network was gone. After 30 minutes the Operation fails with `bus.source_unconfirmed`, and the destination keeps the role because its bus is the one Orbit reaches. Send the same request again once the source is back: it finishes the relocation with the source's answer to the first order.
+
+Orbit removes the bus from the destination after a failure only when the source confirmed that its own runs again. Otherwise the destination keeps the bus and the role, and the message names `bus.source_not_restored`.
+
 Don't let the Hub's unit name `orbit-bus.service` in `Wants=` or `Requires=`: a restart of the Hub would start the old bus again. `After=` is enough.
 
 ## Track the Operation
@@ -163,6 +167,8 @@ Don't let the Hub's unit name `orbit-bus.service` in `Wants=` or `Requires=`: a 
 Use [`operation:show`](/api/operation/show) with the returned ID. Wait for `poll_after_seconds` between requests. Orbit holds both Nodes through the handoff and resumes an unfinished relocation after a Hub restart. This includes a `hub` relocation that Orbit admitted before it stopped accepting new ones: it finishes instead of failing.
 
 If preparation fails, the source stays active and Orbit marks the destination role failed. If source retirement fails after the handoff, the destination continues serving. Check the Operation error before removing the source role.
+
+Moving `nats` or `bus` first [opens the ports](/architecture#what-the-hub-declares) the move uses. When a Node with strict access doesn't open them, the Operation fails with `firewall.path_not_open` before the port is used, and the source keeps the role and its running service. Moving `app-dev` opens the fleet's Mailpit to the destination in the same way. When its Node refuses, the destination gets no order.
 
 Pass an [`Idempotency-Key`](/concepts/operations#safe-retries) to replay the same request and get the same Operation.
 

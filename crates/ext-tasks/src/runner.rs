@@ -18,13 +18,23 @@ const NODE_MAX: usize = 63;
 pub(crate) struct Runner {
     #[serde(rename = "node")]
     pub hint_node: Option<String>,
+    /// Who the hinted node is, once [`check_node`] found it. A hint stays that node's when it is renamed, and is no
+    /// other node's that takes its name.
+    #[serde(skip)]
+    pub hint_id: Option<String>,
     pub vm_template: String,
 }
 
 impl Runner {
-    pub(crate) fn from_columns(node: Option<String>, template: Option<String>) -> Option<Self> {
+    /// The hint by its identity and its name, as the queries over `node_names` answer them.
+    pub(crate) fn from_columns(
+        id: Option<String>,
+        node: Option<String>,
+        template: Option<String>,
+    ) -> Option<Self> {
         Some(Self {
             hint_node: node,
+            hint_id: id,
             vm_template: template?,
         })
     }
@@ -104,20 +114,32 @@ pub(crate) fn parse(field: &str, value: &Value) -> Result<Change, Refusal> {
     }
     Ok(Change::Set(Runner {
         hint_node: node.map(str::to_owned),
+        hint_id: None,
         vm_template: template.to_owned(),
     }))
 }
 
-/// A runner's node exists (`422 validation.failed`) and runs macOS (`422 validation.failed`, `details.node`).
-pub(crate) async fn check_node(host: &dyn Host, field: &str, runner: &Runner) -> HostResult<()> {
+/// A runner's node exists (`422 validation.failed`) and runs macOS (`422 validation.failed`, `details.node`). A new hint
+/// is that node's from here on, and a recorded one names no other.
+pub(crate) async fn check_node(
+    host: &dyn Host,
+    field: &str,
+    runner: &mut Runner,
+) -> HostResult<()> {
     let Some(name) = &runner.hint_node else {
         return Ok(());
     };
-    let node = host.node(name).await?.ok_or_else(|| {
-        refusal(format!("{field}.node: node {name} does not exist"))
-            .with_details(json!({"node": name}))
-    })?;
-    require_macos(field, &node)
+    let node = host
+        .node(name)
+        .await?
+        .filter(|node| runner.hint_id.is_none() || runner.hints(node))
+        .ok_or_else(|| {
+            refusal(format!("{field}.node: node {name} does not exist"))
+                .with_details(json!({"node": name}))
+        })?;
+    require_macos(field, &node)?;
+    runner.hint_id = Some(node.id);
+    Ok(())
 }
 
 fn require_macos(field: &str, node: &orbit_extension::NodeFacts) -> HostResult<()> {
@@ -133,7 +155,7 @@ fn require_macos(field: &str, node: &orbit_extension::NodeFacts) -> HostResult<(
 
 /// Checks a runner when it is set. Resolves the Hub's host, so a caller without one (a database-only path) still
 /// stores a checked shape.
-pub(crate) async fn check_set(field: &str, runner: &Runner) -> HostResult<()> {
+pub(crate) async fn check_set(field: &str, runner: &mut Runner) -> HostResult<()> {
     let host = laravel::resolve::<dyn Host>()
         .await
         .map_err(crate::database_error)?;
@@ -144,6 +166,11 @@ pub(crate) async fn check_set(field: &str, runner: &Runner) -> HostResult<()> {
 pub(crate) const NODE_UNAVAILABLE: &str = "node.unavailable";
 
 impl Runner {
+    /// Whether the hint names `node`.
+    pub(crate) fn hints(&self, node: &NodeFacts) -> bool {
+        self.hint_id.as_ref() == Some(&node.id)
+    }
+
     /// Whether a new task VM can start on `node` now: it serves the template, and a refresh verified the template with
     /// the approved provider CLIs.
     pub(crate) fn accepts(&self, node: &NodeFacts) -> bool {
@@ -188,7 +215,7 @@ impl Runner {
         node.online
             && node.platform == "macos"
             && node.max_concurrent_vms > 0
-            && (node.task_instances == Some(true) || self.hint_node.as_ref() == Some(&node.name))
+            && (node.task_instances == Some(true) || self.hints(node))
             && node.running_vm_templates.contains(&self.vm_template)
     }
 
@@ -201,7 +228,7 @@ impl Runner {
             && node.platform == "macos"
             && node.max_concurrent_vms > 0
             && ((node.task_instances == Some(true) && advertised)
-                || (self.hint_node.as_ref() == Some(&node.name)
+                || (self.hints(node)
                     && (advertised
                         || (node.vm_templates.is_empty() && node.running_vm_templates.is_empty()))))
     }
@@ -215,7 +242,9 @@ pub(crate) async fn admit(
 ) -> HostResult<Vec<NodeFacts>> {
     let pool = host.mac_task_nodes().await?;
     let hint = match &runner.hint_node {
-        Some(name) if !pool.iter().any(|node| runner.accepts(node)) => host.node(name).await?,
+        Some(name) if !pool.iter().any(|node| runner.accepts(node)) => {
+            host.node(name).await?.filter(|node| runner.hints(node))
+        }
         _ => None,
     };
     let facts = host.project_by_id(project).await?;
@@ -295,7 +324,7 @@ pub(crate) async fn effective(task: &store::Row) -> HostResult<Option<Runner>> {
         .resolve(task.runner.as_ref())
 }
 
-pub(crate) async fn check_override(project_id: i64, runner: &Runner) -> HostResult<()> {
+pub(crate) async fn check_override(project_id: i64, runner: &mut Runner) -> HostResult<()> {
     project(project_id).await?.resolve(Some(runner))?;
     check_set("runner", runner).await
 }
@@ -306,7 +335,7 @@ pub(crate) fn view(runner: Option<&Runner>) -> Value {
 
 pub(crate) async fn project(project: i64) -> HostResult<Project> {
     let row = store::sql(
-        "SELECT e.execution, r.node, r.vm_template FROM (SELECT ?1 AS project_id) p
+        "SELECT e.execution, r.node, COALESCE((SELECT name FROM node_names WHERE id = r.node), r.node), r.vm_template FROM (SELECT ?1 AS project_id) p
          LEFT JOIN task_project_execution e USING (project_id)
          LEFT JOIN task_project_runners r USING (project_id)",
     )?
@@ -325,6 +354,7 @@ pub(crate) async fn project(project: i64) -> HostResult<Project> {
         runner: Runner::from_columns(
             row.try_get(1).map_err(crate::database_error)?,
             row.try_get(2).map_err(crate::database_error)?,
+            row.try_get(3).map_err(crate::database_error)?,
         ),
     })
 }
@@ -352,8 +382,11 @@ pub(crate) async fn set_project(id: i64, changes: &Map<String, Value>) -> HostRe
             return Err(refusal("task_runner: cannot be set for web_lab"));
         }
     }
-    if let Some(runner) = next.resolve(None)? {
-        check_set(PROJECT_SETTING, &runner).await?;
+    next.resolve(None)?;
+    if next.execution != Some(Execution::WebLab)
+        && let Some(runner) = &mut next.runner
+    {
+        check_set(PROJECT_SETTING, runner).await?;
     }
     if declaration.is_some() {
         if let Some(execution) = next.execution {
@@ -384,7 +417,7 @@ pub(crate) async fn set_project(id: i64, changes: &Map<String, Value>) -> HostRe
                     ON CONFLICT (project_id) DO UPDATE SET node = excluded.node, vm_template = excluded.vm_template",
             )?
             .bind(id)
-            .bind(runner.hint_node)
+            .bind(runner.hint_id)
             .bind(runner.vm_template)
             .statement()
             .await
@@ -410,6 +443,7 @@ pub(crate) fn field(map: &Map<String, Value>) -> Result<Option<Change>, Refusal>
 
 #[cfg(test)]
 mod tests {
+    use orbit_extension::testing::node_id;
     use serde_json::json;
 
     use super::*;
@@ -418,6 +452,7 @@ mod tests {
     fn execution_constrains_inheritance_and_task_overrides() {
         let mac = Runner {
             hint_node: Some("nick".into()),
+            hint_id: Some(node_id("nick")),
             vm_template: "base".into(),
         };
         let mut project = Project {
@@ -449,6 +484,7 @@ mod tests {
             set,
             Change::Set(Runner {
                 hint_node: Some("nick".into()),
+                hint_id: None,
                 vm_template: "mac-base".into(),
             })
         );
@@ -484,6 +520,7 @@ mod tests {
 
     fn mac_facts(name: &str) -> NodeFacts {
         NodeFacts {
+            id: node_id(name),
             name: name.into(),
             platform: "macos".into(),
             online: true,
@@ -507,10 +544,12 @@ mod tests {
     fn waits_for_distinguishes_running_template_from_refresh_and_missing() {
         let pooled = Runner {
             hint_node: None,
+            hint_id: None,
             vm_template: "studio-vm".into(),
         };
         let hinted = Runner {
             hint_node: Some("studio".into()),
+            hint_id: Some(node_id("studio")),
             vm_template: "studio-vm".into(),
         };
 
@@ -595,6 +634,7 @@ mod tests {
         };
         let hinted_empty = Runner {
             hint_node: Some("mini".into()),
+            hint_id: Some(node_id("mini")),
             vm_template: "studio-vm".into(),
         };
         assert_eq!(

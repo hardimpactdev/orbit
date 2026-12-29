@@ -2195,14 +2195,35 @@ fn cli_with_exe(
 fn running(ctx: &Context, id: u64) -> Result<Option<(String, String)>, String> {
     let project = project_of(&ctx.roles, id)?;
     let name = container_name(id);
-    match incus::instance(&project, &name)? {
+    match container_status(&project, &name)?.as_deref() {
         None => Ok(None),
-        Some(found) if found.status == "Running" => Ok(Some((project, name))),
-        Some(found) => Err(format!(
+        Some("Running") => Ok(Some((project, name))),
+        Some(status) => Err(format!(
             "conn.environment_asleep: instance {id} is {}; wake it first",
-            found.status.to_lowercase()
+            status.to_lowercase()
         )),
     }
+}
+
+fn container_status(project: &str, name: &str) -> Result<Option<String>, String> {
+    #[cfg(test)]
+    if let Some(status) = TEST_CONTAINER_STATUS.get() {
+        return Ok(status.map(str::to_owned));
+    }
+    Ok(incus::instance(project, name)?.map(|found| found.status))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The status [`container_status`] answers on this thread in place of Incus.
+    static TEST_CONTAINER_STATUS: std::cell::Cell<Option<Option<&'static str>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Session orders on this thread find a container with `status`, or none.
+#[cfg(test)]
+pub(crate) fn test_container_status(status: Option<&'static str>) {
+    TEST_CONTAINER_STATUS.set(Some(status));
 }
 
 /// `conn.session_issue`: a session that lasts until revoked, with the server's default scopes. A session an earlier run
@@ -4135,6 +4156,16 @@ pub(super) mod tests {
             server.env("CONN_QUIC", value);
         }
         let mut server = server.spawn().unwrap();
+        // `spawn` returns while the kernel still sets the new program up, and its environment reads as empty until then.
+        let environment = format!("/proc/{}/environ", server.id());
+        let started = std::time::Instant::now();
+        while std::fs::read(&environment).unwrap().is_empty() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the process never got its environment"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         // A function, not a file on `PATH`: a parallel test's fork can hold a new file open for writing, and the shell
         // then skips it as busy and asks the host's own `systemctl`.
         let stub = format!("systemctl() {{ echo {}; }}", server.id());

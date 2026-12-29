@@ -225,14 +225,14 @@ packages:
   # xAI Unified standalone agent-host, checked against its named .sha256 file.
   grok:
     proofs: [agent-execution]
-    version: "2.0.25"
+    version: "2.0.31"
     artifacts:
       GROK:
-        url: https://x.ai/cli/unified/agent-host-2.0.25-linux-x86_64
-        sha256: beab55874d800d0c12946f349f2508e83c64cf4773c03f377611dafcf30e6f6f
+        url: https://x.ai/cli/unified/agent-host-2.0.31-linux-x86_64
+        sha256: 096dcc26c625c745dc045761b5ca3025c2c95b954f049af1de4b4af6ec6287fc
       GROK_DARWIN_ARM64:
-        url: https://x.ai/cli/unified/agent-host-2.0.25-macos-aarch64
-        sha256: 56a61d1d2a0636ef581fa187f9e1eaf13d707576035c8bfb06453c6737428ad6
+        url: https://x.ai/cli/unified/agent-host-2.0.31-macos-aarch64
+        sha256: f2bcda2e0fa5c9a0606d3e52f75ffe0956ee2c999265bbe5273b42c9e0cbf5c0
   # Pin Incus stable. Zabbly retains only two builds, so mirror the verified debs on hardimpactdev/orbit.
   # Fresh hosts need only the base and client. Fetch and upgrade INCUS_DEB only where the incus VM
   # metapackage is already installed.

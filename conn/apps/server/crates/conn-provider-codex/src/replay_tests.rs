@@ -188,6 +188,12 @@ pub(crate) fn normalize(event: &Value, captured_on: &str) -> Value {
         .unwrap_or_else(|e| panic!("event does not decode: {e}\n{event}"));
     let mut value = serde_json::to_value(typed).unwrap();
     scrub(&mut value, captured_on);
+    // A running turn's partial usage is Conn's own: TS sends it only when the turn ends.
+    if value["providerTurn"]["status"] == "running"
+        && let Some(turn) = value["providerTurn"].as_object_mut()
+    {
+        turn.remove("turnTokenUsage");
+    }
     value
 }
 
@@ -2481,4 +2487,81 @@ fn turn_failure_roundtrip_reads_a_spent_window_without_a_reset_time() {
             "{snapshot}"
         );
     }
+}
+
+/// A running turn shows its own growth of the thread's cumulative counts, once however often
+/// Codex repeats them, and the end of the turn replaces it with the same counts, `complete`.
+#[test]
+fn a_running_turn_shows_what_it_used_so_far() {
+    let mut mapper = Mapper::new(FixedEnv::default());
+    mapper.root_thread_loaded("th", &json!({"thread": {"id": "th"}, "model": "loaded"}));
+    let usage = |turn: &str, total: [u64; 4], last: [u64; 4]| {
+        let counts = |[input, cached, output, reasoning]: [u64; 4]| {
+            json!({"totalTokens": input + output, "inputTokens": input,
+                "cachedInputTokens": cached, "outputTokens": output,
+                "reasoningOutputTokens": reasoning})
+        };
+        json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "th",
+            "turnId": turn, "tokenUsage": {"total": counts(total), "last": counts(last)}}})
+    };
+    let turn_rows = |outs: &[Out]| -> Vec<Value> {
+        outs.iter()
+            .filter_map(|out| match out {
+                Out::Event(event) => Some(serde_json::to_value(event).unwrap()),
+                _ => None,
+            })
+            .filter(|event| event["type"] == "provider_turn.updated")
+            .map(|event| event["providerTurn"].clone())
+            .collect()
+    };
+    let begin = |mapper: &mut Mapper<FixedEnv>, turn: &str| {
+        let start = turn_fixture("simple")["startTurn"][0].clone();
+        mapper.begin_turn("th", &turn_input(&start));
+        mapper.turn_start_result("th", &json!({"turn": {"id": turn, "startedAt": null}}))
+    };
+    let end = |turn: &str| {
+        json!({"method": "turn/completed", "params": {"threadId": "th",
+            "turn": {"id": turn, "status": "completed", "completedAt": 3}}})
+    };
+
+    let started = begin(&mut mapper, "t1");
+    assert!(
+        turn_rows(&started)
+            .iter()
+            .all(|row| row.get("turnTokenUsage").is_none())
+    );
+    // Counters that say nothing was used are no usage.
+    let rows = turn_rows(&feed(&mut mapper, &[usage("t1", [0; 4], [0; 4])]));
+    assert!(rows[0].get("turnTokenUsage").is_none(), "{}", rows[0]);
+    let _ = feed(
+        &mut mapper,
+        &[usage("t1", [100, 60, 10, 4], [100, 60, 10, 4]), end("t1")],
+    );
+
+    let _ = begin(&mut mapper, "t2");
+    let steps = [
+        ([150, 90, 20, 9], [50, 30, 10, 5], [50, 30, 10, 5]),
+        // The same notification again.
+        ([150, 90, 20, 9], [50, 30, 10, 5], [50, 30, 10, 5]),
+        ([230, 160, 45, 10], [80, 70, 25, 1], [130, 100, 35, 6]),
+    ];
+    let expected = |status: &str, [input, cached, output, reasoning]: [u64; 4]| {
+        json!({"usageStatus": status, "usageScope": "main_agent", "hasSubagents": false,
+            "models": ["loaded"], "inputTokens": input, "cachedInputTokens": cached,
+            "outputTokens": output, "reasoningTokens": reasoning})
+    };
+    for (total, last, used) in steps {
+        let rows = turn_rows(&feed(&mut mapper, &[usage("t2", total, last)]));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["status"], "running");
+        assert_eq!(rows[0]["turnTokenUsage"], expected("partial", used));
+        // The context size stays the last call's.
+        assert_eq!(rows[0]["tokenUsage"]["inputTokens"], last[0]);
+    }
+    let rows = turn_rows(&feed(&mut mapper, &[end("t2")]));
+    assert_eq!(rows.last().unwrap()["status"], "completed");
+    assert_eq!(
+        rows.last().unwrap()["turnTokenUsage"],
+        expected("complete", [130, 100, 35, 6])
+    );
 }

@@ -91,9 +91,12 @@ async fn fixture() {
 }
 
 async fn granted() -> Authorized {
-    authorize(&Fake::default(), &Caller::Node("operator".into()))
-        .await
-        .unwrap()
+    authorize(
+        &Fake::default(),
+        &orbit_extension::testing::caller("operator"),
+    )
+    .await
+    .unwrap()
 }
 
 fn args(pairs: &Value) -> Args {
@@ -269,7 +272,10 @@ async fn task_history_read_refuses_unknown_tasks_and_invalid_arguments(_app: App
 async fn task_history_authorization_needs_hub_access(_app: Application) {
     fixture().await;
     let host = Fake::default();
-    for caller in [Caller::Unidentified, Caller::Node("outsider".into())] {
+    for caller in [
+        Caller::Unidentified,
+        orbit_extension::testing::caller("outsider"),
+    ] {
         let refused = authorize(&host, &caller).await.unwrap_err();
         assert_eq!(
             (refused.status, refused.code),
@@ -277,7 +283,7 @@ async fn task_history_authorization_needs_hub_access(_app: Application) {
         );
     }
     assert!(
-        authorize(&host, &Caller::Node("operator".into()))
+        authorize(&host, &orbit_extension::testing::caller("operator"))
             .await
             .is_ok()
     );

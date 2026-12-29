@@ -155,11 +155,28 @@ async fn send<T: DeserializeOwned>(
     p: &Plan,
     action: Step,
 ) -> Result<T, JobError> {
+    let recorded = replicas::recorded(p).await.map_err(db_err)?;
+    send_recorded(state, action.end(p), &recorded, action).await
+}
+
+/// Sends a step of the [`replicas::recorded`] plan to the node that carries it out, which is called `node` now. Another node that has
+/// the name by then gets nothing.
+async fn send_recorded<T: DeserializeOwned>(
+    state: &AppState,
+    node: &str,
+    recorded: &Plan,
+    action: Step,
+) -> Result<T, JobError> {
+    let wire = db::node_wire::of(node).await.map_err(db_err)?;
+    let wire = wire
+        .filter(|wire| wire.id.to_string() == action.end(recorded))
+        .ok_or_else(stale)?;
     let order = Order {
-        plan: p.clone(),
+        node: wire.agent(),
+        plan: replicas::labelled(recorded).await.map_err(db_err)?,
         action,
     };
-    let result = send_action(state, order.node(), action::INSTANCE_REPLICA, json!(order)).await?;
+    let result = send_action(state, node, action::INSTANCE_REPLICA, json!(order)).await?;
     serde_json::from_value(result)
         .map_err(|_| JobError::coded("instance.replica_invalid", "Invalid replication receipt."))
 }
@@ -556,20 +573,16 @@ pub(crate) async fn cleanup(state: &AppState) -> db::Result<bool> {
     // Queue its removals together so blocked siblings never consume worker slots.
     let mut groups = std::collections::BTreeMap::new();
     for r in replicas::pending().await? {
-        let node = if r.staging {
-            &r.plan.source
-        } else {
-            &r.plan.destination
-        };
         groups
-            .entry((node.clone(), r.plan.generation))
+            .entry((r.node().1.to_owned(), r.plan.generation))
             .or_insert_with(Vec::new)
             .push(r);
     }
     let mut pending = stream::iter(groups)
-        .map(|((node, generation), group)| async move {
+        .map(|((_, generation), group)| async move {
             let mut retry = false;
             for r in group {
+                let node = r.node().0.to_owned();
                 // Returning early would drop other groups' stage claims during agent deletion.
                 match cleanup_one(state, &node, r).await {
                     Ok(pending) => retry |= pending,
@@ -590,7 +603,7 @@ pub(crate) async fn cleanup(state: &AppState) -> db::Result<bool> {
 }
 
 async fn cleanup_one(state: &AppState, node: &str, r: replicas::Resource) -> db::Result<bool> {
-    let p = r.plan;
+    let p = &r.plan;
     if r.stage.is_none()
         && !r.staging
         && super::kinds::instances::seed_held(state, p.instance_id as i64)
@@ -603,11 +616,11 @@ async fn cleanup_one(state: &AppState, node: &str, r: replicas::Resource) -> db:
     let _claim;
     let step = if let Some(stage) = r.stage {
         _claim = if stage == Stage::Source {
-            source_claim(state, &p).await?
+            source_claim(state, p).await?
         } else {
-            pair_claim(state, &p).await?
+            pair_claim(state, p).await?
         };
-        if !replicas::stage_retired(&p, stage).await? {
+        if !replicas::stage_retired(&r.recorded, stage).await? {
             return Ok(false);
         }
         match stage {
@@ -619,10 +632,14 @@ async fn cleanup_one(state: &AppState, node: &str, r: replicas::Resource) -> db:
     } else {
         Step::Cleanup {
             staging: r.staging,
-            expected: r.identity,
+            expected: r.identity.clone(),
         }
     };
-    match send::<Value>(state, &p, step).await {
+    // The order goes to a name. Another node can have it by now, and that one never had what this removes.
+    if !r.deliverable().await? {
+        return Ok(true);
+    }
+    match send_recorded::<Value>(state, node, &r.recorded, step).await {
         Ok(receipt)
             if receipt["generation"] == p.generation.to_string()
                 && match r.stage {
@@ -636,7 +653,7 @@ async fn cleanup_one(state: &AppState, node: &str, r: replicas::Resource) -> db:
                 } =>
         {
             if let Some(stage) = r.stage {
-                replicas::stage_cleaned(&p, stage).await?;
+                replicas::stage_cleaned(&r.recorded, stage).await?;
             } else {
                 replicas::cleaned(p.generation, r.staging).await?;
             }

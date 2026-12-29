@@ -28,6 +28,7 @@ use orbit_proto::{
 use sha2::{Digest as _, Sha256};
 
 use crate::asks::{self, Failure};
+use crate::bus::Callee;
 use crate::node_requests::NodeRequests;
 use crate::{AppState, api, db, extensions};
 
@@ -247,7 +248,7 @@ async fn inventory(node: &str) -> db::Result<conn::Inventory> {
 
     let rows = db::sql("SELECT i.id FROM instances i
                         JOIN conn_environments e ON e.instance_id = i.id AND e.node = i.node
-                        WHERE i.node = ?1 AND i.status = 'active' AND i.power = 'awake' ORDER BY i.id")?
+                        WHERE i.node = (SELECT id FROM nodes WHERE name = ?1) AND i.status = 'active' AND i.power = 'awake' ORDER BY i.id")?
         .bind(node)
         .select()
         .await?;
@@ -270,7 +271,7 @@ pub(crate) async fn annotation_deliver(
     let Some(node) = db::conn::serving_node(&call.environment_id).await? else {
         return Ok(Err("conn.node_unavailable".into()));
     };
-    let Some(seal) = db::node_seal_key(&node).await?.flatten() else {
+    let Some(callee) = Callee::find(state, &node).await? else {
         return Ok(Err("conn.node_unavailable".into()));
     };
     call.instance_id = db::conn::by_environment(&call.environment_id)
@@ -278,16 +279,8 @@ pub(crate) async fn annotation_deliver(
         .map(|env| u64::try_from(env.instance_id))
         .transpose()
         .map_err(|_| laravel::Error::msg("invalid Instance ID"))?;
-    Ok(state
-        .bus
-        .call_retrying(
-            &node,
-            &seal,
-            call,
-            PROMPT_TIMEOUT,
-            crate::operations::call_retry_window(state, &node),
-        )
-        .await)
+    let retry = crate::operations::call_retry_window(state, &node).await?;
+    Ok(callee.call(state, call, PROMPT_TIMEOUT, retry).await)
 }
 
 fn review_support(answer: Result<rpc::Answer<bool>, rpc::CallError>) -> HostResult<()> {
@@ -311,28 +304,20 @@ fn review_support(answer: Result<rpc::Answer<bool>, rpc::CallError>) -> HostResu
 }
 
 pub async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<AcceptedTaskTurn> {
-    let target = target(call.instance_id).await?;
+    let target = target(state, call.instance_id).await?;
+    let callee = &target.callee;
     if starts_agent(&call.target) {
-        require_approved_clis(state, &target.node).await?;
+        require_approved_clis(state, &callee.node).await?;
     }
-    let retry = crate::operations::call_retry_window(state, &target.node);
+    let retry = crate::operations::call_retry_window(state, &callee.node)
+        .await
+        .map_err(api::ApiError::from)?;
     if matches!(call.target, rpc::TaskTurnTarget::Review { .. }) {
-        review_support(
-            state
-                .bus
-                .call_answer_retrying(
-                    &target.node,
-                    &target.seal,
-                    &rpc::TaskReviewReady {},
-                    PROMPT_TIMEOUT,
-                    retry,
-                )
-                .await,
-        )?;
+        let ready = rpc::TaskReviewReady {};
+        review_support(callee.answer(state, &ready, PROMPT_TIMEOUT, retry).await)?;
     }
-    let reply = state
-        .bus
-        .call_retrying(&target.node, &target.seal, call, PROMPT_TIMEOUT, retry)
+    let reply = callee
+        .call(state, call, PROMPT_TIMEOUT, retry)
         .await
         .map_err(|message| {
             task_refusal(&message)
@@ -420,19 +405,16 @@ pub async fn metrics(
     environment_id: &str,
     call: &TaskMetrics,
 ) -> HostResult<TaskMetricsReply> {
-    let target = target(call.instance_id).await?;
+    let target = target(state, call.instance_id).await?;
     if target.environment_id != environment_id {
         return Err(unavailable());
     }
-    state
-        .bus
-        .call_retrying(
-            &target.node,
-            &target.seal,
-            call,
-            METRICS_TIMEOUT,
-            crate::operations::call_retry_window(state, &target.node),
-        )
+    let retry = crate::operations::call_retry_window(state, &target.callee.node)
+        .await
+        .map_err(api::ApiError::from)?;
+    target
+        .callee
+        .call(state, call, METRICS_TIMEOUT, retry)
         .await
         .map_err(|message| Refusal::new(502, "conn.metrics_failed", message))
 }
@@ -445,13 +427,13 @@ pub async fn history(
     environment_id: &str,
     call: &TaskHistory,
 ) -> HostResult<TaskHistoryReply> {
-    let target = target(call.instance_id).await?;
+    let target = target(state, call.instance_id).await?;
     if target.environment_id != environment_id {
         return Err(unavailable());
     }
-    state
-        .bus
-        .call(&target.node, &target.seal, call, HISTORY_TIMEOUT)
+    target
+        .callee
+        .call(state, call, HISTORY_TIMEOUT, Duration::ZERO)
         .await
         .map_err(|message| Refusal::new(502, "conn.history_failed", message))
 }
@@ -459,10 +441,10 @@ pub async fn history(
 /// Reads one receipt on the node of an active restricted Instance. A node that does not answer is a refusal, never a
 /// missing receipt.
 pub async fn receipt(state: &AppState, call: &TaskReceipt) -> HostResult<conn::ReceiptFile> {
-    let target = target(call.instance_id).await?;
-    state
-        .bus
-        .call(&target.node, &target.seal, call, RECEIPT_TIMEOUT)
+    let target = target(state, call.instance_id).await?;
+    target
+        .callee
+        .call(state, call, RECEIPT_TIMEOUT, Duration::ZERO)
         .await
         .map_err(|message| Refusal::new(502, "conn.receipt_failed", message))
 }
@@ -487,30 +469,32 @@ pub async fn work(state: &AppState, call: &TaskWork) -> HostResult<conn::Work> {
     {
         return Err(unavailable());
     }
-    let seal = db::node_seal_key(&instance.node)
-        .await
-        .map_err(api::ApiError::from)?
-        .flatten()
-        .ok_or_else(|| Refusal::new(503, "conn.node_unavailable", "The node has no seal key."))?;
-    state
-        .bus
-        .call(&instance.node, &seal, call, WORK_TIMEOUT)
+    callee(state, &instance.node)
+        .await?
+        .call(state, call, WORK_TIMEOUT, Duration::ZERO)
         .await
         .map_err(|message| Refusal::new(502, "conn.work_failed", message))
 }
 
+/// `node` for a call, or the refusal that nothing reaches it.
+async fn callee(state: &AppState, node: &str) -> HostResult<Callee> {
+    Callee::find(state, node)
+        .await
+        .map_err(api::ApiError::from)?
+        .ok_or_else(|| Refusal::new(503, "conn.node_unavailable", "The node has no seal key."))
+}
+
 struct Target {
-    node: String,
-    seal: String,
+    callee: Callee,
     environment_node: String,
     environment_id: String,
 }
 
 /// Check the same local records as a turn, without contacting the agent.
 pub(crate) async fn task_environment(state: &AppState, id: i64) -> HostResult<Option<String>> {
-    let target = target(u64::try_from(id).map_err(|_| unavailable())?).await?;
-    Ok((state.presence.is_online(&target.node)
-        && target.environment_node == target.node
+    let target = target(state, u64::try_from(id).map_err(|_| unavailable())?).await?;
+    Ok((state.presence.is_online(&target.callee.node)
+        && target.environment_node == target.callee.node
         && !target.environment_id.trim().is_empty())
     .then_some(target.environment_id))
 }
@@ -523,15 +507,15 @@ pub(crate) async fn task_environments(
     consumer: &str,
 ) -> db::Result<std::collections::HashMap<i64, String>> {
     let rows = db::sql(
-        "SELECT i.id, i.node, c.environment_id
+        "SELECT i.id, (SELECT name FROM nodes WHERE id = i.node), c.environment_id
          FROM instances i
          JOIN instance_restricted_guests g ON g.instance_id = i.id
          JOIN conn_environments c ON c.instance_id = i.id AND c.node = i.node
-         JOIN nodes n ON n.name = i.node AND n.seal_key IS NOT NULL
+         JOIN nodes n ON n.id = i.node AND n.seal_key IS NOT NULL
          WHERE i.id IN (SELECT value FROM json_each(?1)) AND i.kind <> ?3 AND i.status = ?4 AND i.power = ?5
            AND trim(coalesce(c.environment_id, '')) <> ''
-           AND (i.node = ?2 OR EXISTS (
-               SELECT 1 FROM node_access a WHERE a.consumer = ?2 AND a.serving = i.node))",
+           AND (i.node = (SELECT id FROM nodes WHERE name = ?2) OR EXISTS (
+               SELECT 1 FROM node_access a WHERE a.consumer = (SELECT id FROM nodes WHERE name = ?2) AND a.serving = i.node))",
     )?
     .bind(db::json_list(ids)?)
     .bind(consumer)
@@ -549,7 +533,7 @@ pub(crate) async fn task_environments(
     Ok(environments)
 }
 
-async fn target(instance_id: u64) -> HostResult<Target> {
+async fn target(state: &AppState, instance_id: u64) -> HostResult<Target> {
     let id = i64::try_from(instance_id).map_err(|_| unavailable())?;
     let instance = db::instances::get(id)
         .await
@@ -571,14 +555,8 @@ async fn target(instance_id: u64) -> HostResult<Target> {
         .map_err(api::ApiError::from)?
         .ok_or_else(unavailable)?;
     let environment_id = environment.environment_id.ok_or_else(unavailable)?;
-    let seal = db::node_seal_key(&instance.node)
-        .await
-        .map_err(api::ApiError::from)?
-        .flatten()
-        .ok_or_else(|| Refusal::new(503, "conn.node_unavailable", "The node has no seal key."))?;
     Ok(Target {
-        node: instance.node,
-        seal,
+        callee: callee(state, &instance.node).await?,
         environment_node: environment.node,
         environment_id,
     })
@@ -658,14 +636,54 @@ pub async fn serve_observations(
     state: AppState,
     observations: ObservationMessages,
 ) -> anyhow::Result<()> {
-    relay_observations(observations, |node, observation| {
+    relay_observations(observations, |token, observation| {
         let chats = std::sync::Arc::clone(&state.chats);
         async move {
+            let node = crate::db::node_wire::named(&token).await;
+            let Some(node) = node.map_err(|error| anyhow::anyhow!("{error}"))? else {
+                tracing::warn!(node = %token, "a Conn observation of nobody the Hub knows by this token dropped");
+                return Ok(true);
+            };
+            let node = node.name;
             let deliver = deliver(&node, &observation);
             chats.once(&node, &observation, deliver).await
         }
     })
     .await
+}
+
+/// Whether the relay is done with everything the agent that is `token` on NATS observed. What waits here is only worth
+/// something as long as the token is the node's.
+///
+/// # Errors
+/// NATS did not say.
+pub(crate) async fn drained(state: &AppState, token: &str) -> anyhow::Result<bool> {
+    use async_nats::jetstream::{context::GetStreamErrorKind, stream::LastRawMessageErrorKind};
+
+    let stream = async_nats::jetstream::new(state.nats.clone())
+        .get_stream(stream::conn_observations(&state.subject_prefix))
+        .await;
+    let stream = match stream {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(error.kind(), GetStreamErrorKind::JetStream(e)
+                if e.error_code() == async_nats::jetstream::ErrorCode::STREAM_NOT_FOUND) =>
+        {
+            return Ok(true);
+        }
+        Err(error) => anyhow::bail!("Conn observations stream: {error}"),
+    };
+    let subject = conn::observation_subject(&state.subject_prefix, token);
+    let last = match stream.get_last_raw_message_by_subject(&subject).await {
+        Ok(last) => last.sequence,
+        Err(error) if error.kind() == LastRawMessageErrorKind::NoMessageFound => return Ok(true),
+        Err(error) => anyhow::bail!("the last Conn observation of {token}: {error}"),
+    };
+    let relay = stream
+        .consumer_info(stream::HUB_CONN)
+        .await
+        .map_err(|error| anyhow::anyhow!("Conn observations consumer: {error}"))?;
+    Ok(relay.ack_floor.stream_sequence >= last)
 }
 
 async fn relay_observations<D, F>(messages: ObservationMessages, deliver: D) -> anyhow::Result<()>
@@ -718,7 +736,7 @@ struct Held {
     until: tokio::time::Instant,
 }
 
-/// Whose observations a [`Lane`] holds: the node that published them, from the subject NATS lets only that node publish
+/// Whose observations a [`Lane`] holds: the node that published them, by its token in the subject NATS lets only that node publish
 /// on, and the Instance they name. A node may name any Instance, so another node's observations never hold up, or stand
 /// in for, those of the node the Instance is on.
 type LaneKey = (String, u64);
@@ -1575,6 +1593,7 @@ mod tests {
     #[laravel::test(app = crate::testing::testing)]
     async fn a_lost_acknowledgement_does_not_repeat_an_observation() {
         let [id, _] = instances().await;
+        crate::testing::ensure_node("node-1").await;
         let payload = serde_json::to_vec(&observation(id, "a")).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let mut acks = Vec::new();

@@ -7,8 +7,12 @@ use laravel::db::Transaction;
 
 use super::{Result, hub_rename};
 
-/// The last migration that renamed what the Hub reads. A Hub binary that does not hold it cannot read this Hub's database.
-pub const MIGRATION: &str = "2026_12_27_130000_scaleset_macos_agent_slot";
+/// The last migration that changed how what the Hub reads is recorded, or who its nodes are to it. A Hub binary that does not
+/// hold it cannot read this Hub's database, or refuses the nodes that moved to their identities.
+pub const MIGRATION: &str = super::node_wire::MIGRATION;
+
+/// The last migration that renamed what the Hub reads (`app::agent_slot_migration`).
+pub const AGENT_SLOT: &str = "2026_12_27_130000_scaleset_macos_agent_slot";
 
 /// The tables, index, columns and trigger under their present names.
 const SCHEMA: [&str; 11] = [
@@ -22,7 +26,7 @@ const SCHEMA: [&str; 11] = [
     "ALTER TABLE ci_scaleset_proofs RENAME COLUMN technician_cleanup_verified TO agent_cleanup_verified",
     "ALTER TABLE ci_scaleset_macos_assignments RENAME COLUMN technician_cleanup_verified TO agent_cleanup_verified",
     "DROP TRIGGER operations_insert_hub_rename",
-    hub_rename::OPERATIONS_TRIGGER,
+    hub_rename::FORMER_OPERATIONS_TRIGGER,
 ];
 
 /// The stored values under their present names.

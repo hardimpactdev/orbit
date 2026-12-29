@@ -39,7 +39,13 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
             tracing::warn!(subject = %msg.subject, "bad progress report");
             continue;
         };
-        if let Err(err) = record(node, &p).await {
+        let recorded = async {
+            match db::node_wire::named(node).await? {
+                Some(node) => record(&node.name, &p).await.map(drop),
+                None => Ok(()),
+            }
+        };
+        if let Err(err) = recorded.await {
             tracing::error!(%err, order = %p.order, "store progress");
         }
     }
@@ -105,7 +111,7 @@ pub async fn record(node: &str, p: &Progress) -> Result<bool> {
         let held = sql(
             "SELECT p.state, p.seconds, p.orders FROM operations o
              LEFT JOIN operation_progress p ON p.operation_id = o.id AND p.phase = ?3
-             WHERE o.id = ?1 AND o.node = ?2 AND o.status = 'running'",
+             WHERE o.id = ?1 AND o.node IN ((SELECT id FROM nodes WHERE name = ?2), ?2) AND o.status = 'running'",
         )?
         .bind(id.to_string())
         .bind(node)
@@ -329,12 +335,31 @@ mod tests {
     #[laravel::test(app = crate::testing::testing)]
     async fn the_orders_of_a_phase_join_the_phases_there_are(_app: laravel::Application) {
         const MIGRATION: &str = "2026_12_28_980000_node_reports";
-        // It comes after every migration a running Hub may have.
-        let later = sql("SELECT count(*) FROM migrations WHERE migration > ?1")
-            .unwrap()
-            .bind(MIGRATION)
-            .scalar::<i64>();
-        assert_eq!(later.await.unwrap(), Some(0));
+        // It comes after every migration a running Hub may have had before it. Only newer ones follow.
+        let later: Vec<String> =
+            sql("SELECT migration FROM migrations WHERE migration > ?1 ORDER BY migration")
+                .unwrap()
+                .bind(MIGRATION)
+                .select()
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.try_get(0).unwrap())
+                .collect();
+        assert_eq!(
+            later,
+            [
+                "2026_12_28_990000_conn_pending_instance_revocations",
+                "2026_12_28_990000_firewall_peer_addresses",
+                db::node_ids::upgrade::MIGRATION,
+                "2026_12_28_990000_order_transports",
+                db::node_wire::MIGRATION,
+                "2026_12_29_100000_firewall_exposures",
+                "2026_12_29_110000_wireguard_address_waits",
+                "2026_12_29_120000_firewall_held_paths",
+                db::replicas::LABELS_MIGRATION,
+            ]
+        );
 
         db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
         let op = operations::record("n1", "instance.create", json!({}))

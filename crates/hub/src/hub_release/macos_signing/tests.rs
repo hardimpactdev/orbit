@@ -173,17 +173,20 @@ fn proof_signing_app() -> Application {
 async fn seed_mini(app_state: &AppState, agent: &Agent) {
     let seal = agent.seal_key(SIGNING_HOST);
     db::sql(
-        "INSERT INTO nodes (name, host, wireguard_ip, platform, agent, seal_key, created_at)
-         VALUES (?1, ?2, ?2, 'macos', 1, ?3, ?4)",
+        "INSERT INTO nodes (id, name, host, wireguard_ip, platform, agent, seal_key, created_at)
+         VALUES (?5, ?1, ?2, ?2, 'macos', 1, ?3, ?4)",
     )
     .expect("insert mini")
     .bind(SIGNING_HOST)
     .bind("10.44.0.20")
     .bind(seal)
     .bind(db::ts(Utc::now()))
+    .bind(orbit_hub_core::node_id::NodeId::new().to_string())
     .statement()
     .await
     .expect("insert mini");
+    // The fake agent names its buckets by the node's name, as an agent from before the identities does.
+    db::node_wire::test_legacy(SIGNING_HOST, None).await;
     crate::presence::test_heartbeat(SIGNING_HOST, Utc::now())
         .await
         .expect("heartbeat mini");
@@ -203,14 +206,15 @@ async fn seed_mini(app_state: &AppState, agent: &Agent) {
 async fn seed_nick(grant_hub: bool, grant_mini: bool) {
     let now = Utc::now();
     db::sql(
-        "INSERT INTO nodes (name, host, wireguard_ip, platform, agent, wireguard_public_key, created_at)
-         VALUES (?1, ?2, ?2, 'macos', 1, ?3, ?4)",
+        "INSERT INTO nodes (id, name, host, wireguard_ip, platform, agent, wireguard_public_key, created_at)
+         VALUES (?5, ?1, ?2, ?2, 'macos', 1, ?3, ?4)",
     )
     .expect("insert operator")
     .bind(OPERATOR_NODE)
     .bind(NICK_IP.to_string())
     .bind(NICK_WG_KEY)
     .bind(db::ts(now))
+    .bind(orbit_hub_core::node_id::NodeId::new().to_string())
     .statement()
     .await
     .expect("insert operator");
@@ -821,13 +825,14 @@ async fn proof_route_enforces_exact_nick_identity_grants_wg_key_and_no_control_p
     // Ordinary macOS peer with WG key and grants to BOTH Hub and mini is refused.
     let other_mac_ip = Ipv4Addr::new(10, 44, 0, 55);
     db::sql(
-        "INSERT INTO nodes (name, host, wireguard_ip, platform, agent, wireguard_public_key, created_at)
-         VALUES ('other-mac', ?1, ?1, 'macos', 1, ?2, ?3)",
+        "INSERT INTO nodes (id, name, host, wireguard_ip, platform, agent, wireguard_public_key, created_at)
+         VALUES (?4, 'other-mac', ?1, ?1, 'macos', 1, ?2, ?3)",
     )
     .expect("insert other-mac")
     .bind(other_mac_ip.to_string())
     .bind("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=")
     .bind(db::ts(Utc::now()))
+    .bind(orbit_hub_core::node_id::NodeId::new().to_string())
     .statement()
     .await
     .expect("insert other-mac");

@@ -5,6 +5,10 @@
 //! in place: it commits the new broker as the stored [`db::broker`] row and restarts the Hub through its unit, and
 //! the restarted Hub dials the new broker and resumes this Operation from its recorded steps.
 //!
+//! Before that, the destination's broker ports open to the fleet, and those of the source stay open until the relocation ends.
+//! The source's handoff port opens to the destination before either side is staged, until every agent confirmed
+//! ([`orbit_hub_core::firewall::paths`]).
+//!
 //! While the old broker still serves, nothing is irreversible ([`Playbook::install`], [`Playbook::transfer`]):
 //!
 //! 1. `broker.passive_install` on the destination: the pinned broker, its unit and its config, stopped.
@@ -54,12 +58,13 @@ use crate::{
     db::{self, broker as bdb},
     operations::{JobError, JobResult, db_err, load_step, record_step, send_step},
 };
+use orbit_hub_core::firewall::paths;
 
 /// The `nats` relocation playbook.
 pub(crate) struct Nats;
 
-/// The source's HTTPS listener for the staged pull, on its WireGuard address. The WireGuard interface accepts every
-/// peer, and the listener answers only the destination.
+/// The source's HTTPS listener for the staged pull, on its WireGuard address. The listener answers only the
+/// destination, and a source with strict access opens the port to it alone while the store moves.
 pub const HANDOFF_PORT: u16 = 4290;
 
 /// How long the fleet's staged switch, and the staged transfer, stay authorized: the store must move and the restarted
@@ -308,6 +313,9 @@ async fn transfer(m: &Movement) -> JobResult {
         .url
         .clone()
         .ok_or("the relocation names no broker URL")?;
+    if load_step(SOURCE_STAGED).await?.is_none() {
+        paths::open_handoff(&m.state, &m.from, &m.to, HANDOFF_PORT).await?;
+    }
     let deadline = deadline().await?;
     let stage = |side| BrokerHandoffStage {
         operation_id: m.id,
@@ -494,6 +502,8 @@ async fn retire(m: &Movement) -> JobResult {
         Ok(json!({"agents": plan.agents}))
     })
     .await?;
+    // The destination pulled the store, and every agent answered over its broker.
+    paths::close(paths::HANDOFF).await?;
     once(FIREWALL, hub_firewall(m)).await?;
     once(RETIRED, async {
         let retired = if m.local_source {

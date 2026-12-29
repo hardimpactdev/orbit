@@ -90,10 +90,11 @@ impl From<&Cluster> for Fields {
 
 async fn read(id: Option<i64>) -> Result<Vec<Cluster>> {
     sql(
-        "SELECT c.id, c.name, c.tld, c.state, c.router, c.router_status,
-                c.retiring_router, c.created_at, c.updated_at,
-                (SELECT json_group_array(node) FROM
-                    (SELECT node FROM cluster_nodes WHERE cluster_id = c.id ORDER BY node)),
+        "SELECT c.id, c.name, c.tld, c.state, (SELECT name FROM nodes WHERE id = c.router), c.router_status,
+                (SELECT name FROM nodes WHERE id = c.retiring_router), c.created_at, c.updated_at,
+                (SELECT json_group_array(name) FROM
+                    (SELECT n.name FROM cluster_nodes m JOIN nodes n ON n.id = m.node WHERE m.cluster_id = c.id
+                     ORDER BY n.name)),
                 c.routing_mode
          FROM clusters c WHERE ?1 IS NULL OR c.id = ?1 ORDER BY c.name, c.id",
     )?
@@ -195,7 +196,7 @@ pub async fn set_state(id: i64, state: State, now: DateTime<Utc>) -> Result<()> 
     Ok(())
 }
 
-pub async fn touch(id: i64, now: DateTime<Utc>) -> Result<()> {
+async fn touch(id: i64, now: DateTime<Utc>) -> Result<()> {
     sql("UPDATE clusters SET updated_at = ?2 WHERE id = ?1")?
         .bind(id)
         .bind(ts(now))
@@ -212,7 +213,7 @@ pub struct Membership {
 
 pub async fn membership(node: &str) -> Result<Option<Membership>> {
     sql("SELECT m.cluster_id, n.lan_ip FROM nodes n
-         LEFT JOIN cluster_nodes m ON m.node = n.name WHERE n.name = ?1")?
+         LEFT JOIN cluster_nodes m ON m.node = n.id WHERE n.name = ?1")?
     .bind(node)
     .select_one()
     .await?
@@ -227,7 +228,7 @@ pub async fn membership(node: &str) -> Result<Option<Membership>> {
 
 pub async fn lan_ip_holder(id: i64, node: &str, ip: &str) -> Result<Option<String>> {
     sql(
-        "SELECT n.name FROM cluster_nodes m JOIN nodes n ON n.name = m.node
+        "SELECT n.name FROM cluster_nodes m JOIN nodes n ON n.id = m.node
          WHERE m.cluster_id = ?1 AND n.name <> ?2 AND n.lan_ip = ?3 ORDER BY n.name LIMIT 1",
     )?
     .bind(id)
@@ -240,7 +241,7 @@ pub async fn lan_ip_holder(id: i64, node: &str, ip: &str) -> Result<Option<Strin
 /// Includes pending Routes so a publication in progress is subject to the same guard.
 pub async fn has_private_routes(id: i64, candidate: Option<&str>) -> Result<bool> {
     let found = sql("SELECT 1 FROM routes r WHERE r.publication = 'private'
-         AND r.status IN ('pending', 'active') AND (r.node = ?2 OR EXISTS
+         AND r.status IN ('pending', 'active') AND (r.node = (SELECT id FROM nodes WHERE name = ?2) OR EXISTS
            (SELECT 1 FROM cluster_nodes m WHERE m.cluster_id = ?1 AND m.node = r.node))
          LIMIT 1")?
     .bind(id)
@@ -252,8 +253,8 @@ pub async fn has_private_routes(id: i64, candidate: Option<&str>) -> Result<bool
 
 /// Cluster records whose membership or Router names refer to this node.
 pub async fn referencing_node(node: &str) -> Result<Vec<i64>> {
-    sql("SELECT cluster_id FROM cluster_nodes WHERE node = ?1
-         UNION SELECT id FROM clusters WHERE router = ?1 OR retiring_router = ?1 ORDER BY 1")?
+    sql("SELECT cluster_id FROM cluster_nodes WHERE node = (SELECT id FROM nodes WHERE name = ?1)
+         UNION SELECT id FROM clusters WHERE router = (SELECT id FROM nodes WHERE name = ?1) OR retiring_router = (SELECT id FROM nodes WHERE name = ?1) ORDER BY 1")?
     .bind(node)
     .select()
     .await?
@@ -263,7 +264,7 @@ pub async fn referencing_node(node: &str) -> Result<Vec<i64>> {
 }
 
 pub async fn add_member(id: i64, node: &str, now: DateTime<Utc>) -> Result<()> {
-    sql("INSERT INTO cluster_nodes (node, cluster_id, created_at) VALUES (?1, ?2, ?3)")?
+    sql("INSERT INTO cluster_nodes (node, cluster_id, created_at) VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3)")?
         .bind(node)
         .bind(id)
         .bind(ts(now))
@@ -275,7 +276,7 @@ pub async fn add_member(id: i64, node: &str, now: DateTime<Utc>) -> Result<()> {
 
 pub async fn remove_member(id: i64, node: &str, now: DateTime<Utc>) -> Result<()> {
     lan_changed(Lan::Cluster(id)).await?;
-    sql("DELETE FROM cluster_nodes WHERE cluster_id = ?1 AND node = ?2")?
+    sql("DELETE FROM cluster_nodes WHERE cluster_id = ?1 AND node = (SELECT id FROM nodes WHERE name = ?2)")?
         .bind(id)
         .bind(node)
         .statement()
@@ -299,7 +300,7 @@ pub async fn set_router(
     now: DateTime<Utc>,
 ) -> Result<()> {
     sql(
-        "UPDATE clusters SET router = ?2, router_status = ?3, retiring_router = ?4,
+        "UPDATE clusters SET router = COALESCE((SELECT id FROM nodes WHERE name = ?2), ?2), router_status = ?3, retiring_router = COALESCE((SELECT id FROM nodes WHERE name = ?4), ?4),
             state = ?5, updated_at = ?6 WHERE id = ?1",
     )?
     .bind(id)
@@ -323,7 +324,7 @@ pub async fn set_routing(
     now: DateTime<Utc>,
 ) -> Result<()> {
     sql(
-        "UPDATE clusters SET routing_mode = ?2, router = ?3, router_status = ?4, retiring_router = ?5,
+        "UPDATE clusters SET routing_mode = ?2, router = COALESCE((SELECT id FROM nodes WHERE name = ?3), ?3), router_status = ?4, retiring_router = COALESCE((SELECT id FROM nodes WHERE name = ?5), ?5),
             updated_at = ?6 WHERE id = ?1",
     )?
     .bind(id)
@@ -339,7 +340,7 @@ pub async fn set_routing(
 
 pub async fn private_routes(id: i64) -> Result<Vec<(String, String)>> {
     sql(
-        "SELECT r.domain, r.node FROM routes r JOIN cluster_nodes m ON m.node = r.node
+        "SELECT r.domain, (SELECT name FROM nodes WHERE id = r.node) FROM routes r JOIN cluster_nodes m ON m.node = r.node
          WHERE m.cluster_id = ?1 AND r.status = 'active' AND r.publication = 'private'
          ORDER BY r.domain",
     )?
@@ -354,7 +355,7 @@ pub async fn private_routes(id: i64) -> Result<Vec<(String, String)>> {
 /// Records that `node` holds, or is about to get, a configuration of Cluster `id` it is no member of.
 pub async fn record_departure(id: i64, node: &str, now: DateTime<Utc>) -> Result<()> {
     sql(
-        "INSERT INTO cluster_departures (node, cluster_id, created_at) VALUES (?1, ?2, ?3)
+        "INSERT INTO cluster_departures (node, cluster_id, created_at) VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3)
          ON CONFLICT (node, cluster_id) DO NOTHING",
     )?
     .bind(node)
@@ -367,7 +368,7 @@ pub async fn record_departure(id: i64, node: &str, now: DateTime<Utc>) -> Result
 
 pub async fn finish_departure(id: i64, node: &str) -> Result<()> {
     lan_changed(Lan::Node(node)).await?;
-    sql("DELETE FROM cluster_departures WHERE node = ?1 AND cluster_id = ?2")?
+    sql("DELETE FROM cluster_departures WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND cluster_id = ?2")?
         .bind(node)
         .bind(id)
         .statement()
@@ -377,7 +378,7 @@ pub async fn finish_departure(id: i64, node: &str) -> Result<()> {
 
 /// The Clusters whose configuration `node` has yet to drop.
 pub async fn departures(node: &str) -> Result<Vec<i64>> {
-    sql("SELECT cluster_id FROM cluster_departures WHERE node = ?1 ORDER BY cluster_id")?
+    sql("SELECT cluster_id FROM cluster_departures WHERE node = (SELECT id FROM nodes WHERE name = ?1) ORDER BY cluster_id")?
         .bind(node)
         .select()
         .await?
@@ -388,7 +389,7 @@ pub async fn departures(node: &str) -> Result<Vec<i64>> {
 
 /// The nodes that have yet to drop a former Cluster's configuration, each with that Cluster.
 pub async fn departing_nodes() -> Result<Vec<(String, i64)>> {
-    sql("SELECT node, cluster_id FROM cluster_departures ORDER BY node, cluster_id")?
+    sql("SELECT (SELECT name FROM nodes WHERE id = node), cluster_id FROM cluster_departures ORDER BY (SELECT name FROM nodes WHERE id = node), cluster_id")?
         .select()
         .await?
         .iter()
@@ -422,7 +423,7 @@ pub async fn fleet_mailpit() -> Result<Option<String>> {
 pub async fn routing_busy(id: i64, candidate: Option<&str>) -> Result<bool> {
     Ok(sql("WITH members(node) AS (
            SELECT node FROM cluster_nodes WHERE cluster_id = ?1
-           UNION ALL SELECT ?2 WHERE ?2 IS NOT NULL
+           UNION ALL SELECT id FROM nodes WHERE name = ?2
          )
          SELECT 1 FROM members m WHERE (
            EXISTS (SELECT 1 FROM routes r WHERE r.node = m.node AND r.status IN ('pending', 'activating')
@@ -438,8 +439,8 @@ pub async fn routing_busy(id: i64, candidate: Option<&str>) -> Result<bool> {
 }
 
 pub async fn node_private_routes(node: &str) -> Result<Vec<(String, String)>> {
-    sql("SELECT domain, node FROM routes
-         WHERE node = ?1 AND status = 'active' AND publication = 'private'
+    sql("SELECT domain, (SELECT name FROM nodes WHERE id = node) FROM routes
+         WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND status = 'active' AND publication = 'private'
          ORDER BY domain")?
     .bind(node)
     .select()
@@ -453,7 +454,7 @@ pub async fn node_private_routes(node: &str) -> Result<Vec<(String, String)>> {
 pub async fn membership_busy(node: &str) -> Result<bool> {
     Ok(sql("SELECT 1 FROM operations WHERE status = 'running'
          AND kind IN ('cluster.node_add', 'cluster.node_remove')
-         AND json_extract(params, '$.node') = ?1 LIMIT 1")?
+         AND json_extract(params, '$.node') = (SELECT id FROM nodes WHERE name = ?1) LIMIT 1")?
     .bind(node)
     .scalar::<i64>()
     .await?
@@ -471,7 +472,7 @@ pub async fn router_busy(id: i64) -> Result<bool> {
 /// Whether `node` owns a private Route that is being published or is published.
 pub async fn owns_private_routes(node: &str) -> Result<bool> {
     Ok(sql(
-        "SELECT 1 FROM routes WHERE node = ?1 AND publication = 'private'
+        "SELECT 1 FROM routes WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND publication = 'private'
          AND status IN ('pending', 'activating', 'active') LIMIT 1",
     )?
     .bind(node)
@@ -493,7 +494,7 @@ pub struct LanRefresh {
 }
 
 pub async fn lan_refresh(node: &str) -> Result<Option<LanRefresh>> {
-    sql("SELECT cluster_id, obsolete, applied_upstream FROM cluster_lan_refreshes WHERE node = ?1")?
+    sql("SELECT cluster_id, obsolete, applied_upstream FROM cluster_lan_refreshes WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
         .bind(node)
         .select_one()
         .await?
@@ -538,7 +539,7 @@ pub async fn record_lan_refresh(
     };
     sql(
         "INSERT INTO cluster_lan_refreshes (node, cluster_id, obsolete, applied_upstream, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5)
          ON CONFLICT (node) DO UPDATE SET cluster_id = excluded.cluster_id, obsolete = excluded.obsolete,
              applied_upstream = excluded.applied_upstream,
              created_at = excluded.created_at",
@@ -555,7 +556,7 @@ pub async fn record_lan_refresh(
 
 /// Records that the Router now proxies an unfinished refresh's member at `upstream`, after it passed its probe.
 pub async fn applied_lan_refresh_upstream(node: &str, upstream: Option<&str>) -> Result<()> {
-    sql("UPDATE cluster_lan_refreshes SET applied_upstream = ?2 WHERE node = ?1")?
+    sql("UPDATE cluster_lan_refreshes SET applied_upstream = ?2 WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
         .bind(node)
         .bind(upstream)
         .statement()
@@ -566,9 +567,9 @@ pub async fn applied_lan_refresh_upstream(node: &str, upstream: Option<&str>) ->
 /// The upstreams the Router last applied for the Cluster's current members whose refresh is unfinished, by member.
 pub async fn applied_lan_upstreams(id: i64) -> Result<Vec<(String, String)>> {
     sql(
-        "SELECT r.node, r.applied_upstream FROM cluster_lan_refreshes r
+        "SELECT (SELECT name FROM nodes WHERE id = r.node), r.applied_upstream FROM cluster_lan_refreshes r
          JOIN cluster_nodes m ON m.node = r.node AND m.cluster_id = r.cluster_id
-         WHERE r.cluster_id = ?1 AND r.applied_upstream IS NOT NULL ORDER BY r.node",
+         WHERE r.cluster_id = ?1 AND r.applied_upstream IS NOT NULL ORDER BY (SELECT name FROM nodes WHERE id = r.node)",
     )?
     .bind(id)
     .select()
@@ -580,7 +581,7 @@ pub async fn applied_lan_upstreams(id: i64) -> Result<Vec<(String, String)>> {
 
 /// Ends a member's refresh once its Cluster converged on its LAN address.
 pub async fn finish_lan_refresh(node: &str) -> Result<()> {
-    sql("DELETE FROM cluster_lan_refreshes WHERE node = ?1")?
+    sql("DELETE FROM cluster_lan_refreshes WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
         .bind(node)
         .statement()
         .await?;
@@ -598,9 +599,11 @@ pub async fn finish_cluster_lan_refreshes(id: i64) -> Result<()> {
 
 /// The obsolete LAN addresses of the Cluster's current members, by member, that its Router still admits.
 pub async fn obsolete_lan_sources(id: i64) -> Result<Vec<(String, Vec<String>)>> {
-    sql("SELECT r.node, r.obsolete FROM cluster_lan_refreshes r
+    sql(
+        "SELECT (SELECT name FROM nodes WHERE id = r.node), r.obsolete FROM cluster_lan_refreshes r
          JOIN cluster_nodes m ON m.node = r.node AND m.cluster_id = r.cluster_id
-         WHERE r.cluster_id = ?1 ORDER BY r.node")?
+         WHERE r.cluster_id = ?1 ORDER BY (SELECT name FROM nodes WHERE id = r.node)",
+    )?
     .bind(id)
     .select()
     .await?
@@ -629,7 +632,7 @@ fn router_lan_change_row(r: &Row) -> Result<RouterLanChange> {
 
 /// The Cluster's unfinished Router LAN change.
 pub async fn router_lan_change(id: i64) -> Result<Option<RouterLanChange>> {
-    sql("SELECT cluster_id, node, obsolete FROM cluster_router_lan_changes WHERE cluster_id = ?1")?
+    sql("SELECT cluster_id, (SELECT name FROM nodes WHERE id = node), obsolete FROM cluster_router_lan_changes WHERE cluster_id = ?1")?
         .bind(id)
         .select_one()
         .await?
@@ -639,7 +642,7 @@ pub async fn router_lan_change(id: i64) -> Result<Option<RouterLanChange>> {
 
 /// The unfinished Router LAN change of the Router `node`.
 pub async fn router_lan_change_of(node: &str) -> Result<Option<RouterLanChange>> {
-    sql("SELECT cluster_id, node, obsolete FROM cluster_router_lan_changes WHERE node = ?1")?
+    sql("SELECT cluster_id, (SELECT name FROM nodes WHERE id = node), obsolete FROM cluster_router_lan_changes WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
         .bind(node)
         .select_one()
         .await?
@@ -649,7 +652,7 @@ pub async fn router_lan_change_of(node: &str) -> Result<Option<RouterLanChange>>
 
 /// Every unfinished Router LAN change, for recovery after a Hub restart.
 pub async fn router_lan_changes() -> Result<Vec<RouterLanChange>> {
-    sql("SELECT cluster_id, node, obsolete FROM cluster_router_lan_changes ORDER BY cluster_id")?
+    sql("SELECT cluster_id, (SELECT name FROM nodes WHERE id = node), obsolete FROM cluster_router_lan_changes ORDER BY cluster_id")?
         .select()
         .await?
         .iter()
@@ -681,7 +684,7 @@ pub async fn record_router_lan_change(
     obsolete.sort_unstable();
     sql(
         "INSERT INTO cluster_router_lan_changes (cluster_id, node, obsolete, created_at)
-         VALUES (?1, ?2, ?3, ?4)
+         VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4)
          ON CONFLICT (cluster_id) DO UPDATE SET node = excluded.node, obsolete = excluded.obsolete,
              created_at = excluded.created_at",
     )?
@@ -705,7 +708,7 @@ pub async fn finish_router_lan_change(id: i64) -> Result<()> {
 
 /// Ends any unfinished Router LAN change of `node`, outside an active Router Cluster.
 pub async fn finish_router_lan_change_of(node: &str) -> Result<()> {
-    sql("DELETE FROM cluster_router_lan_changes WHERE node = ?1")?
+    sql("DELETE FROM cluster_router_lan_changes WHERE node = (SELECT id FROM nodes WHERE name = ?1)")?
         .bind(node)
         .statement()
         .await?;
@@ -715,9 +718,9 @@ pub async fn finish_router_lan_change_of(node: &str) -> Result<()> {
 /// The members that own a private Route being published or published in the Cluster.
 pub async fn private_route_owners(id: i64) -> Result<Vec<String>> {
     sql(
-        "SELECT DISTINCT r.node FROM routes r JOIN cluster_nodes m ON m.node = r.node
+        "SELECT DISTINCT (SELECT name FROM nodes WHERE id = r.node) FROM routes r JOIN cluster_nodes m ON m.node = r.node
          WHERE m.cluster_id = ?1 AND r.publication = 'private'
-         AND r.status IN ('pending', 'activating', 'active') ORDER BY r.node",
+         AND r.status IN ('pending', 'activating', 'active') ORDER BY (SELECT name FROM nodes WHERE id = r.node)",
     )?
     .bind(id)
     .select()

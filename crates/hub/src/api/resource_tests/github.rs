@@ -854,12 +854,13 @@ async fn an_oauth_flow_finishes_with_the_callback_it_started_with(app: Applicati
     github_auth::set_app_oauth("Iv1.testclient", "secret-value-12345", now)
         .await
         .unwrap();
+    let serving = crate::db::node_ids::require(SERVING_NODE).await.unwrap();
     const STORED: &str = "https://hub.mesh/api/v1/github/oauth/callback";
     for flow in ["stored-flow", "flow-without-callback"] {
         github_auth::insert_oauth_state(
             &hash_state(flow),
             0,
-            SERVING_NODE,
+            serving,
             "stored-verifier",
             STORED,
             now + TimeDelta::minutes(10),
@@ -914,5 +915,77 @@ async fn an_oauth_flow_finishes_with_the_callback_it_started_with(app: Applicati
             request.url().ends_with("/login/oauth/access_token")
                 && String::from_utf8_lossy(request.body()).contains(callback)
         });
+    }
+}
+
+/// A pending flow is the node's that started it: it finishes after a rename, and not from a node that has the name and
+/// the profile now.
+#[laravel::test(app = crate::app::testing)]
+async fn an_oauth_flow_follows_its_node_and_not_its_name(app: Application) {
+    use crate::api::tests::SERVING_NODE;
+    use crate::db::github_auth;
+    use crate::github::user_auth::{OAUTH_CALLBACK_URL, hash_state};
+    use chrono::{TimeDelta, Utc};
+
+    let s = state(&app).await;
+    let now = Utc::now();
+    github_auth::set_app_oauth("Iv1.testclient", "secret-value-12345", now)
+        .await
+        .unwrap();
+    let ip = std::net::Ipv4Addr::new(10, 44, 0, 61);
+    let operator = async |ip: std::net::Ipv4Addr| {
+        crate::db::access::insert_operator_node("laptop", &ip.to_string(), "macos", now)
+            .await
+            .unwrap();
+        crate::db::access::add_grant("laptop", SERVING_NODE, now)
+            .await
+            .unwrap();
+        crate::db::node_ids::require("laptop").await.unwrap()
+    };
+    let laptop = operator(ip).await;
+    for (flow, profile) in [("renamed", 0), ("replaced", 0), ("other-profile", 7)] {
+        github_auth::insert_oauth_state(
+            &hash_state(flow),
+            profile,
+            laptop,
+            "stored-verifier",
+            OAUTH_CALLBACK_URL,
+            now + TimeDelta::minutes(10),
+            now,
+        )
+        .await
+        .unwrap();
+    }
+    let finish = async |ip: std::net::Ipv4Addr, flow: &str| {
+        let _http = client::fake()
+            .with(
+                "github.com/login/oauth/access_token",
+                json!({"access_token": "synthetic-user-token"}),
+            )
+            .with("api.github.com/user", json!({"login": "nick", "id": 7}))
+            .prevent_stray_requests();
+        s.app
+            .get(format!(
+                "/api/v1/github/oauth/callback?code=synthetic&state={flow}"
+            ))
+            .with_ip(ip)
+            .await
+    };
+    crate::db::sql("UPDATE nodes SET name = 'renamed' WHERE name = 'laptop'")
+        .unwrap()
+        .update()
+        .await
+        .unwrap();
+    let answer = finish(ip, "renamed").await;
+    assert_eq!(answer.status(), StatusCode::OK, "{}", answer.text());
+    let other = std::net::Ipv4Addr::new(10, 44, 0, 62);
+    assert_ne!(operator(other).await, laptop);
+    for (ip, flow) in [(other, "replaced"), (ip, "other-profile")] {
+        let answer = finish(ip, flow).await;
+        assert_eq!(answer.status(), StatusCode::FORBIDDEN, "{flow}");
+        assert_eq!(
+            answer.json()["error"]["code"],
+            "github.oauth_caller_mismatch"
+        );
     }
 }

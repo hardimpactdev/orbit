@@ -843,7 +843,7 @@ pub(super) async fn observe(
     if observed.roles.keys().any(|role| control(role)) {
         return Err(unsupported());
     }
-    let fw = observed.firewall.ok_or_else(host_error)?;
+    let fw = observed.firewall.as_ref().ok_or_else(host_error)?;
     if node.platform != "linux"
         || !state.presence.is_online(name)
         || fw.mode != profile.mode

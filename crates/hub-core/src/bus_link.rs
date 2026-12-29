@@ -5,29 +5,41 @@
 //! does the same for every connection it gets: it gives the bus the list of who may connect ([`crate::bus_access`]). Until
 //! then the bus lets in nobody else.
 //!
-//! Nothing waits for the bus: NATS serves the whole fleet without it. Only [`usable`] says that it can be used now. What a bus
-//! that is away can hold up is a revocation, and only of a node that got something to connect to it with
-//! ([`AccessRemoval`]): that bus keeps the list it has, and lets the node in until the Hub is back.
+//! NATS serves the whole fleet without the bus. Only [`usable`] says that it can be used now. What a bus that is away can hold
+//! up are the orders that went over it before ([`crate::bus_orders`]), and a revocation, only of a node that got something to
+//! connect to it with ([`AccessRemoval`]): that bus keeps the list it has, and lets the node in until the Hub is back.
 //!
 //! The Hub's certificate and the root it trusts the bus by belong to one client. A replaced Fleet Root CA, or a certificate
 //! that gets old, makes a new one ([`outdated`]).
 //!
 //! The nodes learn the bus's address when they ask for their certificate ([`certify`]). Those that are on the bus count as
 //! online ([`presence::follow_bus`]), and the Hub answers there what it answers over NATS ([`crate::asks`]).
+//!
+//! What the Hub tells everybody goes out on both transports. Here it is a notice, which says only that something changed
+//! ([`Link::notify`], [`Link::tell_apps`]). It waits in a queue of its own, so the bus never holds up whoever tells it, and
+//! nothing says whether it arrived: whoever connects, or sees the Hub come back, reads everything again.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
+use orbit_bus_client::client::LogReader;
 use orbit_bus_client::link::{CONNECTION_WINDOW, Tuning};
 use orbit_bus_client::{Client, Config, Credentials, Error};
+use orbit_bus_proto::fleet;
+pub use orbit_bus_proto::fleet::Notice;
 use orbit_bus_proto::{Endpoint, Id, PORT, Principal, code, principal::generation_name};
 use orbit_proto::node_key::{Certified, Certify};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::access::{self, RevokeFailureCode, WireGuardNetwork};
 use crate::bus_access::SyncError;
+use crate::bus_orders::{self, Calls};
+use crate::node_id::NodeId;
 use crate::{AppState, bus_role, db, pki, presence};
 
 /// How long the Hub's certificate lasts. Each client gets a new one, and makes way for the next after half of that.
@@ -35,7 +47,7 @@ const HUB_CERTIFICATE: TimeDelta = TimeDelta::days(365);
 /// How long a node's certificate lasts, unless the Fleet Root CA ends sooner. Its agent asks for a new one well before.
 const NODE_CERTIFICATE: TimeDelta = TimeDelta::hours(24);
 /// How many bytes may wait for the Hub, which talks to the whole fleet over one connection.
-const HUB_WINDOW: usize = 4 * CONNECTION_WINDOW;
+pub(crate) const HUB_WINDOW: usize = 4 * CONNECTION_WINDOW;
 /// How often the Hub looks where the records say the bus is. `orbit-hub bus-config` gives the role from another process, so
 /// no signal within this one tells of every change.
 const LOOK: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2000 });
@@ -47,6 +59,20 @@ const CONFIRM: Duration = Duration::from_secs(20);
 /// How long the Hub stays away from a bus on which another Hub took its place. Two that run at once must not take turns
 /// all the time, and one that ran by mistake must not end the link for good.
 const SUPERSEDED: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+/// How long the Hub finds nobody at a bus that said it stops before it counts as gone. A restart takes less, and there is time for
+/// more than one attempt to connect.
+const GONE: Duration = Duration::from_millis(if cfg!(any(test, feature = "test-fixtures")) {
+    1000
+} else {
+    30_000
+});
+/// How long after a start of the Hub its jobs wait for a node that is known from the bus. The Hub finds a bus that runs within
+/// seconds, and an agent that lost it too connects again soon.
+const FIRST_LOOK: Duration = Duration::from_secs(if cfg!(any(test, feature = "test-fixtures")) {
+    5
+} else {
+    120
+});
 /// How long a caller that goes on either way waits for the bus to know its change.
 const TELL: Duration = Duration::from_secs(5);
 
@@ -60,6 +86,8 @@ pub struct Dialed {
     root: String,
     /// When its own certificate is old enough for a new one.
     renew: DateTime<Utc>,
+    /// What waits to be published, in order: each subject with its payload. The last copy ends [`send_notices`].
+    notices: mpsc::UnboundedSender<(String, Bytes)>,
 }
 
 impl Dialed {
@@ -79,6 +107,30 @@ impl Dialed {
     }
 }
 
+/// Held by whoever waits for an order.
+pub(crate) struct Waits<'a> {
+    link: &'a Link,
+    order: (String, String),
+}
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        let mut waits = self
+            .link
+            .waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = waits.get_mut(&self.order) {
+            *count -= 1;
+            if *count == 0 {
+                waits.remove(&self.order);
+            }
+        }
+        drop(waits);
+        self.link.abandoned.notify_one();
+    }
+}
+
 /// The Hub's end of the bus.
 #[derive(Debug, Default)]
 pub struct Link {
@@ -86,12 +138,23 @@ pub struct Link {
     configured: Option<Endpoint>,
     /// The client that [`follow`] keeps on the bus.
     client: RwLock<Option<Dialed>>,
+    /// How many wait for each order and node ([`Waits`]).
+    waits: std::sync::Mutex<HashMap<(String, String), usize>>,
+    /// Somebody gave up waiting for an order.
+    abandoned: tokio::sync::Notify,
+    /// When the Hub began to look for the bus after its start.
+    began: std::sync::OnceLock<Instant>,
+    /// How often a bus ended the Hub's connection because it stops.
+    shut: tokio::sync::watch::Sender<u64>,
+    /// Tests: how long one call for an order may stay open.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    calls: std::sync::Mutex<Option<Calls>>,
     /// Tests: how long the Hub's certificate lasts.
     #[cfg(any(test, feature = "test-fixtures"))]
     lifetime: std::sync::Mutex<Option<TimeDelta>>,
     /// Tests: where the bus at an address of the records really listens.
     #[cfg(any(test, feature = "test-fixtures"))]
-    listening: std::sync::Mutex<std::collections::HashMap<String, Endpoint>>,
+    listening: std::sync::Mutex<HashMap<String, Endpoint>>,
 }
 
 impl Link {
@@ -114,6 +177,152 @@ impl Link {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Counts the caller as one that waits for the order `id` of `node`.
+    pub(crate) fn wait_for(&self, id: &str, node: &str) -> Waits<'_> {
+        let order = (id.to_owned(), node.to_owned());
+        let mut waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
+        *waits.entry(order.clone()).or_default() += 1;
+        Waits { link: self, order }
+    }
+
+    /// Whether somebody waits for the order `id` of `node`.
+    pub(crate) fn waits(&self, id: &str, node: &str) -> bool {
+        let waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
+        waits.contains_key(&(id.to_owned(), node.to_owned()))
+    }
+
+    /// Returns once somebody stopped to wait for an order since the last time.
+    pub(crate) async fn abandoned(&self) {
+        self.abandoned.notified().await;
+    }
+
+    /// Whether the Hub started so lately, `asked` being when somebody began to wait, that a node may be on the bus which the Hub did
+    /// not see there yet. The time counts from when it began to look for the bus, as its start may take a while before that.
+    fn first_look(&self, asked: Instant) -> bool {
+        let began = self.began.get().copied().unwrap_or(asked);
+        began.elapsed() < FIRST_LOOK
+    }
+
+    /// A receiver that changes whenever the bus itself says that it stops. The network going away does not change it.
+    pub fn shut(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.shut.subscribe()
+    }
+
+    /// How long one call for an order may stay open.
+    pub(crate) fn calls(&self) -> Calls {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        if let Some(calls) = *self.calls.lock().expect("no test panicked with it") {
+            return calls;
+        }
+        Calls::ORDER
+    }
+
+    /// Tests: a call for an order stays open for so long.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn limit_calls(&self, calls: Calls) {
+        *self.calls.lock().expect("no test panicked with it") = Some(calls);
+    }
+
+    /// Calls whoever serves `subject`, for up to `limit`, over the connection there is now. Unlike [`Client::call`] it never
+    /// waits for one: the caller decides whether to send again once the Hub is back.
+    ///
+    /// # Errors
+    /// [`Error::Lost`] when the Hub is not on the bus, or leaves it, or as [`Client::call`].
+    pub(crate) async fn call(
+        &self,
+        subject: &str,
+        payload: Bytes,
+        limit: Duration,
+    ) -> Result<Bytes, Error> {
+        self.now(async |client| client.call(subject, payload, limit).await)
+            .await
+    }
+
+    /// Opens the live log `subject` over the connection there is now. The log ends with that connection.
+    ///
+    /// # Errors
+    /// As [`Self::call`]. A refusal comes with the first [`LogReader::next`].
+    pub(crate) async fn open_log(&self, subject: &str, payload: Bytes) -> Result<LogReader, Error> {
+        self.now(async |client| client.open_log(subject, payload).await)
+            .await
+    }
+
+    /// Does `work` over the connection there is now, and gives it up when that ends.
+    async fn now<T>(
+        &self,
+        work: impl AsyncFnOnce(&Client) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let away = || Error::Lost("the Hub is not on the message bus".into());
+        let dialed = self.client().ok_or_else(away)?;
+        let mut status = dialed.client.status();
+        let connection = dialed.connection().ok_or_else(away)?;
+        let left = status.wait_for(|now| {
+            let now = now.connected.as_ref().map(|c| c.connection_id);
+            now != Some(connection)
+        });
+        tokio::select! {
+            biased;
+            done = work(&dialed.client) => done,
+            _ = left => Err(away()),
+        }
+    }
+
+    /// Whether the Hub has a connection to the bus now.
+    pub(crate) fn connected(&self) -> bool {
+        self.client()
+            .is_some_and(|dialed| dialed.connection().is_some())
+    }
+
+    /// Queues `payload` for everybody who hears `subject`. Nobody does while the Hub is away.
+    fn publish(&self, subject: String, payload: Bytes) {
+        let on_it = |dialed: &Dialed| dialed.connection().is_some();
+        if let Some(dialed) = self.client().filter(on_it) {
+            // Without a receiver the client was given up.
+            let _ = dialed.notices.send((subject, payload));
+        }
+    }
+
+    /// Tells `node` over the bus that something changed, after that was committed. Never waits.
+    pub fn notify(&self, node: NodeId, notice: Notice) {
+        self.publish(notice.subject(&node.to_string()), Bytes::new());
+    }
+
+    /// [`Self::notify`] for the node called `node`.
+    pub async fn notify_node(&self, node: &str, notice: Notice) {
+        if !self.connected() {
+            return;
+        }
+        match db::node_ids::find(node).await {
+            Ok(Some(id)) => self.notify(id, notice),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, %node, notice = notice.name(), "cannot read whom to tell over the message bus");
+            }
+        }
+    }
+
+    /// [`Self::notify`] for every node that may be on the bus. The Hub may learn a moment late that one came, so it does not
+    /// matter whom it sees there.
+    pub async fn notify_all(&self, notice: Notice) {
+        if !self.connected() {
+            return;
+        }
+        match db::bus_access::nodes().await {
+            Ok(nodes) => nodes.keys().for_each(|node| self.notify(*node, notice)),
+            Err(error) => {
+                tracing::warn!(%error, notice = notice.name(), "cannot read whom to tell over the message bus");
+            }
+        }
+    }
+
+    /// Tells people's apps over the bus that something changed, after that was committed. Never waits.
+    pub fn tell_apps(&self, notice: &impl serde::Serialize) {
+        match serde_json::to_vec(notice) {
+            Ok(payload) => self.publish(fleet::CONN_EVENTS.to_owned(), payload.into()),
+            Err(_) => tracing::error!("a notice for the apps is no JSON"),
+        }
     }
 
     /// Tests: the bus at `address` of the records listens at `endpoint`.
@@ -164,7 +373,7 @@ fn parse_configured(text: &str, network: WireGuardNetwork) -> anyhow::Result<Opt
 /// The records could not be read, or that node has no address in the network.
 pub async fn endpoint(state: &AppState) -> db::Result<Option<Endpoint>> {
     let holder = db::sql(
-        "SELECT n.name, n.wireguard_ip FROM node_roles r JOIN nodes n ON n.name = r.node
+        "SELECT n.name, n.wireguard_ip FROM node_roles r JOIN nodes n ON n.id = r.node
          WHERE r.role = 'bus' AND r.status = 'active'",
     )?
     .select_one()
@@ -218,12 +427,26 @@ async fn dial(
         tuning: tuning(),
     })
     .map_err(anyhow::Error::msg)?;
+    let (notices, queued) = mpsc::unbounded_channel();
+    tokio::spawn(send_notices(client.clone(), queued));
     Ok(Dialed {
         client,
         at,
         root: root.certificate,
         renew: now + lifetime / 2,
+        notices,
     })
+}
+
+/// Publishes what is queued, in order. A connection that stands still holds up the queue until the client notices, and what
+/// waits then is lost with it.
+async fn send_notices(client: Client, mut queued: mpsc::UnboundedReceiver<(String, Bytes)>) {
+    while let Some((subject, payload)) = queued.recv().await {
+        if let Err(error) = client.publish(&subject, payload).await {
+            let why = bus_orders::reason(&error);
+            tracing::debug!(%subject, why, "a notice did not reach the message bus");
+        }
+    }
 }
 
 fn tuning() -> Tuning {
@@ -244,6 +467,7 @@ fn tuning() -> Tuning {
 /// Keeps the Hub on the bus the records name, wherever and whenever it runs. Never ends, and nothing depends on it: a fleet
 /// without a bus, or with one that is down, is served by NATS alone.
 pub async fn follow(state: AppState) {
+    state.bus_link.began.get_or_init(Instant::now);
     let mut said = String::new();
     loop {
         let started = async {
@@ -269,6 +493,8 @@ pub async fn follow(state: AppState) {
                     () = give_lists(&state, &dialed) => true,
                     () = outdated(&state, &dialed) => false,
                     () = answer_nodes(&state, &dialed.client) => false,
+                    () = bus_orders::settle(&state) => false,
+                    () = note_shutdowns(&state, &dialed.client) => false,
                     () = &mut online => false,
                 };
                 state.bus_link.hold(None);
@@ -411,11 +637,13 @@ async fn give_lists(state: &AppState, dialed: &Dialed) {
 /// Lets the nodes in again whose change or removal is over, however it ended: nothing holds the node's access claim or the
 /// claim of its removal. So before every list the Hub gives, as a node of the same name may be another one by then.
 async fn unbar(state: &AppState) {
-    for (node, number) in state.bus_access.barred() {
-        let key = crate::locks::Locks::node_access_key(&node);
-        let leaves = db::node_removal::claimed(&node).await.unwrap_or(true);
+    for (node, barred) in state.bus_access.barred() {
+        let key = crate::locks::Locks::node_access_key(&barred.name);
+        let leaves = db::node_removal::claimed(&barred.name)
+            .await
+            .unwrap_or(true);
         if !leaves && !state.locks.held(&key) {
-            state.bus_access.unbar_since(&node, number);
+            state.bus_access.unbar_since(node, &barred);
         }
     }
 }
@@ -452,6 +680,78 @@ pub async fn usable(state: &AppState) -> Option<Usable> {
     })
 }
 
+/// Counts how often the bus ends the connection of `client` because it stops ([`Link::shut`]). Only the server can say that, over
+/// the connection that its certificate proved. Never ends.
+async fn note_shutdowns(state: &AppState, client: &Client) {
+    let mut status = client.status();
+    let mut connected = false;
+    loop {
+        let stops = {
+            let now = status.borrow_and_update();
+            let was = std::mem::replace(&mut connected, now.connected.is_some());
+            was && !connected
+                && now.last_error.as_ref().and_then(Error::code) == Some(code::SHUTDOWN)
+        };
+        if stops {
+            tracing::info!("the message bus says that it stops");
+            state.bus_link.shut.send_modify(|count| *count += 1);
+        }
+        if status.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Whether the bus that the records name, which said that it stops, is gone: true once the Hub dialed it for [`GONE`] and found
+/// nobody, and false when it is back, as after a restart. The time in which the Hub still goes there from another bus does not count.
+pub async fn stays_away(state: &AppState) -> bool {
+    away_for(state, GONE).await
+}
+
+/// Whether `node`, which nobody has right now, may only be unseen because the Hub just started: the records name a bus, and the
+/// node got its last order there or asked for a certificate to connect lately. A node on NATS alone did neither.
+pub(crate) async fn may_show_up(state: &AppState, node: &str) -> db::Result<bool> {
+    if !state.bus_link.first_look(Instant::now()) {
+        return Ok(false);
+    }
+    let since = Utc::now() - NODE_CERTIFICATE;
+    // A holder without a usable address is no bus.
+    Ok(db::order_transports::known_on_bus(node, since).await?
+        && matches!(endpoint(state).await, Ok(Some(_))))
+}
+
+/// Returns once `node` is online, or the time after the start is over in which it may still show up.
+pub(crate) async fn shows_up(state: &AppState, node: &str) {
+    let asked = Instant::now();
+    let mut changes = state.presence.changes();
+    while !state.presence.is_online(node) && state.bus_link.first_look(asked) {
+        let _ = tokio::time::timeout(Duration::from_millis(500), changes.changed()).await;
+    }
+}
+
+/// Returns once the Hub dialed the bus that the records name for `limit` without a connection in all that time. That says nothing
+/// about the bus: the network may be gone.
+pub async fn unreached(state: &AppState, limit: Duration) {
+    while !away_for(state, limit).await {
+        tokio::time::sleep(GONE / 20).await;
+    }
+}
+
+async fn away_for(state: &AppState, limit: Duration) -> bool {
+    let mut since = Instant::now();
+    while since.elapsed() < limit {
+        tokio::time::sleep(GONE / 20).await;
+        let dialed = state.bus_link.client();
+        let named = endpoint(state).await.ok().flatten();
+        match dialed.filter(|dialed| named.as_ref() == Some(&dialed.at)) {
+            None => since = Instant::now(),
+            Some(dialed) if dialed.connection().is_some() => return false,
+            Some(_) => {}
+        }
+    }
+    true
+}
+
 /// Why a node got no certificate.
 #[derive(Debug)]
 pub enum CertifyError {
@@ -483,8 +783,14 @@ pub async fn certify(
     peer: IpAddr,
     now: DateTime<Utc>,
 ) -> Result<Certified, CertifyError> {
-    // A node whose access was revoked has no key, and a removed one no record.
-    let node = db::get_node(&request.node).await?;
+    // The node names its identity. A node whose access was revoked has no key, and a removed one no record.
+    let Ok(id) = request.node.parse::<NodeId>() else {
+        return Err(CertifyError::Refused);
+    };
+    let node = match db::node_ids::name(id).await? {
+        Some(name) => db::get_node(&name).await?,
+        None => None,
+    };
     let Some((node, nats_key)) = node.and_then(|node| {
         let key = node.nats_key.clone()?;
         Some((node, key))
@@ -499,7 +805,7 @@ pub async fn certify(
     let endpoint = endpoint(state).await?.ok_or(CertifyError::NoBus)?;
     let failed = |error: &dyn std::fmt::Display| CertifyError::Failed(error.to_string());
     let root = pki::root().await.map_err(|error| failed(&error))?;
-    let principal = Principal::Node(node.name.clone());
+    let principal = Principal::Node(node.id.to_string());
     let generation = generation_name(&db::bus_access::node_generation(&nats_key));
     let certificate = pki::issue_bus(
         &root,
@@ -709,14 +1015,21 @@ impl access::AccessRemovalHook for AccessRemoval {
                 access::Revocation::Grant { .. }
                 | access::Revocation::Removal { offline: false } => false,
             };
-            if ends {
-                state.bus_access.bar(node);
+            let id = match db::node_ids::find(node).await {
+                Ok(id) => id,
+                Err(error) => {
+                    tracing::warn!(%node, %error, "cannot read who a node is on the message bus");
+                    let (kind, code) = (access::RevokeTargetKind::Bus, RevokeFailureCode::Internal);
+                    return Err(vec![access::RevokeFailure::new(kind, serving, None, code)]);
+                }
+            };
+            let barred = || id.is_none_or(|id| state.bus_access.barred().contains_key(&id));
+            if let Some(id) = id.filter(|_| ends) {
+                state.bus_access.bar(id, node);
             }
             let (confirmed, code) = match sync(state).await {
                 // A list that had the node again says nothing, as when the caller's claim ended too early.
-                Ok(Told::Confirmed(_)) if ends && !state.bus_access.barred().contains_key(node) => {
-                    (None, RevokeFailureCode::Internal)
-                }
+                Ok(Told::Confirmed(_)) if ends && !barred() => (None, RevokeFailureCode::Internal),
                 Ok(Told::Confirmed(at)) => (Some(at), RevokeFailureCode::Unreachable),
                 Ok(Told::Away) => (None, RevokeFailureCode::Unreachable),
                 Err(code) => (None, code),
@@ -744,7 +1057,7 @@ mod tests {
     use orbit_proto::node_key::NodeKey;
 
     use super::*;
-    use crate::live_bus::LiveBus;
+    use crate::live_bus::{LiveBus, identity};
 
     const LIMIT: Duration = Duration::from_secs(15);
 
@@ -771,11 +1084,30 @@ mod tests {
         reached.unwrap_or_else(|_| panic!("the usable bus is not {wanted:?}"));
     }
 
+    /// [`until`] the bus at `address` can be used, and the client that the Hub had on it. While it changes to its next one it has
+    /// none, so asking for it only afterwards can find nothing.
+    async fn client_at(state: &AppState, address: &str) -> Dialed {
+        let wanted = format!("quic://{address}:{PORT}");
+        let reached = async {
+            loop {
+                let held = state.bus_link.client();
+                let usable = usable(state).await.map(|bus| bus.endpoint.to_string());
+                match held {
+                    Some(dialed) if usable.as_ref() == Some(&wanted) => return dialed,
+                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        };
+        let reached = tokio::time::timeout(LIMIT, reached).await;
+        reached.unwrap_or_else(|_| panic!("the usable bus is not {wanted}"))
+    }
+
     /// The agent of `node`, which has `key`: it asks the Hub for a certificate and dials the bus.
     async fn agent(bus: &LiveBus, state: &AppState, node: &str, key: &NodeKey) -> Client {
         let own = rcgen::KeyPair::generate().unwrap();
         let now = Utc::now();
-        let request = Certify::sign(key, node, &own.public_key_pem(), now.timestamp());
+        let id = identity(node).await;
+        let request = Certify::sign(key, &id, &own.public_key_pem(), now.timestamp());
         let record = db::get_node(node).await.unwrap().unwrap();
         let peer = record.wireguard_ip.unwrap().parse().unwrap();
         let certified = certify(state, &request, peer, now).await.unwrap();
@@ -824,7 +1156,7 @@ mod tests {
     /// The app of `node` got one ticket, for the bus at `address`, that ends in `seconds`.
     async fn ticket(node: &str, address: &str, seconds: i64) {
         let now = Utc::now();
-        db::sql("DELETE FROM bus_tickets WHERE node = ?1")
+        db::sql("DELETE FROM bus_tickets WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
             .unwrap()
             .bind(node)
             .statement()
@@ -944,7 +1276,8 @@ mod tests {
                 let answered = async {
                     loop {
                         // The Hub's service opens a moment after the node was let in again.
-                        match client.call(&to_hub("count", name), "".into(), LIMIT).await {
+                        let subject = to_hub("count", &identity(name).await);
+                        match client.call(&subject, "".into(), LIMIT).await {
                             Ok(answer) => return answer,
                             Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
                         }
@@ -954,7 +1287,7 @@ mod tests {
                 assert_eq!(answer, format!("\"{name}\""));
                 assert_eq!(asked.load(Ordering::SeqCst), 1, "{ending}");
             }
-            let foreign = to_hub("count", "both");
+            let foreign = to_hub("count", &identity("both").await);
             let foreign = moved.call(&foreign, "".into(), LIMIT).await;
             assert_eq!(foreign.unwrap_err().code(), Some(code::FORBIDDEN));
             assert_eq!(asked.load(Ordering::SeqCst), 1);
@@ -1438,7 +1771,8 @@ mod tests {
         let at = bus_at("10.44.0.21");
         let admitted = async |name: &str| {
             let user = state.bus_access.user(name).await.unwrap().unwrap();
-            state.bus_access.admits(&at, name, &user.tickets(&at)).await
+            let id = db::node_ids::require(name).await.unwrap();
+            state.bus_access.admits(&at, id, &user.tickets(&at)).await
         };
         add("b").await;
         let removal = access::Revocation::Removal { offline: true };
@@ -1543,7 +1877,7 @@ mod tests {
         let own = rcgen::KeyPair::generate().unwrap().public_key_pem();
         let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
         let ask = async || {
-            let request = Certify::sign(&key, "a", &own, now.timestamp());
+            let request = Certify::sign(&key, &identity("a").await, &own, now.timestamp());
             let peer = "10.44.0.21".parse().unwrap();
             let certified = certify(&state, &request, peer, now).await.unwrap();
             let end = pki::ends_at(&certified.certificate).unwrap().timestamp();
@@ -1581,8 +1915,7 @@ mod tests {
         hold("a").await;
         bus.start().await;
         laravel::task::spawn(follow(state.clone()));
-        until(&state, Some("10.44.0.21")).await;
-        let first = state.bus_link.client().unwrap().renew + life / 2;
+        let first = client_at(&state, "10.44.0.21").await.renew + life / 2;
 
         while Utc::now() <= first {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1590,8 +1923,8 @@ mod tests {
         bus.stop().await;
         until(&state, None).await;
         bus.start().await;
-        until(&state, Some("10.44.0.21")).await;
-        assert!(state.bus_link.client().unwrap().renew > first - life / 2);
+        let renewed = client_at(&state, "10.44.0.21").await;
+        assert!(renewed.renew > first - life / 2);
     }
 
     /// What `ORBIT_BUS_ENDPOINT` names counts while no node holds the role.

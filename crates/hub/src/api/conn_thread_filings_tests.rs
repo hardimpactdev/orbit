@@ -97,7 +97,7 @@ async fn fleet() {
     crate::api::tests::instance_on("shark", "secret", "laravel-app", "active").await;
     db::sql(
         "INSERT INTO projects (name, slug, code, type, source_access, node, created_at, updated_at)
-         VALUES ('Notes', 'notes', 'NOT', 'generic', 'github_app', 'nick', ?1, ?1)",
+         VALUES ('Notes', 'notes', 'NOT', 'generic', 'github_app', COALESCE((SELECT id FROM nodes WHERE name = 'nick'), 'nick'), ?1, ?1)",
     )
     .unwrap()
     .bind(db::ts(now))

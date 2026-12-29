@@ -133,6 +133,10 @@ fn validate_reports(
 const MAX_ASSUMPTIONS: usize = 20;
 const MAX_ASSUMPTION: usize = 512;
 
+/// The most objectives and commands of one delivery's claims shown, and the longest text of each in UTF-8 bytes.
+const MAX_CLAIMS: usize = 32;
+const MAX_CLAIM: usize = 1024;
+
 impl Delivery {
     /// Reads the delivery in `file` for a task with objectives `items`. An unusable one answers every evidence defect
     /// with its objective IDs, beside whatever else is wrong with the receipt.
@@ -203,6 +207,46 @@ impl Delivery {
         let omitted = self.assumptions.len().saturating_sub(MAX_ASSUMPTIONS);
         if omitted > 0 {
             lines.push(format!("{omitted} more not shown"));
+        }
+        lines
+    }
+
+    /// What the implementer claims for the objectives `items`, as data for a reviewer: one redacted, bounded line each.
+    /// An objective or command result the receipt leaves out, as an older one may, is named as not claimed.
+    pub(crate) fn claim_lines(&self, items: &[TaskObjective]) -> Vec<String> {
+        // Redact before cutting, so a cut never hides the shape of a credential.
+        let shown = |text: &str| clip(orbit_redact::redact_credentials(text).trim(), MAX_CLAIM);
+        let mut lines = vec![format!("summary: {}", shown(&self.verification_summary))];
+        for item in items.iter().take(MAX_CLAIMS) {
+            let claim = self
+                .objective_evidence
+                .iter()
+                .find(|report| report.id == item.id)
+                .map_or_else(
+                    || "nothing claimed".into(),
+                    |report| shown(&report.evidence),
+                );
+            lines.push(format!("objective {}: {claim}", item.id));
+        }
+        if let Some(omitted @ 1..) = items.len().checked_sub(MAX_CLAIMS) {
+            lines.push(format!("{omitted} more objectives not shown"));
+        }
+        if self.check_results.is_empty() {
+            lines.push("commands: none reported".into());
+        }
+        for check in self.check_results.iter().take(MAX_CLAIMS) {
+            let status = match check.status {
+                CheckStatus::Passed => "passed",
+                CheckStatus::Failed => "failed",
+                CheckStatus::Skipped => "skipped",
+            };
+            lines.push(format!(
+                "command reported {status}: {}",
+                shown(&check.command)
+            ));
+        }
+        if let Some(omitted @ 1..) = self.check_results.len().checked_sub(MAX_CLAIMS) {
+            lines.push(format!("{omitted} more commands not shown"));
         }
         lines
     }
@@ -1466,6 +1510,53 @@ mod tests {
             lines[0]
         );
         assert!(lines.iter().all(|line| line.len() <= MAX_ASSUMPTION));
+    }
+
+    #[test]
+    fn delivery_claims_are_bounded_redacted_lines_and_name_what_is_missing() {
+        // A receipt from before the optional fields claims nothing for its objectives.
+        let old: Delivery = serde_json::from_value(
+            json!({"candidate_commit": SHA, "verification_summary": "Read."}),
+        )
+        .unwrap();
+        assert_eq!(
+            old.claim_lines(&items(&["api"])),
+            [
+                "summary: Read.",
+                "objective api: nothing claimed",
+                "commands: none reported"
+            ]
+        );
+
+        let ids: Vec<_> = (0..=MAX_CLAIMS).map(|n| format!("o{n}")).collect();
+        let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+        // The credential sits where the cut falls.
+        let long = format!(
+            "{} TOKEN=synthetic-private-value",
+            "é".repeat(MAX_CLAIM / 2 - 8)
+        );
+        let evidence: Vec<_> = ids
+            .iter()
+            .map(|id| json!({"id": id, "evidence": long}))
+            .collect();
+        let checks = vec![json!({"command": long, "status": "failed"}); MAX_CLAIMS + 2];
+        let delivery: Delivery = serde_json::from_value(json!({
+            "candidate_commit": SHA, "verification_summary": "One.\nTwo.",
+            "objective_evidence": evidence, "check_results": checks,
+        }))
+        .unwrap();
+        let lines = delivery.claim_lines(&items(&ids));
+        assert_eq!(lines.len(), 1 + 2 * (MAX_CLAIMS + 1));
+        assert_eq!(lines[0], "summary: One. Two.");
+        assert_eq!(lines[MAX_CLAIMS + 1], "1 more objectives not shown");
+        assert_eq!(lines.last().unwrap(), "2 more commands not shown");
+        assert!(lines[MAX_CLAIMS + 2].starts_with("command reported failed: é"));
+        for line in &lines {
+            assert!(
+                line.len() <= MAX_CLAIM + 64 && !line.contains("synthetic"),
+                "{line}"
+            );
+        }
     }
 
     #[test]

@@ -50,6 +50,8 @@ use crate::credentials;
 
 /// How often the agent publishes the private Conn routes its records trust and closes those whose clone is gone.
 const CONN_ROUTE_INTERVAL_SECS: u64 = 30;
+/// How long the running orders may take to end before the agent starts again as its node's identity.
+const CLOSE_WAIT: Duration = Duration::from_secs(60);
 /// How often active private Conn routes are rechecked against live tunnel evidence without waiting on VMPal.
 const CONN_ROUTE_VALIDATE_INTERVAL_SECS: u64 = 10;
 
@@ -283,6 +285,19 @@ async fn run() -> anyhow::Result<()> {
         .unwrap_or_else(default_ipc_socket);
 
     let mut saved = config::load(&state_dir)?;
+    if let Ok(id) = std::env::var(orbit_proto::identity::NODE_ID_VAR)
+        && !id.is_empty()
+    {
+        let held = saved.node_id.as_deref();
+        orbit_agent::identity::resolve(
+            "",
+            &[
+                (orbit_proto::identity::NODE_ID_VAR, Some(&id)),
+                ("config.json", held),
+            ],
+        )?;
+        saved.node_id = Some(id);
+    }
     if let Ok(n) = std::env::var("ORBIT_NODE")
         && !n.is_empty()
     {
@@ -550,7 +565,20 @@ async fn serve(
     };
 
     let hub_key = enrolled.pinned_hub_key();
-    let node = enrolled.node.context("enrolled config missing node name")?;
+    let name = enrolled.node.context("enrolled config missing node name")?;
+    let wire =
+        orbit_agent::identity::resolve(&name, &[("config.json", enrolled.node_id.as_deref())]);
+    let wire = match wire {
+        Ok(wire) => wire,
+        Err(err) => {
+            // The tunnel and Orbit.app go on. The agent is nobody to the Hub until the file is right.
+            tracing::error!(%err, "the agent does not know which node it is; it stays away from the Hub");
+            shutdown.cancelled().await;
+            return Ok(());
+        }
+    };
+    // Who the agent is on NATS and to the other nodes. The Hub's orders for host services name the node by its name.
+    let node = wire.token;
     let nats_url = enrolled
         .nats_url
         .unwrap_or_else(|| "nats://10.44.0.2:4222".into());
@@ -564,7 +592,7 @@ async fn serve(
             Arc::new(
                 host_remote_control::Supervisor::new(
                     Path::new(&state_dir),
-                    &node,
+                    &name,
                     network_changed.clone(),
                 )
                 .with_sync(sync.clone()),
@@ -601,7 +629,7 @@ async fn serve(
         .get_or_init(|| {
             Arc::new(devices::Supervisor::new(
                 Path::new(&state_dir),
-                &node,
+                &name,
                 Arc::clone(&sync),
                 Arc::clone(&network_changed),
                 // The full state lists the Tools an install changed.
@@ -625,7 +653,7 @@ async fn serve(
         AbortOnDrop(tokio::spawn(relay.run(move |ip| tunnel.check(ip))))
     });
     let scaleset_cfg =
-        build_scaleset_config(&node, primary_user.clone(), enrolled.ci_scaleset.as_ref());
+        build_scaleset_config(&name, primary_user.clone(), enrolled.ci_scaleset.as_ref());
     let scaleset = Arc::new(scaleset::NativeRunner::new(
         Path::new(&state_dir),
         scaleset_cfg,
@@ -668,6 +696,9 @@ async fn serve(
     }
 
     let seed = credentials::nats_seed(&config::nats_key_path(&state_dir))?;
+    let nats_key = nkeys::KeyPair::from_seed(&seed)
+        .context("read the node's NATS key")?
+        .public_key();
     let seal = Arc::new(credentials::seal_key(&credentials::seal_key_path(
         &state_dir,
     ))?);
@@ -681,7 +712,7 @@ async fn serve(
     // The node's own nkey; its NATS user may receive replies only under its own inbox prefix.
     let connect = async_nats::ConnectOptions::with_nkey(seed)
         .custom_inbox_prefix(subject::inbox(&node))
-        .name(format!("orbit-agent-{node}"))
+        .name(orbit_proto::identity::client(&node))
         .retry_on_initial_connect()
         .event_callback(move |ev| {
             let f = flag.clone();
@@ -731,7 +762,7 @@ async fn serve(
     let _ = refresh_tx.send(RefreshRequest::PolicyAndObserve(
         host::ScanMode::WithOutdated,
     ));
-    tracing::info!(node = %node, nats = %nats_url, subjects = %subject_prefix, "macOS orbit-agent connected");
+    tracing::info!(node = %name, identity = %node, nats = %nats_url, subjects = %subject_prefix, "macOS orbit-agent connected");
 
     let _managed_watch = AbortOnDrop(tokio::spawn({
         let client = client.clone();
@@ -776,7 +807,8 @@ async fn serve(
         nats::clone_ownership(user.as_deref(), id)
     });
     let ctx = Arc::new(nats::MacContext {
-        node: node.clone(),
+        node: name.clone(),
+        wire: node.clone(),
         state_dir: state_dir.clone(),
         hub_key: hub_key.clone(),
         primary_user,
@@ -944,6 +976,41 @@ async fn serve(
     let journal = crate::journal::Journal::open(&nats::journal_dir(&state_dir))
         .with_context(|| format!("open macOS order journal in {state_dir}"))?;
     let in_flight = nats::InFlight::default();
+    // A Mac from before identities moves once nothing is under way here.
+    let moved = {
+        let (named, in_flight) = (wire.named, in_flight.clone());
+        let mover = orbit_agent::identity::Mover {
+            client: client.clone(),
+            prefix: subject_prefix.clone(),
+            node: name,
+            nats_key,
+            hub_key: hub_key.clone(),
+        };
+        let (dir, saved) = (state_dir.clone(), Arc::clone(&ipc_state));
+        async move {
+            if !named {
+                return std::future::pending().await;
+            }
+            let settled = || {
+                let record = install_record(Path::new(&dir));
+                record.is_none_or(|record| record.outcome != InstallOutcome::Swapping)
+            };
+            let idle = || async {
+                while !settled() || !in_flight.is_idle() {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            };
+            let store = |id: &str| {
+                config::save_node_id(&dir, id)?;
+                saved.moved(id);
+                Ok(())
+            };
+            orbit_agent::identity::move_to_identity(&mover, idle, store).await?;
+            in_flight.close(CLOSE_WAIT).await;
+            anyhow::Ok(())
+        }
+    };
+    tokio::pin!(moved);
 
     let _rpc_loop = AbortOnDrop(tokio::spawn({
         let client = client.clone();
@@ -1086,15 +1153,23 @@ async fn serve(
         }
     }));
 
-    tokio::select! {
-        _ = &mut presence_loop => {}
-        _ = &mut state_loop => {}
-        _ = node_removed.notified() => tracing::info!("node removed; shutting down"),
-        () = shutdown.cancelled() => tracing::info!("shutting down"),
-    }
+    let ended = tokio::select! {
+        // It starts again as its identity (launchd restarts it), with every connection, proof and certificate anew.
+        moved = &mut moved => moved,
+        _ = &mut presence_loop => Ok(()),
+        _ = &mut state_loop => Ok(()),
+        _ = node_removed.notified() => {
+            tracing::info!("node removed; shutting down");
+            Ok(())
+        }
+        () = shutdown.cancelled() => {
+            tracing::info!("shutting down");
+            Ok(())
+        }
+    };
     presence_loop.abort();
     state_loop.abort();
-    Ok(())
+    ended
 }
 
 /// Builds the disabled-by-default [`scaleset::NativeRunnerConfig`] from persisted `config.json`
@@ -1229,6 +1304,7 @@ mod tests {
         let lan_peers_trigger = wg.tunnel_up_notify();
         let ctx = nats::MacContext {
             node: "nick".into(),
+            wire: "nick".into(),
             state_dir: "/tmp/orbit-mac-unused".into(),
             hub_key: HubKey::default(),
             primary_user: None,
@@ -1309,6 +1385,7 @@ mod tests {
         let dir_str = dir.to_string_lossy().into_owned();
         let cfg = config::SavedConfig {
             node: Some("nick".into()),
+            node_id: None,
             nats_url: Some("nats://10.44.0.2:4222".into()),
             subject_prefix: Some("orbit".into()),
             primary_user: Some("nckrtl".into()),
@@ -1698,6 +1775,7 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
         config::write_nats_seed(&state_dir, &seed).unwrap();
         let saved = config::SavedConfig {
             node: Some("mac-test".into()),
+            node_id: None,
             nats_url: Some(format!("nats://127.0.0.1:{port}")),
             subject_prefix: Some("orbit".into()),
             primary_user: Some("daemon".into()),

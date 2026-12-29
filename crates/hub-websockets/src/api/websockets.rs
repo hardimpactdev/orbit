@@ -683,6 +683,7 @@ mod tests {
         let (_server, live) = live_registry(&s).await;
         let node_key = orbit_proto::seal::SealKey::generate();
         runtime(Some(&node_key.public())).await;
+        let ws = orbit_hub_core::testing::wire("ws").await;
 
         let failed = completed(&s, create(live.clone(), chat()).await).await;
         assert_eq!(failed["status"], "failed", "{failed}");
@@ -705,7 +706,7 @@ mod tests {
             .unwrap();
         let sealed = kv.entry(&app.app_id).await.unwrap().unwrap();
         let entries: wire::SealedApps = serde_json::from_slice(&sealed.value).unwrap();
-        let plain = node_key.open_sealed(&entries["ws"]).unwrap();
+        let plain = node_key.open_sealed(&entries[&ws]).unwrap();
         let published: wire::App = serde_json::from_slice(&plain).unwrap();
         assert!(published == app.registry_entry());
 

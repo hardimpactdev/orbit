@@ -93,16 +93,19 @@ async fn rebind_instances(m: &Movement, rollback: bool) -> Result<(), JobError> 
             .await
             .map_err(db_err)?
             .ok_or_else(|| format!("Instance {id} was removed during relocation"))?;
-        let old = attach::listener_for(&instance.node, &previous);
-        if !started && old.is_some_and(|n| n.node != m.from) {
+        // The worker side of a split Instance picks a listener of its own.
+        let sides = std::iter::once(&instance.node).chain(&instance.worker_node);
+        let stays = |side: &String| {
+            attach::listener_for(side, &previous).is_some_and(|listener| listener.node != m.from)
+        };
+        if !started && sides.into_iter().all(stays) {
             continue;
         }
-        let new = attach::listener_for(&instance.node, &next);
-        let listener = if rollback { old } else { new };
+        let listeners = if rollback { &previous } else { &next };
         record_step(&began, &json!({})).await?;
         let tag = if rollback { "restore" } else { "switch" };
         if let Err(error) =
-            attach::rebind_websocket(&m.state, &instance, listener, &format!("{tag}-{id}")).await
+            attach::rebind_websocket(&m.state, &instance, listeners, &format!("{tag}-{id}")).await
         {
             if !rollback {
                 return Err(error);

@@ -3377,7 +3377,7 @@ pub(crate) async fn check_signing_fleet_ready(
             message: format!("signing node {signing_node} is offline or has no fresh heartbeat"),
         });
     };
-    if app_state.locks.has_exclusive_node(&signing_node, None)
+    if app_state.locks.has_exclusive_node(node.id, None)
         || db::has_running_node_operation(&signing_node).await?
     {
         return Ok(SigningFleetReadiness::BusyNode);
@@ -3577,7 +3577,7 @@ pub(crate) async fn mini_has_migrated_to_signed_worker(signing_node: &str) -> db
               AND json_extract(ms.result, '$.receipt.sha256') = json_extract(tu.result, '$.source_sha256')
             )
           )
-         WHERE tu.node = ?3
+         WHERE tu.node = (SELECT id FROM nodes WHERE name = ?3)
            AND tu.kind IN (?4, ?5)
            AND tu.status = 'succeeded'
            AND json_extract(tu.params, '$.manager') IN (?6, ?10)
@@ -5911,7 +5911,7 @@ pub(crate) async fn check_generic_signing_fleet_ready(
             message: format!("signing node {signing_node} is offline or has no fresh heartbeat"),
         });
     };
-    if app_state.locks.has_exclusive_node(&signing_node, None)
+    if app_state.locks.has_exclusive_node(node.id, None)
         || db::has_running_node_operation(&signing_node).await?
     {
         return Ok(SigningFleetReadiness::BusyNode);

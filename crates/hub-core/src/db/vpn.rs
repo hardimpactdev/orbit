@@ -30,7 +30,7 @@ pub struct Settings {
 }
 
 pub async fn settings() -> Result<Option<Settings>> {
-    sql("SELECT address, listen_port, endpoint, domain, hub_node, imported_domains, zone_digest, converged_at, applied_input, peer_policy
+    sql("SELECT address, listen_port, endpoint, domain, COALESCE((SELECT name FROM node_names WHERE id = hub_node), hub_node), imported_domains, zone_digest, converged_at, applied_input, peer_policy
          FROM vpn WHERE id = 1")?
         .select_one()
         .await?
@@ -62,7 +62,7 @@ pub async fn set_settings(settings: &Settings, now: DateTime<Utc>) -> Result<()>
         super::firewall::lan_changed(super::firewall::Lan::All).await?;
     }
     sql("INSERT INTO vpn (id, address, listen_port, endpoint, domain, hub_node, imported_domains, updated_at)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         VALUES (1, ?1, ?2, ?3, ?4, COALESCE((SELECT id FROM nodes WHERE name = ?5), ?5), ?6, ?7)
          ON CONFLICT (id) DO UPDATE SET address = excluded.address, listen_port = excluded.listen_port,
              endpoint = excluded.endpoint, domain = excluded.domain, hub_node = excluded.hub_node,
              imported_domains = excluded.imported_domains, updated_at = excluded.updated_at")?
@@ -79,7 +79,7 @@ pub async fn set_settings(settings: &Settings, now: DateTime<Utc>) -> Result<()>
 }
 
 pub async fn active_hub() -> Result<Option<String>> {
-    sql("SELECT node FROM node_roles WHERE role = 'vpn' AND status = 'active' ORDER BY node LIMIT 1")?
+    sql("SELECT (SELECT name FROM nodes WHERE id = node) FROM node_roles WHERE role = 'vpn' AND status = 'active' ORDER BY (SELECT name FROM nodes WHERE id = node) LIMIT 1")?
         .scalar::<String>()
         .await
 }
@@ -236,12 +236,17 @@ pub async fn clear_peer_policy() -> Result<()> {
 }
 
 pub async fn set_wireguard_ip(node: &str, address: Option<Ipv4Addr>) -> Result<()> {
-    sql("UPDATE nodes SET wireguard_ip = ?2 WHERE name = ?1")?
-        .bind(node)
-        .bind(address.map(|a| a.to_string()))
-        .statement()
-        .await?;
-    Ok(())
+    let address = address.map(|a| a.to_string());
+    super::transaction(async |_| {
+        super::address_waits::moves(node, address.as_deref()).await?;
+        sql("UPDATE nodes SET wireguard_ip = ?2 WHERE name = ?1")?
+            .bind(node)
+            .bind(&address)
+            .statement()
+            .await?;
+        super::firewall::lan_changed(super::firewall::Lan::Peers).await
+    })
+    .await
 }
 
 /// The node that has this WireGuard address, if any.
@@ -316,7 +321,12 @@ pub async fn insert_peer(p: &Peer, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// Deletes a peer. The answers imported for it are its Node's from then on, when it has registered as one.
 pub async fn delete_peer(name: &str) -> Result<()> {
+    sql("UPDATE private_dns_records SET requester = n.id FROM nodes n WHERE requester = ?1 AND n.name = ?1")?
+        .bind(name)
+        .statement()
+        .await?;
     sql("DELETE FROM vpn_peers WHERE name = ?1")?
         .bind(name)
         .statement()
@@ -325,7 +335,8 @@ pub async fn delete_peer(name: &str) -> Result<()> {
 }
 
 pub async fn imported() -> Result<Vec<Imported>> {
-    sql("SELECT kind, name, address, requester FROM private_dns_records ORDER BY id")?
+    sql("SELECT kind, name, address, COALESCE((SELECT n.name FROM nodes n WHERE n.id = requester), requester)
+         FROM private_dns_records ORDER BY id")?
         .select()
         .await?
         .iter()
@@ -466,7 +477,7 @@ pub struct PrivateRoute {
 }
 
 pub async fn private_routes() -> Result<Vec<PrivateRoute>> {
-    sql("SELECT domain, node, fleet_mailpit FROM routes WHERE status = 'active' AND publication = 'private' ORDER BY id")?
+    sql("SELECT domain, (SELECT name FROM nodes WHERE id = node), fleet_mailpit FROM routes WHERE status = 'active' AND publication = 'private' ORDER BY id")?
         .select()
         .await?
         .iter()
@@ -475,7 +486,7 @@ pub async fn private_routes() -> Result<Vec<PrivateRoute>> {
 }
 
 pub async fn removing_nodes() -> Result<std::collections::BTreeSet<String>> {
-    sql("SELECT node FROM node_removals")?
+    sql("SELECT (SELECT name FROM nodes WHERE id = node) FROM node_removals")?
         .select()
         .await?
         .iter()

@@ -16,7 +16,7 @@ use orbit_incus::{
 };
 use orbit_proto::{
     ActionError,
-    instance_exec::{Exec, Executed, KILL_AFTER_SECONDS, OUTPUT_BYTES, error_code},
+    instance_exec::{Exec, Executed, KILL_AFTER_SECONDS, OUTPUT_BYTES, error_code, failed_step},
     rpc,
 };
 use serde_json::{Value, json};
@@ -132,6 +132,16 @@ fn failed(detail: &str) -> ActionError {
     ActionError::coded(error_code::FAILED, detail)
 }
 
+/// [`failed`] before the command was started.
+fn nothing_ran(detail: &str) -> ActionError {
+    failed(detail).with_step(failed_step::NOTHING_RAN)
+}
+
+/// [`failed`] while something of the command may still run.
+fn may_still_run(detail: &str) -> ActionError {
+    failed(detail).with_step(failed_step::STOP_UNCONFIRMED)
+}
+
 /// The systemd scope of the run `run`. It holds every process the command starts until each one ended.
 fn scope(run: &str) -> String {
     format!("orbit-exec-{run}.scope")
@@ -198,7 +208,7 @@ impl Guest<'_> {
 
     /// Refuses a container that does not run or that Incus does not hold as a restricted guest.
     fn admit(&self) -> Result<(), ActionError> {
-        let unreadable = |_| failed("Could not read the Instance's container; nothing ran.");
+        let unreadable = |_| nothing_ran("Could not read the Instance's container; nothing ran.");
         let query = InstanceQuery {
             socket: self.socket.into(),
             ..InstanceQuery::new(self.project, self.name, 30).map_err(unreadable)?
@@ -206,7 +216,7 @@ impl Guest<'_> {
         let InstanceRead::Present { status, config, .. } =
             orbit_incus::instance_read(&query).map_err(unreadable)?
         else {
-            return Err(failed("The Instance has no container on this node."));
+            return Err(nothing_ran("The Instance has no container on this node."));
         };
         if config.get(RESTRICTED).map(String::as_str) != Some("true") {
             return Err(ActionError::coded(
@@ -215,7 +225,7 @@ impl Guest<'_> {
             ));
         }
         if status != "Running" {
-            return Err(failed("The Instance's container is not running."));
+            return Err(nothing_ran("The Instance's container is not running."));
         }
         Ok(())
     }
@@ -251,7 +261,7 @@ impl Guest<'_> {
         let argv = agent_argv(RESOLVE, &["orbit-resolve", WORKSPACE, folder]);
         let ran = self
             .exec(&argv, "/", None, RESOLVE_TIMEOUT, cancel)
-            .map_err(|_| failed("Could not reach the Instance; nothing ran."))?;
+            .map_err(|_| nothing_ran("Could not reach the Instance; nothing ran."))?;
         Some(ran)
             .filter(|ran| ran.code == 0)
             .and_then(|ran| resolved(&ran.stdout))
@@ -260,7 +270,7 @@ impl Guest<'_> {
             })
             .map(|(_, folder)| folder)
             .ok_or_else(|| {
-                failed("The working folder is missing, cannot be entered, or lies outside the workspace; nothing ran.")
+                nothing_ran("The working folder is missing, cannot be entered, or lies outside the workspace; nothing ran.")
             })
     }
 
@@ -294,7 +304,7 @@ impl Guest<'_> {
     fn run(&self, order: &Exec, cancel: &OutputCancel) -> Result<Executed, ActionError> {
         let folder = order
             .folder()
-            .ok_or_else(|| failed("The working folder lies outside the workspace."))?;
+            .ok_or_else(|| nothing_ran("The working folder lies outside the workspace."))?;
         let _instance = instance_lock::hold_within(order.instance_id.unsigned_abs(), LOCK_WAIT)
             .ok_or_else(|| {
                 ActionError::coded(
@@ -333,26 +343,28 @@ impl Guest<'_> {
                     return settle(&end, &ran.stdout, limit, elapsed, gone);
                 }
                 if !gone {
-                    return Err(failed(
+                    return Err(may_still_run(
                         "The command ended without a known status, and what it started may still run.",
                     ));
                 }
                 failed("The command ended without a known status; it may have run.")
+                    .with_step(failed_step::STOPPED)
             }
             Err(ExecFailure {
                 operation: None, ..
-            }) => failed("Could not start the command in the Instance; nothing ran."),
+            }) => nothing_ran("Could not start the command in the Instance; nothing ran."),
             Err(ExecFailure {
                 operation: Some(operation),
                 ..
             }) => {
                 // Not even a cancel is over before the command is.
                 if !self.stop(&run, Some(&operation)) {
-                    return Err(failed(
+                    return Err(may_still_run(
                         "Contact with the command was lost; it may have run and may still run.",
                     ));
                 }
                 failed("Contact with the command was lost; it may have run and was stopped.")
+                    .with_step(failed_step::STOPPED)
             }
         };
         Err(or_cancelled(failure))
@@ -405,7 +417,7 @@ fn settle(
         duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
     };
     if !gone {
-        let error = failed(if executed.timed_out {
+        let error = may_still_run(if executed.timed_out {
             "The command ran out of time, but it could not be confirmed stopped; processes it started may still run."
         } else {
             "The command ended, but processes it started could not be confirmed stopped and may still run."

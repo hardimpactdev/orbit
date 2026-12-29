@@ -142,6 +142,8 @@ incus project list --format csv --columns n | sed 's/ (current)//' | grep '^orbi
         await until("the pinned Hub key", 60, () => node(name).hub_public_key === pinned);
         expect(script(w, name, `grep ^ORBIT_HUB_PUBLIC_KEY= ${env}`)).toBe("ORBIT_HUB_PUBLIC_KEY=" + pinned);
         expect(node(name).nats_key).toBe(credentials);
+        // Its enrollment gave the agent the identity it connects as, and no converge changes that.
+        expect(script(w, name, `grep ^ORBIT_NODE_ID= ${env}`)).toMatch(/^ORBIT_NODE_ID=[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
         expect(serving()).toBe(steady);
 
         const unit = sum(caddy);

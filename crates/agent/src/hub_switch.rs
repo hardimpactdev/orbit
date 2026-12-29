@@ -1739,6 +1739,15 @@ mod tests {
                     .collect()
             }
 
+            /// Whether the firewall lets peers reach each other through this node.
+            fn forwards_peers(&self) -> bool {
+                let table = self.firewall.lock().unwrap().ruleset();
+                table
+                    .rules
+                    .iter()
+                    .any(|rule| rule.comment == "floor:wireguard-forward")
+            }
+
             /// Whether the firewall accepts the WireGuard listener on `port`.
             fn listener_open(&self, port: u16) -> bool {
                 self.firewall.lock().unwrap().ruleset().rules.iter().any(|rule| {
@@ -1909,7 +1918,7 @@ mod tests {
                 vec![OLD_HUB.to_owned()],
                 "staging is passive"
             );
-            assert!(!node.listener_open(51821));
+            assert!(!node.listener_open(51821) && !node.forwards_peers());
             assert_eq!(
                 orbit_agent_vpn::handoff::public_key(&node.vpn.host).unwrap(),
                 public()
@@ -1921,6 +1930,7 @@ mod tests {
                 node.listener_open(51821),
                 "the firewall opens the new listener"
             );
+            assert!(node.forwards_peers(), "and its peers reach each other");
             assert!(
                 !node.listener_open(51820),
                 "only the planned listener is authorized"
@@ -1929,6 +1939,7 @@ mod tests {
             assert_eq!(node.vpn.kernel.listen_port("orbit"), Some(51821));
             assert_eq!(node.hub_keys(), vec![OLD_HUB.to_owned()]);
             assert!(!node.listener_open(51821), "and closes it on rollback");
+            assert!(!node.forwards_peers());
         }
 
         #[test]

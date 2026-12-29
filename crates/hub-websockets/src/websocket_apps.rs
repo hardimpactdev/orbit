@@ -1,10 +1,12 @@
-//! Publishes app changes to JetStream KV and serves sealed snapshots over Core NATS and the message bus.
+//! Publishes app changes to JetStream KV and serves sealed snapshots over Core NATS and the message bus. A node on the bus hears
+//! only that the apps changed ([`announce`]), and asks for them again.
 
 use std::collections::BTreeMap;
 
 use async_nats::{HeaderMap, jetstream};
 use futures::{StreamExt as _, TryStreamExt as _};
 use orbit_hub_core::asks::{self, Failure};
+use orbit_hub_core::bus_link::Notice;
 use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
 use orbit_proto::{ask, seal, websocket_apps as wire};
 
@@ -46,16 +48,22 @@ async fn bucket(state: &AppState) -> Result<jetstream::kv::Store> {
     Ok(js.get_key_value(&name).await?)
 }
 
+/// The seal key of each node that serves websocket apps, by who the node is on NATS. One that is nobody there right now gets
+/// all of them when it asks.
 async fn recipients() -> db::Result<BTreeMap<String, String>> {
-    db::sql(
-        "SELECT n.name, n.seal_key FROM nodes n JOIN node_roles r ON r.node = n.name
+    let rows = db::sql(
+        "SELECT n.name, n.seal_key FROM nodes n JOIN node_roles r ON r.node = n.id
              WHERE r.role = 'websocket' AND r.status <> 'removing' AND n.seal_key IS NOT NULL",
     )?
     .select()
-    .await?
-    .iter()
-    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
-    .collect()
+    .await?;
+    let mut recipients = BTreeMap::new();
+    for row in rows {
+        if let Some(token) = db::node_wire::token(&row.try_get::<String>(0)?).await? {
+            recipients.insert(token, row.try_get(1)?);
+        }
+    }
+    Ok(recipients)
 }
 
 fn headers(version: &apps::Version) -> HeaderMap {
@@ -103,7 +111,9 @@ pub async fn upsert(state: &AppState, app: &wire::App, version: &apps::Version) 
         version,
         &recipients().await.map_err(database_error)?,
     )
-    .await
+    .await?;
+    announce(state).await;
+    Ok(())
 }
 
 pub async fn delete(state: &AppState, app_id: &str, version: &apps::Version) -> Result<()> {
@@ -122,7 +132,28 @@ pub async fn delete(state: &AppState, app_id: &str, version: &apps::Version) -> 
         )
         .await?
         .await?;
+    announce(state).await;
     Ok(())
+}
+
+/// Tells the nodes that serve websocket apps over the message bus that the apps changed.
+async fn announce(state: &AppState) {
+    let told = async {
+        let nodes = db::sql(
+            "SELECT n.id FROM nodes n JOIN node_roles r ON r.node = n.id
+             WHERE r.role = 'websocket' AND r.status <> 'removing'",
+        )?
+        .select()
+        .await?;
+        for node in nodes {
+            let node = orbit_hub_core::node_id::NodeId::read(&node, 0)?;
+            state.bus_link.notify(node, Notice::WebsocketApps);
+        }
+        db::Result::Ok(())
+    };
+    if let Err(error) = told.await {
+        tracing::warn!(%error, "cannot read whom to tell of the websocket apps");
+    }
 }
 
 /// Repairs the projection from the Hub's durable registry, then asks connected agents to resnapshot.
@@ -150,6 +181,7 @@ pub async fn sync(state: &AppState) -> Result<()> {
     for app in &live {
         put(state, &app.registry_entry(), &version, &recipients).await?;
     }
+    announce(state).await;
     store.put(wire::REFRESH, Default::default()).await?;
     Ok(())
 }
@@ -293,12 +325,13 @@ mod tests {
         db::record_seal_key("destination", &seal.public())
             .await
             .unwrap();
-        let inbox = "_INBOX.destination.relocation";
-        let mut replies = state.nats.subscribe(inbox).await.unwrap();
+        let destination = orbit_hub_core::testing::wire("destination").await;
+        let inbox = format!("_INBOX.{destination}.relocation");
+        let mut replies = state.nats.subscribe(inbox.clone()).await.unwrap();
         state
             .nats
             .publish_with_reply(
-                wire::snapshot_subject(&state.subject_prefix, "destination"),
+                wire::snapshot_subject(&state.subject_prefix, &destination),
                 inbox,
                 serde_json::to_vec(&wire::PageRequest::default())
                     .unwrap()

@@ -290,7 +290,7 @@ async fn store_version(db: &Connection, version: &Version, mode: Mode) -> Result
     };
     let rows = bind(db.query(
         "SELECT (id, entry_id, number, media_type, size_bytes, sha256, storage_key, created_by_node, created_at)
-             IS (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             IS (?1, ?2, ?3, ?4, ?5, ?6, ?7, (SELECT id FROM nodes WHERE name = ?8), ?9)
          FROM project_document_versions
          WHERE id = ?1 OR (entry_id = ?2 AND number = ?3) OR storage_key = ?7",
     )).select().await.map_err(database_error)?;
@@ -299,7 +299,7 @@ async fn store_version(db: &Connection, version: &Version, mode: Mode) -> Result
         let inserted = bind(db.query(
             "INSERT INTO project_document_versions
                 (id, entry_id, number, media_type, size_bytes, sha256, storage_key, created_by_node, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, COALESCE((SELECT id FROM nodes WHERE name = ?8), ?8), ?9) RETURNING id",
         )).insert_returning_id().await.map_err(database_error).context("insert destination document version")?;
         ensure!(
             inserted == Some(id),

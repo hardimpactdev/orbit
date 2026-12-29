@@ -7,7 +7,7 @@ use orbit_extension::{HostResult, Refusal, task_merge::FailedCheck};
 use orbit_proto::instance_check::Commit;
 
 /// GitHub's dequeue reason for a pull request someone took out of the queue by hand.
-const MANUAL: &str = "MANUAL";
+pub(super) const MANUAL: &str = "MANUAL";
 /// A refused squash merge uses the same head-scoped hold as a manual dequeue.
 pub(super) const DIRECT_MERGE_REFUSED: &str = "DIRECT_MERGE_REFUSED";
 /// A permanently refused merge-queue enqueue holds that head until a new commit or reopen.
@@ -16,6 +16,7 @@ pub(super) const ENQUEUE_REFUSED: &str = "ENQUEUE_REFUSED";
 /// The reason a destroyed merge group gives when it took the pull request out of the queue, until the pull request's
 /// own dequeue names a more specific one.
 const GROUP_DEQUEUED: &str = "dequeued";
+const DEQUEUE_PENDING: &str = "tasks.pr_merge.dequeue_pending";
 /// The failure recorded when GitHub evicts a pull request for red CI without naming the check.
 pub(super) const MERGE_QUEUE_CHECK: &str = "merge_queue";
 
@@ -47,10 +48,27 @@ pub(super) fn enqueue_refused(head: &Commit, details: Option<serde_json::Value>)
     }
 }
 
+/// The wait of a head that left the merge queue for a reason GitHub has not given.
+pub(super) fn dequeue_pending(head: &Commit) -> Refusal {
+    Refusal::conflict(
+        DEQUEUE_PENDING,
+        format!(
+            "Head {} left the merge queue and GitHub has not yet said why. Its pull request dequeue event decides; a new \
+             commit or reopening the pull request also ends the wait.",
+            head.as_str()
+        ),
+    )
+}
+
+/// Whether a dequeue for `reason` holds its head.
+pub(super) fn holds(reason: &str) -> bool {
+    matches!(reason, MANUAL | "CI_FAILURE" | "CI_TIMEOUT")
+}
+
 /// The recorded admission hold of one pull request. Its head's first red check is recorded too, as audit evidence only:
 /// admission reads live checks, so a rerun that turns them green admits the head.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct PullState {
+pub(crate) struct PullState {
     /// The head last dequeued or refused a direct merge.
     pub sha: Option<String>,
     /// The dequeue or direct merge refusal reason.
@@ -115,17 +133,22 @@ impl PullState {
             ));
         }
         if self.reason.as_deref() == Some(GROUP_DEQUEUED) {
-            return Some(Refusal::conflict(
-                "tasks.pr_merge.dequeue_pending",
-                format!(
-                    "GitHub destroyed the merge group of head {} and has not yet said why it left the merge queue. \
-                     Its pull request dequeue event decides; a new commit or reopening the pull request also ends the \
-                     wait.",
-                    head.as_str()
-                ),
-            ));
+            return Some(dequeue_pending(head));
         }
         None
+    }
+
+    /// [`Self::hold`] without the wait for a dequeue's reason: for Orbit's own repository GitHub's queue events give it
+    /// ([`super::eviction::read`]).
+    pub(super) fn settled_hold(&self, head: &Commit) -> Option<Refusal> {
+        self.hold(head).filter(|hold| hold.code != DEQUEUE_PENDING)
+    }
+
+    /// The reason recorded for `head`, whichever delivery or refusal gave it.
+    pub(super) fn reason_for(&self, head: &Commit) -> Option<&str> {
+        self.reason
+            .as_deref()
+            .filter(|_| self.sha.as_deref() == Some(head.as_str()))
     }
 }
 
@@ -174,7 +197,7 @@ pub(super) async fn read(project: i64, pull: u64) -> HostResult<PullState> {
 }
 
 /// Clears what was recorded for any head other than the live `head` of the open pull request, then reads what is left.
-pub(super) async fn observe(project: i64, pull: u64, head: &Commit) -> HostResult<PullState> {
+pub(crate) async fn observe(project: i64, pull: u64, head: &Commit) -> HostResult<PullState> {
     let db = default_connection().map_err(database_error)?;
     execute(
         db.query("UPDATE task_pull_state SET open = 1 WHERE project_id = ?1 AND pull_request = ?2")
@@ -207,13 +230,15 @@ pub(super) async fn observe(project: i64, pull: u64, head: &Commit) -> HostResul
     read(project, pull).await
 }
 
-/// Records that pull request `pull` is closed, merged or not. What was recorded for its head stays.
-pub(super) async fn closed(project: i64, pull: u64) -> HostResult<()> {
+/// Records that a live read found pull request `pull` closed without a merge, also when nothing else was recorded for it.
+/// What was recorded for its head stays, and [`observe`] of a reopened one opens it again.
+pub(crate) async fn closed(project: i64, pull: u64) -> HostResult<()> {
     execute(
         default_connection()
             .map_err(database_error)?
             .query(
-                "UPDATE task_pull_state SET open = 0 WHERE project_id = ?1 AND pull_request = ?2",
+                "INSERT INTO task_pull_state (project_id, pull_request, open) VALUES (?1, ?2, 0)
+                 ON CONFLICT (project_id, pull_request) DO UPDATE SET open = 0",
             )
             .bind(project)
             .bind(number(pull)?),
@@ -400,7 +425,8 @@ pub(super) async fn remove(project: i64, pull: u64) -> HostResult<()> {
             .bind(project)
             .bind(number(pull)?),
     )
-    .await
+    .await?;
+    super::eviction::forget(project, pull).await
 }
 
 #[cfg(test)]
@@ -452,6 +478,43 @@ mod tests {
             row.try_get(1).unwrap(),
             row.try_get::<i64>(2).unwrap() == 1,
         )
+    }
+
+    async fn open(project: i64) -> Option<i64> {
+        default_connection()
+            .unwrap()
+            .query("SELECT open FROM task_pull_state WHERE project_id = ?1 AND pull_request = 5")
+            .bind(project)
+            .scalar()
+            .await
+            .unwrap()
+    }
+
+    /// A close is remembered without an earlier record, holds no head and gives way to a live read that finds the pull
+    /// request open. An open one without a record gets none.
+    #[laravel::test(app = crate::tests::app)]
+    async fn a_close_is_remembered_without_an_earlier_record(_app: Application) {
+        let project = project().await;
+        let head = commit('a');
+        observe(project, 5, &head).await.unwrap();
+        assert_eq!(open(project).await, None);
+        for _ in 0..2 {
+            closed(project, 5).await.unwrap();
+            assert_eq!(open(project).await, Some(0));
+            assert_eq!(read(project, 5).await.unwrap(), PullState::default());
+        }
+        let state = observe(project, 5, &head).await.unwrap();
+        assert_eq!(
+            (open(project).await, state),
+            (Some(1), PullState::default())
+        );
+        // What is recorded later still finds its place, and a close keeps it.
+        record_failure(project, 5, &head, &check("lint"))
+            .await
+            .unwrap();
+        closed(project, 5).await.unwrap();
+        assert_eq!(open(project).await, Some(0));
+        assert_eq!(failure(project).await.1.as_deref(), Some("lint"));
     }
 
     #[laravel::test(app = crate::tests::app)]

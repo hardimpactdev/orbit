@@ -38,6 +38,92 @@ pub(super) fn plan() -> Plan {
     }
 }
 
+/// A node got another name, and another node took its former one, which is still the label on the stages and in the plan. No step
+/// learns what a node is called: each agent carries out the steps for its own identity alone, finds the stage it made before, and
+/// removes it.
+#[test]
+fn a_renamed_node_goes_on_with_its_stage_and_takes_no_step_of_another_node() {
+    let fake = orbit_incus::fake::Fake::new();
+    let seeds = [(A, 1), (B, 2)];
+    default_seeds(&fake, &stage_store(&fake), &seeds);
+    let agent = |node: &str| {
+        let mut ctx = crate::executor::tests::ctx();
+        ctx.node = node.into();
+        ctx
+    };
+    let ids = [Uuid::new_v4(), Uuid::new_v4()].map(|id| id.to_string());
+    let [renamed, replacement] = ids.each_ref().map(|id| agent(id));
+    let run = |ctx: &Context, node: &str, plan: &Plan, action: Step| {
+        let order = json!(Order {
+            node: node.into(),
+            plan: plan.clone(),
+            action,
+        });
+        run_step_in(ctx, &order, |_, _| Ok(stage_store(&fake)))
+    };
+    let store = stage_store(&fake);
+    // What it staged before it was renamed.
+    let before = order("two", B);
+    assert_eq!(staged(&fake, &store, &before, &[]).unwrap(), names(&[A, B]));
+
+    let p = order("two", B);
+    let expected = store.source(&p).unwrap();
+    let stage = || Step::StageInner {
+        expected: expected.clone(),
+        inner_base_snapshot: None,
+        inner_ancestors: Some(vec![]),
+    };
+    let steps: [fn() -> Step; 3] = [
+        || Step::Inspect,
+        || Step::CleanupSharedSourceStage,
+        || Step::Cleanup {
+            staging: true,
+            expected: None,
+        },
+    ];
+    // Another node's step is refused before anything is looked at, whichever of the two gets it.
+    let calls = fake.calls().len();
+    for (ctx, other) in [(&renamed, &ids[1]), (&replacement, &ids[0])] {
+        for action in steps.iter().map(|step| step()).chain([stage()]) {
+            for wrong in [other.as_str(), "one", "two"] {
+                let refused = run(
+                    ctx,
+                    wrong,
+                    &p,
+                    serde_json::from_value(json!(action)).unwrap(),
+                )
+                .unwrap_err();
+                assert_eq!(refused.code(), INVALID);
+            }
+        }
+    }
+    assert_eq!(fake.calls().len(), calls);
+
+    // Its refresh finds the stage with the seed, and copies nothing again.
+    let me = ids[0].as_str();
+    assert_eq!(
+        run(&renamed, me, &p, Step::Inspect).unwrap(),
+        json!(expected)
+    );
+    let receipt = run(&renamed, me, &p, stage()).unwrap();
+    assert_eq!(receipt["generation"], p.generation.to_string());
+    assert_eq!(receipt["inner_transfer"], "zfs_refresh");
+    let copied = |call: &orbit_incus::fake::Call| call.method == "POST";
+    assert!(
+        !fake.calls()[calls..].iter().any(copied),
+        "{:?}",
+        fake.calls()
+    );
+    lease::end(&store, &p);
+
+    let cleaned = run(&renamed, me, &p, Step::CleanupSharedSourceStage).unwrap();
+    assert_eq!(cleaned["shared_stage_removed"], true);
+    assert!(
+        fake.doc(&volume_path(STAGE)).is_none(),
+        "nothing is left behind"
+    );
+}
+
 #[test]
 fn nested_replica_capacity_and_writable_copies_follow_applied_node_settings() {
     use super::super::{CopyFrom, GIB, copy_order};
