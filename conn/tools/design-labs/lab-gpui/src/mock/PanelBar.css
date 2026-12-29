@@ -90,13 +90,13 @@
 }
 .panel-bar-field {
   flex: 1;
-  gap: 6px;
-  padding: 0 9px;
+  gap: var(--field-gap);
+  padding: 0 calc(var(--field-pad) - 1px);
   cursor: text;
 }
 .panel-bar .panel-bar-field > .icon {
-  width: 15px;
-  height: 15px;
+  width: var(--field-icon);
+  height: var(--field-icon);
   color: var(--muted);
 }
 .panel-bar .panel-bar-field input {

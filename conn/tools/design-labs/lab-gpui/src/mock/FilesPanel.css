@@ -100,13 +100,12 @@
   }
 }
 
-/* Tree column: rows as high as the search, indent 16 + depth x 19 from the panel's edge, gap 5. */
+/* Tree column: rows as high as the search, 19px further in for every level. */
 .lf-tree {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  /* A row's shape is that of the thread list's rows, and lines up with the bar's containers. What is in
-     it starts 16px from the panel's edge. */
+  /* A row's shape lines up with the bar's containers, its icon and name with the search's. */
   padding: 8px var(--control-inset) var(--control-inset);
   display: flex;
   flex-direction: column;
@@ -118,7 +117,7 @@
   align-items: center;
   width: 100%;
   height: var(--bar-control);
-  gap: 5px;
+  gap: var(--row-gap);
   padding-right: calc(16px - var(--control-inset));
   border-radius: var(--control-corner);
   text-align: left;

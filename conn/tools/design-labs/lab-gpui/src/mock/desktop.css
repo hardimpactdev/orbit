@@ -72,6 +72,16 @@ textarea:focus-visible {
   --control-corner: calc(var(--shell-radius) - var(--control-inset));
   --control-inner: calc(var(--bar-control) - 4px);
   --control-inner-corner: calc(var(--control-corner) - 2px);
+  /* What a field holds: from its edge to the icon, the icon, and from there to the text. */
+  --field-pad: 10px;
+  --field-icon: 15px;
+  --field-gap: 6px;
+  /* A row with a 16px mark under a search: the mark has its centre under that of the search's icon, and the
+     words start under the search's. From the row's shape, which is as wide as the containers. */
+  --row-mark: 16px;
+  --row-pad: calc(var(--field-pad) + (var(--field-icon) - var(--row-mark)) / 2);
+  --row-title: calc(var(--field-pad) + var(--field-icon) + var(--field-gap));
+  --row-gap: calc(var(--row-title) - var(--row-pad) - var(--row-mark));
   /* The thread list: from the containers to the first row's shape, and from a row's shape to the line
      between two groups. A page under a bar starts as far below it. A list under a bar has it as its own
      space, less the bar's inset, so rows scroll up to the bar. */
@@ -285,11 +295,10 @@ textarea {
 .thread-list {
   margin: 0 0 var(--shell-inset) var(--shell-inset);
   /* A row's shape lines up with the containers above it, and stands as far from the card's bottom when
-     the list is scrolled to its end. What is in the row starts 18.5px from the card's edge. */
+     the list is scrolled to its end. */
   --row-inset: calc(var(--control-inset) - var(--card-edge));
-  --row-pad: calc(18.5px - var(--control-inset));
   /* What stands at a row's end has its centre under that of the last button in the containers, which is
-     half a container from the container's end, as the row's shape is. */
+     half a container from the container's end, as the row's shape is. Titles without it end there. */
   --row-end: calc(var(--bar-control) / 2);
   padding: 8px var(--row-inset) var(--row-inset);
   flex: 1;
@@ -307,9 +316,9 @@ textarea {
   width: 100%;
   display: flex;
   text-align: left;
-  gap: 8px;
+  gap: var(--row-gap);
   align-items: flex-start;
-  padding: 8px var(--row-pad);
+  padding: 8px var(--row-end) 8px var(--row-pad);
   border-radius: var(--control-corner);
   color: color-mix(in srgb, var(--ink) 68%, var(--side));
 }
@@ -978,7 +987,7 @@ dt {
   /* A side list's rows are as high as the search over them (`--bar-control`): their words start under its
      icon, optically centred in the shape. */
   --panel-list-row-gap: 2px;
-  --panel-list-row-padding: 3px 10px 5px;
+  --panel-list-row-padding: 3px var(--field-pad) 5px;
   padding: 0 var(--shell-inset) var(--shell-inset) 0;
 }
 .panel-tab,
@@ -2041,7 +2050,7 @@ dt {
   flex: none;
   width: 12px;
   height: 12px;
-  margin-right: calc(var(--row-end) - 6px - var(--row-pad));
+  margin-right: -6px;
   color: color-mix(in srgb, var(--muted) 65%, transparent);
 }
 .pin-indicator .icon {
@@ -2082,7 +2091,7 @@ dt {
 .subagent + .subagent {
   margin-top: 2px;
 }
-/* Subagent rows: 36px tall; the mark starts under the thread's title (16px mark + 8px gap). */
+/* Subagent rows: 36px tall; the mark starts under the thread's title. */
 .subagent {
   position: relative;
   width: 100%;
@@ -2091,7 +2100,7 @@ dt {
   align-items: center;
   gap: 8px;
   height: 36px;
-  padding: 0 var(--row-pad) 0 calc(var(--row-pad) + 24px);
+  padding: 0 var(--row-end) 0 var(--row-title);
   border-radius: var(--control-corner);
   text-align: left;
   font-size: 14px;
@@ -2113,9 +2122,10 @@ dt {
 .subagent::after {
   content: "";
   position: absolute;
-  left: calc(var(--row-pad) + 8px);
+  left: calc(var(--row-pad) + var(--row-mark) / 2 - 0.5px);
   top: -26px;
-  width: 10px;
+  /* To 6px before the subagent's mark. */
+  width: calc(var(--row-gap) + var(--row-mark) / 2 + 0.5px - 6px);
   height: 44px;
   box-sizing: border-box;
   border-left: 1px solid color-mix(in srgb, var(--muted) 35%, var(--side));

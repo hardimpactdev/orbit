@@ -650,7 +650,7 @@ export function FilesPanel({
         aria-expanded={row.dir ? row.expanded : undefined}
         data-selected={selected === row.path || undefined}
         data-ignored={isIgnored(row.path) || undefined}
-        style={{ paddingLeft: `calc(${16 + row.depth * 19}px - var(--control-inset))` }}
+        style={{ paddingLeft: `calc(var(--row-pad) + ${row.depth * 19}px)` }}
         draggable
         onDragStart={(event) => {
           // The chip that follows the pointer toward the composer (`MentionDragPreview`).
