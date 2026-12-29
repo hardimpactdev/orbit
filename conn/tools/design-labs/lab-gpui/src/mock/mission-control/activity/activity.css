@@ -1,1 +1,83 @@
 /* The Activity page's own rules, each under a class of its own (`.mcx-activity-…`). */
+.mcx-activity-figures {
+  font-variant-numeric: tabular-nums;
+}
+.mcx .mcx-activity-mono {
+  font: 12px/20px "JetBrains Mono", ui-monospace, monospace;
+}
+.mcx-activity-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.mcx-activity-notice {
+  padding: 0 12px;
+}
+.panel .mcx-activity-notice > p {
+  margin: 4px 0 0;
+}
+
+/* What came in while the reader was further down. It takes no room and stays at the top. */
+.mcx-body > .mcx-activity-new {
+  position: sticky;
+  z-index: 2;
+  top: 0;
+  display: flex;
+  justify-content: center;
+  height: 0;
+  margin-bottom: -12px;
+}
+
+/* How much is loaded, and what loads more. */
+.mcx-activity-end {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: var(--bar-control);
+  padding: 0 var(--control-inset) 0 12px;
+  color: var(--muted);
+}
+
+/* As far under the properties as one block of a detail page is from the next. */
+.mcx-activity-stored {
+  padding: 20px var(--control-inset) 0;
+}
+/* What was stored with a record: a name and its value on a line, as much of it as there is. */
+.panel .mcx-activity-values {
+  display: grid;
+  gap: var(--side-list-gap);
+  padding: 0;
+}
+.panel .mcx-activity-values > div {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 5fr);
+  gap: 12px;
+  margin: 0;
+  min-height: var(--bar-control);
+  padding: 4px var(--mcx-text);
+  font: 12px/20px "JetBrains Mono", ui-monospace, monospace;
+}
+.panel .mcx-activity-values :is(dt, dd) {
+  margin: 0;
+  width: auto;
+  overflow-wrap: anywhere;
+}
+.panel .mcx-activity-values dt {
+  color: var(--muted);
+}
+.panel .mcx-activity-values dd {
+  display: flex;
+  gap: 4px;
+}
+.panel .mcx-activity-values dd > span {
+  color: var(--ink);
+}
+/* One on every line would be all there is to see, so it shows on the line that is pointed at. */
+.mcx-activity-values .lab-inline-button {
+  margin-block: -2px;
+  opacity: 0;
+}
+.mcx-activity-values > div:is(:hover, :focus-within) .lab-inline-button {
+  opacity: 1;
+}
