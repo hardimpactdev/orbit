@@ -280,6 +280,8 @@ async fn a_queue_target_needs_every_field_and_keeps_an_absent_queue_apart() {
                     body["variables"],
                     json!({"id": "PR_42", "owner": "org", "name": "app", "branch": "main"})
                 );
+                let window = format!("timelineItems(last: {QUEUE_EVENTS},");
+                assert!(body["query"].as_str().unwrap().contains(&window));
                 Json(answered.lock().unwrap().clone())
             },
         ),

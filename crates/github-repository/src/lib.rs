@@ -1345,9 +1345,12 @@ pub struct QueueTarget {
     pub pull_queue: Option<String>,
     /// Whether the pull request is in that merge queue.
     pub queued: bool,
-    /// The pull request's last 20 queue and reopen events, oldest first.
+    /// The pull request's last [`QUEUE_EVENTS`] queue and reopen events, oldest first.
     pub events: Vec<QueueEvent>,
 }
+
+/// How many of a pull request's latest queue and reopen events [`RepositoryClient::queue_target`] reads.
+pub const QUEUE_EVENTS: usize = 20;
 
 /// One event on a pull request that says how it entered or left a merge queue.
 #[derive(Debug, Clone, PartialEq, Eq)]

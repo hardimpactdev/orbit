@@ -62,13 +62,23 @@ impl Orbit<'_> {
         self.dequeued(head, "MERGE_CONFLICT").await;
     }
 
+    /// The merge group of the pull request is gone. Its delivery names no head.
+    async fn group_destroyed(&self, reason: &str) {
+        let payload = json!({"action": "destroyed", "reason": reason, "merge_group": {
+            "head_ref": format!("refs/heads/gh-readonly-queue/main/pr-{}-0123", self.number),
+            "base_ref": "refs/heads/main", "head_sha": GROUP
+        }});
+        self.deliver("merge_group", payload).await;
+    }
+
     async fn main_moves(&self, tip: &'static str) {
         self.github.lock().unwrap().tip = Some(tip);
         self.deliver("push", json!({"ref": "refs/heads/main", "after": tip}))
             .await;
     }
 
-    async fn head_moves(&self, head: &'static str) {
+    /// Someone pushes `head`, green and approved, before any delivery says so.
+    async fn push(&self, head: &'static str) {
         {
             let mut github = self.github.lock().unwrap();
             github.moved_green = true;
@@ -88,6 +98,10 @@ impl Orbit<'_> {
             approve(task, head).await;
             publication(task, self.number, head).await;
         }
+    }
+
+    async fn head_moves(&self, head: &'static str) {
+        self.push(head).await;
         let pull = json!({"number": self.number, "head": {"sha": head}});
         self.deliver(
             "pull_request",
@@ -263,14 +277,10 @@ async fn orbit_orders_removals_by_the_queue_events() {
                 .lock()
                 .unwrap()
                 .evict(orbit.number, Some("MERGE_CONFLICT"), None);
-            let destroyed = json!({"action": "destroyed", "reason": "dequeued", "merge_group": {
-                "head_ref": format!("refs/heads/gh-readonly-queue/main/pr-{}-0123", orbit.number),
-                "base_ref": "refs/heads/main", "head_sha": GROUP
-            }});
-            orbit.deliver("merge_group", destroyed.clone()).await;
+            orbit.group_destroyed("dequeued").await;
             assert_eq!(orbit.count(), 2, "{entry:?}");
             // Its duplicate comes while the pull request is queued again.
-            orbit.deliver("merge_group", destroyed).await;
+            orbit.group_destroyed("dequeued").await;
             tick().await;
             assert_eq!(orbit.count(), 2);
             if let Some(task) = orbit.task {
@@ -278,6 +288,99 @@ async fn orbit_orders_removals_by_the_queue_events() {
             }
         })
         .await;
+    }
+}
+
+/// The group's delivery puts the pull request back before its own delivery comes. That one, late, never explains how the
+/// later entry ended: a newer `main` waits until GitHub does.
+#[tokio::test]
+async fn orbit_never_explains_a_later_removal_by_a_late_delivery() {
+    for entry in [Entry::Sweep, Entry::Trusted] {
+        for (reason, named) in [
+            (None, None),
+            (None, Some(HEAD)),
+            (Some("UNKNOWN_REMOVAL_REASON"), None),
+        ] {
+            let github = MockGitHub::default();
+            let app = merge_app(Arc::clone(&github));
+            app.scope(async || {
+                let orbit = Orbit::new(&app, &github, entry).await;
+                github.lock().unwrap().tip = Some(TIP);
+                orbit.admit().await;
+                orbit.evict(Some("MERGE_CONFLICT"), None);
+                orbit.group_destroyed("dequeued").await;
+                assert_eq!(orbit.count(), 2, "{entry:?}");
+                orbit.dequeued(HEAD, "MERGE_CONFLICT").await;
+
+                orbit.evict(reason, named);
+                orbit.main_moves(NEXT_TIP).await;
+                orbit.held(PENDING_REASON).await;
+                // A delivery that comes now can still be about the first removal.
+                orbit.dequeued(HEAD, "MERGE_CONFLICT").await;
+                orbit.held(PENDING_REASON).await;
+                assert_eq!(orbit.count(), 2, "{entry:?}: {reason:?} {named:?}");
+                assert_eq!(spent().await, [pair(HEAD, TIP)]);
+
+                // GitHub explains that very removal, which then recovers once.
+                {
+                    let mut github = github.lock().unwrap();
+                    let events = github.timeline.get_mut(&orbit.number).unwrap();
+                    events.last_mut().unwrap()["reason"] = json!("MERGE_CONFLICT");
+                }
+                orbit.admit().await;
+                assert_eq!(orbit.count(), 3, "{entry:?}");
+                assert_eq!(spent().await, [pair(HEAD, TIP), pair(HEAD, NEXT_TIP)]);
+                orbit.conflict_evicts(HEAD, named).await;
+                orbit.held(CONFLICT).await;
+                assert_eq!(orbit.count(), 3);
+            })
+            .await;
+        }
+    }
+}
+
+/// A push lands before the delivery of the earlier head's destroyed group. The new head inherits nothing: its first entry
+/// is an ordinary one, and its own first conflict recovers once.
+#[tokio::test]
+async fn orbit_keeps_an_earlier_heads_removal_from_the_new_head() {
+    for entry in [Entry::Sweep, Entry::Trusted] {
+        for (reason, named, group) in [
+            ("MERGE_CONFLICT", Some(HEAD), "dequeued"),
+            ("MERGE_CONFLICT", None, "invalidated"),
+            ("MANUAL", Some(HEAD), "invalidated"),
+            ("CI_FAILURE", None, "dequeued"),
+        ] {
+            let github = MockGitHub::default();
+            let app = merge_app(Arc::clone(&github));
+            app.scope(async || {
+                let orbit = Orbit::new(&app, &github, entry).await;
+                orbit.admit().await;
+                orbit.evict(Some(reason), named);
+                orbit.push(MOVED).await;
+                orbit.group_destroyed(group).await;
+                assert_eq!(orbit.count(), 2, "{entry:?}: {reason} {group}");
+                assert!(spent().await.is_empty());
+                let inherited: Option<i64> = db::sql(
+                    "SELECT (SELECT COUNT(*) FROM task_conflict_evictions WHERE head_sha = ?1)
+                          + (SELECT COUNT(*) FROM task_pull_state WHERE dequeued_sha = ?1)",
+                )
+                .unwrap()
+                .bind(MOVED)
+                .scalar()
+                .await
+                .unwrap();
+                assert_eq!(inherited, Some(0), "{entry:?}: {reason} {group}");
+
+                orbit.conflict_evicts(MOVED, None).await;
+                assert_eq!(orbit.count(), 3, "{entry:?}: {reason} {group}");
+                assert_eq!(spent().await, [pair(MOVED, BASE)]);
+                orbit.conflict_evicts(MOVED, None).await;
+                tick().await;
+                orbit.settle().await;
+                assert_eq!(orbit.count(), 3);
+            })
+            .await;
+        }
     }
 }
 

@@ -77,15 +77,6 @@ pub(super) struct PullState {
     pub group_sha: Option<String>,
 }
 
-/// What deliveries said of a head's removal from the merge queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Told<'a> {
-    Nothing,
-    /// It was removed, without a reason.
-    Removed,
-    RemovedFor(&'a str),
-}
-
 impl PullState {
     /// Whether GitHub took `head` out of its merge queue for `CI_FAILURE` or `CI_TIMEOUT`.
     pub(super) fn evicted_for_ci(&self, head: &Commit) -> bool {
@@ -153,16 +144,11 @@ impl PullState {
         self.hold(head).filter(|hold| hold.code != DEQUEUE_PENDING)
     }
 
-    /// What deliveries said of GitHub removing `head` from its merge queue.
-    pub(super) fn told(&self, head: &Commit) -> Told<'_> {
-        if self.sha.as_deref() != Some(head.as_str()) {
-            return Told::Nothing;
-        }
-        match self.reason.as_deref() {
-            Some(DIRECT_MERGE_REFUSED | ENQUEUE_REFUSED) => Told::Nothing,
-            None | Some(GROUP_DEQUEUED) => Told::Removed,
-            Some(reason) => Told::RemovedFor(reason),
-        }
+    /// The reason recorded for `head`, whichever delivery or refusal gave it.
+    pub(super) fn reason_for(&self, head: &Commit) -> Option<&str> {
+        self.reason
+            .as_deref()
+            .filter(|_| self.sha.as_deref() == Some(head.as_str()))
     }
 }
 
