@@ -75,8 +75,9 @@ Below 560px of page width a filter in the bar shows its icon alone.
 option has. Several tables that sort as one take `order` and `onOrder`. A page without search, filters or actions has
 its name in the bar from 720px.
 `selected` marks a row, `align: "end"` is for figures. `roomy` gives a row 16px over and under its words
-(42px and its line), starts them under the search's drawn icon and sets the headings in capitals. Routes
-and the Dashboard have it, to be judged there. A main action is a `PanelBarPlay` or a
+(42px and its line), starts them under the search's drawn icon and sets the headings in capitals. A page's
+own roomy table starts at the bar's line and its headings stick there. Routes and the Dashboard have it, to
+be judged there. A main action is a `PanelBarPlay` or a
 `PanelBarButton primary` in `actions`.
 
 **Detail page.** Breadcrumb, title, actions, properties and tabs, as a task's.

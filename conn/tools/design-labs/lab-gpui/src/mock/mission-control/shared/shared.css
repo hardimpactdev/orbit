@@ -133,6 +133,21 @@
 .mcx .mcx-table[data-roomy] > .mcx-nothing {
   padding-block: 11px;
 }
+/* A page's own roomy table starts at the bar's line, so that its headings are as far under it as over their own,
+   and they stay there while the rows scroll. What stands before the table keeps its space under the bar. */
+.mcx .mcx-body:has(> .mcx-table[data-roomy]) {
+  padding-top: 0;
+  scroll-padding-top: 42px;
+}
+.mcx .mcx-body:has(> .mcx-table[data-roomy]) > :first-child:not(.mcx-table) {
+  margin-top: var(--control-inset);
+}
+.mcx .mcx-body > .mcx-table[data-roomy] th {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  background: var(--side);
+}
 /* Its text does not count towards the column's width, so it cannot push the others out. */
 .mcx .mcx-table td[data-flex] {
   max-width: 0;
