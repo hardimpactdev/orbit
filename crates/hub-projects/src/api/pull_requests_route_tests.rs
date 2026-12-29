@@ -934,3 +934,145 @@ async fn a_spent_viewer_quota_wakes_the_reader_at_its_reset(app: Application) {
         assert_eq!(status, StatusCode::OK, "{overlay}: {res}");
     }
 }
+
+/// The merge queue facts of the pull request in one answer.
+fn queue_facts(entry: &Value) -> [Option<Value>; 2] {
+    ["isInMergeQueue", "mergeQueuePosition"].map(|name| entry.get(name).cloned())
+}
+
+/// The list, the lookup and the detail tell the same about the merge queue, and none of them takes a read that GitHub
+/// refused for an exit.
+#[laravel::test(app = crate::app::testing)]
+async fn queue_fields_round_trip(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::start().await;
+    let observer = app.resolve::<PrObserver>().await;
+    let get = async |path: &str| {
+        let uri = format!("/api/v1/pull-requests{path}");
+        let (status, res) = call(&s, Method::GET, &uri, None).await;
+        assert_no_secret(&res.to_string());
+        (status, res)
+    };
+    let lookup = "/lookup?repository=acme/shop&number=12";
+    let listed = async || {
+        github.sent();
+        let (_, mut list) = get("").await;
+        let (_, mut found) = get(lookup).await;
+        assert_eq!(github.sent(), [], "a stored entry asks GitHub nothing");
+        let entry = list["data"]["entries"][0].take();
+        assert_eq!(found["data"]["entry"].take(), entry);
+        (queue_facts(&entry), list["data"]["sync"].take())
+    };
+    let queued = |position: i64| [Some(json!(true)), Some(json!(position))];
+
+    // A repository without a merge queue, then every place in one, then out again.
+    let steps = [None, Some(2), Some(1), None];
+    for position in steps {
+        github.queue(position);
+        observer.refresh_all();
+        observer.detail_cache().clear();
+        drain(&app, &s).await;
+        let expected = position.map_or([Some(json!(false)), None], queued);
+        let (entry, sync) = listed().await;
+        assert_eq!(entry, expected);
+        assert_eq!(sync["degraded"], false, "{sync}");
+        let (status, res) = show(&s, "shop", "view=detail").await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        assert_eq!(queue_facts(&res["data"]["data"]), expected);
+    }
+    github.queue(Some(1));
+    observer.refresh_all();
+    drain(&app, &s).await;
+    assert_eq!(listed().await.0, queued(1));
+
+    // GitHub withholds the field: the list keeps what was last known and says so, and the detail fails.
+    let secret = "ghs_SyntheticQueueToken1234567890abcd";
+    let refusal = format!("Resource not accessible by integration for {secret}");
+    github.withhold_queue(Some(refusal));
+    let unread = async |reason: &str| {
+        observer.refresh_all();
+        observer.detail_cache().clear();
+        drain(&app, &s).await;
+        let (entry, sync) = listed().await;
+        assert_eq!(entry, queued(1), "{reason}");
+        assert_eq!(sync["degraded"], true, "{sync}");
+        let (status, res) = show(&s, "shop", "view=detail").await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{res}");
+        assert_eq!(res["error"]["code"], "github.unavailable");
+        // A pull request that no row knows yet.
+        let other = format!("/lookup?repository=acme/shop&number={FORK_PULL}");
+        for _ in 0..2 {
+            let (status, found) = get(&other).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{found}");
+            assert_eq!(found["error"]["code"], "github.unavailable");
+        }
+        for message in [&sync["notice"], &res["error"]["message"]] {
+            let message = message.as_str().unwrap();
+            assert!(message.contains(reason), "{message}");
+            assert!(!message.contains(secret), "{message}");
+        }
+    };
+    unread("Resource not accessible by integration for [REDACTED]").await;
+
+    // The installation does not grant the permission. The other facts still arrive.
+    github.withhold_queue(None);
+    github.queue(None);
+    github.ungrant(Some("merge_queues"));
+    app.resolve::<ReadCache>().await.clear();
+    unread("merge_queues: read").await;
+
+    // With the grant the same read is a confirmed exit, and the notice ends.
+    github.ungrant(None);
+    app.resolve::<ReadCache>().await.clear();
+    observer.refresh_all();
+    drain(&app, &s).await;
+    let (entry, sync) = listed().await;
+    assert_eq!(entry, [Some(json!(false)), None]);
+    assert_eq!(sync["degraded"], false, "{sync}");
+}
+
+/// Only the reads that show the merge queue ask for it.
+#[laravel::test(app = crate::app::testing)]
+async fn only_queue_reads_ask_for_merge_queues(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::start().await;
+    let asked = async |read: &str| {
+        app.resolve::<ReadCache>().await.clear();
+        github.sent();
+        if read == "list" {
+            app.resolve::<PrObserver>().await.refresh_all();
+            drain(&app, &s).await;
+        } else if read == "summary" {
+            app.resolve::<PrObserver>()
+                .await
+                .refresh_pr(github.project.id, PULL);
+            drain(&app, &s).await;
+        } else {
+            let (status, res) = show(&s, "shop", read).await;
+            assert_eq!(status, StatusCode::OK, "{res}");
+        }
+        let sent = github.sent();
+        let mut mints = sent
+            .iter()
+            .filter(|sent| sent.call.ends_with("/access_tokens"));
+        let mint = mints.next().expect("a token request").body["permissions"].clone();
+        assert!(mints.next().is_none(), "{read}");
+        mint
+    };
+    let summary = json!({"pull_requests": "read", "merge_queues": "read", "contents": "read",
+                         "checks": "read", "statuses": "read"});
+    let mut detail = summary.clone();
+    detail["actions"] = json!("read");
+    for (read, expected) in [
+        ("list", summary.clone()),
+        ("summary", summary),
+        ("view=detail", detail),
+        (
+            "view=activity",
+            json!({"pull_requests": "read", "contents": "read"}),
+        ),
+        ("view=diff", json!({"pull_requests": "read"})),
+    ] {
+        assert_eq!(asked(read).await, expected, "{read}");
+    }
+}

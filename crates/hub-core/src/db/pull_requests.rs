@@ -3,7 +3,7 @@
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
-use orbit_github_pr::normalize::HeadChecks;
+use orbit_github_pr::normalize::{HeadChecks, MergeQueue};
 use orbit_github_pr::wire::{
     HubPullRequestEntry, HubPullRequestsSyncStatus, PullRequestActor, PullRequestCheckCounts,
     PullRequestLabel, PullRequestState,
@@ -60,7 +60,7 @@ pub struct PrSource {
 /// How much of a pull request a change can touch. Each level includes the ones before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Change {
-    /// Its checks, and whether they and its base let it merge.
+    /// Its checks, whether they and its base let it merge, and its place in the merge queue.
     Checks,
     /// Also what people write on it: title, state, labels, reviews, threads and comments.
     Discussion,
@@ -91,6 +91,8 @@ pub struct UpsertPullRequest {
     /// The head commit's checks. [`HeadChecks::Missing`] keeps the stored ones of the same head commit.
     pub checks: HeadChecks,
     pub mergeability: Option<String>,
+    /// Its place in the merge queue. [`MergeQueue::Missing`] keeps the stored one.
+    pub queue: MergeQueue,
     pub additions: i64,
     pub deletions: i64,
     pub changed_files: i64,
@@ -103,11 +105,13 @@ pub struct UpsertPullRequest {
 }
 
 impl UpsertPullRequest {
-    /// Counts join the hash only when known, so a row stored before they existed changes only when it gains some.
+    /// Counts and the merge queue join the hash only when known, so a row stored before they existed changes only when it
+    /// gains them.
     fn row_hash(
         &self,
         checks_state: Option<&str>,
         counts: Option<PullRequestCheckCounts>,
+        queue: QueueColumns,
     ) -> String {
         let mut hasher = Sha256::new();
         let mut fields = serde_json::json!([
@@ -140,10 +144,16 @@ impl UpsertPullRequest {
         if let (Some(counts), Some(fields)) = (counts, fields.as_array_mut()) {
             fields.push(serde_json::json!([counts.passed, counts.total]));
         }
+        if let ((Some(queued), position), Some(fields)) = (queue, fields.as_array_mut()) {
+            fields.push(serde_json::json!({"mergeQueue": [queued, position]}));
+        }
         hasher.update(fields.to_string().as_bytes());
         hex_lower(&hasher.finalize())
     }
 }
+
+/// `in_merge_queue` and `merge_queue_position`, both NULL while unknown.
+type QueueColumns = (Option<bool>, Option<i64>);
 
 fn hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -214,7 +224,8 @@ fn source_row(r: &Row) -> Result<PrSource> {
 }
 
 /// Upserts a tracked PR source. If `repository_id` changed (project retargeted), old PR rows for the
-/// previous repository ID under this project are immediately purged so stale client PRs never leak.
+/// previous repository ID under this project are immediately purged so stale client PRs never leak. Only
+/// [`set_merge_queue_error`] changes what is recorded about the merge queue of the same repository.
 pub async fn upsert_source(source: &PrSource) -> Result<()> {
     sql("DELETE FROM pull_requests WHERE project_id = ?1 AND repository_id != ?2")?
         .bind(source.project_id)
@@ -227,6 +238,8 @@ pub async fn upsert_source(source: &PrSource) -> Result<()> {
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
         ON CONFLICT (project_id) DO UPDATE SET
             installation_id = excluded.installation_id,
+            merge_queue_error = CASE WHEN pr_sources.repository_id = excluded.repository_id
+                THEN pr_sources.merge_queue_error END,
             repository_id = excluded.repository_id,
             repository = excluded.repository,
             state = excluded.state,
@@ -282,6 +295,17 @@ pub async fn mark_rate_limited(
     Ok(())
 }
 
+/// Records why the merge queue of a tracked source could not be read, or that it could. Returns whether that is new.
+pub async fn set_merge_queue_error(project_id: i64, error: Option<&str>) -> Result<bool> {
+    let changed = sql("UPDATE pr_sources SET merge_queue_error = ?2
+         WHERE project_id = ?1 AND merge_queue_error IS NOT ?2")?
+    .bind(project_id)
+    .bind(error)
+    .update()
+    .await?;
+    Ok(changed > 0)
+}
+
 /// Immediately purges a project's PR source and all projected pull requests (e.g., on uninstall or repo removal).
 pub async fn purge_project(project_id: i64) -> Result<u64> {
     sql("DELETE FROM pr_sources WHERE project_id = ?1")?
@@ -308,7 +332,8 @@ pub async fn purge_inactive_installations(active_installation_ids: &[i64]) -> Re
 pub async fn upsert_pr(pr: &UpsertPullRequest) -> Result<Option<Change>> {
     let existing = sql(
         "SELECT row_hash, head_sha, checks_state, checks_passed, checks_total,
-                base_branch, additions, deletions, changed_files, updated_at
+                base_branch, additions, deletions, changed_files, updated_at,
+                in_merge_queue, merge_queue_position
          FROM pull_requests
          WHERE project_id = ?1 AND repository_id = ?2 AND number = ?3",
     )?
@@ -324,7 +349,11 @@ pub async fn upsert_pr(pr: &UpsertPullRequest) -> Result<Option<Change>> {
         }
         (HeadChecks::Missing, _) => (None, None),
     };
-    let hash = pr.row_hash(checks_state.as_deref(), counts);
+    let queue = match (pr.queue, &existing) {
+        (MergeQueue::Missing, Some(row)) => queue_columns(row, 10)?,
+        (queue, _) => (queue.is_queued(), queue.position()),
+    };
+    let hash = pr.row_hash(checks_state.as_deref(), counts, queue);
     let change = match &existing {
         Some(row) if row.try_get::<String>(0)? == hash => None,
         Some(row) => Some(changed_since(row, pr)?),
@@ -350,14 +379,14 @@ pub async fn upsert_pr(pr: &UpsertPullRequest) -> Result<Option<Change>> {
             requested_reviewers_json, requested_teams_json, review_decision, checks_state,
             mergeability, additions, deletions, changed_files, comment_count,
             created_at, updated_at, merged_at, closed_at, synced_at, row_hash,
-            checks_passed, checks_total
+            checks_passed, checks_total, in_merge_queue, merge_queue_position
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
             ?10, ?11, ?12, ?13, ?14,
             ?15, ?16, ?17, ?18,
             ?19, ?20, ?21, ?22, ?23,
             ?24, ?25, ?26, ?27, ?28, ?29,
-            ?30, ?31
+            ?30, ?31, ?32, ?33
         )
         ON CONFLICT (project_id, repository_id, number) DO UPDATE SET
             node_id = excluded.node_id,
@@ -387,7 +416,9 @@ pub async fn upsert_pr(pr: &UpsertPullRequest) -> Result<Option<Change>> {
             synced_at = excluded.synced_at,
             row_hash = excluded.row_hash,
             checks_passed = excluded.checks_passed,
-            checks_total = excluded.checks_total")?
+            checks_total = excluded.checks_total,
+            in_merge_queue = excluded.in_merge_queue,
+            merge_queue_position = excluded.merge_queue_position")?
     .bind(pr.project_id)
     .bind(pr.repository_id)
     .bind(pr.number)
@@ -419,6 +450,8 @@ pub async fn upsert_pr(pr: &UpsertPullRequest) -> Result<Option<Change>> {
     .bind(&hash)
     .bind(counts.map(|counts| counts.passed))
     .bind(counts.map(|counts| counts.total))
+    .bind(queue.0.map(i64::from))
+    .bind(queue.1)
     .statement()
     .await?;
 
@@ -426,7 +459,7 @@ pub async fn upsert_pr(pr: &UpsertPullRequest) -> Result<Option<Change>> {
 }
 
 /// What differs between a stored `row` of [`upsert_pr`] and the read that replaces it. GitHub moves `updated_at` for
-/// everything but checks and mergeability.
+/// everything but checks, mergeability and the position in the merge queue.
 fn changed_since(row: &Row, pr: &UpsertPullRequest) -> Result<Change> {
     let same_diff = row.try_get::<String>(1)? == pr.head_sha
         && row.try_get::<String>(5)? == pr.base_branch
@@ -449,6 +482,18 @@ pub async fn open_numbers(project_id: i64, repository_id: i64) -> Result<Vec<i64
          ORDER BY number")?
     .bind(project_id)
     .bind(repository_id)
+    .select()
+    .await?;
+    rows.iter().map(|r| r.try_get(0)).collect()
+}
+
+/// The open pull requests of a project that were last read in the merge queue of `base_branch`.
+pub async fn queued_numbers(project_id: i64, base_branch: &str) -> Result<Vec<i64>> {
+    let rows = sql("SELECT number FROM pull_requests
+         WHERE project_id = ?1 AND base_branch = ?2 AND state = 'open' AND in_merge_queue = 1
+         ORDER BY number")?
+    .bind(project_id)
+    .bind(base_branch)
     .select()
     .await?;
     rows.iter().map(|r| r.try_get(0)).collect()
@@ -489,6 +534,12 @@ fn check_counts(r: &Row, at: usize) -> Result<Option<PullRequestCheckCounts>> {
         .map(|(passed, total)| PullRequestCheckCounts { passed, total }))
 }
 
+/// The [`QueueColumns`] in columns `at` and `at + 1`.
+fn queue_columns(r: &Row, at: usize) -> Result<QueueColumns> {
+    let queued: Option<i64> = r.try_get(at)?;
+    Ok((queued.map(|queued| queued != 0), r.try_get(at + 1)?))
+}
+
 fn entry_from_row(r: &Row) -> Result<HubPullRequestEntry> {
     let project_id: i64 = r.try_get(0)?;
     let state_raw: String = r.try_get(9)?;
@@ -496,6 +547,11 @@ fn entry_from_row(r: &Row) -> Result<HubPullRequestEntry> {
         "closed" => PullRequestState::Closed,
         "merged" => PullRequestState::Merged,
         _ => PullRequestState::Open,
+    };
+    // An ended pull request waits in no queue, also in a row older than the columns.
+    let (is_in_merge_queue, merge_queue_position) = match state {
+        PullRequestState::Open => queue_columns(r, 32)?,
+        PullRequestState::Closed | PullRequestState::Merged => (Some(false), None),
     };
     let author_json: Option<String> = r.try_get(14)?;
     let author = author_json
@@ -534,6 +590,8 @@ fn entry_from_row(r: &Row) -> Result<HubPullRequestEntry> {
         check_counts: check_counts(r, 30)?,
         task: None,
         mergeability: r.try_get(20)?,
+        is_in_merge_queue,
+        merge_queue_position,
         additions: r.try_get(21)?,
         deletions: r.try_get(22)?,
         changed_files: r.try_get(23)?,
@@ -560,7 +618,7 @@ pub async fn find_by_repository_and_number(
                 pr.review_decision, pr.checks_state, pr.mergeability,
                 pr.additions, pr.deletions, pr.changed_files, pr.comment_count,
                 pr.created_at, pr.updated_at, pr.merged_at, pr.closed_at, pr.synced_at,
-                pr.checks_passed, pr.checks_total
+                pr.checks_passed, pr.checks_total, pr.in_merge_queue, pr.merge_queue_position
          FROM pull_requests pr
          JOIN projects p ON p.id = pr.project_id
          WHERE pr.repository = ?1 COLLATE NOCASE AND pr.number = ?2
@@ -605,7 +663,7 @@ pub async fn list_pull_requests(filter: &ListFilter) -> Result<ListPage> {
                 pr.review_decision, pr.checks_state, pr.mergeability,
                 pr.additions, pr.deletions, pr.changed_files, pr.comment_count,
                 pr.created_at, pr.updated_at, pr.merged_at, pr.closed_at, pr.synced_at,
-                pr.checks_passed, pr.checks_total
+                pr.checks_passed, pr.checks_total, pr.in_merge_queue, pr.merge_queue_position
          FROM pull_requests pr
          JOIN projects p ON p.id = pr.project_id
          WHERE (?1 IS NULL OR pr.state = ?1)
@@ -700,11 +758,24 @@ pub async fn sync_summary() -> Result<HubPullRequestsSyncStatus> {
         }
         (SourceState::Current, None) => String::new(),
     });
+    let queue_notice = sql("SELECT repository, merge_queue_error FROM pr_sources
+         WHERE merge_queue_error IS NOT NULL ORDER BY project_id LIMIT 1")?
+    .select_one()
+    .await?
+    .map(|r| -> Result<String> {
+        Ok(format!(
+            "The merge queue of {} could not be read; showing what was last known. {}",
+            r.try_get::<String>(0)?,
+            r.try_get::<String>(1)?
+        ))
+    })
+    .transpose()?;
+    let degraded = degraded || queue_notice.is_some();
     Ok(HubPullRequestsSyncStatus {
         tracked_projects: usize::try_from(tracked_projects.max(0)).unwrap_or(0),
         synced_projects,
         last_synced_at,
         degraded,
-        notice: notice.filter(|s| !s.is_empty()),
+        notice: notice.filter(|s| !s.is_empty()).or(queue_notice),
     })
 }

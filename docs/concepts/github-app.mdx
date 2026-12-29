@@ -19,6 +19,7 @@ When Orbit registers a new App through a manifest, it requests these permissions
 - `administration: write`
 - `checks: read`
 - `contents: write`
+- `merge_queues: read`
 - `metadata: read`
 - `pull_requests: write`
 - `statuses: read`
@@ -36,6 +37,12 @@ An App registered with this manifest asks for the permission when you install it
 2. In each account that installed the App, an owner opens the installation and accepts the new permission.
 
 Until an installation accepts it, reads and everything else keep working. A rerun is refused, and the task flags `check_failed` so you can run the jobs yourself. The Hub does not ask again for that head. The next head uses the new permission.
+
+### Approve merge queue read access
+
+The pull request list and detail show whether a pull request is in a merge queue and where. An App registered without `merge_queues: read` needs the same two steps for the repository permission **Merge queues**, set to **Read-only**.
+
+Until an installation accepts it, the list keeps working, leaves the queue status out, and says why in `sync.notice`. The detail of an open pull request answers `502 github.unavailable`, so nobody takes a refused read for a pull request that left the queue.
 
 ## Register and install vs. adopt
 

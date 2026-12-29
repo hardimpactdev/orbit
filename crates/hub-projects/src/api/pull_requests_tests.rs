@@ -4,14 +4,14 @@ use axum::http::{Method, StatusCode};
 use chrono::{TimeDelta, Utc};
 use laravel::Application;
 use laravel::http::client::{self, FakeResponse, Request};
-use orbit_github_pr::normalize::HeadChecks;
+use orbit_github_pr::normalize::{HeadChecks, MergeQueue};
 use orbit_github_pr::wire::{PullRequestCheckCounts, PullRequestState};
 use serde_json::{Value, json};
 
 use crate::api::tests::{call, state};
 use crate::db::{
     projects::{self, ProjectFields},
-    pull_requests::{self as store, PrSource, SourceState, UpsertPullRequest},
+    pull_requests::{self as store, Change, PrSource, SourceState, UpsertPullRequest},
 };
 use crate::github::pull_requests::{DetailCache, observe::PrObserver};
 use crate::github::read_cache::ReadCache;
@@ -80,6 +80,7 @@ fn sample_pr(
             }),
         },
         mergeability: Some("mergeable".to_owned()),
+        queue: MergeQueue::Out,
         additions: 12,
         deletions: 3,
         changed_files: 2,
@@ -231,6 +232,145 @@ async fn a_row_stored_before_check_counts_still_lists(app: Application) {
     assert!(!entry.contains_key("checkCounts") && !entry.contains_key("task"));
 }
 
+/// The merge queue facts a row holds, from before they existed until the pull request merged. Every read of the list and the
+/// lookup is the Hub's own: no GitHub is there to ask.
+#[laravel::test(app = crate::app::testing)]
+async fn queue_fields_round_trip(app: Application) {
+    let s = state(&app).await;
+    let _http = client::fake().prevent_stray_requests();
+    let repository = "hardimpactdev/orbit";
+    let project = seed_project("orbit", "OR", repository).await;
+    let now = Utc::now();
+    let source = PrSource {
+        project_id: project.id,
+        installation_id: 100,
+        repository_id: 500,
+        repository: repository.to_owned(),
+        state: SourceState::Current,
+        retry_after: None,
+        last_reconciled_at: Some(now),
+        degraded_reason: None,
+        updated_at: now,
+    };
+    store::upsert_source(&source).await.unwrap();
+    crate::db::sql(
+        "INSERT INTO pull_requests (project_id, repository_id, number, repository, title, url, state, head_branch,
+                                    head_sha, base_branch, checks_state, created_at, updated_at, synced_at, row_hash)
+         VALUES (?1, 500, 7, 'hardimpactdev/orbit', 'Old', 'https://github.com/hardimpactdev/orbit/pull/7', 'open',
+                 'old', 'abc', 'main', 'passing', 't', 't', 't', 'h')",
+    )
+    .unwrap()
+    .bind(project.id)
+    .statement()
+    .await
+    .unwrap();
+
+    // The entry as the list and the lookup show it, which must agree.
+    let facts = async || {
+        let list = "/api/v1/pull-requests?state=all";
+        let (status, mut list) = call(&s, Method::GET, list, None).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let lookup = format!("/api/v1/pull-requests/lookup?repository={repository}&number=7");
+        let (status, lookup) = call(&s, Method::GET, &lookup, None).await;
+        assert_eq!(status, StatusCode::OK, "{lookup}");
+        let entry = list["data"]["entries"][0].take();
+        assert_eq!(lookup["data"]["entry"], entry);
+        [
+            entry.get("isInMergeQueue").cloned(),
+            entry.get("mergeQueuePosition").cloned(),
+        ]
+    };
+    assert_eq!(facts().await, [None, None]);
+
+    let read = |state, queue| {
+        let mut pr = sample_pr(project.id, 500, repository, 7, state, "t", "abc");
+        pr.queue = queue;
+        pr
+    };
+    let queued = |position: i64| [Some(json!(true)), Some(json!(position))];
+    let out = || [Some(json!(false)), None];
+    for (state, queue, changed, expected) in [
+        // A read that could not tell leaves an unknown place unknown.
+        (
+            PullRequestState::Open,
+            MergeQueue::Missing,
+            true,
+            [None, None],
+        ),
+        (PullRequestState::Open, MergeQueue::Out, true, out()),
+        (
+            PullRequestState::Open,
+            MergeQueue::Queued(2),
+            true,
+            queued(2),
+        ),
+        (
+            PullRequestState::Open,
+            MergeQueue::Queued(2),
+            false,
+            queued(2),
+        ),
+        // The position alone is a change, and a read that could not tell is none.
+        (
+            PullRequestState::Open,
+            MergeQueue::Queued(1),
+            true,
+            queued(1),
+        ),
+        (
+            PullRequestState::Open,
+            MergeQueue::Missing,
+            false,
+            queued(1),
+        ),
+        (PullRequestState::Open, MergeQueue::Out, true, out()),
+        (
+            PullRequestState::Open,
+            MergeQueue::Queued(1),
+            true,
+            queued(1),
+        ),
+        (PullRequestState::Merged, MergeQueue::Out, true, out()),
+    ] {
+        let change = store::upsert_pr(&read(state, queue)).await.unwrap();
+        assert_eq!(change.is_some(), changed, "{queue:?}");
+        assert_eq!(facts().await, expected, "{queue:?}");
+        let waits = store::queued_numbers(project.id, "main").await.unwrap();
+        assert_eq!(waits.len(), usize::from(expected[1].is_some()), "{queue:?}");
+    }
+    let first = read(PullRequestState::Open, MergeQueue::Queued(2));
+    store::upsert_pr(&first).await.unwrap();
+    let moved = read(PullRequestState::Open, MergeQueue::Queued(1));
+    let change = store::upsert_pr(&moved).await.unwrap();
+    assert_eq!(change, Some(Change::Checks));
+
+    // The list says that a place may be old, until a read succeeds or the Project gets another repository.
+    let sync = async || {
+        let (_, mut body) = call(&s, Method::GET, "/api/v1/pull-requests", None).await;
+        body["data"]["sync"].take()
+    };
+    assert_eq!(sync().await["degraded"], false);
+    let refused = Some("Not granted.");
+    for (error, new) in [(refused, true), (refused, false), (None, true)] {
+        let recorded = store::set_merge_queue_error(project.id, error).await;
+        assert_eq!(recorded.unwrap(), new);
+        store::upsert_source(&source).await.unwrap();
+        let sync = sync().await;
+        assert_eq!(sync["degraded"], error.is_some(), "{sync}");
+        let notice = sync["notice"].as_str().unwrap_or_default();
+        assert_eq!(notice.contains("Not granted."), error.is_some(), "{sync}");
+    }
+    store::set_merge_queue_error(project.id, refused)
+        .await
+        .unwrap();
+    let retargeted = PrSource {
+        repository_id: 501,
+        ..source
+    };
+    store::upsert_source(&retargeted).await.unwrap();
+    assert_eq!(sync().await["degraded"], false);
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn uninstall_purge_and_head_sha_resolution_work(app: Application) {
     let _s = state(&app).await;
@@ -310,14 +450,14 @@ fn mock_github_pr_383() -> impl Sized {
                 let op = body["operationName"].as_str().unwrap_or("");
                 if op == "OrbitInstallationPrSummary" {
                     let payload: Value = serde_json::from_str(&format!(
-                        r#"{{"data":{{"repository":{{"databaseId":500,"nameWithOwner":"hardimpactdev/orbit","pullRequest":{{"id":"PR_383","number":383,"title":"Fix Conn Server merge batch","url":"https://github.com/hardimpactdev/orbit/pull/383","state":"OPEN","isDraft":false,"headRefName":"fix/batch","headRefOid":"{SHA_A}","baseRefName":"main","baseRefOid":"{SHA_B}","createdAt":"2026-12-17T10:00:00Z","updatedAt":"2026-12-17T12:00:00Z","closedAt":null,"mergedAt":null,"additions":20,"deletions":5,"changedFiles":3,"mergeable":"MERGEABLE","reviewDecision":"APPROVED","comments":{{"totalCount":2}},"author":{{"__typename":"User","login":"nckrtl","name":"Nick","avatarUrl":null}},"labels":{{"nodes":[]}},"reviewRequests":{{"nodes":[]}},"latestReviews":{{"nodes":[]}},"commits":{{"nodes":[{{"commit":{{"oid":"{SHA_A}","statusCheckRollup":{{"state":"SUCCESS"}}}}}}]}}}}}}}}}}"#
+                        r#"{{"data":{{"repository":{{"databaseId":500,"nameWithOwner":"hardimpactdev/orbit","pullRequest":{{"id":"PR_383","number":383,"title":"Fix Conn Server merge batch","url":"https://github.com/hardimpactdev/orbit/pull/383","state":"OPEN","isDraft":false,"headRefName":"fix/batch","headRefOid":"{SHA_A}","baseRefName":"main","baseRefOid":"{SHA_B}","createdAt":"2026-12-17T10:00:00Z","updatedAt":"2026-12-17T12:00:00Z","closedAt":null,"mergedAt":null,"additions":20,"deletions":5,"changedFiles":3,"mergeable":"MERGEABLE","reviewDecision":"APPROVED","isInMergeQueue":false,"mergeQueueEntry":null,"comments":{{"totalCount":2}},"author":{{"__typename":"User","login":"nckrtl","name":"Nick","avatarUrl":null}},"labels":{{"nodes":[]}},"reviewRequests":{{"nodes":[]}},"latestReviews":{{"nodes":[]}},"commits":{{"nodes":[{{"commit":{{"oid":"{SHA_A}","statusCheckRollup":{{"state":"SUCCESS"}}}}}}]}}}}}}}}}}"#
                     ))
                     .unwrap();
                     return FakeResponse::default().json(payload);
                 }
                 if op == "OrbitInstallationPrDetail" {
                     let payload: Value = serde_json::from_str(&format!(
-                        r#"{{"data":{{"repository":{{"databaseId":500,"nameWithOwner":"hardimpactdev/orbit","mergeCommitAllowed":true,"squashMergeAllowed":true,"rebaseMergeAllowed":false,"autoMergeAllowed":true,"pullRequest":{{"id":"PR_383","number":383,"title":"Fix Conn Server merge batch","body":"Body text","url":"https://github.com/hardimpactdev/orbit/pull/383","state":"OPEN","isDraft":false,"headRefName":"fix/batch","headRefOid":"{SHA_A}","baseRefName":"main","baseRefOid":"{SHA_B}","createdAt":"2026-12-17T10:00:00Z","updatedAt":"2026-12-17T12:00:00Z","closedAt":null,"mergedAt":null,"additions":20,"deletions":5,"changedFiles":3,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":"APPROVED","isCrossRepository":false,"autoMergeRequest":null,"author":{{"__typename":"User","login":"nckrtl","name":"Nick","avatarUrl":null}},"labels":{{"nodes":[]}},"reviewRequests":{{"nodes":[]}},"latestReviews":{{"nodes":[]}},"commits":{{"nodes":[{{"commit":{{"oid":"{SHA_A}","statusCheckRollup":{{"state":"SUCCESS","contexts":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},"nodes":[{{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":"https://github.com/check/1","startedAt":"2026-12-17T10:00:00Z","completedAt":"2026-12-17T10:01:00Z","isRequired":true}}]}}}}}}}}]}}}}}}}}}}"#
+                        r#"{{"data":{{"repository":{{"databaseId":500,"nameWithOwner":"hardimpactdev/orbit","mergeCommitAllowed":true,"squashMergeAllowed":true,"rebaseMergeAllowed":false,"autoMergeAllowed":true,"pullRequest":{{"id":"PR_383","number":383,"title":"Fix Conn Server merge batch","body":"Body text","url":"https://github.com/hardimpactdev/orbit/pull/383","state":"OPEN","isDraft":false,"headRefName":"fix/batch","headRefOid":"{SHA_A}","baseRefName":"main","baseRefOid":"{SHA_B}","createdAt":"2026-12-17T10:00:00Z","updatedAt":"2026-12-17T12:00:00Z","closedAt":null,"mergedAt":null,"additions":20,"deletions":5,"changedFiles":3,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":"APPROVED","isInMergeQueue":false,"mergeQueueEntry":null,"isCrossRepository":false,"autoMergeRequest":null,"author":{{"__typename":"User","login":"nckrtl","name":"Nick","avatarUrl":null}},"labels":{{"nodes":[]}},"reviewRequests":{{"nodes":[]}},"latestReviews":{{"nodes":[]}},"commits":{{"nodes":[{{"commit":{{"oid":"{SHA_A}","statusCheckRollup":{{"state":"SUCCESS","contexts":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},"nodes":[{{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":"https://github.com/check/1","startedAt":"2026-12-17T10:00:00Z","completedAt":"2026-12-17T10:01:00Z","isRequired":true}}]}}}}}}}}]}}}}}}}}}}"#
                     ))
                     .unwrap();
                     return FakeResponse::default().json(payload);
@@ -910,7 +1050,7 @@ async fn graphql_resolver_errors_distinguish_502_404_and_usable_partial_data(app
                 // Case 4: non-fatal partial error with usable non-null pullRequest -> 200.
                 Some(904) => {
                     let payload: Value = serde_json::from_str(&format!(
-                        r#"{{"data":{{"repository":{{"databaseId":500,"nameWithOwner":"hardimpactdev/orbit","mergeCommitAllowed":true,"squashMergeAllowed":true,"rebaseMergeAllowed":false,"autoMergeAllowed":false,"pullRequest":{{"id":"PR_904","number":904,"title":"Partial PR still loads","body":"Body","url":"https://github.com/hardimpactdev/orbit/pull/904","state":"OPEN","isDraft":false,"headRefName":"feat/partial","headRefOid":"{SHA_A}","baseRefName":"main","baseRefOid":"{SHA_B}","createdAt":"2026-12-17T10:00:00Z","updatedAt":"2026-12-17T12:00:00Z","closedAt":null,"mergedAt":null,"additions":1,"deletions":0,"changedFiles":1,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,"isCrossRepository":false,"autoMergeRequest":null,"author":{{"__typename":"User","login":"nckrtl","avatarUrl":null}},"labels":{{"nodes":[]}},"reviewRequests":{{"nodes":[]}},"latestReviews":{{"nodes":[]}},"commits":{{"nodes":[]}}}}}}}},"errors":[{{"type":"FORBIDDEN","message":"Resource protected by organization SAML enforcement"}}]}}"#
+                        r#"{{"data":{{"repository":{{"databaseId":500,"nameWithOwner":"hardimpactdev/orbit","mergeCommitAllowed":true,"squashMergeAllowed":true,"rebaseMergeAllowed":false,"autoMergeAllowed":false,"pullRequest":{{"id":"PR_904","number":904,"title":"Partial PR still loads","body":"Body","url":"https://github.com/hardimpactdev/orbit/pull/904","state":"OPEN","isDraft":false,"headRefName":"feat/partial","headRefOid":"{SHA_A}","baseRefName":"main","baseRefOid":"{SHA_B}","createdAt":"2026-12-17T10:00:00Z","updatedAt":"2026-12-17T12:00:00Z","closedAt":null,"mergedAt":null,"additions":1,"deletions":0,"changedFiles":1,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,"isInMergeQueue":false,"mergeQueueEntry":null,"isCrossRepository":false,"autoMergeRequest":null,"author":{{"__typename":"User","login":"nckrtl","avatarUrl":null}},"labels":{{"nodes":[]}},"reviewRequests":{{"nodes":[]}},"latestReviews":{{"nodes":[]}},"commits":{{"nodes":[]}}}}}}}},"errors":[{{"type":"FORBIDDEN","message":"Resource protected by organization SAML enforcement"}}]}}"#
                     ))
                     .unwrap();
                     FakeResponse::default().json(payload)

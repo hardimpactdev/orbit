@@ -27,6 +27,12 @@ sequenceDiagram
     %%> - checks: check_run, check_suite, status
     %%> - discussion: reviews, threads, comments, and every other pull_request action
     %%> - revision: opened, reopened, synchronize, a changed base, and push
+    opt enqueued, dequeued, closed, a changed base, or any merge_group event
+      Note over G: Also hint the merge queue of the base branch<br/>its other PRs move without an event of their own
+      %%> Merge queue:
+      %%> - the event is only a reason to read; every status and position comes from GitHub's answer, so a late, repeated or reordered event changes nothing by itself
+      %%> - a queue has one 5-second window per repository and base branch, shared with the PR that opened it
+    end
     Note over G: Wait out the pull request's 5-second window<br/>all its hints become one read
     %%> Window:
     %%> - the first hint opens it and later hints do not extend it; the widest change wins
@@ -49,11 +55,11 @@ sequenceDiagram
   opt project paused by a rate limit
     Note over G: Hold the project's safety sync and hinted reads<br/>until the retry time, then run them
   end
-  G->>GH: Reuse or mint a read-only token for one repository<br/>pull_requests · contents · checks · statuses
+  G->>GH: Reuse or mint a read-only token for one repository<br/>pull_requests · merge_queues · contents · checks · statuses
   %%> Permissions:
   %%> - the check rollup hangs under a commit, and GitHub resolves a commit of a private repository only with `contents: read`
   %%> - the detail view adds `actions: read` for the workflow name of each check run
-  %%> - an installation that did not accept one of them gets the next narrower token; its checks are then missing, not empty
+  %%> - an installation that did not accept one of them gets the next narrower token; its checks or merge queue facts are then missing, not empty
   alt authorization lost (401 · 403 without rate limit · not installed)
     GH--xG: Installation or repository access denied
     G->>D: Mark source unknown & purge revoked projections
@@ -63,15 +69,22 @@ sequenceDiagram
     Note over G: Pause the project & hold its unfinished work<br/>installation lookup, token mint, first page, closed page, and hinted reads alike
   else authorized
     G->>GH: Viewer-free GraphQL read<br/>OrbitInstallationPrSummary · OrbitInstallationPrListPage
-    GH-->>G: Authoritative PR summaries, check rollups & counts by state
+    GH-->>G: Authoritative PR summaries, check rollups & counts by state, merge queue status & position
     %%> Checks:
     %%> - `passed` counts success, neutral and skipped; `total` counts every check run and commit status
     %%> - an empty rollup means no checks and clears the stored ones
     %%> - a rollup missing from a partial answer keeps the stored state and counts of the same head commit, and clears them for a new one; it never purges
-    G->>D: Upsert rows & learn what changed<br/>a count alone included
+    %%> Merge queue:
+    %%> - a hinted queue is read from the open list, in one read per 50 PRs and never one per queued PR; a single PR with nobody else last seen in the queue is read on its own
+    %%> - only PRs of that base branch and the hinted ones are stored from it; a queued PR that is no longer open is read on its own
+    %%> - `isInMergeQueue` false without an error is an exit and clears the position; a closed or merged PR is always out
+    %%> - facts that GitHub withholds, refuses or contradicts keep the stored ones, never clear them, and give the source a `merge_queue_error`, which the list shows as its notice; a later look at every open PR without such an error clears it
+    %%> - a queue that could not be read is tried again after 5 seconds, then after twice as long each time until the safety sync takes over
+    %%> - the safety sync fills rows stored before these facts existed and catches missed events
+    G->>D: Upsert rows & learn what changed<br/>a count or a queue position alone included
     Note over G: Evict the cached views the change can alter<br/>for a hinted PR even when its row stayed the same
     %%> Views:
-    %%> - checks evict the detail
+    %%> - checks and the merge queue evict the detail
     %%> - discussion also evicts the activity and every viewer's overlay
     %%> - revision also evicts the diff; the diff of a named commit never changes
     %%> - a view read that began before the eviction still answers its own readers, and no later one

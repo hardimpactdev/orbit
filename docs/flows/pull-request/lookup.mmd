@@ -24,7 +24,7 @@ sequenceDiagram
       GH-->>G: Summary
       G->>D: Upsert into pull_requests projection
       G-->>C: 200 Pull request entry
-    else PR not found or GitHub unavailable
+    else PR not found, GitHub unavailable, or the merge queue facts of an open PR withheld
       GH--xG: 404 · 502 · 503
       G--xC: Error reply
     end

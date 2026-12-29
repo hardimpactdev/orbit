@@ -5,6 +5,9 @@
 //!
 //! A hinted pull request is announced even when its stored row stays the same: a resolved thread or a renamed check shows
 //! only in its views. The [`Change`] of its hints says which cached views are evicted before that.
+//!
+//! One pull request that enters or leaves a merge queue moves the others in it, which get no event of their own. A
+//! webhook about a queue is therefore a reason to read that queue's pull requests again, never a source of positions.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -15,7 +18,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::{
-    DetailCache, ListSyncPage, ListSyncParams, PrReadError, fetch_pr_summary,
+    DetailCache, ListSyncPage, ListSyncParams, PrReadError, PrSummary, fetch_pr_summary,
     fetch_repository_list_page,
 };
 use crate::db::{
@@ -49,18 +52,21 @@ struct Work {
     /// Single pull requests, each with what its hints reported. A pull request without any is announced only when its row
     /// changes.
     numbers: BTreeMap<i64, Option<Reported>>,
+    /// The base branches whose merge queue may have moved.
+    queues: BTreeSet<String>,
 }
 
 impl Work {
     fn one(number: i64) -> Self {
         Self {
-            full: false,
             numbers: BTreeMap::from([(number, None)]),
+            ..Self::default()
         }
     }
 
     fn merge(&mut self, other: Self) {
         self.full |= other.full;
+        self.queues.extend(other.queues);
         for (number, reported) in other.numbers {
             self.add(number, reported);
         }
@@ -150,6 +156,26 @@ impl Hint {
     }
 }
 
+/// What webhooks reported about the merge queue of one base branch since its window opened.
+#[derive(Debug)]
+struct QueueHint {
+    /// The end of its window.
+    due: Instant,
+    /// As [`Hint::repository`].
+    repository: String,
+    /// The pull requests that the reports named.
+    numbers: BTreeSet<i64>,
+}
+
+/// A merge queue that could not be read, until a later read succeeds.
+#[derive(Debug)]
+struct UnreadQueue {
+    /// When to read it again.
+    due: Instant,
+    /// The wait after the next failure.
+    delay: Duration,
+}
+
 /// A pull request whose summary could not be read, until a later read succeeds. Its stored row can name an old head.
 #[derive(Debug)]
 struct Unread {
@@ -197,6 +223,10 @@ struct Queue {
     limits: BTreeMap<DateTime<Utc>, Instant>,
     /// Summaries to read again.
     unread: BTreeMap<Target, Unread>,
+    /// Webhook hints about merge queues, by repository ID and base branch.
+    queue_hints: BTreeMap<(i64, String), QueueHint>,
+    /// Merge queues to read again, by Project ID and base branch.
+    unread_queues: BTreeMap<(i64, String), UnreadQueue>,
 }
 
 /// The work that [`PrObserver::take_due`] took out of the queue.
@@ -284,6 +314,16 @@ impl Targets {
                 open.into_iter().map(|(number, _)| number).collect()
             }
         };
+        let projects = self.projects(repository_id, repository).await;
+        projects
+            .into_iter()
+            .flat_map(|project_id| numbers.iter().map(move |number| (project_id, *number)))
+            .chain(unread)
+            .collect()
+    }
+
+    /// The Projects of a repository.
+    async fn projects(&mut self, repository_id: i64, repository: &str) -> BTreeSet<i64> {
         let mut projects: BTreeSet<i64> = self
             .sources
             .iter()
@@ -304,10 +344,6 @@ impl Targets {
             projects.extend(&self.named[repository]);
         }
         projects
-            .into_iter()
-            .flat_map(|project_id| numbers.iter().map(move |number| (project_id, *number)))
-            .chain(unread)
-            .collect()
     }
 
     /// The unread pull requests of the repository that a webhook placed at `head`.
@@ -341,6 +377,8 @@ impl Queue {
             .chain(self.hints.values().map(|hint| hint.due))
             .chain(self.limits.values().copied())
             .chain(self.unread.values().map(|unread| unread.due))
+            .chain(self.queue_hints.values().map(|hint| hint.due))
+            .chain(self.unread_queues.values().map(|unread| unread.due))
             .min()
     }
 }
@@ -468,6 +506,33 @@ impl PrObserver {
         self.hint(repository_id, "", subject, Change::Revision, Some(after));
     }
 
+    /// Enqueues a non-blocking webhook hint that the merge queue of the base branch `branch` may have moved, because
+    /// something happened to its pull request `number`. It shares the window that a hint about that one just opened.
+    pub fn hint_queue(
+        &self,
+        repository_id: i64,
+        repository: &str,
+        branch: &str,
+        number: Option<i64>,
+    ) {
+        let mut queue = self.queue();
+        let due = number
+            .and_then(|number| queue.hints.get(&(repository_id, Subject::Pull(number))))
+            .map_or_else(|| Instant::now() + HINT_WINDOW, |hint| hint.due);
+        queue
+            .queue_hints
+            .entry((repository_id, branch.to_owned()))
+            .or_insert_with(|| QueueHint {
+                due,
+                repository: repository.to_owned(),
+                numbers: BTreeSet::new(),
+            })
+            .numbers
+            .extend(number);
+        drop(queue);
+        self.wake.notify_one();
+    }
+
     fn hint(
         &self,
         repository_id: i64,
@@ -507,6 +572,16 @@ impl PrObserver {
                 let (change, _) = hint.reports.last_key_value()?;
                 Some((*repository, subject.clone(), *change))
             })
+            .collect()
+    }
+
+    /// The base branches with a waiting merge queue hint, each with the pull requests it names.
+    #[cfg(test)]
+    pub(crate) fn hinted_queues(&self) -> Vec<(String, Vec<i64>)> {
+        let queue = self.queue();
+        let hints = queue.queue_hints.iter();
+        hints
+            .map(|((_, branch), hint)| (branch.clone(), hint.numbers.iter().copied().collect()))
             .collect()
     }
 
@@ -618,7 +693,7 @@ impl PrObserver {
     /// Takes the due work out of the queue, with webhook hints resolved to Projects and PR numbers. A hint that arrives
     /// after this opens a new window, so the last one always gets a read that starts after it.
     async fn take_due(&self, now: Instant) -> Due {
-        let (mut due, hints) = {
+        let (mut due, hints, queue_hints) = {
             let mut queue = self.queue();
             let mut due = Due {
                 full_all: std::mem::take(&mut queue.full_all),
@@ -641,16 +716,40 @@ impl PrObserver {
                     work.add(*number, None);
                 }
             }
+            queue
+                .unread_queues
+                .retain(|_, unread| unread.due > now || unread.delay < PERIOD);
+            for ((project_id, branch), unread) in &mut queue.unread_queues {
+                if unread.due <= now {
+                    unread.delay *= 2;
+                    unread.due = now + unread.delay;
+                    let work = due.projects.entry(*project_id).or_default();
+                    work.queues.insert(branch.clone());
+                }
+            }
             let hints: Vec<_> = queue
                 .hints
                 .extract_if(.., |_, hint| hint.due <= now)
                 .collect();
-            (due, hints)
+            let queue_hints: Vec<_> = queue
+                .queue_hints
+                .extract_if(.., |_, hint| hint.due <= now)
+                .collect();
+            (due, hints, queue_hints)
         };
-        if hints.is_empty() {
+        if hints.is_empty() && queue_hints.is_empty() {
             return due;
         }
         let mut targets = Targets::load(self).await;
+        for ((repository_id, branch), hint) in queue_hints {
+            for project_id in targets.projects(repository_id, &hint.repository).await {
+                let work = due.projects.entry(project_id).or_default();
+                work.queues.insert(branch.clone());
+                for number in &hint.numbers {
+                    work.add(*number, None);
+                }
+            }
+        }
         for (key, mut hint) in hints {
             let about = targets.of(key.0, &key.1, &hint.repository).await;
             let last = hint.reports.values().copied().max().unwrap_or(0);
@@ -790,12 +889,34 @@ impl PrObserver {
             // Only what the full sync did not read is left, such as an older closed pull request.
             work.full = false;
         }
+        if !work.queues.is_empty() {
+            let read = self
+                .sync_queues(api, read_cache, project_id, repo, &mut work, news)
+                .await;
+            let branches = match read {
+                Ok(()) => std::mem::take(&mut work.queues),
+                Err(error) => {
+                    if self.stopped(project_id, &error, &mut work, news).await {
+                        return;
+                    }
+                    self.retry_queues(project_id, std::mem::take(&mut work.queues));
+                    BTreeSet::new()
+                }
+            };
+            self.queue().unread_queues.retain(|(project, branch), _| {
+                *project != project_id || !branches.contains(branch)
+            });
+        }
         while let Some((&number, hinted)) = work.numbers.first_key_value() {
             let hinted = hinted.clone();
             let now = (self.clock)();
             let read = self.reported();
             match fetch_pr_summary(read_cache, api, project_id, repo, number, now).await {
-                Ok((item, installation_id)) => {
+                Ok(PrSummary {
+                    item,
+                    installation_id,
+                    queue_error,
+                }) => {
                     let _ = store::upsert_source(&PrSource {
                         project_id,
                         installation_id,
@@ -808,6 +929,10 @@ impl PrObserver {
                         updated_at: now,
                     })
                     .await;
+                    if queue_error.is_some() {
+                        self.queue_read(project_id, queue_error.as_deref(), news)
+                            .await;
+                    }
                     self.store(&item, hinted, read, news).await;
                 }
                 Err(error) => {
@@ -823,11 +948,11 @@ impl PrObserver {
                         self.retry(target, Some(more.clone()), read);
                         hinted = Reported::join(hinted, Some(more));
                     }
-                    if !matches!(error, PrReadError::Unavailable(_)) {
-                        self.queue().unread.remove(&target);
-                    }
                     let change = hinted.as_ref().map(|hinted| hinted.change);
-                    if matches!(error, PrReadError::Unavailable(_)) {
+                    if matches!(
+                        error,
+                        PrReadError::Unavailable(_) | PrReadError::MergeQueue(_)
+                    ) {
                         self.retry(target, hinted, read);
                     } else {
                         self.queue().unread.remove(&target);
@@ -840,14 +965,115 @@ impl PrObserver {
         }
     }
 
-    /// Stores one read of a pull request that `hinted` was reported for, and that began after the report `read`.
+    /// Reads the merge queues of `work` again for the pull requests whose place a change to another one moves: those last
+    /// read in such a queue. All of them come from the open list, not one by one, with every other pull request of those
+    /// base branches. What was read is taken out of `work`, and what is on no page read is added to it. A single pull request
+    /// with nobody else queued is left to its own read.
+    async fn sync_queues(
+        &self,
+        api: &str,
+        read_cache: &ReadCache,
+        project_id: i64,
+        repo: &Repository,
+        work: &mut Work,
+        news: &mut News,
+    ) -> Result<(), PrReadError> {
+        let mut queued = BTreeSet::new();
+        for branch in &work.queues {
+            let numbers = store::queued_numbers(project_id, branch).await;
+            queued.extend(numbers.map_err(|error| {
+                tracing::warn!(project_id, %error, "pr observer could not list a merge queue");
+                PrReadError::Unavailable("The stored merge queue could not be read.".into())
+            })?);
+        }
+        let mut waiting = queued.clone();
+        waiting.retain(|number| !work.numbers.contains_key(number));
+        if waiting.is_empty() && work.numbers.len() <= 1 {
+            return Ok(());
+        }
+        let now = (self.clock)();
+        let mut after: Option<String> = None;
+        let mut error = None;
+        for _ in 0..OPEN_PAGES {
+            let read = self.reported();
+            let params = ListSyncParams {
+                project_id,
+                states: &["OPEN"],
+                first: 50,
+                after: after.as_deref(),
+                now,
+            };
+            let mut page = fetch_repository_list_page(read_cache, api, repo, params).await?;
+            let _ = store::upsert_source(&source(project_id, &page, None, now)).await;
+            for item in &page.items {
+                waiting.remove(&item.number);
+                if !work.numbers.contains_key(&item.number)
+                    && !queued.contains(&item.number)
+                    && !work.queues.contains(&item.base_branch)
+                {
+                    continue;
+                }
+                let hinted = work.numbers.remove(&item.number).flatten();
+                if self.store(item, hinted, read, news).await.is_some() {
+                    // Also when an earlier failure already announced it: readers may have seen the old position since.
+                    self.evict(project_id, item.number, Some(Change::Checks), news);
+                }
+            }
+            error = error.or(page.queue_error.take());
+            after = page.next_cursor.take();
+            if waiting.is_empty() || after.is_none() {
+                break;
+            }
+        }
+        for number in waiting {
+            work.add(number, None);
+        }
+        match error {
+            Some(error) => Err(PrReadError::MergeQueue(error)),
+            None => {
+                // Only a look at every open pull request shows that none fails any more.
+                if after.is_none() {
+                    self.queue_read(project_id, None, news).await;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Reads the merge queues of `branches` again later, ever less often, until the safety sync takes over.
+    fn retry_queues(&self, project_id: i64, branches: BTreeSet<String>) {
+        let mut queue = self.queue();
+        for branch in branches {
+            let unread = queue
+                .unread_queues
+                .entry((project_id, branch))
+                .or_insert_with(|| UnreadQueue {
+                    due: Instant::now(),
+                    delay: HINT_WINDOW,
+                });
+            unread.due = Instant::now() + unread.delay;
+        }
+    }
+
+    /// Records for the list why merge queue facts could not be read, or that they could.
+    async fn queue_read(&self, project_id: i64, error: Option<&str>, news: &mut News) {
+        match store::set_merge_queue_error(project_id, error).await {
+            Ok(changed) => news.changed |= changed,
+            Err(error) => {
+                tracing::warn!(project_id, %error, "pr observer could not record a merge queue read");
+            }
+        }
+    }
+
+    /// Stores one read of a pull request that `hinted` was reported for, and that began after the report `read`. Returns
+    /// what changed in its row.
     async fn store(
         &self,
         item: &UpsertPullRequest,
         hinted: Option<Reported>,
         read: u64,
         news: &mut News,
-    ) {
+    ) -> Option<Change> {
         let target = (item.project_id, item.number);
         let (stored, announced) = match store::upsert_pr(item).await {
             Ok(stored) => {
@@ -870,6 +1096,7 @@ impl PrObserver {
         news.changed |= stored.is_some();
         self.evict(item.project_id, item.number, change.max(hinted), news);
         news.awaited |= hinted.is_some();
+        stored
     }
 
     /// Evicts the cached views that `change` can alter, and adds it to the `news`.
@@ -899,9 +1126,11 @@ impl PrObserver {
                     "pr observer lost authorization; purging project projection"
                 );
                 self.detail_cache.invalidate_project(project_id);
-                self.queue()
-                    .unread
-                    .retain(|target, _| target.0 != project_id);
+                {
+                    let mut queue = self.queue();
+                    queue.unread.retain(|target, _| target.0 != project_id);
+                    queue.unread_queues.retain(|key, _| key.0 != project_id);
+                }
                 if store::purge_project(project_id).await.is_ok_and(|n| n > 0) {
                     news.changed = true;
                 }
@@ -920,6 +1149,9 @@ impl PrObserver {
             }
             error => {
                 tracing::warn!(project_id, ?error, "pr observer read failed");
+                if let PrReadError::MergeQueue(reason) = error {
+                    self.queue_read(project_id, Some(reason), news).await;
+                }
                 false
             }
         }
@@ -950,7 +1182,8 @@ impl PrObserver {
             .filter(|until| *until > now)
     }
 
-    /// Reads every open and the recent closed pull requests of one Project, and takes those it read out of `work`.
+    /// Reads every open and the recent closed pull requests of one Project, and takes those it read out of `work`, its merge
+    /// queues included.
     async fn sync_project_full(
         &self,
         api: &str,
@@ -977,12 +1210,14 @@ impl PrObserver {
         let mut open_complete = false;
         let mut read = self.reported();
         let mut open = page(&["OPEN"], 50, None).await?;
+        let mut queue_error = None;
         for number in 1.. {
             let _ = store::upsert_source(&source(project_id, &open, None, now)).await;
             for item in &open.items {
                 seen.insert(item.number);
                 self.store(item, hinted(item.number), read, news).await;
             }
+            queue_error = queue_error.or(open.queue_error.take());
             let Some(after) = open.next_cursor.take() else {
                 open_complete = true;
                 break;
@@ -993,6 +1228,9 @@ impl PrObserver {
             read = self.reported();
             open = page(&["OPEN"], 50, Some(&after)).await?;
         }
+
+        self.queue_read(project_id, queue_error.as_deref(), news)
+            .await;
 
         // Also pull recent closed/merged PRs (top 30) so Merged/Closed filters work immediately.
         let read = self.reported();
@@ -1014,19 +1252,23 @@ impl PrObserver {
                 }
                 let read = self.reported();
                 match fetch_pr_summary(read_cache, api, project_id, repo, number, now).await {
-                    Ok((fresh, _)) => {
-                        self.store(&fresh, hinted(number), read, news).await;
+                    Ok(fresh) => {
+                        self.store(&fresh.item, hinted(number), read, news).await;
                     }
                     Err(error @ (PrReadError::NotAuthorized(_) | PrReadError::RateLimited(_))) => {
                         return Err(error);
                     }
                     Err(error) => {
                         tracing::debug!(project_id, number, ?error, "pr reconcile read failed");
+                        if let PrReadError::MergeQueue(reason) = error {
+                            self.queue_read(project_id, Some(&reason), news).await;
+                        }
                     }
                 }
             }
             let _ = store::upsert_source(&source(project_id, &closed, Some(now), now)).await;
         }
+        work.queues.clear();
         Ok(())
     }
 }

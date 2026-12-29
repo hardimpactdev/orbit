@@ -3,6 +3,7 @@
 
 use serde_json::Value;
 
+use super::merge_events::queued_pull;
 use crate::db::{github as gdb, pull_requests::Change};
 use crate::github::checks::valid_sha;
 use crate::github::pull_requests::observe::PrObserver;
@@ -74,6 +75,31 @@ pub(crate) fn hint(observer: &PrObserver, event: &str, body: &[u8]) {
                     .pointer("/pull_request/head/sha")
                     .and_then(Value::as_str);
                 observer.hint_pr(repo_id, repository, number, change, head);
+                // Whoever enters or leaves a merge queue moves the others in it. A new base leaves the queue of the old one.
+                let left = match action {
+                    Some("enqueued" | "dequeued" | "closed") => "/pull_request/base/ref",
+                    Some("edited") => "/changes/base/ref/from",
+                    _ => return,
+                };
+                if event == "pull_request"
+                    && let Some(branch) = payload.pointer(left).and_then(Value::as_str)
+                {
+                    observer.hint_queue(repo_id, repository, branch, Some(number));
+                }
+            }
+        }
+        // GitHub builds and destroys the group of each queued pull request, also when others move without leaving.
+        "merge_group" => {
+            let reference = |name: &str| {
+                let value = payload.pointer(&format!("/merge_group/{name}"));
+                value.and_then(Value::as_str).unwrap_or_default()
+            };
+            let base = reference("base_ref");
+            if let Some(branch) = base.strip_prefix("refs/heads/") {
+                let number = queued_pull(reference("head_ref"), base)
+                    .and_then(|number| i64::try_from(number).ok())
+                    .filter(|number| *number >= 1);
+                observer.hint_queue(repo_id, repository, branch, number);
             }
         }
         "issue_comment" => {
@@ -244,6 +270,51 @@ mod tests {
         ] {
             let expected = expected.map(|change| (Subject::Pull(7), change));
             assert_eq!(hinted(event, body.clone()), expected, "{event} {body}");
+        }
+    }
+
+    #[test]
+    fn a_delivery_that_can_move_a_merge_queue_hints_that_queue() {
+        let queues = |event: &str, mut body: Value| {
+            let observer = PrObserver::default();
+            body["repository"] = json!({"id": 5, "full_name": "acme/shop"});
+            hint(&observer, event, body.to_string().as_bytes());
+            observer.hinted_queues()
+        };
+        let pull = |action: &str| json!({"action": action, "pull_request": {"number": 7, "base": {"ref": "release/1"}}});
+        let group = |action: &str, head: &str, base: &str| json!({"action": action, "merge_group": {"head_ref": head, "base_ref": base}});
+        let entry = "refs/heads/gh-readonly-queue/release/1/pr-7-0123";
+        let mut retargeted = pull("edited");
+        retargeted["changes"] = json!({"base": {"ref": {"from": "main"}}});
+        let on = |branch: &str, numbers: &[i64]| vec![(branch.to_owned(), numbers.to_vec())];
+        for (event, body, expected) in [
+            ("pull_request", pull("enqueued"), on("release/1", &[7])),
+            ("pull_request", pull("dequeued"), on("release/1", &[7])),
+            ("pull_request", pull("closed"), on("release/1", &[7])),
+            // It left the queue of its old base.
+            ("pull_request", retargeted, on("main", &[7])),
+            ("pull_request", pull("edited"), vec![]),
+            ("pull_request", pull("synchronize"), vec![]),
+            ("pull_request_review", pull("edited"), vec![]),
+            (
+                "merge_group",
+                group("checks_requested", entry, "refs/heads/release/1"),
+                on("release/1", &[7]),
+            ),
+            (
+                "merge_group",
+                group("destroyed", entry, "refs/heads/release/1"),
+                on("release/1", &[7]),
+            ),
+            // The queue is known even when the group names no pull request of it.
+            (
+                "merge_group",
+                group("destroyed", "refs/heads/other", "refs/heads/main"),
+                on("main", &[]),
+            ),
+            ("merge_group", json!({"action": "destroyed"}), vec![]),
+        ] {
+            assert_eq!(queues(event, body.clone()), expected, "{event} {body}");
         }
     }
 

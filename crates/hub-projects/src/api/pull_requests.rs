@@ -27,7 +27,7 @@ use crate::db::{
 use crate::github::{
     Repository,
     pull_requests::{
-        DiffParams, FileContentsParams, PrReadError, apply_viewer_login_to_activity,
+        DiffParams, FileContentsParams, PrReadError, PrSummary, apply_viewer_login_to_activity,
         fetch_pr_activity, fetch_pr_detail, fetch_pr_diff, fetch_pr_file_contents,
         fetch_pr_summary,
         observe::PrObserver,
@@ -169,7 +169,7 @@ fn map_pr_error(error: PrReadError) -> ApiError {
             "github.rate_limited",
             "GitHub API rate limit reached; retry shortly.",
         ),
-        PrReadError::Unavailable(msg) => {
+        PrReadError::Unavailable(msg) | PrReadError::MergeQueue(msg) => {
             ApiError::new(StatusCode::BAD_GATEWAY, "github.unavailable", msg)
         }
     }
@@ -314,7 +314,11 @@ async fn lookup(
     };
 
     let now = Utc::now();
-    let (item, installation_id) = fetch_pr_summary(
+    let PrSummary {
+        item,
+        installation_id,
+        queue_error,
+    } = fetch_pr_summary(
         &read_cache,
         state.github_api.as_ref(),
         project_id,
@@ -324,6 +328,10 @@ async fn lookup(
     )
     .await
     .map_err(map_pr_error)?;
+    // Nothing older is known to answer with, and a stored row would hide the failure from the next lookup.
+    if let Some(error) = queue_error {
+        return Err(map_pr_error(PrReadError::MergeQueue(error)));
+    }
 
     store::upsert_source(&PrSource {
         project_id,
