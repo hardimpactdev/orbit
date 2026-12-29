@@ -45,6 +45,7 @@ sequenceDiagram
     S-->>GW: Receipt · sha256 · bytes
     alt bulk lane
       GW->>S: bulk.offer order<br/><op>.bulk.offer.bulk · signed ticket for this archive and this destination
+      %%> - the source opens port 4460 on its own peer addresses to the destination alone, until the ticket ends. The release closes it early, unless another transfer needs the same
       GW->>D: bulk.fetch order<br/><op>.bulk.fetch.bulk · read the archive from the source, port 4460
       %%> - a broken connection resumes at the last checked block, also after an agent restart; a fetch that fails leaves nothing on the destination
       GW->>S: bulk.release order<br/><op>.bulk.release.bulk · drop the source copy

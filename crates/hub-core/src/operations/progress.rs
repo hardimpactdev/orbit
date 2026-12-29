@@ -342,7 +342,10 @@ mod tests {
                 .collect();
         assert_eq!(
             later,
-            ["2026_12_28_990000_conn_pending_instance_revocations"]
+            [
+                "2026_12_28_990000_conn_pending_instance_revocations",
+                "2026_12_28_990000_firewall_peer_addresses",
+            ]
         );
 
         db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();

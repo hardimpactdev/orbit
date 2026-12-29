@@ -1,11 +1,14 @@
 //! Operator firewall rules: one allow or deny per node, port, protocol and source, with its lifecycle status and the
 //! drift last read from the node.
 
+use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
+
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
 use serde::{Deserialize, Serialize};
 
-use orbit_proto::firewall::Applied;
+use orbit_proto::firewall::{Applied, Snapshot};
 use uuid::Uuid;
 
 use super::{Result, opt_time, sql, time, ts};
@@ -43,6 +46,21 @@ pub struct Numbered {
     /// The node said it holds something this Hub never sent it. That stands, whatever the node says before or after, until
     /// an operator's converge gives out a higher number.
     pub conflict: bool,
+    /// The node's addresses that `wanted` named for its peers, none of them while no peer could reach it. Its digest leaves
+    /// them out ([`orbit_proto::firewall::Snapshot::digest`]). None while its agent takes none.
+    pub peer_addresses: Option<BTreeSet<Ipv4Addr>>,
+}
+
+impl Numbered {
+    /// Whether `wanted` is the number of this `content`.
+    #[must_use]
+    pub fn names(&self, content: &Snapshot) -> bool {
+        let addresses = self.peer_addresses.iter().flatten();
+        addresses.eq(&content.peer_addresses)
+            && self
+                .wanted
+                .is_some_and(|wanted| wanted.digest == content.digest())
+    }
 }
 
 /// A rule change sent to a node, saved before its order.
@@ -106,11 +124,16 @@ pub enum Lan<'a> {
     Node(&'a str),
     /// Every member of every Cluster.
     All,
+    /// No Cluster: only the addresses at which nodes reach each other.
+    Peers,
 }
 
 /// Marks the snapshots of the nodes in `lan` as built from other Cluster LAN records than the current ones, in the
 /// transaction that changes them. Such a node is not in sync until the Hub numbered what it wants now. That happens once
 /// the change is committed, or with the node's next report, whatever becomes of the VPN's own publication.
+///
+/// The addresses a node's peers dial depend on what every other node can reach, so each of these changes marks every node
+/// whose agent takes them, also one that nobody could reach so far.
 ///
 /// A change that takes a member away calls this before it does.
 pub async fn lan_changed(lan: Lan<'_>) -> Result<()> {
@@ -118,22 +141,25 @@ pub async fn lan_changed(lan: Lan<'_>) -> Result<()> {
         Lan::Cluster(id) => (Some(id), None, None),
         Lan::Around(node) => (None, Some(node), Some(node)),
         Lan::Node(node) => (None, None, Some(node)),
-        Lan::All => (None, None, None),
+        Lan::All | Lan::Peers => (None, None, None),
     };
     let marked = sql(
         "WITH lan (node, cluster_id) AS (
              SELECT node, cluster_id FROM cluster_nodes UNION SELECT node, cluster_id FROM cluster_departures
          )
-         UPDATE nodes SET firewall_stale = 1 WHERE firewall_digest IS NOT NULL AND name IN (
-             SELECT node FROM lan WHERE cluster_id = ?1
-                 OR cluster_id IN (SELECT cluster_id FROM lan WHERE node = ?2)
-                 OR node = ?3
-                 OR (?1 IS NULL AND ?2 IS NULL AND ?3 IS NULL)
+         UPDATE nodes SET firewall_stale = 1 WHERE firewall_digest IS NOT NULL AND (
+             firewall_peer_addresses IS NOT NULL OR name IN (
+                 SELECT node FROM lan WHERE cluster_id = ?1
+                     OR cluster_id IN (SELECT cluster_id FROM lan WHERE node = ?2)
+                     OR node = ?3
+                     OR ?4
+             )
          ) RETURNING name",
     )?
     .bind(cluster)
     .bind(around)
     .bind(node)
+    .bind(i64::from(matches!(lan, Lan::All)))
     .select()
     .await?
     .iter()
@@ -312,14 +338,23 @@ pub async fn fail(id: i64, code: &str) -> Result<()> {
 /// How many revisions back a node may still hold one and have it confirmed. It misses as many changes in a row before.
 const FORMER_REVISIONS: i64 = 100;
 
-/// Gives `node` the number `wanted`, and saves the rule change it carries out.
-pub async fn number(node: &str, wanted: Applied, change: Option<&Change>) -> Result<()> {
+/// Gives `node` the number `wanted` with the `peer_addresses` of that snapshot, and saves the rule change it carries out.
+pub async fn number(
+    node: &str,
+    wanted: Applied,
+    peer_addresses: Option<&BTreeSet<Ipv4Addr>>,
+    change: Option<&Change>,
+) -> Result<()> {
     let revision = i64::try_from(wanted.revision)
         .map_err(|_| laravel::Error::msg("the firewall revision is out of range"))?;
     let change = change
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| laravel::Error::msg(format!("serialize the firewall change: {e}")))?;
+    let addresses = peer_addresses
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| laravel::Error::msg(format!("serialize the peer addresses: {e}")))?;
     super::transaction(async |_| {
         // The same number comes again with the same content only.
         sql(
@@ -337,13 +372,14 @@ pub async fn number(node: &str, wanted: Applied, change: Option<&Change>) -> Res
             .await?;
         sql(
             "UPDATE nodes SET firewall_revision = ?2, firewall_digest = ?3, firewall_change = ?4, firewall_stale = 0,
-                 firewall_conflict = 0
+                 firewall_conflict = 0, firewall_peer_addresses = ?5
              WHERE name = ?1",
         )?
         .bind(node)
         .bind(revision)
         .bind(wanted.digest.to_string())
         .bind(&change)
+        .bind(&addresses)
         .update()
         .await?;
         super::realtime::updated(super::realtime::Record::Node(node)).await
@@ -544,7 +580,7 @@ pub async fn protected(
     ports.wireguard = state
         .node_states
         .newest(&node.name)
-        .and_then(|(obs, _)| obs.firewall?.wireguard_listen_port);
+        .and_then(|(obs, _)| obs.firewall.as_ref()?.wireguard_listen_port);
     Ok(crate::firewall::protected(
         &roles,
         state.firewall_ports,

@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::Failure;
+use crate::conntrack::{self, Connections, Flow, Paths};
 use crate::nft::{self, Dumped, Element, Ruleset, SetKind};
 use crate::nl::{self, Socket};
 use crate::policy::observe::Observer;
@@ -31,11 +32,15 @@ impl NodeNetfilter {
     fn batch(family: u8, table: &str, ruleset: Option<&Ruleset>) -> Result<(), Failure> {
         let first = seq(4096);
         let (buf, last) = nft::replace_family(family, table, ruleset, first);
+        Self::commit(&buf, first, last)
+    }
+
+    fn commit(buf: &[u8], first: u32, last: u32) -> Result<(), Failure> {
         let socket =
             Socket::open(NETLINK_NETFILTER).map_err(|e| failed("firewall.apply_failed", e))?;
         socket
             .reserve_batch(buf.len(), last - first - 1)
-            .and_then(|()| socket.send(&buf))
+            .and_then(|()| socket.send(buf))
             .map_err(|e| failed("firewall.apply_failed", e))?;
         // Begin and end carry no ACK flag: every message between them is acknowledged.
         let mut waiting: std::collections::BTreeSet<u32> = (first + 1..last).collect();
@@ -176,6 +181,7 @@ impl NodeNetfilter {
                 socket.send(&request(s))?;
                 Ok(move |buf: &mut [u8]| socket.recv(buf))
             },
+            nft::parse,
         )
     }
 }
@@ -192,6 +198,73 @@ impl Netfilter for NodeNetfilter {
     fn read(&self, table: &str) -> Result<Live, Failure> {
         Self::read_family(nft::FAMILY_INET, table)
     }
+
+    fn change_elements(
+        &self,
+        table: &str,
+        set: &str,
+        add: &[Element],
+        remove: &[Element],
+    ) -> Result<(), Failure> {
+        let first = seq(4096);
+        let (buf, last) = nft::elements_batch(table, set, add, remove, first);
+        Self::commit(&buf, first, last)
+    }
+}
+
+/// `nf_conntrack_tcp_loose`: whether the kernel takes a TCP connection up that it has no entry for, at whatever packet it
+/// sees next.
+const TCP_LOOSE: &str = "/proc/sys/net/netfilter/nf_conntrack_tcp_loose";
+
+impl Connections for NodeNetfilter {
+    fn flows(&self) -> Result<Vec<Flow>, Failure> {
+        nft::collect_dump(
+            || seq(1),
+            |s| {
+                let socket = Socket::open(NETLINK_NETFILTER)?;
+                socket.send(&conntrack::dump_request(s))?;
+                Ok(move |buf: &mut [u8]| socket.recv(buf))
+            },
+            conntrack::parse,
+        )
+    }
+
+    fn paths(&self) -> Result<Box<dyn Paths>, Failure> {
+        Ok(Box::new(crate::netread::Routes::read()?))
+    }
+
+    fn end(&self, flows: &[Flow]) -> Result<(), Failure> {
+        let failed = |detail: &dyn std::fmt::Display| failed("firewall.revoke_failed", detail);
+        // A deleted entry alone ends nothing: the server's next packet would open a new one for the same connection, and
+        // the client's answers would count as established again. Without this both sides' packets are invalid instead.
+        if !flows.is_empty() {
+            std::fs::write(TCP_LOOSE, "0").map_err(|e| failed(&format!("{TCP_LOOSE}: {e}")))?;
+        }
+        let socket = Socket::open(NETLINK_NETFILTER).map_err(|e| failed(&e))?;
+        let mut recv = vec![0u8; 1 << 16];
+        for flow in flows {
+            let seq = seq(1);
+            socket
+                .send(&conntrack::delete_request(flow, seq))
+                .map_err(|e| failed(&e))?;
+            let code = 'answer: loop {
+                let n = socket.recv(&mut recv).map_err(|e| failed(&e))?;
+                for message in nl::messages(&recv[..n]).map_err(|e| failed(&e))? {
+                    if message.kind == nl::NLMSG_ERROR
+                        && let Some((code, answered)) = nl::error(message.payload)
+                        && answered == seq
+                    {
+                        break 'answer code;
+                    }
+                }
+            };
+            // One that ended by itself meanwhile is what was asked for.
+            if code != 0 && code != -libc::ENOENT {
+                return Err(failed(&std::io::Error::from_raw_os_error(-code)));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Observer for NodeNetfilter {
@@ -207,6 +280,10 @@ mod observe_tests;
 #[cfg(test)]
 #[path = "kernel_emergency_tests.rs"]
 mod emergency_tests;
+
+#[cfg(test)]
+#[path = "kernel_grants_tests.rs"]
+mod grants_tests;
 
 #[cfg(test)]
 #[path = "kernel_strict_tests.rs"]
@@ -243,6 +320,7 @@ mod tests {
             }],
             policy,
             emergency: None,
+            grants: Vec::new(),
         };
         let (input, forward) = rules::table_rules(&firewall.rules);
         let mut changed =

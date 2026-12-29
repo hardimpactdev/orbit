@@ -3825,6 +3825,15 @@ fn split_transfer_app() -> Application {
     })
 }
 
+/// The worker's agent keeps grants, as its first report says.
+fn worker_keeps_grants(s: &crate::AppState) {
+    let known = orbit_proto::state::KnownRoles {
+        capabilities: vec![orbit_proto::FIREWALL_GRANTS_CAPABILITY.into()],
+        ..Default::default()
+    };
+    s.node_states.record_known_roles("w1", known);
+}
+
 /// Three app-prod nodes on one LAN: source web `p1`, destination `p2` and worker `w1`; a split production Instance
 /// on `p1` with its worker on `w1`, a worker Process and a Schedule. Answers the Instance's id and its Process id.
 async fn split_production(agent: &Agent) -> (i64, i64) {
@@ -3912,6 +3921,7 @@ async fn a_split_production_transfer_moves_only_the_web_release(app: Application
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap().clone();
     let (id, worker_process) = split_production(&agent).await;
+    worker_keeps_grants(&s);
 
     let (status, res) = post(
         &s,
@@ -3948,6 +3958,13 @@ async fn a_split_production_transfer_moves_only_the_web_release(app: Application
     let publish = position(&orders, "p2", action::ROUTE_CADDY_CONVERGE, any);
     let withdraw = position(&orders, "p1", action::ROUTE_CADDY_CONVERGE, any);
     let restore = position(&orders, "w1", cutover, phase("restore_quiesced"));
+    // The destination serves: its grants become permanent, and the source's end.
+    let settle = position(&orders, "w1", cutover, phase("settle_grants"));
+    let settled = json!({
+        "phase": "settle_grants", "instance_id": id, "live": LIVE, "web_peer": DEST_LAN,
+    });
+    assert_eq!(orders[settle].2, settled);
+    assert!(restore < settle, "{orders:?}");
     let destroy = position(&orders, "p1", action::INSTANCE_DESTROY, any);
     assert!(
         read < identity
@@ -4035,6 +4052,7 @@ async fn a_failed_split_production_transfer_restores_the_source_and_the_worker(a
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap().clone();
     let (id, worker_process) = split_production(&agent).await;
+    worker_keeps_grants(&s);
     let plan = Plan {
         instance_id: id,
         source: "p1".into(),
@@ -4077,6 +4095,15 @@ async fn a_failed_split_production_transfer_restores_the_source_and_the_worker(a
         "the worker admits the source web node again"
     );
     assert_eq!(orders[worker].2["transfer"], "fail-import-split-1");
+    let settle = position(&orders, "w1", action::INSTANCE_SPLIT_WORKER_CUTOVER, |p| {
+        p["phase"] == "settle_grants"
+    });
+    assert!(worker < settle, "{orders:?}");
+    assert_eq!(
+        orders[settle].2["web_peer"],
+        json!(SRC_LAN),
+        "the source still serves"
+    );
     assert!(
         orders
             .iter()
@@ -4103,6 +4130,7 @@ async fn a_split_production_transfer_rolls_the_worker_restore_forward(app: Appli
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap().clone();
     let (id, _) = split_production(&agent).await;
+    worker_keeps_grants(&s);
     let plan = Plan {
         instance_id: id,
         source: "p1".into(),
@@ -4249,6 +4277,7 @@ async fn a_resumed_split_transfer_without_a_path_quiesces_no_worker(app: Applica
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap().clone();
     let (id, _) = split_production(&agent).await;
+    worker_keeps_grants(&s);
     crate::bulk::test_ready(&s, &["p1", "p2"]).await;
     without_private_address(&["p1"]).await;
     for (n, queued) in [true, false].into_iter().enumerate() {

@@ -12,7 +12,7 @@
 //!   A node with strict access ([`HostPolicy::strict`]) opens neither SSH, nor the `WireGuard` interface, nor role ports or
 //!   managed databases to all of them, but only what is declared ([`exposure`]).
 //!   Two of its rules admit SSH and `WireGuard` ahead of everything an operator denies, but only during an emergency
-//!   opening ([`emergency`]).
+//!   opening ([`emergency`]). Another one admits the peers that hold a temporary grant ([`grants`]).
 //! - On shared hosts with an external active `ufw` ([`PolicyMode::Coexist`]), both base chains keep `policy accept`
 //!   with the minimal loopback and established/related floor so only explicit operator rules drop.
 //!
@@ -21,6 +21,7 @@
 
 pub mod emergency;
 pub mod exposure;
+pub mod grants;
 pub mod observe;
 pub mod process_egress;
 
@@ -229,17 +230,6 @@ pub struct LanDatabase {
     pub port: std::num::NonZeroU16,
 }
 
-/// A peer Orbit node allowed to reach a host TCP port over a private IPv4 LAN (`/32` source).
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
-pub struct LanPeerPort {
-    /// Private IPv4 address of the peer node.
-    pub source: std::net::Ipv4Addr,
-    /// Host TCP destination port.
-    pub port: std::num::NonZeroU16,
-}
-
 /// Host-level firewall configuration rendered around operator rules in [`PolicyMode::Enforce`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct HostPolicy {
@@ -269,9 +259,6 @@ pub struct HostPolicy {
     pub role_ports: Vec<ServicePort>,
     /// TCP listeners reachable from the /24 of their LAN address.
     pub lan_databases: Vec<LanDatabase>,
-    /// Host TCP ports reachable from specific private IPv4 peer nodes (`/32`).
-    #[serde(default)]
-    pub lan_peers: Vec<LanPeerPort>,
     /// Private IPv4 LAN addresses the `dns` role's private DNS answers on: UDP and TCP port 53 to that address, only
     /// from the /24 of that address. Port 53 stays closed to every other source, WAN included.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -311,7 +298,6 @@ impl HostPolicy {
             bridge_input_ports: Vec::new(),
             role_ports: Vec::new(),
             lan_databases: Vec::new(),
-            lan_peers: Vec::new(),
             lan_dns: Vec::new(),
             cluster_lan_allows: Vec::new(),
             isolates_peers: false,
@@ -896,16 +882,8 @@ pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Ac
                 e.extend(port(&svc.port.to_string(), 2));
                 out.push(accept(format!("role-{}", svc.label), e));
             }
-            for peer in host
-                .lan_peers
-                .iter()
-                .filter(|peer| peer.source.is_private())
-            {
-                let mut e = address(&peer.source.to_string());
-                e.extend(l4(Protocol::Tcp.number()));
-                e.extend(port(&peer.port.to_string(), 2));
-                out.push(accept("lan-peer".into(), e));
-            }
+            let (comment, matches, action) = grants::rule();
+            out.push((comment, matches, action));
             let lan_dns: BTreeSet<_> = host
                 .lan_dns
                 .iter()
@@ -1137,6 +1115,7 @@ pub fn render_with_policy(
     };
     if default_drop {
         out.sets = emergency::sets();
+        out.sets.push(grants::set());
         if let Some(strict) = &host.strict {
             out.sets.extend(exposure::sets(strict));
             out.elements = exposure::elements(strict);

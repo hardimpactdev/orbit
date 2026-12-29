@@ -9,9 +9,11 @@
 //!   back. No `nft` CLI runs.
 //! - [`store`]: the rules file that survives a reboot, and the whole actions the agent runs (`allow`, `deny`, `remove`,
 //!   `list`, `sync`, and the restore at agent start before connecting to NATS).
+//! - [`conntrack`], [`verdict`]: the connections that a change takes the access from, which the kernel would let go on.
 //! - [`ufw_shim`]: the single isolated coexistence shim for shared hosts where an external active `ufw` owns host
 //!   policy.
 
+pub mod conntrack;
 pub mod format;
 #[cfg(target_os = "linux")]
 pub mod kernel;
@@ -22,6 +24,7 @@ pub mod policy;
 pub mod rules;
 pub mod store;
 pub mod ufw_shim;
+pub mod verdict;
 
 /// Why a firewall action failed: a stable code, and a detail for the agent's log.
 #[derive(Debug, Clone, PartialEq, Eq)]

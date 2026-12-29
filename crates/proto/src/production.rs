@@ -1,11 +1,16 @@
 //! Shared production release readiness, split-deploy contracts, and capacity measurements.
 
 use std::net::Ipv4Addr;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 /// The endpoint every production release must serve before it takes traffic.
 pub const HEALTH_PATH: &str = "/up";
+
+/// How long a web node admits its split worker to its Incus API. The Hub asks for it once, before the build, so it lasts
+/// longer than everything a split deploy's Operation may still do then.
+pub const INCUS_PEER_GRANT: Duration = Duration::from_secs(12 * 60 * 60);
 
 /// Which side of a production release a container or action targets.
 ///
@@ -110,6 +115,25 @@ pub enum SplitCutoverPhase {
     /// Restore, once, the work a transfer's journaled [`Self::QuiescePrevious`] stopped on the retained live worker
     /// while its web release moved to another node.
     RestoreQuiesced,
+    /// Settle the grants of the worker's exposed services by the release the web node really serves: those of that release
+    /// become permanent, and every other one of the Instance ends. The Hub sends it after every split deploy, rollback and
+    /// rebind, and to a node that reports unsettled ones, but only to an agent that announces
+    /// [`crate::FIREWALL_GRANTS_CAPABILITY`].
+    SettleGrants,
+}
+
+/// The params of [`SplitCutoverPhase::SettleGrants`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettleGrants {
+    /// Always [`SplitCutoverPhase::SettleGrants`].
+    pub phase: SplitCutoverPhase,
+    pub instance_id: u64,
+    /// The commit the web node serves. None when it serves none.
+    pub live: Option<String>,
+    /// The web node's address as the worker sees it. A move to another web node that did not finish leaves grants for both,
+    /// and the same release.
+    pub web_peer: Option<Ipv4Addr>,
 }
 
 /// Measurements the Hub needs before it reserves capacity for a deploy. All fields are bytes.

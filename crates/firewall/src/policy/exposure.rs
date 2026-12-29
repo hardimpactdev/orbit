@@ -204,6 +204,7 @@ pub(super) fn elements(strict: &Strict) -> Vec<(String, Element)> {
                 key,
                 packets: None,
                 expires_ms: None,
+                comment: None,
             };
             out.push((set(name, Family::of(*member)), element));
         }

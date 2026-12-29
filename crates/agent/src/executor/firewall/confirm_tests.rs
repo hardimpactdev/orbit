@@ -8,6 +8,7 @@ use orbit_firewall::nft::Ruleset;
 use orbit_firewall::ufw_shim::{ClusterLanStep, ClusterLanSync};
 use orbit_proto::firewall::ClusterLanProtocol;
 
+use super::super::grants::{End, Tuple};
 use super::super::tests::{TestKernel, lan, only, rule, settings, snapshot, test_ports};
 use super::super::*;
 use super::Hub;
@@ -18,7 +19,7 @@ fn no_answer(_: Applied) -> Result<(), String> {
 }
 
 /// A default-drop node that holds revision 1 with one deny, and the `kernel` it runs on.
-fn enforced<'a>(
+pub(in super::super) fn enforced<'a>(
     kernel: &'a TestKernel,
     roles: &'a roles::Settings,
 ) -> HostFirewall<'a, &'a TestKernel> {
@@ -36,7 +37,7 @@ fn enforced<'a>(
     host
 }
 
-fn deny(id: u64, port: &str) -> FirewallRule {
+pub(in super::super) fn deny(id: u64, port: &str) -> FirewallRule {
     rule(id, orbit_proto::firewall::Verdict::Deny, port)
 }
 
@@ -819,8 +820,9 @@ fn a_grant_requested_while_pending_is_applied_after_it() {
         });
         let host = enforced(&kernel, &roles);
         let next = only(snapshot(2, vec![deny(2, "25")], Vec::new()));
-        let peer = LanPeerPort {
-            source: "192.168.6.11".parse().unwrap(),
+        let peer = Tuple {
+            source: [192, 168, 6, 11].into(),
+            destination: [192, 168, 6, 10].into(),
             port: NonZeroU16::new(8444).unwrap(),
         };
         std::thread::scope(|scope| {
@@ -833,18 +835,18 @@ fn a_grant_requested_while_pending_is_applied_after_it() {
                 let (kernel, roles) = (&kernel, &roles);
                 move || {
                     start.send(()).unwrap();
-                    kernel.set_lan_peer(roles, "bulk:1:a", Some(peer))
+                    kernel.grant(roles, "bulk:1", &[peer], End::Unsettled)
                 }
             });
             started.recv().unwrap();
-            assert!(!opens(&kernel.ruleset(), "floor:lan-peer"));
-            assert!(!host.lan_peers_path().exists());
+            assert!(kernel.grants().is_empty());
+            assert!(!host.grants_path().exists());
             answer.send(()).unwrap();
             assert_eq!(change.join().unwrap().is_ok(), confirms);
-            assert_eq!(grant.join().unwrap().unwrap(), Some(peer));
+            grant.join().unwrap().unwrap();
         });
         let table = kernel.ruleset();
-        assert!(opens(&table, "floor:lan-peer"));
+        assert_eq!(kernel.grants(), [(peer, None)]);
         assert_eq!(opens(&table, "orbit:rule-2"), confirms);
         assert_eq!(opens(&table, "orbit:rule-1"), !confirms);
     }

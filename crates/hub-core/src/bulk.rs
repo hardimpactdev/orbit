@@ -13,6 +13,7 @@
 //! A Hub without an address for its lane serves no ready node from its own store: it says so ([`NO_ENDPOINT`]) and never
 //! uses NATS in the lane's place.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -290,8 +291,37 @@ pub struct PeerArtifact<'a> {
     pub dest: &'a str,
 }
 
+/// A node with its Cluster.
+#[derive(Clone, Copy)]
+struct End<'a> {
+    node: &'a db::Node,
+    cluster: Option<i64>,
+}
+
 /// The addresses at which `from` may reach `to`, best first: `to`'s private LAN address when both are on one LAN, then
 /// its WireGuard address ([`lan::peer_host`]), or its private host address when it has none.
+fn between(from: End<'_>, to: End<'_>) -> Vec<Ipv4Addr> {
+    let (from_lan, to_lan) = (from.node.lan_ip.as_deref(), to.node.lan_ip.as_deref());
+    let to_wireguard = to.node.wireguard_ip.as_deref();
+    let mut found = Vec::new();
+    for (to_lan, to_wireguard) in [(to_lan, None), (None, to_wireguard)] {
+        if let Some(peer) = lan::peer_host(from.cluster, from_lan, to.cluster, to_lan, to_wireguard)
+            && let IpAddr::V4(ip) = peer.ip
+            && !found.contains(&ip)
+        {
+            found.push(ip);
+        }
+    }
+    if to_wireguard.is_none()
+        && let Ok(host) = crate::api::private_address(to.node)
+        && !found.contains(&host)
+    {
+        found.push(host);
+    }
+    found
+}
+
+/// [`between`] two nodes by name.
 async fn addresses(from: &str, to: &str) -> Result<Vec<Ipv4Addr>, String> {
     let end = async |name: &str| {
         let node = db::get_node(name)
@@ -305,23 +335,32 @@ async fn addresses(from: &str, to: &str) -> Result<Vec<Ipv4Addr>, String> {
         Ok::<_, String>((node, cluster))
     };
     let ((from, from_cluster), (to, to_cluster)) = (end(from).await?, end(to).await?);
-    let (from_lan, to_lan) = (from.lan_ip.as_deref(), to.lan_ip.as_deref());
-    let mut found = Vec::new();
-    for (to_lan, to_wireguard) in [(to_lan, None), (None, to.wireguard_ip.as_deref())] {
-        if let Some(peer) = lan::peer_host(from_cluster, from_lan, to_cluster, to_lan, to_wireguard)
-            && let IpAddr::V4(ip) = peer.ip
-            && !found.contains(&ip)
-        {
-            found.push(ip);
-        }
-    }
-    if to.wireguard_ip.is_none()
-        && let Ok(host) = crate::api::private_address(&to)
-        && !found.contains(&host)
-    {
-        found.push(host);
-    }
-    Ok(found)
+    let end = |node, cluster| End { node, cluster };
+    Ok(between(end(&from, from_cluster), end(&to, to_cluster)))
+}
+
+/// Every address of `node` that a ticket can name to one of the other `nodes`: where it listens for them, and what its
+/// grants open.
+pub(crate) fn peer_addresses(
+    node: &str,
+    nodes: &[db::Node],
+    clusters: &[db::clusters::Cluster],
+) -> BTreeSet<Ipv4Addr> {
+    let end = |node| End {
+        node,
+        cluster: clusters
+            .iter()
+            .find(|cluster| cluster.nodes.contains(&node.name))
+            .map(|cluster| cluster.id),
+    };
+    let Some(to) = nodes.iter().find(|other| other.name == node) else {
+        return BTreeSet::new();
+    };
+    nodes
+        .iter()
+        .filter(|from| from.name != node)
+        .flat_map(|from| between(end(from), end(to)))
+        .collect()
 }
 
 /// The addresses at which `dest` reads from `source`.

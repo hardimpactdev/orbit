@@ -63,7 +63,7 @@ pub async fn set_address(node: &str, address: Option<&str>) -> Result<()> {
         .bind(address)
         .update()
         .await?;
-    Ok(())
+    super::firewall::lan_changed(super::firewall::Lan::Peers).await
 }
 
 /// Whether `node` holds `role` and it is active.

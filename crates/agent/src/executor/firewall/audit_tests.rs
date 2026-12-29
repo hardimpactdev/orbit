@@ -135,6 +135,7 @@ fn audit_flows_carry_interface_and_path() {
             ],
             packets: Some(u64::from(last)),
             expires_ms: Some(days_left * day),
+            comment: None,
         }
     };
     *kernel.elements.borrow_mut() = vec![
