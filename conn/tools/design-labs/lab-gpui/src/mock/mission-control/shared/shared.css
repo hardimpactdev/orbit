@@ -238,6 +238,13 @@
     grid-column: 1 / -1;
   }
 }
+.mcx-cards[data-columns] {
+  align-items: stretch;
+}
+/* Two beside each other are equally high. */
+.mcx-cards[data-columns] > .mcx-group > .mcx-card {
+  flex: 1;
+}
 .mcx-group {
   display: flex;
   flex-direction: column;
@@ -293,7 +300,11 @@
 
 /* Status: grey words; a problem's in its colour. */
 .mcx-table .mcx-status {
-  vertical-align: middle;
+  vertical-align: top;
+}
+/* Without properties the head's space is the tabs' space too. */
+.desktop .mcx .mc-detail-head + .mc-detail-tabs {
+  margin-top: 0;
 }
 .mcx-status {
   display: inline-flex;
@@ -332,6 +343,11 @@
   padding: 2px 12px 0;
   color: var(--muted);
   font-size: 12px;
+}
+/* In a card, the card is the only edge. */
+.mcx .mcx-card .mcx-log pre {
+  margin: 0;
+  border: 0;
 }
 .mcx-log pre[data-wrap] {
   white-space: pre-wrap;

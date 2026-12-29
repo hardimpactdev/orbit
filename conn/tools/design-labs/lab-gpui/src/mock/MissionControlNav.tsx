@@ -48,7 +48,7 @@ const groups: readonly { readonly heading?: string; readonly sections: readonly 
       },
       { id: "projects", label: "Projects", icon: "folder-git", count: 9 },
       { id: "instances", label: "Instances", icon: "package", count: INSTANCES.length, problem: "error" },
-      { id: "processes", label: "Processes", icon: "cpu", count: 27, problem: "error" },
+      { id: "processes", label: "Processes", icon: "cpu", count: 30, problem: "error" },
       { id: "schedules", label: "Schedules", icon: "scheduled", count: 15, problem: "error" },
       { id: "databases", label: "Databases", icon: "database", count: 6 },
     ],
@@ -56,7 +56,7 @@ const groups: readonly { readonly heading?: string; readonly sections: readonly 
   {
     heading: "History",
     sections: [
-      { id: "operations", label: "Operations", icon: "fast", count: 3, problem: "error" },
+      { id: "operations", label: "Operations", icon: "fast", count: 4, problem: "error" },
       { id: "activity", label: "Activity", icon: "activity" },
     ],
   },
