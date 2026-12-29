@@ -18,6 +18,7 @@ use super::snapshot;
 use crate::AppState;
 use crate::db::routes::Route;
 use crate::db::{self, held_paths};
+use crate::locks::{Key, ResourceKind};
 use crate::operations::{self, JobError, db_err};
 
 /// A strict node does not let a connection through that an Operation is about to use, or did not say so.
@@ -125,6 +126,7 @@ pub async fn open_access(
 /// As [`open`]. An upstream port that no Process publishes is not opened, so a strict node has to admit the Route's node there
 /// already.
 pub async fn open_route(state: &AppState, route: &Route) -> Result<(), JobError> {
+    drop_former_clusters(state, &route.node).await?;
     let records = Records::load(state, None).await?;
     let (mut openings, unopened) = proxy(&records, &route.node, [route])?;
     if route.publication == "public" {
@@ -146,6 +148,7 @@ pub async fn open_moving_routes(
     to: &str,
     routes: &[Route],
 ) -> Result<(), JobError> {
+    drop_former_clusters(state, to).await?;
     let records = Records::load(state, None).await?;
     let upstreams = routes.iter().filter_map(|route| route.upstream.as_deref());
     let used = upstreams.filter_map(|upstream| records.upstream(from, upstream));
@@ -153,6 +156,44 @@ pub async fn open_moving_routes(
     let (mut openings, unopened) = proxy(&records, to, routes)?;
     openings.extend(records.public_web(to));
     open_by(state, records, openings, unopened).await
+}
+
+/// Has `node` drop the Cluster configuration that it kept when it was last asked, before anyone judges where its Caddy dials. When it
+/// does not answer now either, the records still say so, and a strict member behind it refuses.
+///
+/// # Errors
+///
+/// A cancellation, or when the records do not read.
+async fn drop_former_clusters(state: &AppState, node: &str) -> Result<(), JobError> {
+    let Some(clear) = state.hooks.clear_departed_clusters else {
+        return Ok(());
+    };
+    if db::clusters::departures(node)
+        .await
+        .map_err(db_err)?
+        .is_empty()
+    {
+        return Ok(());
+    }
+    // As a send of the node's sites does: a membership change waits for this before it starts.
+    let _send = state
+        .locks
+        .claim([Key::new(ResourceKind::RouteSend, node)], None)
+        .await
+        .map_err(|busy| {
+            JobError::coded(
+                "route.send_failed",
+                format_args!("{} stayed held", busy.name()),
+            )
+        })?;
+    match clear(state, node).await {
+        Err(error) if error.code() == rpc::CANCELLED => Err(error),
+        Err(error) => {
+            tracing::warn!(%node, code = error.code(), %error, "the node kept its former Cluster configuration");
+            Ok(())
+        }
+        Ok(()) => Ok(()),
+    }
 }
 
 /// What a failed order that carries the firewall of `node` beside its own work means for an Operation that opens it: a strict

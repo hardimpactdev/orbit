@@ -78,7 +78,7 @@ sequenceDiagram
           GW->>M: Withdraw the old Router's sites<br/>best-effort
           Note over GW: Record Router<br/>router_status: active · succeeded
           %%> Result:
-          %%> - `router`, `dns` (the hub's answer), and `withdrawn` (the old Router, with `error` when its withdrawal failed)
+          %%> - `router`, `dns` (the hub's answer), and `withdrawn` (the old Router, with `error` when its withdrawal failed: the Hub records that and asks it again at its next Route change or converge, and when the Hub starts)
         end
       end
     end

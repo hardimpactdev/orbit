@@ -5446,3 +5446,183 @@ async fn router_lan_changes_refuse_what_needs_a_router_change(app: Application) 
         .unwrap();
     refused(json!({"lan_ip": "192.168.7.10"}), required).await;
 }
+
+/// `existing` with strict access. It admits its Router over WireGuard alone: a rule denies it over the LAN.
+async fn strict_member_off_the_lan(s: &TestState) {
+    use orbit_hub_core::firewall::{exposures::refresh, fake};
+
+    let agent = s.bus.agent().unwrap();
+    db::set_nats_key("existing", "synthetic-existing")
+        .await
+        .unwrap();
+    db::record_seal_key("existing", &agent.seal_key("existing"))
+        .await
+        .unwrap();
+    agent.keep_firewall("existing", fake::Node::default());
+    fake::announce_strict(s, "existing").await;
+    crate::presence::test_come_online(s, "existing", Utc::now())
+        .await
+        .unwrap();
+    refresh(s).await;
+    let rule = db::firewall::NewRule {
+        node: "existing",
+        action: "deny",
+        port: "443",
+        protocol: "tcp",
+        source: "192.168.6.10",
+        label: None,
+    };
+    let id = db::firewall::insert(&rule, Utc::now()).await.unwrap();
+    db::sql("UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .statement()
+        .await
+        .unwrap();
+    refresh(s).await;
+}
+
+/// The Router does not answer when its Cluster is deactivated, so its Caddy keeps dialling the member over the LAN, which that one
+/// denies. No Route to the member's name goes there until the Router dropped the configuration. Then WireGuard is the way.
+#[laravel::test(app = router_agent)]
+async fn a_router_that_kept_its_configuration_gets_no_route_to_a_strict_member(app: Application) {
+    use orbit_proto::action;
+
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    live_cluster(&s).await;
+    let agent = s.bus.agent().unwrap();
+    let kept = last_config(&s, "router");
+    assert_eq!(upstream(&kept, "existing.prod"), "192.168.6.11:443");
+    let publish = async |domain: &str, upstream: &str| {
+        let body = json!({"node": "router", "domain": domain, "publication": "public",
+            "upstream": upstream});
+        router_operation(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(body),
+            "route.create",
+        )
+        .await
+    };
+    let former = "http://203.0.113.20:8080";
+    let done = publish("live.example.test", former).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let live = done["result"]["route"]["id"].as_i64().unwrap();
+    let switch = async || {
+        let body = Some(json!({"upstream": "https://existing.prod"}));
+        let path = format!("/api/v1/routes/{live}");
+        router_operation(&s, Method::PATCH, &path, body, "route.update").await
+    };
+    strict_member_off_the_lan(&s).await;
+
+    let refuses = app.resolve::<Refuses>().await;
+    refuses.set(Some("clear router"));
+    let path = "/api/v1/clusters/1/deactivate";
+    let op = router_operation(&s, Method::POST, path, None, "cluster.deactivate").await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert!(op["result"]["withdrawn"]["error"].is_string(), "{op}");
+    let cluster = clusters::get(1).await.unwrap().unwrap();
+    assert_eq!(cluster.state, clusters::State::Inactive);
+    assert_eq!(cluster.router.as_deref(), Some("router"));
+    let departing = async || clusters::departing_nodes().await.unwrap();
+    assert_eq!(departing().await, [("router".to_owned(), 1)]);
+    // Nobody's firewall changes for it.
+    assert!(clusters::departing_mail_holders().await.unwrap().is_empty());
+
+    // Back again, it still does not take the withdrawal.
+    let sites = || {
+        let runs = agent.runs().into_iter();
+        let changes = [action::ROUTE_CADDY_CONVERGE, action::ROUTE_CADDY_SWITCH];
+        runs.filter(|r| r.node == "router" && changes.contains(&r.kind.as_str()))
+            .count()
+    };
+    let before = sites();
+    for done in [
+        publish("early.example.test", "https://existing.prod").await,
+        switch().await,
+    ] {
+        assert_eq!(done["error_code"], "firewall.path_not_open", "{done}");
+        let error = done["error"].as_str().unwrap();
+        assert!(error.contains("did not drop its former"), "{error}");
+    }
+    assert_eq!(sites(), before);
+    let route = db::routes::get(live).await.unwrap().unwrap();
+    assert_eq!(route.upstream.as_deref(), Some(former));
+
+    // The same changes finish the withdrawal first.
+    refuses.set(None);
+    let start = agent.runs().len();
+    let done = switch().await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let runs = agent.runs().split_off(start);
+    let at = |kind: &str| {
+        runs.iter()
+            .position(|r| r.node == "router" && r.kind == kind)
+    };
+    let withdrawn = at(action::CLUSTER_CADDY_CONFIGURE).unwrap();
+    assert!(runs[withdrawn].params["config"].is_null());
+    assert!(withdrawn < at(action::ROUTE_CADDY_SWITCH).unwrap());
+    assert!(departing().await.is_empty());
+    let done = publish("shop.example.test", "https://existing.prod").await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+}
+
+/// A replaced Router that owns private Routes and did not answer gets, once it is back, what an owner has: whom its Routes admit,
+/// and no way to the members.
+#[laravel::test(app = router_agent)]
+async fn a_replaced_router_that_was_away_becomes_an_owner_again(app: Application) {
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    router_lan_cluster(&s).await;
+    // Its last order in the change is the withdrawal.
+    let refuses = app.resolve::<Refuses>().await;
+    let agent = s.bus.agent().unwrap();
+    agent.hold_kind(orbit_proto::action::VPN_CONVERGE);
+    let path = "/api/v1/clusters/1/router/joining";
+    let (status, reply) = call(&s, Method::PUT, path, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    agent.wait_for_held_receipt().await;
+    refuses.set(Some("router"));
+    s.bus.release_held();
+    let id = reply["data"]["id"].as_str().unwrap();
+    let op = crate::api::tests::finished(&s, id).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert!(op["result"]["withdrawn"]["error"].is_string(), "{op}");
+    let departing = async || clusters::departing_nodes().await.unwrap();
+    assert_eq!(departing().await, [("router".to_owned(), 1)]);
+
+    refuses.set(None);
+    private_route(&s, "router", "later.orbit").await;
+    assert!(departing().await.is_empty());
+    let config = last_config(&s, "router");
+    assert_eq!(config["proxies"], json!([]));
+    assert_eq!(member_sources(&config), ["10.44.0.12", "192.168.6.12"]);
+}
+
+/// Between two Routers no record says whom an owner's Routes admit, so its departure waits instead of opening them to everyone.
+#[laravel::test(app = router_agent)]
+async fn an_owners_departure_waits_for_a_cluster_between_two_routers(app: Application) {
+    let s = state(&app).await;
+    live_cluster(&s).await;
+    let now = Utc::now();
+    let router = async |status: &str| {
+        let active = clusters::State::Active;
+        clusters::set_router(1, Some("router"), Some(status), None, active, now)
+            .await
+            .unwrap();
+        crate::operations::clusters::resume_departures(crate::AppState::clone(&s)).await;
+    };
+    clusters::record_departure(1, "existing", now)
+        .await
+        .unwrap();
+    let before = s.bus.agent().unwrap().runs().len();
+    router("activating").await;
+    assert_eq!(s.bus.agent().unwrap().runs().len(), before);
+    assert_eq!(clusters::departing_nodes().await.unwrap().len(), 1);
+    router("active").await;
+    assert!(clusters::departing_nodes().await.unwrap().is_empty());
+    let config = last_config(&s, "existing");
+    assert_eq!(member_sources(&config), ["10.44.0.10", "192.168.6.10"]);
+}

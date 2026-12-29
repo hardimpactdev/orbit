@@ -234,6 +234,7 @@ pub(super) struct Fleet {
     /// The nodes a removal claimed. Nobody admits them any more.
     pub removing: BTreeSet<String>,
     pub clusters: Vec<Cluster>,
+    /// The leaving nodes that the Routers of their Cluster still bring visitors.
     pub departing: Vec<(String, i64)>,
     pub vpn: Option<db::vpn::Settings>,
 }
@@ -250,7 +251,7 @@ impl Fleet {
             nodes: db::list_nodes(None, usize::MAX >> 1).await?,
             removing: db::vpn::removing_nodes().await?,
             clusters,
-            departing: db::clusters::departing_nodes().await?,
+            departing: db::clusters::departing_mail_holders().await?,
             vpn: db::vpn::settings().await?,
         })
     }
@@ -279,6 +280,8 @@ pub struct Records {
     ports: HubPorts,
     /// The nodes whose changed addresses their Cluster has not converged on yet.
     unfinished_addresses: BTreeSet<String>,
+    /// The nodes that may still hold the configuration of a Cluster they have to drop.
+    holds_former_cluster: BTreeSet<String>,
     extensions: Vec<(Reason, orbit_extension::NodeExposure)>,
     /// What the private DNS answers. None while the fleet has no VPN.
     names: Option<Names>,
@@ -450,6 +453,11 @@ impl Records {
                 .map(|server| server.node)
                 .collect(),
             ports: state.firewall_ports,
+            holds_former_cluster: db::clusters::departing_nodes()
+                .await?
+                .into_iter()
+                .map(|(node, _)| node)
+                .collect(),
             unfinished_addresses: db::clusters::unfinished_address_changes()
                 .await?
                 .into_iter()
@@ -764,9 +772,15 @@ impl Records {
         // As the Router's own configuration, a wildcard does not count.
         let mut named = self.routes.iter().filter(|route| !route.public);
         let owner = &named.find(|route| route.domain == host)?.node;
+        let member = self.node(owner).filter(|_| owner != route_node)?;
+        // A former Router keeps dialling its members until it dropped the configuration, whatever its Cluster is now.
+        if self.holds_former_cluster.contains(route_node) {
+            let why =
+                format!("node {route_node} did not drop its former Cluster configuration yet");
+            return Some((member, Err(why)));
+        }
         let mut clusters = self.fleet.clusters.iter();
         let cluster = clusters.find(|cluster| cluster.nodes.contains(owner))?;
-        let member = self.node(owner).filter(|_| owner != route_node)?;
         let routers = [&cluster.router, &cluster.retiring_router];
         if !routers
             .into_iter()
@@ -782,7 +796,7 @@ impl Records {
                 Err(format!("the Cluster {name} is changing its Router")),
             ));
         }
-        // The Router of an inactive Cluster stays on record without its configuration.
+        // The Router of an inactive Cluster stays on record. It dropped its configuration, or is in `holds_former_cluster`.
         cluster.active_router()?;
         for changed in [route_node, owner] {
             if self.unfinished_addresses.contains(changed) {

@@ -518,15 +518,35 @@ async fn configure(state: &AppState, id: i64, node: &str, config: Option<Config>
 }
 
 /// Withdraws a leaving Router's Cluster configuration once DNS and the members no longer depend on it. A dead or
-/// unreachable Router must not wedge the Cluster, so a failure is a warning in the Operation's result.
-async fn withdraw_router(state: &AppState, id: i64, node: &str, config: Option<Config>) -> Value {
-    match configure(state, id, node, config).await {
+/// unreachable Router must not wedge the Cluster, so a failure is a warning in the Operation's result. It stays recorded as a
+/// departure until the node dropped the configuration: its Caddy dials the members by it when it comes back.
+async fn withdraw_router(
+    state: &AppState,
+    id: i64,
+    node: &str,
+    config: Option<Config>,
+) -> Result<Value, JobError> {
+    let sent = configure(state, id, node, config).await;
+    let recorded = match &sent {
+        Ok(_)
+            if clusters::departures(node)
+                .await
+                .map_err(db_error)?
+                .contains(&id) =>
+        {
+            clusters::finish_departure(id, node).await
+        }
+        Ok(_) => Ok(()),
+        Err(_) => clusters::record_departure(id, node, Utc::now()).await,
+    };
+    recorded.map_err(db_error)?;
+    Ok(match sent {
         Ok(_) => json!({"node": node}),
         Err(error) => {
             tracing::warn!(cluster = id, node, %error, "the leaving Cluster Router kept its configuration");
             json!({"node": node, "error": error.to_string()})
         }
-    }
+    })
 }
 
 pub use orbit_hub_core::operations::cluster_routes::{RouteChanges, member_upstream};
@@ -1143,7 +1163,7 @@ async fn finish_cutover(
                 member_sources: sources([router]),
                 ..Config::default()
             });
-            withdraw_router(state, c.id, &old.name, config).await
+            withdraw_router(state, c.id, &old.name, config).await?
         }
         None => Value::Null,
     };
@@ -1187,7 +1207,7 @@ async fn release(state: &AppState, plan: &Plan, routers: &[&str]) -> Result<Vec<
     }
     let mut withdrawn = Vec::new();
     for router in routers {
-        withdrawn.push(withdraw_router(state, c.id, router, None).await);
+        withdrawn.push(withdraw_router(state, c.id, router, None).await?);
     }
     Ok(withdrawn)
 }
@@ -1263,7 +1283,7 @@ async fn withdraw(state: &AppState, plan: &Plan, router: &Node, change: Change) 
         released.pop().unwrap_or(Value::Null)
     } else {
         // A forced unset: the Router may be gone.
-        withdraw_router(state, c.id, &router.name, None).await
+        withdraw_router(state, c.id, &router.name, None).await?
     };
     let remains = matches!(change, Change::Deactivate).then_some(router.name.as_str());
     let state_after = if remains.is_some() {
@@ -1313,6 +1333,16 @@ pub async fn clear_abandoned(state: &AppState, node: &str) -> Result<(), JobErro
     if clusters::membership_busy(node).await.map_err(db_error)? {
         return Ok(());
     }
+    // A former Router that is still a member can be the next one: a running change of its Cluster configures it.
+    if let Some(cluster) = clusters::for_member(node).await.map_err(db_error)?
+        && clusters::departures(node)
+            .await
+            .map_err(db_error)?
+            .contains(&cluster.id)
+        && clusters::router_busy(cluster.id).await.map_err(db_error)?
+    {
+        return Ok(());
+    }
     clear_departed(state, node).await
 }
 
@@ -1326,7 +1356,7 @@ async fn settle_site_sends(state: &AppState, member: &str) {
         .expect("an untimed send claim waits until free");
 }
 
-/// Has `node` drop the configuration of every Cluster it is no member of any more, then its firewall the Routers there.
+/// Has `node` drop the configuration of every Cluster it is no member or Router of any more, then its firewall the Routers there.
 /// The node's own membership change does this first. A failure leaves the departure recorded for the node's next converge
 /// or Route change, and for a Hub restart.
 ///
@@ -1334,21 +1364,29 @@ async fn settle_site_sends(state: &AppState, member: &str) {
 async fn clear_departed(state: &AppState, node: &str) -> Result<(), JobError> {
     for id in clusters::departures(node).await.map_err(db_error)? {
         let current = clusters::for_member(node).await.map_err(db_error)?;
-        // Back in the same active Cluster, whose own changes configure its Routers and the owners of private Routes.
-        let configured = match current.filter(|c| c.id == id && c.state == State::Active) {
-            Some(cluster) => {
-                [&cluster.router, &cluster.retiring_router]
-                    .into_iter()
-                    .flatten()
-                    .any(|router| router == node)
-                    || clusters::owns_private_routes(node)
-                        .await
-                        .map_err(db_error)?
-            }
-            None => false,
-        };
-        if !configured {
-            configure(state, id, node, None).await?;
+        // Still or again in the same active Cluster, whose own changes configure its Routers.
+        let current = current.filter(|c| c.id == id && c.state == State::Active);
+        let routes = current.as_ref().is_some_and(|cluster| {
+            let routers = [&cluster.router, &cluster.retiring_router];
+            routers.into_iter().flatten().any(|router| router == node)
+        });
+        if !routes {
+            let owner = current.is_some()
+                && clusters::owns_private_routes(node)
+                    .await
+                    .map_err(db_error)?;
+            // An owner of private Routes keeps what its Cluster gives one, in place of what it had as a Router.
+            let config = if owner {
+                let plan = Plan::load_live(id).await?;
+                if plan.cluster.mode == Mode::Router && plan.cluster.active_router().is_none() {
+                    // Between two Routers nothing says whom it admits. The departure waits for the Cluster.
+                    continue;
+                }
+                owner_config(&plan, node)?
+            } else {
+                None
+            };
+            configure(state, id, node, config).await?;
         }
         clusters::finish_departure(id, node)
             .await
@@ -1356,6 +1394,20 @@ async fn clear_departed(state: &AppState, node: &str) -> Result<(), JobError> {
         vpn::sync_cluster_lan_firewall_for(state, node).await;
     }
     Ok(())
+}
+
+/// What the settled Cluster of `plan` gives `node`, which owns private Routes and is not its Router: whom they admit.
+fn owner_config(plan: &Plan, node: &str) -> Result<Option<Config>, JobError> {
+    if plan.cluster.mode == Mode::Direct {
+        let clients = [WireGuardNetwork::configured().cidr()];
+        return member_config(plan, node, None, Some(&clients));
+    }
+    let router = plan.cluster.active_router();
+    let router = router.map(|router| plan.node(router)).transpose()?;
+    Ok(router.map(|router| Config {
+        member_sources: plan.member_sources(router),
+        ..Config::default()
+    }))
 }
 
 /// Finishes the departures an earlier failure or a Hub restart left, holding each node. A restart may have cut a grace
@@ -1991,7 +2043,7 @@ async fn finish_direct(
             configure(state, c.id, &router.name, config).await?;
             json!({"node": router.name})
         }
-        Some(router) => withdraw_router(state, c.id, &router.name, None).await,
+        Some(router) => withdraw_router(state, c.id, &router.name, None).await?,
         None => Value::Null,
     };
     record_routing(c, Mode::Direct, None, None, None).await?;
@@ -2075,7 +2127,11 @@ async fn restore_direct_mode(
         result = result.and(configure(state, c.id, owner, config).await.map(|_| ()));
     }
     if !plan.routes_on(&router.name) {
-        withdraw_router(state, c.id, &router.name, None).await;
+        result = result.and(
+            withdraw_router(state, c.id, &router.name, None)
+                .await
+                .map(|_| ()),
+        );
     }
     result?;
     record_routing(c, Mode::Direct, None, None, None).await?;

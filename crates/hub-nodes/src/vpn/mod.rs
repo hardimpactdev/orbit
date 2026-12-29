@@ -318,7 +318,7 @@ async fn desired(
         settings.listen_port,
         node_states,
     );
-    let departing = db::clusters::departing_nodes().await?;
+    let departing = db::clusters::departing_mail_holders().await?;
     let cluster_lan_allows = crate::firewall::snapshot::cluster_lan_allows(
         &nodes,
         &clusters,

@@ -2266,6 +2266,15 @@ async fn a_router_dials_the_member_behind_a_production_name(app: Application) {
         .await
         .unwrap();
     unknown(dials("router", shop).await, "changing its Router");
+    // One that was not withdrawn keeps dialling the member, whatever the Cluster is and whoever routes it now.
+    db::clusters::record_departure(cluster, "former", now)
+        .await
+        .unwrap();
+    unknown(dials("former", shop).await, "did not drop its former");
+    assert_eq!(dials("former", "https://shop.test").await, None);
+    db::clusters::finish_departure(cluster, "former")
+        .await
+        .unwrap();
     // The Router of an inactive Cluster has no configuration, and without one each name answers its member itself.
     let inactive = State::Inactive;
     db::clusters::set_router(cluster, Some("router"), Some("active"), None, inactive, now)

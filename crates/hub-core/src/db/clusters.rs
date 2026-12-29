@@ -352,7 +352,8 @@ pub async fn private_routes(id: i64) -> Result<Vec<(String, String)>> {
     .collect()
 }
 
-/// Records that `node` holds, or is about to get, a configuration of Cluster `id` it is no member of.
+/// Records that `node` holds a configuration of Cluster `id` that it has to drop: it is no member, or is about to get one before it
+/// becomes one, or it was the Router and did not answer when that ended.
 pub async fn record_departure(id: i64, node: &str, now: DateTime<Utc>) -> Result<()> {
     sql(
         "INSERT INTO cluster_departures (node, cluster_id, created_at) VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3)
@@ -387,9 +388,22 @@ pub async fn departures(node: &str) -> Result<Vec<i64>> {
         .collect()
 }
 
-/// The nodes that have yet to drop a former Cluster's configuration, each with that Cluster.
+/// The nodes that have yet to drop a Cluster's configuration, each with that Cluster.
 pub async fn departing_nodes() -> Result<Vec<(String, i64)>> {
-    sql("SELECT (SELECT name FROM nodes WHERE id = node), cluster_id FROM cluster_departures ORDER BY (SELECT name FROM nodes WHERE id = node), cluster_id")?
+    departing(false).await
+}
+
+/// Those of [`departing_nodes`] that a Router can still bring visitors, so their firewall admits it: the holder of the fleet
+/// Mailpit serves both paths around its membership change. A former Router gets none.
+pub async fn departing_mail_holders() -> Result<Vec<(String, i64)>> {
+    departing(true).await
+}
+
+async fn departing(holders: bool) -> Result<Vec<(String, i64)>> {
+    sql("SELECT n.name, d.cluster_id FROM cluster_departures d JOIN nodes n ON n.id = d.node
+         WHERE NOT ?1 OR EXISTS (SELECT 1 FROM routes r WHERE r.node = d.node AND r.fleet_mailpit = 1)
+         ORDER BY n.name, d.cluster_id")?
+        .bind(i64::from(holders))
         .select()
         .await?
         .iter()
