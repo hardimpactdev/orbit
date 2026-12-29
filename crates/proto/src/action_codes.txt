@@ -380,6 +380,7 @@ dns.verify_failed
 dns.zone_invalid
 dns.zone_missing
 docker.archive_failed
+docker.available
 docker.binding_invalid
 docker.cdi_unavailable
 docker.container_not_owned
@@ -760,6 +761,7 @@ memory.swap.current
 memory.swap.max
 metrics.caddy_configure
 metrics.caddy_discovery
+metrics.docker_answers
 metrics.exporter_action_failed
 metrics.exporter_converge
 metrics.exporter_remove

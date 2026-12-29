@@ -6,10 +6,11 @@ use std::sync::Arc;
 use orbit_proto::rpc::{
     AnnotationDeliver, AnnotationDeliverReply, BrokerInspect, BrokerInspection,
     CaddyMetricsDiscovery, CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema,
-    DatabaseTables, DependencyScan, DockerProcessState, FirewallAudit, FirewallList, Handler,
-    NodeDoctor, ProcessLogs, ProcessLogsReply, QueryRows, ScheduleLogs, ScheduleLogsReply,
-    SchemaTables, TableNames, TaskHistory, TaskHistoryReply, TaskMetrics, TaskMetricsReply,
-    TaskReceipt, TaskTurn, TaskTurnReply, TaskWork, ToolScan, ToolScanReply, WebsocketHealth,
+    DatabaseTables, DependencyScan, DockerAvailable, DockerProcessState, FirewallAudit,
+    FirewallList, Handler, NodeDoctor, ProcessLogs, ProcessLogsReply, QueryRows, ScheduleLogs,
+    ScheduleLogsReply, SchemaTables, TableNames, TaskHistory, TaskHistoryReply, TaskMetrics,
+    TaskMetricsReply, TaskReceipt, TaskTurn, TaskTurnReply, TaskWork, ToolScan, ToolScanReply,
+    WebsocketHealth,
 };
 
 use super::{Context, bus::Running, database, firewall, journal::Journal, processes, schedules};
@@ -80,6 +81,10 @@ impl Handler for Calls {
     fn docker_process_state(&self, call: DockerProcessState) -> Result<Option<String>, String> {
         processes::docker::runtime_state(&self.0.roles.prefix, call.id, &call.name)
             .map_err(|error| error.to_string())
+    }
+
+    fn docker_available(&self, _: DockerAvailable) -> Result<bool, String> {
+        Ok(super::metrics::docker_available())
     }
 
     async fn caddy_metrics_discovery(

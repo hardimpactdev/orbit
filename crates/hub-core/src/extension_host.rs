@@ -254,6 +254,14 @@ fn operation_refusal(error: orbit_proto::ActionError) -> Refusal {
     Refusal::conflict(code, orbit_redact::redact_credentials(error.message()))
 }
 
+fn path_refusal(error: crate::operations::JobError) -> Refusal {
+    let code = match error.code() {
+        orbit_proto::rpc::CANCELLED => orbit_proto::rpc::CANCELLED,
+        _ => crate::firewall::paths::NOT_OPEN,
+    };
+    Refusal::conflict(code, orbit_redact::redact_credentials(error.message()))
+}
+
 async fn extension_job(
     job: impl Future<Output = HostResult<OperationOutput>>,
 ) -> crate::operations::JobResult {
@@ -1472,6 +1480,46 @@ impl<S: Resources> Host for HubHost<S> {
         })
     }
 
+    fn docker_available<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::operations::call(&self.state, node, &orbit_proto::rpc::DockerAvailable)
+                .await
+                .map_err(|error| {
+                    let code = if error.contains("rpc.unknown") {
+                        "metrics.agent_upgrade_required"
+                    } else {
+                        "metrics.exporter_action_failed"
+                    };
+                    Refusal::conflict(code, orbit_redact::redact_credentials(&error))
+                })
+        })
+    }
+
+    fn open_node_exposures(
+        &self,
+        exposures: Vec<orbit_extension::NodeExposure>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::firewall::paths::open_extension(&self.state, &exposures)
+                .await
+                .map_err(path_refusal)
+        })
+    }
+
+    fn keep_node_exposures(
+        &self,
+        exposures: Vec<orbit_extension::NodeExposure>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::firewall::paths::keep_extension(&self.state, &exposures)
+                .await
+                .map_err(path_refusal)
+        })
+    }
+
     fn metrics_exporter_converge<'a>(
         &'a self,
         node: &'a str,
@@ -1494,14 +1542,24 @@ impl<S: Resources> Host for HubHost<S> {
         })
     }
 
-    fn metrics_exporter_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+    fn metrics_exporter_remove<'a>(
+        &'a self,
+        node: &'a str,
+        unit: orbit_extension::ExporterUnit,
+    ) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async move {
-            self.metrics_order(
-                node,
-                orbit_proto::action::METRICS_EXPORTER_REMOVE,
-                serde_json::json!({}),
-            )
-            .await?;
+            // On macOS Orbit runs a job of its own beside whatever ran before, so there is nothing to give back.
+            let linux = db::get_node(node)
+                .await
+                .map_err(db_error)?
+                .is_some_and(|node| node.platform == "linux");
+            let params = if unit == orbit_extension::ExporterUnit::GiveBack && linux {
+                serde_json::json!({"give_back": true})
+            } else {
+                serde_json::json!({})
+            };
+            self.metrics_order(node, orbit_proto::action::METRICS_EXPORTER_REMOVE, params)
+                .await?;
             Ok(())
         })
     }

@@ -9,6 +9,18 @@ sequenceDiagram
   C->>G: Enable exporters for node
   G-->>C: 202 Accepted · Operation ID
   alt host (default)
+    Note over G: Open the exporter port to Prometheus and the Hub<br/>and the Caddy metrics port to Prometheus
+    %%> A node with strict access has to confirm the firewall revision that opens them, otherwise the Operation fails with `firewall.path_not_open`. That comes before the order, so a refusal leaves an exporter that already works as it is. Prometheus on the exporter's own node needs no opening. The ports stay open once the exporter is recorded, and close with an Operation that fails before that. Prometheus counts from when `metrics:enable` starts its container, also while the image is still on the way. Without one only the Hub gets in. In every mode the Hub asks again right before it records the selection, and nothing of the earlier exporters goes before that.
+    opt An enrolled exporter works, and is external, runs in Docker or uses another port
+      G->>N: Ask whether Docker answers
+      %%> The order below moves the node's `prometheus-node-exporter` unit to the new port, and an external exporter can be that very unit. So what cAdvisor needs comes first. An older agent cannot tell, and the Operation fails with `metrics.agent_upgrade_required`.
+      Note over G: With Docker, open the cAdvisor port<br/>and converge cAdvisor as below
+      %%> When either fails, the Operation fails before the order. The earlier exporter still serves and keeps its record, its scrape targets and its ports. When Docker did not answer, the order says so, and the agent refuses it before any change if Docker answers by then.
+    end
+    opt First exporter of the node
+      Note over G: Record it as disabled
+      %%> It counts once it answers and lets its readers in. When this fails, it stays disabled until somebody asks again, and `metrics:exporter:disable` removes what is there. A node that enrolls by itself when it converges tries again with the next converge.
+    end
     G->>N: Sealed metrics.exporter_converge order
     alt Linux
       Note over N: Install prometheus-node-exporter<br/>Enable the systemd service on WireGuard port 9100
@@ -22,18 +34,23 @@ sequenceDiagram
       Note over N: KeepAlive retries every 5 seconds if WireGuard is still coming up
     end
     N-->>G: Journaled receipt · Docker and Caddy availability
+    %%> Caddy takes its listener before the exporter unit changes. When a later step fails, such as the package install, the agent gives Caddy its earlier listener back. When the order or the probe after it fails, the Hub has it undone for a Docker or external selection: a unit that ran before Orbit took it over, such as the external exporter itself, runs again as it was, and any other one stops. If that fails too, the next change or `metrics:exporter:disable` does it.
     G->>N: Probe HTTP /metrics on WireGuard with a short startup retry window
     N-->>G: Prometheus or OpenMetrics text
     %%> The probe reads the response to its end, up to 16 MiB, so the exporter finishes writing before the connection closes. A response that breaks off early fails the probe.
     Note over G: Record the host exporter selection
     opt Docker is reachable
       G->>N: Remove Docker node_exporter Process if present
+      %%> When a switch from Docker mode cannot remove it, the Operation fails and the Docker exporters stay the recorded ones, as in external mode.
       N->>D: Remove Docker node_exporter container if present
+      Note over G: Open the cAdvisor port<br/>to Prometheus and the Hub
+      %%> The port stays open until the Operation ends, also while cAdvisor is replaced, and after that once a cAdvisor container was made. When none is made, for example because its image does not come, the Operation fails and port 19102 closes. A native exporter that is already recorded stays enrolled.
       alt Active running cAdvisor matches desired spec
         Note over G: Skip cAdvisor update · desired spec and WireGuard /healthz probe already match
       else Active running cAdvisor spec differs
         G->>N: In-place sealed process.update order for existing cAdvisor Process
         %%> Triggered only by explicit `metrics:exporter:enable` calls when the stored active cAdvisor spec differs from the desired spec, such as a missing `--docker_only=true` argument or private WireGuard `http://<wireguard_ip>:19102/healthz` Docker `HEALTHCHECK`. Automatic post-converge hooks (`node:add`, `node:converge`) leave an already active running cAdvisor Process and its stored spec unchanged.
+        %%> When Docker cannot be read or the image does not come, the agent reports `process.invalid` before it changes anything. The Process stays `active` with its previous spec. After any other failed update, cAdvisor keeps its port and its scrape target when its container was running before.
         N->>D: Park current container, start replacement with WireGuard /healthz HEALTHCHECK, verify stability and Docker health
         %%> After the 5-second stability check, the replacement candidate uses a bounded 75-second Docker health window because it carries Orbit's `startup.healthcheck_command` with no explicit Process `health_check`, allowing inherited 30-second Docker probe intervals (t35/t65) to finish while succeeding immediately once `healthy`. Rollback verification keeps the standard 30-second Docker health deadline.
         alt Candidate passes stability and Docker health check
@@ -53,12 +70,31 @@ sequenceDiagram
       end
     end
   else external
+    opt Exporters were enrolled before
+      G->>N: Remove what an earlier failed switch left beside them
+      %%> An order to the exporter unit that was not undone yet, and Docker Processes beside a native or external exporter. They go before the probe, because one of them could answer in place of the external exporter. When this fails, the Operation fails and the enrolled exporters stay as they are. A port that an enrolled exporter of Orbit uses is refused with `metrics.exporter_port_managed`. When the Hub never heard whether a container started, it asks Docker.
+    end
+    Note over G: Open the exporter port<br/>to Prometheus and the Hub
+    %%> A node with strict access has to confirm the firewall revision that opens them, otherwise the Operation fails with `firewall.path_not_open`. The port stays open once the exporter is recorded, and closes with an Operation that fails before that.
     G->>N: Probe HTTP /metrics on the registered WireGuard address
     N-->>G: Prometheus or OpenMetrics text
+    opt Exporters were enrolled before
+      Note over G: Record the external exporter
+      G->>N: Clear the Caddy metrics listener of an enrolled native exporter
+      G->>N: Remove the enrolled node_exporter, then cAdvisor
+      %%> A native exporter is only removed when there is one. When one of these steps fails, the Operation fails and the Hub gets the earlier exporters to serve again: it checks the node_exporter, sets it up again if it is gone, and restores its record, cAdvisor and the Caddy listener. If the earlier node_exporter does not come back, the external one stays recorded, and a repeat or `metrics:exporter:disable` finishes the removal. The ports of the earlier exporters stay open until the Operation ends.
+    end
   else docker
+    Note over G: Open both exporter ports<br/>to Prometheus and the Hub
+    %%> A node with strict access has to confirm the firewall revision that opens them, otherwise the Operation fails with `firewall.path_not_open`. A first enrollment is recorded as disabled until both Processes run, so a failure leaves neither port open. An exporter that worked before keeps its record and its ports.
     G->>N: Converge node_exporter (port 19100) and cAdvisor (port 19102) Processes on Linux
     N->>D: Keep active running node_exporter or recreate if missing, stopped, or failed
     N->>D: Reconcile cAdvisor using the same spec check, in-place process.update, rollback, or create flow
     %%> Explicit `metrics:exporter:enable` in Docker mode preserves active running `node_exporter` and reconciles `cAdvisor` with the same rules as explicit host mode: skip when the active spec matches, run in-place `process.update` with rollback or `process.rollback_failed` when the spec differs (such as a missing `--docker_only=true` argument or private WireGuard `/healthz` probe), or recreate via `process.create` when missing, stopped, or failed.
+    Note over G: Record the Docker exporter selection once both Processes run
+    opt Native exporter was enrolled
+      G->>N: Clear its Caddy metrics listener and remove it
+      %%> When this fails, the Operation fails and the native exporter serves and is recorded again, as in external mode. If it does not come back, the Docker exporters stay recorded, and a repeat or `metrics:exporter:disable` removes what is left of it.
+    end
   end
   Note over G: Settle the Operation
