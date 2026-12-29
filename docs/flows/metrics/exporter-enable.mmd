@@ -17,6 +17,10 @@ sequenceDiagram
       Note over G: With Docker, open the cAdvisor port<br/>and converge cAdvisor as below
       %%> When either fails, the Operation fails before the order. The earlier exporter still serves and keeps its record, its scrape targets and its ports. When Docker did not answer, the order says so, and the agent refuses it before any change if Docker answers by then.
     end
+    opt First exporter of the node
+      Note over G: Record it as disabled
+      %%> It counts once it answers and lets its readers in. When this fails, it stays disabled until somebody asks again, and `metrics:exporter:disable` removes what is there. A node that enrolls by itself when it converges tries again with the next converge.
+    end
     G->>N: Sealed metrics.exporter_converge order
     alt Linux
       Note over N: Install prometheus-node-exporter<br/>Enable the systemd service on WireGuard port 9100
@@ -68,7 +72,7 @@ sequenceDiagram
   else external
     opt Exporters were enrolled before
       G->>N: Remove what an earlier failed switch left beside them
-      %%> An order to the exporter unit that was not undone yet, and Docker Processes beside a native or external exporter. They go before the probe, because one of them could answer in place of the external exporter. When this fails, the Operation fails and the enrolled exporters stay as they are. A port that an enrolled exporter of Orbit uses is refused with `metrics.exporter_port_managed`.
+      %%> An order to the exporter unit that was not undone yet, and Docker Processes beside a native or external exporter. They go before the probe, because one of them could answer in place of the external exporter. When this fails, the Operation fails and the enrolled exporters stay as they are. A port that an enrolled exporter of Orbit uses is refused with `metrics.exporter_port_managed`. When the Hub never heard whether a container started, it asks Docker.
     end
     Note over G: Open the exporter port<br/>to Prometheus and the Hub
     %%> A node with strict access has to confirm the firewall revision that opens them, otherwise the Operation fails with `firewall.path_not_open`. The port stays open once the exporter is recorded, and closes with an Operation that fails before that.

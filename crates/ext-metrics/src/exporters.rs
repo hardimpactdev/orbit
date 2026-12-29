@@ -458,16 +458,23 @@ fn placement(node: &str, address: Ipv4Addr, mode: ExporterMode, port: u16) -> Ex
     }
 }
 
-/// Whether an exporter that Orbit runs for the enabled `placement` listens on `port`.
+/// Whether an exporter that Orbit runs for the enabled `placement` listens on `port`. What the Hub last heard of a container does
+/// not tell that it is absent: the answer to its create can be lost. Docker says so then.
 async fn manages(host: &dyn Host, placement: &Exporters, port: u16) -> HostResult<bool> {
-    if placement.mode == ExporterMode::External {
+    let container = match placement.mode {
+        ExporterMode::External => return Ok(false),
+        ExporterMode::Docker if port == DOCKER_PORT => Exporter::Node,
+        ExporterMode::Host if port == placement.port => return Ok(true),
+        ExporterMode::Docker | ExporterMode::Host if port == CADVISOR_PORT => Exporter::Cadvisor,
+        ExporterMode::Docker | ExporterMode::Host => {
+            return Ok(placement.caddy_metrics_port == Some(port));
+        }
+    };
+    let name = container.name(placement);
+    let Some(process) = host.process(&placement.node, &name).await? else {
         return Ok(false);
-    }
-    let on = present(host, placement, Container::Made).await?;
-    Ok(on.into_iter().any(|exporter| match exporter {
-        Exporter::Node => placement.port == port,
-        Exporter::Cadvisor => port == CADVISOR_PORT,
-    }) || placement.caddy_metrics_port == Some(port))
+    };
+    Ok(process.runtime_status.is_some() || host.docker_process_state(&process).await?.is_some())
 }
 
 async fn select_external(
@@ -563,7 +570,7 @@ async fn remove_former(
         if old.caddy_metrics_port.is_some() {
             host.metrics_caddy_configure(&old.node, None).await?;
         }
-        host.metrics_exporter_remove(&old.node, ExporterUnit::Stop)
+        host.metrics_exporter_remove(&old.node, unit_after(old))
             .await?;
         next.docker_available = false;
         store::select_exporters(db, next).await?;
@@ -788,6 +795,15 @@ async fn converge_host(
         let begun = Exporters {
             docker_available: true,
             ..old.clone()
+        };
+        store::select_exporters(db, &begun).await?;
+    }
+    // A node that converges enrolls by itself, and tries again by itself. One that was asked for is known from here on, so a
+    // disable removes what a failure leaves, and it stays disabled until somebody asks again.
+    if existing.is_none() && running_cadvisor == RunningProcess::ReconcileSpec {
+        let begun = Exporters {
+            enabled: false,
+            ..selected.clone()
         };
         store::select_exporters(db, &begun).await?;
     }
@@ -1042,19 +1058,23 @@ async fn remove_process(
     Ok(())
 }
 
+/// What becomes of the native exporter's unit when `placement` goes. Only a host enrollment that succeeded made it Orbit's to stop.
+fn unit_after(placement: &Exporters) -> ExporterUnit {
+    if placement.mode == ExporterMode::Host && placement.enabled {
+        ExporterUnit::Stop
+    } else {
+        ExporterUnit::GiveBack
+    }
+}
+
 /// Removes what Orbit runs for `placement`.
 async fn uninstall(host: &dyn Host, placement: &Exporters) -> HostResult<()> {
     for exporter in Exporter::ALL.into_iter().rev() {
         remove_process(host, placement, exporter).await?;
     }
     if placement.native() {
-        // Only a host selection makes the unit Orbit's to stop.
-        let unit = if placement.mode == ExporterMode::Host {
-            ExporterUnit::Stop
-        } else {
-            ExporterUnit::GiveBack
-        };
-        host.metrics_exporter_remove(&placement.node, unit).await?;
+        host.metrics_exporter_remove(&placement.node, unit_after(placement))
+            .await?;
     }
     Ok(())
 }
