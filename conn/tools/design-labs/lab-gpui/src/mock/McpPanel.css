@@ -190,60 +190,6 @@
 .mcp-server .mcp-info > div {
   margin-top: 6px;
 }
-.mcp-item > .mcp-info {
-  /* Its first line is level with the name in the first row beside it. */
-  padding-top: calc(var(--side-list-space) - var(--control-inset) + 2px);
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 16px;
-}
-.mcp-item-summary {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.mcp-item-summary p {
-  margin: 0;
-  white-space: pre-wrap;
-}
-.mcp-item-title {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.mcp-item-title small {
-  margin: 0;
-  padding-inline: 6px;
-  font-family: inherit;
-}
-.mcp-hint {
-  display: inline-flex;
-  align-items: center;
-  border-radius: 999px;
-  padding: 1px 8px;
-  font-size: 11px;
-  font-weight: 550;
-  line-height: 18px;
-  white-space: nowrap;
-}
-.mcp-hint[data-hint="readOnlyHint"] {
-  background: light-dark(#dcfce7, #14532d);
-  color: light-dark(#166534, #bbf7d0);
-}
-.mcp-hint[data-hint="destructiveHint"] {
-  background: light-dark(#fee2e2, #7f1d1d);
-  color: light-dark(#991b1b, #fecaca);
-}
-.mcp-hint[data-hint="idempotentHint"] {
-  background: light-dark(#dbeafe, #1e3a8a);
-  color: light-dark(#1e40af, #bfdbfe);
-}
-.mcp-hint[data-hint="openWorldHint"] {
-  background: light-dark(#f1f5f9, #334155);
-  color: light-dark(#334155, #e2e8f0);
-}
 .mcp-input-examples summary {
   color: var(--muted);
   font-size: 12px;
@@ -257,46 +203,94 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.mcp-field-examples code {
-  color: var(--ink);
-}
-.mcp-fields-list {
+/* What an item is, then its parts. A line under each block and each row, from edge to edge; the first name is as
+   far under the line of the tabs as a field's is under the one above it. */
+.mcp-overview {
   --field-space: 14px;
-  display: flex;
-  flex-direction: column;
-  gap: var(--field-space);
-  /* What is before and after the list is 8px farther than the text in it is from its lines. */
-  margin-block: 6px;
+  flex: 1;
   color: var(--muted);
   font-size: 12px;
   line-height: 18px;
 }
-.mcp-fields-list p {
-  margin: 0;
-}
-/* Lines inside a part are not heavier than those between the parts. */
-.mcp-fields-list > div {
-  margin-inline: calc(-1 * var(--part-pad));
-  border-block: 1px solid var(--list-line);
-}
-.mcp-fields-list > div > div {
+.mcp-item-summary,
+.mcp-field {
   display: flex;
   flex-direction: column;
   gap: 2px;
   padding: var(--field-space) var(--part-pad);
+  border-bottom: 1px solid var(--list-line);
   overflow-wrap: anywhere;
 }
-.mcp-fields-list > div > div + div {
-  border-top: 1px solid var(--list-line);
+.mcp-overview p {
+  margin: 0;
 }
+.mcp-overview .mcp-item-summary > p {
+  font-size: 13px;
+  line-height: 20px;
+  white-space: pre-wrap;
+}
+.mcp-item-title,
 .mcp-field-name {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0 6px;
+  align-items: center;
+  gap: 2px 8px;
 }
-.mcp-field-name code {
+.mcp-item-title > strong {
   color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+}
+.mcp-field-name > span:first-child {
+  display: flex;
+  min-width: 0;
+}
+.mcp-field-name code,
+.mcp-field-examples code {
+  color: var(--ink);
+}
+/* A part's name, with its count as on a tab. */
+.mcp-overview .mcp-part-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 10px var(--part-pad);
+  border-bottom: 1px solid var(--list-line);
+  color: inherit;
+  font: inherit;
+  list-style: none;
+}
+.mcp-part-name > small {
+  font-size: inherit;
+  font-variant-numeric: tabular-nums;
+}
+summary.mcp-part-name {
+  cursor: pointer;
+}
+summary.mcp-part-name:hover {
+  color: var(--ink);
+}
+.mcp-lab summary.mcp-part-name > .icon {
+  width: 12px;
+  height: 12px;
+  margin-left: -2px;
+}
+[open] > summary.mcp-part-name > .icon {
+  transform: rotate(90deg);
+}
+.mcp-overview pre {
+  margin: 12px var(--part-pad);
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--raised);
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.mcp-overview .mcp-part-none {
+  padding: 10px var(--part-pad);
 }
 .mcp-call {
   display: flex;

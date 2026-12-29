@@ -58,6 +58,7 @@ import {
   type Pair,
   type Transport,
 } from "./mcpFixture";
+import { Pill, type Tone } from "./Pill";
 import { TextBox, TextLine } from "./TextBox";
 import "./DataSyntax.css";
 import "./NameValueRows.css";
@@ -440,6 +441,21 @@ function ArgumentValue({
   }
 }
 
+/** The asterisk is read as the word. */
+const FieldName = ({ field }: { field: McpField }) => (
+  <span>
+    <code>{field.name}</code>
+    {field.required && (
+      <>
+        <span className="mcp-required" aria-hidden="true">
+          *
+        </span>
+        <span className="mcp-said">required</span>
+      </>
+    )}
+  </span>
+);
+
 /** One argument: its label, with its type, over its input. A checkbox stands before its label instead. What is
  *  wrong with it stands under it. */
 function Argument({
@@ -480,10 +496,7 @@ function Argument({
       >
         {box && input}
         <span className="mcp-argument-name">
-          <span>
-            <code>{field.name}</code>
-            {field.required && <span className="mcp-required">*</span>}
-          </span>
+          <FieldName field={field} />
           <small>{field.type}</small>
         </span>
       </label>
@@ -523,73 +536,85 @@ function Arguments({ children }: { children: ReactNode }) {
 }
 
 const toolHints = [
-  ["readOnlyHint", "read-only", "Reads data without making changes."],
-  ["destructiveHint", "destructive", "May remove or overwrite data."],
-  ["idempotentHint", "idempotent", "Repeating the same call has no additional effect."],
-  ["openWorldHint", "open world", "May interact with external systems."],
+  ["readOnlyHint", "read-only", "Reads data without making changes.", "success"],
+  ["destructiveHint", "destructive", "May remove or overwrite data.", "warning"],
+  ["idempotentHint", "idempotent", "Repeating the same call has no additional effect.", "neutral"],
+  ["openWorldHint", "open world", "May interact with external systems.", "neutral"],
 ] as const;
+/** A type has the colour that such a value has in the result. */
+const typeTones: Record<McpField["type"], Tone> = {
+  string: "string",
+  number: "number",
+  integer: "number",
+  boolean: "number",
+  enum: "choice",
+  json: "object",
+};
 
-function FieldsList({
-  fields,
-  schema,
-}: {
-  fields: readonly McpField[];
-  schema: Entry["inputSchema"];
-}) {
+function FieldsList({ name, fields, schema }: { name: string; fields: readonly McpField[]; schema: Entry["inputSchema"] }) {
+  const id = useId();
   return (
-    <section className="mcp-fields-list" aria-label="Input">
-      <p>Input</p>
-      <div>
-        {fields.map((field) => {
-          const examples = schema?.properties[field.name]?.examples;
-          return (
-            <div key={field.name}>
-              <span className="mcp-field-name">
-                <code>{field.name}</code>
-                <span>{field.type}</span>
-                {field.required && <span>required</span>}
+    <section aria-labelledby={id}>
+      <h3 className="mcp-part-name" id={id}>
+        {name} <small>{fields.length}</small>
+      </h3>
+      {fields.map((field) => {
+        const examples = schema?.properties[field.name]?.examples;
+        return (
+          <div className="mcp-field" key={field.name}>
+            <span className="mcp-field-name">
+              <FieldName field={field} />
+              <Pill tone={typeTones[field.type]}>{field.type}</Pill>
+            </span>
+            {field.description && <span>{field.description}</span>}
+            {field.options.length > 0 && <code>{field.options.join(" | ")}</code>}
+            {!!examples?.length && (
+              <span className="mcp-field-examples">
+                {examples.length === 1 ? "Example" : "Examples"}{" "}
+                <code>{examples.map((value) => JSON.stringify(value)).join(", ")}</code>
               </span>
-              {field.description && <span>{field.description}</span>}
-              {field.options.length > 0 && <code>{field.options.join(" | ")}</code>}
-              {!!examples?.length && (
-                <span className="mcp-field-examples">
-                  {examples.length === 1 ? "Example" : "Examples"}{" "}
-                  <code>{examples.map((value) => JSON.stringify(value)).join(", ")}</code>
-                </span>
-              )}
-            </div>
-          );
-        })}
-      </div>
+            )}
+          </div>
+        );
+      })}
     </section>
   );
 }
 
+/** What the item is, then its parts, each under a row with its name. */
 function Overview({ item, kind, fields }: { item: Entry; kind: Catalog; fields: readonly McpField[] }) {
   const exampleInputs = [...new Set(item.inputSchema?.examples?.map(json))];
   return (
-    <div className="mcp-info mcp-scroll">
+    <div className="mcp-overview mcp-scroll data-syntax">
       <div className="mcp-item-summary">
         <div className="mcp-item-title">
           <strong>{item.title ?? item.name}</strong>
           {item.title && kind !== "Resources" && <code>{item.name}</code>}
           {toolHints.map(
-            ([hint, label, description]) =>
+            ([hint, label, description, tone]) =>
               item.annotations?.[hint] === true && (
-                <span className="mcp-hint" data-hint={hint} data-tip={description} key={hint}>
+                <Pill tone={tone} data-tip={description} key={hint}>
                   {label}
-                </span>
+                </Pill>
               ),
           )}
-          {kind === "Resources" && <small>application/json</small>}
+          {kind === "Resources" && <Pill>application/json</Pill>}
         </div>
         <p>{item.description}</p>
+        {item.uri && <code>{item.uri}</code>}
       </div>
-      {item.uri && <code>{item.uri}</code>}
-      {kind !== "Resources" && fields.length > 0 && <FieldsList fields={fields} schema={item.inputSchema} />}
+      {kind !== "Resources" &&
+        (fields.length > 0 ? (
+          <FieldsList name="Arguments" fields={fields} schema={item.inputSchema} />
+        ) : (
+          <p className="mcp-part-none">This {nouns[kind]} takes no arguments.</p>
+        ))}
       {exampleInputs.length > 0 && (
-        <details key={item.name} className="mcp-input-examples">
-          <summary>Example inputs ({exampleInputs.length})</summary>
+        <details key={item.name}>
+          <summary className="mcp-part-name">
+            Example inputs <small>{exampleInputs.length}</small>
+            <Icon name="chevron-right" />
+          </summary>
           {exampleInputs.map((example) => (
             <pre key={example}>
               <HighlightedCode code={example} language="json" />
