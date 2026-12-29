@@ -687,7 +687,6 @@ async fn serve() -> anyhow::Result<()> {
     );
     let ctx = executor::Context {
         started_at,
-        name: config.name,
         node: config.node.clone(),
         session_key,
         agent_unit: config.agent_unit,

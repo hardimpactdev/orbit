@@ -38,9 +38,9 @@ pub(super) fn plan() -> Plan {
     }
 }
 
-/// A node got another name, and another node took its former one. Both agents still have that name as their `ORBIT_NODE`, and the
-/// plan still has the label that is on the stages. Each agent carries out the steps for its own identity alone, finds the stage it
-/// made before, and removes it.
+/// A node got another name, and another node took its former one, which is still the label on the stages and in the plan. No step
+/// learns what a node is called: each agent carries out the steps for its own identity alone, finds the stage it made before, and
+/// removes it.
 #[test]
 fn a_renamed_node_goes_on_with_its_stage_and_takes_no_step_of_another_node() {
     let fake = orbit_incus::fake::Fake::new();
@@ -48,7 +48,6 @@ fn a_renamed_node_goes_on_with_its_stage_and_takes_no_step_of_another_node() {
     default_seeds(&fake, &stage_store(&fake), &seeds);
     let agent = |node: &str| {
         let mut ctx = crate::executor::tests::ctx();
-        ctx.name = "one".into();
         ctx.node = node.into();
         ctx
     };
