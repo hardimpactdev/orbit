@@ -86,11 +86,11 @@ Every panel's controls stand in the same bar (`PanelBar`): 28px containers with 
 | --- | --- |
 | Browser | back, forward, reload; address; device, DevTools, open outside. Below the page the Orbit toolbar: request, measurements, Orbit |
 | Files | tree: search; refresh, expand. Opened file: path; rendered or source, word wrap, copy, on a diagram also annotations; more, file tree. In a narrow bar the second group is in more. A diagram's zoom floats at its bottom right |
-| Database | connection, as wide as fits; refresh, disconnect; Run. Tables: search. Results: Rows, Structure |
+| Database | connection, as wide as fits; refresh, disconnect; play (Run query). Tables: search. Results: Rows, Structure |
 | Diff | scope and base; files and lines as text; refresh, whitespace, split, wrap, file list |
 | Terminal | the machine's name as text, "This Mac" for the local shell; clear, restart |
-| MCP | servers; transport and address; reload, connect. Then the sections; the list's search beside Overview, Playground and Call; Result, JSON |
-| API | saved requests; method and address; Send. Then the request's and the response's tabs |
+| MCP | servers; transport and address; reload, connect. Then the sections; the list's search beside Overview, Playground and play (Call tool); Result, JSON |
+| API | saved requests; method and address; play (Send request). Then the request's and the response's tabs |
 | Devices | title; refresh, manage. A screen: what is open; its controls |
 | Tasks, Pull requests | [Board](#board), [Overview](#overview) |
 
@@ -107,6 +107,7 @@ Every page is built from this list and nothing else, empty and error states incl
 | **Wide selector** (`PanelBarSelector`) | a container that takes the width that is left: icon, name and muted detail at the start, chevron at the end. The detail shortens before the name, and all of it opens the menu, from its left edge |
 | **Bar button** (`PanelBarButton`) | 24px with 8px corners in a container, 28px with 10px corners on the bar itself, 16px icon, 13/20 medium; a fill only while hovered, pressed, open or on |
 | **Main action** (`PanelBarButton primary`) | its own 28px button with 10px corners, accent fill, never in a container |
+| **Play button** (`PanelBarPlay`) | the main action of a panel that runs something: only a 16px play icon in a 28px square, 1px right of its middle so it looks centred. Its tooltip has its name and shortcut. While it runs, a spinner in the same square and what it is doing in the tooltip; off, 35% |
 | **Tabs** (`PanelBarTabs`) | 28px, 10px corners, 8px at the sides of the word, 4px apart, the chosen one filled; a count 11px muted |
 | **Button** (`Button`) | outside a bar. On a detail page 28px with 10px corners, elsewhere a 32px pill; 1px line, control fill, 13/20 medium, 12px at the sides, optional 14px muted icon 6px before the words, a chevron after them when it opens a menu |
 | **Icon button** (`IconButton`) | a Button's height and corners, 1px line, control fill, 16px muted icon, tooltip. "⋯", filters, the file list, close |

@@ -18,7 +18,7 @@ import {
 } from "./databaseFixture";
 import { LabProjectContext } from "./LabProjectContext";
 import { Icon } from "./Icon";
-import { PanelBar, PanelBarButton, PanelBarGroup, PanelBarSearch, PanelBarSelector, PanelBarTabs } from "./PanelBar";
+import { PanelBar, PanelBarButton, PanelBarGroup, PanelBarPlay, PanelBarSearch, PanelBarSelector, PanelBarTabs } from "./PanelBar";
 import { EmptyState, EmptyStateList } from "./EmptyState";
 import { useLabAction, useLabChoice } from "./labState";
 import "./DatabasePanel.css";
@@ -485,15 +485,12 @@ function DatabaseWorkspace({
           {reload}
           <PanelBarButton icon="unplug" label="Disconnect" onClick={onDisconnect} />
         </PanelBarGroup>
-        <PanelBarButton
-          primary
-          icon="play"
-          label="Run"
-          disabled={running || !sql.trim()}
+        <PanelBarPlay
+          label="Run query"
+          running={running && "Running…"}
+          disabled={!sql.trim()}
           onClick={() => run(sql)}
-        >
-          Run
-        </PanelBarButton>
+        />
       </PanelBar>
       <div
         className="lab-db-workspace"

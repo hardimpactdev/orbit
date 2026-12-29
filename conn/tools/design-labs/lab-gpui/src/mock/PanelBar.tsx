@@ -199,6 +199,30 @@ export function PanelBarButton({
 }
 
 /**
+ * The main action of a panel that runs something: a filled square with a play icon. Its name and its shortcut
+ * are in the tooltip. `running` is what it says while it waits, with a spinner in the same place.
+ */
+export function PanelBarPlay({
+  label,
+  tip = `${label} (⌘↵)`,
+  running,
+  disabled,
+  ...props
+}: ButtonHTMLAttributes<HTMLButtonElement> & { label: string; tip?: string; running?: string | false }) {
+  return (
+    <PanelBarButton
+      {...props}
+      primary
+      icon={running ? "spinner" : "play"}
+      label={running || label}
+      data-tip={running || tip}
+      aria-busy={!!running || undefined}
+      disabled={!!running || disabled}
+    />
+  );
+}
+
+/**
  * A selector that takes the width that is left, as an address does: the icon, the name and a quiet `detail` at
  * the start, the chevron at the end. The detail shortens before the name. All of the container opens the menu,
  * its `children`, which it is the positioned parent of.

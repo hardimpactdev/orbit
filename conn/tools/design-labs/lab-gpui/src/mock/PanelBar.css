@@ -245,9 +245,30 @@
   --bar-hover: color-mix(in oklab, var(--side) 94%, var(--ink));
 }
 .panel-bar .panel-bar-box > .panel-bar-button[data-primary] {
-  padding: 0 11px 0 9px;
   background: var(--native-messageAction);
   color: var(--native-messageActionForeground);
+}
+.panel-bar .panel-bar-box > .panel-bar-button[data-primary][data-text] {
+  padding: 0 11px 0 9px;
+}
+/* `PanelBarPlay`: the triangle's weight is at its left, so it stands a little to the right. */
+.panel-bar-button[data-primary] > [data-glyph="play"] {
+  translate: 1px;
+}
+.panel-bar .panel-bar-box > .panel-bar-button[data-primary]:disabled {
+  opacity: 0.35;
+}
+/* While it waits it is as it was, with a spinner. */
+.panel-bar .panel-bar-box > .panel-bar-button[data-primary][aria-busy="true"] {
+  opacity: 1;
+}
+.panel-bar-button[data-primary][aria-busy="true"] > .icon {
+  animation: panel-bar-spin 1s linear infinite;
+}
+@keyframes panel-bar-spin {
+  to {
+    rotate: 360deg;
+  }
 }
 .panel-bar .panel-bar-box > .panel-bar-button[data-primary]:enabled:is(:hover, :active):not([aria-disabled="true"]) {
   background: color-mix(in oklab, var(--native-messageAction) 88%, var(--ink));

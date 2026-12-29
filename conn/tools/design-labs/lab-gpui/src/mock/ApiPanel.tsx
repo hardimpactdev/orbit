@@ -12,6 +12,7 @@ import {
   PanelBarDivider,
   PanelBarFloat,
   PanelBarGroup,
+  PanelBarPlay,
   PanelBarSpacer,
   PanelBarTabs,
   PanelBarText,
@@ -605,12 +606,10 @@ function ProjectApiPanel({ storageKey }: { storageKey: string }) {
             }}
           />
         </PanelBarGroup>
-        <PanelBarButton
-          className={sending ? "la-sending" : undefined}
-          primary
-          icon={sending ? "spinner" : "send"}
+        <PanelBarPlay
           label="Send request"
-          data-tip="Send (⌘↵) via Conn"
+          tip="Send (⌘↵) via Conn"
+          running={sending && "Sending…"}
           disabled={!canSend}
           onClick={send}
         />

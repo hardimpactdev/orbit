@@ -566,11 +566,4 @@
   .panel-bar .mcp-connected {
     display: none;
   }
-  /* Both tabs and the call's button fit beside the side list. */
-  .mcp-item .panel-bar [data-primary] {
-    padding: 0 10px;
-  }
-  .mcp-item [data-primary] > .icon {
-    display: none;
-  }
 }

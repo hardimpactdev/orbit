@@ -30,6 +30,7 @@ import {
   PanelBarDivider,
   PanelBarFloat,
   PanelBarGroup,
+  PanelBarPlay,
   PanelBarSearch,
   PanelBarSpacer,
   PanelBarTabs,
@@ -62,7 +63,7 @@ import "./McpPanel.css";
 type Section = Catalog | "Log" | "Server";
 const sections: Section[] = ["Tools", "Resources", "Prompts", "Log", "Server"];
 const transports: Record<Transport, string> = { STDIO: "Local command", HTTP: "Streamable HTTP", SSE: "Legacy SSE" };
-const action = { Tools: "Call", Resources: "Read", Prompts: "Get" };
+const action = { Tools: "Call tool", Resources: "Read resource", Prompts: "Get prompt" };
 const nouns = { Tools: "tool", Resources: "resource", Prompts: "prompt" };
 const target = (s: Draft) => (s.transport === "STDIO" ? s.command : s.url).trim();
 const label = (s: Draft) => s.name.trim() || target(s) || "New server";
@@ -812,9 +813,12 @@ function CatalogView({
             {detail === "Playground" && (
               <>
                 <PanelBarSpacer />
-                <PanelBarButton type="submit" form={form} primary icon="play" label={action[kind]} disabled={running}>
-                  {running && kind === "Tools" ? "Calling…" : action[kind]}
-                </PanelBarButton>
+                <PanelBarPlay
+                  type="submit"
+                  form={form}
+                  label={action[kind]}
+                  running={running && (kind === "Tools" ? "Calling…" : action[kind])}
+                />
               </>
             )}
           </PanelBar>

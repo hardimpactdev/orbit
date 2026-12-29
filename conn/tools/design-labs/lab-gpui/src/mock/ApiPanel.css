@@ -47,9 +47,6 @@
 .panel-bar .la-selector {
   color: var(--ink);
 }
-.la-sending .icon {
-  animation: la-spin 1s linear infinite;
-}
 .la-page {
   display: flex;
   flex: 1;
