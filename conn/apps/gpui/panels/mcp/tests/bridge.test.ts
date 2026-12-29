@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import type { Root } from "react-dom/client";
 
 import { bootstrapConnPanel, handleToolCall } from "../src/bridge";
 import { createBridgeHost, MCP_BRIDGE_ROUTE } from "../src/host";
@@ -7,6 +9,7 @@ import {
   blockedReason,
   createMcpPanelStore,
   selectedToolOf,
+  useMcpPanelStore,
   type McpPanelState,
 } from "../src/store";
 
@@ -4859,4 +4862,322 @@ test("binds the protocol log and clear to the owner's log generation after disco
       generation: 8,
     })),
   );
+});
+
+describe("the panel's page", () => {
+  const SEARCH = {
+    name: "search",
+    title: "Search tasks",
+    description: "Finds tasks.",
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: "object",
+      properties: { project: { type: "string" }, limit: { type: "integer" } },
+      required: ["project"],
+      examples: [{ project: "One" }],
+    },
+  };
+  const LIST = { name: "list", inputSchema: { type: "object", properties: {} } };
+
+  let root: Root;
+  let page: HTMLElement;
+  let restore: Disposable;
+  let render: (container: HTMLElement) => Root;
+
+  beforeAll(async () => {
+    GlobalRegistrator.register({ url: "http://localhost/" });
+    const { createElement } = await import("react");
+    const { createRoot } = await import("react-dom/client");
+    const { McpPanel } = await import("../src/components/McpPanel");
+    render = (container) => {
+      const made = createRoot(container);
+      made.render(createElement(McpPanel));
+      return made;
+    };
+  });
+  afterAll(() => GlobalRegistrator.unregister());
+  beforeEach(() => {
+    page = document.createElement("div");
+    document.body.append(page);
+  });
+  afterEach(async () => {
+    root.unmount();
+    page.remove();
+    useMcpPanelStore.getState().useHost(null);
+    restore[Symbol.dispose]();
+    // React finishes what it scheduled before the DOM goes
+    await pause();
+  });
+
+  /** A host with one remote server: tools, a resource template and a prompt, each on its generation. */
+  function pageHost(hold: string[] = []) {
+    let generation = 0;
+    const result = (text: string): Reply => ({
+      body: {
+        error: null,
+        result: { content: [{ type: "text", text }], contents: [{ uri: "x:1", text }] },
+        durationMs: 4.2,
+        generation,
+      },
+    });
+    const at = (value: unknown): Reply => ({
+      body: { error: null, result: value, durationMs: 1, generation },
+    });
+    const bound = (reply: (b: Body) => Reply) => (b: Body) =>
+      b.generation === generation
+        ? reply(b)
+        : { body: { error: "S was replaced or closed. Nothing ran.", result: null, durationMs: 0 } };
+    const handlers: Record<string, (b: Body) => Reply> = {
+      servers: () =>
+        ok({
+          servers: [
+            {
+              id: "s",
+              label: "S",
+              transport: "http",
+              url: "https://s.test/",
+              headerNames: [],
+              envNames: [],
+              selected: true,
+              connected: generation > 0,
+              ...(generation > 0 && { generation }),
+            },
+          ],
+        }),
+      connect: () => {
+        generation += 1;
+        return at({ serverId: "s", info: INFO, tools: [SEARCH, LIST], toolsError: null });
+      },
+      tools: bound(() => at({ tools: [SEARCH, LIST] })),
+      call: bound((b) => result(`${b.tool} on ${generation}`)),
+      resources: bound(() =>
+        at({
+          resources: [],
+          resourceTemplates: [{ id: "t", name: "Record", uriTemplate: "x:{id}", variables: ["id"] }],
+        }),
+      ),
+      prompts: bound(() =>
+        at({ prompts: [{ id: "p", name: "Review", arguments: [{ name: "id", required: true }] }] }),
+      ),
+      readResource: bound(() => result(`read on ${generation}`)),
+      getPrompt: bound(() => result(`prompt on ${generation}`)),
+    };
+    const fake = fakeHost(
+      Object.fromEntries(Object.entries(handlers).filter(([action]) => !hold.includes(action))),
+    );
+    return {
+      fake,
+      handlers,
+      /** Another client connects the server again. */
+      replace: () => void (generation += 1),
+      sent: (action: string) =>
+        fake.requests.map((r) => r.body).filter((body) => body.action === action),
+    };
+  }
+
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 5));
+  async function shown<T>(look: () => T | null | undefined | false): Promise<T> {
+    for (let i = 0; i < 100; i += 1) {
+      const found = look();
+      if (found) return found;
+      await pause();
+    }
+    throw new Error(`not shown: ${look}\n${page.textContent}`);
+  }
+  /** What is in sight: a section that is not open is hidden, not gone. */
+  const all = <T extends HTMLElement>(selector: string) =>
+    [...page.querySelectorAll<T>(selector)].filter((element) => !element.closest("[hidden]"));
+  const text = () => all("main > *").map((part) => part.textContent).join(" ");
+  const button = (name: string) =>
+    shown(() =>
+      all<HTMLButtonElement>("button").find(
+        (b) => (b.getAttribute("aria-label") ?? b.textContent)!.startsWith(name),
+      ),
+    );
+  const press = async (name: string) => (await button(name)).click();
+  const field = (name: string) =>
+    shown(() =>
+      all<HTMLInputElement>("input, textarea").find((i) => i.getAttribute("aria-label") === name),
+    );
+  /** Changes a field as typing does. */
+  async function type(name: string, value: string) {
+    const input = await field(name);
+    const { prototype } = input.tagName === "INPUT" ? HTMLInputElement : HTMLTextAreaElement;
+    Object.getOwnPropertyDescriptor(prototype, "value")!.set!.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await pause();
+  }
+  const key = (init: KeyboardEventInit, target: EventTarget = document.body) =>
+    target.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init }),
+    );
+  const owner = (ownerKey: string) =>
+    useMcpPanelStore.getState().setContext({ ownerKey, projectId: "p", workspaceRoot: "/w" });
+
+  async function open(host: ReturnType<typeof pageHost>) {
+    restore = withFetch(host.fake.impl);
+    useMcpPanelStore.getState().setBridge({ ...BRIDGE, token: crypto.randomUUID() });
+    owner("A");
+    root = render(page);
+    await press("Connect");
+    await button("Search tasks");
+  }
+
+  test("lists what the server has, and tells what an item is and needs", async () => {
+    const host = pageHost();
+    await open(host);
+    await shown(() => text().includes("Resources1"));
+    expect(all('[aria-label="MCP sections"] [role=tab]').map((t) => t.textContent)).toEqual([
+      "Tools2",
+      "Resources1",
+      "Prompts1",
+      "Log0",
+      "Server",
+    ]);
+    const rows = () => all(".mcp-items-list button").map((row) => row.textContent);
+    expect(rows()).toEqual(["Search tasks", "list"]);
+    // The first one is open, on its overview, with the example inputs open
+    expect(all(".mcp-item-title")[0]!.textContent).toBe("Search taskssearchread-only");
+    expect(all(".mcp-part-name").map((part) => part.textContent!.trim())).toEqual([
+      "Arguments 2",
+      "Example inputs 1",
+    ]);
+    const examples = all<HTMLDetailsElement>(".mcp-overview details")[0]!;
+    expect(examples.open).toBe(true);
+
+    await type("Filter tools", "finds");
+    expect(rows()).toEqual(["Search tasks"]);
+    key({ key: "Escape" }, await field("Filter tools"));
+    await shown(() => rows().length === 2);
+
+    await press("list");
+    await shown(() => text().includes("This tool takes no arguments."));
+    await press("Resources");
+    await shown(() => text().includes("Templates") && text().includes("x:{id}"));
+    // Reading a list runs nothing
+    expect(["call", "readResource", "getPrompt"].flatMap(host.sent)).toEqual([]);
+  });
+
+  test("the play button, Cmd+Enter and Ctrl+Enter each send one call, and none while one runs", async () => {
+    const host = pageHost(["call"]);
+    await open(host);
+    key({ metaKey: true });
+    await pause();
+    // Nothing runs from the overview
+    expect(host.sent("call")).toEqual([]);
+    await press("Playground");
+    await type("project", "One");
+    const actions = [
+      () => press("Call tool"),
+      async () => key({ metaKey: true }, await field("project")),
+      async () => key({ ctrlKey: true }, await field("project")),
+    ];
+    for (const [index, act] of actions.entries()) {
+      await act();
+      const request = await host.fake.next("call");
+      await button("Calling…");
+      key({ metaKey: true });
+      key({ metaKey: true, repeat: true });
+      await pause();
+      expect(host.sent("call").length).toBe(index + 1);
+      request.reply(host.handlers.call!(request.body));
+      await shown(() => all(".mcp-output")[0]?.textContent!.includes("search on 1"));
+      expect(all(".panel-bar-figures")[0]!.textContent).toBe("4.20 ms");
+    }
+    expect(host.sent("call").map((b) => b.arguments)).toEqual(Array(3).fill({ project: "One" }));
+
+    // The shortcut runs the section that is open, not the one behind it
+    await press("Prompts");
+    await type("id", "7");
+    key({ metaKey: true });
+    await shown(() => text().includes("prompt on 1"));
+    await press("Get prompt");
+    await shown(() => host.sent("getPrompt").length === 2);
+    expect([host.sent("call").length, host.sent("readResource").length]).toEqual([3, 0]);
+  });
+
+  test("an argument that is wrong or missing sends nothing and says so under its input", async () => {
+    const host = pageHost();
+    await open(host);
+    await press("Playground");
+    await type("limit", "ten");
+    await press("Call tool");
+    const wrong = await shown(() => all(".mcp-argument[data-invalid]")[0]);
+    expect(wrong.querySelector("[role=alert]")!.textContent).toBe("limit must be a whole number.");
+    const limit = await field("limit");
+    expect(limit.getAttribute("aria-invalid")).toBe("true");
+    expect(limit.getAttribute("aria-describedby")).toBe(wrong.querySelector("p")!.id);
+
+    await type("limit", "10");
+    expect(all("[data-invalid]")).toEqual([]);
+    await press("Edit arguments as JSON");
+    await type("Arguments (JSON object)", '{"project": "On');
+    key({ metaKey: true });
+    await shown(() => text().includes("Arguments are not valid JSON"));
+    expect(host.sent("call")).toEqual([]);
+
+    await press("Resources");
+    await press("Read resource");
+    await shown(() => text().includes("id is required."));
+    await press("Prompts");
+    key({ ctrlKey: true });
+    await shown(() => all("[data-invalid]")[0]?.textContent!.includes("id is required."));
+    expect(["readResource", "getPrompt"].flatMap(host.sent)).toEqual([]);
+  });
+
+  test("a replaced session cannot show an old result", async () => {
+    const host = pageHost(["readResource"]);
+    await open(host);
+    await press("Playground");
+    await type("project", "One");
+    await press("Call tool");
+    await shown(() => text().includes("search on 1"));
+    await press("Resources");
+    await type("id", "7");
+    await press("Read resource");
+    const late = await host.fake.next("readResource");
+    const answer = host.handlers.readResource!(late.body);
+
+    host.replace();
+    await press("Reload");
+    await shown(() => text().includes("The host replaced this server's session."));
+    await press("Connect");
+    await field("id");
+    late.reply(answer);
+    await pause();
+    expect(text()).toContain("Read the resource to see its contents.");
+    await press("Tools");
+    await shown(() => text().includes("Call the tool to see its result."));
+    expect(text()).not.toContain("on 1");
+    // The draft is the user's, not the session's
+    expect((await field("project")).value).toBe("One");
+  });
+
+  test("a thread's draft, result and error stay out of the next thread's panel", async () => {
+    const host = pageHost(["readResource"]);
+    await open(host);
+    await press("Playground");
+    await type("project", "One");
+    await press("Call tool");
+    await shown(() => text().includes("search on 1"));
+    await type("limit", "ten");
+    await press("Call tool");
+    await shown(() => text().includes("limit must be a whole number."));
+    await press("Resources");
+    await type("id", "7");
+    await press("Read resource");
+    const late = await host.fake.next("readResource");
+
+    owner("B");
+    await shown(() => text().includes("Finds tasks."));
+    late.reply(host.handlers.readResource!(late.body));
+    await press("Playground");
+    expect([(await field("project")).value, (await field("limit")).value]).toEqual(["", ""]);
+    expect(text()).toContain("Call the tool to see its result.");
+    expect(text()).not.toContain("must be a whole number");
+    await press("Resources");
+    expect((await field("id")).value).toBe("");
+    expect(text()).toContain("Read the resource to see its contents.");
+    expect(text()).not.toContain("read on");
+  });
 });
