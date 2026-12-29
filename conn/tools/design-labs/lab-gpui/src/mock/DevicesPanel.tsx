@@ -38,7 +38,6 @@ import {
 import iosScreenDark from "./device-screens/ios-screen-dark.svg";
 import androidScreenDark from "./device-screens/android-screen-dark.svg";
 import macosVmScreen from "./device-screens/macos-vm-screen.svg";
-import "./ContentBox.css";
 import "./DevicesPanel.css";
 
 type SetupStep = 0 | 1 | 2;
@@ -1425,7 +1424,7 @@ export function DevicesPanel() {
 
     return (
       <div className="devices-panel">
-        <PanelBar label="Devices toolbar">
+        <PanelBar line label="Devices toolbar">
           <BackButton />
           <PanelBarText className="dev-bar-title">{studioNode.name}</PanelBarText>
           <StatusLabel {...simulatorsStatus(studioNode)} />
@@ -1522,7 +1521,7 @@ export function DevicesPanel() {
   if (view === "manage") {
     return (
       <div className="devices-panel">
-        <PanelBar label="Devices toolbar">
+        <PanelBar line label="Devices toolbar">
           <BackButton />
           <PanelBarText className="dev-bar-title">Manage device nodes</PanelBarText>
         </PanelBar>
@@ -1673,7 +1672,7 @@ export function DevicesPanel() {
               : null;
     return (
       <div className="devices-panel" onClick={() => menu && setMenu(null)}>
-        <PanelBar line={!!notice} label="VM screen toolbar">
+        <PanelBar line label="VM screen toolbar">
           {/* The screen under the bar shows the state; screen readers get it from here. */}
           <span className="dev-bar-state" role="status">
             {VM_STATUS[vmConnection]}
@@ -1750,7 +1749,7 @@ export function DevicesPanel() {
             {notice.text}
           </div>
         )}
-        <div className="dev-vm-viewport content-box" aria-label="Mac desktop">
+        <div className="dev-vm-viewport" aria-label="Mac desktop">
           {connected ? (
             <img
               className="dev-vm-img"
@@ -1775,7 +1774,6 @@ export function DevicesPanel() {
       return (
         <div className="devices-panel">
           <DeviceBar
-            line={false}
             device={activeDevice}
             toolsOpen={false}
             menu={null}
@@ -1833,7 +1831,6 @@ export function DevicesPanel() {
         <div className="dev-workspace">
           <div className="dev-stage">
             <DeviceBar
-              line={toolsOpen || !!screenshotNotice}
               device={activeDevice}
               toolsOpen={toolsOpen}
               menu={menu}
@@ -2091,7 +2088,7 @@ export function DevicesPanel() {
 
     return (
       <div className="devices-panel" onClick={() => openNodeMenu && setOpenNodeMenu(null)}>
-        <PanelBar label="Devices toolbar">
+        <PanelBar line label="Devices toolbar">
           <PanelBarText className="dev-bar-title">Devices</PanelBarText>
           <PanelBarSpacer />
           <PanelBarGroup>
@@ -2495,11 +2492,8 @@ function DeviceBar({
   onToggleAnnotating,
   onSwitchDevice,
   onPowerOff,
-  line,
 }: {
   device: DeviceSummary;
-  /** Something else stands under the bar or beside the screen: a notice, Tools. */
-  line: boolean;
   toolsOpen: boolean;
   menu: WorkspaceMenu | null;
   annotating: boolean;
@@ -2517,7 +2511,7 @@ function DeviceBar({
   const queue =
     annotations.length > 0 ? `Annotations queue (${annotations.length} waiting)` : "Annotations queue";
   return (
-    <PanelBar line={line} label="Device controls" onClick={(e) => e.stopPropagation()}>
+    <PanelBar line label="Device controls" onClick={(e) => e.stopPropagation()}>
       <PanelBarGroup>
         <PanelBarButton icon="home" label="Home" disabled={!inputConnected} />
         {device.platform === "android" ? (
