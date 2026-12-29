@@ -457,6 +457,10 @@ pub(crate) async fn scheduled() -> HostResult<()> {
         .await
         .map_err(crate::database_error)?
         .into();
+    if host.extension_enabled(SLUG).await? {
+        // What accepted reviews reported and no pass has filed yet, also of a task that ended since.
+        crate::defects::file_beside(Utc::now()).await;
+    }
     tick(&host).await?;
     // Late annotations a task held go once its stage admits them: an open pull request or an editing turn.
     if host.extension_enabled(SLUG).await? {

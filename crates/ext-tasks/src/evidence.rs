@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::{
     conversations::{self, UsageTotal},
+    defects,
     receipt::{Delivery, Review},
     store::sql,
     task_checks,
@@ -89,6 +90,11 @@ pub(crate) async fn of(group: i64, work: Option<i64>) -> HostResult<Value> {
         }
     }
 
+    // Reviews report them on the task only, never on a historical subtask.
+    let unrelated_defects = match work {
+        None => defects::view(group).await?,
+        Some(_) => Vec::new(),
+    };
     let agents = agents(group, work).await?;
     let ids: Vec<i64> = agents.iter().map(|agent| agent.0).collect();
     let kept = conversations::of_agents(&ids).await?;
@@ -110,6 +116,7 @@ pub(crate) async fn of(group: i64, work: Option<i64>) -> HostResult<Value> {
         "deliveries": deliveries,
         "reviews": reviews,
         "findings": findings,
+        "unrelated_defects": unrelated_defects,
         "conversations": views,
         "usage": UsageTotal::of(&kept),
     }))
