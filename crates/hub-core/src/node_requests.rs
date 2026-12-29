@@ -15,6 +15,8 @@ use orbit_proto::{ask, identity, instance_inventory, subject};
 pub struct NodeRequest {
     /// The node's name now.
     pub node: String,
+    /// The node's identity.
+    pub id: String,
     /// Who the node is on NATS: what an answer that names the node names it.
     pub wire: String,
     pub payload: Bytes,
@@ -324,6 +326,7 @@ pub fn test_message(subject: String, reply: Option<&str>, payload: Vec<u8>) -> M
 pub(crate) fn unchecked(client: &Client, node: &str, reply: &str, payload: Vec<u8>) -> NodeRequest {
     NodeRequest {
         node: node.to_owned(),
+        id: node.to_owned(),
         wire: node.to_owned(),
         payload: payload.into(),
         headers: None,
@@ -357,7 +360,7 @@ async fn checked(client: &Client, pattern: &str, msg: Message) -> Option<NodeReq
         return None;
     };
     let node = match crate::db::node_wire::named(wire).await {
-        Ok(Some(node)) => node.name,
+        Ok(Some(node)) => node,
         Ok(None) => {
             tracing::warn!(
                 node = wire,
@@ -372,7 +375,8 @@ async fn checked(client: &Client, pattern: &str, msg: Message) -> Option<NodeReq
         }
     };
     Some(NodeRequest {
-        node,
+        node: node.name,
+        id: node.id.to_string(),
         wire: wire.to_owned(),
         payload: msg.payload,
         headers: msg.headers,

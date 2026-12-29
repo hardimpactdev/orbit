@@ -194,8 +194,8 @@ pub(crate) async fn export(state: &AppState, id: i64, commit: Commit) -> HostRes
         })?;
     let object = Uuid::new_v4();
     let name = object.to_string();
-    // The bundle waits under who the node is now, until the Hub took it.
-    let held = orbit_hub_core::node_wire::hold(state, &target.node)
+    // Over NATS the bundle comes back in the bucket of who the node is now.
+    let _held = orbit_hub_core::node_wire::hold(state, &target.node)
         .await
         .map_err(node_failure)?;
     objects::expect_from_node(
@@ -232,7 +232,9 @@ pub(crate) async fn export(state: &AppState, id: i64, commit: Commit) -> HostRes
                 objects::take_node_object(state, &target.node, &name, MAX_BUNDLE_BYTES).await
             }
             Carrier::Bulk => {
-                let taken = state.artifacts.take(&held.token, &name, MAX_BUNDLE_BYTES);
+                let id = orbit_hub_core::node_wire::identity(&target.node).await;
+                let id = id.map_err(|error| error.to_string())?;
+                let taken = state.artifacts.take(&id, &name, MAX_BUNDLE_BYTES);
                 taken
                     .await
                     .map(|(bytes, _)| bytes)

@@ -1,6 +1,8 @@
 //! The Hub's artifact store for the bulk lane ([`crate::bulk`]): files under `<data dir>/artifacts`, never in NATS. A
 //! transfer with a node that is not ready for the lane uses the NATS object buckets of [`super`].
 //!
+//! A node's artifacts are under its identity, also while its agent still has a name on NATS.
+//!
 //! - [`Place::In`]: what the Hub hands one node. Only that node gets a ticket to read it.
 //! - [`Place::Out`]: what one node hands the Hub. The Hub first says which name it expects ([`Store::expect`]); a node
 //!   can write nothing else.
@@ -21,6 +23,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read as _;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
@@ -68,9 +71,9 @@ pub struct Store {
     /// The uploads that are being written or expected right now. Two connections never write one file. The lock on it also
     /// orders a deletion against them.
     writing: Arc<Mutex<HashSet<PathBuf>>>,
-    /// The identities of the nodes whose artifacts are kept under the name they still have on NATS. A ticket names its node as
-    /// who the node proved to be when it asked, which on the message bus is the identity.
-    named: Arc<RwLock<HashMap<String, String>>>,
+    /// The identity of each node that has a name on NATS, by that name. Artifacts are kept under identities, and a ticket names its
+    /// node as who that proved to be when it asked.
+    names: Arc<RwLock<HashMap<String, String>>>,
 }
 
 impl Store {
@@ -79,7 +82,7 @@ impl Store {
         Self {
             root,
             writing: Arc::default(),
-            named: Arc::default(),
+            names: Arc::default(),
         }
     }
 
@@ -89,10 +92,16 @@ impl Store {
         Self::new(db_path.parent().unwrap_or(Path::new("")).join(DIR))
     }
 
-    /// From now on the nodes with the identities in `named` have their artifacts under those names, and all others under who
-    /// they are.
-    pub(crate) fn know_names(&self, named: HashMap<String, String>) {
-        *self.named.write().unwrap_or_else(PoisonError::into_inner) = named;
+    /// Finds the artifacts of the node `id` for tickets that name it as `name`, until [`Self::forget_name`].
+    pub(crate) fn know_name(&self, name: &str, id: &str) {
+        let mut names = self.names.write().unwrap_or_else(PoisonError::into_inner);
+        names.insert(name.to_owned(), id.to_owned());
+    }
+
+    /// No ticket that names a node as `name` finds anything any more.
+    pub(crate) fn forget_name(&self, name: &str) {
+        let mut names = self.names.write().unwrap_or_else(PoisonError::into_inner);
+        names.remove(name);
     }
 
     /// Where the store keeps its files.
@@ -101,11 +110,11 @@ impl Store {
         &self.root
     }
 
-    /// Under what the artifacts of the node are kept that a ticket names as `principal`.
-    fn kept_as(&self, principal: &str) -> String {
-        let named = self.named.read().unwrap_or_else(PoisonError::into_inner);
-        let name = named.get(principal).map(String::as_str);
-        name.unwrap_or(principal).to_owned()
+    /// The identity of the node that a ticket names as `principal`: its identity, or the name it still has on NATS.
+    fn identity_of(&self, principal: &str) -> String {
+        let names = self.names.read().unwrap_or_else(PoisonError::into_inner);
+        let id = names.get(principal).map(String::as_str);
+        id.unwrap_or(principal).to_owned()
     }
 
     fn shelf(&self, place: Place<'_>) -> Shelf {
@@ -371,27 +380,37 @@ impl Store {
         }
     }
 
-    /// Keeps what was kept under `name` under `id` from now on, so that nothing is left of the name. What is not there is
-    /// skipped, so a repeat goes on where the one before failed.
+    /// Moves what an earlier Hub kept under a node's `name` to its identity `id`, so that nothing is left of the name. What is not
+    /// there is skipped, so a repeat goes on where the one before failed.
     ///
     /// # Errors
-    /// [`code::BUSY`] while one of the artifacts is being written, or [`Error::Local`]. Something may be left then.
-    pub(crate) fn rename_node(&self, name: &str, id: &str) -> Result<(), Error> {
-        // Whoever begins to write waits for this, and then finds the node under its identity or fails.
-        let writing = lock(&self.writing);
+    /// [`Error::Local`]. Something may be left then.
+    pub(crate) fn adopt_node(&self, name: &str, id: &str) -> Result<(), Error> {
         for side in ["in", "out"] {
             let (from, to) = (
                 self.root.join(side).join(name),
                 self.root.join(side).join(id),
             );
-            if writing.iter().any(|dir| dir.starts_with(&from)) {
-                return Err(Error::refused(
-                    code::BUSY,
-                    "a connection still writes an artifact of the node",
-                ));
-            }
-            if let Err(error) = std::fs::rename(&from, &to)
-                && error.kind() != std::io::ErrorKind::NotFound
+            let moved = std::fs::read_dir(&from).and_then(|entries| {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&to)?;
+                for entry in entries {
+                    let entry = entry?;
+                    let target = to.join(entry.file_name());
+                    if target.exists() {
+                        // The present Hub wrote it since.
+                        std::fs::remove_dir_all(entry.path())?;
+                    } else {
+                        std::fs::rename(entry.path(), target)?;
+                    }
+                }
+                File::open(&to)?.sync_all()?;
+                std::fs::remove_dir(&from)
+            });
+            if let Err(error) = moved
+                && from.exists()
             {
                 return Err(Error::Local(format!("move {}: {error}", from.display())));
             }
@@ -558,7 +577,7 @@ impl Depot for Store {
     fn source(&self, ticket: &Verified) -> Result<(File, Stored), Error> {
         match (&ticket.mode, &ticket.dest) {
             (Mode::HubDownload, Principal::Node(node)) => self
-                .shelf(Place::In(&self.kept_as(node)))
+                .shelf(Place::In(&self.identity_of(node)))
                 .open(&ticket.artifact_id),
             _ => Err(Error::refused(code::WRONG_DIRECTION, "not a Hub download")),
         }
@@ -567,7 +586,7 @@ impl Depot for Store {
     fn sink(&self, ticket: &Verified, artifact: &Stored) -> Result<Box<dyn Sink>, Error> {
         match (&ticket.mode, &ticket.source) {
             (Mode::HubUpload, Principal::Node(node)) => {
-                let node = self.kept_as(node);
+                let node = self.identity_of(node);
                 Ok(Box::new(self.receive(&node, ticket, artifact)?))
             }
             _ => Err(Error::refused(code::WRONG_DIRECTION, "not a Hub upload")),

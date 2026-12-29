@@ -34,6 +34,7 @@ use orbit_proto::firewall::BULK_PEER_PORT;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::node_id::NodeId;
 use crate::objects::Place;
 use crate::operations::{self, JobError, db_err, load_step, record_step, send_step};
 use crate::{AppState, db, lan, pki};
@@ -563,38 +564,35 @@ pub(crate) fn malformed() -> Reply {
     }
 }
 
-/// Answers `node` over the message bus, where it proved to be its identity. Its artifacts may still be under the name that it has
-/// on NATS.
-pub(crate) async fn answer_on_bus(
-    state: &AppState,
-    node: &str,
-    request: Request,
-) -> db::Result<Reply> {
-    let id = db::node_ids::require(node).await?.to_string();
-    let Some(kept_as) = db::node_wire::token(node).await? else {
-        // They are on their way from the name to the identity.
-        return Ok(unavailable());
-    };
-    if kept_as != id {
-        know_names(state).await?;
+/// Lets the lane find the artifacts of the node `id` for tickets that name it as `name`, while it has that name on NATS. Answers
+/// whether it has. The node does not move meanwhile, and its move ends this first ([`crate::node_wire`]).
+async fn know_name(state: &AppState, name: &str, id: NodeId) -> db::Result<bool> {
+    let _held = state.wires.admission(id).await;
+    let wire = db::node_wire::of_id(id).await?;
+    let has = wire.and_then(|wire| wire.token()).as_deref() == Some(name);
+    if has {
+        state.artifacts.know_name(name, &id.to_string());
     }
-    Ok(answer(Some(state), &id, &kept_as, request).await)
+    Ok(has)
 }
 
-/// Tells the artifact store which nodes have a name on NATS. The lane reads no records.
-pub(crate) async fn know_names(state: &AppState) -> db::Result<()> {
-    let nodes = db::node_wire::all().await?.into_values();
-    let named = nodes.filter_map(|wire| Some((wire.id.to_string(), wire.legacy?)));
-    state.artifacts.know_names(named.collect());
+/// Tells the lane, which reads no records, of every node that has a name on NATS: the tickets from before the Hub started name them
+/// so.
+async fn know_names(state: &AppState) -> db::Result<()> {
+    for wire in db::node_wire::all().await?.into_values() {
+        if let Some(name) = &wire.legacy {
+            know_name(state, name, wire.id).await?;
+        }
+    }
     Ok(())
 }
 
-/// Answers the node that proved to be `node`, whose artifacts are kept under `kept_as`. A relay without the Hub's state answers
-/// that the lane is unavailable.
+/// Answers the node `id`, which proved to be `node`: its identity, or the name it still has on NATS. Its certificate and tickets say
+/// that. A relay without the Hub's state answers that the lane is unavailable.
 pub(crate) async fn answer(
     state: Option<&AppState>,
     node: &str,
-    kept_as: &str,
+    id: &str,
     request: Request,
 ) -> Reply {
     let Some(state) = state else {
@@ -618,7 +616,7 @@ pub(crate) async fn answer(
             Request::Ticket {
                 artifact,
                 direction,
-            } => hub_ticket(state, node, kept_as, &artifact, direction)
+            } => hub_ticket(state, node, id, &artifact, direction)
                 .await
                 .map(|ticket| Reply::Ticket {
                     ticket: SignedTicket(ticket),
@@ -634,22 +632,32 @@ pub(crate) async fn answer(
     })
 }
 
-/// The ticket with which `node` moves an artifact that the store keeps for it or expects from it, under `kept_as`, and nothing
+/// The ticket with which the node `id`, as `node`, moves an artifact that the store keeps for it or expects from it, and nothing
 /// else.
 async fn hub_ticket(
     state: &AppState,
     node: &str,
-    kept_as: &str,
+    id: &str,
     artifact: &str,
     direction: Direction,
 ) -> Result<String, Error> {
+    if node != id {
+        let failed = |why: &dyn std::fmt::Display| Error::Local(why.to_string());
+        let id = id.parse().map_err(|error| failed(&error))?;
+        if !know_name(state, node, id)
+            .await
+            .map_err(|error| failed(&error))?
+        {
+            return Err(failed(&"the node has another name on NATS, or none"));
+        }
+    }
     let endpoint = state.bulk.endpoint.ok_or_else(|| {
         Error::Local("no ORBIT_BULK_ENDPOINT or ORBIT_SERVING_ADDRESS names the Hub".into())
     })?;
     let node_end = Principal::Node(node.to_owned());
     let grant = match direction {
         Direction::Download => {
-            let (kind, stored) = state.artifacts.kept(kept_as, artifact)?;
+            let (kind, stored) = state.artifacts.kept(id, artifact)?;
             Grant {
                 artifact,
                 kind,
@@ -663,7 +671,7 @@ async fn hub_ticket(
             }
         }
         Direction::Upload => {
-            let (kind, limit, write_once) = state.artifacts.expected(kept_as, artifact)?;
+            let (kind, limit, write_once) = state.artifacts.expected(id, artifact)?;
             Grant {
                 artifact,
                 kind,
@@ -691,10 +699,6 @@ pub async fn serve(state: AppState) {
             return;
         }
         loop {
-            // Tickets from before the Hub started name nodes too.
-            if let Err(error) = know_names(&state).await {
-                tracing::error!(%error, "read the nodes' names for the bulk lane");
-            }
             let ended = match open(&state).await {
                 Ok(served) => served.await,
                 Err(error) => format!("{error:#}"),
@@ -757,8 +761,11 @@ impl HubIdentity {
 /// runtime; only what the caller polls here reads the database, for the Hub's identity.
 ///
 /// # Errors
-/// The address is taken, or the Hub's signing key cannot be read.
+/// The address is taken, or the nodes' names or the Hub's signing key cannot be read.
 async fn open(state: &AppState) -> anyhow::Result<impl Future<Output = String> + Send + 'static> {
+    know_names(state)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let hub_key = db::hub_key::signing_key()
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -845,4 +852,4 @@ pub async fn test_ready(state: &AppState, nodes: &[&str]) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

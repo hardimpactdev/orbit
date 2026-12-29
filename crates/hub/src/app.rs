@@ -391,6 +391,7 @@ pub fn serve(
                     .setup()
                     .await
                     .map_err(|err| laravel::Error::msg(format!("NATS JetStream: {err:#}")))?;
+                orbit_hub_core::node_wire::adopt(&state).await?;
                 let router = (*state).clone();
                 // Without receipts no Operation can finish.
                 ready.listen("receipt consumer", async move {

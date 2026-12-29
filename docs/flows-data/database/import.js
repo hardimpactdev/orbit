@@ -39,7 +39,7 @@
       "    G->>O: Stream body as {import}.sql[.gz]<br/>sniff gzip · count bytes · SHA-256",
       "    %%> What it does:",
       "    %%> - streams chunks into the Hub's artifact store, which only that node gets a ticket to read, when the node announces `bulk.lane` and has pinned the Hub's key; else straight into its in-bucket `orbit-in-{node}`; never buffers the dump whole in memory",
-      "    %%> - from the first byte until the order ended the node's agent cannot move from its name to its identity, which would take the dump away. A node whose agent moves right now takes the dump after that",
+      "    %%> - the dump is under the node's identity, so an agent that moves from its name to its identity meanwhile takes nothing away. The order goes out after the move",
       "    alt upload or store fails",
       "      G->>O: Delete partial object",
       "      G--xC: Error reply<br/>400 · 413 · 503",

@@ -812,7 +812,7 @@ async fn claim_realtime_admission(state: &AppState) -> crate::locks::Claim {
 /// or removal also its agent connections, whose JWTs would otherwise live out their lifetime.
 fn revoked_users(wire: &Wire, change: access::Revocation<'_>) -> Vec<String> {
     if matches!(change, access::Revocation::Grant { .. }) {
-        return vec![realtime_user(&wire.id.to_string())];
+        return realtime_users(wire).into();
     }
     users(wire)
 }
@@ -821,9 +821,12 @@ fn revoked_users(wire: &Wire, change: access::Revocation<'_>) -> Vec<String> {
 fn users(wire: &Wire) -> Vec<String> {
     let agents = wire.ever();
     let agents = agents.iter().map(|token| node_user(token));
-    std::iter::once(realtime_user(&wire.id.to_string()))
-        .chain(agents)
-        .collect()
+    realtime_users(wire).into_iter().chain(agents).collect()
+}
+
+/// The realtime users of the node: its identity, and its name, under which a Hub from before the identities let it in.
+fn realtime_users(wire: &Wire) -> [String; 2] {
+    [&wire.id.to_string(), &wire.name].map(|node| realtime_user(node))
 }
 
 fn node_user(node: &str) -> String {
@@ -851,29 +854,43 @@ async fn disconnect(state: &AppState, node: NodeId, users: &[String]) -> anyhow:
         errors.push(format!("connections from before the identities: {error}"));
         Vec::new()
     });
+    let mut ended = std::collections::BTreeSet::new();
     for user in users.iter().chain(&former) {
-        if let Err(error) = disconnect_user(state, user, KICK_PAGE).await {
-            errors.push(format!("{user}: {error}"));
+        match disconnect_user(state, user, KICK_PAGE).await {
+            Ok(kicked) => ended.extend(kicked),
+            Err(error) => errors.push(format!("{user}: {error}")),
         }
     }
     anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
-    Ok(())
+    // Nobody gets anything more once this answers. The node itself may be back by now, with new credentials.
+    for _ in 0..ENDED_LOOKS {
+        let left = crate::presence::fetch_connz(&state.nats, KICK_PAGE).await?;
+        if !left.iter().any(|(id, ..)| ended.contains(&id.cid)) {
+            return Ok(());
+        }
+        tokio::time::sleep(ENDED_LOOK).await;
+    }
+    anyhow::bail!("the broker still has a connection that it was told to end")
 }
 
-/// The users with a realtime connection that an earlier Hub let in under a node's name, which may be another node's by now. The
-/// broker keeps them through the Hub's upgrade until their JWT ends ([`REALTIME_GRANT_SECS`]), and nothing says whose they are, so
-/// every revocation ends all of them. An app asks for a new grant then, and one that may not have it stays out.
+/// The users with a realtime connection who are no node's identity: an earlier Hub let them in under a node's name, which may be
+/// another node's by now, or look like an identity. The broker keeps them through the Hub's upgrade until their JWT ends
+/// ([`REALTIME_GRANT_SECS`]), and nothing says whose they are, so every revocation ends all of them. An app asks for a new grant then,
+/// and one that may not have it stays out.
 async fn former_realtime_users(state: &AppState) -> anyhow::Result<Vec<String>> {
+    let nodes = db::node_wire::all().await;
+    let nodes = nodes.map_err(|error| anyhow::anyhow!("{error}"))?;
+    let present: std::collections::BTreeSet<_> = nodes
+        .values()
+        .map(|wire| realtime_user(&wire.id.to_string()))
+        .collect();
     let connections = crate::presence::fetch_connz(&state.nats, KICK_PAGE).await?;
-    let users = connections.into_iter().map(|(_, user, _, _)| user);
-    let former = users.filter(|user| {
-        user.strip_prefix(REALTIME_USER)
-            .is_some_and(|node| node.parse::<NodeId>().is_err())
-    });
-    Ok(former
-        .collect::<std::collections::BTreeSet<_>>()
+    let users: std::collections::BTreeSet<_> = connections
         .into_iter()
-        .collect())
+        .map(|(_, user, _, _)| user)
+        .filter(|user| user.starts_with(REALTIME_USER) && !present.contains(user))
+        .collect();
+    Ok(users.into_iter().collect())
 }
 
 /// Ends every connection of the agent that is `token`, and waits until the broker has none. The caller holds the node's
@@ -924,8 +941,12 @@ async fn connections_of(
 /// How many connections one `CONNZ` request of a revocation lists.
 const KICK_PAGE: usize = 128;
 
-/// Ends every connection of `username`, whichever account it is in, listing them `page` at a time.
-async fn disconnect_user(state: &AppState, username: &str, page: usize) -> anyhow::Result<()> {
+/// Ends every connection of `username`, whichever account it is in, listing them `page` at a time. Answers their IDs.
+async fn disconnect_user(
+    state: &AppState,
+    username: &str,
+    page: usize,
+) -> anyhow::Result<Vec<u64>> {
     let server = state.nats.server_info().server_id;
     anyhow::ensure!(!server.is_empty(), "NATS server is not connected");
     let server_subject = format!("{SERVER_REQUEST}.{server}");
@@ -955,12 +976,13 @@ async fn kick_connections<List, KickResult>(
     page: usize,
     connections: impl Fn(usize) -> List,
     kick: impl Fn(u64) -> KickResult,
-) -> anyhow::Result<()>
+) -> anyhow::Result<Vec<u64>>
 where
     List: Future<Output = anyhow::Result<Vec<u64>>>,
     KickResult: Future<Output = anyhow::Result<()>>,
 {
     let mut failures = std::collections::BTreeMap::new();
+    let mut kicked = Vec::new();
     loop {
         // Fetch from the start each time. Connections may disappear between queries, including
         // a failed request whose kick took effect. Expand past any failures still on the list.
@@ -975,11 +997,12 @@ where
             async move { (cid, kicked.await) }
         }))
         .await;
-        failures.extend(
-            results
-                .into_iter()
-                .filter_map(|(cid, result)| result.err().map(|err| (cid, err))),
-        );
+        for (cid, result) in results {
+            match result {
+                Ok(()) => kicked.push(cid),
+                Err(error) => drop(failures.insert(cid, error)),
+            }
+        }
         if last_page {
             break;
         }
@@ -989,7 +1012,7 @@ where
         "{} NATS KICK requests failed",
         failures.len()
     );
-    Ok(())
+    Ok(kicked)
 }
 
 /// Ends the node's realtime connections when an access edge changes, and its agent connections too when its identity
@@ -1116,10 +1139,10 @@ pub mod tests {
             wire.legacy = legacy.map(str::to_owned);
             assert_eq!(
                 revoked_users(&wire, access::Revocation::Grant { serving: "b" }),
-                [format!("realtime-{id}")]
+                [format!("realtime-{id}"), "realtime-a".into()]
             );
             // Whoever it is on NATS now, and whoever it may have become meanwhile.
-            let mut all = vec![format!("realtime-{id}")];
+            let mut all = vec![format!("realtime-{id}"), "realtime-a".into()];
             all.extend(legacy.map(|legacy| format!("node-{legacy}")));
             all.push(format!("node-{id}"));
             for change in [
@@ -1571,9 +1594,11 @@ mod unit_tests {
 
     /// Through a real `nats-server`: revoking node `a` ends all its connections, in `ORBIT` and in its own account and
     /// past the first page, and leaves node `b`'s and the Hub's, which sit in the same accounts.
-    #[tokio::test]
+    #[laravel::test(app = crate::testing::testing)]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn live_nats_a_revocation_ends_every_connection_of_the_node_in_every_account() {
+    async fn live_nats_a_revocation_ends_every_connection_of_the_node_in_every_account(
+        _app: laravel::Application,
+    ) {
         use crate::presence::fetch_connz;
         const PAGE: usize = 2;
         let new = KeyPair::new_user;
@@ -1705,8 +1730,9 @@ mod unit_tests {
         };
         let grant = former_grant(&state.nats_keys, "phone");
         let mut sessions = Vec::new();
-        // The second one has a name that no node has any more.
-        for token in [grant.clone(), former_grant(&state.nats_keys, "renamed")] {
+        // The second one has a name that no node has any more, and it looks like an identity.
+        let renamed = NodeId::new().to_string();
+        for token in [grant.clone(), former_grant(&state.nats_keys, &renamed)] {
             let client = connect(token).await.unwrap();
             let events = client.subscribe("alt.events.>").await.unwrap();
             client.flush().await.unwrap();
@@ -1719,7 +1745,9 @@ mod unit_tests {
             users.sort();
             users
         };
-        assert_eq!(users().await, ["realtime-phone", "realtime-renamed"]);
+        let mut before = [realtime_user(&renamed), realtime_user("phone")];
+        before.sort();
+        assert_eq!(users().await, before);
 
         former.abort();
         let _ = former.await;
@@ -1809,6 +1837,11 @@ mod unit_tests {
             crate::testing::ensure_node(node).await;
             db::node_wire::test_legacy(node, None).await;
         }
+        // What the Hub sends a node is under the node's identity, while the agents still have their names.
+        let in_of = async |node: &str| {
+            let id = db::node_ids::require(node).await.unwrap();
+            object::in_bucket("alt", &id.to_string())
+        };
         laravel::task::spawn(crate::objects::serve(live.hub.clone(), "alt".into()));
         let out_a = hub_bucket(&live, object::out_bucket("alt", "a")).await;
         let (node_a, node_b) = (live.node("a", &a).await, live.node("b", &b).await);
@@ -1835,7 +1868,7 @@ mod unit_tests {
             &out_a,
             true,
             &object::out_bucket("alt", "a"),
-            object::in_bucket("alt", "b"),
+            in_of("b").await,
             "transfer-0001",
         )
         .await
@@ -1846,7 +1879,7 @@ mod unit_tests {
         );
         crate::objects::put_in(
             &live.hub,
-            object::in_bucket("alt", "b"),
+            in_of("b").await,
             "dump-0001.sql",
             &mut &b"SELECT 1;"[..],
         )
@@ -1890,14 +1923,16 @@ mod unit_tests {
             crate::testing::ensure_node(node).await;
             db::node_wire::test_legacy(node, None).await;
         }
+        // What the Hub sends a node is under the node's identity, while the agents still have their names.
+        let in_of = async |node: &str| {
+            let id = db::node_ids::require(node).await.unwrap();
+            object::in_bucket("alt", &id.to_string())
+        };
         laravel::task::spawn(crate::objects::serve(live.hub.clone(), "alt".into()));
-        let (out_a, in_a) = (
-            object::out_bucket("alt", "a"),
-            object::in_bucket("alt", "a"),
-        );
+        let (out_a, in_a) = (object::out_bucket("alt", "a"), in_of("a").await);
         let out_store = hub_bucket(&live, out_a.clone()).await;
         hub_bucket(&live, in_a.clone()).await;
-        let in_b = object::in_bucket("alt", "b");
+        let in_b = in_of("b").await;
         crate::objects::put_in(&live.hub, in_b, "dump-0001.sql", &mut &b"secret"[..])
             .await
             .unwrap();
@@ -1921,7 +1956,7 @@ mod unit_tests {
                 .ok()
                 .filter(|v| v.get("error").is_none())
         };
-        for bucket in [&out_a, &in_a, &object::in_bucket("alt", "b")] {
+        for bucket in [&out_a, &in_a, &in_of("b").await] {
             let stream = format!("OBJ_{bucket}");
             for (api, body) in [
                 (format!("$JS.API.STREAM.INFO.{stream}"), json!({})),
@@ -1992,8 +2027,7 @@ mod unit_tests {
             serde_json::to_value(out_store.put("forge-0001", &mut &b"x"[..]).await.unwrap())
                 .unwrap();
         forged["nuid"] = json!("forge-0001");
-        forged["options"] =
-            json!({"link": {"bucket": object::in_bucket("alt", "b"), "name": "dump-0001.sql"}});
+        forged["options"] = json!({"link": {"bucket": in_of("b").await, "name": "dump-0001.sql"}});
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("Nats-Rollup", "sub");
         js.publish_with_headers(

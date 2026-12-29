@@ -345,29 +345,33 @@ impl Bus {
         }
     }
 
-    /// Whether an object is on its way to or from `node`, or a part of one, in the node's two buckets. The ones that nobody took
-    /// expire in a day.
+    /// Whether the object bucket `bucket` exists.
+    pub(crate) async fn has_bucket(&self, bucket: &str) -> Result<bool, String> {
+        // The object store's own lookup hides why it failed, so ask for its stream.
+        match self.js.get_stream(format!("OBJ_{bucket}")).await {
+            Ok(_) => Ok(true),
+            Err(e) if missing_stream(&e) => Ok(false),
+            Err(e) => Err(format!("object bucket {bucket}: {e}")),
+        }
+    }
+
+    /// Whether an object that `node` wrote, or a part of one, waits in its out-bucket to be taken. One that nobody takes expires in a
+    /// day.
     pub async fn holds_objects(&self, node: &str) -> Result<bool, String> {
         use futures::TryStreamExt as _;
 
-        for bucket in [
-            orbit_proto::object::in_bucket(&self.prefix, node),
-            orbit_proto::object::out_bucket(&self.prefix, node),
-        ] {
-            let failed = |e: &dyn std::fmt::Display| format!("object bucket {bucket}: {e}");
-            let objects = match self.js.get_stream(format!("OBJ_{bucket}")).await {
-                Ok(objects) => objects,
-                Err(e) if missing_stream(&e) => continue,
-                Err(e) => return Err(failed(&e)),
-            };
-            // The mark of a deleted object stays, its chunks do not.
-            let chunks = objects.info_with_subjects(format!("$O.{bucket}.C.>")).await;
-            let mut chunks = chunks.map_err(|e| failed(&e))?;
-            if chunks.try_next().await.map_err(|e| failed(&e))?.is_some() {
-                return Ok(true);
-            }
+        let bucket = orbit_proto::object::out_bucket(&self.prefix, node);
+        if !self.has_bucket(&bucket).await? {
+            return Ok(false);
         }
-        Ok(false)
+        let failed = |e: &dyn std::fmt::Display| format!("object bucket {bucket}: {e}");
+        let objects = self.js.get_stream(format!("OBJ_{bucket}")).await;
+        let objects = objects.map_err(|e| failed(&e))?;
+        // The mark of a deleted object stays, its chunks do not.
+        let chunks = objects.info_with_subjects(format!("$O.{bucket}.C.>")).await;
+        let mut chunks = chunks.map_err(|e| failed(&e))?;
+        let chunk = chunks.try_next().await.map_err(|e| failed(&e))?;
+        Ok(chunk.is_some())
     }
 
     /// Deletes the stored orders of `node`, so that no agent takes them any more.
@@ -408,16 +412,11 @@ impl Bus {
             orbit_proto::object::in_bucket(&self.prefix, node),
             orbit_proto::object::out_bucket(&self.prefix, node),
         ] {
-            // The object store's own lookup hides why it failed, so ask for its stream.
-            match self.js.get_stream(format!("OBJ_{bucket}")).await {
-                Ok(_) => {
-                    self.js
-                        .delete_object_store(&bucket)
-                        .await
-                        .map_err(|e| format!("delete object bucket {bucket}: {e}"))?;
-                }
-                Err(e) if missing_stream(&e) => {}
-                Err(e) => return Err(format!("object bucket {bucket}: {e}")),
+            if self.has_bucket(&bucket).await? {
+                self.js
+                    .delete_object_store(&bucket)
+                    .await
+                    .map_err(|e| format!("delete object bucket {bucket}: {e}"))?;
             }
         }
         self.drop_orders(node).await?;
@@ -1187,6 +1186,15 @@ pub mod fake {
                 .lock()
                 .expect("fake agent lock poisoned")
                 .insert((bucket.to_owned(), name.to_owned()), bytes);
+        }
+
+        /// Object `name` as the Hub's relay gives it to the node it was stored for. The node knows no bucket.
+        pub fn sent(&self, name: &str) -> Option<Vec<u8>> {
+            let objects = self.object_store.lock().expect("fake agent lock poisoned");
+            let mut objects = objects.iter();
+            let sent =
+                |(bucket, object): &(String, String)| object == name && bucket.contains("-in-");
+            objects.find_map(|(key, bytes)| sent(key).then(|| bytes.clone()))
         }
 
         /// Reads a clone of object `name` from `bucket` without removing it.

@@ -98,6 +98,7 @@ use crate::db::{self, Operation, Status, idempotency as idb};
 use crate::locks::{Claim, Key, ResourceKind};
 use crate::objects::{self, Expected, Place, TakeVerifiedError};
 use crate::operations::{self, JobError, JobResult};
+use crate::presence::Transport;
 
 mod retention;
 
@@ -6117,12 +6118,19 @@ async fn execute_signing_job(
     let format = request.artifact.archive_format();
     let order_json = serde_json::to_value(order)
         .map_err(|err| JobError::coded(error_code::VALIDATION_FAILED, err))?;
-    // The receipt names the node's bucket, and the archive waits there or in the Hub's store.
+    // Over NATS the archive waits in the bucket of who the node is now.
     let held = crate::node_wire::hold(state, signing_node).await?;
-    let raw_receipt =
-        operations::send_action(state, signing_node, action::MACOS_APP_SIGN, order_json).await?;
+    let sent =
+        operations::send_action_over(state, signing_node, action::MACOS_APP_SIGN, order_json);
+    let (raw_receipt, over) = sent.await?;
 
-    let expected_bucket = object::out_bucket(&state.subject_prefix, &held.token);
+    // The Mac names its bucket by who it is where it got the order. An archive that went through the bucket itself is where the Mac
+    // may write: under who it is on NATS.
+    let signed_as = match (over, order_input(order).carrier) {
+        (Transport::Bus, Carrier::Bulk) => crate::node_wire::identity(signing_node).await?,
+        _ => held.token.clone(),
+    };
+    let expected_bucket = object::out_bucket(&state.subject_prefix, &signed_as);
     let receipt = validate_receipt(
         &request.artifact,
         order,

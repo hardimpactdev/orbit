@@ -74,6 +74,36 @@ pub async fn bucket(client: &async_nats::Client, name: String) -> Result<ObjectS
     .map_err(|e| format!("object bucket {name}: {e}"))
 }
 
+/// Moves what an earlier Hub stored for a node under its `name` into the in-bucket of its identity `id`, and removes the bucket of the
+/// name. Each object goes once its copy is whole, so a repeat goes on with the rest.
+///
+/// # Errors
+/// Something may be left under the name.
+pub(crate) async fn adopt_in_bucket(state: &AppState, name: &str, id: &str) -> Result<(), String> {
+    use futures::TryStreamExt as _;
+
+    let (from, to) = (
+        object::in_bucket(&state.subject_prefix, name),
+        object::in_bucket(&state.subject_prefix, id),
+    );
+    if !state.bus.has_bucket(&from).await? {
+        return Ok(());
+    }
+    let failed = |e: &dyn std::fmt::Display| format!("object bucket {from}: {e}");
+    let store = bucket(&state.nats, from.clone()).await?;
+    let objects = store.list().await.map_err(|e| failed(&e))?;
+    let objects: Vec<_> = objects.try_collect().await.map_err(|e| failed(&e))?;
+    for object in objects.into_iter().filter(|object| !object.deleted) {
+        copy_to_node(&state.nats, &store, false, &from, to.clone(), &object.name).await?;
+        store.delete(&object.name).await.map_err(|e| failed(&e))?;
+    }
+    let js = jetstream::new(state.nats.clone());
+    js.delete_object_store(&from)
+        .await
+        .map_err(|e| failed(&e))?;
+    Ok(())
+}
+
 /// Makes node `node`'s out-bucket when it does not exist yet, so the node can write into it.
 pub async fn ensure_out_bucket(state: &AppState, node: &str) -> Result<(), String> {
     #[cfg(any(test, feature = "test-fixtures"))]
@@ -108,10 +138,10 @@ pub async fn hand_over_seed(state: &AppState, node: &str, name: &str) -> Result<
     let carrier = crate::bulk::hub_carrier(state, node).await?;
     match carrier {
         Carrier::Bulk => {
-            let held = crate::node_wire::hold(state, node).await?;
+            let id = identity(node).await.map_err(failed)?;
             state
                 .artifacts
-                .link_seed(&held.token, name)
+                .link_seed(&id, name)
                 .map_err(|e| failed(e.to_string()))?;
         }
         Carrier::Nats => {
@@ -155,7 +185,7 @@ pub async fn stage_for_node(
     match carrier {
         Carrier::Nats => put_verified_for_node(state, node, name, data, limit).await,
         Carrier::Bulk => {
-            let place = Place::In(node).on_disk(state).await?;
+            let place = Place::In(node).on_disk().await?;
             let stored = state
                 .artifacts
                 .put(place.borrow(), name, kind, data, limit)
@@ -186,10 +216,10 @@ pub async fn expect_from_node(
     match carrier {
         Carrier::Nats => ensure_out_bucket(state, node).await,
         Carrier::Bulk => {
-            let held = hold(state, node).await?;
+            let id = identity(node).await?;
             state
                 .artifacts
-                .expect(&held.token, name, kind, limit, write_once)
+                .expect(&id, name, kind, limit, write_once)
                 .map_err(|e| e.to_string())
         }
     }
@@ -201,7 +231,7 @@ pub async fn discard(state: &AppState, carrier: Carrier, place: Place<'_>, name:
         Carrier::Nats => delete(state, place, name).await,
         Carrier::Bulk => {
             let removed = async {
-                let place = place.on_disk(state).await?;
+                let place = place.on_disk().await?;
                 let removed = state.artifacts.remove(place.borrow(), name);
                 removed.map_err(|error| error.to_string())
             };
@@ -219,8 +249,7 @@ pub async fn put_for_node(
     name: &str,
     data: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> Result<(), String> {
-    let held = hold(state, node).await?;
-    let target = object::in_bucket(&state.subject_prefix, &held.token);
+    let target = in_bucket(state, node).await?;
     #[cfg(any(test, feature = "test-fixtures"))]
     if let Some(agent) = state.bus.agent() {
         use tokio::io::AsyncReadExt as _;
@@ -261,8 +290,7 @@ pub async fn put_verified_for_node(
         return Err("object transfer limit must be positive".into());
     }
 
-    let held = hold(state, node).await?;
-    let target = object::in_bucket(&state.subject_prefix, &held.token);
+    let target = in_bucket(state, node).await?;
     #[cfg(any(test, feature = "test-fixtures"))]
     if let Some(agent) = state.bus.agent() {
         use tokio::io::AsyncReadExt as _;
@@ -395,11 +423,10 @@ pub enum Place<'a> {
     SeedArchives,
 }
 
-/// A [`Place`] in the artifact store, by the token its node has ([`crate::db::node_wire`]). The node keeps the token as long as this
-/// is held.
+/// A [`Place`] in the artifact store, by its node's identity.
 pub enum DiskPlace {
-    In(crate::node_wire::Held),
-    Out(crate::node_wire::Held),
+    In(String),
+    Out(String),
     SeedArchives,
 }
 
@@ -407,27 +434,27 @@ impl DiskPlace {
     #[must_use]
     pub fn borrow(&self) -> Place<'_> {
         match self {
-            Self::In(node) => Place::In(&node.token),
-            Self::Out(node) => Place::Out(&node.token),
+            Self::In(node) => Place::In(node),
+            Self::Out(node) => Place::Out(node),
             Self::SeedArchives => Place::SeedArchives,
         }
     }
 }
 
-async fn hold(state: &AppState, node: &str) -> Result<crate::node_wire::Held, String> {
-    let held = crate::node_wire::hold(state, node).await;
-    held.map_err(|error| error.to_string())
+async fn identity(node: &str) -> Result<String, String> {
+    let id = crate::node_wire::identity(node).await;
+    id.map_err(|error| error.to_string())
 }
 
 impl Place<'_> {
     /// The place in the artifact store.
     ///
     /// # Errors
-    /// As [`crate::node_wire::hold`].
-    pub async fn on_disk(self, state: &AppState) -> Result<DiskPlace, String> {
+    /// As [`crate::node_wire::identity`].
+    pub async fn on_disk(self) -> Result<DiskPlace, String> {
         Ok(match self {
-            Self::In(node) => DiskPlace::In(hold(state, node).await?),
-            Self::Out(node) => DiskPlace::Out(hold(state, node).await?),
+            Self::In(node) => DiskPlace::In(identity(node).await?),
+            Self::Out(node) => DiskPlace::Out(identity(node).await?),
             Self::SeedArchives => DiskPlace::SeedArchives,
         })
     }
@@ -463,9 +490,8 @@ pub async fn hand_over(
         Source::Out(node) => Place::Out(node),
         Source::SeedArchives => Place::SeedArchives,
     };
-    let held = hold(state, to).await?;
     let source = place.bucket(state).await?;
-    let target = object::in_bucket(&state.subject_prefix, &held.token);
+    let target = in_bucket(state, to).await?;
     // Tests: the fake agent stands in for the object store.
     #[cfg(any(test, feature = "test-fixtures"))]
     if let Some(agent) = state.bus.agent() {
@@ -500,9 +526,8 @@ pub async fn copy_export(
     name: &str,
     expected: Expected<'_>,
 ) -> Result<(), String> {
-    let held = hold(state, to).await?;
     let source = out_bucket(state, from).await?;
-    let target = object::in_bucket(&state.subject_prefix, &held.token);
+    let target = in_bucket(state, to).await?;
     // Tests: the fake agent stands in for the object store.
     #[cfg(any(test, feature = "test-fixtures"))]
     if let Some(agent) = state.bus.agent() {
@@ -564,19 +589,20 @@ pub async fn take_verified(
     if carrier == Carrier::Nats {
         return take_verified_node_object(state, node, name, expected, limit).await;
     }
-    let held = hold(state, node).await;
-    let held = held.map_err(TakeVerifiedError::Unavailable)?;
-    let (bytes, stored) = state
-        .artifacts
-        .take(&held.token, name, limit)
-        .await
-        .map_err(|error| match error.code() {
-            Some(orbit_bulk::code::DIGEST_MISMATCH) => {
-                TakeVerifiedError::Mismatch(error.to_string())
-            }
-            Some(orbit_bulk::code::TOO_LARGE) => TakeVerifiedError::Refused(error.to_string()),
-            _ => TakeVerifiedError::Unavailable(error.to_string()),
-        })?;
+    let id = identity(node).await;
+    let id = id.map_err(TakeVerifiedError::Unavailable)?;
+    let (bytes, stored) =
+        state
+            .artifacts
+            .take(&id, name, limit)
+            .await
+            .map_err(|error| match error.code() {
+                Some(orbit_bulk::code::DIGEST_MISMATCH) => {
+                    TakeVerifiedError::Mismatch(error.to_string())
+                }
+                Some(orbit_bulk::code::TOO_LARGE) => TakeVerifiedError::Refused(error.to_string()),
+                _ => TakeVerifiedError::Unavailable(error.to_string()),
+            })?;
     if stored.bytes != expected.bytes
         || !crate::api::constant_time_eq(stored.sha256.as_bytes(), expected.sha256.as_bytes())
     {
@@ -927,10 +953,8 @@ pub fn answer_nodes(state: &AppState, credentials: Credentials) {
         async move {
             let request: object::ReadRequest = asks::read(&payload)?;
             let (nats, prefix) = (&state.nats, &state.subject_prefix);
-            // The buckets are NATS's, whoever asks for what is in them.
-            let wire = crate::node_wire::token(&node).await;
-            let wire = wire.map_err(|error| Failure::Failed(error.to_string()))?;
-            let chunk = read_chunk(nats, prefix, &wire, &request)
+            let id = identity(&node).await.map_err(Failure::Failed)?;
+            let chunk = read_chunk(nats, prefix, &id, &request)
                 .await
                 .map_err(|Missing| {
                     Refusal::new(object::BUS_MISSING, "the object is not there for the node")
@@ -944,7 +968,10 @@ pub fn answer_nodes(state: &AppState, credentials: Credentials) {
         let state = app.clone();
         async move {
             Ok::<_, Failure>(match serde_json::from_slice(&payload) {
-                Ok(request) => crate::bulk::answer_on_bus(&state, &node, request).await?,
+                Ok(request) => {
+                    let id = identity(&node).await.map_err(Failure::Failed)?;
+                    crate::bulk::answer(Some(&state), &id, &id, request).await
+                }
                 Err(_) => crate::bulk::malformed(),
             })
         }
@@ -1005,7 +1032,7 @@ pub async fn answer(
         other => {
             let reply = match other {
                 ObjectRequest::Bulk(request) => {
-                    crate::bulk::answer(bulk, &msg.wire, &msg.wire, request).await
+                    crate::bulk::answer(bulk, &msg.wire, &msg.id, request).await
                 }
                 _ => crate::bulk::malformed(),
             };
@@ -1013,7 +1040,7 @@ pub async fn answer(
         }
     };
     if let Some(batch) = request.batch {
-        let bucket = object::in_bucket(prefix, &msg.wire);
+        let bucket = object::in_bucket(prefix, &msg.id);
         let stream = format!("OBJ_{bucket}");
         let target = request.inbox.as_deref().unwrap_or(msg.reply.inbox());
         if !subject::own_inbox(&msg.wire, target) || !NodeReply::direct_get_fits(target, &stream) {
@@ -1029,7 +1056,7 @@ pub async fn answer(
         msg.reply.direct_get_to(target, &stream, &window).await?;
         return Ok(None);
     }
-    match read_chunk(nats, prefix, &msg.wire, &request).await {
+    match read_chunk(nats, prefix, &msg.id, &request).await {
         Ok(Some((seq, payload))) => {
             let mut h = HeaderMap::new();
             h.insert(object::SEQ_HEADER, seq.to_string().as_str());
@@ -1076,7 +1103,7 @@ fn window(
     })
 }
 
-/// The first chunk of object `request.name` in the in-bucket of the node that is `node` on NATS, stored after `request.after`, with its stream
+/// The first chunk of object `request.name` in the in-bucket of the node with the identity `node`, stored after `request.after`, with its stream
 /// sequence; None past the last chunk.
 async fn read_chunk(
     nats: &async_nats::Client,
@@ -1144,7 +1171,8 @@ mod tests {
     /// The longest target whose direct get stays within the 4096 bytes `nats-server` takes as one line, with room for a
     /// payload size of 20 digits.
     fn longest_target() -> usize {
-        4096 - "PUB $JS.API.DIRECT.GET.OBJ_alt-in-a  \r\n".len() - 20
+        let id = crate::node_id::NodeId::new();
+        4096 - format!("PUB $JS.API.DIRECT.GET.OBJ_alt-in-{id}  \r\n").len() - 20
     }
 
     /// Window targets outside node `a`'s inbox, no single subject in it, or too long for a direct get.
@@ -1176,7 +1204,8 @@ mod tests {
             .zip([(named, "_INBOX.a.reply"), (bare, target)])
         {
             let payload = serde_json::to_vec(&request).unwrap();
-            let request = crate::node_requests::unchecked(nats, "a", reply, payload);
+            let mut request = crate::node_requests::unchecked(nats, "a", reply, payload);
+            request.id = crate::node_id::NodeId::new().to_string();
             let answer = answer(nats, "alt", None, None, &request).await.unwrap();
             *refusal = answer.and_then(|(headers, payload)| {
                 assert!(payload.is_empty());
@@ -1389,6 +1418,8 @@ mod tests {
         requests: async_nats::Subscriber,
         /// Every direct get on `a`'s in-bucket, the relay's metadata reads included.
         gets: async_nats::Subscriber,
+        /// Node `a`'s in-bucket, which has its identity, while its agent still knows itself by its name.
+        bucket: String,
     }
 
     impl Relay {
@@ -1404,8 +1435,10 @@ mod tests {
             // The test watches on a connection of its own, so the relay's traffic can be measured.
             let watch = live.hub_again().await;
             let requests = watch.subscribe("alt.agent.a.object").await.unwrap();
+            let id = crate::db::node_ids::require("a").await.unwrap();
+            let bucket = object::in_bucket("alt", &id.to_string());
             let gets = watch
-                .subscribe("$JS.API.DIRECT.GET.OBJ_alt-in-a")
+                .subscribe(format!("$JS.API.DIRECT.GET.OBJ_{bucket}"))
                 .await
                 .unwrap();
             watch.flush().await.unwrap();
@@ -1416,12 +1449,12 @@ mod tests {
                 live,
                 requests,
                 gets,
+                bucket,
             }
         }
 
         async fn put(&self, name: &str, data: &[u8]) {
-            let bucket = object::in_bucket("alt", "a");
-            put_in(&self.live.hub, bucket, name, &mut &data[..])
+            put_in(&self.live.hub, self.bucket.clone(), name, &mut &data[..])
                 .await
                 .unwrap();
         }
@@ -1582,9 +1615,13 @@ mod tests {
                 let now = chrono::Utc::now();
                 crate::db::insert_node(node, node, &[], now).await.unwrap();
                 crate::db::set_nats_key(node, node).await.unwrap();
-                // The buckets of this broker are by name.
-                crate::db::node_wire::test_legacy(node, None).await;
             }
+            // This Hub has records of its own, in which the node is another one.
+            let id = crate::db::node_ids::require("a").await.unwrap();
+            let own = object::in_bucket("alt", &id.to_string());
+            put_in(&state.nats, own, "dump-0001", &mut &data[..])
+                .await
+                .unwrap();
             let ask = async |node: &str, payload: Vec<u8>| {
                 let answer = state.asks.test_ask(ask::OBJECT, node, payload).await;
                 answer.map_err(|refusal| refusal.code)
@@ -1694,7 +1731,7 @@ mod tests {
         relay.put("dump-0001", b"SELECT 1;").await;
         relay.put("empty-0001", b"").await;
         relay.put("gone-0001", b"gone").await;
-        let store = bucket(&relay.live.hub, "alt-in-a".into()).await.unwrap();
+        let store = bucket(&relay.live.hub, relay.bucket.clone()).await.unwrap();
         store.delete("gone-0001").await.unwrap();
         let target = store.info("dump-0001").await.unwrap();
         store.add_link("link-0001", &target).await.unwrap();

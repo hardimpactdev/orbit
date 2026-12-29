@@ -232,11 +232,20 @@ async fn serving(app: &laravel::Application) -> AppState {
 
 /// A key of node `a`, with the certificate the Hub gives it now and the root that comes with it.
 async fn certified(state: &AppState) -> (NodeKey, String, String) {
+    certified_as(state, "a", "a").await
+}
+
+/// A key of the node `id`, with the certificate for it as `node`.
+pub(crate) async fn certified_as(
+    state: &AppState,
+    node: &str,
+    id: &str,
+) -> (NodeKey, String, String) {
     let key = NodeKey::generate().unwrap();
     let request = Request::Certify {
         public_key: key.public_pem(),
     };
-    let Reply::Certificate { certificate, root } = answer(Some(state), "a", "a", request).await
+    let Reply::Certificate { certificate, root } = answer(Some(state), node, id, request).await
     else {
         panic!("a node gets its certificate");
     };
@@ -244,11 +253,21 @@ async fn certified(state: &AppState) -> (NodeKey, String, String) {
 }
 
 async fn hub_ticket_for_a(state: &AppState, artifact: &str, direction: Direction) -> Verified {
+    hub_ticket_for(state, ("a", "a"), artifact, direction).await
+}
+
+/// The ticket that the node `id` gets as `node`.
+pub(crate) async fn hub_ticket_for(
+    state: &AppState,
+    (node, id): (&str, &str),
+    artifact: &str,
+    direction: Direction,
+) -> Verified {
     let request = Request::Ticket {
         artifact: artifact.into(),
         direction,
     };
-    let Reply::Ticket { ticket } = answer(Some(state), "a", "a", request).await else {
+    let Reply::Ticket { ticket } = answer(Some(state), node, id, request).await else {
         panic!("a node gets its ticket");
     };
     checked(&ticket).await
@@ -256,19 +275,29 @@ async fn hub_ticket_for_a(state: &AppState, artifact: &str, direction: Direction
 
 /// Node `a` downloads what the Hub keeps for it and uploads what the Hub expects from it, under names that end in `run`.
 async fn moves_both_ways(state: &AppState, identity: &Identity, run: &str) {
+    moves_both_ways_as(state, ("a", "a"), identity, run).await;
+}
+
+/// [`moves_both_ways`] for the node `id`, which is `node` for the lane.
+pub(crate) async fn moves_both_ways_as(
+    state: &AppState,
+    (node, id): (&str, &str),
+    identity: &Identity,
+    run: &str,
+) {
     use orbit_bulk::staging::Shelf;
 
-    let me = Principal::Node("a".into());
+    let me = Principal::Node(node.into());
     let dir = tempfile::tempdir().unwrap();
     let shelf = Shelf::new(dir.path().to_owned());
     let (dump, bundle) = (format!("dump-{run}"), format!("bundle-{run}"));
-    let (place, kind) = (Place::In("a"), Kind::DatabaseDump);
+    let (place, kind) = (Place::In(id), Kind::DatabaseDump);
     let kept = state
         .artifacts
         .put(place, &dump, kind, &mut &b"dump"[..], 9)
         .await
         .unwrap();
-    let download = hub_ticket_for_a(state, &dump, Direction::Download).await;
+    let download = hub_ticket_for(state, (node, id), &dump, Direction::Download).await;
     let sink = shelf.incoming(&dump, kept.clone()).unwrap();
     let pulled = lane::pull(&download, &me, &kept, identity, sink);
     let (sink, _) = tokio::time::timeout(Duration::from_secs(20), pulled)
@@ -279,16 +308,16 @@ async fn moves_both_ways(state: &AppState, identity: &Identity, run: &str) {
 
     state
         .artifacts
-        .expect("a", &bundle, Kind::TaskBundle, 9, false)
+        .expect(id, &bundle, Kind::TaskBundle, 9, false)
         .unwrap();
-    let upload = hub_ticket_for_a(state, &bundle, Direction::Upload).await;
+    let upload = hub_ticket_for(state, (node, id), &bundle, Direction::Upload).await;
     let open = || std::fs::File::open(sink.path());
     let pushed = lane::push(&upload, &me, &kept, identity, open);
     tokio::time::timeout(Duration::from_secs(20), pushed)
         .await
         .expect("the upload ends")
         .unwrap();
-    let taken = state.artifacts.take("a", &bundle, 9).await.unwrap();
+    let taken = state.artifacts.take(id, &bundle, 9).await.unwrap();
     assert_eq!(taken, (b"dump".to_vec(), kept));
 }
 
@@ -543,7 +572,7 @@ async fn a_grant_that_waits_for_its_turn_is_not_given_up(app: laravel::Applicati
 }
 
 /// The fleet's nodes come to the message bus one by one, while their agents still have their names on NATS. On the bus a node is
-/// its identity: its certificate and every ticket it gets there say so, for the artifacts that the Hub keeps under the node's name.
+/// its identity: its certificate and every ticket it gets there say so, for the artifacts that the Hub keeps for it.
 /// Its connection to NATS gets the same artifacts as the name, and neither gets anything as the other.
 #[laravel::test(app = crate::testing::testing)]
 async fn a_node_with_a_name_on_nats_moves_artifacts_as_its_identity_on_the_bus(
@@ -575,7 +604,7 @@ async fn a_node_with_a_name_on_nats_moves_artifacts_as_its_identity_on_the_bus(
             .await;
         serde_json::from_slice(&answer.unwrap()).unwrap()
     };
-    let over_nats = async |request: Request| answer(Some(&state), "a", "a", request).await;
+    let over_nats = async |request: Request| answer(Some(&state), "a", &id, request).await;
     let certify = |key: &NodeKey| Request::Certify {
         public_key: key.public_pem(),
     };
@@ -646,7 +675,7 @@ async fn a_node_with_a_name_on_nats_moves_artifacts_as_its_identity_on_the_bus(
             tickets.push(ticket);
         }
         if run == "restarted" {
-            state.artifacts.know_names(Default::default());
+            state.artifacts.forget_name("a");
             know_names(&state).await.unwrap();
         }
         let [download, upload] = &tickets[..] else {
@@ -666,6 +695,14 @@ async fn a_node_with_a_name_on_nats_moves_artifacts_as_its_identity_on_the_bus(
         let taken = take_verified(&state, Carrier::Bulk, "a", &bundle, expected, 9).await;
         assert_eq!(taken.unwrap(), b"dump");
     }
+
+    // The connection to NATS moves the same way as the name, and nobody gets a ticket for a name that is not the node's.
+    let (key, certificate, root) = certified_as(&state, "a", &id).await;
+    let named = key.certified(&certificate, &root).unwrap();
+    moves_both_ways_as(&state, ("a", &id), &named, "0001").await;
+    let request = ticket("dump-first", Direction::Download);
+    let stranger = answer(Some(&state), "b", &id, request).await;
+    assert!(matches!(stranger, Reply::Refused { .. }));
 
     // Between two nodes the ticket names each as its own certificate does.
     for (source, dest) in [("a", "b"), ("b", "a")] {

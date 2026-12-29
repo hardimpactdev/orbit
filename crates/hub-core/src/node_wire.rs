@@ -58,18 +58,18 @@ fn moving(node: &str) -> JobError {
 pub struct Wires {
     /// One admission or removal of a node's connections at a time.
     admissions: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
-    /// How many times each node is held: by its orders on their way over NATS or waiting for their receipt, and by what is stored
-    /// for it.
+    /// How many times each node is held: by its orders on their way over NATS or waiting for their receipt, and by who waits for an
+    /// object that it writes.
     holds: Mutex<HashMap<NodeId, usize>>,
 }
 
-/// A node that keeps its token: an order is on its way there over NATS, or somebody stores or takes what it is about. The node's
-/// agent does not move while one is held.
+/// A node that keeps its token: an order is on its way there over NATS, or it answers one with an object under its token. The node's
+/// agent does not get its identity while one is held.
 #[derive(Debug)]
 pub struct Held {
     wires: Arc<Wires>,
     node: NodeId,
-    /// Who the node is on NATS, and whose name its artifacts have.
+    /// Who the node is on NATS.
     pub token: String,
 }
 
@@ -143,16 +143,23 @@ pub async fn token(node: &str) -> Result<String, JobError> {
     of(node).await?.token().ok_or_else(|| moving(node))
 }
 
-/// The bucket from which `node` reads what the Hub sends it.
+/// The identity of `node`, under which the Hub keeps what is stored for it or taken from it, whoever the node is on the wire. So no move
+/// takes any of it away.
 ///
 /// # Errors
-/// As [`token`].
+/// `node.not_found`, or the records cannot be read.
+pub async fn identity(node: &str) -> Result<String, JobError> {
+    Ok(of(node).await?.id.to_string())
+}
+
+/// The bucket from which `node` reads what the Hub sends it. Only the Hub names it: a node asks for an object of its own by the
+/// object's name, over either transport ([`crate::objects`]).
+///
+/// # Errors
+/// As [`identity`].
 pub async fn in_bucket(state: &AppState, node: &str) -> Result<String, JobError> {
-    let token = token(node).await?;
-    Ok(orbit_proto::object::in_bucket(
-        &state.subject_prefix,
-        &token,
-    ))
+    let id = identity(node).await?;
+    Ok(orbit_proto::object::in_bucket(&state.subject_prefix, &id))
 }
 
 /// The bucket into which `node` writes what it sends the Hub.
@@ -187,7 +194,7 @@ pub(crate) fn own_state(node: &str, wire: &str, result: &mut ActionResult) {
     }
 }
 
-/// Holds `node` to who it is on NATS: for a new order until that ended, and for an artifact or object until it is stored or taken.
+/// Holds `node` to who it is on NATS: for a new order until that ended, and until the Hub took the object that the node answers with.
 /// While the agent moves this waits for that, for a while.
 ///
 /// # Errors
@@ -207,13 +214,6 @@ pub async fn hold(state: &AppState, node: &str) -> Result<Held, JobError> {
         }
         tokio::time::sleep(LOOK).await;
     }
-}
-
-/// Whether an order, or something that is stored for one, holds `node`.
-#[cfg(any(test, feature = "test-fixtures"))]
-pub async fn test_held(state: &AppState, node: &str) -> bool {
-    let id = db::node_ids::require(node).await;
-    state.wires.is_held(id.expect("a recorded node"))
 }
 
 /// Subscribes to the agents that ask for their identity.
@@ -314,8 +314,8 @@ async fn offer(
 }
 
 /// Whether anything that went to the node's name may not be over: an order that somebody sends or waits for, one the agent
-/// has not acknowledged, an object in its buckets or an artifact that is being stored, a chat it observed that the extensions have
-/// not taken, or an Operation that sent an order and may send it again.
+/// has not acknowledged, an object of the node's that the Hub has yet to take, a chat it observed that the extensions have not taken,
+/// or an Operation that sent an order and may send it again. What is stored for the node does not count: it is under the identity.
 async fn has_work(state: &AppState, node: NodeId, token: &str) -> anyhow::Result<bool> {
     if state.wires.is_held(node) {
         return Ok(true);
@@ -328,12 +328,34 @@ async fn has_work(state: &AppState, node: NodeId, token: &str) -> anyhow::Result
     if unfinished.map_err(anyhow::Error::msg)? != (0, 0) {
         return Ok(true);
     }
-    // What is stored for an order that is still to come, also since before the Hub started, or waits to be taken.
+    // What the node wrote for the Hub, also before the Hub started.
     let objects = state.bus.holds_objects(token).await;
     if objects.map_err(anyhow::Error::msg)? {
         return Ok(true);
     }
     Ok(!crate::conn_relay::drained(state, token).await?)
+}
+
+/// Moves what a Hub from before the identities stored for the nodes under their names to the identities, where this one keeps it. Called
+/// before the Hub answers any node and goes on with its Operations. What fails here is tried again when the node's agent moves, and
+/// that does not end without it.
+pub async fn adopt(state: &AppState) -> crate::db::Result<()> {
+    for wire in records::all().await?.into_values() {
+        let Some(legacy) = &wire.legacy else { continue };
+        let _admission = state.wires.admission(wire.id).await;
+        if let Err(error) = adopt_node(state, &wire, legacy).await {
+            tracing::error!(node = %wire.name, error = %format!("{error:#}"), "what is stored for a node stays under its name");
+        }
+    }
+    Ok(())
+}
+
+async fn adopt_node(state: &AppState, wire: &Wire, legacy: &str) -> anyhow::Result<()> {
+    let id = wire.id.to_string();
+    let artifacts = state.artifacts.adopt_node(legacy, &id);
+    artifacts.context("move the artifacts of the node's former name")?;
+    let objects = crate::objects::adopt_in_bucket(state, legacy, &id).await;
+    objects.map_err(anyhow::Error::msg)
 }
 
 /// Takes away what the node's name `legacy` had on NATS, and makes its identity its token once nothing is left. The caller
@@ -344,6 +366,8 @@ async fn has_work(state: &AppState, node: NodeId, token: &str) -> anyhow::Result
 pub(crate) async fn cut_over(state: &AppState, wire: &Wire, legacy: &str) -> anyhow::Result<()> {
     let read = |error: laravel::Error| anyhow::anyhow!("{error}");
     records::begin_cutover(wire.id).await.map_err(read)?;
+    // The name opens nothing from here on. The lane finds the identity without anybody telling it.
+    state.artifacts.forget_name(legacy);
     let clean = async {
         nats_auth::end_sessions(state, legacy)
             .await
@@ -352,14 +376,12 @@ pub(crate) async fn cut_over(state: &AppState, wire: &Wire, legacy: &str) -> any
         while !crate::conn_relay::drained(state, legacy).await? {
             tokio::time::sleep(LOOK).await;
         }
+        adopt_node(state, wire, legacy).await?;
         state
             .bus
             .forget_node(&state.nats, legacy)
             .await
             .map_err(anyhow::Error::msg)?;
-        // An order that is still to come finds them under the identity.
-        let artifacts = state.artifacts.rename_node(legacy, &wire.id.to_string());
-        artifacts.context("move the artifacts of the node's former name")?;
         crate::egress::retire(state, legacy, wire.id)
             .await
             .context("retire the internet policy of the node's former name")
@@ -373,7 +395,6 @@ pub(crate) async fn cut_over(state: &AppState, wire: &Wire, legacy: &str) -> any
             .map_err(read)?,
         "the records of the node changed meanwhile"
     );
-    crate::bulk::know_names(state).await.map_err(read)?;
     tracing::info!(node = %wire.name, id = %wire.id, "the node's agent moved to the node's identity");
     // The node hears of its policy under its identity from now on.
     state.egress_changed.notify_one();

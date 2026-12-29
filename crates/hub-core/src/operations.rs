@@ -1507,6 +1507,22 @@ pub async fn send_action(state: &AppState, node: &str, kind: &str, params: Value
     send_order(state, node, kind, params, order_id(kind, None)).await
 }
 
+/// [`send_action`], and over which transport the node got the order.
+pub(crate) async fn send_action_over(
+    state: &AppState,
+    node: &str,
+    kind: &str,
+    params: Value,
+) -> Result<(Value, Transport), JobError> {
+    let id = order_id(kind, None);
+    let output = send_order(state, node, kind, params, id.clone()).await?;
+    let sent = db::order_transports::pinned(&id, node)
+        .await
+        .map_err(db_err)?;
+    let sent = sent.ok_or_else(|| format!("the transport of order {id} is not saved"))?;
+    Ok((output, sent))
+}
+
 /// [`send_action`] for what belongs to NATS whatever reaches the node: the streams an agent publishes there.
 pub(crate) async fn send_action_over_nats(
     state: &AppState,
