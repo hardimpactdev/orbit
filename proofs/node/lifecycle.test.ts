@@ -360,6 +360,9 @@ ip -br link show type wireguard`,
         const adopted = traces().split("\n");
         facts.push({ adopted });
         expect(adopted).toContain("orbit-agent.service");
+        // It runs before the network at the next boot, and goes with the Agent below.
+        expect(adopted).toContain("orbit-agent-firewall.service");
+        expect(script(w, "gateway", "systemctl is-enabled orbit-agent-firewall.service")).toBe("enabled");
         expect(adopted).toContain("table inet orbit_firewall");
         expect(adopted).not.toContain("/etc/ssh/sshd_config.d/01-orbit.conf");
 
@@ -413,7 +416,7 @@ ip -br link show type wireguard`,
             w,
             "node-b",
             `
-for path in /etc/systemd/system/orbit-agent.service /etc/orbit/agent.env /etc/orbit/nats.nkey /var/lib/orbit/agent; do
+for path in /etc/systemd/system/orbit-agent.service /etc/systemd/system/orbit-agent-firewall.service /etc/orbit/agent.env /etc/orbit/nats.nkey /var/lib/orbit/agent; do
   test ! -e "$path" || echo "$path"
 done
 systemctl is-active orbit-agent orbit-caddy orbit-proxy | sort -u || true`,
