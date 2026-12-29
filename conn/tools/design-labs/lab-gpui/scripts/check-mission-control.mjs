@@ -452,10 +452,19 @@ function audit(view, tones) {
         fail("two menus", `beside "${nameOf(second)}"`, first);
     }
 
+  // The board's lanes stand as the containers of the bar do: 4px from the statistics, the edges and each other.
+  const board = root.querySelector(".board-lanes");
+  if (board && visible(board)) {
+    const edge = board.getBoundingClientRect();
+    const lanes = [...board.querySelectorAll("section")].map((lane) => lane.getBoundingClientRect());
+    const gaps = [lanes[0].left - edge.left + board.scrollLeft, lanes[0].top - edge.top, edge.bottom - lanes[0].bottom, ...lanes.slice(1).map((lane, i) => lane.left - lanes[i].right)];
+    if (gaps.some((gap) => round(gap) !== 4)) fail("board", `gaps around the lanes: ${gaps.map(round).join(", ")}px, not 4px`, board);
+  }
+
   // Radii: pills and circles, 8px, 12px; 10px for a bar's containers, what is as high as they are, rows,
-  // links and a detail page's buttons.
+  // links, a detail page's buttons and the board's lanes, which run parallel to the panel's corners.
   const tens =
-    ".panel-bar-group, .panel-bar-field, .mc-bar-sections, .panel-bar-button, .mc-connection > .lab-button, .mc-detail .lab-button, .mc-detail .lab-icon-button, .mc-row, .mc-nav-group button, .mc-trail > a, .mc-property-link";
+    ".panel-bar-group, .panel-bar-field, .mc-bar-sections, .panel-bar-button, .mc-connection > .lab-button, .mc-detail .lab-button, .mc-detail .lab-icon-button, .mc-row, .mc-nav-group button, .mc-trail > a, .mc-property-link, .board-lanes > section";
   for (const element of root.querySelectorAll("*")) {
     if (element instanceof SVGElement) continue;
     const style = getComputedStyle(element);

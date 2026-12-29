@@ -2269,7 +2269,7 @@ dt {
   color: var(--muted);
 }
 .task-board {
-  --board-pad: 8px;
+  --board-pad: var(--control-inset);
   --lane-pad: 6px;
   /* The left edge of the first lane's cards. */
   --board-start: calc(var(--board-pad) + var(--lane-pad));
@@ -2292,7 +2292,7 @@ dt {
   overflow-y: auto;
 }
 /* Lanes fill the height under the statistics and scroll sideways; each lane's cards scroll on their
-   own. The 8px padding is the same below the lanes as beside the right-most one. Below 256px
+   own. They stand as far from the edges and from each other as the bar's containers. Below 256px
    (a very short panel) the whole board scrolls instead, so nothing is cut off. */
 .board-lanes {
   position: relative;
@@ -2302,7 +2302,7 @@ dt {
   overflow-x: auto;
   overflow-y: hidden;
   padding: var(--board-pad);
-  gap: 8px;
+  gap: var(--board-pad);
 }
 /* Nothing on the board draws a scrollbar or reserves a gutter, whatever the system setting. */
 .board-scroll,
@@ -2321,7 +2321,7 @@ dt {
   flex-direction: column;
   min-height: 0;
   background: var(--board-lane);
-  border-radius: 12px;
+  border-radius: var(--control-corner);
   padding: var(--lane-pad) var(--lane-pad) 0;
 }
 /* The lane's cards scroll under its fixed header and fade out where there is more to show. The
