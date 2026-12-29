@@ -1,0 +1,42 @@
+---
+title: "Node agent"
+description: "The trust boundary of the agent on each Linux node, its observer and executor, and how it updates itself."
+---
+
+Every managed Linux node runs `orbit-agent` as a systemd service (`orbit-agent.service` by default) from its versioned agent folder (`/opt/orbit-agent/current/bin/orbit-agent`). The runtime folders that roles build (`/opt/orbit-runtime`) hold PHP and Composer and never the agent.
+
+## Trust boundary and security
+
+`orbit-agent` runs as `root` so it can manage systemd units, Incus containers, Docker containers, WireGuard interfaces, private DNS, and kernel nftables rules directly.
+
+Protection rests on NATS authentication and per-node sealed orders rather than splitting the agent into restricted local users:
+
+- **NATS auth callout.** `nats-server` admits no anonymous clients. The Hub connects with its own key and handles every other connection through its auth callout: each registered node authenticates with the nkey issued during [`node:add`](/api/node/add) or [`node:credentials`](/api/node/credentials) and receives a 1-hour user JWT scoped strictly to its own order consumer and receipt subject, named by the [node's identity](/concepts/nodes-and-roles#nats-access-and-sealed-orders), plus raw puts of its own key in the presence and node state buckets (no JetStream API on those buckets, no rollup, no per-message TTL). No node can publish an order, read another node's orders, or speak for another node.
+- **Object buckets.** Files for a node that is not ready for the bulk lane move through JetStream object store buckets the Hub makes, two per node. A node may only publish into its out-bucket `<prefix>-out-<node>` (chunks on `$O.<bucket>.C.<name>`, metadata on `$O.<bucket>.M.<name>`) and gets no JetStream read API on any bucket, since NATS sends a read's answer to whatever reply subject the request names. The Hub checks such an object's metadata (its own bucket and name, no link) before it copies it into the receiving node's in-bucket `<prefix>-in-<node>`, which only the Hub names, by the node's identity. (What a Hub from before the identities stored is in the in-bucket of the node's former name until the node gives that up.) A node reads its in-bucket only through the Hub's object relay on `<prefix>.agent.<node>.object`. For each request, the Hub checks that the object is in that node's in-bucket and is no link, then has `nats-server` send up to 16 chunks (about 4 MiB) straight to the node's inbox `_INBOX.<node>.>`: to the subject the request names in `inbox`, or else to its reply subject. The Hub's own answers (the object is missing, has ended or could not be read) always go to the reply subject. The relay accepts no subject outside that node's inbox for either.
+- **Bulk lane.** Between nodes that announce `bulk.lane` and pinned the Hub's key, files move over TCP with mutual TLS (`crates/bulk`): from node to node directly, or to and from the artifact store the Hub keeps beside its database. The Hub certifies the nodes and signs a ticket for each file. A node asks for both on the object relay's subject: `{"certify":...}` and `{"ticket":...}` are answered with JSON, and an object read as before. A signed ticket travels only inside sealed orders and that answer, and the Hub records none. Transfers with a node that is not ready use the object buckets, and a node that pinned another Hub's key gets neither. See [Bulk lane](/concepts/nodes-and-roles#bulk-lane).
+- **Sealed orders.** On first start, `orbit-agent` generates a root-only X25519 key pair (`/var/lib/orbit/agent/seal.key`) and reports its public half in its first presence put. The Hub seals every order's parameters to that node's seal key, bound to the node, kind, order ID, and expiry, so secrets never travel in plaintext on NATS.
+
+## Observer and executor
+
+One binary contains two modules:
+
+- **Observer (`observer/`).** Watches role files, installed packages, firewall, `vm_templates`, instance power, and host facts, puts keyed state digests (including the node's public seal key and agent version) into the `<prefix>_node_state` JetStream KV bucket on connect and on change, and supports read-only Tool Manager scans. Online/offline liveness is tracked from NATS connect and disconnect advisories with a 10-second disconnect grace window; state from unregistered node names is ignored until the node is added with [`node:add`](/api/node/add).
+- **Executor (`executor/`).** Pulls whole-action orders from JetStream, keeps a root-only results journal, and executes actions through focused Rust crates:
+  - `orbit-incus` — slim typed Rust client over `/var/lib/incus/unix.socket` for Incus resources, streaming files, and command output without shelling out to the `incus` CLI. A container Process stages its unit over the file API, then validates and publishes it in one exec. A Schedule stages its script and units over the file API and applies them together in the guest. Each container reports its ended Schedule runs to the agent's `reports.sock` as they end; the agent queues them on the node, together with the final records of a release that stops, and keeps them until the Hub acknowledges them. The agent never execs into a container on a timer.
+  - `orbit-host` — manages files, `.env` editing, systemd units, HTTP probes, apt packages, PostgreSQL helpers, and locks on the host or inside an Incus container.
+  - `orbit-git` — slim typed Git client for repository mirrors, fetches, bundles, and checkouts with in-memory credentials.
+  - `orbit-docker` — typed Docker Engine client built on `bollard` over `/var/run/docker.sock` for managed database servers (PostgreSQL, MySQL, Valkey), `docker` Processes, and `orbit-reverb`.
+  - `orbit-firewall` — manages the node's nftables table directly over kernel netlink (plus a two-rule bridge coexistence shim when an external active `ufw` is present).
+  - `orbit-proxy` — standalone Rust HTTP/CONNECT egress proxy (`orbit-proxy.service`) on `<bridge-gw>:3128` enforcing socket-boundary IP and private-TLD checks for Instance containers. It is the internet door of the host's [Orbit Proxy](/concepts/orbit-proxy); the model forwarder on `:8319` will join it as the Orbit-services door in one `orbit-agent proxy` service (planned).
+  - `orbit-power` — freezes and wakes development Instance containers using swap-backed memory snapshots.
+  - `orbit-redact` — provides the shared key sanitizer (deciding which keys are secret while preserving allowlisted public keys and numeric metrics) and secret-pattern text redaction for logs, Activity properties, and error outputs (shared with the Hub).
+
+## Self-updating core Tool
+
+`orbit-agent` is managed as a core [Tool](/concepts/tools) (manager `agent`) and cannot be removed. When updated to a pinned release:
+
+1. Downloads the release tarball and verifies its SHA-256 digest before unpacking.
+2. Builds the next versioned agent folder (`/opt/orbit-agent/<version>`) beside the running version.
+3. Journals the result and sends its receipt, then runs the swap from a transient systemd unit (`orbit-agent-install.service`).
+4. Flips `/opt/orbit-agent/current`, cycles the agent service, and requires a heartbeat within 30 seconds plus 5 seconds of staying active.
+5. Automatically flips `current` back to the previous version if any health check fails.

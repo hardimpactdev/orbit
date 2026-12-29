@@ -7,7 +7,8 @@ This site covers Orbit. For Conn or a cross-product change, start at the [reposi
 - `index.mdx`: Introduction and navigation hub
 - `mission.mdx`: Why Orbit exists, goals, and design principles
 - `concepts.mdx`: Core ideas: fleet, Hub, nodes, roles, instances, and Operations
-- `architecture.mdx`: Hub, node agent, NATS, SSH node bootstrap, and roles
+- `architecture.mdx`: The system map: the components, the main flow, and where each subsystem is described. Change it only when a subsystem comes, goes, or connects differently
+- `architecture/`: One page per subsystem: `hub`, `node-agent`, `messages` (NATS and the message bus), `nodes` (bootstrap and roles), `node-firewall`, and `firewall-access`. Put a feature's details there, or on the subsystem's page under `concepts/`
 - `tech-stack.mdx`: Rust workspace crates, runtime tools, and checks
 - `decisions.mdx`: Architecture decision record (ADR) lifecycle
 - `api/` and `openapi.json`: Versioned HTTP API reference
