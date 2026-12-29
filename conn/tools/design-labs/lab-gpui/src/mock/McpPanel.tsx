@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
@@ -396,10 +397,11 @@ function ArgumentValue({
   field: McpField;
   value: string;
   onChange: (value: string) => void;
+  id: string;
   "aria-invalid": boolean;
   "aria-describedby": string | undefined;
 }) {
-  const props = { "aria-label": field.name, "aria-description": field.description ?? undefined, ...described };
+  const props = { "aria-description": field.description ?? undefined, ...described };
   switch (field.type) {
     case "boolean":
       return (
@@ -407,53 +409,39 @@ function ArgumentValue({
       );
     case "enum":
       return (
-        <span className="mcp-choice">
-          <Menu
-            label={field.name}
-            align="start"
-            entries={field.options.map((option) => ({
-              label: option,
-              checked: option === value,
-              run: () => onChange(option),
-            }))}
-          >
-            {(opener) => (
-              <button type="button" {...props} data-empty={!value || undefined} {...opener}>
-                <span>{value || "Choose…"}</span>
-                <Icon name="chevron-down" />
-              </button>
-            )}
-          </Menu>
-        </span>
+        <Menu
+          label={field.name}
+          align="start"
+          entries={field.options.map((option) => ({
+            label: option,
+            checked: option === value,
+            run: () => onChange(option),
+          }))}
+        >
+          {(opener) => (
+            <button type="button" className="text-line mcp-choice" {...props} data-empty={!value || undefined} {...opener}>
+              <span>{value || "Choose…"}</span>
+              <Icon name="chevron-down" />
+            </button>
+          )}
+        </Menu>
       );
     case "json":
-      return (
-        <textarea
-          {...props}
-          className="panel-bar-scroller"
-          value={value}
-          onChange={(event) => onChange(event.target.value)}
-          placeholder="{}"
-          spellCheck={false}
-        />
-      );
+      return <TextBox {...props} value={value} onChange={(event) => onChange(event.target.value)} placeholder="{}" />;
     default:
       return (
-        <input
+        <TextLine
           {...props}
-          type="text"
           value={value}
           onChange={(event) => onChange(event.target.value)}
           inputMode={field.type === "string" ? undefined : "decimal"}
-          autoComplete="off"
-          spellCheck={false}
         />
       );
   }
 }
 
-/** One argument in a container, as a header of a request is: its name and type, then its value. What is wrong
- *  with it stands under it. */
+/** One argument: its label, with its type, over its input. A checkbox stands before its label instead. What is
+ *  wrong with it stands under it. */
 function Argument({
   field,
   value,
@@ -466,35 +454,70 @@ function Argument({
   onChange: (value: string) => void;
 }) {
   const id = useId();
-  // A label would open the menu of a choice again as it closes
-  const Box = field.type === "enum" ? "div" : "label";
+  const input = (
+    <ArgumentValue
+      id={id}
+      field={field}
+      value={value}
+      onChange={onChange}
+      aria-invalid={!!error}
+      aria-describedby={error ? id + "-error" : undefined}
+    />
+  );
+  const box = field.type === "boolean";
   return (
     <div className="mcp-argument" data-invalid={!!error || undefined}>
-      <Box className="panel-bar-group name-value-row mcp-argument-box" data-tall={field.type === "json" || undefined}>
-        <span
-          className="mcp-argument-name"
-          data-tip={[field.type, field.required && "required", field.description].filter(Boolean).join(" · ")}
-        >
+      <label
+        className="mcp-argument-label"
+        htmlFor={id}
+        data-tip={[field.type, field.required && "required", field.description].filter(Boolean).join(" · ")}
+        // It would press the button of a choice, which opens its menu
+        onClick={(event) => {
+          if (field.type !== "enum") return;
+          event.preventDefault();
+          event.currentTarget.control?.focus();
+        }}
+      >
+        {box && input}
+        <span className="mcp-argument-name">
           <span>
             <code>{field.name}</code>
             {field.required && <span className="mcp-required">*</span>}
           </span>
           <small>{field.type}</small>
         </span>
-        <PanelBarDivider />
-        <ArgumentValue
-          field={field}
-          value={value}
-          onChange={onChange}
-          aria-invalid={!!error}
-          aria-describedby={error ? id : undefined}
-        />
-      </Box>
+      </label>
+      {!box && input}
       {error && (
-        <p id={id} role="alert">
+        <p id={id + "-error"} role="alert">
           {error}
         </p>
       )}
+    </div>
+  );
+}
+
+/** They scroll in the form's place, and fade out at its bottom while there are more (as a lane's cards do). */
+function Arguments({ children }: { children: ReactNode }) {
+  const list = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const area = list.current?.parentElement;
+    if (!area || !list.current) return;
+    const sync = () => area.toggleAttribute("data-fade-bottom", area.scrollHeight - area.clientHeight - area.scrollTop > 0.5);
+    sync();
+    area.addEventListener("scroll", sync, { passive: true });
+    const observer = new ResizeObserver(sync);
+    observer.observe(area);
+    observer.observe(list.current);
+    return () => {
+      observer.disconnect();
+      area.removeEventListener("scroll", sync);
+      area.removeAttribute("data-fade-bottom");
+    };
+  }, []);
+  return (
+    <div className="mcp-arguments" ref={list}>
+      {children}
     </div>
   );
 }
@@ -628,6 +651,10 @@ function Item({
   const [held, setHeld] = useState<Record<string, string>>({});
   const timer = useRef(0);
   useEffect(() => () => clearTimeout(timer.current), []);
+  // The argument can be scrolled out of sight
+  useEffect(() => {
+    if (error?.field) document.getElementById(form)?.querySelector("[data-invalid]")?.scrollIntoView({ block: "nearest" });
+  }, [error, form]);
   const key = kind + ":" + item.name;
   const values = server.values[key] ?? {};
   const running = calling || call === "running";
@@ -758,15 +785,17 @@ function Item({
                   )}
                 </>
               ) : fields.length > 0 ? (
-                fields.map((field) => (
-                  <Argument
-                    key={field.name}
-                    field={field}
-                    value={values[field.name] ?? field.defaultText}
-                    error={error?.field === field.name ? error.text : undefined}
-                    onChange={(value) => setValues({ ...values, [field.name]: value })}
-                  />
-                ))
+                <Arguments>
+                  {fields.map((field) => (
+                    <Argument
+                      key={field.name}
+                      field={field}
+                      value={values[field.name] ?? field.defaultText}
+                      error={error?.field === field.name ? error.text : undefined}
+                      onChange={(value) => setValues({ ...values, [field.name]: value })}
+                    />
+                  ))}
+                </Arguments>
               ) : (
                 <p className="name-value-empty">This {nouns[kind]} takes no arguments.</p>
               )}

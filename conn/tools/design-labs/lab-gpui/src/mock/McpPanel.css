@@ -330,21 +330,44 @@
 .mcp-call-body > :is(p, details, .mcp-notice):not(.name-value-empty) {
   margin: 4px 8px;
 }
-/* The name has a fixed share, so the dividers line up. A type without room wraps out of sight before the name is
-   shortened; the tooltip has it too. */
+/* A form: more space between two arguments than between a label and its input. What gets the focus, or is
+   wrong, scrolls clear of the fade, with its label. */
+.mcp-call-body:has(> .mcp-arguments) {
+  padding-top: 14px;
+  scroll-padding-block: 36px 24px;
+}
+.mcp-call-body[data-fade-bottom] {
+  mask-image: linear-gradient(to top, transparent, #000 24px);
+}
+.mcp-arguments {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.mcp-argument {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+/* From the labels of the tabs to as far from the other edge. */
+.mcp-argument-label {
+  display: flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 8px;
+  max-width: calc(100% - 2 * (var(--part-pad) - var(--control-inset)));
+  margin-inline: calc(var(--part-pad) - var(--control-inset));
+}
+/* A type without room wraps out of sight before the name is shortened; the tooltip has it too. */
 .mcp-argument-name {
   display: flex;
-  box-sizing: border-box;
-  flex: 0 0 40%;
   flex-wrap: wrap;
-  align-content: flex-start;
   align-items: baseline;
-  gap: 8px 6px;
+  gap: 4px 6px;
   min-width: 0;
-  height: calc(var(--bar-control) - 2px);
-  padding-top: 3.5px;
+  height: 16px;
   overflow: hidden;
-  line-height: 20px;
+  line-height: 16px;
   white-space: nowrap;
 }
 .mcp-argument-name > span {
@@ -353,100 +376,46 @@
 }
 .mcp-argument-name code {
   overflow: hidden;
-  font: 12px/20px "SF Mono", ui-monospace, Menlo, monospace;
+  font: 12px/16px "SF Mono", ui-monospace, Menlo, monospace;
   text-overflow: ellipsis;
 }
 .mcp-argument-name > small {
-  flex: none;
   color: var(--muted);
   font-size: 12px;
   /* Lower than the name's line, so that the name's place does not depend on it. */
-  line-height: 14px;
+  line-height: 12px;
 }
 .mcp-required {
   flex: none;
   margin-left: 2px;
   color: var(--native-errorForeground);
 }
-.mcp-argument-box:has(> textarea:focus) {
-  outline: 1px solid var(--native-focus);
-}
-/* Name, type and what is typed stand on one baseline; what is no text, in the middle of the container. */
-.mcp-argument-box.mcp-argument-box {
-  align-items: baseline;
-}
-.mcp-argument-box > :is(.panel-bar-divider, .lab-checkbox, .mcp-choice) {
-  align-self: center;
-}
-/* Three rows and more: the name and the divider stay at the first. */
-.mcp-argument-box.mcp-argument-box[data-tall] {
-  align-items: flex-start;
-  height: auto;
-}
-.mcp-argument-box[data-tall] > .panel-bar-divider {
-  align-self: flex-start;
-  margin-top: 6px;
-}
-.mcp-argument-box > textarea[class] {
-  box-sizing: border-box;
-  field-sizing: content;
-  flex: 1;
-  width: 0;
-  min-height: calc(3 * 18px + 8px);
-  max-height: calc(12 * 18px + 8px);
-  padding: 4.5px 8px 3.5px 0;
-  border: 0;
-  outline: 0;
-  resize: none;
-  background: none;
-  color: var(--ink);
-  font: 12px/18px "SF Mono", ui-monospace, Menlo, monospace;
-}
-.mcp-argument-box > textarea::placeholder {
-  color: var(--muted);
-  opacity: 0.7;
-}
-.mcp-argument-box > textarea::-webkit-scrollbar-track {
-  margin-block: 6px;
-}
-/* A choice's hover shape ends 2px after the divider and before the edge, as a bar's. */
-.mcp-choice {
+/* A choice is a line of text with a chevron at its end. */
+.mcp-choice.text-line[type] {
   display: flex;
-  flex: 1;
-  min-width: 0;
-}
-.mcp-choice > button {
-  display: flex;
-  flex: 1;
   align-items: center;
   gap: 6px;
-  min-width: 0;
-  height: var(--control-inner);
-  margin-left: -6px;
-  padding: 1px 6px 0;
-  border-radius: var(--control-inner-corner);
-  font: 12px/20px "SF Mono", ui-monospace, Menlo, monospace;
   text-align: left;
 }
-.mcp-choice > button:is(:hover, [aria-expanded="true"]) {
-  background: color-mix(in oklab, var(--raised) 88%, var(--ink));
+.mcp-choice.text-line[type]:is(:hover, [aria-expanded="true"]) {
+  background: color-mix(in oklab, var(--raised) 94%, var(--ink));
 }
-.mcp-choice > button > span:not(.icon) {
+.mcp-choice > span:not(.icon) {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.mcp-choice > button[data-empty] > span:not(.icon) {
+.mcp-choice[data-empty] > span:not(.icon) {
   color: var(--muted);
 }
-/* What is wrong stands with its argument. */
-.mcp-argument[data-invalid] > .mcp-argument-box {
+/* What is wrong stands right under its input. */
+.mcp-argument[data-invalid] > :is(.text-line[type], .text-box) {
   border-color: color-mix(in srgb, var(--native-errorForeground) 60%, transparent);
 }
 .mcp-lab .mcp-argument > p {
-  margin: 2px 10px 6px;
+  margin: -2px calc(var(--part-pad) - var(--control-inset)) 0;
   color: var(--native-errorForeground);
   font-size: 12px;
   line-height: 18px;
