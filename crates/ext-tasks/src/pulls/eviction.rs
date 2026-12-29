@@ -130,6 +130,12 @@ fn removal(event: &QueueEvent) -> Option<(Option<&'static str>, Option<&str>)> {
     }
 }
 
+/// Whether GitHub shows one removal and no older one can have left the bounded window.
+fn sole_removal(events: &[QueueEvent]) -> bool {
+    let removals = events.iter().filter(|event| removal(event).is_some());
+    removals.count() == 1 && events.len() < QUEUE_EVENTS
+}
+
 impl Member {
     /// The queue events after this membership began. An event past the bounded window is older than everything in it.
     fn since<'a>(&self, events: &'a [QueueEvent]) -> &'a [QueueEvent] {
@@ -201,12 +207,17 @@ impl History {
                 removal.head.get_or_insert_with(|| named.to_owned());
             }
         }
-        // A delivery tells of the first removal of its head that none told of.
+        // A delivery tells of the first removal of its head that none told of and that has no other reason. When GitHub gives
+        // that one no reason, only a sole removal is sure to be the one a delivery with a reason means.
+        let sole = sole_removal(events);
         for dequeue in self.dequeues.iter_mut().filter(|dequeue| !dequeue.placed) {
-            let told = shown.iter().find(|(id, _)| {
-                self.removals.get(*id).is_some_and(|removal| {
-                    !removal.delivered && removal.head.as_ref() == Some(&dequeue.head)
-                })
+            let explains = known(dequeue.reason.as_deref()).is_some();
+            let told = shown.iter().find(|(id, (reason, _))| {
+                dequeue.fits(*reason)
+                    && (sole || !explains || reason.is_some())
+                    && self.removals.get(*id).is_some_and(|removal| {
+                        !removal.delivered && removal.head.as_ref() == Some(&dequeue.head)
+                    })
             });
             if let Some(removal) = told.and_then(|(id, _)| self.removals.get_mut(*id)) {
                 removal.delivered = true;
@@ -250,7 +261,8 @@ impl History {
         let at = match (own, telling.as_slice()) {
             // The live head's entry is the newest one: each other delivery needs an older removal.
             (Some(own), all) if first_seen_here && all.len() <= unplaced => own,
-            (None, &[other]) if unplaced == 1 => other,
+            // Another head's delivery may also mean a removal at a commit Orbit does not know.
+            (None, &[other]) if unplaced == 1 && !self.meets_unknown(events, other) => other,
             _ => return,
         };
         if !self.dequeues[at].fits(reason) {
@@ -262,6 +274,22 @@ impl History {
             removal.head = Some(head);
             removal.delivered = true;
         }
+    }
+
+    /// Whether the delivery at `at` can mean a removal for which GitHub names a commit Orbit does not know.
+    fn meets_unknown(&self, events: &[QueueEvent], at: usize) -> bool {
+        events.iter().any(|event| {
+            removal(event).is_some_and(|(reason, named)| {
+                named.is_some_and(|named| !self.knows(named))
+                    && self.dequeues[at].fits(reason)
+                    // A known membership may have placed it all the same.
+                    && self
+                        .removals
+                        .get(&event.id)
+                        .and_then(|removal| removal.head.as_deref())
+                        .is_none_or(|head| !self.knows(head))
+            })
+        })
     }
 
     /// How the live head last left the queue, once [`Self::place`] ran.
@@ -321,21 +349,11 @@ impl History {
         }
     }
 
-    /// The reason a delivery gave for the live head, when that head has only one removal it can mean.
+    /// The reason a delivery gave for the live head, when GitHub shows only the one removal it can mean. A commit Orbit does
+    /// not know may be this head's merge group, so no other removal is ever left out.
     fn told_reason(&self, events: &[QueueEvent]) -> Option<&'static str> {
-        let possible = events
-            .iter()
-            .filter_map(|event| self.removals.get(&event.id))
-            .filter(|removal| match &removal.head {
-                Some(head) => *head == self.head,
-                None => removal.first_head == self.head,
-            })
-            .count();
         let dequeue = self.dequeues.iter().find(|d| d.head == self.head)?;
-        // An older removal may have left a full window.
-        (possible == 1 && events.len() < QUEUE_EVENTS)
-            .then(|| known(dequeue.reason.as_deref()))
-            .flatten()
+        known(dequeue.reason.as_deref()).filter(|_| sole_removal(events))
     }
 
     /// Whether GitHub shows a conflict removal of the live head.
@@ -1012,6 +1030,24 @@ mod tests {
                 Exit::None,
             ),
             (
+                "another head's, or a group's before it",
+                None,
+                vec![told(Y, conflict)],
+                two(&removed("r1", conflict, Some(&commit('f'))), None, None),
+                Exit::Unknown,
+            ),
+            (
+                "another head's, past one with another reason",
+                None,
+                vec![told(Y, conflict)],
+                two(
+                    &removed("r1", Some("QUEUE_CLEARED"), Some(&commit('f'))),
+                    conflict,
+                    None,
+                ),
+                Exit::None,
+            ),
+            (
                 "either head's",
                 None,
                 vec![told(X, conflict), told(Y, conflict)],
@@ -1124,6 +1160,48 @@ mod tests {
         history.dequeues = vec![told(Y, conflict)];
         history.dequeues[0].placed = false;
         assert_eq!(exit(history, &events), Exit::Unknown);
+    }
+
+    #[test]
+    fn a_delivery_is_never_spent_on_a_removal_it_does_not_fit() {
+        let x = commit(X);
+        let conflict = Some(CONFLICT);
+        let events = [
+            added("a1"),
+            removed("r1", Some("QUEUE_CLEARED"), Some(&x)),
+            added("a2"),
+            removed("r2", conflict, None),
+        ];
+        let mut history = of(None, &[told(X, conflict)]);
+        history.place(&events[..2]);
+        assert!(!history.dequeues[0].placed && !history.removals["r1"].delivered);
+        history.place(&events);
+        assert!(history.dequeues[0].placed && history.removals["r2"].delivered);
+        assert_eq!(history.exit(&events), Exit::Left(CONFLICT));
+    }
+
+    /// The first removal names a commit Orbit does not know, which may be this head's merge group.
+    #[test]
+    fn an_older_delivery_never_gives_a_later_removal_its_reason() {
+        let (x, group) = (commit(X), commit('f'));
+        let events = |reason| {
+            [
+                added("a1"),
+                removed("r1", Some(CONFLICT), Some(&group)),
+                added("a2"),
+                removed("r2", reason, Some(&x)),
+            ]
+        };
+        let mut history = of(None, &[told(X, Some(CONFLICT))]);
+        history.place(&events(None)[..2]);
+        assert_eq!(history.exit(&events(None)[..2]), Exit::Unknown);
+        history.place(&events(None));
+        assert!(!history.dequeues[0].placed && !history.removals["r2"].delivered);
+        assert_eq!(history.exit(&events(None)), Exit::Unknown);
+        for reason in [CONFLICT, state::MANUAL, "CI_FAILURE"] {
+            let events = events(Some(reason));
+            assert_eq!(exit(history.clone(), &events), Exit::Left(reason));
+        }
     }
 
     async fn project() {
