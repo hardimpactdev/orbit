@@ -615,7 +615,8 @@ impl std::fmt::Debug for QueuePopoverCallbacks {
 /// Anchor placement for [`render_queue_popover`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueuePopoverAnchor {
-    /// Below the right edge of the Browser toolbar trigger.
+    /// Under a docked bar: at the top right of the content below it, which is its positioned
+    /// ancestor and the most it is wide.
     BelowRight,
     /// Left of the Device floating controls rail.
     LeftOfRail,
@@ -1425,7 +1426,14 @@ pub fn render_queue_popover(
     }
 
     let positioned = match anchor {
-        QueuePopoverAnchor::BelowRight => div().absolute().top(px(38.0)).right(px(0.0)).child(card),
+        QueuePopoverAnchor::BelowRight => div()
+            .absolute()
+            .top_0()
+            .left(px(conn_ui::chrome::BAR_INSET_PX))
+            .right(px(conn_ui::chrome::BAR_INSET_PX))
+            .flex()
+            .justify_end()
+            .child(card.max_w_full()),
         QueuePopoverAnchor::LeftOfRail => div().absolute().top(px(0.0)).right(px(44.0)).child(card),
     };
 

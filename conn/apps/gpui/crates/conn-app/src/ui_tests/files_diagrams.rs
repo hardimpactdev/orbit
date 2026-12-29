@@ -456,8 +456,8 @@ fn files_markdown_diagram_blocks_draw_in_an_orbit_document_with_an_inline_pictur
     assert_eq!(held(base), 1);
 }
 
-/// Pointer clicks on the buttons of a card that opens the document reach the card, not the
-/// file's floating controls: Copy copies the chart, Expand opens the viewer on it and Show
+/// The file's bar stands over the document, so pointer clicks on the buttons of a card that
+/// opens it reach the card: Copy copies the chart, Expand opens the viewer on it and Show
 /// source shows its source while the file stays rendered.
 fn first_block_card_stays_clear_of_the_file_controls(
     cx: &mut TestAppContext,
@@ -468,7 +468,7 @@ fn first_block_card_stays_clear_of_the_file_controls(
     let keys = keys(cx, files);
     assert_eq!(keys.len(), 1, "{keys:?}");
     let block = block_of(&keys[0]);
-    let controls = find(cx, window, "files-file-controls").expect("file controls");
+    let controls = find(cx, window, "files-file-bar").expect("the file's bar");
     let card = find(cx, window, &format!("md-{block}-diagram")).expect("the card");
     assert!(
         controls.bottom() <= card.top(),
