@@ -8,8 +8,8 @@
    - Cards: 12 radius, 1px hairline, 12 inner padding. Rows: min 56 tall (10 + 20/16 two-line
      copy + 10) or 44 for one line, 32 tile, 12 tile-to-text gap, so row text starts 56 into
      every card; settings under a switch indent another 24.
-   - Controls: 32 toolbar (`chrome::toolbar_group`), 28 rows and cards (`styled_button`),
-     24 in section headers and banners (`icon_button`). Trailing controls end on the content edge
+   - Controls: the bar's containers in rows and over them (`PanelBarGroup`), 28 for buttons with words,
+     24 in banners (`icon_button`). No button is fully rounded. Trailing controls end on the content edge
      and center on the first text line.
    - Type: 16/24 semibold page title, 14/20 semibold toolbar and section titles, 13/20 medium row
      titles and body, 12/16 secondary. Inline title + meta + status share one baseline, 8 apart.
@@ -149,7 +149,7 @@
   flex: none;
   height: var(--h);
   padding: 0 10px;
-  border-radius: var(--dev-pill);
+  border-radius: var(--control-corner);
   border: 1px solid var(--dev-control-border);
   background: var(--dev-control);
   color: var(--dev-text);
@@ -190,6 +190,7 @@
 
 .dev-btn[data-size="sm"] {
   --h: 24px;
+  border-radius: var(--control-inner-corner);
   padding: 0 8px;
   gap: 4px;
 }
@@ -236,7 +237,7 @@
   gap: 2px;
   height: var(--h);
   padding: 0 var(--inset);
-  border-radius: var(--dev-pill);
+  border-radius: var(--control-corner);
   border: 1px solid var(--dev-control-border);
   background: var(--dev-control);
   color: var(--dev-text);
@@ -248,8 +249,10 @@
 }
 
 .dev-btn-group > :is(.dev-btn, .dev-icon-btn) {
-  --h: calc(var(--h) - 2px - 2 * var(--inset));
-  height: var(--h);
+  align-self: stretch;
+  height: auto;
+  margin-block: var(--inset);
+  border-radius: var(--control-inner-corner);
 }
 
 .dev-btn-group > .dev-btn {
@@ -268,10 +271,6 @@
   line-height: 20px;
 }
 
-.dev-btn-group > .dev-icon-btn {
-  width: var(--h);
-}
-
 .dev-icon-btn {
   display: inline-flex;
   align-items: center;
@@ -279,7 +278,7 @@
   flex: none;
   width: 24px;
   height: 24px;
-  border-radius: var(--dev-pill);
+  border-radius: var(--control-inner-corner);
   color: var(--dev-muted);
   background: transparent;
   cursor: pointer;
@@ -397,7 +396,7 @@
   gap: 2px;
   height: var(--h);
   padding: 0 2px;
-  border-radius: var(--dev-pill);
+  border-radius: var(--control-corner);
   border: 1px solid var(--dev-control-border);
   background: var(--dev-seg-track);
 }
@@ -409,7 +408,7 @@
   gap: 6px;
   height: calc(var(--h) - 6px);
   padding: 0 10px;
-  border-radius: var(--dev-pill);
+  border-radius: var(--control-inner-corner);
   font-size: 12px;
   line-height: 16px;
   font-weight: 500;
@@ -834,6 +833,15 @@
   line-height: 20px;
   font-weight: 600;
   color: var(--dev-text);
+}
+
+/* Over rows with actions, a heading's buttons stand in their column: inside the card's line and padding. The
+   ⋯ is 24px, so its middle stands under that of a 28px square. */
+.dev-section-head[data-column] > .dev-section-actions {
+  margin-right: calc(var(--dev-pad) + 1px);
+}
+.dev-section-head[data-column] > .dev-section-actions > .dev-anchor {
+  margin-right: 2px;
 }
 
 .dev-section-actions {

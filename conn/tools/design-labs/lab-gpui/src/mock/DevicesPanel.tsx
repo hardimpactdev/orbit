@@ -2,7 +2,7 @@
 // Mirrors `lib.rs`, `ui.rs`, `setup.rs`, `hosts.rs`, `workspace.rs`, `stream.rs`,
 // `vm_screen.rs`, `vm_stream.rs`, and `logic.rs` using local fixtures in `devicesFixture.ts`.
 
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Icon } from "./Icon";
 import { useLabChoice } from "./labState";
 import {
@@ -261,7 +261,10 @@ function SectionHeader({
   status,
   actions,
   wrap,
+  column,
 }: {
+  /** Its buttons stand in the column of the buttons in the rows under it. */
+  column?: boolean;
   icon?: string;
   title: string;
   meta?: string | undefined;
@@ -270,7 +273,7 @@ function SectionHeader({
   wrap?: boolean;
 }) {
   return (
-    <div className="dev-section-head" data-wrap={wrap || undefined}>
+    <div className="dev-section-head" data-wrap={wrap || undefined} data-column={column || undefined}>
       {icon && (
         <span className="dev-section-icon">
           <Icon name={icon} />
@@ -322,17 +325,48 @@ function Banner({
   );
 }
 
+/** What a row is doing, and what it says while it does. */
+type RowAction = "start" | "open" | "off";
+const ROW_ACTION_WORDS: Record<RowAction, string> = { start: "Starting…", open: "Opening…", off: "Powering off…" };
+
+/** A row's action: an icon, as in a bar. While it works, a spinner stands in its place. */
+function RowButton({
+  icon,
+  label,
+  busy,
+  disabled,
+  onClick,
+}: {
+  icon: string;
+  label: string;
+  busy?: boolean;
+  disabled?: boolean;
+  onClick?: () => void;
+}) {
+  return (
+    <PanelBarButton
+      icon={busy ? "spinner" : icon}
+      label={label}
+      aria-busy={busy || undefined}
+      disabled={busy || disabled}
+      onClick={onClick}
+    />
+  );
+}
+
 /** One device row: tile, name + subtitle, Open/Start (grouped with Power off when running). */
 function DeviceRow({
   device,
   subtitle,
   canPowerOff,
+  busy,
   onOpen,
   onPowerOff,
 }: {
   device: DeviceSummary;
   subtitle: string;
   canPowerOff: boolean;
+  busy?: RowAction | undefined;
   onOpen: () => void;
   onPowerOff: () => void;
 }) {
@@ -348,28 +382,24 @@ function DeviceRow({
         <div className="dev-row-sub">{subtitle}</div>
       </div>
       <div className="dev-row-actions">
-        {canPowerOff ? (
-          <div className="dev-btn-group" role="group" aria-label={`${device.name} actions`}>
-            <button
-              type="button"
-              className="dev-icon-btn"
-              aria-label="Power off device"
-              data-tip="Power off device"
+        <PanelBarGroup {...(canPowerOff && { role: "group", "aria-label": `${device.name} actions` })}>
+          {canPowerOff && (
+            <RowButton
+              icon="power"
+              label={`Power off ${device.name}`}
+              busy={busy === "off"}
+              disabled={!!busy}
               onClick={onPowerOff}
-            >
-              <Icon name="power" />
-            </button>
-            <button type="button" className="dev-btn" data-variant="ghost" onClick={onOpen}>
-              <Icon name={openIcon} />
-              {openLabel}
-            </button>
-          </div>
-        ) : (
-          <button type="button" className="dev-btn" onClick={onOpen}>
-            <Icon name={openIcon} />
-            {openLabel}
-          </button>
-        )}
+            />
+          )}
+          <RowButton
+            icon={openIcon}
+            label={`${openLabel} ${device.name}`}
+            busy={busy === "open" || busy === "start"}
+            disabled={!!busy}
+            onClick={onOpen}
+          />
+        </PanelBarGroup>
       </div>
     </div>
   );
@@ -398,7 +428,7 @@ function LabeledSwitch({
 }
 
 /** Screen row: the Mac's own desktop, opened in the Mac screen view (`vm_screen.rs`). */
-function ScreenRow({ sub, onOpen }: { sub: string; onOpen: () => void }) {
+function ScreenRow({ mac, busy, onOpen }: { mac: string; busy?: boolean; onOpen: () => void }) {
   return (
     <div className="dev-row">
       <span className="dev-tile">
@@ -406,13 +436,12 @@ function ScreenRow({ sub, onOpen }: { sub: string; onOpen: () => void }) {
       </span>
       <div className="dev-row-copy">
         <div className="dev-row-title">Screen</div>
-        <div className="dev-row-sub">{sub}</div>
+        <div className="dev-row-sub">Mac desktop · {busy ? ROW_ACTION_WORDS.open : "Ready"}</div>
       </div>
       <div className="dev-row-actions">
-        <button type="button" className="dev-btn" onClick={onOpen}>
-          <Icon name="arrow-up-right" />
-          Open
-        </button>
+        <PanelBarGroup>
+          <RowButton icon="arrow-up-right" label={`Open ${mac} screen`} busy={!!busy} onClick={onOpen} />
+        </PanelBarGroup>
       </div>
     </div>
   );
@@ -499,6 +528,9 @@ function searcher(query: string) {
     return words.every((word) => text.includes(word));
   };
 }
+
+const stateWords = (device: DeviceSummary, busy: RowAction | undefined) =>
+  busy ? ROW_ACTION_WORDS[busy] : device.booted ? "Running" : "Stopped";
 
 const deviceWords = (device: DeviceSummary) => [
   device.name,
@@ -632,6 +664,32 @@ export function DevicesPanel() {
   // What the list is searched for. It stays while a device or a Mac is open.
   const [search, setSearch] = useState("");
   const found = searcher(search);
+
+  // Starting, opening and powering off take a moment, which the row shows.
+  const [busy, setBusy] = useState<Record<string, RowAction>>({});
+  const timers = useRef<number[]>([]);
+  function work(key: string, action: RowAction, done: () => void) {
+    setBusy((rows) => ({ ...rows, [key]: action }));
+    timers.current.push(
+      window.setTimeout(() => {
+        setBusy((rows) => {
+          const rest = { ...rows };
+          delete rest[key];
+          return rest;
+        });
+        done();
+      }, 1200),
+    );
+  }
+  // Another view drops what was still under way.
+  useEffect(
+    () => () => {
+      timers.current.forEach(window.clearTimeout);
+      timers.current = [];
+      setBusy({});
+    },
+    [view],
+  );
 
   // Orbit-managed Mac node state (new model)
   const [orbitNodes, setOrbitNodes] = useState<OrbitMacNode[]>(INITIAL_ORBIT_NODES);
@@ -1558,9 +1616,12 @@ export function DevicesPanel() {
               <div className="dev-card">
                 {screen && (
                   <ScreenRow
-                    sub="Mac desktop · Ready"
+                    mac={studioNode.name}
+                    busy={!!busy[`screen:${studioNode.id}`]}
                     onOpen={() =>
-                      openScreen({ key: studioNode.id, label: studioNode.name, kind: "mac" })
+                      work(`screen:${studioNode.id}`, "open", () =>
+                        openScreen({ key: studioNode.id, label: studioNode.name, kind: "mac" }),
+                      )
                     }
                   />
                 )}
@@ -1568,10 +1629,11 @@ export function DevicesPanel() {
                   <DeviceRow
                     key={device.id}
                     device={device}
-                    subtitle={`Emulator · ${device.version} · ${device.booted ? "Running" : "Stopped"}`}
+                    subtitle={`Emulator · ${device.version} · ${stateWords(device, busy[device.id])}`}
                     canPowerOff={device.booted}
-                    onOpen={() => openDevice(device)}
-                    onPowerOff={() => powerOffDevice(device)}
+                    busy={busy[device.id]}
+                    onOpen={() => work(device.id, device.booted ? "open" : "start", () => openDevice(device))}
+                    onPowerOff={() => work(device.id, "off", () => powerOffDevice(device))}
                   />
                 ))}
               </div>
@@ -2068,7 +2130,7 @@ export function DevicesPanel() {
 
     const deviceSubtitle = (device: DeviceSummary) => {
       const kind = device.platform === "ios" ? "Simulator" : "Emulator";
-      return `${kind} · ${device.booted ? "Running" : "Stopped"}`;
+      return `${kind} · ${stateWords(device, busy[device.id])}`;
     };
     const devicesOn = (hostId: string) =>
       orbitDevices
@@ -2083,8 +2145,9 @@ export function DevicesPanel() {
         device={device}
         subtitle={deviceSubtitle(device)}
         canPowerOff={device.booted}
-        onOpen={() => openDevice(device)}
-        onPowerOff={() => powerOffDevice(device)}
+        busy={busy[device.id]}
+        onOpen={() => work(device.id, device.booted ? "open" : "start", () => openDevice(device))}
+        onPowerOff={() => work(device.id, "off", () => powerOffDevice(device))}
       />
     );
 
@@ -2191,6 +2254,7 @@ export function DevicesPanel() {
               return (
                 <section key={node.id} className="dev-section" aria-label={node.name}>
                   <SectionHeader
+                    column
                     icon="apple"
                     title={node.name}
                     status={
@@ -2234,20 +2298,26 @@ export function DevicesPanel() {
                               </div>
                             </div>
                             <div className="dev-row-actions">
-                              <button
-                                type="button"
-                                className="dev-btn"
-                                onClick={() => navigateDevicesState("needs-xcode")}
-                              >
-                                Fix
-                              </button>
+                              <PanelBarGroup>
+                                <PanelBarButton
+                                  label={`Fix Xcode on ${node.name}`}
+                                  onClick={() => navigateDevicesState("needs-xcode")}
+                                >
+                                  Fix
+                                </PanelBarButton>
+                              </PanelBarGroup>
                             </div>
                           </div>
                         )}
                         {screen && (
                           <ScreenRow
-                            sub="Mac desktop · Ready"
-                            onOpen={() => openScreen({ key: node.id, label: node.name, kind: "mac" })}
+                            mac={node.name}
+                            busy={!!busy[`screen:${node.id}`]}
+                            onOpen={() =>
+                              work(`screen:${node.id}`, "open", () =>
+                                openScreen({ key: node.id, label: node.name, kind: "mac" }),
+                              )
+                            }
                           />
                         )}
                         {devices.map(deviceRow)}
@@ -2273,13 +2343,11 @@ export function DevicesPanel() {
                       </div>
                     </div>
                     <div className="dev-row-actions">
-                      <button
-                        type="button"
-                        className="dev-btn"
-                        onClick={() => navigateDevicesState("manage")}
-                      >
-                        Enable
-                      </button>
+                      <PanelBarGroup>
+                        <PanelBarButton label={`Enable ${node.name}`} onClick={() => navigateDevicesState("manage")}>
+                          Enable
+                        </PanelBarButton>
+                      </PanelBarGroup>
                     </div>
                   </div>
                 ))}
@@ -2290,13 +2358,13 @@ export function DevicesPanel() {
             {shownVms.length > 0 && (
             <section className="dev-section" aria-label="Virtual Machines">
               <SectionHeader
+                column
                 icon="desktop"
                 title="Virtual Machines"
                 actions={
-                  <button type="button" className="dev-btn" data-size="sm">
-                    <Icon name="refresh" />
-                    Refresh
-                  </button>
+                  <PanelBarGroup>
+                    <PanelBarButton icon="refresh" label="Refresh virtual machines" />
+                  </PanelBarGroup>
                 }
               />
               <div className="dev-card">
@@ -2308,16 +2376,20 @@ export function DevicesPanel() {
                     <div className="dev-row-copy">
                       <div className="dev-row-title">{vm.label}</div>
                       <div className="dev-row-sub">
-                        {[vm.host, vm.current ? "this thread" : null, "Screen ready"]
+                        {[vm.host, vm.current ? "this thread" : null, busy[vm.key] ? ROW_ACTION_WORDS.open : "Screen ready"]
                           .filter(Boolean)
                           .join(" · ")}
                       </div>
                     </div>
                     <div className="dev-row-actions">
-                      <button type="button" className="dev-btn" onClick={() => openVm(vm)}>
-                        <Icon name="arrow-up-right" />
-                        Open
-                      </button>
+                      <PanelBarGroup>
+                        <RowButton
+                          icon="arrow-up-right"
+                          label={`Open ${vm.label}`}
+                          busy={!!busy[vm.key]}
+                          onClick={() => work(vm.key, "open", () => openVm(vm))}
+                        />
+                      </PanelBarGroup>
                     </div>
                   </div>
                 ))}

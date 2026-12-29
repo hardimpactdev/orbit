@@ -80,7 +80,9 @@
   border-radius: var(--control-corner);
   background: var(--raised);
 }
+/* A group also stands alone, in a row of content: its buttons look and react as in a bar. */
 .panel-bar-group {
+  --bar-hover: color-mix(in oklab, var(--raised) 88%, var(--ink));
   flex: none;
   gap: 2px;
   padding: 0 1px;
@@ -138,7 +140,7 @@
 }
 
 /* The controls. */
-.panel-bar .panel-bar-button {
+:is(.panel-bar, .panel-bar-group) .panel-bar-button {
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -154,10 +156,10 @@
   line-height: 20px;
   white-space: nowrap;
 }
-.panel-bar .panel-bar-button[data-text] {
+:is(.panel-bar, .panel-bar-group) .panel-bar-button[data-text] {
   padding: 0 8px;
 }
-.panel-bar .panel-bar-button:enabled:is(:hover, :active, [aria-expanded="true"], [aria-pressed="true"]) {
+:is(.panel-bar, .panel-bar-group) .panel-bar-button:enabled:is(:hover, :active, [aria-expanded="true"], [aria-pressed="true"]) {
   background: var(--bar-hover);
   color: var(--ink);
 }
@@ -324,8 +326,12 @@
 .panel-bar .panel-bar-box > .panel-bar-button[data-primary][aria-busy="true"] {
   opacity: 1;
 }
-.panel-bar-button[data-primary][aria-busy="true"] > .icon {
+.panel-bar-button[aria-busy="true"] > .icon {
   animation: panel-bar-spin 1s linear infinite;
+}
+/* A button that works is not dimmed as one that is off. */
+.panel-bar-button[aria-busy="true"] {
+  opacity: 1;
 }
 @keyframes panel-bar-spin {
   to {

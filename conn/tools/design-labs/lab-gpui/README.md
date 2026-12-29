@@ -91,10 +91,10 @@ Every panel's controls stand in the same bar (`PanelBar`): 28px containers with 
 | Terminal | no bar: clear and restart float over the first row, which is centred on them |
 | MCP | servers; transport and address; reload, connect. No line under it. Then the sections, with the server's name at the end; the list's search beside Overview and Playground, with form or JSON and play (Call tool) at the end; Result, with an error after it, and JSON, with time and copy at the end. Overview has a line from edge to edge between its parts and one as wide as the text between arguments, and none at its end: the item with its hints as pills, then its arguments and its example inputs (open until they are closed), each under a 38px row with the part's name and count; a name has 14px above it, a required one a red asterisk, its type is a pill. In Playground an argument is a label, its name and quiet type at the x of the tabs' words, 6px over a text line, a text box or a choice that looks like one; yes or no is a checkbox before its label. 14px between arguments, which scroll from half the height on and fade out at the bottom while there are more. A type without room goes before the name is shortened, and is in the label's tooltip |
 | API | saved requests; method and address; play (Send request). Then the request's tabs, and at the end what adds a row, or the body's size and format; the response's tabs, with the status after Response, and on that tab time, size, raw and copy at the end |
-| Devices | search; refresh, Manage (its icon alone when narrow). The search finds by name, type, state and Mac, keeps while a device is open, and is off where there is nothing to search. A screen: what is open; its controls |
+| Devices | search; refresh, Manage (its icon alone when narrow). The search finds by name, type, state and Mac, keeps while a device is open, and is off where there is nothing to search. A row's actions are icon buttons in the bar's containers, named after the device, in one column with ⋯ and Refresh over it; Enable and Fix keep their word. Nothing in Devices is fully rounded but its switches. A screen: what is open; its controls |
 | Tasks, Pull requests | [Board](#board), [Overview](#overview) |
 
-The buttons in content (Approve, Open, Start) are still pills, and the Orbit toolbar's flyouts keep the tabs and pills of the real one.
+The buttons in Mission Control's content (Approve, Open) are still pills, and the Orbit toolbar's flyouts keep the tabs and pills of the real one.
 
 ### Parts
 
@@ -130,7 +130,7 @@ Every page is built from this list and nothing else, empty and error states incl
 - **Variants change colours only:** default, primary (accent fill), destructive. A choice that is on has the selected fill, one that is off has muted text. A button that cannot be used now keeps its place, loses its variant's colour, has text at 75% of muted, and says why in its tooltip.
 - **Hover** lays the hover fill over the control; a row gets it with 10px corners, 8px past the inset, a value that leads somewhere 24px high with the same corners. **Focus** is one 1px line around the control's own shape.
 - **Text:** title 18/24 medium; property text, rows and written text 14/20; controls, tabs, breadcrumbs and secondary words 13/20; small print, counts and code 12/20. Regular and medium only.
-- **Corners:** pills and circles for badges and controls outside bars; 10px for containers, rows, tabs, buttons on a bar and a detail page's buttons; 8px for what is inside a container or a menu, and for small boxes; 12px for cards, menus and text areas.
+- **Corners:** pills and circles for badges and controls outside bars, except the buttons in Devices, which have the corners of a bar's; 10px for containers, rows, tabs, buttons on a bar and a detail page's buttons; 8px for what is inside a container or a menu, and for small boxes; 12px for cards, menus and text areas.
 - **Spacing** goes in steps of 4. Controls in a bar stand 4px apart, a form's buttons 8px. Two menu buttons never stand beside each other.
 - **One right edge:** "⋯", toolbar buttons, times, durations and agents' states end on the page's inset. Pages draw no scrollbar, so nothing moves from one tab to the next.
 
