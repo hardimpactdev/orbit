@@ -1,13 +1,15 @@
 //! The layout primitives of the Devices pages, from the approved design (`tools/design-labs/lab-gpui`).
 //!
-//! One grid for every page: a 16 px gutter and a 576 px column, 12 px cards with a hairline and rows of a 32 px tile
-//! and two lines of text. Status is a colored dot or icon with its text, never a fill. Surfaces mix from the theme's
-//! sidebar and foreground, as the design's do.
+//! The list, Manage and what a platform needs share one grid: a docked bar and, 4 px from the panel's edges as its
+//! containers are, cards with 16 px corners and rows of a 32 px tile and two lines of text. Only "Turn on a Mac" stands
+//! in a column in the middle. A state is grey text, a problem a colored dot with its text, never a fill.
 
-use conn_theme::{Appearance, Tokens, color_mix_oklab};
+use conn_theme::{Appearance, Rgba, Tokens, color_mix_oklab};
 use conn_ui::a11y::ConnA11yExt as _;
 use conn_ui::chrome::{
-    self, PILL_RADIUS_PX, UI_LINE_HEIGHT_PX, UI_TEXT_PX, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
+    self, BAR_CONTROL_PX, BAR_CONTROL_RADIUS_PX, BAR_FIELD_GAP_PX, BAR_FIELD_ICON_PX,
+    BAR_FIELD_PAD_PX, BAR_INSET_PX, BarEdge, PILL_RADIUS_PX, UI_TEXT_PX, XS_LINE_HEIGHT_PX,
+    XS_TEXT_PX,
 };
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
@@ -15,13 +17,13 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Div, FontWeight, Hsla, Role, SharedString, Stateful, Window, div,
-    px,
+    AnyElement, App, ClickEvent, Div, FontWeight, Hsla, Role, SharedString, Stateful,
+    StatefulInteractiveElement, Window, div, px,
 };
 
 use conn_client::device_hub::DevicePlatform;
 
-use super::macs::{Status, Tone};
+use super::macs::Tone;
 
 pub(super) const APPLE: &str = "brand/apple.svg";
 const ANDROID: &str = "brand/android.svg";
@@ -33,34 +35,44 @@ pub(super) const fn platform_icon(platform: DevicePlatform) -> &'static str {
     }
 }
 
+/// The column of "Turn on a Mac" and the space around it.
 const GUTTER_PX: f32 = 16.0;
 const COLUMN_PX: f32 = 576.0;
-const PAD_PX: f32 = 12.0;
+/// Between a bar's containers and the first card, from one card to the next, and from the panel's edge to plain words.
+const CARD_GAP_PX: f32 = 12.0;
+const PAD_PX: f32 = 6.0;
 const TILE_PX: f32 = 32.0;
-const CARD_RADIUS_PX: f32 = 12.0;
+/// A tile's corners run parallel to its card's, [`PAD_PX`] further out.
+const TILE_RADIUS_PX: f32 = 10.0;
+const CARD_RADIUS_PX: f32 = TILE_RADIUS_PX + PAD_PX;
+const ROW_PX: f32 = TILE_PX + 2.0 * PAD_PX;
+const LINE_PX: f32 = 16.0;
 /// Where a row's text starts: past the padding, the tile and its gap.
-pub(super) const TEXT_X_PX: f32 = PAD_PX + TILE_PX + 12.0;
+pub(super) const TEXT_X_PX: f32 = PAD_PX + TILE_PX + PAD_PX;
+/// Over a row's first line when the row grows with what is under it: that line stays where a row of one has it.
+pub(super) const TOP_LINE_PAD_PX: f32 = (ROW_PX - LINE_PX) / 2.0;
 
 /// The theme's colors for these pages.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Palette {
-    pub(super) card: conn_theme::Rgba,
-    card_border: conn_theme::Rgba,
-    divider: conn_theme::Rgba,
-    pub(super) control: conn_theme::Rgba,
-    control_hover: conn_theme::Rgba,
-    control_border: conn_theme::Rgba,
-    highlight: conn_theme::Rgba,
-    pub(super) text: conn_theme::Rgba,
-    pub(super) muted: conn_theme::Rgba,
-    pub(super) primary: conn_theme::Rgba,
-    pub(super) primary_text: conn_theme::Rgba,
-    success: conn_theme::Rgba,
-    warning: conn_theme::Rgba,
-    error: conn_theme::Rgba,
-    switch_on: conn_theme::Rgba,
-    switch_off: conn_theme::Rgba,
-    thumb: conn_theme::Rgba,
+    pub(super) card: Rgba,
+    card_border: Rgba,
+    divider: Rgba,
+    control: Rgba,
+    control_hover: Rgba,
+    control_border: Rgba,
+    pub(super) text: Rgba,
+    pub(super) muted: Rgba,
+    pub(super) primary: Rgba,
+    pub(super) primary_text: Rgba,
+    warning: Rgba,
+    error: Rgba,
+    switch_on: Rgba,
+    switch_off: Rgba,
+    thumb: Rgba,
+    /// The tile of a Mac or a screen, and the mark on it.
+    mac: (Rgba, Rgba),
+    apple_device: Rgba,
 }
 
 impl Palette {
@@ -77,12 +89,10 @@ impl Palette {
             control: tokens.shell_control,
             control_hover: mix(0.85, 0.95),
             control_border: tokens.shell_divider_header,
-            highlight: tokens.shell_highlight,
             text: tokens.foreground,
             muted: tokens.muted_foreground_raised,
             primary: tokens.primary,
             primary_text: tokens.primary_foreground,
-            success: tokens.success_foreground,
             warning: tokens.warning_foreground,
             error: tokens.destructive_foreground,
             switch_on: tokens.switch_on,
@@ -92,17 +102,34 @@ impl Palette {
                 tokens.foreground,
             ),
             thumb: tokens.background,
+            mac: if dark {
+                (Rgba::WHITE, tokens.sidebar)
+            } else {
+                (tokens.foreground, Rgba::WHITE)
+            },
+            apple_device: if dark {
+                conn_theme::CONN_BLUE_DARK
+            } else {
+                conn_theme::CONN_BLUE_LIGHT
+            },
         }
     }
 
-    pub(super) const fn tone(&self, tone: Tone) -> conn_theme::Rgba {
+    pub(super) const fn tone(&self, tone: Tone) -> Rgba {
         match tone {
-            Tone::Success => self.success,
             Tone::Warning => self.warning,
             Tone::Error => self.error,
-            Tone::Muted => self.muted,
-            // The accent itself is too dark for text on some themes.
-            Tone::Progress => self.switch_on,
+            Tone::Success | Tone::Muted | Tone::Progress => self.muted,
+        }
+    }
+
+    /// The fill of a tile and the mark on it.
+    const fn tile(&self, kind: Kind) -> (Rgba, Rgba) {
+        match kind {
+            Kind::Mac => self.mac,
+            Kind::Device(DevicePlatform::Ios) => (self.apple_device, Rgba::WHITE),
+            Kind::Device(DevicePlatform::Android) => (conn_theme::ANDROID_GREEN, Rgba::WHITE),
+            Kind::Problem => (self.warning, self.card),
         }
     }
 }
@@ -124,10 +151,6 @@ pub(super) fn note(palette: &Palette, text: impl Into<SharedString>) -> Div {
 pub(super) enum Look {
     Plain,
     Primary,
-    /// Inside the toolbar's group, which draws the pill.
-    Grouped,
-    /// Inside a row's group ([`row_group`]).
-    Joined,
 }
 
 /// What a button says and to whom: its element id, the label read aloud, its glyph and its text.
@@ -138,7 +161,7 @@ pub(super) struct Label {
     pub(super) text: &'static str,
 }
 
-/// A pill button: 28 px, and 26 inside the toolbar's 32 px group.
+/// A 28 px button with words, outside a bar.
 pub(super) fn button(
     palette: &Palette,
     look: Look,
@@ -162,47 +185,26 @@ pub(super) fn button(
             let (fill, text) = (to_hsla(palette.primary), to_hsla(palette.primary_text));
             (fill, fill, text, text)
         }
-        Look::Grouped | Look::Joined => (
-            gpui_kit::transparent_black(),
-            gpui_kit::transparent_black(),
-            to_hsla(palette.text),
-            to_hsla(palette.muted),
-        ),
     };
     let hover = match look {
         Look::Plain => to_hsla(palette.control_hover),
         Look::Primary => chrome::alpha(palette.primary, 0.90),
-        Look::Grouped | Look::Joined => to_hsla(palette.highlight),
-    };
-    let grouped = matches!(look, Look::Grouped | Look::Joined);
-    let large = look == Look::Grouped;
-    let height = match look {
-        Look::Plain | Look::Primary => 28.0,
-        Look::Grouped => 24.0,
-        Look::Joined => ROW_GROUP_BUTTON_PX,
     };
     let button = h_flex()
         .id(label.id.clone())
         .a11y_button(format!("panel.{}", label.id), label.spoken)
         .flex_shrink_0()
-        .h(px(height))
-        .px(px(match look {
-            Look::Joined => 8.0,
-            Look::Grouped => 9.0,
-            Look::Plain | Look::Primary => 10.0,
-        }))
+        .h(px(BAR_CONTROL_PX))
+        .px(px(10.0))
         .gap(px(6.0))
         .items_center()
         .justify_center()
-        .rounded(px(PILL_RADIUS_PX))
-        .when(!grouped, |el| el.border_1().border_color(border))
+        .rounded(px(BAR_CONTROL_RADIUS_PX))
+        .border_1()
+        .border_color(border)
         .bg(fill)
-        .text_size(px(if large { UI_TEXT_PX } else { XS_TEXT_PX }))
-        .line_height(px(if large {
-            UI_LINE_HEIGHT_PX
-        } else {
-            XS_LINE_HEIGHT_PX
-        }))
+        .text_size(px(XS_TEXT_PX))
+        .line_height(px(XS_LINE_HEIGHT_PX))
         .text_color(text)
         .children(label.icon.map(|icon| superhero_icon(icon, 14.0, glyph)))
         .child(label.text);
@@ -215,23 +217,6 @@ pub(super) fn button(
             .on_click(on_click)
     };
     button.test_support().into_any_element()
-}
-
-/// The height of a button in a [`row_group`], 2 px inside its hairline.
-pub(super) const ROW_GROUP_BUTTON_PX: f32 = 22.0;
-
-/// The 28 px pill that joins the actions of one row.
-pub(super) fn row_group(palette: &Palette) -> Div {
-    h_flex()
-        .flex_shrink_0()
-        .h(px(28.0))
-        .px(px(2.0))
-        .gap(px(2.0))
-        .items_center()
-        .rounded(px(PILL_RADIUS_PX))
-        .border_1()
-        .border_color(to_hsla(palette.control_border))
-        .bg(to_hsla(palette.control))
 }
 
 /// The pill switch. It shows `checked` until the caller draws it again.
@@ -274,33 +259,36 @@ pub(super) fn switch(
     switch.test_support().into_any_element()
 }
 
-/// A colored dot with its label. `dot_only` keeps the label for assistive technology.
+/// A state: grey words, or a colored dot and words for a problem.
 pub(super) fn status_label(
     palette: &Palette,
     id: impl Into<SharedString>,
-    status: Status,
-    dot_only: bool,
+    tone: Tone,
+    label: impl Into<SharedString>,
 ) -> AnyElement {
-    let id = id.into();
-    let color = to_hsla(palette.tone(status.tone));
+    let (id, label) = (id.into(), label.into());
+    let color = to_hsla(palette.tone(tone));
+    let problem = tone.is_problem();
     h_flex()
         .id(id.clone())
-        .a11y(Role::Status, format!("panel.{id}"), status.label)
-        .flex_shrink_0()
+        .a11y(Role::Status, format!("panel.{id}"), label.clone())
+        .min_w_0()
         .items_center()
         .gap(px(6.0))
         .text_size(px(XS_TEXT_PX))
         .line_height(px(XS_LINE_HEIGHT_PX))
-        .font_weight(FontWeight::MEDIUM)
+        .when(problem, |el| el.font_weight(FontWeight::MEDIUM))
         .text_color(color)
-        .child(
-            div()
-                .flex_shrink_0()
-                .size(px(6.0))
-                .rounded(px(PILL_RADIUS_PX))
-                .bg(color),
-        )
-        .when(!dot_only, |el| el.child(status.label))
+        .when(problem, |el| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .size(px(6.0))
+                    .rounded(px(PILL_RADIUS_PX))
+                    .bg(color),
+            )
+        })
+        .child(div().min_w_0().truncate().child(label))
         .test_support()
         .into_any_element()
 }
@@ -341,59 +329,41 @@ pub(super) fn status_line(
         .into_any_element()
 }
 
-/// The page column: centred, 576 px at most, with the gutter around it.
-fn column() -> Div {
-    div().w_full().max_w(px(COLUMN_PX)).mx_auto()
+/// A page's docked bar. `line` draws the line under it: the list has none, its bar is a search over it.
+pub(super) fn toolbar(
+    tokens: &Tokens,
+    label: &'static str,
+    line: bool,
+) -> impl IntoElement + ParentElement + use<> {
+    chrome::bar(tokens, BarEdge::Top)
+        .when(!line, |bar| bar.border_b_0())
+        .id("device-toolbar")
+        .a11y(Role::Toolbar, "panel.device-toolbar", label)
+        .test_support()
 }
 
-/// The page's toolbar on the same column as its content.
-pub(super) fn toolbar(palette: &Palette, content: Div) -> Div {
-    div()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(GUTTER_PX))
-        .py(px(8.0))
-        .border_b_1()
-        .border_color(to_hsla(palette.divider))
-        .child(
-            column().child(
-                content
-                    .flex()
-                    .flex_row()
-                    .w_full()
-                    .min_h(px(32.0))
-                    .items_center()
-                    .gap(px(8.0)),
-            ),
-        )
-}
-
-/// The toolbar's title with what follows it, taking the free space.
+/// A page's name in its bar, taking the free space with what follows it.
 pub(super) fn title(palette: &Palette, text: impl Into<SharedString>) -> Div {
     h_flex()
         .flex_1()
         .min_w_0()
         .items_center()
         .gap(px(8.0))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_size(px(14.0))
-                .line_height(px(20.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(to_hsla(palette.text))
-                .child(text.into()),
-        )
+        .child(heading(palette, text))
 }
 
-/// The scrolling page under the toolbar. `centered` puts a short page in the middle.
-pub(super) fn page(
-    id: &'static str,
-    label: impl Into<SharedString>,
-    centered: bool,
-    sections: Vec<AnyElement>,
-) -> Stateful<Div> {
+fn heading(palette: &Palette, text: impl Into<SharedString>) -> Div {
+    div()
+        .min_w_0()
+        .truncate()
+        .text_size(px(14.0))
+        .line_height(px(20.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(to_hsla(palette.text))
+        .child(text.into())
+}
+
+fn scroller(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
         .a11y_group(format!("panel.{id}"), label)
@@ -403,20 +373,42 @@ pub(super) fn page(
         .min_h_0()
         .w_full()
         .overflow_y_scroll()
+}
+
+/// The scrolling page under a bar: cards from the bar's first container to its last one, at any width.
+pub(super) fn page(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    sections: Vec<AnyElement>,
+) -> Stateful<Div> {
+    scroller(id, label)
+        .pt(px(CARD_GAP_PX - BAR_INSET_PX))
+        .px(px(BAR_INSET_PX))
+        .pb(px(BAR_INSET_PX))
+        .child(v_flex().w_full().gap(px(CARD_GAP_PX)).children(sections))
+}
+
+/// A short page in the middle, in a column of 576 px at most.
+pub(super) fn centered_page(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    sections: Vec<AnyElement>,
+) -> Stateful<Div> {
+    scroller(id, label)
         .px(px(GUTTER_PX))
         .pt(px(16.0))
         .pb(px(24.0))
         .child(
-            column()
-                .flex()
-                .flex_col()
+            v_flex()
+                .w_full()
+                .max_w(px(COLUMN_PX))
+                .m_auto()
                 .gap(px(24.0))
-                .when(centered, |el| el.my_auto())
                 .children(sections),
         )
 }
 
-/// A section: its header, 8 px, then its card.
+/// A section: its header, 4 px, then its cards.
 pub(super) fn section(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -428,34 +420,55 @@ pub(super) fn section(
         .id(id.clone())
         .a11y_group(format!("panel.{id}"), label)
         .w_full()
-        .gap(px(8.0))
+        .gap(px(4.0))
         .child(header)
         .child(body)
         .test_support()
         .into_any_element()
 }
 
+/// Cards under each other in one section.
+pub(super) fn card_stack() -> Div {
+    v_flex().w_full().gap(px(CARD_GAP_PX))
+}
+
+/// A heading, laid out as the search over it: its icon under the search's, its words under the search's text. What
+/// stands at its end has its middle over that of the last action in the rows.
 pub(super) fn section_header(
     palette: &Palette,
     icon: Option<&'static str>,
     text: impl Into<SharedString>,
 ) -> Div {
+    let words_x = CARD_GAP_PX - BAR_INSET_PX;
     h_flex()
         .w_full()
-        .min_h(px(24.0))
+        .min_h(px(BAR_CONTROL_PX))
         .items_center()
-        .gap(px(8.0))
-        .children(icon.map(|icon| superhero_icon(icon, 16.0, to_hsla(palette.muted))))
-        .child(
+        .gap(px(BAR_FIELD_GAP_PX))
+        .pl(px(if icon.is_some() {
+            BAR_FIELD_PAD_PX
+        } else {
+            words_x
+        }))
+        // The card's line and padding, and half of what a container is wider than the bare icon.
+        .pr(px(1.0 + PAD_PX + 2.0))
+        .children(icon.map(|icon| {
             div()
-                .min_w_0()
-                .truncate()
-                .text_size(px(14.0))
-                .line_height(px(20.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(to_hsla(palette.text))
-                .child(text.into()),
-        )
+                .id("device-section-icon")
+                .flex_shrink_0()
+                .child(superhero_icon(
+                    icon,
+                    BAR_FIELD_ICON_PX,
+                    to_hsla(palette.muted),
+                ))
+                .test_support()
+        }))
+        .child(heading(palette, text))
+}
+
+/// A note that stands on the page itself, its words 12 px from the panel's edge.
+pub(super) fn page_note(palette: &Palette, text: impl Into<SharedString>) -> Div {
+    note(palette, text).px(px(CARD_GAP_PX - BAR_INSET_PX))
 }
 
 /// A card of rows with hairlines between them.
@@ -478,16 +491,6 @@ impl Card {
                 .bg(to_hsla(palette.card)),
             empty: true,
         }
-    }
-
-    /// The card of Macs that are off: dashed, without a surface.
-    pub(super) fn dashed(palette: &Palette) -> Self {
-        let mut card = Self::new(palette);
-        card.element = card
-            .element
-            .border_dashed()
-            .bg(gpui_kit::transparent_black());
-        card
     }
 
     pub(super) fn row(self, row: impl IntoElement) -> Self {
@@ -525,50 +528,67 @@ impl IntoElement for Card {
     }
 }
 
-/// A row: 56 px, or 44 when it holds one line.
+/// A row: 44 px, more where its text wraps.
 pub(super) fn row<I: Into<SharedString>, L: Into<SharedString>>(
     id: I,
     label: L,
-    compact: bool,
-) -> impl IntoElement + ParentElement + Styled + use<I, L> {
+) -> impl IntoElement + ParentElement + Styled + StatefulInteractiveElement + use<I, L> {
     let id = id.into();
     h_flex()
         .id(id.clone())
         .a11y_group(format!("panel.{id}"), label)
         .w_full()
-        .min_h(px(if compact { 44.0 } else { 56.0 }))
+        .min_h(px(ROW_PX))
         .items_center()
-        .gap(px(12.0))
-        .px(px(PAD_PX))
-        .py(px(if compact { 12.0 } else { 10.0 }))
+        .gap(px(PAD_PX))
+        .p(px(PAD_PX))
         .test_support()
 }
 
-pub(super) fn tile(palette: &Palette, icon: &'static str, tone: Tone) -> Div {
+/// A row without a tile, for a [`status_line`]: its glyph stands in the middle of the tiles' column.
+pub(super) fn status_row<I: Into<SharedString>, L: Into<SharedString>>(
+    id: I,
+    label: L,
+) -> impl IntoElement + ParentElement + Styled + use<I, L> {
+    row(id, label)
+        .px(px(PAD_PX + (TILE_PX - LINE_PX) / 2.0))
+        .py(px(TOP_LINE_PAD_PX))
+}
+
+/// What a tile stands for, which its color says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// A Mac or a screen, virtual ones too.
+    Mac,
+    Device(DevicePlatform),
+    Problem,
+}
+
+fn solid_tile(palette: &Palette, icon: &'static str, kind: Kind, size: f32) -> Div {
+    let (fill, mark) = palette.tile(kind);
+    // Apple's and Android's marks carry their weight low: half a pixel up, they look centered.
+    let lift = if icon.starts_with("brand/") { 0.5 } else { 0.0 };
     div()
         .flex()
         .flex_shrink_0()
-        .size(px(TILE_PX))
+        .size(px(size))
         .items_center()
         .justify_center()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(to_hsla(palette.card_border))
-        .child(superhero_icon(icon, 16.0, to_hsla(palette.tone(tone))))
+        .bg(to_hsla(fill))
+        .child(div().relative().bottom(px(lift)).child(superhero_icon(
+            icon,
+            size / 2.0,
+            to_hsla(mark),
+        )))
+}
+
+pub(super) fn tile(palette: &Palette, icon: &'static str, kind: Kind) -> Div {
+    solid_tile(palette, icon, kind, TILE_PX).rounded(px(TILE_RADIUS_PX))
 }
 
 /// The 48 px tile over a page that stands alone.
-pub(super) fn large_tile(palette: &Palette, icon: &'static str) -> Div {
-    div()
-        .flex()
-        .size(px(48.0))
-        .items_center()
-        .justify_center()
-        .rounded(px(CARD_RADIUS_PX))
-        .border_1()
-        .border_color(to_hsla(palette.card_border))
-        .bg(to_hsla(palette.card))
-        .child(superhero_icon(icon, 24.0, to_hsla(palette.muted)))
+pub(super) fn large_tile(palette: &Palette, icon: &'static str, kind: Kind) -> Div {
+    solid_tile(palette, icon, kind, 48.0).rounded(px(12.0))
 }
 
 /// A row's title.
@@ -576,7 +596,7 @@ pub(super) fn row_title(palette: &Palette, text: impl Into<SharedString>) -> Div
     div()
         .min_w_0()
         .text_size(px(UI_TEXT_PX))
-        .line_height(px(UI_LINE_HEIGHT_PX))
+        .line_height(px(LINE_PX))
         .font_weight(FontWeight::MEDIUM)
         .text_color(to_hsla(palette.text))
         .child(text.into())
@@ -656,7 +676,7 @@ mod tests {
         assert!(seen > 20, "{seen}");
     }
 
-    /// WCAG AA: 4.5 for text, 3 for the switch track that tells on from off.
+    /// WCAG AA: 4.5 for text, 3 for a tile's mark and for the switch track that tells on from off.
     #[test]
     fn devices_text_and_switches_meet_aa_on_their_surfaces() {
         for id in ["dark-ocean", "conn-dark", "conn-light"] {
@@ -666,16 +686,24 @@ mod tests {
                 for (name, color) in [
                     ("text", palette.text),
                     ("muted", palette.muted),
-                    ("success", palette.tone(Tone::Success)),
                     ("warning", palette.tone(Tone::Warning)),
                     ("error", palette.tone(Tone::Error)),
-                    ("progress", palette.tone(Tone::Progress)),
                 ] {
                     let ratio = contrast(color, surface);
                     assert!(ratio >= 4.5, "{id} {name}: {ratio}");
                 }
                 let ratio = contrast(palette.switch_on, surface);
                 assert!(ratio >= 3.0, "{id} switch: {ratio}");
+            }
+            for kind in [
+                Kind::Mac,
+                Kind::Device(DevicePlatform::Ios),
+                Kind::Device(DevicePlatform::Android),
+                Kind::Problem,
+            ] {
+                let (fill, mark) = palette.tile(kind);
+                let ratio = contrast(mark, fill);
+                assert!(ratio >= 3.0, "{id} {kind:?}: {ratio}");
             }
             let ratio = contrast(palette.primary_text, palette.primary);
             assert!(ratio >= 4.5, "{id} primary: {ratio}");

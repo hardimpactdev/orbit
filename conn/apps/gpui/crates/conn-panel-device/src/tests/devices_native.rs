@@ -171,7 +171,8 @@ fn devices_enabling_follows_the_tools_the_hub_records(cx: &mut TestAppContext) {
     };
     let rows = labels(cx, window);
     assert!(!has(&rows, "Turn on a Mac"), "one is on, though not ready");
-    assert!(has(&rows, "Manage device nodes") && has(&rows, "Enable node-3"));
+    assert!(has(&rows, "Manage device nodes"));
+    assert!(!rows.iter().any(|row| row.contains("node-3")), "{rows:?}");
     for (status, line) in [
         ("installing", "Simulators · Installing device tools…"),
         ("installed", "Simulators · Starting device tools…"),
@@ -197,7 +198,7 @@ fn never() -> OrbitFleetClient {
 }
 
 #[gpui_kit::test]
-fn devices_list_puts_screen_first_and_macs_that_are_off_last(cx: &mut TestAppContext) {
+fn devices_list_puts_screen_first_and_leaves_out_macs_that_are_off(cx: &mut TestAppContext) {
     let rt = idle_runtime();
     let (window, panel) = mount(cx);
     let vm = vm_candidate(&rt);
@@ -223,7 +224,6 @@ fn devices_list_puts_screen_first_and_macs_that_are_off_last(cx: &mut TestAppCon
         "Start Pixel 9 on node-2",
         "Open node-3 screen",
         "Start iPhone 16 Pro on node-5",
-        "Enable node-4",
         "Open mac-vm-1 screen",
     ];
     let places: Vec<f32> = order.map(|label| top(cx, window, label)).to_vec();
@@ -238,11 +238,206 @@ fn devices_list_puts_screen_first_and_macs_that_are_off_last(cx: &mut TestAppCon
         "only its Screen is on: {rows:?}"
     );
 
-    click(cx, window, "device-enable-node-4");
     assert!(
-        has(&labels(cx, window), "Screen on node-4"),
-        "Enable opens Manage"
+        !rows.iter().any(|row| row.contains("node-4")),
+        "one that is off is only under Manage: {rows:?}"
     );
+
+    // The search leaves rows, never other targets.
+    search(cx, window, &panel, "IPHONE node-2");
+    let rows = labels(cx, window);
+    for (label, shown) in [
+        ("Open iPhone 16 Pro on node-2", true),
+        ("Power off iPhone 16 Pro on node-2", true),
+        ("Start Pixel 9 on node-2", false),
+        ("Open node-2 screen", false),
+        ("Start iPhone 16 Pro on node-5", false),
+        ("Open mac-vm-1 screen", false),
+    ] {
+        assert_eq!(has(&rows, label), shown, "{label}: {rows:?}");
+    }
+    click(cx, window, "device-search-clear");
+    let cleared: Vec<f32> = order.map(|label| top(cx, window, label)).to_vec();
+    assert_eq!(cleared, places, "clear brings every row back");
+    let typing = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            use gpui_kit::Focusable as _;
+            panel.read(cx).search.focus_handle(cx).is_focused(window)
+        })
+        .expect("window")
+    };
+    assert!(typing(cx), "and the search goes on");
+
+    cx.update_window(window, |_, window, cx| window.input("no such thing", cx))
+        .expect("window");
+    let rows = labels(cx, window);
+    assert!(has(&rows, "No devices match “no such thing”"), "{rows:?}");
+    assert!(has(&rows, "Refresh devices") && has(&rows, "Manage device nodes"));
+    cx.simulate_keystrokes(window, "escape");
+    assert!(has(&labels(cx, window), "Open node-3 screen"));
+    assert!(!typing(cx), "Escape empties the search and leaves it");
+}
+
+/// Types `query` over what the list is searched for.
+fn search(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    panel: &Entity<DevicePanel>,
+    query: &str,
+) {
+    cx.update_window(window, |_, window, cx| {
+        let input = panel.read(cx).search.clone();
+        input.update(cx, |input, cx| {
+            input.set_value(query.to_owned(), window, cx);
+        });
+        panel.update(cx, |_, cx| cx.notify());
+    })
+    .expect("window");
+}
+
+#[gpui_kit::test]
+fn devices_search_finds_offline_missing_and_busy_macs_and_vms(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = mount(cx);
+    let mut vm = vm_candidate(&rt);
+    vm.current = true;
+    let mut away = mac("node-3", true, true, json!({}));
+    away["online"] = json!(false);
+    let mut asks = mac("node-6", true, false, json!({}));
+    asks["remote_control"] = json!("needs_permissions");
+    let fleet = DeviceFleet {
+        read: next_read(),
+        nodes: Some(nodes(&[
+            mac(
+                "node-2",
+                true,
+                true,
+                json!({"ios": "ready", "android": "android_sdk_missing"}),
+            ),
+            away,
+            mac("node-5", false, true, starting()),
+            asks,
+        ])),
+        vms: vec![vm.clone()],
+        hub: Some(vm.hub),
+        ..DeviceFleet::default()
+    };
+    cx.update(|cx| panel.update(cx, |p, cx| p.set_fleet(fleet, cx)));
+    devices(cx, &panel, "node-2", json!([iphone(true)]));
+    let key = ("node-2".to_owned(), "UDID-1".to_owned());
+    cx.update(|cx| panel.update(cx, |p, _| p.hub.stopping.insert(key)));
+
+    let sdk = "Install the Android SDK to use Android emulators";
+    let every = [
+        "Open node-2 screen",
+        "Power off iPhone 16 Pro on node-2",
+        sdk,
+        "Last seen recently",
+        "Simulators setup",
+        "Screen needs permission",
+        "Open mac-vm-1 screen",
+    ];
+    for (query, found) in [
+        ("offline", &[3][..]),
+        ("emulator offline", &[3]),
+        ("android sdk missing", &[2]),
+        ("powering off", &[1]),
+        ("running", &[1]),
+        ("setting up", &[4]),
+        ("needs permission", &[5]),
+        ("desktop ready", &[0, 6]),
+        ("STUDIO", &[6]),
+        ("virtual this thread", &[6]),
+        ("node-2", &[0, 1, 2]),
+        ("node-2 node-3", &[]),
+        ("   ", &[0, 1, 2, 3, 4, 5, 6]),
+    ] {
+        search(cx, window, &panel, query);
+        let rows = labels(cx, window);
+        for (index, label) in every.iter().enumerate() {
+            assert_eq!(
+                has(&rows, label),
+                found.contains(&index),
+                "{query}: {label}: {rows:?}"
+            );
+        }
+        let none = rows.iter().any(|row| row.starts_with("No devices match"));
+        assert_eq!(none, found.is_empty(), "{query}: {rows:?}");
+    }
+
+    // A refusal and a Mac's error are not searched away.
+    search(cx, window, &panel, "nothing like it");
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.hub.refused.insert("node-3".into(), "Refused.".into());
+            let inventory = p.hub.inventories.get_mut("node-2").expect("node-2");
+            inventory.error = Some("The Mac did not answer.".into());
+            p.hub.read_error = Some("Could not read the Macs.".into());
+            cx.notify();
+        });
+    });
+    let rows = labels(cx, window);
+    for error in [
+        "Refused.",
+        "The Mac did not answer.",
+        "Could not read the Macs.",
+    ] {
+        assert!(has(&rows, error), "{error}: {rows:?}");
+    }
+}
+
+/// A refresh while a filter is on, and while the mouse is down: another emulator took the port, and the press that began
+/// on the first one reaches neither.
+#[gpui_kit::test]
+fn devices_a_refresh_under_a_filter_never_retargets_a_press(cx: &mut TestAppContext) {
+    let (window, panel) = mount(cx);
+    registry(
+        cx,
+        &panel,
+        Some(&never()),
+        &[mac("node-2", true, true, ready())],
+    );
+    let list = |cx: &mut TestAppContext, name: &str, running: bool| {
+        let device =
+            json!({"id": "emulator-5554", "name": name, "platform": "android", "running": running});
+        devices(cx, &panel, "node-2", json!([device, iphone(true)]));
+    };
+    for (button, running) in [
+        ("device-open-node-2-emulator-5554", true),
+        ("device-open-node-2-emulator-5554", false),
+        ("device-power-off-node-2-emulator-5554", true),
+    ] {
+        list(cx, "Pixel_8", running);
+        search(cx, window, &panel, "android");
+        let at = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.find(button).bounds().center()
+            })
+            .expect("window");
+        let left = gpui_kit::MouseButton::Left;
+        let none = gpui_kit::Modifiers::default();
+        let mut mouse = gpui_kit::VisualTestContext::from_window(window, cx);
+        mouse.simulate_mouse_move(at, None, none);
+        mouse.simulate_mouse_down(at, left, none);
+        list(cx, "Pixel_9", running);
+        assert!(!has(&labels(cx, window), "iPhone 16 Pro"));
+        let mut mouse = gpui_kit::VisualTestContext::from_window(window, cx);
+        mouse.simulate_mouse_up(at, left, none);
+        cx.read(|cx| {
+            let p = panel.read(cx);
+            assert!(p.open_device().is_none(), "{button}");
+            assert!(p.starting_device().is_none(), "{button}");
+            assert!(p.hub.stopping.is_empty(), "{button}");
+        });
+    }
+    // A whole press opens what the row names now.
+    list(cx, "Pixel_9", true);
+    click(cx, window, "device-open-node-2-emulator-5554");
+    cx.read(|cx| {
+        let open = panel.read(cx).open_device().expect("open");
+        assert_eq!(open.device.name, "Pixel_9");
+    });
 }
 
 #[gpui_kit::test]
@@ -372,51 +567,180 @@ fn devices_manage_lists_every_mac_with_its_own_agent_permission(cx: &mut TestApp
     }
 }
 
-/// Every row of a page starts and ends on the same edges, inside the 576 px column.
+/// Every row starts and ends on the same edges, those of the bar's containers, at any width and in both themes.
 #[gpui_kit::test]
 fn devices_rows_and_switches_share_their_edges(cx: &mut TestAppContext) {
-    for width in [420.0, 900.0] {
+    for (width, theme) in [(420.0, "conn-light"), (900.0, "dark-ocean")] {
         let (window, panel) = mount_wide(cx, width);
+        let tokens = Tokens::derive(&conn_theme::theme_by_id(theme).expect("theme"));
+        cx.update(|cx| panel.update(cx, |p, cx| p.set_tokens(tokens, cx)));
         registry(
             cx,
             &panel,
-            None,
+            Some(&never()),
             &[
                 mac("node-2", true, true, ready()),
                 mac("node-4", false, false, json!({})),
             ],
         );
+        devices(cx, &panel, "node-2", json!([iphone(true), pixel(false)]));
+        // The first layout says how wide the panel is.
+        let _ = labels(cx, window);
+        cx.run_until_parked();
+        let edges = |cx: &mut TestAppContext, ids: &[&'static str]| -> Vec<(f32, f32, f32)> {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                ids.iter()
+                    .map(|id| {
+                        let bounds = window.find(*id).bounds();
+                        let [left, right, height] =
+                            [bounds.left(), bounds.right(), bounds.size.height].map(f32::from);
+                        (left, right, height)
+                    })
+                    .collect()
+            })
+            .expect("window")
+        };
+        // 4 px and the card's line.
+        let (left, right) = (5.0, width - 5.0);
+        let list = [
+            "device-screen-node-2",
+            "device-row-node-2-UDID-1-iPhone 16 Pro",
+            "device-row-node-2-emulator-5554-Pixel 9",
+        ];
+        for row in edges(cx, &list) {
+            assert_eq!(row, (left, right, 44.0), "{width}");
+        }
+        let field = edges(cx, &["device-search"])[0];
+        assert_eq!((field.0, field.2), (4.0, 28.0));
+        // The heading's icon is under the search's: 10 px in its field, 15 px wide.
+        let icon = cx
+            .update_window(window, |_, window, _| {
+                window
+                    .within("device-mac-node-2")
+                    .find("device-section-icon")
+                    .bounds()
+            })
+            .expect("window");
+        assert_eq!(
+            (f32::from(icon.left()), f32::from(icon.size.width)),
+            (14.0, 15.0)
+        );
+        // One column of actions: ⋯ stands over the middle of the last button.
+        let column = edges(
+            cx,
+            &[
+                "device-menu-node-2",
+                "vm-row-node:node-2",
+                "device-open-node-2-UDID-1",
+            ],
+        );
+        let middles: Vec<f32> = column.iter().map(|at| (at.0 + at.1) / 2.0).collect();
+        assert!(middles.iter().all(|x| *x == middles[0]), "{middles:?}");
+        let manage = edges(cx, &["device-manage"])[0];
+        assert_eq!(manage.1, width - 6.0);
+        assert_eq!(
+            manage.1 - manage.0 == 24.0,
+            width <= 480.0,
+            "words only in a wide bar"
+        );
+
         click(cx, window, "device-manage");
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            let edges = |id: &'static str| {
-                let bounds = window.find(id).bounds();
-                (f32::from(bounds.left()), f32::from(bounds.right()))
-            };
-            let rows = [
+        let rows = edges(
+            cx,
+            &[
                 "device-manage-node-2",
                 "device-manage-screen-node-2",
                 "device-manage-simulators-node-2",
                 "device-manage-agents-node-2",
                 "device-manage-node-4",
-            ]
-            .map(edges);
-            assert!(rows.iter().all(|row| *row == rows[0]), "{rows:?}");
-            let (left, right) = rows[0];
-            assert!(left >= 16.0 && right <= width - 16.0 && right - left <= 576.0);
-            let switches = [
+            ],
+        );
+        assert!(
+            rows.iter()
+                .all(|row| (row.0, row.1) == (left, right) && row.2 >= 44.0),
+            "{rows:?}"
+        );
+        let switches = edges(
+            cx,
+            &[
                 "device-switch-screen-node-2",
                 "device-switch-simulators-node-2",
                 "device-switch-agents-node-2",
                 "device-switch-screen-node-4",
-            ]
-            .map(|id| edges(id).1);
-            assert!(
-                switches.iter().all(|end| *end == right - 12.0),
-                "{switches:?}"
-            );
-        })
-        .expect("window");
+            ],
+        );
+        assert!(
+            switches.iter().all(|at| at.1 == right - 6.0),
+            "{switches:?}"
+        );
+        // The list's bar has no line, Manage's has one.
+        let bar = edges(cx, &["device-toolbar"])[0].2;
+        click(cx, window, "device-back");
+        assert_eq!((edges(cx, &["device-toolbar"])[0].2, bar), (36.0, 37.0));
+    }
+}
+
+/// Everything a narrow panel shows over a simulator has its name, fits, and Tools lies under the bar that closes it.
+#[gpui_kit::test]
+fn devices_simulator_controls_keep_their_names_in_a_narrow_panel(cx: &mut TestAppContext) {
+    for width in [360.0, 900.0] {
+        let (window, panel) = mount_wide(cx, width);
+        registry(
+            cx,
+            &panel,
+            Some(&never()),
+            &[mac("node-2", true, true, ready())],
+        );
+        for (device, own) in [
+            (iphone(true), &["Home", "Rotate device"][..]),
+            (pixel(true), &["Home", "Back", "Recents"]),
+        ] {
+            let device: conn_client::device_hub::RelayDevice =
+                serde_json::from_value(device).expect("device");
+            cx.update(|cx| panel.update(cx, |p, cx| p.select_device("node-2", device, cx)));
+            let mut names = own.to_vec();
+            names.extend([
+                "Device tools",
+                "Save screenshot",
+                "Switch device",
+                "Power off device",
+                "Annotate screen",
+                "Annotations queue",
+            ]);
+            let _ = labels(cx, window);
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let mut last = 0.0;
+                for name in &names {
+                    let bounds = window.find_by_label(name).bounds();
+                    let (left, right) = (f32::from(bounds.left()), f32::from(bounds.right()));
+                    assert!(left >= last && right <= width, "{name}: {bounds:?}");
+                    assert_eq!(f32::from(bounds.size.height), 24.0, "{name}");
+                    last = right;
+                }
+                window.click("device-rail-tools", cx);
+                window.render_frame(cx);
+                let tools = window.find_by_label("Close tools").bounds();
+                let bar = window.find_by_label("Device controls").bounds();
+                assert_eq!(f32::from(bar.size.height), 37.0);
+                assert_eq!(tools.top() >= bar.bottom(), width < 540.0, "{tools:?}");
+                assert_eq!(f32::from(bar.right()) == width, width < 540.0);
+                window.click("device-tools-close", cx);
+                window.render_frame(cx);
+                assert!(window.try_find_by_label("Close tools").is_none());
+                window.click("device-rail-annotations-queue", cx);
+                assert!(panel.read(cx).annotations.queue_open);
+                window.render_frame(cx);
+                window.click("device-rail-annotations-queue", cx);
+                assert!(!panel.read(cx).annotations.queue_open, "it closes it too");
+                window.render_frame(cx);
+                window.click("device-rail-switch", cx);
+            })
+            .expect("window");
+        }
+        assert!(has(&labels(cx, window), "Open node-2 screen"));
     }
 }
 
@@ -531,6 +855,55 @@ fn devices_a_refused_switch_stays_where_the_hub_has_it(cx: &mut TestAppContext) 
         ],
         "Screen changes alone"
     );
+}
+
+/// Another Mac is turned on under Manage alone. It joins the list, and leaves it with its last switch.
+#[gpui_kit::test]
+fn devices_manage_adds_a_mac_to_the_list_and_takes_it_off(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, panel) = mount(cx);
+    let rows = vec![
+        mac("node-2", false, false, json!({})),
+        mac("node-3", true, false, json!({})),
+    ];
+    let hub = Arc::new(Hub {
+        rows: Mutex::new(rows.clone()),
+        ..Hub::default()
+    });
+    registry(cx, &panel, Some(&OrbitFleetClient::new(hub.clone())), &rows);
+    let settled = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let hub = &panel.read(cx).hub;
+            hub.writing.is_empty() && !hub.reading
+        })
+    };
+    let listed = |cx: &mut TestAppContext| {
+        let rows = labels(cx, window);
+        assert!(has(&rows, "node-3 actions"), "{rows:?}");
+        rows.iter().any(|row| row.contains("node-2"))
+    };
+    assert!(!listed(cx), "nothing on the list turns node-2 on");
+    let flip = |cx: &mut TestAppContext, which: &str| {
+        click(cx, window, "device-manage");
+        click(cx, window, &format!("device-switch-{which}-node-2"));
+        wait_until(cx, settled);
+        click(cx, window, "device-back");
+    };
+    flip(cx, "simulators");
+    assert!(listed(cx));
+    flip(cx, "screen");
+    flip(cx, "simulators");
+    assert!(listed(cx), "its Screen is still on");
+    flip(cx, "screen");
+    assert!(!listed(cx), "both are off");
+
+    *hub.refuse.lock().unwrap() = Some((403, "node_access.required"));
+    click(cx, window, "device-manage");
+    click(cx, window, "device-switch-screen-node-2");
+    wait_until(cx, settled);
+    assert_eq!(switch(cx, window, "Screen on node-2"), Some(false));
+    click(cx, window, "device-back");
+    assert!(!listed(cx), "a refused switch adds nothing");
 }
 
 /// The ⋯ menu changes the same Hub settings, and simulators going off take the agents' permission with them.

@@ -44,6 +44,7 @@ pub struct Rgba {
 
 impl Rgba {
     pub const TRANSPARENT: Self = Self::new(0.0, 0.0, 0.0, 0.0);
+    pub const WHITE: Self = Self::new(1.0, 1.0, 1.0, 1.0);
 
     #[must_use]
     pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Self {
@@ -74,6 +75,29 @@ pub const CLAUDE_BRAND: Rgba = Rgba::new(
     0xd9 as f32 / 255.0,
     0x77 as f32 / 255.0,
     0x57 as f32 / 255.0,
+    1.0,
+);
+
+/// Android's green, deep enough (3:1) for a white robot on it.
+pub const ANDROID_GREEN: Rgba = Rgba::new(
+    0x1f as f32 / 255.0,
+    0xa8 as f32 / 255.0,
+    0x62 as f32 / 255.0,
+    1.0,
+);
+
+/// The blue of Conn's own dark theme. It marks an iPhone or iPad in every dark theme, also one whose accent is no blue.
+pub const CONN_BLUE_DARK: Rgba = Rgba::new(
+    0x34 as f32 / 255.0,
+    0x6b as f32 / 255.0,
+    0xf1 as f32 / 255.0,
+    1.0,
+);
+/// [`CONN_BLUE_DARK`] for the light themes.
+pub const CONN_BLUE_LIGHT: Rgba = Rgba::new(
+    0x1b as f32 / 255.0,
+    0x4e as f32 / 255.0,
+    0xd8 as f32 / 255.0,
     1.0,
 );
 

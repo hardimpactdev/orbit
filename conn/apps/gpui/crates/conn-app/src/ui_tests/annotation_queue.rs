@@ -1090,7 +1090,7 @@ impl gpui_kit::Render for QueueFixture {
         _: &mut gpui_kit::Window,
         cx: &mut gpui_kit::Context<'_, Self>,
     ) -> impl gpui_kit::IntoElement {
-        use conn_annotations::{QueuePopoverAnchor, QueuePopoverCallbacks, render_queue_popover};
+        use conn_annotations::{QueuePopoverCallbacks, render_queue_popover};
         use gpui_kit::{ParentElement as _, Styled as _, div};
         use std::rc::Rc;
 
@@ -1127,7 +1127,6 @@ impl gpui_kit::Render for QueueFixture {
         div().relative().size_full().child(render_queue_popover(
             &self.state,
             &self.tokens,
-            QueuePopoverAnchor::BelowRight,
             callbacks,
         ))
     }

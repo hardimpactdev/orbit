@@ -1,13 +1,14 @@
 //! The Devices panel's **Virtual Machines** list and the Mac desktop viewport.
 //!
-//! A browser-style toolbar shows the status dot, device name, Dynamic switch and Disconnect
-//! above the live desktop. `conn-video` decodes it into `420f` `IOSurface`s, which the viewport
-//! paints with `Window::paint_surface`, fitted with `conn_video::fit` without a CPU copy.
+//! A docked bar shows the Mac's name, which opens the switcher, and Disconnect above the live
+//! desktop, and says the connection's state to assistive technology. `conn-video` decodes the
+//! desktop into `420f` `IOSurface`s, which the viewport paints with `Window::paint_surface`,
+//! fitted with `conn_video::fit` without a CPU copy.
 //!
-//! Always 2× Retina. In **Dynamic** (the default) the Mac's display follows the viewport: a
-//! size the viewport keeps for 200 ms, at least 8 pt from the last one asked for, becomes a
-//! `configure` for a display of that many points at 2×, so the desktop fills the panel 1:1.
-//! **Fit** streams the Mac's own 1440×900 pt display at 2× and letterboxes it.
+//! Always 2× Retina. The Mac's display follows the viewport: a size the viewport keeps for
+//! 200 ms, at least 8 pt from the last one asked for, becomes a `configure` for a display of
+//! that many points at 2×, so the desktop fills the panel 1:1. A Mac whose display cannot be
+//! resized streams it as it is, fitted, and a notice says so.
 //!
 //! Input follows `conn_client::screen`: pointer coordinates are normalized to the fitted
 //! frame; moves are sent on hover, not only while dragging (the client coalesces them).
@@ -55,14 +56,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use conn_client::screen::{
-    KeyPhase, MouseButton as ScreenButton, PointerKind, ScreenClientMessage, mods,
+    KeyPhase, MouseButton as ScreenButton, PointerKind, ScreenClientMessage, ScreenDisplayMode,
+    mods,
 };
 use conn_state::PanelOwner;
 use conn_ui::a11y::ConnA11yExt as _;
-use conn_ui::chrome::{self, ConnTooltipExt as _, XS_LINE_HEIGHT_PX, XS_TEXT_PX};
+use conn_ui::chrome::{
+    self, BarButtonState, BarEdge, ConnTooltipExt as _, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
+};
 use conn_ui::color::to_hsla;
-use conn_ui::controls::{disabled_pill_switch, pill_switch_labeled};
-use conn_ui::icons::superhero_icon;
 use conn_video::distributed::{self, UserInfo};
 use conn_video::event_tap::TapOutput;
 use conn_video::fit::{FrameRect, fitted_frame_rect, map_window_point_to_screen};
@@ -71,7 +73,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
-    FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyUpEvent, Keystroke, MouseButton,
+    FocusHandle, InteractiveElement, IntoElement, KeyUpEvent, Keystroke, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, ParentElement, Pixels,
     Point, ScrollDelta, ScrollEvent, Styled, Subscription, Task, UTF16Selection, Window, canvas,
     div, point, px, size,
@@ -79,12 +81,13 @@ use gpui_kit::{
 
 use super::DevicePanel;
 use super::layout::{
-    Card, Label, Look, Palette, button, copy, note, row, section, section_header, tile,
+    Card, Kind, Label, Look, Palette, button, copy, note, row, section, section_header, status_row,
+    tile,
 };
-use super::macs::Tone;
+use super::search::Search;
 use super::ui::{
-    DeviceMenuEntry, DeviceMenuRow, MenuAnchor, PILL_RADIUS_PX, SM_LINE_HEIGHT_PX, SM_TEXT_PX,
-    device_dropdown_menu,
+    DeviceMenuEntry, DeviceMenuRow, MenuAnchor, SM_LINE_HEIGHT_PX, SM_TEXT_PX,
+    device_dropdown_menu, icon_button, icon_button_untipped, loose,
 };
 use super::vm_capture::{Capture, PERMISSION_LABEL, place_viewport};
 use super::vm_hotkey::{FORWARD_NOTIFICATION, FocusAnnouncer, FocusGate};
@@ -93,8 +96,8 @@ use super::vm_session::{
     MAX_PARKED_REMOTE_SESSIONS, ParkTimer, RemoteControlSession, SessionId, StreamTasks, TargetKey,
 };
 use super::vm_stream::{
-    KeyRoute, PARK_TIMEOUT, RESIZE_DEBOUNCE, ScreenTarget, VmDisplayMode, VmEvent, VmFrame,
-    VmStatus, clipboard_payload, configure_message, diagnostic, dynamic_size, input_epoch,
+    KeyRoute, PARK_TIMEOUT, RESIZE_DEBOUNCE, RESIZE_FAILED, ScreenTarget, VmEvent, VmFrame,
+    VmStatus, clipboard_payload, diagnostic, dynamic_configure, dynamic_size, input_epoch,
     is_stale_frame, mods_of, route_key_down, start_vm_stream,
 };
 use super::vm_stream_stats::{FrameStamp, REPORT_INTERVAL, VmStreamStats};
@@ -110,8 +113,9 @@ const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const SCREEN_LOCKED: &str = "The remote Mac's screen is locked.";
 /// Why a target the user disconnected shows no screen, to another thread that opened it too.
 const USER_DISCONNECTED: &str = "You disconnected from this screen.";
-/// The height of the toolbar's device switcher.
-const SWITCHER_HEIGHT_PX: f32 = 24.0;
+/// Why a Mac's desktop does not fill the panel.
+pub(super) const CANNOT_RESIZE: &str =
+    "Remote Control on this Mac cannot resize its display, so it is fitted instead.";
 
 /// The Virtual Machines list and the window's Remote Control sessions, kept on [`DevicePanel`].
 pub(super) struct VmState {
@@ -834,12 +838,12 @@ impl DevicePanel {
             }
             VmEvent::Hello(hello) => {
                 session.hello = Some(hello);
-                // A new socket starts on the helper's own display; ask for the chosen mode.
+                // A new socket starts on the helper's own display; ask for the viewport's size.
                 if !session.configured {
                     session.configured = true;
                     session.requested_size = None;
                     if shown {
-                        self.vm_send_mode(cx);
+                        self.vm_send_size(cx);
                     }
                 }
             }
@@ -851,17 +855,15 @@ impl DevicePanel {
                 // A paste of either path must not land on the new layout; its write keeps
                 // its place for the late answer.
                 session.pastes.cancel_all();
-                // A new epoch supersedes what the last one reported.
-                session.note = None;
-                if session.mode == VmDisplayMode::Dynamic
-                    && session.requested_size.is_some()
-                    && config.mode.is_none()
-                {
-                    session.note = Some(
-                        "Remote Control on this VM cannot resize its display, so it is fitted instead."
-                            .to_owned(),
-                    );
-                }
+                // A new epoch supersedes what the last one reported, but not why its picture is fitted.
+                session.note = match config.mode {
+                    // Only an older helper leaves the mode out: it cannot resize at all.
+                    None if session.requested_size.is_some() => Some(CANNOT_RESIZE.to_owned()),
+                    Some(ScreenDisplayMode::Fixed) => {
+                        session.failed_size.as_ref().map(|(_, why)| why.clone())
+                    }
+                    _ => None,
+                };
                 session.config = Some(config);
                 if shown {
                     // Capture stays on; it drops input until a frame of this epoch shows.
@@ -894,6 +896,9 @@ impl DevicePanel {
             VmEvent::VideoIssue(message) => session.note = Some(message),
             VmEvent::ServerError { code, message } => {
                 session.note = Some(format!("{message} ({code})"));
+                if code == RESIZE_FAILED {
+                    session.failed_size = session.requested_size.zip(session.note.clone());
+                }
                 if code == CLIPBOARD_READ_REFUSED {
                     session.copy_refused();
                 }
@@ -1136,23 +1141,7 @@ impl DevicePanel {
         .detach();
     }
 
-    /// Switches between Dynamic and Fit and asks the VM for it.
-    pub(super) fn vm_set_mode(&mut self, mode: VmDisplayMode, cx: &mut Context<'_, Self>) {
-        let Some(session) = self
-            .vm
-            .shown_session_mut()
-            .filter(|session| session.mode != mode)
-        else {
-            return;
-        };
-        session.mode = mode;
-        session.note = None;
-        session.requested_size = None;
-        self.vm_send_mode(cx);
-        cx.notify();
-    }
-
-    /// The viewport's size in points, as Dynamic asks for it.
+    /// The display size to ask for: the viewport's, in points.
     fn vm_viewport_size(&self) -> Option<(u32, u32)> {
         let bounds = self.vm.viewport.get()?;
         Some(dynamic_size(
@@ -1161,31 +1150,24 @@ impl DevicePanel {
         ))
     }
 
-    /// Asks the live socket for the chosen mode at once: Fit, or Dynamic at the viewport's
-    /// current size (once it has one; the next layout sends it otherwise). Without the control
-    /// lease only Fit's encoding is asked for: the display is the controller's to change.
-    fn vm_send_mode(&mut self, cx: &mut Context<'_, Self>) {
-        let viewport = self.vm_viewport_size();
+    /// Asks the live socket for a display of the viewport's current size at once. Without one yet, the next layout asks.
+    fn vm_send_size(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(size) = self.vm_viewport_size() else {
+            return;
+        };
         let Some(session) = self.vm.shown_session_mut() else {
             return;
         };
-        let size = match session.mode {
-            VmDisplayMode::Dynamic if viewport.is_none() => return,
-            VmDisplayMode::Dynamic => viewport,
-            VmDisplayMode::Fit => None,
-        };
-        if let Some(message) = configure_message(session.mode, size, session.target.is_host())
-            && session.send(message)
-        {
-            session.requested_size = size;
+        if session.send(dynamic_configure(size)) {
+            session.requested_size = Some(size);
         }
         cx.notify();
     }
 
-    /// The viewport changed size. In Dynamic, once it keeps a size for [`RESIZE_DEBOUNCE`]
-    /// that is far enough from the last one asked for, the Mac's display follows it. The
-    /// socket's first size goes at once, and so does the first layout after a resume: nothing on
-    /// screen is being resized yet, and the helper waits for it before it starts capturing.
+    /// The viewport changed size. Once it keeps a size for [`RESIZE_DEBOUNCE`] that is far enough
+    /// from the last one asked for, the Mac's display follows it. The socket's first size goes at
+    /// once, and so does the first layout after a resume: nothing on screen is being resized yet,
+    /// and the helper waits for it before it starts capturing.
     pub(super) fn vm_viewport_resized(&mut self, cx: &mut Context<'_, Self>) {
         let Some(size) = self.vm_viewport_size() else {
             return;
@@ -1198,7 +1180,7 @@ impl DevicePanel {
             return;
         }
         if at_once {
-            self.vm_send_mode(cx);
+            self.vm_send_size(cx);
             return;
         }
         session.resize_nonce = session.resize_nonce.wrapping_add(1);
@@ -1212,7 +1194,7 @@ impl DevicePanel {
                 if panel.vm.live_shown(&id).is_some_and(|session| {
                     session.resize_nonce == nonce && session.follows_viewport(size)
                 }) {
-                    panel.vm_send_mode(cx);
+                    panel.vm_send_size(cx);
                 }
             });
         })
@@ -1477,9 +1459,19 @@ impl DevicePanel {
         cx.stop_propagation();
     }
 
+    /// Whether the list has a VM.
+    pub(super) fn lists_vms(&self) -> bool {
+        let is_vm = |target: &ScreenTarget| matches!(target, ScreenTarget::Instance(_));
+        self.vm.entries.iter().any(is_vm)
+    }
+
     /// The Mac VMs that accept viewers, with a refresh, or a way to look for some. They have no switches: a running one
-    /// shares its screen.
-    pub(super) fn render_vm_section(&self, cx: &mut Context<'_, Self>) -> AnyElement {
+    /// shares its screen. `None` when `search` leaves none.
+    pub(super) fn render_vm_section(
+        &self,
+        search: &Search,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<AnyElement> {
         let palette = Palette::of(&self.tokens);
         let mut card = Card::new(&palette);
         for target in &self.vm.entries {
@@ -1487,41 +1479,32 @@ impl DevicePanel {
                 continue;
             };
             let key = target.key();
-            let mut subtitle = vec![vm.host.as_deref().unwrap_or("Orbit")];
-            if vm.current {
-                subtitle.push("this thread");
-            }
-            subtitle.push("Screen ready");
-            let open = button(
-                &palette,
-                Look::Plain,
-                Label {
-                    id: format!("vm-row-{key}").into(),
-                    spoken: format!("Open {} screen", vm.label).into(),
-                    icon: Some("superhero/arrow-up-right.svg"),
-                    text: "Open",
-                },
-                &self.tokens,
-                false,
-                cx.listener({
-                    let key = key.clone();
-                    move |panel, _, window, cx| panel.open_screen(&key, window, cx)
-                }),
+            let about = format!(
+                "Mac virtual machine · {}",
+                vm.host.as_deref().unwrap_or("Orbit")
             );
+            let state = if vm.current {
+                "Ready · this thread"
+            } else {
+                "Ready"
+            };
+            if !search.finds(&[&vm.label, &about, "VM Screen Mac desktop", state]) {
+                continue;
+            }
             card = card.row(
-                row(format!("device-vm-{key}"), vm.label.clone(), false)
-                    .child(tile(&palette, "superhero/desktop.svg", Tone::Muted))
-                    .child(
-                        copy(&palette, vm.label.clone())
-                            .child(note(&palette, subtitle.join(" · ")).truncate()),
-                    )
-                    .child(open),
+                row(
+                    format!("device-vm-{key}"),
+                    format!("{}, {about}, {state}", vm.label),
+                )
+                .conn_tooltip(about, &self.tokens)
+                .child(tile(&palette, "superhero/desktop.svg", Kind::Mac))
+                .child(copy(&palette, vm.label.clone()).child(note(&palette, state).truncate()))
+                .children(self.open_screen_button(key, &vm.label, cx)),
             );
         }
-        let find = |label: Label, cx: &mut Context<'_, Self>| {
-            let look = cx.listener(|panel, _, _, cx| panel.vm_find(cx));
-            button(&palette, Look::Plain, label, &self.tokens, false, look)
-        };
+        if card.is_empty() && search.is_on() {
+            return None;
+        }
         if card.is_empty() && !self.vm.searched {
             let label = Label {
                 id: "vm-find".into(),
@@ -1529,27 +1512,40 @@ impl DevicePanel {
                 icon: Some("superhero/desktop.svg"),
                 text: "Find VMs",
             };
-            return h_flex()
-                .w_full()
-                .justify_center()
-                .child(find(label, cx))
-                .into_any_element();
+            let find = cx.listener(|panel, _, _, cx| panel.vm_find(cx));
+            return Some(
+                h_flex()
+                    .w_full()
+                    .justify_center()
+                    .child(button(
+                        &palette,
+                        Look::Plain,
+                        label,
+                        &self.tokens,
+                        false,
+                        find,
+                    ))
+                    .into_any_element(),
+            );
         }
         if card.is_empty() {
             let text = "No Mac VMs found on your nodes";
-            card = card.row(row("vm-empty-state", text, true).child(note(&palette, text)));
+            card = card.row(status_row("vm-empty-state", text).child(note(&palette, text)));
         }
         let title = "Virtual Machines";
-        let refresh = Label {
-            id: "vm-refresh-list".into(),
-            spoken: "Refresh VMs".into(),
-            icon: Some("superhero/refresh.svg"),
-            text: "Refresh",
-        };
+        let refresh = icon_button(
+            "vm-refresh-list",
+            "panel.vm-refresh-list",
+            "superhero/refresh.svg",
+            "Refresh VMs",
+            &self.tokens,
+            BarButtonState::Idle,
+            cx.listener(|panel, _, _, cx| panel.vm_find(cx)),
+        );
         let header = section_header(&palette, Some("superhero/desktop.svg"), title)
             .child(div().flex_1())
-            .child(find(refresh, cx));
-        section("vm-section", title, header, card)
+            .child(refresh.test_support());
+        Some(section("vm-section", title, header, card))
     }
 
     /// Whether the Hub lists the screen `key` as ready to open.
@@ -1577,119 +1573,73 @@ impl DevicePanel {
         let tokens = &self.tokens;
         let entity = cx.entity();
         let muted = to_hsla(tokens.muted_foreground);
-        let connected = session.connected();
-        let dot_color = match &session.status {
-            VmStatus::Connected => to_hsla(tokens.success),
-            VmStatus::Connecting(_) => to_hsla(tokens.warning),
-            VmStatus::TccRequired(_) => to_hsla(tokens.destructive),
-            VmStatus::Disconnected(_) => muted,
-        };
-        let status_label = session.status.label();
-
-        let identity = chrome::toolbar_group(tokens)
-            .flex_1()
-            .min_w_0()
-            .px(px(10.0))
-            .gap(px(8.0))
-            .child(
-                div()
-                    .id("vm-status")
-                    .a11y(
-                        gpui_kit::Role::Status,
-                        "panel.device.vm-status",
-                        status_label.clone(),
-                    )
-                    .flex_shrink_0()
-                    .size(px(8.0))
-                    .rounded(px(PILL_RADIUS_PX))
-                    .bg(dot_color)
-                    .conn_tooltip(status_label, tokens)
-                    .test_support(),
+        // The picture and the notices show the state; assistive technology reads it here, where it takes no room.
+        let status = div()
+            .id("vm-status")
+            .a11y(
+                gpui_kit::Role::Status,
+                "panel.device.vm-status",
+                session.status.label(),
             )
-            .child(self.render_vm_switcher(session, cx));
-
-        let mode = session.mode;
-        let dynamic = mode == VmDisplayMode::Dynamic;
-        let switch = if connected {
-            let entity = entity.clone();
-            pill_switch_labeled(
-                "vm-mode-dynamic",
-                "Dynamic",
-                dynamic,
-                tokens,
-                move |_, cx| {
-                    let mode = match mode {
-                        VmDisplayMode::Dynamic => VmDisplayMode::Fit,
-                        VmDisplayMode::Fit => VmDisplayMode::Dynamic,
-                    };
-                    entity.update(cx, |p, cx| p.vm_set_mode(mode, cx));
-                },
-            )
-            .into_any_element()
-        } else {
-            disabled_pill_switch("vm-mode-dynamic", "Dynamic", dynamic, tokens).into_any_element()
-        };
-        let display = chrome::toolbar_group(tokens)
-            .gap(px(8.0))
-            .pl(px(10.0))
-            .pr(px(6.0))
-            .text_size(px(SM_TEXT_PX))
-            .line_height(px(SM_LINE_HEIGHT_PX))
-            .text_color(to_hsla(tokens.foreground))
-            .child("Dynamic")
-            .child(switch);
-
-        let mut actions = chrome::toolbar_group(tokens);
-        if matches!(
-            session.status,
-            VmStatus::Disconnected(_) | VmStatus::Connecting(Some(_))
-        ) {
-            actions = actions.child(
-                chrome::text_button(
-                    "vm-reconnect",
-                    None,
-                    "Reconnect",
-                    tokens,
-                    cx.listener(|p, _, _, cx| p.vm_reconnect(cx)),
-                )
-                .test_support(),
-            );
-        }
-        if self.vm_permission_button_shown() {
-            let tooltip = self.vm_permission_tooltip();
-            actions = actions.child(
-                chrome::icon_button(
-                    "vm-keyboard-access",
-                    "superhero/keyboard.svg",
-                    tokens,
-                    false,
-                    cx.listener(|p, _, _, cx| p.vm_open_capture_settings(cx)),
-                )
-                .a11y_button("panel.device.vm-keyboard-access", PERMISSION_LABEL)
-                .conn_tooltip(tooltip, tokens)
-                .test_support(),
-            );
-        }
-        let disconnect = chrome::icon_button(
-            "vm-disconnect",
-            "superhero/unplug.svg",
-            tokens,
-            false,
-            cx.listener(|p, _, _, cx| p.vm_close(cx)),
-        )
-        .a11y_button("panel.device.vm-disconnect", "Disconnect")
-        .conn_tooltip("Disconnect", tokens)
-        .test_support();
-        let toolbar = chrome::toolbar_row(tokens)
+            .absolute()
+            .top_0()
+            .left_0()
+            .size(px(1.0))
+            .test_support();
+        let mut toolbar = chrome::bar(tokens, BarEdge::Top)
             .id("vm-toolbar")
             .a11y(
                 gpui_kit::Role::Toolbar,
                 "panel.device.vm-toolbar",
                 "VM screen toolbar",
             )
-            .child(identity)
-            .child(display)
-            .child(actions.child(disconnect))
+            .relative()
+            .child(status)
+            .child(self.render_vm_switcher(session, cx));
+        if matches!(
+            session.status,
+            VmStatus::Disconnected(_) | VmStatus::Connecting(Some(_))
+        ) {
+            toolbar = toolbar.child(
+                loose(chrome::bar_button(
+                    "vm-reconnect",
+                    tokens,
+                    BarButtonState::Idle,
+                ))
+                .a11y_button("panel.vm-reconnect", "Reconnect")
+                .px(px(8.0))
+                .on_click(cx.listener(|p, _, _, cx| p.vm_reconnect(cx)))
+                .child("Reconnect")
+                .test_support(),
+            );
+        }
+        let mut actions = chrome::bar_group(tokens);
+        if self.vm_permission_button_shown() {
+            actions = actions.child(
+                icon_button_untipped(
+                    "vm-keyboard-access",
+                    "panel.device.vm-keyboard-access",
+                    "superhero/keyboard.svg",
+                    PERMISSION_LABEL,
+                    tokens,
+                    BarButtonState::Idle,
+                    cx.listener(|p, _, _, cx| p.vm_open_capture_settings(cx)),
+                )
+                .conn_tooltip(self.vm_permission_tooltip(), tokens)
+                .test_support(),
+            );
+        }
+        let disconnect = icon_button(
+            "vm-disconnect",
+            "panel.device.vm-disconnect",
+            "superhero/unplug.svg",
+            "Disconnect",
+            tokens,
+            BarButtonState::Idle,
+            cx.listener(|p, _, _, cx| p.vm_close(cx)),
+        );
+        let toolbar = toolbar
+            .child(actions.child(disconnect.test_support()))
             .test_support();
 
         let notice = match (&session.status, session.hello, session.note.as_ref()) {
@@ -1883,6 +1833,8 @@ impl DevicePanel {
                     .flex_shrink_0()
                     .px(px(12.0))
                     .py(px(6.0))
+                    .border_b_1()
+                    .border_color(chrome::bar_line(tokens))
                     .text_size(px(XS_TEXT_PX))
                     .line_height(px(XS_LINE_HEIGHT_PX))
                     .text_color(if is_error {
@@ -1896,7 +1848,8 @@ impl DevicePanel {
         column.child(viewport).into_any_element()
     }
 
-    /// The toolbar's device name: opens the menu that switches to another target.
+    /// The bar's selector: the Mac on screen, which opens the menu that switches to another target. It takes the width
+    /// the other controls leave.
     fn render_vm_switcher(
         &self,
         session: &RemoteControlSession,
@@ -1904,24 +1857,24 @@ impl DevicePanel {
     ) -> AnyElement {
         let tokens = &self.tokens;
         let open = self.workspace_menu == Some(WorkspaceMenu::RemoteTarget);
-        let hover = to_hsla(tokens.shell_highlight);
         let label = session.target.label().to_owned();
-        let trigger = h_flex()
-            .id("vm-name")
-            .a11y_button("panel.device.vm-name", label.clone())
+        let state = if open {
+            BarButtonState::Open
+        } else {
+            BarButtonState::Idle
+        };
+        let trigger = chrome::bar_button("vm-name", tokens, state)
+            .a11y_desc(
+                gpui_kit::Role::Button,
+                "panel.device.vm-name",
+                label.clone(),
+                session.status.label(),
+            )
             .aria_expanded(open)
+            .flex_1()
             .min_w_0()
-            .h(px(SWITCHER_HEIGHT_PX))
-            .px(px(6.0))
-            .gap(px(4.0))
-            .items_center()
-            .rounded(px(PILL_RADIUS_PX))
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover))
-            .when(open, |el| el.bg(hover))
-            .text_size(px(SM_TEXT_PX))
-            .line_height(px(SM_LINE_HEIGHT_PX))
-            .font_weight(FontWeight::MEDIUM)
+            .px(px(8.0))
+            .gap(px(6.0))
             .text_color(to_hsla(tokens.foreground))
             // The press would close the menu that the click toggles.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1930,14 +1883,20 @@ impl DevicePanel {
                     p.toggle_workspace_menu(WorkspaceMenu::RemoteTarget, cx);
                 }),
             )
-            .child(div().min_w_0().truncate().child(label))
-            .child(superhero_icon(
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(chrome::bar_icon(
+                "vm-name",
                 "superhero/chevron-down.svg",
-                12.0,
-                to_hsla(tokens.muted_foreground),
+                tokens,
+                state,
             ))
             .test_support();
-        let mut anchor = div().relative().flex().min_w_0().child(trigger);
+        let mut anchor = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .child(chrome::bar_group(tokens).flex_1().min_w_0().child(trigger));
         if open {
             let rows = self.vm.entries.iter().map(|target| {
                 let key = target.key();
@@ -1964,7 +1923,7 @@ impl DevicePanel {
                 "vm-switch-menu",
                 tokens,
                 rows.collect(),
-                MenuAnchor::BelowStart(SWITCHER_HEIGHT_PX),
+                MenuAnchor::BelowStart(chrome::BAR_CONTROL_PX),
             ));
         }
         anchor.into_any_element()

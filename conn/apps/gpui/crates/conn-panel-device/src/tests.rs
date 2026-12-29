@@ -110,7 +110,7 @@ fn lists_mac_vms_and_opens_one_without_device_chrome(cx: &mut TestAppContext) {
     })
     .expect("window");
     let open = labels(cx, window);
-    for expected in ["mac-vm-1", "Dynamic", "Disconnect"] {
+    for expected in ["mac-vm-1", "Disconnect"] {
         assert_eq!(
             open.iter().filter(|l| *l == expected).count(),
             1,
@@ -120,6 +120,7 @@ fn lists_mac_vms_and_opens_one_without_device_chrome(cx: &mut TestAppContext) {
     for removed in [
         "studio",
         "Capture shortcuts",
+        "Dynamic",
         "Fit",
         "⌘Tab",
         "⌘Space",
@@ -495,15 +496,14 @@ fn command_c_fetches_the_guest_clipboard_after_key_up_without_a_note(cx: &mut Te
 }
 
 #[gpui_kit::test]
-fn vm_toolbar_fits_420_points_and_dynamic_only_toggles_while_connected(cx: &mut TestAppContext) {
-    use super::vm_stream::{VmDisplayMode, VmHello};
+fn vm_toolbar_fits_420_points_and_offers_no_display_mode(cx: &mut TestAppContext) {
     let rt = idle_runtime();
     let (window, panel) = live_vm(cx, &rt);
-    let check = |cx: &mut TestAppContext, status: &str, checked: bool, extra: Option<&str>| {
+    let check = |cx: &mut TestAppContext, status: &str, extra: Option<&str>| {
         cx.update_window(window, |_, w, cx| {
             w.render_frame(cx);
             let elements = w.elements();
-            let mut expected = vec![status, "mac-vm-1", "Dynamic"];
+            let mut expected = vec![status, "mac-vm-1"];
             expected.extend(extra);
             expected.push("Disconnect");
             let toolbar = elements
@@ -511,6 +511,7 @@ fn vm_toolbar_fits_420_points_and_dynamic_only_toggles_while_connected(cx: &mut 
                 .find(|e| e.label() == Some("VM screen toolbar"))
                 .expect("toolbar")
                 .bounds();
+            assert_eq!(toolbar.size.height, px(37.), "28 + 2 * 4 and its line");
             let mut placed = Vec::new();
             for element in elements
                 .iter()
@@ -528,9 +529,19 @@ fn vm_toolbar_fits_420_points_and_dynamic_only_toggles_while_connected(cx: &mut 
                     "{label} {bounds:?}"
                 );
                 match label {
-                    "Dynamic" => assert_eq!(element.checked(), Some(checked)),
                     "Disconnect" => assert_eq!(bounds.size, size(px(24.), px(24.))),
-                    s if s == status => assert_eq!(bounds.size, size(px(8.), px(8.))),
+                    "mac-vm-1" => {
+                        assert_eq!(element.description(), Some(status));
+                        // Its container stands 4 px from the edge and from the next control.
+                        assert_eq!(bounds.left(), px(6.));
+                        if extra.is_none() {
+                            assert_eq!(bounds.right(), px(420. - 4. - 28. - 4. - 2.));
+                        }
+                    }
+                    s if s == status => {
+                        assert_eq!(element.role(), Some(gpui_kit::Role::Status));
+                        assert_eq!(bounds.size, size(px(1.), px(1.)), "read, not drawn");
+                    }
                     _ => {}
                 }
                 placed.push((bounds.left(), label));
@@ -540,74 +551,25 @@ fn vm_toolbar_fits_420_points_and_dynamic_only_toggles_while_connected(cx: &mut 
                 placed.iter().map(|(_, label)| *label).collect::<Vec<_>>(),
                 expected
             );
+            assert!(w.find_all_by_role(gpui_kit::Role::Switch).is_empty());
         })
         .expect("window");
     };
-    check(cx, "Connected", true, None);
+    check(cx, "Connected", None);
     // A helper with raw input on a Mac without the grant: the permission button shows too.
-    vm_event(
-        cx,
-        &panel,
-        VmEvent::Hello(VmHello {
-            tcc: conn_client::screen::ScreenTccStatus {
-                screen_capture: true,
-                accessibility: true,
-                post_events: true,
-            },
-            screen_locked: false,
-            secure_input: false,
-            raw_input: true,
-            pause: false,
-        }),
-    );
-    check(
-        cx,
-        "Connected",
-        true,
-        Some(super::vm_capture::PERMISSION_LABEL),
-    );
-    let toggle = |cx: &mut TestAppContext| {
-        cx.update_window(window, |_, w, cx| w.click("vm-mode-dynamic", cx))
-            .expect("window")
-    };
-    toggle(cx);
-    assert_eq!(
-        cx.read(|cx| panel.read(cx).vm_session().mode),
-        VmDisplayMode::Fit
-    );
-    vm_event(
-        cx,
-        &panel,
-        VmEvent::Hello(VmHello {
-            tcc: conn_client::screen::ScreenTccStatus {
-                screen_capture: true,
-                accessibility: true,
-                post_events: true,
-            },
-            screen_locked: false,
-            secure_input: false,
-            raw_input: false,
-            pause: false,
-        }),
-    );
+    let mut hello = vm_hello(false);
+    hello.raw_input = true;
+    vm_event(cx, &panel, VmEvent::Hello(hello));
+    check(cx, "Connected", Some(super::vm_capture::PERMISSION_LABEL));
     // The one viewer always controls: a hello adds no control button.
-    check(cx, "Connected", false, None);
-    toggle(cx);
-    assert_eq!(
-        cx.read(|cx| panel.read(cx).vm_session().mode),
-        VmDisplayMode::Dynamic
-    );
+    vm_event(cx, &panel, VmEvent::Hello(vm_hello(false)));
+    check(cx, "Connected", None);
     vm_event(
         cx,
         &panel,
         VmEvent::Status(VmStatus::Disconnected("taken over".into())),
     );
-    check(cx, "Disconnected", true, Some("Reconnect"));
-    toggle(cx);
-    assert_eq!(
-        cx.read(|cx| panel.read(cx).vm_session().mode),
-        VmDisplayMode::Dynamic
-    );
+    check(cx, "Disconnected", Some("Reconnect"));
     assert!(labels(cx, window).iter().any(|l| l == "taken over"));
 }
 
@@ -1033,20 +995,154 @@ fn the_first_dynamic_size_goes_at_once_and_later_resizes_debounce(cx: &mut TestA
         ),
         "no 200 ms wait before the first size: {first:?}"
     );
-    cx.update(|cx| {
-        panel.update(cx, |p, cx| {
-            let mut bounds = p.vm.viewport.get().expect("viewport");
-            bounds.size.width += px(100.);
-            p.vm.viewport.set(Some(bounds));
-            p.vm_viewport_resized(cx);
-        })
-    });
-    assert!(sent(cx, &panel).is_empty(), "a later resize waits");
-    advance(cx, 200);
+    widen(cx, &panel, 100.);
+    advance(cx, 199);
+    assert!(sent(cx, &panel).is_empty(), "a later resize waits 200 ms");
+    advance(cx, 1);
     assert!(matches!(
         sent(cx, &panel).as_slice(),
         [ScreenClientMessage::Configure { .. }]
     ));
+}
+
+fn vm_config(
+    epoch: u64,
+    mode: Option<conn_client::screen::ScreenDisplayMode>,
+) -> super::vm_stream::VmConfig {
+    super::vm_stream::VmConfig {
+        epoch,
+        logical_width: 1440,
+        logical_height: 900,
+        encoded_width: 2880,
+        encoded_height: 1800,
+        mode,
+        codec: conn_client::screen::ScreenCodec::H264,
+    }
+}
+
+/// The shown session's socket asks for its first size.
+fn ask_for_size(cx: &mut TestAppContext, panel: &Entity<DevicePanel>) {
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.vm_session_mut().requested_size = None;
+            p.vm_viewport_resized(cx);
+        })
+    });
+}
+
+/// The viewport of the shown session gets `by` points wider.
+fn widen(cx: &mut TestAppContext, panel: &Entity<DevicePanel>, by: f32) {
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            let mut bounds = p.vm.viewport.get().expect("viewport");
+            bounds.size.width += px(by);
+            p.vm.viewport.set(Some(bounds));
+            p.vm_viewport_resized(cx);
+        })
+    });
+}
+
+/// A helper that cannot resize names no mode: its own display is fitted, and said so. Its answer asks for nothing again,
+/// only another panel size does, once. Input waits for the new epoch's picture.
+#[gpui_kit::test]
+fn a_mac_that_cannot_resize_is_fitted_and_not_asked_in_a_loop(cx: &mut TestAppContext) {
+    use conn_client::screen::ScreenDisplayMode;
+    let rt = idle_runtime();
+    let (window, panel) = parkable_vm(cx, &rt, true);
+    let _ = sent(cx, &panel);
+    let epoch = |cx: &TestAppContext| cx.read(|cx| panel.read(cx).vm_epoch());
+    let fitted = |cx: &mut TestAppContext| {
+        labels(cx, window)
+            .iter()
+            .any(|label| label == super::vm_screen::CANNOT_RESIZE)
+    };
+    ask_for_size(cx, &panel);
+    let asked = |messages: &[ScreenClientMessage]| {
+        matches!(
+            messages,
+            [ScreenClientMessage::Configure {
+                mode: Some(ScreenDisplayMode::Dynamic),
+                ..
+            }]
+        )
+    };
+    assert!(asked(&sent(cx, &panel)));
+    assert_eq!(epoch(cx), Some(1));
+
+    // The notice under the bar takes its height from the viewport, which is one more size.
+    vm_event(cx, &panel, VmEvent::Config(vm_config(2, None)));
+    assert!(fitted(cx));
+    assert_eq!(epoch(cx), None, "the picture is still the old epoch's");
+    cx.simulate_keystrokes(window, "enter");
+    assert!(sent(cx, &panel).is_empty(), "so nothing is typed into it");
+    advance(cx, 200);
+    assert!(asked(&sent(cx, &panel)));
+
+    vm_event(cx, &panel, VmEvent::Config(vm_config(3, None)));
+    assert!(fitted(cx), "the notice stays");
+    advance(cx, 5000);
+    assert!(sent(cx, &panel).is_empty(), "the answer asks nothing again");
+
+    // The pointer still maps to the fitted 16:10 frame: its middle is the desktop's.
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            let id = p.vm_session().id();
+            p.vm_painted(&id, 3, 0, cx);
+            assert_eq!(p.vm_epoch(), Some(3));
+            let view = p.vm.viewport.get().expect("viewport");
+            let (x, y) = p.vm_point(view.center(), false).expect("in the frame");
+            assert!((x - 0.5).abs() < 0.01 && (y - 0.5).abs() < 0.01, "{x} {y}");
+            let corner = view.origin + gpui_kit::point(px(2.), px(2.));
+            assert_eq!(p.vm_point(corner, false), None, "above the fitted frame");
+        })
+    });
+
+    show(cx, &panel, false);
+    show(cx, &panel, true);
+    let _ = labels(cx, window);
+    advance(cx, 1000);
+    assert_eq!(
+        sent(cx, &panel),
+        [
+            ScreenClientMessage::ReleaseAll,
+            ScreenClientMessage::Pause,
+            ScreenClientMessage::Resume
+        ],
+        "nor does a resume at the same size"
+    );
+}
+
+/// A display that did not take a size is fitted, and says why until it takes one. The size that failed is not asked for
+/// again when the notice, and with it the smaller viewport, goes.
+#[gpui_kit::test]
+fn a_failed_resize_keeps_its_reason_and_is_not_tried_again(cx: &mut TestAppContext) {
+    use conn_client::screen::ScreenDisplayMode::{Dynamic, Fixed};
+    let rt = idle_runtime();
+    let (window, panel) = parkable_vm(cx, &rt, true);
+    let _ = sent(cx, &panel);
+    let why = "the display did not settle (virtual_display_failed)";
+    let told = |cx: &mut TestAppContext| labels(cx, window).iter().any(|label| label == why);
+    ask_for_size(cx, &panel);
+    assert_eq!(sent(cx, &panel).len(), 1);
+    vm_event(
+        cx,
+        &panel,
+        VmEvent::ServerError {
+            code: super::vm_stream::RESIZE_FAILED.to_owned(),
+            message: "the display did not settle".to_owned(),
+        },
+    );
+    vm_event(cx, &panel, VmEvent::Config(vm_config(2, Some(Fixed))));
+    assert!(told(cx));
+    advance(cx, 200);
+    assert_eq!(sent(cx, &panel).len(), 1, "the size beside the notice");
+    vm_event(cx, &panel, VmEvent::Config(vm_config(3, Some(Dynamic))));
+    assert!(!told(cx));
+    advance(cx, 5000);
+    assert!(sent(cx, &panel).is_empty(), "not the one that failed");
+    widen(cx, &panel, 100.);
+    advance(cx, 200);
+    assert_eq!(sent(cx, &panel).len(), 1, "another one is");
 }
 
 /// A notice belongs to the socket and epoch that raised it.

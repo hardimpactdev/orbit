@@ -13,9 +13,12 @@ use gpui_kit::{
     Window, div, point, px,
 };
 
+use super::layout::{Kind, Palette, large_tile, platform_icon};
+use conn_client::device_hub::DevicePlatform;
 use conn_ui::a11y::ConnA11yExt as _;
 use conn_ui::chrome::{
-    self, CONTROL_RADIUS_PX, FloatingSurfaceExt as _, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
+    self, BarButtonState, CONTROL_RADIUS_PX, ConnTooltipExt as _, FloatingSurfaceExt as _,
+    XS_LINE_HEIGHT_PX, XS_TEXT_PX,
 };
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
@@ -39,31 +42,12 @@ fn ax_id_for(id: &ElementId) -> SharedString {
     SharedString::from(format!("panel.device.{}", slug.trim_matches('-')))
 }
 
-/// A label for a control that shows only a glyph: the glyph's name (`superhero/close.svg` ->
-/// `Close`).
-fn icon_label(icon_path: &str) -> SharedString {
-    let stem = icon_path
-        .rsplit('/')
-        .next()
-        .unwrap_or(icon_path)
-        .trim_end_matches(".svg")
-        .replace('-', " ");
-    let mut chars = stem.chars();
-    let label = match chars.next() {
-        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-        None => "Button".to_owned(),
-    };
-    SharedString::from(label)
-}
-
 /// `Button size="sm"` (`sm:h-7` = 28px, `text-sm` = 14/20, `gap-1.5` = 6px, `px-[9px]`).
 pub(super) const SM_BUTTON_HEIGHT_PX: f32 = 28.0;
 pub(super) const SM_TEXT_PX: f32 = 14.0;
 pub(super) const SM_LINE_HEIGHT_PX: f32 = 20.0;
 /// `Button size="xs"` (`sm:h-6` = 24px, `text-xs` = 12/16).
 pub(super) const XS_BUTTON_HEIGHT_PX: f32 = 24.0;
-/// `Button size="icon-sm"` (`sm:size-7` = 28px).
-pub(super) const ICON_SM_PX: f32 = 28.0;
 pub(super) const PILL_RADIUS_PX: f32 = 9999.0;
 
 /// Conn `Button variant="outline" size="sm"`.
@@ -195,9 +179,9 @@ pub(super) fn compact_input(
 /// Where a floating `dropdown-glass` menu opens.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum MenuAnchor {
-    /// Opens below the trigger, aligned to its right edge (`top: trigger_h + 6px`, `right: 0`).
+    /// Opens below the trigger, aligned to its right edge (`top: trigger_h + 4px`, `right: 0`).
     BelowEnd(f32),
-    /// Opens below the trigger, aligned to its left edge (`top: trigger_h + 6px`, `left: 0`).
+    /// Opens below the trigger, aligned to its left edge (`top: trigger_h + 4px`, `left: 0`).
     BelowStart(f32),
 }
 
@@ -319,51 +303,83 @@ pub(super) fn device_dropdown_menu(
     }
 
     let positioned = match anchor {
-        MenuAnchor::BelowEnd(h) => div().absolute().top(px(h + 6.0)).right(px(0.0)).child(list),
-        MenuAnchor::BelowStart(h) => div().absolute().top(px(h + 6.0)).left(px(0.0)).child(list),
+        MenuAnchor::BelowEnd(h) => div().absolute().top(px(h + 4.0)).right(px(0.0)).child(list),
+        MenuAnchor::BelowStart(h) => div().absolute().top(px(h + 4.0)).left(px(0.0)).child(list),
     };
     conn_ui::overlay::deferred(positioned)
         .with_priority(3)
         .into_any_element()
 }
 
-/// `RailButton` (`DeviceControlsRail.tsx`: `size="icon-sm"` = 28px, ghost or secondary when pressed).
-pub(super) fn rail_icon_button(
-    id: impl Into<ElementId>,
-    icon_path: &'static str,
+/// Whether a bar's button takes a press.
+pub(super) const fn enabled(yes: bool) -> BarButtonState {
+    if yes {
+        BarButtonState::Idle
+    } else {
+        BarButtonState::Disabled
+    }
+}
+
+/// An icon in a bar's container, in a row's, or bare in a heading. `label` is its name and its tooltip.
+pub(super) fn icon_button(
+    id: impl Into<SharedString>,
+    ax_id: impl Into<SharedString>,
+    icon: &'static str,
+    label: impl Into<SharedString>,
     tokens: &Tokens,
-    pressed: bool,
-    disabled: bool,
+    state: BarButtonState,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let id: ElementId = id.into();
-    let ax_id = ax_id_for(&id);
-    let hover = to_hsla(tokens.shell_highlight);
-    let pressed_bg = to_hsla(tokens.secondary);
-    let glyph_color = if pressed {
-        to_hsla(tokens.foreground)
-    } else {
-        to_hsla(tokens.muted_foreground)
-    };
-    let button = div()
-        .id(id)
-        .a11y_button(ax_id, icon_label(icon_path))
-        .flex()
-        .flex_shrink_0()
-        .size(px(ICON_SM_PX))
-        .items_center()
-        .justify_center()
-        .rounded(px(CONTROL_RADIUS_PX))
-        .when(pressed, |el| el.bg(pressed_bg))
-        .child(superhero_icon(icon_path, 16.0, glyph_color));
-    if disabled {
-        button.opacity(0.45)
-    } else {
-        button
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover))
-            .on_click(on_click)
-    }
+    let label = label.into();
+    icon_button_untipped(id, ax_id, icon, label.clone(), tokens, state, on_click)
+        .conn_tooltip(label, tokens)
+}
+
+/// [`icon_button`] for a caller whose tooltip says more than the name.
+pub(super) fn icon_button_untipped(
+    id: impl Into<SharedString>,
+    ax_id: impl Into<SharedString>,
+    icon: &'static str,
+    label: impl Into<SharedString>,
+    tokens: &Tokens,
+    state: BarButtonState,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let id = id.into();
+    chrome::bar_button(id.clone(), tokens, state)
+        .a11y_button(ax_id, label)
+        .when(state != BarButtonState::Disabled, |el| {
+            el.on_click(on_click)
+        })
+        .child(chrome::bar_icon(id, icon, tokens, state))
+}
+
+/// A spinner in the place of the [`icon_button`] whose work is under way. It takes no press and is not dimmed.
+pub(super) fn busy_button(
+    id: impl Into<SharedString>,
+    ax_id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    tokens: &Tokens,
+) -> Stateful<Div> {
+    let state = BarButtonState::Disabled;
+    icon_button(
+        id,
+        ax_id,
+        "superhero/spinner.svg",
+        label,
+        tokens,
+        state,
+        |_, _, _| {},
+    )
+    .opacity(1.0)
+}
+
+/// A bar's button that stands on the bar itself, as high as the containers and with their corners.
+pub(super) fn loose(button: Stateful<Div>) -> Stateful<Div> {
+    button
+        .h(px(chrome::BAR_CONTROL_PX))
+        .min_w(px(chrome::BAR_CONTROL_PX))
+        .rounded(px(chrome::BAR_CONTROL_RADIUS_PX))
 }
 
 /// Stage for [`device_loading_view`].
@@ -377,7 +393,7 @@ pub(super) enum LoadingStage {
 #[expect(clippy::too_many_arguments, reason = "each is one line of the view")]
 pub(super) fn device_loading_view(
     tokens: &Tokens,
-    icon: &'static str,
+    platform: DevicePlatform,
     name: impl Into<SharedString>,
     description: Option<SharedString>,
     stage: LoadingStage,
@@ -387,8 +403,6 @@ pub(super) fn device_loading_view(
 ) -> Div {
     let fg = to_hsla(tokens.foreground);
     let muted = to_hsla(tokens.muted_foreground);
-    let tile_bg = to_hsla(tokens.shell_tile);
-    let tile_border = to_hsla(tokens.shell_tile_border);
 
     let mut title_block = v_flex().items_center().gap(px(4.0)).child(
         div()
@@ -439,18 +453,11 @@ pub(super) fn device_loading_view(
         .max_w(px(384.0))
         .items_center()
         .gap(px(12.0))
-        .child(
-            div()
-                .flex()
-                .size(px(48.0))
-                .items_center()
-                .justify_center()
-                .rounded(px(12.0))
-                .bg(tile_bg)
-                .border_1()
-                .border_color(tile_border)
-                .child(superhero_icon(icon, 24.0, muted)),
-        )
+        .child(large_tile(
+            &Palette::of(tokens),
+            platform_icon(platform),
+            Kind::Device(platform),
+        ))
         .child(title_block)
         .child(status_row.test_support());
 

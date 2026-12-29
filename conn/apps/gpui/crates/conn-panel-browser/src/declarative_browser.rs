@@ -52,7 +52,7 @@ use tokio::task::JoinHandle;
 
 use super::address_completion::{AddressCompletion, render_completions};
 use super::browser::{
-    BrowserChromeSnapshot, BrowserPanel, BrowserTabEvent, Navigation, bar_input, bar_spinning_icon,
+    BrowserChromeSnapshot, BrowserPanel, BrowserTabEvent, Navigation, bar_spinning_icon,
 };
 use crate::preview_host::{BrowserHandle, Handles, PageFacts};
 use crate::toolbar_region::ToolbarRegion;
@@ -2427,7 +2427,7 @@ impl DeclarativeBrowserPanel {
             &self.tokens,
             focused,
             "superhero/globe.svg",
-            bar_input(&state),
+            chrome::bar_input(&state),
             trailing,
         )
         .id(SharedString::from(format!("decl-input-{id}")))
