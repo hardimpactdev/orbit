@@ -1,13 +1,11 @@
-// The Nodes page. Still a placeholder.
-import { EmptyState, Page } from "../shared";
+// The Nodes page: the list, one node, or the form of a new one.
+import type { PageProps } from "../shared";
+import { CreateNode } from "./CreateNode";
+import { NodeDetail } from "./NodeDetail";
+import { NodesList } from "./NodesList";
 import "./nodes.css";
 
-export default function NodesPage() {
-  return (
-    <Page label="Nodes">
-      <EmptyState icon="server" title="Nodes">
-        This page is not built yet.
-      </EmptyState>
-    </Page>
-  );
+export default function NodesPage(props: PageProps) {
+  if (props.item === "new") return <CreateNode open={props.open} />;
+  return props.item ? <NodeDetail key={props.item} {...props} /> : <NodesList open={props.open} />;
 }
