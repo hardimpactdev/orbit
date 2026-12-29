@@ -1084,6 +1084,24 @@ mod tests {
         reached.unwrap_or_else(|_| panic!("the usable bus is not {wanted:?}"));
     }
 
+    /// [`until`] the bus at `address` can be used, and the client that the Hub had on it. While it changes to its next one it has
+    /// none, so asking for it only afterwards can find nothing.
+    async fn client_at(state: &AppState, address: &str) -> Dialed {
+        let wanted = format!("quic://{address}:{PORT}");
+        let reached = async {
+            loop {
+                let held = state.bus_link.client();
+                let usable = usable(state).await.map(|bus| bus.endpoint.to_string());
+                match held {
+                    Some(dialed) if usable.as_ref() == Some(&wanted) => return dialed,
+                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        };
+        let reached = tokio::time::timeout(LIMIT, reached).await;
+        reached.unwrap_or_else(|_| panic!("the usable bus is not {wanted}"))
+    }
+
     /// The agent of `node`, which has `key`: it asks the Hub for a certificate and dials the bus.
     async fn agent(bus: &LiveBus, state: &AppState, node: &str, key: &NodeKey) -> Client {
         let own = rcgen::KeyPair::generate().unwrap();
@@ -1897,8 +1915,7 @@ mod tests {
         hold("a").await;
         bus.start().await;
         laravel::task::spawn(follow(state.clone()));
-        until(&state, Some("10.44.0.21")).await;
-        let first = state.bus_link.client().unwrap().renew + life / 2;
+        let first = client_at(&state, "10.44.0.21").await.renew + life / 2;
 
         while Utc::now() <= first {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1906,8 +1923,8 @@ mod tests {
         bus.stop().await;
         until(&state, None).await;
         bus.start().await;
-        until(&state, Some("10.44.0.21")).await;
-        assert!(state.bus_link.client().unwrap().renew > first - life / 2);
+        let renewed = client_at(&state, "10.44.0.21").await;
+        assert!(renewed.renew > first - life / 2);
     }
 
     /// What `ORBIT_BUS_ENDPOINT` names counts while no node holds the role.
