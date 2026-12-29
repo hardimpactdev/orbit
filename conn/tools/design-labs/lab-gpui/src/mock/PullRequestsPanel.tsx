@@ -6,7 +6,7 @@ import { Icon } from "./Icon";
 import { useLabChoice } from "./labState";
 import { Button } from "./Button";
 import { Menu } from "./Menu";
-import { PanelBar, PanelBarButton, PanelBarGroup, PanelBarSearch } from "./PanelBar";
+import { PanelBar, PanelBarButton, PanelBarDivider, PanelBarFilter, PanelBarGroup, PanelBarSearch } from "./PanelBar";
 import { ConnectionStatus } from "./MissionControlConnection";
 import { prProjectMark } from "./pullRequestBadge";
 import { REVIEWS } from "./missionControlStatus";
@@ -69,16 +69,16 @@ function Filter({
         }))}
     >
       {(opener) => (
-        <PanelBarButton
+        <PanelBarFilter
           className="pr-filter"
           icon={icon}
-          caret
-          data-on={value !== null}
+          name={name}
+          used={value !== null}
           label={value === null ? `Filter by ${kind}` : `${name}: ${value}`}
           {...opener}
         >
           <span>{value ?? name}</span>
-        </PanelBarButton>
+        </PanelBarFilter>
       )}
     </Menu>
   );
@@ -311,6 +311,7 @@ export function PullRequestsPanel({
         <span className="pr-list-filters">
           <PanelBarGroup>
             <Filter kind="project" icon="folder-git" value={project} onChange={setProject} />
+            <PanelBarDivider />
             <Filter kind="author" icon="user" value={author} onChange={setAuthor} />
           </PanelBarGroup>
           {used >= 2 && (

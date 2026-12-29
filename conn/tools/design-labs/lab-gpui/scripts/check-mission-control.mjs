@@ -29,8 +29,8 @@ const EXCEPTIONS = [
   },
   {
     rule: "two menus",
-    selector: "[aria-label='Filter by project'], [aria-label^='Project: ']",
-    reason: "Project and Author are two filters of the overview's toolbar, and each says its name.",
+    selector: ".panel-bar-filter",
+    reason: "The filters of a page's bar stand in one container with a line between them, and each says what it filters.",
   },
 ];
 
@@ -288,12 +288,15 @@ function audit(view, tones) {
   }
 
   // Every page's top bar is a panel's bar with its line, so nothing jumps from page to page: what it holds is
-  // 28px high and stands 4px from its edges. A narrow list has two rows, 4px from each other. A breadcrumb's
+  // 28px high and stands 4px from its edges. A narrow list has two rows, 4px from each other, and so has a board
+  // where its search would be less than 160px wide beside the filters. A breadcrumb's
   // link reaches 4px past its word, which starts 12px in.
   for (const bar of root.querySelectorAll(".mc-bar, .mc-crumbs, .task-board > .panel-bar, .pr-list-tools")) {
     if (!visible(bar)) continue;
     const box = bar.getBoundingClientRect();
-    const rows = bar.matches(".pr-list-tools") && root.querySelector(".pr-list").clientWidth < 520 ? 2 : 1;
+    const beside = bar.querySelector(".board-filters");
+    const rows = bar.matches(".pr-list-tools") ? (root.querySelector(".pr-list").clientWidth < 520 ? 2 : 1) : beside && beside.getBoundingClientRect().width + 172 > box.width ? 2 : 1;
+    if (beside && bar.querySelector(".panel-bar-field").getBoundingClientRect().width < 160) fail("toolbar", "the search is less than 160px wide", bar);
     if (round(box.height) !== 5 + rows * 32) fail("toolbar", `the page's bar is ${round(box.height)}px high, not ${5 + rows * 32}px`, bar);
     const held = [...bar.querySelectorAll(".panel-bar-group, .panel-bar-field, .mc-bar-sections, .mc-connection > button, .mc-trail > a")]
       .filter((element) => visible(element) && !element.closest("[popover]"));
@@ -1066,7 +1069,7 @@ async function visitSearch(page) {
     await page.evaluate("settle()");
   };
   const toggle = async (entry) => {
-    await page.evaluate(`press("Board settings")`);
+    await page.evaluate(`press("Lanes")`);
     await page.evaluate(`[...document.querySelectorAll(":popover-open button")].find((button) => button.innerText.trim() === "${entry}").click()`);
     await page.evaluate(`document.querySelectorAll(":popover-open").forEach((menu) => menu.hidePopover()); settle()`);
   };
@@ -1088,6 +1091,59 @@ async function visitSearch(page) {
   for (const event of ["keyDown", "keyUp"]) await page.call("Input.dispatchKeyEvent", { type: event, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await page.evaluate("settle()");
   expect("Escape clears it", await page.evaluate(state), all);
+}
+
+/** The board's three filters: what each holds, says and leaves out, and that it is remembered. */
+async function visitFilters(page) {
+  await page.size(1200);
+  const expect = expectations("filters");
+  const button = (name) => `[...document.querySelectorAll(".mc-page .panel-bar-filter")].find((b) => b.ariaLabel.startsWith("${name},"))`;
+  const open = () => page.evaluate(`go("panel=mission-control&view=tasks")`);
+  const menu = () => page.evaluate(`[...document.querySelectorAll("[role=menu]:popover-open button")].map((b) => (b.ariaChecked === "true" ? "✓" : "") + b.querySelector("span").innerText.trim())`);
+  const pick = (entry) => page.evaluate(`(async () => { [...document.querySelectorAll("[role=menu]:popover-open button")].find((b) => b.innerText.trim() === "${entry}").click(); await settle(); })()`);
+  const close = () => page.evaluate(`document.querySelectorAll(":popover-open").forEach((menu) => menu.hidePopover()); settle()`);
+  const says = () => page.evaluate(`[...document.querySelectorAll(".mc-page .panel-bar-filter")].map((b) => [...b.querySelectorAll(":scope > :is(span, small):not(.icon)")].filter((word) => word.checkVisibility()).map((word) => word.innerText.trim()).join(" ") + (b.dataset.on === "true" ? " used" : ""))`);
+  const board = () => page.evaluate(`[[...document.querySelectorAll(".board-lanes section > header")].map((lane) => lane.firstChild.data), document.querySelectorAll(".board-scroll > :first-child [aria-label*=' · Last ']").length]`);
+  const lanes = ["Backlog", "To do", "In progress", "Done"];
+  const insights = ["Tasks completed", "Tokens spent", "Tokens per task", "Wasted tokens", "Delivery time", "PR first pass", "Merge wait", "Review rounds"];
+  const periods = ["Last hour", "Last 3 hours", "Last 6 hours", "Last 12 hours", "Last 24 hours", "Last 7 days", "Last 30 days"];
+  const all = (list) => list.map((entry) => "✓" + entry);
+  await open();
+  expect("each says what it shows", await says(), ["Lanes 4", "Insights 8", "Last 30 days"]);
+  expect("the board shows all of it", await board(), [lanes, 8]);
+  await page.evaluate(`press("Lanes")`);
+  expect("the lanes' menu", await menu(), all(lanes));
+  const under = await page.evaluate(`(() => { const b = (${button("Lanes")}).getBoundingClientRect(), m = document.querySelector("[role=menu]:popover-open").getBoundingClientRect(); return [Math.round(m.top - b.bottom), Math.abs(m.right - b.right) < 1 || Math.abs(m.left - b.left) < 1]; })()`);
+  expect("it opens under its own button", under, [4, true]);
+  await pick("Backlog");
+  await pick("Done");
+  expect("it stays open while lanes are ticked", await menu(), ["Backlog", "✓To do", "✓In progress", "Done"]);
+  await pick("To do");
+  expect("one lane always stays", await page.evaluate(`[...document.querySelectorAll("[role=menu]:popover-open button")].filter((b) => b.disabled).map((b) => b.innerText.trim())`), ["In progress"]);
+  await pick("To do");
+  await close();
+  await page.evaluate(`press("Insights")`);
+  expect("the insights' menu", await menu(), all(insights));
+  await pick("Merge wait");
+  expect("it stays open too", (await menu()).length, 8);
+  await close();
+  await page.evaluate(`press("Insights period")`);
+  expect("the period's menu", await menu(), [...periods.slice(0, -1), "✓Last 30 days"]);
+  await pick("Last hour");
+  expect("one period is chosen, so its menu closes", await menu(), []);
+  const changed = [["Lanes 2 used", "Insights 7", "Last hour"], [["To do", "In progress"], 7]];
+  expect("only a hidden lane tints its filter", [await says(), await board()], changed);
+  await open();
+  expect("the choices are remembered", [await says(), await board()], changed);
+  await page.size(500);
+  expect("in a narrow bar the words go first", await says(), ["2 used", "7", "1h"]);
+  await page.size(1200);
+  for (const [name, entries] of [["Lanes", ["Backlog", "Done"]], ["Insights", ["Merge wait"]], ["Insights period", ["Last 30 days"]]]) {
+    await page.evaluate(`press("${name}")`);
+    for (const entry of entries) await pick(entry);
+    await close();
+  }
+  expect("everything comes back", [await says(), await board()], [["Lanes 4", "Insights 8", "Last 30 days"], [lanes, 8]]);
 }
 
 /** Open and Closed are a switch: a press on the other one only switches, and Open's menu needs one more. */
@@ -1269,7 +1325,11 @@ try {
     connections: visitConnections,
     editing: visitEditing,
     queue: visitQueue,
-    search: visitSearch,
+    // One after the other: both hide a lane, which every page of the lab then remembers.
+    search: async (page) => {
+      await visitSearch(page);
+      await visitFilters(page);
+    },
     switch: visitSwitch,
     shell: visitShell,
     board: (page) =>
@@ -1277,7 +1337,7 @@ try {
         view: "tasks",
         name: "board",
         states: ["", ...["none", "loading", "no access", "turned off", "unavailable"].map((state) => `&state.tasks.data=${state}`)],
-        menus: ["Board settings", "Sections"],
+        menus: ["Lanes", "Insights", "Insights period", "Sections"],
         searches: ["ORB-28", "nothing like it"],
       }),
     overview: (page) =>

@@ -2283,6 +2283,36 @@ dt {
 .desktop[data-theme="light"] .task-board {
   --board-card: var(--raised);
 }
+/* The bar: the search, and the filters at its end. In a narrow one the filters' words go first; where the search
+   would then be less than 160px wide, they stand under it. */
+.board-bar {
+  container: board-bar / inline-size;
+}
+.board-bar > .panel-bar-box {
+  flex-wrap: wrap;
+}
+.board-bar .panel-bar-field {
+  flex: 1 1 160px;
+  min-width: 160px;
+}
+.board-filters {
+  display: flex;
+  flex: 0 1 auto;
+  gap: var(--control-inset);
+  min-width: 0;
+  margin-inline-start: auto;
+}
+.board-filters .board-period {
+  display: none;
+}
+@container board-bar (max-width: 539.98px) {
+  .board-filters .panel-bar-filter > span:not(.icon, .board-period) {
+    display: none;
+  }
+  .board-filters .panel-bar-filter > .board-period {
+    display: inline;
+  }
+}
 .board-scroll,
 .board-notice {
   flex: 1;

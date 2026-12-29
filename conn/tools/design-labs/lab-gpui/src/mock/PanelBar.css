@@ -163,7 +163,27 @@
   color: var(--ink);
 }
 
-/* The line between a selector and the text beside it: 8px from the drawn chevron, which leaves 4px of its box
+/* A count behind a button's word. */
+.panel-bar-group > .panel-bar-button > small {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+/* A filter's words give way in a narrow bar, not its icons. */
+.panel-bar .panel-bar-group:has(> .panel-bar-filter),
+.panel-bar .panel-bar-filter {
+  flex: 0 1 auto;
+}
+.panel-bar .panel-bar-filter {
+  min-width: var(--control-inner);
+}
+.panel-bar-filter > span:not(.icon) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The line between a selector and the text beside it, and between two filters: 8px from the drawn chevron, which leaves 4px of its box
    free, and 8px from the text. What reacts on either side ends 2px before it. */
 .panel-bar-divider {
   flex: none;

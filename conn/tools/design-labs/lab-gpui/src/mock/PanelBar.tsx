@@ -199,6 +199,35 @@ export function PanelBarButton({
 }
 
 /**
+ * A filter in the bar, that opens a menu: its icon, its words, a count if it has one, and a chevron. `used` tints
+ * it: something is left out. Between two of them stands a `PanelBarDivider`. In a narrow bar the words give way,
+ * and `name` is its tooltip while none of them is seen.
+ */
+export const PanelBarFilter = ({
+  name,
+  count,
+  used = false,
+  className,
+  children,
+  ...props
+}: Omit<ComponentProps<typeof PanelBarButton>, "caret" | "primary"> & { name: string; count?: number; used?: boolean }) => (
+  <PanelBarButton
+    {...props}
+    className={classes("panel-bar-filter", className)}
+    caret
+    data-on={used}
+    onPointerEnter={({ currentTarget }) => {
+      const words = [...currentTarget.querySelectorAll(":scope > span:not(.icon)")];
+      if (words.some((word) => word.checkVisibility())) delete currentTarget.dataset.tip;
+      else currentTarget.dataset.tip = name;
+    }}
+  >
+    {children}
+    {count !== undefined && <small>{count}</small>}
+  </PanelBarButton>
+);
+
+/**
  * The main action of a panel that runs something: a filled square with a play icon. Its name and its shortcut
  * are in the tooltip. `running` is what it says while it waits, with a spinner in the same place.
  */

@@ -13,7 +13,7 @@ import { panels, type Panel } from "./fixtures";
 import { ZedFileIcon } from "./ZedIcon";
 import "./PanelTabs.css";
 import { prProjectMark } from "./pullRequestBadge";
-import { PanelBar, PanelBarButton, PanelBarGroup, PanelBarSearch } from "./PanelBar";
+import { PanelBar, PanelBarDivider, PanelBarFilter, PanelBarGroup, PanelBarSearch } from "./PanelBar";
 import { Menu } from "./Menu";
 import { ConnectionStatus } from "./MissionControlConnection";
 import { ordinal } from "./pullRequestFixture";
@@ -500,50 +500,89 @@ function TaskBoard({
       [key]: hidden.includes(id) ? hidden.filter((v) => v !== id) : [...hidden, id],
     });
   }
+  const lanes = boardLanes.filter((lane) => !preferences.lanes.includes(lane));
+  const insights = metricOptions.length - preferences.metrics.length;
   return (
     <div className="task-board" ref={boardRef}>
       <ErrorCallout root={boardRef} />
       <h2 className="board-sr">Tasks</h2>
-      <PanelBar line label="Tasks toolbar">
+      <PanelBar line label="Tasks toolbar" className="board-bar">
         <PanelBarSearch clearable label="Search tasks" value={filter} onChange={setFilter} />
-        <ConnectionStatus />
-        <PanelBarGroup>
-        <Menu
-          label="Board settings"
-          entries={[
-            { heading: "Lanes" },
-            ...boardLanes.map((lane) => {
-              const shown = !preferences.lanes.includes(lane);
-              return {
-                label: lane,
-                checked: shown,
+        <span className="board-filters">
+          <ConnectionStatus />
+          <PanelBarGroup>
+            <Menu
+              label="Lanes"
+              entries={boardLanes.map((lane) => {
+                const shown = !preferences.lanes.includes(lane);
+                return {
+                  label: lane,
+                  checked: shown,
+                  keepOpen: true,
+                  // One lane always stays.
+                  disabled: shown && lanes.length === 1,
+                  run: () => toggle("lanes", lane),
+                };
+              })}
+            >
+              {(opener) => (
+                <PanelBarFilter
+                  icon="diff-split"
+                  name="Lanes"
+                  label={`Lanes, ${lanes.length} of ${boardLanes.length}`}
+                  count={lanes.length}
+                  used={lanes.length < boardLanes.length}
+                  {...opener}
+                >
+                  <span>Lanes</span>
+                </PanelBarFilter>
+              )}
+            </Menu>
+            <PanelBarDivider />
+            <Menu
+              label="Insights"
+              entries={metricOptions.map(({ id, label }) => ({
+                label,
+                checked: !preferences.metrics.includes(id),
                 keepOpen: true,
-                // One lane always stays.
-                disabled: shown && preferences.lanes.length === boardLanes.length - 1,
-                run: () => toggle("lanes", lane),
-              };
-            }),
-            "separator",
-            { heading: "Insights" },
-            ...metricOptions.map(({ id, label }) => ({
-              label,
-              checked: !preferences.metrics.includes(id),
-              keepOpen: true,
-              run: () => toggle("metrics", id),
-            })),
-            "separator",
-            { heading: "Insights period" },
-            ...Object.entries(periods).map(([key, label]) => ({
-              label,
-              checked: preferences.period === key,
-              keepOpen: true,
-              run: () => update({ ...preferences, period: key as Period }),
-            })),
-          ]}
-        >
-          {(opener) => <PanelBarButton icon="filter" label="Board settings" {...opener} />}
-        </Menu>
-        </PanelBarGroup>
+                run: () => toggle("metrics", id),
+              }))}
+            >
+              {(opener) => (
+                <PanelBarFilter
+                  icon="chart"
+                  name="Insights"
+                  label={`Insights, ${insights} of ${metricOptions.length}`}
+                  count={insights}
+                  {...opener}
+                >
+                  <span>Insights</span>
+                </PanelBarFilter>
+              )}
+            </Menu>
+            <PanelBarDivider />
+            <Menu
+              label="Insights period"
+              entries={Object.entries(periods).map(([key, label]) => ({
+                label,
+                checked: preferences.period === key,
+                run: () => update({ ...preferences, period: key as Period }),
+              }))}
+            >
+              {(opener) => (
+                <PanelBarFilter
+                  icon="clock"
+                  name="Insights period"
+                  label={`Insights period, ${periods[preferences.period]}`}
+                  {...opener}
+                >
+                  <span>{periods[preferences.period]}</span>
+                  <span className="board-period">{preferences.period}</span>
+                </PanelBarFilter>
+              )}
+            </Menu>
+          </PanelBarGroup>
+        </span>
       </PanelBar>
       {data !== "tasks" ? (
         <div className="board-notice">
@@ -553,8 +592,7 @@ function TaskBoard({
       <div className="board-scroll">
         <TaskInsights period={preferences.period} hidden={preferences.metrics} />
         <div className="board-lanes">
-          {boardLanes
-            .filter((lane) => !preferences.lanes.includes(lane))
+          {lanes
             .map((lane) => {
               const items = BOARD_TASKS.filter((t) => t.lane === lane && matchesTask(t, filter));
               return (

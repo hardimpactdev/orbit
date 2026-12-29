@@ -20,30 +20,12 @@
 .panel-bar .pr-list-views > .panel-bar-button[aria-pressed="false"]:not([aria-expanded="true"]) {
   --bar-hover: color-mix(in oklab, var(--raised) 94%, var(--ink));
 }
-.pr-list-views > .panel-bar-button > small {
-  color: var(--muted);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-}
 .pr-list-filters {
   display: flex;
   flex: 0 1 auto;
   align-items: center;
   gap: var(--control-inset);
   min-width: 0;
-}
-/* The words give way, not the icons. */
-.pr-list .panel-bar .pr-list-filters .panel-bar-group {
-  flex: 0 1 auto;
-}
-.pr-list .panel-bar .pr-filter {
-  flex: 0 1 auto;
-  min-width: var(--control-inner);
-}
-.pr-filter > span:not(.icon) {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 /* A button on its own is as high as the containers, with their corners. */
 .pr-list .panel-bar .pr-list-clear {
