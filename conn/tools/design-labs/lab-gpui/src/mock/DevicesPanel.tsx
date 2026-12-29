@@ -37,6 +37,7 @@ import {
 import iosScreenDark from "./device-screens/ios-screen-dark.svg";
 import androidScreenDark from "./device-screens/android-screen-dark.svg";
 import macosVmScreen from "./device-screens/macos-vm-screen.svg";
+import "./ContentBox.css";
 import "./DevicesPanel.css";
 
 type SetupStep = 0 | 1 | 2;
@@ -1744,7 +1745,7 @@ export function DevicesPanel() {
             {notice.text}
           </div>
         )}
-        <div className="dev-vm-viewport" aria-label="Mac desktop">
+        <div className="dev-vm-viewport content-box" aria-label="Mac desktop">
           {connected ? (
             <img
               className="dev-vm-img"

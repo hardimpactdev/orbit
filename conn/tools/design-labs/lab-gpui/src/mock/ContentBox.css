@@ -7,6 +7,10 @@
   /* A rounded corner does not clip the scrollbar of its own element. */
   clip-path: border-box;
 }
+/* The space around it is the panel's own surface. */
+.desktop :has(> .content-box) {
+  background: var(--side);
+}
 /* With no bar under it, it ends as far above the panel's edge. */
 .content-box:last-child {
   margin-bottom: var(--control-inset);

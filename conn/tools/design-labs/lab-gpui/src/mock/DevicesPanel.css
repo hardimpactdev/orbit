@@ -1792,6 +1792,11 @@
   background: var(--native-canvas);
 }
 
+/* The screen stands in a `content-box`, as far under a notice as under the bar. */
+.devices-panel .dev-vm-notice + .dev-vm-viewport {
+  margin-top: var(--control-inset);
+}
+
 .dev-vm-img {
   display: block;
   width: 100%;
