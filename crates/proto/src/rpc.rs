@@ -26,6 +26,11 @@ pub trait Call: Serialize + DeserializeOwned + Send + 'static {
     /// The call's kind, as the request's [`Order::kind`] names it.
     const KIND: &'static str;
     type Reply: Serialize + DeserializeOwned + Send + 'static;
+
+    /// Where `reply` says which node it is about, for the replies that do. The agent writes there who it is on the transport.
+    fn about(_reply: &mut Self::Reply) -> Option<&mut String> {
+        None
+    }
 }
 
 /// The agent's answer to one call: its reply or its error, which starts with an error code (`process.not_found: ...`).
@@ -72,6 +77,75 @@ pub fn request<C: Call>(
     )
 }
 
+/// One call as it travels on the message bus, which only the Hub may call a node on. It is not sealed: QUIC encrypts it on
+/// the wire, and the bus keeps nothing. Its params are wiped when it is dropped, and never shown.
+#[derive(Serialize, Deserialize)]
+pub struct Request {
+    pub kind: String,
+    pub params: serde_json::Value,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        crate::seal::zeroize_value(&mut self.params);
+    }
+}
+
+impl Request {
+    /// The request for `call`.
+    ///
+    /// # Errors
+    /// The call is no JSON.
+    pub fn new<C: Call>(call: &C) -> serde_json::Result<Self> {
+        Ok(Self {
+            kind: C::KIND.to_owned(),
+            params: serde_json::to_value(call)?,
+        })
+    }
+
+    /// Its bytes, wiped when they are dropped.
+    ///
+    /// # Errors
+    /// The call is no JSON.
+    pub fn encode(&self) -> serde_json::Result<zeroize::Zeroizing<Vec<u8>>> {
+        serde_json::to_vec(self).map(zeroize::Zeroizing::new)
+    }
+}
+
+/// Asks what became of an order the node got over the message bus earlier. It starts nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderOutcome {
+    pub id: String,
+    /// How long to wait for an order that still runs. Zero answers at once.
+    pub wait_seconds: u64,
+}
+
+impl Call for OrderOutcome {
+    const KIND: &'static str = "order.outcome";
+    type Reply = OrderOutcomeReply;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderOutcomeReply {
+    /// It ended, and this is its result.
+    Ended(crate::ActionResult),
+    /// It runs now.
+    Running,
+    /// It began, and the agent stopped before it ended. The order must come again to settle it.
+    Interrupted,
+    /// The node never began it.
+    Unknown,
+}
+
 pub const CANCELLED: &str = "operation.cancelled";
 
 /// Reads the root lockfiles in an Instance's workspace (the live release for production).
@@ -86,7 +160,7 @@ impl Call for DependencyScan {
     type Reply = crate::dependencies::Inventory;
 }
 
-/// Signals cancellation for one exact JetStream order.
+/// Signals cancellation for one exact order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CancelOrder {
     pub id: String,
@@ -183,6 +257,10 @@ pub struct NodeDoctor {}
 impl Call for NodeDoctor {
     const KIND: &'static str = kind::NODE_DOCTOR;
     type Reply = crate::state::NodeState;
+
+    fn about(reply: &mut Self::Reply) -> Option<&mut String> {
+        Some(&mut reply.node)
+    }
 }
 
 /// `tool.scan`: each Tool Manager's installed packages on the node.
@@ -593,6 +671,10 @@ pub struct TaskMetrics {
     /// The run whose own state the activity also answers. An older agent ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// The full commit ID the line diff compares the thread's checkout with, as it is now. Without
+    /// it, and from an older agent or Conn Server, the line diff covers the completed turns only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
 }
 
 /// Each route can fail independently, for example when a checkpoint is unavailable.
@@ -1508,6 +1590,25 @@ mod tests {
     }
 
     #[test]
+    fn a_task_metrics_call_names_its_base_commit_only_when_it_has_one() {
+        // Exactly what an older agent and Hub exchange when no base is named.
+        let bare = json!({"instance_id": 7, "thread_id": "t1"});
+        let mut call: TaskMetrics = serde_json::from_value(bare.clone()).unwrap();
+        assert_eq!(call.base_commit, None);
+        assert_eq!(serde_json::to_value(&call).unwrap(), bare);
+
+        let base = "a".repeat(40);
+        call.base_commit = Some(base.clone());
+        let sent = serde_json::to_value(&call).unwrap();
+        assert_eq!(
+            sent,
+            json!({"instance_id": 7, "thread_id": "t1", "base_commit": base})
+        );
+        let read: TaskMetrics = serde_json::from_value(sent).unwrap();
+        assert_eq!(read.base_commit, Some(base));
+    }
+
+    #[test]
     fn a_task_metrics_reply_without_activity_still_decodes() {
         // An older agent sends no `activity`; a newer Hub reads it as absent.
         let old = json!({
@@ -1732,7 +1833,7 @@ mod tests {
         // An older caller names no run, and an older agent answers none.
         let call: TaskMetrics =
             serde_json::from_str(r#"{"instance_id":7,"thread_id":"t1"}"#).unwrap();
-        assert_eq!(call.run_id, None);
+        assert_eq!((call.run_id, call.base_commit), (None, None));
         let activity: ThreadActivity =
             serde_json::from_str(r#"{"status":"failed","workSettled":true}"#).unwrap();
         assert_eq!((activity.run, activity.latest_run_id), (None, None));

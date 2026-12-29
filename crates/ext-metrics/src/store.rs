@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub(super) struct Stack {
+    /// The node it was placed on. A first deployment that did not finish leaves the record, and nothing that keeps the
+    /// node, so the node can be gone: only this identity tells whether a peer is the one that was chosen.
+    pub node_id: String,
+    /// What the node is called now, or its identity once it is gone, which is no node's name.
     pub node: String,
     pub domain: String,
     pub deployment: String,
@@ -72,7 +76,7 @@ fn exporter_row(row: &Row) -> HostResult<Exporters> {
 }
 
 pub(super) async fn exporters(db: &Connection) -> HostResult<Vec<Exporters>> {
-    db.query("SELECT node, deployment, address, enabled, mode, port, docker_available, caddy_metrics_port FROM metrics_exporters ORDER BY node")
+    db.query("SELECT (SELECT name FROM nodes WHERE id = node), deployment, address, enabled, mode, port, docker_available, caddy_metrics_port FROM metrics_exporters ORDER BY (SELECT name FROM nodes WHERE id = node)")
         .select()
         .await
         .map_err(|_| storage_error())?
@@ -82,7 +86,7 @@ pub(super) async fn exporters(db: &Connection) -> HostResult<Vec<Exporters>> {
 }
 
 pub(super) async fn node_exporters(db: &Connection, node: &str) -> HostResult<Option<Exporters>> {
-    db.query("SELECT node, deployment, address, enabled, mode, port, docker_available, caddy_metrics_port FROM metrics_exporters WHERE node = ?1")
+    db.query("SELECT (SELECT name FROM nodes WHERE id = node), deployment, address, enabled, mode, port, docker_available, caddy_metrics_port FROM metrics_exporters WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
         .bind(node)
         .select_one()
         .await
@@ -96,7 +100,7 @@ pub(super) async fn select_exporters(db: &Connection, selected: &Exporters) -> H
     db.query(
         "INSERT INTO metrics_exporters
             (node, deployment, address, enabled, mode, port, docker_available, caddy_metrics_port)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT (node) DO UPDATE SET address = excluded.address, enabled = excluded.enabled,
              mode = excluded.mode, port = excluded.port, docker_available = excluded.docker_available,
              caddy_metrics_port = excluded.caddy_metrics_port",
@@ -120,7 +124,7 @@ pub(super) async fn select_exporters(db: &Connection, selected: &Exporters) -> H
 }
 
 pub(super) async fn reject_exporters(db: &Connection, node: &str) -> HostResult<()> {
-    db.query("UPDATE metrics_exporters SET enabled = 0 WHERE node = ?1")
+    db.query("UPDATE metrics_exporters SET enabled = 0 WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
         .bind(node)
         .statement()
         .await
@@ -130,7 +134,7 @@ pub(super) async fn reject_exporters(db: &Connection, node: &str) -> HostResult<
 
 pub(super) async fn clear_exporter_runtime(db: &Connection, node: &str) -> HostResult<()> {
     db.query(
-        "UPDATE metrics_exporters SET docker_available = 0, caddy_metrics_port = NULL WHERE node = ?1",
+        "UPDATE metrics_exporters SET docker_available = 0, caddy_metrics_port = NULL WHERE node = (SELECT id FROM nodes WHERE name = ?1)",
     )
         .bind(node)
         .statement()
@@ -145,7 +149,7 @@ pub(super) struct Credentials {
 }
 
 pub(super) async fn stack(db: &Connection) -> HostResult<Option<Stack>> {
-    db.query("SELECT node, domain, deployment, route_id, readiness FROM metrics_stack")
+    db.query("SELECT COALESCE((SELECT name FROM nodes WHERE id = node), node), domain, deployment, route_id, readiness, node FROM metrics_stack")
         .select_one()
         .await
         .map_err(|_| storage_error())?
@@ -165,6 +169,7 @@ pub(super) async fn stack(db: &Connection) -> HostResult<Option<Stack>> {
                     "ready" => Readiness::Ready,
                     _ => return Err(storage_error()),
                 },
+                node_id: row.try_get(5).map_err(|_| storage_error())?,
             })
         })
         .transpose()
@@ -172,7 +177,7 @@ pub(super) async fn stack(db: &Connection) -> HostResult<Option<Stack>> {
 
 pub(super) async fn place(db: &Connection, stack: &Stack) -> HostResult<()> {
     db.query("INSERT INTO metrics_stack (id, node, domain, deployment, readiness) VALUES (1, ?1, ?2, ?3, 'initializing')")
-        .bind(&stack.node)
+        .bind(&stack.node_id)
         .bind(&stack.domain)
         .bind(&stack.deployment)
         .statement()

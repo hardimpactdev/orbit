@@ -491,6 +491,8 @@ pub struct AppState {
     pub nats_keys: Arc<nats_auth::Keys>,
     /// Each node's live presence (from NATS connection advisories and the message bus) and admitted agent facts (from `NodeState.agent`).
     pub presence: presence::Presence,
+    /// Who each node is on NATS, as far as the Hub holds it in memory.
+    pub wires: Arc<crate::node_wire::Wires>,
     pub catalog_ready: crate::conn_relay::catalog::Readiness,
     /// Hub's NATS connection transitions (`(generation, connected)`), bumped on every connect, disconnect, and slow consumer.
     pub nats_connection: Arc<tokio::sync::watch::Sender<(u64, bool)>>,
@@ -512,6 +514,9 @@ pub struct AppState {
     pub firewall_ports: firewall::HubPorts,
     /// Which firewall snapshots the catch-up already tried.
     pub firewall_attempts: firewall::snapshot::Attempts,
+    /// When the Hub last tried to settle the grants a worker node reports, by node and Instance.
+    pub grants_tried:
+        Arc<std::sync::Mutex<std::collections::BTreeMap<(String, u64), std::time::Instant>>>,
     /// Explicit opt-in policy and private repository allowlist for `ci:scaleset:macos-native`.
     pub macos_scaleset_policy: scaleset_macos::MacosNativePolicy,
     /// Reactive wakeup channel bumped whenever a native macOS host slot is cleaned or quarantined.
@@ -636,6 +641,7 @@ impl AppState {
             bootstrap: Arc::new(ssh),
             presence: presence::Presence::default(),
             catalog_ready: Default::default(),
+            wires: Default::default(),
             nats_connection,
             egress_changed: Arc::default(),
             realtime_url: config.realtime_url.as_deref().map(Into::into),
@@ -647,6 +653,7 @@ impl AppState {
             events: realtime::Outbox::default(),
             firewall_ports: config.firewall_ports,
             firewall_attempts: Default::default(),
+            grants_tried: Default::default(),
             macos_scaleset_policy: config.macos_scaleset_policy.clone(),
             macos_scaleset_slot_wake: Arc::new(tokio::sync::watch::Sender::new(0)),
             admission_signals: Default::default(),
@@ -713,6 +720,7 @@ impl AppState {
             ),
             presence: presence::Presence::default(),
             catalog_ready: Default::default(),
+            wires: Default::default(),
             nats_connection: Arc::new(tokio::sync::watch::Sender::new((0_u64, false))),
             egress_changed: Arc::default(),
             realtime_url: None,
@@ -723,6 +731,7 @@ impl AppState {
             events: realtime::Outbox::default(),
             firewall_ports: firewall::HubPorts::default(),
             firewall_attempts: Default::default(),
+            grants_tried: Default::default(),
             macos_scaleset_policy: scaleset_macos::MacosNativePolicy::disabled(),
             macos_scaleset_slot_wake: Arc::new(tokio::sync::watch::Sender::new(0)),
             admission_signals: Default::default(),
@@ -782,6 +791,8 @@ pub struct Hooks {
     /// Starts again enabled replica refreshes that missed a deployment or failed with a readiness error
     /// after a blocking Hub release settles (never bypassing the non-startup readiness allowlist).
     pub retry_deferred_replicas: Option<fn(AppState)>,
+    /// Settles the grants of the split worker releases of these Instances, which the worker node reports as unsettled.
+    pub settle_split_grants: Option<fn(AppState, String, std::collections::BTreeSet<u64>)>,
     /// Called once after a changed Hub or Project allow list commits.
     pub egress_changed: Option<fn(db::egress::Scope) -> BoxFuture<'static, ()>>,
     pub wake_auto_deploy: Option<fn(i64, AutoDeployWakeReason) -> BoxFuture<'static, ()>>,

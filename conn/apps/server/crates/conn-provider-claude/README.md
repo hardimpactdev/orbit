@@ -169,7 +169,7 @@ counts as background work (`Session::has_pending_background_work`).
 | CLI                                               | Events                                                                                                                 |
 | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | user message written                              | `provider_turn.updated` running, `provider_thread.updated` active                                                      |
-| `stream_event` `message_start` / `message_delta`  | `provider_turn.updated` with `tokenUsage`                                                                              |
+| `stream_event` `message_start` / `message_delta`  | `provider_turn.updated` with `tokenUsage` and a partial `turnTokenUsage`: the turn's API calls so far, each `message.id` once |
 | text / thinking deltas                            | every 50 ms: `node` + `message` + `turn_item` (`assistant_message`, streaming) or `reasoning`                          |
 | block stop or `assistant` snapshot                | the same, completed                                                                                                    |
 | `assistant` `tool_use`                            | `node` + `turn_item` (`command_execution`, `file_change`, `web_search`, `dynamic_tool`) running, with upstream's title; MCP tools get `toolSource`/`toolIcon` from `tool_use_meta`; web search rows get `patterns` and `results` |

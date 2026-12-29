@@ -131,7 +131,7 @@ async fn statuses(
 }
 
 #[tokio::test]
-async fn ruleset_checks_allow_unavailable_rulesets_but_keep_branch_protection_strict() {
+async fn an_unavailable_ruleset_is_told_apart_and_branch_protection_stays_strict() {
     for status in [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND] {
         let mock = Server::start(
             Router::new()
@@ -146,7 +146,8 @@ async fn ruleset_checks_allow_unavailable_rulesets_but_keep_branch_protection_st
         )
         .await;
         let client = mock.client("");
-        assert!(client.ruleset_checks("main").await.unwrap().is_empty());
+        // Not an empty ruleset: the caller must decide what hidden rules mean.
+        assert!(client.ruleset("main").await.unwrap().is_none());
         assert_eq!(
             client.protection_checks("main").await.unwrap_err(),
             Error::Http(status)
@@ -155,28 +156,216 @@ async fn ruleset_checks_allow_unavailable_rulesets_but_keep_branch_protection_st
 }
 
 #[tokio::test]
-async fn ruleset_checks_fail_closed_on_server_errors() {
+async fn a_ruleset_fails_closed_on_server_errors() {
     let mock = Server::start(Router::new().route(
         "/repos/org/app/rules/branches/main",
         get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
     ))
     .await;
     assert_eq!(
-        mock.client("").ruleset_checks("main").await.unwrap_err(),
+        mock.client("").ruleset("main").await.unwrap_err(),
         Error::Http(StatusCode::INTERNAL_SERVER_ERROR)
     );
 }
 
 #[tokio::test]
-async fn ruleset_checks_fail_closed_on_disconnect() {
+async fn a_ruleset_fails_closed_on_disconnect() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://{}", listener.local_addr().unwrap());
     let client = RepositoryClient::new(&api, "org/app", TOKEN).unwrap();
     let disconnect = async move {
         drop(listener.accept().await.unwrap());
     };
-    let (result, ()) = tokio::join!(client.ruleset_checks("main"), disconnect);
+    let (result, ()) = tokio::join!(client.ruleset("main"), disconnect);
     assert_eq!(result.unwrap_err(), Error::Transport);
+}
+
+/// The rules that gate Orbit's merges are either read completely or not at all.
+#[tokio::test]
+async fn orbit_policy_unreadable_blocks() {
+    let checks = json!({"type": "required_status_checks", "parameters": {
+        "required_status_checks": [{"context": "Required checks", "integration_id": 15368}]
+    }});
+    let answers = [
+        (StatusCode::FORBIDDEN, json!({"message": TOKEN})),
+        (StatusCode::NOT_FOUND, json!({"message": TOKEN})),
+        (StatusCode::BAD_GATEWAY, json!({"message": TOKEN})),
+        (StatusCode::OK, json!({"message": TOKEN})),
+        (
+            StatusCode::OK,
+            json!([{"type": "merge_queue"}, {"type": "required_status_checks"}]),
+        ),
+        (StatusCode::OK, json!([])),
+        (StatusCode::OK, json!([checks])),
+        (
+            StatusCode::OK,
+            json!([{"type": "deletion"}, {"type": "merge_queue", "parameters": {}}, checks]),
+        ),
+    ];
+    let mock = Server::start(Router::new().route(
+        "/repos/org/app/rules/branches/{case}",
+        get(
+            move |axum::extract::Path(case): axum::extract::Path<String>,
+                  Query(pagination): Query<Pagination>| async move {
+                if case == "paged" {
+                    // The second page is missing, so the first says nothing.
+                    let mut first = Json(json!([{"type": "merge_queue"}])).into_response();
+                    first.headers_mut().insert(
+                        LINK,
+                        HeaderValue::from_static(r#"<https://other.invalid/>; rel="next""#),
+                    );
+                    return if pagination.page == 1 {
+                        first
+                    } else {
+                        StatusCode::BAD_GATEWAY.into_response()
+                    };
+                }
+                let (status, body) = answers[case.parse::<usize>().expect("a case")].clone();
+                (status, Json(body)).into_response()
+            },
+        ),
+    ))
+    .await;
+    let client = mock.client("");
+    let read = async |case: &str| {
+        client
+            .ruleset(case)
+            .await
+            .map(|rules| rules.map(|rules| (rules.merge_queue, rules.checks.len())))
+    };
+    for case in ["0", "1"] {
+        assert_eq!(read(case).await, Ok(None), "{case}");
+    }
+    let unavailable = Err(Error::Http(StatusCode::BAD_GATEWAY));
+    assert_eq!(read("2").await, unavailable);
+    assert_eq!(read("paged").await, unavailable);
+    for case in ["3", "4"] {
+        assert_eq!(read(case).await, Err(Error::Response), "{case}");
+    }
+    assert_eq!(read("5").await, Ok(Some((false, 0))));
+    assert_eq!(read("6").await, Ok(Some((false, 1))));
+    assert_eq!(read("7").await, Ok(Some((true, 1))));
+    let error = client.ruleset("2").await.unwrap_err();
+    assert!(!format!("{error} {error:?}").contains(TOKEN));
+}
+
+#[tokio::test]
+async fn a_queue_target_needs_every_field_and_keeps_an_absent_queue_apart() {
+    let complete = json!({
+        "repository": {
+            "nameWithOwner": "org/app", "defaultBranchRef": {"name": "main", "target": {"oid": HEAD}},
+            "mergeQueue": {"id": "MQ_1"}
+        },
+        "node": {
+            "state": "OPEN", "isDraft": false, "headRefOid": HEAD, "baseRefName": "main",
+            "baseRepository": {"nameWithOwner": "org/app"},
+            "mergeQueue": {"id": "MQ_1"}, "mergeQueueEntry": null,
+            "timelineItems": {"nodes": [
+                {"__typename": "AddedToMergeQueueEvent", "id": "A1"},
+                {"__typename": "RemovedFromMergeQueueEvent", "id": "R1", "reason": "MERGE_CONFLICT",
+                    "beforeCommit": {"oid": HEAD}},
+                {"__typename": "RemovedFromMergeQueueEvent", "id": "R2", "reason": null, "beforeCommit": null},
+                {"__typename": "ReopenedEvent", "id": "O1"}
+            ]}
+        }
+    });
+    let reply = std::sync::Arc::new(std::sync::Mutex::new(json!({"data": complete})));
+    let answered = std::sync::Arc::clone(&reply);
+    let mock = Server::start(Router::new().route(
+        "/graphql",
+        post(
+            move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                app_headers(&headers);
+                assert_eq!(
+                    body["variables"],
+                    json!({"id": "PR_42", "owner": "org", "name": "app", "branch": "main"})
+                );
+                let window = format!("timelineItems(last: {QUEUE_EVENTS},");
+                assert!(body["query"].as_str().unwrap().contains(&window));
+                Json(answered.lock().unwrap().clone())
+            },
+        ),
+    ))
+    .await;
+    let client = mock.client("");
+    let event = |id: &str, change| QueueEvent {
+        id: id.into(),
+        change,
+    };
+    let removed = |reason: Option<&str>, head: Option<&str>| QueueChange::Removed {
+        reason: reason.map(Into::into),
+        head: head.map(Into::into),
+    };
+    let expected = QueueTarget {
+        repository: "org/app".into(),
+        default_branch: Some("main".into()),
+        default_tip: Some(HEAD.into()),
+        branch_queue: Some("MQ_1".into()),
+        base_repository: Some("org/app".into()),
+        base_branch: "main".into(),
+        head: HEAD.into(),
+        open: true,
+        draft: false,
+        pull_queue: Some("MQ_1".into()),
+        queued: false,
+        events: vec![
+            event("A1", QueueChange::Added),
+            event("R1", removed(Some("MERGE_CONFLICT"), Some(HEAD))),
+            event("R2", removed(None, None)),
+            event("O1", QueueChange::Reopened),
+        ],
+    };
+    assert_eq!(
+        client.queue_target("PR_42", "main").await,
+        Ok(expected.clone())
+    );
+
+    for pointer in ["/data/repository", "/data/node"] {
+        let fields = json!({"data": complete}).pointer(pointer).unwrap().clone();
+        for field in fields.as_object().unwrap().keys() {
+            let mut partial = json!({"data": complete});
+            partial
+                .pointer_mut(pointer)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            *reply.lock().unwrap() = partial;
+            assert_eq!(
+                client.queue_target("PR_42", "main").await,
+                Err(Error::Response.into()),
+                "{pointer}/{field}"
+            );
+        }
+        let mut absent = json!({"data": complete});
+        *absent.pointer_mut(pointer).unwrap() = Value::Null;
+        *reply.lock().unwrap() = absent;
+        assert_eq!(
+            client.queue_target("PR_42", "main").await,
+            Err(Error::Response.into()),
+            "{pointer}"
+        );
+    }
+
+    let mut without = complete.clone();
+    without["repository"]["mergeQueue"] = Value::Null;
+    without["node"]["mergeQueue"] = Value::Null;
+    *reply.lock().unwrap() = json!({"data": without});
+    assert_eq!(
+        client.queue_target("PR_42", "main").await,
+        Ok(QueueTarget {
+            branch_queue: None,
+            pull_queue: None,
+            ..expected
+        })
+    );
+    // An error beside usable data is still an error, and its words lose the credential.
+    *reply.lock().unwrap() = json!({
+        "data": complete, "errors": [{"type": "FORBIDDEN", "message": format!("No access for {TOKEN}")}]
+    });
+    let failure = client.queue_target("PR_42", "main").await.unwrap_err();
+    assert_eq!(failure.error, Error::GraphQl);
+    assert_eq!(failure.message.as_deref(), Some("No access for [REDACTED]"));
 }
 
 #[tokio::test]

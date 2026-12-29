@@ -93,6 +93,7 @@ mod visibility;
 
 pub use attention::shell_need;
 pub use background_wait::{BackgroundWait, BackgroundWaitError};
+pub use checkpoint::WorkspaceLineDiff;
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use cold_pack::{
     COLD_MAX_BYTES_ENV, ColdPackLoc, ColdPackStore, ColdPruneStats, ColdReadOutcome,
@@ -705,6 +706,19 @@ pub trait Engine: Send + Sync {
     fn thread_line_diff(&self, _thread_id: &str) -> BoxFuture<'_, Result<Option<Value>, String>> {
         Box::pin(std::future::ready(Err(
             "this engine keeps no checkpoints".to_owned()
+        )))
+    }
+
+    /// Net lines added and removed in one thread's checkout, as it is now, since commit `base`:
+    /// commits, staged and unstaged edits and untracked files, each file once. `turns` is as in
+    /// [`Engine::thread_line_diff`].
+    fn thread_workspace_line_diff(
+        &self,
+        _thread_id: &str,
+        _base: &str,
+    ) -> BoxFuture<'_, Result<WorkspaceLineDiff, String>> {
+        Box::pin(std::future::ready(Err(
+            "this engine keeps no checkouts".to_owned()
         )))
     }
 

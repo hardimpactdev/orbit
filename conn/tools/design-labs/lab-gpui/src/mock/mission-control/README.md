@@ -15,17 +15,13 @@ mission-control/<view>/
 `instances`, `processes`, `schedules`, `databases`, `operations`, `activity`, `ai-router`. The
 registry finds the folder and loads it on demand. More files in your folder are fine.
 
-**Source.** The real panel is at `/home/agent/orbit-panel-ref` (read only; your page is
-`src/views/<view>`). It is a private repository: read it there, do not copy its files into this
-workspace and do not quote it in commits. Take from it what a page shows and does; take how it looks
-from this lab.
+**Source.** The real pages are in the Orbit panel, which is not in this repository. Take from it what
+a page shows and does; take how it looks from this lab.
 
 **Do not touch** anything outside your folder: not `shared/`, `registry.tsx`, `types.ts`, this file,
-`MissionControl*`, `tasks*`, `PanelBar*`, `main.tsx`, `Panel.tsx` or `desktop.css`. The foundation
-agent owns `shared/` and the routing: ask in its Conn thread
-(`mcp:launch:2719e800f17e7368c896b7c4b45ed1e84f37a938a8cc274d9366978292519d80`) for a change, with what
-you need and why. A part only your page needs lives in your folder. Sidebar counts are in the shell too; ask if
-your fixture does not match one. Commit your folder by path, do not push.
+`MissionControl*`, `tasks*`, `PanelBar*`, `main.tsx`, `Panel.tsx` or `desktop.css`. Those carry every
+page, so they change on their own. A part only your page needs lives in your folder. Sidebar counts are
+in the shell too.
 
 ## Props and routes
 

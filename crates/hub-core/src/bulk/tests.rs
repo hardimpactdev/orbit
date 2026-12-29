@@ -71,7 +71,10 @@ async fn a_peer_ticket_names_the_lan_before_wireguard(app: laravel::Application)
     assert_eq!(offer.from.len(), 2);
     assert_eq!(
         (&ticket.source, &ticket.dest),
-        (&Principal::Node("a".into()), &Principal::Node("b".into()))
+        (
+            &Principal::Node(crate::testing::wire("a").await),
+            &Principal::Node(crate::testing::wire("b").await)
+        )
     );
     assert_eq!((ticket.sha256.as_deref(), ticket.max_bytes), (Some(SHA), 9));
 
@@ -131,7 +134,7 @@ async fn an_oversized_artifact_gets_no_ticket(app: laravel::Application) {
 #[laravel::test(app = crate::testing::testing)]
 async fn a_node_gets_only_its_own_certificate_and_tickets(app: laravel::Application) {
     let state = (*crate::testing::state(&app).await).clone();
-    let ask = async |node: &str, request: Request| answer(Some(&state), node, request).await;
+    let ask = async |node: &str, request: Request| answer(Some(&state), node, node, request).await;
     let key = NodeKey::generate().unwrap();
     let certify = Request::Certify {
         public_key: key.public_pem(),
@@ -229,22 +232,42 @@ async fn serving(app: &laravel::Application) -> AppState {
 
 /// A key of node `a`, with the certificate the Hub gives it now and the root that comes with it.
 async fn certified(state: &AppState) -> (NodeKey, String, String) {
+    certified_as(state, "a", "a").await
+}
+
+/// A key of the node `id`, with the certificate for it as `node`.
+pub(crate) async fn certified_as(
+    state: &AppState,
+    node: &str,
+    id: &str,
+) -> (NodeKey, String, String) {
     let key = NodeKey::generate().unwrap();
     let request = Request::Certify {
         public_key: key.public_pem(),
     };
-    let Reply::Certificate { certificate, root } = answer(Some(state), "a", request).await else {
+    let Reply::Certificate { certificate, root } = answer(Some(state), node, id, request).await
+    else {
         panic!("a node gets its certificate");
     };
     (key, certificate, root)
 }
 
 async fn hub_ticket_for_a(state: &AppState, artifact: &str, direction: Direction) -> Verified {
+    hub_ticket_for(state, ("a", "a"), artifact, direction).await
+}
+
+/// The ticket that the node `id` gets as `node`.
+pub(crate) async fn hub_ticket_for(
+    state: &AppState,
+    (node, id): (&str, &str),
+    artifact: &str,
+    direction: Direction,
+) -> Verified {
     let request = Request::Ticket {
         artifact: artifact.into(),
         direction,
     };
-    let Reply::Ticket { ticket } = answer(Some(state), "a", request).await else {
+    let Reply::Ticket { ticket } = answer(Some(state), node, id, request).await else {
         panic!("a node gets its ticket");
     };
     checked(&ticket).await
@@ -252,19 +275,29 @@ async fn hub_ticket_for_a(state: &AppState, artifact: &str, direction: Direction
 
 /// Node `a` downloads what the Hub keeps for it and uploads what the Hub expects from it, under names that end in `run`.
 async fn moves_both_ways(state: &AppState, identity: &Identity, run: &str) {
+    moves_both_ways_as(state, ("a", "a"), identity, run).await;
+}
+
+/// [`moves_both_ways`] for the node `id`, which is `node` for the lane.
+pub(crate) async fn moves_both_ways_as(
+    state: &AppState,
+    (node, id): (&str, &str),
+    identity: &Identity,
+    run: &str,
+) {
     use orbit_bulk::staging::Shelf;
 
-    let me = Principal::Node("a".into());
+    let me = Principal::Node(node.into());
     let dir = tempfile::tempdir().unwrap();
     let shelf = Shelf::new(dir.path().to_owned());
     let (dump, bundle) = (format!("dump-{run}"), format!("bundle-{run}"));
-    let (place, kind) = (Place::In("a"), Kind::DatabaseDump);
+    let (place, kind) = (Place::In(id), Kind::DatabaseDump);
     let kept = state
         .artifacts
         .put(place, &dump, kind, &mut &b"dump"[..], 9)
         .await
         .unwrap();
-    let download = hub_ticket_for_a(state, &dump, Direction::Download).await;
+    let download = hub_ticket_for(state, (node, id), &dump, Direction::Download).await;
     let sink = shelf.incoming(&dump, kept.clone()).unwrap();
     let pulled = lane::pull(&download, &me, &kept, identity, sink);
     let (sink, _) = tokio::time::timeout(Duration::from_secs(20), pulled)
@@ -275,16 +308,16 @@ async fn moves_both_ways(state: &AppState, identity: &Identity, run: &str) {
 
     state
         .artifacts
-        .expect("a", &bundle, Kind::TaskBundle, 9, false)
+        .expect(id, &bundle, Kind::TaskBundle, 9, false)
         .unwrap();
-    let upload = hub_ticket_for_a(state, &bundle, Direction::Upload).await;
+    let upload = hub_ticket_for(state, (node, id), &bundle, Direction::Upload).await;
     let open = || std::fs::File::open(sink.path());
     let pushed = lane::push(&upload, &me, &kept, identity, open);
     tokio::time::timeout(Duration::from_secs(20), pushed)
         .await
         .expect("the upload ends")
         .unwrap();
-    let taken = state.artifacts.take("a", &bundle, 9).await.unwrap();
+    let taken = state.artifacts.take(id, &bundle, 9).await.unwrap();
     assert_eq!(taken, (b"dump".to_vec(), kept));
 }
 
@@ -535,5 +568,202 @@ async fn a_grant_that_waits_for_its_turn_is_not_given_up(app: laravel::Applicati
             matches!(outcome, crate::operations::OrderReceiptOutcome::Receipt(receipt) if receipt.ok),
             "{kind}"
         );
+    }
+}
+
+/// The fleet's nodes come to the message bus one by one, while their agents still have their names on NATS. On the bus a node is
+/// its identity: its certificate and every ticket it gets there say so, for the artifacts that the Hub keeps for it.
+/// Its connection to NATS gets the same artifacts as the name, and neither gets anything as the other.
+#[laravel::test(app = crate::testing::testing)]
+async fn a_node_with_a_name_on_nats_moves_artifacts_as_its_identity_on_the_bus(
+    app: laravel::Application,
+) {
+    use orbit_bulk::staging::Shelf;
+    use orbit_bus_proto::fleet;
+
+    use crate::live_bus::LiveBus;
+    use crate::objects::{expect_from_node, stage_for_node, take_verified};
+
+    let state = serving(&app).await;
+    node("a", "10.44.0.1", None).await;
+    node("b", "10.44.0.2", None).await;
+    let bus = LiveBus::serving(&state).await;
+    crate::objects::answer_nodes(&state, |_, _, _| {
+        Box::pin(async { orbit_proto::github_credentials::Reply::Unavailable })
+    });
+    let agent = bus.join(&state, "a").await;
+    for name in ["a", "b"] {
+        db::node_wire::test_legacy(name, None).await;
+    }
+    let id = db::node_ids::require("a").await.unwrap().to_string();
+    let over_bus = async |request: Request| -> Reply {
+        let subject = fleet::to_hub(orbit_proto::ask::BULK, &id);
+        let payload = serde_json::to_vec(&request).unwrap();
+        let answer = agent
+            .call(&subject, payload.into(), Duration::from_secs(20))
+            .await;
+        serde_json::from_slice(&answer.unwrap()).unwrap()
+    };
+    let over_nats = async |request: Request| answer(Some(&state), "a", &id, request).await;
+    let certify = |key: &NodeKey| Request::Certify {
+        public_key: key.public_pem(),
+    };
+    let ticket = |artifact: &str, direction| Request::Ticket {
+        artifact: artifact.into(),
+        direction,
+    };
+
+    let key = NodeKey::generate().unwrap();
+    let Reply::Certificate { certificate, root } = over_bus(certify(&key)).await else {
+        panic!("the node gets its certificate");
+    };
+    let identity = key.certified(&certificate, &root).unwrap();
+    let me = Principal::Node(id.clone());
+    let chain = [pem::parse(&certificate).unwrap().into_contents().into()];
+    assert!(me.presented(Some(&chain)));
+    assert!(!Principal::Node("a".into()).presented(Some(&chain)));
+
+    let dir = tempfile::tempdir().unwrap();
+    let shelf = Shelf::new(dir.path().to_owned());
+    let limit = Duration::from_secs(20);
+    // Also once the Hub started anew: a ticket from before still opens what it is for.
+    for run in ["first", "restarted"] {
+        let (dump, bundle) = (format!("dump-{run}"), format!("bundle-{run}"));
+        let data = &mut &b"dump"[..];
+        let staged = stage_for_node(
+            &state,
+            Carrier::Bulk,
+            "a",
+            &dump,
+            Kind::DatabaseDump,
+            data,
+            9,
+        );
+        let written = staged.await.unwrap();
+        let kept = orbit_bulk::staging::Stored {
+            sha256: written.sha256,
+            bytes: written.bytes,
+        };
+        expect_from_node(
+            &state,
+            Carrier::Bulk,
+            "a",
+            &bundle,
+            Kind::TaskBundle,
+            9,
+            false,
+        )
+        .await
+        .unwrap();
+        let mut tickets = Vec::new();
+        for (artifact, direction) in [(&dump, Direction::Download), (&bundle, Direction::Upload)] {
+            let Reply::Ticket { ticket: named } = over_nats(ticket(artifact, direction)).await
+            else {
+                panic!("the connection to NATS gets its ticket");
+            };
+            let named = checked(&named).await;
+            let end = |ticket: &Verified| match direction {
+                Direction::Download => ticket.dest.clone(),
+                Direction::Upload => ticket.source.clone(),
+            };
+            assert_eq!(end(&named), Principal::Node("a".into()));
+            let Reply::Ticket { ticket } = over_bus(ticket(artifact, direction)).await else {
+                panic!("the node gets its ticket on the bus");
+            };
+            let ticket = checked(&ticket).await;
+            assert_eq!(end(&ticket), me);
+            tickets.push(ticket);
+        }
+        if run == "restarted" {
+            state.artifacts.close_name("a", &id);
+            know_names(&state).await.unwrap();
+        }
+        let [download, upload] = &tickets[..] else {
+            unreachable!()
+        };
+        let sink = shelf.incoming(&dump, kept.clone()).unwrap();
+        let pulled = lane::pull(download, &me, &kept, &identity, sink);
+        let (sink, _) = tokio::time::timeout(limit, pulled).await.unwrap().unwrap();
+        assert_eq!(std::fs::read(sink.path()).unwrap(), b"dump");
+        let open = || std::fs::File::open(sink.path());
+        let pushed = lane::push(upload, &me, &kept, &identity, open);
+        tokio::time::timeout(limit, pushed).await.unwrap().unwrap();
+        let expected = crate::objects::Expected {
+            bytes: kept.bytes,
+            sha256: &kept.sha256,
+        };
+        let taken = take_verified(&state, Carrier::Bulk, "a", &bundle, expected, 9).await;
+        assert_eq!(taken.unwrap(), b"dump");
+    }
+
+    // The connection to NATS moves the same way as the name, and nobody gets a ticket for a name that is not the node's.
+    let (key, certificate, root) = certified_as(&state, "a", &id).await;
+    let named = key.certified(&certificate, &root).unwrap();
+    moves_both_ways_as(&state, ("a", &id), &named, "0001").await;
+    let request = ticket("dump-first", Direction::Download);
+    let stranger = answer(Some(&state), "b", &id, request).await;
+    assert!(matches!(stranger, Reply::Refused { .. }));
+
+    // Between two nodes the ticket names each as its own certificate does.
+    for (source, dest) in [("a", "b"), ("b", "a")] {
+        let offer = peer_offer(&state, artifact(source, dest), "instance.transfer").await;
+        let ticket = checked(&offer.unwrap().ticket).await;
+        let end = |node: &str| {
+            if node == "a" {
+                me.clone()
+            } else {
+                Principal::Node("b".into())
+            }
+        };
+        assert_eq!(
+            (ticket.source.clone(), ticket.dest.clone()),
+            (end(source), end(dest))
+        );
+    }
+}
+
+/// A create that an earlier Hub began has its seed archive under the node's name, and this Hub hands it over again under the identity.
+/// Once the node has it, neither is left, and nobody gets a ticket for it, before the node gives its name up and after.
+#[laravel::test(app = crate::testing::testing)]
+async fn a_discarded_seed_is_gone_from_the_name_and_the_identity(app: laravel::Application) {
+    use crate::objects::{discard_seed, hand_over_seed};
+
+    const SEED: &str = "seed-0001";
+    let state = (*crate::testing::state(&app).await).clone();
+    node("a", "10.44.0.2", None).await;
+    db::node_wire::test_legacy("a", None).await;
+    let id = db::node_ids::require("a").await.unwrap().to_string();
+    test_ready(&state, &["a"]).await;
+    let store = &state.artifacts;
+    let data = &mut &b"seed"[..];
+    let put = store.put(Place::SeedArchives, SEED, Kind::SeedArchive, data, 9);
+    put.await.unwrap();
+    store.link_seed("a", SEED).unwrap();
+    know_names(&state).await.unwrap();
+    let carried = hand_over_seed(&state, "a", SEED).await;
+    assert_eq!(carried, Ok(Carrier::Bulk));
+    let places = ["a", &id].map(|node| store.test_root().join("in").join(node).join(SEED));
+    assert!(places.iter().all(|place| place.exists()), "{places:?}");
+    for node in ["a", &id] {
+        hub_ticket_for(&state, (node, &id), SEED, Direction::Download).await;
+    }
+
+    discard_seed(&state, Some(Carrier::Bulk), "a", SEED).await;
+    assert!(places.iter().all(|place| !place.exists()), "{places:?}");
+    assert!(store.open(Place::SeedArchives, SEED).is_err());
+    for adopted in [false, true] {
+        if adopted {
+            store.adopt_node("a", &id).unwrap();
+        }
+        for node in ["a", &id] {
+            let request = Request::Ticket {
+                artifact: SEED.into(),
+                direction: Direction::Download,
+            };
+            let Reply::Refused { code, .. } = answer(Some(&state), node, &id, request).await else {
+                panic!("{node} gets a ticket for what is gone, adopted: {adopted}");
+            };
+            assert_eq!(code, orbit_bulk::code::MISSING, "{node} {adopted}");
+        }
     }
 }

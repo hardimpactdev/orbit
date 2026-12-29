@@ -170,7 +170,7 @@ async fn start_oauth(
     github_auth::insert_oauth_state(
         &hash_state(&raw_state),
         profile_id,
-        &caller.node,
+        caller.node_id,
         &verifier,
         OAUTH_CALLBACK_URL,
         expires_at,
@@ -232,7 +232,7 @@ async fn callback(
         ));
     };
     let caller_profile = caller_profile_id(&caller).await?;
-    if pending.caller_node != caller.node || pending.profile_id != caller_profile {
+    if pending.caller != Some(caller.node_id) || pending.profile_id != caller_profile {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "github.oauth_caller_mismatch",

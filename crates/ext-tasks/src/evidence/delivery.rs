@@ -2,13 +2,16 @@
 //! first, each with its eight delivery stages.
 //!
 //! The read is strictly passive, like the rest of the evidence: it reads `task_published_revisions`, the review and
-//! delivery handoffs, the Hub's checks, the remembered pull request state and the task's own merge and deployment
-//! columns. It never asks GitHub and never wakes the task instance.
+//! delivery handoffs, the saved workflow's reviewer turn, the Hub's checks, the remembered pull request state and the
+//! task's own merge and deployment columns. It never asks GitHub and never wakes the task instance.
 //!
 //! Only the latest revision (`current`) has a live pull request, queue, merge, deployment, verification or preview; an
 //! earlier one keeps its own review and checks. A stage that cannot apply says `not_applicable`, and a merged pull
 //! request or a missing preview never implies a deployment or its verification. A merged task whose Project has no
 //! production Instance keeps `deployment` and `verification` `pending`: nothing deployed it.
+//!
+//! A review or check without a record waits (`pending`) only on the current revision while it is open. Its review is
+//! `active` only while an accepted reviewer turn works on that exact commit; the task's status alone never says so.
 
 use chrono::{DateTime, Utc};
 use orbit_extension::{Host, HostResult};
@@ -16,7 +19,9 @@ use orbit_hub_operations::task::{
     DeliveryStage, DeliveryStageState as State, DeliveryStages, TaskDeliveryRevision,
 };
 
-use crate::{database_error as db, model::TaskStatus, store::Row, store::sql, tasks};
+use crate::{
+    database_error as db, model::TaskStatus, store::Row, store::sql, tasks, workflow::Reviewing,
+};
 
 /// One row of `task_published_revisions`.
 #[derive(Debug, Clone)]
@@ -76,6 +81,8 @@ struct TaskFacts {
     admission_refused_head: Option<String>,
     auto_merge: bool,
     preview_url: Option<String>,
+    /// The review under way, whatever commit it is of.
+    reviewing: Option<Reviewing>,
 }
 
 /// The published revisions of top-level task `task`, oldest first; empty before its first publication. `preview_url`
@@ -105,6 +112,8 @@ pub(crate) async fn revisions(
         admission_refused_head: task.merge.refused_head.clone(),
         auto_merge: crate::pulls::auto_merge(host, task.project_id).await?,
         preview_url,
+        // Read before the receipts below, so a verdict recorded in between is shown instead of a turn that just ended.
+        reviewing: crate::workflow::reviewing(task.id).await?,
     };
     let pull = pull_state(task.project_id, latest.pr_number).await?;
     let count = published.len();
@@ -176,12 +185,24 @@ fn stages(
     let merged = facts.merged_at.is_some();
     // A pull request closed unmerged, as last read.
     let closed = pull.is_some_and(|p| !p.open);
-    let open = current && !facts.cancelled && !merged && !closed;
+    // The only revision whose missing review and checks can still come.
+    let open = current && !facts.ended && !merged && !closed;
     // A merge recorded before the merge commit was kept is never deployed or verified.
     let undeployable = !current || facts.cancelled || (merged && facts.merge_commit_sha.is_none());
 
+    let reviewing = facts
+        .reviewing
+        .as_ref()
+        .filter(|turn| same_commit(Some(turn.commit.as_str()), &revision.commit));
     let review = match review {
-        None => stage(State::NotApplicable),
+        None if !open => stage(State::NotApplicable),
+        None => reviewing.map_or_else(
+            || stage(State::Pending),
+            |turn| DeliveryStage {
+                at: time(turn.accepted_at),
+                ..stage(State::Active)
+            },
+        ),
         Some(fact) => {
             let state = match fact.verdict.as_deref() {
                 Some("approved") => State::Passed,
@@ -507,7 +528,7 @@ mod tests {
         assert_eq!(
             states(&s),
             [
-                NotApplicable,
+                Pending,
                 Pending,
                 NotApplicable,
                 Active,
@@ -519,6 +540,50 @@ mod tests {
         );
         assert_eq!(s.pr.url.as_deref(), Some("https://github.com/o/r/pull/7"));
         assert!(s.pr.at.is_some());
+        for waiting in [&s.review, &s.checks] {
+            assert_eq!(
+                (&waiting.detail, &waiting.url, &waiting.at),
+                (&None, &None, &None)
+            );
+        }
+
+        // Nothing can come any more for a superseded, closed, merged, cancelled or otherwise ended one, also while the
+        // saved workflow still names a reviewer on the commit.
+        let reviewing = || {
+            Some(Reviewing {
+                commit: orbit_proto::instance_check::Commit::parse(A).unwrap(),
+                accepted_at: None,
+            })
+        };
+        let live = |facts: TaskFacts| TaskFacts {
+            reviewing: reviewing(),
+            ..facts
+        };
+        let ended = |cancelled| TaskFacts {
+            cancelled,
+            ended: true,
+            ..auto()
+        };
+        let closed = PullState::default();
+        let open = open_pull();
+        for (current, facts, pull) in [
+            (false, auto(), None),
+            (true, auto(), Some(&closed)),
+            (true, merged(None, Some(M)), Some(&open)),
+            (true, ended(true), Some(&open)),
+            (true, ended(false), Some(&open)),
+        ] {
+            for facts in [facts.clone(), live(facts)] {
+                let s = stages(&revision(), current, &facts, pull, None, None);
+                assert_eq!(
+                    (s.review.state, s.checks.state),
+                    (NotApplicable, NotApplicable),
+                    "{current} {facts:?} {pull:?}"
+                );
+            }
+        }
+        let s = stages(&revision(), true, &live(auto()), Some(&open), None, None);
+        assert_eq!((s.review.state, s.checks.state), (Active, Pending));
     }
 
     #[test]

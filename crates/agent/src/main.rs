@@ -99,13 +99,23 @@ use std::time::Duration;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// How long the background host changes may take to end before the agent starts again as its node's identity.
+#[cfg(target_os = "linux")]
+const CLOSE_WAIT: Duration = Duration::from_secs(60);
+
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub struct Config {
     pub nats_url: String,
     /// `ORBIT_NATS_CREDENTIALS`: the file with the node's NATS nkey seed.
     pub nats_credentials: std::path::PathBuf,
+    /// `ORBIT_NODE`: what the node was called when the agent was set up. For people, once the agent has an identity.
+    pub name: String,
+    /// Who the agent is on NATS and to the other nodes: the node's identity, `ORBIT_NODE_ID` or what the agent stored
+    /// ([`node_id_path`]), or its name while it has none ([`orbit_agent::identity`]).
     pub node: String,
+    /// [`Self::node`] is the name: the agent has yet to move to its identity.
+    pub named: bool,
     pub subject_prefix: String,
     pub agent_unit: String,
     pub roles: executor::roles::Settings,
@@ -124,6 +134,9 @@ impl Config {
     pub(crate) fn from_env_with(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
         let var = |name: &str, default: &str| get(name).unwrap_or_else(|| default.into());
         let roles = executor::roles::Settings::from_env(&get)?;
+        let name = get("ORBIT_NODE").context("ORBIT_NODE is required")?;
+        let given = get(orbit_proto::identity::NODE_ID_VAR).filter(|id| !id.is_empty());
+        let wire = identify(&name, given.as_deref(), &node_id_path(&roles))?;
         Ok(Self {
             roles,
             nats_url: var("ORBIT_NATS_URL", executor::roles::DEFAULT_NATS_URL),
@@ -132,7 +145,9 @@ impl Config {
                     "ORBIT_NATS_CREDENTIALS is required: the file with the node's NATS nkey seed",
                 )?
                 .into(),
-            node: get("ORBIT_NODE").context("ORBIT_NODE is required")?,
+            name,
+            node: wire.token,
+            named: wire.named,
             subject_prefix: var("ORBIT_SUBJECT_PREFIX", DEFAULT_SUBJECT_PREFIX),
             agent_unit: var("ORBIT_AGENT_UNIT", DEFAULT_AGENT_UNIT),
             hibernation: wake::idle::Settings::from_env(&get)?,
@@ -156,7 +171,7 @@ impl Config {
 
     fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            is_subject_token(&self.node),
+            is_subject_token(&self.name),
             "ORBIT_NODE must be a single NATS subject token"
         );
         anyhow::ensure!(
@@ -179,6 +194,29 @@ impl Config {
         );
         Ok(())
     }
+}
+
+/// Who the agent of the node called `name` is, given `ORBIT_NODE_ID` and the file that may hold its identity.
+#[cfg(target_os = "linux")]
+fn identify(
+    name: &str,
+    given: Option<&str>,
+    path: &std::path::Path,
+) -> anyhow::Result<orbit_agent::identity::Wire> {
+    let stored = orbit_agent::identity::load(path)?;
+    orbit_agent::identity::resolve(
+        name,
+        &[
+            (orbit_proto::identity::NODE_ID_VAR, given),
+            (&path.display().to_string(), stored.as_deref()),
+        ],
+    )
+}
+
+/// The file that holds the identity the agent moved to.
+#[cfg(target_os = "linux")]
+fn node_id_path(roles: &executor::roles::Settings) -> std::path::PathBuf {
+    std::path::Path::new(&roles.state).join(orbit_proto::identity::NODE_ID_FILE)
 }
 
 #[cfg(target_os = "linux")]
@@ -216,6 +254,11 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
             {
                 return Err(err.into());
             }
+            Ok(std::process::ExitCode::SUCCESS)
+        }
+        cli::LinuxAction::FirewallRestore => {
+            init_host_command_tracing();
+            executor::firewall::boot::command().map_err(anyhow::Error::msg)?;
             Ok(std::process::ExitCode::SUCCESS)
         }
         cli::LinuxAction::FirewallEmergency(minutes) => {
@@ -371,7 +414,7 @@ async fn connect_nats(
     budget: Duration,
 ) -> anyhow::Result<async_nats::Client> {
     let refresh = std::sync::Arc::new(orbit_ai_forwarder::PermissionRefresh::default());
-    let name = format!("orbit-agent {}", config.node);
+    let name = orbit_proto::identity::client(&config.node);
     let options = nats_options(&config.nats_credentials, &config.node, &name)?.event_callback({
         let refresh = std::sync::Arc::clone(&refresh);
         move |event| {
@@ -493,13 +536,27 @@ async fn serve() -> anyhow::Result<()> {
             }
         },
     };
+    // An agent from before identities moves once nothing is under way here.
+    let mover = {
+        let seed = zeroize::Zeroizing::new(credentials::nats_seed(&config.nats_credentials)?);
+        orbit_agent::identity::Mover {
+            client: client.clone(),
+            prefix: config.subject_prefix.clone(),
+            node: config.node.clone(),
+            nats_key: nkeys::KeyPair::from_seed(&seed)?.public_key(),
+            hub_key: orbit_agent::lane::HubKey::default(),
+        }
+    };
+    let (named, id_path) = (config.named, node_id_path(&config.roles));
+    let moving_switch = switch_store.clone();
     let hub_switch_watch = tokio::spawn(hub_switch::watch(
         switch_store,
         hub_switch::HubTarget::system(&config.roles),
         Duration::from_secs(15),
     ));
     tracing::info!(
-        node = %config.node,
+        node = %config.name,
+        identity = %config.node,
         nats = %config.nats_url,
         subjects = %config.subject_prefix,
         unit = %config.agent_unit,
@@ -658,6 +715,8 @@ async fn serve() -> anyhow::Result<()> {
         hub_key,
         lane: Some(lane),
     };
+    let (moving_key, moving_running) = (ctx.hub_key.clone(), running.clone());
+    let moving_state = std::path::PathBuf::from(&ctx.roles.state);
     let journal = executor::journal::Journal::open(&journal_dir)
         .with_context(|| format!("open the results journal {}", journal_dir.display()))?;
     match journal.prune() {
@@ -762,7 +821,35 @@ async fn serve() -> anyhow::Result<()> {
         ctx,
     ));
 
+    let moved = async {
+        if !named {
+            return std::future::pending().await;
+        }
+        let mover = orbit_agent::identity::Mover {
+            hub_key: moving_key,
+            ..mover
+        };
+        let settled = || {
+            let switching = moving_switch.load().map(|held| {
+                held.as_ref()
+                    .is_some_and(orbit_proto::hub_switch::HubSwitchState::is_active)
+            });
+            observer::install_settled(&moving_state) && matches!(switching, Ok(false))
+        };
+        let idle = || async {
+            while !settled() || !moving_running.is_idle() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        let store = |id: &str| orbit_agent::identity::store(&id_path, id);
+        orbit_agent::identity::move_to_identity(&mover, idle, store).await?;
+        // The Hub sends nothing new. What the agent does by itself ends first.
+        moving_running.close(CLOSE_WAIT).await;
+        Ok(())
+    };
     let result = tokio::select! {
+        // It starts again as its identity (systemd restarts it), with every connection, proof and certificate anew.
+        res = moved => res,
         res = executor => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = conn_events => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = egress_policy => res.map_err(anyhow::Error::from).and_then(|res| res),
@@ -926,6 +1013,50 @@ mod tests {
         );
     }
 
+    /// The identity can be in `agent.env`, where an enrollment puts it, or in the state folder, where the agent does. The agent
+    /// is its node's name only with neither, and nobody with two that differ.
+    #[test]
+    fn the_agent_is_its_identity_wherever_that_is_and_starts_with_no_two() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join("node_id");
+        let (one, two) = (
+            "7d9f1c1e-5b1a-4c57-9c1c-3b1f0e6a2d11",
+            "0a4c1b5e-93f0-4a07-8d43-5c4f7a1b2c3d",
+        );
+        let is = |given: Option<&str>| {
+            let wire = identify("n1", given, &path);
+            wire.map(|wire| (wire.token, wire.named))
+        };
+        assert_eq!(is(None).unwrap(), ("n1".into(), true));
+        assert_eq!(is(Some(one)).unwrap(), (one.into(), false));
+        assert!(is(Some("n1")).is_err());
+
+        orbit_agent::identity::store(&path, one).unwrap();
+        assert_eq!(is(None).unwrap(), (one.into(), false));
+        assert_eq!(is(Some(one)).unwrap(), (one.into(), false));
+        let error = is(Some(two)).unwrap_err().to_string();
+        assert!(error.contains("different node identities"), "{error}");
+        fs::write(&path, "n1").unwrap();
+        assert!(is(None).is_err());
+
+        // From the variables of `agent.env`.
+        let config = |id: &'static str| {
+            Config::from_env_with(move |name| match name {
+                "ORBIT_NODE" => Some("n1".into()),
+                "ORBIT_NATS_CREDENTIALS" => Some("/etc/orbit/nats.nkey".into()),
+                "ORBIT_NAME_PREFIX" => Some("orbit-identity-test".into()),
+                "ORBIT_NODE_ID" => Some(id.into()),
+                _ => None,
+            })
+            .unwrap()
+        };
+        let enrolled = config(one);
+        assert_eq!((&*enrolled.node, enrolled.named), (one, false));
+        assert_eq!(enrolled.name, "n1");
+        let named = config("");
+        assert_eq!((&*named.node, named.named), ("n1", true));
+    }
+
     #[test]
     fn a_node_starts_without_a_pinned_hub_key_but_not_with_a_malformed_one() {
         let config = |key: Option<&'static str>| {
@@ -977,7 +1108,9 @@ mod tests {
             hub_public_key: None,
             nats_url: format!("nats://127.0.0.1:{closed_port}"),
             nats_credentials: nkey_path,
+            name: "n1".into(),
             node: "n1".into(),
+            named: true,
             subject_prefix: DEFAULT_SUBJECT_PREFIX.into(),
             agent_unit: DEFAULT_AGENT_UNIT.into(),
             roles: executor::roles::Settings {

@@ -523,6 +523,8 @@ async fn register_mini(
     db::record_seal_key(SIGNING_HOST, &seal_key)
         .await
         .expect("record mini seal key");
+    // The fake agent names its buckets by the node's name, as an agent from before the identities does.
+    db::node_wire::test_legacy(SIGNING_HOST, None).await;
     app_state.node_states.record_known_roles(
         SIGNING_HOST,
         KnownRoles {
@@ -1340,7 +1342,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
     //    returns WaitForMiniNode and spends no key!
     let node_claim = app_state
         .locks
-        .try_claim([Key::new(ResourceKind::Node, SIGNING_HOST)])
+        .try_claim([orbit_hub_core::testing::node_lock(SIGNING_HOST).await])
         .expect("claim mini node lock");
     let outcome = reconcile(
         &app_state,
@@ -3054,6 +3056,7 @@ async fn seed_published_cef_runtime(
         created_at: now,
         finished_at: Some(now),
     };
+    orbit_hub_core::testing::ensure_node(&op.node).await;
     db::insert_operation(&op)
         .await
         .expect("insert chromium operation");
@@ -6910,7 +6913,7 @@ async fn the_upgrade_renames_only_the_products_own_history(app: Application) {
         let operation = Uuid::new_v4().to_string();
         db::sql(
             "INSERT INTO operations (id, node, kind, params, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'failed', ?5)",
+             VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, 'failed', ?5)",
         )
         .unwrap()
         .bind(&operation)

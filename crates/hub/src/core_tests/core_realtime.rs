@@ -216,7 +216,7 @@ async fn node_rename_publishes_the_scrubbed_pair_only_after_commit(app: Applicat
     drain(&s, |_, _| std::future::ready(true)).await;
 
     let rollback: db::Result<()> = db::transaction(async |_| {
-        db::node_settings::rename("dev", "rolled-back").await?;
+        db::node_settings::rename(db::node_ids::require("dev").await?, "rolled-back").await?;
         assert_eq!(drain(&s, |_, _| std::future::ready(true)).await, 0);
         Err(laravel::Error::msg("roll back the rename"))
     })
@@ -1061,28 +1061,19 @@ async fn live_nats_a_websocket_grant_only_receives_record_events_and_the_server_
     crate::db::access::add_grant(client_node, crate::api::tests::SERVING_NODE, Utc::now())
         .await
         .unwrap();
+    let client_id = crate::db::node_ids::require(client_node).await.unwrap();
     let now = Utc::now().timestamp();
     let (token, _) =
         s.nats_keys
-            .mint_realtime_grant(client_node, peer, &s.subject_prefix, now, None, None);
+            .mint_realtime_grant(client_id, peer, &s.subject_prefix, now, None, None);
     let token = token.as_str();
-    let (expired, _) = s.nats_keys.mint_realtime_grant(
-        client_node,
-        peer,
-        &s.subject_prefix,
-        now - 900,
-        None,
-        None,
-    );
+    let (expired, _) =
+        s.nats_keys
+            .mint_realtime_grant(client_id, peer, &s.subject_prefix, now - 900, None, None);
     let other_peer = "127.0.0.2".parse().unwrap();
-    let (bound_elsewhere, _) = s.nats_keys.mint_realtime_grant(
-        client_node,
-        other_peer,
-        &s.subject_prefix,
-        now,
-        None,
-        None,
-    );
+    let (bound_elsewhere, _) =
+        s.nats_keys
+            .mint_realtime_grant(client_id, other_peer, &s.subject_prefix, now, None, None);
     for options in [
         ConnectOptions::new(),
         ConnectOptions::with_token("api-token".into()),
@@ -1234,7 +1225,7 @@ async fn live_nats_a_websocket_grant_only_receives_record_events_and_the_server_
 
     // Backdate a grant so the server reaches the same expiry as the HTTP grant without a 15-minute test.
     let (short, _) = s.nats_keys.mint_realtime_grant(
-        client_node,
+        client_id,
         peer,
         &s.subject_prefix,
         Utc::now().timestamp() - 897,
@@ -1312,7 +1303,7 @@ async fn live_nats_revoked_and_deleted_nodes_lose_open_websockets_and_cannot_reu
                 .unwrap()
         );
         let (token, _) = s.nats_keys.mint_realtime_grant(
-            "laptop",
+            crate::db::node_ids::require("laptop").await.unwrap(),
             std::net::Ipv4Addr::LOCALHOST.into(),
             &s.subject_prefix,
             Utc::now().timestamp(),

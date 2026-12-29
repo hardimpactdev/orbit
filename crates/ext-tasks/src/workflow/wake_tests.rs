@@ -568,6 +568,14 @@ impl Host for Fake {
         Err(Refusal::new(503, "nats.unavailable", "No NATS here."))
     }
 
+    fn notify<'a>(
+        &'a self,
+        node: Option<&'a str>,
+        notice: orbit_extension::Notice,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
     fn node_http_address(&self) -> Option<std::net::SocketAddr> {
         unreachable!("node_http_address")
     }
@@ -620,6 +628,7 @@ impl Host for Fake {
         let online = !*self.node_offline.lock().unwrap();
         Box::pin(async move {
             Ok(Some(NodeFacts {
+                id: orbit_extension::testing::node_id(&name),
                 name,
                 platform: if mac { "macos" } else { "linux" }.into(),
                 online,
@@ -1985,12 +1994,12 @@ pub(crate) async fn fake(power: &'static str) -> Arc<Fake> {
 /// wakes that leave the recorded power asleep.
 async fn mac_power(kind: &str, power: Option<&str>) -> HostResult<()> {
     tasks_store::sql("INSERT INTO operations (id, kind, status, params, finished_at)
-        SELECT ?1, ?2, ?3, json_object('instance_id', id), ?4 FROM instances WHERE id = ?5 AND node = 'mini'")?
+        SELECT ?1, ?2, ?3, json_object('instance_id', id), ?4 FROM instances WHERE id = ?5 AND node = (SELECT id FROM nodes WHERE name = 'mini')")?
         .bind(Uuid::new_v4().to_string()).bind(kind).bind(if power.is_some() { "succeeded" } else { "failed" })
         .bind(tasks_store::ts(Utc::now())).bind(INSTANCE)
         .statement().await.map_err(crate::database_error)?;
     if let Some(power) = power {
-        tasks_store::sql("UPDATE instances SET power = ?2 WHERE id = ?1 AND node = 'mini'")?
+        tasks_store::sql("UPDATE instances SET power = ?2 WHERE id = ?1 AND node = (SELECT id FROM nodes WHERE name = 'mini')")?
             .bind(INSTANCE)
             .bind(power)
             .statement()
@@ -2006,7 +2015,7 @@ async fn mac_vm(fake: &Fake, task: i64) {
         facts.vm_template = Some("mini-vm".into());
     }));
     tasks_store::sql(
-        "INSERT INTO instances (id, project_id, node, power) VALUES (?1, 1, 'mini', ?2)",
+        "INSERT INTO instances (id, project_id, node, power) VALUES (?1, 1, (SELECT id FROM nodes WHERE name = 'mini'), ?2)",
     )
     .unwrap()
     .bind(INSTANCE)
@@ -2021,7 +2030,7 @@ async fn mac_vm(fake: &Fake, task: i64) {
         .await
         .unwrap();
     tasks_store::sql(
-        "UPDATE task_instances SET host = 'mini', slot_taken_at = ?2 WHERE task_id = ?1",
+        "UPDATE task_instances SET host = (SELECT id FROM nodes WHERE name = 'mini'), slot_taken_at = ?2 WHERE task_id = ?1",
     )
     .unwrap()
     .bind(task)
@@ -2972,7 +2981,7 @@ async fn answered(response: axum::response::Response) -> Uuid {
 }
 
 fn operator() -> orbit_extension::Caller {
-    orbit_extension::Caller::Node("operator".into())
+    orbit_extension::testing::caller("operator")
 }
 
 fn explicit(request: Uuid) -> wake::Input {
@@ -4630,7 +4639,7 @@ async fn task_wake_alone_resumes_nothing_and_replays_by_request_id(_app: Applica
     // Read access alone never wakes: a caller without Hub access is refused before anything is recorded.
     let refused = wake::explicit(
         Arc::clone(&host),
-        &orbit_extension::Caller::Node("reader".into()),
+        &orbit_extension::testing::caller("reader"),
         group.id,
         explicit(Uuid::new_v4()),
     )

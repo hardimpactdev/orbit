@@ -44,7 +44,7 @@ impl Failover {
 
 pub(crate) async fn get(task: i64) -> HostResult<Option<Failover>> {
     sql(
-        "SELECT node, operation_id, cause, rolled_back_at IS NOT NULL, claimed_at IS NOT NULL
+        "SELECT COALESCE((SELECT name FROM node_names WHERE id = node), node), operation_id, cause, rolled_back_at IS NOT NULL, claimed_at IS NOT NULL
          FROM task_start_failovers WHERE task_id = ?1",
     )?
     .bind(task)
@@ -75,7 +75,7 @@ pub(crate) async fn excluded_node(task: i64) -> HostResult<Option<String>> {
 /// Keeps the confirmed `failure` of `task`'s first copy. A start that already moved keeps its record.
 pub(crate) async fn record(task: i64, failure: &CreateFailure) -> HostResult<Failover> {
     sql("INSERT INTO task_start_failovers (task_id, node, operation_id, cause, failed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+         VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, ?5)
          ON CONFLICT (task_id) DO UPDATE SET node = excluded.node, operation_id = excluded.operation_id,
              cause = excluded.cause, failed_at = excluded.failed_at
          WHERE rolled_back_at IS NULL")?

@@ -179,11 +179,11 @@ macro_rules! effective_metrics {
 /// The `instances` columns [`row`] reads, in its order.
 macro_rules! columns {
     () => {
-        concat!("id, project_id, node, name, branch, root, domain, status, container, address, starting_commit, \
+        concat!("id, project_id, (SELECT name FROM nodes WHERE id = node), name, branch, root, domain, status, container, address, starting_commit, \
          source_instance_id, seed_snapshot, seed_commit, created_at, updated_at, kind, candidate_instance_id, \
          release_live, release_old, release_artifact, deployment_branch, shared_paths, auto_deploy, \
          auto_deploy_merge_check, auto_deploy_resumed_after, auto_deploy_state, power, ", never_sleep!(), ", \
-         php_version, bun_version, worker_node, ", effective_metrics!(), ", ip, remote_control")
+         php_version, bun_version, (SELECT name FROM nodes WHERE id = worker_node), ", effective_metrics!(), ", ip, remote_control")
     };
 }
 
@@ -244,7 +244,7 @@ fn row(r: &Row) -> Result<Instance> {
 pub async fn set_worker_node(id: i64, worker_node: Option<&str>, now: DateTime<Utc>) -> Result<()> {
     let now = ts(now);
     crate::db::transaction(async |_| {
-        sql("UPDATE instances SET worker_node = ?2, updated_at = ?3 WHERE id = ?1")?
+        sql("UPDATE instances SET worker_node = COALESCE((SELECT id FROM nodes WHERE name = ?2), ?2), updated_at = ?3 WHERE id = ?1")?
             .bind(id)
             .bind(worker_node)
             .bind(&now)
@@ -252,9 +252,9 @@ pub async fn set_worker_node(id: i64, worker_node: Option<&str>, now: DateTime<U
             .await?;
         realtime::updated(Record::Instance(id)).await?;
         let processes = sql("UPDATE processes
-             SET node = COALESCE(?2, (SELECT node FROM instances WHERE id = ?1)), updated_at = ?3
+             SET node = COALESCE((SELECT id FROM nodes WHERE name = ?2), (SELECT node FROM instances WHERE id = ?1)), updated_at = ?3
              WHERE instance_id = ?1
-               AND node != COALESCE(?2, (SELECT node FROM instances WHERE id = ?1))
+               AND node != COALESCE((SELECT id FROM nodes WHERE name = ?2), (SELECT node FROM instances WHERE id = ?1))
              RETURNING id")?
         .bind(id)
         .bind(worker_node)
@@ -310,7 +310,7 @@ pub async fn node_runtimes(node: &str) -> Result<orbit_proto::runtimes::NodeRunt
     let rows = sql(
         "SELECT COALESCE(i.php_version, p.php_version), COALESCE(i.bun_version, p.bun_version)
          FROM instances AS i JOIN projects AS p ON p.id = i.project_id
-         WHERE i.node = ?1 OR i.worker_node = ?1",
+         WHERE i.node = (SELECT id FROM nodes WHERE name = ?1) OR i.worker_node = (SELECT id FROM nodes WHERE name = ?1)",
     )?
     .bind(node)
     .select()
@@ -352,7 +352,7 @@ pub async fn set_metrics(id: i64, value: Option<bool>, now: DateTime<Utc>) -> Re
 /// Returns awake web Instances eligible for `FrankenPHP` scraping on this node.
 pub(crate) async fn metrics_web_instances(node: &str) -> Result<Vec<i64>> {
     sql(concat!(
-        "SELECT id FROM instances WHERE node = ?1 AND status = 'active'
+        "SELECT id FROM instances WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND status = 'active'
          AND power = 'awake' AND (address IS NOT NULL OR release_live IS NOT NULL)
          AND ",
         effective_metrics!(),
@@ -376,7 +376,7 @@ pub async fn allows_idle_sleep(id: i64, node: &str) -> Result<bool> {
         never_sleep!(),
         " FROM instances
          WHERE id = ?1
-           AND node = ?2
+           AND node = (SELECT id FROM nodes WHERE name = ?2)
            AND status = 'active'
            AND NOT EXISTS (
                SELECT 1 FROM instance_restricted_guests AS r
@@ -413,7 +413,7 @@ pub async fn default_auto_sleep_policy(
         never_sleep!(),
         " FROM instances
          WHERE id = ?1
-           AND node = ?2
+           AND node = (SELECT id FROM nodes WHERE name = ?2)
            AND status = 'active'
            AND kind = 'development'
            AND name = 'default'
@@ -537,7 +537,7 @@ pub async fn insert(n: &NewInstance, now: DateTime<Utc>) -> Result<Instance> {
     let id = crate::db::transaction(async |_| {
         let id = sql("INSERT INTO instances (project_id, node, worker_node, name, branch, root, domain, status, source_instance_id,
                  created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) RETURNING id")?
+             VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), COALESCE((SELECT id FROM nodes WHERE name = ?3), ?3), ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) RETURNING id")?
         .bind(n.project_id)
         .bind(&n.node)
         .bind(&n.worker_node)
@@ -595,7 +595,7 @@ pub struct TaskCopy {
 
 /// The Instances of `ids` and those that `named` finds by Project and name, in one query.
 pub async fn records(ids: &[i64], named: &[(i64, String)]) -> Result<Vec<TaskCopy>> {
-    sql("SELECT i.id, i.project_id, i.node, i.name, i.branch, i.domain, i.kind = ?3,
+    sql("SELECT i.id, i.project_id, (SELECT name FROM nodes WHERE id = i.node), i.name, i.branch, i.domain, i.kind = ?3,
                 EXISTS (SELECT 1 FROM instance_restricted_guests g WHERE g.instance_id = i.id),
                 i.status, i.power, i.starting_commit,
                 (SELECT v.template FROM instance_vm_templates v WHERE v.instance_id = i.id)
@@ -664,7 +664,7 @@ pub struct Filter<'a> {
 /// Instances in id order.
 pub async fn list(f: &Filter<'_>, limit: usize) -> Result<Vec<Instance>> {
     let rows = sql(concat!("SELECT ", columns!(), " FROM instances
-         WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR node = ?2) AND (?3 IS NULL OR id > ?3)
+         WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR node = (SELECT id FROM nodes WHERE name = ?2)) AND (?3 IS NULL OR id > ?3)
          ORDER BY id LIMIT ?4"))?.bind(f.project_id).bind(f.node).bind(f.after).bind(limit as i64).select().await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in &rows {
@@ -731,7 +731,7 @@ pub async fn vm_create_refused(id: i64) -> Result<bool> {
 /// A left join distinguishes an empty inventory from a removed or revoked Node.
 pub(crate) async fn inventory_ids(node: &str) -> Result<Vec<u64>> {
     let rows = sql(
-        "SELECT i.id FROM nodes n LEFT JOIN instances i ON i.node = n.name
+        "SELECT i.id FROM nodes n LEFT JOIN instances i ON i.node = n.id
          WHERE n.name = ?1 AND n.nats_key IS NOT NULL ORDER BY i.id",
     )?
     .bind(node)
@@ -758,7 +758,7 @@ pub(crate) async fn inventory_ids(node: &str) -> Result<Vec<u64>> {
 /// record at admission, before the VM boots.
 pub async fn task_vm_counts() -> Result<HashMap<String, usize>> {
     sql(
-        "SELECT i.node, COUNT(*) FROM instances i JOIN instance_vm_templates v ON v.instance_id = i.id
+        "SELECT (SELECT name FROM nodes WHERE id = i.node), COUNT(*) FROM instances i JOIN instance_vm_templates v ON v.instance_id = i.id
          WHERE i.kind != ?1 AND i.status IN (?2, ?3) GROUP BY i.node",
     )?
     .bind(kind::PRODUCTION)
@@ -1016,7 +1016,7 @@ pub async fn auto_deploying() -> Result<Vec<Instance>> {
 /// Each active development Instance on `node` with its recorded address (the container's site upstream), in id order.
 pub async fn development_addresses(node: &str) -> Result<Vec<(i64, String)>> {
     let rows = sql("SELECT id, address FROM instances
-         WHERE node = ?1 AND kind IS NOT ?2 AND status = ?3 AND address IS NOT NULL ORDER BY id")?
+         WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND kind IS NOT ?2 AND status = ?3 AND address IS NOT NULL ORDER BY id")?
     .bind(node)
     .bind(kind::PRODUCTION)
     .bind(status::ACTIVE)
@@ -1029,7 +1029,7 @@ pub async fn development_addresses(node: &str) -> Result<Vec<(i64, String)>> {
 
 /// The project's production Instance on `node`, if any.
 pub async fn production_on(project_id: i64, node: &str) -> Result<Option<i64>> {
-    sql("SELECT id FROM instances WHERE project_id = ?1 AND node = ?2 AND kind = ?3")?
+    sql("SELECT id FROM instances WHERE project_id = ?1 AND node = (SELECT id FROM nodes WHERE name = ?2) AND kind = ?3")?
         .bind(project_id)
         .bind(node)
         .bind(kind::PRODUCTION)
@@ -1107,7 +1107,7 @@ pub struct VmState {
 
 /// The active Instances on `node`, with their power, VM address and Remote Control status.
 pub async fn vm_states(node: &str) -> Result<Vec<VmState>> {
-    sql("SELECT id, power, ip, remote_control, updated_at FROM instances WHERE node = ?1 AND status = 'active'")?
+    sql("SELECT id, power, ip, remote_control, updated_at FROM instances WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND status = 'active'")?
         .bind(node)
         .select()
         .await?
@@ -1155,7 +1155,7 @@ pub async fn set_vm_observation(
 /// copy (freeing a slot on the source node) or a development `default` (changing a Project's
 /// default placement node). Ordinary feature Instances and sleeping/failed task copies return false.
 async fn move_affects_linux_task_capacity(id: i64, destination: &str) -> Result<bool> {
-    let moved_node = sql("SELECT 1 FROM instances WHERE id = ?1 AND node != ?2")?
+    let moved_node = sql("SELECT 1 FROM instances WHERE id = ?1 AND node IS NOT (SELECT id FROM nodes WHERE name = ?2)")?
         .bind(id)
         .bind(destination)
         .select_one()
@@ -1194,14 +1194,14 @@ pub async fn move_to(
     crate::db::transaction(async |_| {
         let capacity_changed = move_affects_linux_task_capacity(id, node).await?;
         // Before the Instance's node changes: the Processes on its current (web) node move, a worker's stay.
-        let processes = sql("UPDATE processes SET node = ?2, updated_at = ?3
+        let processes = sql("UPDATE processes SET node = (SELECT id FROM nodes WHERE name = ?2), updated_at = ?3
              WHERE instance_id = ?1 AND node = (SELECT node FROM instances WHERE id = ?1) RETURNING id")?
         .bind(id)
         .bind(node)
         .bind(&now)
         .select()
         .await?;
-        sql("UPDATE instances SET node = ?2, container = ?3, address = ?4, power = 'awake', seed_snapshot = NULL,
+        sql("UPDATE instances SET node = (SELECT id FROM nodes WHERE name = ?2), container = ?3, address = ?4, power = 'awake', seed_snapshot = NULL,
              seed_commit = NULL, updated_at = ?5 WHERE id = ?1")?
         .bind(id)
         .bind(node)
@@ -1217,7 +1217,7 @@ pub async fn move_to(
         for p in &processes {
             realtime::updated(Record::Process(p.try_get(0)?)).await?;
         }
-        let routes = sql("UPDATE routes SET node = ?2, updated_at = ?3 WHERE instance_id = ?1 RETURNING id")?
+        let routes = sql("UPDATE routes SET node = (SELECT id FROM nodes WHERE name = ?2), updated_at = ?3 WHERE instance_id = ?1 RETURNING id")?
             .bind(id)
             .bind(node)
             .bind(&now)
@@ -1300,7 +1300,7 @@ pub async fn delete(id: i64) -> Result<()> {
 /// VMs and sleeping task Instances never count.
 pub async fn awake_task_copy_count(node: &str) -> Result<usize> {
     let count: i64 = sql(concat!(
-        "SELECT COUNT(*) FROM instances AS i WHERE i.node = ?1 AND ",
+        "SELECT COUNT(*) FROM instances AS i WHERE i.node = (SELECT id FROM nodes WHERE name = ?1) AND ",
         counted_linux_task_copy!()
     ))?
     .bind(node)
@@ -1320,7 +1320,7 @@ pub async fn awake_task_copy_count(node: &str) -> Result<usize> {
 /// [`awake_task_copy_count`]. Nodes with zero awake task copies are omitted from the returned map.
 pub async fn awake_task_copy_counts() -> Result<std::collections::HashMap<String, usize>> {
     let rows = sql(concat!(
-        "SELECT i.node, COUNT(*) FROM instances AS i WHERE ?1 = 1 AND ",
+        "SELECT (SELECT name FROM nodes WHERE id = i.node), COUNT(*) FROM instances AS i WHERE ?1 = 1 AND ",
         counted_linux_task_copy!(),
         " GROUP BY i.node"
     ))?
@@ -1351,8 +1351,8 @@ pub async fn incoming_task_transfer_count(node: &str) -> Result<usize> {
          JOIN instances AS i ON i.id = json_extract(o.params, '$.instance_id')
          WHERE o.status = 'running'
            AND o.kind = 'instance.transfer'
-           AND json_extract(o.params, '$.destination') = ?1
-           AND i.node != ?1
+           AND json_extract(o.params, '$.destination') = (SELECT id FROM nodes WHERE name = ?1)
+           AND i.node IS NOT (SELECT id FROM nodes WHERE name = ?1)
            AND i.kind != ?2
            AND i.name != ?3
            AND NOT EXISTS (
@@ -1387,8 +1387,8 @@ pub async fn incoming_production_transfer(node: &str) -> Result<bool> {
          JOIN instances AS i ON i.id = json_extract(o.params, '$.instance_id')
          WHERE o.status = 'running'
            AND o.kind = 'instance.transfer'
-           AND json_extract(o.params, '$.destination') = ?1
-           AND i.node != ?1
+           AND json_extract(o.params, '$.destination') = (SELECT id FROM nodes WHERE name = ?1)
+           AND i.node IS NOT (SELECT id FROM nodes WHERE name = ?1)
            AND i.kind = ?2)")?
     .bind(node)
     .bind(kind::PRODUCTION)
@@ -1409,7 +1409,7 @@ pub async fn reserved_linux_task_slots(node: &str) -> Result<usize> {
 /// [`reserved_linux_task_slots`] does not count them.
 pub async fn waking_linux_task_slots(node: &str, claimed: &[i64]) -> Result<usize> {
     let count: i64 = sql(concat!(
-        "SELECT COUNT(*) FROM instances AS i WHERE i.node = ?1 AND ",
+        "SELECT COUNT(*) FROM instances AS i WHERE i.node = (SELECT id FROM nodes WHERE name = ?1) AND ",
         counted_linux_task_copy!(),
         " AND (i.id IN (SELECT value FROM json_each(?9))
                OR EXISTS (
@@ -1441,7 +1441,7 @@ pub(crate) async fn holds_incoming_task_slot(instance_id: i64, destination: &str
     Ok(sql("SELECT 1
          FROM instances AS i
          WHERE i.id = ?1
-           AND i.node != ?2
+           AND i.node IS NOT (SELECT id FROM nodes WHERE name = ?2)
            AND i.kind != ?3
            AND i.name != ?4
            AND NOT EXISTS (
@@ -1483,7 +1483,7 @@ pub async fn development_on(node: &str) -> Result<Vec<Instance>> {
     let rows = sql(concat!(
         "SELECT ",
         columns!(),
-        " FROM instances WHERE node = ?1 AND kind <> ?2 ORDER BY id"
+        " FROM instances WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND kind <> ?2 ORDER BY id"
     ))?
     .bind(node)
     .bind(kind::PRODUCTION)
@@ -1503,7 +1503,7 @@ pub async fn production_placed_on(node: &str) -> Result<Vec<Instance>> {
     let rows = sql(concat!(
         "SELECT ",
         columns!(),
-        " FROM instances WHERE (node = ?1 OR worker_node = ?1) AND kind = ?2 ORDER BY id"
+        " FROM instances WHERE (node = (SELECT id FROM nodes WHERE name = ?1) OR worker_node = (SELECT id FROM nodes WHERE name = ?1)) AND kind = ?2 ORDER BY id"
     ))?
     .bind(node)
     .bind(kind::PRODUCTION)
@@ -1518,7 +1518,7 @@ pub async fn production_placed_on(node: &str) -> Result<Vec<Instance>> {
 
 /// The id and node of every Instance copied from `id`, in id order.
 pub async fn copy_nodes(id: i64) -> Result<Vec<(i64, String)>> {
-    sql("SELECT id, node FROM instances WHERE source_instance_id = ?1 ORDER BY id")?
+    sql("SELECT id, (SELECT name FROM nodes WHERE id = node) FROM instances WHERE source_instance_id = ?1 ORDER BY id")?
         .bind(id)
         .select()
         .await?
@@ -1713,7 +1713,7 @@ mod unit_tests {
         .unwrap();
         assert!(!get(id).await.unwrap().unwrap().never_sleep);
         sql("INSERT INTO instance_node_service_targets (instance_id, process_id, node, address, port, host_env_key, port_env_key)
-            VALUES (?1, ?2, 'n1', '192.0.2.1', 8080, 'POWERSYNC_HOST', 'POWERSYNC_PORT')")
+            VALUES (?1, ?2, (SELECT id FROM nodes WHERE name = 'n1'), '192.0.2.1', 8080, 'POWERSYNC_HOST', 'POWERSYNC_PORT')")
             .unwrap().bind(id).bind(process.id).statement().await.unwrap();
         assert!(get(id).await.unwrap().unwrap().never_sleep);
         assert!(!eligible().await.eligible);
@@ -2026,22 +2026,24 @@ mod unit_tests {
         let node_of = async |id| db::processes::get_process(id).await.unwrap().unwrap().node;
         assert_eq!(node_of(worker.id).await, "w1");
         assert_eq!(node_of(web.id).await, "n2");
-        let schedule_node = sql("SELECT node FROM schedules WHERE id = 's1'")
-            .unwrap()
-            .scalar::<Option<String>>()
-            .await
-            .unwrap()
-            .flatten();
+        let schedule_node =
+            sql("SELECT (SELECT name FROM nodes WHERE id = node) FROM schedules WHERE id = 's1'")
+                .unwrap()
+                .scalar::<Option<String>>()
+                .await
+                .unwrap()
+                .flatten();
         assert_eq!(
             schedule_node, None,
             "the Schedule keeps following worker_node"
         );
-        let route_node = sql("SELECT node FROM routes WHERE id = ?1")
-            .unwrap()
-            .bind(route)
-            .scalar::<String>()
-            .await
-            .unwrap();
+        let route_node =
+            sql("SELECT (SELECT name FROM nodes WHERE id = node) FROM routes WHERE id = ?1")
+                .unwrap()
+                .bind(route)
+                .scalar::<String>()
+                .await
+                .unwrap();
         assert_eq!(route_node.as_deref(), Some("n2"));
     }
 
@@ -2434,6 +2436,7 @@ mod unit_tests {
 
     #[laravel::test(app = crate::testing::testing)]
     async fn busy_reads_the_holds_of_running_operations_of_the_instance() {
+        db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
         let op = db::Operation {
             id: uuid::Uuid::new_v4(),
             node: "n1".into(),
@@ -2457,6 +2460,7 @@ mod unit_tests {
 
     #[laravel::test(app = crate::testing::testing)]
     async fn busy_holds_the_previous_instance_of_a_route_target_change() {
+        db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
         let op = db::Operation {
             id: uuid::Uuid::new_v4(),
             node: "n1".into(),
@@ -2628,9 +2632,11 @@ mod unit_tests {
 
         // Scope::Instance requires grants to BOTH web and worker nodes.
         let state = crate::api::tests::state(&app).await;
+        let node_id = db::node_ids::require("caller").await.unwrap();
         let caller = Caller {
+            node_id,
             node: "caller".into(),
-            idempotency_scope: "caller".into(),
+            idempotency_scope: node_id.to_string(),
             generation: Default::default(),
         };
         db::access::add_grant("caller", "web", now).await.unwrap();
@@ -2653,9 +2659,11 @@ mod unit_tests {
         );
 
         // Node rename updates instances.worker_node via FK introspection.
-        db::transaction(async |_| node_settings::rename("worker", "worker-renamed").await)
-            .await
-            .unwrap();
+        db::transaction(async |_| {
+            node_settings::rename(db::node_ids::require("worker").await?, "worker-renamed").await
+        })
+        .await
+        .unwrap();
         let renamed = get(i.id).await.unwrap().unwrap();
         assert_eq!(renamed.worker_node.as_deref(), Some("worker-renamed"));
 

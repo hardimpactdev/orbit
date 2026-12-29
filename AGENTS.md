@@ -50,6 +50,7 @@ Change the source, regenerate, commit both.
 | `docs/flows-data/` | `docs/flows/**/*.mmd` | `python3 docs/flows/build.py` |
 | Rust-defined parts of `docs/openapi.json` | `contracts/*-operations/` | in `contracts/`: `cargo run --locked -p orbit-hub-openapi -- --write` |
 | <a id="hub-api-pins"></a>`conn-hub-api/src/{types,ops}.rs`, `contracts/typescript/hub-bridge.export.ts` | `docs/openapi.json` | `dev/regenerate-hub-api-pins.sh`, also after merging `main` |
+| `crates/proto/src/action_codes.txt` | the agent's error codes in its sources | `ORBIT_WRITE_ACTION_CODES=1 dev/cargo.sh test -p orbit-agent --test action_codes` |
 | `conn/apps/ios/ConnCore/Generated/` | `conn/crates/conn-ffi/` | `conn/apps/ios/scripts/ios-bindings.sh` |
 
 `contracts/hub-inventory/*.json` is hand-kept: update it when a route or a caller changes.

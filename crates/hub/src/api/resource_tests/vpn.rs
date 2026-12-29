@@ -530,7 +530,7 @@ async fn serving_node_binds_authority_and_hub_orbit_even_without_hub_role(app: A
         for name in crate::vpn::zone::HUB_NAMES {
             assert_eq!(dns["records"][name], SERVING_IP.to_string(), "{name}");
         }
-        assert_eq!(dns["records"]["a-gw.orbit"], "10.44.0.2");
+        assert_eq!(dns["suffixes"]["a-gw.orbit"], "10.44.0.2");
     }
 
     // Without `ORBIT_SERVING_NODE` nothing holds Hub authority or answers `hub.orbit`, roles included.
@@ -548,7 +548,7 @@ async fn serving_node_binds_authority_and_hub_orbit_even_without_hub_role(app: A
     for name in crate::vpn::zone::HUB_NAMES {
         assert_eq!(view["dns"]["records"][name], Value::Null, "{name}");
     }
-    assert_eq!(view["dns"]["records"]["a-gw.orbit"], "10.44.0.2");
+    assert_eq!(view["dns"]["suffixes"]["a-gw.orbit"], "10.44.0.2");
 
     // An agentless serving host without a node record answers from `ORBIT_SERVING_ADDRESS`.
     let mut agentless = AppState::clone(&s);
@@ -751,10 +751,10 @@ async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_an
 
     for dns in [&view["data"]["dns"], &hub_runs[0].params["dns"]] {
         // Ordinary host records under distinct domain `mesh`.
-        assert_eq!(dns["records"]["hub-host.mesh"], SERVING_IP.to_string());
-        assert_eq!(dns["records"]["vpn.mesh"], "10.44.0.1");
-        assert_eq!(dns["records"]["services.mesh"], "10.44.0.20");
-        assert_eq!(dns["records"]["beast.mesh"], "10.44.0.5");
+        assert_eq!(dns["suffixes"]["hub-host.mesh"], SERVING_IP.to_string());
+        assert_eq!(dns["suffixes"]["vpn.mesh"], "10.44.0.1");
+        assert_eq!(dns["suffixes"]["services.mesh"], "10.44.0.20");
+        assert_eq!(dns["suffixes"]["beast.mesh"], "10.44.0.5");
         assert_eq!(dns["records"]["gateway.mesh"], Value::Null);
         assert_eq!(dns["records"]["reverb.mesh"], Value::Null);
 

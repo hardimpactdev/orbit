@@ -2481,6 +2481,7 @@ mod tests {
 
     #[laravel::test(app = crate::app::testing)]
     async fn an_older_manual_deploy_pauses_before_switching_and_stays_paused(_app: Application) {
+        orbit_hub_core::testing::record_serving().await;
         let (op, record) = db::transaction(async |_| {
             records::admit(
                 SERVING_NODE,

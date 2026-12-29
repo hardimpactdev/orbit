@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { request } from "../lib/api";
+import { request, uuid } from "../lib/api";
 import { protect, withCleanup } from "../lib/diagnostics";
 import { record } from "../lib/evidence";
 import { exec, script, until } from "../lib/incus";
-import { agentPid, enrollment, lifecycle, restartHub } from "../lib/lifecycle";
+import { agentAway, agentPid, enrollment, lifecycle, restartHub } from "../lib/lifecycle";
 
 const peer = { as: "node-b" } as const;
 const stranger = { as: "allowed" } as const;
@@ -14,7 +14,7 @@ test(
   () =>
     record("control", "node/show", async (w, observations) => {
       const { facts, outcomes } = observations;
-      const { ok, refuse, run, quiet, node, online } = lifecycle(w, observations);
+      const { ok, refuse, run, admit, wait, quiet, node, online } = lifecycle(w, observations);
 
       function tool(name: string, args: object = {}) {
         const body = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } };
@@ -33,7 +33,7 @@ test(
           expect(data.map((n: any) => n.name).sort()).toEqual(["gateway", "node-a", "node-b"]);
           expect(meta).toHaveProperty("next_cursor");
           for (const row of data)
-            for (const key of ["name", "host", "roles", "online", "health", "last_seen", "version", "created_at", "nats_key", "seal_key", "hub_public_key", "capabilities", "platform", "kernel", "reboot_required"])
+            for (const key of ["id", "name", "host", "roles", "online", "health", "last_seen", "version", "created_at", "nats_key", "seal_key", "hub_public_key", "capabilities", "platform", "kernel", "reboot_required"])
               expect(row).toHaveProperty(key);
           expect(ok("GET", "/nodes").data.map((n: any) => n.name)).toEqual(data.map((n: any) => n.name));
 
@@ -163,7 +163,6 @@ test(
           [
             [409, "node.platform_managed", "PATCH", path, { platform: "macos" }],
             [409, "node.wireguard_key_managed", "PATCH", path, { wireguard_public_key: key }],
-            [409, "node.rename_managed", "PATCH", path, { name: "node-renamed" }],
             [409, "node.wireguard_ip_managed", "PATCH", path, { wireguard_ip: w.ips.denied }],
             [409, "dns.owner_missing", "PATCH", path, { dns_server_override: "192.168.250.250" }],
             [404, "not_found", "PATCH", "/nodes/no-such-node", { platform: "macos" }],
@@ -182,6 +181,63 @@ test(
           ],
           stable,
         );
+      }
+
+      // Another name for the same Node. Its Agent, keys and grants stay, and whoever takes the
+      // former name gets none of it.
+      async function renames() {
+        const [path, renamed] = ["/nodes/node-a", "/nodes/node-renamed"];
+        const who = (name: string) => {
+          const { id, nats_key, seal_key, wireguard_ip, platform, roles, online } = node(name);
+          return { id, nats_key, seal_key, wireguard_ip, platform, roles, online };
+        };
+        const [before, sibling] = [who("node-a"), who("node-b")];
+        expect(before).toMatchObject({ id: expect.stringMatching(uuid), online: true });
+        const pid = agentPid(w, "node-a");
+        const serving = ok("GET", "/nodes").data.map((n: any) => n.name).find((name: string) => !name.startsWith("node-"));
+        refuse(
+          [
+            [409, "node.serving_host", "PATCH", "/nodes/" + serving, { name: "node-renamed" }],
+            [422, "validation.failed", "PATCH", path, { name: "NODE-B" }],
+            [422, "validation.failed", "PATCH", path, { name: "worker_2" }],
+            [409, "node.name_reserved", "PATCH", path, { name: "hub" }],
+            [403, "node_access.required", "PATCH", path, { name: "node-renamed" }, peer],
+          ],
+          () => who("node-a"),
+        );
+
+        // The Agent holds an order, so the Node keeps the name it was given with.
+        const away = agentAway(w, "node-a");
+        let open: any;
+        await withCleanup(
+          async () => {
+            open = admit("POST", path + "/actions", { kind: "ping" }, { kind: "node.action", node: "node-a" });
+            refuse([[409, "operation.target_busy", "PATCH", path, { name: "node-renamed" }]], () => node("node-a").id);
+          },
+          () => away.resume(),
+        );
+        expect(await wait(open.id)).toMatchObject({ status: "succeeded", node: "node-a" });
+
+        quiet(() => ok("PUT", path + "/access/node-b"));
+        expect(ok("PATCH", path, { name: "node-renamed" }).data).toMatchObject({ ...before, name: "node-renamed" });
+        outcomes.push({ id: "rename", lane: "GW", status: "200", code: "renamed" });
+        refuse([[404, "not_found", "GET", path]]);
+        expect(ok("GET", renamed, undefined, peer).data.id).toBe(before.id);
+        await run("POST", renamed + "/actions", { kind: "ping" }, { kind: "node.action", node: "node-renamed" });
+
+        const address = w.ips["node-a"].replace(/\d+$/, "") + 216;
+        const device = ok("POST", "/nodes", { name: "node-a", agent: false, platform: "ipados", wireguard_ip: address }, { status: 201 }).data;
+        expect(device.id).not.toBe(before.id);
+        refuse([[403, "node_access.required", "GET", path, undefined, peer]]);
+        expect(who("node-renamed")).toEqual(before);
+        await run("DELETE", path, { force: true, offline: true }, { kind: "node.remove", node: "node-a" });
+
+        ok("PATCH", renamed, { name: "node-a" });
+        quiet(() => ok("DELETE", path + "/access/node-b"));
+        expect(who("node-a")).toEqual(before);
+        expect(who("node-b")).toEqual(sibling);
+        expect(agentPid(w, "node-a")).toBe(pid);
+        facts.push({ renamed: { id: before.id, pid } });
       }
 
       async function settings() {
@@ -360,6 +416,8 @@ ip -br link show type wireguard`,
         const adopted = traces().split("\n");
         facts.push({ adopted });
         expect(adopted).toContain("orbit-agent.service");
+        // It loads the firewall before the network at the next boot, and goes with the Agent below.
+        expect(adopted).toContain("orbit-agent-firewall.service");
         expect(adopted).toContain("table inet orbit_firewall");
         expect(adopted).not.toContain("/etc/ssh/sshd_config.d/01-orbit.conf");
 
@@ -413,7 +471,7 @@ ip -br link show type wireguard`,
             w,
             "node-b",
             `
-for path in /etc/systemd/system/orbit-agent.service /etc/orbit/agent.env /etc/orbit/nats.nkey /var/lib/orbit/agent; do
+for path in /etc/systemd/system/orbit-agent.service /etc/systemd/system/orbit-agent-firewall.service /etc/orbit/agent.env /etc/orbit/nats.nkey /var/lib/orbit/agent; do
   test ! -e "$path" || echo "$path"
 done
 systemctl is-active orbit-agent orbit-caddy orbit-proxy | sort -u || true`,
@@ -422,6 +480,8 @@ systemctl is-active orbit-agent orbit-caddy orbit-proxy | sort -u || true`,
 
         const joined = await run("POST", "/nodes", body, { kind: "node.add", node: "node-b", seconds: 180 });
         expect(joined.result.bootstrap.agent_version).toBeString();
+        // The Agent brought back the unit that loads its firewall before the network at the next boot.
+        expect(script(w, "node-b", "systemctl is-enabled orbit-agent-firewall.service")).toBe("enabled");
         expect(node("node-b")).toMatchObject({ online: true, nats_key: expect.any(String), seal_key: expect.any(String), agent: { state: "online" } });
         expect(
           script(
@@ -443,7 +503,7 @@ openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt "$ca"`,
         await work();
         facts.push({ section: work.name, ms: Math.round(performance.now() - start) });
       };
-      for (const work of [reads, access, actions, updates, settings]) await section(work);
+      for (const work of [reads, access, actions, updates, renames, settings]) await section(work);
       let down: Awaited<ReturnType<typeof killed>> | undefined;
       await section(async function kill() {
         down = await killed();

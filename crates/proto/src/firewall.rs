@@ -1,5 +1,6 @@
 //! The firewall snapshot the Hub sends a node, and the policy and table a node reports.
 
+use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 
@@ -8,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod audit;
 pub mod confirm;
+pub mod exposure;
 mod snapshot;
 
 pub use snapshot::{Applied, Apply, Digest, PARAM as SNAPSHOT_PARAM, Snapshot};
@@ -47,6 +49,10 @@ pub struct Report {
     /// The last snapshot the node applied. None from an agent that takes no snapshots, or before its first one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied: Option<Applied>,
+    /// The TCP ports that the table keeps for SSH: a strict one opens them to the `admin` set alone, whatever a rule or an
+    /// exposure says. None from an agent that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_ports: Option<BTreeSet<u16>>,
 }
 
 /// Allow or deny.
@@ -240,7 +246,7 @@ impl TransportPorts {
 }
 
 /// The local firewall configuration and the latest check of its external owner and kernel table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirewallState {
     /// The persisted mode used to render the Orbit table.
     pub mode: PolicyMode,
@@ -262,6 +268,56 @@ pub struct FirewallState {
     /// The emergency opening an operator started on the node's console, while the kernel holds it open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emergency_open: Option<EmergencyOpen>,
+    /// The Instances whose split worker release holds a grant that the Hub has yet to settle
+    /// ([`crate::production::SplitCutoverPhase::SettleGrants`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unsettled: BTreeSet<u64>,
+    /// Access was taken away, and the node could not yet end the connections it had let in. The agent tries it again with
+    /// its next change or start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revoking: bool,
+    /// The TCP ports that the table keeps for SSH: a strict one opens them to the `admin` set alone, whatever a rule or an
+    /// exposure says. None from an agent that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_ports: Option<BTreeSet<u16>>,
+    /// The unit that loads the confirmed table before the node's network starts. None on a shared host, which has none.
+    /// An enforcing node whose agent reports none counts as without it: that agent is from before the unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<BootUnit>,
+}
+
+/// The systemd unit that loads the confirmed table before the node's network starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootUnit {
+    /// Whether the next boot runs it.
+    pub state: BootUnitState,
+    /// Why it failed when this boot ran it. The agent loaded the table instead when it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+}
+
+impl From<BootUnitState> for BootUnit {
+    fn from(state: BootUnitState) -> Self {
+        Self {
+            state,
+            failure: None,
+        }
+    }
+}
+
+/// Whether the next boot of a node runs its [`BootUnit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootUnitState {
+    /// It is installed as this agent writes it, and enabled.
+    Enabled,
+    /// It is installed, and systemd does not run it at boot.
+    Disabled,
+    /// It is not installed as this agent writes it.
+    Missing,
+    /// The agent could not find out.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A table that the node's facts or orders ask for and the Hub has not confirmed.
@@ -286,16 +342,18 @@ pub struct EmergencyOpen {
 
 impl FirewallState {
     /// Whether the node needs a converge: its table, its mode or an unconfirmed change.
-    pub fn needs_reconcile(self) -> bool {
+    pub fn needs_reconcile(&self) -> bool {
         self.detected_mode.is_some_and(|mode| mode != self.mode)
             || self.in_sync != Some(true)
             || self.unconfirmed.is_some()
     }
 
     /// Whether the agent has something to do by itself: load the confirmed table again, or try a changed one once. A
-    /// waiting one counts too: it is another change's, which has its turn, or one that a crash left behind.
-    pub fn repairs_itself(self) -> bool {
+    /// waiting one counts too: it is another change's, which has its turn, or one that a crash left behind. So do
+    /// connections that lost their access and may still run.
+    pub fn repairs_itself(&self) -> bool {
         self.in_sync != Some(true)
+            || self.revoking
             || matches!(
                 self.unconfirmed,
                 Some(Unconfirmed::Untried | Unconfirmed::Waiting)
@@ -317,19 +375,59 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy.wireguard_listen_port, None);
-        let encoded = serde_json::to_value(legacy).unwrap();
+        let encoded = serde_json::to_value(&legacy).unwrap();
         assert!(encoded.get("wireguard_listen_port").is_none());
 
         let with_port = FirewallState {
             wireguard_listen_port: NonZeroU16::new(34106),
             ..legacy
         };
-        let encoded = serde_json::to_value(with_port).unwrap();
+        let encoded = serde_json::to_value(&with_port).unwrap();
         assert_eq!(encoded["wireguard_listen_port"], 34106);
         assert_eq!(
             serde_json::from_value::<FirewallState>(encoded).unwrap(),
             with_port
         );
+    }
+
+    #[test]
+    fn a_report_without_the_boot_unit_still_reads_and_the_unit_asks_for_no_converge() {
+        let earlier = serde_json::json!({
+            "mode": "enforce", "detected_mode": "enforce", "transport_ports": null, "in_sync": true
+        });
+        let state: FirewallState = serde_json::from_value(earlier).unwrap();
+        assert_eq!(state.boot, None);
+        assert!(serde_json::to_value(&state).unwrap().get("boot").is_none());
+
+        for (unit, encoded) in [
+            (
+                BootUnitState::Enabled.into(),
+                serde_json::json!({"state": "enabled"}),
+            ),
+            (
+                BootUnit {
+                    state: BootUnitState::Disabled,
+                    failure: Some("firewall.store_failed: synthetic".into()),
+                },
+                serde_json::json!({"state": "disabled", "failure": "firewall.store_failed: synthetic"}),
+            ),
+        ] {
+            let reported = FirewallState {
+                boot: Some(unit),
+                ..state.clone()
+            };
+            let value = serde_json::to_value(&reported).unwrap();
+            assert_eq!(value["boot"], encoded);
+            assert_eq!(
+                serde_json::from_value::<FirewallState>(value).unwrap(),
+                reported
+            );
+            assert!(!reported.needs_reconcile() && !reported.repairs_itself());
+        }
+        // A state that a newer agent names says nothing to this reader, and keeps the rest of the report.
+        let newer: BootUnit =
+            serde_json::from_value(serde_json::json!({"state": "later"})).unwrap();
+        assert_eq!(newer.state, BootUnitState::Unknown);
     }
 
     #[test]

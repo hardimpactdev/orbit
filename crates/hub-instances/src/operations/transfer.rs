@@ -440,13 +440,14 @@ async fn before_cutover<'a>(
             require_online(state, &plan.source).await?;
             require_online(state, &plan.destination).await?;
             let mut export = json!({"instance_id": id, "transfer": plan.transfer});
+            // The order names the bucket, so the source stays who it is until it answered.
+            let source = orbit_hub_core::node_wire::hold(state, &plan.source).await?;
             match asked.carrier {
                 Carrier::Nats => {
                     crate::objects::ensure_out_bucket(state, &plan.source).await?;
-                    export["bucket"] = json!(orbit_proto::object::out_bucket(
-                        &state.subject_prefix,
-                        &plan.source
-                    ));
+                    let bucket =
+                        orbit_proto::object::out_bucket(&state.subject_prefix, &source.token);
+                    export["bucket"] = json!(bucket);
                 }
                 Carrier::Bulk => asked.name_lane(&mut export),
             }
@@ -551,11 +552,14 @@ async fn before_cutover<'a>(
                 import["conn"] =
                     super::instances::conn_publication(&i, &plan.destination, port).await?;
             }
-            // The destination serves the Instance's PHP and Bun minors before its container starts there.
-            let selection = super::instances::runtime_selection(&i).await?;
-            crate::operations::ensure_runtimes_for(state, &plan.destination, Some(&selection))
-                .await?;
-            record_step(STEP_IMPORT_STARTED, &json!({})).await?;
+            // The destination serves the Instance's PHP and Bun minors before its container starts there. An import that began
+            // before the Hub restarted found them, and gets a cancellation before anything else is sent.
+            if load_step(STEP_IMPORT_STARTED).await?.is_none() {
+                let selection = super::instances::runtime_selection(&i).await?;
+                crate::operations::ensure_runtimes_for(state, &plan.destination, Some(&selection))
+                    .await?;
+                record_step(STEP_IMPORT_STARTED, &json!({})).await?;
+            }
             let out = send_step(
                 state,
                 &plan.destination,
@@ -578,7 +582,7 @@ async fn before_cutover<'a>(
         // The import installed the destination's `.env` and access and checked readiness before it pointed the
         // upstream at the release.
         let cluster = plan.lock_routes(state).await?;
-        move_records(plan, &container, &address, &dest_env).await?;
+        move_records(plan, &container, &address, &dest_env, &dest_access).await?;
         return Ok(cluster);
     }
     // Re-render `.env` and network access for the destination node before waking and cutting over traffic.
@@ -626,7 +630,7 @@ async fn before_cutover<'a>(
         super::instances::conn_publication(&i, &plan.destination, port).await?;
     }
     let cluster = plan.lock_routes(state).await?;
-    move_records(plan, &container, &address, &dest_env).await?;
+    move_records(plan, &container, &address, &dest_env, &dest_access).await?;
     Ok(cluster)
 }
 
@@ -942,6 +946,10 @@ async fn finish_move(
             worker_cutover(plan, release, SplitCutoverPhase::RestoreQuiesced, &services),
         )
         .await?;
+        // The destination serves: the source needs the worker's services no more.
+        let step = attempt_step("worker-grants", attempt);
+        let (id, web) = (plan.instance_id, &plan.destination);
+        super::production::settle_rebind(state, id, web, worker, &step).await;
         record_step(STEP_WORKER_RESTORE, &json!({})).await?;
     }
     if let Some(port) = plan.conn_to {
@@ -1035,6 +1043,7 @@ async fn move_records(
     container: &str,
     address: &str,
     environment: &Map<String, Value>,
+    access: &Value,
 ) -> Result<(), JobError> {
     let conn_target = match plan.conn_to {
         Some(port) => Some((host(&plan.destination).await?, port)),
@@ -1045,6 +1054,8 @@ async fn move_records(
     let moved = db::transaction(async |_| {
         idb::move_to(plan.instance_id, &plan.destination, container, address, now).await?;
         idb::set_environment(plan.instance_id, environment, now).await?;
+        let web = db::websockets::Side::Web;
+        attach::bind_listener(plan.instance_id, web, &plan.destination, access).await?;
         // Only the live release moved: the destination keeps no `old` until its next deploy. For a split Instance this
         // clears `old` for both halves, so a paired rollback never selects a worker release whose web half stayed on
         // the source.
@@ -1108,8 +1119,7 @@ async fn load_conn_revocations() -> Result<Option<Vec<cdb::Revocation>>, String>
 }
 
 async fn forget_revoked(revocations: &[cdb::Revocation]) -> Result<(), String> {
-    let ids: Vec<_> = revocations.iter().map(|r| r.id).collect();
-    db::transaction(async |_| cdb::delete_held(&ids).await)
+    db::transaction(async |_| cdb::delete_revocations(revocations).await)
         .await
         .map_err(db_err)
 }
@@ -1235,6 +1245,8 @@ async fn roll_back(
             worker_cutover(plan, release, SplitCutoverPhase::RestoreQuiesced, &services),
         )
         .await?;
+        let (id, step) = (plan.instance_id, "rollback-worker-grants");
+        super::production::settle_rebind(state, id, &plan.source, worker, step).await;
         record_step(STEP_ROLLBACK_WORKER_RESTORE, &json!({})).await?;
     }
     // The exported source still held these subjects, including any whose node was removed during the move.

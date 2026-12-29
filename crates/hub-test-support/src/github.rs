@@ -196,6 +196,14 @@ struct Remote {
     refusal: Option<(u16, String)>,
     /// The next such call answers with this rate limit.
     limited: Option<(String, FakeResponse)>,
+    /// The name GitHub gives the repository of a pull request it is asked about.
+    canonical: &'static str,
+    /// Its position in the merge queue.
+    queued: Option<i64>,
+    /// What GitHub says instead of the merge queue facts.
+    withheld: Option<String>,
+    /// A permission that the installation did not accept.
+    ungranted: Option<&'static str>,
 }
 
 /// A fake GitHub behind the Hub's HTTP client, with the App installed on every repository, and a Project `shop` on
@@ -218,6 +226,10 @@ impl GitHub {
             title: "Add a cart".into(),
             refusal: None,
             limited: None,
+            canonical: REPOSITORY,
+            queued: None,
+            withheld: None,
+            ungranted: None,
         }));
         let answering = Arc::clone(&remote);
         let http = client::fake()
@@ -249,6 +261,38 @@ impl GitHub {
         let sent = self.http.sent();
         let taken = self.taken.swap(sent.len(), Ordering::Relaxed);
         sent[taken..].iter().map(Sent::new).collect()
+    }
+
+    /// Renames the repository on GitHub, which still answers its old name.
+    pub fn rename(&self, canonical: &'static str) {
+        self.remote
+            .lock()
+            .expect("no test panics while it holds the fake GitHub")
+            .canonical = canonical;
+    }
+
+    /// Puts the pull request at a position in the merge queue, or takes it out.
+    pub fn queue(&self, position: Option<i64>) {
+        self.remote
+            .lock()
+            .expect("no test panics while it holds the fake GitHub")
+            .queued = position;
+    }
+
+    /// Makes GitHub answer the merge queue entry of every pull request with this error, or no longer.
+    pub fn withhold_queue(&self, message: Option<String>) {
+        self.remote
+            .lock()
+            .expect("no test panics while it holds the fake GitHub")
+            .withheld = message;
+    }
+
+    /// Makes the installation refuse tokens with this permission, or none.
+    pub fn ungrant(&self, permission: Option<&'static str>) {
+        self.remote
+            .lock()
+            .expect("no test panics while it holds the fake GitHub")
+            .ungranted = permission;
     }
 
     /// Makes GitHub refuse the next write.
@@ -391,6 +435,12 @@ impl Remote {
             return ok(json!({"id": 42}));
         }
         if call == "POST /app/installations/42/access_tokens" {
+            if self
+                .ungranted
+                .is_some_and(|name| body["permissions"].get(name).is_some())
+            {
+                return refused(422, "The permissions requested are not granted.");
+            }
             return ok(json!({
                 "token": INSTALLATION_TOKEN,
                 "expires_at": (Utc::now() + TimeDelta::minutes(59)).to_rfc3339(),
@@ -485,7 +535,7 @@ impl Remote {
             let head = if fork { "contributor/shop" } else { REPOSITORY };
             let login = viewer(bearer).map(|(login, _)| login);
             return ok(json!({"data": {"viewer": {"login": login}, "repository": {
-                "nameWithOwner": REPOSITORY,
+                "nameWithOwner": self.canonical,
                 "pullRequest": {
                     "id": format!("PR_{number}"), "headRefOid": HEAD_SHA, "headRefName": "feat/cart",
                     "isCrossRepository": fork, "headRepository": {"nameWithOwner": head},
@@ -536,12 +586,28 @@ impl Remote {
         } else {
             PULL
         };
-        let pull = json!({
+        let mut pull = json!({
             "id": format!("PR_{number}"), "number": number, "title": self.title, "state": self.state,
             "isDraft": self.draft, "url": format!("https://github.com/{name}/pull/{number}"),
             "headRefName": "feat/cart", "headRefOid": HEAD_SHA, "baseRefName": "main", "baseRefOid": BASE_SHA,
             "createdAt": "2026-12-24T10:00:00Z", "updatedAt": "2026-12-24T10:00:00Z",
+            "isInMergeQueue": self.queued.is_some(),
+            "mergeQueueEntry": self.queued.map(|position| json!({"position": position})),
         });
+        // GitHub answers a refused field with null and names it in an error.
+        let mut errors = Vec::new();
+        if let Some(message) = &self.withheld {
+            let mut path = vec![json!("repository")];
+            if call == "OrbitInstallationPrListPage" {
+                path.extend([json!("pullRequests"), json!("nodes"), json!(0)]);
+            } else {
+                path.push(json!("pullRequest"));
+            }
+            path.push(json!("mergeQueueEntry"));
+            errors.push(json!({"type": "FORBIDDEN", "path": path, "message": message}));
+            pull["isInMergeQueue"] = json!(false);
+            pull["mergeQueueEntry"] = Value::Null;
+        }
         let mut repository = json!({
             "databaseId": if name == REPOSITORY { 501 } else { 502 },
             "nameWithOwner": name,
@@ -563,6 +629,10 @@ impl Remote {
             }
             _ => panic!("the fake GitHub does not know {call}"),
         }
-        ok(json!({"data": {"repository": repository}}))
+        let mut answer = json!({"data": {"repository": repository}});
+        if !errors.is_empty() {
+            answer["errors"] = json!(errors);
+        }
+        ok(answer)
     }
 }

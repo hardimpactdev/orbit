@@ -1,7 +1,11 @@
 use std::collections::BTreeMap;
 
+use orbit_proto::object;
+
 use super::*;
 
+/// The name the Hub had.
+const FORMER: &str = "gateway";
 const ADDRESS: &str = "10.44.0.1";
 const UNIT: &str = "orbit-hub.service";
 const AGENT_KEY: &str = "UAGENT";
@@ -24,9 +28,13 @@ struct Fake {
     taken: u64,
     /// Orders it takes just before the Hub stops.
     taken_late: u64,
+    /// The Hub sends an order over the message bus just before it stops.
+    late_on_bus: bool,
     /// Whether the Hub admitted an Operation on the node while the Agent was awaited.
     admitted: Vec<bool>,
     fail: Option<&'static str>,
+    /// A real broker, which is cleaned up as the command does it.
+    broker: Option<System>,
     legacy: Vec<String>,
     orders: u64,
     calls: Vec<String>,
@@ -58,6 +66,9 @@ impl Host for Fake {
         self.call("stop", "")?;
         self.hub_down = true;
         self.taken += std::mem::take(&mut self.taken_late);
+        if std::mem::take(&mut self.late_on_bus) {
+            rusqlite::Connection::open(&self.database)?.execute_batch(ON_BUS)?;
+        }
         Ok(())
     }
     async fn start_hub(&mut self, _: &str) -> Result<()> {
@@ -71,9 +82,9 @@ impl Host for Fake {
         self.agent_as = env_value(&self.agent_env, AGENT_NODE)?.unwrap();
         Ok(())
     }
-    async fn agent_connected(&mut self, node: &str, nats_key: &str) -> Result<bool> {
+    async fn agent_connected(&mut self, tokens: &[String], nats_key: &str) -> Result<bool> {
         assert_eq!(nats_key, AGENT_KEY);
-        Ok(self.agent_as == node)
+        Ok(tokens.contains(&self.agent_as))
     }
     async fn converge_broker(&mut self, restart: bool) -> Result<bool> {
         self.call("broker", if restart { "restart" } else { "" })?;
@@ -104,10 +115,29 @@ impl Host for Fake {
         self.call("consumer", node)
     }
     async fn forget_node(&mut self, node: &str) -> Result<()> {
-        self.call("forget", node)
+        self.call("forget", node)?;
+        let Some(broker) = &mut self.broker else {
+            return Ok(());
+        };
+        broker.forget_node(node).await?;
+        for bucket in [
+            object::in_bucket("alt", node),
+            object::out_bucket("alt", node),
+        ] {
+            assert!(!broker.has_bucket(&bucket).await, "{bucket}");
+        }
+        // The name is free only after that.
+        let reserved: String = rusqlite::Connection::open(&self.database)?.query_row(
+            "SELECT reserved_name FROM hub_rename",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(reserved, node);
+        Ok(())
     }
-    async fn await_agent(&mut self, node: &str, nats_key: &str) -> Result<()> {
+    async fn await_agent(&mut self, tokens: &[String], nats_key: &str) -> Result<()> {
         assert_eq!(nats_key, AGENT_KEY);
+        let node = &tokens[0];
         self.admitted.push(
             rusqlite::Connection::open(&self.database)?
                 .execute(
@@ -133,7 +163,11 @@ fn template() -> &'static [u8] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("orbit.db");
         laravel::testing::__run(
-            crate::app::tool(path.to_str().unwrap(), None).scope(async || {
+            crate::app::tool(
+                path.to_str().unwrap(),
+                orbit_hub_core::access::WireGuardNetwork::testing(),
+            )
+            .scope(async || {
                 crate::app::migrate().await.unwrap();
                 laravel::db::default_connection().unwrap().close().await;
             }),
@@ -141,26 +175,26 @@ fn template() -> &'static [u8] {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(&format!(
             "PRAGMA foreign_keys = ON;
-             INSERT INTO nodes (name, host, platform, agent, wireguard_ip, nats_key, seal_key, created_at) VALUES
-               ('gateway', 'h', 'linux', 1, '{ADDRESS}', '{AGENT_KEY}', 'seal', '2026-12-18 00:00:00+00:00'),
-               ('edge', 'e', 'linux', 1, '10.44.0.2', 'UEDGE', 'seal-2', '2026-12-18 00:00:00+00:00');
+             INSERT INTO nodes (id, name, legacy_wire_name, host, platform, agent, wireguard_ip, nats_key, seal_key, created_at) VALUES
+               ('00000000-0000-4000-8000-000000000001', 'gateway', 'gateway', 'h', 'linux', 1, '{ADDRESS}', '{AGENT_KEY}', 'seal', '2026-12-18 00:00:00+00:00'),
+               ('00000000-0000-4000-8000-000000000002', 'edge', 'edge', 'e', 'linux', 1, '10.44.0.2', 'UEDGE', 'seal-2', '2026-12-18 00:00:00+00:00');
              INSERT INTO node_roles (node, role, status, created_at) VALUES
-               ('gateway', 'gateway', 'active', '2026-12-18 00:00:00+00:00'), ('edge', 'vpn', 'active', '2026-12-18 00:00:00+00:00');
-             INSERT INTO node_access (consumer, serving, created_at) VALUES ('edge', 'gateway', '2026-12-18 00:00:00+00:00');
+               ((SELECT id FROM nodes WHERE name = 'gateway'), 'gateway', 'active', '2026-12-18 00:00:00+00:00'), ((SELECT id FROM nodes WHERE name = 'edge'), 'vpn', 'active', '2026-12-18 00:00:00+00:00');
+             INSERT INTO node_access (consumer, serving, created_at) VALUES ((SELECT id FROM nodes WHERE name = 'edge'), (SELECT id FROM nodes WHERE name = 'gateway'), '2026-12-18 00:00:00+00:00');
              INSERT INTO vpn (id, address, listen_port, domain, hub_node, updated_at)
-               VALUES (1, '10.44.0.2/24', 51820, 'orbit', 'edge', '2026-12-18 00:00:00+00:00');
+               VALUES (1, '10.44.0.2/24', 51820, 'orbit', (SELECT id FROM nodes WHERE name = 'edge'), '2026-12-18 00:00:00+00:00');
              INSERT INTO conn_node_environments
                  (node, environment_id, label, url, admin_session, created_at, updated_at)
-               VALUES ('gateway', 'env', 'l', 'u', 's', '2026-12-18 00:00:00+00:00', '2026-12-18 00:00:00+00:00');
+               VALUES ((SELECT id FROM nodes WHERE name = 'gateway'), 'env', 'l', 'u', 's', '2026-12-18 00:00:00+00:00', '2026-12-18 00:00:00+00:00');
              INSERT INTO conn_node_held_sessions (node, consumer, label, status, created_at, updated_at)
-               VALUES ('gateway', 'edge', 'held', 'issuing', '2026-12-18 00:00:00+00:00', '2026-12-18 00:00:00+00:00');
-             INSERT INTO metrics_stack (id, node, domain, deployment) VALUES (1, 'gateway', 'm.orbit', 'd');
+               VALUES ((SELECT id FROM nodes WHERE name = 'gateway'), (SELECT id FROM nodes WHERE name = 'edge'), 'held', 'issuing', '2026-12-18 00:00:00+00:00', '2026-12-18 00:00:00+00:00');
+             INSERT INTO metrics_stack (id, node, domain, deployment) VALUES (1, (SELECT id FROM nodes WHERE name = 'gateway'), 'm.orbit', 'd');
              INSERT INTO operations (id, node, kind, params, status, created_at)
-               VALUES ('past', 'gateway', 'node.converge', '{{}}', 'succeeded', '2026-12-18 00:00:00+00:00');
+               VALUES ('past', (SELECT id FROM nodes WHERE name = 'gateway'), 'node.converge', '{{}}', 'succeeded', '2026-12-18 00:00:00+00:00');
              INSERT INTO operations (id, node, kind, params, status, created_at)
                VALUES ('former', 'hub', 'node.remove', '{{}}', 'succeeded', '2026-12-18 00:00:00+00:00');
              INSERT INTO private_dns_records (kind, name, address, requester)
-               VALUES ('record', 'app.test', '10.44.0.7', 'gateway');
+               VALUES ('record', 'app.test', '10.44.0.7', (SELECT id FROM nodes WHERE name = 'gateway'));
              INSERT INTO activities (request_id, command, method, path, status, target_node, created_at)
                VALUES ('r', 'c', 'GET', '/', 'ok', 'gateway', '2026-12-18 00:00:00+00:00');
              PRAGMA journal_mode = DELETE;"
@@ -290,12 +324,12 @@ fn refused(result: Result<String>, code: &str) {
 }
 
 /// Another machine enrolled under the name the serving node left.
-const NODE_HUB: &str = "INSERT INTO nodes (name, host, platform, agent, created_at)
-     VALUES ('gateway', 'h', 'linux', 1, '2026-12-18 00:00:00+00:00')";
+const NODE_HUB: &str = "INSERT INTO nodes (id, name, host, platform, agent, created_at)
+     VALUES ('00000000-0000-4000-8000-000000000003', 'gateway', 'h', 'linux', 1, '2026-12-18 00:00:00+00:00')";
 
 /// An Operation the fleet admits on the node under its former name.
 const OPEN_WORK: &str = "INSERT INTO operations (id, node, kind, params, status, created_at)
-     VALUES ('work', 'gateway', 'node.converge', '{}', 'running', '2026-12-18 00:00:00+00:00')";
+     VALUES ('work', (SELECT id FROM nodes WHERE name = 'gateway'), 'node.converge', '{}', 'running', '2026-12-18 00:00:00+00:00')";
 
 #[test]
 fn the_move_carries_every_record_and_leaves_the_vpn_hub_alone() {
@@ -321,6 +355,8 @@ fn the_move_carries_every_record_and_leaves_the_vpn_hub_alone() {
     );
     assert_eq!(f.phase(), Phase::Active);
     assert_eq!(f.names(), ("hub".into(), "hub".into()));
+    let wire = "SELECT legacy_wire_name FROM nodes WHERE name = 'hub'";
+    assert_eq!(f.one(wire), "hub", "its Agent has yet to move");
     let env = fs::read_to_string(&f.rename.host.hub_env).unwrap();
     assert_eq!(
         env,
@@ -330,22 +366,46 @@ fn the_move_carries_every_record_and_leaves_the_vpn_hub_alone() {
     );
     for (query, expected) in [
         (
-            "SELECT role || status FROM node_roles WHERE node = 'hub'",
+            "SELECT role || status FROM node_roles WHERE node = (SELECT id FROM nodes WHERE name = 'hub')",
             "hubactive",
         ),
         (
             "SELECT nats_key || wireguard_ip FROM nodes WHERE name = 'hub'",
             "UAGENT10.44.0.1",
         ),
-        ("SELECT serving FROM node_access", "hub"),
-        ("SELECT node FROM conn_node_environments", "hub"),
-        ("SELECT node FROM conn_node_held_sessions", "hub"),
-        ("SELECT node FROM metrics_stack", "hub"),
-        ("SELECT node FROM operations WHERE id = 'past'", "hub"),
-        ("SELECT requester FROM private_dns_records", "hub"),
+        (
+            "SELECT (SELECT name FROM nodes WHERE id = serving) FROM node_access",
+            "hub",
+        ),
+        (
+            "SELECT (SELECT name FROM nodes WHERE id = node) FROM conn_node_environments",
+            "hub",
+        ),
+        (
+            "SELECT (SELECT name FROM nodes WHERE id = node) FROM conn_node_held_sessions",
+            "hub",
+        ),
+        (
+            "SELECT COALESCE((SELECT name FROM node_names WHERE id = node), node) FROM metrics_stack",
+            "hub",
+        ),
+        (
+            "SELECT COALESCE((SELECT name FROM node_names WHERE id = node), node) FROM operations WHERE id = 'past'",
+            "hub",
+        ),
+        (
+            "SELECT (SELECT name FROM nodes WHERE id = requester) FROM private_dns_records",
+            "hub",
+        ),
         ("SELECT target_node FROM activities", "gateway"),
-        ("SELECT hub_node FROM vpn", "edge"),
-        ("SELECT node FROM node_roles WHERE role = 'vpn'", "edge"),
+        (
+            "SELECT COALESCE((SELECT name FROM node_names WHERE id = hub_node), hub_node) FROM vpn",
+            "edge",
+        ),
+        (
+            "SELECT (SELECT name FROM nodes WHERE id = node) FROM node_roles WHERE role = 'vpn'",
+            "edge",
+        ),
         (
             "SELECT CAST(COUNT(*) AS TEXT) FROM nodes WHERE name = 'gateway'",
             "0",
@@ -371,6 +431,42 @@ fn the_move_carries_every_record_and_leaves_the_vpn_hub_alone() {
     f.exec(NODE_HUB);
 }
 
+/// An Agent that moved to the node's identity stays that, both ways: the rename asks for it by that alone, touches none of its
+/// orders, restarts it never, and gives the node no name back on NATS.
+#[test]
+fn a_moved_agent_goes_on_as_the_nodes_identity() {
+    const ID: &str = "00000000-0000-4000-8000-000000000001";
+    let mut f = Fixture::prepared();
+    f.exec("UPDATE nodes SET legacy_wire_name = NULL WHERE name = 'gateway'");
+    f.rename.host.agent_as = ID.into();
+    let wire = |f: &Fixture, node: &str| {
+        let query = "SELECT coalesce(legacy_wire_name, 'none') FROM nodes WHERE name = ?1";
+        rusqlite::Connection::open(&f.rename.database)
+            .unwrap()
+            .query_row(query, [node], |row| row.get::<_, String>(0))
+            .unwrap()
+    };
+    f.rename.host.taken = 1;
+    refused(run(f.rename.start()), "hub_rename.orders_open");
+    f.rename.host.taken = 0;
+    f.rename.host.calls.clear();
+    run(f.rename.start()).unwrap();
+    assert_eq!(f.rename.host.calls, ["stop", "serve hub"]);
+    assert_eq!(f.names(), ("hub".into(), "hub".into()));
+    assert_eq!(wire(&f, "hub"), "none");
+
+    f.rename.host.calls.clear();
+    run(f.rename.rollback()).unwrap();
+    assert!(!f.rename.host.calls.contains(&"agent".to_owned()));
+    assert_eq!(f.names(), (FORMER.into(), FORMER.into()));
+    assert_eq!(wire(&f, FORMER), "none");
+
+    run(f.rename.start()).unwrap();
+    f.rename.host.calls.clear();
+    run(f.rename.confirm()).unwrap();
+    assert_eq!(f.rename.host.calls[0], format!("connected {ID}"));
+}
+
 /// Whichever step fails, the Hub serves as `gateway` again, with every record as it was and both users admitted.
 #[test]
 fn a_failure_at_any_step_puts_everything_back() {
@@ -381,7 +477,7 @@ fn a_failure_at_any_step_puts_everything_back() {
         refused(run(f.rename.start()), "hub_rename.rolled_back");
         assert_eq!(f.records(), before, "{step}");
         assert_eq!(f.phase(), Phase::Admitted, "{step}");
-        assert_eq!(f.names(), ("gateway".into(), "gateway".into()), "{step}");
+        assert_eq!(f.names(), (FORMER.into(), FORMER.into()), "{step}");
         // An Agent that never left its name may be at work, so only one that did is restarted.
         let end: &[&str] = if step == "connected" {
             &["serve gateway", "agent", "connected gateway", "forget hub"]
@@ -408,7 +504,7 @@ fn a_rollback_restores_a_started_or_cut_off_move() {
     // What the Hub recorded since stays.
     f.exec(
         "INSERT INTO operations (id, node, kind, params, status, created_at)
-            VALUES ('since', 'hub', 'node.converge', '{}', 'running', '2026-12-18 00:00:00+00:00')",
+            VALUES ('since', (SELECT id FROM nodes WHERE name = 'hub'), 'node.converge', '{}', 'running', '2026-12-18 00:00:00+00:00')",
     );
     f.rename.host.calls.clear();
     refused(run(f.rename.rollback()), "hub_rename.operations_open");
@@ -420,7 +516,7 @@ fn a_rollback_restores_a_started_or_cut_off_move() {
     f.exec("UPDATE operations SET status = 'succeeded'");
     run(f.rename.rollback()).unwrap();
     assert_eq!(
-        f.one("SELECT node FROM operations WHERE id = 'since'"),
+        f.one("SELECT COALESCE((SELECT name FROM node_names WHERE id = node), node) FROM operations WHERE id = 'since'"),
         "gateway"
     );
     f.exec("DELETE FROM operations WHERE id = 'since'");
@@ -438,24 +534,22 @@ fn a_rollback_restores_a_started_or_cut_off_move() {
     set_env_value(&f.rename.agent_env, AGENT_NODE, "gateway").unwrap();
     run(f.rename.rollback()).unwrap();
     assert_eq!(f.records(), before);
-    assert_eq!(f.names(), ("gateway".into(), "gateway".into()));
+    assert_eq!(f.names(), (FORMER.into(), FORMER.into()));
 }
 
 #[test]
 fn a_taken_name_or_open_work_refuses_before_anything_changes() {
     for (statement, code) in [
-        ("INSERT INTO nodes (name, host, platform, agent, created_at) VALUES ('Hub', 'h', 'linux', 0, '2026-12-18 00:00:00+00:00')", "node Hub"),
-        ("INSERT INTO node_roles (node, role, status, created_at) VALUES ('edge', 'hub', 'pending', '2026-12-18 00:00:00+00:00')", "role of node edge"),
+        ("INSERT INTO nodes (id, name, host, platform, agent, created_at) VALUES ('00000000-0000-4000-8000-000000000004', 'Hub', 'h', 'linux', 0, '2026-12-18 00:00:00+00:00')", "node Hub"),
+        ("INSERT INTO node_roles (node, role, status, created_at) VALUES ((SELECT id FROM nodes WHERE name = 'edge'), 'hub', 'pending', '2026-12-18 00:00:00+00:00')", "role of node edge"),
         ("INSERT INTO vpn_peers VALUES ('hub', '10.44.0.9', 'k', '2026-12-18 00:00:00+00:00')", "VPN peer hub"),
         ("INSERT INTO private_dns_records (kind, name, address) VALUES ('record', 'hub.orbit', '10.44.0.7')", "private DNS record hub.orbit"),
-        ("UPDATE metrics_stack SET node = 'hub'", "a record in metrics_stack"),
-        ("INSERT INTO private_dns_records (kind, name, address, requester) VALUES ('record', 'x.test', '10.44.0.7', 'hub')", "a record in private_dns_records"),
-        ("INSERT INTO node_roles (node, role, status, created_at) VALUES ('gateway', 'vpn', 'failed', '2026-12-18 00:00:00+00:00')", "hub_rename.vpn_hub"),
-        ("UPDATE vpn SET hub_node = 'gateway'", "hub_rename.vpn_hub"),
+        ("INSERT INTO node_roles (node, role, status, created_at) VALUES ((SELECT id FROM nodes WHERE name = 'gateway'), 'vpn', 'failed', '2026-12-18 00:00:00+00:00')", "hub_rename.vpn_hub"),
+        ("UPDATE vpn SET hub_node = (SELECT id FROM nodes WHERE name = 'gateway')", "hub_rename.vpn_hub"),
         ("INSERT INTO hub_broker_handoff VALUES (1, 'op', 'nats://a:1', 'nats://a:1', '2026-12-18 00:00:00+00:00')", "hub_rename.broker_moving"),
         ("UPDATE nodes SET wireguard_ip = '10.44.0.8' WHERE name = 'gateway'", "hub_rename.other_host"),
         ("INSERT INTO operations (id, node, kind, params, status, created_at)
-          VALUES ('op', 'gateway', 'tool.install', '{}', 'queued', '2026-12-18 00:00:00+00:00')", "hub_rename.operations_open"),
+          VALUES ('op', (SELECT id FROM nodes WHERE name = 'gateway'), 'tool.install', '{}', 'queued', '2026-12-18 00:00:00+00:00')", "hub_rename.operations_open"),
         ("INSERT INTO operations (id, node, kind, params, status, created_at)
           VALUES ('op', '*', 'node.converge', '{\"nodes\":[\"edge\",\"gateway\"]}', 'running', '2026-12-18 00:00:00+00:00')", "node.converge op"),
     ] {
@@ -655,7 +749,7 @@ fn a_retried_cleanup_interrupts_no_work() {
     run(f.rename.start()).unwrap();
     f.rename.host.fail = Some("forget");
     refused(run(f.rename.rollback()), "forget failed");
-    assert_eq!(f.names(), ("gateway".into(), "gateway".into()));
+    assert_eq!(f.names(), (FORMER.into(), FORMER.into()));
     refused(run(f.rename.start()), "hub_rename.interrupted");
     refused(run(f.rename.confirm()), "hub_rename.interrupted");
 
@@ -706,33 +800,91 @@ fn a_move_that_meets_late_work_leaves_the_agent_at_it() {
     assert_eq!(f.records(), before);
 }
 
-/// The WireGuard hub's records name their node, so neither way renames a node that has become it.
+/// An order that the serving node got over the message bus and has not finished, whose Operation is over or never was.
+const ON_BUS: &str = "INSERT INTO order_transports (order_id, node, transport, unfinished_until)
+     SELECT 'firewall-1', id, 'bus', 4102444800 FROM nodes WHERE nats_key = 'UAGENT'";
+const OFF_BUS: &str = "UPDATE order_transports SET unfinished_until = NULL";
+
+/// No Operation is open and NATS holds nothing, but the Agent works on an order from the message bus.
+#[test]
+fn work_from_the_message_bus_is_never_renamed_away_under() {
+    // Before the Hub stops, and just as it stops. Neither leaves a mark or restarts the Agent.
+    let mut f = Fixture::prepared();
+    let names = f.names();
+    f.exec(ON_BUS);
+    let before = f.records();
+    refused(run(f.rename.start()), "hub_rename.orders_open");
+    assert!(f.rename.host.calls.is_empty(), "{:?}", f.rename.host.calls);
+    assert_eq!(f.records(), before);
+    f.exec("DELETE FROM order_transports");
+    f.rename.host.late_on_bus = true;
+    refused(run(f.rename.start()), "hub_rename.orders_open");
+    let calls = f.rename.host.calls.clone();
+    assert_eq!(
+        calls,
+        [
+            "stop".into(),
+            format!("serve {}", names.0),
+            "forget hub".into()
+        ]
+    );
+    assert_eq!(f.records(), before);
+    // It ended. The order keeps its transport under the new name.
+    f.exec(OFF_BUS);
+    run(f.rename.start()).unwrap();
+    assert_eq!(
+        f.one("SELECT n.name FROM order_transports t JOIN nodes n ON n.id = t.node"),
+        "hub"
+    );
+
+    // The way back, before the Hub stops and just as it stops.
+    f.rename.host.calls.clear();
+    f.exec("UPDATE order_transports SET unfinished_until = 4102444800");
+    refused(run(f.rename.rollback()), "hub_rename.orders_open");
+    assert!(f.rename.host.calls.is_empty(), "{:?}", f.rename.host.calls);
+    f.exec("DELETE FROM order_transports");
+    f.rename.host.late_on_bus = true;
+    refused(run(f.rename.rollback()), "hub_rename.orders_open");
+    assert_eq!(f.rename.host.calls, ["stop", "serve hub"]);
+    f.exec(OFF_BUS);
+    run(f.rename.rollback()).unwrap();
+    assert_eq!(f.names(), names);
+}
+
+/// Neither way renames a node that has become the WireGuard hub.
 #[test]
 fn the_wireguard_hub_is_never_renamed() {
     let mut f = Fixture::prepared();
     run(f.rename.start()).unwrap();
     f.exec(
-        "UPDATE node_roles SET node = 'hub' WHERE role = 'vpn'; UPDATE vpn SET hub_node = 'hub'",
+        "UPDATE node_roles SET node = (SELECT id FROM nodes WHERE name = 'hub') WHERE role = 'vpn'; UPDATE vpn SET hub_node = (SELECT id FROM nodes WHERE name = 'hub')",
     );
     let before = f.records();
     refused(run(f.rename.rollback()), "hub_rename.vpn_hub");
     assert_eq!(f.records(), before);
     run(f.rename.confirm()).unwrap();
-    assert_eq!(f.one("SELECT hub_node FROM vpn"), "hub");
+    assert_eq!(
+        f.one(
+            "SELECT COALESCE((SELECT name FROM node_names WHERE id = hub_node), hub_node) FROM vpn"
+        ),
+        "hub"
+    );
 }
 
-/// Operations a removed node called `hub` left keep its name both ways; the serving node's own move with it.
+/// Operations a removed node called `hub` left stay that node's both ways; the serving node's own show its name.
 #[test]
 fn a_rollback_leaves_the_history_of_a_former_hub_alone() {
     let mut f = Fixture::prepared();
     run(f.rename.start()).unwrap();
     f.exec(
         "INSERT INTO operations (id, node, kind, params, status, created_at)
-         VALUES ('since', 'hub', 'node.converge', '{}', 'succeeded', '2026-12-18 00:00:00+00:00')",
+         VALUES ('since', (SELECT id FROM nodes WHERE name = 'hub'), 'node.converge', '{}', 'succeeded', '2026-12-18 00:00:00+00:00')",
     );
     run(f.rename.rollback()).unwrap();
     for (id, node) in [("former", "hub"), ("past", "gateway"), ("since", "gateway")] {
-        let query = format!("SELECT node FROM operations WHERE id = '{id}'");
+        let query = format!(
+            "SELECT COALESCE((SELECT name FROM node_names WHERE id = node), node) FROM operations WHERE id = '{id}'"
+        );
         assert_eq!(f.one(&query), node, "{id}");
     }
 }
@@ -741,7 +893,7 @@ fn a_rollback_leaves_the_history_of_a_former_hub_alone() {
 fn a_serving_node_of_another_name_keeps_it_and_only_the_user_rotates() {
     let mut f = Fixture::prepared();
     f.exec("PRAGMA foreign_keys = OFF; DELETE FROM conn_node_held_sessions; DELETE FROM conn_node_environments;
-            DELETE FROM node_access; DELETE FROM node_roles WHERE node = 'gateway'; DELETE FROM metrics_stack;
+            DELETE FROM node_access; DELETE FROM node_roles WHERE node = (SELECT id FROM nodes WHERE name = 'gateway'); DELETE FROM metrics_stack;
             UPDATE nodes SET name = 'beast' WHERE name = 'gateway'");
     let env = f.rename.host.hub_env.clone();
     set_env_value(&env, SERVING_NODE, "beast").unwrap();
@@ -760,6 +912,70 @@ fn a_serving_node_of_another_name_keeps_it_and_only_the_user_rotates() {
     run(f.rename.start()).unwrap();
     run(f.rename.confirm()).unwrap();
     assert_eq!(f.phase(), Phase::Retired);
+}
+
+impl System {
+    async fn has_bucket(&mut self, bucket: &str) -> bool {
+        let (client, _) = self.bus().await.unwrap();
+        let js = async_nats::jetstream::new(client);
+        js.get_stream(format!("OBJ_{bucket}")).await.is_ok()
+    }
+}
+
+/// The name that the serving node leaves is free only once a real broker has nothing under it, whichever way the move ends. What is
+/// under the name that the node has then, and under its identity, stays.
+#[test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+fn live_nats_the_name_that_is_left_has_no_bucket_when_it_is_free() {
+    use orbit_hub_core::nats_auth::tests::{Live, SEED, keys};
+
+    const ID: &str = "00000000-0000-4000-8000-000000000001";
+    for (confirmed, left, kept) in [(true, FORMER, "hub"), (false, "hub", FORMER)] {
+        let mut f = Fixture::prepared();
+        run(async {
+            let users = keys().in_phase(Phase::Admitted).server_config();
+            let live = Live::start_with_authorization(&[], &users).await;
+            let broker = System {
+                database: PathBuf::new(),
+                broker: EffectiveBroker::from_env_values(Some(live.url.clone()), None),
+                seed: zeroize::Zeroizing::new(SEED.into()),
+                subject_prefix: "alt".into(),
+                health_url: String::new(),
+            };
+            let (client, bus) = broker.bus().await.unwrap();
+            bus.setup().await.unwrap();
+            for node in [left, kept, ID] {
+                for bucket in [
+                    object::in_bucket("alt", node),
+                    object::out_bucket("alt", node),
+                ] {
+                    orbit_hub_core::objects::bucket(&client, bucket)
+                        .await
+                        .unwrap();
+                }
+            }
+            f.rename.host.broker = Some(broker);
+            f.rename.start().await.unwrap();
+            f.rename.host.calls.clear();
+            if confirmed {
+                f.rename.confirm().await.unwrap();
+            } else {
+                f.rename.rollback().await.unwrap();
+            }
+            let calls = &f.rename.host.calls;
+            assert_eq!(*calls.last().unwrap(), format!("forget {left}"));
+            assert_eq!(f.one("SELECT count(*) || '' FROM hub_rename"), "0");
+            let broker = f.rename.host.broker.as_mut().unwrap();
+            for node in [kept, ID] {
+                for bucket in [
+                    object::in_bucket("alt", node),
+                    object::out_bucket("alt", node),
+                ] {
+                    assert!(broker.has_bucket(&bucket).await, "{bucket}");
+                }
+            }
+        });
+    }
 }
 
 /// The guard before the Hub changes its user, against a real broker: it holds until the broker runs with both users.

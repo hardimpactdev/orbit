@@ -1302,7 +1302,7 @@ async fn task_review_boundary_launch_replay_and_tool_scope() {
     // A fresh review is told how to look past the diff.
     let sent = p.to_string();
     for expected in [
-        "trace changed names and files to callers and consumers outside the diff",
+        "trace changed names and files to callers and consumers outside the diff, as far as the review policy above asks",
         "View paths finds files by name and search finds symbols",
         "Set at to a scope below to read its base",
     ] {

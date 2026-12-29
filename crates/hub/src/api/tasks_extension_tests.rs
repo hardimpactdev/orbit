@@ -863,6 +863,98 @@ async fn a_backlog_draft_keeps_its_provenance_and_answers_its_retries_once(app: 
     assert_eq!(tasks().await, 1);
 }
 
+/// A submission is its node's, over HTTP and MCP: one from before the nodes had identities and a new one each answer
+/// their task after a rename, and a node that takes the name later has neither.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn a_submission_follows_its_node_and_not_its_name(app: Application) {
+    const LAPTOP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 44, 0, 61);
+    const OTHER: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 44, 0, 62);
+    let (s, project) = ready(&app).await;
+    let operator = async |ip: std::net::Ipv4Addr| {
+        let now = chrono::Utc::now();
+        db::access::insert_operator_node("laptop", &ip.to_string(), "macos", now)
+            .await
+            .unwrap();
+        db::access::add_grant("laptop", crate::api::tests::SERVING_NODE, now)
+            .await
+            .unwrap();
+    };
+    let draft = |submission: uuid::Uuid, title: &str| {
+        json!({"project_id": project, "title": title, "objectives": command(), "brief": "Draft.",
+            "submission_id": submission})
+    };
+    let http = async |ip, body: Value| {
+        let answer = s.app.request(Method::POST, T).with_ip(ip).json(body).await;
+        (answer.status(), answer.json())
+    };
+    let mcp = async |ip, body: Value| {
+        let answer = s
+            .app
+            .request(Method::POST, "/mcp")
+            .with_ip(ip)
+            .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "task-create", "arguments": body}}))
+            .await;
+        let result = answer.json()["result"].clone();
+        let body: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        (result["isError"].as_bool().unwrap(), body)
+    };
+    let callers = async || -> Vec<String> {
+        db::sql("SELECT DISTINCT caller FROM task_submissions ORDER BY caller")
+            .unwrap()
+            .select()
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get(0).unwrap())
+            .collect()
+    };
+    operator(LAPTOP).await;
+    let mut submissions = Vec::new();
+    for migrated in [true, false] {
+        let submission = uuid::Uuid::new_v4();
+        let (status, body) = http(LAPTOP, draft(submission, "Draft")).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        submissions.push((submission, body["data"]["id"].clone()));
+        if migrated {
+            orbit_hub_core::testing::before_node_ids().await;
+            assert_eq!(callers().await, ["laptop"]);
+            crate::app::migrate().await.unwrap();
+        }
+    }
+    let laptop = db::node_ids::require("laptop").await.unwrap().to_string();
+    assert_eq!(callers().await, std::slice::from_ref(&laptop));
+
+    db::sql("UPDATE nodes SET name = 'renamed' WHERE name = 'laptop'")
+        .unwrap()
+        .update()
+        .await
+        .unwrap();
+    operator(OTHER).await;
+    for (submission, id) in &submissions {
+        let (status, body) = http(LAPTOP, draft(*submission, "Draft")).await;
+        assert_eq!((status, &body["data"]["id"]), (StatusCode::CREATED, id));
+        let (error, body) = mcp(LAPTOP, draft(*submission, "Draft")).await;
+        assert_eq!((error, &body["data"]["id"]), (false, id), "{body}");
+        let (status, body) = http(LAPTOP, draft(*submission, "Changed")).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, "tasks.submission_conflict")
+        );
+        let (error, body) = mcp(LAPTOP, draft(*submission, "Changed")).await;
+        assert_eq!((error, code(&body)), (true, "tasks.submission_conflict"));
+
+        let (error, body) = mcp(OTHER, draft(*submission, "Changed")).await;
+        assert!(!error, "{body}");
+        let own = body["data"]["id"].clone();
+        assert_ne!(own, *id);
+        let (status, body) = http(OTHER, draft(*submission, "Changed")).await;
+        assert_eq!((status, &body["data"]["id"]), (StatusCode::CREATED, &own));
+    }
+    assert_eq!(callers().await.len(), 2);
+}
+
 async fn assert_recovery(s: &TestState, task: &Value) {
     let (shown, error) = tool(s, "task-show", json!({"task": task})).await;
     assert!(!error, "{shown}");
@@ -2533,6 +2625,8 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_and_receipt_bootstr
         db::record_seal_key(NODE, &agent.seal_key(NODE))
             .await
             .unwrap();
+        // The test's agent knows itself by its node's name, as one from before the identities does.
+        db::node_wire::test_legacy(NODE, None).await;
         let seed = db::instances::insert(
             &db::instances::NewInstance {
                 project_id: project,
@@ -4462,7 +4556,7 @@ async fn mac_binding(s: &TestState, project: i64, node: &str, power: &str) -> (V
     db::instances::set_vm_template(instance, "base")
         .await
         .unwrap();
-    db::sql("UPDATE task_instances SET host = ?2, slot_taken_at = ?3 WHERE task_id = ?1")
+    db::sql("UPDATE task_instances SET host = (SELECT id FROM nodes WHERE name = ?2), slot_taken_at = ?3 WHERE task_id = ?1")
         .unwrap()
         .bind(task.as_i64().unwrap())
         .bind(node)
@@ -6707,6 +6801,8 @@ async fn live_nats_interrupted_start_replays_after_default_promotion() {
         db::record_seal_key(NODE, &agent.seal_key(NODE))
             .await
             .unwrap();
+        // The test's agent knows itself by its node's name, as one from before the identities does.
+        db::node_wire::test_legacy(NODE, None).await;
         let branch = db::projects::get_project_by_id(project)
             .await
             .unwrap()
@@ -7369,6 +7465,16 @@ async fn tasks_show_delivery_revisions_on_a_top_level_read_only(app: Application
         .await
         .unwrap();
     }
+
+    // Only the current revision waits for its review and checks while its pull request is open.
+    let shown = show(&s, &id).await;
+    let waiting = json!({"state": "pending", "detail": null, "url": null, "at": null});
+    let absent = json!({"state": "not_applicable", "detail": null, "url": null, "at": null});
+    for stage in ["review", "checks"] {
+        let stages = [0, 1].map(|n| &shown["delivery_revisions"][n]["stages"][stage]);
+        assert_eq!(stages, [&absent, &waiting], "{stage}");
+    }
+
     db::sql(
         "UPDATE tasks SET merged_at = '2026-12-20 12:00:00+00:00', merge_commit_sha = ?2 WHERE id = ?1",
     )
@@ -7402,7 +7508,9 @@ async fn tasks_show_delivery_revisions_on_a_top_level_read_only(app: Application
     assert_eq!(state(second, "merge"), "passed");
     assert_eq!(second["stages"]["merge"]["detail"], json!("c".repeat(40)));
     assert_eq!(state(second, "pr"), "passed");
-    assert_eq!(state(second, "preview"), "not_applicable");
+    for stage in ["review", "checks", "preview"] {
+        assert_eq!(state(second, stage), "not_applicable", "{stage}");
+    }
     assert_eq!(state(second, "deployment"), "pending");
     assert_eq!(state(second, "verification"), "pending");
 

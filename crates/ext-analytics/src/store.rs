@@ -23,8 +23,10 @@ pub(super) struct Runtime {
     pub clickhouse_password: Secret,
 }
 
+/// A placement whose node is gone shows its identity, which is no node's name, so no node that takes the name later is
+/// taken for it.
 pub(super) async fn stack(db: &Connection) -> HostResult<Option<Stack>> {
-    db.query("SELECT node, domain, deployment, route_id FROM analytics_stack WHERE id = 1")
+    db.query("SELECT COALESCE((SELECT name FROM nodes WHERE id = node), node), domain, deployment, route_id FROM analytics_stack WHERE id = 1")
         .select_one()
         .await
         .map_err(|_| storage_error())?
@@ -40,7 +42,7 @@ pub(super) async fn stack(db: &Connection) -> HostResult<Option<Stack>> {
 }
 
 pub(super) async fn place(db: &Connection, stack: &Stack) -> HostResult<()> {
-    db.query("INSERT INTO analytics_stack (id, node, domain, deployment) VALUES (1, ?1, ?2, ?3)")
+    db.query("INSERT INTO analytics_stack (id, node, domain, deployment) VALUES (1, (SELECT id FROM nodes WHERE name = ?1), ?2, ?3)")
         .bind(&stack.node)
         .bind(&stack.domain)
         .bind(&stack.deployment)
@@ -112,7 +114,7 @@ pub(super) async fn unset_credentials(db: &Connection) -> HostResult<()> {
 pub(super) async fn runtime(db: &Connection, node: &str) -> HostResult<Option<Runtime>> {
     db.query(
         "SELECT version, image, secret_key_base, postgres_password, clickhouse_password
-         FROM analytics_runtime WHERE node = ?1",
+         FROM analytics_runtime WHERE node = (SELECT id FROM nodes WHERE name = ?1)",
     )
     .bind(node)
     .select_one()
@@ -144,7 +146,7 @@ pub(super) async fn prepare_runtime(db: &Connection, node: &str) -> HostResult<R
     db.query(
         "INSERT INTO analytics_runtime
          (node, version, image, secret_key_base, postgres_password, clickhouse_password)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5, ?6)",
     )
     .bind(node)
     .bind(INITIAL_VERSION.to_string())
@@ -182,7 +184,7 @@ pub(super) async fn pin_image(
     version: Version,
     image: &str,
 ) -> HostResult<()> {
-    db.query("UPDATE analytics_runtime SET version = ?2, image = ?3 WHERE node = ?1")
+    db.query("UPDATE analytics_runtime SET version = ?2, image = ?3 WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
         .bind(node)
         .bind(version.to_string())
         .bind(image)

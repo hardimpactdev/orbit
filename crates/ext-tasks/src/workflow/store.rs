@@ -404,12 +404,12 @@ fn encode(receipt: &impl Serialize) -> HostResult<String> {
     serde_json::to_string(receipt).map_err(invalid_record)
 }
 
-/// The assumptions of exactly delivery `handoff` of `commit`, as lines to show. None when that delivery recorded none.
-pub(super) async fn assumptions(
+/// Exactly delivery `handoff` of `commit` in `task`. `None` when no such delivery is kept or it cannot be read.
+pub(super) async fn delivery(
     task: i64,
     handoff: i64,
     commit: &Commit,
-) -> HostResult<Vec<String>> {
+) -> HostResult<Option<Delivery>> {
     Ok(sql("SELECT receipt FROM task_handoffs
          WHERE id = ?1 AND task_id = ?2 AND kind = 'delivery' AND commit_sha = ?3")?
     .bind(handoff)
@@ -418,8 +418,18 @@ pub(super) async fn assumptions(
     .scalar::<String>()
     .await
     .map_err(crate::database_error)?
-    .and_then(|text| serde_json::from_str::<Delivery>(&text).ok())
-    .map_or_default(|delivery| delivery.assumption_lines()))
+    .and_then(|text| serde_json::from_str(&text).ok()))
+}
+
+/// The assumptions of exactly delivery `handoff` of `commit`, as lines to show. None when that delivery recorded none.
+pub(super) async fn assumptions(
+    task: i64,
+    handoff: i64,
+    commit: &Commit,
+) -> HostResult<Vec<String>> {
+    Ok(delivery(task, handoff, commit)
+        .await?
+        .map_or_default(|delivery| delivery.assumption_lines()))
 }
 
 /// Whether `task` already has any recorded delivery or review handoff row.
@@ -577,7 +587,7 @@ pub(super) async fn review_base(
 /// Instance does not have. `None` before the task has an Instance.
 pub(super) async fn checkout(task: i64) -> HostResult<Option<super::context::Checkout>> {
     sql(
-        "SELECT i.branch, i.starting_commit, COALESCE(i.root, p.root), i.node, v.template
+        "SELECT i.branch, i.starting_commit, COALESCE(i.root, p.root), i.node, (SELECT name FROM nodes WHERE id = i.node), v.template
          FROM task_instances t JOIN instances i ON i.id = t.instance_id
          LEFT JOIN projects p ON p.id = i.project_id
          LEFT JOIN instance_vm_templates v ON v.instance_id = i.id
@@ -596,6 +606,7 @@ pub(super) async fn checkout(task: i64) -> HostResult<Option<super::context::Che
             runner: crate::runner::Runner::from_columns(
                 row.try_get(3).map_err(crate::database_error)?,
                 row.try_get(4).map_err(crate::database_error)?,
+                row.try_get(5).map_err(crate::database_error)?,
             ),
         })
     })

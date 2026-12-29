@@ -23,7 +23,7 @@ const BRIEF: &str =
 async fn conn(instance: i64, port: i64) {
     db::sql(
         "INSERT INTO conn_environments (instance_id, node, port, url, environment_id, created_at, updated_at)
-         VALUES (?1, ?2, ?3, 'https://conn.test', 'env-' || ?1, 't', 't')",
+         VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, 'https://conn.test', 'env-' || ?1, 't', 't')",
     )
     .unwrap()
     .bind(instance)
@@ -85,7 +85,7 @@ async fn interactive(project: i64, instance: i64, name: &str, suffix: &str) -> i
         ),
         (
             "INSERT INTO operations (id, node, kind, params, status, created_at)
-             SELECT ?3, 'beast', 'tasks.wake', '{}', 'running', '2026-12-01T00:00:00Z' WHERE ?1 > 0 AND ?2 > 0",
+             SELECT ?3, (SELECT id FROM nodes WHERE name = 'beast'), 'tasks.wake', '{}', 'running', '2026-12-01T00:00:00Z' WHERE ?1 > 0 AND ?2 > 0",
             &wake,
         ),
         (

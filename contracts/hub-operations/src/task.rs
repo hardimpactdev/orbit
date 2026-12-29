@@ -174,11 +174,13 @@ pub struct TaskDeliveryRevision {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(inline))]
 pub struct DeliveryStages {
-    /// The latest independent review verdict for this exact commit: `passed` (approved), `failed` (changes requested), `blocked`, or
-    /// `not_applicable` when none was recorded.
+    /// The latest independent review verdict for this exact commit: `passed` (approved), `failed` (changes requested) or
+    /// `blocked`. With none recorded, the current revision of an open pull request is `active` while a reviewer works on
+    /// this commit and `pending` until then; any other revision is `not_applicable`.
     pub review: DeliveryStage,
     /// The commit's checks: a red GitHub check recorded on the current head is `failed`; otherwise the latest check
-    /// the Hub ran on the delivered commit (`passed`, `failed`, or `pending` while unverified).
+    /// the Hub ran on the delivered commit (`passed`, `failed`, or `pending` while unverified). With none recorded, the
+    /// current revision of an open pull request is `pending` and any other is `not_applicable`.
     pub checks: DeliveryStage,
     /// The interactive task's live private preview, `active` with its `url`; otherwise `not_applicable`.
     pub preview: DeliveryStage,

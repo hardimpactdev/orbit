@@ -13,6 +13,7 @@
 //! A Hub without an address for its lane serves no ready node from its own store: it says so ([`NO_ENDPOINT`]) and never
 //! uses NATS in the lane's place.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,6 +34,7 @@ use orbit_proto::firewall::BULK_PEER_PORT;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::node_id::NodeId;
 use crate::objects::Place;
 use crate::operations::{self, JobError, db_err, load_step, record_step, send_step};
 use crate::{AppState, db, lan, pki};
@@ -290,8 +292,37 @@ pub struct PeerArtifact<'a> {
     pub dest: &'a str,
 }
 
+/// A node with its Cluster.
+#[derive(Clone, Copy)]
+struct End<'a> {
+    node: &'a db::Node,
+    cluster: Option<i64>,
+}
+
 /// The addresses at which `from` may reach `to`, best first: `to`'s private LAN address when both are on one LAN, then
 /// its WireGuard address ([`lan::peer_host`]), or its private host address when it has none.
+fn between(from: End<'_>, to: End<'_>) -> Vec<Ipv4Addr> {
+    let (from_lan, to_lan) = (from.node.lan_ip.as_deref(), to.node.lan_ip.as_deref());
+    let to_wireguard = to.node.wireguard_ip.as_deref();
+    let mut found = Vec::new();
+    for (to_lan, to_wireguard) in [(to_lan, None), (None, to_wireguard)] {
+        if let Some(peer) = lan::peer_host(from.cluster, from_lan, to.cluster, to_lan, to_wireguard)
+            && let IpAddr::V4(ip) = peer.ip
+            && !found.contains(&ip)
+        {
+            found.push(ip);
+        }
+    }
+    if to_wireguard.is_none()
+        && let Ok(host) = crate::api::private_address(to.node)
+        && !found.contains(&host)
+    {
+        found.push(host);
+    }
+    found
+}
+
+/// [`between`] two nodes by name.
 async fn addresses(from: &str, to: &str) -> Result<Vec<Ipv4Addr>, String> {
     let end = async |name: &str| {
         let node = db::get_node(name)
@@ -305,23 +336,32 @@ async fn addresses(from: &str, to: &str) -> Result<Vec<Ipv4Addr>, String> {
         Ok::<_, String>((node, cluster))
     };
     let ((from, from_cluster), (to, to_cluster)) = (end(from).await?, end(to).await?);
-    let (from_lan, to_lan) = (from.lan_ip.as_deref(), to.lan_ip.as_deref());
-    let mut found = Vec::new();
-    for (to_lan, to_wireguard) in [(to_lan, None), (None, to.wireguard_ip.as_deref())] {
-        if let Some(peer) = lan::peer_host(from_cluster, from_lan, to_cluster, to_lan, to_wireguard)
-            && let IpAddr::V4(ip) = peer.ip
-            && !found.contains(&ip)
-        {
-            found.push(ip);
-        }
-    }
-    if to.wireguard_ip.is_none()
-        && let Ok(host) = crate::api::private_address(&to)
-        && !found.contains(&host)
-    {
-        found.push(host);
-    }
-    Ok(found)
+    let end = |node, cluster| End { node, cluster };
+    Ok(between(end(&from, from_cluster), end(&to, to_cluster)))
+}
+
+/// Every address of `node` that a ticket can name to one of the other `nodes`: where it listens for them, and what its
+/// grants open.
+pub(crate) fn peer_addresses(
+    node: &str,
+    nodes: &[db::Node],
+    clusters: &[db::clusters::Cluster],
+) -> BTreeSet<Ipv4Addr> {
+    let end = |node| End {
+        node,
+        cluster: clusters
+            .iter()
+            .find(|cluster| cluster.nodes.contains(&node.name))
+            .map(|cluster| cluster.id),
+    };
+    let Some(to) = nodes.iter().find(|other| other.name == node) else {
+        return BTreeSet::new();
+    };
+    nodes
+        .iter()
+        .filter(|from| from.name != node)
+        .flat_map(|from| between(end(from), end(to)))
+        .collect()
 }
 
 /// The addresses at which `dest` reads from `source`.
@@ -334,6 +374,21 @@ async fn reachable(source: &str, dest: &str) -> Result<Vec<Ipv4Addr>, JobError> 
         ));
     }
     Ok(found)
+}
+
+/// Who the certificate of `node` for the lane names. The node gets it over the transport that reaches it: on the message bus as
+/// its identity, and on NATS as its token there.
+async fn principal(state: &AppState, node: &str) -> Result<Principal, JobError> {
+    Ok(Principal::Node(
+        if state.presence.transport(node) == Some(crate::presence::Transport::Bus) {
+            db::node_ids::require(node)
+                .await
+                .map_err(db_err)?
+                .to_string()
+        } else {
+            crate::node_wire::token(node).await?
+        },
+    ))
 }
 
 /// Signs the ticket for a staged artifact between two nodes. The offer goes to the source; its `ticket` also goes into the
@@ -358,13 +413,15 @@ pub async fn peer_offer(
         .map(|ip| SocketAddr::new(ip.into(), port.get()))
         .collect();
     let from = addresses(artifact.source, artifact.dest).await?;
+    let source = principal(state, artifact.source).await?;
+    let dest = principal(state, artifact.dest).await?;
     let ticket = sign(Grant {
         artifact: artifact.name,
         kind: artifact.kind,
         mode: Mode::PeerPull,
         write_once: false,
-        source: Principal::Node(artifact.source.to_owned()),
-        dest: Principal::Node(artifact.dest.to_owned()),
+        source,
+        dest,
         sha256: Some(artifact.sha256.to_owned()),
         max_bytes: artifact.bytes,
         peer_endpoints,
@@ -507,8 +564,43 @@ pub(crate) fn malformed() -> Reply {
     }
 }
 
-/// Answers node `node`, whose name NATS proved. A relay without the Hub's state answers that the lane is unavailable.
-pub(crate) async fn answer(state: Option<&AppState>, node: &str, request: Request) -> Reply {
+/// Tells the artifact store that the node `id` has `name` on NATS. Answers whether its tickets may name it so: not any more while it
+/// gives the name up. The node does not move meanwhile, and its move ends this first ([`crate::node_wire`]).
+async fn know_name(state: &AppState, name: &str, id: NodeId) -> db::Result<bool> {
+    let _held = state.wires.admission(id).await;
+    let Some(wire) = db::node_wire::of_id(id).await? else {
+        return Ok(false);
+    };
+    if wire.legacy.as_deref() != Some(name) {
+        return Ok(false);
+    }
+    let open = wire.token().is_some();
+    state.artifacts.know_name(name, &id.to_string(), open);
+    Ok(open)
+}
+
+/// Tells the artifact store of every node that has a name on NATS, before anything looks for an artifact: a Hub from before the
+/// identities kept them under those names, and its tickets name the nodes so.
+///
+/// # Errors
+/// The records cannot be read.
+pub async fn know_names(state: &AppState) -> db::Result<()> {
+    for wire in db::node_wire::all().await?.into_values() {
+        if let Some(name) = &wire.legacy {
+            know_name(state, name, wire.id).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Answers the node `id`, which proved to be `node`: its identity, or the name it still has on NATS. Its certificate and tickets say
+/// that. A relay without the Hub's state answers that the lane is unavailable.
+pub(crate) async fn answer(
+    state: Option<&AppState>,
+    node: &str,
+    id: &str,
+    request: Request,
+) -> Reply {
     let Some(state) = state else {
         return unavailable();
     };
@@ -530,7 +622,7 @@ pub(crate) async fn answer(state: Option<&AppState>, node: &str, request: Reques
             Request::Ticket {
                 artifact,
                 direction,
-            } => hub_ticket(state, node, &artifact, direction)
+            } => hub_ticket(state, node, id, &artifact, direction)
                 .await
                 .map(|ticket| Reply::Ticket {
                     ticket: SignedTicket(ticket),
@@ -546,20 +638,32 @@ pub(crate) async fn answer(state: Option<&AppState>, node: &str, request: Reques
     })
 }
 
-/// The ticket for an artifact the store keeps for `node` or expects from it, and for nothing else.
+/// The ticket with which the node `id`, as `node`, moves an artifact that the store keeps for it or expects from it, and nothing
+/// else.
 async fn hub_ticket(
     state: &AppState,
     node: &str,
+    id: &str,
     artifact: &str,
     direction: Direction,
 ) -> Result<String, Error> {
+    if node != id {
+        let failed = |why: &dyn std::fmt::Display| Error::Local(why.to_string());
+        let id = id.parse().map_err(|error| failed(&error))?;
+        if !know_name(state, node, id)
+            .await
+            .map_err(|error| failed(&error))?
+        {
+            return Err(failed(&"the node has another name on NATS, or none"));
+        }
+    }
     let endpoint = state.bulk.endpoint.ok_or_else(|| {
         Error::Local("no ORBIT_BULK_ENDPOINT or ORBIT_SERVING_ADDRESS names the Hub".into())
     })?;
     let node_end = Principal::Node(node.to_owned());
     let grant = match direction {
         Direction::Download => {
-            let (kind, stored) = state.artifacts.kept(node, artifact)?;
+            let (kind, stored) = state.artifacts.kept(id, artifact)?;
             Grant {
                 artifact,
                 kind,
@@ -573,7 +677,7 @@ async fn hub_ticket(
             }
         }
         Direction::Upload => {
-            let (kind, limit, write_once) = state.artifacts.expected(node, artifact)?;
+            let (kind, limit, write_once) = state.artifacts.expected(id, artifact)?;
             Grant {
                 artifact,
                 kind,
@@ -751,4 +855,4 @@ pub async fn test_ready(state: &AppState, nodes: &[&str]) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

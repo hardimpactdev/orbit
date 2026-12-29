@@ -87,7 +87,7 @@ macro_rules! select_projects {
     ($clauses:literal) => {
         concat!(
             "SELECT id, name, slug, code, type, repository_url, repository_identity, source_access,
-                default_branch, root, node, created_at, updated_at, instructions, mail, php_version,
+                default_branch, root, (SELECT name FROM nodes WHERE id = node), created_at, updated_at, instructions, mail, php_version,
                 bun_version, icon, icon_revision,
                 (SELECT json_group_array(domain ORDER BY domain) FROM project_external_domains
                  WHERE project_id = projects.id),
@@ -309,7 +309,9 @@ impl ProjectUnique {
             Self::RepositoryIdentity => {
                 "SELECT slug FROM projects WHERE repository_identity = ?1 AND (?2 IS NULL OR id != ?2)"
             }
-            Self::Node => "SELECT slug FROM projects WHERE node = ?1 AND (?2 IS NULL OR id != ?2)",
+            Self::Node => {
+                "SELECT slug FROM projects WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND (?2 IS NULL OR id != ?2)"
+            }
         }
     }
 }
@@ -328,7 +330,7 @@ pub async fn insert_project(f: &ProjectFields, now: DateTime<Utc>) -> Result<Pro
         "INSERT INTO projects (name, slug, code, type, repository_url, repository_identity,
              source_access, default_branch, root, node, created_at, updated_at, instructions, mail,
              php_version, bun_version)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE((SELECT id FROM nodes WHERE name = ?10), ?10), ?11, ?11, ?12, ?13, ?14, ?15)",
     )?
     .bind(&f.name)
     .bind(&f.slug)
@@ -354,7 +356,7 @@ pub async fn update_project(id: i64, f: &ProjectFields, now: DateTime<Utc>) -> R
     sql(
         "UPDATE projects SET name = ?2, slug = ?3, code = ?4, type = ?5, repository_url = ?6,
              repository_identity = ?7, source_access = ?8, default_branch = ?9, root = ?10,
-             node = ?11, updated_at = ?12, instructions = ?13, mail = ?14, php_version = ?15,
+             node = COALESCE((SELECT id FROM nodes WHERE name = ?11), ?11), updated_at = ?12, instructions = ?13, mail = ?14, php_version = ?15,
              bun_version = ?16
          WHERE id = ?1",
     )?
@@ -469,7 +471,7 @@ pub async fn list_projects(
 ) -> Result<Vec<Project>> {
     let (name, id) = after.unzip();
     sql(select_projects!(
-        "WHERE (?1 IS NULL OR node = ?1)
+        "WHERE (?1 IS NULL OR node = (SELECT id FROM nodes WHERE name = ?1))
            AND (?2 IS NULL OR name > ?2 OR (name = ?2 AND id > ?3))
          ORDER BY name, id LIMIT ?4"
     ))?

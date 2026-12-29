@@ -228,7 +228,7 @@ async fn encrypted(value: &str) -> Encrypted<String> {
 
 async fn seed_connection() {
     db::sql("INSERT INTO database_servers (id, slug, driver, node, tag, port, status, created_at, updated_at, address)
-             VALUES (1, 'pg', 'pgsql', ?1, '18', 5432, 'active', ?2, ?2, 'db.fixture.test')")
+             VALUES (1, 'pg', 'pgsql', (SELECT id FROM nodes WHERE name = ?1), '18', 5432, 'active', ?2, ?2, 'db.fixture.test')")
         .unwrap().bind(SERVING_NODE).bind(db::ts(Utc::now())).statement().await.unwrap();
     db::sql("INSERT INTO database_connections (id, slug, driver, server_id, database, username, password, status, created_at, updated_at)
              VALUES (1, 'reports', 'pgsql', 1, 'reports', 'owner', ?1, 'active', ?2, ?2)")

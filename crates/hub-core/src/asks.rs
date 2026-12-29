@@ -6,7 +6,8 @@
 //! again on every new connection, so a connection never adds another one. What nobody answers yet is refused as
 //! [`NOT_READY`], and the node asks again.
 //!
-//! A request counts only from the node its subject names, with the credentials that the records have for that node now.
+//! A request counts only from the node its subject names by its identity, with the credentials that the records have for that
+//! node now. What answers it gets the node's name.
 
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -23,6 +24,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::db;
+use crate::node_id::NodeId;
 
 /// The Hub does not answer this yet. The node asks again.
 pub const NOT_READY: &str = "hub.not_ready";
@@ -132,22 +134,25 @@ impl Asks {
         if *from != Principal::Node(node.to_owned()) {
             return Err(invalid());
         }
+        let unknown = || {
+            let why = "the Hub does not know the node by these credentials";
+            Refusal::new(UNKNOWN_NODE, why)
+        };
+        // Its identity, and nothing else.
+        let id = node.parse::<NodeId>().map_err(|_| unknown())?;
         let what = subject
             .strip_prefix("hub.")
             .and_then(|rest| rest.split('.').next())
             .ok_or_else(invalid)?;
         // A new key may have ended the credentials since the bus let the request through.
-        match db::bus_access::holds(node, generation).await {
-            Ok(true) => {}
-            Ok(false) => {
-                let why = "the Hub does not know the node by these credentials";
-                return Err(Refusal::new(UNKNOWN_NODE, why));
-            }
+        let node = match db::bus_access::holds(id, generation).await {
+            Ok(Some(name)) => name,
+            Ok(None) => return Err(unknown()),
             Err(error) => {
                 tracing::warn!(%node, what, %error, "cannot tell whose request it is");
                 return Err(Refusal::new(FAILED, "the Hub could not answer"));
             }
-        }
+        };
         let handler = self
             .0
             .read()
@@ -155,7 +160,7 @@ impl Asks {
             .get(what)
             .cloned();
         match handler {
-            Some(handler) => handler(node.to_owned(), payload).await,
+            Some(handler) => handler(node, payload).await,
             None => Err(Refusal::new(NOT_READY, "the Hub does not answer this yet")),
         }
     }
@@ -192,10 +197,13 @@ impl Asks {
         payload: impl Into<Bytes>,
     ) -> Result<Bytes, Refusal> {
         let record = db::get_node(node).await.expect("the records can be read");
+        // A stranger asks as someone the records do not have.
+        let id = record.as_ref().map_or_else(NodeId::new, |node| node.id);
+        let id = id.to_string();
         let key = record.and_then(|node| node.nats_key).unwrap_or_default();
         let generation = db::bus_access::node_generation(&key);
-        let from = Principal::Node(node.to_owned());
-        let subject = fleet::to_hub(what, node);
+        let from = Principal::Node(id.clone());
+        let subject = fleet::to_hub(what, &id);
         self.answer(&subject, &from, &generation, payload.into())
             .await
     }
@@ -249,6 +257,9 @@ mod tests {
     async fn a_node_is_answered_as_itself_and_learns_no_reason() {
         let generation = node("a").await;
         node("b").await;
+        let [a, b] = ["a", "b"].map(db::node_ids::require);
+        let (a, b) = (a.await.unwrap(), b.await.unwrap());
+        let on = |what: &str, node: &dyn std::fmt::Display| format!("hub.{what}.{node}");
         let asks = Asks::default();
         asks.on("echo", async |node, payload: Bytes| {
             Ok::<_, Failure>((node, read::<String>(&payload)?))
@@ -256,8 +267,8 @@ mod tests {
         asks.on("broken", async |_, _| {
             Err::<(), _>(anyhow::anyhow!("the password synthetic-secret is wrong"))
         });
-        let ask = async |subject: &str, from: &str, payload: &'static str| {
-            let from = Principal::Node(from.into());
+        let ask = async |subject: &str, from: &dyn std::fmt::Display, payload: &'static str| {
+            let from = Principal::Node(from.to_string());
             let payload = Bytes::from_static(payload.as_bytes());
             let answer = asks.answer(subject, &from, &generation, payload);
             let answer = answer.await.map_err(|refusal| {
@@ -267,21 +278,29 @@ mod tests {
             Ok::<_, String>(String::from_utf8(answer.to_vec()).unwrap())
         };
         assert_eq!(
-            ask("hub.echo.a", "a", r#""hi""#).await.unwrap(),
+            ask(&on("echo", &a), &a, r#""hi""#).await.unwrap(),
             r#"["a","hi"]"#
         );
+        let stranger = NodeId::new();
         for (subject, from, payload, code) in [
-            ("hub.echo.a", "b", r#""hi""#, INVALID),
-            ("hub.echo.a", "a", "synthetic-secret", INVALID),
-            ("hub.echo", "a", "", INVALID),
-            ("node.a.order", "a", "", INVALID),
+            (on("echo", &a), a.to_string(), "synthetic-secret", INVALID),
+            (on("echo", &a), b.to_string(), r#""hi""#, INVALID),
+            ("hub.echo".into(), a.to_string(), "", INVALID),
+            (format!("node.{a}.order"), a.to_string(), "", INVALID),
             // The credentials are those of a.
-            ("hub.echo.b", "b", r#""hi""#, UNKNOWN_NODE),
-            ("hub.echo.nobody", "nobody", r#""hi""#, UNKNOWN_NODE),
-            ("hub.later.a", "a", "", NOT_READY),
-            ("hub.broken.a", "a", "", FAILED),
+            (on("echo", &b), b.to_string(), r#""hi""#, UNKNOWN_NODE),
+            (
+                on("echo", &stranger),
+                stranger.to_string(),
+                r#""hi""#,
+                UNKNOWN_NODE,
+            ),
+            // Nobody is its name here, whatever it has on NATS.
+            ("hub.echo.a".into(), "a".into(), r#""hi""#, UNKNOWN_NODE),
+            (on("later", &a), a.to_string(), "", NOT_READY),
+            (on("broken", &a), a.to_string(), "", FAILED),
         ] {
-            let refused = ask(subject, from, payload).await.unwrap_err();
+            let refused = ask(&subject, &from, payload).await.unwrap_err();
             assert_eq!(refused, code, "{subject}");
         }
     }
@@ -292,9 +311,11 @@ mod tests {
         let former = node("a").await;
         let asks = Asks::default();
         asks.on("echo", async |node: String, _| Ok::<_, Failure>(node));
-        let from = Principal::Node("a".into());
+        let id = db::node_ids::require("a").await.unwrap().to_string();
+        let from = Principal::Node(id.clone());
         let ask = async |generation: &Generation| {
-            let answer = asks.answer("hub.echo.a", &from, generation, Bytes::new());
+            let subject = fleet::to_hub("echo", &id);
+            let answer = asks.answer(&subject, &from, generation, Bytes::new());
             answer.await.map(drop).map_err(|refusal| refusal.code)
         };
         assert_eq!(ask(&former).await, Ok(()));

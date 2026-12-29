@@ -13,7 +13,9 @@ use orbit_bus_client::{Client, Credentials, link::Tuning};
 use orbit_bus_proto::{Endpoint, Principal};
 use tokio::net::UdpSocket;
 
-use crate::{AppState, pki};
+use orbit_proto::node_key::{Certify, NodeKey};
+
+use crate::{AppState, bus_link, db, pki};
 
 fn endpoint(address: SocketAddr) -> Endpoint {
     Endpoint {
@@ -69,6 +71,21 @@ impl LiveBus {
         live
     }
 
+    /// The fleet's bus, on a node of its own, once the Hub is on it.
+    pub async fn serving(state: &AppState) -> Self {
+        let (node, address, now) = ("bus-holder", "10.44.0.200", Utc::now());
+        db::insert_node(node, node, &[], now).await.unwrap();
+        db::access::set_address(node, Some(address)).await.unwrap();
+        let mut live = Self::down(state, address).await;
+        db::set_role(node, orbit_proto::BUS_ROLE, "active", now)
+            .await
+            .unwrap();
+        live.start().await;
+        laravel::task::spawn(bus_link::follow(state.clone()));
+        eventually(async || bus_link::usable(state).await.is_some()).await;
+        live
+    }
+
     /// Gives the bus a new certificate that ends after `lifetime`, for its next start.
     pub async fn lasts(&mut self, lifetime: TimeDelta) {
         self.config = config(self.config.listen, lifetime).await;
@@ -102,6 +119,40 @@ impl LiveBus {
         self.hub.store(hub, Ordering::SeqCst);
     }
 
+    /// The agent of `node`, on the bus with a new key and a certificate from the Hub. It comes back by itself, and serves nothing
+    /// yet.
+    pub async fn enroll(&self, state: &AppState, node: &str) -> Client {
+        let (key, own) = (
+            NodeKey::generate().unwrap(),
+            rcgen::KeyPair::generate().unwrap(),
+        );
+        // A new key takes the seal key along, and the agent's next report brings it back.
+        let sealed = db::node_seal_key(node).await.unwrap().flatten();
+        db::set_nats_key(node, &key.public()).await.unwrap();
+        if let Some(sealed) = sealed {
+            db::record_seal_key(node, &sealed).await.unwrap();
+        }
+        let now = Utc::now();
+        let id = identity(node).await;
+        let request = Certify::sign(&key, &id, &own.public_key_pem(), now.timestamp());
+        let record = db::get_node(node).await.unwrap().unwrap();
+        let peer = record.wireguard_ip.unwrap().parse().unwrap();
+        let certified = bus_link::certify(state, &request, peer, now).await.unwrap();
+        bus_link::sync(state).await.unwrap();
+        self.dial(Credentials::Certificate {
+            certificate: certified.certificate,
+            key: own.serialize_pem(),
+        })
+    }
+
+    /// [`Self::enroll`], once the bus is what reaches the node. It serves nothing yet.
+    pub async fn join(&self, state: &AppState, node: &str) -> Client {
+        let agent = self.enroll(state, node).await;
+        let on_bus = Some(crate::presence::Transport::Bus);
+        eventually(async || state.presence.transport(node) == on_bus).await;
+        agent
+    }
+
     /// A client that reaches the bus without the Hub's network.
     pub fn dial(&self, credentials: Credentials) -> Client {
         Client::start(orbit_bus_client::Config {
@@ -112,6 +163,22 @@ impl LiveBus {
         })
         .unwrap()
     }
+}
+
+/// Who the node called `node` is on the bus.
+pub async fn identity(node: &str) -> String {
+    db::node_ids::require(node).await.unwrap().to_string()
+}
+
+/// Waits until `reached`, for at most 20 seconds.
+pub async fn eventually(mut reached: impl AsyncFnMut() -> bool) {
+    let wait = async {
+        while !reached().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(20), wait).await;
+    ended.expect("it is never reached");
 }
 
 /// Carries datagrams between whoever sends to `cable` and `bus`, and loses them while `open` is false.

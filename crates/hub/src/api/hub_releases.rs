@@ -646,6 +646,7 @@ mod tests {
     /// `refused` answers what a release admission is refused with, while a converge is queued and while it runs. Once it
     /// ended, the caller's own admissions show that nothing is left in the way.
     async fn under_open_converges(refused: impl AsyncFn() -> ApiError) {
+        orbit_hub_core::testing::ensure_node("n1").await;
         for status in ["queued", "running"] {
             let converge = crate::operations::record("n1", "node.converge", json!({}))
                 .await

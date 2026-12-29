@@ -304,6 +304,8 @@ async fn live_nats_tasks_conn_observations_and_reads_progress_while_another_task
         let (s, project) = ready(&app).await;
         s.bus.setup().await.unwrap();
         db::insert_node(NODE, "10.44.0.42", &["app-dev".into()], chrono::Utc::now()).await.unwrap();
+        // The test's agent knows itself by its node's name, as one from before the identities does.
+        db::node_wire::test_legacy(NODE, None).await;
         let state = app.resolve::<crate::AppState>().await;
         let _replay = crate::realtime::replay::start(&state).await.unwrap();
         let publisher = laravel::task::spawn(crate::realtime::run((*state).clone()));
@@ -441,6 +443,8 @@ async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_aft
         let now = chrono::Utc::now();
         db::insert_node(NODE, "10.44.0.42", &["app-dev".into()], now).await.unwrap();
         db::record_seal_key(NODE, &seal.public()).await.unwrap();
+        // The test's agent knows itself by its node's name, as one from before the identities does.
+        db::node_wire::test_legacy(NODE, None).await;
         let first = task_instance(&state, project, "first").await;
         let requests = crate::conn_relay::start(&state).await.unwrap();
         let inventory = laravel::task::spawn(crate::conn_relay::serve(requests));
@@ -531,6 +535,7 @@ async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_aft
             instance_id: first as u64,
             thread_id: THREAD.into(),
             run_id: None,
+            base_commit: None,
         }).await.unwrap();
         assert_eq!(pulled.line_diff.unwrap().additions, 3);
         assert!(pulled.usage.is_ok());

@@ -12,6 +12,7 @@ sequenceDiagram
   %%> Request:
   %%> - Supply project_id, title and brief. Default status is backlog and default mode is automated. Require nonempty objectives. Reject parent_id, subtasks and deliverables even when null, empty or mixed with objectives (422 validation_failed).
   %%> - a Backlog draft adds an optional caller-scoped `submission_id` (a non-nil UUID) and provenance: `repo`, `base_ref` with its full `base_commit`, `excluded_changes`, and `source_link`, a private opaque reference with no credentials or transcript text
+  %%> - A submission belongs to the calling node. It stays that node's through a rename, and a node that takes the name later has none of them
   %%> - Save and start adds `start: true` to a draft with a `submission_id`
   %%> - MCP: `tools/call` `task-create`
   Note over G: Check the task<br/>Project · GitHub App · todo contract

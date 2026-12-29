@@ -17,7 +17,9 @@ use std::ops::Deref;
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use orbit_proto::firewall::{Applied, FirewallState, TransportPorts, Unconfirmed};
+use orbit_proto::firewall::{
+    Applied, BootUnitState, FirewallState, PolicyMode, TransportPorts, Unconfirmed,
+};
 use orbit_proto::{
     InstallOutcome, ROLES,
     host_link::DevicesOrder,
@@ -236,6 +238,26 @@ impl NodeStates {
             .collect();
         nodes.sort();
         nodes
+    }
+
+    /// Keeps under `new` what the node called `old` said, as the node has that name now.
+    pub(crate) fn rename(&self, old: &str, new: &str) {
+        fn move_key<T>(map: &RwLock<HashMap<String, T>>, old: &str, new: &str) {
+            let mut map = map.write().expect("node state write lock is not poisoned");
+            map.remove(new);
+            if let Some(value) = map.remove(old) {
+                map.insert(new.to_owned(), value);
+            }
+        }
+        move_key(&self.known_roles, old, new);
+        move_key(&self.order, old, new);
+        for map in [&self.reports, &self.reported] {
+            move_key(map, old, new);
+            let mut map = map.write().expect("node state write lock is not poisoned");
+            if let Some(received) = map.get_mut(new) {
+                new.clone_into(&mut Arc::make_mut(&mut received.state).node);
+            }
+        }
     }
 
     pub fn forget(&self, node: &str) {
@@ -536,7 +558,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         conn_server_observation: conn_server_observation.as_ref(),
         provider_clis: provider_clis.as_ref(),
         bridge_address: bridge_address.as_deref(),
-        firewall: *firewall,
+        firewall: firewall.clone(),
         wireguard_peer: wireguard_peer.as_ref(),
         lan_addresses,
         wireguard: wireguard.as_ref().map(wireguard_facts),
@@ -1566,7 +1588,7 @@ fn compare_items(
             drift: reported.map(|r| r.drift.clone()).unwrap_or_default(),
         });
     }
-    if let Some(firewall) = observed.and_then(|state| state.firewall) {
+    if let Some(firewall) = observed.and_then(|state| state.firewall.as_ref()) {
         let snapshot = snapshot_drift(firewall.applied, desired, takes_snapshots);
         out.push(firewall_item(firewall, ports, snapshot));
     }
@@ -1639,7 +1661,7 @@ fn compare_items(
     out
 }
 
-fn transport_ports_mismatch(firewall: FirewallState, ports: TransportPorts) -> bool {
+fn transport_ports_mismatch(firewall: &FirewallState, ports: TransportPorts) -> bool {
     !firewall
         .transport_ports
         .is_some_and(|reported| ports.held_as(reported))
@@ -1663,7 +1685,7 @@ fn snapshot_drift(
 }
 
 fn firewall_item(
-    firewall: FirewallState,
+    firewall: &FirewallState,
     ports: Option<TransportPorts>,
     snapshot: Option<&str>,
 ) -> Item {
@@ -1684,14 +1706,35 @@ fn firewall_item(
     if firewall.emergency_open.is_some() {
         drift.push("firewall.emergency_open".into());
     }
+    if firewall.revoking {
+        drift.push("firewall.revoking".into());
+    }
     if ports.is_some_and(|ports| transport_ports_mismatch(firewall, ports)) {
         drift.push("firewall.transport_ports_mismatch".into());
     }
     drift.extend(snapshot.map(str::to_owned));
-    let unverifiable =
-        drift.is_empty() && (firewall.detected_mode.is_none() || firewall.in_sync.is_none());
+    let mut boot_unknown = false;
+    // `ufw` decides on a shared host, which has no such unit. No converge is due for one that lacks it: its agent
+    // installs it by itself.
+    if firewall.mode == PolicyMode::Enforce {
+        let boot = firewall.boot.as_ref();
+        match boot.map_or(BootUnitState::Missing, |unit| unit.state) {
+            BootUnitState::Enabled => {}
+            BootUnitState::Disabled => drift.push("firewall.boot_unit_disabled".into()),
+            BootUnitState::Missing => drift.push("firewall.boot_unit_missing".into()),
+            BootUnitState::Unknown => boot_unknown = true,
+        }
+        if boot.is_some_and(|unit| unit.failure.is_some()) {
+            drift.push("firewall.boot_unit_failed".into());
+        }
+    }
+    let unverifiable = drift.is_empty()
+        && (firewall.detected_mode.is_none() || firewall.in_sync.is_none() || boot_unknown);
     if firewall.detected_mode.is_none() {
         drift.push("firewall.mode_unknown".into());
+    }
+    if boot_unknown {
+        drift.push("firewall.boot_unit_unknown".into());
     }
     Item {
         family: "firewall",
@@ -1828,7 +1871,7 @@ pub fn plan(
     let agent = agent.filter(|_| !full);
     let firewall = desired.transport_ports.is_some_and(|ports| {
         observed
-            .and_then(|state| state.firewall)
+            .and_then(|state| state.firewall.as_ref())
             .is_none_or(|firewall| {
                 transport_ports_mismatch(firewall, ports)
                     || (desired
@@ -2320,15 +2363,19 @@ mod tests {
             in_sync: Some(true),
             unconfirmed: None,
             emergency_open: None,
+            unsettled: Default::default(),
+            revoking: false,
+            ssh_ports: None,
+            boot: Some(BootUnitState::Enabled.into()),
             wireguard_listen_port: None,
             applied: None,
         };
-        state.firewall = Some(healthy);
+        state.firewall = Some(healthy.clone());
         assert!(plan(&desired, Some(&state), None, false).is_empty());
 
         state.firewall = Some(FirewallState {
             detected_mode: Some(PolicyMode::Coexist),
-            ..healthy
+            ..healthy.clone()
         });
         let drift = items(&desired, Some(&state));
         assert_eq!(drift[0].family, "firewall");
@@ -2339,7 +2386,7 @@ mod tests {
 
         state.firewall = Some(FirewallState {
             transport_ports: Some(TransportPorts::bootstrap(NonZeroU16::new(4254).unwrap())),
-            ..healthy
+            ..healthy.clone()
         });
         let work = plan(&desired, Some(&state), None, false);
         assert!(work.firewall);
@@ -2357,11 +2404,15 @@ mod tests {
             in_sync: Some(true),
             unconfirmed: None,
             emergency_open: None,
+            unsettled: Default::default(),
+            revoking: false,
+            ssh_ports: None,
+            boot: Some(BootUnitState::Enabled.into()),
             wireguard_listen_port: None,
             applied: None,
         };
-        let shown = |firewall| {
-            let item = firewall_item(firewall, None, None);
+        let shown = |firewall: FirewallState| {
+            let item = firewall_item(&firewall, None, None);
             assert!(!item.matches && !item.unverifiable);
             item.drift
         };
@@ -2373,7 +2424,7 @@ mod tests {
             let drift = shown(FirewallState {
                 unconfirmed: Some(unconfirmed),
                 in_sync: Some(in_sync),
-                ..healthy
+                ..healthy.clone()
             });
             assert_eq!(drift, ["firewall.unconfirmed"], "{unconfirmed:?}");
         }
@@ -2381,11 +2432,89 @@ mod tests {
             emergency_open: Some(EmergencyOpen {
                 until: Some(chrono::Utc::now()),
             }),
-            ..healthy
+            ..healthy.clone()
         };
-        assert_eq!(shown(open), ["firewall.emergency_open"]);
+        assert_eq!(shown(open.clone()), ["firewall.emergency_open"]);
+        let revoking = FirewallState {
+            revoking: true,
+            ..healthy.clone()
+        };
+        assert_eq!(shown(revoking), ["firewall.revoking"]);
         // A converge tries an unconfirmed table again. Only its time or the console ends an opening.
         assert!(!open.needs_reconcile());
+    }
+
+    /// `node:show` says what is wrong with the unit, also for an agent from before it. None of it asks for a converge.
+    #[test]
+    fn a_node_that_boots_without_its_firewall_shows_as_drift_and_asks_for_no_converge() {
+        use std::num::NonZeroU16;
+
+        use orbit_proto::firewall::BootUnit;
+
+        let ports = TransportPorts::bootstrap(NonZeroU16::new(4253).unwrap());
+        let desired = Desired {
+            transport_ports: Some(ports),
+            ..Default::default()
+        };
+        // An agent from before the unit reports only this.
+        let earlier: FirewallState = serde_json::from_value(serde_json::json!({
+            "mode": "enforce", "detected_mode": "enforce", "transport_ports": ports, "in_sync": true
+        }))
+        .unwrap();
+        let mut state = observed();
+        state.roles.clear();
+        let mut check = |mode, boot: Option<BootUnit>| {
+            let firewall = FirewallState {
+                mode,
+                detected_mode: Some(mode),
+                boot,
+                ..earlier.clone()
+            };
+            assert!(!firewall.needs_reconcile());
+            state.firewall = Some(firewall);
+            assert!(plan(&desired, Some(&state), None, false).is_empty());
+            let [item] = items(&desired, Some(&state)).try_into().unwrap();
+            assert_eq!((item.family, item.resource.as_str()), ("firewall", "host"));
+            assert_eq!(item.matches, item.drift.is_empty());
+            (item.drift, item.unverifiable)
+        };
+        let failed = |state| {
+            let failure = Some("firewall.store_failed: synthetic".into());
+            Some(BootUnit { state, failure })
+        };
+        use BootUnitState::{Disabled, Enabled, Missing, Unknown};
+        for (boot, drift, unverifiable) in [
+            (Some(Enabled.into()), &[][..], false),
+            (None, &["firewall.boot_unit_missing"], false),
+            (Some(Missing.into()), &["firewall.boot_unit_missing"], false),
+            (
+                Some(Disabled.into()),
+                &["firewall.boot_unit_disabled"],
+                false,
+            ),
+            (failed(Enabled), &["firewall.boot_unit_failed"], false),
+            (
+                failed(Disabled),
+                &["firewall.boot_unit_disabled", "firewall.boot_unit_failed"],
+                false,
+            ),
+            // The Hub cannot tell, which is no drift by itself.
+            (Some(Unknown.into()), &["firewall.boot_unit_unknown"], true),
+            (
+                failed(Unknown),
+                &["firewall.boot_unit_failed", "firewall.boot_unit_unknown"],
+                false,
+            ),
+        ] {
+            let shown = check(PolicyMode::Enforce, boot.clone());
+            assert_eq!(shown.0, drift, "{boot:?}");
+            assert_eq!(shown.1, unverifiable, "{boot:?}");
+            assert_eq!(
+                check(PolicyMode::Coexist, boot),
+                (Vec::new(), false),
+                "a shared host needs no unit"
+            );
+        }
     }
 
     #[test]
@@ -2420,6 +2549,10 @@ mod tests {
                 in_sync: Some(true),
                 unconfirmed: None,
                 emergency_open: None,
+                unsettled: Default::default(),
+                revoking: false,
+                ssh_ports: None,
+                boot: Some(BootUnitState::Enabled.into()),
                 wireguard_listen_port: None,
                 applied,
             });
@@ -2504,6 +2637,10 @@ mod tests {
                 in_sync: Some(true),
                 unconfirmed: None,
                 emergency_open: None,
+                unsettled: Default::default(),
+                revoking: false,
+                ssh_ports: None,
+                boot: Some(BootUnitState::Enabled.into()),
                 wireguard_listen_port: None,
                 applied: None,
             });
@@ -2917,6 +3054,10 @@ mod tests {
             in_sync: Some(false),
             unconfirmed: None,
             emergency_open: None,
+            unsettled: Default::default(),
+            revoking: false,
+            ssh_ports: None,
+            boot: Some(BootUnitState::Enabled.into()),
             wireguard_listen_port: None,
             applied: None,
         });
@@ -3688,6 +3829,7 @@ mod tests {
 
     fn managed_node() -> db::Node {
         db::Node {
+            id: crate::node_id::NodeId::new(),
             name: "n1".into(),
             host: "n1".into(),
             version: None,

@@ -10,33 +10,39 @@ The default is the conversation with the right panel closed. Use `?panel=browser
 `?panel=terminal`, `?panel=files`, `?panel=diff`, `?panel=pull-requests`, `?panel=devices`, `?panel=tasks`, `?panel=mcp`, `?panel=api`, or `?panel=mission-control` to open a panel. Use `?theme=light` for the light appearance. Select a
 thread to update the link, or pass its fixture ID in `?thread=`.
 
+## Approved for building
+
+The designs of six panels are approved for the Mac app: [Browser](#browser), [Database](#database), [Files](#files), [Devices](#devices), [MCP](#mcp) and [API](#api).
+
+- **What they share** is under [Shared design](#shared-design): the colours, the bar and the parts with their values. What is particular to one panel is under [The approved panels](#the-approved-panels), with a link to every state.
+- **How they work stays as it is in the app** unless a panel's part says otherwise: what a control does, its shortcuts, its words for screen readers, what is saved. What the app has and the lab does not draw stays too, in the shared parts.
+- **Where this file and the lab differ,** the lab is right.
+
+Still being designed, so not to be built from the lab yet: Mission Control's pages, Tasks, Pull requests, Terminal, Diff, the thread list, the composer and the window's shell.
+
 ## Panel references
 
-- [Files walkthrough](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Http/Controllers/OrderController.php&start=16&end=20). Command-click a PHP symbol or Laravel view, or focus it and press Enter. Select text in the editor, then choose Add selection. Right-click a tree row for its menu. The source link in chat reveals the Blade template.
-- [Mission Control](http://127.0.0.1:5800/?panel=mission-control), the design to build from: [Mission Control pages](#mission-control-pages). In the URL `view` is the section (`tasks`, `pull-requests`), `item` what is open in it, `section` that item's tab and `file` the file of the Code tab. The State inspector's Mission Control section opens every state of a task, of its review and of a pull request; their fixtures are in `missionControlTasks.ts`, `tasksFixture.ts` and `pullRequestFixture.ts`. It opens maximized (`state.shell.panel=normal|maximized`). `state.mission-control.pages=current` shows the detail pages that ship today and `state.mission-control.propertyIcons=original|none` other property icons, to compare; nothing below describes those.
+Browser, Database, Files, Devices, MCP and API are under [The approved panels](#the-approved-panels). The others:
+
+- [Files walkthrough](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Http/Controllers/OrderController.php&start=16&end=20). ⌘click a PHP symbol or Laravel view, or focus it and press Enter. Select text in the editor, then choose Add selection. Right-click a tree row for its menu. The source link in chat reveals the Blade template.
+- [Mission Control](http://127.0.0.1:5800/?panel=mission-control), still being designed: [Mission Control pages](#mission-control-pages). In the URL `view` is the section (`tasks`, `pull-requests`), `item` what is open in it, `section` that item's tab and `file` the file of the Code tab. The State inspector's Mission Control section opens every state of a task, of its review and of a pull request; their fixtures are in `missionControlTasks.ts`, `tasksFixture.ts` and `pullRequestFixture.ts`. It opens maximized (`state.shell.panel=normal|maximized`). `state.mission-control.pages=current` shows the detail pages that ship today and `state.mission-control.propertyIcons=original|none` other property icons, to compare; nothing below describes those.
 - [Pull requests](http://127.0.0.1:5800/?panel=pull-requests), its [Closed view](http://127.0.0.1:5800/?panel=pull-requests&section=closed) ([design](#overview)) and [PR #1931 changed files](http://127.0.0.1:5800/?panel=pull-requests&item=example-org%2Forbit%231931&section=code).
 - [Thread details](http://127.0.0.1:5800/?thread=stalled-threads&details=1) and [task ORB-287 objectives](http://127.0.0.1:5800/?thread=stalled-threads&panel=tasks&item=476&section=objectives).
 
 - [Tasks overview](http://127.0.0.1:5800/?panel=tasks). Open a statistic for its history or change the period in the bar. Fixtures live in `tasksFixture.ts`: cards show the per-project ID (`ORB-287`), `?item=` takes the database ID (`476`), and search finds either. ORB-287 waits for its checks; `state.tasks.instance=awake|asleep|waking` (default `asleep`) switches its instance, which its card badge and the detail page's Instance row show. Hover ORB-294, ORB-295 or ORB-281 for the error callout; the rules are in [Board](#board).
 - Slimmer thread: beside an open right panel the thread keeps at least 280px (`--thread-min` in `desktop.css`). The panel gives way first, also below its own 360px in a small window, and the resize handle stops at that limit and responds at once when dragged back.
-- [Devices](http://127.0.0.1:5800/?panel=devices). Orbit per-node Devices (`devicesFixture.ts`). Each Mac node has two independent switches, **Screen** (Remote Control of its desktop) and **Simulators** (iOS simulators, connected iPhones, Android emulators); Orbit Mac VMs always have both on. Use `?devices-state=` to jump to a state: `list` (default: `node-2` with Screen and Simulators, `node-3` with Screen only, `node-4` off and so not listed, then the Mac VMs; a Mac is turned on only on the manage page, and with all off the list is "Turn on a Mac"; `&state.devices.node3Simulators=needs+Xcode` turns on node-3's Simulators without Xcode), `no-devices` ("Turn on a Mac" with both switches per Mac), `enabling` (Simulators installing on `node-2` while Screen is on), `needs-xcode` (`node-3` Simulators waiting for Xcode; Screen and Android still work), `node-offline` (`node-3` away with its last-seen time), `manage` (both switches per Mac, readiness per switch, tool versions and agent access under Simulators), plus workspace states `stream`, `stream-tools`, `vm-stream`, `loading`, `stream-error`. Legacy pre-Orbit states remain available for comparison under `legacy-list`, `legacy-list-warnings`, `legacy-empty`, `legacy-setup`, `legacy-error`, and `legacy-hosts`. Every state composes the shared layout primitives (toolbar, banner, section, card, row, status label, button group, segmented control) whose spacing, sizing and contrast rules head `DevicesPanel.css`.
-- [Browser](http://127.0.0.1:5800/?panel=browser). An invented page (`browserFixture.ts`) under the address bar, with the Orbit toolbar below it: click a measurement for its flyout. The API client shows the same toolbar after a request.
-- [Database](http://127.0.0.1:5800/?panel=database). Browse tables and run read-only SQL against the local fixture.
 - [Diff](http://127.0.0.1:5800/?panel=diff). An invented change (`diffFixture.ts`) by branch, commit or turn, unified or split. `state.diff.content` holds the states without files.
 - [Terminal](http://127.0.0.1:5800/?panel=terminal). Invented output (`terminalFixture.ts`); nothing can be typed. `state.terminal.machine=this+Mac` is a local shell, `state.terminal.session` the connection's states.
-- [MCP inspector](http://127.0.0.1:5800/?panel=mcp). Call a fixture tool, read a resource, or get a prompt and inspect the protocol log.
-- [API client](http://127.0.0.1:5800/?panel=api). Send a saved fixture request and inspect its response headers and Laravel Toolbar data.
 
-## Mission Control pages
+## Shared design
 
-What the real Mission Control and the Mac app's shell are built from. All values are CSS pixels, sizes include the border, text is written size/line height. "Page width" is the width of the page beside the sidebar, "panel width" that of the whole panel. Dark values come before light ones.
+The colours, the bar and the parts of every page and panel. All values are CSS pixels, sizes include the border, text is written size/line height. "Page width" is the width of the page beside Mission Control's sidebar, "panel width" that of the whole panel. Dark values come before light ones.
 
-Tasks and Pull requests are described here. Every other page is a folder in
-[`src/mock/mission-control/`](src/mock/mission-control/README.md), which says how to build one.
+The [approved panels](#approved-for-building) use [Colours](#colours), [Panel bars](#panel-bars) and [Parts](#parts). [Shell](#shell) and what is only in Mission Control are still being designed.
 
 ### Shell
 
-The thread list, the thread and the right panel are separate cards on the outer shell (`desktop.css`, top of `.desktop`).
+Still being designed. The thread list, the thread and the right panel are separate cards on the outer shell (`desktop.css`, top of `.desktop`).
 
 | | |
 | --- | --- |
@@ -88,17 +94,17 @@ Every panel's controls stand in the same bar (`PanelBar`): 28px containers with 
 
 | Panel | Bar, from left to right |
 | --- | --- |
-| Browser | back, forward, reload; address; device, DevTools, open outside. Below the page the Orbit toolbar: request, measurements, Orbit |
-| Files | tree: search; refresh, expand. Opened file: path; rendered or source, word wrap, copy, on a diagram also annotations; more, file tree. In a narrow bar the second group is in more. A diagram's zoom floats at its bottom right |
-| Database | connection, as wide as fits; refresh, disconnect; play (Run query). Tables: search. The query in a text box level with the tables' search; Results: Rows, Structure, with the duration at the row's end |
+| Browser | back, forward, reload; address; appearance, DevTools, open in the system browser. Below the page the Orbit toolbar |
+| Files | tree: search; refresh, expand. Opened file: path; what its type offers; more, file tree |
+| Database | connection; refresh, disconnect; play (Run query). Then the tables' search, and the results' tabs |
 | Diff | scope and base; files and lines as text; refresh, whitespace, split, wrap, file list |
 | Terminal | no bar: clear and restart float over the first row, which is centred on them |
-| MCP | servers; transport and address; reload, connect. No line under it. Then the sections, with the server's name at the end; the list's search beside Overview and Playground, with form or JSON and play (Call tool) at the end; Result, with an error after it, and JSON, with time and copy at the end. Overview has a line from edge to edge between its parts and one as wide as the text between arguments, and none at its end: the item with its hints as pills, then its arguments and its example inputs (open until they are closed), each under a 38px row with the part's name and count; a name has 14px above it, a required one a red asterisk, its type is a pill. In Playground an argument is a label, its name and quiet type at the x of the tabs' words, 6px over a text line, a text box or a choice that looks like one; yes or no is a checkbox before its label. 14px between arguments, which scroll from half the height on and fade out at the bottom while there are more. A type without room goes before the name is shortened, and is in the label's tooltip |
-| API | saved requests; method and address; play (Send request). Then the request's tabs, and at the end what adds a row, or the body's size and format; the response's tabs, with the status after Response, and on that tab time, size, raw and copy at the end |
-| Devices | search; refresh, Manage (its icon alone when narrow). The search finds by name, type, state and Mac, keeps while a device is open, and is off where there is nothing to search. A row's actions are icon buttons in the bar's containers, named after the device, in one column with ⋯ and Refresh over it; Fix keeps its word. Nothing in Devices is fully rounded but its switches. The cards run from the search's left edge to Manage's right edge at any width, 12px apart, with 44px rows, and a heading's icon and name stand under the search's icon and text; the manage page has the same edges and gaps. Under a name stands only the state; the type and the Mac are in the row's tooltip and name, and the search finds them. A normal state is grey, only a problem has a colour. A tile is filled and has no border, its colour saying what it shows: a Mac or a screen white (dark ink in light), iPhone and iPad the lab's blue, Android `#1fa862` (3.1:1 to its white robot), a problem its own colour. A screen: what is open; its controls |
+| MCP | servers; transport and address; reload, connect. Then the sections, the item's tabs and the result's |
+| API | saved requests; method and address; play (Send request). Then the request's tabs and the response's |
+| Devices | search; refresh, Manage. A device or a screen: what is open, its controls |
 | Tasks, Pull requests | [Board](#board), [Overview](#overview) |
 
-The buttons in Mission Control's content (Approve, Open) are still pills, and the Orbit toolbar's flyouts keep the tabs and pills of the real one.
+The buttons in Mission Control's content (Approve, Open) are still pills, and the Orbit toolbar's flyouts keep the tabs and pills of the app's.
 
 ### Parts
 
@@ -121,8 +127,8 @@ Every page is built from this list and nothing else, empty and error states incl
 | **Menu** (`Menu`) | 12px corners, 4px padding, 4px under its button, 184 to 320px wide (264px when it hangs from a button's left edge); items 28px with 8px corners and 8px at the sides, 13/20; hints and headings 12/20 muted; a check at the end of a chosen item; a line with 4px around it between groups; what cannot be undone comes last, in red |
 | **Filter** (`PanelBarFilter`) | a bar button that opens a menu: icon, words, a count (11px muted) and a chevron. All filters of a bar share one container, a 14px line between two of them. Something left out tints it blue. In a narrow bar the words go before the icon, and its name is in the tooltip then |
 | **Search** (`PanelBarSearch`) | a container with a 15px icon, 13/20; Escape empties it and leaves it. In a menu it is a 32px pill (`SearchField`) |
-| **Names with values** (`NameValueRows`) | every row is a container, 4px from the sides and from the next: checkbox, name (40%), value, with a line between them, and a button that removes the row while it is hovered or has the focus. The button that adds one is on the bar over it |
-| **Text box** (`TextBox`), **text line** (`TextLine`) | text of more than one line in a container, 12px monospace, 10px from its edge: 3 to 12 rows high with its text, then it scrolls; its first line stands as the text in a 28px field. JSON, XML and SQL are coloured with every key, over 8,000 characters when the typing pauses, API's body not at all over 250,000: API's body, MCP's JSON, Database's query. Or one line of 28px in the same text, under its label |
+| **Names with values** (`NameValueRows`) | every row is a container, 4px from the sides and from the next: checkbox, name (40%), value, with a line between them, and a button that removes the row while it is hovered or has the focus. The button that adds one is on the bar over it. Only in MCP's Server tab, which has no bar over them, it stands under the rows, with its words |
+| **Text box** (`TextBox`), **text line** (`TextLine`) | text of more than one line in a container, 12/18 monospace, 10px from its sides and 6px from its top: 3 to 12 rows high with its text (66 to 228px), then it scrolls; its first line stands as the text in a 28px field. JSON, XML and SQL are coloured with every key, over 8,000 characters when the typing pauses, API's body not at all over 250,000: API's body, MCP's JSON, Database's query. Or one line of 28px in the same text, under its label |
 | **Checkbox** (`Checkbox`) | 14px, 5px corners: a 1px line halfway between muted text and a container's (`--checkbox-line`), in the text colour while hovered, or filled with the text colour and a 12px check. In a list or a form; a setting has a switch, and a task in written text shows its state icon |
 | **Text area** (`TextArea`) | 12px corners, 1px line, control fill, 8px and 12px padding, 14/20 |
 | **Task box** (`StateToggle`) | the icon of passed or waiting, 24px to click |
@@ -174,6 +180,160 @@ Every page is built from this list and nothing else, empty and error states incl
 - **Badge** (`StateBadge`): on the top right corner of a 16px project mark, in a 13px disc of the colour behind it, its centre 1px inside the corner.
 - **Status pill** of a pull request: 20px high, 12/20 medium, 8px at the sides, near-black text (`#0d0f12` / `#27272a`) on Open `#00bc7d`, Draft `#8e9092` / `#9999a1`, In merge queue `#ffb900`, Merged `#bb97e9`, Closed `#fb414a` / `#ff6761`. All are at least 4.5:1.
 - **`merge-queue` is a draft.** The icon library has no such glyph, so the lab draws one, `src/mock/icons/merge-queue.svg`: a branch whose nodes wait in line at the target, on the grid of `pull-request` and `merge`. It still has to go into the library; until then it is not final.
+
+## The approved panels
+
+All six stand on the panel's own surface, with its 14px corners, and have a [bar](#panel-bars) on top. The links open in the dark; add `&theme=light` for the light one, and `&state.shell.panel=maximized` for a wide panel. The State inspector at the right of the lab has the same states.
+
+### Browser
+
+[The panel](http://127.0.0.1:5800/?panel=browser), with an invented page.
+
+- **Bar,** with its line: back, forward and reload; the address, with a globe, as wide as fits; appearance, DevTools and open in the system browser. Appearance goes from System to Dark to Light, its icon shows the one that is on, and it is tinted while that is not System.
+- **Page:** from edge to edge between the lines of the two bars, without a margin or a border.
+- **Orbit toolbar:** a bar at the bottom, its line above it, words 12/16 and icons 14px. In containers: how many requests there were, then the current one with status, method and route, which takes the free width; time, memory, queries and models; Orbit; the versions of Laravel and PHP. An amber 6px dot on an icon marks duplicate or slow queries, or a stopped process.
+- **Flyout** of a part of that toolbar: on top of the bar, 4px from the panel's sides, 12px corners, 384px high. Its 44px header is dragged to resize it, from 192px to 4px below the page's top. It opens 75ms after the pointer comes and closes 120ms after it leaves; a click keeps it open, and its button stays filled. While one is kept open, hovering another part shows that one, and it comes back 120ms after the pointer leaves. What is in it, with its own tabs and labels, is as in the app.
+
+| State | |
+| --- | --- |
+| The page's app has no Orbit bridge | [no toolbar](http://127.0.0.1:5800/?panel=browser&state.browser.bridge=off), and the page ends at the panel's corners |
+| A flyout | `state.browser.toolbar=`[`requests`](http://127.0.0.1:5800/?panel=browser&state.browser.toolbar=requests), [`request`](http://127.0.0.1:5800/?panel=browser&state.browser.toolbar=request), [`timings`](http://127.0.0.1:5800/?panel=browser&state.browser.toolbar=timings), [`memory`](http://127.0.0.1:5800/?panel=browser&state.browser.toolbar=memory), [`database`](http://127.0.0.1:5800/?panel=browser&state.browser.toolbar=database), [`models`](http://127.0.0.1:5800/?panel=browser&state.browser.toolbar=models), [`orbit`](http://127.0.0.1:5800/?panel=browser&state.browser.toolbar=orbit), [`environment`](http://127.0.0.1:5800/?panel=browser&state.browser.toolbar=environment) |
+| Orbit's controls | [loaded](http://127.0.0.1:5800/?panel=browser&state.browser.toolbar=orbit&state.browser.orbit=loaded); before, only the button that loads them |
+
+**Narrow:** the address gives way. In the toolbar the versions go below 672px and the route is shortened to 12 characters below 400px; measurements without room go whole, the last one first.
+
+**Unlike the app:** its two 48px bars with round, 32px groups are the shared 37px bar, and the flyout stands 4px from the sides, not 6px. In the app a hovered flyout stays when the pointer leaves it while another is kept open; here that one comes back. The app's Vault login button and "Waiting for Vault…" are not in the lab: they stay at the end of the address, the button 24px as in any container.
+
+### Database
+
+[The panel](http://127.0.0.1:5800/?panel=database), on an invented database. Its queries really run.
+
+- **Bar,** with its line: the connection, as wide as fits, with a database or Vault icon, its name and, muted, its address (none for one from Vault); refresh and disconnect; play (Run query, ⌘↵), off while there is no query.
+- **Connection menu:** from the left edge of the connection, 4px under it, 340px wide and at most 420px high. A search on top, then Connections, each with its address, and Vault, without; a check at the open one. Arrows, Enter and Escape work from the search. At the bottom, always in sight, what can be done, which depends on where the open connection comes from: Add connection always; for the project's own (`.env`) also Copy to a new connection; for one that was added by hand also Edit connection and Delete connection; for one from Vault nothing else.
+- **Tables,** at the left: 29% of the panel, 100 to 208px, a line at their right. A search, then a [side list](#panel-bars) of names without icons.
+- **Query:** a [text box](#parts) level with the tables' search, 4px from the edges, at most 45% of the panel's height. JetBrains Mono, a tab is 4 wide.
+- **Results:** underlined tabs, Rows and Structure, each with its count, and at the end of the row the duration. When rows were cut off, "First 500 rows" stands before it, and Rows has no count. The first column starts under the tab's word. Rows are 12/17 JetBrains Mono, 10px above and below and 12px beside a value, at most 288px a column, with a line under each; the header stays while they scroll; NULL is muted and in italics. Structure lists one column per row: its name, a key at a primary one, then type, nullable and default.
+
+| State | |
+| --- | --- |
+| Nothing connected, but known | [Choose a connection](http://127.0.0.1:5800/?panel=database&state.database.env=off): the bar has no line, only the connection and Add connection, and the known ones are listed below |
+| Nothing known | [No database connected](http://127.0.0.1:5800/?panel=database&state.database.env=off&state.database.vault=none), why, and Add connection |
+| Only the project's own | [without Vault](http://127.0.0.1:5800/?panel=database&state.database.vault=none) |
+| Add or edit | Add connection opens the form in the panel, at most 420px wide: name, driver, host and port (for SQLite a file), database, username, password, then Cancel and Save connection. "Forget saved connections" in the inspector undoes it |
+| Running, failed | press play; a wrong query shows its error in place of the rows |
+| No table chosen | "Pick a table, or write a query and press ⌘↵." and "Pick a table to see its columns.", muted, under the first tab's word |
+
+**Narrow:** the address is shortened before the name. The tables keep at least 100px, tabs and results scroll sideways.
+
+**Unlike the app:** the connection fills the bar instead of being as wide as its words; the round buttons are containers; "Run" with its word is the play button, at the end; tables are 28px instead of 32px; the query is a box that grows from 3 to 12 rows instead of a 96px strip with a line below; duration and cut-off stand in the tabs' row, not in the query's corner.
+
+### Files
+
+[The tree](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files) and [an opened file](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Http/Controllers/OrderController.php&start=16&end=20), with `file`, and `start` and `end` for the lines to show.
+
+- **Tree:** a bar without a line: search; refresh, and expand or collapse all. Then the rows: 28px, 2px apart, 19px further in for every level, the icon under the search's.
+- **Opened file:** one bar over the file and the tree beside it. The path in a container, each folder at most 160px, a chevron after it that opens a 260px menu of that folder, and a fade where it is cut off; then what the file's type offers; then ⋯ and the file tree. The path starts with the project.
+- **What a type offers:** open in the browser (HTML, PDF), add selection (while text is selected), annotations (a rendered diagram), rendered or source (Markdown, tables, diagrams), word wrap (source), copy.
+- **Tree beside a file:** at the right, with a line before it, 256px wide. Its edge is dragged from 160 to 560px, at most 45% of the panel, and that is remembered.
+- **⋯ and a right click on a row:** a 220px menu: Open and Reveal in Finder (both only for files on this Mac), Copy relative path, full path or mention, Add to chat. A row can also be dragged to the composer.
+
+| File | |
+| --- | --- |
+| Source | [PHP](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Models/Order.php): line numbers, a symbol opens on ⌘click |
+| Markdown, a table | [rendered](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=README.md), [as cells](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=database/orders.csv) of 160px, the first 1,000 rows |
+| Diagram | [Mermaid](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=docs/flows/order/place.mmd): its source, or rendered with the button in the bar, which is remembered. Then its title, kind and status stand in the path, and the zoom floats at the bottom right |
+| Image, PDF, HTML | [image](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=public/images/logo.png), [PDF](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=docs/invoice.pdf) (opens in Browser), [HTML](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=public/welcome.html) |
+| Orbit document | [a tab of its own](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=orbit-document://orders/341): project, path and revision, "Read-only", refresh, and no tree. [Loading](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=orbit-document://orders/341&state.files.orbit=loading), [refreshing](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=orbit-document://orders/341&state.files.orbit=refreshing), [not found](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=orbit-document://orders/341&state.files.orbit=not+found), [unreachable](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=orbit-document://orders/341&state.files.orbit=unreachable) |
+
+| State | |
+| --- | --- |
+| Tree | [loading](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&state.files.tree=loading), [error](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&state.files.tree=error), [empty folder](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&state.files.tree=empty+folder), [connecting](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&state.files.tree=connecting), [waiting for the folder](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&state.files.tree=waiting+for+the+folder), [no thread](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&state.files.tree=no+thread), [folder refused](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&state.files.tree=folder+refused) |
+| File | [loading](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Models/Order.php&state.files.preview=loading), [error](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Models/Order.php&state.files.preview=error), [missing](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Models/Invoice.php), [cut off](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Models/Order.php&state.files.preview=truncated), [the lines have changed](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Models/Order.php&state.files.preview=lines+changed) |
+| A folder's menu | open a chevron, with `state.files.folder=loading` or `error` |
+| Files on another machine | [node-2](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&state.files.machine=node-2), without Open and Reveal in Finder |
+
+**Narrow:** what the type offers moves into ⋯ and comes back, as described under [Panel bars](#panel-bars). Below 540px "Read-only" is its lock alone.
+
+**Unlike the app:** the path has a container; the round group that floats over the content (rendered or source, wrap, copy, more) stands in the bar, so the content starts at the top; a diagram's title is in the path; the tree's rows have 10px corners and 2px between them.
+
+### Devices
+
+[The list](http://127.0.0.1:5800/?panel=devices), with invented Macs, simulators and virtual machines (`devicesFixture.ts`). A Mac has two switches: **Screen**, its desktop, and **Simulators**, its iOS simulators, connected iPhones and Android emulators. Orbit's Mac VMs always have both.
+
+- **Bar,** without a line: a search; refresh and Manage. It searches by name, type, state and Mac, keeps its text while a device is open, and is off where there is nothing to search.
+- **Groups:** one per Mac that is on, then Virtual Machines. A heading with the Mac's icon, name and state, and ⋯ (Allow agents to use devices, then Screen and Simulators) or refresh; then its card. A Mac that is off is not listed: it is turned on under Manage.
+- **Card:** from the search's left edge to Manage's right one, at any width: 16px corners, 12px between groups. A row is 44px: a 32px tile 6px from the edge, the name (13px, medium) over its state (12px, muted), and its actions at the end.
+- **Tile:** filled, without a border, its colour saying what it is: a Mac or a screen white (dark in light), iPhone and iPad `#346bf1` (`#1b4ed8`), Android `#1fa862`, a problem in its own colour.
+- **Words:** only the state stands under a name; the type and the Mac are in the tooltip. A normal state is grey, only a problem has a colour.
+- **Actions** are icons in a container, in one column with ⋯ and refresh: power off and open, or start. While one runs, a spinner. Only "Fix" keeps its word. Nothing in Devices is fully round but its switches.
+- **[A device](http://127.0.0.1:5800/?panel=devices&devices-state=stream):** a bar with its line. Home and rotate (on Android home, back and recents); tools, save a screenshot, switch device, power off; at the end annotate and the queue with its count. Below, the screen, as large as fits.
+- **[Its tools](http://127.0.0.1:5800/?panel=devices&devices-state=stream-tools):** at the right, 288px, under a bar with their name and close: the app in front, launch another, the event log.
+- **[A Mac's screen](http://127.0.0.1:5800/?panel=devices&devices-state=vm-stream):** a bar with its line: what is open, as a selector of all screens, parked ones marked; its controls. Below, the desktop.
+- **[Manage](http://127.0.0.1:5800/?panel=devices&devices-state=manage):** a bar with its line, back to Devices and the title. A card per Mac with both switches, whether each is ready, the tools' versions, and agents' access under Simulators.
+
+| State | |
+| --- | --- |
+| Every Mac is off | [Turn on a Mac](http://127.0.0.1:5800/?panel=devices&devices-state=no-devices), with both switches per Mac |
+| Simulators are being set up | [installing](http://127.0.0.1:5800/?panel=devices&devices-state=enabling), [starting](http://127.0.0.1:5800/?panel=devices&devices-state=enabling&state.devices.enablingStage=starting); Screen works already |
+| Xcode is missing | [in the list](http://127.0.0.1:5800/?panel=devices&state.devices.node3Simulators=needs+Xcode), and [what to do](http://127.0.0.1:5800/?panel=devices&devices-state=needs-xcode); Screen and Android work |
+| A Mac is offline | [last seen, and what resumes](http://127.0.0.1:5800/?panel=devices&devices-state=node-offline) |
+| Device | [connecting](http://127.0.0.1:5800/?panel=devices&devices-state=loading), `state.devices.loadingKind=`[`starting device`](http://127.0.0.1:5800/?panel=devices&devices-state=loading&state.devices.loadingKind=starting+device) or [`finding devices`](http://127.0.0.1:5800/?panel=devices&devices-state=loading&state.devices.loadingKind=finding+devices), [no input](http://127.0.0.1:5800/?panel=devices&devices-state=stream&state.devices.input=disconnected), [video lost](http://127.0.0.1:5800/?panel=devices&devices-state=stream-error) |
+| A Mac's screen | [connecting](http://127.0.0.1:5800/?panel=devices&devices-state=vm-stream&state.devices.vmConnection=connecting), [disconnected](http://127.0.0.1:5800/?panel=devices&devices-state=vm-stream&state.devices.vmConnection=disconnected), [not allowed](http://127.0.0.1:5800/?panel=devices&devices-state=vm-stream&state.devices.vmConnection=TCC+required), [locked](http://127.0.0.1:5800/?panel=devices&devices-state=vm-stream&state.devices.vmNotice=screen+locked), [a secure text field](http://127.0.0.1:5800/?panel=devices&devices-state=vm-stream&state.devices.vmNotice=secure+text+field), [no keyboard access](http://127.0.0.1:5800/?panel=devices&devices-state=vm-stream&state.devices.vmKeyboard=missing) |
+
+**Narrow:** at 480px and less Manage is its icon alone. Below 540px the tools lie over the screen, under the controls.
+
+**Unlike the app:** the title makes room for the search; the content is no longer a centred column of at most 576px; rows are 44px instead of 56px, and Open, Start and the type of a device are no longer words in them; Macs that are off have no row; a device's controls are a bar above the screen instead of an upright strip beside it. The app's Dynamic switch on a Mac's screen goes, with the status dot beside it: a Mac's screen is always Dynamic.
+
+### MCP
+
+[The panel](http://127.0.0.1:5800/?panel=mcp), on an invented server that answers.
+
+- **Bar,** without a line: the servers' menu; transport and address in one container; reload (while connected) and connect, whose icon is green while it is connected.
+- **Sections:** underlined tabs 12px under the bar's containers, with their line: Tools, Resources, Prompts, Log, Server, with counts. The server's name is at the end, with a green dot. In [Log](http://127.0.0.1:5800/?panel=mcp&state.mcp.section=Log) the button that clears it.
+- **List,** at the left of [Tools](http://127.0.0.1:5800/?panel=mcp), [Resources](http://127.0.0.1:5800/?panel=mcp&state.mcp.section=Resources) and [Prompts](http://127.0.0.1:5800/?panel=mcp&state.mcp.section=Prompts): 35% of the panel, 116 to 208px, a line at its right. A search, then a [side list](#panel-bars). Resources with an argument stand under "Templates".
+- **Item:** underlined tabs right under the line, level with the search: Overview and Playground. In Playground, form or JSON (tools) and play (Call tool, Read resource, Get prompt, ⌘↵) at the end.
+- **[Overview](http://127.0.0.1:5800/?panel=mcp):** what the item is (its name 14/20 semibold, its hints as [pills](#parts), its text 13/20 muted), then Arguments, then Example inputs, open until they are closed. Each of these two under a 38px row with its name and count. A line from edge to edge between the parts, one as wide as the text between arguments, none at the end. An argument has 14px above and below it: its name, a red asterisk when it is required, its type as a pill; then its text, its choices and its examples.
+- **[Playground](http://127.0.0.1:5800/?panel=mcp&state.mcp.detail=Playground):** an argument is a label over its field, 6px between them, 14px from one to the next. The label has the name in the text colour, the asterisk and the type, 12px and muted, at the x of the tabs' words. The field is a text line, a text box for an object or a list, or a choice that looks like a text line and opens a menu. Yes or no is a checkbox before its label. The arguments take at most half the height, then scroll and fade out at the bottom while there are more. What is wrong with one stands in red under it.
+- **As JSON:** all arguments in one text box, and the schema below. A value that is not finished is kept aside, and has to be fixed or discarded.
+- **Result:** underlined tabs 12px under the last field: Result, with a red "Error" pill after an error, and JSON; at the end the time, formatted or raw, and copy.
+- **[Server](http://127.0.0.1:5800/?panel=mcp&state.mcp.section=Server):** what it says of itself, then its name, and for STDIO the folder and environment variables, else headers, as [names with values](#parts), with "Add variable" or "Add header" under the rows, and below that "Show typed values" once there is a row. A saved secret is never shown, only that there is one.
+
+| State | |
+| --- | --- |
+| Connection | [not connected](http://127.0.0.1:5800/?panel=mcp&state.mcp.connection=not+connected), [connecting](http://127.0.0.1:5800/?panel=mcp&state.mcp.connection=connecting), [failed](http://127.0.0.1:5800/?panel=mcp&state.mcp.connection=error), [replaced by another](http://127.0.0.1:5800/?panel=mcp&state.mcp.connection=session+replaced), [not in Conn](http://127.0.0.1:5800/?panel=mcp&state.mcp.connection=no+host). What is wrong stands between the bar and the sections |
+| Lists | [loading](http://127.0.0.1:5800/?panel=mcp&state.mcp.lists=loading), [empty](http://127.0.0.1:5800/?panel=mcp&state.mcp.lists=empty), [failed](http://127.0.0.1:5800/?panel=mcp&state.mcp.lists=error), [a server with tools only](http://127.0.0.1:5800/?panel=mcp&state.mcp.lists=tools+only), which has no Resources and Prompts |
+| Call | [running](http://127.0.0.1:5800/?panel=mcp&state.mcp.detail=Playground&state.mcp.call=running), [refused](http://127.0.0.1:5800/?panel=mcp&state.mcp.detail=Playground&state.mcp.call=refused), [the tool's own error](http://127.0.0.1:5800/?panel=mcp&state.mcp.detail=Playground&state.mcp.call=tool+error) |
+
+**Narrow:** at 440px and less the server's name at the end goes. Sections and tabs scroll sideways. A type without room goes before its argument's name is shortened.
+
+**Unlike the app:** the row with the tool's name and "Call" is gone, its two buttons stand at the end of the item's tabs; a choice is Conn's menu, not the system's; a boolean's checkbox stands before its label; types and hints are pills; example inputs are open; formatted or raw and copy are in the row of Result, not over the text, and Error follows the tab's word. What the app shows and the lab's server never returns stays: several blocks, images, structured content, exact numbers.
+
+### API
+
+[The panel](http://127.0.0.1:5800/?panel=api), with invented requests that are answered.
+
+- **Bar,** without a line: the menu of saved requests; method and address in one container; play (Send request, ⌘↵), off without an address. The menu also has New request, Duplicate, Delete, and opens Query parameters and Authentication.
+- **Request:** underlined tabs 12px under the bar's containers, with their line: Headers, with the count of those that are on, and Body. Params and Auth are there while they are open. At the end what the tab needs: a button that adds a header, a parameter or a field; for the body its size and its format (JSON, Raw, Form, None, and Format JSON); for Auth its type.
+- **Headers, parameters, form fields:** [names with values](#parts). The parameters and the address follow each other: the rows show a value as it is, the address has it encoded (`R&D`, `R%26D`), and one that is off is kept.
+- **Body:** a [text box](#parts), 4px from the line and the edges, coloured by its format or its content type. No body for GET and HEAD, which says so.
+- **Response:** underlined tabs 12px under the last field: Response, with the status as a pill (green, blue from 300, amber from 400, red from 500), and Headers with their count. On Response at the end: time, size, formatted or raw, and copy. The text is 12/18, coloured, 12px from the edges. Every request keeps its own response, also while another is sent.
+- **Height:** the request takes what it needs, at most 45% of the panel, then scrolls; the response has the rest. No line between them, the space sets them apart.
+- **Orbit toolbar:** [Browser's](#browser), at the bottom, once a response has brought its data.
+
+| State | |
+| --- | --- |
+| Not sent yet | ["Send the request to see the response."](http://127.0.0.1:5800/?panel=api&state.api.state=empty) |
+| Under way | [Sending…](http://127.0.0.1:5800/?panel=api&state.api.state=sending); play is a spinner |
+| No answer | [the error](http://127.0.0.1:5800/?panel=api&state.api.state=error) in amber under the tabs, no status |
+
+**Narrow:** the address gives way, tabs scroll sideways, and of time and size the size goes first.
+
+**Unlike the app:** the round paper plane is the play button; what adds a row is in the tabs' row instead of under the list; a row is a container instead of a line; the body has a box; a form has fields instead of one text; the status follows the word Response; formatted or raw and copy are always there, not only on hover.
+
+## Mission Control pages
+
+Still being designed: do not build from it yet. Tasks and Pull requests are described here. Every other page is a folder in
+[`src/mock/mission-control/`](src/mock/mission-control/README.md), which says how to build one in the lab.
 
 ### Navigation
 
@@ -327,7 +487,7 @@ It follows its own page width.
 
 ### The check
 
-`npm run check:mission-control` proves this section. It builds the lab and serves that build, so nothing reloads under it, opens every page, tab, menu, prompt and state, wide and narrow, dark and light, edits with real clicks and keys, reads what the browser drew, and fails on anything else. Its few exceptions stand on top of `scripts/check-mission-control.mjs` with their reasons. It takes about a minute. Add a word such as `board` or `318` to check only what has it in its name (one that matches nothing fails and lists the names), or the address of a lab that already runs. It needs Chrome (`CHROME_PATH`).
+`npm run check:mission-control` proves this section and the [parts](#parts) it is built from. It builds the lab and serves that build, so nothing reloads under it, opens every page, tab, menu, prompt and state, wide and narrow, dark and light, edits with real clicks and keys, reads what the browser drew, and fails on anything else. Its few exceptions stand on top of `scripts/check-mission-control.mjs` with their reasons. It takes about a minute. Add a word such as `board` or `318` to check only what has it in its name (one that matches nothing fails and lists the names), or the address of a lab that already runs. It needs Chrome (`CHROME_PATH`).
 
 The other pages' views are in `scripts/check-mission-control-pages.mjs` (`page nodes` and so on). They are held to what those pages share: no errors, nothing sideways, the bar's measures, one left line, one colour for a state's word, a sidebar dot that matches its page, and one spelling for a column or property.
 

@@ -47,18 +47,19 @@ pub async fn node_add(
         })
         .await
         .map_err(db_err)?;
-        if revoked {
+        let wire = db::node_wire::of(&name).await.map_err(db_err)?;
+        if let Some(wire) = wire.filter(|_| revoked) {
             state.presence.forget(&name);
             state.node_states.forget(&name);
             if is_serving {
-                if let Err(error) = crate::nats_auth::disconnect_node(&state, &name).await {
+                if let Err(error) = crate::nats_auth::disconnect_node(&state, &wire).await {
                     tracing::warn!(%name, %error, "disconnecting the serving host's NATS connections after unjoined failure failed");
                 }
             } else {
                 crate::vpn::refresh(&state).await;
             }
             crate::bus_link::changed(&state, "a node that never joined").await;
-            if let Err(error) = crate::presence::purge_node_state(&state, &name).await {
+            if let Err(error) = crate::presence::purge_node_state(&state, &wire.ever()).await {
                 tracing::warn!(%name, %error, "purging the node's state key after unjoined failure failed");
             }
         }
@@ -502,12 +503,13 @@ pub async fn install_role_step(state: &AppState, node: &str, role: &str, step: &
                 .map_err(|e| format!("role {role}: {e}"))?
         );
     }
-    // A development node takes the fleet's Mailpit with `app-dev`.
+    // A development node takes the fleet's Mailpit with `app-dev`. Its containers send there at once.
     if role == "app-dev"
         && let Some(target) = development_mail::target()
             .await
             .map_err(|e| format!("role {role}: {e}"))?
     {
+        orbit_hub_core::firewall::paths::open_mail(state, node, target).await?;
         params["mail_target"] = json!(target);
     }
     // The role being added counts: its Caddy needs the PKI from its first install.
@@ -578,6 +580,7 @@ pub fn role_remove_unchanged_refusal(error: &str) -> bool {
         "params.role is required",
         "unknown role:",
         "params.purge must be a boolean",
+        "runs the message bus and is not on NATS",
     ];
     CODES.iter().any(|code| {
         error.starts_with(code)
@@ -719,18 +722,25 @@ pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobRes
             }
         }
     };
+    // Who it was on NATS. The records do not say it afterwards.
+    let wire = db::node_wire::of(&node)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("node {node} not found"))?;
     db::node_removal::delete(&node, offline)
         .await
         .map_err(db_err)?;
     crate::extensions::node_removed(&node).await;
     state.presence.forget(&node);
     state.node_states.forget(&node);
-    state.artifacts.forget_node(&node);
-    if let Err(error) = crate::nats_auth::disconnect_node(&state, &node).await {
+    for token in wire.ever() {
+        state.artifacts.forget_node(&token);
+    }
+    if let Err(error) = crate::nats_auth::disconnect_node(&state, &wire).await {
         tracing::warn!(%node, %error, "disconnecting the node's NATS connections after removal failed");
     }
     crate::bus_link::reidentified(&state, &node).await;
-    if let Err(error) = crate::presence::purge_node_state(&state, &node).await {
+    if let Err(error) = crate::presence::purge_node_state(&state, &wire.ever()).await {
         tracing::warn!(%node, %error, "purging the node's state key after removal failed");
     }
     crate::vpn::refresh(&state).await;
@@ -886,14 +896,19 @@ pub async fn node_agent_remove(state: AppState, node: String) -> JobResult {
         json!({"remove_firewall": true}),
     )
     .await?;
+    // Who its agent was on NATS. The records do not say it afterwards.
+    let wire = db::node_wire::of(&node)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("node {node} not found"))?;
     db::return_node_to_agentless(&node).await.map_err(db_err)?;
     state.presence.forget(&node);
     state.node_states.forget(&node);
-    if let Err(error) = crate::nats_auth::disconnect_node(&state, &node).await {
+    if let Err(error) = crate::nats_auth::disconnect_node(&state, &wire).await {
         tracing::warn!(%node, %error, "disconnecting the serving host's NATS connections after agent removal failed");
     }
     crate::bus_link::changed(&state, "a removed agent").await;
-    if let Err(error) = crate::presence::purge_node_state(&state, &node).await {
+    if let Err(error) = crate::presence::purge_node_state(&state, &wire.ever()).await {
         tracing::warn!(%node, %error, "purging the serving host's state key after agent removal failed");
     }
     Ok(json!({ "agent": agent }))
@@ -929,3 +944,7 @@ pub async fn node_pool_expand(state: AppState, node: String, pool: String, size:
     }
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "role_tests.rs"]
+mod role_tests;

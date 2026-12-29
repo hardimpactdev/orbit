@@ -94,7 +94,7 @@ pub fn requested(headers: &HeaderMap) -> Result<Option<i64>, ()> {
     text.parse::<i64>().map(Some).map_err(|_| ())
 }
 
-/// Whether node `name`'s registered key signed the forwarding `proof`, and the node may forward: a Linux node with the
+/// Whether node `name`'s registered key signed the forwarding `proof` as the token the node has now ([`db::node_wire`]), and the node may forward: a Linux node with the
 /// active `app-dev` role, or a macOS task runner, which cannot hold the Linux-only role, so its platform admits it.
 /// Every Instance caller passes this check.
 pub async fn forwarder(prefix: &str, name: &str, proof: &str) -> db::Result<bool> {
@@ -104,7 +104,10 @@ pub async fn forwarder(prefix: &str, name: &str, proof: &str) -> db::Result<bool
     let Some(key) = node.nats_key.as_deref() else {
         return Ok(false);
     };
-    if !orbit_ai_forwarder::verify_node_proof(key, prefix, name, proof) {
+    let Some(token) = db::node_wire::token(name).await? else {
+        return Ok(false);
+    };
+    if !orbit_ai_forwarder::verify_node_proof(key, prefix, &token, proof) {
         return Ok(false);
     }
     Ok(node.platform == "macos" || db::access::has_active_role(name, "app-dev").await?)

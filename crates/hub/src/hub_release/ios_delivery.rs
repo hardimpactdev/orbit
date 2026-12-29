@@ -357,9 +357,8 @@ pub(crate) fn delivery_lock_key(node: &str) -> Key {
 /// Exclusive `Node` lock key for `node` claimed atomically alongside [`delivery_lock_key`] only
 /// during active `prepare` / `deliver` dispatch so fleet `tool.update` never restarts the delivery
 /// host's agent mid-phase while leaving unrelated fleet work unblocked.
-#[must_use]
-pub(crate) fn delivery_node_lock_key(node: &str) -> Key {
-    Key::new(ResourceKind::Node, node)
+pub(crate) async fn delivery_node_lock_key(node: &str) -> db::Result<Key> {
+    Ok(Key::node(db::node_ids::require(node).await?))
 }
 
 /// Canonical durable idempotency key for one legacy single-alias iOS delivery
@@ -704,7 +703,9 @@ pub(crate) async fn check_delivery_host_ready(
             "iOS delivery host {delivery_node} is offline or unkeyed"
         )));
     }
-    if app_state.locks.held(&delivery_node_lock_key(delivery_node))
+    if app_state
+        .locks
+        .held(&delivery_node_lock_key(delivery_node).await?)
         || db::has_running_node_operation(delivery_node).await?
     {
         return Ok(DeliveryHostReadiness::BusyNode);
@@ -3520,7 +3521,9 @@ async fn acquire_host_for_dispatch(
         DeliveryHostReadiness::Ready => {
             match app_state.locks.try_claim([
                 delivery_lock_key(target_node),
-                delivery_node_lock_key(target_node),
+                delivery_node_lock_key(target_node)
+                    .await
+                    .map_err(operations::db_err)?,
             ]) {
                 Ok(claim) => {
                     // Close the TOCTOU window between readiness and lock acquisition against any
@@ -3715,7 +3718,11 @@ where
                     if !released {
                         return Ok(());
                     }
-                    if !app_state.locks.held(&delivery_node_lock_key(target_node))
+                    if !app_state.locks.held(
+                        &delivery_node_lock_key(target_node)
+                            .await
+                            .map_err(operations::db_err)?,
+                    )
                         && !app_state.locks.held(&delivery_lock_key(target_node))
                     {
                         return Ok(());

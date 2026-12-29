@@ -8,7 +8,7 @@ import { NODE_RECORDS } from "./fixture";
 const ROLES = [
   { role: "app-dev", description: "runs instances" },
   { role: "app-prod", description: "runs production instances" },
-  { role: "gateway", description: "runs the Hub and the VPN hub" },
+  { role: "hub", description: "runs the Hub and the VPN hub" },
 ] as const;
 const ADDRESS = /^(\d{1,3}\.){3}\d{1,3}$|^[0-9a-f:]+:[0-9a-f:]*$/i;
 const HOST = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;

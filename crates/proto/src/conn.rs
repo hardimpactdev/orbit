@@ -233,7 +233,9 @@ impl ThreadActivity {
     }
 }
 
-/// A thread's cumulative line diff through its latest completed checkpoint.
+/// A thread's cumulative line diff: through its latest completed checkpoint, or, when the call named
+/// a base commit, its checkout as it is now against that commit. `turns` counts the completed
+/// checkpoints either way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LineDiff {

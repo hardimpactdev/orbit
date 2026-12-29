@@ -177,7 +177,7 @@ async fn machines(
             continue;
         }
         if waiting(retries, &key, &digest, now)
-            || state.locks.has_node_claim(&node.name)
+            || state.locks.has_node_claim(node.id)
             || db::has_running_node_operation(&node.name).await?
         {
             continue;
@@ -283,7 +283,7 @@ async fn cloned_templates(state: &AppState, approval: &Approval) -> api::ApiResu
 async fn open_refreshes(node: &str) -> db::Result<Vec<String>> {
     db::sql(
         "SELECT json_extract(params, '$.provider_template.name') FROM operations
-         WHERE node = ?1 AND kind = 'node.converge' AND status IN ('queued', 'running')
+         WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND kind = 'node.converge' AND status IN ('queued', 'running')
            AND json_type(params, '$.provider_template') = 'object'",
     )?
     .bind(node)
@@ -1401,7 +1401,7 @@ impl Rollout {
         };
         if compared == Compared::Failed {
             let orders = counted(
-                "SELECT COUNT(*) FROM operations WHERE kind = 'node.converge' AND node = ?1
+                "SELECT COUNT(*) FROM operations WHERE kind = 'node.converge' AND node = (SELECT id FROM nodes WHERE name = ?1)
                    AND json_type(params, '$.provider_template') IS NULL
                    AND created_at >= ?2 AND status NOT IN ('queued', 'running')",
             )
@@ -1421,7 +1421,7 @@ impl Rollout {
             }
         } else if !held {
             let refused = counted(
-                "SELECT COUNT(*) FROM operations WHERE kind = 'node.converge' AND node = ?1
+                "SELECT COUNT(*) FROM operations WHERE kind = 'node.converge' AND node = (SELECT id FROM nodes WHERE name = ?1)
                    AND json_type(params, '$.provider_template') IS NULL
                    AND created_at >= ?2 AND status = 'failed'",
             )
@@ -1578,7 +1578,7 @@ impl Rollout {
                 continue;
             }
             let touched = db::sql(
-                "SELECT 1 FROM operations WHERE node = ?1 AND id != ?3
+                "SELECT 1 FROM operations WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND id != ?3
                    AND (finished_at IS NULL OR finished_at >= ?2) LIMIT 1",
             )
             .map_err(db_err)?
@@ -1594,11 +1594,10 @@ impl Rollout {
             }
             settled = false;
             match operations::call(&self.state, &node.name, &rpc::NodeDoctor {}).await {
-                Ok(report) if report.node == node.name => {
+                Ok(report) => {
                     self.state.node_states.record_receipt(report, Utc::now());
                     confirmed.insert(node.name);
                 }
-                Ok(_) => {}
                 Err(error) => {
                     tracing::warn!(node = node.name, %error, "a machine did not confirm its restored CLIs yet");
                 }

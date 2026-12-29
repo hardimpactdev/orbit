@@ -96,12 +96,13 @@ fn hub_backup_sanitize(message: &str) -> String {
 
 fn run(args: Vec<OsString>) -> anyhow::Result<String> {
     let mut args = Args::parse(args)?;
+    args.network = wireguard_network()?;
     // Refuse before reading any secret or object.
     let target = Target::new(&args.database)?;
     if let Some(serving) = &mut args.serving
-        && let Some(network) = wireguard_network()?
+        && args.network.is_some()
     {
-        serving.address = valid_address(&serving.address, Some(network))
+        serving.address = valid_address(&serving.address, args.network)
             .context("--serving-address must lie inside ORBIT_WIREGUARD_CIDR")?;
     }
     let key = BackupKey::from_env()?;
@@ -123,6 +124,8 @@ pub(crate) struct Args {
     pub(crate) generation: Selection,
     pub(crate) database: PathBuf,
     pub(crate) serving: Option<ServingIdentity>,
+    /// The fleet's subnet, which only the environment names.
+    pub(crate) network: Option<WireGuardNetwork>,
 }
 
 impl Args {
@@ -177,6 +180,7 @@ impl Args {
             generation,
             database,
             serving,
+            network: None,
         })
     }
 }
@@ -407,7 +411,7 @@ pub(crate) async fn restore_with(
     integrity_check(&staged).await?;
 
     if let Serving::Rewrite { from, to } = &change {
-        rewrite_serving(&staged, from, to).await?;
+        rewrite_serving(&staged, from, to, args.network).await?;
         integrity_check(&staged).await?;
     }
     settle(&staged)?;
@@ -521,16 +525,44 @@ async fn integrity_check(path: &Path) -> anyhow::Result<()> {
         .map_err(|err| anyhow::anyhow!("{}", err.message))
 }
 
+fn holds_node_ids(database: &Path) -> anyhow::Result<bool> {
+    Connection::open(database)
+        .context("open the staged database")?
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('nodes') WHERE name = 'id')",
+            [],
+            |row| row.get(0),
+        )
+        .context("read the staged database")
+}
+
 /// Moves the serving record from `from` to `to` in the staged copy, as one transaction: the node
 /// keeps its grants, roles and records under the new name and takes the new address.
 async fn rewrite_serving(
     staged: &Path,
     from: &ServingIdentity,
     to: &ServingIdentity,
+    network: Option<WireGuardNetwork>,
 ) -> anyhow::Result<()> {
-    let app = app::offline_tool(staged, false);
+    // A backup from before the nodes had identities names each of them in many records. The Hub upgrades it anyway.
+    let upgrades = !holds_node_ids(staged)?;
+    let app = if upgrades {
+        let path = staged.to_str().context("the staged path is not UTF-8")?;
+        let network = network.context(
+            "the backup is from before nodes had identities: set ORBIT_WIREGUARD_CIDR so that it can be upgraded",
+        )?;
+        app::tool(path, network)
+    } else {
+        app::offline_tool(staged, false)
+    };
     let (from, to) = (from.clone(), to.clone());
     app.scope(async move || {
+        // The records below are read and written as this release keeps them.
+        if upgrades {
+            app::migrate().await?;
+        } else {
+            app::migrate_pending().await?;
+        }
         let result = db::transaction(async |_| {
             let old = db::get_node(&from.node).await?;
             let Some(old) = old else {
@@ -561,8 +593,9 @@ async fn rewrite_serving(
                     to.address, holder.name
                 )));
             }
+            db::address_waits::refuse_held(&to.address, &from.node).await?;
             if to.node != from.node {
-                db::node_settings::rename(&from.node, &to.node).await?;
+                db::node_settings::rename(old.id, &to.node).await?;
             }
             db::access::set_address(&to.node, Some(&to.address)).await
         })

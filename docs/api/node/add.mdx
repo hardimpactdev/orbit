@@ -86,6 +86,7 @@ Managed Linux node example:
 | `409` | `node.exists` | A node with this name already exists and has checked in, holds an `active` role, has a WireGuard key, or is not a Linux node. |
 | `409` | `node.name_reserved` | The Hub's own node is [changing its name](/guides/rename-the-hub-node) and may need this one back. |
 | `409` | `node.wireguard_ip_taken` | Another node uses the WireGuard address. |
+| `409` | `node.wireguard_ip_held` | A removed or readdressed node had the address, and the firewall of a node with strict access may still admit it. `error.details` has the `address` and the `waiting_nodes`. Wait until each of them is online and confirms its new firewall, choose another address, or remove those nodes. See [Freed addresses](/architecture#freed-addresses). |
 | `409` | `operation.target_busy` | Another node lifecycle, role, or converge Operation already holds this node. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `node.add` request. |
 | `422` | `node.role_conflict` | Two requested roles cannot share a node (`Role [<role>] conflicts with requested role [<other>].`), or a requested singleton role (`hub`, `vpn`, `websocket`, `nats`, `bus`) is already assigned to another node (`Role [<role>] is already assigned to node [<holder>].`). |
@@ -103,6 +104,7 @@ These codes appear at the start of a failed `node.add` Operation's `error`, read
 | `node.bootstrap_clock_skew` | The host clock differs from the Hub clock by more than 15 seconds. Establish trustworthy NTP synchronization on the host before enrolling. Nothing was changed. |
 | `node.bootstrap_failed` | A bootstrap stage failed, or the login user is unsafe (uid `0` or an unsafe home folder). The message names the stage. |
 | `node.bootstrap_unsafe` | A folder or file Orbit must write is a symlink or not a real folder or regular file. |
+| `node.bootstrap_identity_conflict` | The machine still has the agent of another node, as after an [offline removal](/api/node/remove#offline-removal). Its credentials, settings and stored identity stay as they are. Clean the machine up first. |
 | `node.bootstrap_invalid` | The setup order carried an invalid value. |
 | `node.bootstrap_dns_refused` | The machine could not resolve package names, and its DNS is not set up in a way Orbit can safely change. |
 | `node.bootstrap_dns_recovery_failed` | Orbit could not restore its own DNS link after installing packages. |

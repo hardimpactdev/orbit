@@ -11,8 +11,11 @@
 //! `FirewallPort`, `FirewallSource`, `FirewallProtectedPorts` and `FirewallRuleOrder`, all on
 //! the Rust migration branch (`e3644ad`) of hardimpactdev/orbit.
 
+pub mod admission;
+pub mod exposures;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fake;
+pub mod paths;
 pub mod snapshot;
 
 use std::net::IpAddr;
@@ -514,16 +517,16 @@ pub fn contains(wide: &str, narrow: &str) -> bool {
 /// `FirewallRuleOrder::sort`: the node's rules in the order its table checks them. By id, each placed above the first
 /// earlier rule that overlaps it with a broader source, so one address sits above a CIDR above `any`, allow or deny
 /// alike. The agent renders the table in the same order.
-pub fn ordered(rules: Vec<Rule>) -> Vec<Rule> {
+pub fn ordered<R: admission::Filter>(rules: Vec<R>) -> Vec<R> {
     let mut created = rules;
-    created.sort_by_key(|r| r.id);
-    let mut placed: Vec<Rule> = Vec::with_capacity(created.len());
+    created.sort_by_key(admission::Filter::id);
+    let mut placed: Vec<R> = Vec::with_capacity(created.len());
     for rule in created {
         let at = placed
             .iter()
             .position(|other| {
-                overlap(&rule.protocol, &rule.port, &other.protocol, &other.port)
-                    && contains(&other.source, &rule.source)
+                overlap(rule.protocol(), rule.port(), other.protocol(), other.port())
+                    && contains(other.source(), rule.source())
             })
             .unwrap_or(placed.len());
         placed.insert(at, rule);

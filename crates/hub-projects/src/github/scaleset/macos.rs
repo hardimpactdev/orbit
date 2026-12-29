@@ -1977,36 +1977,26 @@ async fn reconcile_agent_cleanup(
             record.node
         ));
     }
-    let recipient = match db::node_seal_key(&record.node).await {
-        Ok(Some(Some(key))) => key,
-        Ok(_) => {
-            return Err(format!(
-                "Orbit Agent node {} has no active seal key; cannot verify cleanup for order {order_id}",
-                record.node
-            ));
-        }
-        Err(err) => {
-            return Err(format!(
-                "failed to read seal key for node {} during reconciliation: {err}",
-                record.node
-            ));
-        }
-    };
-
     let cancel_call = CancelOrder {
         id: order_id.clone(),
         kind: action::CI_SCALESET_RUN.to_owned(),
     };
-    let reply = state
-        .bus
-        .call(&record.node, &recipient, &cancel_call, RECOVERY_CANCEL_RPC_TIMEOUT)
-        .await
-        .map_err(|_| {
-            format!(
-                "CancelOrder probe to {} for order {order_id} failed; Orbit Agent cleanup unverified",
-                record.node
-            )
-        })?;
+    let cancel_node = record.node.clone();
+    let cancel = || {
+        operations::cancel_order(
+            state,
+            &cancel_node,
+            &cancel_call,
+            RECOVERY_CANCEL_RPC_TIMEOUT,
+            Duration::ZERO,
+        )
+    };
+    let reply = cancel().await.map_err(|_| {
+        format!(
+            "CancelOrder probe to {} for order {order_id} failed; Orbit Agent cleanup unverified",
+            record.node
+        )
+    })?;
 
     match reply {
         CancelOrderReply::Fenced => {
@@ -2032,16 +2022,7 @@ async fn reconcile_agent_cleanup(
                 Err(_) => {
                     // Handle the narrow race where the Orbit Agent finished and journaled the
                     // receipt right after `Signaled` before `wait_order_receipt` subscribed.
-                    match state
-                        .bus
-                        .call(
-                            &record.node,
-                            &recipient,
-                            &cancel_call,
-                            RECOVERY_CANCEL_RPC_TIMEOUT,
-                        )
-                        .await
-                    {
+                    match cancel().await {
                         Ok(CancelOrderReply::Finished) => {
                             recall_and_verify_journal_receipt(state, record, &order_id).await
                         }

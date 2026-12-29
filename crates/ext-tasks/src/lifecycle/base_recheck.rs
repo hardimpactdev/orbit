@@ -395,7 +395,7 @@ async fn base_recheck_missing_starting_commit_refuses_and_removes_the_copy(_app:
 async fn base_recheck_mac_template_mismatch_refuses_and_releases_the_vm_slot(_app: Application) {
     let fake = fake("awake").await;
     let id = task(None).await;
-    store::sql("UPDATE task_instances SET host = 'nick', slot_taken_at = ?1 WHERE task_id = ?2")
+    store::sql("UPDATE task_instances SET host = (SELECT id FROM nodes WHERE name = 'nick'), slot_taken_at = ?1 WHERE task_id = ?2")
         .unwrap()
         .bind(Utc::now().to_rfc3339())
         .bind(id)

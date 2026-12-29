@@ -35,7 +35,7 @@ pub async fn of(operation: &str) -> Result<Option<Held>> {
 
 /// The reservation of Operation `operation` on a specific `node`, when it made one.
 pub async fn of_node(operation: &str, node: &str) -> Result<Option<Held>> {
-    sql("SELECT ram, pool FROM capacity_reservations WHERE operation_id = ?1 AND node = ?2")?
+    sql("SELECT ram, pool FROM capacity_reservations WHERE operation_id = ?1 AND node = (SELECT id FROM nodes WHERE name = ?2)")?
         .bind(operation)
         .bind(node)
         .select()
@@ -55,7 +55,7 @@ pub async fn others(node: &str, operation: &str) -> Result<Held> {
     let rows = sql(
         "SELECT COALESCE(SUM(c.ram), 0), COALESCE(SUM(c.pool), 0) FROM capacity_reservations c
          JOIN operations o ON o.id = c.operation_id
-         WHERE c.node = ?1 AND c.operation_id <> ?2 AND o.status = 'running'",
+         WHERE c.node = (SELECT id FROM nodes WHERE name = ?1) AND c.operation_id <> ?2 AND o.status = 'running'",
     )?
     .bind(node)
     .bind(operation)
@@ -78,7 +78,7 @@ pub async fn reserve(
     now: DateTime<Utc>,
 ) -> Result<()> {
     sql("INSERT OR REPLACE INTO capacity_reservations (operation_id, node, instance_id, ram, pool, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
+         VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?3, ?4, ?5, ?6)")?
     .bind(operation)
     .bind(node)
     .bind(instance_id)

@@ -178,45 +178,35 @@ async fn revision_rises_only_when_content_changes(app: Application) {
     assert_eq!(firewall.applied(), numbered("n1").await.wanted);
 }
 
-/// The orders of a node on the message bus go over NATS still. So its next NATS connection is another try, while its session on
-/// the bus stays what it was.
+/// A new order goes over the connection that reaches the node: the one to the bus while there is one, whatever NATS does. So
+/// each new one of those is another try, and no other.
 #[laravel::test(app = app)]
-async fn a_stale_node_on_the_bus_gets_one_send_for_each_nats_connection(app: Application) {
+async fn a_node_gets_another_try_with_each_connection_that_reaches_it(app: Application) {
     let state = &*crate::testing::state(&app).await;
-    let agent = state.bus.agent().unwrap();
     node(state, "n1", Node::default()).await;
     db::set_nats_key("n1", "key").await.unwrap();
-    db::record_seal_key("n1", &agent.seal_key("n1"))
-        .await
-        .unwrap();
-    deliver(state, "n1").await.unwrap();
-    held(state, "n1", "deny", "25").await;
-    let current = agent.firewall("n1", |f| f.held.clone());
-    presence::test_bus(state, "n1", Some(1)).await;
-    let on_bus = state.presence.connection("n1");
-    assert_eq!(
-        state.presence.transport("n1"),
-        Some(presence::Transport::Bus)
-    );
-    agent.firewall("n1", |f| {
-        f.fails = Some("firewall.apply_failed");
-        f.held.as_mut().unwrap().revision = 1;
-        f.held.as_mut().unwrap().rules.clear();
-    });
-    let sent = orders(state);
-    for (cid, tries) in [(2, 1), (3, 2), (4, 3)] {
+    let connects = async |cid| {
         let conn = presence::ConnId::new("test", cid);
         presence::test_connect(state, "n1", conn, Utc::now()).await;
-        if cid == 4 {
-            agent.firewall("n1", |f| f.fails = None);
-        }
-        for _ in 0..3 {
-            reports(state, "n1").await;
-            assert_eq!(orders(state), sent + tries, "once per NATS connection");
-        }
-        assert_eq!(state.presence.connection("n1"), on_bus);
-    }
-    assert_eq!(agent.firewall("n1", |f| f.held.clone()), current);
+    };
+    let attempts = &state.firewall_attempts;
+    let tried = || {
+        let made = attempts.made(state, "n1", 7);
+        attempts.mark(state, "n1", 7);
+        assert!(attempts.made(state, "n1", 7) && !attempts.made(state, "n1", 8));
+        made
+    };
+    assert!(!tried());
+    connects(2).await;
+    assert!(!tried(), "another connection over NATS");
+    presence::test_bus(state, "n1", Some(1)).await;
+    assert!(!tried(), "it moved to the bus");
+    connects(3).await;
+    assert!(tried(), "nothing goes over NATS now");
+    presence::test_bus(state, "n1", Some(2)).await;
+    assert!(!tried(), "another connection to the bus");
+    presence::test_bus(state, "n1", None).await;
+    assert!(!tried(), "NATS has it again");
 }
 
 #[laravel::test(app = app)]
@@ -299,7 +289,7 @@ async fn revision_conflict_sends_nothing_until_an_operator_converges(app: Applic
     assert!(ahead.revision > backup.revision);
     db::sql(
         "INSERT INTO firewall_rules (id, node, action, port, protocol, source, status, drift, created_at, updated_at, held)
-         VALUES (?1, 'n1', 'allow', '8080', 'tcp', 'any', 'active', 'in_sync', ?2, ?2, 1)",
+         VALUES (?1, (SELECT id FROM nodes WHERE name = 'n1'), 'allow', '8080', 'tcp', 'any', 'active', 'in_sync', ?2, ?2, 1)",
     )
     .unwrap()
     .bind(revoked.rule)
@@ -307,7 +297,9 @@ async fn revision_conflict_sends_nothing_until_an_operator_converges(app: Applic
     .statement()
     .await
     .unwrap();
-    fdb::number("n1", backup, None).await.unwrap();
+    fdb::number("n1", backup, Default::default(), None)
+        .await
+        .unwrap();
 
     let state = &restarted(state);
     let sent = orders(state);
@@ -370,7 +362,7 @@ async fn an_old_report_never_lets_a_restored_hub_reopen_a_revoked_allow(app: App
             let shown = async || {
                 let record = db::get_node(name).await.unwrap().unwrap();
                 let (report, _) = state.node_states.newest(name).unwrap();
-                assert_eq!(report.firewall.unwrap().applied, Some(backup));
+                assert_eq!(report.firewall.as_ref().unwrap().applied, Some(backup));
                 let desired = crate::converge::desired(&record, &[], None, None);
                 let items = crate::converge::items(&desired, Some(&report), None);
                 let item = items.into_iter().find(|item| item.family == "firewall");
@@ -877,7 +869,9 @@ async fn changed_lan_records_mark_the_snapshots_built_from_them(app: Application
             .unwrap();
         let ports = state.firewall_ports.transport();
         let first = Snapshot::new(1, Vec::new(), ports, Vec::new());
-        fdb::number(name, first.applied(), None).await.unwrap();
+        fdb::number(name, first.applied(), Default::default(), None)
+            .await
+            .unwrap();
     }
     let fields = clusters::Fields {
         name: "Pair".into(),
@@ -891,7 +885,7 @@ async fn changed_lan_records_mark_the_snapshots_built_from_them(app: Application
             let numbered = numbered(name).await;
             if numbered.stale {
                 marked.push_str(name);
-                fdb::number(name, numbered.wanted.unwrap(), None)
+                fdb::number(name, numbered.wanted.unwrap(), Default::default(), None)
                     .await
                     .unwrap();
             }
@@ -1122,4 +1116,267 @@ async fn a_snapshot_leaves_out_the_bus_port(app: Application) {
         members,
         ["agent_nats", "bulk", "nats", "realtime", "wireguard"]
     );
+}
+
+/// An agent refuses a member it does not know, and one that an update brought back finds the snapshot of its successor.
+#[laravel::test(app = app)]
+async fn only_an_agent_that_renders_strict_access_gets_its_members(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    node(state, "a", Node::default()).await;
+    crate::db::node_settings::set_lan_ip("a", Some([192, 168, 6, 10].into()))
+        .await
+        .unwrap();
+    let sent = |kind: &str, member: &str| {
+        let runs = state.bus.agent().unwrap().runs();
+        let run = runs.iter().rfind(|run| run.kind == kind).unwrap();
+        run.params[member].clone()
+    };
+    let members = |snapshot: &Value| -> Vec<String> {
+        let mut members: Vec<_> = snapshot.as_object().unwrap().keys().cloned().collect();
+        members.sort_unstable();
+        members
+    };
+    let common = ["cluster_lan", "revision", "rules", "transport_ports"];
+    let announces = |strict: bool| {
+        let mut capabilities = vec![FIREWALL_SNAPSHOT_CAPABILITY.to_owned()];
+        capabilities.extend(strict.then(|| FIREWALL_STRICT_CAPABILITY.to_owned()));
+        let known = orbit_proto::state::KnownRoles {
+            capabilities,
+            ..Default::default()
+        };
+        state.node_states.record_known_roles("a", known);
+    };
+    let converge = async || {
+        operations::send_action(state, "a", action::NODE_CONVERGE, json!({}))
+            .await
+            .unwrap();
+        sent(action::NODE_CONVERGE, "firewall_snapshot")
+    };
+    held(state, "a", "allow", "8080").await;
+    assert_eq!(members(&sent(action::FIREWALL_APPLY, "snapshot")), common);
+    assert_eq!(members(&converge().await), common);
+
+    announces(true);
+    let updated = converge().await;
+    assert_eq!(updated["access"], "legacy");
+    assert_eq!(updated["lan_address"], "192.168.6.10");
+    // What the Hub's records give it, which a legacy node ignores.
+    let hub = json!({"admin": [crate::testing::SERVING_IP]});
+    assert_eq!(updated["source_sets"], hub);
+    assert!(updated.get("exposures").is_none());
+    held(state, "a", "allow", "8081").await;
+    let changed = sent(action::FIREWALL_APPLY, "snapshot");
+    assert_eq!(changed["access"], "legacy");
+
+    // The update rolls back. The earlier agent names the digest it knows, and that is no conflict.
+    let numbered_before = numbered("a").await;
+    announces(false);
+    assert_eq!(members(&converge().await), common);
+    let forgot: Snapshot = serde_json::from_value(changed).unwrap();
+    let forgot = Snapshot::new(
+        forgot.revision,
+        forgot.rules,
+        forgot.transport_ports,
+        forgot.cluster_lan,
+    );
+    assert_eq!(numbered_before.wanted, Some(forgot.applied()));
+    state
+        .bus
+        .agent()
+        .unwrap()
+        .firewall("a", |firewall| firewall.held = Some(forgot));
+    reports(state, "a").await;
+    let after = numbered("a").await;
+    assert_eq!(
+        (after.wanted, after.conflict),
+        (numbered_before.wanted, false)
+    );
+    held(state, "a", "allow", "8082").await;
+}
+
+/// The snapshot names exactly what tickets name, for each kind of node, and follows it. The digest leaves the addresses
+/// out, so an agent that an update rolled back is in no conflict.
+#[laravel::test(app = app)]
+async fn peer_addresses_follow_the_tickets_and_get_a_number_of_their_own(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    let announces = |name: &str, grants: bool| {
+        let mut capabilities = vec![FIREWALL_SNAPSHOT_CAPABILITY.to_owned()];
+        capabilities.extend(grants.then(|| FIREWALL_GRANTS_CAPABILITY.to_owned()));
+        let known = orbit_proto::state::KnownRoles {
+            capabilities,
+            ..Default::default()
+        };
+        state.node_states.record_known_roles(name, known);
+    };
+    let wireguard = async |name: &str, last: u8| {
+        db::vpn::set_wireguard_ip(name, Some([10, 44, 0, last].into()))
+            .await
+            .unwrap();
+    };
+    let lan = async |name: &str, last: u8| {
+        let ip = Some([192, 168, 6, last].into());
+        db::node_settings::set_lan_ip(name, ip).await.unwrap();
+    };
+    node(state, "a", Node::default()).await;
+    announces("a", true);
+    let named = async || {
+        deliver(state, "a").await.unwrap();
+        let addresses = numbered("a").await.peer_addresses.unwrap();
+        (
+            addresses
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            revision("a").await,
+        )
+    };
+    // A node without a tunnel is reached at its private host address.
+    assert_eq!(named().await, (vec!["10.0.0.5".into()], 1));
+    db::insert_node("b", "10.0.0.6", &[], Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(named().await, (vec!["10.0.0.5".into()], 1));
+    wireguard("a", 1).await;
+    assert_eq!(named().await, (vec!["10.44.0.1".into()], 2));
+    lan("a", 10).await;
+    assert_eq!(
+        named().await,
+        (vec!["10.44.0.1".into()], 2),
+        "nobody is on its LAN"
+    );
+    // It is the other node's address that changes, in no Cluster of `a`. The new number for `a` waits for its queue.
+    let queue = Queue::enter(state, "a").await.unwrap();
+    lan("b", 11).await;
+    assert!(numbered("a").await.stale, "no node is in sync meanwhile");
+    drop(queue);
+    let both = vec!["10.44.0.1".to_owned(), "192.168.6.10".into()];
+    assert_eq!(named().await, (both.clone(), 3));
+    assert_eq!(named().await, (both, 3), "a repeat");
+    let sent = state.bus.agent().unwrap().runs();
+    let sent = sent
+        .iter()
+        .rfind(|run| run.kind == action::FIREWALL_APPLY)
+        .unwrap();
+    assert_eq!(
+        sent.params["snapshot"]["peer_addresses"],
+        json!(["10.44.0.1", "192.168.6.10"])
+    );
+
+    // The update rolls back: the earlier agent forgets the addresses of the snapshot it finds.
+    let before = numbered("a").await;
+    let state = &restarted(state);
+    announce(state, "a");
+    let kept: Snapshot = serde_json::from_value(sent.params["snapshot"].clone()).unwrap();
+    let forgot = Snapshot::new(
+        kept.revision,
+        kept.rules,
+        kept.transport_ports,
+        kept.cluster_lan,
+    );
+    assert_eq!(before.wanted, Some(forgot.applied()));
+    state
+        .bus
+        .agent()
+        .unwrap()
+        .firewall("a", |firewall| firewall.held = Some(forgot));
+    reports(state, "a").await;
+    let after = numbered("a").await;
+    assert!(!after.conflict && after.peer_addresses.is_none());
+    // It got a number without them. So an update that comes later is told them again.
+    assert_eq!(revision("a").await, 4);
+}
+
+/// Standalone nodes with a public host reach each other only once both are on one LAN. The record of the second one gives
+/// the first its first address, over the connection it has and without a converge.
+#[laravel::test(app = app)]
+async fn a_node_nobody_could_reach_is_told_its_first_address(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    node(state, "a", Node::default()).await;
+    let public = |name| {
+        db::sql("UPDATE nodes SET host = '203.0.113.7' WHERE name = ?1")
+            .unwrap()
+            .bind(name)
+    };
+    public("a").update().await.unwrap();
+    let ip = |last| Some([192, 168, 6, last].into());
+    db::node_settings::set_lan_ip("a", ip(10)).await.unwrap();
+    let known = orbit_proto::state::KnownRoles {
+        capabilities: vec![
+            FIREWALL_SNAPSHOT_CAPABILITY.into(),
+            FIREWALL_GRANTS_CAPABILITY.into(),
+        ],
+        ..Default::default()
+    };
+    state.node_states.record_known_roles("a", known);
+    reports(state, "a").await;
+    let before = numbered("a").await;
+    assert_eq!(before.peer_addresses, Some(BTreeSet::new()));
+    let sent = orders(state);
+    reports(state, "a").await;
+    assert_eq!(orders(state), sent, "it has the current one");
+
+    db::insert_node("b", "203.0.113.8", &[], Utc::now())
+        .await
+        .unwrap();
+    // The new number for `a` waits for its queue.
+    let queue = Queue::enter(state, "a").await.unwrap();
+    db::node_settings::set_lan_ip("b", ip(11)).await.unwrap();
+    assert!(numbered("a").await.stale);
+    drop(queue);
+    reports(state, "a").await;
+    let after = numbered("a").await;
+    assert_eq!(
+        after.peer_addresses,
+        Some(BTreeSet::from([[192, 168, 6, 10].into()]))
+    );
+    assert_eq!(
+        after.wanted.unwrap().revision,
+        before.wanted.unwrap().revision + 1
+    );
+    let runs = state.bus.agent().unwrap().runs();
+    let applied = runs
+        .iter()
+        .rfind(|run| run.kind == action::FIREWALL_APPLY)
+        .unwrap();
+    assert_eq!(
+        applied.params["snapshot"]["peer_addresses"],
+        json!(["192.168.6.10"])
+    );
+    assert_eq!(
+        applied.params["snapshot"]["revision"],
+        json!(after.wanted.unwrap().revision)
+    );
+}
+
+#[test]
+fn a_node_that_takes_nothing_is_tried_after_ten_seconds_and_at_most_five_minutes_apart() {
+    let seconds = |tries| wait(Duration::from_secs(10), tries).as_secs();
+    assert_eq!(
+        [1, 2, 3, 4, 5, 6, 7, 100].map(seconds),
+        [10, 20, 40, 80, 160, 300, 300, 300]
+    );
+}
+
+/// A number from records that were read before a LAN change would hide its mark, and with it the change.
+#[laravel::test(app = app)]
+async fn a_number_from_older_records_never_takes_a_mark_away(app: Application) {
+    let state = crate::testing::state(&app).await;
+    let now = chrono::Utc::now();
+    db::insert_node("n1", "10.0.0.5", &[], now).await.unwrap();
+    let ports = state.firewall_ports.transport();
+    let revision = |revision| Snapshot::new(revision, Vec::new(), ports, Vec::new()).applied();
+    fdb::number("n1", revision(1), Default::default(), None)
+        .await
+        .unwrap();
+    let read = numbered("n1").await;
+    let mark = "UPDATE nodes SET firewall_stale = 1 WHERE name = 'n1'";
+    db::sql(mark).unwrap().statement().await.unwrap();
+    let marked = numbered("n1").await;
+    let late = fdb::number_unless_changed("n1", &read, revision(2), Default::default(), None);
+    assert!(!late.await.unwrap());
+    assert_eq!(numbered("n1").await, marked);
+    let current = fdb::number_unless_changed("n1", &marked, revision(2), Default::default(), None);
+    assert!(current.await.unwrap());
+    let after = numbered("n1").await;
+    assert_eq!((after.wanted, after.stale), (Some(revision(2)), false));
 }

@@ -41,7 +41,7 @@ fn row(row: &Row) -> Result<Target> {
 /// The attachments of an Instance in creation order.
 pub async fn list(instance: i64) -> Result<Vec<Target>> {
     sql(
-        "SELECT id, instance_id, process_id, node, address, port, host_env_key, port_env_key
+        "SELECT id, instance_id, process_id, (SELECT name FROM nodes WHERE id = node), address, port, host_env_key, port_env_key
         FROM instance_node_service_targets WHERE instance_id = ?1 ORDER BY id",
     )?
     .bind(instance)
@@ -55,8 +55,8 @@ pub async fn list(instance: i64) -> Result<Vec<Target>> {
 pub async fn insert(target: &Target) -> Result<Target> {
     let row = sql("INSERT INTO instance_node_service_targets
         (instance_id, process_id, node, address, port, host_env_key, port_env_key)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-        RETURNING id, instance_id, process_id, node, address, port, host_env_key, port_env_key")?
+        VALUES (?1, ?2, (SELECT id FROM nodes WHERE name = ?3), ?4, ?5, ?6, ?7)
+        RETURNING id, instance_id, process_id, (SELECT name FROM nodes WHERE id = node), address, port, host_env_key, port_env_key")?
     .bind(target.instance_id)
     .bind(target.process_id)
     .bind(&target.node)

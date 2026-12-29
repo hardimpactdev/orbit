@@ -452,3 +452,24 @@ async fn an_upload_is_taken_once_within_its_limit() {
         assert_eq!(refusal(store.take(NODE, name, 100).await), code::MISSING);
     }
 }
+
+/// A deletion reaches an upload under the node's name and under its identity, and the name of the upload stays used in both.
+#[tokio::test]
+async fn a_deleted_upload_is_used_up_under_the_name_and_the_identity() {
+    let (_dir, store) = store();
+    let expect = |node| store.expect(node, "bundle-0001", Kind::TaskBundle, 9, false);
+    expect("beast").unwrap();
+    expect("id").unwrap();
+    store.know_name("beast", "id", true);
+    store.remove(Place::Out("id"), "bundle-0001").unwrap();
+    for node in ["beast", "id"] {
+        let dir = store.shelf(Place::Out(node)).dir("bundle-0001").unwrap();
+        assert!(dir.join(DELETED).exists(), "{node}");
+    }
+    store.adopt_node("beast", "id").unwrap();
+    assert_eq!(
+        refusal(store.expected("id", "bundle-0001")),
+        code::WRITE_ONCE
+    );
+    assert_eq!(refusal(expect("id")), code::WRITE_ONCE);
+}

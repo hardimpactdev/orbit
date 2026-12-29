@@ -2197,6 +2197,9 @@ async fn deploy(
 pub mod tests;
 
 #[cfg(test)]
+mod strict_path_tests;
+
+#[cfg(test)]
 mod lifecycle_tests;
 
 #[cfg(test)]

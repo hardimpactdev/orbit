@@ -133,6 +133,11 @@ impl Facts {
     }
 }
 
+/// Whether no swap of the agent is under way: one that fails puts the agent of before back.
+pub fn install_settled(state: &Path) -> bool {
+    install_record(state).is_none_or(|record| record.outcome != InstallOutcome::Swapping)
+}
+
 fn install_record(state: &Path) -> Option<InstallRecord> {
     serde_json::from_slice(&std::fs::read(agent_install::record_path(state)).ok()?).ok()
 }

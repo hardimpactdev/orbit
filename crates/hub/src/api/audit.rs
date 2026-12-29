@@ -96,27 +96,27 @@ pub(crate) fn set_request_id(headers: &mut axum::http::HeaderMap, request_id: &s
 async fn target_node(kind: &str, id: &str) -> db::Result<Option<String>> {
     let query = match kind {
         "node" => return Ok(Some(id.to_owned())),
-        "instance" => "SELECT node FROM instances WHERE CAST(id AS TEXT) = ?1",
-        "process" => "SELECT node FROM processes WHERE CAST(id AS TEXT) = ?1",
-        "route" => "SELECT node FROM routes WHERE CAST(id AS TEXT) = ?1",
-        "firewall_rule" => "SELECT node FROM firewall_rules WHERE CAST(id AS TEXT) = ?1",
-        "operation" => "SELECT node FROM operations WHERE id = ?1",
+        "instance" => "SELECT (SELECT name FROM nodes WHERE id = node) FROM instances WHERE CAST(id AS TEXT) = ?1",
+        "process" => "SELECT (SELECT name FROM nodes WHERE id = node) FROM processes WHERE CAST(id AS TEXT) = ?1",
+        "route" => "SELECT (SELECT name FROM nodes WHERE id = node) FROM routes WHERE CAST(id AS TEXT) = ?1",
+        "firewall_rule" => "SELECT (SELECT name FROM nodes WHERE id = node) FROM firewall_rules WHERE CAST(id AS TEXT) = ?1",
+        "operation" => "SELECT COALESCE((SELECT name FROM node_names WHERE id = node), node) FROM operations WHERE id = ?1",
         "tool" => {
             let Ok(id) = id.parse::<i64>() else {
                 return Ok(None);
             };
-            return db::sql("SELECT node FROM tools WHERE id = ?1")?
+            return db::sql("SELECT (SELECT name FROM nodes WHERE id = node) FROM tools WHERE id = ?1")?
                 .bind(id)
                 .scalar::<String>()
                 .await;
         }
-        "database_server" => "SELECT node FROM database_servers WHERE slug = ?1",
+        "database_server" => "SELECT (SELECT name FROM nodes WHERE id = node) FROM database_servers WHERE slug = ?1",
         "database_connection" => {
-            "SELECT s.node FROM database_connections AS c
+            "SELECT (SELECT name FROM nodes WHERE id = s.node) FROM database_connections AS c
              JOIN database_servers AS s ON s.id = c.server_id WHERE c.slug = ?1"
         }
         "schedule" => {
-            "SELECT COALESCE(s.node, i.worker_node, i.node) FROM schedules AS s
+            "SELECT (SELECT name FROM nodes WHERE id = COALESCE(s.node, i.worker_node, i.node)) FROM schedules AS s
              LEFT JOIN instances AS i ON i.id = s.instance_id WHERE s.id = ?1"
         }
         _ => return Ok(None),

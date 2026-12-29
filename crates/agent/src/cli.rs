@@ -19,6 +19,8 @@ pub(crate) fn help_text() -> String {
          Commands:\n\
            firewall render [--mode <enforce|coexist>] [--json]\n\
                             Print the planned nftables table without applying it\n\
+           firewall restore\n\
+                            Load the saved confirmed table. The boot unit runs this before the network starts\n\
            firewall emergency-open [--minutes <1-240>]\n\
                             Accept SSH from anywhere and everything on WireGuard, 60 minutes by default\n\
            firewall emergency-close\n\
@@ -98,6 +100,7 @@ pub(crate) struct FirewallRenderArgs {
 pub(crate) enum LinuxAction {
     Common(CommonAction),
     FirewallRender(FirewallRenderArgs),
+    FirewallRestore,
     /// `firewall emergency-open` for these minutes, or `firewall emergency-close`.
     FirewallEmergency(Option<u8>),
     Egress(&'static str),
@@ -161,6 +164,7 @@ pub(crate) fn parse_linux(args: &[OsString]) -> Result<LinuxAction, String> {
 #[cfg(target_os = "linux")]
 fn parse_firewall(tail: &[OsString]) -> Result<LinuxAction, String> {
     const USAGE: &str = "usage: orbit-agent firewall render [--mode <enforce|coexist>] [--json]\n       \
+                         orbit-agent firewall restore\n       \
                          orbit-agent firewall emergency-open [--minutes <1-240>]\n       \
                          orbit-agent firewall emergency-close";
     let Some(sub) = tail.first() else {
@@ -171,12 +175,15 @@ fn parse_firewall(tail: &[OsString]) -> Result<LinuxAction, String> {
         return Ok(LinuxAction::Common(CommonAction::Help));
     }
     match (sub_str, &tail[1..]) {
-        ("emergency-open" | "emergency-close", [flag]) if flag == "--help" || flag == "-h" => {
+        ("restore" | "emergency-open" | "emergency-close", [flag])
+            if flag == "--help" || flag == "-h" =>
+        {
             return Ok(LinuxAction::Common(CommonAction::Help));
         }
+        ("restore", []) => return Ok(LinuxAction::FirewallRestore),
+        ("restore" | "emergency-close", [extra, ..]) => return Err(unexpected_arg(extra)),
         ("emergency-open", rest) => return parse_emergency_open(rest),
         ("emergency-close", []) => return Ok(LinuxAction::FirewallEmergency(None)),
-        ("emergency-close", [extra, ..]) => return Err(unexpected_arg(extra)),
         _ => {}
     }
     if sub_str != "render" {
@@ -635,6 +642,14 @@ mod tests {
             parse_linux(&argv(&["orbit-agent", "firewall", "render", "--help"])),
             Ok(LinuxAction::Common(CommonAction::Help))
         );
+        assert_eq!(
+            parse_linux(&argv(&["orbit-agent", "firewall", "restore"])),
+            Ok(LinuxAction::FirewallRestore)
+        );
+        assert_eq!(
+            parse_linux(&argv(&["orbit-agent", "firewall", "restore", "-h"])),
+            Ok(LinuxAction::Common(CommonAction::Help))
+        );
         for (args, minutes) in [
             (&["emergency-open"][..], Some(60)),
             (&["emergency-open", "--minutes", "1"], Some(1)),
@@ -658,6 +673,7 @@ mod tests {
             &["emergency-open", "60"],
             &["emergency-open", "--minutes", "5", "extra"],
             &["emergency-close", "--minutes", "5"],
+            &["restore", "--mode", "enforce"],
         ] {
             let args = [&["orbit-agent", "firewall"], args].concat();
             assert!(parse_linux(&argv(&args)).is_err(), "{args:?}");
@@ -704,7 +720,11 @@ mod tests {
         assert!(help.contains("--help"));
         assert!(help.contains("-h"));
         #[cfg(target_os = "linux")]
-        for command in ["emergency-open [--minutes <1-240>]", "emergency-close"] {
+        for command in [
+            "firewall restore",
+            "emergency-open [--minutes <1-240>]",
+            "emergency-close",
+        ] {
             assert!(help.contains(command), "{help}");
         }
     }

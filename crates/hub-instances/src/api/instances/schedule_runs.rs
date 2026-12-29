@@ -34,7 +34,7 @@ use orbit_proto::{
     action,
     instance_check::Commit,
     instance_publish::{CHECKOUT_DIRTY, CleanCheckout, HEAD_DRIFT, TaskCheckout, VerifyCheckout},
-    rpc::{CancelOrder, CancelOrderReply},
+    rpc::{Call, CancelOrder, CancelOrderReply},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -402,14 +402,14 @@ pub(super) async fn publish(
     let requested = requested(&body)?;
     let state = (*state).clone();
     // Runs to its end when the caller hangs up, so that a push is recorded and its token revoked.
-    let run = laravel::task::spawn(async move {
+    let run = laravel::task::spawn(orbit_hub_core::node_rename::carried(async move {
         // On its own, as for a completion.
         let now = Utc::now();
         if db::transaction(async |_| wdb::enforce_deadline(&id, now).await).await? {
             clean(&state, &id);
         }
         publish_requested(&state, &id, &requested).await
-    })
+    }))
     .await
     .map_err(|error| ApiError::from(laravel::Error::msg(error.to_string())))??;
     Ok(data(run))
@@ -744,10 +744,17 @@ async fn stop_commands(state: &AppState, i: &Instance) -> ApiResult<()> {
             kind: INSTANCE_EXEC.into(),
         };
         let deadline = tokio::time::Instant::now() + STOP_WAIT;
+        let wait = operations::call_timeout(<CancelOrder as Call>::KIND);
         // Every other answer says that the node runs the command no more, and never will.
-        while operations::call(state, &op.node, &order)
-            .await
-            .map_err(|_| ApiError::conflict("node.offline", "the node did not cancel a command"))?
+        while operations::cancel_order(
+            state,
+            &op.node,
+            &order,
+            wait,
+            operations::call_retry_window(state, &op.node).await?,
+        )
+        .await
+        .map_err(|_| ApiError::conflict("node.offline", "the node did not cancel a command"))?
             == CancelOrderReply::Signaled
         {
             if tokio::time::Instant::now() >= deadline {

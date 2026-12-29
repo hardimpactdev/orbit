@@ -1,6 +1,6 @@
 //! The observer against a recorded private repository, on tokio's clock: time only passes while the loop waits.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use orbit_hub_test_support::github::{TEST_KEY, store_app_with_secret};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use super::{PERIOD, PrObserver};
+use super::{PERIOD, PrObserver, QUEUE_PAGES};
 use crate::api::github::pr_hints;
 use crate::db::{
     projects::{self, ProjectFields},
@@ -70,6 +70,16 @@ struct GitHub {
     runs: BTreeMap<&'static str, i64>,
     /// Fields that replace those of every pull request.
     fields: Value,
+    /// Fields that replace those of one pull request. One that is not `OPEN` leaves the open list.
+    each: BTreeMap<i64, Value>,
+    /// The merge queue entry of this pull request answers with an error.
+    withheld: Option<i64>,
+    /// GitHub fails to tell whether this pull request is queued, and leaves all of it out.
+    gap: Option<i64>,
+    /// GitHub refuses every open list and every summary because of the merge queue, without any data.
+    rejected: bool,
+    /// How many open pull requests one page of the list holds.
+    page: usize,
     /// The checks of the head commit, one by one.
     contexts: Value,
     diff: &'static str,
@@ -156,16 +166,28 @@ impl GitHub {
                 json!({"errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]}),
             );
         }
+        if self.rejected && matches!(read, Read::Open | Read::Pull(_)) {
+            let message = "mergeQueueEntry refused for ghs_SyntheticQueueToken1234567890abcd";
+            return FakeResponse::default().json(json!({"data": null, "errors": [
+                {"type": "FORBIDDEN", "message": message},
+            ]}));
+        }
         // In a private repository the rollup resolves only for a token that may read the commit and its checks.
         let readable = ["contents", "checks", "statuses"]
             .iter()
             .all(|name| token.contains(name));
         let detail = matches!(read, Read::Detail(_));
+        let (mut more, mut end) = (false, 0);
         let (pull_requests, pull_request) = match &read {
-            Read::Open => (
-                json!([self.pull(1, readable), self.pull(2, readable)]),
-                json!(null),
-            ),
+            Read::Open => {
+                let open = self.open(readable);
+                let open = open.as_array().unwrap();
+                let after = body["variables"]["after"].as_str();
+                let start = after.map_or(0, |after| after.parse().unwrap());
+                end = open.len().min(start + self.page);
+                more = end < open.len();
+                (json!(open[start..end]), json!(null))
+            }
             Read::Closed => (json!([]), json!(null)),
             Read::Pull(number) | Read::Detail(number) | Read::Activity(number) => {
                 (json!([]), self.pull(*number, readable))
@@ -174,7 +196,7 @@ impl GitHub {
         };
         let mut answer = json!({"data": {"repository": {
             "databaseId": REPOSITORY, "nameWithOwner": "client/app",
-            "pullRequests": {"pageInfo": {"hasNextPage": false}, "nodes": pull_requests},
+            "pullRequests": {"pageInfo": {"hasNextPage": more, "endCursor": end.to_string()}, "nodes": pull_requests},
             "pullRequest": pull_request,
         }}});
         if !readable && read != Read::Closed {
@@ -188,7 +210,74 @@ impl GitHub {
             answer["errors"] =
                 json!([{"type": "FORBIDDEN", "message": "workflowRun needs actions"}]);
         }
+        let withheld = self.withheld.and_then(|withheld| match &read {
+            Read::Open => {
+                let nodes = answer["data"]["repository"]["pullRequests"]["nodes"].as_array()?;
+                let row = nodes.iter().position(|pull| pull["number"] == withheld)?;
+                Some(json!([
+                    "repository",
+                    "pullRequests",
+                    "nodes",
+                    row,
+                    "mergeQueueEntry"
+                ]))
+            }
+            Read::Pull(number) | Read::Detail(number) if *number == withheld => {
+                Some(json!(["repository", "pullRequest", "mergeQueueEntry"]))
+            }
+            _ => None,
+        });
+        if let Some(gap) = self.gap {
+            let repository = &mut answer["data"]["repository"];
+            let path = match &read {
+                Read::Open => {
+                    let nodes = repository["pullRequests"]["nodes"].as_array_mut().unwrap();
+                    let row = nodes.iter().position(|pull| pull["number"] == gap);
+                    row.map(|row| {
+                        nodes[row] = Value::Null;
+                        json!(["repository", "pullRequests", "nodes", row, "isInMergeQueue"])
+                    })
+                }
+                Read::Pull(number) | Read::Detail(number) if *number == gap => {
+                    repository["pullRequest"] = Value::Null;
+                    Some(json!(["repository", "pullRequest", "isInMergeQueue"]))
+                }
+                _ => None,
+            };
+            if let Some(path) = path {
+                let message = "Timed out for ghs_SyntheticQueueToken1234567890abcd";
+                answer["errors"] = json!([{"type": "INTERNAL", "path": path, "message": message}]);
+            }
+        }
+        if let Some(path) = withheld {
+            answer["errors"] = json!([{"type": "INTERNAL", "path": path, "message": "Timed out"}]);
+        }
         FakeResponse::default().json(answer)
+    }
+
+    /// The open pull requests, #1 and #2 and those with fields of their own.
+    fn open(&self, readable: bool) -> Value {
+        let numbers: BTreeSet<i64> = [1, 2]
+            .into_iter()
+            .chain(self.each.keys().copied())
+            .collect();
+        let pulls = numbers.iter().map(|number| self.pull(*number, readable));
+        // Fields for every pull request leave the list as it is.
+        let ended = |number: &Value| {
+            let own = number.as_i64().and_then(|number| self.each.get(&number));
+            own.and_then(|own| own.get("state"))
+                .is_some_and(|state| state != "OPEN")
+        };
+        pulls.filter(|pull| !ended(&pull["number"])).collect()
+    }
+
+    /// Puts pull requests at these positions in the merge queue of their base branch, and takes the others out.
+    fn line_up(&mut self, positions: &[(i64, i64)]) {
+        for (number, own) in &mut self.each {
+            let position = positions.iter().find(|(queued, _)| queued == number);
+            own["isInMergeQueue"] = json!(position.is_some());
+            own["mergeQueueEntry"] = json!(position.map(|(_, at)| json!({"position": at})));
+        }
     }
 
     fn pull(&self, number: i64, readable: bool) -> Value {
@@ -207,11 +296,16 @@ impl GitHub {
             "url": format!("https://github.com/client/app/pull/{number}"),
             "headRefName": format!("feat-{number}"), "headRefOid": head, "baseRefName": "main",
             "createdAt": "2026-12-24T10:00:00Z", "updatedAt": "2026-12-24T10:00:00Z",
+            "isInMergeQueue": false, "mergeQueueEntry": null,
             "commits": {"nodes": [{"commit": {
                 "oid": head, "statusCheckRollup": if readable { rollup } else { Value::Null },
             }}]},
         });
         for (name, value) in self.fields.as_object().unwrap() {
+            pull[name] = value.clone();
+        }
+        let own = self.each.get(&number).and_then(Value::as_object);
+        for (name, value) in own.into_iter().flatten() {
             pull[name] = value.clone();
         }
         pull
@@ -262,7 +356,14 @@ impl Loop {
         let github = Arc::new(Mutex::new(GitHub {
             reads: Vec::new(),
             mints: Vec::new(),
-            grants: vec!["pull_requests", "contents", "checks", "statuses", "actions"],
+            grants: vec![
+                "pull_requests",
+                "merge_queues",
+                "contents",
+                "checks",
+                "statuses",
+                "actions",
+            ],
             head: HEAD,
             heads: BTreeMap::new(),
             during: None,
@@ -270,6 +371,11 @@ impl Loop {
             state: "PENDING",
             runs: BTreeMap::from([("SUCCESS", 4), ("IN_PROGRESS", 3)]),
             fields: json!({}),
+            each: BTreeMap::new(),
+            withheld: None,
+            gap: None,
+            rejected: false,
+            page: 50,
             contexts: json!([check("COMPLETED", json!("SUCCESS"))]),
             diff: "diff --git a/a b/a",
             limit: None,
@@ -501,8 +607,8 @@ async fn list_summary_and_detail_reads_see_a_private_repositorys_checks(_app: Ap
     assert_eq!(detail["checks"][0]["name"], "ci");
 
     // Each token holds its one repository, only reads, and nothing the reads do not need.
-    let read =
-        json!({"pull_requests": "read", "contents": "read", "checks": "read", "statuses": "read"});
+    let read = json!({"pull_requests": "read", "merge_queues": "read", "contents": "read", "checks": "read",
+                      "statuses": "read"});
     let mut with_actions = read.clone();
     with_actions["actions"] = json!("read");
     assert_eq!(
@@ -1651,4 +1757,605 @@ async fn a_failed_summary_answers_events_of_the_heads_it_was_told(_app: Applicat
     assert_eq!(run.published, 2);
     assert_eq!(run.row().await["headSha"], THIRD_HEAD);
     assert!(run.observer.hinted().is_empty());
+}
+
+/// The merge queue facts of `number` in the list: whether it is queued, and where.
+async fn place(number: i64) -> (Option<bool>, Option<i64>) {
+    let entry = store::find_by_repository_and_number("client/app", number);
+    let entry = entry.await.unwrap().unwrap();
+    (entry.is_in_merge_queue, entry.merge_queue_position)
+}
+
+fn at(position: i64) -> (Option<bool>, Option<i64>) {
+    (Some(true), Some(position))
+}
+
+const OUT: (Option<bool>, Option<i64>) = (Some(false), None);
+
+/// GitHub's event about the place of a pull request in the merge queue of `base`.
+fn queue_event(action: &str, number: i64, base: &str) -> Value {
+    json!({"action": action, "pull_request": {"number": number, "base": {"ref": base}}})
+}
+
+fn group_event(action: &str, number: i64) -> Value {
+    json!({"action": action, "merge_group": {
+        "base_ref": "refs/heads/main",
+        "head_ref": format!("refs/heads/gh-readonly-queue/main/pr-{number}-{HEAD}"),
+    }})
+}
+
+/// #1 to #4 on `main` and #5 on `release`, each queue as `positions` says, synced and with nothing counted yet.
+async fn lined_up(positions: &[(i64, i64)]) -> Loop {
+    let mut run = Loop::start().await;
+    {
+        let mut github = lock(&run.github);
+        for number in 1..=4 {
+            github.each.insert(number, json!({"baseRefName": "main"}));
+        }
+        github.each.insert(5, json!({"baseRefName": "release"}));
+        github.line_up(positions);
+    }
+    run.run(MINUTE).await;
+    run.warm().await;
+    run
+}
+
+/// Whoever enters or leaves a merge queue moves the others in it, and no event names those. One read of the open list
+/// finds their new positions, evicts their detail and tells the clients.
+#[laravel::test(app = crate::app::testing)]
+async fn queue_peers_move_on_exit(_app: Application) {
+    let window = Duration::from_secs(6);
+    // #2 is first, #1 behind it. The views of #1 are open.
+    let mut run = lined_up(&[(2, 1), (1, 2), (5, 1)]).await;
+    assert_eq!((place(1).await, place(2).await), (at(2), at(1)));
+    let position = async |run: &Loop| run.detail().await.unwrap()["mergeQueuePosition"].clone();
+    assert_eq!(position(&run).await, 2);
+
+    // #3 enters behind them: nobody moves, and #1 keeps its cached detail.
+    lock(&run.github).line_up(&[(2, 1), (1, 2), (3, 3), (5, 1)]);
+    run.deliver("pull_request", queue_event("enqueued", 3, "main"));
+    run.run(window).await;
+    assert_eq!((run.published, run.reads()), (1, vec![Read::Open]));
+    assert_eq!((place(3).await, position(&run).await), (at(3), json!(2)));
+    assert_eq!(run.reads(), []);
+
+    // #3 jumps the queue. Only its position differs in the row of #1.
+    let before = run.row().await;
+    lock(&run.github).line_up(&[(3, 1), (2, 2), (1, 3), (5, 1)]);
+    run.deliver("pull_request", queue_event("enqueued", 3, "main"));
+    run.run(window).await;
+    assert_eq!((run.published, run.reads()), (2, vec![Read::Open]));
+    let mut row = run.row().await;
+    assert_eq!(row["mergeQueuePosition"], 3);
+    row["mergeQueuePosition"] = json!(2);
+    assert_eq!(row, before);
+    assert_eq!(position(&run).await, 3);
+    // The position shows in no other view.
+    run.open().await;
+    assert_eq!(run.reads(), [Read::Detail(1)]);
+
+    // #2 leaves by hand, and #3 because its checks failed.
+    for (number, reason, line, expected) in [
+        (2, "MANUAL", vec![(3, 1), (1, 2), (5, 1)], 2),
+        (3, "CI_FAILURE", vec![(1, 1), (5, 1)], 1),
+    ] {
+        run.published = 0;
+        lock(&run.github).line_up(&line);
+        let mut left = queue_event("dequeued", number, "main");
+        left["reason"] = json!(reason);
+        run.deliver("merge_group", group_event("destroyed", number));
+        run.deliver("pull_request", left);
+        run.run(window).await;
+        assert_eq!(
+            (run.published, run.reads()),
+            (1, vec![Read::Open]),
+            "{reason}"
+        );
+        assert_eq!(place(number).await, OUT, "{reason}");
+        assert_eq!(place(1).await, at(expected), "{reason}");
+        assert_eq!(position(&run).await, expected, "{reason}");
+        run.reads();
+    }
+    // The queue of the other branch never moved.
+    assert_eq!(place(5).await, at(1));
+}
+
+/// A merged or closed pull request is in no list of open ones, so it is read on its own, and its peers from the list.
+#[laravel::test(app = crate::app::testing)]
+async fn an_ended_pull_request_leaves_the_queue_and_moves_its_peers(_app: Application) {
+    let mut run = lined_up(&[(3, 1), (2, 2), (1, 3)]).await;
+    for (number, ended, line, expected) in [
+        (3, "MERGED", vec![(2, 1), (1, 2)], 2),
+        (2, "CLOSED", vec![(1, 1)], 1),
+    ] {
+        lock(&run.github).line_up(&line);
+        lock(&run.github).each.get_mut(&number).unwrap()["state"] = json!(ended);
+        run.deliver("pull_request", queue_event("closed", number, "main"));
+        run.run(Duration::from_secs(6)).await;
+        let reads = [Read::Open, Read::Pull(number)];
+        assert_eq!((run.published, run.reads()), (1, reads.to_vec()), "{ended}");
+        assert_eq!((place(number).await, place(1).await), (OUT, at(expected)));
+        run.published = 0;
+    }
+
+    // A peer whose own event was lost is read on its own too, not guessed away.
+    lock(&run.github).each.get_mut(&1).unwrap()["state"] = json!("MERGED");
+    lock(&run.github).line_up(&[(4, 1)]);
+    run.deliver("pull_request", queue_event("enqueued", 4, "main"));
+    run.run(Duration::from_secs(6)).await;
+    assert_eq!(run.reads(), [Read::Open, Read::Pull(1)]);
+    assert_eq!((place(1).await, place(4).await), (OUT, at(1)));
+}
+
+/// Deliveries only say that something may have moved. What GitHub answers decides, so a rebuilt group, a repeated event and
+/// one from before a re-entry change nothing.
+#[laravel::test(app = crate::app::testing)]
+async fn queue_events_never_decide_a_position(_app: Application) {
+    let window = Duration::from_secs(6);
+    let mut run = lined_up(&[(2, 1), (1, 2), (5, 1)]).await;
+
+    // GitHub destroys and rebuilds the groups while everyone stays.
+    run.deliver("merge_group", group_event("destroyed", 1));
+    run.deliver("merge_group", group_event("destroyed", 2));
+    run.deliver("merge_group", group_event("checks_requested", 1));
+    run.run(window).await;
+    assert_eq!((run.published, run.reads()), (0, vec![Read::Open]));
+    assert_eq!((place(1).await, place(2).await), (at(2), at(1)));
+
+    // #2 left and is back, now behind #1. Its exit arrives late and twice.
+    lock(&run.github).line_up(&[(1, 1), (2, 2), (5, 1)]);
+    run.deliver("pull_request", queue_event("enqueued", 2, "main"));
+    run.run(window).await;
+    for _ in 0..2 {
+        run.deliver("pull_request", queue_event("dequeued", 2, "main"));
+        run.run(window).await;
+        assert_eq!((place(1).await, place(2).await), (at(1), at(2)));
+    }
+    assert_eq!(run.reads(), vec![Read::Open; 3]);
+
+    // An event of another branch reads nothing of this one, and one of a branch where nobody waits reads only its own.
+    run.published = 0;
+    run.open().await;
+    run.reads();
+    lock(&run.github).line_up(&[(1, 1), (2, 2)]);
+    run.deliver("pull_request", queue_event("dequeued", 5, "release"));
+    run.run(window).await;
+    assert_eq!((run.published, run.reads()), (1, vec![Read::Pull(5)]));
+    assert_eq!(place(5).await, OUT);
+    run.open().await;
+    assert_eq!(run.reads(), []);
+}
+
+/// Why the list says that merge queue facts are missing or old.
+async fn notice() -> Option<String> {
+    store::sync_summary().await.unwrap().notice
+}
+
+/// A queue that GitHub could not tell keeps its last known places, says so, and is read again.
+#[laravel::test(app = crate::app::testing)]
+async fn an_unreadable_queue_keeps_its_places_until_it_is_read(_app: Application) {
+    let window = Duration::from_secs(6);
+    let dequeued = || queue_event("dequeued", 2, "main");
+
+    // A rate limit holds the queue's read back with the rest of the work.
+    let mut run = lined_up(&[(2, 1), (1, 2)]).await;
+    lock(&run.github).line_up(&[(1, 1)]);
+    lock(&run.github).limit = Some(Read::Open);
+    run.deliver("pull_request", dequeued());
+    run.run(MINUTE).await;
+    assert_eq!(run.reads(), [Read::Open]);
+    assert!(run.paused().await);
+    assert_eq!((place(1).await, place(2).await), (at(2), at(1)));
+    run.run(5 * MINUTE).await;
+    assert_eq!((run.published, run.reads()), (1, vec![Read::Open]));
+    assert_eq!((place(1).await, place(2).await), (at(1), OUT));
+    assert_eq!(run.detail().await.unwrap()["mergeQueuePosition"], 1);
+
+    // The entry of the peer fails: only the one that left is known to have left.
+    lock(&run.github).line_up(&[(2, 1), (1, 2)]);
+    run.observer.refresh_project(run.project);
+    run.run(Duration::from_secs(1)).await;
+    run.warm().await;
+    lock(&run.github).line_up(&[(1, 1)]);
+    lock(&run.github).withheld = Some(1);
+    run.deliver("pull_request", dequeued());
+    run.run(window).await;
+    assert_eq!(run.reads(), [Read::Open]);
+    assert_eq!((place(1).await, place(2).await), (at(2), OUT));
+    let reason = notice().await.unwrap();
+    assert!(
+        reason.contains("client/app") && reason.contains("Timed out"),
+        "{reason}"
+    );
+    run.observer.detail_cache().clear();
+    let detail = run.detail().await;
+    assert!(matches!(detail, Err(PrReadError::MergeQueue(_))));
+    lock(&run.github).withheld = None;
+    run.reads();
+    run.run(window).await;
+    // It is the only one left to read.
+    assert_eq!(run.reads(), [Read::Pull(1)]);
+    assert_eq!((place(1).await, notice().await), (at(1), None));
+
+    // The list fails. The one that left waits for the next try with its peer, and its readers hear of the event at once.
+    lock(&run.github).line_up(&[(2, 1), (1, 2)]);
+    run.observer.refresh_project(run.project);
+    run.run(Duration::from_secs(1)).await;
+    run.warm().await;
+    lock(&run.github).line_up(&[(1, 1)]);
+    lock(&run.github).refuse = Some((503, "Service unavailable"));
+    run.deliver("pull_request", dequeued());
+    run.run(window).await;
+    assert_eq!((run.published, run.reads()), (1, vec![Read::Open]));
+    assert_eq!((place(1).await, place(2).await), (at(2), at(1)));
+    lock(&run.github).refuse = None;
+    run.run(window).await;
+    assert_eq!(run.reads(), [Read::Open]);
+    assert_eq!((place(1).await, place(2).await), (at(1), OUT));
+    run.run(MINUTE).await;
+    assert_eq!(run.reads(), []);
+}
+
+/// The one enters while the only stored member leaves, and GitHub fails to tell its place once. Its row says "not queued"
+/// then, so only the retry itself knows that there is something to read.
+#[laravel::test(app = crate::app::testing)]
+async fn a_failed_entry_is_read_again_when_nobody_is_stored_as_queued(_app: Application) {
+    let mut run = lined_up(&[(2, 1)]).await;
+    assert_eq!((place(1).await, place(2).await), (OUT, at(1)));
+    lock(&run.github).line_up(&[(1, 1)]);
+    lock(&run.github).withheld = Some(1);
+    run.deliver("pull_request", queue_event("dequeued", 2, "main"));
+    run.deliver("pull_request", queue_event("enqueued", 1, "main"));
+    run.run(Duration::from_secs(6)).await;
+    assert_eq!((run.published, run.reads()), (1, vec![Read::Open]));
+    assert_eq!((place(1).await, place(2).await), (OUT, OUT));
+    assert!(notice().await.unwrap().contains("Timed out"));
+
+    // GitHub recovers and sends nothing. A reader who comes first sees the place of that moment.
+    lock(&run.github).withheld = None;
+    lock(&run.github).line_up(&[(3, 1), (1, 2)]);
+    assert_eq!(run.detail().await.unwrap()["mergeQueuePosition"], 2);
+    lock(&run.github).line_up(&[(1, 1)]);
+    run.reads();
+    run.run(Duration::from_secs(6)).await;
+    assert_eq!((run.published, run.reads()), (2, vec![Read::Pull(1)]));
+    assert_eq!((place(1).await, notice().await), (at(1), None));
+    assert_eq!(run.detail().await.unwrap()["mergeQueuePosition"], 1);
+    run.reads();
+    run.run(MINUTE).await;
+    assert_eq!((run.published, run.reads()), (2, vec![]));
+}
+
+/// GitHub leaves a whole pull request out of the first list of a Project that has no source yet.
+#[laravel::test(app = crate::app::testing)]
+async fn a_gap_in_the_first_list_is_told_and_is_no_exit(_app: Application) {
+    let mut run = Loop::start().await;
+    lock(&run.github).gap = Some(1);
+    assert!(store::list_sources().await.unwrap().is_empty());
+    run.run(MINUTE).await;
+    assert_eq!(run.reads(), [Read::Open, Read::Closed]);
+    assert_eq!((run.published, run.rows().await), (1, 1));
+    let sync = store::sync_summary().await.unwrap();
+    assert!(sync.degraded);
+    assert_eq!(sync.synced_projects, 0);
+    let told = sync.notice.unwrap();
+    assert!(told.contains("Timed out for [REDACTED]"), "{told}");
+    assert!(!told.contains("ghs_"), "{told}");
+
+    // The next sync that sees every pull request ends the notice.
+    lock(&run.github).gap = None;
+    run.run(PERIOD).await;
+    assert_eq!((notice().await, run.rows().await), (None, 2));
+    assert_eq!(store::sync_summary().await.unwrap().synced_projects, 1);
+
+    // Later gaps, in a full sync and in a queue's read, leave the known places alone and say that they may be old.
+    lock(&run.github).each = BTreeMap::from([(1, json!({})), (2, json!({}))]);
+    lock(&run.github).line_up(&[(1, 1), (2, 2)]);
+    run.observer.refresh_project(run.project);
+    run.run(Duration::from_secs(1)).await;
+    run.reads();
+    lock(&run.github).gap = Some(1);
+    run.observer.refresh_project(run.project);
+    run.run(Duration::from_secs(1)).await;
+    assert_eq!(run.reads(), [Read::Open, Read::Closed]);
+    assert_eq!(place(1).await, at(1));
+    assert!(store::queue_error(run.project, 1).await.unwrap().is_some());
+    lock(&run.github).gap = None;
+    run.run(Duration::from_secs(6)).await;
+    assert_eq!(run.reads(), [Read::Pull(1)]);
+    assert!(store::queue_error(run.project, 1).await.unwrap().is_none());
+}
+
+/// A webhook can be the first that the Hub reads of a Project. Its failure must not look healthy either.
+#[laravel::test(app = crate::app::testing)]
+async fn a_gap_in_the_first_summary_is_told(_app: Application) {
+    let mut run = Loop::start().await;
+    run.tick = Instant::now() + PERIOD;
+    lock(&run.github).gap = Some(1);
+    run.deliver("pull_request", queue_event("enqueued", 1, "main"));
+    run.run(Duration::from_secs(6)).await;
+    assert_eq!(run.reads(), [Read::Pull(1), Read::Open, Read::Closed]);
+    assert!(notice().await.unwrap().contains("Timed out"));
+}
+
+/// GitHub names every member of a rebuilt queue. Wherever they are in the list, they are never read one by one.
+#[laravel::test(app = crate::app::testing)]
+async fn a_rebuilt_queue_beyond_the_first_page_is_read_in_a_batch(_app: Application) {
+    let window = Duration::from_secs(6);
+    let mut run = lined_up(&[(3, 1), (4, 2)]).await;
+    // #1 and #2 fill the first page.
+    lock(&run.github).page = 2;
+    lock(&run.github).line_up(&[(4, 1), (3, 2)]);
+    run.deliver("merge_group", group_event("destroyed", 3));
+    run.deliver("merge_group", group_event("checks_requested", 4));
+    run.run(window).await;
+    assert_eq!((run.published, run.reads()), (1, vec![Read::Open; 2]));
+    assert_eq!((place(3).await, place(4).await), (at(2), at(1)));
+
+    // Both merged: only a look at every open pull request shows that they are gone, and then each has its own read.
+    lock(&run.github).line_up(&[]);
+    for number in [3, 4] {
+        lock(&run.github).each.get_mut(&number).unwrap()["state"] = json!("MERGED");
+        run.deliver("pull_request", queue_event("closed", number, "main"));
+    }
+    run.run(window).await;
+    let reads = [Read::Open, Read::Open, Read::Pull(3), Read::Pull(4)];
+    assert_eq!(run.reads(), reads);
+    assert_eq!((place(3).await, place(4).await), (OUT, OUT));
+}
+
+/// The members `deep` and `deeper` of the queue of `main` are the last of a list of one pull request a page, more than two
+/// steps behind its start. Neither the order nor the page size changes.
+async fn deep_queue() -> (Loop, i64, i64) {
+    let mut run = Loop::start().await;
+    let deep = QUEUE_PAGES as i64 * 2 + 3;
+    let deeper = deep + 1;
+    for number in 1..=deeper {
+        let own = json!({"baseRefName": "main"});
+        lock(&run.github).each.insert(number, own);
+    }
+    lock(&run.github).line_up(&[(deep, 1), (deeper, 2)]);
+    run.run(MINUTE).await;
+    lock(&run.github).page = 1;
+    run.warm().await;
+    (run, deep, deeper)
+}
+
+/// The position that the detail of `number` shows.
+async fn shown(run: &Loop, number: i64) -> Value {
+    let (cache, repository) = (run.observer.detail_cache(), repository());
+    let detail = fetch_pr_detail(&run.cache, cache, API, run.project, &repository, number);
+    detail.await.unwrap()["mergeQueuePosition"].clone()
+}
+
+/// One delivery is enough to reach members at the end of a long list. The look goes on where it stopped, one bounded step at
+/// a time, also after a failure, and reads nobody one by one but the last one left.
+#[laravel::test(app = crate::app::testing)]
+async fn a_long_list_is_read_in_steps_until_the_queue_is_found(_app: Application) {
+    let window = Duration::from_secs(6);
+    let step = || vec![Read::Open; QUEUE_PAGES];
+    let (mut run, deep, deeper) = deep_queue().await;
+    lock(&run.github).line_up(&[(deeper, 1), (deep, 2)]);
+    run.deliver("merge_group", group_event("destroyed", deep));
+    run.run(window).await;
+    assert_eq!(run.reads(), step());
+    assert_eq!((place(deep).await, place(deeper).await), (at(1), at(2)));
+
+    // GitHub is down for the second step, which loses no page of the first.
+    lock(&run.github).refuse = Some((503, "Service unavailable"));
+    run.run(Duration::from_secs(5)).await;
+    assert_eq!(run.reads(), [Read::Open]);
+    lock(&run.github).refuse = None;
+    run.run(Duration::from_secs(5)).await;
+    assert_eq!(run.reads(), step());
+
+    // Readers have both details open, as they were before the move, when the last step finds them.
+    lock(&run.github).line_up(&[(deep, 1), (deeper, 2)]);
+    let before = (shown(&run, deep).await, shown(&run, deeper).await);
+    assert_eq!(before, (json!(1), json!(2)));
+    lock(&run.github).line_up(&[(deeper, 1), (deep, 2)]);
+    run.reads();
+    run.published = 0;
+    run.run(Duration::from_secs(5)).await;
+    let last = [vec![Read::Open; 3], vec![Read::Pull(deeper)]].concat();
+    assert_eq!((run.published, run.reads()), (1, last));
+    assert_eq!((place(deep).await, place(deeper).await), (at(2), at(1)));
+    let after = (shown(&run, deep).await, shown(&run, deeper).await);
+    assert_eq!(after, (json!(2), json!(1)));
+    run.reads();
+    run.run(MINUTE).await;
+    assert_eq!((run.published, run.reads()), (1, vec![]));
+}
+
+/// Events that keep coming during such a look never send it back, and members that it had passed by then are looked for once
+/// more after it.
+#[laravel::test(app = crate::app::testing)]
+async fn steady_events_never_starve_a_long_look(_app: Application) {
+    let seconds = Duration::from_secs;
+    let (mut run, deep, deeper) = deep_queue().await;
+    // Two more members are in the reach of the second step.
+    let (near, next) = (QUEUE_PAGES as i64 + 3, QUEUE_PAGES as i64 + 4);
+    let line = [(near, 1), (next, 2), (deep, 3), (deeper, 4)];
+    lock(&run.github).line_up(&line);
+    run.deliver("merge_group", group_event("destroyed", deep));
+    run.run(seconds(7)).await;
+    // The second step finds them at ten seconds. This event is read at twelve, and the third step comes at fifteen.
+    run.deliver("merge_group", group_event("destroyed", near));
+    run.run(seconds(4)).await;
+    assert_eq!((place(near).await, place(next).await), (at(1), at(2)));
+    lock(&run.github).line_up(&[(next, 1), (near, 2), (deeper, 3), (deep, 4)]);
+    run.run(seconds(5)).await;
+    assert_eq!((place(deep).await, place(deeper).await), (at(4), at(3)));
+    assert_eq!((place(near).await, place(next).await), (at(1), at(2)));
+    run.run(seconds(11)).await;
+    assert_eq!((place(near).await, place(next).await), (at(2), at(1)));
+    let singles: Vec<Read> = run
+        .reads()
+        .into_iter()
+        .filter(|read| *read != Read::Open)
+        .collect();
+    assert_eq!(singles, [Read::Pull(deeper), Read::Pull(next)]);
+    run.run(MINUTE).await;
+    assert_eq!(run.reads(), []);
+}
+
+/// GitHub names both peers that a long look is still looking for. It finds them where it is, and nobody is read twice.
+#[laravel::test(app = crate::app::testing)]
+async fn events_about_pending_peers_are_left_to_the_look(_app: Application) {
+    let seconds = Duration::from_secs;
+    let (mut run, deep, deeper) = deep_queue().await;
+    assert_eq!(
+        (shown(&run, deep).await, shown(&run, deeper).await),
+        (json!(1), json!(2))
+    );
+    run.reads();
+    lock(&run.github).line_up(&[(deeper, 1), (deep, 2)]);
+    run.deliver("merge_group", group_event("destroyed", deep));
+    run.run(seconds(3)).await;
+    // Read at eight seconds, between the first step and the second, with two steps to go.
+    run.deliver("merge_group", group_event("destroyed", deep));
+    run.deliver("merge_group", group_event("checks_requested", deeper));
+    run.run(seconds(6)).await;
+    assert_eq!(run.reads(), vec![Read::Open; QUEUE_PAGES]);
+    run.run(seconds(2)).await;
+    assert_eq!(run.reads(), vec![Read::Open; QUEUE_PAGES]);
+    // The last step comes at fifteen. The one that is left then has its own read.
+    run.published = 0;
+    run.run(seconds(5)).await;
+    let last = [vec![Read::Open; 3], vec![Read::Pull(deeper)]].concat();
+    assert_eq!((run.published, run.reads()), (1, last));
+    assert_eq!((place(deep).await, place(deeper).await), (at(2), at(1)));
+    assert_eq!(
+        (shown(&run, deep).await, shown(&run, deeper).await),
+        (json!(2), json!(1))
+    );
+}
+
+/// The connection fails for long, so the look waits long. An event about those it looks for makes it try again.
+#[laravel::test(app = crate::app::testing)]
+async fn an_event_about_a_pending_peer_wakes_a_look_that_waits(_app: Application) {
+    let (mut run, deep, deeper) = deep_queue().await;
+    lock(&run.github).line_up(&[(deeper, 1), (deep, 2)]);
+    run.deliver("merge_group", group_event("destroyed", deep));
+    run.run(Duration::from_secs(6)).await;
+    lock(&run.github).refuse = Some((503, "Service unavailable"));
+    run.run(3 * MINUTE).await;
+    lock(&run.github).refuse = None;
+    run.reads();
+    run.deliver("merge_group", group_event("destroyed", deep));
+    run.deliver("merge_group", group_event("destroyed", deeper));
+    run.run(Duration::from_secs(16)).await;
+    let steps = [vec![Read::Open; QUEUE_PAGES + 3], vec![Read::Pull(deeper)]].concat();
+    assert_eq!(run.reads(), steps);
+    assert_eq!((place(deep).await, place(deeper).await), (at(2), at(1)));
+}
+
+/// No webhook arrives. The safety sync reads only the start of a long list and leaves its known members to such a look.
+#[laravel::test(app = crate::app::testing)]
+async fn the_safety_sync_reaches_a_queue_at_the_end_of_a_long_list(_app: Application) {
+    let (mut run, deep, deeper) = deep_queue().await;
+    lock(&run.github).line_up(&[(deeper, 1), (deep, 2)]);
+    run.run(PERIOD).await;
+    assert_eq!((place(deep).await, place(deeper).await), (at(2), at(1)));
+    let reads = run.reads();
+    let singles = reads.iter().filter(|read| matches!(read, Read::Pull(_)));
+    assert_eq!(singles.count(), 1, "{reads:?}");
+}
+
+/// GitHub refuses a whole list because of the merge queue, in a full sync and after a webhook. The stored places stay, and the
+/// list says that they may be old until a list succeeds.
+#[laravel::test(app = crate::app::testing)]
+async fn a_rejected_list_is_told_until_one_succeeds(_app: Application) {
+    let window = Duration::from_secs(6);
+    let mut run = lined_up(&[(2, 1), (1, 2)]).await;
+    assert_eq!(notice().await, None);
+    for hinted in [false, true] {
+        let start = |run: &Loop| {
+            if hinted {
+                run.deliver("merge_group", group_event("destroyed", 2));
+            } else {
+                run.observer.refresh_all();
+            }
+        };
+        run.reads();
+        run.published = 0;
+        let (one, two) = (place(1).await, place(2).await);
+        lock(&run.github).rejected = true;
+        start(&run);
+        run.run(window).await;
+        assert_eq!((run.published, run.reads()), (1, vec![Read::Open]));
+        let sync = store::sync_summary().await.unwrap();
+        assert!(sync.degraded, "{hinted}");
+        let told = sync.notice.unwrap();
+        assert!(
+            told.contains("mergeQueueEntry refused for [REDACTED]"),
+            "{told}"
+        );
+        assert!(!told.contains("ghs_"), "{told}");
+        assert_eq!((place(1).await, place(2).await), (one, two));
+        // The lookup of a row from before the refusal says so too.
+        assert!(store::queue_error(run.project, 1).await.unwrap().is_some());
+
+        // A webhook's list is read again on its own.
+        lock(&run.github).rejected = false;
+        lock(&run.github).line_up(&[(1, 1), (2, 2)]);
+        if !hinted {
+            start(&run);
+        }
+        run.run(window).await;
+        assert_eq!((run.published, notice().await), (2, None), "{hinted}");
+        assert_eq!((place(1).await, place(2).await), (at(1), at(2)));
+        assert!(store::queue_error(run.project, 1).await.unwrap().is_none());
+    }
+}
+
+/// While GitHub goes on refusing, the failed summary of a pull request that no row knows is no recovery of the others.
+#[laravel::test(app = crate::app::testing)]
+async fn a_failed_new_pull_request_never_hides_a_refused_list(_app: Application) {
+    let mut run = lined_up(&[(2, 1), (1, 2)]).await;
+    lock(&run.github).rejected = true;
+    run.observer.refresh_all();
+    run.run(Duration::from_secs(1)).await;
+    let refused = async |run: &Loop| {
+        let error = store::queue_error(run.project, 1).await.unwrap();
+        let error = error.expect("the lookup of an old row fails");
+        assert!(error.contains("refused for [REDACTED]"), "{error}");
+        assert!(notice().await.unwrap().contains(&error));
+        assert_eq!((place(1).await, place(2).await), (at(2), at(1)));
+    };
+    refused(&run).await;
+    run.reads();
+    run.deliver(
+        "pull_request",
+        json!({"action": "opened", "pull_request": {"number": 9}}),
+    );
+    run.run(Duration::from_secs(6)).await;
+    assert_eq!(run.reads(), [Read::Pull(9)]);
+    let unknown = store::find_by_repository_and_number("client/app", 9).await;
+    assert!(unknown.unwrap().is_none());
+    refused(&run).await;
+
+    // The summary of the new one succeeds. That says nothing about the others yet.
+    lock(&run.github).each.insert(9, json!({}));
+    lock(&run.github).rejected = false;
+    run.run(MINUTE).await;
+    assert_eq!(place(9).await, OUT);
+    refused(&run).await;
+    run.observer.refresh_all();
+    run.run(Duration::from_secs(1)).await;
+    assert!(store::queue_error(run.project, 1).await.unwrap().is_none());
+    assert_eq!(notice().await, None);
+}
+
+/// The very first list of a Project is refused as a whole, before any page could give it a source.
+#[laravel::test(app = crate::app::testing)]
+async fn a_rejected_first_list_is_told(_app: Application) {
+    let mut run = Loop::start().await;
+    lock(&run.github).rejected = true;
+    run.run(MINUTE).await;
+    assert_eq!((run.published, run.rows().await), (1, 0));
+    assert!(notice().await.unwrap().contains("mergeQueueEntry refused"));
+    lock(&run.github).rejected = false;
+    run.run(PERIOD).await;
+    assert_eq!((notice().await, run.rows().await), (None, 2));
 }

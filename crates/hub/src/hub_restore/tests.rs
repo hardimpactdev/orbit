@@ -86,16 +86,19 @@ fn identity(node: &str, address: &str) -> ServingIdentity {
 
 /// A migrated Hub database with the serving node, a consumer granted access to it and a marker
 /// row, as the single-file bytes a backup holds.
-async fn hub_database() -> Vec<u8> {
+async fn hub_database(former: bool) -> Vec<u8> {
     let dir = tempfile::tempdir().unwrap();
     let live = dir.path().join("live.db");
-    let app = app::tool(live.to_str().unwrap(), None);
+    let app = app::tool(
+        live.to_str().unwrap(),
+        orbit_hub_core::access::WireGuardNetwork::testing(),
+    );
     app.scope(async || {
         app::migrate().await?;
         let now = Utc::now();
         db::access::insert_operator_node(OLD_NODE, OLD_ADDRESS, "linux", now).await?;
         db::access::insert_operator_node("nick", "10.44.0.5", "macos", now).await?;
-        db::sql("INSERT INTO node_access (consumer, serving, created_at) VALUES ('nick', ?1, ?2)")?
+        db::sql("INSERT INTO node_access (consumer, serving, created_at) VALUES ((SELECT id FROM nodes WHERE name = 'nick'), (SELECT id FROM nodes WHERE name = ?1), ?2)")?
             .bind(OLD_NODE)
             .bind(db::ts(now))
             .statement()
@@ -107,6 +110,9 @@ async fn hub_database() -> Vec<u8> {
             .bind(MARKER)
             .statement()
             .await?;
+        if former {
+            orbit_hub_core::testing::before_node_ids().await;
+        }
         laravel::db::default_connection()?.close().await;
         Ok::<_, laravel::Error>(())
     })
@@ -122,15 +128,22 @@ async fn hub_database() -> Vec<u8> {
 
 /// Publishes `hours` generations through the real backup writer; returns their IDs, oldest first.
 async fn bucket_with(hours: u32, serving: Option<ServingIdentity>) -> (MockBucket, Vec<String>) {
+    bucket_of(&hub_database(false).await, hours, serving).await
+}
+
+async fn bucket_of(
+    bytes: &[u8],
+    hours: u32,
+    serving: Option<ServingIdentity>,
+) -> (MockBucket, Vec<String>) {
     let bucket = MockBucket::default();
-    let bytes = hub_database().await;
     let mut generations = Vec::new();
     for hour in 0..hours {
         let published = hub_backup::publish(
             &bucket,
             &key(),
             Snapshot {
-                bytes: &bytes,
+                bytes,
                 created_at: Utc.with_ymd_and_hms(2026, 12, 18, 10 + hour, 0, 0).unwrap(),
                 serving: serving.clone(),
             },
@@ -157,7 +170,10 @@ fn args(generation: &str, database: &Path, serving: Option<(&str, &str)>) -> Arg
             format!("--serving-address={address}").into(),
         ]);
     }
-    Args::parse(raw).unwrap()
+    Args {
+        network: Some(WireGuardNetwork::testing()),
+        ..Args::parse(raw).unwrap()
+    }
 }
 
 async fn restore(bucket: &MockBucket, args: &Args, host: &HostIdentity) -> anyhow::Result<String> {
@@ -475,7 +491,7 @@ async fn rewrites_the_serving_identity_only_when_named() {
     assert_eq!(
         query(
             &database,
-            "SELECT serving FROM node_access WHERE consumer = 'nick'"
+            "SELECT (SELECT name FROM nodes WHERE id = serving) FROM node_access WHERE consumer = (SELECT id FROM nodes WHERE name = 'nick')"
         ),
         [NEW_NODE],
         "grants follow the serving node"
@@ -483,10 +499,7 @@ async fn rewrites_the_serving_identity_only_when_named() {
     assert_eq!(query(&database, "SELECT v FROM restore_marker"), [MARKER]);
 
     // The Hub's startup check accepts the new host and still refuses any other identity.
-    let app = app::tool(
-        database.to_str().unwrap(),
-        Some(WireGuardNetwork::testing()),
-    );
+    let app = app::tool(database.to_str().unwrap(), WireGuardNetwork::testing());
     app.scope(async || {
         let serving = |node: &str, address: &str| orbit_hub_core::Serving {
             node: node.into(),
@@ -508,6 +521,93 @@ async fn rewrites_the_serving_identity_only_when_named() {
     })
     .await
     .unwrap();
+}
+
+/// A backup from before nodes had identities names its serving node in every record. The restore upgrades it before it
+/// gives that node another name, so the grant follows.
+#[tokio::test]
+async fn rewrites_the_serving_identity_of_a_backup_that_holds_node_names() {
+    let serving = Some(identity(OLD_NODE, OLD_ADDRESS));
+    let (bucket, _) = bucket_of(&hub_database(true).await, 1, serving).await;
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("orbit.db");
+    let named = args("latest", &database, Some((NEW_NODE, NEW_ADDRESS)));
+    let host = HostIdentity(Some(identity(NEW_NODE, NEW_ADDRESS)));
+
+    let unknown = Args {
+        network: None,
+        ..named.clone()
+    };
+    let err = restore(&bucket, &unknown, &host).await.unwrap_err();
+    assert!(err.to_string().contains("ORBIT_WIREGUARD_CIDR"), "{err}");
+    assert!(entries(dir.path()).is_empty());
+
+    restore(&bucket, &named, &host).await.unwrap();
+    assert_eq!(
+        query(
+            &database,
+            "SELECT s.name || ' ' || s.wireguard_ip FROM node_access a JOIN nodes s ON s.id = a.serving"
+        ),
+        [format!("{NEW_NODE} {NEW_ADDRESS}")]
+    );
+}
+
+/// A backup whose nodes have identities, from this release or the one before, which kept no waits. The command may know no
+/// network, and has none here unless it was given one. A strict node may admit the address of a node that is gone, so the new
+/// serving host gets another one.
+#[tokio::test]
+async fn rewrites_a_backup_with_identities_without_a_network_and_refuses_a_held_address() {
+    const HELD: &str = "10.44.0.21";
+    let current = format!(
+        "UPDATE nodes SET firewall_access = 'strict' WHERE name = 'nick';
+         INSERT INTO nodes (id, name, host, wireguard_ip, created_at)
+             VALUES ('00000000-0000-4000-8000-000000000001', 'elsewhere', '10.60.0.5', '10.60.0.5', '2026-12-18 00:00:00+00:00');
+         INSERT INTO wireguard_address_waits (address, node) SELECT '{HELD}', id FROM nodes WHERE name = 'nick';"
+    );
+    let before =
+        "DROP TABLE wireguard_address_waits; ALTER TABLE nodes DROP COLUMN firewall_sources;
+         DELETE FROM migrations WHERE migration = '2026_12_29_110000_wireguard_address_waits';";
+    let serving = Some(identity(OLD_NODE, OLD_ADDRESS));
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("hub.db");
+    fs::write(&path, hub_database(false).await).unwrap();
+    let known = app::offline_tool(&path, true)
+        .scope(async || laravel::config().get::<WireGuardNetwork>().copied())
+        .await;
+    assert_eq!(known, None, "a test default would hide what needs one");
+    for (release, change) in [("current", current.as_str()), ("previous", before)] {
+        // The second one is the first without what this release added.
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(change).unwrap();
+        drop(db);
+        let (bucket, _) = bucket_of(&fs::read(&path).unwrap(), 1, serving.clone()).await;
+        for network in [None, Some(WireGuardNetwork::testing())] {
+            let dir = tempfile::tempdir().unwrap();
+            let database = dir.path().join("orbit.db");
+            let to = async |address: &str| {
+                let args = Args {
+                    network,
+                    ..args("latest", &database, Some((NEW_NODE, address)))
+                };
+                let host = HostIdentity(Some(identity(NEW_NODE, address)));
+                restore(&bucket, &args, &host).await
+            };
+            if release == "current" {
+                let refused = to(HELD).await.unwrap_err().to_string();
+                assert!(refused.contains("the firewall of nick"), "{refused}");
+                assert!(entries(dir.path()).is_empty());
+            }
+            to(NEW_ADDRESS)
+                .await
+                .unwrap_or_else(|error| panic!("{release}, {network:?}: {error:#}"));
+            let nodes = "SELECT name || ' ' || wireguard_ip FROM nodes ORDER BY name";
+            let kept = ["elsewhere 10.60.0.5", "hub-2 10.44.0.20", "nick 10.44.0.5"];
+            assert_eq!(query(&database, nodes), kept, "{release}, {network:?}");
+            let grants = "SELECT c.name || ' ' || s.name FROM node_access a
+                          JOIN nodes c ON c.id = a.consumer JOIN nodes s ON s.id = a.serving";
+            assert_eq!(query(&database, grants), ["nick hub-2"]);
+        }
+    }
 }
 
 async fn access_ok(serving: &orbit_hub_core::Serving) {

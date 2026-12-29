@@ -221,6 +221,49 @@ async fn a_refused_action_never_reaches_a_github_write(app: Application) {
     }
 }
 
+/// Orbit's own repository merges only through its merge queue: the action never writes, whatever it asks for.
+#[laravel::test(app = crate::app::testing)]
+async fn orbit_refuses_direct_action(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::writable().await;
+    project("orbit", "OR", "HardImpactDev/Orbit", "github_app").await;
+    let refused = async |path: &str, body: &Value| {
+        let (status, res) = post(&s, path, body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path} {body}: {res}");
+        assert_eq!(res["error"]["code"], "pull_request.merge_queue_required");
+        let message = res["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("merge queue of main") && message.contains("administrator"),
+            "{message}"
+        );
+    };
+    let merges = [
+        json!({"action": "merge"}),
+        json!({"action": " merge "}),
+        json!({"action": "merge", "mergeMethod": "merge", "expectedHead": HEAD_SHA}),
+        json!({"action": "merge", "mergeMethod": "rebase"}),
+        json!({"action": "merge", "mergeMethod": "squash", "expectedHead": BASE_SHA}),
+    ];
+    for body in &merges {
+        refused("orbit/12/actions", body).await;
+        assert_eq!(github.sent(), [], "{body}");
+    }
+    // The other actions still work there.
+    let (status, res) = post(&s, "orbit/12/actions", json!({"action": "draft"})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(sent_by_user(&github)[1].0, "OrbitPrDraft");
+
+    // A Project on a name GitHub now resolves to Orbit's repository only looks the pull request up.
+    github.rename("hardimpactdev/orbit");
+    for body in &merges {
+        refused("shop/12/actions", body).await;
+        assert_eq!(sent_by_user(&github), [pr_id(PULL)], "{body}");
+    }
+    github.rename(REPOSITORY);
+    write(&s, "actions", json!({"action": "merge"})).await;
+    assert_eq!(sent_by_user(&github)[1].0, rest("PUT", "pulls/12/merge"));
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn a_write_needs_the_nodes_grant_and_a_github_account(app: Application) {
     let s = state(&app).await;
@@ -889,5 +932,228 @@ async fn a_spent_viewer_quota_wakes_the_reader_at_its_reset(app: Application) {
         assert_eq!(github.sent(), [], "the wake itself reads nothing");
         let (status, res) = show(&s, "shop", view).await;
         assert_eq!(status, StatusCode::OK, "{overlay}: {res}");
+    }
+}
+
+/// The merge queue facts of the pull request in one answer.
+fn queue_facts(entry: &Value) -> [Option<Value>; 2] {
+    ["isInMergeQueue", "mergeQueuePosition"].map(|name| entry.get(name).cloned())
+}
+
+/// The list, the lookup and the detail tell the same about the merge queue, and none of them takes a read that GitHub
+/// refused for an exit.
+#[laravel::test(app = crate::app::testing)]
+async fn queue_fields_round_trip(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::start().await;
+    let observer = app.resolve::<PrObserver>().await;
+    let get = async |path: &str| {
+        let uri = format!("/api/v1/pull-requests{path}");
+        let (status, res) = call(&s, Method::GET, &uri, None).await;
+        assert_no_secret(&res.to_string());
+        (status, res)
+    };
+    let lookup = "/lookup?repository=acme/shop&number=12";
+    // The facts and the sync status of the list. The lookup agrees, or it fails while the last read could not tell.
+    let listed = async || {
+        github.sent();
+        let (_, mut list) = get("").await;
+        let entry = list["data"]["entries"][0].take();
+        let sync = list["data"]["sync"].take();
+        for _ in 0..2 {
+            let (status, mut found) = get(lookup).await;
+            if sync["degraded"] == true {
+                assert_eq!(status, StatusCode::BAD_GATEWAY, "{found}");
+                assert_eq!(found["error"]["code"], "github.unavailable");
+                let reason = found["error"]["message"].as_str().unwrap();
+                assert!(sync["notice"].as_str().unwrap().contains(reason), "{sync}");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{found}");
+                assert_eq!(found["data"]["entry"].take(), entry);
+            }
+        }
+        assert_eq!(github.sent(), [], "a stored entry asks GitHub nothing");
+        (queue_facts(&entry), sync)
+    };
+    let queued = |position: i64| [Some(json!(true)), Some(json!(position))];
+
+    // A repository without a merge queue, then every place in one, then out again.
+    let steps = [None, Some(2), Some(1), None];
+    for position in steps {
+        github.queue(position);
+        observer.refresh_all();
+        observer.detail_cache().clear();
+        drain(&app, &s).await;
+        let expected = position.map_or([Some(json!(false)), None], queued);
+        let (entry, sync) = listed().await;
+        assert_eq!(entry, expected);
+        assert_eq!(sync["degraded"], false, "{sync}");
+        let (status, res) = show(&s, "shop", "view=detail").await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        assert_eq!(queue_facts(&res["data"]["data"]), expected);
+    }
+    github.queue(Some(1));
+    observer.refresh_all();
+    drain(&app, &s).await;
+    assert_eq!(listed().await.0, queued(1));
+
+    // GitHub withholds the field: the list keeps what was last known and says so, and the detail fails.
+    let secret = "ghs_SyntheticQueueToken1234567890abcd";
+    let refusal = format!("Resource not accessible by integration for {secret}");
+    github.withhold_queue(Some(refusal));
+    let unread = async |reason: &str| {
+        observer.refresh_all();
+        observer.detail_cache().clear();
+        drain(&app, &s).await;
+        let (entry, sync) = listed().await;
+        assert_eq!(entry, queued(1), "{reason}");
+        assert_eq!(sync["degraded"], true, "{sync}");
+        let (status, res) = show(&s, "shop", "view=detail").await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{res}");
+        assert_eq!(res["error"]["code"], "github.unavailable");
+        // A pull request that no row knows yet.
+        let other = format!("/lookup?repository=acme/shop&number={FORK_PULL}");
+        for _ in 0..2 {
+            let (status, found) = get(&other).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{found}");
+            assert_eq!(found["error"]["code"], "github.unavailable");
+        }
+        for message in [&sync["notice"], &res["error"]["message"]] {
+            let message = message.as_str().unwrap();
+            assert!(message.contains(reason), "{message}");
+            assert!(!message.contains(secret), "{message}");
+        }
+    };
+    unread("Resource not accessible by integration for [REDACTED]").await;
+
+    // The installation does not grant the permission. The other facts still arrive.
+    github.withhold_queue(None);
+    github.queue(None);
+    github.ungrant(Some("merge_queues"));
+    app.resolve::<ReadCache>().await.clear();
+    unread("merge_queues: read").await;
+
+    // With the grant the same read is a confirmed exit, and the notice ends.
+    github.ungrant(None);
+    app.resolve::<ReadCache>().await.clear();
+    observer.refresh_all();
+    drain(&app, &s).await;
+    let (entry, sync) = listed().await;
+    assert_eq!(entry, [Some(json!(false)), None]);
+    assert_eq!(sync["degraded"], false, "{sync}");
+}
+
+/// The first background read of a pull request already fails to tell its place. The row exists then, and nothing in it says
+/// more than one stored before the Hub knew merge queues, but its lookup must not pass for a healthy one.
+#[laravel::test(app = crate::app::testing)]
+async fn a_lookup_tells_a_failed_first_read_from_an_unread_row(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::start().await;
+    let observer = app.resolve::<PrObserver>().await;
+    let lookup = async || {
+        let uri = "/api/v1/pull-requests/lookup?repository=acme/shop&number=12";
+        github.sent();
+        let (status, res) = call(&s, Method::GET, uri, None).await;
+        assert_no_secret(&res.to_string());
+        assert_eq!(github.sent(), [], "the row answers");
+        (status, res)
+    };
+    let sync = async || {
+        app.resolve::<ReadCache>().await.clear();
+        observer.refresh_all();
+        drain(&app, &s).await;
+        let (_, mut list) = call(&s, Method::GET, "/api/v1/pull-requests", None).await;
+        assert_eq!(list["data"]["entries"].as_array().unwrap().len(), 1);
+        list["data"]["sync"].take()
+    };
+    let forget = async || {
+        crate::db::pull_requests::purge_project(github.project.id)
+            .await
+            .unwrap();
+    };
+    github.queue(Some(2));
+    for refused in [true, false] {
+        forget().await;
+        let reason = if refused {
+            github.ungrant(Some("merge_queues"));
+            "merge_queues: read"
+        } else {
+            github.withhold_queue(Some("Queue backend timed out".into()));
+            "Queue backend timed out"
+        };
+        assert_eq!(sync().await["degraded"], true, "{reason}");
+        for _ in 0..2 {
+            let (status, res) = lookup().await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{res}");
+            assert_eq!(res["error"]["code"], "github.unavailable");
+            let message = res["error"]["message"].as_str().unwrap();
+            assert!(message.contains(reason), "{message}");
+        }
+
+        github.ungrant(None);
+        github.withhold_queue(None);
+        assert_eq!(sync().await["degraded"], false, "{reason}");
+        let (status, res) = lookup().await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        let expected = [Some(json!(true)), Some(json!(2))];
+        assert_eq!(queue_facts(&res["data"]["entry"]), expected);
+    }
+
+    // As the migration leaves a row.
+    crate::db::sql(
+        "UPDATE pull_requests SET in_merge_queue = NULL, merge_queue_position = NULL, merge_queue_error = NULL",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+    let (status, res) = lookup().await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(queue_facts(&res["data"]["entry"]), [None, None]);
+}
+
+/// Only the reads that show the merge queue ask for it.
+#[laravel::test(app = crate::app::testing)]
+async fn only_queue_reads_ask_for_merge_queues(app: Application) {
+    let s = state(&app).await;
+    let github = GitHub::start().await;
+    let asked = async |read: &str| {
+        app.resolve::<ReadCache>().await.clear();
+        github.sent();
+        if read == "list" {
+            app.resolve::<PrObserver>().await.refresh_all();
+            drain(&app, &s).await;
+        } else if read == "summary" {
+            app.resolve::<PrObserver>()
+                .await
+                .refresh_pr(github.project.id, PULL);
+            drain(&app, &s).await;
+        } else {
+            let (status, res) = show(&s, "shop", read).await;
+            assert_eq!(status, StatusCode::OK, "{res}");
+        }
+        let sent = github.sent();
+        let mut mints = sent
+            .iter()
+            .filter(|sent| sent.call.ends_with("/access_tokens"));
+        let mint = mints.next().expect("a token request").body["permissions"].clone();
+        assert!(mints.next().is_none(), "{read}");
+        mint
+    };
+    let summary = json!({"pull_requests": "read", "merge_queues": "read", "contents": "read",
+                         "checks": "read", "statuses": "read"});
+    let mut detail = summary.clone();
+    detail["actions"] = json!("read");
+    for (read, expected) in [
+        ("list", summary.clone()),
+        ("summary", summary),
+        ("view=detail", detail),
+        (
+            "view=activity",
+            json!({"pull_requests": "read", "contents": "read"}),
+        ),
+        ("view=diff", json!({"pull_requests": "read"})),
+    ] {
+        assert_eq!(asked(read).await, expected, "{read}");
     }
 }

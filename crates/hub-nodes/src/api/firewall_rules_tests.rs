@@ -912,6 +912,10 @@ async fn hub_serving_host_and_local_wireguard_port_refuse_denies(app: Applicatio
             in_sync: Some(true),
             unconfirmed: None,
             emergency_open: None,
+            unsettled: Default::default(),
+            revoking: false,
+            ssh_ports: None,
+            boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
             wireguard_listen_port: NonZeroU16::new(port),
             applied: None,
         }),
@@ -1116,6 +1120,7 @@ fn resumable(state: &crate::AppState, op: &db::Operation) -> Option<operations::
 fn restarted(state: &TestState) -> crate::AppState {
     crate::AppState {
         firewall_attempts: Default::default(),
+        grants_tried: Default::default(),
         locks: Default::default(),
         operation_runs: Default::default(),
         ..(**state).clone()

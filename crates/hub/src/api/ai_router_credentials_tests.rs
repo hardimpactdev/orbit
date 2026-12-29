@@ -104,6 +104,8 @@ async fn fleet(live: &Live, keys: &[KeyPair; 2]) -> ([CredentialClient; 2], (i64
             .unwrap();
         db::set_role(node, "app-dev", "active", now).await.unwrap();
         db::set_nats_key(node, &key.public_key()).await.unwrap();
+        // The test's agent knows itself by its node's name, as one from before the identities does.
+        db::node_wire::test_legacy(node, None).await;
     }
     let default =
         orbit_hub_test_support::instance_on(NODE, "credentials", "laravel-app", "active").await;

@@ -239,8 +239,9 @@ mod tests {
     async fn a_schedule_report_with_a_foreign_inbox_cannot_record_a_run(app: laravel::Application) {
         let state = crate::api::tests::state(&app).await;
         let schedule = schedule().await;
+        let node = orbit_hub_core::testing::wire("n1").await;
         let message = orbit_hub_core::node_requests::test_message(
-            subject::schedule_runs(PREFIX, "n1"),
+            subject::schedule_runs(PREFIX, &node),
             Some("_INBOX.other.abc"),
             report(&schedule, 1_765_000_000, Some(0)),
         );
@@ -422,6 +423,8 @@ mod tests {
         let listener = laravel::task::spawn(receive(sub));
 
         let s = schedule().await;
+        // An agent from before the identities, which reports under its node's name.
+        crate::db::node_wire::test_legacy("n1", None).await;
         let msg = node
             .request(
                 subject::schedule_runs(PREFIX, "n1"),

@@ -1,12 +1,14 @@
 //! A thread's token usage by model, read from its stored provider turns, for a sidecar that
 //! pulls it (Orbit's agent; `GET /api/orbit/threads/{threadId}/usage` in `conn-server`).
 //!
-//! - Tokens come from each provider turn's `turnTokenUsage`, which the provider mappers write
-//!   when a turn ends: the main agent's tokens for that turn, plus `otherUsage` (a subagent or
-//!   a background task the provider counted apart).
+//! - Tokens come from each provider turn's `turnTokenUsage`: the main agent's tokens for that
+//!   turn, plus `otherUsage` (a subagent or a background task the provider counted apart). The
+//!   provider mappers write it as `partial` while the turn runs, each time the provider reports
+//!   tokens, and replace it with the final one when the turn ends. A turn is one row, so it
+//!   counts once either way.
 //! - A turn names its `model`; a turn without one counts under `"unknown"`. A turn whose
-//!   usage is `unavailable`, or that has none yet (it still runs), counts in
-//!   `turnsWithoutUsage` and adds no tokens.
+//!   usage is `unavailable`, or that has none yet (it runs and its provider reported no token),
+//!   counts in `turnsWithoutUsage` and adds no tokens.
 //! - Cost: a provider thread's `contextUsage.cost` in USD is what a provider reported for that
 //!   session (ACP). Their sum is `costUsd`; with none, `costUsd` is null and `costSource`
 //!   is `unreported`, so the reader prices the tokens itself.
@@ -151,7 +153,7 @@ mod tests {
             json!({"providerThreadId": "pt2", "turnTokenUsage": {
                 "usageScope": "main_agent", "hasSubagents": false, "usageStatus": "complete",
                 "models": ["gpt-6"], "inputTokens": 1, "outputTokens": 2}}),
-            // Still running: no usage yet.
+            // Still running: the provider reported no token yet.
             json!({"providerThreadId": "pt1", "model": "claude-opus-5-5"}),
             json!({"providerThreadId": "pt1", "model": "claude-opus-5-5", "turnTokenUsage": {
                 "usageScope": "main_agent", "hasSubagents": false, "usageStatus": "unavailable"}}),
@@ -183,6 +185,47 @@ mod tests {
                 "costSource": "unreported",
             })
         );
+    }
+
+    /// A running turn is one row: without tokens it changes no count of the completed turns, its
+    /// partial usage adds to them, and its final usage stands in for the partial one.
+    #[test]
+    fn a_running_turn_adds_what_it_used_so_far_and_ends_exact() {
+        let turn = |status: &str, usage: Value| {
+            json!({"providerThreadId": "pt1", "model": "m", "status": status,
+                "turnTokenUsage": usage})
+        };
+        let used = |status: &str, input: u64, output: u64| {
+            json!({"usageScope": "main_agent", "hasSubagents": false, "usageStatus": status,
+                "inputTokens": input, "outputTokens": output})
+        };
+        let read = |last: Option<Value>| {
+            let turns: Vec<Value> = [turn("completed", used("complete", 100, 10))]
+                .into_iter()
+                .chain(last)
+                .collect();
+            summarize("t1", &turns, &[])
+        };
+        let counts = |usage: &Value| {
+            let totals = &usage["totals"];
+            [
+                &totals["inputTokens"],
+                &totals["outputTokens"],
+                &totals["turns"],
+                &usage["turnsWithoutUsage"],
+            ]
+            .map(|count| count.as_u64().unwrap())
+        };
+
+        let before = read(None);
+        let waiting = read(Some(turn("running", Value::Null)));
+        assert_eq!(waiting["totals"], before["totals"]);
+        assert_eq!(waiting["models"], before["models"]);
+        assert_eq!(counts(&waiting), [100, 10, 1, 1]);
+        let live = read(Some(turn("running", used("partial", 40, 4))));
+        assert_eq!(counts(&live), [140, 14, 2, 0]);
+        let ended = read(Some(turn("completed", used("complete", 38, 6))));
+        assert_eq!(counts(&ended), [138, 16, 2, 0]);
     }
 
     #[test]

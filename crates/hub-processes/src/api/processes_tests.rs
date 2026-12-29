@@ -332,7 +332,7 @@ async fn destroy_checks_the_owner_and_keeps_the_record_when_the_agent_fails(app:
         "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
              VALUES (1, 'A', 'a', 'AAA', 'generic', 'none', 't', 't');
              INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
-             VALUES (5, 1, 'n1', 'default', 'active', 't', 't');",
+             VALUES (5, 1, (SELECT id FROM nodes WHERE name = 'n1'), 'default', 'active', 't', 't');",
     )
     .unwrap()
     .unprepared()
@@ -449,7 +449,7 @@ async fn with_instance() {
          VALUES (1, 'A', 'a', 'AAA', 'laravel-app', 'none', 'public',
                  '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z');
          INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
-         VALUES (5, 1, 'n1', 'default', 'active', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z');",
+         VALUES (5, 1, (SELECT id FROM nodes WHERE name = 'n1'), 'default', 'active', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z');",
     )
     .unwrap()
     .unprepared()
@@ -1891,7 +1891,7 @@ async fn every_attachment_on_a_port_is_checked(app: Application) {
     let (s, id) = attached_service(&app, json!([BRIDGE, WIREGUARD])).await;
     db::sql(
         "INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
-         VALUES (6, 1, 'n1', 'second', 'active', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+         VALUES (6, 1, (SELECT id FROM nodes WHERE name = 'n1'), 'second', 'active', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
     )
     .unwrap()
     .statement()

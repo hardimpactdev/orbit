@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use crate::nft::{
     Base, Chain, CmpOp, CtKey, Expr, Hook, MetaKey, NFPROTO_IPV4, NFPROTO_IPV6, Rule, Ruleset,
-    Verdict,
+    SetKind, TYPE_GRANT, TYPE_IFNAME, TYPE_IPV4, TYPE_IPV6, Verdict,
 };
 use crate::policy::{Family, address_text, interface_text};
 
@@ -22,7 +22,22 @@ pub fn ruleset(table: &Ruleset) -> String {
     for set in &table.sets {
         let _ = writeln!(out, "\tset {} {{", set.name);
         let _ = writeln!(out, "\t\ttype {}", key_type(set.key_type));
-        let _ = writeln!(out, "\t\tflags timeout\n\t}}\n");
+        if set.kind != SetKind::Fixed {
+            let _ = writeln!(out, "\t\tflags timeout");
+        }
+        let members: Vec<_> = table
+            .elements
+            .iter()
+            .filter(|(name, element)| *name == set.name && element.expires_ms.is_none())
+            .filter_map(|(_, element)| match set.key_type {
+                TYPE_GRANT => grant_text(&element.key),
+                _ => address_text(&element.key, None),
+            })
+            .collect();
+        if !members.is_empty() {
+            let _ = writeln!(out, "\t\telements = {{ {} }}", members.join(", "));
+        }
+        let _ = writeln!(out, "\t}}\n");
     }
     for (idx, chain) in table.chains.iter().enumerate() {
         if idx > 0 {
@@ -34,11 +49,28 @@ pub fn ruleset(table: &Ruleset) -> String {
     out
 }
 
-/// The `nft` name of a set's key type. The policy table has these two.
+/// `"wg0" . 10.44.0.2 . 10.44.0.1 . 4460`.
+fn grant_text(key: &[u8]) -> Option<String> {
+    let (interface, rest) = key.split_at_checked(16)?;
+    let (source, rest) = rest.split_at_checked(4)?;
+    let (destination, port) = rest.split_at_checked(4)?;
+    let port = u16::from_be_bytes(port.get(..2)?.try_into().ok()?);
+    Some(format!(
+        "\"{}\" . {} . {} . {port}",
+        interface_text(interface),
+        address_text(source, None)?,
+        address_text(destination, None)?,
+    ))
+}
+
+/// The `nft` name of a set's key type. The policy table has these.
 fn key_type(number: u32) -> String {
     match number {
         13 => "inet_service".into(),
-        41 => "ifname".into(),
+        TYPE_IFNAME => "ifname".into(),
+        TYPE_IPV4 => "ipv4_addr".into(),
+        TYPE_IPV6 => "ipv6_addr".into(),
+        TYPE_GRANT => "ifname . ipv4_addr . ipv4_addr . inet_service".into(),
         other => other.to_string(),
     }
 }
@@ -135,6 +167,29 @@ fn match_lookup(slice: &[Expr]) -> Option<(String, usize)> {
             ..,
         ] => Some((format!("iifname @{set}"), 2)),
         [
+            Expr::Meta {
+                key: MetaKey::IIFNAME,
+                ..
+            },
+            Expr::Payload {
+                base: Base::NETWORK,
+                offset: 12,
+                len: 8,
+                ..
+            },
+            Expr::Payload {
+                base: Base::TRANSPORT,
+                offset: 2,
+                len: 2,
+                ..
+            },
+            Expr::Lookup { set, .. },
+            ..,
+        ] => Some((
+            format!("iifname . ip saddr . ip daddr . tcp dport @{set}"),
+            4,
+        )),
+        [
             Expr::Meta { .. },
             Expr::Cmp { .. },
             Expr::Payload {
@@ -200,7 +255,7 @@ fn match_ip_payload(slice: &[Expr]) -> Option<(String, usize)> {
         (NFPROTO_IPV6, 24, 16) => "ip6 daddr",
         _ => return None,
     };
-    let (addr, used) = read_masked_addr(&slice[3..])?;
+    let (addr, used) = read_addr(&slice[3..])?;
     Some((format!("{label} {addr}"), 3 + used))
 }
 
@@ -224,7 +279,7 @@ fn match_ct_ip(slice: &[Expr]) -> Option<(String, usize)> {
         CtKey::DST_IP => "ct original ip daddr",
         _ => return None,
     };
-    let (addr, used) = read_masked_addr(&rest[1..])?;
+    let (addr, used) = read_addr(&rest[1..])?;
     Some((format!("{label} {addr}"), skip + 1 + used))
 }
 
@@ -349,8 +404,10 @@ fn match_simple(slice: &[Expr]) -> Option<(String, usize)> {
     }
 }
 
-fn read_masked_addr(slice: &[Expr]) -> Option<(String, usize)> {
+/// The address, network or named set that a loaded address is compared with.
+fn read_addr(slice: &[Expr]) -> Option<(String, usize)> {
     match slice {
+        [Expr::Lookup { set, .. }, ..] => Some((format!("@{set}"), 1)),
         [
             Expr::Bitwise { mask, .. },
             Expr::Cmp {
@@ -459,7 +516,7 @@ fn ct_state_names(bits: u32) -> String {
 mod tests {
     use std::num::NonZeroU16;
 
-    use crate::policy::{self, HostPolicy, LanDatabase, LanPeerPort, Protocol, ServicePort};
+    use crate::policy::{self, HostPolicy, LanDatabase, Protocol, ServicePort};
     use crate::rules::{self, FirewallRule, Transport, Verdict};
 
     use super::*;
@@ -492,12 +549,10 @@ mod tests {
                 address: "10.20.30.40".parse().unwrap(),
                 port: NonZeroU16::new(5432).unwrap(),
             }],
-            lan_peers: vec![LanPeerPort {
-                source: "192.168.6.11".parse().unwrap(),
-                port: NonZeroU16::new(8444).unwrap(),
-            }],
             lan_dns: vec!["192.168.6.10".parse().unwrap()],
             cluster_lan_allows: Vec::new(),
+            isolates_peers: false,
+            strict: None,
         };
         let op_rules = [
             FirewallRule {
@@ -544,7 +599,7 @@ mod tests {
             "ip saddr 203.0.113.0/24 tcp dport 8000-8100 counter accept comment \"orbit:rule-7\"",
             "ip6 saddr 2001:db8::/64 tcp dport 5432 counter drop comment \"orbit:rule-8\"",
             "iifname \"docker0\" meta mark 0x4f524254 ct original ip daddr 10.0.0.0/8 counter accept comment \"floor:process-private\"",
-            "ip saddr 192.168.6.11 tcp dport 8444 counter accept comment \"floor:lan-peer\"",
+            "meta nfproto ipv4 meta l4proto tcp iifname . ip saddr . ip daddr . tcp dport @grants counter accept comment \"floor:grant\"",
             "ip saddr 192.168.6.0/24 ip daddr 192.168.6.10 udp dport 53 counter accept comment \"floor:lan-dns\"",
             "iifname != \"docker0\" iifname != \"br-*\" ct status dnat ct protocol tcp ct original proto-dst 8000-8100 ct original ip saddr 203.0.113.0/24 counter accept comment \"orbit:rule-7\"",
             "oifname \"docker0\" ct status dnat ct protocol tcp ct original proto-dst 5432 ct original ip saddr 10.20.30.0/24 ct original ip daddr 10.20.30.40 counter accept comment \"floor:lan-database\"",

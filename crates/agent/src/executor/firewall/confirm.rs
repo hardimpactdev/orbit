@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use orbit_proto::firewall::Applied;
 pub(super) use orbit_proto::firewall::confirm::TURN;
-use orbit_proto::firewall::confirm::{CONNECTION, LIMIT, Request, subject};
+use orbit_proto::firewall::confirm::{LIMIT, Request, subject};
+use orbit_proto::identity::{FIREWALL_CONFIRMATION, side_client};
 
 use crate::hub_switch::{Store, effective_nats_url};
 
@@ -38,6 +39,15 @@ pub(super) fn ask(applied: Applied, until: Instant) -> Result<(), String> {
     HUB.get()
         .ok_or("this process does not know its Hub")?
         .ask(applied, until.saturating_duration_since(Instant::now()))
+}
+
+/// The port of the broker the node uses now.
+pub(super) fn hub_port() -> Result<u16, String> {
+    let hub = HUB.get().ok_or("this process does not know its Hub")?;
+    let switch = hub.switch.load().map_err(|error| format!("{error:#}"))?;
+    crate::nats_port(effective_nats_url(&hub.bootstrap, switch.as_ref()))
+        .map(std::num::NonZeroU16::get)
+        .ok_or_else(|| "the Hub's address names no port".into())
 }
 
 impl Hub {
@@ -97,8 +107,10 @@ impl Hub {
     async fn attempt(&self, applied: Applied) -> anyhow::Result<()> {
         let switch = self.switch.load()?;
         let url = effective_nats_url(&self.bootstrap, switch.as_ref());
-        let options = crate::nats_options(&self.credentials, &self.node, CONNECTION)?
-            .connection_timeout(ATTEMPT);
+        // Not the agent's main connection, which says whether the node is online.
+        let name = side_client(&self.node, FIREWALL_CONFIRMATION);
+        let options =
+            crate::nats_options(&self.credentials, &self.node, &name)?.connection_timeout(ATTEMPT);
         let client = tokio::time::timeout(ATTEMPT, options.connect(url))
             .await
             .context("the broker took no connection")??;
@@ -120,4 +132,4 @@ impl Hub {
 
 #[cfg(test)]
 #[path = "confirm_tests.rs"]
-mod tests;
+pub(super) mod tests;

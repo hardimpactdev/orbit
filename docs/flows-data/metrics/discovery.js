@@ -16,6 +16,7 @@
       "  participant C as Caddy · 19101",
       "  participant F as FrankenPHP · 19180",
       "  P->>G: GET /api/v1/metrics/discovery over WireGuard",
+      "  %%> - only the node Metrics was placed on may read it (`403 metrics.scraper_required`), also after it was renamed. A placement whose node is gone gives no other node that takes the name any access. The same holds for `metrics:task-insights` and for the peers Grafana's node vouches for",
       "  Note over G: Omit disabled exporter selections<br/>Host exporters and node-level Caddy metrics include eligible app-dev nodes",
       "  opt Online host exporter with a Caddy metrics listener",
       "    G->>A: Read listener and awake routed Instance IDs",

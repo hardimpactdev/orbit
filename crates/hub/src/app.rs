@@ -44,73 +44,76 @@ const PASSED_THROUGH: [&str; 8] = [
 use orbit_hub_core::app::database_file;
 #[cfg(test)]
 use orbit_hub_core::app::migrations;
-pub use orbit_hub_core::app::{check_key, listen_address, migrate, sqlite};
+pub use orbit_hub_core::app::{check_key, listen_address, migrate, migrate_pending, sqlite};
 
 pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> ApplicationBuilder {
     crate::extensions::registry();
-    orbit_hub_core::app::configure(listen, env, database)
-        .with_services(|services| {
-            #[cfg(test)]
-            services.singleton(|_| async {
-                use crate::{
-                    github::release,
-                    hub_release::{Service, Settings},
-                };
-                Ok(Service {
-                    settings: Settings::from_config("unused.db", "127.0.0.1:8080", 3)
-                        .expect("valid Hub release test settings"),
-                    source: release::Settings::new(
-                        release::DEFAULT_REPOSITORY,
-                        release::DEFAULT_CHECK.into(),
-                    )
-                    .expect("valid Hub release test source"),
-                    wake: Default::default(),
-                })
-            });
-            #[cfg(test)]
-            services.singleton(|_| async {
-                Ok(crate::hub_release::macos_signing::TestProofOverride::default())
-            });
-            services.singleton(|_| async { Ok(AutoDeployWake::default()) });
-            services.singleton(|_| async {
-                orbit_provider_releases::Feeds::from_env()
-                    .map_err(|error| laravel::Error::msg(error.to_string()))
-            });
-            // The Actions observer; webhook and publication hints ask it for a refresh.
-            services.singleton(|_| async { Ok(ActionsObserver::default()) });
-            // A committed task publication asks the observer to refresh the published head.
-            services.singleton_as(|app| async move {
-                let observer = app.resolve::<ActionsObserver>().await?;
-                Ok(Arc::new(PublicationHint(observer)) as Arc<dyn TaskPublicationHook>)
-            });
-            services.singleton(|_| async { Ok(orbit_github_api::GitHubApi::laravel()) });
-            services.singleton(|_| async { Ok(crate::github::read_cache::ReadCache::default()) });
-            services.singleton(|_| async {
-                Ok(orbit_hub_projects::github::pull_requests::observe::PrObserver::default())
-            });
-            services.singleton(|_| async {
-                Ok(orbit_hub_projects::github::scaleset::MacosScaleSetHub::default())
-            });
-            for extension in crate::extensions::registry().iter() {
-                extension.services(services);
-            }
-            services.singleton_as(|app| async move {
-                let state = app.resolve::<AppState>().await?;
-                let github_api = app.resolve::<orbit_github_api::GitHubApi>().await?;
-                Ok(
-                    Arc::new(crate::extension_host::host(state, (*github_api).clone()))
-                        as Arc<dyn orbit_extension::Host>,
+    with_hub_services(orbit_hub_core::app::configure(listen, env, database))
+}
+
+fn with_hub_services(app: ApplicationBuilder) -> ApplicationBuilder {
+    app.with_services(|services| {
+        #[cfg(test)]
+        services.singleton(|_| async {
+            use crate::{
+                github::release,
+                hub_release::{Service, Settings},
+            };
+            Ok(Service {
+                settings: Settings::from_config("unused.db", "127.0.0.1:8080", 3)
+                    .expect("valid Hub release test settings"),
+                source: release::Settings::new(
+                    release::DEFAULT_REPOSITORY,
+                    release::DEFAULT_CHECK.into(),
                 )
-            });
-            // `orbit_extension::transaction` opens extension transactions through `db::transaction`.
-            services.singleton_as(|_| async {
-                Ok(Arc::new(orbit_hub_core::extension_host::HubTransactions)
-                    as Arc<dyn orbit_extension::Transactions>)
-            });
-        })
-        .with_routing(|routing, _| {
-            routing.routes(api::routes);
-        })
+                .expect("valid Hub release test source"),
+                wake: Default::default(),
+            })
+        });
+        #[cfg(test)]
+        services.singleton(|_| async {
+            Ok(crate::hub_release::macos_signing::TestProofOverride::default())
+        });
+        services.singleton(|_| async { Ok(AutoDeployWake::default()) });
+        services.singleton(|_| async {
+            orbit_provider_releases::Feeds::from_env()
+                .map_err(|error| laravel::Error::msg(error.to_string()))
+        });
+        // The Actions observer; webhook and publication hints ask it for a refresh.
+        services.singleton(|_| async { Ok(ActionsObserver::default()) });
+        // A committed task publication asks the observer to refresh the published head.
+        services.singleton_as(|app| async move {
+            let observer = app.resolve::<ActionsObserver>().await?;
+            Ok(Arc::new(PublicationHint(observer)) as Arc<dyn TaskPublicationHook>)
+        });
+        services.singleton(|_| async { Ok(orbit_github_api::GitHubApi::laravel()) });
+        services.singleton(|_| async { Ok(crate::github::read_cache::ReadCache::default()) });
+        services.singleton(|_| async {
+            Ok(orbit_hub_projects::github::pull_requests::observe::PrObserver::default())
+        });
+        services.singleton(|_| async {
+            Ok(orbit_hub_projects::github::scaleset::MacosScaleSetHub::default())
+        });
+        for extension in crate::extensions::registry().iter() {
+            extension.services(services);
+        }
+        services.singleton_as(|app| async move {
+            let state = app.resolve::<AppState>().await?;
+            let github_api = app.resolve::<orbit_github_api::GitHubApi>().await?;
+            Ok(
+                Arc::new(crate::extension_host::host(state, (*github_api).clone()))
+                    as Arc<dyn orbit_extension::Host>,
+            )
+        });
+        // `orbit_extension::transaction` opens extension transactions through `db::transaction`.
+        services.singleton_as(|_| async {
+            Ok(Arc::new(orbit_hub_core::extension_host::HubTransactions)
+                as Arc<dyn orbit_extension::Transactions>)
+        });
+    })
+    .with_routing(|routing, _| {
+        routing.routes(api::routes);
+    })
 }
 
 /// Installs the application router for MCP dispatch after the HTTP routes are built.
@@ -159,10 +162,11 @@ pub(crate) fn with_mcp(builder: ApplicationBuilder) -> Result<Application, Start
 
 /// The application without the serving parts, for a one-off command on the Hub's database
 /// at `db_path`. It runs no migration: the serving Hub owns the schema.
-pub fn tool(db_path: &str, network: Option<WireGuardNetwork>) -> Application {
-    tool_with_database(sqlite(db_path), network)
+pub fn tool(db_path: &str, network: WireGuardNetwork) -> Application {
+    tool_with_database(sqlite(db_path), Some(network))
 }
 
+/// [`tool`] on a database that nothing serves, without a WireGuard network.
 pub(crate) fn offline_tool(db_path: &std::path::Path, read_only: bool) -> Application {
     let options = SqliteOptions::new()
         .filename(database_file(db_path))
@@ -179,7 +183,9 @@ fn tool_with_database(
             .into_iter()
             .filter_map(|name| std::env::var(name).ok().map(|value| (name, value))),
     );
-    configure("127.0.0.1:0", env, database)
+    crate::extensions::registry();
+    let app = orbit_hub_core::app::configure_without_network("127.0.0.1:0", env, database);
+    with_hub_services(app)
         .with_config(move |config, _| {
             if let Some(network) = network {
                 config.set(network);
@@ -282,6 +288,19 @@ pub fn serve(
             )
             .await
             .map_err(|err| laravel::Error::msg(format!("release candidate: {err:#}")))?;
+            // Until the release is confirmed, nothing changes that the Hub before this one needs to go on.
+            let wires = match &provisional {
+                Some(_) => Some(Arc::clone(&app.resolve::<AppState>().await?.wires)),
+                None => None,
+            };
+            if let Some(wires) = &wires {
+                wires.stand_by();
+            }
+            let stays = move || {
+                if let Some(wires) = wires {
+                    wires.stay();
+                }
+            };
             let start = async {
                 migrate().await?;
                 orbit_hub_core::release_pipelines::import_configured_file_on_startup().await;
@@ -353,6 +372,15 @@ pub fn serve(
                     laravel::Error::msg(format!("managed inventory: {error:#}"))
                 })?;
                 ready.listen("managed inventory", crate::managed::serve(managed_requests));
+                let movers = orbit_hub_core::node_wire::start(&state)
+                    .await
+                    .map_err(|error| {
+                        laravel::Error::msg(format!("NATS node identity subscription: {error}"))
+                    })?;
+                ready.listen(
+                    "node identities",
+                    orbit_hub_core::node_wire::serve((*state).clone(), movers),
+                );
                 // The relay serves node object reads and GitHub credentials.
                 let node_requests =
                     crate::objects::node_requests(&state.nats, &state.subject_prefix)
@@ -382,6 +410,7 @@ pub fn serve(
                     .setup()
                     .await
                     .map_err(|err| laravel::Error::msg(format!("NATS JetStream: {err:#}")))?;
+                orbit_hub_core::bulk::know_names(&state).await?;
                 let router = (*state).clone();
                 // Without receipts no Operation can finish.
                 ready.listen("receipt consumer", async move {
@@ -459,6 +488,9 @@ pub fn serve(
                     let state = (*state).clone();
                     async move { crate::vpn::refresh_peers(&state).await }
                 });
+                laravel::task::spawn(orbit_hub_core::firewall::exposures::supervise(
+                    (*state).clone(),
+                ));
                 // A Cluster Router LAN change the restart interrupted finishes holding its Cluster, as its request did.
                 laravel::task::spawn(operations::clusters::resume_router_lan_changes(
                     (*state).clone(),
@@ -530,6 +562,7 @@ pub fn serve(
                     .map_err(|err| laravel::Error::msg(format!("NATS listeners: {err:#}")))?;
                 // The bulk lane beside the NATS object buckets; it stays its own concern when it cannot open.
                 laravel::task::spawn(orbit_hub_core::bulk::serve((*state).clone()));
+                laravel::task::spawn(orbit_hub_core::node_wire::resume((*state).clone()));
                 // Node intermediates renew before they run out, converge or not; a lost timer loses only renewals.
                 laravel::task::spawn(crate::pki::renewal::run((*state).clone()));
                 let progress = (*state).clone();
@@ -548,7 +581,7 @@ pub fn serve(
                 tracing::info!(subjects = %state.subject_prefix, "orbit-hub started");
                 Ok(())
             };
-            crate::hub_release::candidate::start(provisional, Box::pin(start)).await
+            crate::hub_release::candidate::start(provisional, Box::pin(start), stays).await
         });
     with_mcp(builder)
 }
@@ -649,6 +682,9 @@ fn with_access_hooks(mut state: AppState) -> AppState {
             Box::pin(crate::api::routes::github_webhook::destroy(state, cleanup))
         }),
         catchup_github_webhooks: Some(crate::api::github::spawn_webhook_catchup),
+        settle_split_grants: Some(
+            orbit_hub_instances::operations::production::settle_reported_grants,
+        ),
         wake_conn_server_rollout: Some(|state| {
             Box::pin(async move {
                 if let Ok(release) = crate::hub_release::service().await {
@@ -818,7 +854,7 @@ fn migrated_database() -> Vec<u8> {
 const PRESENT_NAMES: [&str; 3] = [
     "2026_12_26_120000_hub_release_names",
     "2026_12_26_950000_fold_factory_tables",
-    orbit_hub_core::db::hub_names::MIGRATION,
+    orbit_hub_core::db::hub_names::AGENT_SLOT,
 ];
 
 /// Migrates as the release before [`PRESENT_NAMES`] did, through the same migrations. Until [`to_present_names`], another
@@ -828,8 +864,18 @@ async fn migrate_to_former_names() -> laravel::Result<()> {
     migrate_without(&PRESENT_NAMES).await
 }
 
-/// Migrates as a release without the migrations `names` did. Until [`to_present_names`], another [`migrate`] still leaves
-/// them out.
+/// What strict access and the replicas need, keyed by the identity of a node: no release before the identities had it.
+#[cfg(test)]
+pub(crate) const ON_IDENTITIES: [&str; 4] = [
+    "2026_12_29_100000_firewall_exposures",
+    "2026_12_29_110000_wireguard_address_waits",
+    "2026_12_29_120000_firewall_held_paths",
+    orbit_hub_core::db::replicas::LABELS_MIGRATION,
+];
+
+/// Migrates as a release without the migrations `names` did, which had not given nodes their identities either, nor kept
+/// what is keyed by them: the transport of an order, and what strict access needs. Until [`to_present_names`], another
+/// [`migrate`] still leaves them out.
 #[cfg(test)]
 pub(crate) async fn migrate_without(names: &[&'static str]) -> laravel::Result<()> {
     // Makes the `migrations` table and runs nothing.
@@ -839,9 +885,21 @@ pub(crate) async fn migrate_without(names: &[&'static str]) -> laravel::Result<(
     }
     .migrate(|_| {})
     .await?;
+    let identities = orbit_hub_core::db::node_ids::upgrade::MIGRATION;
+    let left_out = [
+        identities,
+        "2026_12_28_990000_order_transports",
+        orbit_hub_core::db::node_wire::MIGRATION,
+    ];
+    let names: std::collections::BTreeSet<_> = names
+        .iter()
+        .copied()
+        .chain(left_out)
+        .chain(ON_IDENTITIES)
+        .collect();
     for name in names {
         crate::db::sql("INSERT INTO migrations (migration, batch) VALUES (?1, 0)")?
-            .bind(*name)
+            .bind(name)
             .statement()
             .await?;
     }
@@ -1163,7 +1221,7 @@ mod tests {
     fn a_command_takes_only_its_database_from_the_working_directory() {
         const CHILD: &str = "ORBIT_TEST_WORKING_DIRECTORY_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            let app = tool("orbit.db", None);
+            let app = tool("orbit.db", WireGuardNetwork::testing());
             laravel::testing::__run(app.scope(async || migrate().await.unwrap()));
             drop(app);
             offline_tool(std::path::Path::new("orbit.db"), true);
@@ -1492,15 +1550,16 @@ mod tests {
         let (dir, app) = scratch("agent-tool-backfill");
         laravel::testing::__run(app.scope(async || {
             migrate().await.unwrap();
+            crate::db::insert_node("linux", "10.0.0.1", &[], chrono::Utc::now())
+                .await
+                .unwrap();
+            orbit_hub_core::testing::before_node_ids().await;
             for statement in [
                 "INSERT INTO nodes (name, host, platform, agent, created_at) VALUES ('mac', '10.44.0.6', 'macos', 1, '2026-12-01T00:00:00Z')",
                 "INSERT INTO nodes (name, host, platform, agent, created_at) VALUES ('ipad', '10.44.0.7', 'ipados', 0, '2026-12-01T00:00:00Z')",
             ] {
                 crate::db::sql(statement).unwrap().statement().await.unwrap();
             }
-            crate::db::insert_node("linux", "10.0.0.1", &[], chrono::Utc::now())
-                .await
-                .unwrap();
             let agent_tools = async || -> Vec<String> {
                 crate::db::sql(
                     "SELECT node || ' ' || status || ' ' || owned FROM tools
@@ -1523,11 +1582,14 @@ mod tests {
                     .await
                     .unwrap();
                 migrate().await.unwrap();
+                // The backfill names nodes, as the database did when it came.
+                orbit_hub_core::testing::before_node_ids().await;
                 assert_eq!(
                     agent_tools().await,
                     ["linux installed 1", "mac installed 1"]
                 );
             }
+            migrate().await.unwrap();
             let mac = crate::db::tools::find("mac", "agent", "orbit-agent")
                 .await
                 .unwrap()
@@ -1551,6 +1613,7 @@ mod tests {
             crate::db::insert_node("both-node", "10.0.0.11", &[], chrono::Utc::now())
                 .await
                 .unwrap();
+            orbit_hub_core::testing::before_node_ids().await;
             // Simulate legacy-node having only an old `agent` row and both-node having both rows.
             crate::db::sql(
                 "UPDATE tools SET manager = 'agent', desired_version = 'v1'
@@ -1585,7 +1648,10 @@ mod tests {
             .unwrap()
             .unwrap();
 
-            for _ in 0..2 {
+            for again in [false, true] {
+                if again {
+                    orbit_hub_core::testing::before_node_ids().await;
+                }
                 crate::db::sql("DELETE FROM migrations WHERE migration = ?1")
                     .unwrap()
                     .bind(MIGRATION)
@@ -1639,6 +1705,7 @@ mod tests {
         };
         laravel::testing::__run(app.scope(async || {
             migrate().await.unwrap();
+            orbit_hub_core::testing::before_node_ids().await;
             run("ALTER TABLE github_oauth_states DROP COLUMN redirect_uri").await;
             crate::db::sql("DELETE FROM migrations WHERE migration = ?1")
                 .unwrap()
@@ -1768,7 +1835,7 @@ mod tests {
             .unwrap();
             crate::db::sql(
                 "INSERT INTO instances (id, project_id, node, worker_node, name, status, kind, created_at, updated_at)
-                 VALUES (10, 1, 'n1', 'n2', 'production', 'active', 'production', 't', 't')",
+                 VALUES (10, 1, (SELECT id FROM nodes WHERE name = 'n1'), (SELECT id FROM nodes WHERE name = 'n2'), 'production', 'active', 'production', 't', 't')",
             )
             .unwrap()
             .statement()
@@ -1784,14 +1851,15 @@ mod tests {
                     .to_string()
                     .contains("node.has_instances")
             );
-            crate::db::sql("INSERT INTO node_removals (node, created_at) VALUES ('n3', 't')")
+            crate::db::sql("INSERT INTO node_removals (node, created_at)
+                 VALUES ((SELECT id FROM nodes WHERE name = 'n3'), 't')")
                 .unwrap()
                 .statement()
                 .await
                 .unwrap();
             let insert_removing_worker = crate::db::sql(
                 "INSERT INTO instances (id, project_id, node, worker_node, name, status, kind, created_at, updated_at)
-                 VALUES (11, 1, 'n1', 'n3', 'staging', 'active', 'production', 't', 't')",
+                 VALUES (11, 1, (SELECT id FROM nodes WHERE name = 'n1'), (SELECT id FROM nodes WHERE name = 'n3'), 'staging', 'active', 'production', 't', 't')",
             )
             .unwrap()
             .statement()
@@ -1803,7 +1871,7 @@ mod tests {
                     .contains("node.removing")
             );
             let update_removing_worker =
-                crate::db::sql("UPDATE instances SET worker_node = 'n3' WHERE id = 10")
+                crate::db::sql("UPDATE instances SET worker_node = (SELECT id FROM nodes WHERE name = 'n3') WHERE id = 10")
                     .unwrap()
                     .statement()
                     .await;
@@ -1947,7 +2015,7 @@ mod tests {
                     .collect()
             };
             migrate_to_former_names().await.unwrap();
-            crate::db::insert_node("build", "10.0.0.1", &[], chrono::Utc::now()).await.unwrap();
+            run("INSERT INTO nodes (name, host, created_at) VALUES ('build', '10.0.0.1', 't')").await;
             run("INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at) VALUES
                     (1, 'Shop', 'shop', 'SHP', 'laravel-app', 'none', 't', 't'),
                     (2, 'Blog', 'blog', 'BLG', 'laravel-app', 'none', 't', 't')")
@@ -2247,16 +2315,13 @@ mod tests {
             ),
         ];
         laravel::testing::__run(app.scope(async || {
-            migrate_without(&[hub_names::MIGRATION]).await.unwrap();
+            migrate_without(&[hub_names::AGENT_SLOT]).await.unwrap();
             to_present_names().await.unwrap();
             for (id, (manager, package, url, _)) in (1_i64..).zip(&tools) {
-                crate::db::insert_node(&format!("n{id}"), "10.0.0.1", &[], chrono::Utc::now())
-                    .await
-                    .unwrap();
-                crate::db::sql("DELETE FROM tools WHERE node = ?1")
+                crate::db::sql("INSERT INTO nodes (name, host, created_at) VALUES (?1, '10.0.0.1', 't')")
                     .unwrap()
                     .bind(format!("n{id}"))
-                    .delete()
+                    .statement()
                     .await
                     .unwrap();
                 crate::db::sql(
@@ -2306,9 +2371,8 @@ mod tests {
 
             migrate_to_former_names().await.unwrap();
             to_present_names().await.unwrap();
-            db::insert_node("existing", "10.0.0.8", &[], chrono::Utc::now())
-                .await
-                .unwrap();
+            db::sql("INSERT INTO nodes (name, host, created_at) VALUES ('existing', '10.0.0.8', '2026-12-18 00:00:00+00:00')")
+                .unwrap().statement().await.unwrap();
             db::sql("INSERT INTO projects (name, slug, code, type, source_access, created_at, updated_at)
                      VALUES ('Existing', 'existing', 'EXI', 'generic', 'github_app', 't', 't')")
                 .unwrap().statement().await.unwrap();
@@ -2452,6 +2516,7 @@ mod tests {
             use crate::db;
             migrate().await.unwrap();
             let fresh = schema().await;
+            orbit_hub_core::testing::before_node_ids().await;
             remove_access_schema().await;
             // An extension can add a pending migration while the core record is already present.
             db::sql("DROP TABLE probe_project_settings")
@@ -2564,10 +2629,11 @@ mod tests {
             let now = Utc::now();
             let first = Uuid::new_v4();
             let second = Uuid::new_v4();
+            db::insert_node("sabre", "10.0.0.1", &[], now).await.unwrap();
             for op in [first, second] {
                 db::sql(
                     "INSERT INTO operations (id, node, kind, params, status, created_at)
-                     VALUES (?1, 'sabre', 'ci.scaleset_proof', '{}', 'running', '2026-12-15T12:00:00Z')",
+                     VALUES (?1, (SELECT id FROM nodes WHERE name = 'sabre'), 'ci.scaleset_proof', '{}', 'running', '2026-12-15T12:00:00Z')",
                 )
                 .unwrap()
                 .bind(op.to_string())
@@ -2669,10 +2735,11 @@ mod tests {
             let op1 = Uuid::new_v4();
             let op_dup_slot = Uuid::new_v4();
             let op_dup_label = Uuid::new_v4();
+            db::insert_node("nick", "10.0.0.1", &[], now).await.unwrap();
             for op in [op0, op1, op_dup_slot, op_dup_label] {
                 db::sql(
                     "INSERT INTO operations (id, node, kind, params, status, created_at)
-                     VALUES (?1, 'nick', 'ci.scaleset_macos_native', '{}', 'running', '2026-12-15T18:00:00Z')",
+                     VALUES (?1, (SELECT id FROM nodes WHERE name = 'nick'), 'ci.scaleset_macos_native', '{}', 'running', '2026-12-15T18:00:00Z')",
                 )
                 .unwrap()
                 .bind(op.to_string())

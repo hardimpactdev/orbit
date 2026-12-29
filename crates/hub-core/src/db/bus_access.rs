@@ -10,6 +10,7 @@ use orbit_bus_proto::ticket::CLOCK_SKEW;
 use sha2::{Digest as _, Sha256};
 
 use super::{Result, sql};
+use crate::node_id::NodeId;
 
 /// Has the Hub give the bus the records again once they are committed, whatever becomes of whoever changed them. Every event
 /// of a node does the same ([`crate::realtime`]); a change of who may use the bus without one calls this.
@@ -72,32 +73,37 @@ fn generation(context: &[u8], parts: &[Option<&str>]) -> Generation {
 }
 
 /// The nodes that may connect, those that hold a key, and which of their certificates count.
-pub async fn nodes() -> Result<BTreeMap<String, Generation>> {
-    let rows = sql("SELECT name, nats_key FROM nodes WHERE nats_key IS NOT NULL")?
+pub async fn nodes() -> Result<BTreeMap<NodeId, Generation>> {
+    let rows = sql("SELECT id, nats_key FROM nodes WHERE nats_key IS NOT NULL")?
         .select()
         .await?;
     rows.iter()
-        .map(|row| Ok((row.try_get(0)?, node_generation(&row.try_get::<String>(1)?))))
+        .map(|row| {
+            let key: String = row.try_get(1)?;
+            Ok((NodeId::read(row, 0)?, node_generation(&key)))
+        })
         .collect()
 }
 
-/// Whether `generation` is the one of the key that the records have for `node` now.
-pub async fn holds(node: &str, generation: &Generation) -> Result<bool> {
-    let key = sql("SELECT nats_key FROM nodes WHERE name = ?1 AND nats_key IS NOT NULL")?
-        .bind(node)
-        .scalar::<String>()
+/// The name of `node`, if `generation` is the one of the key that the records have for it now.
+pub async fn holds(node: NodeId, generation: &Generation) -> Result<Option<String>> {
+    let row = sql("SELECT name, nats_key FROM nodes WHERE id = ?1 AND nats_key IS NOT NULL")?
+        .bind(node.to_string())
+        .select_one()
         .await?;
-    Ok(key.is_some_and(|key| node_generation(&key) == *generation))
+    let Some(row) = row else { return Ok(None) };
+    let (name, key): (String, String) = (row.try_get(0)?, row.try_get(1)?);
+    Ok((node_generation(&key) == *generation).then_some(name))
 }
 
 /// The nodes whose person's app may hear the Hub's notices: the serving host and those with a grant to it.
-pub async fn users(serving: Option<&str>) -> Result<BTreeMap<String, User>> {
+pub async fn users(serving: Option<&str>) -> Result<BTreeMap<NodeId, User>> {
     // A node that is being removed keeps its agent until the end, and its person's app nothing.
     let rows = sql(
-        "SELECT n.name, n.wireguard_public_key, coalesce(n.wireguard_ip, n.host), n.created_at, a.created_at
-         FROM nodes n LEFT JOIN node_access a ON a.consumer = n.name AND a.serving = ?1
+        "SELECT n.id, n.wireguard_public_key, coalesce(n.wireguard_ip, n.host), n.created_at, a.created_at
+         FROM nodes n LEFT JOIN node_access a ON a.consumer = n.id AND a.serving = (SELECT id FROM nodes WHERE name = ?1)
          WHERE (n.name = ?1 OR a.consumer IS NOT NULL)
-           AND n.name NOT IN (SELECT node FROM node_removals)",
+           AND n.id NOT IN (SELECT node FROM node_removals)",
     )?
     .bind(serving)
     .select()
@@ -110,7 +116,7 @@ pub async fn users(serving: Option<&str>) -> Result<BTreeMap<String, User>> {
                 machine: machine_generation(key?.as_deref(), address?.as_deref(), &created),
                 granted: row.try_get(4)?,
             };
-            Ok((row.try_get(0)?, user))
+            Ok((NodeId::read(row, 0)?, user))
         })
         .collect()
 }
@@ -148,7 +154,7 @@ pub async fn ticketed(
         .delete()
         .await?;
     sql(
-        "INSERT INTO bus_tickets (node, bus, generation, until) VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO bus_tickets (node, bus, generation, until) VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4)
          ON CONFLICT (node, bus, generation) DO UPDATE SET until = max(until, excluded.until), void = 0",
     )?
     .bind(node)
@@ -164,7 +170,7 @@ pub async fn ticketed(
 /// clock may run behind.
 pub async fn ticketed_at(node: &str, now: DateTime<Utc>) -> Result<Vec<String>> {
     let rows =
-        sql("SELECT DISTINCT bus FROM bus_tickets WHERE node = ?1 AND until > ?2 AND void = 0")?
+        sql("SELECT DISTINCT bus FROM bus_tickets WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND until > ?2 AND void = 0")?
             .bind(node)
             .bind(now.timestamp() - CLOCK_SKEW)
             .select()
@@ -173,17 +179,17 @@ pub async fn ticketed_at(node: &str, now: DateTime<Utc>) -> Result<Vec<String>> 
 }
 
 /// Notes that `bus` confirmed a list on which only the tickets count that `admits` names, by node and generation.
-pub async fn confirmed(bus: &Endpoint, admits: impl Fn(&str, &str) -> bool) -> Result<()> {
+pub async fn confirmed(bus: &Endpoint, admits: impl Fn(NodeId, &str) -> bool) -> Result<()> {
     let bus = bus.to_string();
     let rows = sql("SELECT node, generation FROM bus_tickets WHERE bus = ?1")?
         .bind(&bus)
         .select()
         .await?;
     for row in rows {
-        let (node, generation): (String, String) = (row.try_get(0)?, row.try_get(1)?);
-        if !admits(&node, &generation) {
+        let (node, generation): (NodeId, String) = (NodeId::read(&row, 0)?, row.try_get(1)?);
+        if !admits(node, &generation) {
             sql("DELETE FROM bus_tickets WHERE node = ?1 AND bus = ?2 AND generation = ?3")?
-                .bind(&node)
+                .bind(node.to_string())
                 .bind(&bus)
                 .bind(&generation)
                 .delete()
@@ -240,14 +246,37 @@ mod tests {
                 .unwrap()
         };
         let upgraded = schema().await;
-        run("ALTER TABLE nodes DROP COLUMN bus_certified_at").await;
-        run("DROP TABLE bus_tickets").await;
-        run("DELETE FROM migrations WHERE migration = '2026_12_28_970000_node_bus_certificates'")
-            .await;
         db::insert_node("mini", "10.0.0.5", &[], Utc::now())
             .await
             .unwrap();
         db::set_nats_key("mini", "its key").await.unwrap();
+        // The later columns of the same table, so that all come back in their order.
+        run("ALTER TABLE nodes DROP COLUMN firewall_ahead").await;
+        run("ALTER TABLE nodes DROP COLUMN firewall_recorded").await;
+        run("ALTER TABLE nodes DROP COLUMN firewall_sources").await;
+        run("ALTER TABLE nodes DROP COLUMN firewall_exposures").await;
+        run("ALTER TABLE nodes DROP COLUMN firewall_access").await;
+        run("ALTER TABLE operations DROP COLUMN listeners_kept").await;
+        run("DROP TABLE websocket_unresolved_listeners").await;
+        run("DROP TABLE websocket_unattached_listeners").await;
+        run("ALTER TABLE websocket_app_targets DROP COLUMN worker_listener_node").await;
+        run("ALTER TABLE websocket_app_targets DROP COLUMN listener_node").await;
+        run("DROP TABLE node_roles_served").await;
+        run("DROP TABLE wireguard_address_waits").await;
+        run("DELETE FROM migrations WHERE migration IN ('2026_12_29_100000_firewall_exposures', '2026_12_29_110000_wireguard_address_waits')")
+            .await;
+        run("DROP TABLE firewall_held_paths").await;
+        run("DELETE FROM migrations WHERE migration = '2026_12_29_120000_firewall_held_paths'")
+            .await;
+        crate::testing::before_node_ids().await;
+        // A later column of the same table, so that both come back in their order.
+        run("ALTER TABLE nodes DROP COLUMN firewall_peer_addresses").await;
+        run("DELETE FROM migrations WHERE migration = '2026_12_28_990000_firewall_peer_addresses'")
+            .await;
+        run("ALTER TABLE nodes DROP COLUMN bus_certified_at").await;
+        run("DROP TABLE bus_tickets").await;
+        run("DELETE FROM migrations WHERE migration = '2026_12_28_970000_node_bus_certificates'")
+            .await;
         laravel::db::migrate().await.unwrap();
         assert_eq!(schema().await, upgraded);
         let node = db::get_node("mini").await.unwrap().unwrap();
@@ -262,14 +291,15 @@ mod tests {
         let now = Utc::now();
         db::insert_node("mini", "10.0.0.5", &[], now).await.unwrap();
         db::set_nats_key("mini", "first").await.unwrap();
-        let first = nodes().await.unwrap()["mini"];
+        let id = db::node_ids::require("mini").await.unwrap();
+        let first = nodes().await.unwrap()[&id];
         assert_eq!(first, node_generation("first"));
         assert!(certified("mini", "first", None, now).await.unwrap());
         let noted = certified_at("mini").await.unwrap();
         assert!(noted.is_some());
 
         db::set_nats_key("mini", "second").await.unwrap();
-        assert_ne!(nodes().await.unwrap()["mini"], first);
+        assert_ne!(nodes().await.unwrap()[&id], first);
         assert!(!certified("mini", "first", None, now).await.unwrap());
         db::access::set_address("mini", Some("10.44.0.5"))
             .await
@@ -291,26 +321,33 @@ mod tests {
         for name in ["serving", "laptop", "stranger"] {
             db::insert_node(name, "10.0.0.5", &[], now).await.unwrap();
         }
-        db::sql("INSERT INTO node_access (consumer, serving, created_at) VALUES ('laptop', 'serving', ?1), ('stranger', 'laptop', ?1)")
+        db::sql("INSERT INTO node_access (consumer, serving, created_at) VALUES ((SELECT id FROM nodes WHERE name = 'laptop'), (SELECT id FROM nodes WHERE name = 'serving'), ?1), ((SELECT id FROM nodes WHERE name = 'stranger'), (SELECT id FROM nodes WHERE name = 'laptop'), ?1)")
             .unwrap()
             .bind(crate::db::ts(now))
             .statement()
             .await
             .unwrap();
         let held = users(Some("serving")).await.unwrap();
-        assert!(held.keys().eq(["laptop", "serving"]));
+        let laptop = db::node_ids::require("laptop").await.unwrap();
+        let serving = db::node_ids::require("serving").await.unwrap();
+        assert_eq!(
+            held.keys()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            [laptop, serving].into()
+        );
         assert!(users(None).await.unwrap().is_empty());
 
         // Each part of its identity ends the tickets it had.
-        let mut seen = vec![held["laptop"].clone()];
+        let mut seen = vec![held[&laptop].clone()];
         for change in [
             "UPDATE nodes SET wireguard_public_key = 'another' WHERE name = 'laptop'",
             "UPDATE nodes SET wireguard_ip = '10.44.0.9' WHERE name = 'laptop'",
             "UPDATE nodes SET created_at = '2030-01-01T00:00:00Z' WHERE name = 'laptop'",
-            "UPDATE node_access SET created_at = '2030-01-01T00:00:00Z' WHERE consumer = 'laptop'",
+            "UPDATE node_access SET created_at = '2030-01-01T00:00:00Z' WHERE consumer = (SELECT id FROM nodes WHERE name = 'laptop')",
         ] {
             db::sql(change).unwrap().statement().await.unwrap();
-            let now = users(Some("serving")).await.unwrap()["laptop"].clone();
+            let now = users(Some("serving")).await.unwrap()[&laptop].clone();
             assert!(!seen.contains(&now), "{change}");
             seen.push(now);
         }

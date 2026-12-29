@@ -71,9 +71,9 @@ impl Resend {
             Self::Node(node) => {
                 sql("SELECT annotation_id, revision FROM annotation_deliveries
                  WHERE state = 'ready' AND environment_id IN (
-                     SELECT environment_id FROM conn_environments WHERE node = ?1
+                     SELECT environment_id FROM conn_environments WHERE node = (SELECT id FROM nodes WHERE name = ?1)
                      UNION ALL
-                     SELECT environment_id FROM conn_node_environments WHERE node = ?1
+                     SELECT environment_id FROM conn_node_environments WHERE node = (SELECT id FROM nodes WHERE name = ?1)
                  ) ORDER BY created_at, annotation_id")?
                 .bind(node)
                 .select()

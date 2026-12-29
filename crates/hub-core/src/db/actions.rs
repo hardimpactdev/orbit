@@ -1352,9 +1352,9 @@ mod tests {
                 "DROP TABLE ci_actions_jobs",
                 "DROP TABLE ci_actions_attempts",
                 "DROP TABLE ci_actions_sources",
-                "INSERT INTO nodes (name, host, created_at) VALUES
-                    ('sabre', '10.44.0.2', '2026-12-01T00:00:00Z'),
-                    ('beast', '10.44.0.3', '2026-12-01T00:00:00Z')",
+                "INSERT INTO nodes (id, name, host, created_at) VALUES
+                    ('00000000-0000-4000-8000-000000000001', 'sabre', '10.44.0.2', '2026-12-01T00:00:00Z'),
+                    ('00000000-0000-4000-8000-000000000002', 'beast', '10.44.0.3', '2026-12-01T00:00:00Z')",
             ] {
                 db::sql(statement).unwrap().statement().await.unwrap();
             }

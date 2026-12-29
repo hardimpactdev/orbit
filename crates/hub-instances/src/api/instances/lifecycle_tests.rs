@@ -12,6 +12,7 @@ use crate::api::tests::{TestState, call, finished, online_node, state};
 use crate::bus::{Bus, fake::Agent};
 use crate::db::{self, instances as idb, routes as rdb};
 use crate::operations;
+use orbit_hub_core::testing::wire;
 
 fn code(body: &Value) -> &str {
     body["error"]["code"].as_str().unwrap_or_default()
@@ -760,6 +761,11 @@ async fn transfer_rerenders_env_and_network_access_for_the_destination(app: Appl
     .await;
     assert_eq!(op["data"]["status"], "succeeded", "{op}");
 
+    let bound =
+        "SELECT (SELECT name FROM nodes WHERE id = listener_node) FROM websocket_app_targets";
+    let bound = db::sql(bound).unwrap().scalar::<String>().await.unwrap();
+    assert_eq!(bound.as_deref(), Some("b"), "its own listener there");
+
     // Verify action order and destination `.env` + network access payload.
     let runs = agent.runs();
     let kinds: Vec<(&str, &str)> = runs
@@ -783,19 +789,20 @@ async fn transfer_rerenders_env_and_network_access_for_the_destination(app: Appl
     // destination reads through the relay. The source's copy goes only once the copy is recorded, and the destination's
     // once imported.
     let p = &s.subject_prefix;
+    let (a, b) = (wire("a").await, wire("b").await);
     let export_at = kinds
         .iter()
         .position(|x| *x == ("a", action::INSTANCE_TRANSFER_EXPORT))
         .unwrap();
-    assert_eq!(runs[export_at].params["bucket"], format!("{p}-out-a"));
+    assert_eq!(runs[export_at].params["bucket"], format!("{p}-out-{a}"));
     assert!(runs[import_at].params.get("bucket").is_none());
     let transfer = runs[export_at].params["transfer"].as_str().unwrap();
     assert_eq!(
         agent.object_moves(),
         vec![
-            format!("{p}-out-a -> {p}-in-b (kept): {transfer}"),
-            format!("{p}-out-a -> deleted: {transfer}"),
-            format!("{p}-in-b -> deleted: {transfer}"),
+            format!("{p}-out-{a} -> {p}-in-{b} (kept): {transfer}"),
+            format!("{p}-out-{a} -> deleted: {transfer}"),
+            format!("{p}-in-{b} -> deleted: {transfer}"),
         ]
     );
     // The wake on the destination keeps the address the import reported, not the source's.
@@ -1390,7 +1397,7 @@ async fn a_rolled_back_transfer_records_the_woken_source_awake(app: Application)
     ] {
         idb::set_power(id, "asleep", Utc::now()).await.unwrap();
         // The export that fails had sent its object, and the node's answer names none.
-        let out = format!("{}-out-a", s.subject_prefix);
+        let out = format!("{}-out-{}", s.subject_prefix, wire("a").await);
         agent.put_object(&out, name, b"export".to_vec());
         let plan = Plan {
             instance_id: id,
@@ -1444,9 +1451,10 @@ async fn a_rolled_back_transfer_records_the_woken_source_awake(app: Application)
         assert_eq!(restore.params["address"], "10.253.0.20", "{name}");
         // The export leaves both nodes' buckets.
         let p = &s.subject_prefix;
+        let source = wire("a").await;
         let moves = agent.object_moves();
         assert!(
-            moves.contains(&format!("{p}-out-a -> deleted: {name}")),
+            moves.contains(&format!("{p}-out-{source} -> deleted: {name}")),
             "{name}: {moves:?}"
         );
         assert_eq!(agent.stored_object_count(), 0, "{name}");
@@ -1563,7 +1571,8 @@ async fn a_transfer_with_an_unpinned_node_falls_back_to_nats(app: Application) {
         );
         assert!(runs[0].params["bucket"].is_string() && runs[0].params.get("carrier").is_none());
         let p = &s.subject_prefix;
-        let copied = format!("{p}-out-a -> {p}-in-b (kept): {name}");
+        let (a, b) = (wire("a").await, wire("b").await);
+        let copied = format!("{p}-out-{a} -> {p}-in-{b} (kept): {name}");
         assert!(s.bus.agent().unwrap().object_moves().contains(&copied));
     }
 }
@@ -1634,8 +1643,7 @@ async fn a_transfer_whose_export_began_over_nats_ends_over_nats(app: Application
         let (ran, moved) = (agent.runs().len(), agent.object_moves().len());
         if outstanding {
             agent.hold_kind(export);
-            let params =
-                json!({"instance_id": 1, "transfer": name, "bucket": format!("{p}-out-{source}")});
+            let params = json!({"instance_id": 1, "transfer": name, "bucket": format!("{p}-out-{}", wire(source).await)});
             let state = (*s).clone();
             let former = laravel::task::spawn(async move {
                 operations::send_order(&state, source, export, params, order).await
@@ -1664,7 +1672,8 @@ async fn a_transfer_whose_export_began_over_nats_ends_over_nats(app: Application
                 .iter()
                 .any(|(_, kind)| kind.starts_with("bulk."))
         );
-        let (out, copy) = (format!("{p}-out-{source}"), format!("{p}-in-{destination}"));
+        let (from, to) = (wire(source).await, wire(destination).await);
+        let (out, copy) = (format!("{p}-out-{from}"), format!("{p}-in-{to}"));
         assert_eq!(
             agent.object_moves()[moved..],
             [
@@ -3756,8 +3765,8 @@ async fn a_failed_production_transfer_restores_the_source_release(app: Applicati
     let p = &s.subject_prefix;
     let moves = agent.object_moves();
     for gone in [
-        format!("{p}-in-p2 -> deleted: {name}"),
-        format!("{p}-out-p1 -> deleted: {name}"),
+        format!("{p}-in-{} -> deleted: {name}", wire("p2").await),
+        format!("{p}-out-{} -> deleted: {name}", wire("p1").await),
     ] {
         assert!(moves.contains(&gone), "{moves:?}");
     }
@@ -3823,6 +3832,15 @@ fn split_transfer_app() -> Application {
         let agent = Agent::new(split_transfer_answer);
         s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
     })
+}
+
+/// The worker's agent keeps grants, as its first report says.
+fn worker_keeps_grants(s: &crate::AppState) {
+    let known = orbit_proto::state::KnownRoles {
+        capabilities: vec![orbit_proto::FIREWALL_GRANTS_CAPABILITY.into()],
+        ..Default::default()
+    };
+    s.node_states.record_known_roles("w1", known);
 }
 
 /// Three app-prod nodes on one LAN: source web `p1`, destination `p2` and worker `w1`; a split production Instance
@@ -3912,6 +3930,7 @@ async fn a_split_production_transfer_moves_only_the_web_release(app: Application
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap().clone();
     let (id, worker_process) = split_production(&agent).await;
+    worker_keeps_grants(&s);
 
     let (status, res) = post(
         &s,
@@ -3948,6 +3967,13 @@ async fn a_split_production_transfer_moves_only_the_web_release(app: Application
     let publish = position(&orders, "p2", action::ROUTE_CADDY_CONVERGE, any);
     let withdraw = position(&orders, "p1", action::ROUTE_CADDY_CONVERGE, any);
     let restore = position(&orders, "w1", cutover, phase("restore_quiesced"));
+    // The destination serves: its grants become permanent, and the source's end.
+    let settle = position(&orders, "w1", cutover, phase("settle_grants"));
+    let settled = json!({
+        "phase": "settle_grants", "instance_id": id, "live": LIVE, "web_peer": DEST_LAN,
+    });
+    assert_eq!(orders[settle].2, settled);
+    assert!(restore < settle, "{orders:?}");
     let destroy = position(&orders, "p1", action::INSTANCE_DESTROY, any);
     assert!(
         read < identity
@@ -4035,6 +4061,7 @@ async fn a_failed_split_production_transfer_restores_the_source_and_the_worker(a
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap().clone();
     let (id, worker_process) = split_production(&agent).await;
+    worker_keeps_grants(&s);
     let plan = Plan {
         instance_id: id,
         source: "p1".into(),
@@ -4077,6 +4104,15 @@ async fn a_failed_split_production_transfer_restores_the_source_and_the_worker(a
         "the worker admits the source web node again"
     );
     assert_eq!(orders[worker].2["transfer"], "fail-import-split-1");
+    let settle = position(&orders, "w1", action::INSTANCE_SPLIT_WORKER_CUTOVER, |p| {
+        p["phase"] == "settle_grants"
+    });
+    assert!(worker < settle, "{orders:?}");
+    assert_eq!(
+        orders[settle].2["web_peer"],
+        json!(SRC_LAN),
+        "the source still serves"
+    );
     assert!(
         orders
             .iter()
@@ -4103,6 +4139,7 @@ async fn a_split_production_transfer_rolls_the_worker_restore_forward(app: Appli
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap().clone();
     let (id, _) = split_production(&agent).await;
+    worker_keeps_grants(&s);
     let plan = Plan {
         instance_id: id,
         source: "p1".into(),
@@ -4249,6 +4286,7 @@ async fn a_resumed_split_transfer_without_a_path_quiesces_no_worker(app: Applica
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap().clone();
     let (id, _) = split_production(&agent).await;
+    worker_keeps_grants(&s);
     crate::bulk::test_ready(&s, &["p1", "p2"]).await;
     without_private_address(&["p1"]).await;
     for (n, queued) in [true, false].into_iter().enumerate() {

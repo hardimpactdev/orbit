@@ -19,7 +19,7 @@ fn code(body: &Value) -> &str {
     body["error"]["code"].as_str().unwrap_or_default()
 }
 
-async fn project(s: &TestState, slug: &str, kind: &str) {
+pub(super) async fn project(s: &TestState, slug: &str, kind: &str) {
     let body = if kind == "generic" {
         json!({"slug": slug, "type": "generic"})
     } else {
@@ -998,13 +998,15 @@ async fn a_seed_archive_reaches_its_node_the_way_the_node_can_read_it(app: Appli
                 .unwrap();
         }
     };
+    nodes().await;
+    let dev = orbit_hub_core::testing::wire("dev").await;
     store("seed-bulk-0001").await;
     crate::bulk::test_ready(&s, &["dev"]).await;
     let carried = hand_over_seed(&s, "dev", "seed-bulk-0001").await;
     assert_eq!(carried, Ok(Carrier::Bulk));
-    assert!(s.artifacts.open(Place::In("dev"), "seed-bulk-0001").is_ok());
+    assert!(s.artifacts.open(Place::In(&dev), "seed-bulk-0001").is_ok());
     discard_seed(&s, Some(Carrier::Bulk), "dev", "seed-bulk-0001").await;
-    for place in [Place::In("dev"), Place::SeedArchives] {
+    for place in [Place::In(&dev), Place::SeedArchives] {
         assert!(s.artifacts.open(place, "seed-bulk-0001").is_err());
     }
     assert!(agent.object_moves().is_empty());
@@ -1013,7 +1015,7 @@ async fn a_seed_archive_reaches_its_node_the_way_the_node_can_read_it(app: Appli
     crate::bulk::test_report(&s, "dev", true, None);
     let carried = hand_over_seed(&s, "dev", "seed-nats-0001").await;
     assert_eq!(carried, Ok(Carrier::Nats));
-    let in_bucket = format!("{p}-in-dev");
+    let in_bucket = format!("{p}-in-{dev}");
     assert_eq!(
         agent.get_object(&in_bucket, "seed-nats-0001").as_deref(),
         Some(&b"seed"[..])
@@ -1067,6 +1069,7 @@ async fn a_create_reads_a_former_seed_without_a_bulk_address(app: Application) {
 
     let s = state(&app).await;
     online_dev(&s).await;
+    let dev = orbit_hub_core::testing::wire("dev").await;
     let agent = s.bus.agent().unwrap().clone();
     let kept = json!({"name": "seed-kept-000001", "sha256": "ab".repeat(32), "bytes": 4});
     let (place, kind) = (Place::SeedArchives, Kind::SeedArchive);
@@ -1117,8 +1120,8 @@ async fn a_create_reads_a_former_seed_without_a_bulk_address(app: Application) {
         assert_eq!(
             moves,
             [
-                format!("{p}-seed-archives -> {p}-in-dev: {name}"),
-                format!("{p}-in-dev -> deleted: {name}"),
+                format!("{p}-seed-archives -> {p}-in-{dev}: {name}"),
+                format!("{p}-in-{dev} -> deleted: {name}"),
                 format!("{p}-seed-archives -> deleted: {name}"),
             ]
         );
@@ -1131,6 +1134,7 @@ async fn a_create_reads_a_former_seed_without_a_bulk_address(app: Application) {
 async fn a_default_adopts_a_seed_archive_and_keeps_its_own_key(app: Application) {
     let s = state(&app).await;
     online_dev(&s).await;
+    let dev = orbit_hub_core::testing::wire("dev").await;
     project(&s, "shop", "laravel-app").await;
     let upload = |bytes: Vec<u8>| {
         s.app
@@ -1208,8 +1212,8 @@ async fn a_default_adopts_a_seed_archive_and_keeps_its_own_key(app: Application)
     assert_eq!(
         s.bus.agent().unwrap().object_moves(),
         vec![
-            format!("{p}-in-dev: {name} ({upload_size} bytes)"),
-            format!("{p}-in-dev -> deleted: {name}"),
+            format!("{p}-in-{dev}: {name} ({upload_size} bytes)"),
+            format!("{p}-in-{dev} -> deleted: {name}"),
         ]
     );
     let content = made.params["environment"]["content"].as_str().unwrap();
@@ -3035,6 +3039,7 @@ fn wake_recording_app() -> Application {
 /// timer.
 #[laravel::test(app = wake_recording_app)]
 async fn a_finished_copy_wakes_its_defaults_automatic_deployment(_app: Application) {
+    db::insert_node("dev", "h", &[], Utc::now()).await.unwrap();
     let op = running_copy(41, 902).await;
     finish(&op).await;
     let woken = WOKEN.lock().unwrap().clone();
