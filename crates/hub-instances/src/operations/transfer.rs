@@ -440,13 +440,14 @@ async fn before_cutover<'a>(
             require_online(state, &plan.source).await?;
             require_online(state, &plan.destination).await?;
             let mut export = json!({"instance_id": id, "transfer": plan.transfer});
+            // The order names the bucket, so the source stays who it is until it answered.
+            let source = orbit_hub_core::node_wire::hold(state, &plan.source).await?;
             match asked.carrier {
                 Carrier::Nats => {
                     crate::objects::ensure_out_bucket(state, &plan.source).await?;
-                    export["bucket"] = json!(orbit_proto::object::out_bucket(
-                        &state.subject_prefix,
-                        &plan.source
-                    ));
+                    let bucket =
+                        orbit_proto::object::out_bucket(&state.subject_prefix, &source.token);
+                    export["bucket"] = json!(bucket);
                 }
                 Carrier::Bulk => asked.name_lane(&mut export),
             }

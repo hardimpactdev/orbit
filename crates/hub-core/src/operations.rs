@@ -1507,17 +1507,38 @@ pub async fn send_action(state: &AppState, node: &str, kind: &str, params: Value
     send_order(state, node, kind, params, order_id(kind, None)).await
 }
 
-/// [`send_action`] for what belongs to NATS whatever reaches the node: the streams an agent publishes there.
+/// [`send_action`], and over which transport the node got the order.
+pub(crate) async fn send_action_over(
+    state: &AppState,
+    node: &str,
+    kind: &str,
+    params: Value,
+) -> Result<(Value, Transport), JobError> {
+    let id = order_id(kind, None);
+    let output = send_order(state, node, kind, params, id.clone()).await?;
+    let sent = db::order_transports::pinned(&id, node)
+        .await
+        .map_err(db_err)?;
+    let sent = sent.ok_or_else(|| format!("the transport of order {id} is not saved"))?;
+    Ok((output, sent))
+}
+
+/// [`send_action`] for what belongs to NATS whatever reaches the node, and to who the node is there: the streams an agent publishes as
+/// `token`. It is sent to nobody once the node is another one.
 pub(crate) async fn send_action_over_nats(
     state: &AppState,
     node: &str,
+    token: &str,
     kind: &str,
     params: Value,
 ) -> JobResult {
     let id = order_id(kind, None);
     let pinned = db::order_transports::pin(&id, node, Some(Transport::Nats)).await;
     pinned.map_err(db_err)?;
-    send_order(state, node, kind, params, id).await
+    match send_order_to(state, node, Some(token), kind, params, id).await? {
+        OrderReceiptOutcome::Receipt(receipt) => receipt.into_result(),
+        OrderReceiptOutcome::FencedPreStart => Err(rpc::cancelled()),
+    }
 }
 
 /// Sends one action as the job's step `step` (letters, digits and `-`): its order id stays the same however many sends
@@ -1618,6 +1639,18 @@ pub async fn send_order_receipt_outcome(
     params: Value,
     id: String,
 ) -> Result<OrderReceiptOutcome, JobError> {
+    send_order_to(state, node, None, kind, params, id).await
+}
+
+/// [`send_order_receipt_outcome`]. With `token`, the order goes over NATS only to the node as that.
+async fn send_order_to(
+    state: &AppState,
+    node: &str,
+    token: Option<&str>,
+    kind: &str,
+    params: Value,
+    id: String,
+) -> Result<OrderReceiptOutcome, JobError> {
     let mut params = ZeroizingParams(params);
     // The agent drops an order whose id it cannot journal without a receipt; refuse it here instead of waiting it out.
     if !orbit_proto::is_order_id(&id) {
@@ -1634,17 +1667,34 @@ pub async fn send_order_receipt_outcome(
         .configure_order(kind, &mut params.0, snapshot)?;
     crate::bulk::configure_order(kind, &mut params.0).await?;
     let timeout = order_timeout(kind, &params.0);
-    let expires_at = Utc::now() + timeout;
     let order = match route(state, node, &id, bus_work(kind, &params.0)).await? {
         // The params are sealed to the node's key: no secret is ever plain text on NATS.
-        Route::Nats { recipient } => cancel::Dispatch::Nats {
-            order: Order::sealed(id, kind.into(), node, &params.0, expires_at, &recipient)
-                .map_err(|err| format!("seal the order for node {node}: {err}"))?,
-            recipient,
-        },
+        Route::Nats { recipient } => {
+            let open = crate::node_wire::hold(state, node).await?;
+            if token.is_some_and(|token| token != open.token) {
+                return Err(crate::node_wire::moving(node));
+            }
+            // The time it may take begins when it can go out.
+            let expires_at = Utc::now() + timeout;
+            let sealed = Order::sealed(
+                id,
+                kind.into(),
+                &open.token,
+                &params.0,
+                expires_at,
+                &recipient,
+            );
+            cancel::Dispatch::Nats {
+                order: sealed.map_err(|err| format!("seal the order for node {node}: {err}"))?,
+                open,
+                recipient,
+            }
+        }
         Route::Bus => {
             bus_orders::fits(timeout)?;
-            let signed = bus_orders::sign(node, id, kind, &params.0, expires_at).await?;
+            let expires_at = Utc::now() + timeout;
+            let to = db::node_ids::require(node).await.map_err(db_err)?;
+            let signed = bus_orders::sign(to, id, kind, &params.0, expires_at).await?;
             cancel::Dispatch::Bus(signed)
         }
     };
@@ -1800,9 +1850,11 @@ pub async fn cancel_order(
     let route = route(state, node, &order.id, BusWork::None).await;
     match route.map_err(|error| error.to_string())? {
         Route::Nats { recipient } => {
+            let wire = crate::node_wire::token(node).await;
+            let wire = wire.map_err(|error| error.to_string())?;
             let sent = state
                 .bus
-                .call_retrying(node, &recipient, order, wait, retry);
+                .call_retrying(node, &wire, &recipient, order, wait, retry);
             sent.await
         }
         Route::Bus => bus_orders::cancel(&state.bus_link, node, order, wait, retry).await,
@@ -1826,8 +1878,19 @@ pub async fn wait_order_receipt(
     let chosen = choose(state, node, BusWork::None).await?;
     let pinned = db::order_transports::pin(order_id, node, chosen).await;
     match pinned.map_err(db_err)? {
-        Transport::Nats => state.bus.wait_receipt(node, order_id, timeout).await,
-        Transport::Bus => bus_orders::wait_receipt(&state.bus_link, node, order_id, timeout).await,
+        Transport::Nats => {
+            let open = crate::node_wire::hold(state, node).await?;
+            let waited = state
+                .bus
+                .wait_receipt(node, &open.token, order_id, timeout)
+                .await;
+            own_result(node, &open.token, waited)
+        }
+        Transport::Bus => {
+            let own = on_bus(node).await?;
+            let waited = bus_orders::wait_receipt(&state.bus_link, node, order_id, timeout).await;
+            own_result(node, &own, waited)
+        }
     }
 }
 
@@ -1856,9 +1919,11 @@ pub async fn recall_order_journal(
                 .await
                 .map_err(db_err)?
                 .min(timeout);
+            let own = on_bus(node).await?;
             let recalled =
                 bus_orders::recall(&state.bus_link, node, order_id, timeout, retry).await?;
-            return recalled.ok_or_else(|| {
+            let recalled = recalled.map(|result| own_result(node, &own, Ok(result)));
+            return recalled.transpose()?.ok_or_else(|| {
                 JobError::coded(
                     "operation.no_result",
                     format_args!("node {node} has no result of order {order_id}"),
@@ -1867,16 +1932,37 @@ pub async fn recall_order_journal(
         }
     };
     let expired_at = Utc::now() - chrono::Duration::seconds(60);
+    let open = crate::node_wire::hold(state, node).await?;
     let probe = Order::sealed(
         order_id.to_owned(),
         kind.to_owned(),
-        node,
+        &open.token,
         &serde_json::json!({}),
         expired_at,
         &recipient,
     )
     .map_err(|err| format!("seal journal recall probe for node {node}: {err}"))?;
-    state.bus.send(node, &probe, timeout).await
+    let recalled = state.bus.send(node, &open.token, &probe, timeout).await;
+    own_result(node, &open.token, recalled)
+}
+
+/// Who `node` is on the message bus.
+async fn on_bus(node: &str) -> Result<String, JobError> {
+    let id = db::node_ids::require(node).await;
+    Ok(id.map_err(db_err)?.to_string())
+}
+
+/// What `node` answered to an order over a transport where it is `wire`, with its state under the node's name
+/// ([`crate::node_wire::own_state`]).
+fn own_result(
+    node: &str,
+    wire: &str,
+    result: Result<orbit_proto::ActionResult, JobError>,
+) -> Result<orbit_proto::ActionResult, JobError> {
+    result.map(|mut result| {
+        crate::node_wire::own_state(node, wire, &mut result);
+        result
+    })
 }
 
 #[cfg(test)]

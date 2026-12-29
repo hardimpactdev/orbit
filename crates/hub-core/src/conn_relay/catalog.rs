@@ -370,6 +370,8 @@ mod tests {
             .await
             .unwrap();
         db::set_nats_key(name, &format!("U{name}")).await.unwrap();
+        // Its reports below name it as the agents from before the identities do.
+        db::node_wire::test_legacy(name, None).await;
         db::record_seal_key(name, &state.bus.agent().unwrap().seal_key(name))
             .await
             .unwrap();

@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
+use crate::node_id::NodeId;
 use crate::ssh::{self, Endpoint, Identity, Payload};
 
 /// The login user node:add creates by default, or reuses on a node shared with another Orbit.
@@ -192,10 +193,14 @@ impl SshBootstrap {
         let hub_public_key = crate::db::hub_key::public_key()
             .await
             .map_err(|error| format!("read the Hub's signing key: {error}"))?;
+        let node_id = crate::db::node_ids::require(&target.name)
+            .await
+            .map_err(|error| format!("read the node's identity: {error}"))?;
         let host_key = ssh::scan(&endpoint, &target.ssh_host_fingerprint, deadline).await?;
         let script = script(&Script {
             settings: &self.settings,
             target,
+            node_id,
             login_key: self.former.public_key(),
             agent,
             seed_len: nats_seed.len(),
@@ -366,6 +371,8 @@ pub fn command(ssh_user: &str, script: &str) -> String {
 pub struct Script<'a> {
     pub settings: &'a Settings,
     pub target: &'a Target,
+    /// The node's identity, which it connects to NATS as.
+    pub node_id: NodeId,
     pub login_key: &'a str,
     pub agent: &'a Agent,
     /// The length of the NATS seed the session sends on stdin.
@@ -383,6 +390,7 @@ pub struct Script<'a> {
 /// - `check_ubuntu`: strict `/etc/os-release` check for Ubuntu (`resolute`) without executing its content;
 /// - `check_account_identity`: refuses `uid == 0`, relative homes, and `/`;
 /// - `real_dir` / `opt_real_dir` / `opt_real_file`: refuses symlinks and wrong file types;
+/// - `check_identity`: refuses a host whose agent stored another node's identity;
 /// - `append_key`: reads and appends to `authorized_keys` with kernel `O_NOFOLLOW` (`dd iflag/oflag=nofollow`).
 const BOOTSTRAP_GUARDS: &str = r#"os_val() {
   v="$1"
@@ -509,6 +517,13 @@ opt_real_dir() {
 opt_real_file() {
   if [ -L "$1" ] || { [ -e "$1" ] && ! [ -f "$1" ]; }; then echo "node.bootstrap_unsafe: $1 is not a real file" >&2; exit 1; fi
 }
+check_identity() {
+  opt_real_file "$1"
+  if [ -f "$1" ] && [ "$(dd if="$1" iflag=nofollow status=none)" != "$2" ]; then
+    echo "node.bootstrap_identity_conflict: $1 says that this host is another node; remove that node's agent and its folder first" >&2
+    exit 1
+  fi
+}
 create_key_file() {
   if ! [ -e "$1" ]; then
     (umask 077; dd if=/dev/null of="$1" conv=excl oflag=nofollow status=none)
@@ -531,10 +546,12 @@ pub fn script(s: &Script) -> String {
     let firewall_ports =
         serde_json::to_string(&s.settings.firewall_ports).expect("transport ports serialize");
     let mut env = format!(
-        "ORBIT_FIREWALL_PORTS='{firewall_ports}'\nORBIT_NATS_URL={}\nORBIT_NODE={}\nORBIT_SUBJECT_PREFIX={}\nORBIT_NATS_CREDENTIALS=/etc/{p}/nats.nkey\nORBIT_NAME_PREFIX={p}\nORBIT_AGENT_UNIT={p}-agent.service\n{key_var}={hub_key}",
+        "ORBIT_FIREWALL_PORTS='{firewall_ports}'\nORBIT_NATS_URL={}\nORBIT_NODE={}\n{id_var}={}\nORBIT_SUBJECT_PREFIX={}\nORBIT_NATS_CREDENTIALS=/etc/{p}/nats.nkey\nORBIT_NAME_PREFIX={p}\nORBIT_AGENT_UNIT={p}-agent.service\n{key_var}={hub_key}",
         s.settings.agent_nats_url,
         s.target.name,
+        s.node_id,
         s.settings.subject_prefix,
+        id_var = orbit_proto::identity::NODE_ID_VAR,
         key_var = orbit_proto::bulk::HUB_KEY_VAR,
         hub_key = s.hub_public_key,
     );
@@ -605,6 +622,12 @@ put() {{
 # Verify supported Ubuntu release and host clock before any host mutation.
 check_ubuntu /etc/os-release
 check_clock {hub_epoch} {max_skew}
+
+# An agent stores who its node is once and for good. A host that still has another node's agent keeps it as it is, with its
+# credentials and settings, until somebody removes that.
+opt_real_dir "/var/lib/$p"
+opt_real_dir "/var/lib/$p/agent"
+check_identity "/var/lib/$p/agent/{id_file}" {node_id}
 
 # The login user, reused when it exists. Refuse uid 0, unsafe homes and symlinks before writing.
 id -u "$u" >/dev/null 2>&1 || useradd --create-home --home-dir "/home/$u" --shell /bin/bash "$u"
@@ -695,6 +718,8 @@ echo {done}
         env = quote(&env),
         unit = quote(&unit),
         done = DONE,
+        id_file = orbit_proto::identity::NODE_ID_FILE,
+        node_id = quote(&s.node_id.to_string()),
         hub_epoch = s.hub_epoch,
         max_skew = MAX_BOOTSTRAP_SKEW_SECS,
     )
@@ -787,6 +812,12 @@ mod tests {
         }
     }
 
+    const NODE_ID: &str = "7d9f1c1e-5b1a-4c57-9c1c-3b1f0e6a2d11";
+
+    fn node_id() -> NodeId {
+        NODE_ID.parse().unwrap()
+    }
+
     fn target() -> Target {
         Target {
             name: "app-dev".into(),
@@ -817,6 +848,7 @@ mod tests {
         script(&Script {
             settings: &settings(),
             target,
+            node_id: node_id(),
             login_key: "ssh-ed25519 AAAA",
             agent: &agent(),
             seed_len: 58,
@@ -862,6 +894,7 @@ mod tests {
         let s = script(&Script {
             settings: &settings,
             target: &target(),
+            node_id: node_id(),
             login_key: "ssh-ed25519 AAAA",
             agent: &agent(),
             seed_len: 58,
@@ -909,7 +942,7 @@ mod tests {
         assert!(!s.contains("-runtime"));
         assert!(s.contains("EnvironmentFile=/etc/orbit-alt/agent.env"));
         assert!(s.contains(
-            "ORBIT_NATS_URL=nats://10.232.2.11:4222\nORBIT_NODE=app-dev\nORBIT_SUBJECT_PREFIX=alt\nORBIT_NATS_CREDENTIALS=/etc/orbit-alt/nats.nkey\nORBIT_NAME_PREFIX=orbit-alt\nORBIT_AGENT_UNIT=orbit-alt-agent.service\nORBIT_HUB_PUBLIC_KEY=HUB-KEY'"
+            "ORBIT_NATS_URL=nats://10.232.2.11:4222\nORBIT_NODE=app-dev\nORBIT_NODE_ID=7d9f1c1e-5b1a-4c57-9c1c-3b1f0e6a2d11\nORBIT_SUBJECT_PREFIX=alt\nORBIT_NATS_CREDENTIALS=/etc/orbit-alt/nats.nkey\nORBIT_NAME_PREFIX=orbit-alt\nORBIT_AGENT_UNIT=orbit-alt-agent.service\nORBIT_HUB_PUBLIC_KEY=HUB-KEY'"
         ));
         assert!(s.contains(
             r#"ORBIT_FIREWALL_PORTS='\''{"nats":4222,"agent_nats":4222,"realtime":null,"wireguard":51820,"bulk":4460,"bus":4470}'\''"#
@@ -1237,6 +1270,7 @@ mod tests {
         let out = script(&Script {
             settings: &s,
             target: &target(),
+            node_id: node_id(),
             login_key: "ssh-ed25519 AAAA",
             agent: &agent(),
             seed_len: 58,
@@ -1277,6 +1311,79 @@ mod tests {
         assert!(wireguard_public_key(&[&marker, &marker, DONE]).is_err());
         let invalid = format!("{WIREGUARD_PUBLIC_KEY}{}", key.trim_end_matches('='));
         assert!(wireguard_public_key(&[&invalid, DONE]).is_err());
+    }
+
+    /// A host that still has another node's agent, as a removal on the Hub alone leaves it. The script stops there before it touches
+    /// anything. One without a stored identity, or with this node's, is set up.
+    #[test]
+    fn a_host_that_is_another_node_is_left_as_it_is() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bin = tempfile::tempdir().unwrap();
+        if !host_dd_supports_excl_and_nofollow(bin.path()) {
+            return;
+        }
+        // The first command that changes a host. A test goes no further.
+        let trap = "#!/bin/sh\necho reached >> \"$ORBIT_TEST_REACHED\"\nexit 9\n";
+        for name in ["useradd", "systemctl", "install", "mv", "visudo"] {
+            let path = bin.path().join(name);
+            std::fs::write(&path, trap).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let own = node_id().to_string();
+        let other = "0d2c1a2e-6f0a-4f0e-8a51-7f3c8f6f0b77";
+        for (stored, goes_on) in [(None, true), (Some(&*own), true), (Some(other), false)] {
+            let host = tempfile::tempdir().unwrap();
+            let root = host.path().to_str().unwrap();
+            let kept = [
+                ("etc/orbit-alt/nats.nkey", "synthetic-former-seed"),
+                ("etc/orbit-alt/agent.env", "ORBIT_NODE=former"),
+                ("var/lib/orbit-alt/agent/journal/op", "{}"),
+            ];
+            for (path, text) in kept {
+                let path = host.path().join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            let file = host.path().join("var/lib/orbit-alt/agent/node_id");
+            if let Some(stored) = stored {
+                std::fs::write(&file, format!("{stored}\n")).unwrap();
+            }
+            let reached = bin.path().join("reached");
+            let _ = std::fs::remove_file(&reached);
+            let script = render()
+                .replace("check_ubuntu /etc/os-release", ":")
+                .replace("check_clock 1765800000 15", ":")
+                .replace("u=orbit\n", "u=orbit-test-nobody\n")
+                .replace("/var/lib/", &format!("{root}/var/lib/"))
+                .replace("/etc/", &format!("{root}/etc/"))
+                .replace("/opt/", &format!("{root}/opt/"));
+            let path = std::env::var("PATH").unwrap_or_default();
+            let out = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .env("PATH", format!("{}:{path}", bin.path().display()))
+                .env("ORBIT_TEST_REACHED", &reached)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "the test's own commands stop it");
+            assert_eq!(reached.exists(), goes_on, "{stored:?}");
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!(
+                said.contains("node.bootstrap_identity_conflict"),
+                !goes_on,
+                "{said}"
+            );
+            assert!(!said.contains("synthetic"), "{said}");
+            for (path, text) in kept {
+                assert_eq!(
+                    std::fs::read_to_string(host.path().join(path)).unwrap(),
+                    text
+                );
+            }
+            let left = std::fs::read_to_string(&file).ok();
+            assert_eq!(left.as_deref().map(str::trim), stored);
+        }
     }
 
     #[test]

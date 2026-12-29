@@ -7,9 +7,9 @@ use laravel::db::Transaction;
 
 use super::{Result, hub_rename};
 
-/// The last migration that changed how what the Hub reads is recorded. A Hub binary that does not hold it cannot read
-/// this Hub's database.
-pub const MIGRATION: &str = super::node_ids::upgrade::MIGRATION;
+/// The last migration that changed how what the Hub reads is recorded, or who its nodes are to it. A Hub binary that does not
+/// hold it cannot read this Hub's database, or refuses the nodes that moved to their identities.
+pub const MIGRATION: &str = super::node_wire::MIGRATION;
 
 /// The last migration that renamed what the Hub reads (`app::agent_slot_migration`).
 pub const AGENT_SLOT: &str = "2026_12_27_130000_scaleset_macos_agent_slot";

@@ -62,7 +62,7 @@ sequenceDiagram
     %% deviation: direct HTTP NDJSON stream through Hub replaces Orbit's Reverb viewer lease (open, subscribe, activate, log-streams.changed, 20 s renew, close)
     GW->>A: Open live log stream<br/>Process target · lines
     %%> What it does:
-    %%> - follows the transport that reaches the node when the log opens, as `instance:logs` does. A log never changes to the other one: one on NATS ends with `log.ended` (`source_unavailable`) once the node is on the message bus
+    %%> - follows the transport that reaches the node when the log opens, as `instance:logs` does. A log never changes to the other one: one on NATS ends with `log.ended` (`source_unavailable`) once the node is on the message bus, or its agent moved from the node's name to its identity
     %%> - on the message bus the Hub follows at most 16 logs at once and 6 of one node (`429 log.limit`), a node that does not answer within 30 seconds is `502 process.logs_failed`, and a client that takes nothing for 30 seconds loses the log
     opt Docker source on open or reconnect
       A->>N: Inspect managed Process labels and Process ID

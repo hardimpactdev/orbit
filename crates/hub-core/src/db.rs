@@ -43,6 +43,7 @@ pub mod node_ids;
 pub mod node_removal;
 pub mod node_services;
 pub mod node_settings;
+pub mod node_wire;
 pub mod order_transports;
 pub mod pki;
 pub mod processes;
@@ -627,7 +628,7 @@ pub async fn return_node_to_agentless(name: &str) -> Result<bool> {
     crate::db::transaction(async |_| {
         let n = sql(
             "UPDATE nodes SET agent = 0, nats_key = NULL, seal_key = NULL, version = NULL,
-               offline_since = NULL
+               offline_since = NULL, legacy_wire_name = NULL, wire_cutover_phase = NULL
              WHERE name = ?1",
         )?
         .bind(name)

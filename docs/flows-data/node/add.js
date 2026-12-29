@@ -66,6 +66,7 @@
       "      %%> What it does:",
       "      %%> - resolves and caches a checked agent release, or uses the Hub's local binary when a release is unavailable",
       "      %%> - checks `/etc/os-release` and runs a read-only host clock skew check (max 15 seconds, no clock step or time-service mutation; refuses with `node.bootstrap_clock_skew`) before creating users or writing files",
+      "      %%> - then refuses a host whose agent stored another node's identity (`node.bootstrap_identity_conflict`), and leaves that agent, its credentials and its settings as they are",
       "      %%> - checks the SSH host key, creates or reuses the login user, and copies the binary if it differs or is missing",
       "      %%> - sends the NATS seed over stdin and configures WireGuard and split DNS if the VPN hub is converged (skipped for the serving host, whose WireGuard is externally managed)",
       "      %%> - writes the Hub's ed25519 public key into the agent's environment file as `ORBIT_HUB_PUBLIC_KEY`: the node pins it from its first start",

@@ -185,6 +185,8 @@ async fn seed_mini(app_state: &AppState, agent: &Agent) {
     .statement()
     .await
     .expect("insert mini");
+    // The fake agent names its buckets by the node's name, as an agent from before the identities does.
+    db::node_wire::test_legacy(SIGNING_HOST, None).await;
     crate::presence::test_heartbeat(SIGNING_HOST, Utc::now())
         .await
         .expect("heartbeat mini");

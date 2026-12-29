@@ -201,6 +201,8 @@ async fn register_mini(
     db::record_seal_key(SIGNING_HOST, &seal_key)
         .await
         .expect("record mini seal key");
+    // The fake agent names its buckets by the node's name, as an agent from before the identities does.
+    db::node_wire::test_legacy(SIGNING_HOST, None).await;
     app_state.node_states.record_known_roles(
         SIGNING_HOST,
         KnownRoles {

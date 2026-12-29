@@ -100,9 +100,11 @@ pub async fn before_node_ids() {
     connection
         .schema()
         .without_foreign_key_constraints(async |tx| {
+            crate::db::node_wire::undo(tx).await?;
             crate::db::node_ids::upgrade::undo(tx).await?;
-            tx.query("DELETE FROM migrations WHERE migration = ?1")
+            tx.query("DELETE FROM migrations WHERE migration IN (?1, ?2)")
                 .bind(crate::db::node_ids::upgrade::MIGRATION)
+                .bind(crate::db::node_wire::MIGRATION)
                 .statement()
                 .await
                 .map(drop)
@@ -116,6 +118,12 @@ pub async fn ensure_node(name: &str) {
     db::insert_node(name, "10.0.0.1", &[], Utc::now())
         .await
         .expect("record the node");
+}
+
+/// Who the node called `name` is on NATS, or on the message bus: its identity, unless it is one from before.
+pub async fn wire(name: &str) -> String {
+    let token = crate::node_wire::token(name).await;
+    token.expect("a recorded node")
 }
 
 /// The lock of the node called `name`.

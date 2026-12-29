@@ -1096,6 +1096,8 @@ mod tests {
         db::record_seal_key(SIGNING_HOST, &agent.seal_key(SIGNING_HOST))
             .await
             .unwrap();
+        // The fake agent names its buckets by the node's name, as an agent from before the identities does.
+        db::node_wire::test_legacy(SIGNING_HOST, None).await;
         crate::presence::test_heartbeat(SIGNING_HOST, chrono::Utc::now())
             .await
             .unwrap();
@@ -2023,6 +2025,8 @@ mod tests {
         db::record_seal_key(SIGNING_HOST, &agent.seal_key(SIGNING_HOST))
             .await
             .unwrap();
+        // The fake agent names its buckets by the node's name, as an agent from before the identities does.
+        db::node_wire::test_legacy(SIGNING_HOST, None).await;
         let mut signing_state = (*crate::api::tests::state(&app).await).clone();
         signing_state.bus = Arc::new(
             Bus::new(signing_state.nats.clone(), &signing_state.subject_prefix)

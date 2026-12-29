@@ -64,6 +64,8 @@ When `offline: true` is passed, Orbit cannot reach the node and performs a recor
 - Every role's services and state, including Caddy (`orbit-caddy.service`, configuration, and certificates), the Reverb container and its files, Mailpit (`orbit-mail-dev.service` and its database), the Incus project, storage pool, and container bridge, managed database containers and their data volumes, and the runtime folders (`/opt/orbit-runtime` and `/var/cache/orbit/runtime-parts`).
 - The login user, sudoers rule, SSH hardening configuration, and any node-level Processes deleted from the Hub record.
 
+To enroll the machine again as a new node, clean it up first. [`node:add`](/api/node/add#bootstrap-errors) refuses a machine whose agent stored another node's identity in `/var/lib/orbit/agent/node_id` (`node.bootstrap_identity_conflict`) and changes none of it.
+
 ## Flow
 
 <div className="flow-at" data-chart="node/remove"></div>

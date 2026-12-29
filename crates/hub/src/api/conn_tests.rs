@@ -522,7 +522,7 @@ fn a_grant_or_identity_change_still_fails_on_an_asleep_instance() {
 /// Runs `test` as the only test of a child process that keeps its whole log, and answers that log. None in the parent,
 /// where the child's outcome is the test's: `tracing` caches process-wide whether anyone wants a log line, so tests
 /// that share a process can hide it.
-fn captured_log(name: &str, test: impl FnOnce()) -> Option<String> {
+pub(super) fn captured_log(name: &str, test: impl FnOnce()) -> Option<String> {
     const CHILD: &str = "ORBIT_TEST_CAPTURED_LOG_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())

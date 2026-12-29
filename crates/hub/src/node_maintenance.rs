@@ -300,9 +300,6 @@ async fn update(state: &AppState, tool: &Tool, claim: &crate::locks::Claim) -> I
 
 async fn verify(state: &AppState, node: &db::Node, receipt: &mut Receipt) -> JobResult {
     let report = operations::call(state, &node.name, &rpc::NodeDoctor {}).await?;
-    if report.node != node.name {
-        return Err("agent returned another node's report".into());
-    }
     receipt.reboot_required = Some(report.reboot_required);
     receipt.kernel = converge::kernel_observation(node, &report).cloned();
     state.node_states.record_receipt(report, Utc::now());
