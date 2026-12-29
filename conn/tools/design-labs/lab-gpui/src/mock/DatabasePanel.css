@@ -8,7 +8,7 @@
   background: var(--bg);
   font-size: 13px;
   container-type: inline-size;
-  /* Where the editor's text, the first tab's label and the results' first column start. */
+  /* Where the first tab's label and the results' first column start. */
   --db-text-x: calc(var(--control-inset) + 8px);
 }
 /* The bars are `PanelBar`'s. */
@@ -132,72 +132,20 @@
   min-width: 0;
   min-height: 0;
 }
-.lab-db-editor {
-  position: relative;
-  flex: 0 0 96px;
-  border-bottom: 1px solid var(--list-line);
-  min-width: 0;
+/* The query stands in a text box, level with the tables' search, and leaves the results the larger part. */
+.lab-db-main > .text-box {
+  max-height: 45%;
+  margin: var(--control-inset) var(--control-inset) 8px;
 }
-.lab-db-editor pre,
-.lab-db-editor textarea {
-  box-sizing: border-box;
-  position: absolute;
-  inset: 0;
-  margin: 0;
-  padding: 12px var(--db-text-x);
-  border: 0;
-  width: 100%;
-  height: 100%;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  tab-size: 4;
-  font:
-    12px/18px "JetBrains Mono",
-    ui-monospace,
-    monospace;
-  scrollbar-width: none;
-}
-.lab-db-editor:has(.lab-db-duration) :is(pre, textarea) {
-  height: calc(100% - 20px);
-}
-.lab-db-editor pre {
-  pointer-events: none;
-  overflow: hidden;
-  color: var(--ink);
-}
-.lab-db-editor textarea {
-  resize: none;
-  overflow: auto;
-  color: transparent;
-  caret-color: var(--ink);
-  background: transparent;
-}
-.lab-db-editor textarea::placeholder {
-  color: var(--muted);
-}
-.lab-db-editor textarea::selection {
-  background: color-mix(in srgb, var(--native-focus) 25%, transparent);
-}
-.lab-db-editor .hljs-keyword,
-.lab-db-editor .hljs-built_in {
+.lab-db-main .text-box .hljs-keyword,
+.lab-db-main .text-box .hljs-built_in {
   color: light-dark(#8340a1, #c792dc);
 }
-.lab-db-editor .hljs-string {
+.lab-db-main .text-box .hljs-string {
   color: light-dark(#427329, #98c379);
 }
-.lab-db-editor .hljs-number {
+.lab-db-main .text-box .hljs-number {
   color: light-dark(#995620, #dca778);
-}
-.lab-db-duration {
-  position: absolute;
-  inset-inline-end: 12px;
-  bottom: 4px;
-  color: var(--muted);
-  font:
-    11px/16px ui-monospace,
-    monospace;
-  pointer-events: none;
-  white-space: nowrap;
 }
 .lab-db-results {
   flex: 1;

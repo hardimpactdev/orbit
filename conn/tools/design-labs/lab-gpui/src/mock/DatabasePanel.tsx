@@ -18,7 +18,8 @@ import {
 } from "./databaseFixture";
 import { LabProjectContext } from "./LabProjectContext";
 import { Icon } from "./Icon";
-import { PanelBar, PanelBarButton, PanelBarGroup, PanelBarPlay, PanelBarSearch, PanelBarSelector, PanelBarTabs } from "./PanelBar";
+import { TextBox } from "./TextBox";
+import { PanelBar, PanelBarButton, PanelBarFigures, PanelBarGroup, PanelBarPlay, PanelBarSearch, PanelBarSelector, PanelBarTabs } from "./PanelBar";
 import { EmptyState, EmptyStateList } from "./EmptyState";
 import { useLabAction, useLabChoice } from "./labState";
 import "./DatabasePanel.css";
@@ -447,7 +448,6 @@ function DatabaseWorkspace({
     };
   });
   const worker = useRef<Worker | null>(null);
-  const overlay = useRef<HTMLPreElement>(null);
   // Dispose the query worker when its connection leaves the panel.
   useEffect(() => () => worker.current?.terminate(), []);
   function run(statement: string) {
@@ -524,29 +524,14 @@ function DatabaseWorkspace({
           </div>
         </aside>
         <div className="lab-db-main">
-          <div className="lab-db-editor">
-            <pre ref={overlay} aria-hidden="true">
-              <HighlightedCode language="sql" code={sql} />
-              {"\u200b"}
-            </pre>
-            <textarea
-              aria-label="SQL query"
-              spellCheck={false}
-              placeholder="select * from users limit 100"
-              value={sql}
-              onScroll={(e) => {
-                if (overlay.current) overlay.current.scrollTop = e.currentTarget.scrollTop;
-              }}
-              onChange={(e) => setSql(e.target.value)}
-            />
-            {result && (
-              <small className="lab-db-duration">
-                {result.truncated ? "First 500 rows · " : ""}
-                {result.durationMs} ms
-              </small>
-            )}
-          </div>
-          <PanelBar line underLine label="Database result toolbar">
+          <TextBox
+            aria-label="SQL query"
+            placeholder="select * from users limit 100"
+            value={sql}
+            highlight={<HighlightedCode language="sql" code={sql} />}
+            onChange={(e) => setSql(e.target.value)}
+          />
+          <PanelBar line label="Database result toolbar">
             <PanelBarTabs
               underline
               label="Database result sections"
@@ -557,6 +542,11 @@ function DatabaseWorkspace({
               active={tab}
               onPick={setTab}
             />
+            {result && (
+              <PanelBarFigures>
+                {[...(result.truncated ? ["First 500 rows"] : []), `${result.durationMs} ms`]}
+              </PanelBarFigures>
+            )}
           </PanelBar>
           <div className="lab-db-results" aria-live="polite" aria-busy={running}>
             {tab === "Structure" ? (

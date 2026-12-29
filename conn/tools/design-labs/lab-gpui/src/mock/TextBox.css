@@ -34,6 +34,41 @@
 .text-box > textarea::-webkit-scrollbar-track {
   margin-block: 6px;
 }
+/* With colours: they lie under a textarea whose own letters are clear, letter on letter. Both wrap alike,
+   and neither draws a scrollbar, which would narrow the one and not the other. */
+.text-box[data-highlighted] {
+  position: relative;
+}
+.text-box[data-highlighted] > :is(pre, textarea[class]) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+  scrollbar-width: none;
+}
+.text-box[data-highlighted] > pre {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 7px calc(var(--field-pad) - 1px);
+  overflow: hidden;
+  color: var(--ink);
+  font: 12px/18px "SF Mono", ui-monospace, Menlo, monospace;
+  pointer-events: none;
+}
+.text-box[data-highlighted] > pre code {
+  padding: 0;
+  background: none;
+  font: inherit;
+}
+.text-box[data-highlighted] > textarea[class] {
+  position: relative;
+  color: transparent;
+  caret-color: var(--ink);
+}
+.text-box[data-highlighted] > textarea::selection {
+  background: color-mix(in srgb, var(--native-focus) 25%, transparent);
+}
 /* A bar's container with one line. `[class]` and `[type]` are there for the panels that style all their inputs. */
 .text-line[class][type] {
   display: block;
