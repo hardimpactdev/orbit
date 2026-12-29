@@ -168,6 +168,8 @@ Use [`operation:show`](/api/operation/show) with the returned ID. Wait for `poll
 
 If preparation fails, the source stays active and Orbit marks the destination role failed. If source retirement fails after the handoff, the destination continues serving. Check the Operation error before removing the source role.
 
+Moving `nats` or `bus` first [opens the ports](/architecture#what-the-hub-declares) the move uses. When a Node with strict access doesn't open them, the Operation fails with `firewall.path_not_open` before the port is used, and the source keeps the role and its running service.
+
 Pass an [`Idempotency-Key`](/concepts/operations#safe-retries) to replay the same request and get the same Operation.
 
 <div className="flow-at" data-chart="node/role-relocate"></div>

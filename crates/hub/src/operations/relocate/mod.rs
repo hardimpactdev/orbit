@@ -36,6 +36,7 @@ use crate::{
     db::{self, Operation},
     locks::Claim,
 };
+use orbit_hub_core::firewall::paths;
 
 pub use orbit_hub_core::operations::kinds::ROLE_RELOCATE as KIND;
 
@@ -379,6 +380,10 @@ impl Movement {
                 require_online(state, from).await?;
             }
             require_online(state, to).await?;
+            if self.playbook.moves_row() {
+                // Before the first step: a resumed job may reach neither node while the fleet is between the two.
+                paths::open_moving_role(state, role, from, to).await?;
+            }
         }
         record_step(PREPARING, &json!({})).await?;
         let target = if self.playbook.installs_role() {
