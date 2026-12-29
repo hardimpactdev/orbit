@@ -13,10 +13,11 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::admission::{self, Table};
-use super::exposures::{EndpointNode, Opening, Records};
+use super::exposures::{Dial, EndpointNode, Opening, Records};
 use super::snapshot;
 use crate::AppState;
-use crate::db::held_paths;
+use crate::db::routes::Route;
+use crate::db::{self, held_paths};
 use crate::operations::{self, JobError, db_err};
 
 /// A strict node does not let a connection through that an Operation is about to use, or did not say so.
@@ -40,34 +41,53 @@ pub const HANDOFF: &str = "broker-handoff";
 /// [`NO_OPERATION`] outside an Operation, when one of the nodes is strict.
 pub async fn open(state: &AppState, openings: Vec<Opening>) -> Result<(), JobError> {
     let records = Records::load(state, None).await?;
-    open_by(state, records, openings).await
+    open_by(state, records, openings, Vec::new()).await
 }
 
+/// [`open`], and checks the `existing` paths too, which the Operation uses and never opens: a record or an operator's rule has
+/// to let them through.
 async fn open_by(
     state: &AppState,
     records: Records,
     openings: Vec<Opening>,
+    existing: Vec<Opening>,
 ) -> Result<(), JobError> {
-    let operation = operation_for(&records, &openings)?;
+    let operation = operation_for(&records, openings.iter().chain(&existing))?;
     let (recorded, new): (Vec<_>, Vec<_>) = openings
         .into_iter()
         .partition(|opening| records.opens(opening));
-    let mut needed = Vec::new();
-    for name in strict(&records, &recorded) {
+    let (mut needed, mut unsettled) = (Vec::new(), Vec::new());
+    for name in strict(&records, recorded.iter().chain(&existing)) {
         let node = records.node(&name).ok_or("a strict node is on record")?;
-        match snapshot::held_by(state, node, &records).await? {
-            Some(table) => judge(&records, &name, &table, &recorded)?,
-            None => needed.extend(recorded.iter().filter(|o| o.node == name).cloned()),
+        let there = |openings: &[Opening]| -> Vec<Opening> {
+            let there = openings.iter().filter(|o| o.node == name);
+            there.cloned().collect()
+        };
+        let (recorded, existing) = (there(&recorded), there(&existing));
+        // Only a report says which ports are SSH's. Until the first one the node itself is asked.
+        let asks_ssh = |o: &Opening| o.path == Path::Host && o.protocol == Protocol::Tcp;
+        let ssh = recorded.iter().chain(&existing).any(asks_ssh);
+        let table = snapshot::held_by(state, node, &records).await?;
+        match table.filter(|table| table.ssh_ports.is_some() || !ssh) {
+            Some(table) => {
+                judge(&records, &name, &table, &recorded)?;
+                judge_existing(&records, &name, &table, &existing)?;
+            }
+            None => {
+                needed.extend(recorded);
+                unsettled.extend(existing);
+            }
         }
     }
     // Nothing is opened, or waited for, when nobody could come through.
-    for opening in new.iter().filter(|o| is_strict(&records, o)) {
+    let used = new.iter().chain(&unsettled);
+    for opening in used.filter(|o| is_strict(&records, o)) {
         let sources = records.sources(opening);
         sources.map_err(|why| not_open(&opening.node, &why))?;
     }
     hold(&records, operation, &new).await?;
     needed.extend(new);
-    let nodes = strict(&records, &needed);
+    let nodes = strict(&records, needed.iter().chain(&unsettled));
     if nodes.is_empty() {
         return Ok(());
     }
@@ -80,6 +100,7 @@ async fn open_by(
             not_open(node, &format!("{} ({error})", error.code()))
         })?;
         judge(&records, node, &table, &needed)?;
+        judge_existing(&records, node, &table, &unsettled)?;
     }
     Ok(())
 }
@@ -110,7 +131,113 @@ pub async fn open_access(
 ) -> Result<(), JobError> {
     let records = Records::load(state, None).await?;
     let openings = records.endpoints(consumer, access, known);
-    open_by(state, records, openings).await
+    open_by(state, records, openings, Vec::new()).await
+}
+
+/// Makes sure that the Caddy of a Route's node can use the new or changed `route` before it gets it: its way to where it will
+/// really dial the upstream and, for a public Route, its own web ports from everywhere. An upstream on the node itself, or
+/// outside the fleet, needs nothing.
+///
+/// Only the port that a Process publishes is opened, as the record of the Route does later. Any other one has to be admitted
+/// already.
+///
+/// # Errors
+///
+/// As [`open`], and [`NOT_OPEN`] when no record says how the proxy dials a strict node, or which.
+pub async fn open_route(state: &AppState, route: &Route) -> Result<(), JobError> {
+    let records = Records::load(state, None).await?;
+    let mut ways = proxy(&records, &route.node, std::slice::from_ref(route))?;
+    if route.publication == "public" {
+        ways.opened.extend(records.public_web(&route.node, false));
+    }
+    open_by(state, records, ways.opened, ways.existing).await
+}
+
+/// [`open_route`] on `to` for all the public `routes` that the `ingress` role takes there from `from`. The web ports of `to`
+/// count without a Route too: it is about to be the way in. `from` keeps its ways to the upstreams until the relocation ended:
+/// it serves the Routes until the switch, and withdraws them after it.
+///
+/// # Errors
+///
+/// As [`open_route`].
+pub async fn open_moving_routes(
+    state: &AppState,
+    from: &str,
+    to: &str,
+    routes: &[Route],
+) -> Result<(), JobError> {
+    let records = Records::load(state, None).await?;
+    let mut ways = proxy(&records, to, routes)?;
+    ways.opened.extend(records.public_web(to, true));
+    let used = dials(&records, from, routes).filter_map(|dial| match dial {
+        Dial::Recorded(opening) => Some(opening),
+        _ => None,
+    });
+    keep(state, used.collect()).await?;
+    open_by(state, records, ways.opened, ways.existing).await
+}
+
+/// Makes sure that the sites `node` serves now still reach their upstreams once it holds the Cluster configuration that the
+/// records give, before it is sent that: Caddy changes the dial of all of them at once. Reads and asks alone, and changes nothing
+/// in what `node` serves.
+///
+/// # Errors
+///
+/// As [`open_route`].
+pub async fn open_served_routes(state: &AppState, node: &str) -> Result<(), JobError> {
+    let records = Records::load(state, None).await?.with_current_config(node);
+    let mut served = db::routes::on_node(node).await.map_err(db_err)?;
+    // One that is being removed answers until its node confirmed that.
+    served.retain(|route| !["pending", "failed"].contains(&route.status.as_str()));
+    let ways = proxy(&records, node, &served)?;
+    open_by(state, records, ways.opened, ways.existing).await
+}
+
+/// The ways of a proxy to its upstreams.
+#[derive(Default)]
+struct Ways {
+    /// Those that the records of its Routes give, or will.
+    opened: Vec<Opening>,
+    /// Those that something else has to give.
+    existing: Vec<Opening>,
+}
+
+/// Where the Caddy of `node` dials the upstreams of `routes`.
+fn dials<'a>(
+    records: &'a Records,
+    node: &'a str,
+    routes: &'a [Route],
+) -> impl Iterator<Item = Dial> + 'a {
+    routes.iter().filter_map(move |route| {
+        let upstream = route.upstream.as_deref()?;
+        Some(records.dial(node, upstream, route.restricted_proxy.is_some()))
+    })
+}
+
+/// The ways of the Caddy of `node` to the upstreams of `routes`.
+///
+/// # Errors
+///
+/// [`NOT_OPEN`] when no record says where one leads, and it can be a strict node.
+fn proxy(records: &Records, node: &str, routes: &[Route]) -> Result<Ways, JobError> {
+    let mut ways = Ways::default();
+    for dial in dials(records, node, routes) {
+        match dial {
+            Dial::Free => {}
+            Dial::Recorded(opening) => ways.opened.push(opening),
+            Dial::Existing(openings) => ways.existing.extend(openings),
+            Dial::Unknown { nodes, why } => {
+                let strict = |name: &&String| {
+                    let node = records.node(name);
+                    node.is_some_and(|node| node.firewall.access == Access::Strict)
+                };
+                if let Some(strict) = nodes.iter().find(strict) {
+                    return Err(not_open(strict, &why));
+                }
+            }
+        }
+    }
+    Ok(ways)
 }
 
 /// Opens the fleet's Mailpit at `mail` for `sender`, before its containers send their mail there.
@@ -121,7 +248,7 @@ pub async fn open_access(
 pub async fn open_mail(state: &AppState, sender: &str, mail: MailTarget) -> Result<(), JobError> {
     let records = Records::load(state, None).await?;
     let openings = records.mail_opening(sender, mail).into_iter().collect();
-    open_by(state, records, openings).await
+    open_by(state, records, openings, Vec::new()).await
 }
 
 /// Opens the ports of `role` on `to`, before it moves there, and keeps those of `from`. Only one of the two has the role on
@@ -144,7 +271,7 @@ pub async fn open_moving_role(
     };
     let (kept, opened) = (ports(from)?, ports(to)?);
     keep(state, kept).await?;
-    open_by(state, records, opened).await
+    open_by(state, records, opened, Vec::new()).await
 }
 
 /// Opens TCP `port` of `source` over WireGuard for the staged broker store ([`HANDOFF`]), and only for `destination`.
@@ -192,15 +319,21 @@ fn is_strict(records: &Records, opening: &Opening) -> bool {
 }
 
 /// The strict nodes that `openings` lead to.
-fn strict(records: &Records, openings: &[Opening]) -> BTreeSet<String> {
-    let strict = openings.iter().filter(|o| is_strict(records, o));
+fn strict<'a>(
+    records: &Records,
+    openings: impl IntoIterator<Item = &'a Opening>,
+) -> BTreeSet<String> {
+    let strict = openings.into_iter().filter(|o| is_strict(records, o));
     strict.map(|opening| opening.node.clone()).collect()
 }
 
 /// The running Operation, which `openings` end with. Without one only legacy nodes are fine: they need none.
-fn operation_for(records: &Records, openings: &[Opening]) -> Result<Option<Uuid>, JobError> {
+fn operation_for<'a>(
+    records: &Records,
+    openings: impl IntoIterator<Item = &'a Opening>,
+) -> Result<Option<Uuid>, JobError> {
     let operation = operations::running_operation();
-    if operation.is_none() && openings.iter().any(|o| is_strict(records, o)) {
+    if operation.is_none() && openings.into_iter().any(|o| is_strict(records, o)) {
         return Err(JobError::coded(
             NO_OPERATION,
             "only an Operation opens a path to a strict node",
@@ -242,6 +375,24 @@ fn judge(records: &Records, node: &str, table: &Table, needed: &[Opening]) -> Re
             .map_err(|why| not_open(node, &why))?;
     }
     Ok(())
+}
+
+/// [`judge`] for connections that nothing opens for the Operation. What another one holds open ends with that one, so only a record
+/// or an operator's rule counts.
+fn judge_existing(
+    records: &Records,
+    node: &str,
+    table: &Table,
+    existing: &[Opening],
+) -> Result<(), JobError> {
+    let (recorded, ruled): (Vec<_>, Vec<_>) = existing
+        .iter()
+        .cloned()
+        .partition(|opening| records.opens(opening));
+    judge(records, node, table, &recorded)?;
+    let mut rules = table.clone();
+    rules.snapshot.exposures.clear();
+    judge(records, node, &rules, &ruled)
 }
 
 #[cfg(test)]

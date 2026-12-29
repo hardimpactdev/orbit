@@ -8,9 +8,13 @@ use tokio::sync::Notify;
 
 use super::super::exposures::Reason;
 use super::super::exposures::refresh;
-use super::super::exposures::tests::{app, connected, database, node, reports};
+use super::super::exposures::tests::{
+    active_route, app, cluster_of, connected, database, lan, node, private_names, process, reports,
+    route, routes_through,
+};
 use super::*;
-use crate::db::{self, Operation, Status, databases as ddb};
+use crate::db::clusters::State;
+use crate::db::{Operation, Status, databases as ddb};
 use crate::operations::{JobResult, Resumed, kind};
 use crate::testing::{TestState, instance_on, record_serving};
 
@@ -514,4 +518,415 @@ async fn a_restart_ends_the_paths_of_the_operations_that_do_not_go_on(app: Appli
     let ended = operations::wait_settled(&hub, ops[1], Duration::from_secs(10)).await;
     assert_eq!(ended.unwrap().status, Status::Succeeded);
     assert_eq!(paths().await, []);
+}
+
+/// A Route of `node` to `upstream` that is no record yet.
+async fn draft(node: &str, publication: &str, upstream: &str) -> Route {
+    let id = route("draft.example.test", node, publication, Some(upstream)).await;
+    let route = db::routes::get(id).await.unwrap().unwrap();
+    db::routes::delete(id).await.unwrap();
+    route
+}
+
+/// Opens a private Route of `node` to `upstream` as an Operation.
+async fn publishes(state: &AppState, node: &'static str, upstream: &'static str) -> Operation {
+    run(state, move |state| async move {
+        open_route(&state, &draft(node, "private", upstream).await).await?;
+        Ok(json!({}))
+    })
+    .await
+}
+
+fn succeeded(op: &Operation, what: &str) {
+    assert_eq!(op.status, Status::Succeeded, "{what}: {op:?}");
+}
+
+/// The ports that `node` opens to the internet, in the snapshot it holds.
+fn public(state: &AppState, node: &str) -> Vec<(u16, Protocol)> {
+    let agent = state.bus.agent().unwrap();
+    let held = agent.firewall(node, |f| f.held.clone()).unwrap();
+    let wan = held.exposures.iter().filter(|e| e.zone == Zone::Wan);
+    let mut wan: Vec<_> = wan.map(|e| (e.port.get(), e.protocol)).collect();
+    wan.sort_unstable();
+    wan
+}
+
+async fn end(op: Operation) {
+    db::sql("UPDATE operations SET status = 'failed', finished_at = created_at WHERE id = ?1")
+        .unwrap()
+        .bind(op.id.to_string())
+        .statement()
+        .await
+        .unwrap();
+}
+
+/// The port of a Process opens for the Route. Any other port of a strict node has to be open already, and stays as it was.
+#[laravel::test(app = app)]
+async fn a_route_opens_only_the_port_of_a_process(app: Application) {
+    let state = fleet(&app).await;
+    private_names().await;
+    process("strict", "panel", &["10.44.0.10:3000:80"]).await;
+    for upstream in ["http://10.44.0.10:3000", "http://strict.fleet.test:3000"] {
+        let op = run(&state, move |state| async move {
+            open_route(&state, &draft("dev", "private", upstream).await).await?;
+            assert_eq!(admitted(&state, "strict", DEV), [3000]);
+            assert_eq!(public(&state, "strict"), []);
+            Ok(json!({}))
+        })
+        .await;
+        succeeded(&op, upstream);
+        assert_eq!(paths().await, []);
+        refresh(&state).await;
+        assert_eq!(admitted(&state, "strict", DEV), NONE);
+    }
+    reports(&state, "strict").await;
+    let unpublished = "http://strict.fleet.test:9000";
+    let sent = orders(&state);
+    let op = publishes(&state, "dev", unpublished).await;
+    failed(&op, NOT_OPEN, "nothing opens 9000/tcp");
+    assert_eq!((paths().await, orders(&state)), (vec![], sent));
+    // What another Operation holds open ends with that one, so it is no admission of this one.
+    let other = operations::record("other", "proof.path", json!({})).await;
+    let other = other.unwrap();
+    let theirs = Opening {
+        path: Path::Host,
+        ..way("strict", "dev", 9000)
+    };
+    held_paths::hold(other.id, &[theirs]).await.unwrap();
+    refresh(&state).await;
+    assert_eq!(admitted(&state, "strict", DEV), [9000]);
+    let op = publishes(&state, "dev", unpublished).await;
+    failed(&op, NOT_OPEN, "nothing opens 9000/tcp");
+    end(other).await;
+    held_paths::end_left().await.unwrap();
+
+    rule("strict", "allow", "9000", "10.44.0.12").await;
+    succeeded(&publishes(&state, "dev", unpublished).await, "allowed");
+    assert_eq!(admitted(&state, "strict", DEV), NONE);
+    let op = publishes(&state, "other", unpublished).await;
+    failed(&op, NOT_OPEN, "nothing opens 9000/tcp");
+}
+
+/// It has no address that the strict node could admit, whether the port is published or not.
+#[laravel::test(app = app)]
+async fn a_proxy_without_an_address_there_is_refused_before_anything_opens(app: Application) {
+    let state = fleet(&app).await;
+    private_names().await;
+    process("strict", "panel", &["10.44.0.10:3000:80"]).await;
+    let bare = db::insert_node("bare", "h", &[], chrono::Utc::now()).await;
+    bare.unwrap();
+    rule("strict", "allow", "9000", "any").await;
+    refresh(&state).await;
+    let sent = orders(&state);
+    for upstream in [
+        "http://10.44.0.10:3000",
+        "http://strict.fleet.test:3000",
+        "http://strict.fleet.test:9000",
+    ] {
+        let op = publishes(&state, "bare", upstream).await;
+        failed(&op, NOT_OPEN, "node bare has no address");
+    }
+    assert_eq!((paths().await, orders(&state)), (vec![], sent));
+}
+
+/// A strict node that cannot be asked admits nothing the Hub has not seen it hold. A refused change leaves the site it had.
+#[laravel::test(app = app)]
+async fn an_unconfirmed_path_refuses_and_keeps_the_served_site(app: Application) {
+    let state = fleet(&app).await;
+    process(
+        "strict",
+        "panel",
+        &["10.44.0.10:3000:80", "10.44.0.10:3001:81"],
+    )
+    .await;
+    let upstream = Some("http://10.44.0.10:3000");
+    let id = route("panel.example.test", "dev", "private", upstream).await;
+    db::routes::set_status(id, "active", chrono::Utc::now())
+        .await
+        .unwrap();
+    refresh(&state).await;
+    reports(&state, "strict").await;
+    let moves = async |port: u16| {
+        run(&state, move |state| async move {
+            let mut next = db::routes::get(id).await.map_err(db_err)?.unwrap();
+            next.upstream = Some(format!("http://10.44.0.10:{port}"));
+            open_route(&state, &next).await?;
+            Ok(json!({}))
+        })
+        .await
+    };
+    state.presence.forget("strict");
+    for port in [3001, 9000] {
+        // The first is new to the node. No record gives the second, and the node holds no more than the Hub knows.
+        let why = if port == 3001 {
+            "node.offline"
+        } else {
+            "9000/tcp"
+        };
+        failed(&moves(port).await, NOT_OPEN, why);
+        assert_eq!(admitted(&state, "strict", DEV), [3000]);
+    }
+    // What it holds by its own word is judged while it is away.
+    succeeded(&moves(3000).await, "the site it has");
+    rule("strict", "allow", "9000", "10.44.0.12").await;
+    failed(&moves(9000).await, NOT_OPEN, "node.offline");
+
+    // It is back, and busy, until someone cancels.
+    let now = chrono::Utc::now();
+    let back = crate::presence::test_come_online(&state, "strict", now).await;
+    back.unwrap();
+    let key = crate::locks::Key::new(crate::locks::ResourceKind::FirewallSend, "strict");
+    let busy = state.locks.claim([key], None).await.unwrap();
+    let op = operations::record("dev", "proof.path", json!({})).await;
+    let op = op.unwrap();
+    let running = op.id;
+    operations::run_held(&state, op, (), move |state| async move {
+        let mut next = db::routes::get(id).await.map_err(db_err)?.unwrap();
+        next.upstream = Some("http://10.44.0.10:3001".into());
+        open_route(&state, &next).await?;
+        Ok(json!({}))
+    });
+    while paths().await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(state.operation_runs.request(running));
+    let ended = operations::wait_settled(&state, running, Duration::from_secs(10)).await;
+    assert_eq!(ended.unwrap().status, Status::Cancelled);
+    drop(busy);
+    refresh(&state).await;
+    assert_eq!(paths().await, []);
+    assert_eq!(admitted(&state, "strict", DEV), [3000]);
+}
+
+/// Two nodes have the LAN address. The one in the proxy's own Cluster decides, and outside a Cluster both do.
+#[laravel::test(app = app)]
+async fn another_cluster_does_not_stand_in_for_a_denied_member(app: Application) {
+    let state = fleet(&app).await;
+    connected(&state, "twin", 14, Access::Strict).await;
+    for (name, last) in [("strict", 40), ("twin", 40), ("dev", 30), ("other", 31)] {
+        lan(name, last).await;
+    }
+    refresh(&state).await;
+    let upstream = "http://192.168.6.40:3000";
+    rule("twin", "allow", "3000", "192.168.6.0/24").await;
+    let op = publishes(&state, "dev", upstream).await;
+    failed(&op, NOT_OPEN, "nothing opens 3000/tcp");
+    cluster_of("one", &["dev", "strict"]).await;
+    cluster_of("two", &["other", "twin"]).await;
+    let op = publishes(&state, "dev", upstream).await;
+    failed(&op, NOT_OPEN, "nothing opens 3000/tcp");
+    succeeded(&publishes(&state, "other", upstream).await, "its own twin");
+    rule("strict", "allow", "3000", "192.168.6.30").await;
+    succeeded(&publishes(&state, "dev", upstream).await, "allowed");
+    assert_eq!(paths().await, []);
+}
+
+/// A production name on the Router leads to the member on its own port, which the records of the Cluster open and an operator
+/// can deny. While they cannot say how, a strict member refuses and a legacy fleet goes on.
+#[laravel::test(app = app)]
+async fn a_routed_proxy_asks_the_member_it_dials(app: Application) {
+    let state = fleet(&app).await;
+    let now = chrono::Utc::now();
+    let cluster = cluster_of("production", &["dev", "strict"]).await;
+    let stable = async || routes_through(cluster, "dev", "active", None, State::Active).await;
+    stable().await;
+    active_route("shop.prod", "strict", "private").await;
+    let settings = orbit_proto::RoleSettings {
+        caddy_https_port: Some(8443),
+        ..Default::default()
+    };
+    db::node_settings::set_settings("strict", &settings)
+        .await
+        .unwrap();
+    for (name, last) in [("strict", 40), ("dev", 30)] {
+        lan(name, last).await;
+    }
+    let shop = "https://shop.prod";
+    // Nothing serves web pages there.
+    let op = publishes(&state, "dev", shop).await;
+    failed(&op, NOT_OPEN, "nothing opens 8443/tcp on cluster_lan");
+    db::set_role("strict", "app-prod", "active", now)
+        .await
+        .unwrap();
+    succeeded(&publishes(&state, "dev", shop).await, "a web node");
+    assert_eq!(paths().await, []);
+
+    // Its own TLS name keeps a restricted proxy off that way: without a private DNS its name leads nowhere.
+    let restricted = run(&state, |state| async move {
+        let mut route = draft("dev", "public", "https://shop.prod").await;
+        route.restricted_proxy = Some(orbit_proto::ingress::RestrictedProxy::new(
+            vec!["/js/*".into()],
+            "shop.internal.test".into(),
+        ));
+        open_route(&state, &route).await?;
+        Ok(json!({}))
+    })
+    .await;
+    failed(&restricted, NOT_OPEN, "the private DNS leads shop.prod");
+
+    let denied = rule("strict", "deny", "8443", "192.168.6.30").await;
+    let op = publishes(&state, "dev", shop).await;
+    failed(&op, NOT_OPEN, "denies 8443/tcp");
+    db::sql("DELETE FROM firewall_rules WHERE id = ?1")
+        .unwrap()
+        .bind(denied)
+        .statement()
+        .await
+        .unwrap();
+    routes_through(cluster, "dev", "activating", None, State::Active).await;
+    let op = publishes(&state, "dev", shop).await;
+    failed(&op, NOT_OPEN, "changing its Router");
+    stable().await;
+
+    // A configuration that it may have kept counts for a new site. The sites it serves are asked for the one it is about to get.
+    db::clusters::record_departure(cluster, "dev", now)
+        .await
+        .unwrap();
+    route("front.example.test", "dev", "private", Some(shop)).await;
+    let op = publishes(&state, "dev", "https://gone.prod").await;
+    failed(&op, NOT_OPEN, "may hold an earlier Cluster configuration");
+    let served = async || {
+        run(&state, |state| async move {
+            open_served_routes(&state, "dev").await?;
+            Ok(json!({}))
+        })
+        .await
+    };
+    db::sql("UPDATE routes SET status = 'active'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    succeeded(&served().await, "the served site");
+    rule("strict", "deny", "8443", "192.168.6.30").await;
+    failed(&served().await, NOT_OPEN, "denies 8443/tcp");
+    // Access is all that differs: nobody asks a legacy member.
+    db::firewall::set_access("strict", Access::Legacy)
+        .await
+        .unwrap();
+    succeeded(&served().await, "a legacy member");
+    succeeded(&publishes(&state, "dev", "https://gone.prod").await, "too");
+}
+
+/// Only a node that serves a public Route, or is about to, opens its web ports to everyone, HTTP/3 included.
+#[laravel::test(app = app)]
+async fn public_web_ports_open_on_the_public_serving_node_alone(app: Application) {
+    let state = fleet(&app).await;
+    connected(&state, "source", 14, Access::Strict).await;
+    let settings = orbit_proto::RoleSettings {
+        caddy_http_port: Some(8480),
+        caddy_https_port: Some(8444),
+        ..Default::default()
+    };
+    db::node_settings::set_settings("strict", &settings)
+        .await
+        .unwrap();
+    process("source", "panel", &["10.44.0.14:3000:80"]).await;
+    refresh(&state).await;
+    let own = [
+        (8444, Protocol::Tcp),
+        (8444, Protocol::Udp),
+        (8480, Protocol::Tcp),
+    ];
+    for (publication, expected) in [("public", own.to_vec()), ("private", vec![])] {
+        let op = run(&state, move |state| async move {
+            let route = draft("strict", publication, "http://127.0.0.1:9000").await;
+            open_route(&state, &route).await?;
+            assert_eq!(public(&state, "strict"), expected);
+            assert_eq!(public(&state, "source"), []);
+            Ok(json!({}))
+        })
+        .await;
+        succeeded(&op, publication);
+        refresh(&state).await;
+        assert_eq!(public(&state, "strict"), []);
+    }
+
+    // The role brings the public ports along, also when no Route moves with it.
+    let mut every = own.to_vec();
+    every.extend([
+        (80, Protocol::Tcp),
+        (443, Protocol::Tcp),
+        (443, Protocol::Udp),
+    ]);
+    every.sort_unstable();
+    for moving in [false, true] {
+        let every = every.clone();
+        let op = run(&state, move |state| async move {
+            let mut routes = Vec::new();
+            if moving {
+                routes.push(draft("dev", "public", "http://10.44.0.14:3000").await);
+            }
+            open_moving_routes(&state, "dev", "strict", &routes).await?;
+            assert_eq!(public(&state, "strict"), every);
+            // Both proxies reach the upstream until the relocation ended.
+            refresh(&state).await;
+            let both = if moving { vec![3000] } else { vec![] };
+            for proxy in [DEV, [10, 44, 0, 10]] {
+                assert_eq!(admitted(&state, "source", proxy), both);
+            }
+            Ok(json!({}))
+        })
+        .await;
+        succeeded(&op, "moves");
+        assert_eq!(held_paths::list().await.unwrap(), []);
+        refresh(&state).await;
+        assert_eq!(public(&state, "strict"), []);
+        assert_eq!(admitted(&state, "source", DEV), NONE);
+    }
+
+    // An operator's deny for everyone closes HTTP/3 alone.
+    let deny = db::firewall::NewRule {
+        node: "strict",
+        action: "deny",
+        port: "8444",
+        protocol: "udp",
+        source: "any",
+        label: None,
+    };
+    db::firewall::insert(&deny, chrono::Utc::now())
+        .await
+        .unwrap();
+    db::sql("UPDATE firewall_rules SET status = 'active', held = 1")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let op = run(&state, |state| async move {
+        open_moving_routes(&state, "dev", "strict", &[]).await?;
+        Ok(json!({}))
+    })
+    .await;
+    failed(&op, NOT_OPEN, "denies 8444/udp");
+    assert_eq!(held_paths::list().await.unwrap(), []);
+}
+
+/// What stays on its node, leaves the fleet, or ends on a legacy node asks for nothing, within an Operation or without.
+#[laravel::test(app = app)]
+async fn a_private_local_or_legacy_proxy_asks_for_nothing(app: Application) {
+    let state = fleet(&app).await;
+    private_names().await;
+    process("legacy", "panel", &["10.44.0.11:3000:80"]).await;
+    refresh(&state).await;
+    let sent = orders(&state);
+    for (node, upstream) in [
+        ("strict", "http://127.0.0.1:3000"),
+        ("strict", "http://[::1]:3000"),
+        ("strict", "http://10.44.0.10:3000"),
+        ("strict", "http://strict.fleet.test:3000"),
+        ("dev", "http://198.51.100.7:3000"),
+        ("dev", "http://unknown.fleet.test:3000"),
+        ("dev", "https://unknown.prod"),
+        ("dev", "http://legacy.fleet.test:3000"),
+        ("dev", "http://10.44.0.11:9000"),
+    ] {
+        let route = draft(node, "private", upstream).await;
+        open_route(&state, &route).await.expect(upstream);
+        succeeded(&publishes(&state, node, upstream).await, upstream);
+    }
+    open_moving_routes(&state, "dev", "legacy", &[])
+        .await
+        .unwrap();
+    open_served_routes(&state, "strict").await.unwrap();
+    assert_eq!((paths().await, orders(&state)), (vec![], sent));
 }
