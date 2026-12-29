@@ -77,6 +77,7 @@
       "      G->>D: Mark Operation failed<br/>nothing recorded",
       "      %%> Result:",
       "      %%> - records no attachment or keys, so the caller can run the same call again",
+      "      %%> - keeps which side of a split Instance took the listener for certain, and marks one whose order got no answer as unresolved, until a change of the Instance succeeds",
       "    end",
       "    loop poll_after_seconds (2–15 s) until terminal",
       "      C->>G: operation:show<br/>GET /api/v1/operations/{id}",

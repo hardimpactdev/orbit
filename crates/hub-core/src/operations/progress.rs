@@ -346,7 +346,8 @@ mod tests {
                 "2026_12_28_990000_conn_pending_instance_revocations",
                 "2026_12_28_990000_firewall_peer_addresses",
                 db::hub_names::MIGRATION,
-                "2026_12_28_990000_order_transports"
+                "2026_12_28_990000_order_transports",
+                "2026_12_29_100000_firewall_exposures",
             ]
         );
 

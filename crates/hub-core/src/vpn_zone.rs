@@ -11,9 +11,10 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use serde::Serialize;
 
+use crate::db;
 use orbit_vpn_zone::suffix_of;
 /// The zone's shape, names and lookup, shared with the hub's agent (`orbit-agent-vpn`).
-pub use orbit_vpn_zone::{Published, WITHHELD, Zone, normalize, valid_name};
+pub use orbit_vpn_zone::{Answer, Published, WITHHELD, Zone, normalize, valid_name};
 
 /// The zone digest an agent answers for a `vpn.converge` (`{"address", "dns"}`) or `dns.converge` ([`Published`])
 /// order: SHA-256 of the envelope it saves. `None` when the order carries no zone. The Hub compares the reply with it,
@@ -152,6 +153,88 @@ pub fn serving(node: Option<&str>, listener: Option<std::net::SocketAddr>) -> Op
             IpAddr::V4(address) => Some(address),
             IpAddr::V6(_) => None,
         }),
+    })
+}
+
+/// The zone, and what only its records say.
+pub struct FromRecords {
+    pub zone: Zone,
+    pub imported_peers: Vec<db::vpn::Peer>,
+    pub routes: Vec<db::vpn::PrivateRoute>,
+}
+
+/// The one zone of the fleet, from the Hub's records: the `nodes` that stay, the `clusters`, and the rest as it is on
+/// record. The DNS publishers send it, and the firewall looks up in it what a Route's name leads to.
+///
+/// A member of an active Cluster answers its private names only through the Cluster's stored answers: its Router's, or the
+/// proved direct answers `cluster:mode:set` recorded. Without either (no Router, a failed or forcibly cleared one), its Routes
+/// publish nothing rather than an unproved direct route.
+///
+/// # Errors
+///
+/// When a record does not read.
+pub async fn read(
+    domain: &str,
+    nodes: impl Iterator<Item = &db::Node>,
+    clusters: &[db::clusters::Cluster],
+    serving: Option<Serving>,
+) -> db::Result<FromRecords> {
+    let imported_peers = db::vpn::peers().await?;
+    let routes = db::vpn::private_routes().await?;
+    let active = |cluster: &&db::clusters::Cluster| cluster.state == db::clusters::State::Active;
+    let answered: BTreeSet<&String> = clusters
+        .iter()
+        .filter(active)
+        .flat_map(|cluster| &cluster.nodes)
+        .collect();
+    let zone = build(&Facts {
+        domain: domain.to_owned(),
+        nodes: nodes
+            .map(|n| NodeFacts {
+                name: n.name.clone(),
+                address: n.wireguard_ip.as_deref().and_then(|ip| ip.parse().ok()),
+                roles: n
+                    .roles
+                    .iter()
+                    .map(|r| (r.role.clone(), r.status.clone()))
+                    .collect(),
+            })
+            .collect(),
+        peers: imported_peers
+            .iter()
+            .map(|p| (p.name.clone(), p.address))
+            .collect(),
+        routes: routes
+            .iter()
+            .filter(|r| !r.fleet_mailpit && !answered.contains(&r.node))
+            .map(|r| (r.domain.clone(), r.node.clone()))
+            .collect(),
+        managed: routes
+            .iter()
+            .filter(|r| r.fleet_mailpit)
+            .map(|r| ManagedRoute {
+                domain: r.domain.clone(),
+                node: r.node.clone(),
+                cluster: clusters
+                    .iter()
+                    .filter(active)
+                    .find(|c| c.nodes.contains(&r.node))
+                    .map(|c| c.id),
+            })
+            .collect(),
+        clusters: db::vpn::cluster_answers().await?,
+        direct: db::vpn::direct_answers().await?,
+        clustered_nodes: clusters
+            .iter()
+            .flat_map(|c| c.nodes.iter().cloned())
+            .collect(),
+        imported: db::vpn::imported().await?,
+        serving,
+    });
+    Ok(FromRecords {
+        zone,
+        imported_peers,
+        routes,
     })
 }
 

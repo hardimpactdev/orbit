@@ -32,6 +32,77 @@ pub struct HubHost<S> {
     resources: S,
 }
 
+/// What extensions learn of `nodes`.
+pub(crate) async fn node_facts(
+    state: &AppState,
+    nodes: Vec<db::Node>,
+) -> HostResult<Vec<NodeFacts>> {
+    let vms = instances::task_vm_counts().await.map_err(db_error)?;
+    let templates = db::provider_approval::load()
+        .await
+        .map_err(db_error)?
+        .templates()
+        .map(orbit_proto::provider_cli::ApprovedSet::digest);
+    Ok(nodes
+        .into_iter()
+        .map(|node| {
+            let vms = vms.get(&node.name).copied().unwrap_or(0);
+            facts_of(state, node, vms, templates.as_deref())
+        })
+        .collect())
+}
+
+/// `templates` is the digest a template must be verified for once a rollout reached the templates.
+fn facts_of(state: &AppState, node: db::Node, vms: usize, templates: Option<&str>) -> NodeFacts {
+    let (vm_templates, running_vm_templates, verified) = state
+        .node_states
+        .reported(&node.name)
+        .map(|state| {
+            (
+                state.vm_templates,
+                state.running_vm_templates,
+                state.vm_template_clis,
+            )
+        })
+        .unwrap_or_default();
+    // Only a Mac in the task pool gets template refreshes, so no other one needs their evidence. Unknown evidence is
+    // none: an older agent clones whatever it is told to.
+    let ready_templates = templates
+        .filter(|_| node.settings.task_instances == Some(true))
+        .map(|approved| {
+            verified
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(_, clis)| clis == approved)
+                .map(|(name, _)| name)
+                .collect()
+        });
+    NodeFacts {
+        vm_templates,
+        running_vm_templates,
+        ready_templates,
+        task_priority: node.settings.task_priority.unwrap_or_default(),
+        task_vm_count: if node.platform == "macos" { vms } else { 0 },
+        online: state.presence.is_online(&node.name),
+        private_address: api::private_address(&node).ok(),
+        wireguard_peer: node.wireguard_ip.is_some(),
+        wireguard_address: node.wireguard_ip.as_deref().and_then(|ip| ip.parse().ok()),
+        serves_routes: crate::validation::domain::serves_routes(&node),
+        max_concurrent_vms: node.settings.concurrent_vms(),
+        task_instances: node.settings.task_instances,
+        task_slots: node.settings.task_slots,
+        id: node.id.to_string(),
+        name: node.name,
+        platform: node.platform,
+        roles: node
+            .roles
+            .into_iter()
+            .filter(|r| r.status == "active")
+            .map(|r| r.role)
+            .collect(),
+    }
+}
+
 impl<S> HubHost<S> {
     async fn instance_facts(
         &self,
@@ -66,71 +137,7 @@ impl<S> HubHost<S> {
 
     /// The facts of `nodes`, in one query for all of them.
     async fn node_facts(&self, nodes: Vec<db::Node>) -> HostResult<Vec<NodeFacts>> {
-        let vms = instances::task_vm_counts().await.map_err(db_error)?;
-        let templates = db::provider_approval::load()
-            .await
-            .map_err(db_error)?
-            .templates()
-            .map(orbit_proto::provider_cli::ApprovedSet::digest);
-        Ok(nodes
-            .into_iter()
-            .map(|node| {
-                let vms = vms.get(&node.name).copied().unwrap_or(0);
-                self.facts_of(node, vms, templates.as_deref())
-            })
-            .collect())
-    }
-
-    /// `templates` is the digest a template must be verified for once a rollout reached the templates.
-    fn facts_of(&self, node: db::Node, vms: usize, templates: Option<&str>) -> NodeFacts {
-        let (vm_templates, running_vm_templates, verified) = self
-            .state
-            .node_states
-            .reported(&node.name)
-            .map(|state| {
-                (
-                    state.vm_templates,
-                    state.running_vm_templates,
-                    state.vm_template_clis,
-                )
-            })
-            .unwrap_or_default();
-        // Only a Mac in the task pool gets template refreshes, so no other one needs their evidence. Unknown evidence is
-        // none: an older agent clones whatever it is told to.
-        let ready_templates = templates
-            .filter(|_| node.settings.task_instances == Some(true))
-            .map(|approved| {
-                verified
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|(_, clis)| clis == approved)
-                    .map(|(name, _)| name)
-                    .collect()
-            });
-        NodeFacts {
-            vm_templates,
-            running_vm_templates,
-            ready_templates,
-            task_priority: node.settings.task_priority.unwrap_or_default(),
-            task_vm_count: if node.platform == "macos" { vms } else { 0 },
-            online: self.state.presence.is_online(&node.name),
-            private_address: api::private_address(&node).ok(),
-            wireguard_peer: node.wireguard_ip.is_some(),
-            wireguard_address: node.wireguard_ip.as_deref().and_then(|ip| ip.parse().ok()),
-            serves_routes: crate::validation::domain::serves_routes(&node),
-            max_concurrent_vms: node.settings.concurrent_vms(),
-            task_instances: node.settings.task_instances,
-            task_slots: node.settings.task_slots,
-            id: node.id.to_string(),
-            name: node.name,
-            platform: node.platform,
-            roles: node
-                .roles
-                .into_iter()
-                .filter(|r| r.status == "active")
-                .map(|r| r.role)
-                .collect(),
-        }
+        node_facts(&self.state, nodes).await
     }
 
     async fn task_nodes() -> HostResult<Vec<db::Node>> {
