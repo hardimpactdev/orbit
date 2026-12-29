@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use laravel::db::Row;
 
 use super::{Encrypted, Result, encrypt, sql, time, ts};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The public name of the app reserved for Orbit's control plane, outside the Project app registry.
@@ -330,7 +330,8 @@ pub async fn set_target(instance_id: i64, app: i64, now: DateTime<Utc>) -> Resul
 }
 
 /// One side of an Instance that reaches a listener.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Side {
     /// The Instance's own node.
     Web,
@@ -452,6 +453,21 @@ pub async fn last_listener(instance_id: i64, side: Side) -> Result<Option<String
                              (SELECT listener_node FROM websocket_unattached_listeners WHERE instance_id = ?1 AND side = 'worker'))",
     };
     sql(recorded)?.bind(instance_id).scalar().await
+}
+
+/// [`last_listener`], when nothing put it in doubt since.
+pub async fn settled_listener(instance_id: i64, side: Side) -> Result<Option<String>> {
+    let doubts = sql(
+        "SELECT COUNT(*) FROM websocket_unresolved_listeners WHERE instance_id = ?1 AND side = ?2",
+    )?
+    .bind(instance_id)
+    .bind(side.as_str())
+    .scalar::<i64>()
+    .await?;
+    match doubts {
+        Some(0) => last_listener(instance_id, side).await,
+        _ => Ok(None),
+    }
 }
 
 /// Records that another container serves `side` now, which came back with a listener of its own time that no record tells. The one on

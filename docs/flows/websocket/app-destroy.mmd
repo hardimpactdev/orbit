@@ -8,6 +8,8 @@ sequenceDiagram
   participant A as Node agent
   participant R as Reverb
   C->>G: DELETE /api/v1/websocket-apps/{app}
+  %%> Guards:
+  %%> - no Instance attaches the app, and none may use it after an attach that failed once it may have written `.env` (`409 websocket.app_in_use`). Detach it there first
   alt Request admitted
     Note over G: Reserve a registry revision
     G-->>C: 202 Accepted · Operation

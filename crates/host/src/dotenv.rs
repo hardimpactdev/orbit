@@ -12,32 +12,60 @@ static KEY: LazyLock<Regex> =
 const BOM: &[u8] = &[0xef, 0xbb, 0xbf];
 
 /// One key and its line text after `=`, as written (quoted where phpdotenv needs quotes). The value may be a secret.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Pair {
     /// The key name.
     pub key: String,
     /// The text after `=`.
     pub value: String,
-    /// The only lines that `value` may replace, by the SHA-256 hex of each `KEY=value`: those Orbit wrote over the value that
-    /// comes back now. Any other line stays, and a key without one stays out. None replaces every line and adds a missing one.
-    #[serde(default)]
-    pub instead_of: Option<Vec<String>>,
 }
 
-impl Pair {
-    /// Whether the assignment on `lines` at `span` may get the value.
-    fn replaces(&self, lines: &[Vec<u8>], span: &Span) -> bool {
-        self.instead_of
-            .as_ref()
+/// The lines to remove by key, in the order of their first one, and whether the key is set as well.
+struct Former<'a>(Vec<(&'a str, Vec<&'a str>, bool)>);
+
+impl<'a> Former<'a> {
+    fn of(set: &[Pair], remove: &'a [Written]) -> Self {
+        let mut keys: Vec<(&str, Vec<&str>, bool)> = Vec::new();
+        for w in remove {
+            if let Some((_, fingerprints, _)) = keys.iter_mut().find(|(key, ..)| *key == w.key) {
+                fingerprints.push(&w.fingerprint);
+            } else {
+                let set = set.iter().any(|pair| pair.key == w.key);
+                keys.push((&w.key, vec![&w.fingerprint], set));
+            }
+        }
+        Self(keys)
+    }
+
+    /// The keys whose lines go without another one in their place.
+    fn gone(&self) -> impl Iterator<Item = (&'a str, &[&'a str])> {
+        let gone = self.0.iter().filter(|(.., set)| !set);
+        gone.map(|(key, fingerprints, _)| (*key, fingerprints.as_slice()))
+    }
+
+    fn lines(&self, pair: &Pair) -> Option<&[&'a str]> {
+        let mut keys = self.0.iter();
+        let found = keys.find(|(key, ..)| *key == pair.key);
+        found.map(|(_, fingerprints, _)| fingerprints.as_slice())
+    }
+
+    /// Whether `pair` may replace only the lines named for its key.
+    fn limits(&self, pair: &Pair) -> bool {
+        self.lines(pair).is_some()
+    }
+
+    /// Whether the assignment on `lines` at `span` may get the value of `pair`.
+    fn replaces(&self, pair: &Pair, lines: &[Vec<u8>], span: &Span) -> bool {
+        self.lines(pair)
             .is_none_or(|former| is_any(lines, span, former))
     }
 }
 
 /// Whether the assignment on `lines` at `span` is one line with one of the `fingerprints`.
-fn is_any(lines: &[Vec<u8>], span: &Span, fingerprints: &[impl AsRef<str>]) -> bool {
+fn is_any(lines: &[Vec<u8>], span: &Span, fingerprints: &[&str]) -> bool {
     let digest = crate::sha256(line_text(&lines[span.start], span.start));
     let mut fingerprints = fingerprints.iter();
-    span.start == span.end && fingerprints.any(|own| digest.eq_ignore_ascii_case(own.as_ref()))
+    span.start == span.end && fingerprints.any(|own| digest.eq_ignore_ascii_case(own))
 }
 
 /// A line Orbit wrote that must go: its key and the SHA-256 hex of `KEY=value` as written, so no value travels for it.
@@ -83,9 +111,9 @@ enum QuoteScan {
     Later,
 }
 
-/// Checks the shape of a [`dotenv_edit`]: valid key names, no key set twice or both set and removed, no line to remove named
-/// twice, no line break in a value, and SHA-256 hex fingerprints. One key can come with several fingerprints: a change that
-/// failed on its way leaves more than one value that Orbit may have written. The error names keys, never a value.
+/// Checks the shape of a [`dotenv_edit`]: valid key names, no key set twice, no line to remove named twice, no line break in a
+/// value, and SHA-256 hex fingerprints. One key can come with several fingerprints: a change that failed on its way leaves more
+/// than one value that Orbit may have written. The error names keys, never a value.
 ///
 /// # Errors
 ///
@@ -110,25 +138,26 @@ pub fn dotenv_check(set: &[Pair], remove: &[Written]) -> Result<(), String> {
     }
     for written in remove {
         let line = (&written.key, written.fingerprint.to_ascii_lowercase());
-        if keys.contains(&written.key) || !lines.insert(line) {
+        if !lines.insert(line) {
             return twice(&written.key);
         }
     }
     if set.iter().any(|p| p.value.contains(['\n', '\r', '\0'])) {
         return Err("a value holds a line break".into());
     }
-    let mut fingerprints = remove
+    if remove
         .iter()
-        .map(|w| &w.fingerprint)
-        .chain(set.iter().flat_map(|p| p.instead_of.iter().flatten()));
-    if fingerprints.any(|f| f.len() != 64 || !f.bytes().all(|b| b.is_ascii_hexdigit())) {
+        .any(|w| w.fingerprint.len() != 64 || !w.fingerprint.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
         return Err("a fingerprint is not SHA-256 hex".into());
     }
     Ok(())
 }
 
 /// Applies `set` with the guest editor, then removes each line `remove` names, to a dotenv file's bytes. Only a single-line
-/// assignment whose text (without its CR and the BOM) has the named fingerprint goes; a changed line stays as `kept`.
+/// assignment whose text (without its CR and the BOM) has the named fingerprint goes; a changed line stays as `kept`. A key in
+/// both takes its value only in place of a line that `remove` names: any other line stays, and a missing one is not added. An
+/// agent from before that refuses such an edit, so it never writes the value over somebody's own.
 /// Answers the new bytes, or `None` when every byte already matches, and what happened to each key. The caller reads and
 /// writes the file; call [`dotenv_check`] first.
 ///
@@ -143,9 +172,10 @@ pub fn dotenv_edit(
     let mut report = Report::default();
     let lines = split(data);
     let found = assignments(&lines)?;
+    let former = Former::of(set, remove);
     for pair in set {
         match found.get(pair.key.as_bytes()) {
-            None if pair.instead_of.is_some() => report.kept.push(pair.key.clone()),
+            None if former.limits(pair) => report.kept.push(pair.key.clone()),
             None => report.added.push(pair.key.clone()),
             Some(spans) if spans.iter().any(|span| referenced(&lines, span)) => {
                 report.kept.push(pair.key.clone());
@@ -157,7 +187,7 @@ pub fn dotenv_edit(
                 let mut others = spans.iter().filter(|span| !has(span)).peekable();
                 if others.peek().is_none() {
                     report.unchanged.push(pair.key.clone());
-                } else if !others.any(|span| pair.replaces(&lines, span)) {
+                } else if !others.any(|span| former.replaces(pair, &lines, span)) {
                     report.kept.push(pair.key.clone());
                 } else {
                     report.written.push(pair.key.clone());
@@ -165,9 +195,9 @@ pub fn dotenv_edit(
             }
         }
     }
-    let after_set = edited(data, set)?;
+    let after_set = edited(data, set, &former)?;
     let base = after_set.as_deref().unwrap_or(data);
-    let after_remove = without(base, remove, &mut report)?;
+    let after_remove = without(base, &former, &mut report)?;
     let out = after_remove.or(after_set);
     Ok((out.filter(|bytes| bytes != data), report))
 }
@@ -218,14 +248,14 @@ fn join(lines: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-/// The file without each assignment line that has one of the fingerprints `remove` names for its key. A line someone changed,
+/// The file without each assignment line that has one of the fingerprints `former` names for its key, unless the key is set. A line someone changed,
 /// a multiline value and a `${...}` reference stay (`kept`). `None` when no line went.
 fn without(
     data: &[u8],
-    remove: &[Written],
+    former: &Former<'_>,
     report: &mut Report,
 ) -> Result<Option<Vec<u8>>, String> {
-    if remove.is_empty() {
+    if former.gone().next().is_none() {
         return Ok(None);
     }
     if bare_cr(data) {
@@ -234,21 +264,14 @@ fn without(
     let lines = split(data);
     let found = assignments(&lines)?;
     let mut drop = std::collections::BTreeSet::new();
-    let mut ours: Vec<(&str, Vec<&str>)> = Vec::new();
-    for w in remove {
-        match ours.iter_mut().find(|(key, _)| *key == w.key) {
-            Some((_, fingerprints)) => fingerprints.push(&w.fingerprint),
-            None => ours.push((&w.key, vec![&w.fingerprint])),
-        }
-    }
-    for (key, fingerprints) in ours {
+    for (key, fingerprints) in former.gone() {
         let Some(spans) = found.get(key.as_bytes()) else {
             continue;
         };
         let mut went = false;
         let mut stayed = false;
         for span in spans {
-            if is_any(&lines, span, &fingerprints) {
+            if is_any(&lines, span, fingerprints) {
                 drop.insert(span.start);
                 went = true;
             } else {
@@ -281,10 +304,10 @@ fn without(
 }
 
 /// The guest file with the order's keys applied, or `None` when every byte already matches. An existing assignment whose
-/// text holds an unescaped `${` stays, and so does one that [`Pair::instead_of`] leaves out. Every ordinary duplicate is
+/// text holds an unescaped `${` stays, and so does one that `former` does not name for a key it limits. Every ordinary duplicate is
 /// replaced. Every byte that is not one of those lines stays,
 /// including its line ending. A bare carriage return, an unclosed multiline value, or a multiline value of a named key fails.
-fn edited(data: &[u8], values: &[Pair]) -> Result<Option<Vec<u8>>, String> {
+fn edited(data: &[u8], values: &[Pair], former: &Former<'_>) -> Result<Option<Vec<u8>>, String> {
     if bare_cr(data) {
         return Err("line endings".to_owned());
     }
@@ -296,7 +319,7 @@ fn edited(data: &[u8], values: &[Pair]) -> Result<Option<Vec<u8>>, String> {
     for pair in order {
         let rendered = format!("{}={}", pair.key, pair.value).into_bytes();
         let Some(spans) = found.get(pair.key.as_bytes()) else {
-            if pair.instead_of.is_none() {
+            if !former.limits(pair) {
                 appended.push(rendered);
             }
             continue;
@@ -306,7 +329,7 @@ fn edited(data: &[u8], values: &[Pair]) -> Result<Option<Vec<u8>>, String> {
         }
         let spans: Vec<&Span> = spans
             .iter()
-            .filter(|span| pair.replaces(&lines, span))
+            .filter(|span| former.replaces(pair, &lines, span))
             .collect();
         if let Some(span) = spans.iter().find(|span| span.start != span.end) {
             return Err(format!("line {}", span.start + 1));
@@ -487,13 +510,16 @@ fn trim(bytes: &[u8]) -> &[u8] {
 mod edit_tests {
     use super::Pair;
 
+    fn edited(data: &[u8], values: &[Pair]) -> Result<Option<Vec<u8>>, String> {
+        super::edited(data, values, &super::Former::of(values, &[]))
+    }
+
     fn pairs(values: &[(&str, &str)]) -> Vec<Pair> {
         values
             .iter()
             .map(|(key, value)| Pair {
                 key: (*key).to_owned(),
                 value: (*value).to_owned(),
-                instead_of: None,
             })
             .collect()
     }
@@ -507,7 +533,7 @@ mod edit_tests {
             ("DB_PORT", "\"3306\""),
             ("DB_DATABASE", "\"servauto\""),
         ]);
-        let edited = super::edited(before, &values).expect("edit");
+        let edited = edited(before, &values).expect("edit");
         assert_eq!(
             edited.as_deref(),
             Some(&b"DB_HOST=\"10.44.0.7\"\nDB_PASSWORD=\"${MYSQL_PASSWORD}\"\nDB_PORT=\"3306\"\nDB_DATABASE=\"servauto\"\nDB_DATABASE=\"servauto\"\n"[..])
@@ -518,43 +544,43 @@ mod edit_tests {
     fn line_endings_a_multiline_value_and_an_escaped_reference_follow_the_editor() {
         let crlf = b"OTHER=stay\r\nDB_HOST=old\r\n";
         assert_eq!(
-            super::edited(crlf, &pairs(&[("DB_HOST", "\"x\"")]))
+            edited(crlf, &pairs(&[("DB_HOST", "\"x\"")]))
                 .expect("crlf")
                 .as_deref(),
             Some(&b"OTHER=stay\r\nDB_HOST=\"x\"\r\n"[..])
         );
         let bare = b"A=1\rDB_HOST=old\r";
         assert_eq!(
-            super::edited(bare, &pairs(&[("DB_HOST", "x")])).expect_err("bare cr"),
+            edited(bare, &pairs(&[("DB_HOST", "x")])).expect_err("bare cr"),
             "line endings"
         );
         let open = b"DB_HOST=\"open\nnever closes\n";
         assert_eq!(
-            super::edited(open, &pairs(&[("DB_HOST", "x")])).expect_err("unclosed"),
+            edited(open, &pairs(&[("DB_HOST", "x")])).expect_err("unclosed"),
             "line 1"
         );
         let multi = b"DB_HOST=\"a\nb\"\n";
         assert_eq!(
-            super::edited(multi, &pairs(&[("DB_HOST", "x")])).expect_err("multiline"),
+            edited(multi, &pairs(&[("DB_HOST", "x")])).expect_err("multiline"),
             "line 1"
         );
         let escaped = b"DB_PASSWORD=\"a\\${b\"\n";
         assert_eq!(
-            super::edited(escaped, &pairs(&[("DB_PASSWORD", "new")]))
+            edited(escaped, &pairs(&[("DB_PASSWORD", "new")]))
                 .expect("escaped")
                 .as_deref(),
             Some(&b"DB_PASSWORD=new\n"[..])
         );
         let odd = b"# \xff\nDB_HOST=old\n";
         assert_eq!(
-            super::edited(odd, &pairs(&[("DB_HOST", "new")]))
+            edited(odd, &pairs(&[("DB_HOST", "new")]))
                 .expect("bytes")
                 .as_deref(),
             Some(&b"# \xff\nDB_HOST=new\n"[..])
         );
         let order = pairs(&[("NEW", "n"), ("APP", "a")]);
         assert_eq!(
-            super::edited(b"Z=1", &order).expect("append").as_deref(),
+            edited(b"Z=1", &order).expect("append").as_deref(),
             Some(&b"Z=1\nAPP=a\nNEW=n\n"[..])
         );
     }
@@ -604,7 +630,6 @@ mod report_tests {
             .map(|(key, value)| Pair {
                 key: (*key).to_owned(),
                 value: (*value).to_owned(),
-                instead_of: None,
             })
             .collect()
     }
@@ -686,46 +711,39 @@ mod report_tests {
         }
         let (left, report) = dotenv_edit(b"DB_HOST=mine\n", &[], &remove).unwrap();
         assert_eq!((left, report.kept), (None, vec!["DB_HOST".to_owned()]));
-        // The same line twice, or a key both set and removed, is no edit.
+        // The same line twice is no edit.
         let twice = [written("A", "1"), written("A", "1")];
         assert!(dotenv_check(&[], &twice).is_err());
-        assert!(dotenv_check(&pairs(&[("A", "2")]), &twice[..1]).is_err());
     }
 
     /// A value comes back in place of a line that Orbit wrote over it. What somebody else wrote or took out since stays so.
     #[test]
     fn a_former_value_comes_back_only_over_a_line_of_ours() {
-        let former = |value: &str| written("DB_HOST", value).fingerprint;
-        let back = [Pair {
-            key: "DB_HOST".into(),
-            value: "10.44.0.10".into(),
-            instead_of: Some(vec![former("10.44.0.11"), former("10.44.0.12")]),
-        }];
-        dotenv_check(&back, &[]).unwrap();
+        let back = pairs(&[("DB_HOST", "10.44.0.10")]);
+        let over = [
+            written("DB_HOST", "10.44.0.11"),
+            written("DB_HOST", "10.44.0.12"),
+        ];
+        dotenv_check(&back, &over).unwrap();
         for ours in ["10.44.0.11", "10.44.0.12"] {
             let file = format!("APP=1\r\nDB_HOST={ours}\r\n");
-            let (restored, report) = dotenv_edit(file.as_bytes(), &back, &[]).unwrap();
+            let (restored, report) = dotenv_edit(file.as_bytes(), &back, &over).unwrap();
             assert_eq!(restored.unwrap(), b"APP=1\r\nDB_HOST=10.44.0.10\r\n");
             assert_eq!(report.written, ["DB_HOST"]);
         }
-        let (same, report) = dotenv_edit(b"DB_HOST=10.44.0.10\n", &back, &[]).unwrap();
+        let (same, report) = dotenv_edit(b"DB_HOST=10.44.0.10\n", &back, &over).unwrap();
         assert_eq!((same, report.unchanged.len()), (None, 1));
         for theirs in ["DB_HOST=mine\n", "DB_HOST=\"a\nb\"\n", "APP=1\n"] {
-            let (left, report) = dotenv_edit(theirs.as_bytes(), &back, &[]).unwrap();
+            let (left, report) = dotenv_edit(theirs.as_bytes(), &back, &over).unwrap();
             assert_eq!((left, report.kept), (None, vec!["DB_HOST".to_owned()]));
         }
-        let bad = [Pair {
-            instead_of: Some(vec!["10.44.0.11".into()]),
-            ..back[0].clone()
-        }];
-        assert!(dotenv_check(&bad, &[]).is_err());
     }
 
     #[test]
     fn check_refuses_bad_names_twice_named_keys_line_breaks_and_short_fingerprints() {
         assert!(dotenv_check(&pairs(&[("A", "1")]), &[written("B", "2")]).is_ok());
         assert!(dotenv_check(&pairs(&[("1A", "1")]), &[]).is_err());
-        assert!(dotenv_check(&pairs(&[("A", "1")]), &[written("A", "1")]).is_err());
+        assert!(dotenv_check(&pairs(&[("A", "1"), ("A", "2")]), &[]).is_err());
         assert!(dotenv_check(&pairs(&[("A", "1\n")]), &[]).is_err());
         let short = Written {
             key: "A".into(),

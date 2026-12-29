@@ -17,8 +17,8 @@
 //! A server or listener on a node with strict access admits a consumer only once its firewall says so. The way opens with
 //! `firewall::paths`, for which [`endpoint_nodes`] and [`listener_node`] name the node behind each endpoint. A change opens what
 //! is new to its Instance before either side gets an order ([`Change::open_paths`]). An environment that a failed change may have
-//! written stays on record with its values (`db::held_paths`): its paths stay open, and the next change of the same keys finds the
-//! lines to take out.
+//! written stays on record with its values (`db::held_paths`): its paths stay open, every other change leaves the container's access
+//! to it ([`Order::keep_unfinished`]), and the next change of the same keys finds the lines to take out.
 //!
 //! A production Instance's change lands in its live release container; with no release yet the node defers it, and the
 //! first release takes the stored keys and the same access from its plan ([`current_access`]).
@@ -40,7 +40,7 @@ use crate::{
     AppState,
     db::{
         databases::{self as ddb, Database, Server},
-        held_paths,
+        held_paths::{self, Attached, Unfinished, Written},
         instances::{self as idb, Instance},
         node_services as nsdb,
         websockets::{self as wdb, App},
@@ -86,6 +86,9 @@ pub const REVERB_KEYS: [&str; 7] = [
     "REVERB_PORT",
     "REVERB_SCHEME",
 ];
+
+/// The one of [`REVERB_KEYS`] that no database attachment can write.
+pub const REVERB_APP: &str = "REVERB_APP_ID";
 
 /// Orbit's private Reverb listener port (`WebSocketFootprint::InstancePort`).
 pub const REVERB_PORT: u16 = 8443;
@@ -564,6 +567,8 @@ pub struct Change {
     /// The node behind each endpoint that this change adds, as the web side reaches it. Those of the attachments on record are
     /// known ([`endpoint_nodes`]).
     pub adds: Vec<EndpointNode>,
+    /// What this change attaches. When it fails after it may have written the environment, a detach of the same one takes it out.
+    pub attaches: Option<Attached>,
 }
 
 /// The nodes behind the endpoints that the Instance's databases and services on record give its containers on `consumer`
@@ -787,6 +792,7 @@ async fn access_only(i: &Instance, access: Value) -> Result<Change, super::JobEr
         restore_autostart: false,
         restore: Vec::new(),
         adds: Vec::new(),
+        attaches: None,
     })
 }
 
@@ -807,16 +813,77 @@ struct Order {
 impl Order {
     /// Where the values to write have the app dial a database.
     fn written(&self) -> Vec<(Ipv4Addr, u16)> {
-        let env = set_over(&self.stored, &self.set);
-        let prefix = |key: &String| {
-            let prefix = key.strip_suffix("_HOST").or(key.strip_suffix("_PORT"))?;
-            Some(prefix.to_owned())
-        };
-        let prefixes = self.set.keys().filter_map(prefix);
-        prefixes
-            .filter_map(|prefix| database_endpoint(&env, &prefix))
-            .collect()
+        dialed(&self.stored, &self.set)
     }
+
+    /// Leaves this side of the Instance the access that an unfinished change may have given its app, as far as this change does not
+    /// settle it. The node replaces the whole access with every order. Reverb's name leads to one address only, and every app is
+    /// served there: the listener that the side has for certain, or else the one that the unfinished change gave it.
+    async fn keep_unfinished(
+        &mut self,
+        instance_id: i64,
+        suffix: &str,
+        left: &[Unfinished],
+        settled: &BTreeSet<&str>,
+    ) -> crate::db::Result<()> {
+        let access = left_access(self.access.take(), self.side, &self.stored, left, settled);
+        let written = left.iter().flat_map(|unfinished| &unfinished.written);
+        let listener = written
+            .filter(|written| written.side == self.side && written.values.contains_key(REVERB_APP))
+            .filter_map(|written| written.listener.clone())
+            .next_back()
+            .filter(|_| !settled.contains(REVERB_APP));
+        self.access = access;
+        let Some(listener) = listener else {
+            return Ok(());
+        };
+        let certain = match wdb::settled_listener(instance_id, self.side).await? {
+            Some(node) => wdb::node_record(&node).await?,
+            None => None,
+        };
+        let at = listener_at(&self.node, certain.as_ref()).unwrap_or(listener);
+        self.access = with_listener(self.access.take(), suffix, Some(at));
+        Ok(())
+    }
+}
+
+/// Where the values of `set`, over those `stored`, have an app dial a database.
+fn dialed(stored: &Map<String, Value>, set: &Map<String, Value>) -> Vec<(Ipv4Addr, u16)> {
+    let env = set_over(stored, set);
+    let prefix = |key: &String| {
+        let prefix = key.strip_suffix("_HOST").or(key.strip_suffix("_PORT"))?;
+        Some(prefix.to_owned())
+    };
+    let prefixes: BTreeSet<_> = set.keys().filter_map(prefix).collect();
+    prefixes
+        .iter()
+        .filter_map(|prefix| database_endpoint(&env, prefix))
+        .collect()
+}
+
+/// `access` of `side` with the databases that the unfinished changes in `left` may have given it, but for those of the keys in
+/// `settled`.
+fn left_access(
+    mut access: Value,
+    side: wdb::Side,
+    stored: &Map<String, Value>,
+    left: &[Unfinished],
+    settled: &BTreeSet<&str>,
+) -> Value {
+    let written = left.iter().flat_map(|unfinished| &unfinished.written);
+    for written in written.filter(|written| written.side == side) {
+        let mut values = written.values.clone();
+        values.retain(|key, _| !settled.contains(key.as_str()));
+        if let Some(endpoints) = access["endpoints"].as_array_mut() {
+            let dialed = dialed(stored, &values).into_iter();
+            endpoints.extend(
+                dialed.map(|(host, port)| json!({"address": host.to_string(), "port": port})),
+            );
+            endpoints.sort_by_key(Value::to_string);
+            endpoints.dedup();
+        }
+    }
+    access
 }
 
 impl Change {
@@ -848,21 +915,21 @@ impl Change {
             .iter()
             .map(|(k, v)| json!({"key": k, "value": super::instances::render_value(v)}))
             .collect();
-        let former = self
-            .restore
-            .iter()
-            .filter_map(|k| Some((k, stored.get(k)?)));
-        set.extend(former.map(|(k, v)| {
-            json!({"key": k, "value": super::instances::render_value(v), "instead_of": lines(k, &mut left.iter())})
-        }));
         let mut remove = Vec::new();
+        let mut take_out = |key: &str, lines: BTreeSet<String>| {
+            let lines = lines.iter();
+            remove.extend(lines.map(|line| json!({"key": key, "fingerprint": line})));
+        };
         for key in &self.forget {
-            let lines = lines(key, &mut std::iter::once(stored).chain(left));
-            remove.extend(
-                lines
-                    .iter()
-                    .map(|line| json!({"key": key, "fingerprint": line})),
-            );
+            take_out(key, lines(key, &mut std::iter::once(stored).chain(left)));
+        }
+        // A key both set and removed gets the value only in place of a line named here. An agent from before that refuses it.
+        for key in &self.restore {
+            let lines = lines(key, &mut left.iter());
+            if let Some(former) = stored.get(key).filter(|_| !lines.is_empty()) {
+                set.push(json!({"key": key, "value": super::instances::render_value(former)}));
+                take_out(key, lines);
+            }
         }
         let mut params = json!({
             "instance_id": self.instance_id,
@@ -884,8 +951,13 @@ impl Change {
 
     /// Whether this change is about the websocket app. Any other one leaves each side the listener it has.
     fn is_about_websocket(&self) -> bool {
-        const KEY: &str = "REVERB_APP_ID";
-        self.set.contains_key(KEY) || self.forget.iter().any(|key| key == KEY)
+        self.set.contains_key(REVERB_APP) || self.forget.iter().any(|key| key == REVERB_APP)
+    }
+
+    /// The keys that nothing unfinished is left of once this change succeeded.
+    fn settles(&self) -> BTreeSet<&str> {
+        let keys = self.set.keys().chain(&self.forget).chain(&self.restore);
+        keys.map(String::as_str).collect()
     }
 
     /// The orders for the sides of `i`, the web side first, named after `step`.
@@ -909,7 +981,8 @@ impl Change {
         };
         if kept {
             let listener = kept_listener(i.id, web.side, &web.node).await?;
-            web.access = with_listener(&web.node, web.access, suffix, listener.as_ref());
+            let at = listener_at(&web.node, listener.as_ref());
+            web.access = with_listener(web.access, suffix, at);
         }
         let Some(worker_node) = i.worker_node.as_deref() else {
             return Ok(vec![web]);
@@ -929,7 +1002,8 @@ impl Change {
         };
         let mut access = view.access(self.access.clone());
         if kept || reverb_address(&access).is_some() {
-            access = with_listener(worker_node, access, suffix, listener.as_ref());
+            let at = listener_at(worker_node, listener.as_ref());
+            access = with_listener(access, suffix, at);
         }
         let after = set_over(&i.environment, &self.set);
         let written = self.set.keys().filter_map(|key| key.strip_suffix("_HOST"));
@@ -1022,10 +1096,21 @@ impl Change {
         let Some(operation) = super::running_operation().filter(|_| !self.set.is_empty()) else {
             return Ok(None);
         };
-        let mut written: Vec<_> = orders.iter().map(|order| order.set.clone()).collect();
-        written.dedup();
+        let about = self.is_about_websocket();
+        let listener = |order: &Order| {
+            reverb_address(&order.access)
+                .filter(|_| about)
+                .map(str::to_owned)
+        };
+        let written = orders.iter().map(|order| Written {
+            side: order.side,
+            values: order.set.clone(),
+            listener: listener(order),
+        });
+        let written: Vec<_> = written.collect();
         let begun = crate::db::transaction(async |_| {
-            let id = held_paths::begin(operation, self.instance_id, &written, openings).await?;
+            let (instance, attached) = (self.instance_id, self.attaches);
+            let id = held_paths::begin(operation, instance, attached, &written, openings).await?;
             super::record_step(step, &json!(id))
                 .await
                 .map_err(laravel::Error::msg)?;
@@ -1053,19 +1138,17 @@ async fn kept_listener(
     Ok(listener_for(node, &active).cloned())
 }
 
-/// `access` with Reverb's name at `listener`, as a container on `node` reaches it, in place of any other. Without one that it
-/// reaches it stays as it is.
-fn with_listener(
-    node: &str,
-    mut access: Value,
-    suffix: &str,
-    listener: Option<&wdb::NodeRecord>,
-) -> Value {
-    let at = listener.and_then(|l| {
-        let bridge = l.bridge_address.as_deref();
-        server_address(node, &l.node, Some(&l.address), bridge)
-    });
-    let Some(at) = at.map(|at| at.to_string()) else {
+/// Where a container on `node` reaches `listener`.
+fn listener_at(node: &str, listener: Option<&wdb::NodeRecord>) -> Option<String> {
+    let l = listener?;
+    let bridge = l.bridge_address.as_deref();
+    let at = server_address(node, &l.node, Some(&l.address), bridge)?;
+    Some(at.to_string())
+}
+
+/// `access` with Reverb's name at the address `at`, in place of any other. Without one it stays as it is.
+fn with_listener(mut access: Value, suffix: &str, at: Option<String>) -> Value {
+    let Some(at) = at else {
         return access;
     };
     let former = reverb_address(&access).map(str::to_owned);
@@ -1133,18 +1216,16 @@ pub async fn rebind_websocket(
         .map(|target| target.prefix)
         .collect();
     let services = nsdb::list(i.id).await.map_err(db_err)?;
-    let access_on = async |node: &str| {
+    let left = held_paths::unfinished(i.id).await.map_err(db_err)?;
+    let suffix = &state.domain_suffix;
+    let access_on = async |side, node: &str| {
         let env = environment_on(i, node).await.map_err(db_err)?;
-        Ok::<_, super::JobError>(access(
-            node,
-            &prefixes,
-            &env,
-            listener_for(node, listeners),
-            &state.domain_suffix,
-            &services,
-        ))
+        let listener = listener_for(node, listeners);
+        let access = access(node, &prefixes, &env, listener, suffix, &services);
+        let nothing = BTreeSet::new();
+        Ok::<_, super::JobError>(left_access(access, side, &env, &left, &nothing))
     };
-    let change = access_only(i, access_on(&i.node).await?).await?;
+    let change = access_only(i, access_on(wdb::Side::Web, &i.node).await?).await?;
     let (web, worker) = ((i.id, wdb::Side::Web), (i.id, wdb::Side::Worker));
     if let Some(worker_node) = i.worker_node.as_deref() {
         require_online(state, worker_node).await?;
@@ -1157,7 +1238,7 @@ pub async fn rebind_websocket(
             &read_step,
         )
         .await?;
-        let worker_access = access_on(worker_node).await?;
+        let worker_access = access_on(wdb::Side::Worker, worker_node).await?;
         let web_params = change.access_params(&web_access, Some(ReleaseRole::Web));
         let web_step = format!("{step}-web");
         let web_out = send_access(state, web, &i.node, &web_access, &web_step, web_params).await?;
@@ -1234,6 +1315,7 @@ pub async fn rerender(state: &AppState, instance_id: i64, step: &str) -> JobResu
         restore_autostart: false,
         restore: Vec::new(),
         adds,
+        attaches: None,
     };
     let summary = json!({"instance_id": instance_id});
     let record = || async { Ok(()) };
@@ -1269,6 +1351,14 @@ where
         Some(_) => Vec::new(),
         None => Box::pin(change.open_paths(&state, &current, &orders)).await?,
     };
+    // What an unfinished change left has its paths open already, so it is none of those above.
+    let settles = change.settles();
+    for order in &mut orders {
+        order
+            .keep_unfinished(id, &state.domain_suffix, &left, &settles)
+            .await
+            .map_err(db_err)?;
+    }
     if let Some(worker_node) = current.worker_node.as_deref() {
         // The worker's own services open with its release, not here.
         let read_step = format!("{step}-worker-read");
@@ -1281,10 +1371,15 @@ where
         Some(_) => begun,
         None => change.begin(&orders, &openings, &began).await?,
     };
+    let lines: Vec<_> = left
+        .iter()
+        .flat_map(|u| &u.written)
+        .map(|w| w.values.clone())
+        .collect();
     let mut answers = Vec::new();
     for order in &orders {
         let (access, role) = (&order.access, order.role);
-        let params = change.params(&order.set, &order.stored, &left, access, role);
+        let params = change.params(&order.set, &order.stored, &lines, access, role);
         let side = (id, order.side);
         let sent = write_environment(&state, side, &order.node, access, &order.step, params);
         match Box::pin(sent).await {
@@ -1306,12 +1401,7 @@ where
         for key in &change.forget {
             env.remove(key);
         }
-        let keys = change
-            .set
-            .keys()
-            .chain(&change.forget)
-            .chain(&change.restore);
-        let keys: Vec<&str> = keys.map(String::as_str).collect();
+        let keys: Vec<&str> = change.settles().into_iter().collect();
         held_paths::settle(id, &keys).await?;
         env.extend(change.set);
         record().await?;
@@ -1550,6 +1640,7 @@ mod tests {
             restore_autostart: false,
             restore: Vec::new(),
             adds: Vec::new(),
+            attaches: None,
         };
         let params = |change: &Change, left: &[Map<String, Value>]| {
             change.params(&change.set, &stored, left, &change.access, None)
@@ -1593,9 +1684,16 @@ mod tests {
         let p = params(&change, &[left]);
         assert_eq!(
             p["environment"]["set"][1],
-            json!({"key": "DB_PASSWORD", "value": "\"old pw\"",
-                   "instead_of": [fingerprint("DB_PASSWORD", "\"half pw\"")]})
+            json!({"key": "DB_PASSWORD", "value": "\"old pw\""})
         );
+        let over = fingerprint("DB_PASSWORD", "\"half pw\"");
+        assert_eq!(
+            p["environment"]["remove"],
+            json!([{"key": "DB_PASSWORD", "fingerprint": over}])
+        );
+        // Without a line to replace there is nothing to give back.
+        let p = params(&change, &[]);
+        assert_eq!(p["environment"]["set"].as_array().unwrap().len(), 1);
         assert!(!p.to_string().contains("half pw"));
     }
 }

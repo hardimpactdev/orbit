@@ -2,6 +2,8 @@ use laravel::db::Transaction;
 
 /// - `instance_unfinished_environments`: what an attachment may have written into an Instance's `.env` before it failed, for
 ///   each side of the Instance (`db::held_paths::begin`). It stays until a later change of the same keys succeeds.
+///   `database_connection_id` or `websocket_app_id` is what it attaches. Both are NULL for a change of what is attached already.
+///   This release destroys neither before the row is gone. The row goes with one that an earlier release destroys.
 /// - `firewall_held_paths.unfinished_id`: the unfinished environment that keeps the path. NULL is a path that ends with its
 ///   Operation.
 ///
@@ -13,6 +15,8 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             operation_id TEXT NOT NULL,
             instance_id INTEGER NOT NULL REFERENCES instances (id) ON DELETE CASCADE,
+            database_connection_id INTEGER REFERENCES database_connections (id) ON DELETE CASCADE,
+            websocket_app_id INTEGER REFERENCES websocket_apps (id) ON DELETE CASCADE,
             written TEXT /* Encrypted<Value> */ NOT NULL,
             created_at TEXT NOT NULL
         )",

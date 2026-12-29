@@ -227,6 +227,15 @@ async fn destroy(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult
             format!("websocket app {name} is attached to an Instance; detach it first"),
         ));
     }
+    let left = db::held_paths::left_in(db::held_paths::Attached::WebsocketApp(app.id)).await?;
+    if let Some(instance) = left.first() {
+        return Err(ApiError::conflict(
+            "websocket.app_in_use",
+            format!(
+                "a failed attach may have left websocket app {name} in the .env of Instance {instance}; detach it there first"
+            ),
+        ));
+    }
     let nodes = targets(&state).await?;
     let (op, version) = super::transaction(async || {
         let version = wdb::advance().await?;
@@ -428,6 +437,7 @@ async fn rollout_one(
         restore_autostart: false,
         restore: Vec::new(),
         adds: Vec::new(),
+        attaches: None,
     };
     let summary = json!({"instance_id": id, "operation": "rotate"});
     crate::operations::attach::run(state, change, summary, || async { Ok(()) }).await

@@ -79,7 +79,7 @@
       "      %%> Result:",
       "      %%> - records no attachment or keys, so the caller can run the same call again",
       "      %%> - when the first node says in its receipt that it wrote nothing (`environment_written: false`), the unfinished environment and its paths go",
-      "      %%> - after any other failure, a lost answer or a Hub restart they stay, because the running app may use them, until a repeat succeeds or a detach takes the values out",
+      "      %%> - after any other failure, a lost answer or a Hub restart they stay, because the running app may use them, until a repeat succeeds or a detach takes the values out. Every other change of the Instance leaves the container its access to them",
       "    end",
       "    loop poll_after_seconds (2–15 s) until terminal",
       "      C->>G: operation:show<br/>GET /api/v1/operations/{id}",

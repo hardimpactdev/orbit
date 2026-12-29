@@ -599,7 +599,6 @@ mod tests {
         let set = [Pair {
             key: "DB_HOST".into(),
             value: "10.44.0.10".into(),
-            instead_of: None,
         }];
         let mut written = false;
         let error = edit_env(
@@ -665,7 +664,6 @@ mod tests {
                 a.environment.push(Pair {
                     key: "DB_PASSWORD".into(),
                     value: "test-db-secret".into(),
-                    instead_of: None,
                 });
                 a.access.endpoints.insert(access::Endpoint {
                     address: "10.253.0.1".parse().unwrap(),

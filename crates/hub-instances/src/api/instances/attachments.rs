@@ -27,7 +27,7 @@ use crate::{
     db::Operation,
     db::{
         databases::{self as ddb, Database, Server},
-        held_paths,
+        held_paths::{self, Attached},
         instances::{self as idb, Instance, status},
         websockets as wdb,
     },
@@ -303,7 +303,7 @@ async fn database_add(
         if recorded.as_ref().is_some_and(|t| t.database.id == d.id && t.network == body.network)
             && attach::stored(&i.environment, &values)
             // A failed change of these keys may have left other values in the file.
-            && !left(i.id, |left| values.keys().any(|key| left.contains_key(key))).await?
+            && !left(i.id, None, |key| values.contains_key(key)).await?
         {
             let mut s = database_summary(&i, &d, &prefix, Some((host, server.port)));
             s["code"] = json!("database.attachment_unchanged");
@@ -352,10 +352,13 @@ async fn database_add(
     }
 }
 
-/// Whether an attachment that failed may have left an environment in the Instance that `is` true of.
-async fn left(instance: i64, is: impl Fn(&Map<String, Value>) -> bool) -> ApiResult<bool> {
-    let unfinished = held_paths::unfinished(instance).await?;
-    Ok(unfinished.iter().any(is))
+/// Whether a change that failed may have left a key that `is` true of in the Instance: any change, or only an attach of `of`.
+async fn left(instance: i64, of: Option<Attached>, is: impl Fn(&str) -> bool) -> ApiResult<bool> {
+    let unfinished = held_paths::unfinished(instance).await?.into_iter();
+    let mut sides = unfinished
+        .filter(|left| of.is_none() || left.attached == of)
+        .flat_map(|left| left.written);
+    Ok(sides.any(|side| side.values.keys().any(|key| is(key))))
 }
 
 /// `keys` as [`Change::forget`] and [`Change::restore`] take them out again: all of an `attached` service are Orbit's own. When a
@@ -422,6 +425,7 @@ async fn database_add_change(
         restore_autostart: false,
         restore: Vec::new(),
         adds: vec![attach::server_nodes(server, (host, port))],
+        attaches: Some(Attached::Database(d.id)),
     };
     Ok((
         change,
@@ -458,11 +462,9 @@ async fn database_remove(
             .await?
             .iter()
             .any(|t| t.prefix == prefix && t.database.id == d.id);
-        let unfinished = left(i.id, |left| {
-            let named = |suffix: &str| left.get(&format!("{prefix}_{suffix}"));
-            named("DATABASE") == Some(&json!(d.database))
-                && named("USERNAME") == Some(&json!(d.username))
-        });
+        let keys = attach::database_keys(&prefix);
+        let is_ours = |key: &str| keys.iter().any(|own| own == key);
+        let unfinished = left(i.id, Some(Attached::Database(d.id)), is_ours);
         if !attached && !unfinished.await? {
             return Err(ApiError::new(
                 StatusCode::NOT_FOUND,
@@ -531,6 +533,7 @@ async fn database_remove_change(
         restore_autostart: false,
         restore,
         adds: Vec::new(),
+        attaches: None,
     };
     Ok((change, database_summary(i, d, prefix, None)))
 }
@@ -608,7 +611,7 @@ async fn websocket_add(
         let held = wdb::target(i.id).await?;
         if held.as_ref().is_some_and(|h| h.id == a.id)
             && attach::stored(&i.environment, &values)
-            && !left(i.id, |left| left.contains_key("REVERB_APP_ID")).await?
+            && !left(i.id, None, |key| key == attach::REVERB_APP).await?
         {
             let mut s = websocket_summary(&i, &a, "attach");
             s["code"] = json!("websocket.attachment_unchanged");
@@ -673,6 +676,7 @@ async fn websocket_add_change(
         restore: Vec::new(),
         // Each side has a listener of its own, which its access names.
         adds: Vec::new(),
+        attaches: Some(Attached::WebsocketApp(a.id)),
     };
     Ok((change, websocket_summary(i, a, "attach")))
 }
@@ -702,9 +706,8 @@ async fn websocket_remove(
         let (i, application) = settled_instance_tx(&state, &id).await?;
         let held = wdb::target(i.id).await?;
         let attached = held.as_ref().is_some_and(|h| h.id == a.id);
-        let unfinished = left(i.id, |left| {
-            left.get("REVERB_APP_ID") == Some(&json!(a.app_id))
-        });
+        let app = Some(Attached::WebsocketApp(a.id));
+        let unfinished = left(i.id, app, |key| key == attach::REVERB_APP);
         if !attached && !unfinished.await? {
             return Err(ApiError::new(
                 StatusCode::NOT_FOUND,
@@ -759,6 +762,7 @@ async fn websocket_remove_change(
         restore_autostart: false,
         restore,
         adds: Vec::new(),
+        attaches: None,
     };
     Ok((change, websocket_summary(i, a, "detach")))
 }

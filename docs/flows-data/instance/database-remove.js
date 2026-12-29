@@ -27,7 +27,7 @@
       "  %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid `prefix` / JSON body (`422 validation.failed`)",
       "  %%> - Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`), and has no running lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attach Operation (`409 instance.lifecycle_busy`)",
       "  %%> - database exists (`404 not_found`) and is attached to this Instance under `prefix` (`404 database.attachment_missing`)",
-      "  %%> - an attach that failed after it may have written `.env` is on no record and can be detached too: its lines leave the file, a key stored before gets that value back unless somebody changed the line since, and every recorded attachment stays",
+      "  %%> - an attach that failed after it may have written `.env` is on no record and can be detached too: its lines leave the file, a key stored before gets that value back unless somebody changed the line since, and every recorded attachment stays. It has to be the connection that the attach was for",
       "  alt allowed",
       "    G->>D: Record Operation<br/>instance.database_remove",
       "    %%> What it does:",

@@ -147,7 +147,6 @@ pub(super) fn set_route_app_url(
         set: vec![Pair {
             key: "APP_URL".into(),
             value: format!("https://{domain}"),
-            instead_of: None,
         }],
         remove: Vec::new(),
         replace: false,
@@ -315,7 +314,6 @@ pub(super) fn apply_websocket(
             .map(|(key, value)| Pair {
                 key: key.clone(),
                 value: value.clone(),
-                instead_of: None,
             })
             .collect(),
         remove: Vec::new(),
@@ -624,7 +622,6 @@ mod tests {
         Pair {
             key: key.into(),
             value: value.into(),
-            instead_of: None,
         }
     }
 

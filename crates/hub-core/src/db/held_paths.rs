@@ -8,10 +8,11 @@
 use chrono::Utc;
 use laravel::db::Row;
 use orbit_proto::firewall::exposure::{Path, Protocol, Zone};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use super::websockets::Side;
 use super::{Encrypted, Result, encrypt, sql, ts};
 use crate::firewall::exposures::Opening;
 
@@ -140,25 +141,63 @@ pub async fn end_left() -> Result<()> {
     Ok(())
 }
 
-/// Records, before the first order that writes them, that `operation` may leave `written` in the `.env` of `instance`: the keys and
-/// values that each side of it gets. `openings` are the paths that they need, which outlive the Operation with this record. It
-/// gets its own of each, so neither the end of the Operation nor that of another unfinished environment closes them. Answers the
-/// record's id.
+/// What an attachment gives an Instance, by the identity of its own record: a name or an address can be another one's too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attached {
+    Database(i64),
+    WebsocketApp(i64),
+}
+
+impl Attached {
+    /// Its `database_connection_id` and `websocket_app_id`.
+    const fn ids(self) -> (Option<i64>, Option<i64>) {
+        match self {
+            Self::Database(id) => (Some(id), None),
+            Self::WebsocketApp(id) => (None, Some(id)),
+        }
+    }
+}
+
+/// What one side of an Instance may have got from a change that failed.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Written {
+    pub side: Side,
+    /// The keys and values in its `.env`. Secrets.
+    pub values: Map<String, Value>,
+    /// Where it reaches Reverb's listener, when the change gave it one.
+    pub listener: Option<String>,
+}
+
+/// An environment that a change may have written before it failed.
+pub struct Unfinished {
+    id: i64,
+    /// None for a change of what is attached already.
+    pub attached: Option<Attached>,
+    pub written: Vec<Written>,
+}
+
+/// Records, before the first order that writes it, what `operation` may leave `written` on each side of `instance`, to attach
+/// `attached`. `openings` are the paths that they need, which outlive the Operation with this record. It gets its own of each, so
+/// neither the end of the Operation nor that of another unfinished environment closes them. Answers the record's id.
 pub async fn begin(
     operation: Uuid,
     instance: i64,
-    written: &[Map<String, Value>],
+    attached: Option<Attached>,
+    written: &[Written],
     openings: &[Opening],
 ) -> Result<i64> {
-    let written = written.iter().cloned().map(Value::Object).collect();
-    let written = encrypt(Value::Array(written)).await?;
+    let (database, app) = attached.map_or((None, None), Attached::ids);
+    let written = sealed(written).await?;
     super::transaction(async |_| {
         let id = sql(
-            "INSERT INTO instance_unfinished_environments (operation_id, instance_id, written, created_at)
-             VALUES (?1, ?2, ?3, ?4) RETURNING id",
+            "INSERT INTO instance_unfinished_environments
+                 (operation_id, instance_id, database_connection_id, websocket_app_id, written, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
         )?
         .bind(operation.to_string())
         .bind(instance)
+        .bind(database)
+        .bind(app)
         .bind(&written)
         .bind(ts(Utc::now()))
         .scalar::<i64>()
@@ -172,6 +211,13 @@ pub async fn begin(
     .await
 }
 
+/// `written` as its column stores it. An error quotes no value.
+async fn sealed(written: &[Written]) -> Result<Encrypted<Value>> {
+    let written = serde_json::to_value(written)
+        .map_err(|_| laravel::Error::msg("an unfinished environment does not serialize"))?;
+    encrypt(written).await
+}
+
 /// The environment recorded as `id` was not written after all. Its paths go with it (`ON DELETE CASCADE`), and those that the
 /// Operation holds end with that.
 pub async fn abandon(id: i64) -> Result<()> {
@@ -182,36 +228,74 @@ pub async fn abandon(id: i64) -> Result<()> {
     Ok(())
 }
 
-/// What unfinished attachments may have left in the `.env` of `instance`, on any of its sides, the oldest first. Secrets.
-pub async fn unfinished(instance: i64) -> Result<Vec<Map<String, Value>>> {
-    let rows = rows(instance).await?.into_iter();
-    Ok(rows.flat_map(|(_, written)| written).collect())
-}
-
-async fn rows(instance: i64) -> Result<Vec<(i64, Vec<Map<String, Value>>)>> {
-    sql("SELECT id, written FROM instance_unfinished_environments WHERE instance_id = ?1 ORDER BY id")?
+/// What unfinished attachments may have left on the sides of `instance`, the oldest first.
+pub async fn unfinished(instance: i64) -> Result<Vec<Unfinished>> {
+    sql("SELECT id, database_connection_id, websocket_app_id, written FROM instance_unfinished_environments
+         WHERE instance_id = ?1 ORDER BY id")?
         .bind(instance)
         .select()
         .await?
         .iter()
         .map(|r| {
-            let written = r.try_get::<Encrypted<Value>>(1)?.into_inner();
+            let written = r.try_get::<Encrypted<Value>>(3)?.into_inner();
             // The message of the error would quote a value.
             let written = serde_json::from_value(written)
                 .map_err(|_| laravel::Error::msg("an unfinished environment does not read"))?;
-            Ok((r.try_get(0)?, written))
+            let database = r.try_get::<Option<i64>>(1)?.map(Attached::Database);
+            let app = r.try_get::<Option<i64>>(2)?.map(Attached::WebsocketApp);
+            Ok(Unfinished {
+                id: r.try_get(0)?,
+                attached: database.or(app),
+                written,
+            })
         })
         .collect()
 }
 
-/// A change of `instance` wrote or removed `keys` on every side: an environment that left only those is finished, and its paths go.
-/// In the transaction that records the change.
+/// The Instances whose apps may use `attached` because an attachment of it failed on its way. It must stay as long as one does:
+/// only a detach that names it takes it out again.
+pub async fn left_in(attached: Attached) -> Result<Vec<i64>> {
+    let (database, app) = attached.ids();
+    sql(
+        "SELECT DISTINCT instance_id FROM instance_unfinished_environments
+         WHERE database_connection_id = ?1 OR websocket_app_id = ?2 ORDER BY 1",
+    )?
+    .bind(database)
+    .bind(app)
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect()
+}
+
+/// A change of `instance` wrote or removed `keys` on every side, so nothing unfinished is left of them. An environment without any
+/// other key is finished, and its paths go. In the transaction that records the change.
 pub async fn settle(instance: i64, keys: &[&str]) -> Result<()> {
-    for (id, written) in rows(instance).await? {
-        let mut left = written.iter().flat_map(Map::keys);
-        if left.all(|key| keys.contains(&key.as_str())) {
-            abandon(id).await?;
+    for mut environment in unfinished(instance).await? {
+        let mut left = environment
+            .written
+            .iter()
+            .flat_map(|side| side.values.keys());
+        if !left.any(|key| keys.contains(&key.as_str())) {
+            continue;
         }
+        for side in &mut environment.written {
+            side.values.retain(|key, _| !keys.contains(&key.as_str()));
+        }
+        if environment
+            .written
+            .iter()
+            .all(|side| side.values.is_empty())
+        {
+            abandon(environment.id).await?;
+            continue;
+        }
+        sql("UPDATE instance_unfinished_environments SET written = ?2 WHERE id = ?1")?
+            .bind(environment.id)
+            .bind(&sealed(&environment.written).await?)
+            .update()
+            .await?;
     }
     Ok(())
 }

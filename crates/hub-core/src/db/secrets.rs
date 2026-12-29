@@ -217,8 +217,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let written = Map::from_iter([("DB_PASSWORD".into(), json!(PLAIN[6]))]);
-        db::held_paths::begin(uuid::Uuid::nil(), instance.id, &[written], &[])
+        let written = db::held_paths::Written {
+            side: db::websockets::Side::Web,
+            values: Map::from_iter([("DB_PASSWORD".into(), json!(PLAIN[6]))]),
+            listener: None,
+        };
+        db::held_paths::begin(uuid::Uuid::nil(), instance.id, None, &[written], &[])
             .await
             .unwrap();
         let spec = |value: &str| {
@@ -299,7 +303,10 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .to_owned(),
-            unfinished[0]["DB_PASSWORD"].as_str().unwrap().to_owned(),
+            unfinished[0].written[0].values["DB_PASSWORD"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
         ]
     }
 

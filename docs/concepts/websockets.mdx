@@ -39,7 +39,7 @@ App changes return HTTP `202 Accepted` with an [Operation](/concepts/operations)
 | [`websocket:app:list`](/api/websocket/app-list) | — | List websocket apps with their public metadata (`name`, `app_id`, `key`, `credential_generation`) and no secrets. |
 | [`websocket:app:show`](/api/websocket/app-show) | — | Inspect one websocket app and see which Instance IDs attach it. |
 | [`websocket:app:rotate`](/api/websocket/app-rotate) | `websocket.app_rotate` | Issue a new app key and secret and update attached Instances. |
-| [`websocket:app:destroy`](/api/websocket/app-destroy) | `websocket.app_destroy` | Remove an unused websocket app from the Hub and every `websocket` node. Refused (`409 websocket.app_in_use`) while any Instance still attaches it. |
+| [`websocket:app:destroy`](/api/websocket/app-destroy) | `websocket.app_destroy` | Remove an unused websocket app from the Hub and every `websocket` node. Refused (`409 websocket.app_in_use`) while any Instance still attaches it, or may use it after [a failed attach](/architecture#an-unfinished-attachment). |
 | [`websocket:registry:show`](/api/websocket/registry-show) | — | Show the registry version and the configured Instance listeners. |
 | [`websocket:sync`](/api/websocket/sync) | `websocket.sync` | Republish the registry and prompt connected nodes to fetch it. |
 
