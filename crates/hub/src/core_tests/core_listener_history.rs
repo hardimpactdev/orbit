@@ -796,6 +796,153 @@ fn the_releases_on_record_tell_how_a_failed_one_ended() {
     assert_eq!(upgraded(stranger, C2), sets("web", "", "1 worker"));
 }
 
+/// Who the listeners let in after an upgrade, and after another start. `a` was created at `created`.
+fn upgraded_with(roles: &[(&str, &str, u8)], created: &str, history: &[Did]) -> [String; 3] {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    before(&path, roles, history);
+    let row = "UPDATE nodes SET created_at = ?1 WHERE name = 'a'";
+    open(&path).execute(row, [created]).unwrap();
+    start(&path).unwrap();
+    let first = admitted(&path, None);
+    start(&path).unwrap();
+    assert_eq!(admitted(&path, None), first, "after another start");
+    first
+}
+
+/// `b` was the only listener when Instance 1 was attached. Then `a` came without the role, and a relocation to it failed and left
+/// it without. A node that was not there yet was no listener, so `b` keeps those it had.
+#[test]
+fn a_node_that_came_later_is_no_listener_from_before() {
+    let one = [("b", "active", 1)];
+    let enrolled = |node: &'static str, hour, roles: Value| {
+        did("node.add", node, hour, json!({"roles": roles}), "succeeded")
+    };
+    let history = |came: Vec<Did>| {
+        let mut all = vec![added("b", 1), attached(2)];
+        all.extend(came);
+        all.push(relocated("b", "a", 6, "failed"));
+        all
+    };
+    let kept = sets("", "web worker", "");
+    // The Hub records the node right before the Operation that enrolls it, or while that runs.
+    for created in [at(4), at(4).replace(":00:00+", ":10:00+")] {
+        let came = vec![enrolled("a", 4, json!([]))];
+        assert_eq!(upgraded_with(&one, &created, &history(came)), kept);
+    }
+    // One that never was enrolled that way, such as a device, is no listener from before it came either.
+    assert_eq!(upgraded_with(&one, &at(4), &history(vec![])), kept);
+    // What happens to `a` afterwards does not take away that the rollback was clean: a converge, another relocation that fails, and
+    // the role itself.
+    let maintained = || {
+        let outcome = json!({"status": "unchanged", "unchanged": []});
+        converged(7, "succeeded", json!({"a": outcome, "b": outcome}))
+    };
+    let later = |last: Vec<Did>| {
+        let mut all = history(vec![enrolled("a", 4, json!([]))]);
+        all.push(maintained());
+        all.extend(last);
+        all
+    };
+    assert_eq!(upgraded_with(&one, &at(4), &later(vec![])), kept);
+    let retried = later(vec![relocated("b", "a", 8, "failed")]);
+    assert_eq!(upgraded_with(&one, &at(4), &retried), kept);
+    let two = [("a", "active", 8), ("b", "active", 1)];
+    assert_eq!(
+        upgraded_with(&two, &at(4), &later(vec![added("a", 8)])),
+        kept
+    );
+    // Unless the target still had the role in some status: then it may be the listener that the web side was left with.
+    let stuck = [("a", "failed", 6), ("b", "active", 1)];
+    let open = sets("", "web worker", "1 web");
+    assert_eq!(upgraded_with(&stuck, &at(4), &later(vec![])), open);
+    // One that is gone by now has no such time left, but its Operations. Whether it still had the role is not on record.
+    let gone = [
+        added("b", 1),
+        attached(2),
+        enrolled("aa", 4, json!([])),
+        relocated("b", "aa", 6, "failed"),
+        did("node.remove", "aa", 7, json!({}), "succeeded"),
+    ];
+    assert_eq!(upgraded_with(&one, &at(0), &gone), open);
+    // It was enrolled while Instance 1 was attached, and never had the role then.
+    let beside = [
+        added("b", 1),
+        enrolled("a", 2, json!([])),
+        attached(2),
+        relocated("b", "a", 6, "failed"),
+    ];
+    assert_eq!(upgraded_with(&one, &at(2), &beside), kept);
+    // One that came with the role while Instance 1 was attached can be the listener it got.
+    let two = [("a", "active", 2), ("b", "active", 1)];
+    let either = [
+        added("b", 1),
+        enrolled("a", 2, json!(["websocket"])),
+        attached(2),
+    ];
+    let open = sets("", "", "1 web,1 worker");
+    assert_eq!(upgraded_with(&two, &at(2), &either), open);
+}
+
+/// A converge of the nodes in `outcomes`, each with its outcome.
+fn converged(hour: u8, status: &'static str, outcomes: Value) -> Did {
+    let nodes: Vec<_> = outcomes.as_object().unwrap().keys().cloned().collect();
+    Did {
+        result: json!({"nodes": outcomes, "duration_ms": 5}),
+        ..did("node.converge", "*", hour, json!({"nodes": nodes}), status)
+    }
+}
+
+/// The first install of the role on `b` failed, and a converge brought it up. Its outcome says so, and a later converge takes
+/// nothing away from that. A converge that does not say it proves nothing.
+#[test]
+fn a_converge_that_brought_the_listener_up_says_so() {
+    let one = [("b", "active", 1)];
+    let first = || {
+        did(
+            "node.role_add",
+            "b",
+            1,
+            json!({"role": "websocket"}),
+            "failed",
+        )
+    };
+    let brought = json!({"status": "converged", "roles": {"websocket": {"status": "converged"}}});
+    let in_place = json!({"status": "unchanged", "unchanged": ["role:websocket"]});
+    // The later converge is of another day than the attachment, in hour 2.
+    let upgraded = |earlier: Vec<Did>, later: Option<Did>| {
+        let mut all = vec![first()];
+        all.extend(earlier);
+        all.push(change("instance.database_add", 4, "succeeded"));
+        all.extend(later);
+        upgraded_with(&one, &at(0), &all)
+    };
+    let again = || Some(converged(5, "succeeded", json!({"b": in_place})));
+    let kept = sets("", "web worker", "");
+    for outcome in [&brought, &in_place] {
+        let outcomes = json!({"b": outcome});
+        let up = vec![converged(3, "succeeded", outcomes.clone())];
+        assert_eq!(upgraded(up, again()), kept);
+        // Another node of the same converge failed.
+        let mut both = outcomes;
+        both["web"] = json!({"status": "failed", "error_code": "node.offline"});
+        assert_eq!(upgraded(vec![converged(3, "failed", both)], again()), kept);
+    }
+    // The outcome of another node is none of this one.
+    let open = sets("", "", "1 web,1 worker");
+    let other = json!({"web": brought, "b": {"status": "failed", "error_code": "node.offline"}});
+    let silent =
+        json!({"b": {"status": "converged", "roles": {"app-dev": {"status": "converged"}}}});
+    let failed =
+        json!({"b": {"status": "converged", "roles": {"websocket": {"status": "failed"}}}});
+    for outcomes in [other, silent, failed, json!({"b": "converged"})] {
+        for later in [again(), None] {
+            let told = vec![converged(3, "succeeded", outcomes.clone())];
+            assert_eq!(upgraded(told, later), open, "{outcomes}");
+        }
+    }
+}
+
 fn sets(a: &str, b: &str, unresolved: &str) -> [String; 3] {
     [a, b, unresolved].map(str::to_owned)
 }

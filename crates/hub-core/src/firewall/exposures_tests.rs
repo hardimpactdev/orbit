@@ -1355,6 +1355,110 @@ async fn a_lan_attachment_opens_nothing_once_its_address_is_gone(app: Applicatio
     assert_eq!(opened().await, pairs(&over_wireguard));
 }
 
+/// The web side of a split Instance shares the LAN of a database server and a Process, and its worker is in another Cluster. The
+/// address of the worker is another node's on that LAN, so it is in no source set. On WireGuard both sides get in.
+#[laravel::test(app = app)]
+async fn a_worker_in_another_cluster_is_not_admitted_by_its_lan_address(app: Application) {
+    let state = crate::testing::state(&app).await;
+    let now = Utc::now();
+    let mut clusters = Vec::new();
+    for name in ["one", "two"] {
+        let fields = Fields {
+            name: name.into(),
+            tld: Some(name.into()),
+        };
+        clusters.push(db::clusters::insert(&fields, now).await.unwrap());
+    }
+    for (name, last, address, cluster) in [
+        ("data", 10, 10, Some(0)),
+        ("web", 11, 11, Some(0)),
+        ("unrelated", 12, 20, Some(0)),
+        ("near", 13, 21, Some(0)),
+        ("far", 14, 20, Some(1)),
+        ("apart", 17, 23, Some(1)),
+        ("outside", 15, 20, None),
+        ("alone", 16, 22, None),
+    ] {
+        node(name, last, &[]).await;
+        lan(name, address).await;
+        if let Some(cluster) = cluster {
+            db::clusters::add_member(clusters[cluster], name, now)
+                .await
+                .unwrap();
+        }
+    }
+    let shared = database("data", 5432, "10.44.0.10", Some("192.168.6.10")).await;
+    let split = instance_on("web", "shop", "laravel-app", "active").await;
+    let search = process(
+        "data",
+        "search",
+        &["192.168.6.10:7700:80", "10.44.0.10:7701:80"],
+    )
+    .await;
+    let attach = async |network, address: [u8; 4], port| {
+        ddb::set_target_network(split, "DB", shared, network, now)
+            .await
+            .unwrap();
+        let target = db::node_services::Target {
+            id: 0,
+            instance_id: split,
+            process_id: search,
+            node: "data".into(),
+            address: address.into(),
+            port,
+            host_env_key: "SEARCH_HOST".into(),
+            port_env_key: "SEARCH_PORT".into(),
+        };
+        db::node_services::insert(&target).await.unwrap().id
+    };
+    // The members of the source set of each port.
+    let members = async || {
+        let derived = derived(&state, "data").await;
+        let sets = derived.source_sets();
+        let of = |exposure: &Exposure| match &exposure.source {
+            Source::Set(set) => sets[set].iter().map(ToString::to_string).collect(),
+            other => panic!("{other:?}"),
+        };
+        let all = derived.exposures.iter();
+        all.map(|declared| (declared.exposure.name.clone(), of(&declared.exposure)))
+            .collect::<Vec<(String, Vec<String>)>>()
+    };
+    let both = |[database, process]: [&str; 2], who: &[&str]| {
+        let who: Vec<String> = who.iter().map(|address| (*address).to_owned()).collect();
+        vec![
+            (database.to_owned(), who.clone()),
+            (process.to_owned(), who),
+        ]
+    };
+    let on_lan = [
+        "database-5432-tcp-lan-docker",
+        "process-7700-tcp-lan-docker",
+    ];
+    let attached = attach(ddb::Network::Lan, [192, 168, 6, 10], 7700).await;
+    let web = "192.168.6.11";
+    for (worker, admitted) in [
+        ("far", &[web][..]),
+        // Nobody has its address there today, and the next node to come can.
+        ("apart", &[web]),
+        ("near", &[web, "192.168.6.21"]),
+        // In no Cluster: on that /24, unless a member of the Cluster has the address.
+        ("alone", &[web, "192.168.6.22"]),
+        ("outside", &[web]),
+    ] {
+        works_on(split, worker).await;
+        assert_eq!(members().await, both(on_lan, admitted), "{worker}");
+    }
+    works_on(split, "far").await;
+    db::node_services::delete(split, attached).await.unwrap();
+    attach(ddb::Network::Wireguard, [10, 44, 0, 10], 7701).await;
+    let on_wireguard = [
+        "database-5432-tcp-wireguard-docker",
+        "process-7701-tcp-wireguard-docker",
+    ];
+    let sides = ["10.44.0.11", "10.44.0.14"];
+    assert_eq!(members().await, both(on_wireguard, &sides));
+}
+
 /// An agent that takes snapshots and no exposures is told a revision again like any other, without what it would refuse.
 #[laravel::test(app = app)]
 async fn an_agent_without_exposures_gets_a_refused_revision_again(app: Application) {

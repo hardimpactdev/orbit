@@ -588,9 +588,50 @@ impl Records {
         if node.name == consumer || node.wireguard_ip.as_deref() == Some(at) {
             return true;
         }
-        let own = self.node(consumer).and_then(|node| node.lan_ip.as_deref());
-        let [here, there] = [consumer, &node.name].map(|name| self.cluster_of(name));
-        crate::lan::peer_host(here, own, there, node.lan_ip.as_deref(), None).is_some()
+        self.node(consumer)
+            .is_some_and(|consumer| self.shares_lan(consumer, node))
+    }
+
+    /// Whether the two nodes are on one LAN: in one Cluster, or on one /24 unless each is in a Cluster of its own.
+    fn shares_lan(&self, a: &Node, b: &Node) -> bool {
+        let [a, b] = [a, b].map(|n| (self.cluster_of(&n.name), n.lan_ip.as_deref()));
+        crate::lan::peer_host(a.0, a.1, b.0, b.1, None).is_some()
+    }
+
+    /// Whether the LAN of `node` can have another node at the address of `consumer`. Only within one Cluster is an address
+    /// one node's alone. Anywhere else no record says which of the two a source set would admit.
+    fn doubled(&self, consumer: &Node, node: &Node) -> bool {
+        let [here, there] = [consumer, node].map(|n| self.cluster_of(&n.name));
+        (here.is_none() || here != there)
+            && self.fleet.nodes.iter().any(|other| {
+                other.name != consumer.name
+                    && other.lan_ip == consumer.lan_ip
+                    && self.shares_lan(other, node)
+            })
+    }
+
+    /// The way of `consumer` to `port` of `node`, at the address `at` that a record gives its service. None when the node no
+    /// longer has that address, and for a consumer that is not on the LAN of it: the worker of an Instance can be in another
+    /// Cluster than its web side, where its LAN address is somebody else's.
+    fn way(
+        &self,
+        consumer: &str,
+        node: &Node,
+        (service, at, port): (&str, &str, u16),
+        path: Path,
+    ) -> Option<Opening> {
+        let zone = Self::zone(node, at)?;
+        if zone == Zone::ClusterLan
+            && !(self.reaches(consumer, node, at)
+                && self.node(consumer).is_some_and(|c| !self.doubled(c, node)))
+        {
+            return None;
+        }
+        Some(Opening {
+            consumer: Some(consumer.to_owned()),
+            path,
+            ..everyone(&node.name, service, zone, port, Protocol::Tcp)
+        })
     }
 
     /// The Process that publishes `port` of `node` at its address `at`.
@@ -649,15 +690,7 @@ impl Records {
             return None;
         };
         let published = self.publishes(node, &at, port)?;
-        let opening = Opening {
-            node: node.name.clone(),
-            consumer: Some(route_node.to_owned()),
-            service: PROCESS.into(),
-            zone: Self::zone(node, &at)?,
-            port,
-            protocol: Protocol::Tcp,
-            path: Path::Docker,
-        };
+        let opening = self.way(route_node, node, (PROCESS, &at, port), Path::Docker)?;
         Some((opening, &published.process))
     }
 
@@ -800,11 +833,7 @@ fn web_peers(records: &Records, node: &Node) -> Vec<(String, Reason)> {
         }
     }
     for ingress in &records.fleet.nodes {
-        let shares = || {
-            let [a, b] =
-                [ingress, node].map(|n| (records.cluster_of(&n.name), n.lan_ip.as_deref()));
-            crate::lan::peer_host(a.0, a.1, b.0, b.1, None).is_some()
-        };
+        let shares = || records.shares_lan(ingress, node) && !records.doubled(ingress, node);
         if ingress.name != node.name && records.holds(ingress, "ingress") && shares() {
             out.push((ingress.name.clone(), record("role ingress")));
         }
@@ -856,23 +885,17 @@ fn databases(records: &Records, node: &Node) -> Vec<Entry> {
                 Network::Wireguard => &server.address,
                 Network::Lan => &server.lan_address,
             };
-            let zone = address.as_deref().and_then(|at| Records::zone(node, at));
+            let way = address.as_deref().and_then(|at| {
+                let service = (DATABASE, at, server.port);
+                records.way(&used.consumer, node, service, Path::Docker)
+            });
             // Attached over the LAN is never a way in over WireGuard.
-            let Some(zone) =
-                zone.filter(|zone| used.network == Network::Wireguard || *zone == Zone::ClusterLan)
-            else {
-                continue;
+            let attached = |opening: &Opening| {
+                used.network == Network::Wireguard || opening.zone == Zone::ClusterLan
             };
-            let opening = Opening {
-                node: node.name.clone(),
-                consumer: Some(used.consumer.clone()),
-                service: DATABASE.into(),
-                zone,
-                port: server.port,
-                protocol: Protocol::Tcp,
-                path: Path::Docker,
-            };
-            out.push((opening, record(format!("database server {}", server.slug))));
+            if let Some(opening) = way.filter(attached) {
+                out.push((opening, record(format!("database server {}", server.slug))));
+            }
         }
     }
     out
@@ -883,19 +906,10 @@ fn databases(records: &Records, node: &Node) -> Vec<Entry> {
 fn processes(records: &Records, node: &Node) -> Vec<Entry> {
     let mut out = Vec::new();
     for used in records.service_uses.iter().filter(|u| u.node == node.name) {
-        let Some(zone) = Records::zone(node, &used.address) else {
-            continue;
-        };
-        let opening = Opening {
-            node: node.name.clone(),
-            consumer: Some(used.consumer.clone()),
-            service: PROCESS.into(),
-            zone,
-            port: used.port,
-            protocol: Protocol::Tcp,
-            path: Path::Docker,
-        };
-        out.push((opening, record(format!("process {}", used.process))));
+        let service = (PROCESS, used.address.as_str(), used.port);
+        if let Some(opening) = records.way(&used.consumer, node, service, Path::Docker) {
+            out.push((opening, record(format!("process {}", used.process))));
+        }
     }
     for route in &records.routes {
         let proxied = route
@@ -948,19 +962,13 @@ fn reverb(records: &Records, node: &Node) -> Vec<Entry> {
     let recorded = records.listeners.iter().find(|l| l.node == node.name);
     // A failed removal drops that record. The listener is at the node's host address (`configure_listener`).
     let address = recorded.map_or(node.host.as_str(), |listener| listener.address.as_str());
-    let Some(zone) = Records::zone(node, address) else {
-        return Vec::new();
-    };
     let given = records
         .listener_uses
         .iter()
         .filter(|(_, listener)| *listener == node.name);
-    let uses = given.map(|(consumer, _)| {
-        let opening = Opening {
-            consumer: Some(consumer.clone()),
-            ..everyone(&node.name, REVERB, zone, REVERB_PORT, Protocol::Tcp)
-        };
-        (opening, record("websocket listener"))
+    let uses = given.filter_map(|(consumer, _)| {
+        let opening = records.way(consumer, node, (REVERB, address, REVERB_PORT), Path::Host)?;
+        Some((opening, record("websocket listener")))
     });
     uses.collect()
 }

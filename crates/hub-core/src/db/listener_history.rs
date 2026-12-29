@@ -82,9 +82,24 @@ struct Change {
     from_inactive: May,
     /// The role was not active while it ran, whatever it was before and after.
     interrupts: bool,
+    /// It can have brought up a role that was down, and nothing on record says that it did.
+    maybe: bool,
 }
 
 impl Change {
+    /// One that nothing on record describes, of a role that was `before`.
+    fn unknown(span: Span, before: May) -> Self {
+        Self {
+            operation: String::new(),
+            span,
+            before,
+            from_active: May::EITHER,
+            from_inactive: May::EITHER,
+            interrupts: false,
+            maybe: false,
+        }
+    }
+
     /// What the role can have become.
     fn after(&self, before: May) -> May {
         let before = before.and(self.before);
@@ -114,12 +129,21 @@ impl Timeline {
     /// From the role's `changes`, the oldest first, and what it is now.
     fn new(changes: Vec<Change>, now: May) -> Self {
         let mut rests = vec![May::EITHER];
+        // The same, if each change that only may have brought the role up did not.
+        let mut proven = vec![May::EITHER];
         for change in &changes {
             rests.push(change.after(*rests.last().expect("one rest")));
+            let before = *proven.last().expect("one rest");
+            let stays = change.maybe && before == May::INACTIVE;
+            proven.push(if stays { before } else { change.after(before) });
         }
         let mut later = now;
         for (at, rest) in rests.iter_mut().enumerate().rev() {
             *rest = rest.and(later);
+            // That it was active later does not say that such a change did it, and so not since when.
+            if rest.active && proven[at] == May::INACTIVE {
+                *rest = May::EITHER;
+            }
             if at > 0 {
                 later = changes[at - 1].before(*rest);
             }
@@ -156,11 +180,11 @@ impl Timeline {
         out
     }
 
-    /// What the role was right after `operation`, and whether that was the last change.
-    fn after(&self, operation: &str) -> Option<(May, bool)> {
+    /// What the role was right after `operation`.
+    fn after(&self, operation: &str) -> Option<May> {
         let changed = |change: &Change| change.operation == operation;
         let at = self.changes.iter().position(changed)?;
-        Some((self.rests[at + 1], at + 1 == self.changes.len()))
+        Some(self.rests[at + 1])
     }
 }
 
@@ -184,6 +208,8 @@ struct Did {
     environment: [Option<String>; 2],
     /// It is a deploy of a development Instance that gave the container the access of its attachments.
     attached: bool,
+    /// The nodes, by the name they had, on which it is on record as having left the role active.
+    active_on: Vec<String>,
     /// How much of it a Hub did that keeps listeners.
     kept: i64,
     /// Of a release or a rollback: what is recorded of the releases it was about.
@@ -220,8 +246,8 @@ impl Did {
         self.input["from"].as_str()
     }
 
-    /// What it did to the role on `node`. None when it has nothing to do with it.
-    fn change(&self, node: &str) -> Option<Change> {
+    /// What it did to the role on `node`, which is called `name` and is `present` or gone. None when it has nothing to do with it.
+    fn change(&self, node: &str, name: &str, present: bool) -> Option<Change> {
         let here = self.node == node;
         let ended = |yes: May, no: May| if self.succeeded { yes } else { no };
         let unless = |before, from_active, from_inactive, interrupts| Change {
@@ -231,6 +257,7 @@ impl Did {
             from_active,
             from_inactive,
             interrupts,
+            maybe: false,
         };
         match self.kind.as_str() {
             // It is refused while the role is active.
@@ -264,20 +291,28 @@ impl Did {
                     true => (May::ACTIVE, May::ACTIVE),
                     false => (May::EITHER, May::INACTIVE),
                 };
-                Some(unless(May::EITHER, active, inactive, true))
+                // It is refused while the node has an active role. Only the Hub's own host, which is never removed, keeps those.
+                let before = if present { May::EITHER } else { May::INACTIVE };
+                Some(unless(before, active, inactive, true))
             }
             kind::NODE_REMOVE if here => {
                 let kept = ended(May::INACTIVE, May::EITHER);
                 Some(unless(May::EITHER, kept, May::INACTIVE, true))
             }
-            // A converge brings up a role that is down, and never takes one down.
+            // A converge brings up a role that is down, and never takes one down. Its outcome for the node says whether it did. An
+            // agent keeps the name it enrolled with, so that outcome is under the name of today.
             kind::NODE_CONVERGE
                 if here
                     || self.input["nodes"]
                         .as_array()
                         .is_some_and(|nodes| nodes.iter().any(|named| named == node)) =>
             {
-                Some(unless(May::EITHER, May::ACTIVE, May::EITHER, false))
+                let active = self.active_on.iter().any(|on| on == name);
+                let from_inactive = if active { May::ACTIVE } else { May::EITHER };
+                Some(Change {
+                    maybe: !active,
+                    ..unless(May::EITHER, May::ACTIVE, from_inactive, false)
+                })
             }
             _ => None,
         }
@@ -626,8 +661,8 @@ struct Evidence {
     listeners: BTreeMap<String, (String, Timeline)>,
     /// The nodes that are still there.
     present: BTreeSet<String>,
-    /// Those that hold the role now, in any status.
-    holders: BTreeSet<String>,
+    /// Those that hold the role now, in any status, and since when.
+    holders: BTreeMap<String, Option<DateTime<Utc>>>,
     /// The newest first.
     did: Vec<Did>,
 }
@@ -905,14 +940,36 @@ impl Evidence {
             Side::Worker if did.kept != KEPT => kept.clone(),
             _ => self.picks(consumer, &next),
         };
-        let (after, last) = self.listeners[to].1.after(&did.id)?;
+        let after = self.listeners[to].1.after(&did.id)?;
         if after == May::ACTIVE && web.len() == 1 && (kept.len() == 1 || !by_both) {
             return Some((given, true));
         }
         // A clean rollback gives every Instance its former listener again, and leaves no role on the target.
-        let undone = after == May::INACTIVE && last && !self.holders.contains(to);
+        let undone = after == May::INACTIVE && self.left_no_role(did);
         let given = if undone { BTreeSet::new() } else { given };
         Some((kept.into_iter().chain(given).collect(), false))
+    }
+
+    /// Whether the relocation `did`, which failed, surely left its target without the role in any status. The next change of the
+    /// role there tells: another relocation to it is refused while it has one, and what adds the role starts a new record of it. A
+    /// converge takes none away, so it tells nothing.
+    fn left_no_role(&self, did: &Did) -> bool {
+        let to = did.node.as_str();
+        let later = self.did.iter().take_while(|later| later.id != did.id);
+        let next = later
+            .filter(|later| later.kind != kind::NODE_CONVERGE)
+            .filter(|later| later.change(to, "", true).is_some())
+            .last();
+        let holds = self.holders.get(to);
+        let since = holds.copied().flatten();
+        match next {
+            None => holds.is_none() || since.is_some_and(|since| since > did.span.1),
+            Some(next) if next.kind == kinds::ROLE_RELOCATE => next.node == to,
+            Some(next) if next.kind == kind::ROLE_ADD => {
+                since.is_some_and(|since| next.span.0 <= since && since <= next.span.1)
+            }
+            Some(_) => false,
+        }
     }
 }
 
@@ -983,7 +1040,13 @@ async fn evidence(tx: &mut Transaction<'_>) -> Result<Evidence> {
                     COALESCE(d.target_commit, CASE json_type(o.release, '$.commit') WHEN 'text' THEN o.release ->> '$.commit' END,
                              CASE json_type(o.params, '$.commit') WHEN 'text' THEN o.params ->> '$.commit' END),
                     d.from_commit, CASE json_type(o.release, '$.live') WHEN 'text' THEN o.release ->> '$.live' END,
-                    CASE json_type(o.release, '$.old') WHEN 'text' THEN o.release ->> '$.old' END, o.error LIKE '%worker activation failed%'
+                    CASE json_type(o.release, '$.old') WHEN 'text' THEN o.release ->> '$.old' END, o.error LIKE '%worker activation failed%',
+                    CASE o.kind WHEN 'node.converge' THEN (
+                        SELECT json_group_array(n.key) FROM json_each(o.answer, '$.nodes') n
+                        WHERE CASE n.type WHEN 'object' THEN
+                            COALESCE(json_extract(n.value, '$.roles.websocket.status') IN ('converged', 'unchanged'), 0)
+                            OR EXISTS (SELECT 1 FROM json_each(n.value, '$.unchanged') u WHERE u.value = 'role:websocket')
+                        ELSE 0 END) END
              FROM o LEFT JOIN deployments d ON d.operation = o.id
              WHERE o.status <> 'queued' AND json_valid(o.params) AND (
                  o.kind IN ('node.add', 'node.remove', 'node.role_add', 'node.role_remove', 'node.role_relocate', 'node.converge')
@@ -1010,6 +1073,10 @@ async fn evidence(tx: &mut Transaction<'_>) -> Result<Evidence> {
             span: span(row, 5, 6)?,
             environment: [row.try_get(7)?, row.try_get(8)?],
             attached: row.try_get::<Option<i64>>(9)? == Some(1),
+            active_on: match row.try_get::<Option<String>>(16)? {
+                Some(names) => serde_json::from_str(&names)?,
+                None => Vec::new(),
+            },
             kept: row.try_get(10)?,
             releases: Releases {
                 target: row.try_get(11)?,
@@ -1022,14 +1089,19 @@ async fn evidence(tx: &mut Transaction<'_>) -> Result<Evidence> {
     }
     let mut names = BTreeMap::new();
     let mut present = BTreeSet::new();
+    let mut created = BTreeMap::new();
     for row in tx
-        .query("SELECT id, name, id IN (SELECT id FROM nodes) FROM node_names")
+        .query("SELECT k.id, k.name, n.id IS NOT NULL, n.created_at FROM node_names k LEFT JOIN nodes n ON n.id = k.id")
         .select()
         .await?
     {
         let (id, name): (String, String) = (row.try_get(0)?, row.try_get(1)?);
         if row.try_get::<i64>(2)? != 0 {
             present.insert(id.clone());
+        }
+        let since = row.try_get::<Option<String>>(3)?;
+        if let Some(since) = since.and_then(|since| super::parse_time(&since).ok()) {
+            created.insert(id.clone(), since);
         }
         names.insert(id, name);
     }
@@ -1062,10 +1134,11 @@ async fn evidence(tx: &mut Transaction<'_>) -> Result<Evidence> {
     let listeners = held
         .into_iter()
         .map(|node| {
+            let name = names.get(node).cloned().unwrap_or_else(|| node.to_owned());
             let mut changes: Vec<_> = did
                 .iter()
                 .rev()
-                .filter_map(|did| did.change(node))
+                .filter_map(|did| did.change(node, &name, present.contains(node)))
                 .collect();
             let recorded = now.get(node);
             // A role that is down says by its Operations how it came to be. Without one, it can have been active until now.
@@ -1074,6 +1147,12 @@ async fn evidence(tx: &mut Transaction<'_>) -> Result<Evidence> {
             if let Some((.., Some(since))) = recorded {
                 begin(&mut changes, *since);
             }
+            if let Some(created) = created.get(node) {
+                let first = changes.first().map(|change| change.operation.as_str());
+                let enrolls = |did: &Did| did.kind == kind::NODE_ADD && first == Some(&did.id);
+                let enrolled = did.iter().any(enrolls);
+                come(&mut changes, *created, enrolled);
+            }
             let status = match recorded {
                 Some((true, true, _)) => May::ACTIVE,
                 // Active, and no listener on record for anyone to pick.
@@ -1081,14 +1160,16 @@ async fn evidence(tx: &mut Transaction<'_>) -> Result<Evidence> {
                 Some(_) if untold => May::EITHER,
                 _ => May::INACTIVE,
             };
-            let name = names.get(node).cloned().unwrap_or_else(|| node.to_owned());
             (node.to_owned(), (name, Timeline::new(changes, status)))
         })
         .collect();
     Ok(Evidence {
         listeners,
         present,
-        holders: now.into_keys().collect(),
+        holders: now
+            .into_iter()
+            .map(|(node, (.., since))| (node, since))
+            .collect(),
         did,
     })
 }
@@ -1102,17 +1183,23 @@ fn begin(changes: &mut Vec<Change>, since: DateTime<Utc>) {
         return;
     }
     let at = changes.partition_point(|change| change.span.0 < since);
-    changes.insert(
-        at,
-        Change {
-            operation: String::new(),
-            span: (since, since),
-            before: May::INACTIVE,
-            from_active: May::EITHER,
-            from_inactive: May::EITHER,
-            interrupts: false,
-        },
-    );
+    changes.insert(at, Change::unknown((since, since), May::INACTIVE));
+}
+
+/// Adds that the node itself came at `created`, and had no role before, nor until the Operation that `enrolled` it. That one can
+/// have begun a little earlier. When the first of the `changes` ended before that, it was about a node that the records do not
+/// tell apart from this one, and nothing is added.
+fn come(changes: &mut Vec<Change>, created: DateTime<Utc>, enrolled: bool) {
+    let first = changes.first().map(|change| change.span);
+    if first.is_some_and(|first| first.1 < created) {
+        return;
+    }
+    let at = first.map_or(created, |first| first.0.min(created));
+    let mut change = Change::unknown((at, at), May::INACTIVE);
+    if enrolled {
+        change.from_inactive = May::INACTIVE;
+    }
+    changes.insert(0, change);
 }
 
 /// Records the listener each side of every Instance was given by what is not taken in yet, or that nothing on record tells which.
