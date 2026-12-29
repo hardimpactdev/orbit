@@ -2239,6 +2239,16 @@ async fn other_repositories_keep_their_answers_to_unread_and_hidden_rules() {
 /// Everything `work` logs.
 async fn logged(work: impl Future<Output = ()>) -> String {
     use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    // With a single subscriber alive, a line first written by another test's thread counts as one nobody wants, for good.
+    // A second one that stays makes `tracing` ask them all.
+    static ANOTHER: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::filter::LevelFilter::INFO)
+            .into()
+    });
+    std::sync::LazyLock::force(&ANOTHER);
 
     #[derive(Clone, Default)]
     struct Sink(Arc<Mutex<Vec<u8>>>);
@@ -2263,6 +2273,19 @@ async fn logged(work: impl Future<Output = ()>) -> String {
     work.with_subscriber(subscriber).await;
     let logs = sink.0.lock().unwrap().clone();
     String::from_utf8(logs).unwrap()
+}
+
+#[tokio::test]
+async fn a_line_another_thread_writes_first_is_still_logged() {
+    fn write() {
+        tracing::warn!("written elsewhere first");
+    }
+    let logs = logged(async {
+        std::thread::spawn(write).join().unwrap();
+        write();
+    })
+    .await;
+    assert_eq!(logs.matches("written elsewhere first").count(), 1, "{logs}");
 }
 
 /// The cause of the problem `task:show` gives the task, or null.
