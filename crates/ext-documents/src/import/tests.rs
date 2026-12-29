@@ -142,13 +142,19 @@ async fn fixture(test: impl AsyncFnOnce(Connection, Fixture)) {
         let db = laravel::db::default_connection().unwrap();
         for statement in [
             "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT UNIQUE, instructions TEXT)",
-            "CREATE TABLE nodes (name TEXT PRIMARY KEY)",
             "INSERT INTO projects VALUES (77, 'different', NULL), (9, 'orbit', 'Core instructions')",
-            "INSERT INTO nodes VALUES ('operator')",
-        ] {
+        ]
+        .into_iter()
+        .chain(orbit_extension::testing::NODES)
+        .chain(["INSERT INTO nodes VALUES ('00000000-0000-4000-8000-000000000001', 'operator')"])
+        {
             db.query(statement).statement().await.unwrap();
         }
         Migrator { connection: db.clone(), migrations: &Documents.migrations() }.migrate(|_| ()).await.unwrap();
+        db.schema()
+            .without_foreign_key_constraints(orbit_extension::testing::reference_node_ids)
+            .await
+            .unwrap();
         let update = storage::Update::parse(json!({
             "endpoint": mock.endpoint.as_str(), "region": REGION, "bucket": "documents",
             "access_key_id": ACCESS_KEY, "secret_access_key": SECRET_KEY,
@@ -206,7 +212,7 @@ async fn applies_metadata_once_and_rebuilds_search_from_verified_current_text() 
         assert_eq!(report["entries"]["new"], 4);
         assert_eq!(report["versions"]["new"], 3);
         assert_eq!(destination_counts(&db).await, (4, 3, 4));
-        let row = db.query("SELECT e.project_id, e.revision, e.current_version_id, v.created_by_node,
+        let row = db.query("SELECT e.project_id, e.revision, e.current_version_id, (SELECT name FROM nodes WHERE id = v.created_by_node),
                                   v.storage_key, p.instructions
                            FROM project_document_entries e JOIN project_document_versions v ON v.id = e.current_version_id
                            JOIN projects p ON p.id = e.project_id WHERE e.id = 12")

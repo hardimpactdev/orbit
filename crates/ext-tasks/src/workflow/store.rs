@@ -577,7 +577,7 @@ pub(super) async fn review_base(
 /// Instance does not have. `None` before the task has an Instance.
 pub(super) async fn checkout(task: i64) -> HostResult<Option<super::context::Checkout>> {
     sql(
-        "SELECT i.branch, i.starting_commit, COALESCE(i.root, p.root), i.node, v.template
+        "SELECT i.branch, i.starting_commit, COALESCE(i.root, p.root), i.node, (SELECT name FROM nodes WHERE id = i.node), v.template
          FROM task_instances t JOIN instances i ON i.id = t.instance_id
          LEFT JOIN projects p ON p.id = i.project_id
          LEFT JOIN instance_vm_templates v ON v.instance_id = i.id
@@ -596,6 +596,7 @@ pub(super) async fn checkout(task: i64) -> HostResult<Option<super::context::Che
             runner: crate::runner::Runner::from_columns(
                 row.try_get(3).map_err(crate::database_error)?,
                 row.try_get(4).map_err(crate::database_error)?,
+                row.try_get(5).map_err(crate::database_error)?,
             ),
         })
     })

@@ -174,6 +174,16 @@ fn fleet_ca_leaves_the_upgrade_of_an_existing_database_to_the_hub() {
         format!("https://releases.example.com/api/v1/{api}/agent-assets/{commit}/download")
     };
     let mirror = own("gateway").replace("releases.example.com", "mirror.example");
+    let former = orbit_hub_core::app::configure(
+        "127.0.0.1:0",
+        laravel::config::Env::from_iter([("APP_KEY", key(7))]),
+        orbit_hub_core::app::sqlite(path.to_str().unwrap()),
+    )
+    .create();
+    laravel::testing::__run(former.scope(async || {
+        orbit_hub_core::testing::before_node_ids().await;
+        laravel::db::default_connection().unwrap().close().await;
+    }));
     let db = rusqlite::Connection::open(&path).unwrap();
     db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
     for (_, undo) in RENAMES {
@@ -182,7 +192,7 @@ fn fleet_ca_leaves_the_upgrade_of_an_existing_database_to_the_hub() {
     let forgotten = db
         .execute(
             "DELETE FROM migrations WHERE migration = ?1",
-            [hub_names::MIGRATION],
+            [hub_names::AGENT_SLOT],
         )
         .unwrap();
     assert_eq!(forgotten, 1);
@@ -203,7 +213,7 @@ fn fleet_ca_leaves_the_upgrade_of_an_existing_database_to_the_hub() {
     let pins = || -> Vec<[String; 3]> {
         db.prepare(
             "SELECT release ->> '$.url', release ->> '$.source', confirmed_intent ->> '$.release.url'
-             FROM tools ORDER BY node DESC",
+             FROM tools ORDER BY id",
         )
         .unwrap()
         .query_map([], |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?]))

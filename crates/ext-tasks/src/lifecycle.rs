@@ -330,10 +330,7 @@ pub(crate) fn admits(
         .and_then(|runner| target_of(runner, task, facts))
         .and_then(|target| match target {
             Target::Mac(runner) => {
-                let hint = fleet
-                    .nodes
-                    .iter()
-                    .find(|node| runner.hint_node.as_ref() == Some(&node.name));
+                let hint = fleet.nodes.iter().find(|node| runner.hints(node));
                 let judged = runner::judge(&runner, task.project_id, &fleet.nodes, hint, facts);
                 waitable(admission, project, judged)
             }
@@ -1103,8 +1100,15 @@ async fn start_retry(host: &dyn Host, id: i64, error: &Refusal) -> HostResult<Op
                 Ok(_) => error.code == runner::NODE_UNAVAILABLE || error.status >= 500,
                 Err(refusal) => refusal.code == runner::NODE_UNAVAILABLE,
             };
-            transient.then_some(StartRetry {
-                node: runner.hint_node,
+            // The return of the hinted node pulls the retry forward, and of no other one with its name.
+            let hinted = match &runner.hint_node {
+                Some(name) if transient => host.node(name).await?,
+                _ => None,
+            };
+            transient.then(|| StartRetry {
+                node: hinted
+                    .filter(|node| runner.hints(node))
+                    .map(|node| node.name),
             })
         }
         Target::Linux { .. } => (error.status >= 500).then_some(StartRetry { node: None }),

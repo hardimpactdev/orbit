@@ -46,7 +46,9 @@ async fn both_settings_entry_points_share_patches_and_the_node_operation_lock(ap
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["error"]["code"], "node.role_active");
 
-    let claim = crate::api::nodes::claim_node_operation(&state, &["web".into()]).unwrap();
+    let claim = crate::api::nodes::claim_node_operation(&state, &["web".into()])
+        .await
+        .unwrap();
     let (status, reply) = request(update, json!({"settings": {"caddy_http_port": null}})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["error"]["code"], "operation.target_busy");
@@ -359,7 +361,7 @@ async fn relocate_enforces_convergence_claim_and_source_active_status(app: Appli
     for held_node in ["src", "dst"] {
         let claim = state
             .locks
-            .try_claim_all(crate::locks::ResourceKind::Node, &[held_node.to_owned()])
+            .try_claim([orbit_hub_core::testing::node_lock(held_node).await])
             .unwrap();
         let (status, res) = relocate(&state, "dst", "websocket", json!({"force": true})).await;
         assert_eq!(status, StatusCode::CONFLICT, "{held_node}: {res}");
@@ -1136,7 +1138,6 @@ async fn ingress_dns_failure_keeps_the_source_and_its_routes_active(app: Applica
 
 #[laravel::test(app = relocation_app::<false, false>)]
 async fn ingress_resume_retakes_both_nodes_and_withdraws_only_the_cutover_routes(app: Application) {
-    use crate::locks::{Key, ResourceKind};
     use orbit_proto::action;
 
     let state = state(&app).await;
@@ -1168,7 +1169,11 @@ async fn ingress_resume_retakes_both_nodes_and_withdraws_only_the_cutover_routes
     crate::operations::resume(&state).await.unwrap();
     agent.wait_for_held_receipt().await;
     for node in ["source", "target"] {
-        assert!(state.locks.held(&Key::new(ResourceKind::Node, node)));
+        assert!(
+            state
+                .locks
+                .held(&orbit_hub_core::testing::node_lock(node).await)
+        );
     }
     let runs = agent.runs();
     assert_eq!(runs.len(), 1);
@@ -1241,7 +1246,6 @@ async fn hub_relocate_is_refused_with_or_without_force_before_any_operation(app:
 
 #[laravel::test(app = relocation_app::<false, false>)]
 async fn an_admitted_hub_relocate_resumes_after_restart(app: Application) {
-    use crate::locks::{Key, ResourceKind};
     use orbit_proto::{LEGACY_HUB_ROLE, action};
 
     let state = state(&app).await;
@@ -1266,7 +1270,11 @@ async fn an_admitted_hub_relocate_resumes_after_restart(app: Application) {
     .await
     .expect("the restarted Hub resumes the admitted Hub relocation");
     for node in ["source", "target"] {
-        assert!(state.locks.held(&Key::new(ResourceKind::Node, node)));
+        assert!(
+            state
+                .locks
+                .held(&orbit_hub_core::testing::node_lock(node).await)
+        );
     }
     assert_eq!(
         db::get_role("target", LEGACY_HUB_ROLE)

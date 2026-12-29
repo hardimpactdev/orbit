@@ -542,10 +542,11 @@ async fn update_node(
     }
     let mac_switches = only_mac_switches(&body);
     let _claim = if requested_name.is_some() {
-        Some(claim_node_operation(state, &names)?)
+        // Only the node itself: the new name is nobody's yet, and `nodes` gives it to one node at most.
+        Some(claim_node_operation(state, std::slice::from_ref(&names[0])).await?)
     } else {
         if !mac_switches {
-            ensure_no_node_claim(state, &names)?;
+            ensure_no_node_claim(state, &names).await?;
         }
         None
     };
@@ -719,7 +720,7 @@ async fn update_node(
                 "The Hub's serving host cannot be renamed.",
             ));
         }
-        if db::get_node(new).await?.is_some() {
+        if db::node_ids::taken(new, current.id).await? {
             return Err(ApiError::validation(
                 "name",
                 format!("The name [{new}] is already registered."),
@@ -732,8 +733,8 @@ async fn update_node(
                 db::hub_rename::NAME_RESERVED_MESSAGE,
             ));
         }
-        // Renaming moves even Operations that do not take a Node lock.
-        if sdb::has_running_operation(node).await? {
+        // A job that waits or runs knows its nodes by the names they had when it began, with or without a Node lock.
+        if sdb::has_open_operation(current.id).await? {
             return Err(ApiError::conflict(
                 "operation.target_busy",
                 "Another Operation owns this target.",
@@ -860,7 +861,7 @@ async fn update_node(
     let router_refresh = super::transaction(async || {
         let fresh = find_node(&current.name).await?;
         if requested_name.is_none() && !mac_switches {
-            ensure_no_node_claim(state, &names)?;
+            ensure_no_node_claim(state, &names).await?;
             ensure_no_running_node_operation(&fresh.name).await?;
         }
         if platform.is_some() {
@@ -1011,7 +1012,7 @@ async fn update_node(
             sdb::set_dns_server_override(&current.name, next).await?;
         }
         if let Some(new) = name {
-            sdb::rename(&current.name, new).await?;
+            sdb::rename(current.id, new).await?;
         }
         Ok(router_refresh)
     })

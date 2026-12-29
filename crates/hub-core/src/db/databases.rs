@@ -134,7 +134,7 @@ pub async fn upsert_server_in_tx(
             return Ok(Err(ServerTaken::Slug));
         }
         if let Some(other) = sql(
-            "SELECT slug FROM database_servers WHERE node = ?1 AND port = ?2 AND id <> ?3 LIMIT 1",
+            "SELECT slug FROM database_servers WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND port = ?2 AND id <> ?3 LIMIT 1",
         )?
         .bind(node)
         .bind(port)
@@ -155,7 +155,7 @@ pub async fn upsert_server_in_tx(
         return Ok(Ok(s.id));
     }
     if let Some(other) =
-        sql("SELECT slug FROM database_servers WHERE node = ?1 AND port = ?2 LIMIT 1")?
+        sql("SELECT slug FROM database_servers WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND port = ?2 LIMIT 1")?
             .bind(node)
             .bind(port)
             .select_one()
@@ -167,7 +167,7 @@ pub async fn upsert_server_in_tx(
         return Ok(Err(ServerTaken::Port(owner)));
     }
     let id = sql("INSERT INTO database_servers (slug, driver, node, tag, port, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?6) RETURNING id")?
+         VALUES (?1, ?2, (SELECT id FROM nodes WHERE name = ?3), ?4, ?5, 'pending', ?6, ?6) RETURNING id")?
         .bind(slug)
         .bind(driver)
         .bind(node)
@@ -181,21 +181,21 @@ pub async fn upsert_server_in_tx(
 }
 
 pub async fn get_server(slug: &str) -> Result<Option<Server>> {
-    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at, lan_address FROM database_servers WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(server_row).transpose()
+    sql("SELECT id, slug, driver, (SELECT name FROM nodes WHERE id = node), tag, port, status, address, bridge_address, created_at, updated_at, lan_address FROM database_servers WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(server_row).transpose()
 }
 
 pub async fn get_server_by_id(id: i64) -> Result<Option<Server>> {
-    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at, lan_address FROM database_servers WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(server_row).transpose()
+    sql("SELECT id, slug, driver, (SELECT name FROM nodes WHERE id = node), tag, port, status, address, bridge_address, created_at, updated_at, lan_address FROM database_servers WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(server_row).transpose()
 }
 
 /// Servers by slug, after `after`.
 pub async fn list_servers(after: Option<&str>, limit: usize) -> Result<Vec<Server>> {
-    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at, lan_address FROM database_servers WHERE ?1 IS NULL OR slug > ?1 ORDER BY slug LIMIT ?2")?.bind(after).bind(limit as i64).select().await?.iter().map(server_row).collect()
+    sql("SELECT id, slug, driver, (SELECT name FROM nodes WHERE id = node), tag, port, status, address, bridge_address, created_at, updated_at, lan_address FROM database_servers WHERE ?1 IS NULL OR slug > ?1 ORDER BY slug LIMIT ?2")?.bind(after).bind(limit as i64).select().await?.iter().map(server_row).collect()
 }
 
 /// All non-removing database servers recorded on `node`, ordered by slug (for `node:converge`).
 pub async fn list_servers_on_node(node: &str) -> Result<Vec<Server>> {
-    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at, lan_address FROM database_servers WHERE node = ?1 AND status <> 'removing' ORDER BY slug")?
+    sql("SELECT id, slug, driver, (SELECT name FROM nodes WHERE id = node), tag, port, status, address, bridge_address, created_at, updated_at, lan_address FROM database_servers WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND status <> 'removing' ORDER BY slug")?
         .bind(node)
         .select()
         .await?
@@ -208,7 +208,7 @@ pub async fn list_servers_on_node(node: &str) -> Result<Vec<Server>> {
 /// role relocation's admission reads it, so it refuses a source with a server that cannot move; `node:converge` reads
 /// [`list_servers_on_node`].
 pub async fn list_all_servers_on_node(node: &str) -> Result<Vec<Server>> {
-    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at, lan_address FROM database_servers WHERE node = ?1 ORDER BY slug")?
+    sql("SELECT id, slug, driver, (SELECT name FROM nodes WHERE id = node), tag, port, status, address, bridge_address, created_at, updated_at, lan_address FROM database_servers WHERE node = (SELECT id FROM nodes WHERE name = ?1) ORDER BY slug")?
         .bind(node)
         .select()
         .await?
@@ -325,7 +325,7 @@ pub async fn begin_server_removal_in_tx(
 /// What already publishes `port` on `node` besides server `except`: another database server or a docker Process.
 pub async fn port_taken(node: &str, port: i64, except: i64) -> Result<Option<ServerTaken>> {
     if let Some(other) =
-        sql("SELECT slug FROM database_servers WHERE node = ?1 AND port = ?2 AND id <> ?3 LIMIT 1")?
+        sql("SELECT slug FROM database_servers WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND port = ?2 AND id <> ?3 LIMIT 1")?
             .bind(node)
             .bind(port)
             .bind(except)
@@ -361,7 +361,7 @@ pub struct Placement<'a> {
 
 /// The ownership switch of a transfer: the server records its new node, addresses and status.
 pub async fn move_server(id: i64, to: &Placement<'_>, now: DateTime<Utc>) -> Result<()> {
-    sql("UPDATE database_servers SET node = ?2, address = ?3, bridge_address = ?4, lan_address = ?5, status = ?6,
+    sql("UPDATE database_servers SET node = (SELECT id FROM nodes WHERE name = ?2), address = ?3, bridge_address = ?4, lan_address = ?5, status = ?6,
          updated_at = ?7 WHERE id = ?1")?
     .bind(id)
     .bind(to.node)

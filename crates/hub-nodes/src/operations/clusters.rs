@@ -1381,9 +1381,18 @@ pub async fn resume_departures(state: AppState) {
     }
     grace().await;
     for (node, _) in nodes {
+        let id = match db::node_ids::find(&node).await {
+            Ok(Some(id)) => id,
+            // Its departure went with it.
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::error!(%node, %error, "could not read a departing Cluster member");
+                continue;
+            }
+        };
         let _held = state
             .locks
-            .claim([Key::new(ResourceKind::Node, node.as_str())], None)
+            .claim([Key::node(id)], None)
             .await
             .expect("an untimed node claim waits until free");
         if let Err(error) = clear_departed(&state, &node).await {
@@ -2114,6 +2123,7 @@ mod tests {
 
     fn node(name: &str, wireguard: Option<&str>, lan: Option<&str>, https: Option<u16>) -> Node {
         Node {
+            id: orbit_hub_core::node_id::NodeId::new(),
             name: name.into(),
             host: "10.0.0.5".into(),
             version: None,

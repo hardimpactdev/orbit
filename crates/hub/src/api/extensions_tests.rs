@@ -646,7 +646,7 @@ async fn project_documents_http_accepts_a_project_node_grant(app: Application) {
     for node in ["alpha", "beta"] {
         crate::db::sql(
             "INSERT INTO instances (project_id, node, name, status, created_at, updated_at)
-                        VALUES (?1, ?2, ?2, 'active', ?3, ?3)",
+                        VALUES (?1, (SELECT id FROM nodes WHERE name = ?2), ?2, 'active', ?3, ?3)",
         )
         .unwrap()
         .bind(project)

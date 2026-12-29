@@ -259,13 +259,39 @@ fn extensions_reopen_existing_sqlite() {
             .collect();
         assert_eq!(nodes, ["phone", "services"]);
         let bound: Option<i64> = sql("SELECT p.settings_version FROM conn_profile_bindings b
-             JOIN conn_profiles p ON p.id = b.profile_id WHERE b.node = 'phone'")
+             JOIN conn_profiles p ON p.id = b.profile_id WHERE b.node = (SELECT id FROM nodes WHERE name = 'phone')")
         .unwrap()
         .scalar()
         .await
         .unwrap();
         assert_eq!(bound, Some(3));
     }));
+
+    // Each node got an identity of its own, which every record of today holds and none before could.
+    let file = rusqlite::Connection::open(&populated).unwrap();
+    let read = |query: &str| -> Vec<String> {
+        file.prepare(query)
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let ids = read("SELECT id FROM nodes ORDER BY name");
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    for id in &ids {
+        id.parse::<orbit_hub_core::node_id::NodeId>().unwrap();
+    }
+    assert_eq!(read("SELECT node FROM conn_profile_bindings"), ids[..1]);
+    assert_eq!(read("SELECT node FROM analytics_runtime"), ids[1..]);
+    assert!(read("SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
+    let named = read(
+        "SELECT m.name FROM sqlite_schema m JOIN pragma_foreign_key_list(m.name) p
+         WHERE m.type = 'table' AND p.\"table\" = 'nodes' AND p.\"to\" <> 'id'",
+    );
+    assert!(named.is_empty(), "{named:?}");
+    drop(file);
 
     let fresh = dir.path().join("fresh.db");
     let app = hub(&fresh, KEY);

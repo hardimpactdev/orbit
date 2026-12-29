@@ -406,6 +406,9 @@ async fn parallel_deploys_on_one_node_respect_the_reservations(app: Application)
 async fn one_operation_can_reserve_capacity_on_multiple_nodes(app: Application) {
     let s = state(&app).await;
     nodes(s.bus.agent().unwrap()).await;
+    for name in ["worker-1", "web-1"] {
+        db::insert_node(name, "h", &[], Utc::now()).await.unwrap();
+    }
     let op = crate::operations::record("prod", "instance.deploy", json!({"instance_id": 77}))
         .await
         .unwrap();

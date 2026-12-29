@@ -160,7 +160,7 @@ pub(crate) async fn index_body(
 pub(crate) async fn unindexed_versions(db: &Connection) -> HostResult<Vec<(i64, Version)>> {
     db.query(
         "SELECT e.id, v.id, v.number, v.media_type, v.size_bytes, v.sha256,
-                     v.created_at, v.created_by_node, v.storage_key
+                     v.created_at, (SELECT name FROM nodes WHERE id = v.created_by_node), v.storage_key
               FROM project_document_search s JOIN project_document_entries e ON e.id = s.rowid
               JOIN project_document_versions v ON v.id = e.current_version_id
               WHERE s.body_version IS NOT v.id",

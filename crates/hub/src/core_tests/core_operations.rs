@@ -239,6 +239,9 @@ async fn mcp_operation_list_and_show_match_http_and_follow_websocket_sync(app: A
         Status::Succeeded,
     );
     op_b.node = "n2".into();
+    for name in ["n1", "n2"] {
+        orbit_hub_core::testing::ensure_node(name).await;
+    }
     db::insert_operation(&op_a).await.unwrap();
     db::insert_operation(&op_b).await.unwrap();
 

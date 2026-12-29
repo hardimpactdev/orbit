@@ -264,12 +264,12 @@ pub fn read_fleet(path: &Path) -> anyhow::Result<Fleet> {
         conn.busy_timeout(Duration::from_secs(5))?;
         let mut fleet = Fleet::default();
         let mut holders = conn.prepare(&format!(
-            "SELECT r.node, r.role, n.seal_key
+            "SELECT (SELECT name FROM nodes WHERE id = r.node), r.role, n.seal_key
              FROM node_roles r
-             JOIN nodes n ON n.name = r.node
+             JOIN nodes n ON n.id = r.node
              WHERE r.role IN ('nats', '{HUB_ROLE}', '{LEGACY_HUB_ROLE}')
                AND (r.status != 'failed' OR n.seal_key IS NOT NULL OR n.version IS NOT NULL OR r.role = 'nats')
-             ORDER BY r.node",
+             ORDER BY (SELECT name FROM nodes WHERE id = r.node)",
         ))?;
         let rows = holders.query_map([], |row| {
             Ok((

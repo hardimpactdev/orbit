@@ -64,7 +64,7 @@ pub(crate) async fn vacuum(destination: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The database a snapshot holds. Only one with the Hub's present names restores: a release from before them is never a
+/// The database a snapshot holds. Only one with the Hub's present records restores: a release from before them is never a
 /// target, and nothing copies the live release history and rollout under other names.
 fn saved_database(source: &Path) -> Result<PathBuf> {
     let database = source.join(DATABASE);
@@ -491,7 +491,7 @@ mod tests {
             ("empty", None, Some("no retained database backup")),
             (
                 "earlier",
-                Some("2026_12_26_120000_hub_release_names"),
+                Some(hub_names::AGENT_SLOT),
                 Some("records were renamed"),
             ),
             ("present", Some(hub_names::MIGRATION), None),
@@ -583,6 +583,9 @@ mod tests {
         let operation = app
             .scope(async || {
                 app::migrate().await?;
+                for name in ["hub", "test"] {
+                    orbit_hub_core::testing::ensure_node(name).await;
+                }
                 db::sql("CREATE TABLE sample (n INTEGER)")?
                     .statement()
                     .await?;
@@ -730,6 +733,9 @@ mod tests {
             let app = app::tool(path.to_str().unwrap(), None);
             app.scope(async || {
                 app::migrate().await?;
+                for name in ["hub", "test"] {
+                    orbit_hub_core::testing::ensure_node(name).await;
+                }
                 let admission = Admission {
                     commit: FIRST,
                     trigger: Trigger::Rollback,

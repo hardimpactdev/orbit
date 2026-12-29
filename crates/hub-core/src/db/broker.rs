@@ -471,7 +471,7 @@ fn prior_json(stored: &Stored) -> String {
 
 /// Every `nats` row: node and status.
 async fn nats_rows() -> Result<Vec<(String, String, String)>> {
-    sql("SELECT node, status, created_at FROM node_roles WHERE role = 'nats' ORDER BY node")?
+    sql("SELECT (SELECT name FROM nodes WHERE id = node), status, created_at FROM node_roles WHERE role = 'nats' ORDER BY (SELECT name FROM nodes WHERE id = node)")?
         .select()
         .await?
         .iter()
@@ -1100,7 +1100,7 @@ mod tests {
 
         sql(
             "INSERT INTO operations (id, node, kind, params, status, created_at)
-             VALUES ('op', ?1, 'node.converge', '{}', 'running', '2026-12-18 00:00:00+00:00')",
+             VALUES ('op', (SELECT id FROM nodes WHERE name = ?1), 'node.converge', '{}', 'running', '2026-12-18 00:00:00+00:00')",
         )
         .unwrap()
         .bind(NODE)
@@ -1173,7 +1173,7 @@ mod tests {
             .await
             .unwrap();
         let err = sql("INSERT INTO node_roles (node, role, status, created_at)
-                       VALUES ('b', 'nats', 'failed', '2026-12-18 00:00:00+00:00')")
+                       VALUES ((SELECT id FROM nodes WHERE name = 'b'), 'nats', 'failed', '2026-12-18 00:00:00+00:00')")
         .unwrap()
         .statement()
         .await
@@ -1196,7 +1196,7 @@ mod tests {
             "a failed nats row counts as a holder"
         );
         sql("INSERT INTO node_roles (node, role, status, created_at)
-             VALUES ('b', 'hub', 'active', '2026-12-18 00:00:00+00:00')")
+             VALUES ((SELECT id FROM nodes WHERE name = 'b'), 'hub', 'active', '2026-12-18 00:00:00+00:00')")
         .unwrap()
         .statement()
         .await
@@ -1244,6 +1244,7 @@ mod tests {
             let app = crate::testing::file_builder(&path, &key, agent).create();
             laravel::testing::__run(app.scope(async || {
                 crate::app::migrate().await.unwrap();
+                crate::testing::before_node_ids().await;
             }));
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch(&format!(

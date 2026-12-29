@@ -24,7 +24,7 @@ const OTHER_COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 async fn seed_instance_row(branch: Option<&str>, base: Option<&str>) {
     tasks_store::sql(
         "INSERT INTO instances (id, project_id, node, branch, root, starting_commit)
-         VALUES (?1, 1, 'dev', ?2, NULL, ?3)",
+         VALUES (?1, 1, (SELECT id FROM nodes WHERE name = 'dev'), ?2, NULL, ?3)",
     )
     .unwrap()
     .bind(INSTANCE)

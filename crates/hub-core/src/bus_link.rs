@@ -164,7 +164,7 @@ fn parse_configured(text: &str, network: WireGuardNetwork) -> anyhow::Result<Opt
 /// The records could not be read, or that node has no address in the network.
 pub async fn endpoint(state: &AppState) -> db::Result<Option<Endpoint>> {
     let holder = db::sql(
-        "SELECT n.name, n.wireguard_ip FROM node_roles r JOIN nodes n ON n.name = r.node
+        "SELECT n.name, n.wireguard_ip FROM node_roles r JOIN nodes n ON n.id = r.node
          WHERE r.role = 'bus' AND r.status = 'active'",
     )?
     .select_one()
@@ -824,7 +824,7 @@ mod tests {
     /// The app of `node` got one ticket, for the bus at `address`, that ends in `seconds`.
     async fn ticket(node: &str, address: &str, seconds: i64) {
         let now = Utc::now();
-        db::sql("DELETE FROM bus_tickets WHERE node = ?1")
+        db::sql("DELETE FROM bus_tickets WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
             .unwrap()
             .bind(node)
             .statement()

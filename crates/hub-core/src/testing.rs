@@ -77,12 +77,13 @@ pub fn path_shape(path: &str) -> String {
 pub async fn seed_serving() -> laravel::Result<()> {
     // Fixture data has no corresponding live record event.
     db::sql(
-        "INSERT INTO nodes (name, host, wireguard_ip, agent, created_at)
-             VALUES (?1, ?2, ?2, 0, ?3) ON CONFLICT (name) DO NOTHING",
+        "INSERT INTO nodes (id, name, host, wireguard_ip, agent, created_at)
+             VALUES (?4, ?1, ?2, ?2, 0, ?3) ON CONFLICT (name) DO NOTHING",
     )?
     .bind(SERVING_NODE)
     .bind(SERVING_IP.to_string())
     .bind(db::ts(Utc::now()))
+    .bind(crate::node_id::NodeId::new().to_string())
     .update()
     .await?;
     Ok(())
@@ -92,10 +93,41 @@ pub async fn record_serving() {
     seed_serving().await.expect("seed the serving node");
 }
 
+/// Leaves the database as the release before nodes had identities left it, with every row: the next
+/// [`crate::app::migrate`] upgrades it. An earlier migration that a test runs again reads node names, as it did then.
+pub async fn before_node_ids() {
+    let connection = laravel::db::default_connection().expect("the test database");
+    connection
+        .schema()
+        .without_foreign_key_constraints(async |tx| {
+            crate::db::node_ids::upgrade::undo(tx).await?;
+            tx.query("DELETE FROM migrations WHERE migration = ?1")
+                .bind(crate::db::node_ids::upgrade::MIGRATION)
+                .statement()
+                .await
+                .map(drop)
+        })
+        .await
+        .expect("undo the node identities");
+}
+
+/// Records the node `name` unless there is one: an Operation is only recorded for a node the Hub knows.
+pub async fn ensure_node(name: &str) {
+    db::insert_node(name, "10.0.0.1", &[], Utc::now())
+        .await
+        .expect("record the node");
+}
+
+/// The lock of the node called `name`.
+pub async fn node_lock(name: &str) -> crate::locks::Key {
+    let node = db::node_ids::require(name).await.expect("a recorded node");
+    crate::locks::Key::node(node)
+}
+
 /// Seeds a private DNS answer already stored by an earlier Hub.
 pub async fn seed_private_dns_record(kind: &str, name: &str, address: &str, requester: &str) {
     db::sql(
-        "INSERT INTO private_dns_records (kind, name, address, requester) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO private_dns_records (kind, name, address, requester) VALUES (?1, ?2, ?3, COALESCE((SELECT id FROM nodes WHERE name = ?4), ?4))",
     )
     .expect("prepare a private DNS fixture")
     .bind(kind)
@@ -454,6 +486,7 @@ pub async fn upgrade_mac_app_names(pipelines: &[crate::release_pipelines::Releas
         .await
         .expect("save pipeline");
     }
+    before_node_ids().await;
     crate::db::sql("DELETE FROM migrations WHERE migration = '2026_12_28_110000_mac_app_names'")
         .expect("prepare migration record")
         .statement()

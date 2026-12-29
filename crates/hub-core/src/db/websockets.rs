@@ -394,7 +394,7 @@ fn node_row(r: &Row) -> Result<NodeRecord> {
 /// Records the listener configuration and its time.
 pub async fn record_node(r: &NodeRecord) -> Result<()> {
     sql("INSERT INTO websocket_nodes (node, epoch, revision, address, bridge_address, applied_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (node) DO UPDATE SET epoch = excluded.epoch, revision = excluded.revision,
            address = excluded.address, bridge_address = excluded.bridge_address, applied_at = excluded.applied_at
          WHERE excluded.epoch <> websocket_nodes.epoch OR excluded.revision >= websocket_nodes.revision")?
@@ -411,9 +411,9 @@ pub async fn record_node(r: &NodeRecord) -> Result<()> {
 
 /// The record of every node whose websocket role is active, by node name.
 pub async fn node_records() -> Result<Vec<NodeRecord>> {
-    sql("SELECT w.node, w.epoch, w.revision, w.address, w.bridge_address, w.applied_at
+    sql("SELECT (SELECT name FROM nodes WHERE id = w.node), w.epoch, w.revision, w.address, w.bridge_address, w.applied_at
          FROM websocket_nodes w JOIN node_roles r ON r.node = w.node AND r.role = 'websocket' AND r.status = 'active'
-         ORDER BY w.node")?
+         ORDER BY (SELECT name FROM nodes WHERE id = w.node)")?
         .select()
         .await?
         .iter()
@@ -423,7 +423,7 @@ pub async fn node_records() -> Result<Vec<NodeRecord>> {
 
 /// The nodes where the websocket role is active, by name.
 pub async fn role_holders() -> Result<Vec<String>> {
-    sql("SELECT node FROM node_roles WHERE role = 'websocket' AND status = 'active' ORDER BY node")?
+    sql("SELECT (SELECT name FROM nodes WHERE id = node) FROM node_roles WHERE role = 'websocket' AND status = 'active' ORDER BY (SELECT name FROM nodes WHERE id = node)")?
         .select()
         .await?
         .iter()
@@ -434,8 +434,8 @@ pub async fn role_holders() -> Result<Vec<String>> {
 /// The configured listener for `node`, regardless of its role status.
 pub async fn node_record(node: &str) -> Result<Option<NodeRecord>> {
     sql(
-        "SELECT node, epoch, revision, address, bridge_address, applied_at
-         FROM websocket_nodes WHERE node = ?1",
+        "SELECT (SELECT name FROM nodes WHERE id = node), epoch, revision, address, bridge_address, applied_at
+         FROM websocket_nodes WHERE node = (SELECT id FROM nodes WHERE name = ?1)",
     )?
     .bind(node)
     .select_one()

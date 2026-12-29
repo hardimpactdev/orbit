@@ -513,7 +513,7 @@ async fn serving_host_always_ranks_last_for_every_role_combination(app: Applicat
         &["ingress"][..],
         &["hub", "ingress"][..],
     ] {
-        db::sql("DELETE FROM node_roles WHERE node = ?1")
+        db::sql("DELETE FROM node_roles WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
             .unwrap()
             .bind("aaa-hub")
             .statement()
@@ -630,7 +630,7 @@ async fn busy_admission_leaves_pins_alone_and_canary_failure_pauses_until_resume
     node(&app_state, "db", &["database"], true).await;
     let claim = app_state
         .locks
-        .try_claim([Key::new(ResourceKind::Node, "db")])
+        .try_claim([orbit_hub_core::testing::node_lock("db").await])
         .unwrap();
     assert!(matches!(
         check(&app_state, HUB, None, Some(AGENT)).await,
@@ -1177,7 +1177,7 @@ async fn count_tool_updates(node_name: &str, sha: &str) -> usize {
     db::sql(
         "SELECT count(*)
          FROM operations
-         WHERE node = ?1
+         WHERE node = (SELECT id FROM nodes WHERE name = ?1)
            AND kind = ?2
            AND json_extract(params, '$.desired_version') = ?3",
     )
@@ -1195,7 +1195,7 @@ async fn latest_tool_update(node_name: &str, sha: &str) -> Operation {
     let id: String = db::sql(
         "SELECT id
          FROM operations
-         WHERE node = ?1
+         WHERE node = (SELECT id FROM nodes WHERE name = ?1)
            AND kind = ?2
            AND json_extract(params, '$.desired_version') = ?3
          ORDER BY rowid DESC
@@ -1802,7 +1802,7 @@ async fn unlocked_waiting_ios_delivery_op_allows_macos_update_while_locked_block
         .locks
         .try_claim([
             delivery_lock_key(CANARY_MAC_HOST),
-            delivery_node_lock_key(CANARY_MAC_HOST),
+            delivery_node_lock_key(CANARY_MAC_HOST).await.unwrap(),
         ])
         .unwrap();
     assert!(
@@ -1847,7 +1847,7 @@ async fn unlocked_waiting_ios_delivery_op_allows_macos_update_while_locked_block
     let mut releases = app_state.locks.releases(None);
     while app_state
         .locks
-        .held(&Key::new(ResourceKind::Node, CANARY_MAC_HOST))
+        .held(&orbit_hub_core::testing::node_lock(CANARY_MAC_HOST).await)
     {
         if !releases.next().await {
             break;
@@ -3254,7 +3254,7 @@ async fn disable_pause_and_resume_during_the_cooldown_keep_the_budget(app: Appli
     // A target another Operation holds waits without spending the attempt.
     let claim = app_state
         .locks
-        .try_claim([Key::new(ResourceKind::Node, "db")])
+        .try_claim([orbit_hub_core::testing::node_lock("db").await])
         .unwrap();
     assert!(
         matches!(agent_tick(&app_state, AGENT).await, Work::Busy(nodes) if nodes == ["prod1", "db"])
@@ -4068,7 +4068,7 @@ async fn darwin_app_bundle_gate_blocks_pre_capable_mac_without_pausing_linux_and
     let mut releases = app_state.locks.releases(None);
     while app_state
         .locks
-        .held(&Key::new(ResourceKind::Node, CANARY_MAC_HOST))
+        .held(&orbit_hub_core::testing::node_lock(CANARY_MAC_HOST).await)
     {
         if !releases.next().await {
             break;
@@ -4320,7 +4320,7 @@ async fn fleet_wait_until_available_wakes_when_exclusive_clears_and_queues_behin
     // 1. Exclusive Claim A holds `beast` -> fleet rollout returns `Work::Busy`.
     let claim_a = app_state
         .locks
-        .try_claim([Key::new(ResourceKind::Node, "beast")])
+        .try_claim([orbit_hub_core::testing::node_lock("beast").await])
         .unwrap();
     let busy = agent_tick(&app_state, AGENT).await;
     let Work::Busy(nodes) = busy else {
