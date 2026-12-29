@@ -576,6 +576,19 @@ impl<S: Resources> Host for HubHost<S> {
         Ok(self.state.nats.clone())
     }
 
+    fn notify<'a>(
+        &'a self,
+        node: Option<&'a str>,
+        notice: orbit_extension::Notice,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            match node {
+                Some(node) => self.state.bus_link.notify(node, notice),
+                None => self.state.bus_link.notify_all(notice).await,
+            }
+        })
+    }
+
     fn github_review_evidence(
         &self,
         project: i64,

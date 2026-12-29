@@ -9,12 +9,17 @@
 //! the change: no Operation `input` or `result`, no Process `spec`/`runtime_config`, no Instance `.env`, and no Activity
 //! `properties`. A `*.deleted` event carries a short identifying snapshot, read before the row goes.
 //!
+//! Beside that, [`run`] tells the same change on the message bus, where the event is a [`Notice`]: what kind of record changed
+//! and which one. The app then reads it over HTTP, with its own access. Each transport has its own queue, so one that is away or
+//! slow neither holds up nor fails the other. Nothing keeps a notice: an app that was away reads everything again.
+//!
 //! Queuing registers after-commit work. When a node record goes away, the Hub runs the access removal hooks
 //! after the commit and before handing the event to the publisher. JetStream retains published events
 //! for scoped replay.
 
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
+use orbit_bus_proto::fleet;
 use orbit_extension::{
     HostResult, Refusal,
     live::{Audience, PendingEvent, RecordId},
@@ -1000,22 +1005,130 @@ where
     sent
 }
 
+/// What an app hears on [`fleet::CONN_EVENTS`]: that something changed. It reads what over HTTP, with its own rights.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct Notice {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    /// The record, or none when only some may know which one it is.
+    id: Option<Value>,
+    /// The task a thread event belongs to, which has no record of its own over HTTP.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_id: Option<Value>,
+}
+
+impl Notice {
+    /// The notice of `event`; none when the event carries no valid snapshot. One for a single profile names nothing: every app
+    /// hears it, and reads its own profile.
+    fn of(state: &AppState, event: &Pending) -> Option<Self> {
+        let private = matches!(
+            event.data,
+            EventData::Extension {
+                audience: Audience::Profile(_),
+                ..
+            }
+        );
+        if private {
+            return Some(Self {
+                kind: event.kind,
+                id: None,
+                task_id: None,
+            });
+        }
+        let envelope = envelope(state, event)?;
+        let data = &envelope["data"];
+        let task = ["task_id", "task_group_id"]
+            .into_iter()
+            .map(|key| &data[key])
+            .find(|value| !value.is_null());
+        Some(Self {
+            kind: event.kind,
+            id: Some(envelope["id"].clone()),
+            task_id: task.cloned(),
+        })
+    }
+}
+
+/// The next event and all that came with it; none once nothing comes any more.
+async fn batch(queue: &mut mpsc::UnboundedReceiver<Arc<Pending>>) -> Option<Vec<Arc<Pending>>> {
+    let mut batch = vec![queue.recv().await?];
+    while let Ok(more) = queue.try_recv() {
+        batch.push(more);
+    }
+    Some(batch)
+}
+
+/// Whether the Instances that some node hosts changed.
+fn instances_changed(batch: &[Arc<Pending>]) -> bool {
+    batch
+        .iter()
+        .any(|event| matches!(event.kind, "instance.updated" | "instance.deleted"))
+}
+
+/// The nodes whose managed Tools or Processes changed, each once.
+fn managed_changed(batch: &[Arc<Pending>]) -> std::collections::BTreeSet<String> {
+    batch
+        .iter()
+        .filter_map(|event| managed_changed_node(event))
+        .collect()
+}
+
 /// Sends each committed event as it arrives until the Hub stops: it waits on the outbox, never on a timer. The
 /// presence view queues `node.updated` when a node goes online or offline ([`crate::presence`]).
+///
+/// NATS and the message bus each get every event, at their own pace.
 pub async fn run(state: AppState) {
     let Some(mut rx) = state.events.take() else {
         tracing::error!("record events already have a publisher");
         return;
     };
-    let js = jetstream::new(state.nats.clone());
-    while let Some(event) = rx.recv().await {
-        let mut batch = vec![event];
-        while let Ok(more) = rx.try_recv() {
-            batch.push(more);
+    let (nats, on_nats) = mpsc::unbounded_channel();
+    let (bus, on_bus) = mpsc::unbounded_channel();
+    let hand_out = async move {
+        while let Some(event) = rx.recv().await {
+            let event = Arc::new(event);
+            let _ = nats.send(Arc::clone(&event));
+            let _ = bus.send(event);
         }
-        if batch
-            .iter()
-            .any(|event| matches!(event.kind, "instance.updated" | "instance.deleted"))
+    };
+    tokio::join!(
+        hand_out,
+        tell_nats(&state, on_nats),
+        tell_bus(&state, on_bus)
+    );
+}
+
+/// Tells of each event over the message bus. What happens while the Hub is away from it is told to nobody.
+async fn tell_bus(state: &AppState, mut events: mpsc::UnboundedReceiver<Arc<Pending>>) {
+    let link = &state.bus_link;
+    while let Some(batch) = batch(&mut events).await {
+        if !link.connected() {
+            continue;
+        }
+        if instances_changed(&batch) {
+            link.notify_all(fleet::Notice::Instances).await;
+        }
+        for node in managed_changed(&batch) {
+            link.notify(&node, fleet::Notice::Managed);
+        }
+        let mut told = Vec::new();
+        for event in &batch {
+            // Several changes of one record at once are one thing to read again.
+            if let Some(notice) = Notice::of(state, event)
+                && !told.contains(&notice)
+            {
+                link.tell_apps(&notice);
+                told.push(notice);
+            }
+        }
+    }
+}
+
+/// Publishes each event on NATS.
+async fn tell_nats(state: &AppState, mut events: mpsc::UnboundedReceiver<Arc<Pending>>) {
+    let js = jetstream::new(state.nats.clone());
+    while let Some(batch) = batch(&mut events).await {
+        if instances_changed(&batch)
             && let Err(error) = state
                 .nats
                 .publish(
@@ -1026,13 +1139,7 @@ pub async fn run(state: AppState) {
         {
             tracing::warn!(%error, "Conn inventory notification failed");
         }
-        let mut managed_nodes = std::collections::BTreeSet::new();
-        for event in &batch {
-            if let Some(node) = managed_changed_node(event) {
-                managed_nodes.insert(node);
-            }
-        }
-        for node in managed_nodes {
+        for node in managed_changed(&batch) {
             if let Err(error) = state
                 .nats
                 .publish(
@@ -1045,7 +1152,7 @@ pub async fn run(state: AppState) {
             }
         }
         for event in &batch {
-            let Some(envelope) = envelope(&state, event) else {
+            let Some(envelope) = envelope(state, event) else {
                 continue;
             };
             let subject = event.subject(&state.subject_prefix);
@@ -1193,5 +1300,215 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(noticed(), ["mac-notice"]);
+    }
+
+    use std::time::{Duration, Instant};
+
+    use orbit_bus_client::client::{Delivery, Event, Feed};
+    use orbit_bus_client::{Client, Credentials};
+    use orbit_bus_proto::{Id, ticket::Claims};
+
+    use crate::live_bus::{LiveBus, eventually};
+
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    /// The app of the person at the serving host, on `bus`.
+    async fn person(state: &AppState, bus: &LiveBus) -> Client {
+        let at = crate::bus_link::usable(state).await.unwrap().endpoint;
+        let user = crate::testing::SERVING_NODE;
+        let known = state.bus_access.user(user).await.unwrap().unwrap();
+        let now = Utc::now().timestamp();
+        let claims = Claims {
+            id: Id([7; 16]),
+            user: user.into(),
+            generation: known.tickets(&at),
+            issued_at: now,
+            expires_at: now + 900,
+        };
+        let key = db::hub_key::signing_key().await.unwrap();
+        bus.dial(Credentials::Ticket(claims.sign(&key)))
+    }
+
+    /// The next message: the end of its subject and what it holds.
+    async fn heard(feed: &mut Feed<Delivery>) -> (String, Value) {
+        let next = async {
+            loop {
+                match feed.next().await.unwrap() {
+                    Event::Item(Delivery::Message {
+                        subject, payload, ..
+                    }) => {
+                        let payload = serde_json::from_slice(&payload).unwrap_or(Value::Null);
+                        let name = subject.rsplit_once('.').unwrap().1;
+                        return (name.to_owned(), payload);
+                    }
+                    Event::Item(missed) => panic!("{missed:?}"),
+                    Event::Current | Event::Interrupted => {}
+                }
+            }
+        };
+        let next = tokio::time::timeout(LIMIT, next).await;
+        next.expect("nothing was heard")
+    }
+
+    fn instance_deleted(id: i64) -> Pending {
+        let snapshot = json!({"id": id, "name": "shop", "project_id": 1, "node": "nick"});
+        let mut event = core_event("instance.deleted", snapshot, true);
+        if let EventData::Core { record_id, .. } = &mut event.data {
+            *record_id = id.to_string();
+        }
+        event
+    }
+
+    fn extension_event(kind: &'static str, audience: Audience, data: &Value) -> Pending {
+        let data = EventData::Extension {
+            id: RecordId::Number(5),
+            audience,
+            data: data.to_string().into_bytes(),
+        };
+        Pending {
+            data,
+            ..core_event(kind, Value::Null, false)
+        }
+    }
+
+    /// No NATS server answers in this test, and each event waits seconds for one. The bus hears all of them meanwhile.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn changes_reach_the_bus_while_nats_is_away(app: laravel::Application) {
+        let state: AppState = (*crate::testing::state(&app).await).clone();
+        let mut bus = LiveBus::serving(&state).await;
+        db::insert_node("nick", "nick", &[], Utc::now())
+            .await
+            .unwrap();
+        db::access::set_address("nick", Some("10.44.0.24"))
+            .await
+            .unwrap();
+        let node = bus.join(&state, "nick").await;
+        let mut notices = node.subscribe("node.nick.notice.*").await.unwrap();
+        let person = person(&state, &bus).await;
+        let mut changes = person.subscribe(fleet::CONN_EVENTS).await.unwrap();
+        drain(&state, async |_, _| true).await;
+        laravel::task::spawn(run(state.clone()));
+
+        let began = Instant::now();
+        for id in 0..20 {
+            state.events.send(instance_deleted(id));
+            assert_eq!(heard(&mut notices).await.0, "instances");
+            let notice = json!({"type": "instance.deleted", "id": id});
+            assert_eq!(heard(&mut changes).await, ("events".into(), notice));
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "it waited for NATS"
+        );
+
+        // What only some may know names nothing, and nobody hears what a record holds.
+        let tool = json!({"id": 1, "node": "nick", "manager": "brew", "package": "ripgrep"});
+        state.events.send(core_event("tool.deleted", tool, true));
+        assert_eq!(heard(&mut notices).await.0, "managed");
+        let notice = json!({"type": "tool.deleted", "id": 1});
+        assert_eq!(heard(&mut changes).await.1, notice);
+        let data = json!({"task_id": 9, "title": "synthetic"});
+        for (audience, notice) in [
+            (
+                Audience::Fleet,
+                json!({"type": "chat.updated", "id": 5, "task_id": 9}),
+            ),
+            (
+                Audience::Profile(3),
+                json!({"type": "chat.updated", "id": null}),
+            ),
+        ] {
+            let event = extension_event("chat.updated", audience, &data);
+            state.events.send(event);
+            assert_eq!(heard(&mut changes).await.1, notice);
+        }
+
+        // Whoever comes back reads everything again, so what happened meanwhile does not come. What happens next does.
+        bus.stop().await;
+        eventually(async || !state.bus_link.connected()).await;
+        state.events.send(instance_deleted(30));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        bus.start().await;
+        eventually(async || crate::bus_link::usable(&state).await.is_some()).await;
+        for (client, name) in [(&node, "the node"), (&person, "the app")] {
+            let back = tokio::time::timeout(LIMIT, client.connected()).await;
+            back.unwrap_or_else(|_| panic!("{name} is not back"));
+        }
+        // A subscription opens again a moment after its connection.
+        let again = async {
+            for id in 31.. {
+                state.events.send(instance_deleted(id));
+                let soon = Duration::from_millis(200);
+                if let Ok((_, notice)) = tokio::time::timeout(soon, heard(&mut changes)).await {
+                    return notice["id"].as_i64().unwrap();
+                }
+            }
+            unreachable!()
+        };
+        assert!(again.await > 30);
+    }
+
+    /// NATS gets every event in every state of the bus: without one, with one, while it stands still and the Hub has not noticed
+    /// yet, and once it is gone.
+    #[laravel::test(app = crate::testing::testing)]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_changes_reach_nats_whatever_the_bus_does(app: laravel::Application) {
+        use futures::StreamExt as _;
+
+        let nats = crate::bus::test_nats::Nats::start().await;
+        let mut state: AppState = (*crate::testing::state(&app).await).clone();
+        state.nats = nats.connect().await;
+        let _replay = replay::start(&state).await.unwrap();
+        let client = nats.connect().await;
+        let mut events = client
+            .subscribe("orbit.events.instance.deleted")
+            .await
+            .unwrap();
+        let inventory = orbit_proto::conn::inventory_changed(&state.subject_prefix);
+        let mut inventory = client.subscribe(inventory).await.unwrap();
+        client.flush().await.unwrap();
+        drain(&state, async |_, _| true).await;
+        laravel::task::spawn(run(state.clone()));
+        let mut changed = async |ids: std::ops::Range<i64>| {
+            let began = Instant::now();
+            ids.clone()
+                .for_each(|id| state.events.send(instance_deleted(id)));
+            for id in ids {
+                let event = tokio::time::timeout(LIMIT, events.next()).await;
+                let event = event.unwrap().unwrap();
+                let event: Value = serde_json::from_slice(&event.payload).unwrap();
+                assert_eq!(
+                    (&event["id"], &event["data"]["name"]),
+                    (&json!(id), &json!("shop"))
+                );
+            }
+            let told = tokio::time::timeout(LIMIT, inventory.next()).await;
+            assert!(told.unwrap().is_some());
+            began.elapsed()
+        };
+        changed(0..1).await;
+
+        let mut bus = LiveBus::serving(&state).await;
+        let person = person(&state, &bus).await;
+        let mut changes = person.subscribe(fleet::CONN_EVENTS).await.unwrap();
+        changed(1..2).await;
+        // The nodes of this test are news as well.
+        let both = async { while heard(&mut changes).await.1["id"] != 1 {} };
+        tokio::time::timeout(LIMIT, both).await.unwrap();
+
+        // More than the bus's client takes before it waits for the connection.
+        bus.reachable(false);
+        let stands = changed(2..150).await;
+        assert!(state.bus_link.connected(), "the Hub noticed already");
+        assert!(
+            stands < Duration::from_secs(2),
+            "NATS waited for the bus: {stands:?}"
+        );
+        eventually(async || !state.bus_link.connected()).await;
+        changed(150..151).await;
+        bus.reachable(true);
+        eventually(async || state.bus_link.connected()).await;
+        bus.stop().await;
+        changed(151..152).await;
     }
 }

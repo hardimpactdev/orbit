@@ -4,8 +4,10 @@
 //! receipt on the receipts stream. Both streams keep a message until it is acknowledged, so an
 //! order waits for a node that is down and a receipt waits for a Hub that restarts.
 //!
-//! A fast read that changes nothing on the node is a call instead ([`Bus::call`], [`orbit_proto::rpc`]): Core NATS
-//! request/reply on `<prefix>.agent.<node>.rpc`, nothing stored.
+//! A fast read that changes nothing on the node is a call instead ([`Callee::call`], [`orbit_proto::rpc`]), and nothing stores
+//! it. It takes the transport that reaches the node now ([`crate::presence::Presence::transport`]): the message bus, or Core
+//! NATS request/reply on `<prefix>.agent.<node>.rpc`. Calls can hold passwords. Nothing here logs one, or puts one into an
+//! error.
 //!
 //! The Hub reads every receipt through one durable consumer and hands it to the job waiting
 //! for that order. A receipt nobody waits for yet, because the Hub restarted and the job of
@@ -17,12 +19,19 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_nats::jetstream::{self, consumer, stream as js_stream};
+use axum::body::Bytes;
 use futures::StreamExt as _;
+use orbit_bus_proto::{code, fleet};
 use orbit_proto::jetstream::{
     ACK_WAIT, Acknowledge, ConsumerPullStream, Verdict, settle as settle_delivery,
 };
 use orbit_proto::{ActionResult, Order, Receipt, rpc, stream, subject};
 use tokio::sync::oneshot;
+
+use crate::bus_link::Link;
+use crate::bus_orders::reason;
+use crate::presence::Transport;
+use crate::{AppState, db};
 
 /// How long the stream keeps an order no agent pulled.
 const ORDER_AGE: Duration = Duration::from_secs(24 * 3600);
@@ -34,7 +43,7 @@ const STORE_RETRY: Duration = Duration::from_secs(1);
 /// Maximum retry budget for transient `NoResponders` on a node that is online or undergoing a
 /// node-level operation (such as an `orbit-agent` self-update swap).
 pub const NO_RESPONDERS_RETRY_BUDGET: Duration = Duration::from_secs(15);
-/// Initial backoff after `NoResponders` before retrying a sealed RPC.
+/// Initial backoff after `NoResponders` before retrying an RPC.
 const NO_RESPONDERS_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 /// Cap on the base backoff delay between `NoResponders` retries.
 const NO_RESPONDERS_MAX_BACKOFF: Duration = Duration::from_secs(2);
@@ -424,24 +433,11 @@ impl Bus {
         }
     }
 
-    /// Sends `call` to `node`, sealed to `recipient` (the node's public seal key), and waits up to `wait` for its
-    /// answer. Nothing is stored: a node that is down answers at once that no agent listens.
-    pub async fn call<C: rpc::Call>(
-        &self,
-        node: &str,
-        recipient: &str,
-        call: &C,
-        wait: Duration,
-    ) -> Result<C::Reply, String> {
-        self.call_retrying(node, recipient, call, wait, Duration::ZERO)
-            .await
-    }
-
-    /// Sends `call` to `node`, retrying transient [`rpc::CallError::NoResponders`] within
-    /// `retry_budget` (capped by `wait`) using short jittered backoff (`250ms -> 500ms -> 1s -> 2s`).
+    /// Sends `call` to `node` over NATS, sealed to `recipient` (the node's public seal key), for a call that belongs to an order
+    /// there. Any other takes the node's transport ([`Callee`]).
     ///
-    /// `NoResponders` guarantees NATS delivered the request to zero subscribers, so retrying is
-    /// safe for every RPC kind. Timeouts, transport failures, and agent errors are never retried.
+    /// Nothing is stored: a node that is down answers at once that no agent listens. That is tried again within
+    /// `retry_budget` (capped by `wait`) using short jittered backoff (`250ms -> 500ms -> 1s -> 2s`).
     pub async fn call_retrying<C: rpc::Call>(
         &self,
         node: &str,
@@ -450,87 +446,50 @@ impl Bus {
         wait: Duration,
         retry_budget: Duration,
     ) -> Result<C::Reply, String> {
-        match self
-            .call_answer_retrying(node, recipient, call, wait, retry_budget)
-            .await
-        {
-            Ok(answer) => answer.into_result(),
-            Err(rpc::CallError::NoResponders) => {
-                Err(format!("node {node} has no agent that answers calls"))
+        let request = sealed(node, recipient, call, wait);
+        let answer = match &request {
+            Ok(request) => {
+                retry_no_responders(wait, retry_budget, jittered_backoff, |remaining| {
+                    self.request::<C>(node, request, remaining)
+                })
+                .await
             }
-            Err(rpc::CallError::TimedOut) => Err(format!(
-                "node {node} did not answer within {}s",
-                wait.as_secs()
-            )),
-            Err(rpc::CallError::Failed(err)) => {
-                Err(format!("call {} on node {node}: {err}", C::KIND))
-            }
-        }
+            Err(error) => Err(error.clone()),
+        };
+        reply::<C>(node, wait, answer)
     }
 
-    /// Sends a sealed call, keeping transport errors distinct from answers from the agent.
-    pub async fn call_answer<C: rpc::Call>(
+    /// Sends a sealed call once and waits up to `wait` for its answer.
+    async fn request<C: rpc::Call>(
         &self,
         node: &str,
-        recipient: &str,
-        call: &C,
+        request: &Order,
         wait: Duration,
     ) -> Result<rpc::Answer<C::Reply>, rpc::CallError> {
-        self.call_answer_retrying(node, recipient, call, wait, Duration::ZERO)
-            .await
-    }
-
-    /// Sends a sealed call, retrying [`rpc::CallError::NoResponders`] within `retry_budget`
-    /// (capped by `wait`) and never exceeding `wait`.
-    pub async fn call_answer_retrying<C: rpc::Call>(
-        &self,
-        node: &str,
-        recipient: &str,
-        call: &C,
-        wait: Duration,
-        retry_budget: Duration,
-    ) -> Result<rpc::Answer<C::Reply>, rpc::CallError> {
-        let expires_at = chrono::Utc::now()
-            + chrono::Duration::from_std(wait).unwrap_or_else(|_| chrono::Duration::days(1));
-        let request = rpc::request(call, node, recipient, expires_at).map_err(|err| {
-            rpc::CallError::Failed(format!("seal the call for node {node}: {err}"))
-        })?;
         #[cfg(any(test, feature = "test-fixtures"))]
         if let Some(agent) = &self.agent {
-            let req = &request;
-            return retry_no_responders(
-                wait,
-                retry_budget,
-                jittered_backoff,
-                |remaining| async move {
-                    if agent.take_call_no_responders() {
-                        return Err(rpc::CallError::NoResponders);
-                    }
-                    tokio::time::timeout(remaining, async {
-                        if !self.call_delay.is_zero() {
-                            // Pause only while the call waits. SQLite needs live time to acquire connections.
-                            struct ResumeClock;
-                            impl Drop for ResumeClock {
-                                fn drop(&mut self) {
-                                    tokio::time::resume();
-                                }
-                            }
-                            tokio::time::pause();
-                            let _clock = ResumeClock;
-                            tokio::time::sleep(self.call_delay).await;
+            if agent.take_call_no_responders() {
+                return Err(rpc::CallError::NoResponders);
+            }
+            return tokio::time::timeout(wait, async {
+                if !self.call_delay.is_zero() {
+                    // Pause only while the call waits. SQLite needs live time to acquire connections.
+                    struct ResumeClock;
+                    impl Drop for ResumeClock {
+                        fn drop(&mut self) {
+                            tokio::time::resume();
                         }
-                        rpc::Answer::from(agent.call::<C>(node, req))
-                    })
-                    .await
-                    .map_err(|_| rpc::CallError::TimedOut)
-                },
-            )
-            .await;
+                    }
+                    tokio::time::pause();
+                    let _clock = ResumeClock;
+                    tokio::time::sleep(self.call_delay).await;
+                }
+                rpc::Answer::from(agent.call::<C>(node, request))
+            })
+            .await
+            .map_err(|_| rpc::CallError::TimedOut);
         }
-        retry_no_responders(wait, retry_budget, jittered_backoff, |remaining| {
-            rpc::send::<C>(&self.client, &self.prefix, node, &request, remaining)
-        })
-        .await
+        rpc::send::<C>(&self.client, &self.prefix, node, request, wait).await
     }
 
     /// Stores the order on the orders stream under `msg_id`, so a retry of this store whose first
@@ -655,6 +614,144 @@ impl Bus {
     }
 }
 
+/// `call` sealed to `recipient` for its way over NATS, void after `wait`.
+fn sealed<C: rpc::Call>(
+    node: &str,
+    recipient: &str,
+    call: &C,
+    wait: Duration,
+) -> Result<Order, rpc::CallError> {
+    let expires_at = chrono::Utc::now()
+        + chrono::Duration::from_std(wait).unwrap_or_else(|_| chrono::Duration::days(1));
+    rpc::request(call, node, recipient, expires_at)
+        .map_err(|err| rpc::CallError::Failed(format!("seal the call for node {node}: {err}")))
+}
+
+/// What a caller gets that does not tell a failed call from the agent's own error.
+fn reply<C: rpc::Call>(
+    node: &str,
+    wait: Duration,
+    answer: Result<rpc::Answer<C::Reply>, rpc::CallError>,
+) -> Result<C::Reply, String> {
+    match answer {
+        Ok(answer) => answer.into_result(),
+        Err(rpc::CallError::NoResponders) => {
+            Err(format!("node {node} has no agent that answers calls"))
+        }
+        Err(rpc::CallError::TimedOut) => Err(format!(
+            "node {node} did not answer within {}s",
+            wait.as_secs()
+        )),
+        Err(rpc::CallError::Failed(err)) => Err(format!("call {} on node {node}: {err}", C::KIND)),
+    }
+}
+
+/// A node that a call can go to, over whichever transport reaches it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Callee {
+    pub node: String,
+    /// The node's public seal key, which a call over NATS needs.
+    seal_key: Option<String>,
+}
+
+impl Callee {
+    /// `node`, whose recorded seal key is `seal_key`. None for one without a key that is not on the message bus.
+    #[must_use]
+    pub fn new(state: &AppState, node: &str, seal_key: Option<String>) -> Option<Self> {
+        let on_bus = || state.presence.transport(node) == Some(Transport::Bus);
+        (seal_key.is_some() || on_bus()).then(|| Self {
+            node: node.to_owned(),
+            seal_key,
+        })
+    }
+
+    /// [`Self::new`] with the key in the records. None for a node they do not name.
+    ///
+    /// # Errors
+    /// The records cannot be read.
+    pub async fn find(state: &AppState, node: &str) -> db::Result<Option<Self>> {
+        let recorded = db::node_seal_key(node).await?;
+        Ok(recorded.and_then(|seal_key| Self::new(state, node, seal_key)))
+    }
+
+    /// Sends `call` and waits up to `wait` for the reply, as [`Self::answer`].
+    ///
+    /// # Errors
+    /// The agent's own error, or why there is no answer.
+    pub async fn call<C: rpc::Call>(
+        &self,
+        state: &AppState,
+        call: &C,
+        wait: Duration,
+        retry_budget: Duration,
+    ) -> Result<C::Reply, String> {
+        let answer = self.answer(state, call, wait, retry_budget).await;
+        reply::<C>(&self.node, wait, answer)
+    }
+
+    /// Sends `call` and waits up to `wait` for the answer, keeping transport errors distinct from answers from the agent.
+    ///
+    /// Nothing is stored: when no agent takes calls the answer is [`rpc::CallError::NoResponders`] at once. As nobody got the
+    /// call then, it is sent again within `retry_budget` (capped by `wait`), each time over the transport that has the node by
+    /// then: an agent that restarts may come back on another one. Timeouts, transport failures and agent errors are never
+    /// retried, and never sent over the other transport.
+    ///
+    /// # Errors
+    /// Why there is no answer.
+    pub async fn answer<C: rpc::Call>(
+        &self,
+        state: &AppState,
+        call: &C,
+        wait: Duration,
+        retry_budget: Duration,
+    ) -> Result<rpc::Answer<C::Reply>, rpc::CallError> {
+        let node = self.node.as_str();
+        retry_no_responders(
+            wait,
+            retry_budget,
+            jittered_backoff,
+            |remaining| async move {
+                if state.presence.transport(node) == Some(Transport::Bus) {
+                    return call_over_bus(&state.bus_link, node, call, remaining).await;
+                }
+                // The node left the bus, and NATS never had a key for it.
+                let recipient = self.seal_key.as_deref();
+                let recipient = recipient.ok_or(rpc::CallError::NoResponders)?;
+                let request = sealed(node, recipient, call, remaining)?;
+                state.bus.request::<C>(node, &request, remaining).await
+            },
+        )
+        .await
+    }
+}
+
+/// Sends `call` to `node` over the message bus once and waits up to `wait` for its answer. A failure names a code, and nothing
+/// that the other end said.
+async fn call_over_bus<C: rpc::Call>(
+    link: &Link,
+    node: &str,
+    call: &C,
+    wait: Duration,
+) -> Result<rpc::Answer<C::Reply>, rpc::CallError> {
+    if !link.connected() {
+        // It was never sent.
+        return Err(rpc::CallError::NoResponders);
+    }
+    let malformed = |what: &str| rpc::CallError::Failed(format!("the {what} is malformed"));
+    let payload = rpc::Request::new(call).and_then(|request| request.encode());
+    // Its bytes are wiped when the last copy is dropped.
+    let payload = Bytes::from_owner(payload.map_err(|_| malformed("call"))?);
+    let subject = fleet::to_node(node, fleet::RPC);
+    match link.call(&subject, payload, wait).await {
+        Ok(answer) => serde_json::from_slice(&answer).map_err(|_| malformed("answer")),
+        Err(error) => Err(match error.code() {
+            Some(code::NO_SERVICE) => rpc::CallError::NoResponders,
+            Some(code::TIMEOUT) => rpc::CallError::TimedOut,
+            _ => rpc::CallError::Failed(reason(&error).to_owned()),
+        }),
+    }
+}
+
 /// What the receipt router reads from one JetStream delivery.
 trait ReceiptDelivery: Acknowledge {
     fn subject(&self) -> &str;
@@ -697,7 +794,7 @@ pub(crate) fn jittered_backoff(base: Duration) -> Duration {
 /// (`250ms -> 500ms -> 1s -> 2s`, capped at [`NO_RESPONDERS_MAX_BACKOFF`]) within
 /// `retry_budget.min(wait)`, never exceeding `wait`.
 ///
-/// `NoResponders` guarantees NATS delivered the request to zero subscribers, so retrying is safe
+/// `NoResponders` guarantees that no agent got the request, on either transport, so retrying is safe
 /// for every RPC kind. Timeouts, transport failures, and agent answers return immediately.
 async fn retry_no_responders<T, F, Fut>(
     wait: Duration,
@@ -732,7 +829,7 @@ where
                     attempt,
                     delay_ms = sleep_for.as_millis(),
                     retry_remaining_ms = retry_remaining.as_millis(),
-                    "NATS RPC got NoResponders; retrying within agent swap window"
+                    "no agent takes the call; retrying within agent swap window"
                 );
                 if !sleep_for.is_zero() {
                     tokio::time::sleep(sleep_for).await;
@@ -1408,6 +1505,9 @@ pub mod test_nats {
         }
     }
 }
+
+#[cfg(test)]
+mod calls_tests;
 
 #[cfg(test)]
 mod tests {

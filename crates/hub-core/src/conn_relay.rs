@@ -28,6 +28,7 @@ use orbit_proto::{
 use sha2::{Digest as _, Sha256};
 
 use crate::asks::{self, Failure};
+use crate::bus::Callee;
 use crate::node_requests::NodeRequests;
 use crate::{AppState, api, db, extensions};
 
@@ -270,7 +271,7 @@ pub(crate) async fn annotation_deliver(
     let Some(node) = db::conn::serving_node(&call.environment_id).await? else {
         return Ok(Err("conn.node_unavailable".into()));
     };
-    let Some(seal) = db::node_seal_key(&node).await?.flatten() else {
+    let Some(callee) = Callee::find(state, &node).await? else {
         return Ok(Err("conn.node_unavailable".into()));
     };
     call.instance_id = db::conn::by_environment(&call.environment_id)
@@ -278,16 +279,8 @@ pub(crate) async fn annotation_deliver(
         .map(|env| u64::try_from(env.instance_id))
         .transpose()
         .map_err(|_| laravel::Error::msg("invalid Instance ID"))?;
-    Ok(state
-        .bus
-        .call_retrying(
-            &node,
-            &seal,
-            call,
-            PROMPT_TIMEOUT,
-            crate::operations::call_retry_window(state, &node).await?,
-        )
-        .await)
+    let retry = crate::operations::call_retry_window(state, &node).await?;
+    Ok(callee.call(state, call, PROMPT_TIMEOUT, retry).await)
 }
 
 fn review_support(answer: Result<rpc::Answer<bool>, rpc::CallError>) -> HostResult<()> {
@@ -311,30 +304,20 @@ fn review_support(answer: Result<rpc::Answer<bool>, rpc::CallError>) -> HostResu
 }
 
 pub async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<AcceptedTaskTurn> {
-    let target = target(call.instance_id).await?;
+    let target = target(state, call.instance_id).await?;
+    let callee = &target.callee;
     if starts_agent(&call.target) {
-        require_approved_clis(state, &target.node).await?;
+        require_approved_clis(state, &callee.node).await?;
     }
-    let retry = crate::operations::call_retry_window(state, &target.node)
+    let retry = crate::operations::call_retry_window(state, &callee.node)
         .await
         .map_err(api::ApiError::from)?;
     if matches!(call.target, rpc::TaskTurnTarget::Review { .. }) {
-        review_support(
-            state
-                .bus
-                .call_answer_retrying(
-                    &target.node,
-                    &target.seal,
-                    &rpc::TaskReviewReady {},
-                    PROMPT_TIMEOUT,
-                    retry,
-                )
-                .await,
-        )?;
+        let ready = rpc::TaskReviewReady {};
+        review_support(callee.answer(state, &ready, PROMPT_TIMEOUT, retry).await)?;
     }
-    let reply = state
-        .bus
-        .call_retrying(&target.node, &target.seal, call, PROMPT_TIMEOUT, retry)
+    let reply = callee
+        .call(state, call, PROMPT_TIMEOUT, retry)
         .await
         .map_err(|message| {
             task_refusal(&message)
@@ -422,21 +405,16 @@ pub async fn metrics(
     environment_id: &str,
     call: &TaskMetrics,
 ) -> HostResult<TaskMetricsReply> {
-    let target = target(call.instance_id).await?;
+    let target = target(state, call.instance_id).await?;
     if target.environment_id != environment_id {
         return Err(unavailable());
     }
-    state
-        .bus
-        .call_retrying(
-            &target.node,
-            &target.seal,
-            call,
-            METRICS_TIMEOUT,
-            crate::operations::call_retry_window(state, &target.node)
-                .await
-                .map_err(api::ApiError::from)?,
-        )
+    let retry = crate::operations::call_retry_window(state, &target.callee.node)
+        .await
+        .map_err(api::ApiError::from)?;
+    target
+        .callee
+        .call(state, call, METRICS_TIMEOUT, retry)
         .await
         .map_err(|message| Refusal::new(502, "conn.metrics_failed", message))
 }
@@ -449,13 +427,13 @@ pub async fn history(
     environment_id: &str,
     call: &TaskHistory,
 ) -> HostResult<TaskHistoryReply> {
-    let target = target(call.instance_id).await?;
+    let target = target(state, call.instance_id).await?;
     if target.environment_id != environment_id {
         return Err(unavailable());
     }
-    state
-        .bus
-        .call(&target.node, &target.seal, call, HISTORY_TIMEOUT)
+    target
+        .callee
+        .call(state, call, HISTORY_TIMEOUT, Duration::ZERO)
         .await
         .map_err(|message| Refusal::new(502, "conn.history_failed", message))
 }
@@ -463,10 +441,10 @@ pub async fn history(
 /// Reads one receipt on the node of an active restricted Instance. A node that does not answer is a refusal, never a
 /// missing receipt.
 pub async fn receipt(state: &AppState, call: &TaskReceipt) -> HostResult<conn::ReceiptFile> {
-    let target = target(call.instance_id).await?;
-    state
-        .bus
-        .call(&target.node, &target.seal, call, RECEIPT_TIMEOUT)
+    let target = target(state, call.instance_id).await?;
+    target
+        .callee
+        .call(state, call, RECEIPT_TIMEOUT, Duration::ZERO)
         .await
         .map_err(|message| Refusal::new(502, "conn.receipt_failed", message))
 }
@@ -491,30 +469,32 @@ pub async fn work(state: &AppState, call: &TaskWork) -> HostResult<conn::Work> {
     {
         return Err(unavailable());
     }
-    let seal = db::node_seal_key(&instance.node)
-        .await
-        .map_err(api::ApiError::from)?
-        .flatten()
-        .ok_or_else(|| Refusal::new(503, "conn.node_unavailable", "The node has no seal key."))?;
-    state
-        .bus
-        .call(&instance.node, &seal, call, WORK_TIMEOUT)
+    callee(state, &instance.node)
+        .await?
+        .call(state, call, WORK_TIMEOUT, Duration::ZERO)
         .await
         .map_err(|message| Refusal::new(502, "conn.work_failed", message))
 }
 
+/// `node` for a call, or the refusal that nothing reaches it.
+async fn callee(state: &AppState, node: &str) -> HostResult<Callee> {
+    Callee::find(state, node)
+        .await
+        .map_err(api::ApiError::from)?
+        .ok_or_else(|| Refusal::new(503, "conn.node_unavailable", "The node has no seal key."))
+}
+
 struct Target {
-    node: String,
-    seal: String,
+    callee: Callee,
     environment_node: String,
     environment_id: String,
 }
 
 /// Check the same local records as a turn, without contacting the agent.
 pub(crate) async fn task_environment(state: &AppState, id: i64) -> HostResult<Option<String>> {
-    let target = target(u64::try_from(id).map_err(|_| unavailable())?).await?;
-    Ok((state.presence.is_online(&target.node)
-        && target.environment_node == target.node
+    let target = target(state, u64::try_from(id).map_err(|_| unavailable())?).await?;
+    Ok((state.presence.is_online(&target.callee.node)
+        && target.environment_node == target.callee.node
         && !target.environment_id.trim().is_empty())
     .then_some(target.environment_id))
 }
@@ -553,7 +533,7 @@ pub(crate) async fn task_environments(
     Ok(environments)
 }
 
-async fn target(instance_id: u64) -> HostResult<Target> {
+async fn target(state: &AppState, instance_id: u64) -> HostResult<Target> {
     let id = i64::try_from(instance_id).map_err(|_| unavailable())?;
     let instance = db::instances::get(id)
         .await
@@ -575,14 +555,8 @@ async fn target(instance_id: u64) -> HostResult<Target> {
         .map_err(api::ApiError::from)?
         .ok_or_else(unavailable)?;
     let environment_id = environment.environment_id.ok_or_else(unavailable)?;
-    let seal = db::node_seal_key(&instance.node)
-        .await
-        .map_err(api::ApiError::from)?
-        .flatten()
-        .ok_or_else(|| Refusal::new(503, "conn.node_unavailable", "The node has no seal key."))?;
     Ok(Target {
-        node: instance.node,
-        seal,
+        callee: callee(state, &instance.node).await?,
         environment_node: environment.node,
         environment_id,
     })

@@ -568,6 +568,14 @@ impl Host for Fake {
         Err(Refusal::new(503, "nats.unavailable", "No NATS here."))
     }
 
+    fn notify<'a>(
+        &'a self,
+        node: Option<&'a str>,
+        notice: orbit_extension::Notice,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
     fn node_http_address(&self) -> Option<std::net::SocketAddr> {
         unreachable!("node_http_address")
     }

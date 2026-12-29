@@ -13,7 +13,7 @@ use std::sync::{
 use axum::body::Bytes;
 use laravel::container::Inject;
 use orbit_ai_forwarder::{CredentialDecision, CredentialRequest};
-use orbit_extension::{Host, HostResult, NodeFacts, Refusal};
+use orbit_extension::{Host, HostResult, NodeFacts, Notice, Refusal};
 use orbit_hub_core::AppState;
 use orbit_hub_core::asks::{self, Failure};
 use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
@@ -61,6 +61,7 @@ impl ForwardingResponder {
         }
         // Subscribe first on enable and unsubscribe first on disable. Only app-dev and macOS
         // agents query or receive activation replies; other nodes ignore this notification.
+        host.notify(None, Notice::ModelAccess).await;
         nats.publish(
             orbit_ai_forwarder::activation_changed(host.subject_prefix()),
             Bytes::new(),

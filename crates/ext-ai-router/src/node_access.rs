@@ -2,7 +2,8 @@
 //! the node's own key, and the digests of its Instances' active credentials ([`orbit_ai_forwarder::Access`]).
 //!
 //! A node asks for its complete state when it connects and when the Hub announces a change for every node. Between those,
-//! each change goes to the one node it concerns, and only when it is one. States and updates of all nodes share one
+//! each change goes to the one node it concerns, and only when it is one. Over the message bus it hears only that something
+//! changed, and asks for its complete state again. States and updates of all nodes share one
 //! sequence: a state is read and sent inside it, and a change is recorded before its update takes a place, so a node that
 //! applies them in order ends with the record.
 //!
@@ -17,7 +18,7 @@ use orbit_ai_forwarder::{
     AccessChange, AccessState, AccessUpdate, AccessVersion, HeldCredential, SealedRouter,
     access_changed, access_subject, access_updates,
 };
-use orbit_extension::{Host, HostResult, NodeFacts, Refusal};
+use orbit_extension::{Host, HostResult, NodeFacts, Notice, Refusal};
 use orbit_hub_core::AppState;
 use orbit_hub_core::asks::Failure;
 use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
@@ -124,8 +125,9 @@ impl NodeAccess {
         };
         let published = async {
             let payload = serde_json::to_vec(&update).map_err(|_| unavailable())?;
-            host.nats()?
-                .publish(access_updates(host.subject_prefix(), node), payload.into())
+            let nats = host.nats()?;
+            host.notify(Some(node), Notice::ModelAccess).await;
+            nats.publish(access_updates(host.subject_prefix(), node), payload.into())
                 .await
                 .map_err(|_| unavailable())
         };
@@ -210,8 +212,9 @@ impl NodeAccess {
             return Ok(());
         }
         sent.announced = None;
-        host.nats()?
-            .publish(access_changed(host.subject_prefix()), Bytes::new())
+        let nats = host.nats()?;
+        host.notify(None, Notice::ModelAccess).await;
+        nats.publish(access_changed(host.subject_prefix()), Bytes::new())
             .await
             .map_err(|_| unavailable())?;
         sent.announced = Some(fleet);

@@ -1,4 +1,4 @@
-use orbit_extension::{AcceptedTaskTurn, Host, HostResult, Refusal};
+use orbit_extension::{AcceptedTaskTurn, Host, HostResult, Notice, Refusal};
 use orbit_proto::rpc::{TaskTurn, TaskTurnTarget};
 use uuid::Uuid;
 
@@ -60,20 +60,22 @@ fn unavailable() -> Refusal {
     )
 }
 
+/// Tells the node agents that the Instances they host changed, on both transports. A failure is NATS's.
 pub(crate) async fn invalidate(host: &dyn Host) -> HostResult<()> {
-    host.nats()?
-        .publish(
-            orbit_proto::conn::inventory_changed(host.subject_prefix()),
-            axum::body::Bytes::new(),
+    let nats = host.nats()?;
+    host.notify(None, Notice::Instances).await;
+    nats.publish(
+        orbit_proto::conn::inventory_changed(host.subject_prefix()),
+        axum::body::Bytes::new(),
+    )
+    .await
+    .map_err(|_| {
+        Refusal::new(
+            503,
+            "conn.inventory_unavailable",
+            "Could not notify the node agents.",
         )
-        .await
-        .map_err(|_| {
-            Refusal::new(
-                503,
-                "conn.inventory_unavailable",
-                "Could not notify the node agents.",
-            )
-        })
+    })
 }
 
 pub(crate) async fn changed(host: &dyn Host) {
