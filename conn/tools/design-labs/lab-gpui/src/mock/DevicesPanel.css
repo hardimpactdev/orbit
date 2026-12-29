@@ -1859,31 +1859,10 @@
   font-weight: 600;
 }
 
-/* The Mac's selector takes the bar's width: the name at the start, the chevron at the end. The whole
-   container opens the menu, which starts at its left edge. */
-.panel-bar .dev-bar-identity .dev-anchor {
-  display: flex;
-  flex: 1;
-  min-width: 0;
-}
-
-.panel-bar .dev-bar-identity .panel-bar-button {
-  position: relative;
-  flex: 1;
-  justify-content: space-between;
-  min-width: 0;
-  color: var(--ink);
-}
-
-/* Over the container's line and padding too. */
-.panel-bar .dev-bar-identity .panel-bar-button::after {
-  position: absolute;
-  inset: -2px;
-  content: "";
-}
-
-.panel-bar .dev-bar-identity .dev-menu[data-anchor="below-start"] {
-  left: -2px;
+/* The Mac's menu starts at its selector's left edge, 4px under it: both counted from inside its line. */
+.dev-bar-identity .dev-menu[data-anchor="below-start"] {
+  top: calc(100% + 5px);
+  left: -1px;
 }
 
 /* Read, not drawn: it takes no room in the bar. */

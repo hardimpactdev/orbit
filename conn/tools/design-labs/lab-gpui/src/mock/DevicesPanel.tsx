@@ -9,6 +9,7 @@ import {
   PanelBar,
   PanelBarButton,
   PanelBarGroup,
+  PanelBarSelector,
   PanelBarSpacer,
   PanelBarText,
 } from "./PanelBar";
@@ -1677,51 +1678,55 @@ export function DevicesPanel() {
           <span className="dev-bar-state" role="status">
             {VM_STATUS[vmConnection]}
           </span>
-          <PanelBarGroup wide className="dev-bar-identity">
-            <span className="dev-anchor" onClick={(e) => e.stopPropagation()}>
-              <PanelBarButton
-                label={screenTarget.label}
-                caret
-                aria-expanded={menu === "vm-target"}
-                onClick={() => setMenu(menu === "vm-target" ? null : "vm-target")}
+          <PanelBarSelector
+            className="dev-bar-identity"
+            label={screenTarget.label}
+            name={screenTarget.label}
+            aria-expanded={menu === "vm-target"}
+            onClick={(e) => {
+              e.stopPropagation();
+              setMenu(menu === "vm-target" ? null : "vm-target");
+            }}
+          >
+            {menu === "vm-target" && (
+              <div
+                className="dev-menu"
+                data-anchor="below-start"
+                role="menu"
+                onClick={(e) => e.stopPropagation()}
               >
-                <span className="dev-truncate">{screenTarget.label}</span>
-              </PanelBarButton>
-              {menu === "vm-target" && (
-                <div className="dev-menu" data-anchor="below-start" role="menu">
-                  {targets.map((target) => (
-                    <button
-                      key={target.key}
-                      type="button"
-                      role="menuitem"
-                      className="dev-menu-row"
-                      data-checked={target.key === screenTarget.key || undefined}
-                      onClick={() => {
-                        if (target.key !== screenTarget.key)
-                          setParked((all) => [
-                            ...all.filter((key) => key !== target.key),
-                            screenTarget.key,
-                          ]);
-                        setScreenTarget(target);
-                        setMenu(null);
-                      }}
-                    >
-                      <Icon name="desktop" />
-                      <span className="dev-menu-row-label">{target.label}</span>
-                      {parked.includes(target.key) && target.key !== screenTarget.key && (
-                        <span className="dev-menu-row-detail">Parked</span>
-                      )}
-                      {target.key === screenTarget.key && (
-                        <span className="dev-menu-row-check">
-                          <Icon name="check" />
-                        </span>
-                      )}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </span>
-          </PanelBarGroup>
+                {targets.map((target) => (
+                  <button
+                    key={target.key}
+                    type="button"
+                    role="menuitem"
+                    className="dev-menu-row"
+                    data-checked={target.key === screenTarget.key || undefined}
+                    onClick={() => {
+                      if (target.key !== screenTarget.key)
+                        setParked((all) => [
+                          ...all.filter((key) => key !== target.key),
+                          screenTarget.key,
+                        ]);
+                      setScreenTarget(target);
+                      setMenu(null);
+                    }}
+                  >
+                    <Icon name="desktop" />
+                    <span className="dev-menu-row-label">{target.label}</span>
+                    {parked.includes(target.key) && target.key !== screenTarget.key && (
+                      <span className="dev-menu-row-detail">Parked</span>
+                    )}
+                    {target.key === screenTarget.key && (
+                      <span className="dev-menu-row-check">
+                        <Icon name="check" />
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            )}
+          </PanelBarSelector>
           {vmConnection === "disconnected" && (
             <PanelBarButton label="Reconnect">Reconnect</PanelBarButton>
           )}
