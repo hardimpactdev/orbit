@@ -1147,9 +1147,11 @@ fn prepare_feature_config(
     nested: bool,
     mut limits: BTreeMap<String, String>,
 ) {
-    // The stopped nested copy already has its own Project and node limit.
+    // The stopped nested copy already has its own Project and node limits.
     if nested {
-        limits.remove("limits.memory");
+        for key in ["limits.memory", "limits.cpu"] {
+            limits.remove(key);
+        }
     }
     for key in [MARK, BRIDGE, "boot.autostart"] {
         config.remove(key);

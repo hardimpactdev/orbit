@@ -28,6 +28,7 @@
       "  G->>D: Save check metadata and objective results once<br/>ID · status · exit code · bounded redacted output · seconds",
       "  %%> What it does:",
       "  %%> - When a Hub restart interrupts `tasks.check`, recovery of a pending check reuses the first Operation's `instance.check` order ID, even across repeated restarts. The Agent finishes the running check or returns its journaled result. An interrupted Operation alone does not cancel the order. Keep raw logs out of the report.",
+      "  %%> - The commands get the same `CARGO_BUILD_JOBS` as the Instance's Conn Server unit, from the container's memory and CPU limits. When those cannot be read, the check is an error (`instance.limits_unreadable`), not a verdict.",
       "  alt Missing, duplicate or unknown result",
       "    G->>D: Record a check error and flag check_failed",
       "  else Project report declares a setup failure",

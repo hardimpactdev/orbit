@@ -187,7 +187,11 @@ fn nested_replica_capacity_and_writable_copies_follow_applied_node_settings() {
             id,
             &format!("instance-{id}"),
             &seed,
-            Some(("pool", memory.limit)),
+            Some(super::super::nested::Own {
+                pool: "pool",
+                memory: memory.limit,
+                cpus: super::super::nested_cpus(16),
+            }),
         );
         let mut config = json!(order.config.unwrap());
         assert_eq!(config["limits.memory"], "10GiB");
@@ -197,6 +201,7 @@ fn nested_replica_capacity_and_writable_copies_follow_applied_node_settings() {
             super::super::release_settings_for_host(host, Some(4)),
         );
         assert_eq!(config["limits.memory"], "10GiB");
+        assert_eq!(config["limits.cpu"], "8", "not a release's limit");
     }
     assert_eq!(fleet.memory(), "32GiB");
     apply(None);
@@ -472,7 +477,11 @@ fn replica_stopped_pair_in_isolated_project() {
                 instance: &received,
                 snapshot: &target.snapshot,
             },
-            Some(("inner", "10GiB".into())),
+            Some(super::super::nested::Own {
+                pool: "inner",
+                memory: "10GiB".into(),
+                cpus: "8".into(),
+            }),
         );
         // The isolated project has no application network or ACL.
         order.devices.as_mut().unwrap().remove("eth0");
@@ -491,6 +500,7 @@ fn replica_stopped_pair_in_isolated_project() {
         prepare_feature(&project, "instance-2", "orbit", Some(("inner", 2))).unwrap();
         let effective = config("instance-2");
         assert_eq!(effective["limits.memory"], "10GiB");
+        assert_eq!(effective["limits.cpu"], "8");
         for key in ["boot.autostart", MARK, BRIDGE] {
             assert!(effective.get(key).is_none(), "{key}");
         }

@@ -71,6 +71,7 @@
       "    Note over A: Start, fetch, probe<br/>Incus running · boot.autostart · mirror · workspace",
       "    %%> What it does:",
       "    %%> - `start`: wakes the container through the power path if stopped or frozen locally (for example after a host reboot before power reconciliation), and converges `boot.autostart` on the default container (honoring Agent-side `ORBIT_HIBERNATION_CONTAINER_NEVER_SLEEP` by restoring normal startup semantics)",
+      "    %%> - A nested default gets the node's current nested CPU limit in place, then its Conn Server unit the `CARGO_BUILD_JOBS` its limits give, both as node:converge does. A busy Conn Server restarts later.",
       "    %%> - Apply the same development PHP settings as create before setup and reconcile the verified bridge when starting the classic web unit, including an unchanged revision.",
       "    %%> - `fetch`: fetches the branch into the node's mirror; verifies `commit` is on the branch's first-parent chain (`deployment.commit_not_on_branch`)",
       "    %%> - `probe`: refuses tracked changes (`deployment.checkout_dirty`), a wrong or diverged branch (`deployment.branch_diverged`), or a commit older than `HEAD` (`deployment.commit_behind_checkout`)",
