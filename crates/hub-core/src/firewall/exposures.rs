@@ -4,7 +4,8 @@
 //!
 //! - [`Records`] is one read of everything the derivation uses. Each kind of record has one function, which names the
 //!   [`Opening`]s of one node: [`web`], [`dns`], [`broker`], [`databases`], [`processes`], [`mailpit`], [`reverb`],
-//!   [`conn_server`], [`extensions`], and [`held`] for the paths that running Operations opened ([`super::paths`]).
+//!   [`conn_server`], [`extensions`], [`unfinished`] for those of an attachment that failed on its way, and [`held`] for the paths
+//!   that running Operations opened ([`super::paths`]).
 //! - Consumers are nodes. An Instance leaves its node with the node's own address, on WireGuard and on the LAN. One on the
 //!   same node comes over the Instance bridge, which the node's own policy guards.
 //! - Nothing marks the nodes a changed record touches. [`supervise`] derives every node again and compares it with what the
@@ -102,6 +103,8 @@ pub enum Reason {
     Record(String),
     /// A running Operation, which uses the path or is about to.
     Operation(Uuid),
+    /// An attachment of this Instance failed after it may have written the environment, so the app may use the path.
+    Unfinished(i64),
 }
 
 /// What one record opens.
@@ -110,7 +113,7 @@ type Entry = (Opening, Reason);
 /// What one kind of record opens on a node, or what the running Operations do.
 type Kind = fn(&Records, &Node) -> Vec<Entry>;
 
-/// Every kind but the paths that Operations hold.
+/// Every kind but the paths that Operations opened.
 const RECORDED: [Kind; 9] = [
     web,
     dns,
@@ -526,12 +529,12 @@ impl Records {
     /// What `node` offers now.
     #[must_use]
     pub fn derive(&self, node: &Node) -> Derived {
-        self.derive_from(node, RECORDED.into_iter().chain([held as Kind]))
+        self.derive_from(node, RECORDED.into_iter().chain([unfinished as Kind, held]))
     }
 
-    /// What `node` offers without the paths that Operations hold.
+    /// What `node` offers without the paths that end with their Operation. That of an unfinished attachment does not.
     pub(super) fn derive_recorded(&self, node: &Node) -> Derived {
-        self.derive_from(node, RECORDED.into_iter())
+        self.derive_from(node, RECORDED.into_iter().chain([unfinished as Kind]))
     }
 
     fn derive_from(&self, node: &Node, kinds: impl Iterator<Item = Kind>) -> Derived {
@@ -1152,7 +1155,7 @@ impl Records {
         }
     }
 
-    /// Whether a record already gives `opening`, whatever the running Operations hold.
+    /// Whether a record already gives `opening`, whatever the running Operations and unfinished attachments hold.
     #[must_use]
     pub fn opens(&self, opening: &Opening) -> bool {
         self.node(&opening.node).is_some_and(|node| {
@@ -1633,8 +1636,24 @@ impl Records {
     }
 }
 
-/// The paths that running Operations opened on the node. On its LAN they open to a consumer only what a record could.
+/// The paths that end with their Operation.
 fn held(records: &Records, node: &Node) -> Vec<Entry> {
+    opened(records, node, |held| {
+        let running = held.unfinished.is_none();
+        running.then_some(Reason::Operation(held.operation))
+    })
+}
+
+/// The paths of the attachments that failed after they may have written an environment.
+fn unfinished(records: &Records, node: &Node) -> Vec<Entry> {
+    opened(records, node, |held| {
+        held.unfinished.map(Reason::Unfinished)
+    })
+}
+
+/// The paths that Operations opened on the node, of those that `reason` names one for. On its LAN they open to a consumer only
+/// what a record could.
+fn opened(records: &Records, node: &Node, reason: fn(&Held) -> Option<Reason>) -> Vec<Entry> {
     let admits = |opening: &Opening| match &opening.consumer {
         Some(consumer) if opening.zone == Zone::ClusterLan => {
             records.is_known_on_lan(consumer, node)
@@ -1645,7 +1664,7 @@ fn held(records: &Records, node: &Node) -> Vec<Entry> {
         .held
         .iter()
         .filter(|held| held.opening.node == node.name && admits(&held.opening))
-        .map(|held| (held.opening.clone(), Reason::Operation(held.operation)))
+        .filter_map(|held| Some((held.opening.clone(), reason(held)?)))
         .collect()
 }
 

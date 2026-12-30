@@ -326,6 +326,11 @@ fn what_builds_on_the_identities_survives_the_way_back() {
          INSERT INTO firewall_held_paths (operation_id, node, consumer_node, service, zone, port, protocol, path)
              SELECT 'o', a.id, b.id, 's', 'wireguard', 1, 'tcp', 'host' FROM nodes a, nodes b
              WHERE a.name = 'n1' AND b.name = 'n2';
+         INSERT INTO instance_unfinished_environments (id, operation_id, instance_id, written, created_at)
+             SELECT 9001, 'u', MIN(id), 'sealed', 't' FROM instances;
+         INSERT INTO firewall_held_paths (operation_id, node, consumer_node, service, zone, port, protocol, path, unfinished_id)
+             SELECT 'u', a.id, b.id, 's', 'wireguard', 2, 'tcp', 'host', 9001 FROM nodes a, nodes b
+             WHERE a.name = 'n1' AND b.name = 'n2';
          INSERT INTO websocket_apps (id, name, app_id, key, secret, credential_generation, created_at, revision)
              SELECT 7001, 'chat', '1', 'k', 's', 1, 't', 1;
          INSERT INTO websocket_app_targets (instance_id, websocket_app_id, created_at, updated_at)
@@ -343,7 +348,8 @@ fn what_builds_on_the_identities_survives_the_way_back() {
     let rows = |db: &Connection| {
         texts(
             db,
-            "SELECT node || ' ' || consumer_node FROM firewall_held_paths
+            "SELECT node || ' ' || consumer_node || ifnull(' ' || unfinished_id, '') FROM firewall_held_paths
+             UNION ALL SELECT id || ' ' || written FROM instance_unfinished_environments
              UNION ALL SELECT node || ' ' || role FROM node_roles_served WHERE role = 'proof'
              UNION ALL SELECT listener_node || ' ' || worker_listener_node FROM websocket_app_targets
              UNION ALL SELECT side FROM websocket_unresolved_listeners
@@ -360,6 +366,8 @@ fn what_builds_on_the_identities_survives_the_way_back() {
     let db = open(&path);
     let named = [
         "n1 n2",
+        "n1 n2 9001",
+        "9001 sealed",
         "n1 proof",
         "n1 n2",
         "web",
@@ -373,6 +381,21 @@ fn what_builds_on_the_identities_survives_the_way_back() {
     let db = open(&path);
     let ids = |names: &[String]| names.iter().map(|row| row.len()).collect::<Vec<_>>();
     assert_eq!(ids(&rows(&db)), ids(&identified));
+    sound(&db);
+
+    // The upgraded database still finds the paths of an unfinished environment by their index, and they go with it alone.
+    let plan: String = db
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT id FROM firewall_held_paths WHERE unfinished_id = 9001",
+            [],
+            |row| row.get(3),
+        )
+        .unwrap();
+    assert!(plan.contains("firewall_held_paths_unfinished"), "{plan}");
+    db.execute_batch("PRAGMA foreign_keys = ON; DELETE FROM instance_unfinished_environments;")
+        .unwrap();
+    let left = "SELECT port || ifnull(unfinished_id, '') FROM firewall_held_paths";
+    assert_eq!(texts(&db, left), ["1"]);
     sound(&db);
 }
 

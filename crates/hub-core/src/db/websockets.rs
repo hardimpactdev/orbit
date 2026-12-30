@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use laravel::db::Row;
 
 use super::{Encrypted, Result, encrypt, sql, time, ts};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The public name of the app reserved for Orbit's control plane, outside the Project app registry.
@@ -330,7 +330,8 @@ pub async fn set_target(instance_id: i64, app: i64, now: DateTime<Utc>) -> Resul
 }
 
 /// One side of an Instance that reaches a listener.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Side {
     /// The Instance's own node.
     Web,
@@ -431,6 +432,18 @@ async fn unresolve(instance_id: i64, side: Side) -> Result<()> {
 /// record, and the side is unresolved unless they are the same. So whatever becomes of the order or of this Hub, nobody takes
 /// the former listener for certain. [`bind`] settles it, or [`keep`].
 pub async fn doubt(instance_id: i64, side: Side, binding: &Binding) -> Result<()> {
+    crate::db::transaction(async |_| {
+        let recorded = last_listener(instance_id, side).await?;
+        if recorded.map_or(Binding::None, Binding::To) != *binding {
+            unresolve(instance_id, side).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// The node of the listener that the `side` of an Instance was given last for certain.
+pub async fn last_listener(instance_id: i64, side: Side) -> Result<Option<String>> {
     let recorded = match side {
         Side::Web => "SELECT n.name FROM nodes n WHERE n.id = COALESCE(
                           (SELECT listener_node FROM websocket_app_targets WHERE instance_id = ?1),
@@ -439,14 +452,22 @@ pub async fn doubt(instance_id: i64, side: Side, binding: &Binding) -> Result<()
                              (SELECT worker_listener_node FROM websocket_app_targets WHERE instance_id = ?1),
                              (SELECT listener_node FROM websocket_unattached_listeners WHERE instance_id = ?1 AND side = 'worker'))",
     };
-    crate::db::transaction(async |_| {
-        let recorded = sql(recorded)?.bind(instance_id).scalar::<String>().await?;
-        if recorded.map_or(Binding::None, Binding::To) != *binding {
-            unresolve(instance_id, side).await?;
-        }
-        Ok(())
-    })
-    .await
+    sql(recorded)?.bind(instance_id).scalar().await
+}
+
+/// [`last_listener`], when nothing put it in doubt since.
+pub async fn settled_listener(instance_id: i64, side: Side) -> Result<Option<String>> {
+    let doubts = sql(
+        "SELECT COUNT(*) FROM websocket_unresolved_listeners WHERE instance_id = ?1 AND side = ?2",
+    )?
+    .bind(instance_id)
+    .bind(side.as_str())
+    .scalar::<i64>()
+    .await?;
+    match doubts {
+        Some(0) => last_listener(instance_id, side).await,
+        _ => Ok(None),
+    }
 }
 
 /// Records that another container serves `side` now, which came back with a listener of its own time that no record tells. The one on

@@ -1934,7 +1934,8 @@ fn lost_first_attachment_app() -> Application {
 }
 
 /// The web side took the access of a first attachment, and the worker never answered. The attachment is not on record, and what
-/// the web side has for certain counts all the same.
+/// the web side has for certain counts all the same. The worker may have the environment, so it keeps its way to that listener, and
+/// which one it has stays unresolved.
 #[laravel::test(app = lost_first_attachment_app)]
 async fn a_first_attachment_that_fails_on_the_way_keeps_what_the_web_side_took(app: Application) {
     let s = state(&app).await;
@@ -1944,10 +1945,10 @@ async fn a_first_attachment_that_fails_on_the_way_keeps_what_the_web_side_took(a
     assert_eq!(listening.known().await, known("", "", ""));
     assert_eq!(listening.attach().await["status"], "failed");
     assert!(db::websockets::target(id).await.unwrap().is_none());
-    assert_eq!(listening.known().await, known("web", "", "worker"));
+    assert_eq!(listening.known().await, known("web worker", "", "worker"));
     // Also once that listener is retired, and the one that is active then lets nobody in for it.
     listening.retire_old().await;
-    assert_eq!(listening.known().await, known("web", "", "worker"));
+    assert_eq!(listening.known().await, known("web worker", "", "worker"));
     // The repeat gives both sides the active one for certain.
     assert_eq!(listening.attach().await["status"], "succeeded");
     assert_eq!(listening.known().await, known("", "web worker", ""));
