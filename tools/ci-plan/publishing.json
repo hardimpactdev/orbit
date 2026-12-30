@@ -1,6 +1,6 @@
 {
   "builds-main": true,
   "builds-rehearsal": false,
-  "static-php": false,
+  "static-php": true,
   "core-yaml-nightly": false
 }
