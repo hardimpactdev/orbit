@@ -2316,6 +2316,9 @@ async fn a_number_from_an_earlier_release_carries_no_exposures(app: Application)
     let node = async || db::get_node("data").await.unwrap().unwrap().firewall;
     let first = node().await;
     assert!(first.exposures.is_some());
+    // As that release does, it keeps the former number.
+    let kept = "INSERT INTO firewall_revisions (node, revision, digest) SELECT id, firewall_revision, firewall_digest FROM nodes WHERE name = 'data'";
+    sql(kept).unwrap().statement().await.unwrap();
     let number = "UPDATE nodes SET firewall_revision = firewall_revision + 1 WHERE name = 'data'";
     sql(number).unwrap().statement().await.unwrap();
     assert_eq!(node().await.exposures, None);

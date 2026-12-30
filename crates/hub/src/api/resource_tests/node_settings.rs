@@ -1756,10 +1756,13 @@ async fn ingress_relocate_opens_the_web_ports_of_a_strict_target_first(app: Appl
     let published = runs
         .iter()
         .position(|r| r.kind == action::ROUTE_CADDY_CHANGE);
-    let applied = runs[..published.unwrap()]
-        .iter()
-        .rfind(|r| r.node == "target" && r.kind == action::FIREWALL_APPLY);
-    let exposures = &applied.unwrap().params["snapshot"]["exposures"];
+    // The order that installs the role can carry the snapshot too. Then the node holds it, and gets it no second time.
+    let before = runs[..published.unwrap()].iter().rev();
+    let mut carried = before.filter(|r| r.node == "target").filter_map(|r| {
+        let mut members = ["snapshot", "firewall_snapshot"].into_iter();
+        members.find_map(|member| r.params.get(member))
+    });
+    let exposures = &carried.next().unwrap()["exposures"];
     let exposures = exposures.as_array().unwrap().iter();
     let names: Vec<_> = exposures.filter_map(|e| e["name"].as_str()).collect();
     for name in ["web-80-tcp-wan", "web-443-tcp-wan", "web-443-udp-wan"] {

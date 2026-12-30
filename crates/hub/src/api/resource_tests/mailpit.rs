@@ -282,6 +282,8 @@ async fn a_node_keeps_its_own_mailpit_route_until_it_switched(app: Application) 
         revoking: false,
         ssh_ports: None,
         boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
+        access: None,
+        switch: None,
         wireguard_listen_port: None,
         applied: None,
     });

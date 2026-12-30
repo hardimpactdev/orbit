@@ -318,4 +318,6 @@ pub mod firewall {
     pub const ALLOW: &str = "firewall.allow";
     pub const DENY: &str = "firewall.deny";
     pub const REMOVE: &str = "firewall.remove";
+    /// A switch of the node's access. Its input names the `access` asked for. No route starts one yet.
+    pub const ACCESS: &str = "firewall.access";
 }

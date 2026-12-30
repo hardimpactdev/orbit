@@ -258,6 +258,11 @@ pub const FIREWALL_SNAPSHOT_CAPABILITY: &str = "firewall.snapshot";
 /// sends it none of these.
 pub const FIREWALL_STRICT_CAPABILITY: &str = "firewall.strict";
 
+/// The agent reports the access of its confirmed firewall and what became of the last switch of it
+/// ([`firewall::Report::access`], [`firewall::switch`]), and takes an order that names one ([`firewall::Apply::switch`]). The
+/// Hub switches no other node.
+pub const FIREWALL_ACCESS_CAPABILITY: &str = "firewall.access";
+
 /// The agent takes the addresses its peers reach it at from a firewall snapshot ([`firewall::Snapshot::peer_addresses`]),
 /// serves its artifacts on these alone, and opens grants to them. It keeps the grants of a split worker release until the
 /// Hub settles them ([`production::SplitCutoverPhase::SettleGrants`]). The Hub sends neither to an agent without it.
@@ -276,6 +281,7 @@ pub const CAPABILITIES: &[&str] = &[
     BULK_LANE_CAPABILITY,
     FIREWALL_SNAPSHOT_CAPABILITY,
     FIREWALL_STRICT_CAPABILITY,
+    FIREWALL_ACCESS_CAPABILITY,
     FIREWALL_GRANTS_CAPABILITY,
     PROCESS_DOCKER_COMMAND_CAPABILITY,
 ];

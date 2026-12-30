@@ -1273,7 +1273,7 @@ pub fn conclude(op: &mut Operation, outcome: JobResult) {
 /// The Operation kinds a Hub restart resumes. Agent jobs resend under the same order IDs and
 /// read the agent's journal. The Hub release job reads the transient swap unit's journal.
 /// Every other kind ends at restart as `failed` ([`interrupt`]).
-pub const DURABLE: [&str; 16] = [
+pub const DURABLE: [&str; 17] = [
     kind::NODE_ADD,
     kinds::instances::CREATE,
     kinds::instances::DEPLOY,
@@ -1292,6 +1292,7 @@ pub const DURABLE: [&str; 16] = [
     kinds::firewall::ALLOW,
     kinds::firewall::DENY,
     kinds::firewall::REMOVE,
+    kinds::firewall::ACCESS,
 ];
 
 /// After a Hub restart: every running durable Operation runs again and waits for the orders it already sent;
@@ -2029,6 +2030,9 @@ pub(crate) mod tests {
         ] {
             assert!(budget(kind) >= worst_case + ACTION_TIMEOUT, "{kind}");
         }
+        // One that switches the access is confirmed in the same time.
+        let switch = json!({"snapshot": {"access": "strict"}, "switch": "firewall-switch-1"});
+        assert!(order_timeout(action::FIREWALL_APPLY, &switch) >= worst_case + ACTION_TIMEOUT);
         for kind in [
             action::HUB_SWITCH_EXECUTE,
             action::HUB_SWITCH_CONFIRM,
