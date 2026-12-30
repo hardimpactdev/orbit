@@ -228,6 +228,7 @@ where
         task_priority: None,
         task_instances: None,
         task_slots: None,
+        linux_architecture: None,
     };
     rs.validate()
         .map_err(|e| format!("invalid role settings in agent.env: {e}"))?;

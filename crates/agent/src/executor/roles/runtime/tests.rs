@@ -3587,8 +3587,22 @@ fn arm64_app_dev_plans_verified_arm64_tools_providers_bun_and_clean_php_blocker(
             "unexpected x86_64 artifact on ARM64: {x64}"
         );
     }
-    // PHP 8.5 has no published linux-aarch64 pin yet: prerequisite check fails cleanly.
-    let err = super::super::prerequisites::check_paths(&steps).unwrap_err();
+    // Check the missing PHP pin independently of the host's runtime directory ownership.
+    let php = steps
+        .iter()
+        .find(|step| {
+            matches!(
+                step,
+                Step::RuntimeRelease {
+                    language: Language::Php,
+                    arch: LinuxArchitecture::Aarch64,
+                    archive: None,
+                    ..
+                }
+            )
+        })
+        .expect("ARM64 PHP release without a published archive");
+    let err = super::super::prerequisites::check_paths(std::slice::from_ref(php)).unwrap_err();
     assert_eq!(err.code(), "role.prerequisite_conflict");
     assert!(err.message().contains("linux-aarch64"), "{err}");
 

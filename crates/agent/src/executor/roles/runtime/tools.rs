@@ -224,17 +224,18 @@ fn install_from(tool: &Tool, inspect: &Inspect, fresh_node: Option<&Tool>) -> Re
             arch,
             node_archive,
             vp_version,
-        } => vite_home(
-            Path::new(root),
-            id,
-            node_version,
-            *arch,
-            node_archive,
-            vp_version,
-            inspect,
-            matches!(fresh_node, Some(Tool::Node { root: dir, version, arch: node_arch, archive })
-                if dir == root && version == node_version && node_arch == arch && archive == node_archive),
-        ),
+        } => {
+            let fresh = matches!(fresh_node, Some(Tool::Node { root: dir, version, arch: node_arch, archive })
+                if dir == root && version == node_version && node_arch == arch && archive == node_archive);
+            vite_home(
+                Path::new(root),
+                id,
+                node_version,
+                (!fresh).then_some((node_archive, *arch)),
+                vp_version,
+                inspect,
+            )
+        }
         Tool::NatsServer {
             root,
             version,
@@ -741,11 +742,9 @@ fn vite_home(
     root: &Path,
     id: &str,
     node_version: &str,
-    arch: LinuxArchitecture,
-    node_archive: &Download,
+    node_archive: Option<(&Download, LinuxArchitecture)>,
     vp_version: &str,
     inspect: &Inspect,
-    fresh_node: bool,
 ) -> Result<bool, String> {
     plain_name("Vite+ home", id)?;
     plain_name("Node version", node_version)?;
@@ -806,10 +805,10 @@ fn vite_home(
     // vp's setup takes the pinned Node from the home's bundled runtimes rather than downloading one.
     let bundled = home.join("js_runtime/node").join(node_version);
     fs::create_dir_all(&bundled).map_err(fail("create"))?;
-    if fresh_node {
-        copy_node(&shared_node, &bundled).map_err(fail("copy Node"))?;
+    if let Some((archive, arch)) = node_archive {
+        unpack_node(archive.obtain()?, node_version, arch, &bundled)?;
     } else {
-        unpack_node(node_archive.obtain()?, node_version, arch, &bundled)?;
+        copy_node(&shared_node, &bundled).map_err(fail("copy Node"))?;
     }
     let mut setup = run.command(&vp, SETUP_LIMIT);
     setup
