@@ -237,7 +237,7 @@
   color: color-mix(in srgb, var(--muted) 90%, var(--ink));
   font-size: 12px;
   font-weight: 500;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
 }
 .mcx .mcx-table td {
