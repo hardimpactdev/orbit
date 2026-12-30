@@ -2,7 +2,7 @@
 // box, an input and a hovered row have to stand out from the page.
 //
 // The panel is MCP (`panels/mcp`) on its own development fixture, served by its own Vite. The theme
-// is `fixtures/web-panel-theme-dark-ocean.json`, which a Rust test in `web_panel.rs` keeps equal to
+// is in `fixtures/web-panel-themes.json`, which a Rust test in `web_panel.rs` keeps equal to
 // `theme_payload`. It reaches the page as Conn sends it, through `window.__connPanel.setTheme`.
 //
 // Run from `apps/gpui`, after `bun install --frozen-lockfile` in `panels/mcp`:
@@ -21,7 +21,8 @@ import { launchChrome, skip as noBrowser } from "./browser_chrome.mjs";
 const VIEW = { width: 620, height: 760 };
 const panel = fileURLToPath(new URL("../../../panels/mcp/", import.meta.url));
 const vite = new URL("../../../panels/mcp/node_modules/vite/dist/node/index.js", import.meta.url);
-const theme = JSON.parse(readFileSync(new URL("./fixtures/web-panel-theme-dark-ocean.json", import.meta.url), "utf8"));
+const themes = JSON.parse(readFileSync(new URL("./fixtures/web-panel-themes.json", import.meta.url), "utf8"));
+const theme = themes["dark-ocean"].now;
 
 const installed = existsSync(vite);
 if (!installed && process.env.CONN_OVERLAY_TEST_REQUIRE === "1") {

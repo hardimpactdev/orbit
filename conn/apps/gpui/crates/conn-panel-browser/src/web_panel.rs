@@ -419,14 +419,32 @@ fn rgba_to_css(color: Rgba) -> String {
 /// theme gave it: [`PanelColours`].
 #[must_use]
 pub fn theme_payload(tokens: &Tokens) -> Value {
-    let colours = PanelColours::on_card(tokens);
+    let colours = PanelColours::for_theme(tokens);
     let appearance = match tokens.appearance {
         Appearance::Dark => "dark",
         Appearance::Light => "light",
     };
 
+    // Native tokens that Linked items derives where they are not sent. Unchanged ones are sent as
+    // that same formula, so that a page never keeps those of the theme before.
+    let (line, highlight) = if colours.derives(tokens) {
+        let (line, highlight) = match tokens.appearance {
+            Appearance::Dark => ("92.135%", "8%"),
+            Appearance::Light => ("93.333%", "6%"),
+        };
+        (
+            format!("color-mix(in oklab, var(--shell-divider) {line}, var(--foreground))"),
+            format!("color-mix(in srgb, var(--foreground) {highlight}, transparent)"),
+        )
+    } else {
+        (
+            rgba_to_css(colours.shell_divider_header()),
+            rgba_to_css(colours.shell_highlight()),
+        )
+    };
+
     let mut vars = Map::new();
-    let entries: [(&str, String); 30] = [
+    let entries: [(&str, String); 32] = [
         ("--background", rgba_to_css(colours.page())),
         ("--foreground", rgba_to_css(colours.foreground())),
         ("--muted", rgba_to_css(colours.muted())),
@@ -436,10 +454,10 @@ pub fn theme_payload(tokens: &Tokens) -> Value {
         ),
         ("--card", rgba_to_css(tokens.card)),
         ("--card-foreground", rgba_to_css(tokens.card_foreground)),
-        ("--popover", rgba_to_css(tokens.popover)),
+        ("--popover", rgba_to_css(colours.popover())),
         (
             "--popover-foreground",
-            rgba_to_css(tokens.popover_foreground),
+            rgba_to_css(colours.popover_foreground()),
         ),
         ("--secondary", rgba_to_css(tokens.secondary)),
         (
@@ -476,6 +494,8 @@ pub fn theme_payload(tokens: &Tokens) -> Value {
         ("--shell-field", rgba_to_css(tokens.shell_field)),
         ("--shell-control", rgba_to_css(colours.shell_control())),
         ("--shell-divider", rgba_to_css(colours.shell_divider())),
+        ("--shell-divider-header", line),
+        ("--shell-highlight", highlight),
         ("--radius", "0.5rem".to_owned()),
         ("--control-radius", "0.5rem".to_owned()),
     ];
@@ -4564,6 +4584,30 @@ mod tests {
                     "{id} {name}: {was:.3} -> {is:.3}"
                 );
             }
+            // Nothing that stands on red, or on what does, uses these: they are the theme's own.
+            let before = payload_before(&tokens);
+            for name in [
+                "--muted",
+                "--card",
+                "--card-foreground",
+                "--secondary",
+                "--secondary-foreground",
+                "--accent",
+                "--accent-foreground",
+                "--code-background",
+                "--shell-field",
+                "--shell-control",
+                "--radius",
+                "--control-radius",
+            ] {
+                assert_eq!(payload["vars"][name], before["vars"][name], "{id} {name}");
+            }
+            // A theme whose red is text already is sent as it was, every value of it.
+            if !faint_red {
+                for (name, own) in before["vars"].as_object().expect("the variables") {
+                    assert_eq!(&payload["vars"][name], own, "{id} {name}");
+                }
+            }
             // What was not checked for equality before is held to its contrast in every theme.
             for (name, own) in [
                 ("--destructive", tokens.destructive),
@@ -4791,6 +4835,91 @@ mod tests {
         );
     }
 
+    /// The dialog that links a pull request, on `--popover`. Cancel loses its fill under the pointer
+    /// for a highlight, inside its line. Link is 90% of `--primary` there, and with the keyboard on
+    /// it the focus line is 70% of `--ring`, inside. All from the CSS that is sent.
+    #[test]
+    fn theme_payload_dialog_lines_keep_their_contrast_at_rest_and_under_the_pointer() {
+        use conn_ui::chrome::composite_over;
+        use conn_ui::color::{contrast, contrast_unrounded};
+        let states = |payload: &Value, dark: bool| {
+            let get = |name| sent(payload, name);
+            let derived = payload["vars"]["--shell-divider-header"]
+                .as_str()
+                .is_none_or(|value| value.starts_with("color-mix"));
+            let (mix, share) = if dark {
+                (0.921_35, 0.08)
+            } else {
+                (0.933_33, 0.06)
+            };
+            let (line, highlight) = if derived {
+                (
+                    conn_theme::color_mix_oklab(get("--shell-divider"), mix, get("--foreground")),
+                    get("--foreground").with_alpha(share),
+                )
+            } else {
+                (get("--shell-divider-header"), get("--shell-highlight"))
+            };
+            let popover = get("--popover");
+            let button = get("--primary");
+            let hovered = composite_over(button.with_alpha(0.9), popover);
+            let focus = |fill| composite_over(get("--ring").with_alpha(0.7), fill);
+            let text = get("--primary-foreground");
+            [
+                ("Cancel, its line on its fill", line, get("--shell-control")),
+                ("Cancel, its line on the dialog", line, popover),
+                (
+                    "Cancel hovered, its line on its fill",
+                    line,
+                    composite_over(highlight, popover),
+                ),
+                ("Link, its focus line", focus(button), button),
+                ("Link hovered, its focus line", focus(hovered), hovered),
+                ("Link, its text", text, button),
+                ("Link hovered, its text", text, hovered),
+            ]
+        };
+        let mut lost = Vec::new();
+        for (id, tokens) in every_look() {
+            let (before, now) = before_and_now(&tokens);
+            let dark = tokens.appearance == Appearance::Dark;
+            for ((what, ink, ground), (_, new_ink, new_ground)) in
+                states(&before, dark).into_iter().zip(states(&now, dark))
+            {
+                let was = (contrast_unrounded(ink, ground), contrast(ink, ground));
+                let is = (
+                    contrast_unrounded(new_ink, new_ground),
+                    contrast(new_ink, new_ground),
+                );
+                println!("dialog {id}: {what}: {:.4} -> {:.4}", was.1, is.1);
+                // One 8-bit step of the fill is the most that any of them may be short.
+                let away = if light(new_ink) > light(new_ground) {
+                    -1.0
+                } else {
+                    1.0
+                } / 255.0;
+                let step = |c: f32| (c + away).clamp(0.0, 1.0);
+                let near = Rgba::new(
+                    step(new_ground.r),
+                    step(new_ground.g),
+                    step(new_ground.b),
+                    1.0,
+                );
+                let step = is.1 < was.1 && contrast_unrounded(new_ink, near) < was.0;
+                // In Dark Ocean both lines under the pointer have on a screen all that they had.
+                let reported = id == "dark-ocean" && what.contains("hovered") && is.1 < was.1;
+                if step || reported {
+                    lost.push(format!("{id}: {what}: {was:?} -> {is:?}"));
+                }
+            }
+        }
+        assert!(lost.is_empty(), "{lost:#?}");
+    }
+
+    fn light(colour: Rgba) -> f32 {
+        conn_ui::color::contrast_unrounded(colour, Rgba::new(0.0, 0.0, 0.0, 1.0))
+    }
+
     /// Linked items lays a status pill on a hovered or focused row: 14% of the status' colour over
     /// the row's wash of the text colour, and a muted pill's 7% of that. The menu of a pull request
     /// asks again on 14% of red.
@@ -4861,28 +4990,76 @@ mod tests {
 
     /// What a page got before it had the card's colour, and what it gets now.
     fn before_and_now(tokens: &Tokens) -> (Value, Value) {
-        let mut before = Map::new();
-        for (name, own) in [
-            ("--background", tokens.shell_card),
-            ("--foreground", tokens.foreground),
-            ("--muted-foreground", tokens.muted_foreground),
-            ("--destructive", tokens.destructive),
-            ("--destructive-foreground", tokens.destructive_foreground),
-            ("--success", tokens.success),
-            ("--success-foreground", tokens.success_foreground),
-            ("--warning", tokens.warning),
-            ("--warning-foreground", tokens.warning_foreground),
-            ("--info", tokens.info),
-            ("--info-foreground", tokens.info_foreground),
-            ("--card", tokens.card),
-            ("--popover", tokens.popover),
-            ("--shell-field", tokens.shell_field),
-            ("--shell-control", tokens.shell_control),
-            ("--shell-divider", tokens.shell_divider),
-        ] {
-            before.insert(name.to_owned(), json!(rgba_to_css(own)));
+        (payload_before(tokens), theme_payload(tokens))
+    }
+
+    /// The payload as it was before the page had the card's colour: every token as it is.
+    fn payload_before(tokens: &Tokens) -> Value {
+        let appearance = match tokens.appearance {
+            Appearance::Dark => "dark",
+            Appearance::Light => "light",
+        };
+
+        let mut vars = Map::new();
+        let entries: [(&str, String); 30] = [
+            // The right-panel surface sits on Conn's shell card fill.
+            ("--background", rgba_to_css(tokens.shell_card)),
+            ("--foreground", rgba_to_css(tokens.foreground)),
+            ("--muted", rgba_to_css(tokens.muted)),
+            ("--muted-foreground", rgba_to_css(tokens.muted_foreground)),
+            ("--card", rgba_to_css(tokens.card)),
+            ("--card-foreground", rgba_to_css(tokens.card_foreground)),
+            ("--popover", rgba_to_css(tokens.popover)),
+            (
+                "--popover-foreground",
+                rgba_to_css(tokens.popover_foreground),
+            ),
+            ("--secondary", rgba_to_css(tokens.secondary)),
+            (
+                "--secondary-foreground",
+                rgba_to_css(tokens.secondary_foreground),
+            ),
+            ("--border", rgba_to_css(tokens.border)),
+            ("--ring", rgba_to_css(tokens.ring)),
+            ("--primary", rgba_to_css(tokens.primary)),
+            (
+                "--primary-foreground",
+                rgba_to_css(tokens.primary_foreground),
+            ),
+            ("--accent", rgba_to_css(tokens.accent)),
+            ("--accent-foreground", rgba_to_css(tokens.accent_foreground)),
+            ("--destructive", rgba_to_css(tokens.destructive)),
+            (
+                "--destructive-foreground",
+                rgba_to_css(tokens.destructive_foreground),
+            ),
+            ("--success", rgba_to_css(tokens.success)),
+            (
+                "--success-foreground",
+                rgba_to_css(tokens.success_foreground),
+            ),
+            ("--warning", rgba_to_css(tokens.warning)),
+            (
+                "--warning-foreground",
+                rgba_to_css(tokens.warning_foreground),
+            ),
+            ("--info", rgba_to_css(tokens.info)),
+            ("--info-foreground", rgba_to_css(tokens.info_foreground)),
+            ("--code-background", rgba_to_css(tokens.code_background)),
+            ("--shell-field", rgba_to_css(tokens.shell_field)),
+            ("--shell-control", rgba_to_css(tokens.shell_control)),
+            ("--shell-divider", rgba_to_css(tokens.shell_divider)),
+            ("--radius", "0.5rem".to_owned()),
+            ("--control-radius", "0.5rem".to_owned()),
+        ];
+        for (key, value) in entries {
+            vars.insert(key.to_owned(), Value::String(value));
         }
-        (json!({ "vars": before }), theme_payload(tokens))
+
+        json!({
+            "appearance": appearance,
+            "vars": vars,
+        })
     }
 
     /// The contrast of `ink` on `layers`, each a share of a colour, over `ground`: all of them
@@ -4895,21 +5072,42 @@ mod tests {
         conn_ui::color::contrast(sent(payload, ink), under)
     }
 
-    /// The payload `web_panel_theme.test.mjs` renders a real panel with. Write it anew with
-    /// `CONN_WRITE_PANEL_THEME=1`.
-    #[test]
-    fn theme_payload_of_dark_ocean_is_the_one_the_render_test_uses() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/fixtures/web-panel-theme-dark-ocean.json");
-        let theme = conn_theme::theme_by_id("dark-ocean").expect("a built-in theme");
-        let payload = theme_payload(&Tokens::derive(&theme));
-        if std::env::var_os("CONN_WRITE_PANEL_THEME").is_some() {
-            let text = serde_json::to_string_pretty(&payload).expect("JSON");
-            std::fs::write(&path, format!("{text}\n")).expect("the fixture is written");
+    /// Every bundled theme, as it is and with Reduce Transparency.
+    fn every_look() -> Vec<(String, Tokens)> {
+        let mut looks = Vec::new();
+        for theme in conn_theme::builtin_themes() {
+            let tokens = Tokens::derive(&theme);
+            looks.push((theme.id.clone(), tokens.clone()));
+            looks.push((format!("{} reduced", theme.id), opaque(tokens)));
         }
-        let text = std::fs::read_to_string(&path).expect("the fixture");
-        let fixture: Value = serde_json::from_str(&text).expect("JSON");
-        assert_eq!(fixture, payload);
+        looks
+    }
+
+    /// The CSS that `web_panel_theme.test.mjs` and `web_panel_contrast.test.mjs` give real panels:
+    /// for every look what was sent before the page had the card's colour, and what is sent now.
+    /// Any other value than these is a change to look at. Write them anew with
+    /// `CONN_WRITE_PANEL_THEMES=1`.
+    #[test]
+    fn theme_payloads_are_the_ones_the_browser_tests_render() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/fixtures/web-panel-themes.json");
+        let mut lines = Vec::new();
+        for (id, tokens) in every_look() {
+            let (before, now) = before_and_now(&tokens);
+            lines.push(format!(
+                "  {:?}: {{\n    \"before\": {before},\n    \"now\": {now}\n  }}",
+                id
+            ));
+        }
+        let text = format!("{{\n{}\n}}\n", lines.join(",\n"));
+        if std::env::var_os("CONN_WRITE_PANEL_THEMES").is_some() {
+            std::fs::write(&path, &text).expect("the fixture is written");
+        }
+        let fixture = std::fs::read_to_string(&path).expect("the fixture");
+        for (now, pinned) in text.lines().zip(fixture.lines()) {
+            assert_eq!(now, pinned);
+        }
+        assert_eq!(text.lines().count(), fixture.lines().count());
     }
 
     /// The shapes the panels draw from what they get: a raised box and an input

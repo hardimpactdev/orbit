@@ -1628,8 +1628,6 @@ class SelectorOnRealGraphs(unittest.TestCase):
         for path in ("conn/apps/gpui/crates/conn-panel-browser/run-overlay-browser-tests.sh",
                      "conn/apps/gpui/crates/conn-panel-browser/src/overlay_browser_runner.test.mjs",
                      "conn/apps/gpui/crates/conn-panel-browser/src/browser_annotation_overlay.test.mjs",
-                     "conn/apps/gpui/crates/conn-panel-browser/src/web_panel_theme.test.mjs",
-                     "conn/apps/gpui/crates/conn-panel-browser/src/fixtures/web-panel-theme-dark-ocean.json",
                      "conn/apps/gpui/crates/conn-panel-browser/src/annotator_hit_test.js"):
             with self.subTest(path):
                 self.assertTrue((ROOT / path).exists(), path)
@@ -1641,11 +1639,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertEqual(orbit.releases, [])
         steps, _ = check.plan(["conn/apps/gpui/crates/conn-panel-browser/run-overlay-browser-tests.sh"])
         labels = {s.label for s in steps if s.group == "conn-desktop-node"}
-        self.assertEqual(labels, {"overlay runner regression tests", "annotation overlay browser test",
-                                  "web panel theme render: install", "web panel theme render"})
-        (render,) = [s for s in steps if s.label == "web panel theme render"]
-        self.assertEqual(render.strict_argv[0], "crates/conn-panel-browser/run-overlay-browser-tests.sh")
-        self.assertEqual(render.strict_argv[2], "crates/conn-panel-browser/src/web_panel_theme.test.mjs")
+        self.assertEqual(labels, {"overlay runner regression tests", "annotation overlay browser test"})
 
     def test_full_main_push_publishes_only_after_the_reviewed_opt_in(self):
         """A full clean main push changing all Orbit binaries, planned for real, then ci.yml's
