@@ -19,6 +19,8 @@ An inactive Cluster or a Cluster without a Router returns `200 OK` with the upda
 
 An active Cluster with a Router returns `202 Accepted` with a `cluster.node_remove` [Operation](/concepts/operations). If the departing Node serves private Routes, Orbit reopens direct access, restores direct private DNS answers, and waits for cached answers to expire before removing those Routes from the Router. The fleet's Mailpit answers on both paths until then. If its Node cannot drop the Cluster's rule afterwards, the Operation fails with the Node already removed, and the Node's next Route change or `node:converge` finishes it.
 
+Before anything changes, Orbit checks that the sites the Router serves still reach the departing Node by its own address. If a strict Node would drop that connection, the Operation fails with `firewall.path_not_open` and the Node stays a member. If the Hub stops or the Router fails after the Node is removed, the Router [keeps its proxies](/concepts/clusters#a-router-that-missed-its-configuration) until private DNS answers with the Node's own address.
+
 A matching `Idempotency-Key` replays the original response or Operation.
 
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).

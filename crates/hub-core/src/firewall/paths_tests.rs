@@ -1206,3 +1206,68 @@ async fn a_public_backend_is_asked_for_its_own_port_alone(app: Application) {
         failed(&serves(moves).await, NOT_OPEN, "node strict has strict");
     }
 }
+
+/// A site is checked as a change would leave its dial, and nothing of the change stays. One that the private DNS would not
+/// answer keeps its proxy, whatever the access of the member.
+#[laravel::test(app = app)]
+async fn a_planned_change_is_checked_and_never_kept(app: Application) {
+    let state = fleet(&app).await;
+    private_names().await;
+    let now = chrono::Utc::now();
+    let cluster = cluster_of("production", &["dev", "strict"]).await;
+    routes_through(cluster, "dev", "active", None, State::Active).await;
+    active_route("shop.prod", "strict", "private").await;
+    db::set_role("strict", "app-prod", "active", now)
+        .await
+        .unwrap();
+    for (name, last) in [("strict", 40), ("dev", 30)] {
+        lan(name, last).await;
+    }
+    answers(cluster, "shop.prod", DEV).await;
+    route(
+        "front.example.test",
+        "dev",
+        "public",
+        Some("https://shop.prod"),
+    )
+    .await;
+    db::sql("UPDATE routes SET status = 'active'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    refresh(&state).await;
+    let detach = async || {
+        run(&state, move |state| async move {
+            open_planned_routes(&state, "dev", async || {
+                db::clusters::remove_member(cluster, "strict", chrono::Utc::now()).await?;
+                db::vpn::delete_cluster_answer(cluster).await?;
+                Ok(())
+            })
+            .await?;
+            Ok(json!({}))
+        })
+        .await
+    };
+    succeeded(&detach().await, "its own address is open");
+    let members = async || db::clusters::get(cluster).await.unwrap().unwrap().nodes;
+    assert_eq!(members().await, ["dev", "strict"]);
+    assert_eq!(db::vpn::cluster_answers().await.unwrap().len(), 1);
+    // The way that the site uses now is unaffected.
+    rule("strict", "deny", "443", "192.168.6.30").await;
+    succeeded(&detach().await, "the LAN is not used afterwards");
+    let denied = rule("strict", "deny", "443", "10.44.0.12").await;
+    failed(&detach().await, NOT_OPEN, "denies 443/tcp to 10.44.0.12");
+    db::firewall::delete(denied).await.unwrap();
+    refresh(&state).await;
+
+    statement("UPDATE nodes SET wireguard_ip = NULL WHERE name = 'strict'").await;
+    db::firewall::set_access("strict", Access::Legacy)
+        .await
+        .unwrap();
+    let op = detach().await;
+    assert_eq!(op.error_code.as_deref(), Some(NOT_OPEN), "{op:?}");
+    let error = op.error.unwrap();
+    assert!(error.contains("the private DNS does not answer"), "{error}");
+    assert_eq!(members().await, ["dev", "strict"]);
+}

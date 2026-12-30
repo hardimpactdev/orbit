@@ -75,6 +75,8 @@
       "            Note over GW: Wait for cached answers to expire<br/>DNS TTL + 1 s",
       "            GW->>M: Remove Router trust<br/>direct-client policy only",
       "            GW->>R: Withdraw the Router's proxies<br/>best-effort unless it owns names",
+      "            %%> What it does:",
+      "            %%> - first checks that the sites the Router serves reach their upstreams without the proxies; `firewall.path_not_open` keeps a Router that owns names as it is, and leaves the withdrawal of any other one pending",
       "            Note over GW: Record direct<br/>router: none · succeeded",
       "            %%> Result:",
       "            %%> - `mode`, `dns` (the hub's answer), and `withdrawn`",

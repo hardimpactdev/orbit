@@ -183,14 +183,70 @@ pub async fn open_moving_routes(
 ///
 /// # Errors
 ///
-/// As [`open_route`].
+/// As [`open_route`], and [`NOT_OPEN`] when a site would lose its upstream because the private DNS does not answer its name.
 pub async fn open_served_routes(state: &AppState, node: &str) -> Result<(), JobError> {
     let records = Records::load(state, None).await?.with_current_config(node);
-    let mut served = db::routes::on_node(node).await.map_err(db_err)?;
-    // One that is being removed answers until its node confirmed that.
-    served.retain(|route| !["pending", "failed"].contains(&route.status.as_str()));
+    let served = served(node).await?;
+    answered(&records, node, &served)?;
     let ways = proxy(&records, node, &served)?;
-    open_by(state, records, ways.opened, ways.existing).await
+    // Callers nest this deep: its state stays off their stack.
+    Box::pin(open_by(state, records, ways.opened, ways.existing)).await
+}
+
+/// [`open_served_routes`] for the configuration that `node` gets once `change` is on record, before that is. A way that only the
+/// changed records give is opened for the Operation, and one that the sites use now stays open until it ended.
+///
+/// # Errors
+///
+/// As [`open_served_routes`], and why `change` cannot be recorded.
+pub async fn open_planned_routes(
+    state: &AppState,
+    node: &str,
+    change: impl AsyncFnOnce() -> db::Result<()>,
+) -> Result<(), JobError> {
+    let planned = Box::pin(Records::planned(state, change)).await?;
+    let planned = planned.with_current_config(node);
+    let served = served(node).await?;
+    answered(&planned, node, &served)?;
+    let ways = proxy(&planned, node, &served)?;
+    let (given, existing) = ways
+        .existing
+        .into_iter()
+        .partition::<Vec<_>, _>(|way| planned.opens(way));
+    let records = Records::load(state, None).await?;
+    let used = dials(&records, node, &served).filter_map(|dial| match dial {
+        Dial::Recorded(way) | Dial::Existing(way) => records.opens(&way).then_some(way),
+        Dial::Unknown { .. } => None,
+    });
+    keep(state, used.collect()).await?;
+    let opened = ways.opened.into_iter().chain(given).collect();
+    Box::pin(open_by(state, records, opened, existing)).await
+}
+
+/// The Routes whose sites `node` serves now. One that is being removed answers until its node confirmed that.
+async fn served(node: &str) -> Result<Vec<Route>, JobError> {
+    let mut served = db::routes::on_node(node).await.map_err(db_err)?;
+    served.retain(|route| !["pending", "failed"].contains(&route.status.as_str()));
+    Ok(served)
+}
+
+/// Refuses a configuration of `node` without which nothing leads one of the `served` sites to its upstream, whatever the access
+/// of the node behind it.
+fn answered(records: &Records, node: &str, served: &[Route]) -> Result<(), JobError> {
+    let unanswered = served.iter().find_map(|route| {
+        let upstream = route.upstream.as_deref()?;
+        let lost = route.restricted_proxy.is_none() && records.is_unanswered(node, upstream);
+        lost.then_some((&route.domain, upstream))
+    });
+    match unanswered {
+        None => Ok(()),
+        Some((domain, upstream)) => Err(JobError::coded(
+            NOT_OPEN,
+            format_args!(
+                "the private DNS does not answer {upstream}, which {domain} on node {node} reaches by its present Cluster configuration"
+            ),
+        )),
+    }
 }
 
 /// The ways of a proxy to its upstreams.

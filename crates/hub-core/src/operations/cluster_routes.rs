@@ -28,9 +28,14 @@ pub fn member_upstream(router: &Node, member: &Node) -> Option<String> {
 }
 
 /// Serializes private Route publication with other Route changes and Router cutovers.
+///
+/// The change that holds it can count on the Cluster's Router: one that missed an earlier configuration took it before
+/// [`Self::lock`] answers, or the lock is refused. Nothing of the change is published or committed by then.
 pub struct RouteChanges<'a> {
     state: &'a AppState,
     members: BTreeMap<i64, Vec<&'a str>>,
+    /// The active Router of each Cluster that has one.
+    routers: Vec<(i64, String)>,
     _claim: Claim,
 }
 
@@ -55,6 +60,7 @@ impl<'a> RouteChanges<'a> {
         concerns: impl Fn(&clusters::Cluster) -> bool,
     ) -> Result<Self, JobError> {
         let mut members = BTreeMap::<i64, Vec<&str>>::new();
+        let mut routers = Vec::new();
         for node in nodes {
             if let Some(cluster) = clusters::for_member(node).await.map_err(db_error)?
                 && concerns(&cluster)
@@ -70,11 +76,30 @@ impl<'a> RouteChanges<'a> {
             .claim(keys, None)
             .await
             .map_err(|_| JobError::coded("cluster.router_busy", "The Cluster is changing."))?;
+        // Read under the claim: a Router change can have ended while this waited.
+        for &id in members.keys() {
+            let cluster = clusters::get(id).await.map_err(db_error)?;
+            let router = cluster.as_ref().and_then(clusters::Cluster::active_router);
+            routers.extend(router.map(|router| (id, router.to_owned())));
+        }
+        if let Some(settle) = state.hooks.settle_cluster_routers {
+            settle(state, &members).await?;
+        }
         Ok(Self {
             state,
             members,
+            routers,
             _claim: claim,
         })
+    }
+
+    /// Records that the Routers have yet to follow the Routes, in the transaction that commits those: after a restart
+    /// before [`Self::refresh`] ended, they still do.
+    pub async fn record_pending(&self) -> crate::db::Result<()> {
+        for (id, router) in &self.routers {
+            clusters::router_pending(*id, router, chrono::Utc::now()).await?;
+        }
+        Ok(())
     }
 
     /// Leaves the changed nodes' own Caddies out of [`Self::refresh`]: they are gone, with the Cluster configuration they

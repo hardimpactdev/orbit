@@ -798,7 +798,7 @@ async fn apply(
         WebsocketActivation::Immediate
     };
     if state.presence.is_online(&target.node) {
-        super::clusters::clear_abandoned(state, &target.node).await?;
+        super::clusters::clear_before_converge(state, &target.node).await?;
     }
     let rebind = Rebind::of(state, target).await?;
     let holder = target

@@ -616,6 +616,9 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         refresh_cluster_routes: Some(|state, members| {
             Box::pin(operations::clusters::refresh_routes(state, members))
         }),
+        settle_cluster_routers: Some(|state, members| {
+            Box::pin(operations::clusters::settle_routers(state, members))
+        }),
         clear_departed_clusters: Some(|state, node| {
             Box::pin(operations::clusters::clear_abandoned(state, node))
         }),

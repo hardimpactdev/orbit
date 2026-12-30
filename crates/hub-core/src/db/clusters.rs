@@ -352,7 +352,8 @@ pub async fn private_routes(id: i64) -> Result<Vec<(String, String)>> {
     .collect()
 }
 
-/// Records that `node` holds, or is about to get, a configuration of Cluster `id` it is no member of.
+/// Records that `node` holds, or is about to get, a configuration of Cluster `id` it is no member of, as the holder of the fleet
+/// Mailpit does around its membership change. Its firewall admits the Routers there until [`finish_departure`].
 pub async fn record_departure(id: i64, node: &str, now: DateTime<Utc>) -> Result<()> {
     sql(
         "INSERT INTO cluster_departures (node, cluster_id, created_at) VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3)
@@ -366,6 +367,31 @@ pub async fn record_departure(id: i64, node: &str, now: DateTime<Utc>) -> Result
     lan_changed(Lan::Node(node)).await
 }
 
+/// Records that a Router of Cluster `id`, the active or a former one, may hold another configuration than the records give it.
+/// It is the same durable record as a departure and opens no firewall: only [`departing_mail_holders`] do.
+pub async fn router_pending(id: i64, node: &str, now: DateTime<Utc>) -> Result<()> {
+    sql(
+        "INSERT INTO cluster_departures (node, cluster_id, created_at) VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3)
+         ON CONFLICT (node, cluster_id) DO NOTHING",
+    )?
+    .bind(node)
+    .bind(id)
+    .bind(ts(now))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// Ends [`router_pending`]: `node` confirmed the configuration that the records of Cluster `id` give it.
+pub async fn router_settled(id: i64, node: &str) -> Result<()> {
+    sql("DELETE FROM cluster_departures WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND cluster_id = ?2")?
+        .bind(node)
+        .bind(id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
 pub async fn finish_departure(id: i64, node: &str) -> Result<()> {
     lan_changed(Lan::Node(node)).await?;
     sql("DELETE FROM cluster_departures WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND cluster_id = ?2")?
@@ -376,7 +402,7 @@ pub async fn finish_departure(id: i64, node: &str) -> Result<()> {
     Ok(())
 }
 
-/// The Clusters whose configuration `node` has yet to drop.
+/// The Clusters whose configuration `node` has yet to drop or, as their Router, to take.
 pub async fn departures(node: &str) -> Result<Vec<i64>> {
     sql("SELECT cluster_id FROM cluster_departures WHERE node = (SELECT id FROM nodes WHERE name = ?1) ORDER BY cluster_id")?
         .bind(node)
@@ -387,14 +413,43 @@ pub async fn departures(node: &str) -> Result<Vec<i64>> {
         .collect()
 }
 
-/// The nodes that have yet to drop a former Cluster's configuration, each with that Cluster.
+/// The nodes that have yet to drop or take a Cluster's configuration, each with that Cluster.
 pub async fn departing_nodes() -> Result<Vec<(String, i64)>> {
-    sql("SELECT (SELECT name FROM nodes WHERE id = node), cluster_id FROM cluster_departures ORDER BY (SELECT name FROM nodes WHERE id = node), cluster_id")?
+    departing(false).await
+}
+
+/// Those of [`departing_nodes`] that the Routers of a Cluster may still bring visitors though they are no members: the holder of
+/// the fleet Mailpit serves both paths around its membership change. A Router that kept its configuration is none.
+pub async fn departing_mail_holders() -> Result<Vec<(String, i64)>> {
+    departing(true).await
+}
+
+async fn departing(mail_holders: bool) -> Result<Vec<(String, i64)>> {
+    sql("SELECT n.name, d.cluster_id FROM cluster_departures d JOIN nodes n ON n.id = d.node
+         WHERE NOT ?1 OR (EXISTS (SELECT 1 FROM routes r WHERE r.node = d.node AND r.fleet_mailpit = 1)
+             AND NOT EXISTS (SELECT 1 FROM cluster_nodes m WHERE m.node = d.node AND m.cluster_id = d.cluster_id))
+         ORDER BY n.name, d.cluster_id")?
+        .bind(i64::from(mail_holders))
         .select()
         .await?
         .iter()
         .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
         .collect()
+}
+
+/// The domain and status of every private Route whose site `node` may serve: also one that is being removed, until its Caddy
+/// confirmed that.
+pub async fn served_private_routes(node: &str) -> Result<Vec<(String, String)>> {
+    sql(
+        "SELECT domain, status FROM routes WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND publication = 'private'
+         AND status IN ('pending', 'activating', 'active', 'removing') ORDER BY domain",
+    )?
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .collect()
 }
 
 /// The private domains the Cluster's members are withdrawing now.

@@ -332,7 +332,7 @@ async fn desired(
         settings.listen_port,
         node_states,
     );
-    let departing = db::clusters::departing_nodes().await?;
+    let departing = db::clusters::departing_mail_holders().await?;
     let cluster_lan_allows = crate::firewall::snapshot::cluster_lan_allows(
         &nodes,
         &clusters,
@@ -1856,6 +1856,21 @@ pub(crate) async fn publish_cluster_dns(state: &AppState) -> JobResult {
     let _claim = claim_dns(state).await;
     cluster_dns_ready_for(Some(state)).await?;
     publish_dns_claimed(state, Push::Changed).await
+}
+
+/// Makes sure that the active `dns` holder itself acknowledged the zone the records give now, and publishes it when it has not.
+/// Answers false when this Hub never published a private DNS, so that no answer of it can be out.
+///
+/// # Errors
+///
+/// Why the holder did not confirm the zone. It may still answer an earlier one.
+pub(crate) async fn confirm_dns(state: &AppState) -> Result<bool, JobError> {
+    let settings = store::settings().await.map_err(db_err)?;
+    if settings.is_none_or(|settings| settings.converged_at.is_none()) {
+        return Ok(false);
+    }
+    publish_cluster_dns(state).await?;
+    Ok(true)
 }
 
 /// Synchronous hook used after the candidate Router serves its sites, before the DNS grace period.

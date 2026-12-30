@@ -36,6 +36,14 @@ sequenceDiagram
     %%> - the Operation ID and poll hint at once
     %%> Next:
     %%> - follow the Operation with `operation:show`
+    opt a private Route in a Cluster with an active Router
+      Note over GW: Settle the Router<br/>only if it missed an earlier configuration
+      %%> What it does:
+      %%> - checks that the sites the Router serves work without its earlier configuration, has the `dns` node confirm the current zone, waits for earlier answers to expire, then sends the Router its current configuration
+      %%> - does the same for the serving node if it is a former Router that kept its configuration
+      %%> Failure:
+      %%> - `firewall.path_not_open` when a strict node would drop the new connection, or the error of the `dns` node or the Router: the serving node gets nothing and the Route is marked `failed`
+    end
     %% deviation: whole-action route.caddy_converge order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, Ansible, and cfgmgmt; private sites take certificates from the node CA under the Fleet Root CA, which the Hub issues per node and sends sealed, and public sites use ACME, instead of per-site CSR signing (operation:direct:certificate-sign)
     GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.forward on orbit.agent.{node}.orders
     %%> What it does:

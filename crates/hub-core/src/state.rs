@@ -760,8 +760,11 @@ pub struct Hooks {
     pub verify_darwin_agent_pin: Option<VerifyDarwinAgentPin>,
     pub verify_darwin_app_bundle_capable: Option<VerifyDarwinAppBundleCapable>,
     pub refresh_cluster_routes: Option<RefreshClusterRoutes>,
-    /// Has a node drop the configuration of a Cluster it left, if an earlier attempt failed. Leaves a membership change
-    /// that still runs alone.
+    /// Has the Routers of these Clusters, and the named members that were one, take a configuration they missed. The caller
+    /// holds the Clusters. Fails while that would cut a site or a name off.
+    pub settle_cluster_routers: Option<RefreshClusterRoutes>,
+    /// Has a node drop or take the Cluster configuration it missed, unless a change of that Cluster still runs. The caller
+    /// holds the node's Route sends. A former Router whose sites or names need what it holds keeps it.
     pub clear_departed_clusters: Option<ClearDepartedClusters>,
     /// Whether the `dns` holder has yet to apply the private DNS zone as the records give it now.
     pub dns_outstanding: Option<DnsOutstanding>,
