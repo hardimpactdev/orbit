@@ -91,8 +91,11 @@
 }
 
 /* The table: from edge to edge of its page or card, a line under the headings and between the rows. */
+/* The headings stand on a slightly lighter ground than the rows; in light, where nothing is lighter, a slightly darker. */
 .mcx-table {
   --row-line: var(--list-line);
+  --mcx-ground: var(--side);
+  --mcx-head-fill: color-mix(in oklab, var(--mcx-ground) 96%, var(--ink));
   min-width: 0;
 }
 .mcx .mcx-table table {
@@ -173,7 +176,6 @@
   position: sticky;
   z-index: 1;
   top: 0;
-  background: var(--side);
 }
 /* Under rows the list's bar stays on top while the list scrolls, and its table's headings under it. */
 .mcx .mcx-body-rows {
@@ -216,7 +218,9 @@
 }
 .mcx .mcx-table th {
   height: var(--mcx-head);
-  color: var(--muted);
+  background: var(--mcx-head-fill);
+  /* As readable on this ground as muted text is on the page: 4.5:1 or more. */
+  color: color-mix(in srgb, var(--muted) 90%, var(--ink));
   font-size: 12px;
   font-weight: 500;
   letter-spacing: 0.03em;
@@ -443,6 +447,7 @@
 }
 /* A line on a card is the same step from it as `--list-line` is from the page. */
 .mcx-card .mcx-table {
+  --mcx-ground: var(--mcx-card);
   --row-line: light-dark(color-mix(in srgb, var(--mcx-card) 91.5%, var(--ink)), color-mix(in srgb, var(--mcx-card) 94%, var(--ink)));
 }
 /* A property's icon is drawn 2px into its box. */
