@@ -61,8 +61,8 @@ pub trait RexService: Send + Sync + 'static {
     /// Proves that Rex answers on its socket and that only its account may open it (`0600`). Returns the socket.
     fn probe(&self) -> impl Future<Output = io::Result<PathBuf>> + Send;
 
-    /// Whether Rex still runs and answers as it was last started. When its service manager cannot say, the socket decides:
-    /// a command that failed once must end no session.
+    /// Whether Rex is still installed, runs and answers as it was last started. When its service manager cannot say, the
+    /// socket decides: a command that failed once must end no session.
     fn is_healthy(&self) -> impl Future<Output = bool> + Send;
 
     /// Stops Rex. Succeeds when it does not run or is not installed.

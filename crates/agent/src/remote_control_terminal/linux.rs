@@ -161,7 +161,9 @@ impl RexService for LinuxRex {
             return false;
         };
         let unit = render(&login_user);
-        let runs = self.on_host(move |host| host.runs(&unit)).await;
+        let runs = self
+            .on_host(move |host| Ok(host.has_rex()? && host.runs(&unit)?))
+            .await;
         runs.unwrap_or(true) && self.probe().await.is_ok()
     }
 

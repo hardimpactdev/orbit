@@ -289,6 +289,27 @@ async fn a_rex_that_cannot_start_again_fails_the_order_and_admits_nobody() {
     }
 }
 
+/// The unit and the socket outlive the executable, so both still look healthy.
+#[tokio::test(start_paused = true)]
+async fn the_same_order_stops_a_running_rex_whose_executable_is_gone() {
+    let machine = Machine::new();
+    let agent = Agent::on(&machine);
+    let orbit = order("orbit");
+    agent.apply(orbit.clone()).await;
+    let (peer, _rex) = agent.session(&machine, ANN).await;
+    machine.uninstall_rex();
+    assert_eq!(machine.running().as_deref(), Some(ORBIT_UNIT));
+
+    let gone = reports(Status::NotInstalled, &orbit);
+    assert_eq!(agent.apply(orbit.clone()).await, gone);
+    assert_eq!(agent.relay.report(), gone);
+    assert_ended(peer).await;
+    assert_removed(&machine);
+    assert_eq!(machine.starts(), 1);
+    let closed = agent.try_dial(ANN).await.unwrap_err();
+    assert_eq!(closed.kind(), io::ErrorKind::ConnectionRefused);
+}
+
 /// What happens after an order arrived outranks it, also when it has to start Rex again.
 #[tokio::test(start_paused = true)]
 async fn a_restart_of_rex_keeps_to_the_arrival_of_its_order() {
