@@ -225,6 +225,7 @@ where
         remote_control: None,
         devices: None,
         devices_allow_agents: None,
+        remote_control_terminal: None,
         task_priority: None,
         task_instances: None,
         task_slots: None,

@@ -59,7 +59,7 @@ query parameter `scope`) and `devices:node-list` (`devices-node-list`). The thre
 HTTP only to keep connect tokens out of MCP transcripts, and the list because only a vouched
 Instance gets an answer. In `docs/openapi.json` the exporter owns these operations and their derived
 schemas, including `ConnHeldSession`, `ConnMe`, `InstanceResolution`, `ProjectDestination`,
-`RemoteControlToken`, `NodeRemoteControlStatus`, `DeviceToken`, `AgentDeviceNode`, `AgentDeviceNodes`, `NodeDevices`, `DevicePlatformStatus`,
+`RemoteControlToken`, `NodeRemoteControlStatus`, `NodeRemoteControlTerminalStatus`, `DeviceToken`, `AgentDeviceNode`, `AgentDeviceNodes`, `NodeDevices`, `DevicePlatformStatus`,
 `Operation`, `OperationEnvelope`, `OperationStatus` and `ErrorResponse`.
 
 The first four, which Conn reads directly, are in `hub-shared-operations` with the shared primitives

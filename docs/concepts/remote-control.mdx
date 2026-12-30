@@ -54,9 +54,36 @@ When the VM is created, the Node writes two files into the guest account's home:
 
 VMs created before Remote Control had its own port keep working as they are. They have no Remote Control until they are created again.
 
-## Revocation
+## Terminal
 
-<Note>Terminal is being built. No node can have it on yet.</Note>
+Terminal opens a shell on a Linux or macOS node itself. It runs as the node's `login_user` and does not use connect tokens: the node admits the WireGuard addresses on its allowlist, over plain HTTP inside the WireGuard network.
+
+A caller with Hub access turns it on:
+
+```sh
+curl -X PATCH -H "Content-Type: application/json" \
+  -d '{"login_user": "orbit", "settings": {"remote_control_terminal": true}}' https://hub.orbit/api/v1/nodes/web-1
+```
+
+It is off by default. The node needs Orbit Agent, a `login_user` and an IPv4 WireGuard address, and keeps the last two while Terminal is on. Terminal listens on port 7297 of that address, which the Hub gives to no Instance. Turn Terminal off before you remove Orbit Agent from the serving host (`409 node.terminal_enabled`).
+
+Only a [direct grant](/api/node/access-add) to the node puts a node on its allowlist. Hub access does not, and a node reaches its own Terminal only with a grant to itself. The Hub sends the node a new allowlist when a grant, an address, the login user or the switch changes, and when the node returns.
+
+[`node:list`](/api/node/list) and [`node:show`](/api/node/show) return the state the node last reported as `remote_control_terminal`:
+
+| Status | Meaning |
+| --- | --- |
+| `off` | The node serves no Terminal. |
+| `not_installed` | Terminal is on, but its software is not on the node. |
+| `starting` | The node is starting it. |
+| `ready` | The node serves it. |
+| `failed` | The node could not start it. |
+
+After you fix a `not_installed` or `failed` node, run [`node:converge`](/api/node/converge#remote-control-terminal) to have it try again.
+
+The same answers hold `rex_url`, such as `http://10.44.0.20:7297`, when your node can connect: Terminal is on, the node is online and `ready` with its current allowlist, and your node has a direct grant to it. Without `rex_url`, do not build the address yourself: the node would refuse the connection.
+
+## Revocation
 
 A token lives 60 seconds, so the Hub ends the Remote Control connections a revocation no longer allows. Two kinds of host can hold them: a Mac host, for its screen, devices and VMs, and a node with Terminal on. Each host knows a connection's peer, the viewer's WireGuard address. When access is removed, the Hub sends the Orbit Agent action `remote_control.drop_peer` with `peer_ip`, once to each host concerned. An `instance_id` would limit it to one Instance; a revocation covers them all. `scope` says which of the peer's connections end:
 

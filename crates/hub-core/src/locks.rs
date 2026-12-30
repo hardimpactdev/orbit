@@ -55,6 +55,11 @@ pub enum ResourceKind {
     /// A node's firewall snapshot, from its building until the order that carried it is settled
     /// ([`crate::firewall::snapshot`]). A sender waits for it, never refused.
     FirewallSend,
+    /// A node's Remote Control Terminal order, from reading what it should hold until its receipt is recorded. A sender
+    /// waits for it, never refused.
+    TerminalSend,
+    /// The one background check of a node's Terminal order that waits for [`Self::TerminalSend`].
+    TerminalCheck,
     /// Downloads and validates one agent release into the bootstrap cache.
     BootstrapAgent,
     /// A connection being attached to an Instance or destroyed (named by slug).

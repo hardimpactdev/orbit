@@ -101,6 +101,23 @@ pub async fn holds_grant(consumer: NodeId, serving: NodeId) -> Result<bool> {
     )
 }
 
+/// The IPv4 WireGuard addresses of the nodes with a grant to node `serving`, itself included when it holds one. Hub
+/// authority is no grant.
+pub async fn granted_addresses(serving: NodeId) -> Result<Vec<std::net::Ipv4Addr>> {
+    let rows = sql(
+        "SELECT c.wireguard_ip FROM node_access a JOIN nodes c ON c.id = a.consumer
+         WHERE a.serving = ?1 AND c.wireguard_ip IS NOT NULL",
+    )?
+    .bind(serving.to_string())
+    .select()
+    .await?;
+    let mut addresses = Vec::with_capacity(rows.len());
+    for row in &rows {
+        addresses.extend(row.try_get::<String>(0)?.parse::<std::net::Ipv4Addr>());
+    }
+    Ok(addresses)
+}
+
 /// Whether node `consumer` holds any grant.
 pub async fn holds_any_grant(consumer: NodeId) -> Result<bool> {
     Ok(

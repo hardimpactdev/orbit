@@ -28,7 +28,7 @@ What the removal ends depends on the serving node:
 | The Hub node | Every Mac host | `host` | The consumer's screen, device and VM connections |
 | The Hub node, with Terminal on | Also the Hub node | `terminal` | The consumer's Terminal sessions on the Hub node |
 
-Removing access to the Hub node leaves a Terminal session on another node open when the consumer has a grant to that node. Remove that grant to end it. See [Remote Control revocation](/concepts/remote-control#revocation) for offline hosts and for what a host refuses afterwards.
+Removing access to the Hub node leaves a Terminal session on another node open when the consumer has a grant to that node. Remove that grant to end it. The Hub also sends the serving node a Terminal allowlist without the consumer, even when the request answers `502`. See [Remote Control revocation](/concepts/remote-control#revocation) for offline hosts and for what a host refuses afterwards.
 
 ## Flow
 

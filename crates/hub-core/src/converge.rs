@@ -23,12 +23,14 @@ use orbit_proto::firewall::{
 use orbit_proto::{
     InstallOutcome, ROLES,
     host_link::DevicesOrder,
+    remote_control::{REMOTE_CONTROL_TERMINAL_PORT, RemoteControlTerminalOrder},
     state::{
         AgentState, BrokerConnectionState, BrokerHealth, DesiredTool, DnsObservation,
         DnsProbeHealth, DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth,
         DnsResolutionObservation, HealthReason, HealthStatus, KernelObservation, KnownRoles,
-        NodeDevices, NodeState, PrivateRouteHealth, TimeObservation, WireGuardHealth,
-        WireGuardInterfaceState, WireGuardObservation, WireGuardPeerHealth,
+        NodeDevices, NodeRemoteControlTerminalStatus, NodeState, PrivateRouteHealth,
+        TimeObservation, WireGuardHealth, WireGuardInterfaceState, WireGuardObservation,
+        WireGuardPeerHealth,
     },
     tool_pins::{DEVICE_TOOLS, DeviceTool},
 };
@@ -117,8 +119,8 @@ impl NodeStates {
     /// keepalive puts return `false` and emit nothing.
     ///
     /// The previous state can be a converge receipt that already held the same content. Reads show a Mac's Screen and
-    /// device platform status from its last report alone ([`Self::reported`]), so a status new to those reports is a
-    /// change too: no event went out for the receipt.
+    /// device platform status, and a node's Terminal, from its last report alone ([`Self::reported`]), so a status new to
+    /// those reports is a change too: no event went out for the receipt.
     ///
     /// A report that a newer converge receipt holds back is kept as the last report only, so nothing else in it is a
     /// change.
@@ -134,7 +136,14 @@ impl NodeStates {
             .reported
             .write()
             .expect("node state write lock is not poisoned");
-        let shown = |state: &NodeState| (state.remote_control, state.devices);
+        let shown = |state: &NodeState| {
+            (
+                state.remote_control,
+                state.devices,
+                state.remote_control_terminal,
+                state.remote_control_terminal_digest.clone(),
+            )
+        };
         // A report has the time its reading began, so one that began before a converge can arrive after the receipt
         // of it. A time further ahead of the Hub's than synchronized clocks differ came
         // from a wrong clock and holds nothing back.
@@ -638,6 +647,47 @@ pub fn mac_devices_pending(
             && report.and_then(|report| report.device_settings.as_deref())
                 != Some(wanted.digest().as_str())
     })
+}
+
+/// The Terminal order `node` should hold now: its login user, its WireGuard address and the addresses of the nodes with a
+/// direct grant to it. Off is always [`RemoteControlTerminalOrder::disabled`]. So is a node that lacks its login user or
+/// IPv4 address, which the settings refuse while the Terminal is on: it serves nobody.
+pub async fn terminal_order(node: &db::Node) -> db::Result<RemoteControlTerminalOrder> {
+    let account = node.login_user.as_deref().zip(node.wireguard_ipv4());
+    let Some((user, address)) = account.filter(|_| node.settings.serves_terminal()) else {
+        return Ok(RemoteControlTerminalOrder::disabled());
+    };
+    let peers = db::access::granted_addresses(node.id).await?;
+    Ok(RemoteControlTerminalOrder::enabled(user, address, peers))
+}
+
+/// Whether a node must still apply its Terminal order `wanted` ([`terminal_order`]): it does not report exactly that
+/// order, and its agent said it carries out `remote_control_terminal.converge`. The status plays no part: a node that
+/// holds the order and reports `not_installed` or `failed` would answer the same again.
+pub fn terminal_pending(
+    wanted: &RemoteControlTerminalOrder,
+    report: Option<&NodeState>,
+    agent: &KnownRoles,
+) -> bool {
+    agent.supports(orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY)
+        && report.and_then(|report| report.remote_control_terminal_digest.as_deref())
+            != Some(wanted.digest().as_str())
+}
+
+/// Where a node with a direct grant connects to the Terminal of a node that should hold `wanted`: only while that node is
+/// online and its last report says that it serves exactly this order.
+pub fn rex_url(
+    wanted: &RemoteControlTerminalOrder,
+    liveness: Liveness,
+    reported: Option<&NodeState>,
+) -> Option<String> {
+    let address = wanted.listen_ip?;
+    let serves = liveness.is_online()
+        && reported.is_some_and(|report| {
+            report.remote_control_terminal == Some(NodeRemoteControlTerminalStatus::Ready)
+                && report.remote_control_terminal_digest.as_deref() == Some(&wanted.digest())
+        });
+    serves.then(|| format!("http://{address}:{REMOTE_CONTROL_TERMINAL_PORT}"))
 }
 
 /// The installed version of `tool` when it is the wanted one. The report decides when it covers the manager, unless the
@@ -3236,6 +3286,159 @@ mod tests {
             device_platforms(&off, Liveness::Online, Some(&report)),
             None
         );
+    }
+
+    /// Only direct grants count: Hub authority admits nobody, and a node reaches its own Terminal with a grant to itself.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn terminal_order_holds_the_login_user_the_address_and_the_direct_grants(
+        _app: laravel::Application,
+    ) {
+        use crate::testing::SERVING_NODE;
+        crate::testing::record_serving().await;
+        let now = Utc::now();
+        for (name, ip) in [
+            ("beast", "10.44.0.20"),
+            ("phone", "10.44.0.30"),
+            ("laptop", "10.44.0.9"),
+            ("admin", "10.44.0.41"),
+        ] {
+            db::access::insert_operator_node(name, ip, "linux", now)
+                .await
+                .unwrap();
+        }
+        for (consumer, serving) in [
+            ("phone", "beast"),
+            ("laptop", "beast"),
+            ("admin", SERVING_NODE),
+            ("beast", "phone"),
+        ] {
+            db::access::add_grant(consumer, serving, now).await.unwrap();
+        }
+        let order = async |change: &dyn Fn(&mut db::Node)| {
+            let mut node = db::get_node("beast").await.unwrap().unwrap();
+            node.login_user = Some("nick".into());
+            node.settings.remote_control_terminal = Some(true);
+            change(&mut node);
+            terminal_order(&node).await.unwrap()
+        };
+        let peers = |last: &[u8]| {
+            let ip = |last: &u8| Ipv4Addr::new(10, 44, 0, *last);
+            RemoteControlTerminalOrder::enabled(
+                "nick",
+                Ipv4Addr::new(10, 44, 0, 20),
+                last.iter().map(ip),
+            )
+        };
+        let on = order(&|_| {}).await;
+        assert_eq!(on, peers(&[9, 30]));
+        assert_eq!(on.validate(), Ok(()));
+        db::access::add_grant("beast", "beast", now).await.unwrap();
+        assert_eq!(order(&|_| {}).await, peers(&[9, 20, 30]));
+
+        // Off needs neither account nor address, and one without them serves nobody.
+        type Change<'a> = &'a dyn Fn(&mut db::Node);
+        let changes: [Change<'_>; 5] = [
+            &|n| n.settings.remote_control_terminal = Some(false),
+            &|n| {
+                n.settings.remote_control_terminal = None;
+                (n.login_user, n.wireguard_ip) = (None, None);
+            },
+            &|n| n.login_user = None,
+            &|n| n.wireguard_ip = None,
+            &|n| n.wireguard_ip = Some("fd00::7".into()),
+        ];
+        for change in changes {
+            assert_eq!(order(change).await, RemoteControlTerminalOrder::disabled());
+        }
+    }
+
+    #[test]
+    fn terminal_is_pending_only_for_an_able_agent_with_another_digest() {
+        use NodeRemoteControlTerminalStatus as Status;
+        let able = KnownRoles {
+            capabilities: vec![orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY.into()],
+            ..KnownRoles::default()
+        };
+        let wanted = RemoteControlTerminalOrder::enabled("nick", Ipv4Addr::new(10, 44, 0, 2), []);
+        let mut report = observed();
+        for off in [None, Some(&report)] {
+            assert!(terminal_pending(&wanted, off, &able), "no digest");
+            let disabled = RemoteControlTerminalOrder::disabled();
+            assert!(terminal_pending(&disabled, off, &able));
+            assert!(!terminal_pending(&wanted, off, &KnownRoles::default()));
+        }
+        for status in [Status::Ready, Status::NotInstalled, Status::Failed] {
+            report.remote_control_terminal = Some(status);
+            report.remote_control_terminal_digest = Some(wanted.digest());
+            assert!(!terminal_pending(&wanted, Some(&report), &able));
+            report.remote_control_terminal_digest =
+                Some(RemoteControlTerminalOrder::disabled().digest());
+            assert!(terminal_pending(&wanted, Some(&report), &able));
+        }
+    }
+
+    #[test]
+    fn terminal_url_needs_an_online_ready_node_with_the_wanted_digest() {
+        use NodeRemoteControlTerminalStatus as Status;
+        let wanted = RemoteControlTerminalOrder::enabled("nick", Ipv4Addr::new(10, 44, 0, 2), []);
+        let report = |status, digest| {
+            let mut report = observed();
+            report.remote_control_terminal = status;
+            report.remote_control_terminal_digest = digest;
+            report
+        };
+        let ready = report(Some(Status::Ready), Some(wanted.digest()));
+        assert_eq!(
+            rex_url(&wanted, Liveness::Online, Some(&ready)).as_deref(),
+            Some("http://10.44.0.2:7297")
+        );
+        for away in [
+            Liveness::Agentless,
+            Liveness::NotSeen,
+            Liveness::Offline { since: None },
+        ] {
+            assert_eq!(rex_url(&wanted, away, Some(&ready)), None);
+        }
+        assert_eq!(rex_url(&wanted, Liveness::Online, None), None);
+        for status in [
+            None,
+            Some(Status::Off),
+            Some(Status::Starting),
+            Some(Status::NotInstalled),
+            Some(Status::Failed),
+        ] {
+            let report = report(status, Some(wanted.digest()));
+            assert_eq!(rex_url(&wanted, Liveness::Online, Some(&report)), None);
+        }
+        let off = RemoteControlTerminalOrder::disabled();
+        for digest in [None, Some(off.digest())] {
+            let report = report(Some(Status::Ready), digest);
+            assert_eq!(rex_url(&wanted, Liveness::Online, Some(&report)), None);
+        }
+        let stopped = report(Some(Status::Ready), Some(off.digest()));
+        assert_eq!(rex_url(&off, Liveness::Online, Some(&stopped)), None);
+    }
+
+    /// Readers see the Terminal of the last report alone, so the report after a receipt that said the same tells them.
+    #[test]
+    fn terminal_status_a_receipt_saw_first_still_emits_with_its_report() {
+        let states = NodeStates::default();
+        let start = Utc::now() - TimeDelta::minutes(1);
+        let at = |seconds: i64| start + TimeDelta::seconds(seconds);
+        let mut report = observed();
+        report.observed_at = at(0);
+        assert!(states.record(report.clone(), at(0)));
+        for (seconds, digest) in [(10, "one"), (20, "two")] {
+            report.remote_control_terminal = Some(NodeRemoteControlTerminalStatus::Ready);
+            report.remote_control_terminal_digest = Some(digest.into());
+            report.observed_at = at(seconds);
+            states.record_receipt(report.clone(), at(seconds));
+            for (later, changed) in [(1, true), (2, false)] {
+                report.observed_at = at(seconds + later);
+                report.seq += 1;
+                assert_eq!(states.record(report.clone(), at(seconds + later)), changed);
+            }
+        }
     }
 
     /// An agent that carries out `devices.converge`.

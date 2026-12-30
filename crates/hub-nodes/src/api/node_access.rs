@@ -1,6 +1,7 @@
 //! Access grants between nodes: `node:access:add` (`PUT /nodes/{serving}/access/{consumer}`) and `node:access:remove`
 //! (`DELETE` on the same path). A grant lets the consumer act on the serving node through the Hub; it changes no
-//! network reachability. Both record only and contact no node, except what a removal hook revokes after the commit.
+//! network reachability. Both record only and contact no node, except what a removal hook revokes after the commit and the
+//! order that brings the serving node's Remote Control Terminal allowlist up to date in the background.
 
 use axum::{Extension, extract::Path};
 use chrono::Utc;
@@ -41,6 +42,7 @@ async fn add(
         Ok(adb::add_grant(&consumer, &serving, Utc::now()).await?)
     })
     .await?;
+    state.reconcile_terminals(Some(&serving));
     if state.is_serving_node(&serving) {
         // The consumer's person may hear the Hub over the bus from now on.
         bus_link::changed(&state, "a grant to the Hub").await;
@@ -80,6 +82,8 @@ async fn remove(
         Ok((true, self_lockout))
     })
     .await?;
+    // The grant is gone, also when the revocation below fails: the serving node gets an order without the consumer.
+    state.reconcile_terminals(Some(&serving));
     access::revoke_identity(
         &state,
         &consumer,

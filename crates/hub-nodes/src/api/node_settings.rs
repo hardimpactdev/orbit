@@ -11,6 +11,7 @@
 //!   is undone.
 //! - `login_user` names the OS account the node's Remote Control Terminal runs as; `null` clears it. Only Hub authority
 //!   sets it: a grant to the node is not enough.
+//! - `settings.remote_control_terminal` turns that Terminal on for a Linux or macOS node ([`check_terminal`]).
 //! - `POST /nodes/{node}/roles/{role}/relocate` with `force: true` and an optional `from`: moves `websocket`
 //!   or `ingress` to `{node}` (Operation `node.role_relocate`, [`crate::operations::relocate`]). The Hub's role stays
 //!   on its serving host: a request to move it is refused with `422 validation.failed`.
@@ -29,7 +30,7 @@ use super::{
     ApiError, ApiResult,
     nodes::{
         ViewContext, check_address_available, claim_node_operation, ensure_no_node_claim,
-        ensure_no_running_node_operation, find_node, valid_name, view,
+        ensure_no_running_node_operation, find_node, rex_url, valid_name, view,
     },
 };
 use crate::{
@@ -109,16 +110,19 @@ const SETTINGS_KEYS: &[&str] = &[
     "remote_control",
     "devices",
     "devices_allow_agents",
+    TERMINAL_SWITCH,
     "task_instances",
     "task_priority",
     "task_slots",
 ];
 
-/// The CPU architecture is fixed when the Hub enrolls a Linux node.
+/// The CPU architecture is fixed when the Hub enrolls a Linux node. Enrollment takes no Terminal: only a registered node
+/// can serve one.
 fn check_settings_keys(map: &Map<String, Value>, enrollment: bool) -> Result<(), String> {
     let allowed = SETTINGS_KEYS
         .iter()
         .copied()
+        .filter(|name| !enrollment || *name != TERMINAL_SWITCH)
         .chain(enrollment.then_some("linux_architecture"));
     if let Some(key) = map
         .keys()
@@ -145,6 +149,12 @@ pub(super) fn request_settings<'de, D: serde::Deserializer<'de>>(
 
 /// The switches of a macOS host. Each is off by default, only Hub authority changes one, and none needs another.
 const MAC_SWITCHES: &[&str] = &["remote_control", "devices", "devices_allow_agents"];
+
+/// The switch of a node's Remote Control Terminal. It is off by default, and only Hub authority changes it.
+pub(super) const TERMINAL_SWITCH: &str = "remote_control_terminal";
+
+/// The platforms that serve a Terminal.
+pub(super) const TERMINAL_PLATFORMS: &[&str] = &["linux", "macos"];
 
 /// Whether `body` changes Mac switches and nothing else. The Hub applies them itself, so such a change is saved while
 /// an earlier one still converges: turning Simulators off never waits for an install.
@@ -403,6 +413,15 @@ pub(super) fn apply_settings_patch(
         // Keep an explicit off after clearing so the next converge can disable the host.
         *slot = Some(v.unwrap_or(false));
     }
+    if let Some(v) = opt_bool(map, TERMINAL_SWITCH)? {
+        if !TERMINAL_PLATFORMS.contains(&effective_platform) {
+            return Err(ApiError::validation(
+                TERMINAL_SWITCH,
+                "Only a Linux or macOS node takes remote_control_terminal.",
+            ));
+        }
+        next.remote_control_terminal = v;
+    }
     if let Some(v) = opt_bool(map, "task_instances")? {
         next.task_instances = v;
     }
@@ -497,6 +516,12 @@ async fn changed_settings(
             "devices.port_in_use",
             "Simulators",
         ),
+        (
+            next.serves_terminal() && !node.settings.serves_terminal(),
+            orbit_proto::remote_control::REMOTE_CONTROL_TERMINAL_PORT,
+            "remote_control_terminal.port_in_use",
+            "Terminal",
+        ),
     ] {
         if enabling && db::conn::port_reserved(&node.name, port).await? {
             return Err(ApiError::conflict(
@@ -509,6 +534,52 @@ async fn changed_settings(
         }
     }
     Ok((next != node.settings).then_some(next))
+}
+
+/// Whether `node` can serve the Terminal that `change` leaves it with. Turning it on takes an enrolled agent, and it needs
+/// a login user and an IPv4 WireGuard address for as long as it is on. Checked before a changed identity is revoked and
+/// again in the transaction that saves the change.
+fn check_terminal(node: &db::Node, change: &TerminalChange<'_>) -> ApiResult<()> {
+    let settings = change.settings.unwrap_or(&node.settings);
+    // Another platform turns it off.
+    if !settings.serves_terminal() || !TERMINAL_PLATFORMS.contains(&change.platform) {
+        return Ok(());
+    }
+    if !node.settings.serves_terminal() && !(node.agent && node.nats_key.is_some()) {
+        return Err(ApiError::validation(
+            TERMINAL_SWITCH,
+            format!(
+                "Terminal needs Orbit Agent: enroll node {} first.",
+                node.name
+            ),
+        ));
+    }
+    let login_user = match change.login_user {
+        Some(user) => user.as_deref(),
+        None => node.login_user.as_deref(),
+    };
+    if login_user.is_none() {
+        return Err(ApiError::validation(
+            "login_user",
+            "Terminal runs as the node's login_user: set one, or turn remote_control_terminal off.",
+        ));
+    }
+    let address = change.address.or(node.wireguard_ip.as_deref());
+    if address.is_none_or(|ip| ip.parse::<Ipv4Addr>().is_err()) {
+        return Err(ApiError::validation(
+            "wireguard_ip",
+            "Terminal listens on the node's IPv4 WireGuard address: set one, or turn remote_control_terminal off.",
+        ));
+    }
+    Ok(())
+}
+
+/// What a request changes of the values [`check_terminal`] reads. `None` keeps the node's own.
+struct TerminalChange<'a> {
+    settings: Option<&'a orbit_proto::RoleSettings>,
+    platform: &'a str,
+    login_user: Option<&'a Option<String>>,
+    address: Option<&'a str>,
 }
 
 async fn update(
@@ -662,15 +733,24 @@ async fn update_node(
             "The login_user field must be an OS user name other than root.",
         ));
     }
-    // A grant holder cannot opt a screen or devices into use. Role addition already requires Hub authority.
-    if body
-        .get("settings")
-        .is_some_and(|patch| MAC_SWITCHES.iter().any(|key| patch.get(key).is_some()))
-    {
+    // A grant holder cannot opt a screen, devices or a Terminal into use. Role addition already requires Hub authority.
+    if body.get("settings").is_some_and(|patch| {
+        let mut switches = MAC_SWITCHES.iter().chain([&TERMINAL_SWITCH]);
+        switches.any(|key| patch.get(key).is_some())
+    }) {
         super::require_access(state, caller, &access::Scope::Hub).await?;
     }
     let settings_patch = body.get("settings");
     let settings = changed_settings(&current, platform, settings_patch).await?;
+    check_terminal(
+        &current,
+        &TerminalChange {
+            settings: settings.as_ref(),
+            platform: platform.unwrap_or(&current.platform),
+            login_user: login_user.as_ref(),
+            address: address.as_deref(),
+        },
+    )?;
     let tags = match body.get("tags") {
         None => None,
         Some(raw) => {
@@ -894,6 +974,7 @@ async fn update_node(
     let mut committed_lan_ip_none =
         lan_ip.map_or_else(|| current.lan_ip.is_none(), |next| next.is_none());
     let mut mac_switched = false;
+    let mut terminal_changed = false;
     let mut renaming = match name {
         Some(_) => Some(Renaming::begin(state).await),
         None => None,
@@ -932,6 +1013,22 @@ async fn update_node(
             next.devices = None;
             next.devices_allow_agents = None;
         }
+        // Nor may a change back bring a Terminal with it.
+        if platform.is_some_and(|p| !TERMINAL_PLATFORMS.contains(&p))
+            && fresh.settings.remote_control_terminal.is_some()
+        {
+            let next = fresh_settings.get_or_insert_with(|| fresh.settings.clone());
+            next.remote_control_terminal = None;
+        }
+        check_terminal(
+            &fresh,
+            &TerminalChange {
+                settings: fresh_settings.as_ref(),
+                platform: platform.unwrap_or(&fresh.platform),
+                login_user: login_user.as_ref(),
+                address: address.as_deref(),
+            },
+        )?;
         let fresh_caddy_ports_changed = fresh_settings.as_ref().is_some_and(|next| {
             next.caddy_http_port != fresh.settings.caddy_http_port
                 || next.caddy_https_port != fresh.settings.caddy_https_port
@@ -974,6 +1071,10 @@ async fn update_node(
             && lan_ip.is_none()
             && fresh_login_user.is_none()
             && tags.is_none();
+        terminal_changed = fresh_login_user.is_some()
+            || fresh_settings
+                .as_ref()
+                .is_some_and(|next| next.serves_terminal() != fresh.settings.serves_terminal());
         if let Some(user) = fresh_login_user {
             sdb::set_login_user(&fresh.name, user.as_deref()).await?;
         }
@@ -1087,6 +1188,12 @@ async fn update_node(
     {
         reconcile(state.clone(), renamed.clone());
     }
+    if address.is_some() {
+        // The node listens on it, and every node it holds a grant to admits it there.
+        state.reconcile_terminals(None);
+    } else if terminal_changed {
+        state.reconcile_terminals(Some(&renamed));
+    }
     if address.is_some() || key.is_some() {
         crate::bus_link::reidentified(state, &current.name).await;
     }
@@ -1154,6 +1261,7 @@ async fn update_node(
     let conn = db::conn::node_env_summary(&n.name).await?;
     let fleet_root_ca = crate::db::pki::root_certificate().await?;
     let task_slots_used = db::instances::awake_linux_task_slots(&n.name).await?;
+    let rex_url = rex_url(state, caller, &n).await?;
     let mut reply = json!({
         "data": view(
             state,
@@ -1168,6 +1276,7 @@ async fn update_node(
                 task_slots_used,
                 default_resolver: crate::vpn::default_resolver().await?,
                 hub_destination: crate::vpn::hub_destination(state).await?,
+                rex_url,
             },
         )
     });

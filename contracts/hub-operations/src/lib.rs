@@ -39,7 +39,8 @@ pub use time::{
 };
 pub use wire::{
     AgentDeviceNode, AgentDeviceNodes, DevicePlatformStatus, DeviceToken, InstanceResolution,
-    NodeDevices, NodeRemoteControlStatus, ProjectDestination, RemoteControlToken,
+    NodeDevices, NodeRemoteControlStatus, NodeRemoteControlTerminalStatus, ProjectDestination,
+    RemoteControlToken,
 };
 
 /// Every operation defined here, in the order the exporter places them, after

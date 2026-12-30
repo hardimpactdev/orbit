@@ -83,7 +83,11 @@ async fn both_settings_entry_points_share_patches_and_the_node_operation_lock(ap
     assert_eq!(status, StatusCode::OK, "{reply}");
     let updated: Value =
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(updated["data"]["settings"], json!({}), "{updated}");
+    assert_eq!(
+        updated["data"]["settings"],
+        json!({"remote_control_terminal": false}),
+        "{updated}"
+    );
 }
 
 async fn relocate(state: &TestState, node: &str, role: &str, body: Value) -> (StatusCode, Value) {
@@ -532,7 +536,10 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{res}");
-        assert_eq!(res["data"]["settings"], json!({}));
+        assert_eq!(
+            res["data"]["settings"],
+            json!({"remote_control_terminal": false})
+        );
 
         // Even if the node's last state report still claims the old 8480 digest and in-sync role,
         // drift detection and converge planning must see a mismatch against the empty digest.
@@ -683,7 +690,10 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{res}");
-        assert_eq!(res["data"]["settings"], json!({"caddy_http_port": 8480}));
+        assert_eq!(
+            res["data"]["settings"],
+            json!({"caddy_http_port": 8480, "remote_control_terminal": false})
+        );
 
         let prev_both_state = orbit_proto::state::NodeState {
             provider_clis: None,
