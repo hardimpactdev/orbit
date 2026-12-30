@@ -1,0 +1,816 @@
+use std::{
+    fmt::Write as _,
+    sync::{Arc, Mutex},
+};
+
+use axum::{
+    Json, Router, extract::Query as Params, extract::State, http::StatusCode, routing::get,
+};
+use orbit_proto::dashboard::{Coverage, Period, Series};
+use regex::Regex;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::*;
+
+const NOW: &str = "2026-12-30T10:42:05Z";
+const DEPLOYS: &str = "orbit_production_deploys_total";
+const OPERATIONS: &str = "orbit_operations_total";
+const EPOCH: &str = "orbit_counter_epoch_start_timestamp_seconds";
+const PATIENCE: Duration = Duration::from_secs(60);
+
+fn at(text: &str) -> i64 {
+    text.parse::<DateTime<Utc>>().unwrap().timestamp()
+}
+
+fn query(scope: Scope, period: Period) -> Query {
+    Query {
+        scope,
+        end: NOW.parse().unwrap(),
+        period,
+    }
+}
+
+const PROJECT: Scope = Scope::Project { id: 7 };
+
+/// What Prometheus stored: the samples of each series, by time.
+#[derive(Clone, Default)]
+struct World {
+    scrapes: Vec<i64>,
+    series: Vec<(String, Vec<(i64, f64)>)>,
+}
+
+impl World {
+    /// Scrapes once a minute, 17 seconds past it, from `start` until past [`NOW`], except while `down`.
+    fn new(start: &str, down: impl Fn(i64) -> bool) -> Self {
+        let scrapes = (at(start) + 17..at(NOW) + 120).step_by(60);
+        Self {
+            scrapes: scrapes.filter(|t| !down(*t)).collect(),
+            series: Vec::new(),
+        }
+    }
+
+    /// Adds a series whose samples `value` gives, none where it was not there.
+    fn with(mut self, name: &str, labels: &str, value: impl Fn(i64) -> Option<f64>) -> Self {
+        let samples = self.scrapes.iter().filter_map(|&t| Some((t, value(t)?)));
+        let name = format!("{name}{{job=\"event-counters\",instance=\"hub\",{labels}}}");
+        self.series.push((name, samples.collect()));
+        self
+    }
+
+    /// The counters of one epoch that lasts through all scrapes.
+    fn one_epoch(self) -> Self {
+        self.with(EPOCH, "epoch=\"e1\"", |_| Some(1.0))
+    }
+
+    /// The labels and samples of the series that `selector` finds, as Prometheus matches equal labels.
+    fn select(&self, selector: &str) -> Vec<&(String, Vec<(i64, f64)>)> {
+        let (name, labels) = selector.split_once('{').unwrap();
+        let labels: Vec<_> = labels.trim_end_matches('}').split(',').collect();
+        let matches = |series: &str| {
+            let (own, rest) = series.split_once('{').unwrap();
+            let own_labels: Vec<_> = rest.trim_end_matches('}').split(',').collect();
+            own == name && labels.iter().all(|label| own_labels.contains(label))
+        };
+        self.series
+            .iter()
+            .filter(|(series, _)| matches(series))
+            .collect()
+    }
+
+    fn open_metrics(&self) -> String {
+        let mut text = String::new();
+        for (name, kind) in [
+            ("orbit_production_deploys", "counter"),
+            ("orbit_operations", "counter"),
+            (EPOCH, "gauge"),
+        ] {
+            writeln!(text, "# TYPE {name} {kind}").unwrap();
+            for (series, samples) in self.series.iter().filter(|(s, _)| s.starts_with(name)) {
+                for (t, value) in samples {
+                    writeln!(text, "{series} {value} {t}").unwrap();
+                }
+            }
+        }
+        text + "# EOF\n"
+    }
+}
+
+/// The samples in the `range` seconds up to `t`, without the one at its start.
+fn within(samples: &[(i64, f64)], t: i64, range: i64) -> &[(i64, f64)] {
+    let from = samples.partition_point(|(at, _)| *at <= t - range);
+    &samples[from..samples.partition_point(|(at, _)| *at <= t)]
+}
+
+fn resets(samples: &[(i64, f64)]) -> usize {
+    samples.windows(2).filter(|w| w[1].1 < w[0].1).count()
+}
+
+/// `increase` as Prometheus 3 extrapolates it.
+fn increase(samples: &[(i64, f64)], t: i64, range: i64) -> Option<f64> {
+    let [first, .., last] = samples else {
+        return None;
+    };
+    let lost: f64 = samples
+        .windows(2)
+        .filter(|w| w[1].1 < w[0].1)
+        .map(|w| w[0].1)
+        .sum();
+    let delta = last.1 - first.1 + lost;
+    let sampled = (last.0 - first.0) as f64;
+    let between = sampled / (samples.len() - 1) as f64;
+    let edge = |gap: i64| {
+        let gap = gap as f64;
+        if gap >= between * 1.1 {
+            between / 2.0
+        } else {
+            gap
+        }
+    };
+    let mut start = edge(first.0 - (t - range));
+    if delta > 0.0 {
+        start = start.min(sampled * first.1 / delta);
+    }
+    Some(delta * (sampled + start + edge(t - last.0)) / sampled)
+}
+
+/// What a function makes of the samples of one series.
+type Reading<'a> = dyn Fn(&[(i64, f64)]) -> Option<f64> + 'a;
+
+/// `pattern`, compiled once: a query is read again for each of its hours.
+fn regex(pattern: &str) -> Regex {
+    static KNOWN: Mutex<Option<HashMap<String, Regex>>> = Mutex::new(None);
+    let mut known = KNOWN.lock().unwrap();
+    let known = known.get_or_insert_default();
+    let new = || Regex::new(pattern).unwrap();
+    known.entry(pattern.to_owned()).or_insert_with(new).clone()
+}
+
+/// What a fixed query finds at `t`, by group. A query of any other form is none of this module's.
+fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64)> {
+    let form = |form: &str| {
+        let pattern = regex::escape(form)
+            .replace("LABEL", r"(\w+)")
+            .replace("SERIES", r"(\w+\{[^}]*\})")
+            .replace("N", r"(\d+)");
+        let found = regex(&format!("^{pattern}$"));
+        found.captures(expression).map(|found| {
+            let parts = found.iter().skip(1);
+            parts
+                .map(|p| p.unwrap().as_str().to_owned())
+                .collect::<Vec<_>>()
+        })
+    };
+    let number = |text: &str| text.parse::<i64>().unwrap();
+    let label = |series: &str, name: &str| {
+        let found = regex(&format!("[{{,]{name}=\"([^\"]*)\""));
+        found.captures(series).unwrap()[1].to_owned()
+    };
+    // Adds up by group what `of` finds in the samples of each series.
+    let grouped = |group: &str, selector: &str, of: &Reading| {
+        let mut sums: Vec<(String, String, f64)> = Vec::new();
+        for (series, samples) in world.select(selector) {
+            let Some(value) = of(samples) else { continue };
+            let own = if group.is_empty() {
+                String::new()
+            } else {
+                label(series, group)
+            };
+            match sums.iter_mut().find(|(_, seen, _)| *seen == own) {
+                Some((_, _, sum)) => *sum += value,
+                None => sums.push((group.to_owned(), own, value)),
+            }
+        }
+        sums
+    };
+    if let Some(p) =
+        form("sum by (LABEL) (increase(SERIES[Ns]) unless resets(SERIES[Ns]) > 0) * N / N")
+    {
+        assert_eq!((&p[1], &p[2], &p[2]), (&p[3], &p[4], &p[6]));
+        let range = number(&p[2]);
+        let mut sums = grouped(&p[0], &p[1], &|samples| {
+            let samples = within(samples, t, range);
+            increase(samples, t, range).filter(|_| resets(samples) == 0)
+        });
+        for (_, _, sum) in &mut sums {
+            *sum = *sum * number(&p[5]) as f64 / range as f64;
+        }
+        return sums;
+    }
+    if let Some(p) = form("count by (LABEL) (resets(SERIES[Ns]) > 0)") {
+        return grouped(&p[0], &p[1], &|samples| {
+            (resets(within(samples, t, number(&p[2]))) > 0).then_some(1.0)
+        });
+    }
+    if let Some(p) = form(
+        "count by (LABEL) (min_over_time(SERIES[Ns]) > 0 unless last_over_time(SERIES[Ns] offset Ns))",
+    ) {
+        return grouped(&p[0], &p[1], &|samples| {
+            let own = within(samples, t, number(&p[2]));
+            let least = own.iter().map(|(_, value)| *value).reduce(f64::min)?;
+            let before = within(samples, t - number(&p[5]), number(&p[4]));
+            (least > 0.0 && before.is_empty()).then_some(1.0)
+        });
+    }
+    if let Some(p) = form("sum(count_over_time(SERIES[Ns]))") {
+        return grouped("", &p[0], &|samples| {
+            let count = within(samples, t, number(&p[1])).len();
+            (count > 0).then_some(count as f64)
+        });
+    }
+    if let Some(p) = form("count(count_over_time(SERIES[Ns]))") {
+        return grouped("", &p[0], &|samples| {
+            (!within(samples, t, number(&p[1])).is_empty()).then_some(1.0)
+        });
+    }
+    if let Some(p) = form("count_over_time(count(last_over_time(SERIES[5m]))[Ns:60s])") {
+        let series = world.select(&p[0]);
+        let seen = |minute: i64| {
+            series
+                .iter()
+                .any(|(_, s)| !within(s, minute, 300).is_empty())
+        };
+        let minutes = (t - number(&p[1]) + 1..=t).filter(|m| m % 60 == 0);
+        let count = minutes.filter(|m| seen(*m)).count();
+        return Vec::from_iter((count > 0).then(|| (String::new(), String::new(), count as f64)));
+    }
+    if let Some(p) = form("max(timestamp(SERIES))") {
+        let newest = world.select(&p[0]).into_iter();
+        let newest = newest
+            .filter_map(|(_, s)| Some(within(s, t, 300).last()?.0))
+            .max();
+        return Vec::from_iter(newest.map(|at| (String::new(), String::new(), at as f64)));
+    }
+    panic!("not one of the fixed queries: {expression}")
+}
+
+/// A server that only answers `GET`, and what it was asked.
+async fn serve(router: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
+}
+
+type Asked = Arc<Mutex<Vec<String>>>;
+type Parameters = Params<HashMap<String, String>>;
+
+/// A Prometheus that stored `world`.
+async fn stand_in(world: World) -> (String, Asked) {
+    async fn series(
+        State((world, asked)): State<(Arc<World>, Asked)>,
+        Params(p): Parameters,
+    ) -> Json<Value> {
+        asked.lock().unwrap().push(p["match[]"].clone());
+        let limit = p["limit"].parse().unwrap();
+        let found = world.select(&p["match[]"]).into_iter().take(limit);
+        Json(
+            json!({"status": "success", "data": found.map(|(name, _)| json!({"series": name})).collect::<Vec<_>>()}),
+        )
+    }
+    async fn range(
+        State((world, asked)): State<(Arc<World>, Asked)>,
+        Params(p): Parameters,
+    ) -> Json<Value> {
+        asked.lock().unwrap().push(p["query"].clone());
+        let time = |name: &str| p[name].parse::<i64>().unwrap();
+        let mut lines: HashMap<(String, String), Vec<Value>> = HashMap::new();
+        for t in (time("start")..=time("end")).step_by(time("step") as usize) {
+            for (label, group, value) in evaluate(&world, &p["query"], t) {
+                let line = lines.entry((label, group)).or_default();
+                line.push(json!([t, value.to_string()]));
+            }
+        }
+        let result = lines.into_iter().map(|((label, group), values)| {
+            let metric = if label.is_empty() {
+                json!({})
+            } else {
+                json!({label: group})
+            };
+            json!({"metric": metric, "values": values})
+        });
+        Json(
+            json!({"status": "success", "data": {"resultType": "matrix", "result": result.collect::<Vec<_>>()}}),
+        )
+    }
+    let asked = Asked::default();
+    let router = Router::new()
+        .route("/api/v1/series", get(series))
+        .route("/api/v1/query_range", get(range))
+        .with_state((Arc::new(world), Arc::clone(&asked)));
+    (serve(router).await, asked)
+}
+
+/// Where the scenarios read their samples from: the stand-in, or the Prometheus in `ORBIT_TEST_PROMETHEUS`.
+#[derive(Clone, Copy)]
+enum Backend {
+    StandIn,
+    Prometheus,
+}
+
+/// Something that answers as Prometheus does, until it is dropped.
+struct Source {
+    url: String,
+    _server: Option<(Server, tempfile::TempDir)>,
+}
+
+struct Server(std::process::Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Source {
+    async fn ask(&self, query: &Query) -> Reply {
+        answer(&self.url, query, PATIENCE).await
+    }
+}
+
+impl Backend {
+    async fn store(self, world: World) -> Source {
+        match self {
+            Self::StandIn => Source {
+                url: stand_in(world).await.0,
+                _server: None,
+            },
+            Self::Prometheus => prometheus(&world).await,
+        }
+    }
+}
+
+/// A real Prometheus that has the samples of `world`.
+async fn prometheus(world: &World) -> Source {
+    let bin = std::env::var("ORBIT_TEST_PROMETHEUS").expect("a Prometheus release folder");
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).display().to_string();
+    std::fs::write(path("samples"), world.open_metrics()).unwrap();
+    std::fs::write(path("config"), "global: {}\n").unwrap();
+    let made = std::process::Command::new(format!("{bin}/promtool"))
+        .args(["tsdb", "create-blocks-from", "openmetrics"])
+        .args(["--max-block-duration=31d", "--quiet"])
+        .args([path("samples"), path("data")])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = port.local_addr().unwrap().to_string();
+    drop(port);
+    let server = std::process::Command::new(format!("{bin}/prometheus"))
+        .arg(format!("--config.file={}", path("config")))
+        .arg(format!("--storage.tsdb.path={}", path("data")))
+        .arg("--storage.tsdb.retention.time=3650d")
+        .arg(format!("--web.listen-address={address}"))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let server = Server(server);
+    let url = format!("http://{address}");
+    let client = hardened_client(PATIENCE, PATIENCE).build().unwrap();
+    for _ in 0..300 {
+        let ready = client.get(format!("{url}/-/ready")).send().await;
+        if ready.is_ok_and(|answer| answer.status() == StatusCode::OK) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Source {
+        url,
+        _server: Some((server, dir)),
+    }
+}
+
+fn group<'a>(reply: &'a Reply, name: &str) -> &'a Series {
+    let found = reply.series.iter().find(|one| one.group == name);
+    found.unwrap()
+}
+
+fn near(value: Option<f64>, expected: f64) -> bool {
+    value.is_some_and(|value| (value - expected).abs() < 1e-4)
+}
+
+/// The value and reasons of the bucket of `series` that starts at `start`.
+fn bucket(series: &Series, start: &str) -> (Option<f64>, Coverage, Vec<Reason>) {
+    let start: DateTime<Utc> = start.parse().unwrap();
+    let found = series.buckets.iter().find(|b| b.window.start == start);
+    let count = &found.unwrap().count;
+    (
+        count.value,
+        count.coverage,
+        count.reasons.iter().copied().collect(),
+    )
+}
+
+/// Every period has all of its buckets. Both windows end at the same point of their last bucket, and what the node adds up
+/// over them compares when both are complete.
+async fn windows(backend: Backend) {
+    // One deploy every ten minutes since long ago, two while the current day runs.
+    let since = at("2026-10-31T00:00:00Z");
+    let deploys = move |t: i64| {
+        let doubled = (t - at("2026-12-29T11:00:00Z")).max(0) / 600;
+        Some((1000 + (t - since) / 600 + doubled) as f64)
+    };
+    let world = World::new("2026-10-31T00:00:00Z", |_| false)
+        .one_epoch()
+        .with(
+            DEPLOYS,
+            "epoch=\"e1\",project_id=\"7\",result=\"succeeded\"",
+            deploys,
+        )
+        .with(
+            DEPLOYS,
+            "epoch=\"e1\",project_id=\"7\",result=\"failed\"",
+            |_| Some(0.0),
+        );
+    let source = backend.store(world).await;
+    for (period, buckets, step, before, from) in [
+        (
+            Period::Day,
+            24,
+            1,
+            "2026-12-28T11:00:00Z",
+            "2026-12-29T11:00:00Z",
+        ),
+        (
+            Period::Week,
+            56,
+            3,
+            "2026-12-16T12:00:00Z",
+            "2026-12-23T12:00:00Z",
+        ),
+        (
+            Period::Month,
+            30,
+            24,
+            "2026-11-01T00:00:00Z",
+            "2026-12-01T00:00:00Z",
+        ),
+    ] {
+        let query = query(PROJECT, period);
+        let reply = source.ask(&query).await;
+        assert_eq!(reply.fault(&query), None);
+        let time = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
+        // The answer ends at the whole minute that `end` is in, a period apart in both windows.
+        let end = time("2026-12-30T10:42:00Z");
+        assert_eq!(
+            reply.current,
+            Window {
+                start: time(from),
+                end
+            }
+        );
+        let length = time(from) - time(before);
+        assert_eq!(
+            reply.previous,
+            Window {
+                start: time(before),
+                end: end - length
+            }
+        );
+        assert_eq!(reply.newest_scrape, Some(time("2026-12-30T10:41:17Z")));
+
+        let series = group(&reply, "succeeded");
+        assert_eq!(series.buckets.len(), buckets, "{period:?}");
+        for (i, bucket) in series.buckets.iter().enumerate() {
+            let start = time(from) + TimeDelta::hours(step) * i32::try_from(i).unwrap();
+            let last = i + 1 == buckets;
+            let whole = start + TimeDelta::hours(step);
+            assert_eq!(
+                bucket.window,
+                Window {
+                    start,
+                    end: if last { end } else { whole }
+                }
+            );
+            assert_eq!(bucket.partial, last, "{period:?} {i}");
+            assert_eq!(
+                bucket.count.coverage,
+                Coverage::Complete,
+                "{period:?} {i}: {bucket:?}"
+            );
+        }
+        // The totals are what the node added up, with their fractions.
+        let sum: f64 = series.buckets.iter().filter_map(|b| b.count.value).sum();
+        assert!(near(series.current.value, sum));
+        let counted = |window: Window| {
+            let seen = |t: DateTime<Utc>| deploys(t.timestamp()).unwrap();
+            seen(window.end) - seen(window.start)
+        };
+        let (now, then) = (
+            series.current.value.unwrap(),
+            series.previous.value.unwrap(),
+        );
+        assert!(
+            (now - counted(reply.current)).abs() < 1.5,
+            "{period:?} {now}"
+        );
+        assert!(
+            (then - counted(reply.previous)).abs() < 1.5,
+            "{period:?} {then}"
+        );
+        let change = series.change.unwrap();
+        assert!(near(Some(change.difference), now - then));
+        assert!(near(change.ratio, now / then - 1.0));
+
+        // A counter that stood at zero all along did count nothing, and that has no share.
+        let failed = group(&reply, "failed");
+        assert_eq!(failed.current.value, Some(0.0));
+        assert_eq!(failed.change.unwrap().ratio, None);
+    }
+    // On a boundary the bucket that ends there is the last one, and is whole.
+    let query = Query {
+        end: "2026-12-30T00:00:59Z".parse().unwrap(),
+        ..query(PROJECT, Period::Month)
+    };
+    let buckets = Window::split(query.current(), Period::Month.bucket());
+    assert_eq!(buckets.len(), 30);
+    assert_eq!(
+        buckets[29].end,
+        "2026-12-30T00:00:00Z".parse::<DateTime<Utc>>().unwrap()
+    );
+    assert_eq!(buckets[29].end - buckets[29].start, TimeDelta::days(1));
+}
+
+/// One day with everything that keeps a bucket from being complete, after a complete one.
+async fn gaps(backend: Backend) {
+    let steps = |changes: &[(&str, f64)], t: i64| {
+        let past = changes.iter().rfind(|(from, _)| t >= at(from));
+        past.map(|(_, value)| *value)
+    };
+    let missed = at("2026-12-29T14:20:17Z");
+    let down = at("2026-12-29T16:10:00Z")..at("2026-12-29T16:25:00Z");
+    let restore = at("2026-12-29T20:30:00Z");
+    let world = World::new("2026-12-28T09:00:00Z", |t| t == missed || down.contains(&t))
+        .with(EPOCH, "epoch=\"e1\"", |t| (t < restore).then_some(1.0))
+        .with(EPOCH, "epoch=\"e2\"", |t| (t >= restore).then_some(2.0))
+        .with(
+            DEPLOYS,
+            "epoch=\"e1\",project_id=\"7\",result=\"succeeded\"",
+            |t| {
+                let changes = [
+                    ("2026-12-28T00:00:00Z", 50.0),
+                    // First seen by the scrape right after the hour: it belongs to neither hour alone.
+                    ("2026-12-29T13:00:10Z", 51.0),
+                    ("2026-12-29T14:30:00Z", 53.0),
+                    // During the hole.
+                    ("2026-12-29T16:15:00Z", 60.0),
+                ];
+                steps(&changes, t).filter(|_| t < restore)
+            },
+        )
+        // The restored counter starts at zero, and one that does not start there brings a balance.
+        .with(
+            DEPLOYS,
+            "epoch=\"e2\",project_id=\"7\",result=\"succeeded\"",
+            |t| {
+                steps(
+                    &[("2026-12-29T20:30:00Z", 0.0), ("2026-12-29T20:40:00Z", 2.0)],
+                    t,
+                )
+            },
+        )
+        .with(
+            DEPLOYS,
+            "epoch=\"e2\",project_id=\"7\",result=\"failed\"",
+            |t| {
+                steps(
+                    &[
+                        ("2026-12-29T20:30:00Z", 500.0),
+                        ("2026-12-29T20:45:00Z", 501.0),
+                    ],
+                    t,
+                )
+            },
+        )
+        .with(
+            DEPLOYS,
+            "epoch=\"e1\",project_id=\"7\",result=\"failed\"",
+            |t| {
+                let changes = [
+                    // First seen above zero.
+                    ("2026-12-29T12:20:00Z", 40.0),
+                    ("2026-12-29T12:30:00Z", 41.0),
+                    // Goes back to a balance of 30, and on from there.
+                    ("2026-12-29T18:30:00Z", 30.0),
+                    ("2026-12-29T18:40:00Z", 31.0),
+                ];
+                steps(&changes, t).filter(|_| t < restore)
+            },
+        );
+    let query = query(PROJECT, Period::Day);
+    let source = backend.store(world).await;
+    let reply = source.ask(&query).await;
+    assert_eq!(reply.fault(&query), None);
+    let (succeeded, failed) = (group(&reply, "succeeded"), group(&reply, "failed"));
+
+    let whole = |series: &Series, start: &str, expected: f64| {
+        let (value, coverage, reasons) = bucket(series, start);
+        assert!(near(value, expected), "{start}: {value:?}");
+        assert_eq!((coverage, reasons), (Coverage::Complete, vec![]), "{start}");
+    };
+    whole(succeeded, "2026-12-29T12:00:00Z", 0.0);
+    whole(succeeded, "2026-12-29T13:00:00Z", 1.0);
+    // One missed scrape: what the counter gained is known, and the hour is marked.
+    let (value, coverage, reasons) = bucket(succeeded, "2026-12-29T14:00:00Z");
+    assert!(near(value, 2.0), "{value:?}");
+    assert_eq!(
+        (coverage, reasons),
+        (Coverage::Incomplete, vec![Reason::MissedScrapes])
+    );
+    // A quarter of an hour without scrapes: the seven it gained are not spread over it.
+    let gap = (None, Coverage::Gap, vec![Reason::MissedScrapes]);
+    assert_eq!(bucket(succeeded, "2026-12-29T16:00:00Z"), gap);
+    whole(succeeded, "2026-12-29T17:00:00Z", 0.0);
+    // After the restore only what the new epoch counted. The estimate keeps its fraction, and so does the total below.
+    let (value, coverage, reasons) = bucket(succeeded, "2026-12-29T20:00:00Z");
+    assert!(near(value, 2.01582), "{value:?}");
+    assert_eq!(
+        (coverage, reasons),
+        (Coverage::Incomplete, vec![Reason::Restored])
+    );
+
+    // Scraped, but without this counter: that is no zero.
+    let absent = (None, Coverage::Gap, vec![Reason::Absent]);
+    assert_eq!(bucket(failed, "2026-12-29T11:00:00Z"), absent);
+    // Neither the balance of 40 nor that of 500 is new.
+    for (start, reasons) in [
+        ("2026-12-29T12:00:00Z", vec![Reason::UnknownStart]),
+        (
+            "2026-12-29T20:00:00Z",
+            vec![Reason::UnknownStart, Reason::Restored],
+        ),
+    ] {
+        let (value, coverage, found) = bucket(failed, start);
+        assert!(
+            value.is_some_and(|value| value > 0.9 && value < 1.2),
+            "{start}: {value:?}"
+        );
+        assert_eq!(
+            (coverage, found),
+            (Coverage::Incomplete, reasons),
+            "{start}"
+        );
+    }
+    let reset = (None, Coverage::Gap, vec![Reason::Reset]);
+    assert_eq!(bucket(failed, "2026-12-29T18:00:00Z"), reset);
+
+    // The totals hold what was seen and say that it is not all. The day before has no deploy that failed, and is no zero.
+    assert!(near(succeeded.current.value, 5.01582), "{succeeded:?}");
+    assert_eq!(succeeded.current.coverage, Coverage::Incomplete);
+    assert_eq!(succeeded.previous, Count::new(Some(0.0), BTreeSet::new()));
+    assert_eq!(succeeded.change, None);
+    assert_eq!(
+        failed.previous,
+        Count::new(None, BTreeSet::from([Reason::Absent]))
+    );
+    assert_eq!(failed.change, None);
+
+    // Prometheus keeps less than the month before: this month is known in part, the last one not at all.
+    let query = Query {
+        period: Period::Month,
+        ..query
+    };
+    let reply = source.ask(&query).await;
+    let succeeded = group(&reply, "succeeded");
+    let unseen = Count::new(None, BTreeSet::from([Reason::MissedScrapes]));
+    assert_eq!(succeeded.previous, unseen);
+    assert_eq!(bucket(succeeded, "2026-12-27T00:00:00Z"), gap);
+    let (value, coverage, _) = bucket(succeeded, "2026-12-28T00:00:00Z");
+    assert_eq!((value, coverage), (Some(0.0), Coverage::Incomplete));
+    let (value, coverage, _) = bucket(succeeded, "2026-12-30T00:00:00Z");
+    assert_eq!((value, coverage), (Some(0.0), Coverage::Complete));
+    assert_eq!(
+        (succeeded.current.coverage, succeeded.change),
+        (Coverage::Incomplete, None)
+    );
+
+    // The other way round, a complete day after an incomplete one is not compared either.
+    let quiet = World::new("2026-12-29T09:00:00Z", |_| false).one_epoch();
+    let labels = "epoch=\"e1\",project_id=\"7\",result=\"succeeded\"";
+    let quiet = quiet.with(DEPLOYS, labels, |_| Some(3.0));
+    let query = Query {
+        period: Period::Day,
+        ..query
+    };
+    let reply = backend.store(quiet).await.ask(&query).await;
+    let succeeded = group(&reply, "succeeded");
+    assert_eq!(succeeded.current, Count::new(Some(0.0), BTreeSet::new()));
+    assert_ne!(succeeded.previous.coverage, Coverage::Complete);
+    assert_eq!(succeeded.change, None);
+}
+
+#[tokio::test]
+async fn dashboard_windows_end_at_the_next_utc_boundary_and_follow_an_equal_previous_one() {
+    windows(Backend::StandIn).await;
+}
+
+#[tokio::test]
+async fn dashboard_marks_what_was_not_observed_and_compares_only_complete_windows() {
+    gaps(Backend::StandIn).await;
+}
+
+/// The stand-in reads the queries as Prometheus does: `ORBIT_TEST_PROMETHEUS` names the folder of an unpacked release.
+#[tokio::test]
+#[ignore = "runs a real Prometheus"]
+async fn dashboard_windows_are_the_same_from_a_real_prometheus() {
+    windows(Backend::Prometheus).await;
+}
+
+/// As [`dashboard_windows_are_the_same_from_a_real_prometheus`].
+#[tokio::test]
+#[ignore = "runs a real Prometheus"]
+async fn dashboard_marks_the_same_from_a_real_prometheus() {
+    gaps(Backend::Prometheus).await;
+}
+
+/// A resource gets its own counters only. A node's are found by its identity, so one that took its name later gets none.
+#[tokio::test]
+async fn dashboard_filters_on_the_identity_before_it_groups() {
+    let (node, successor) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let steady =
+        |pace: i64| move |t: i64| Some((10 + (t - at("2026-12-28T00:00:00Z")) / pace) as f64);
+    let operations = |id: &str| {
+        format!("epoch=\"e1\",kind=\"node.converge\",node=\"{id}\",status=\"succeeded\"")
+    };
+    let world = World::new("2026-12-28T00:00:00Z", |_| false)
+        .one_epoch()
+        .with(
+            DEPLOYS,
+            "epoch=\"e1\",project_id=\"7\",result=\"succeeded\"",
+            steady(600),
+        )
+        .with(
+            DEPLOYS,
+            "epoch=\"e1\",project_id=\"77\",result=\"succeeded\"",
+            steady(60),
+        )
+        .with(OPERATIONS, &operations(&node.to_string()), steady(1200))
+        .with(OPERATIONS, &operations("app-dev"), steady(60));
+    let (url, asked) = stand_in(world).await;
+    let ask = async |scope: Scope| answer(&url, &query(scope, Period::Day), PATIENCE).await;
+    let total = |reply: &Reply| group(reply, "succeeded").current.clone();
+
+    let near = |count: Count, expected: f64| {
+        assert_eq!(count.coverage, Coverage::Complete);
+        let value = count.value.unwrap();
+        assert!((value - expected).abs() < 1.5, "{value}");
+    };
+    near(total(&ask(PROJECT).await), 142.0);
+    near(total(&ask(Scope::Node { id: node }).await), 71.0);
+    let nothing = Count::new(None, BTreeSet::from([Reason::Absent]));
+    assert_eq!(total(&ask(Scope::Node { id: successor }).await), nothing);
+    assert_eq!(total(&ask(Scope::Project { id: 8 }).await), nothing);
+
+    let asked = asked.lock().unwrap();
+    let mut increases = 0;
+    for expression in asked.iter().filter(|asked| !asked.contains(EPOCH)) {
+        let selectors = expression.matches("_total{").count();
+        let filters =
+            expression.matches("project_id=\"").count() + expression.matches(",node=\"").count();
+        assert_eq!(selectors, filters, "{expression}");
+        increases += usize::from(expression.contains("(increase("));
+    }
+    assert!(increases > 0);
+}
+
+/// However Prometheus fails, the answer has every bucket and says why there is nothing in it.
+#[tokio::test]
+async fn dashboard_answers_a_failing_prometheus_with_gaps() {
+    let failing = |status: u16, kind: &str, error: &str| {
+        let body = json!({"status": "error", "errorType": kind, "error": error});
+        let answer = move || async move { (StatusCode::from_u16(status).unwrap(), Json(body)) };
+        let empty = get(|| async { Json(json!({"status": "success", "data": []})) });
+        Router::new()
+            .route("/api/v1/series", empty)
+            .route("/api/v1/query_range", get(answer))
+    };
+    let of_series = |count: usize, filler: usize| {
+        let body = json!({"status": "success", "data": vec!["x".repeat(filler); count]});
+        Router::new().route("/api/v1/series", get(|| async move { Json(body) }))
+    };
+    let stuck = get(|| async { std::future::pending::<()>().await });
+    let long = "query processing would load too many samples into memory in query execution";
+    for (router, reason) in [
+        (failing(503, "timeout", "query timed out"), Reason::TimedOut),
+        (failing(422, "execution", long), Reason::TooLarge),
+        (
+            failing(422, "execution", "synthetic-hunter2"),
+            Reason::Unavailable,
+        ),
+        (of_series(MAX_SERIES + 1, 1), Reason::TooLarge),
+        (of_series(1, MAX_BODY), Reason::TooLarge),
+        (
+            Router::new().route("/api/v1/series", stuck),
+            Reason::TimedOut,
+        ),
+        (Router::new(), Reason::Unavailable),
+    ] {
+        let url = serve(router).await;
+        let query = query(PROJECT, Period::Week);
+        let reply = answer(&url, &query, Duration::from_millis(500)).await;
+        assert_eq!(reply, Reply::gap(&query, reason));
+        assert!(!serde_json::to_string(&reply).unwrap().contains("hunter"));
+    }
+}

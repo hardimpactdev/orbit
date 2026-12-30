@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use orbit_bus_client::client::LogReader;
 use orbit_proto::conn::{ReceiptFile, Work};
+use orbit_proto::dashboard;
 use orbit_proto::dependencies::Inventory;
 use orbit_proto::firewall::Report;
 use orbit_proto::rpc::{Answer, Call, kind};
@@ -115,6 +116,10 @@ impl rpc::Handler for Desk {
     ) -> Result<Option<orbit_proto::metrics::CaddyMetricsTargets>, String> {
         self.note(&call);
         Ok(None)
+    }
+    async fn metrics_dashboard(&self, call: dashboard::Query) -> Result<dashboard::Reply, String> {
+        self.note(&call);
+        Ok(dashboard::Reply::gap(&call, dashboard::Reason::TimedOut))
     }
     fn cancel_order(&self, call: rpc::CancelOrder) -> Result<rpc::CancelOrderReply, String> {
         self.note(&call);
@@ -287,6 +292,11 @@ fn valid_calls() -> Vec<Case> {
         serde_json::from_value(models["list"]["answer"]["catalog"].clone()).unwrap();
     let revision = catalog.revision;
     let handoff = uuid::Uuid::from_u128(9);
+    let counted = dashboard::Query {
+        scope: dashboard::Scope::Node { id: handoff },
+        end: "2026-12-30T10:42:00Z".parse().unwrap(),
+        period: dashboard::Period::Day,
+    };
     vec![
         valid(
             &rpc::ModelCatalogDeliver {
@@ -367,6 +377,10 @@ fn valid_calls() -> Vec<Case> {
         ),
         valid(&rpc::DockerAvailable, Ok(true)),
         valid(&rpc::CaddyMetricsDiscovery, Ok(None)),
+        valid(
+            &counted,
+            Ok(dashboard::Reply::gap(&counted, dashboard::Reason::TimedOut)),
+        ),
         valid(
             &rpc::WebsocketHealth(App {
                 app_id: "chat".into(),

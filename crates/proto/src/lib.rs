@@ -28,6 +28,7 @@ pub mod bus_role;
 pub mod cluster;
 pub mod conn;
 pub mod create_failure;
+pub mod dashboard;
 pub mod dependencies;
 mod development_mail;
 pub mod docker;

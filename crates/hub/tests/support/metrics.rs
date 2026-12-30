@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     net::Ipv4Addr,
     sync::{
         Arc, Mutex,
@@ -16,8 +17,9 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use laravel::{Application, crypt::Encrypted, testing::TestResponse};
-use orbit_extension::{Host, OperationStatus};
-use orbit_proto::{action, rpc};
+use orbit_ext_metrics::dashboard::{Ask, query};
+use orbit_extension::{Caller, Host, OperationStatus};
+use orbit_proto::{action, dashboard, rpc};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
 use tokio_rustls::{
@@ -141,9 +143,10 @@ impl Drop for Grafana {
 fn testing() -> Application {
     crate::app::testing_mcp_with(|state| {
         state.node_http_address = Some((SERVING_IP, 8080).into());
-        let agent = Agent::new(|kind, _| match kind {
+        let agent = Agent::new(|kind, params| match kind {
             action::PROCESS_CREATE => Ok(json!({"state": "running"})),
             action::PROCESS_STOP => Ok(json!({"state": "exited"})),
+            rpc::kind::METRICS_DASHBOARD => counted(params),
             _ => Ok(json!({})),
         });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
@@ -161,6 +164,240 @@ async fn tool(app: &Application, name: &str, arguments: Value) -> Value {
     response.assert_ok();
     let result = response.json();
     serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+/// How much the stub agent counts for a resource in each hour: another number for each.
+fn pace(scope: dashboard::Scope) -> f64 {
+    match scope {
+        dashboard::Scope::Project { id } => id as f64 + 0.25,
+        dashboard::Scope::Node { id } => f64::from(id.as_fields().0) + 0.5,
+    }
+}
+
+/// The stub agent's answer to a Dashboard question. Over a week it has more to say than was asked, and over a month it fails.
+fn counted(params: &Value) -> Result<Value, orbit_proto::ActionError> {
+    let query: dashboard::Query = serde_json::from_value(params.clone()).unwrap();
+    let mut reply = dashboard::Reply::build(&query, None, |_, _, _| {
+        dashboard::Count::new(Some(pace(query.scope)), BTreeSet::new())
+    });
+    match query.period {
+        dashboard::Period::Day => {}
+        dashboard::Period::Week => {
+            let buckets = reply.series[0].buckets.clone();
+            reply.series[0].buckets.extend(buckets);
+        }
+        dashboard::Period::Month => {
+            return Err(orbit_proto::ActionError::coded(
+                "rpc.unknown",
+                "synthetic-hunter2",
+            ));
+        }
+    }
+    Ok(serde_json::to_value(reply).unwrap())
+}
+
+async fn identity(node: &str) -> uuid::Uuid {
+    let id = db::node_ids::require(node).await.unwrap();
+    id.to_string().parse().unwrap()
+}
+
+async fn node_caller(node: &str) -> Caller {
+    Caller::Node {
+        id: identity(node).await.to_string(),
+        name: node.into(),
+    }
+}
+
+fn ask(scope: Option<dashboard::Scope>, period: &str) -> Ask {
+    Ask {
+        scope,
+        end: Utc::now(),
+        period: period.into(),
+    }
+}
+
+/// A Dashboard question reaches only the node Metrics is placed on, only about one resource its caller has access to, and
+/// brings back only what that resource counted.
+async fn assert_dashboard_stays_in_scope(app: &Application) {
+    use dashboard::{Reason, Reply, Scope};
+
+    let state = state(app).await;
+    let agent = state.bus.agent().unwrap();
+    let host = app.resolve::<dyn Host>().await;
+    for (id, node) in [(42, EXPORTER), (43, NODE)] {
+        db::sql(
+            "INSERT INTO projects (id, name, slug, code, type, source_access, node, created_at, updated_at)
+                 VALUES (?1, 'P' || ?1, 'p' || ?1, 'p' || ?1, 'laravel', 'public', (SELECT id FROM nodes WHERE name = ?2), ?3, ?3)",
+        )
+        .unwrap()
+        .bind(id)
+        .bind(node)
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+    }
+    let hub = node_caller(SERVING_NODE).await;
+    let exporter = node_caller(EXPORTER).await;
+    let (own, other) = (
+        Scope::Node {
+            id: identity(EXPORTER).await,
+        },
+        Scope::Node {
+            id: identity(NODE).await,
+        },
+    );
+    let (project, foreign) = (Scope::Project { id: 42 }, Scope::Project { id: 43 });
+    let asked = || {
+        let runs = agent.runs().into_iter();
+        let runs = runs.filter(|run| run.kind == rpc::kind::METRICS_DASHBOARD);
+        runs.collect::<Vec<_>>()
+    };
+    let refused = async |caller: &Caller, ask: Ask| {
+        let error = query(&*host, caller, ask).await.unwrap_err();
+        (error.status, error.code)
+    };
+
+    // Nothing of these reaches the agent.
+    let invalid = (422, "validation.failed");
+    assert_eq!(refused(&hub, ask(None, "24h")).await, invalid);
+    for period in ["", "1h", "24H", "24h]) or vector(1"] {
+        assert_eq!(refused(&hub, ask(Some(project), period)).await, invalid);
+    }
+    let future = Ask {
+        end: Utc::now() + chrono::Duration::minutes(5),
+        ..ask(Some(project), "24h")
+    };
+    assert_eq!(refused(&hub, future).await, invalid);
+    let denied = (403, "metrics.scope_required");
+    for (caller, scope) in [
+        (&exporter, foreign),
+        (&exporter, other),
+        (&Caller::Unidentified, project),
+        (&hub, Scope::Project { id: 44 }),
+        (
+            &hub,
+            Scope::Node {
+                id: uuid::Uuid::from_u128(7),
+            },
+        ),
+    ] {
+        assert_eq!(refused(caller, ask(Some(scope), "24h")).await, denied);
+    }
+    let role = async |status: &str| {
+        db::set_role(NODE, "app-prod", status, Utc::now())
+            .await
+            .unwrap()
+    };
+    role("failed").await;
+    let unfit = (409, "metrics.node_unavailable");
+    assert_eq!(refused(&hub, ask(Some(project), "24h")).await, unfit);
+    role("active").await;
+    assert_eq!(asked().len(), 0);
+
+    // Each resource gets its own numbers, as the agent computed them, and the question names nothing else.
+    let mut replies = Vec::new();
+    for (caller, scope) in [
+        (&exporter, project),
+        (&exporter, own),
+        (&hub, project),
+        (&hub, foreign),
+        (&hub, other),
+    ] {
+        let reply = query(&*host, caller, ask(Some(scope), "24h"))
+            .await
+            .unwrap();
+        assert_eq!((reply.scope, reply.series[0].buckets.len()), (scope, 24));
+        let numbers = reply.series.iter().flat_map(|one| &one.buckets);
+        for bucket in numbers.filter(|bucket| !bucket.partial) {
+            assert_eq!(bucket.count.value, Some(pace(scope)), "{scope:?}");
+        }
+        assert!(reply.series.iter().all(|one| one.change.is_some()));
+        replies.push(reply);
+    }
+    let sent = asked();
+    assert!(sent.iter().all(|run| run.node == NODE), "{sent:?}");
+    let scopes: Vec<_> = sent.iter().map(|run| run.params["scope"].clone()).collect();
+    let expected = [project, own, project, foreign, other];
+    assert_eq!(json!(scopes), json!(expected));
+    for run in &sent {
+        let mut keys: Vec<_> = run.params.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["end", "period", "scope"]);
+    }
+
+    // Asking again, also when the agent was away for a moment, only reads.
+    let before = (agent.runs().len(), operation_count().await);
+    agent.fail_next_calls_with_no_responders(1);
+    let again = Ask {
+        scope: Some(project),
+        end: replies[0].current.end,
+        period: "24h".into(),
+    };
+    for _ in 0..2 {
+        let reply = query(&*host, &exporter, again.clone()).await.unwrap();
+        assert_eq!(reply, replies[0]);
+    }
+    assert_eq!(
+        (agent.runs().len(), asked().len()),
+        (before.0 + 2, sent.len() + 2)
+    );
+    assert_eq!(operation_count().await, before.1);
+
+    // Too long, failed or late: every bucket is there, and says that nothing is known.
+    let late = AppState {
+        bus: Arc::new(
+            Bus::new(state.nats.clone(), &state.subject_prefix)
+                .with_agent(Arc::clone(agent))
+                .with_call_delay(Duration::from_mins(1)),
+        ),
+        ..(*state).clone()
+    };
+    let github = (*app.resolve::<orbit_github_api::GitHubApi>().await).clone();
+    let late = crate::extension_host::host(Arc::new(late), github);
+    let late: &dyn Host = &late;
+    for (host, period, reason) in [
+        (&*host, "7d", Reason::TooLarge),
+        (&*host, "30d", Reason::Unavailable),
+        (late, "24h", Reason::TimedOut),
+    ] {
+        let reply = query(host, &hub, ask(Some(project), period)).await.unwrap();
+        let asked = dashboard::Query {
+            scope: project,
+            end: reply.current.end,
+            period: reply.period,
+        };
+        assert_eq!(reply, Reply::gap(&asked, reason));
+        assert!(reply.series.iter().all(|one| one.current.value.is_none()));
+    }
+
+    // Another node takes the name. It is another resource, and has no access to the one that had the name before.
+    db::sql("UPDATE nodes SET name = 'moved' WHERE name = ?1")
+        .unwrap()
+        .bind(EXPORTER)
+        .statement()
+        .await
+        .unwrap();
+    seed_node(app, EXPORTER, Ipv4Addr::new(10, 44, 0, 12)).await;
+    let successor = node_caller(EXPORTER).await;
+    assert_eq!(refused(&successor, ask(Some(own), "24h")).await, denied);
+    let moved = node_caller("moved").await;
+    let successor_scope = Scope::Node {
+        id: identity(EXPORTER).await,
+    };
+    for (caller, scope) in [(&successor, successor_scope), (&moved, own)] {
+        query(&*host, caller, ask(Some(scope), "24h"))
+            .await
+            .unwrap();
+        let last = asked().pop().unwrap();
+        assert_eq!(last.params["scope"], json!(scope));
+        assert!(!last.params.to_string().contains(EXPORTER));
+    }
+}
+
+async fn operation_count() -> i64 {
+    let count = db::sql("SELECT count(*) FROM operations").unwrap();
+    count.scalar::<i64>().await.unwrap().unwrap()
 }
 
 /// The Operation `response` accepted. Any other answer panics at the caller with its status and body.
@@ -367,6 +604,7 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
                 && line.ends_with(r#",status="succeeded"} 1"#)),
         "{scraped}"
     );
+    assert_dashboard_stays_in_scope(&app).await;
 
     let id = runs[1].params["process_id"].as_i64().unwrap();
     db::processes::set_state(id, "active", Some("stopped"), Some("exited"), Utc::now())
@@ -383,7 +621,8 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
 
     let started = tool(&app, "metrics-disable", json!({})).await;
     settled(&app, &started["operation"], "metrics.disable").await;
-    let runs = agent.runs();
+    let mut runs = agent.runs();
+    runs.retain(|run| run.kind != rpc::kind::METRICS_DASHBOARD);
     let kinds: Vec<_> = runs[3..].iter().map(|run| run.kind.as_str()).collect();
     assert_eq!(
         kinds,
@@ -3829,6 +4068,18 @@ async fn a_placement_whose_node_is_gone_gives_its_name_no_privilege(app: Applica
     );
     server.abort();
     seed_node(&app, NODE, REPLACEMENT_IP).await;
+    let scope = dashboard::Scope::Node {
+        id: identity(NODE).await,
+    };
+    let host = app.resolve::<dyn Host>().await;
+    let hub_caller = node_caller(SERVING_NODE).await;
+    let asked = query(&*host, &hub_caller, ask(Some(scope), "24h")).await;
+    assert_eq!(asked.unwrap_err().code, "metrics.node_unavailable");
+    let kinds = agent.runs().into_iter().map(|run| run.kind);
+    assert_eq!(
+        kinds.filter(|k| k == rpc::kind::METRICS_DASHBOARD).count(),
+        0
+    );
     for path in [DISCOVERY, TASK_INSIGHTS] {
         app.get(path)
             .with_ip(REPLACEMENT_IP)

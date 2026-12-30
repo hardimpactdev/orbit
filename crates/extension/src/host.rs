@@ -1276,6 +1276,20 @@ pub trait Host: Transactions {
         &'a self,
         node: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<CaddyMetricsTargets>>>;
+    /// Whether `caller` may see what the resource of a Dashboard question counted: it is the node or has access to it, or has
+    /// access to the Project. False also for a resource that does not exist.
+    fn dashboard_access<'a>(
+        &'a self,
+        caller: &'a crate::Caller,
+        scope: crate::dashboard::Scope,
+    ) -> BoxFuture<'a, HostResult<bool>>;
+    /// Asks the node with the identity `node_id` a Dashboard question that its Metrics answers. It changes nothing there. When
+    /// the node gives no answer to it, the answer is a gap that says why.
+    fn metrics_dashboard<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a crate::dashboard::Query,
+    ) -> BoxFuture<'a, HostResult<crate::dashboard::Reply>>;
     /// IDs of awake, active web Instances with effective `FrankenPHP` metrics enabled, sorted ascending.
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>>;
     /// A Route by domain.

@@ -1,8 +1,8 @@
 use std::{collections::BTreeMap, net::SocketAddr};
 
 use orbit_extension::{
-    DockerProcess, DockerRestart, DockerStartup, DockerVolume, HealthCheck, ProcessFacts, Secret,
-    StartProcess,
+    DockerProcess, DockerRestart, DockerStartup, DockerVolume, HealthCheck, PROMETHEUS_PORT,
+    ProcessFacts, SCRAPE_SECONDS, Secret, StartProcess,
 };
 
 use crate::{DISCOVERY_PATH, store::Stack};
@@ -37,7 +37,7 @@ impl Workload {
 
     fn port(self) -> u16 {
         match self {
-            Self::Prometheus => 19090,
+            Self::Prometheus => PROMETHEUS_PORT,
             Self::Grafana => 13000,
         }
     }
@@ -70,7 +70,7 @@ impl Workload {
                 BTreeMap::from([(
                     PROMETHEUS_CONFIG.into(),
                     format!(
-                        "scrape_configs:\n  - job_name: orbit\n    http_sd_configs:\n      - url: http://{hub}/api/v1{DISCOVERY_PATH}\n        refresh_interval: 30s\n"
+                        "global:\n  scrape_interval: {SCRAPE_SECONDS}s\nscrape_configs:\n  - job_name: orbit\n    http_sd_configs:\n      - url: http://{hub}/api/v1{DISCOVERY_PATH}\n        refresh_interval: 30s\n"
                     ),
                 )]),
                 BTreeMap::new(),
@@ -193,6 +193,8 @@ mod tests {
         let flags = startup.command.expect("Prometheus flags");
         assert!(flags.contains(&"--storage.tsdb.retention.time=32d".into()));
         assert!(flags.contains(&"--storage.tsdb.retention.size=20GB".into()));
+        // The Dashboard counts scrapes by this interval.
+        assert!(startup.files[PROMETHEUS_CONFIG].starts_with("global:\n  scrape_interval: 60s\n"));
         assert!(
             startup.files[PROMETHEUS_CONFIG]
                 .contains("http://10.44.0.7:8080/api/v1/metrics/discovery")

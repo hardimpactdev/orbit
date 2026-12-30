@@ -1,0 +1,73 @@
+//! What one resource counted in a period, for the Dashboard.
+//!
+//! The Hub decides who may ask and about what, and the node that Metrics is placed on answers: it owns the queries and all of
+//! the arithmetic ([`orbit_extension::dashboard`]). Nothing is stored, so a question can be asked again at any time.
+
+use chrono::{DateTime, Utc};
+use orbit_extension::{
+    Caller, Host, HostResult, Refusal,
+    dashboard::{Period, Query, Reply, Scope},
+};
+use serde::Deserialize;
+
+use crate::store;
+
+/// A question as it arrives, before anything of it is known to be right.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ask {
+    /// The resource. A question without one is refused: there is no answer for the whole fleet.
+    pub scope: Option<Scope>,
+    /// Where the period ends. Not in the future.
+    pub end: DateTime<Utc>,
+    /// `24h`, `7d` or `30d`.
+    pub period: String,
+}
+
+fn invalid(message: &str) -> Refusal {
+    Refusal::new(422, "validation.failed", message)
+}
+
+/// Answers `ask` for `caller`, who needs access to the resource. When the node does not answer in time or not in full, the
+/// answer has a gap for each bucket that says so.
+///
+/// # Errors
+/// `validation.failed` for a question that is not one, `metrics.scope_required` for a resource that the caller has no access
+/// to or that does not exist, `metrics.assignment_missing` without a placement, and `metrics.node_unavailable` when the node of
+/// the placement is gone or no longer has a role that Metrics runs on. The node is asked in none of these cases.
+pub async fn query(host: &dyn Host, caller: &Caller, ask: Ask) -> HostResult<Reply> {
+    let scope = ask
+        .scope
+        .ok_or_else(|| invalid("Name the Project or the node."))?;
+    let period = Period::parse(&ask.period)
+        .ok_or_else(|| invalid("The period is one of 24h, 7d and 30d."))?;
+    if !(DateTime::UNIX_EPOCH..=Utc::now()).contains(&ask.end) {
+        return Err(invalid("The end is a time in the past."));
+    }
+    if !host.dashboard_access(caller, scope).await? {
+        return Err(Refusal::new(
+            403,
+            "metrics.scope_required",
+            "Access to this Project or node is required.",
+        ));
+    }
+    let placement = store::stack(&host.database()?).await?.ok_or_else(|| {
+        Refusal::conflict("metrics.assignment_missing", "Deploy Metrics to use it.")
+    })?;
+    // The name leads to the node only while it is the one that was chosen.
+    let node = host.node(&placement.node).await?.filter(|node| {
+        node.id == placement.node_id && node.platform == "linux" && node.serves_routes
+    });
+    let node = node.ok_or_else(|| {
+        Refusal::conflict(
+            "metrics.node_unavailable",
+            "The node that Metrics was deployed on is gone or has no active Caddy role.",
+        )
+    })?;
+    let query = Query {
+        scope,
+        end: ask.end,
+        period,
+    };
+    host.metrics_dashboard(&node.id, &query).await
+}

@@ -1450,6 +1450,8 @@ fn cycle_time(mut seconds: Vec<f64>) -> TaskCycleTime {
 
 #[cfg(test)]
 mod tests {
+    use orbit_proto::dashboard;
+
     use super::*;
 
     #[test]
@@ -1555,6 +1557,60 @@ mod tests {
                 (at(before)..at(from), at(from)..at(to)),
                 "{period:?} at {now}"
             );
+        }
+
+        // The Dashboard's question to the Metrics node has the same boundaries. Its windows end where the bucket in progress has
+        // come to, so that both hold as much time, and a boundary ends the bucket before it.
+        for (period, buckets, now, before, from, whole) in [
+            (
+                dashboard::Period::Day,
+                24,
+                "2026-12-12T10:42:05.5Z",
+                "2026-12-10T11:00:00Z",
+                "2026-12-11T11:00:00Z",
+                "2026-12-12T11:00:00Z",
+            ),
+            (
+                dashboard::Period::Week,
+                56,
+                "2026-12-12T10:42:05.5Z",
+                "2026-11-28T12:00:00Z",
+                "2026-12-05T12:00:00Z",
+                "2026-12-12T12:00:00Z",
+            ),
+            (
+                dashboard::Period::Month,
+                30,
+                "2026-12-12T10:42:05.5Z",
+                "2026-10-14T00:00:00Z",
+                "2026-11-13T00:00:00Z",
+                "2026-12-13T00:00:00Z",
+            ),
+            (
+                dashboard::Period::Day,
+                24,
+                "2027-01-01T00:00:00Z",
+                "2026-12-30T00:00:00Z",
+                "2026-12-31T00:00:00Z",
+                "2027-01-01T00:00:00Z",
+            ),
+        ] {
+            let query = dashboard::Query {
+                scope: dashboard::Scope::Project { id: 1 },
+                end: at(now),
+                period,
+            };
+            let (previous, current) = (query.previous(), query.current());
+            assert_eq!((previous.start, current.start), (at(before), at(from)));
+            assert_eq!(current.end, truncate(at(now), TimeDelta::minutes(1)));
+            assert_eq!(
+                current.end - current.start,
+                previous.end - previous.start,
+                "{period:?} at {now}"
+            );
+            let parts = current.split(period.bucket());
+            assert_eq!(parts.len(), buckets, "{period:?} at {now}");
+            assert_eq!(parts[buckets - 1].start + period.bucket(), at(whole));
         }
     }
 

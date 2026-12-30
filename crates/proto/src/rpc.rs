@@ -847,6 +847,13 @@ impl Call for CaddyMetricsDiscovery {
     type Reply = Option<crate::metrics::CaddyMetricsTargets>;
 }
 
+/// Reads what one resource counted from the Prometheus on this node. It changes nothing, so it can be asked again. The node
+/// answers with gaps when Prometheus does not answer in time or has too much to say.
+impl Call for crate::dashboard::Query {
+    const KIND: &'static str = kind::METRICS_DASHBOARD;
+    type Reply = crate::dashboard::Reply;
+}
+
 /// The private HTTP listener in a FrankenPHP guest.
 pub const FRANKENPHP_METRICS_PORT: u16 = 19180;
 
@@ -863,6 +870,7 @@ pub mod kind {
     pub const DOCKER_PROCESS_STATE: &str = "process.docker_state";
     pub const DOCKER_AVAILABLE: &str = "docker.available";
     pub const CADDY_METRICS_DISCOVERY: &str = "metrics.caddy_discovery";
+    pub const METRICS_DASHBOARD: &str = "metrics.dashboard";
     pub const WEBSOCKET_HEALTH: &str = "websocket.health";
     pub const FIREWALL_LIST: &str = "firewall.list";
     pub const FIREWALL_AUDIT: &str = "firewall.audit";
@@ -888,6 +896,7 @@ pub mod kind {
         DOCKER_PROCESS_STATE,
         DOCKER_AVAILABLE,
         CADDY_METRICS_DISCOVERY,
+        METRICS_DASHBOARD,
         WEBSOCKET_HEALTH,
         FIREWALL_LIST,
         FIREWALL_AUDIT,
@@ -966,6 +975,13 @@ pub trait Handler: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<crate::metrics::CaddyMetricsTargets>, String>> + Send
     {
         std::future::ready(Err("rpc.unknown: no metrics.caddy_discovery handler".into()))
+    }
+
+    fn metrics_dashboard(
+        &self,
+        _: crate::dashboard::Query,
+    ) -> impl Future<Output = Result<crate::dashboard::Reply, String>> + Send {
+        std::future::ready(Err("rpc.unknown: no metrics.dashboard handler".into()))
     }
 
     fn cancel_order(&self, _: CancelOrder) -> Result<CancelOrderReply, String> {
@@ -1127,6 +1143,10 @@ async fn decide<H: Handler>(kind: &str, params: serde_json::Value, handler: Arc<
         kind::CADDY_METRICS_DISCOVERY => {
             let call = decode!(CaddyMetricsDiscovery);
             encode(&Answer::from(handler.caddy_metrics_discovery(call).await))
+        }
+        kind::METRICS_DASHBOARD => {
+            let call = decode!(crate::dashboard::Query);
+            encode(&Answer::from(handler.metrics_dashboard(call).await))
         }
 
         CancelOrder::KIND => run!(CancelOrder, cancel_order),
