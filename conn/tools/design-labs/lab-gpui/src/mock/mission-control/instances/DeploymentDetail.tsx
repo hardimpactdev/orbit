@@ -10,8 +10,8 @@ import {
   LogPane,
   Missing,
   PanelBarButton,
+  Properties,
   Property,
-  PropertyList,
   Status,
   useLabChoice,
 } from "../shared";
@@ -51,8 +51,10 @@ export function DeploymentDetail({
       {...trail}
       current={`Release ${release}`}
       title={`Release ${release}`}
-      properties={
-        <PropertyList>
+      facts={<DeploymentStatus status={deployment.status} />}
+    >
+      <Cards>
+        <Properties>
           <Property icon="branch" label="Branch">
             <span className="mc-cut">{deployment.branch}</span>
           </Property>
@@ -73,9 +75,6 @@ export function DeploymentDetail({
               </Property>
             </>
           )}
-          <Property icon="circle" label="Status">
-            <DeploymentStatus status={deployment.status} />
-          </Property>
           {deployment.failedStep && (
             <Property icon="error-circle" label="Failed step">
               <span className="mc-cut mc-alarm">{deployment.failedStep}</span>
@@ -107,37 +106,32 @@ export function DeploymentDetail({
               {deployment.caller}
             </Property>
           )}
-        </PropertyList>
-      }
-    >
-      <div className="mcx-instances-log">
-        <Cards>
-          <Card title="Log" {...(state === "ready" && { count: `${lines.length} lines` })}>
-            {state === "loading" ? (
-              <Loading />
-            ) : (
-              <LogPane
-                label="Deployment log"
-                lines={state === "no log" ? [] : lines}
-                empty="No log lines yet."
-                actions={
-                  <>
-                    <Filter
-                      label="Phase"
-                      icon="list"
-                      value={phase}
-                      all={`All phases (${phases.length})`}
-                      options={phases.map((entry) => entry.label)}
-                      onChange={setPhase}
-                    />
-                    <PanelBarButton icon="refresh" label="Reload" />
-                  </>
-                }
-              />
-            )}
-          </Card>
-        </Cards>
-      </div>
+        </Properties>
+        <Card title="Log" {...(state === "ready" && { count: `${lines.length} lines` })}>
+          {state === "loading" ? (
+            <Loading />
+          ) : (
+            <LogPane
+              label="Deployment log"
+              lines={state === "no log" ? [] : lines}
+              empty="No log lines yet."
+              actions={
+                <>
+                  <Filter
+                    label="Phase"
+                    icon="list"
+                    value={phase}
+                    all={`All phases (${phases.length})`}
+                    options={phases.map((entry) => entry.label)}
+                    onChange={setPhase}
+                  />
+                  <PanelBarButton icon="refresh" label="Reload" />
+                </>
+              }
+            />
+          )}
+        </Card>
+      </Cards>
     </Detail>
   );
 }

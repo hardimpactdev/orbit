@@ -85,10 +85,6 @@
 .mcx .mcx-cards > .mcx-ai-router-foot {
   padding: 0 var(--mcx-text);
 }
-/* A provider has no tabs: its accounts stand as far under the properties as those would. */
-.mcx-ai-router-parts {
-  padding-top: 16px;
-}
 .mcx-ai-router-code {
   font: 12px/20px "JetBrains Mono", ui-monospace, monospace;
 }

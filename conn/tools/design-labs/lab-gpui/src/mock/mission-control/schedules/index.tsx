@@ -31,8 +31,8 @@ import {
   Nothing,
   Page,
   PanelBarPlay,
+  Properties,
   Property,
-  PropertyList,
   Status,
   Switch,
   Table,
@@ -138,6 +138,9 @@ function SchedulePage({
           onClick={runNow}
         />
       }
+      facts={
+        <Status {...(schedule.status === "failed" ? { state: "failed" } : {})}>{schedule.status === "failed" ? "Failed" : "Active"}</Status>
+      }
       notices={
         <>
           {schedule.errorCode && (
@@ -148,69 +151,58 @@ function SchedulePage({
           {outcome.view}
         </>
       }
-      properties={
-        <PropertyList>
-          <Property icon="package" label="Instance">
-            <OwnerLink owner={schedule.owner} open={open} />
-          </Property>
-          <Property icon="server" label="Node">
-            <NodeLink owner={schedule.owner} open={open} />
-          </Property>
-          <Property icon="scheduled" label="Calendar">
-            <Copied value={schedule.calendar} label="calendar" mono />
-          </Property>
-          <Property icon="power" label="Desired timer">
-            <Switch label="Desired timer" checked={schedule.enabled} disabled={!!outcome.busy} onChange={enable} />
-            {schedule.enabled ? "Enabled" : "Disabled"}
-          </Property>
-          <Property icon="circle-dot" label="Status">
-            <Status {...(schedule.status === "failed" ? { state: "failed" } : {})}>
-              {schedule.status === "failed" ? "Failed" : "Active"}
-            </Status>
-          </Property>
-          <Property icon="clock" label="Last run">
-            <LastRun schedule={schedule} />
-            {schedule.lastRun !== undefined && <More>{utc(schedule.lastRun)}</More>}
-          </Property>
-        </PropertyList>
-      }
       tabs={[
+        { id: "overview", label: "Overview" },
         { id: "log", label: "Log" },
-        { id: "details", label: "Details" },
       ]}
-      section={section}
-      onSection={(next) => open({ item: schedule.id, section: next })}
+      section={section === "log" ? "log" : ""}
+      onSection={(next) => open({ item: schedule.id, section: next === "overview" ? "" : next })}
     >
-      {section === "details" ? (
-        <Cards>
-          <Card label="Details">
-            <PropertyList>
-              <Property icon="tag" label="Name">
-                <Copied value={schedule.name} label="name" />
-              </Property>
-              <Property icon="terminal" label="Command">
-                <Copied value={schedule.command} label="command" mono />
-              </Property>
-              <Property icon="clock" label="Timeout">
-                {`${schedule.timeout} s`}
-              </Property>
-              {schedule.failedStep && (
-                <Property icon="error-circle" label="Failed step">
-                  <span className="mc-cut mcx-processes-mono mcx-processes-bad">
-                    {schedule.failedStep}
-                  </span>
-                </Property>
-              )}
-              {schedule.errorCode && (
-                <Property icon="warning" label="Error code">
-                  <Copied value={schedule.errorCode} label="error code" mono bad />
-                </Property>
-              )}
-            </PropertyList>
-          </Card>
-        </Cards>
-      ) : (
+      {section === "log" ? (
         <RecordLog lines={[...past, ...ran]} live={node.online} />
+      ) : (
+        <Cards>
+          <Properties>
+            <Property icon="package" label="Instance">
+              <OwnerLink owner={schedule.owner} open={open} />
+            </Property>
+            <Property icon="server" label="Node">
+              <NodeLink owner={schedule.owner} open={open} />
+            </Property>
+            <Property icon="scheduled" label="Calendar">
+              <Copied value={schedule.calendar} label="calendar" mono />
+            </Property>
+            <Property icon="power" label="Desired timer">
+              <Switch label="Desired timer" checked={schedule.enabled} disabled={!!outcome.busy} onChange={enable} />
+              {schedule.enabled ? "Enabled" : "Disabled"}
+            </Property>
+            <Property icon="clock" label="Last run">
+              <LastRun schedule={schedule} />
+              {schedule.lastRun !== undefined && <More>{utc(schedule.lastRun)}</More>}
+            </Property>
+            <Property icon="tag" label="Name">
+              <Copied value={schedule.name} label="name" />
+            </Property>
+            <Property icon="terminal" label="Command">
+              <Copied value={schedule.command} label="command" mono />
+            </Property>
+            <Property icon="clock" label="Timeout">
+              {`${schedule.timeout} s`}
+            </Property>
+            {schedule.failedStep && (
+              <Property icon="error-circle" label="Failed step">
+                <span className="mc-cut mcx-processes-mono mcx-processes-bad">
+                  {schedule.failedStep}
+                </span>
+              </Property>
+            )}
+            {schedule.errorCode && (
+              <Property icon="warning" label="Error code">
+                <Copied value={schedule.errorCode} label="error code" mono bad />
+              </Property>
+            )}
+          </Properties>
+        </Cards>
       )}
     </Detail>
   );

@@ -18,8 +18,8 @@ import {
   Page,
   PanelBarButton,
   PanelBarGroup,
+  Properties,
   Property,
-  PropertyList,
   Status,
   Table,
   useConfirm,
@@ -122,11 +122,11 @@ function ProcessPage({
         ...(action === "stop"
           ? { desired: "stopped", status: process.runtime === "docker" ? "exited" : "inactive", cpu: undefined, memory: undefined }
           : {
-              desired: "running",
-              status: process.runtime === "docker" ? "running" : "active",
-              cpu: process.cpu ?? example.cpu,
-              memory: process.memory ?? example.memory,
-            }),
+            desired: "running",
+            status: process.runtime === "docker" ? "running" : "active",
+            cpu: process.cpu ?? example.cpu,
+            memory: process.memory ?? example.memory,
+          }),
       });
       return `Process ${process.name} ${DONE[action]}.`;
     });
@@ -152,6 +152,7 @@ function ProcessPage({
   const each = useEachMeasured();
   const tracks = tracksOfProcess(fleet.history, process);
   const opening = useRowState(fleet, "cpu", "CPU");
+  const tab = section === "log" ? "log" : "";
   const measured = each || process.owner.type === "node";
   return (
     <>
@@ -160,17 +161,9 @@ function ProcessPage({
         current={process.name}
         onBack={() => open({})}
         title={process.name}
-        rows={
-          tracks.length > 0 &&
-          (measured ? (
-            <Recording history={fleet.history} tracks={tracks} open={open} {...opening} />
-          ) : (
-            <p className="mcx-recording-whole">{ownerNode(process.owner).name} knows its load as a whole, not what each process takes.</p>
-          ))
-        }
         actions={
           <>
-            {tracks.length > 0 && measured && (
+            {!tab && tracks.length > 0 && measured && (
               <PanelBarGroup>
                 <PeriodFilter />
               </PanelBarGroup>
@@ -205,6 +198,7 @@ function ProcessPage({
             </PanelBarGroup>
           </>
         }
+        facts={<ProcessStatus process={process} />}
         notices={
           <>
             {process.errorCode && (
@@ -215,36 +209,37 @@ function ProcessPage({
             {outcome.view}
           </>
         }
-        properties={
-          <PropertyList>
-            <Property icon="circle-dot" label="Runtime status">
-              <ProcessStatus process={process} />
-            </Property>
-            <Property icon="package" label="Owner">
-              <OwnerLink owner={process.owner} open={open} />
-            </Property>
-            <Property icon="server" label="Node">
-              <NodeLink owner={process.owner} open={open} />
-            </Property>
-            <Property icon="cpu" label="CPU">
-              <span className="mcx-processes-figure">{cpuOf(process)}</span>
-            </Property>
-            <Property icon="memory" label="Memory">
-              <span className="mcx-processes-figure">{memoryOf(process)}</span>
-            </Property>
-          </PropertyList>
-        }
         tabs={[
+          { id: "overview", label: "Overview" },
           { id: "log", label: "Log" },
-          { id: "details", label: "Details" },
         ]}
-        section={section}
-        onSection={(next) => open({ item: process.id, section: next })}
+        section={tab}
+        onSection={(next) => open({ item: process.id, section: next === "overview" ? "" : next })}
       >
-        {section === "details" ? (
-          <Cards>
-            <Card label="Details">
-              <PropertyList>
+        {tab === "log" ? (
+          <RecordLog lines={lines} next={next} live={running} />
+        ) : (
+          <>
+            {tracks.length > 0 &&
+              (measured ? (
+                <Recording history={fleet.history} tracks={tracks} open={open} {...opening} />
+              ) : (
+                <p className="mcx-recording-whole">{ownerNode(process.owner).name} knows its load as a whole, not what each process takes.</p>
+              ))}
+            <Cards>
+              <Properties>
+                <Property icon="package" label="Owner">
+                  <OwnerLink owner={process.owner} open={open} />
+                </Property>
+                <Property icon="server" label="Node">
+                  <NodeLink owner={process.owner} open={open} />
+                </Property>
+                <Property icon="cpu" label="CPU now">
+                  <span className="mcx-processes-figure">{cpuOf(process)}</span>
+                </Property>
+                <Property icon="memory" label="Memory now">
+                  <span className="mcx-processes-figure">{memoryOf(process)}</span>
+                </Property>
                 <Property icon="tag" label="Name">
                   <Copied value={process.name} label="name" />
                 </Property>
@@ -275,11 +270,9 @@ function ProcessPage({
                     <Copied value={process.errorCode} label="error code" mono bad />
                   </Property>
                 )}
-              </PropertyList>
-            </Card>
-          </Cards>
-        ) : (
-          <RecordLog lines={lines} next={next} live={running} />
+              </Properties>
+            </Cards>
+          </>
         )}
       </Detail>
       {confirm.view}

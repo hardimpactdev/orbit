@@ -41,9 +41,6 @@
   padding: 4px 8px;
   color: var(--state-warning);
 }
-.mcx-instances-log {
-  padding-top: 16px;
-}
 /* The profile: what it says and shows starts where the dialog's title does. */
 .mcx-dialog .mcx-instances-profile-note {
   margin: 0;

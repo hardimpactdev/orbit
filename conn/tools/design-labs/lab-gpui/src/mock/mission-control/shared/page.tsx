@@ -7,7 +7,7 @@ import { PanelBar, PanelBarDivider, PanelBarFilter, PanelBarGroup, PanelBarSearc
 import "./shared.css";
 
 /** A fragment's parts count one by one. */
-const parts = (children: ReactNode): ReactNode[] =>
+export const parts = (children: ReactNode): ReactNode[] =>
   Children.toArray(children).flatMap((child) =>
     isValidElement<{ children?: ReactNode }>(child) && child.type === Fragment ? parts(child.props.children) : [child],
   );

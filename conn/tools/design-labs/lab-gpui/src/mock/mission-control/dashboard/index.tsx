@@ -3,14 +3,15 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useLabRoute } from "../../labState";
 import {
+  Cards,
   Copy,
   Detail,
   EmptyState,
   Failed,
   Loading,
   Page,
+  Properties,
   Property,
-  PropertyList,
   StateIcon,
   Status,
   Table,
@@ -188,11 +189,11 @@ function Verdict({ issues, history, providers, fresh, open }: { issues: Issues; 
             {first && warnings.length > 0 && <>{link({ section: "warnings" }, `${plural(warnings.length, "thing")} need${warnings.length === 1 ? "s" : ""} a look`)}. </>}
             {coming.length
               ? coming.map(({ to, words }, index) => (
-                  <span key={words}>
-                    {index > 0 && ", "}
-                    {link(to, words)}
-                  </span>
-                ))
+                <span key={words}>
+                  {index > 0 && ", "}
+                  {link(to, words)}
+                </span>
+              ))
               : "No disk and no AI limit runs out in the next 30 days"}
             .
           </>
@@ -237,11 +238,10 @@ function Hub({ open }: { open: PageProps["open"] }) {
       current="Hub"
       onBack={() => open({})}
       title={HUB.name}
-      properties={
-        <PropertyList>
-          <Property icon="circle-dot" label="Status">
-            OK
-          </Property>
+      facts="OK"
+    >
+      <Cards>
+        <Properties>
           <Property icon="tag" label="Release">
             {HUB.release}
             <Copy value={HUB.commit} label="Copy release commit" />
@@ -254,10 +254,8 @@ function Hub({ open }: { open: PageProps["open"] }) {
               </span>
             </Property>
           ))}
-        </PropertyList>
-      }
-    >
-      {null}
+        </Properties>
+      </Cards>
     </Detail>
   );
 }

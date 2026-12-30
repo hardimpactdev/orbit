@@ -1,14 +1,15 @@
 // One rule: what it is, how the node compares, and switching or removing it.
 import {
+  Cards,
   Copy,
   Detail,
   DetailNotice,
   Menu,
   PanelBarButton,
   PanelBarGroup,
+  Properties,
   Property,
   PropertyLink,
-  PropertyList,
   Status,
   useConfirm,
   usePrompt,
@@ -105,6 +106,16 @@ export function RulePage({
           </Menu>
         </PanelBarGroup>
       }
+      facts={
+        <>
+          <Status {...(state && { state })}>{label}</Status>
+          {rule.match !== "exact" && (
+            <span className="mcx-firewall-live" data-tip={LIVE[rule.match]}>
+              <Status state="attention">Live: {ruleState({ status: "active", match: rule.match }).label}</Status>
+            </span>
+          )}
+        </>
+      }
       notices={
         <>
           {error && (
@@ -120,8 +131,9 @@ export function RulePage({
           {prompt.view}
         </>
       }
-      properties={
-        <PropertyList>
+    >
+      <Cards>
+        <Properties>
           {rule.label && (
             <Property icon="tag" label="Label">
               {value(rule.label, rule.label)}
@@ -139,24 +151,12 @@ export function RulePage({
           <Property icon="globe" label="Source">
             {value(rule.source, rule.source)}
           </Property>
-          <Property icon="circle" label="Status">
-            <Status {...(state && { state })}>{label}</Status>
-          </Property>
           <Property icon="server" label="Node">
             <PropertyLink onClick={() => open({ view: "nodes", item: rule.nodeId, section: "firewall" })}>{node}</PropertyLink>
           </Property>
           {rule.interface && (
             <Property icon="route" label="Interface">
               {rule.interface}
-            </Property>
-          )}
-          {rule.match !== "exact" && (
-            <Property icon="activity" label="Live state">
-              <span className="mcx-firewall-live" data-tip={LIVE[rule.match]}>
-                <Status state="attention">
-                  {ruleState({ status: "active", match: rule.match }).label}
-                </Status>
-              </span>
             </Property>
           )}
           {rule.failedStep && (
@@ -170,9 +170,8 @@ export function RulePage({
               <Copy value={rule.errorCode} label="Copy" />
             </Property>
           )}
-        </PropertyList>
-      }
-    >
+        </Properties>
+      </Cards>
       {confirm.view}
     </Detail>
   );

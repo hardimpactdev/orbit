@@ -517,6 +517,8 @@ button.mcx-recording-entry {
 }
 .mc-detail .mcx-recording-ahead {
   --recording-start: var(--page-pad);
+  display: grid;
+  flex: none;
   font-size: 13px;
 }
 /* A provider that is pointed at: the others' lines stand back. */
@@ -526,10 +528,8 @@ button.mcx-recording-entry {
 .mcx-recording-lanes > [data-own] > i {
   background: var(--ink);
 }
-/* A page without tabs has its rows under its properties, between two lines. */
-.mc-detail > .mcx-rows {
-  flex: none;
-  margin-top: 16px;
+/* A page without tabs has no line over its rows yet. */
+.mc-detail:not(:has(> .mc-detail-tabs)) .mc-detail-content > :first-child:is(.mcx-recording, .mcx-recording-ahead) {
   border-top: 1px solid var(--list-line);
 }
 /* A machine that only knows its load as a whole has no rows for what runs on it. */

@@ -21,6 +21,7 @@ import {
   Page,
   PanelBarButton,
   PanelBarGroup,
+  Properties,
   Property,
   PropertyLink,
   PropertyList,
@@ -284,6 +285,15 @@ function OperationPage({
             )}
           </PanelBarGroup>
         }
+        facts={
+          <>
+            <OperationState operation={operation} />
+            {operation.cancelRequested && active && <span className="mc-warn">Cancel requested</span>}
+            <span className="mcx-processes-figure" data-tip={utc(operation.started ?? operation.created)}>
+              {duration(tookOf(operation, at))}, {operation.started ? "started" : "queued"} {ago(operation.started ?? operation.created, at)}
+            </span>
+          </>
+        }
         notices={
           <>
             {(operation.error || operation.errorCode) && (
@@ -299,88 +309,61 @@ function OperationPage({
             {outcome.view}
           </>
         }
-        properties={
-          <PropertyList>
-            <Property icon="circle-dot" label="Status">
-              <OperationState operation={operation} />
-              {operation.cancelRequested && active && <span className="mc-warn">Cancel requested</span>}
-            </Property>
-            <Property icon="tag" label="Kind">
-              <Copied value={operation.kind} label="kind" mono />
-            </Property>
-            <Property icon="target" label="Target">
-              {view ? (
-                <PropertyLink onClick={() => open({ view, item: target.id })}>{targetName(target)}</PropertyLink>
-              ) : (
-                targetName(target)
-              )}
-            </Property>
-            {step && (
-              <Property icon="checklist" label={operation.failedStep ? "Failed step" : "Current step"}>
-                <span className="mc-cut">{step}</span>
-              </Property>
-            )}
-            <Property icon="user" label="Triggered by">
-              {operation.triggeredBy}
-              {operation.caller && <More>from {operation.caller}</More>}
-            </Property>
-            <Property icon="clock" label="Duration">
-              <span className="mcx-processes-figure">{duration(tookOf(operation, at))}</span>
-              <More tip={utc(operation.started ?? operation.created)}>
-                {operation.started ? "started" : "queued"} {ago(operation.started ?? operation.created, at)}
-              </More>
-            </Property>
-          </PropertyList>
-        }
         tabs={[
-          { id: "steps", label: "Steps", ...(steps.length > 0 && !partly && { count: done, of: steps.length }) },
+          { id: "overview", label: "Overview" },
           { id: "log", label: "Log" },
-          { id: "details", label: "Details" },
         ]}
-        section={section}
-        onSection={(next) => open({ item: String(operation.id), section: next })}
+        section={section === "log" ? "log" : ""}
+        onSection={(next) => open({ item: String(operation.id), section: next === "overview" ? "" : next })}
       >
         {section === "log" ? (
           <RecordLog lines={logOf({ ...operation, steps })} next={NEXT[operation.kind]} live={active && !!operation.started && !operation.cancelRequested} />
-        ) : section === "details" ? (
+        ) : (
           <Cards columns>
-            <Card label="Details" wide>
-              <PropertyList>
-                <Property icon="tag" label="Id">
-                  <Copied value={String(operation.id)} label="id" />
-                </Property>
-                {operation.errorCode && (
-                  <Property icon="warning" label="Error code">
-                    <Copied value={operation.errorCode} label="error code" mono bad />
-                  </Property>
+            <Properties>
+              <Property icon="tag" label="Kind">
+                <Copied value={operation.kind} label="kind" mono />
+              </Property>
+              <Property icon="target" label="Target">
+                {view ? (
+                  <PropertyLink onClick={() => open({ view, item: target.id })}>{targetName(target)}</PropertyLink>
+                ) : (
+                  targetName(target)
                 )}
-                {operation.error && (
-                  <Property icon="error-circle" label="Error">
-                    <Copied value={operation.error} label="error" mono bad />
-                  </Property>
-                )}
-                <Property icon="server" label="Caller">
-                  {operation.caller ?? "—"}
+              </Property>
+              {step && (
+                <Property icon="checklist" label={operation.failedStep ? "Failed step" : "Current step"}>
+                  <span className="mc-cut">{step}</span>
                 </Property>
-                <Property icon="list" label="Sequence">
-                  {operation.sequence}
+              )}
+              <Property icon="user" label="Triggered by">
+                {operation.triggeredBy}
+                {operation.caller && <More>from {operation.caller}</More>}
+              </Property>
+              {operation.errorCode && (
+                <Property icon="warning" label="Error code">
+                  <Copied value={operation.errorCode} label="error code" mono bad />
                 </Property>
-                <Property icon="add" label="Created">
-                  {utc(operation.created)}
-                </Property>
-                <Property icon="play" label="Started">
-                  {utc(operation.started)}
-                </Property>
-                <Property icon="check" label="Finished">
-                  {utc(operation.finished)}
-                </Property>
-              </PropertyList>
+              )}
+              <Property icon="add" label="Created">
+                {utc(operation.created)}
+              </Property>
+              <Property icon="play" label="Started">
+                {utc(operation.started)}
+              </Property>
+              <Property icon="check" label="Finished">
+                {utc(operation.finished)}
+              </Property>
+              <Property icon="list" label="Sequence">
+                {operation.sequence}
+              </Property>
+            </Properties>
+            <Card title="Steps" {...(steps.length > 0 && !partly && { count: `${done}/${steps.length}` })}>
+              <Steps steps={steps} active={active} />
             </Card>
             {input && !partly && <Data title="Input" values={input} wide={!result} />}
             {result && !partly && <Data title="Result" values={result} wide={!input} />}
           </Cards>
-        ) : (
-          <Steps steps={steps} active={active} />
         )}
       </Detail>
       {asks && (

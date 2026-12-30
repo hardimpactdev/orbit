@@ -13,9 +13,9 @@ import {
   PanelBarButton,
   PanelBarGroup,
   projectById,
+  Properties,
   Property,
   PropertyLink,
-  PropertyList,
   Status,
   Table,
   type PageProps,
@@ -46,6 +46,7 @@ export function RouteDetail({ route, open }: { route: Route; open: PageProps["op
           <PanelBarButton icon="external-link" label="Open" onClick={() => window.open(url, "_blank", "noopener")} />
         </PanelBarGroup>
       }
+      facts={<RouteStatus route={route} />}
       notices={
         route.failedStep && (
           <DetailNotice tone="error" lead={`Failed at ${route.failedStep}`}>
@@ -53,8 +54,9 @@ export function RouteDetail({ route, open }: { route: Route; open: PageProps["op
           </DetailNotice>
         )
       }
-      properties={
-        <PropertyList>
+    >
+      <Cards>
+        <Properties>
           <Property icon="layers" label="Kind">
             {route.kind}
           </Property>
@@ -63,9 +65,6 @@ export function RouteDetail({ route, open }: { route: Route; open: PageProps["op
           </Property>
           <Property icon="tag" label="Provenance">
             {route.provenance}
-          </Property>
-          <Property icon="circle" label="Status">
-            <RouteStatus route={route} />
           </Property>
           <Property icon="target" label="Target">
             {instance ? (
@@ -97,40 +96,35 @@ export function RouteDetail({ route, open }: { route: Route; open: PageProps["op
               <Copy value={route.upstream} label="Copy upstream" />
             </Property>
           )}
-        </PropertyList>
-      }
-    >
-      {route.targets.length > 0 && (
-        <div className="mcx-routes-parts">
-          <Cards>
-            <Card title="Targets" count={route.targets.length}>
-              <Table
-                label="Route targets"
-                rows={route.targets}
-                rowId={(target) => target.instanceId}
-                onOpen={(target) => open({ view: "instances", item: target.instanceId })}
-                columns={[
-                  { key: "position", label: "Position", cell: (target) => target.position, width: "88px" },
-                  {
-                    key: "instance",
-                    label: "Instance",
-                    flex: true,
-                    cell: (target) => instanceName(instanceById(target.instanceId)!),
-                  },
-                  {
-                    key: "node",
-                    label: "Node",
-                    cell: (target) => nodeById(instanceById(target.instanceId)!.nodeId)?.name,
-                    muted: true,
-                    from: 440,
-                  },
-                  { key: "status", label: "Status", cell: () => <Status>Active</Status> },
-                ]}
-              />
-            </Card>
-          </Cards>
-        </div>
-      )}
+        </Properties>
+        {route.targets.length > 0 && (
+          <Card title="Targets" count={route.targets.length}>
+            <Table
+              label="Route targets"
+              rows={route.targets}
+              rowId={(target) => target.instanceId}
+              onOpen={(target) => open({ view: "instances", item: target.instanceId })}
+              columns={[
+                { key: "position", label: "Position", cell: (target) => target.position, width: "88px" },
+                {
+                  key: "instance",
+                  label: "Instance",
+                  flex: true,
+                  cell: (target) => instanceName(instanceById(target.instanceId)!),
+                },
+                {
+                  key: "node",
+                  label: "Node",
+                  cell: (target) => nodeById(instanceById(target.instanceId)!.nodeId)?.name,
+                  muted: true,
+                  from: 440,
+                },
+                { key: "status", label: "Status", cell: () => <Status>Active</Status> },
+              ]}
+            />
+          </Card>
+        )}
+      </Cards>
     </Detail>
   );
 }

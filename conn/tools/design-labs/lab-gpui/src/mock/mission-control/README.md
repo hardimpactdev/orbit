@@ -84,16 +84,23 @@ has both, and so has a table that stands on a detail's page by itself. In a card
 words stand on the same line. A table in a card of a detail stays as it is. A main
 action is a `PanelBarPlay` or a `PanelBarButton primary` in `actions`.
 
-**Detail page.** Breadcrumb, title, actions, properties and tabs, as a task's.
+**Detail page.** Every item's page has one order: breadcrumb, title with its actions, the facts one needs at first
+sight in a line, notices, tabs; then in the first tab, *Overview*, the rows of the recording that are about it, its
+`Properties` in a card, and the rest. A page without tabs has the same order. What stands in the line, a state or an
+address, is not said again in the card. A log has a tab of its own.
 
 ```tsx
 <Detail list="Nodes" current={node.name} onBack={() => open({})} title={node.name}
+  facts={<><Status>Online</Status><span>{node.wireguard}</span></>}
   actions={<PanelBarGroup><PanelBarButton icon="refresh" label="Refresh" /></PanelBarGroup>}
   notices={node.error && <DetailNotice tone="error" lead="Setup failed">{node.error}</DetailNotice>}
-  properties={<PropertyList><Property icon="server" label="Platform">{node.platform}</Property></PropertyList>}
-  tabs={[{ id: "overview", label: "Overview" }, { id: "tools", label: "Tools", count: 3 }]}
+  tabs={[{ id: "overview", label: "Overview" }, { id: "log", label: "Log" }]}
   section={section} onSection={(next) => open({ item, section: next })}>
-  …
+  <Recording … />
+  <Cards columns>
+    <Properties><Property icon="server" label="Platform">{node.platform}</Property></Properties>
+    …
+  </Cards>
 </Detail>
 ```
 
@@ -261,8 +268,7 @@ them. A page for which nothing is measured has none.
   a kind of operation narrows the list, and stays drawn as long as it does.
 - **A thing's own page:** the names are what its number is made of, and come to it (`parts.ts`): a node's or an
   instance's load, what a deployment waited for. They are drawn while they are pointed at, and mark their line in the
-  page's own list. One line alone has no colour, and rows without names give the charts their room. They stand first
-  in the tab they are about, or, where they are about all tabs, over them (`<Detail rows>`).
+  page's own list. One line alone has no colour, and rows without names give the charts their room.
 - **Per instance:** only some machines measure what each instance takes. `useEachMeasured()` is that choice. Without it
   a machine says what it knows of itself, programs, system and waiting for the disk, and that it is not measured per
   instance; an instance and a process say it in one line in place of their rows. What fills a disk is known by volume

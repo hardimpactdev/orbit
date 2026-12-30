@@ -2,6 +2,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
   Card,
+  Cards,
   Copy,
   Detail,
   DetailNotice,
@@ -10,9 +11,9 @@ import {
   nodeById,
   PanelBarButton,
   PanelBarGroup,
+  Properties,
   Property,
   PropertyLink,
-  PropertyList,
   type PageProps,
 } from "../shared";
 import { duration, utc } from "../processes/workload";
@@ -58,6 +59,7 @@ export function ActivityDetail({ activity, state, open }: { activity: Activity; 
           <PanelBarButton icon="refresh" label="Refresh activity" aria-busy={busy || undefined} disabled={busy} onClick={() => setBusy(true)} />
         </PanelBarGroup>
       }
+      facts={<ActivityState status={activity.status} />}
       notices={
         <>
           {activity.message && (
@@ -72,12 +74,10 @@ export function ActivityDetail({ activity, state, open }: { activity: Activity; 
           )}
         </>
       }
-      properties={
-        <PropertyList>
+    >
+      <Cards>
+        <Properties>
           <Value icon="tag" label="Id" copy={String(activity.id)} />
-          <Value icon="circle-dot" label="Status">
-            <ActivityState status={activity.status} />
-          </Value>
           <Value icon="scheduled" label="Time">
             {utc(activity.at)}
           </Value>
@@ -106,11 +106,8 @@ export function ActivityDetail({ activity, state, open }: { activity: Activity; 
             {activity.subject}
           </Value>
           <Value icon="link" label="Request" copy={activity.request} mono />
-        </PropertyList>
-      }
-    >
-      <div className="mcx-activity-stored">
-        <Card title="Properties" count={stored.length}>
+        </Properties>
+        <Card title="Stored properties" count={stored.length}>
           <dl className="mcx-activity-values">
             {stored.map(({ key, value }) => (
               <div key={key}>
@@ -123,7 +120,7 @@ export function ActivityDetail({ activity, state, open }: { activity: Activity; 
             ))}
           </dl>
         </Card>
-      </div>
+      </Cards>
     </Detail>
   );
 }

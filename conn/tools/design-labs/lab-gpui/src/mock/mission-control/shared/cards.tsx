@@ -1,5 +1,6 @@
 // Groups of cards, as in the Devices list: 16px corners, 4px from the page's edges, 12px apart.
 import type { ReactNode } from "react";
+import { PropertyList } from "../../MissionControlProperties";
 import "./shared.css";
 
 /** Stacks cards. `columns` puts them side by side from 720px of page width. */
@@ -40,3 +41,10 @@ export function Card({
     </section>
   );
 }
+
+/** What an item is and has, in the first card of its page. */
+export const Properties = ({ wide, children }: { wide?: boolean; children: ReactNode }) => (
+  <Card title="Properties" {...(wide && { wide })}>
+    <PropertyList>{children}</PropertyList>
+  </Card>
+);

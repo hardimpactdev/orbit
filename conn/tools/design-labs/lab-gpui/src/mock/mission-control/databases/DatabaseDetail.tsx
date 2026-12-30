@@ -9,9 +9,9 @@ import {
   nodeById,
   PanelBarButton,
   PanelBarGroup,
+  Properties,
   Property,
   PropertyLink,
-  PropertyList,
   Status,
   Table,
   useConfirm,
@@ -88,8 +88,9 @@ export function DatabaseDetail({
         </PanelBarGroup>
       }
       notices={said.view}
-      properties={
-        <PropertyList>
+    >
+      <Cards columns>
+        <Properties wide>
           <Property icon="layers" label="Driver">
             {database.driver}
           </Property>
@@ -121,50 +122,45 @@ export function DatabaseDetail({
               <span aria-label="Set, not shown">••••••••</span>
             </Property>
           )}
-        </PropertyList>
-      }
-    >
-      <div className="mcx-databases-parts">
-        <Cards columns>
-          <Card title="Tables" {...(tables === "ready" && database.tables.length > 0 && { count: database.tables.length })}>
-            {tables === "loading" ? (
-              <Loading />
-            ) : tables === "failed" ? (
-              <p className="mcx-databases-failed">
-                <Status state="attention">Could not load tables: the server did not answer.</Status>
-              </p>
-            ) : (
-              <Table
-                label="Tables"
-                rows={database.tables}
-                rowId={(table) => table}
-                empty="No tables."
-                columns={[{ key: "table", label: "Table", flex: true, cell: (table) => table }]}
-              />
-            )}
-          </Card>
-          <Card title="Users" {...(users === "ready" && database.users.length > 0 && { count: database.users.length })}>
-            {users === "failed" ? (
-              <p className="mcx-databases-failed">
-                <Status state="attention">Database users unavailable right now.</Status>
-              </p>
-            ) : (
-              <Table
-                label="Users"
-                rows={database.users}
-                rowId={(user) => user.username}
-                empty="No users recorded."
-                detail={(user) => user.createdBy && `Created by ${user.createdBy}`}
-                columns={[
-                  { key: "username", label: "Username", flex: true, cell: (user) => user.username },
-                  { key: "privileges", label: "Privileges", flex: true, cell: privilegesOf, muted: true },
-                  { key: "created", label: "Created by", flex: true, cell: (user) => user.createdBy ?? "—", muted: true, from: 480 },
-                ]}
-              />
-            )}
-          </Card>
-        </Cards>
-      </div>
+        </Properties>
+        <Card title="Tables" {...(tables === "ready" && database.tables.length > 0 && { count: database.tables.length })}>
+          {tables === "loading" ? (
+            <Loading />
+          ) : tables === "failed" ? (
+            <p className="mcx-databases-failed">
+              <Status state="attention">Could not load tables: the server did not answer.</Status>
+            </p>
+          ) : (
+            <Table
+              label="Tables"
+              rows={database.tables}
+              rowId={(table) => table}
+              empty="No tables."
+              columns={[{ key: "table", label: "Table", flex: true, cell: (table) => table }]}
+            />
+          )}
+        </Card>
+        <Card title="Users" {...(users === "ready" && database.users.length > 0 && { count: database.users.length })}>
+          {users === "failed" ? (
+            <p className="mcx-databases-failed">
+              <Status state="attention">Database users unavailable right now.</Status>
+            </p>
+          ) : (
+            <Table
+              label="Users"
+              rows={database.users}
+              rowId={(user) => user.username}
+              empty="No users recorded."
+              detail={(user) => user.createdBy && `Created by ${user.createdBy}`}
+              columns={[
+                { key: "username", label: "Username", flex: true, cell: (user) => user.username },
+                { key: "privileges", label: "Privileges", flex: true, cell: privilegesOf, muted: true },
+                { key: "created", label: "Created by", flex: true, cell: (user) => user.createdBy ?? "—", muted: true, from: 480 },
+              ]}
+            />
+          )}
+        </Card>
+      </Cards>
       {confirm.view}
     </Detail>
   );

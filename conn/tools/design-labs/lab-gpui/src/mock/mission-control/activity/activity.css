@@ -39,10 +39,6 @@
   color: var(--muted);
 }
 
-/* As far under the properties as one block of a detail page is from the next. */
-.mcx-activity-stored {
-  padding: 20px var(--control-inset) 0;
-}
 /* What was stored with a record: a name and its value on a line, as much of it as there is. */
 .panel .mcx-activity-values {
   display: grid;

@@ -9,11 +9,11 @@ import {
   Loading,
   Menu,
   nodeById,
-  PanelBarGroup,
   PanelBarButton,
+  PanelBarGroup,
+  Properties,
   Property,
   PropertyLink,
-  PropertyList,
   Status,
   Table,
   useConfirm,
@@ -167,56 +167,63 @@ function OperationCard({ operation, onOpen }: { operation: Operation; onOpen: ()
   );
 }
 
-/** What the real page's Properties holds beside what is under the title: how it is set up. */
-function Setup({ record, wide }: { record: InstanceRecord; wide: boolean }) {
+/** What it belongs to, and how it is set up. */
+function Setup({ record, node, wide, open }: { record: InstanceRecord; node: string; wide: boolean } & Pick<PageProps, "open">) {
   const live = record.deployments.find((deployment) => deployment.status === "Succeeded");
   const { analytics } = record;
   return (
-    <Card title="Properties" wide={wide}>
-      <PropertyList>
-        {live && (
-          <Property icon="tag" label="Release">
-            <span className="mc-cut">{releaseOf(live)}</span>
-            <Copy value={releaseOf(live)} label="Copy release" />
-          </Property>
-        )}
-        {analytics?.enabled && (
-          <>
-            {analytics.hosts.map((host) => (
-              <Property key={host.domain} icon="chart" label="Analytics">
-                {host.error ? (
-                  <span className={`mc-cut ${host.status === "failed" ? "mc-alarm" : "mc-warn"}`} data-tip={host.error}>
-                    {host.domain} · {host.status}
-                  </span>
-                ) : (
-                  <PropertyLink onClick={() => {}} tip="Open the tracking script">
-                    <span className="mc-cut">{host.domain}</span>
-                  </PropertyLink>
-                )}
-              </Property>
-            ))}
-            <Property icon="apps" label="Dashboard">
-              <PropertyLink onClick={() => {}} tip="Open the dashboard">
-                <span className="mc-cut">{analytics.dashboard}</span>
-              </PropertyLink>
+    <Properties wide={wide}>
+      <Property icon="folder-git" label="Project">
+        <PropertyLink onClick={() => open({ view: "projects", item: record.projectId })}>{record.projectId}</PropertyLink>
+      </Property>
+      <Property icon="server" label="Node">
+        <PropertyLink onClick={() => open({ view: "nodes", item: record.nodeId })}>{node}</PropertyLink>
+      </Property>
+      <Property icon="layers" label="Placement">
+        {placementOf(record)}
+      </Property>
+      {live && (
+        <Property icon="tag" label="Release">
+          <span className="mc-cut">{releaseOf(live)}</span>
+          <Copy value={releaseOf(live)} label="Copy release" />
+        </Property>
+      )}
+      {analytics?.enabled && (
+        <>
+          {analytics.hosts.map((host) => (
+            <Property key={host.domain} icon="chart" label="Analytics">
+              {host.error ? (
+                <span className={`mc-cut ${host.status === "failed" ? "mc-alarm" : "mc-warn"}`} data-tip={host.error}>
+                  {host.domain} · {host.status}
+                </span>
+              ) : (
+                <PropertyLink onClick={() => {}} tip="Open the tracking script">
+                  <span className="mc-cut">{host.domain}</span>
+                </PropertyLink>
+              )}
             </Property>
-          </>
-        )}
-        <Property icon="folder-open" label="Checkout">
-          <span className="mc-cut">{record.checkout}</span>
-          <Copy value={record.checkout} label="Copy path" />
-        </Property>
-        <Property icon="branch" label="Selected branch">
-          <span className="mc-cut" data-tip={record.branch}>
-            {shortName(record.branch)}
-          </span>
-          <Copy value={record.branch} label="Copy branch name" />
-        </Property>
-        <Property icon="list" label="Deploy steps">
-          {record.steps} steps
-        </Property>
-      </PropertyList>
-    </Card>
+          ))}
+          <Property icon="apps" label="Dashboard">
+            <PropertyLink onClick={() => {}} tip="Open the dashboard">
+              <span className="mc-cut">{analytics.dashboard}</span>
+            </PropertyLink>
+          </Property>
+        </>
+      )}
+      <Property icon="folder-open" label="Checkout">
+        <span className="mc-cut">{record.checkout}</span>
+        <Copy value={record.checkout} label="Copy path" />
+      </Property>
+      <Property icon="branch" label="Selected branch">
+        <span className="mc-cut" data-tip={record.branch}>
+          {shortName(record.branch)}
+        </span>
+        <Copy value={record.branch} label="Copy branch name" />
+      </Property>
+      <Property icon="list" label="Deploy steps">
+        {record.steps} steps
+      </Property>
+    </Properties>
   );
 }
 
@@ -296,12 +303,12 @@ export function InstanceDetail({
                 entries={[
                   ...(analytics && !analytics.enabled
                     ? [
-                        {
-                          label: "Enable analytics",
-                          icon: "chart",
-                          run: () => start("Operation", "Analytics enable", {}, (now) => ({ analytics: enabledAnalytics(now) })),
-                        },
-                      ]
+                      {
+                        label: "Enable analytics",
+                        icon: "chart",
+                        run: () => start("Operation", "Analytics enable", {}, (now) => ({ analytics: enabledAnalytics(now) })),
+                      },
+                    ]
                     : []),
                   { label: "Deploy", icon: "rocket", run: deploy },
                   { label: "Profile", icon: "usage", run: () => setProfiles(true) },
@@ -309,28 +316,40 @@ export function InstanceDetail({
                   { label: asleep ? "Wake" : "Sleep", icon: asleep ? "snooze-off" : "snooze", run: power },
                   ...(analytics?.enabled
                     ? ([
-                        "separator",
-                        {
-                          label: "Disable analytics",
-                          icon: "chart",
-                          danger: true,
-                          run: () =>
-                            confirm.ask({
-                              title: "Disable analytics",
-                              body: `Remove every analytics tracking host of ${name}? Plausible stops receiving its visits.`,
-                              confirm: "Disable analytics",
-                              destructive: true,
-                              run: () =>
-                                start("Operation", "Analytics disable", {}, () => ({ analytics: { ...analytics, enabled: false } })),
-                            }),
-                        },
-                      ] as const)
+                      "separator",
+                      {
+                        label: "Disable analytics",
+                        icon: "chart",
+                        danger: true,
+                        run: () =>
+                          confirm.ask({
+                            title: "Disable analytics",
+                            body: `Remove every analytics tracking host of ${name}? Plausible stops receiving its visits.`,
+                            confirm: "Disable analytics",
+                            destructive: true,
+                            run: () =>
+                              start("Operation", "Analytics disable", {}, () => ({ analytics: { ...analytics, enabled: false } })),
+                          }),
+                      },
+                    ] as const)
                     : []),
                 ]}
               >
                 {(opener) => <PanelBarButton icon="more-horizontal" label="Actions" {...opener} />}
               </Menu>
             </PanelBarGroup>
+          </>
+        }
+        facts={
+          <>
+            <InstanceStatus status={record.status} />
+            {record.power}
+            <span className="mcx-fact">
+              <PropertyLink onClick={() => {}} tip={`Open https://${record.domain}`}>
+                <span className="mc-cut">{record.domain}</span>
+              </PropertyLink>
+              <Copy value={`https://${record.domain}`} label="Copy URL" />
+            </span>
           </>
         }
         notices={
@@ -342,33 +361,6 @@ export function InstanceDetail({
               </DetailNotice>
             )}
           </>
-        }
-        properties={
-          <PropertyList>
-            <Property icon="folder-git" label="Project">
-              <PropertyLink onClick={() => open({ view: "projects", item: record.projectId })}>{record.projectId}</PropertyLink>
-            </Property>
-            <Property icon="server" label="Node">
-              <PropertyLink onClick={() => open({ view: "nodes", item: node.id })}>{node.name}</PropertyLink>
-            </Property>
-            <Property icon="layers" label="Placement">
-              {placementOf(record)}
-            </Property>
-            <Property icon="globe" label="Domain">
-              <PropertyLink onClick={() => {}} tip={`Open https://${record.domain}`}>
-                <span className="mc-cut">{record.domain}</span>
-              </PropertyLink>
-              <Copy value={`https://${record.domain}`} label="Copy URL" />
-            </Property>
-            <Property icon="circle" label="Status">
-              <InstanceStatus status={record.status} />
-            </Property>
-            {record.power && (
-              <Property icon="power" label="Power">
-                {record.power}
-              </Property>
-            )}
-          </PropertyList>
         }
         tabs={[
           { id: "overview", label: "Overview" },
@@ -386,8 +378,8 @@ export function InstanceDetail({
             {tracks.length > 0 && <Recording history={history} tracks={tracks} open={open} {...rows} {...links.rows} />}
             {whole && <p className="mcx-recording-whole">{node.name} knows its load as a whole, not what each instance takes.</p>}
             <Cards columns>
+              <Setup record={record} node={node.name} wide={!deployments.length && !analytics?.enabled} open={open} />
               <AnalyticsCards record={record} unavailable={unavailable} period={fleet.period} />
-              <Setup record={record} wide={!deployments.length} />
               {deployments.length > 0 && (
                 <Card title="Deployments" count={record.deployments.length > MOST ? `Latest ${MOST}` : record.deployments.length}>
                   <Scroller>

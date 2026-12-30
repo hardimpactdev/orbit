@@ -20,17 +20,17 @@ const PAGES = [
     ["item=node-1", "item=node-3&section=firewall", "item=node-2&section=tools", "item=new"],
     ["all safe", "gap", "new", "15 machines", "real amounts", "one part failed", "loading", "error"],
   ],
-  ["routes", "routesState", []],
-  ["firewall", "firewallState", ["item=rule-10"]],
+  ["routes", "routesState", ["item=ledger-dev", "item=orbit-reverb"]],
+  ["firewall", "firewallState", ["item=rule-10", "item=rule-7"]],
   ["runners", "runnersState", []],
   ["projects", "projectsState", ["item=orbit", "item=lumen", "item=orbit&section=dependencies", "item=orbit&section=documents"]],
-  ["instances", "instancesState", ["item=orbit-production", "item=harbor-dev", "item=orbit-instance-filters", "item=orbit-instance-filters&state.mission-control.eachInstance=not%20measured", "item=orbit-production&section=dependencies"]],
-  ["processes", "processesState", ["item=node-1-caddy&section=details", "item=harbor-production-queue", "item=orbit-production-horizon"]],
-  ["schedules", "schedulesState", ["item=node-1-dump-databases&section=details"]],
+  ["instances", "instancesState", ["item=orbit-production", "item=harbor-dev", "item=orbit-instance-filters", "item=orbit-instance-filters&state.mission-control.eachInstance=not%20measured", "item=orbit-production&section=dependencies", "item=orbit-production&section=deployment&sub=4131"]],
+  ["processes", "processesState", ["item=node-1-caddy&section=log", "item=harbor-production-queue", "item=orbit-production-horizon"]],
+  ["schedules", "schedulesState", ["item=node-1-dump-databases", "item=node-1-dump-databases&section=log"]],
   ["databases", "databasesState", ["item=ledger"]],
-  ["operations", "operationsState", ["item=8838"]],
+  ["operations", "operationsState", ["item=8838", "item=8838&section=log"]],
   ["activity", "activityState", ["item=48231"]],
-  ["ai-router", "aiRouterState", ["item=claude"]],
+  ["ai-router", "aiRouterState", ["item=claude", "item=kimi"]],
 ];
 
 /** The words that have one colour wherever a page says them. Others are a page's own judgement. */
@@ -121,8 +121,22 @@ const look = () => {
   starts(".mcx-recording-what, .mcx-dashboard-verdict", "page", (element) => (element.closest(".mc-detail") ? 12 : 16));
   starts(".mcx-table:not(.mcx-card .mcx-table)", "page", (element) => (element.dataset.roomy ? 16 : 12));
   starts(".mc-properties:not(.mcx-card .mc-properties, dialog .mc-properties)", "page", 12);
-  starts(".mc-detail-head h2, .mc-detail-notice, .mcx-cards > p, .mc-detail-content > p, .mc-rows", "page", 12);
+  starts(".mc-detail-head h2, .mc-detail-notice, .mcx-cards > p, .mc-detail-content > p, .mc-rows:not(.mcx-card .mc-rows)", "page", 12);
   starts(".mcx-body > p", "page", line);
+
+  // Every item's page has one order: title, facts, tabs, rows, then its cards. Nothing stands over the tabs but them.
+  const detail = root.querySelector(".mcx > .mc-detail");
+  if (detail) {
+    const order = ["h2", ".mcx-facts", ".mc-detail-tabs", ".mcx-recording", ".mcx-recording-ahead", ".mcx-cards"].flatMap((selector) => detail.querySelector(selector) ?? []).filter(visible);
+    const tops = order.map((part) => part.getBoundingClientRect().top);
+    if (tops.some((top, at) => at && top < tops[at - 1])) fail("order", `${order.map((part) => part.className || part.tagName).join(", ")} stand at ${tops.map(Math.round).join(", ")}px`, detail);
+    if (detail.querySelector(":scope > .mc-properties")) fail("order", "properties stand over the tabs, not in a card", detail);
+    // The days of a row stand beside its number, not under it
+    for (const row of detail.querySelectorAll(".mcx-recording-track")) {
+      const [what, when] = row.children;
+      if (P.width > 620 && when.getBoundingClientRect().top > what.getBoundingClientRect().top + 1) fail("order", "a row's chart stands under its number", row);
+    }
+  }
 
   // What says a state, and with which colour.
   const said = [...root.querySelectorAll(".mcx-status")]
@@ -133,7 +147,8 @@ const look = () => {
     .map((element) => element.dataset.stateTone ?? element.dataset.tone ?? (element.classList.contains("mc-alarm") ? "bad" : "warning"));
   const worst = toned.includes("bad") ? 2 : toned.includes("warning") ? 1 : 0;
   const dot = document.querySelector(".mc-nav [aria-current] .mc-nav-count i")?.dataset.tone;
-  const names = [...root.querySelectorAll(".mcx-table th, .mc-properties dt")].filter(visible).map((element) => element.textContent.trim()).filter(Boolean);
+  // What an operation was given and gave has its own names, written as code.
+  const names = [...root.querySelectorAll(".mcx-table th, .mc-properties dt:not(.mcx-operations-data dt)")].filter(visible).map((element) => element.textContent.trim()).filter(Boolean);
   return { problems, said, worst, dot: dot === "error" ? 2 : dot === "warning" ? 1 : 0, shellDot: !!document.querySelector(".mc-nav")?.checkVisibility(), names };
 };
 

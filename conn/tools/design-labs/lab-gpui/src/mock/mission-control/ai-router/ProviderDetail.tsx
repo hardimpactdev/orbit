@@ -6,8 +6,8 @@ import {
   Detail,
   DetailNotice,
   PanelBarGroup,
+  Properties,
   Property,
-  PropertyList,
   Status,
   Switch,
   Table,
@@ -91,16 +91,6 @@ export function ProviderDetail({
           <PanelBarGroup>{refresh}</PanelBarGroup>
         </>
       }
-      rows={
-        (tokens || ahead.length > 0) && (
-          <>
-            {tokens && <Recording history={fleet.history} tracks={[tokens]} open={open} {...opening} />}
-            {!opening.waiting && ahead.length > 0 && (
-              <Ahead providers={ahead} open={open} label={ahead.length > 1 ? "Fullest account" : "Account limit"} kind="account" to={null} pointed={links.pointed} onPoint={links.rows.onPoint} />
-            )}
-          </>
-        )
-      }
       notices={
         refused ? (
           <DetailNotice tone="error" lead="Account not switched">
@@ -110,80 +100,80 @@ export function ProviderDetail({
           said.view
         )
       }
-      properties={
-        <PropertyList>
+    >
+      {tokens && <Recording history={fleet.history} tracks={[tokens]} open={open} {...opening} />}
+      {!opening.waiting && ahead.length > 0 && (
+        <Ahead providers={ahead} open={open} label={ahead.length > 1 ? "Fullest account" : "Account limit"} kind="account" to={null} pointed={links.pointed} onPoint={links.rows.onPoint} />
+      )}
+      <Cards>
+        <Properties>
           <Property icon="clock" label="Cache updated">
             {updated}
           </Property>
           <Property icon="usage" label="Windows">
             {windows.map(remainingText).join(" · ") || "No quota reported"}
           </Property>
-        </PropertyList>
-      }
-    >
-      <div className="mcx-ai-router-parts">
-        <Cards>
-          <Card title="Accounts" count={provider.accounts.length}>
-            <Table
-              label="Accounts"
-              {...links.list}
-              rows={provider.accounts}
-              rowId={(account) => account.id}
-              empty="No accounts in this pool."
-              detail={(account) => (
-                <>
-                  {account.error && <span className="mcx-ai-router-error">{account.error} · </span>}
-                  {[
-                    account.windows.length && `Resets in ${account.windows.map(resetText).join(", ")}`,
-                    account.label,
-                    !account.error && collected(account),
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </>
-              )}
-              columns={[
-                { key: "account", label: "Account", flex: true, cell: (account) => account.id },
-                { key: "label", label: "Label", flex: true, cell: (account) => account.label, muted: true, from: 880 },
-                { key: "state", label: "State", cell: (account) => <AccountState account={account} />, from: 400 },
-                {
-                  key: "quota",
-                  label: "Quota remaining",
-                  flex: true,
-                  cell: (account) => <QuotaBars windows={paced(account.windows)} />,
-                },
-                {
-                  key: "resets",
-                  label: "Resets in",
-                  cell: (account) => <QuotaResets windows={account.windows} />,
-                  muted: true,
-                  from: 640,
-                },
-                { key: "collection", label: "Collection", cell: collected, muted: true, from: 880 },
-                {
-                  key: "control",
-                  label: "Enabled",
-                  align: "end",
-                  cell: (account) => (
-                    <span className="mcx-ai-router-switch">
-                      <Switch
-                        label={`Use ${account.id}`}
-                        checked={switching?.id === account.id ? account.disabled : !account.disabled}
-                        disabled={!!switching}
-                        onChange={() => {
-                          setRefused(false);
-                          setSwitching(account);
-                        }}
-                      />
-                    </span>
-                  ),
-                },
-              ]}
-            />
-          </Card>
-          <p className="mcx-ai-router-foot">{PACE_LEGEND}</p>
-        </Cards>
-      </div>
+        </Properties>
+        <Card title="Accounts" count={provider.accounts.length}>
+          <Table
+            label="Accounts"
+            {...links.list}
+            rows={provider.accounts}
+            rowId={(account) => account.id}
+            empty="No accounts in this pool."
+            detail={(account) => (
+              <>
+                {account.error && <span className="mcx-ai-router-error">{account.error} · </span>}
+                {[
+                  account.windows.length && `Resets in ${account.windows.map(resetText).join(", ")}`,
+                  account.label,
+                  !account.error && collected(account),
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </>
+            )}
+            columns={[
+              { key: "account", label: "Account", flex: true, cell: (account) => account.id },
+              { key: "label", label: "Label", flex: true, cell: (account) => account.label, muted: true, from: 880 },
+              { key: "state", label: "State", cell: (account) => <AccountState account={account} />, from: 400 },
+              {
+                key: "quota",
+                label: "Quota remaining",
+                flex: true,
+                cell: (account) => <QuotaBars windows={paced(account.windows)} />,
+              },
+              {
+                key: "resets",
+                label: "Resets in",
+                cell: (account) => <QuotaResets windows={account.windows} />,
+                muted: true,
+                from: 640,
+              },
+              { key: "collection", label: "Collection", cell: collected, muted: true, from: 880 },
+              {
+                key: "control",
+                label: "Enabled",
+                align: "end",
+                cell: (account) => (
+                  <span className="mcx-ai-router-switch">
+                    <Switch
+                      label={`Use ${account.id}`}
+                      checked={switching?.id === account.id ? account.disabled : !account.disabled}
+                      disabled={!!switching}
+                      onChange={() => {
+                        setRefused(false);
+                        setSwitching(account);
+                      }}
+                    />
+                  </span>
+                ),
+              },
+            ]}
+          />
+        </Card>
+        <p className="mcx-ai-router-foot">{PACE_LEGEND}</p>
+      </Cards>
     </Detail>
   );
 }

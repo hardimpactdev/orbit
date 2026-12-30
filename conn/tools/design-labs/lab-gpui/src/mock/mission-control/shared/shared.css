@@ -343,6 +343,35 @@
   padding: 16px 12px;
 }
 
+/* What one needs at first sight, in a line under the title. */
+.panel .mcx-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  margin: 8px 0 0;
+  padding: 0;
+  color: var(--muted);
+}
+.mcx-facts > span,
+.mcx-fact {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+.mcx-facts > span + span::before {
+  content: "·";
+  margin-inline-end: 4px;
+}
+.panel .mcx-facts .mc-property-link {
+  min-width: 0;
+  color: var(--ink);
+}
+.mcx-facts .lab-inline-button {
+  margin-block: -2px;
+}
+
 /* Cards, as in the Devices list. */
 .mcx-cards {
   display: grid;
@@ -408,6 +437,10 @@
   border: 1px solid var(--list-line);
   border-radius: calc(var(--control-corner) + 6px);
   background: var(--mcx-card);
+}
+/* Rows in a card have its line, not the page's. */
+.mcx-card .mc-rows {
+  --page-pad: var(--mcx-text);
 }
 .mcx-card > :last-child:is(.mcx-table, :has(.mcx-table)) {
   margin-bottom: -4px;
