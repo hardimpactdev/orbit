@@ -1,15 +1,10 @@
 /* The Instances page's own rules, each under a class of its own (`.mcx-instances-…`). */
 
-/* The list. Wide, the name has a column of its own; narrow, it stands behind the project's, and the second line
-   takes the room there is instead of making its column wider. */
+/* The list. Wide, the name has a column of its own; narrow, it stands behind the project's. */
 @container mc-page (min-width: 640px) {
   .mcx-instances-name {
     display: none;
   }
-}
-.mcx-instances-list .mcx-row-detail {
-  width: 0;
-  min-width: 100%;
 }
 /* How many of all are shown. Narrow, the button that resets it says so in its tooltip. */
 @container mc-page (max-width: 639.98px) {

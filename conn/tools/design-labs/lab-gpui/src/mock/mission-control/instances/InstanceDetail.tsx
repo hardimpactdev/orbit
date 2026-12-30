@@ -26,6 +26,10 @@ import { formatAge } from "../../pullRequestFixture";
 import { Dependencies } from "../projects/Dependencies";
 import { PROCESSES, processState, type Process } from "../processes/fixture";
 import { AnalyticsCards } from "./AnalyticsCards";
+import { PeriodFilter, useEachMeasured, useFleet, useLinks, useRowState } from "../recording/fleet";
+import { deploymentsOf, visitorsOf } from "../recording/project";
+import { Recording } from "../recording/Recording";
+import { tracksOfInstance } from "../recording/workload";
 import { ApplicationLog } from "./ApplicationLog";
 import { DeploymentStatus } from "./DeploymentDetail";
 import {
@@ -59,8 +63,9 @@ const processStatus = (process: Process) => {
   const { words, state } = processState(process);
   return <Status state={state}>{words}</Status>;
 };
-const Processes = ({ rows, onOpen }: { rows: readonly Process[]; onOpen: (row: Process) => void }) => (
+const Processes = ({ rows, onOpen, ...links }: { rows: readonly Process[]; onOpen: (row: Process) => void } & Pick<Parameters<typeof Table<Process>>[0], "marked" | "onPoint">) => (
   <Table
+    {...links}
     label="Processes"
     rows={rows}
     rowId={(row) => row.id}
@@ -257,6 +262,16 @@ export function InstanceDetail({
   const power = () =>
     start("Operation", asleep ? "Wake" : "Sleep", {}, () => ({ power: asleep ? "Awake" : "Asleep" }));
   const { analytics } = record;
+  const fleet = useFleet();
+  const { history } = fleet;
+  const each = useEachMeasured();
+  const production = record.kind === "production";
+  const overview = section !== "dependencies" && state !== "loading";
+  /** In production who came and what went live, else how much of its node it takes. */
+  const tracks = !overview ? [] : production ? [visitorsOf(history, record.projectId), deploymentsOf(history, record.projectId)].flatMap((track) => track ?? []) : each ? tracksOfInstance(history, record) : [];
+  const whole = overview && !production && !each && history.machines.some(({ id }) => id === record.nodeId);
+  const rows = useRowState(fleet, tracks[0]?.id ?? "", tracks[0]?.label ?? "");
+  const links = useLinks(({ id }: { readonly id: string }) => `process:${id}`);
   const processes = PROCESSES.filter(({ owner }) => owner.type === "instance" && owner.id === record.id).map((process) =>
     asleep ? unread(process) : process.status || !node.online ? process : { ...process, status: "active", cpu: 0.02, memory: 180 * 1024 ** 2 },
   );
@@ -269,47 +284,54 @@ export function InstanceDetail({
         onBack={() => open({})}
         title={name}
         actions={
-          <PanelBarGroup>
-            <Menu
-              label={`Actions for ${name}`}
-              entries={[
-                ...(analytics && !analytics.enabled
-                  ? [
-                      {
-                        label: "Enable analytics",
-                        icon: "chart",
-                        run: () => start("Operation", "Analytics enable", {}, (now) => ({ analytics: enabledAnalytics(now) })),
-                      },
-                    ]
-                  : []),
-                { label: "Deploy", icon: "rocket", run: deploy },
-                { label: "Profile", icon: "usage", run: () => setProfiles(true) },
-                "separator",
-                { label: asleep ? "Wake" : "Sleep", icon: asleep ? "snooze-off" : "snooze", run: power },
-                ...(analytics?.enabled
-                  ? ([
-                      "separator",
-                      {
-                        label: "Disable analytics",
-                        icon: "chart",
-                        danger: true,
-                        run: () =>
-                          confirm.ask({
-                            title: "Disable analytics",
-                            body: `Remove every analytics tracking host of ${name}? Plausible stops receiving its visits.`,
-                            confirm: "Disable analytics",
-                            destructive: true,
-                            run: () =>
-                              start("Operation", "Analytics disable", {}, () => ({ analytics: { ...analytics, enabled: false } })),
-                          }),
-                      },
-                    ] as const)
-                  : []),
-              ]}
-            >
-              {(opener) => <PanelBarButton icon="more-horizontal" label="Actions" {...opener} />}
-            </Menu>
-          </PanelBarGroup>
+          <>
+            {tracks.length > 0 && (
+              <PanelBarGroup>
+                <PeriodFilter />
+              </PanelBarGroup>
+            )}
+            <PanelBarGroup>
+              <Menu
+                label={`Actions for ${name}`}
+                entries={[
+                  ...(analytics && !analytics.enabled
+                    ? [
+                        {
+                          label: "Enable analytics",
+                          icon: "chart",
+                          run: () => start("Operation", "Analytics enable", {}, (now) => ({ analytics: enabledAnalytics(now) })),
+                        },
+                      ]
+                    : []),
+                  { label: "Deploy", icon: "rocket", run: deploy },
+                  { label: "Profile", icon: "usage", run: () => setProfiles(true) },
+                  "separator",
+                  { label: asleep ? "Wake" : "Sleep", icon: asleep ? "snooze-off" : "snooze", run: power },
+                  ...(analytics?.enabled
+                    ? ([
+                        "separator",
+                        {
+                          label: "Disable analytics",
+                          icon: "chart",
+                          danger: true,
+                          run: () =>
+                            confirm.ask({
+                              title: "Disable analytics",
+                              body: `Remove every analytics tracking host of ${name}? Plausible stops receiving its visits.`,
+                              confirm: "Disable analytics",
+                              destructive: true,
+                              run: () =>
+                                start("Operation", "Analytics disable", {}, () => ({ analytics: { ...analytics, enabled: false } })),
+                            }),
+                        },
+                      ] as const)
+                    : []),
+                ]}
+              >
+                {(opener) => <PanelBarButton icon="more-horizontal" label="Actions" {...opener} />}
+              </Menu>
+            </PanelBarGroup>
+          </>
         }
         notices={
           <>
@@ -360,28 +382,32 @@ export function InstanceDetail({
         ) : section === "dependencies" ? (
           <Dependencies project={record.projectId} instance={record.id} />
         ) : (
-          <Cards columns>
-            <AnalyticsCards record={record} unavailable={unavailable} />
-            <Setup record={record} wide={!deployments.length} />
-            {deployments.length > 0 && (
-              <Card title="Deployments" count={record.deployments.length > MOST ? `Latest ${MOST}` : record.deployments.length}>
-                <Scroller>
-                  <Deployments rows={deployments} onOpen={(row) => open({ item: record.id, section: "deployment", sub: String(row.id) })} />
-                </Scroller>
+          <>
+            {tracks.length > 0 && <Recording history={history} tracks={tracks} open={open} {...rows} {...links.rows} />}
+            {whole && <p className="mcx-recording-whole">{node.name} knows its load as a whole, not what each instance takes.</p>}
+            <Cards columns>
+              <AnalyticsCards record={record} unavailable={unavailable} period={fleet.period} />
+              <Setup record={record} wide={!deployments.length} />
+              {deployments.length > 0 && (
+                <Card title="Deployments" count={record.deployments.length > MOST ? `Latest ${MOST}` : record.deployments.length}>
+                  <Scroller>
+                    <Deployments rows={deployments} onOpen={(row) => open({ item: record.id, section: "deployment", sub: String(row.id) })} />
+                  </Scroller>
+                </Card>
+              )}
+              {record.operation && (
+                <OperationCard operation={record.operation} onOpen={() => open({ view: "operations", item: String(record.operation!.id) })} />
+              )}
+              <Card title="Processes" count={processes.length}>
+                <Processes rows={processes} onOpen={(row) => open({ view: "processes", item: row.id })} {...links.list} />
               </Card>
-            )}
-            {record.operation && (
-              <OperationCard operation={record.operation} onOpen={() => open({ view: "operations", item: String(record.operation!.id) })} />
-            )}
-            <Card title="Processes" count={processes.length}>
-              <Processes rows={processes} onOpen={(row) => open({ view: "processes", item: row.id })} />
-            </Card>
-            <Card title="Schedules" count={record.schedules.length}>
-              <Schedules rows={record.schedules} onOpen={(row) => open({ view: "schedules", item: `${record.id}-${row.name}` })} />
-            </Card>
-            {record.queue && !unavailable && <QueueCards queue={record.queue} />}
-            <ApplicationLog record={record} unavailable={unavailable} />
-          </Cards>
+              <Card title="Schedules" count={record.schedules.length}>
+                <Schedules rows={record.schedules} onOpen={(row) => open({ view: "schedules", item: `${record.id}-${row.name}` })} />
+              </Card>
+              {record.queue && !unavailable && <QueueCards queue={record.queue} />}
+              <ApplicationLog record={record} unavailable={unavailable} />
+            </Cards>
+          </>
         )}
       </Detail>
       {confirm.view}

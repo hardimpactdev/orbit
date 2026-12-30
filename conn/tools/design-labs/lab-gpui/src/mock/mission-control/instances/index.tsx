@@ -16,7 +16,10 @@ import {
 } from "../shared";
 import { shortName } from "../../generatedName";
 import { DeploymentDetail } from "./DeploymentDetail";
-import { RECORDS, type InstanceRecord } from "./fixture";
+import { PeriodFilter, useFleet, useLinks, useRowState } from "../recording/fleet";
+import { Recording } from "../recording/Recording";
+import { rowsOn } from "../recording/Rows";
+import { RECORDS, recordsIn, type InstanceRecord } from "./fixture";
 import { InstanceDetail, InstanceStatus, nameOf, placementOf } from "./InstanceDetail";
 import "./instances.css";
 
@@ -26,7 +29,9 @@ const STATUSES = [...new Set(RECORDS.map((record) => record.status))].sort();
 
 export default function InstancesPage({ item, section, sub, open }: PageProps) {
   // What was done here lasts as long as the page is open.
-  const [records, setRecords] = useState(RECORDS);
+  const [all, setRecords] = useState(RECORDS);
+  const fleet = useFleet();
+  const records = recordsIn(all, fleet.scene);
   const change = (id: string) => (next: (now: InstanceRecord) => Partial<InstanceRecord>) =>
     setRecords((all) => all.map((record) => (record.id === id ? { ...record, ...next(record) } : record)));
   const [search, setSearch] = useState("");
@@ -34,6 +39,10 @@ export default function InstancesPage({ item, section, sub, open }: PageProps) {
   const [project, setProject] = useState("");
   const [status, setStatus] = useState("");
   const state = useLabChoice("Mission Control", "instancesState", "Instances", ["ready", "loading", "error", "empty"]);
+
+  /** The rows are of what is in production, and name it by its project. */
+  const links = useLinks((record: InstanceRecord) => (record.kind === "production" ? `project:${record.projectId}` : undefined));
+  const opening = useRowState(fleet, "visitors", "Visitors");
 
   if (item) {
     const record = records.find((entry) => entry.id === item);
@@ -75,9 +84,34 @@ export default function InstancesPage({ item, section, sub, open }: PageProps) {
     setProject("");
     setStatus("");
   };
+  if (fleet.state === "error" || state === "empty")
+    return (
+      <Page label="Instances" title={<span aria-hidden="true">Instances</span>}>
+        {state === "empty" ? (
+          <EmptyState icon="package" title="No instances">
+            An instance runs one project on one node. The first one shows here once it is made.
+          </EmptyState>
+        ) : (
+          <Failed title="Instances not loaded" message="The Hub did not answer in time." retry={() => {}} />
+        )}
+      </Page>
+    );
+  const loading = opening.waiting || state === "loading";
   return (
     <Page
       label="Instances"
+      period={<PeriodFilter />}
+      rows={
+        <Recording
+          history={fleet.history}
+          tracks={rowsOn(fleet, { view: "instances" }, ["visitors", "deployments"])}
+          open={open}
+          waiting={loading}
+          notes={{ ...opening.notes, ...(!fleet.history.sites.length && { visitors: "No site counts its visitors yet." }) }}
+          {...links.rows}
+        />
+      }
+      line={false}
       search={search}
       onSearch={setSearch}
       filters={
@@ -102,18 +136,16 @@ export default function InstancesPage({ item, section, sub, open }: PageProps) {
         )
       }
     >
-      {state === "loading" ? (
+      {loading ? (
         <Loading />
       ) : state === "error" ? (
         <Failed title="Instances not loaded" message="The Hub did not answer in time." retry={() => {}} />
-      ) : state === "empty" ? (
-        <EmptyState icon="package" title="No instances">
-          An instance runs one project on one node. The first one shows here once it is made.
-        </EmptyState>
       ) : (
-        <div className="mcx-instances-list">
+        <div className="mcx-list mcx-instances-list">
           <Table
             label="Instances"
+            roomy
+            {...links.list}
             rows={rows}
             rowId={(record) => record.id}
             onOpen={(record) => open({ item: record.id })}
@@ -123,6 +155,7 @@ export default function InstancesPage({ item, section, sub, open }: PageProps) {
               {
                 key: "project",
                 label: "Project",
+                flex: true,
                 // Narrow, without a column for the name, it is `project/name`.
                 cell: (record) => (
                   <>
@@ -136,16 +169,17 @@ export default function InstancesPage({ item, section, sub, open }: PageProps) {
                 key: "name",
                 label: "Name",
                 from: WIDE,
+                flex: true,
                 cell: (record) => <span data-tip={shortName(record.name) === record.name ? undefined : record.name}>{shortName(record.name)}</span>,
                 sort: (record) => record.name,
               },
-              { key: "node", label: "Node", from: WIDE, muted: true, cell: (record) => record.nodeId, sort: (record) => record.nodeId },
-              { key: "placement", label: "Placement", from: WIDE, muted: true, cell: placementOf, sort: placementOf },
-              { key: "domain", label: "Domain", from: WIDE, muted: true, cell: (record) => record.domain, sort: (record) => record.domain },
+              { key: "node", label: "Node", from: WIDE, width: "96px", muted: true, cell: (record) => record.nodeId, sort: (record) => record.nodeId },
+              { key: "placement", label: "Placement", from: 900, width: "128px", muted: true, cell: placementOf, sort: placementOf },
+              { key: "domain", label: "Domain", from: WIDE, flex: true, muted: true, cell: (record) => record.domain, sort: (record) => record.domain },
               {
                 key: "status",
                 label: "Status",
-                width: "104px",
+                width: "120px",
                 cell: (record) => <InstanceStatus status={record.status} />,
                 sort: (record) => record.status,
               },

@@ -1,18 +1,17 @@
 // An instance's visitors: its figures and its most visited pages. In production for a period, with what the
 // cache and sleeping did to each page.
-import { useState } from "react";
-import { Card, Nothing, PanelBarButton, PanelBarGroup, Property, PropertyList, Table, type Column } from "../shared";
+import { Card, Nothing, Property, PropertyList, Table, type Column } from "../shared";
 import type { AnalyticsPage, InstanceRecord, Period } from "./fixture";
 
-const PERIODS: Readonly<Record<Period, string>> = { "24h": "Today", "7d": "7d", "30d": "30d" };
+const PERIODS: Readonly<Record<Period, string>> = { "24h": "24 hours", "7d": "7 days", "30d": "30 days" };
 const all = Object.keys(PERIODS) as Period[];
 const number = new Intl.NumberFormat("en-US");
 const percent = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 1 });
 const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 const days = (period: Period) => (period === "7d" ? 7 : 30);
 
-export function AnalyticsCards({ record, unavailable }: { record: InstanceRecord; unavailable: boolean }) {
-  const [period, setPeriod] = useState<Period>("24h");
+/** `period` is the page's: that of the rows over it. */
+export function AnalyticsCards({ record, unavailable, period }: { record: InstanceRecord; unavailable: boolean; period: Period }) {
   const { analytics } = record;
   if (!analytics?.enabled) return null;
   const error = unavailable ? "Stats cannot be read." : analytics.error;
@@ -63,18 +62,15 @@ export function AnalyticsCards({ record, unavailable }: { record: InstanceRecord
           <Property icon="globe" label="Site">
             <span className="mc-cut">{record.domain}</span>
           </Property>
-          <Property icon="activity" label="Live visitors">
-            {number.format(analytics.live)}
-          </Property>
+          {!production && (
+            <Property icon="activity" label="Live visitors">
+              {number.format(analytics.live)}
+            </Property>
+          )}
           {production ? (
-            <>
-              <Property icon="users" label={`Visitors · ${PERIODS[period]}`}>
-                {number.format(analytics.visitors[period])}
-              </Property>
               <Property icon="show" label={`Pageviews · ${PERIODS[period]}`}>
                 {number.format(analytics.pageviews[period])}
               </Property>
-            </>
           ) : (
             all.map((range) => (
               <Property key={range} icon="users" label={`Past ${range}`}>
@@ -87,17 +83,6 @@ export function AnalyticsCards({ record, unavailable }: { record: InstanceRecord
       <Card
         title="Top pages"
         {...(pages.length > 0 && { count: pages.length })}
-        actions={
-          production && (
-            <PanelBarGroup role="group" aria-label="Analytics period">
-              {all.map((choice) => (
-                <PanelBarButton key={choice} label={PERIODS[choice]} aria-pressed={choice === period} onClick={() => setPeriod(choice)}>
-                  {PERIODS[choice]}
-                </PanelBarButton>
-              ))}
-            </PanelBarGroup>
-          )
-        }
       >
         <Table
           label="Top pages"
@@ -111,7 +96,7 @@ export function AnalyticsCards({ record, unavailable }: { record: InstanceRecord
               ? "Plausible recorded no pages for this period."
               : period === "24h"
                 ? "No pageviews yet today."
-                : `No pages in the previous ${days(period)} full days. Select Today to see today's visits.`
+                : `No pages in the previous ${days(period)} full days.`
           }
         />
         {production && pages.length > 0 && (

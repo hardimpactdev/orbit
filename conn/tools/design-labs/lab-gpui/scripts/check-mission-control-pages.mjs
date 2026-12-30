@@ -232,6 +232,7 @@ const dashboard = async () => {
 const OPENS = {
   nodes: { rows: ["cpu", "memory", "disk"], search: "node-3", state: "15 machines" },
   projects: { rows: ["deployments"], search: "harbor", state: "ready" },
+  instances: { rows: ["visitors", "deployments"], search: "harbor-dev", state: "ready" },
 };
 /**
  * Runs in the page. The rows that a list opens with are the Dashboard's: the same numbers in every state and period.
@@ -296,15 +297,21 @@ const opened = async (OPENS) => {
     if (places() !== before) fail("list", "the rows move while the list is searched", view);
   }
 
-  // What is inside a thing comes to its number.
-  for (const address of ["view=nodes&item=node-1", "view=nodes&item=node-3", "view=nodes&item=node-2&state.mission-control.eachInstance=not%20measured"]) {
+  // What is inside a thing comes to its number, and an instance says of itself what its node says of it.
+  const parts = {};
+  for (const address of ["view=nodes&item=node-1", "view=nodes&item=node-3", "view=nodes&item=node-2&state.mission-control.eachInstance=not%20measured", "view=instances&item=orbit-instance-filters"]) {
     await show(address, "ready", "24h");
     for (const track of all('.mcx-recording-track[data-form="lines"]')) {
       const values = [...track.querySelectorAll(".mcx-recording-value")].map((value) => parseInt(value.textContent) || 0);
       const whole = parseInt(track.querySelector("strong").textContent);
       if (values.reduce((sum, part) => sum + part, 0) !== whole) fail("one count", `${values.join(" + ")} is not ${whole}`, `${address}, ${track.getAttribute("aria-label")}`);
     }
+    const heads = all(".mcx-recording-values thead th").map((head) => head.textContent);
+    const column = (name) => all(".mcx-recording-values tbody tr").map((line) => parseInt(line.children[heads.indexOf(name)].textContent));
+    parts[address] = address.includes("node-3") ? column("orbit/instance-filters, cpu") : address.includes("orbit-instance") ? column("CPU") : [];
   }
+  const [there, here] = [parts["view=nodes&item=node-3"], parts["view=instances&item=orbit-instance-filters"]];
+  if (!there.length || there.some((value, at) => Math.abs(value - here[at]) > 1)) fail("agree", `node-3 says ${there.join(" ")} of the instance, itself ${here.join(" ")}`);
   return problems;
 };
 
