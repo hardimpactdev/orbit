@@ -151,7 +151,7 @@ impl TestHub {
                     let now = orbit_bulk::now();
                     let ticket = Ticket {
                         v: Ticket::version(),
-                        ticket_id: format!("ticket-{artifact}"),
+                        ticket_id: uuid::Uuid::new_v4().simple().to_string(),
                         artifact_id: artifact,
                         kind: Kind::MacosSigning,
                         mode,

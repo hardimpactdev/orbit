@@ -125,6 +125,13 @@ impl Patience {
     }
 }
 
+/// What a log calls the artifact of `ticket`, when it may name it ([`crate::ticket::Kind::is_named_in_logs`]). The Hub knows every
+/// transfer by its ticket.
+fn named(ticket: &Verified) -> Option<&str> {
+    let named = ticket.kind.is_named_in_logs();
+    named.then_some(&*ticket.artifact_id)
+}
+
 /// Reads the artifact of `ticket` into `sink`, resuming at its last checkpoint over as many connections as it takes. The
 /// sink comes back whole. `me` is this node.
 ///
@@ -145,6 +152,8 @@ pub async fn pull<S: Sink>(
         ));
     }
     ticket.admits(&expected.sha256, expected.bytes)?;
+    let (artifact, transfer) = (named(ticket), &*ticket.ticket_id);
+    let bytes = artifact.map(|_| expected.bytes);
     let (mut sink, mut offsets, mut patience) = (sink, Vec::new(), Patience::new());
     let started = Instant::now();
     loop {
@@ -152,21 +161,21 @@ pub async fn pull<S: Sink>(
         let error = match reach(ticket, &ticket.source, identity).await {
             Err(error) => error,
             Ok((mut io, endpoint)) => {
-                tracing::info!(artifact = %ticket.artifact_id, %endpoint, offset, bytes = expected.bytes, "bulk download");
+                tracing::info!(ticket = transfer, artifact, %endpoint, offset, bytes, "bulk download");
                 offsets.push(offset);
                 let (back, result) = session::pull(&mut *io, ticket, expected, sink).await;
                 sink = match (back, result) {
                     (Some(sink), Ok(())) => {
                         let seconds = started.elapsed().as_secs_f64();
                         tracing::info!(
-                            artifact = %ticket.artifact_id, %endpoint, seconds,
+                            ticket = transfer, artifact, %endpoint, seconds,
                             connections = offsets.len(), "bulk download done"
                         );
                         return Ok((sink, Report { endpoint, offsets }));
                     }
                     (Some(sink), Err(error)) => {
                         tracing::warn!(
-                            artifact = %ticket.artifact_id, %endpoint, %error,
+                            ticket = transfer, artifact, %endpoint, %error,
                             offset = sink.offset(), "bulk download interrupted"
                         );
                         let progressed = sink.offset() > offset;
@@ -218,7 +227,7 @@ pub async fn push(
         match attempt.await {
             Ok(report) => return Ok(report),
             Err(error) => {
-                tracing::warn!(artifact = %ticket.artifact_id, %error, "bulk upload interrupted");
+                tracing::warn!(ticket = %ticket.ticket_id, artifact = named(ticket), %error, "bulk upload interrupted");
                 patience.after(error, false).await?;
             }
         }

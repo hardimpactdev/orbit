@@ -241,6 +241,10 @@ impl rpc::Handler for MacRpcHandler {
         self.relay.task_work(call).await
     }
 
+    fn order_outcome(&self, id: &str) -> Result<rpc::OrderOutcomeReply, String> {
+        self.in_flight.outcome(&self.journal, id)
+    }
+
     fn cancel_order(&self, call: rpc::CancelOrder) -> Result<rpc::CancelOrderReply, String> {
         if call.kind != action::CI_SCALESET_RUN {
             return self.in_flight.cancel(&self.journal, call);

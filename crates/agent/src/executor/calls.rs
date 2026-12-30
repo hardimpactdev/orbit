@@ -9,10 +9,10 @@ use orbit_proto::rpc::{
     AnnotationDeliver, AnnotationDeliverReply, BrokerInspect, BrokerInspection,
     CaddyMetricsDiscovery, CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema,
     DatabaseTables, DependencyScan, DockerAvailable, DockerProcessState, FirewallAudit,
-    FirewallList, Handler, NodeDoctor, ProcessLogs, ProcessLogsReply, QueryRows, ScheduleLogs,
-    ScheduleLogsReply, SchemaTables, TableNames, TaskHistory, TaskHistoryReply, TaskMetrics,
-    TaskMetricsReply, TaskReceipt, TaskTurn, TaskTurnReply, TaskWork, ToolScan, ToolScanReply,
-    WebsocketHealth,
+    FirewallList, Handler, NodeDoctor, OrderOutcomeReply, ProcessLogs, ProcessLogsReply, QueryRows,
+    ScheduleLogs, ScheduleLogsReply, SchemaTables, TableNames, TaskHistory, TaskHistoryReply,
+    TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn, TaskTurnReply, TaskWork, ToolScan,
+    ToolScanReply, WebsocketHealth,
 };
 use tokio_util::bytes::Bytes;
 
@@ -95,6 +95,10 @@ impl Handler for Calls {
         _: CaddyMetricsDiscovery,
     ) -> Result<Option<orbit_proto::metrics::CaddyMetricsTargets>, String> {
         super::metrics::caddy_targets(&self.0).await
+    }
+
+    fn order_outcome(&self, id: &str) -> Result<OrderOutcomeReply, String> {
+        self.1.outcome(&self.2, id)
     }
 
     fn cancel_order(&self, call: CancelOrder) -> Result<CancelOrderReply, String> {
@@ -288,6 +292,15 @@ mod tests {
         let answer: orbit_proto::rpc::Answer<CancelOrderReply> =
             serde_json::from_slice(&answer.await).unwrap();
         assert_eq!(answer.into_result(), Ok(CancelOrderReply::Fenced));
+        for (id, running) in [("op.0", false), ("op.1", true)] {
+            let _claim = running.then(|| calls.1.claim(id));
+            let outcome = calls.order_outcome(id).unwrap();
+            assert_eq!(outcome == OrderOutcomeReply::Running, running);
+            if let OrderOutcomeReply::Ended(result) = outcome {
+                let code = result.error_code.as_deref();
+                assert_eq!(code, Some(orbit_proto::rpc::CANCELLED));
+            }
+        }
 
         for (request, reason) in [
             (serde_json::json!("synthetic-hunter2"), "invalid stream: "),

@@ -2525,6 +2525,34 @@ mod tests {
         );
     }
 
+    /// The order is the production one, so its download is the first thing that the simulated Mac cannot do.
+    #[test]
+    fn no_value_of_a_chromium_order_is_logged() {
+        let order = production_chromium_order_json();
+        let (log, logging) = crate::test_bus::logs();
+        let refused = run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-other001", Vec::new()),
+            &FakeChromiumRunner::new(CEF_UPSTREAM_SHA256),
+            &order,
+        );
+        drop(logging);
+        assert_eq!(refused.unwrap_err().code(), error_code::INPUT_UNAVAILABLE);
+        let logged = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+        assert!(logged.contains("resolved Developer ID signing identity"));
+        for name in [
+            "chromium",
+            "cef_version",
+            "platform",
+            "expected_identifier",
+            "source_commit",
+        ] {
+            let value = order[name].as_str().unwrap();
+            assert!(!logged.contains(value), "{name} is logged: {logged}");
+        }
+        assert!(!logged.contains("CefFrameworkArm64") && !logged.contains("sign-"));
+    }
+
     #[test]
     fn chromium_sign_refuses_bad_order_non_mini_vm_bad_python_and_non_aqua_via_public_run() {
         let valid_params = production_chromium_order_json();

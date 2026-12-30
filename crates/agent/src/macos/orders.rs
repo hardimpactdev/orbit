@@ -1174,6 +1174,20 @@ impl InFlight {
         }
     }
 
+    /// What became of the order `id` ([`Journal::outcome`]). No order ends while it looks.
+    pub(super) fn outcome(
+        &self,
+        journal: &Journal,
+        id: &str,
+    ) -> Result<rpc::OrderOutcomeReply, String> {
+        let state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        journal.outcome(id, state.orders.contains_key(id))
+    }
+
     /// Signals an in-flight order or durably fences an unstarted order in the journal so a stale
     /// delivery cannot run later.
     pub(crate) fn cancel(

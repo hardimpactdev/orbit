@@ -116,7 +116,9 @@ struct World {
     journal: Journal,
     seal: Arc<SealKey>,
     nats: OrderConsumer<MacOrderHandler, Receipts>,
-    _serving: [Serving; 2],
+    /// The order service, which a test may replace.
+    orders: Option<Serving>,
+    _calls: Serving,
     /// Everything that any thread of the agent logged.
     log: Arc<Mutex<Vec<u8>>>,
     dir: tempfile::TempDir,
@@ -189,12 +191,8 @@ impl World {
         ));
         let (own, receipts) = (journal.clone(), Receipts::default());
         let orders = BusOrders::new(NODE, hub_key, own, handler.clone(), receipts);
-        let serving = [
-            orders.serve(&line.node).await.unwrap(),
-            serve_calls(&line.node, NODE, Arc::clone(&calls))
-                .await
-                .unwrap(),
-        ];
+        let orders = Some(orders.serve(&line.node).await.unwrap());
+        let serving = serve_calls(&line.node, NODE, Arc::clone(&calls)).await;
         let seal = Arc::new(SealKey::generate());
         let nats = OrderConsumer {
             node: NODE.into(),
@@ -215,7 +213,8 @@ impl World {
             journal,
             seal,
             nats,
-            _serving: serving,
+            orders,
+            _calls: serving.unwrap(),
             log,
             dir,
         }
@@ -275,6 +274,14 @@ impl World {
         let subject = fleet::to_node(NODE, fleet::RPC);
         let answer = self.line.hub.call(&subject, payload.into(), PATIENCE).await;
         answer.unwrap().to_vec()
+    }
+
+    async fn outcome(&self, id: &str, wait_seconds: u64) -> rpc::OrderOutcomeReply {
+        let id = id.to_owned();
+        let request = rpc::Request::new(&rpc::OrderOutcome { id, wait_seconds }).unwrap();
+        let answer = self.call(request.encode().unwrap().to_vec()).await;
+        let answer: Answer<rpc::OrderOutcomeReply> = serde_json::from_slice(&answer).unwrap();
+        answer.into_result().unwrap()
     }
 
     async fn cancel(&self, id: &str, kind: &str) -> rpc::CancelOrderReply {
@@ -571,6 +578,100 @@ fn an_order_cancelled_before_its_turn_never_begins() {
         assert!(busy.iter().all(|result| result.ok));
         assert_eq!(steady(&queued), steady(&nats), "as over NATS");
         assert_eq!(mac.ctx.devices.digest(), None, "it never began");
+    });
+}
+
+/// The Mac's own claims and journal around a scale set runner on a simulated host: this one is trusted with none.
+struct ScaleSetMac(MacOrderHandler, Arc<scaleset::tests::Fixture>);
+
+impl OrderHandler for ScaleSetMac {
+    type Claim = <MacOrderHandler as OrderHandler>::Claim;
+    type After = ();
+
+    fn claim(&self, id: &str) -> Result<Self::Claim, crate::orders::ClaimBusy> {
+        self.0.claim(id)
+    }
+
+    async fn execute<D: OrderDelivery>(
+        &self,
+        _: &D,
+        _: &Self::Claim,
+        _: bool,
+        _: DateTime<Utc>,
+        mut request: orbit_proto::ActionRequest,
+        _: Duration,
+    ) -> (ActionResult, Option<()>) {
+        let runner = Arc::clone(&self.1);
+        let run = move || runner.run("op.ci", &mut request);
+        (tokio::task::spawn_blocking(run).await.unwrap(), None)
+    }
+
+    async fn on_settled(&self, _: &Order, _: &ActionResult, _: bool, _: bool, _: Option<()>) {}
+}
+
+/// A Hub that restarts during a scale set job lost its call. It asks the Mac what became of the order: nothing is ended while the job
+/// runs, and once it did the whole result is there, with the proof that the Mac cleaned up. No question starts the job again.
+#[test]
+fn a_scale_set_result_is_found_after_its_caller_was_lost() {
+    use orbit_proto::rpc::OrderOutcomeReply::{Ended, Interrupted, Running, Unknown};
+    use orbit_proto::scaleset::RunOutcome;
+
+    on_a_mac(async |mac| {
+        let root = mac.dir.path().canonicalize().unwrap().join("ci");
+        std::fs::create_dir(&root).unwrap();
+        let ci = Arc::new(scaleset::tests::Fixture::new(&root));
+        drop(mac.orders.take());
+        let orders = BusOrders::new(
+            NODE,
+            mac.ctx.hub_key.clone(),
+            mac.journal.clone(),
+            ScaleSetMac(mac.handler.clone(), Arc::clone(&ci)),
+            Receipts::default(),
+        );
+        mac.orders = Some(orders.serve(&mac.line.node).await.unwrap());
+        let job = scaleset::tests::Fixture::job("run-1", "runner-1", SECRET);
+        assert_eq!(mac.outcome("op.ci", 0).await, Unknown);
+
+        let order = mac.order("op.ci", action::CI_SCALESET_RUN, &job);
+        let signed = order.sign(&mac.line.fleet.hub_key).unwrap();
+        {
+            let call = mac.send(signed);
+            let running = eventually("the job runs", || ci.started() == ["run-1"]);
+            tokio::select! {
+                ended = call => panic!("{ended:?}"),
+                () = running => {}
+            }
+        }
+        mac.line.replace_hub().await;
+        assert_eq!(mac.outcome("op.ci", 0).await, Running);
+        assert_eq!(mac.outcome("op.ci", 1).await, Running);
+
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            ci.release();
+        };
+        let (ended, ()) = tokio::join!(mac.outcome("op.ci", 20), release);
+        let Ended(result) = ended else {
+            panic!("{ended:?}");
+        };
+        assert!(result.ok, "{result:?}");
+        let outcome = serde_json::from_value(result.output.clone()).unwrap();
+        let RunOutcome::MacosNative(run) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!((&*run.run_id, &*run.runner_name), ("run-1", "runner-1"));
+        assert!(run.cleanup_verified && run.slot.starts_with("slot-"));
+        let kept = mac.journal.get("op.ci").unwrap().unwrap().result;
+        assert_eq!(kept.as_ref(), Some(&result));
+        assert_eq!(mac.outcome("op.ci", 0).await, Ended(result));
+        assert_eq!(ci.started(), ["run-1"]);
+
+        // A former run of the agent began this one.
+        let cut = action::CI_SCALESET_RUN;
+        mac.journal.start("op.cut", cut).unwrap();
+        assert_eq!(mac.outcome("op.cut", 20).await, Interrupted);
+        assert!(mac.journal.get("op.cut").unwrap().unwrap().result.is_none());
+        mac.assert_nothing_secret_is_logged().await;
     });
 }
 
@@ -1055,6 +1156,13 @@ fn artifacts_move_over_the_lane_that_the_bus_opens() {
             (hub.kept("sign-out-0000002"), hub.kept("bundle-2")),
             (None, None)
         );
+        // What the order calls its artifacts is its own business.
+        let logged = String::from_utf8_lossy(&mac.log.lock().unwrap()).into_owned();
+        assert!(logged.contains("bulk download done"));
+        let named = logged
+            .lines()
+            .find(|line| line.contains("sign-in-") || line.contains("sign-out-"));
+        assert_eq!(named, None);
     });
 }
 
