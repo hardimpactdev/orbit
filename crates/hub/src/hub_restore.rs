@@ -58,7 +58,7 @@ ORBIT_HUB_BACKUP_S3_BUCKET, ORBIT_HUB_BACKUP_S3_REGION, ORBIT_HUB_BACKUP_S3_ACCE
 ORBIT_HUB_BACKUP_S3_SECRET_ACCESS_KEY from the environment, never from arguments.
 
   --generation       latest, previous or a backup ID; there is no fallback between them
-  --database         the new Hub's ORBIT_DB; it, its -wal and its -shm must not exist
+  --database         the new Hub's ORBIT_DB, named hub.db; it, its -wal and its -shm must not exist
   --serving-node     the new serving host's node name (with --serving-address)
   --serving-address  the new serving host's WireGuard address (with --serving-node)
 ";
@@ -320,7 +320,7 @@ impl RecoveryStorage {
     }
 }
 
-/// The database path and its directory, checked to hold no database yet.
+/// The path of the Hub's `hub.db` and its directory, checked to hold no database yet.
 #[derive(Debug)]
 pub(crate) struct Target {
     database: PathBuf,
@@ -329,6 +329,7 @@ pub(crate) struct Target {
 
 impl Target {
     pub(crate) fn new(database: &Path) -> anyhow::Result<Self> {
+        orbit_hub_core::state::check_database(database)?;
         let parent = database
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())

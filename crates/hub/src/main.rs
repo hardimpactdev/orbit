@@ -157,8 +157,9 @@ fn main() -> ExitCode {
         // backup. It needs no database, Hub configuration or NATS, so it runs before all of them.
         Command::HubRestore => hub_restore::main(args[1..].to_vec()),
         Command::Offline(command) => {
-            let db_path = std::env::var_os("ORBIT_DB").unwrap_or_else(|| "orbit.db".into());
-            match run_offline_command(command, db_path.as_ref(), args[1..].to_vec()) {
+            let output = orbit_hub_core::state::database_path()
+                .and_then(|db_path| run_offline_command(command, &db_path, args[1..].to_vec()));
+            match output {
                 Ok(output) => {
                     print!("{output}");
                     ExitCode::SUCCESS
@@ -411,9 +412,9 @@ fn bus_config() -> anyhow::Result<zeroize::Zeroizing<String>> {
     let network = access::WireGuardNetwork::from_env()?;
     let serving = orbit_hub_core::state::Serving::from_env(network)?
         .context("ORBIT_SERVING_NODE and ORBIT_SERVING_ADDRESS are required")?;
-    let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
-    let app = app::tool(&db_path, network);
-    bus_config_in(app, &serving, db_path.as_ref())
+    let db_path = orbit_hub_core::state::database_path()?;
+    let app = app::tool(db_path.to_str().context("ORBIT_DB must be UTF-8")?, network);
+    bus_config_in(app, &serving, &db_path)
 }
 
 /// The config under the Fleet Root CA in the database at `db_path`, which gets one when it has none. The Hub's own node holds
@@ -532,13 +533,16 @@ fn fleet_ca(args: Vec<String>) -> anyhow::Result<()> {
         .map(String::as_str)
         .filter(|a| *a != "--replace")
         .collect();
-    let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
-    // `generate` and `import` make a new Hub's database, but only at a path that holds nothing yet.
-    if rest.as_slice() == ["show"] || std::path::Path::new(&db_path).is_symlink() {
-        orbit_hub_core::state::require_database(db_path.as_ref())?;
+    let db_path = orbit_hub_core::state::database_path()?;
+    // `generate` and `import` make a new Hub's database.
+    if rest.as_slice() == ["show"] {
+        orbit_hub_core::state::require_database(&db_path)?;
     }
-    let app = app::tool(&db_path, access::WireGuardNetwork::from_env()?);
-    let ready = orbit_hub_core::nats_config::holds_roots(db_path.as_ref());
+    let app = app::tool(
+        db_path.to_str().context("ORBIT_DB must be UTF-8")?,
+        access::WireGuardNetwork::from_env()?,
+    );
+    let ready = orbit_hub_core::nats_config::holds_roots(&db_path);
     let run = |work: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Option<pki::Summary>, pki::Error>>>,
     >| {
@@ -590,10 +594,9 @@ fn actions_preflight(args: Vec<String>) -> anyhow::Result<github::actions::prefl
         api.starts_with("https://") && !api.contains(|c: char| c.is_whitespace() || c.is_control()),
         "ORBIT_GITHUB_API_URL must be an https URL"
     );
-    let db_path = std::env::var_os("ORBIT_DB").unwrap_or_else(|| "orbit.db".into());
-    let db_path = std::path::Path::new(&db_path);
+    let db_path = orbit_hub_core::state::database_path()?;
     anyhow::ensure!(db_path.exists(), "no Hub database at ORBIT_DB");
-    let app = app::offline_tool(db_path, true);
+    let app = app::offline_tool(&db_path, true);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -626,8 +629,7 @@ fn broker_probe(
     let seed = zeroize::Zeroizing::new(
         std::env::var("ORBIT_NATS_SEED").context("ORBIT_NATS_SEED is required")?,
     );
-    let db_path =
-        std::path::PathBuf::from(std::env::var_os("ORBIT_DB").unwrap_or_else(|| "orbit.db".into()));
+    let db_path = orbit_hub_core::state::database_path()?;
     let keys = nats_auth::Keys::from_seed(&seed)?.in_phase(db::nats_user::read_stored(&db_path)?);
     let broker = orbit_hub_core::EffectiveBroker::resolve(
         &db_path,

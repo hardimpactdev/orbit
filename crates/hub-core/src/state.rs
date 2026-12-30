@@ -105,12 +105,50 @@ fn conn_ports(value: &str) -> anyhow::Result<(u16, u16)> {
     }
 }
 
-/// Refuses `db_path` when the Hub's database is not there, also when it is a link whose target is gone or a file without
-/// one. Opening it would silently start a blank Hub.
+/// The one name of the Hub's database. `ORBIT_DB` says in which folder it is.
+pub const DATABASE: &str = "hub.db";
+
+/// `ORBIT_DB` as it is set, else [`DATABASE`] in the working folder. For what lies beside the database of a Hub that
+/// already serves; anything that opens the database takes [`database_path`].
+pub fn database_setting() -> std::path::PathBuf {
+    std::env::var_os("ORBIT_DB").map_or_else(|| DATABASE.into(), Into::into)
+}
+
+/// The path of the Hub's database, whether or not it exists.
 ///
 /// # Errors
-/// When there is no database.
+/// As [`check_database`].
+pub fn database_path() -> anyhow::Result<std::path::PathBuf> {
+    let path = database_setting();
+    check_database(&path)?;
+    Ok(path)
+}
+
+/// Refuses a path that does not end in [`DATABASE`], and a link, which would give another file that name.
+///
+/// # Errors
+/// When it names another file or a link.
+pub fn check_database(path: &std::path::Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        path.file_name() == Some(DATABASE.as_ref()),
+        "the Hub's database must be named {DATABASE}, and ORBIT_DB must name it: {} is another file",
+        path.display()
+    );
+    anyhow::ensure!(
+        !path.is_symlink(),
+        "the Hub's database must be a file: {} is a link",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Refuses `db_path` when the Hub's database is not there, also when the file is empty. Opening it would silently start a
+/// blank Hub.
+///
+/// # Errors
+/// When there is no database, and as [`check_database`].
 pub fn require_database(db_path: &std::path::Path) -> anyhow::Result<()> {
+    check_database(db_path)?;
     anyhow::ensure!(
         std::fs::metadata(db_path).is_ok_and(|file| file.is_file() && file.len() > 0),
         "no Hub database at {}: check ORBIT_DB. `orbit-hub hub-restore` restores one, and `orbit-hub fleet-ca generate` \
@@ -135,8 +173,12 @@ impl Config {
             .ok()
             .filter(|v| !v.is_empty());
         let listen = var("ORBIT_LISTEN", "127.0.0.1:8080");
-        let db_path = var("ORBIT_DB", "orbit.db");
-        require_database(std::path::Path::new(&db_path))?;
+        let db_path = database_path()?;
+        require_database(&db_path)?;
+        let db_path = db_path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("ORBIT_DB must be UTF-8"))?;
         let broker = EffectiveBroker::resolve(
             std::path::Path::new(&db_path),
             std::env::var("ORBIT_NATS_URL").ok(),
@@ -1018,25 +1060,31 @@ mod settings_tests {
     }
 
     #[test]
-    fn a_missing_database_is_refused_and_never_made() {
+    fn only_an_existing_hub_db_is_the_hubs_database() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("hub.db");
-        let refused = || {
-            let error = require_database(&db).unwrap_err().to_string();
-            assert!(error.contains("no Hub database at"), "{error}");
+        let other = dir.path().join("other.db");
+        let refused = |path: &std::path::Path, reason: &str| {
+            let error = require_database(path).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
         };
-        // A database under another name is not this one.
-        std::fs::write(dir.path().join("other.db"), "live").unwrap();
-        refused();
+        // A database under another name is neither served nor taken for the missing one.
+        std::fs::write(&other, "live").unwrap();
+        refused(&other, "must be named hub.db");
+        refused(&db, "no Hub database at");
         assert!(!db.exists());
 
-        let target = dir.path().join("moved.db");
-        std::os::unix::fs::symlink(&target, &db).unwrap();
-        refused();
-        assert!(!target.exists());
-        std::fs::write(&target, "").unwrap();
-        refused();
-        std::fs::write(&target, "live").unwrap();
+        // Nor does a link give it the name.
+        std::os::unix::fs::symlink(&other, &db).unwrap();
+        refused(&db, "is a link");
+        std::fs::remove_file(&other).unwrap();
+        refused(&db, "is a link");
+        assert!(!other.exists());
+
+        std::fs::remove_file(&db).unwrap();
+        std::fs::write(&db, "").unwrap();
+        refused(&db, "no Hub database at");
+        std::fs::write(&db, "live").unwrap();
         require_database(&db).unwrap();
     }
 }

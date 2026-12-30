@@ -776,11 +776,11 @@ struct System {
 
 impl System {
     fn from_env() -> Self {
-        let db = std::env::var_os("ORBIT_DB").unwrap_or_else(|| "orbit.db".into());
+        let db = orbit_hub_core::state::database_setting();
         Self {
             local: Arc::new(Local {
                 paths: orbit_broker_handoff::Paths::default(),
-                handoff: orbit_broker_handoff::Handoff::new(handoff_dir(std::path::Path::new(&db))),
+                handoff: orbit_broker_handoff::Handoff::new(handoff_dir(&db)),
                 service: orbit_broker_handoff::Systemd,
             }),
         }
