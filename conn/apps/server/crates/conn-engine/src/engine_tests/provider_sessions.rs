@@ -1031,7 +1031,7 @@ const ANSWER: &str = "v=0\r\na=ice-pwd:synthetic-answer-secret\r\n";
 const APP_SERVER: &str = r#"#!/bin/sh
 emit() { printf '%s\n' "$1"; }
 (while test -e "$0"; do
-  if test -e "$0.emit"; then cat "$0.emit"; rm "$0.emit"; fi
+  if mv "$0.emit" "$0.sent" 2>/dev/null; then cat "$0.sent"; fi
   sleep 0.02
 done) &
 trap "kill $!" EXIT
@@ -1143,7 +1143,15 @@ impl Voice {
         }
     }
 
-    fn emit(&self, frames: &[Value]) {
+    /// Hands the frames over once the app-server took the ones before.
+    async fn emit(&self, frames: &[Value]) {
+        timeout(Duration::from_secs(5), async {
+            while self.db.0.join("codex.emit").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the app-server takes the frames");
         let text: String = frames.iter().map(|f| format!("{f}\n")).collect();
         let part = self.db.0.join("codex.part");
         std::fs::write(&part, text).unwrap();
@@ -1378,7 +1386,7 @@ async fn realtime_owner_lifetime_refuses_a_busy_or_unsupported_thread() {
     })
     .await;
     assert_eq!(v.start(1).await.unwrap_err()["reason"], "busy");
-    v.emit(&[voice_turn("text1", Some("completed"))]);
+    v.emit(&[voice_turn("text1", Some("completed"))]).await;
     let view = run_to_end(&v.engine, "t1", "run:t1:1").await;
     assert_eq!(view["runs"][0]["status"], "completed");
 
@@ -1601,7 +1609,8 @@ async fn realtime_handoff_once() {
                 "input_item_id": "in1", "source_event_ids": ["e1"], "turn_id": "v1"}}),
         ),
         project_show("v1", "inProgress"),
-    ]);
+    ])
+    .await;
     let view = v
         .until("the voice run shows its tool", |view| {
             items_of(view, "dynamic_tool").len() == 1
@@ -1616,7 +1625,7 @@ async fn realtime_handoff_once() {
     wake["creationSource"] = json!("mcp");
     wake["dispatchMode"] = json!({"type": "queue_after_active"});
     dispatch(&v.engine, wake).await;
-    v.emit(&[voice_turn("v2", None)]);
+    v.emit(&[voice_turn("v2", None)]).await;
     let view = v
         .until("the second voice run waits", |view| {
             view["runs"][3]["status"] == "queued"
@@ -1629,7 +1638,8 @@ async fn realtime_handoff_once() {
         voice_turn("v1", Some("completed")),
         voice_turn("v1", Some("completed")),
         speech("e2", "assistant", "It is a synthetic project."),
-    ]);
+    ])
+    .await;
     v.until("the second voice run", |view| {
         view["runs"][3]["status"] == "running"
     })
@@ -1641,7 +1651,7 @@ async fn realtime_handoff_once() {
     let view = projection(&v.engine, "t1").await;
     assert_eq!(view["runs"][3]["status"], "running");
     assert_eq!(view["runs"][2]["status"], "queued");
-    v.emit(&[voice_turn("v2", Some("interrupted"))]);
+    v.emit(&[voice_turn("v2", Some("interrupted"))]).await;
     run_to_end(&v.engine, "t1", "run:t1:3").await;
     let view = v.text("after", "and in text?", "run:t1:5").await;
 
@@ -1710,7 +1720,8 @@ async fn realtime_direct_tail_once() {
         speech("e1", "user", "same words"),
         speech("e2", "user", "same words"),
         speech("e3", "assistant", "a synthetic reply"),
-    ]);
+    ])
+    .await;
     v.until("the speech", |view| texts(view, "assistant").len() == 2)
         .await;
     v.engine.stop_voice_call(1, "t1", &id).unwrap();
