@@ -2170,14 +2170,12 @@ async fn a_copy_keeps_a_process_stopped_that_its_default_stopped(app: Applicatio
 }
 
 /// Fails the first `instance.create` as a Process that did not start; answers every later one.
-static CREATE_FAILED_ONCE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 fn failing_once_agent() -> Application {
     crate::app::testing_with(|s| {
-        let agent = crate::bus::fake::Agent::new(|kind, _| {
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let agent = crate::bus::fake::Agent::new(move |kind, _| {
             if kind == orbit_proto::action::INSTANCE_CREATE
-                && !CREATE_FAILED_ONCE.swap(true, std::sync::atomic::Ordering::SeqCst)
+                && !failed.swap(true, std::sync::atomic::Ordering::SeqCst)
             {
                 return Err(orbit_proto::ActionError::coded(
                     "process.start_failed",
@@ -2198,6 +2196,78 @@ fn failing_once_agent() -> Application {
             crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
         );
     })
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn conn_rejects_an_invalid_linux_peer_and_keeps_the_mac_host(_app: Application) {
+    nodes().await;
+    let mut node = db::get_node("dev").await.unwrap().unwrap();
+    node.wireguard_ip = None;
+    assert_eq!(super::conn_address(&node).unwrap().to_string(), node.host);
+    for address in ["203.0.113.1", "127.0.0.1", "invalid"] {
+        node.wireguard_ip = Some(address.into());
+        assert!(super::conn_address(&node).is_err());
+    }
+    node.platform = "macos".into();
+    node.wireguard_ip = Some("10.44.0.17".into());
+    assert_eq!(super::conn_address(&node).unwrap().to_string(), node.host);
+}
+
+#[laravel::test(app = failing_once_agent)]
+async fn conn_uses_the_linux_peer_address_even_on_retry_after_relay_bootstrap(app: Application) {
+    retry_linux_conn(app, false).await;
+}
+
+#[laravel::test(app = failing_once_agent)]
+async fn conn_retry_repairs_the_url_even_after_the_environment_was_saved(app: Application) {
+    retry_linux_conn(app, true).await;
+}
+
+async fn retry_linux_conn(app: Application, saved_environment: bool) {
+    let s = state(&app).await;
+    online_dev(&s).await;
+    project(&s, "shop", "laravel-app").await;
+    db::sql("UPDATE nodes SET wireguard_ip = '10.44.0.17' WHERE name = 'dev'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let req = json!({"project":"shop", "node":"dev", "name":"default"});
+    let (st, body) = create(&s, req.clone()).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
+    let op = crate::api::tests::finished(&s, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "failed", "{op}");
+    let first = db::conn::get(id).await.unwrap().unwrap();
+    assert_eq!(first.url, format!("http://10.44.0.17:{}", first.port));
+
+    // A previous Hub reserved the bootstrap address. Route setup can fail even
+    // after the Hub recorded a successful Conn startup on another interface.
+    if saved_environment {
+        db::conn::set_environment_id(id, "env-1", Utc::now())
+            .await
+            .unwrap();
+    }
+    db::conn::relocate(id, "dev", "10.44.0.5", first.port, Utc::now())
+        .await
+        .unwrap();
+    let (st, body) = create(&s, req).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let op = crate::api::tests::finished(&s, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let live = db::conn::get(id).await.unwrap().unwrap();
+    assert_eq!(live.url, first.url);
+    assert_eq!(live.environment_id.as_deref(), Some("env-1"));
+    let runs = s.bus.agent().unwrap().runs();
+    let creates: Vec<_> = runs
+        .iter()
+        .filter(|r| r.kind == orbit_proto::action::INSTANCE_CREATE)
+        .collect();
+    assert_eq!(creates.len(), 2);
+    for order in creates {
+        assert_eq!(order.params["conn"]["listen"], "10.44.0.17");
+        assert_eq!(order.params["conn"]["port"], first.port);
+    }
 }
 
 /// A create retry takes each Process's desired state from the default again (Orbit's `forCreateRetry`): the failed

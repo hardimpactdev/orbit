@@ -208,7 +208,7 @@ pub async fn development_plan(
     let conn_to = match conn_from {
         None => None,
         Some(_) => {
-            crate::api::private_address(destination)?;
+            super::conn_address(destination)?;
             let node = &destination.name;
             let port = crate::db::conn::free_port(node, state.conn_ports)
                 .await?

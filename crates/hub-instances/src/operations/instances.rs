@@ -1298,28 +1298,45 @@ async fn conn_params(i: &Instance, p: &Project, domain: Option<&str>) -> Result<
                 "the Instance has no Conn Server port",
             )
         })?;
-    publication(i, p, &i.node, env.port, domain).await
+    let node = crate::db::get_node(&i.node)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("node {} was removed", i.node))?;
+    let host = crate::api::instances::conn_address(&node)
+        .map_err(|e| e.message)?
+        .to_string();
+    // A failed create on an older Hub may have reserved the relay address.
+    // Keep the port and repair the stored URL before retrying the order.
+    if node.platform == "linux" && env.url != format!("http://{host}:{}", env.port) {
+        crate::db::conn::relocate(i.id, &i.node, &host, env.port, Utc::now())
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(publication_payload(i, p, &host, &i.node, env.port, domain))
 }
 
 /// Where a transfer's destination publishes the Instance's Conn Server: its address and the port reserved there.
 pub async fn conn_publication(i: &Instance, node: &str, port: u16) -> Result<Value, JobError> {
     let p = project_by_id(i.project_id).await?;
-    publication(i, &p, node, port, instance_domain(i).await?.as_deref()).await
+    let host = conn_host(node).await?;
+    Ok(publication_payload(
+        i,
+        &p,
+        &host,
+        node,
+        port,
+        instance_domain(i).await?.as_deref(),
+    ))
 }
 
-async fn publication(
-    i: &Instance,
-    p: &Project,
-    node: &str,
-    port: u16,
-    domain: Option<&str>,
-) -> Result<Value, crate::operations::JobError> {
-    let host = crate::db::get_node(node)
+pub(super) async fn conn_host(node: &str) -> Result<String, String> {
+    let node = crate::db::get_node(node)
         .await
         .map_err(db_err)?
-        .ok_or_else(|| format!("node {node} was removed"))?
-        .host;
-    Ok(publication_payload(i, p, &host, node, port, domain))
+        .ok_or_else(|| format!("node {node} was removed"))?;
+    crate::api::instances::conn_address(&node)
+        .map(|ip| ip.to_string())
+        .map_err(|e| e.message)
 }
 
 /// The `conn` order: where the proxy listens, the server's label and title, and the Instance's Orbit identity, which

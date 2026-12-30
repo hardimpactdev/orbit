@@ -388,15 +388,9 @@ async fn require_private_destination(plan: &Plan) -> Result<(), JobError> {
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("node {} was removed", plan.destination))?;
-    crate::api::private_address(&node).map(drop).map_err(|_| {
-        JobError::coded(
-            "instance.transfer_destination_address",
-            format_args!(
-                "node {} must have a private IPv4 address as its host to serve the Instance's Conn Server, not {}",
-                node.name, node.host
-            ),
-        )
-    })
+    crate::api::instances::conn_address(&node)
+        .map(drop)
+        .map_err(|e| JobError::coded("instance.transfer_destination_address", e.message))
 }
 
 /// Every reversible step: the paths, the export, its copy, the import, the destination's environment and wake, the Conn port on
@@ -1127,7 +1121,7 @@ async fn move_records(
     (environment, access, leftovers): (&Map<String, Value>, &Value, &attach::Leftovers),
 ) -> Result<(), JobError> {
     let conn_target = match plan.conn_to {
-        Some(port) => Some((host(&plan.destination).await?, port)),
+        Some(port) => Some((instances::conn_host(&plan.destination).await?, port)),
         None => None,
     };
     let now = Utc::now();
@@ -1220,7 +1214,7 @@ async fn roll_back(
                 .await
                 .map_err(attach::NodeRenderError::into_op_error)?;
             let source_host = match plan.conn_from {
-                Some(_) => Some(host(&plan.source).await?),
+                Some(_) => Some(instances::conn_host(&plan.source).await?),
                 None => None,
             };
             let now = Utc::now();
@@ -1369,14 +1363,6 @@ async fn roll_back(
     power::record_awake(state, &i).await?;
     // The source serves again: the ports the transfer held go.
     release_ports(plan.instance_id).await.map_err(Into::into)
-}
-
-async fn host(node: &str) -> Result<String, String> {
-    Ok(crate::db::get_node(node)
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| format!("node {node} was removed"))?
-        .host)
 }
 
 #[cfg(test)]
