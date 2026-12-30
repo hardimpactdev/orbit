@@ -145,7 +145,7 @@
       "    %%> Requirements:",
       "    %%> - a release lives in `/opt/<prefix>-hub` as `bin/orbit-hub` with `<prefix>-hub.service`, or in `/opt/<prefix>-gateway` as `bin/orbit-gateway` with `<prefix>-gateway.service`; `<prefix>` is `ORBIT_NAME_PREFIX`, `orbit` by default",
       "    %%> - the running binary's path selects the serving layout; a staged pair or retained version selects its own, and a download installs into the serving one",
-      "    %%> - a backup holds the database as `hub.db` under the names the Hub's records have now (`hub_*`, `task_*`, the kind `hub.release`). The live release history, automation settings and fleet rollout are copied into a restored one",
+      "    %%> - a backup holds the database as `hub.db` under the names the Hub's records have now (`hub_*`, `task_*`, the kind `hub.release`). The live release history, automation settings and fleet rollout are copied into a restored one, and its event counters start another epoch at zero (`metrics/counters`)",
       "    %%> - a release or a backup from before the last migration that renamed what the Hub reads is never used, with or without `restore_database`: a rollback answers `hub.release_not_prepared`. Preparation reads from the target's binary whether it knows that migration and from the backup whether it ran there, and fails before switching when either does not",
       "    %%> - one download attempt, from the token to the last byte, may take 10 minutes; each request is dropped after 30 s without data. After a connection error, a timeout, a rate limit, 408, 429 or 5xx it starts over after 2, 5 and 10 s",
       "    %%> - any other 4xx, a malformed answer or an invalid redirect fails preparation at once",

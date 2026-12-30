@@ -231,6 +231,8 @@ async fn restores_latest_into_an_empty_directory_through_a_mock_bucket() {
     );
     assert_eq!(query(&database, "SELECT v FROM restore_marker"), [MARKER]);
     assert_eq!(query(&database, "PRAGMA integrity_check"), ["ok"]);
+    let epoch = |path: &Path| query(path, "SELECT epoch FROM counter_epoch");
+    let first = epoch(&database);
     // Only the selected pointer and the generation's own objects were read.
     let reads = bucket.reads();
     assert_eq!(reads[0], LATEST_KEY);
@@ -255,6 +257,8 @@ async fn restores_latest_into_an_empty_directory_through_a_mock_bucket() {
         .unwrap();
         assert!(report.contains(&generations[0]), "{report}");
         assert_eq!(query(&database, "SELECT v FROM restore_marker"), [MARKER]);
+        // Both generations hold the same database. Each restore starts an epoch of its own for the event counters.
+        assert_ne!(epoch(&database), first);
     }
 }
 

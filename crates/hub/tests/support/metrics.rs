@@ -38,6 +38,7 @@ const NODE_IP: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 9);
 const METRICS: &str = "/api/v1/metrics";
 const DISCOVERY: &str = "/api/v1/metrics/discovery";
 const TASK_INSIGHTS: &str = "/api/v1/metrics/task-insights";
+const COUNTERS: &str = "/api/v1/metrics/counters";
 const CREDENTIALS: &str = "/api/v1/metrics/credentials";
 const RESET: &str = "/api/v1/metrics/credentials/reset";
 const AUTHORIZE: &str = "/api/v1/metrics/grafana/authorize";
@@ -235,6 +236,7 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         (Method::POST, METRICS),
         (Method::DELETE, METRICS),
         (Method::GET, DISCOVERY),
+        (Method::GET, COUNTERS),
         (Method::GET, CREDENTIALS),
         (Method::POST, RESET),
         (Method::GET, AUTHORIZE),
@@ -340,8 +342,31 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         .assert_exact_json(json!([
             {"targets": ["127.0.0.1:19090"], "labels": {"job": "prometheus", "node": NODE}},
             {"targets": ["127.0.0.1:13000"], "labels": {"job": "grafana", "node": NODE}},
-            {"targets": ["10.44.0.7:8080"], "labels": {"job": "task-insights", "__metrics_path__": TASK_INSIGHTS}}
+            {"targets": ["10.44.0.7:8080"], "labels": {"job": "task-insights", "__metrics_path__": TASK_INSIGHTS}},
+            {"targets": ["10.44.0.7:8080"], "labels": {"job": "event-counters", "__metrics_path__": COUNTERS}}
         ]));
+
+    // The node Metrics runs on reads the discovered counters, and no other node without Hub access does.
+    seed_node(&app, EXPORTER, EXPORTER_IP).await;
+    app.get(COUNTERS)
+        .with_ip(EXPORTER_IP)
+        .await
+        .assert_forbidden()
+        .assert_json_path("error.code", "metrics.scraper_required");
+    let scraped = app.get(COUNTERS).with_ip(NODE_IP).await;
+    scraped
+        .assert_ok()
+        .assert_header("content-type", "text/plain; version=0.0.4; charset=utf-8");
+    let scraped = scraped.text();
+    let enabled = r#"kind="metrics.enable",node=""#;
+    assert!(
+        scraped
+            .lines()
+            .any(|line| line.starts_with("orbit_operations_total{epoch=")
+                && line.contains(enabled)
+                && line.ends_with(r#",status="succeeded"} 1"#)),
+        "{scraped}"
+    );
 
     let id = runs[1].params["process_id"].as_i64().unwrap();
     db::processes::set_state(id, "active", Some("stopped"), Some("exited"), Utc::now())
@@ -352,7 +377,8 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         .await
         .assert_exact_json(json!([
             {"targets": ["127.0.0.1:19090"], "labels": {"job": "prometheus", "node": NODE}},
-            {"targets": ["10.44.0.7:8080"], "labels": {"job": "task-insights", "__metrics_path__": TASK_INSIGHTS}}
+            {"targets": ["10.44.0.7:8080"], "labels": {"job": "task-insights", "__metrics_path__": TASK_INSIGHTS}},
+            {"targets": ["10.44.0.7:8080"], "labels": {"job": "event-counters", "__metrics_path__": COUNTERS}}
         ]));
 
     let started = tool(&app, "metrics-disable", json!({})).await;
@@ -477,7 +503,7 @@ async fn metrics_exporters_reconcile_discovery_and_report_live_docker_state(app:
         .unwrap().bind(EXPORTER).bind(db::ts(Utc::now())).statement().await.unwrap();
     let discover = || app.get(DISCOVERY).with_ip(NODE_IP);
     let before = discover().await.json();
-    assert_eq!(before.as_array().unwrap().len(), 3);
+    assert_eq!(before.as_array().unwrap().len(), 4);
     app.get(TASK_INSIGHTS)
         .with_ip(EXPORTER_IP)
         .await

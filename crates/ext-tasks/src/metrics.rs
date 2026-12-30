@@ -13,7 +13,7 @@ use orbit_proto::{
 };
 
 use crate::{
-    pricing, store as tasks_store, tasks,
+    counts, pricing, store as tasks_store, tasks,
     workflow::{Agent, store},
 };
 
@@ -90,7 +90,7 @@ async fn pull(
     let Some(reading) = read(host, instance, conversation, base).await? else {
         return Ok(None);
     };
-    let changed = tasks::transaction(save(task, agent.id, conversation, &reading)).await?;
+    let changed = tasks::transaction(save(host, task, agent.id, conversation, &reading)).await?;
     Ok(Some(Pulled { reading, changed }))
 }
 
@@ -142,8 +142,9 @@ pub(crate) async fn read(
 }
 
 /// Stores `reading` of `agent`'s conversation unless it is stale or late. Returns whether the card of `task` shows other
-/// tokens or lines now. Called inside a transaction.
+/// tokens or lines now. The event counters expect the models of the usage from now on. Called inside a transaction.
 pub(crate) async fn save(
+    host: &dyn Host,
     task: i64,
     agent: i64,
     conversation: (&str, &str),
@@ -158,5 +159,8 @@ pub(crate) async fn save(
         reading.asked_at,
     )
     .await?;
+    if let Some(usage) = &reading.usage {
+        host.expect_task_models(&counts::models(usage)).await?;
+    }
     Ok(tasks_store::card::metrics(task).await? != before)
 }

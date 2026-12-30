@@ -349,7 +349,9 @@ pub async fn insert_project(f: &ProjectFields, now: DateTime<Utc>) -> Result<Pro
     .bind(&f.bun_version)
     .update()
     .await?;
-    Ok(get_project(&f.slug).await?.expect("inserted project"))
+    let project = get_project(&f.slug).await?.expect("inserted project");
+    super::counters::expect_project(project.id).await?;
+    Ok(project)
 }
 
 pub async fn update_project(id: i64, f: &ProjectFields, now: DateTime<Utc>) -> Result<Project> {

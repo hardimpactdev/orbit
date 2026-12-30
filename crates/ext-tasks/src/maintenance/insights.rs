@@ -869,9 +869,12 @@ fn json(value: &impl Serialize) -> laravel::Result<String> {
 /// apart for subagents. Usage with no turn, or with a turn whose usage is missing, is unknown.
 fn agent_tokens(usage: Option<&str>) -> Option<u64> {
     let usage: Usage = serde_json::from_str(usage?).ok()?;
-    (usage.turns_without_usage == 0)
-        .then(|| reported_tokens(&usage))
-        .flatten()
+    complete(&usage).then(|| reported_tokens(&usage)).flatten()
+}
+
+/// Whether the provider reported the usage of every turn, and there was one.
+pub(crate) fn complete(usage: &Usage) -> bool {
+    usage.turns_without_usage == 0 && usage.totals.turns > 0
 }
 
 /// The same tokens as far as the provider reported them: a turn whose usage is missing, such as one that just started,

@@ -195,16 +195,26 @@ pub struct Finish {
     pub best_effort_steps: Option<Value>,
 }
 
-/// Fills in a run when it ends, then drops the Instance's finished rows past the [`KEEP`] newest.
+/// Fills in a running run when it ends, drops the Instance's finished rows past the [`KEEP`] newest, and counts a deploy of
+/// a production Instance ([`super::counters`]). The first outcome stands: a run that ended already keeps its row.
 pub async fn finish(operation: &str, f: &Finish, now: DateTime<Utc>) -> Result<()> {
+    super::transaction(async |_| finish_in_tx(operation, f, now).await).await
+}
+
+async fn finish_in_tx(operation: &str, f: &Finish, now: DateTime<Utc>) -> Result<()> {
     let events = if f.events.is_null() {
         "[]".to_owned()
     } else {
         f.events.to_string()
     };
-    sql("UPDATE deployments SET status = ?2, failed_step = ?3, error_code = ?4, selected_release = ?5, events = ?6,
+    // The Project is read here, as the history may drop the row right away.
+    let ended = sql(
+        "UPDATE deployments SET status = ?2, failed_step = ?3, error_code = ?4, selected_release = ?5, events = ?6,
              best_effort_steps = ?7, finished_at = ?8
-         WHERE operation = ?1")?
+         WHERE operation = ?1 AND status = ?9
+         RETURNING (SELECT i.project_id FROM instances i
+                    WHERE i.id = instance_id AND i.kind = 'production' AND deployments.kind = ?10)",
+    )?
     .bind(operation)
     .bind(if f.succeeded {
         status::SUCCEEDED
@@ -217,8 +227,13 @@ pub async fn finish(operation: &str, f: &Finish, now: DateTime<Utc>) -> Result<(
     .bind(events)
     .bind(f.best_effort_steps.as_ref().map(Value::to_string))
     .bind(ts(now))
-    .statement()
+    .bind(status::RUNNING)
+    .bind(kind::DEPLOY)
+    .select_one()
     .await?;
+    let Some(ended) = ended else {
+        return Ok(());
+    };
     sql("DELETE FROM deployments WHERE status != ?2 AND instance_id = (SELECT instance_id FROM deployments WHERE operation = ?1)
          AND id NOT IN (SELECT id FROM deployments WHERE status != ?2
              AND instance_id = (SELECT instance_id FROM deployments WHERE operation = ?1) ORDER BY id DESC LIMIT ?3)")?
@@ -227,7 +242,10 @@ pub async fn finish(operation: &str, f: &Finish, now: DateTime<Utc>) -> Result<(
     .bind(KEEP)
     .delete()
     .await?;
-    Ok(())
+    match ended.try_get::<Option<i64>>(0)? {
+        Some(project) => super::counters::count_deploy(project, f.succeeded).await,
+        None => Ok(()),
+    }
 }
 
 /// The Instance's rows, newest first.
@@ -465,6 +483,52 @@ mod tests {
         assert_eq!(d.events[0]["phase"], "build");
         assert!(d.duration_seconds().is_some());
         assert_eq!(last_id(i).await.unwrap(), id);
+        let project = super::super::instances::get(i)
+            .await
+            .unwrap()
+            .unwrap()
+            .project_id
+            .to_string();
+        assert_eq!(counted(&project).await, [0, 1]);
+
+        // A run that is replayed before its Operation settles keeps its first outcome, whatever the second one is.
+        let succeeded = Finish {
+            succeeded: true,
+            ..Finish::default()
+        };
+        finish("op-1", &succeeded, Utc::now()).await.unwrap();
+        assert_eq!(get(id).await.unwrap().unwrap(), d);
+        assert_eq!(counted(&project).await, [0, 1]);
+
+        // The count goes with the transaction that ends the run.
+        open(&start(i, "op-2"), Utc::now()).await.unwrap();
+        let rolled_back = crate::db::transaction(async |_| {
+            finish("op-2", &succeeded, Utc::now()).await?;
+            assert_eq!(counted(&project).await, [1, 1]);
+            Err::<(), _>(laravel::Error::msg("roll back"))
+        })
+        .await;
+        assert!(rolled_back.is_err());
+        assert_eq!(counted(&project).await, [0, 1]);
+        finish("op-2", &succeeded, Utc::now()).await.unwrap();
+        assert_eq!(counted(&project).await, [1, 1]);
+
+        // Neither a rollback nor a deploy of a development default is a production deploy.
+        let commit = "b".repeat(40);
+        run(i, "back", kind::ROLLBACK, true, &commit, None).await;
+        let default = sibling(i, "default").await;
+        run(default, "development", kind::DEPLOY, true, &commit, None).await;
+        assert_eq!(counted(&project).await, [1, 1]);
+    }
+
+    /// The counted production deploys of a Project: succeeded and failed.
+    async fn counted(project: &str) -> [u64; 2] {
+        let all = crate::db::counters::read().await.unwrap();
+        [status::SUCCEEDED, status::FAILED].map(|result| {
+            let mut found = all.deploys.iter();
+            let one = found.find(|one| one.labels == [project, result]);
+            one.map_or(0, |one| one.value)
+        })
     }
 
     #[laravel::test(app = crate::testing::testing)]
@@ -480,6 +544,12 @@ mod tests {
         assert_eq!(rows.len() as i64, KEEP + 1);
         assert!(rows.iter().any(|d| d.operation == "running"));
         assert!(!rows.iter().any(|d| d.operation == "op-0"));
+        // The counter keeps what the history dropped.
+        let all = crate::db::counters::read().await.unwrap();
+        let failed: Vec<_> = all.deploys.iter().filter(|one| one.value > 0).collect();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].labels[1], status::FAILED);
+        assert_eq!(failed[0].value as i64, KEEP + 3);
     }
 
     async fn run(

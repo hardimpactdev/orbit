@@ -30,6 +30,37 @@ Enabling the stack refreshes its scraper address on online host nodes that serve
 
 <div className="flow-at" data-chart="metrics/discovery"></div>
 
+## Event counters
+
+The Hub counts what happens in the fleet as it happens, and Prometheus reads the totals from [`metrics:counters`](/api/metrics/counters) as the job `event-counters`. Each event counts once, together with the record of its first outcome. An outcome that is recorded again, for example after a Hub restart, does not count again.
+
+| Metric | Labels | What it counts |
+| --- | --- | --- |
+| `orbit_operations_total` | `kind`, `node`, `status` | Finished [Operations](/concepts/operations). `status` is `succeeded`, `failed` or `cancelled`. |
+| `orbit_operation_duration_seconds` | `kind` | A histogram of the time from an Operation's creation to its finish, with buckets from 1 second to 2 hours. |
+| `orbit_production_deploys_total` | `project_id`, `result` | Finished deploys of production Instances, `succeeded` or `failed`. Rollbacks, development Instances and Hub releases do not count. |
+| `orbit_task_results_total` | `project_id`, `result` | Top-level tasks that were `completed` or `cancelled`. Subtasks do not count. |
+| `orbit_task_tokens_total` | `provider`, `model`, `type` | Final tokens of those tasks. `type` is `input`, `output`, `other_input` or `other_output`. |
+| `orbit_task_unattributed_tokens_total` | `type` | Final tokens whose usage names no model. |
+
+The four token types add up to every token. Input includes cached input, output includes reasoning, and the `other` types hold what the provider counted apart for subagents. Every conversation of a task counts, also one that a retry replaced. A conversation with a turn whose usage is missing does not count.
+
+`node` is the target as the Operation recorded it: the node's ID, or `*` for an Operation on several nodes. It stays the same when the node is renamed or removed, and other exporters' `node` label holds the name instead. The first 128 Operation kinds and the first 64 provider and model pairs have their own series. Later ones share `other`.
+
+Counting goes on while the `metrics` or `tasks` extension is off. The switches only hide series: `metrics` all of them, and `tasks` those of tasks and tokens.
+
+### Read increases across gaps
+
+Every series has an `epoch` label. The epoch stays the same over a Hub restart. When the Hub's database is restored, all counts start again at zero in another epoch, so the restored counts never look like an increase. `orbit_counter_epoch_start_timestamp_seconds` tells when the epoch started. The time between the backup and that start is a gap.
+
+Each counter also has a series that ends in `_baseline_timestamp_seconds`, which tells when the counter started. Its `baseline` label is `zero` when the counter stood at zero then, and `missing` when it appeared with its first count. Prometheus cannot see the first increase of a counter without a baseline. Events from before the counters existed are not in them. Treat every increase as an estimate, because Prometheus extrapolates between scrapes.
+
+This query shows the failed Operations of the last day by kind:
+
+```promql
+sum by (kind) (increase(orbit_operations_total{status="failed"}[1d]))
+```
+
 ## Website efficiency
 
 Open **Orbit Website Efficiency** in Grafana and select a website. The dashboard ships with the Metrics stack. Enable host exporters on the Linux ingress node and the node that serves the production Instance. Each node needs the managed Caddy listener. Orbit reads the local Varnish stream on ingress and the release and sleep state on the production node. Every 15 seconds it publishes changed aggregates to the existing node exporter. Disabling the listener withdraws them.
@@ -66,3 +97,4 @@ Prometheus receives a path digest. It receives no raw paths, queries, cookies or
 | [`metrics:credentials:reset`](/api/metrics/credentials-reset) | `metrics-credentials-reset` | Rotate the Grafana administrator password. |
 | [`metrics:grafana:authorize`](/api/metrics/grafana-authorize) | `metrics-grafana-authorize` | Check a WireGuard peer's Grafana access. |
 | [`metrics:discovery`](/api/metrics/discovery) | | Discover Prometheus scrape targets. |
+| [`metrics:counters`](/api/metrics/counters) | | Scrape the event counters. |

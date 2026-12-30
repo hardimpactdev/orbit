@@ -111,6 +111,7 @@
       "        G->>D: Mark completed and release the task<br/>ended_at · attention cleared · reservation and slot",
       "        %%> What it does:",
       "        %%> - one transaction: the status becomes `completed`, any subtask still open is cancelled, the reservation, start wait, queue entry and VM slot go, the workflow stops and its agents show `stopped`",
+      "        %%> - when the task ends for the first time, the last writes of the transaction count its result and final tokens in the event counters (see `metrics/counters`)",
       "        %%> - for a task that a Project schedule created, the same transaction ends its run (see `project-schedule/run`)",
       "        G-)G: Wake the shared Mac FIFO<br/>on Mac VM removal or slot release · see task/slot-release",
       "        G-)C: task.updated live event<br/>task group finished for the merge queue",

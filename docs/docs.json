@@ -545,7 +545,8 @@
               "api/metrics/credentials",
               "api/metrics/credentials-reset",
               "api/metrics/grafana-authorize",
-              "api/metrics/discovery"
+              "api/metrics/discovery",
+              "api/metrics/counters"
             ]
           },
           {

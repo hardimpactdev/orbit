@@ -9,7 +9,7 @@
 //! The command reads only the generation the operator selected (never falling back from `latest`
 //! to `previous`), verifies it with [`hub_backup::restore::fetch`], writes it into a private
 //! directory beside the target, requires `PRAGMA integrity_check` to answer `ok`, reconciles the
-//! serving identity only as the operator names it, then flushes the file, renames it into place
+//! serving identity only as the operator names it, starts another epoch of the event counters, then flushes the file, renames it into place
 //! and flushes the directory. It refuses to start when the database or its `-wal` or `-shm` file
 //! exists, and leaves nothing behind when it fails.
 
@@ -412,8 +412,9 @@ pub(crate) async fn restore_with(
 
     if let Serving::Rewrite { from, to } = &change {
         rewrite_serving(&staged, from, to, args.network).await?;
-        integrity_check(&staged).await?;
     }
+    start_counter_epoch(&staged)?;
+    integrity_check(&staged).await?;
     settle(&staged)?;
     fs::File::open(&staged)
         .and_then(|file| file.sync_all())
@@ -605,6 +606,16 @@ async fn rewrite_serving(
     })
     .await
     .map_err(|err| anyhow::anyhow!("rewrite the serving record: {err}"))
+}
+
+/// Starts another epoch of the event counters in the staged copy, as one transaction.
+fn start_counter_epoch(staged: &Path) -> anyhow::Result<()> {
+    let mut conn = Connection::open(staged).context("open the staged database")?;
+    let tx = conn.transaction()?;
+    crate::hub_release::backup::start_counter_epoch(&tx)
+        .context("start another epoch of the event counters")?;
+    tx.commit()
+        .context("start another epoch of the event counters")
 }
 
 /// Folds any write-ahead log into the staged file and leaves it in rollback-journal mode, so the

@@ -1,6 +1,7 @@
 //! Orbit’s Prometheus and Grafana stack and exporter discovery.
 
 mod api;
+mod counters;
 mod exporters;
 mod grafana;
 mod stack;
@@ -20,6 +21,7 @@ use orbit_extension::{
 const SLUG: &str = "metrics";
 const DISCOVERY_PATH: &str = "/metrics/discovery";
 const TASK_INSIGHTS_PATH: &str = "/metrics/task-insights";
+const COUNTERS_PATH: &str = "/metrics/counters";
 const AUTHORIZE_PATH: &str = "/metrics/grafana/authorize";
 
 laravel::db::migrations!(fn metrics_migrations = "database/migrations");
@@ -65,6 +67,7 @@ impl Extension for Metrics {
             TASK_INSIGHTS_PATH,
             api::task_insights,
         );
+        route.peer_get("metrics:counters", COUNTERS_PATH, api::counters);
         route.get(
             "metrics:credentials",
             "/metrics/credentials",
