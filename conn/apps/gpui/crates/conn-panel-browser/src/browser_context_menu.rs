@@ -15,8 +15,7 @@ use gpui_kit::{
 use conn_ui::a11y::ConnA11yExt as _;
 use conn_ui::chrome::{
     FloatingSurfaceExt as _, MENU_DISABLED_OPACITY, MENU_FONT_PX, MENU_ICON_OPACITY, MENU_ICON_PX,
-    MENU_LAYER_PRIORITY, MENU_LINE_PX, MENU_ROW_HEIGHT_PX, MENU_ROW_RADIUS_PX, MenuHighlight,
-    menu_surface,
+    MENU_LINE_PX, MENU_ROW_HEIGHT_PX, MENU_ROW_RADIUS_PX, MenuHighlight, menu_surface,
 };
 use conn_ui::icons;
 use conn_ui::theme::{hsla, hsla_alpha};
@@ -242,7 +241,7 @@ pub(super) fn render_context_menu<T: 'static>(
             .snap_to_window_with_margin(px(8.0))
             .child(list),
     )
-    .with_priority(MENU_LAYER_PRIORITY)
+    .with_priority(6)
     .into_any_element()
 }
 

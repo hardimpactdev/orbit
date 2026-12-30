@@ -1930,6 +1930,7 @@ impl BrowserPanel {
             |id: &'static str, label: &'static str, accept: bool, cx: &mut Context<'_, Self>| {
                 div()
                     .id(id)
+                    .test_support()
                     .a11y_button(id, label)
                     .px(px(10.0))
                     .py(px(2.0))
@@ -1940,43 +1941,48 @@ impl BrowserPanel {
                     .child(label)
                     .on_click(cx.listener(move |panel, _, _, cx| panel.answer_prompt(accept, cx)))
             };
+        // In the Vault logins' layer and drawn after them: the page waits for this answer.
         Some(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    v_flex()
-                        .id("browser.prompt")
-                        .a11y_group("browser.prompt", "Page prompt")
-                        .w(px(360.0))
-                        .p(px(12.0))
-                        .gap(px(8.0))
-                        .rounded(px(10.0))
-                        .border_1()
-                        .border_color(border)
-                        .bg(bg)
-                        .text_size(px(13.0))
-                        .line_height(px(20.0))
-                        .text_color(fg)
-                        .child(
-                            div()
-                                .text_color(muted)
-                                .child(format!("{} says", prompt.origin)),
-                        )
-                        .child(prompt.message.clone())
-                        .child(Input::new(&prompt.input))
-                        .child(
-                            h_flex()
-                                .justify_end()
-                                .gap(px(8.0))
-                                .child(button("browser.prompt.cancel", "Cancel", false, cx))
-                                .child(button("browser.prompt.ok", "OK", true, cx)),
-                        ),
-                )
-                .into_any_element(),
+            conn_ui::overlay::deferred(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        v_flex()
+                            .id("browser.prompt")
+                            .test_support()
+                            .a11y_group("browser.prompt", "Page prompt")
+                            .w(px(360.0))
+                            .p(px(12.0))
+                            .gap(px(8.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(border)
+                            .bg(bg)
+                            .text_size(px(13.0))
+                            .line_height(px(20.0))
+                            .text_color(fg)
+                            .child(
+                                div()
+                                    .text_color(muted)
+                                    .child(format!("{} says", prompt.origin)),
+                            )
+                            .child(prompt.message.clone())
+                            .child(Input::new(&prompt.input))
+                            .child(
+                                h_flex()
+                                    .justify_end()
+                                    .gap(px(8.0))
+                                    .child(button("browser.prompt.cancel", "Cancel", false, cx))
+                                    .child(button("browser.prompt.ok", "OK", true, cx)),
+                            ),
+                    ),
+            )
+            .with_priority(chrome::PANEL_POPOVER_LAYER_PRIORITY)
+            .into_any_element(),
         )
     }
 
@@ -3460,6 +3466,7 @@ impl BrowserPanel {
 
         let mut list = v_flex()
             .id("browser-vault-popover")
+            .test_support()
             .a11y_group("browser.vault.popover", "Vault logins")
             .w(px(280.0))
             .max_h(px(320.0))
@@ -3676,7 +3683,7 @@ impl BrowserPanel {
             conn_ui::overlay::deferred(
                 div().absolute().top(px(top_px)).right(px(72.0)).child(list),
             )
-            .with_priority(chrome::MENU_LAYER_PRIORITY)
+            .with_priority(chrome::PANEL_POPOVER_LAYER_PRIORITY)
             .into_any_element(),
         )
     }

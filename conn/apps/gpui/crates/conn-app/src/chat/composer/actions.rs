@@ -446,9 +446,7 @@ fn render_implement_split(
                     }))
                     .child("Implement in a new thread"),
             );
-        slot = slot.child(
-            conn_ui::overlay::deferred(menu).with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY),
-        );
+        slot = slot.child(conn_ui::overlay::deferred(menu).with_priority(3));
     }
     slot.into_any_element()
 }

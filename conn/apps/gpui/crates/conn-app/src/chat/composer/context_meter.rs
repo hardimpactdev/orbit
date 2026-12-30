@@ -459,7 +459,7 @@ pub(super) fn render_context_meter(
                         ),
                 ),
             )
-            .with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY),
+            .with_priority(3),
         );
     }
     slot.into_any_element()

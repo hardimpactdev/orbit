@@ -1032,7 +1032,7 @@ impl ChatView {
                     .snap_to_window_with_margin(px(8.0))
                     .child(list),
             )
-            .with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY)
+            .with_priority(6)
             .into_any_element(),
         )
     }

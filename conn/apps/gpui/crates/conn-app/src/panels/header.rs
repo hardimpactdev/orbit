@@ -980,7 +980,7 @@ fn render_route_switcher(switcher: PanelRouteSwitcher<'_>, tokens: &Tokens) -> i
                         .snap_to_window_with_margin(px(8.0))
                         .child(list),
                 )
-                .with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY),
+                .with_priority(conn_ui::chrome::PANEL_MENU_LAYER_PRIORITY),
             ),
     );
     anchor
@@ -1197,7 +1197,7 @@ pub(crate) fn render_add_panel_menu(
                     .snap_to_window_with_margin(px(8.0))
                     .child(list),
             )
-            .with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY),
+            .with_priority(conn_ui::chrome::PANEL_MENU_LAYER_PRIORITY),
         )
 }
 

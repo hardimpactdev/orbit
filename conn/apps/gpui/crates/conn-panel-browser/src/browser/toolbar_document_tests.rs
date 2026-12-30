@@ -303,3 +303,43 @@ fn the_vault_logins_lie_above_a_pinned_panel_of_the_bar(cx: &mut TestAppContext)
         }
     }
 }
+
+/// A page's `prompt()` waits for its answer above the Vault logins and a pinned panel.
+#[gpui_kit::test]
+fn a_page_prompt_lies_above_the_vault_logins(cx: &mut TestAppContext) {
+    let tab = Tab::restored(cx, false, FIRST);
+    tab.visit(cx, FIRST, true, Commit::Last);
+    tab.draw(cx);
+    cx.update_window(tab.window, |_, w, cx| {
+        w.click("laravel-toolbar-item-timings", cx);
+        tab.page.update(cx, |page, cx| {
+            page.laravel_toolbar
+                .update(cx, |bar, cx| bar.fill_page_for_test(cx));
+            page.vault_logins.open = true;
+            page.prompt_dialog = Some(PromptDialog {
+                page: conn_web_proto::PageId(1),
+                id: conn_web_proto::DialogId(1),
+                origin: ORIGIN.to_owned(),
+                message: "Name?".to_owned(),
+                input: cx.new(|cx| InputState::new(w, cx)),
+            });
+            cx.notify();
+        });
+    })
+    .expect("a window");
+    tab.draw(cx);
+    // In a small window the prompt, at the page's centre, reaches the logins at its top.
+    cx.simulate_window_resize(tab.window, gpui_kit::size(px(420.0), px(150.0)));
+    tab.draw(cx);
+    cx.update_window(tab.window, |_, w, cx| {
+        let cancel = w.find("browser.prompt.cancel").bounds();
+        let vault = w.find("browser-vault-popover").bounds();
+        assert!(vault.contains(&cancel.center()), "{cancel:?} {vault:?}");
+        w.click("browser.prompt.cancel", cx);
+    })
+    .expect("a window");
+    assert!(
+        cx.read(|cx| tab.page.read(cx).prompt_dialog.is_none()),
+        "answered"
+    );
+}

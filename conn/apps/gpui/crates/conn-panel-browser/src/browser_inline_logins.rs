@@ -1073,7 +1073,7 @@ pub(super) fn render_picker<T: 'static>(
             .snap_to_window_with_margin(px(EDGE_MARGIN_PX))
             .child(list),
     )
-    .with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY)
+    .with_priority(6)
     .into_any_element()
 }
 

@@ -578,7 +578,7 @@ pub(crate) fn render_project_icon_editor(
         .child(footer);
 
     conn_ui::overlay::deferred(popover)
-        .with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY)
+        .with_priority(3)
         .into_any_element()
 }
 

@@ -224,7 +224,7 @@ impl Composer {
                         .dismissed_by_press_on_sheet(|_, _| {})
                         .child(render_menu(picker, tokens, cx)),
                 )
-                .with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY),
+                .with_priority(3),
             );
         }
         Some(slot.into_any_element())

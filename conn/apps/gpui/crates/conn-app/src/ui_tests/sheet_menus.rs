@@ -20,6 +20,7 @@ const PAGE: &str = "https://bridged.test/";
 const ADD_MENU: &str = "right-panel-add-menu";
 const PAGE_MENU: &str = "browser-context-menu";
 const SHEET: &str = "laravel-toolbar-sheet";
+const VAULT: &str = "browser-vault-popover";
 
 fn press(window: &mut Window, at: Point<Pixels>, cx: &mut gpui_kit::App) {
     window.pointer_move(at, None, cx);
@@ -167,12 +168,12 @@ fn check(theme: &'static str, width: f32, case: &str) {
     }
 
     // Each menu over the bare page.
-    let mut bare = Vec::new();
+    let mut over_page = Vec::new();
     for menu in [ADD_MENU, PAGE_MENU] {
         let at = open!(menu);
         let scale = draw!(|w: &mut Window, _: &mut gpui_kit::App| w.scale_factor());
         let shot = ctx.capture_screenshot(window).expect("a screenshot");
-        bare.push((menu, at, inside(&shot, at, scale)));
+        over_page.push((menu, at, inside(&shot, at, scale)));
         escape!();
         assert_eq!(
             draw!(|w: &mut Window, _: &mut gpui_kit::App| bounds(w, menu)),
@@ -200,7 +201,8 @@ fn check(theme: &'static str, width: f32, case: &str) {
         };
     }
 
-    for (menu, before, pixels) in bare {
+    for (menu, before, pixels) in &over_page {
+        let (menu, before) = (*menu, *before);
         let at = open!(menu);
         assert_eq!(at, before, "{case}: {menu}");
         assert!(
@@ -210,7 +212,7 @@ fn check(theme: &'static str, width: f32, case: &str) {
         let scale = draw!(|w: &mut Window, _: &mut gpui_kit::App| w.scale_factor());
         let shot = ctx.capture_screenshot(window).expect("a screenshot");
         assert!(
-            inside(&shot, at, scale) == pixels,
+            inside(&shot, at, scale) == *pixels,
             "{case}: every choice of {menu} paints as over the bare page"
         );
         sheet_stays!("under an open menu");
@@ -236,6 +238,29 @@ fn check(theme: &'static str, width: f32, case: &str) {
         );
         sheet_stays!("after a press beside a menu");
     }
+
+    // The add menu opened over the Vault logins, which stay open under it.
+    let (_, _, add_pixels) = &over_page[0];
+    draw!(|w: &mut Window, cx: &mut gpui_kit::App| w.click("browser-vault-logins-btn", cx));
+    let vault = draw!(|w: &mut Window, _: &mut gpui_kit::App| w.find(VAULT).bounds());
+    let at = open!(ADD_MENU);
+    assert!(
+        at.intersects(&vault) || width > 360.0,
+        "{case}: they overlap"
+    );
+    let scale = draw!(|w: &mut Window, _: &mut gpui_kit::App| w.scale_factor());
+    let shot = ctx.capture_screenshot(window).expect("a screenshot");
+    assert!(
+        inside(&shot, at, scale) == *add_pixels,
+        "{case}: every choice of the add menu paints over the Vault logins"
+    );
+    escape!();
+    draw!(|w: &mut Window, cx: &mut gpui_kit::App| w.click("browser-vault-logins-btn", cx));
+    assert_eq!(
+        draw!(|w: &mut Window, _: &mut gpui_kit::App| bounds(w, VAULT)),
+        None
+    );
+    sheet_stays!("after the Vault logins");
 
     // The lowest choice of each takes its click through the sheet.
     open!(PAGE_MENU);
@@ -472,4 +497,94 @@ fn a_press_on_the_sheet_only_closes_a_composer_menu(cx: &mut TestAppContext) {
     step(&mut |w, cx| w.click("composer-permissions-chip", cx));
     step(&mut |w, cx| w.click("composer-permissions-chip", cx));
     step(&mut |w, _| assert!(w.try_find(popup).is_none(), "closed by its chip"));
+}
+
+/// The add menu opened while the Vault logins are open takes the clicks on its rows, those over the
+/// logins too, with the sheet pinned under both and without it. The logins take their own while no
+/// menu lies on them.
+#[gpui_kit::test]
+fn the_add_menu_takes_its_clicks_over_open_vault_logins(cx: &mut TestAppContext) {
+    for (declarative, pinned) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("declarative {declarative}, pinned {pinned}");
+        let _mode = set_test_declarative_browser_enabled(Some(declarative));
+        let (window, app) = super::mount_two_thread_app(cx);
+        let (_, page) = super::open_thread_browser(cx, window, &app, "thread-selected");
+        let page = page.upgrade().expect("the page is alive");
+        let bar = cx.read(|cx| page.read(cx).laravel_toolbar());
+        cx.update(|cx| {
+            app.update(cx, |app, cx| app.set_right_panel_width_for_test(360.0, cx));
+            page.update(cx, |page, cx| page.restore(PAGE, cx));
+            bar.update(cx, |bar, cx| {
+                let data = serde_json::json!({ "request_id": "r1", "profiler": {} });
+                bar.on_page_data(serde_json::from_value(data).ok(), PAGE, cx);
+            });
+            page.update(cx, |_, cx| cx.notify());
+        });
+        super::render_frames(cx, window);
+        let mut step = |then: &mut dyn FnMut(&mut Window, &mut gpui_kit::App)| {
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                then(w, cx);
+                w.render_frame(cx);
+            })
+            .expect("the window is open");
+            super::render_frames(cx, window);
+        };
+        let away = point(px(2.0), px(2.0));
+        if pinned {
+            step(&mut |w, cx| w.click("laravel-toolbar-item-orbit", cx));
+            step(&mut |_, cx| bar.update(cx, |bar, cx| bar.fill_page_for_test(cx)));
+            step(&mut |w, cx| w.pointer_move(away, None, cx));
+        }
+        let mut sheet = None;
+        step(&mut |w, _| sheet = w.try_find(SHEET).map(|sheet| sheet.bounds()));
+        assert_eq!(sheet.is_some(), pinned, "{case}");
+
+        // Alone, the logins take a press where they lie on the sheet's header.
+        step(&mut |w, cx| w.click("browser-vault-logins-btn", cx));
+        let mut vault = Bounds::default();
+        step(&mut |w, _| vault = w.find(VAULT).bounds());
+        step(&mut |w, cx| {
+            let on_logins = point(vault.center().x, vault.top() + px(12.0));
+            pull_down(w, on_logins, cx);
+            w.pointer_up(on_logins, MouseButton::Left, cx);
+        });
+        step(&mut |w, _| {
+            assert!(w.try_find(VAULT).is_some(), "{case}: they stay open");
+            assert_eq!(w.try_find(SHEET).map(|s| s.bounds()), sheet, "{case}");
+        });
+
+        step(&mut |w, cx| w.click("right-panel-add-btn", cx));
+        let mut covered = None;
+        step(&mut |w, _| {
+            covered = RightPanelTab::MENU_ORDER.into_iter().find_map(|tab| {
+                let label = panel_tab_label(&tab, &[]).to_owned();
+                let row = w.find(SharedString::from(format!("right-panel-add-{label}")));
+                let at = row.bounds().center();
+                (tab != RightPanelTab::Browser && vault.contains(&at)).then_some((tab, at))
+            });
+        });
+        let (tab, at) = covered.expect("a choice over the logins");
+        step(&mut |w, cx| press(w, at, cx));
+        step(&mut |_, cx| {
+            let active = app
+                .read(cx)
+                .right_panel_tabs()
+                .active()
+                .map(PanelSurface::kind);
+            assert_eq!(active, Some(tab.clone()), "{case}: its panel opens");
+        });
+        // Back in the Browser tab the sheet is as it was.
+        step(&mut |_, cx| {
+            app.update(cx, |app, cx| {
+                let id = app.right_panel_tabs().browser_ids().last().expect("a tab");
+                app.select_right_panel_surface(PanelSurface::Browser(id), cx);
+            });
+        });
+        step(&mut |w, _| {
+            assert_eq!(w.try_find(SHEET).map(|s| s.bounds()), sheet, "{case}");
+        });
+        let kept = cx.read(|cx| bar.read(cx).pinned_for_test());
+        assert_eq!(kept, pinned.then_some(PanelId::Orbit), "{case}");
+    }
 }

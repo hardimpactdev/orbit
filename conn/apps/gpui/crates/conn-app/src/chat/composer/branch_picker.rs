@@ -408,7 +408,7 @@ impl Composer {
                         .mb(px(4.0))
                         .child(self.render_workspace_menu(tokens, cx)),
                 )
-                .with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY),
+                .with_priority(3),
             );
         }
         slot.into_any_element()
@@ -600,7 +600,7 @@ impl Composer {
                         .mb(px(4.0))
                         .child(self.render_branch_popup(tokens, cx)),
                 )
-                .with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY),
+                .with_priority(3),
             );
         }
         slot.into_any_element()

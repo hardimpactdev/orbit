@@ -246,7 +246,7 @@ pub(super) fn render_permissions_chip(
                         .child(section),
                 ),
             )
-            .with_priority(conn_ui::chrome::MENU_LAYER_PRIORITY),
+            .with_priority(3),
         );
     }
     slot.into_any_element()
