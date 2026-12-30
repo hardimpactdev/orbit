@@ -1,6 +1,7 @@
 import "./env";
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { cadvisorGaps } from "../lib/cadvisor";
 import { allVolumes } from "../lib/apps";
 import { inputs, templateName } from "../lib/golden";
 import { gate, members, nested, running, volumePool, type World } from "../lib/incus";
@@ -85,6 +86,21 @@ test("the Metrics images and the vault's CLI are pinned the same way", () => {
   for (const input of ["crates/ext-metrics/src/{workload,exporters}.rs", "proofs/fixtures/vault.py"]) expect(inputs).toContain(input);
   // The Hub checks the digest of what it runs there, so the path is nobody else's.
   expect(bw).toStartWith("/var/lib/proof-vault/");
+});
+
+test("a Node's cAdvisor counts only with CPU and memory of the Node, its Instance and its Docker containers", () => {
+  const container = "a".repeat(64);
+  const [cpu, memory] = ["container_cpu_usage_seconds_total", "container_memory_working_set_bytes"] as const;
+  const groups = ["/", "/lxc.payload.orbit-instances_instance-7", `/system.slice/docker-${container}.scope`];
+  const series = (names: string[], ids: string[]) => names.flatMap((__name__) => ids.map((id) => ({ __name__, id })));
+  const gaps = (kept: Record<string, string>[]) => cadvisorGaps(kept, 7, container);
+  expect(gaps(series([cpu, memory], groups))).toEqual([]);
+  expect(gaps(series([memory], groups))).toEqual([`${cpu} of the Node`, `${cpu} of the Instance`, `${cpu} of the Docker container`]);
+  // The Node and the Instance alone are two series, and still no Docker.
+  expect(gaps([...series([cpu], groups.slice(0, 2)), ...series([memory], groups)])).toEqual([`${cpu} of the Docker container`]);
+  const nested = `${groups[1]}/system.slice/docker-${container}.scope`;
+  expect(gaps(series([cpu, memory], [...groups, nested]))).toEqual([`unexpected ${nested}`]);
+  expect(gaps(series([cpu, memory], ["/", `${groups[1]}0`, groups[2]!]))).toEqual([`${cpu} of the Instance`, `${memory} of the Instance`]);
 });
 
 test("no proof Hub can ask the real GitHub", () => {

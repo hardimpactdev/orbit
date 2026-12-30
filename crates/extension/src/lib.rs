@@ -21,8 +21,9 @@ pub use orbit_proto::instance::{
     AgentHomeFile, INSTANCE_NO_ELIGIBLE_TASK_NODE, INSTANCE_TASK_CAPACITY_REACHED,
 };
 pub use orbit_proto::metrics::{
-    CADDY_METRICS_PORT, CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge,
-    ExporterConverged, NODE_EXPORTER_PORT, page_key,
+    CADDY_METRICS_PORT, CaddyMetricsListener, CaddyMetricsTargets, CadvisorConverge, CadvisorReads,
+    ExporterConverge, ExporterConverged, NATIVE_CADVISOR_PORT, NODE_EXPORTER_PORT,
+    cadvisor_arguments, page_key, reads_instances,
 };
 pub mod live;
 mod rotation;

@@ -169,7 +169,7 @@ pub const DOCKER_COMMAND_UNSUPPORTED: &str = "process.docker_command_unsupported
 /// Why `node` cannot be sent a docker `command`: its agent has not said in its last report that it runs one
 /// ([`orbit_proto::PROCESS_DOCKER_COMMAND_CAPABILITY`]). Asked before a change is recorded and again before its order is
 /// sent.
-pub fn docker_command_refusal(state: &AppState, node: &str) -> Option<String> {
+fn docker_command_refusal(state: &AppState, node: &str) -> Option<String> {
     let runs = state
         .node_states
         .known_roles(node)
@@ -181,16 +181,50 @@ pub fn docker_command_refusal(state: &AppState, node: &str) -> Option<String> {
     })
 }
 
+/// The code of a docker `startup.check_command` for an agent that would leave it out.
+pub const STARTUP_CHECK_UNSUPPORTED: &str = "process.startup_check_unsupported";
+
+/// Why `node` cannot be sent the docker `spec`, or the order made of it, with the code: its agent has not said that it does all
+/// that is in it. Asked before a change is recorded and again before its order is sent.
+pub fn docker_refusal(
+    state: &AppState,
+    node: &str,
+    spec: &Map<String, Value>,
+) -> Option<(&'static str, String)> {
+    if spec.contains_key("command")
+        && let Some(reason) = docker_command_refusal(state, node)
+    {
+        return Some((DOCKER_COMMAND_UNSUPPORTED, reason));
+    }
+    let checked = spec
+        .get("startup")
+        .and_then(|startup| startup.get("check_command"))
+        .is_some_and(|command| !command.is_null());
+    let checks = state
+        .node_states
+        .known_roles(node)
+        .supports(orbit_proto::PROCESS_STARTUP_CHECK_CAPABILITY);
+    (checked && !checks).then(|| {
+        (
+            STARTUP_CHECK_UNSUPPORTED,
+            format!(
+                "node {node}'s orbit-agent has not reported that it checks a container's files before it replaces the container; update the agent, then try again"
+            ),
+        )
+    })
+}
+
 // Older agents parse a confined order as a systemd request and refuse it. Keep the
 // refusal (and previous spec), and identify the target prerequisite in the Operation.
 async fn send_spec(state: &AppState, node: &str, action: &str, params: Value) -> JobResult {
     let confined = params["runtime"] == orbit_proto::docker::CONFINED_RUNTIME;
     // A systemd order names no runtime, and every agent runs its command.
     if (confined || params["runtime"] == "docker")
-        && params.get("command").is_some()
-        && let Some(reason) = docker_command_refusal(state, node)
+        && let Some((code, reason)) = params
+            .as_object()
+            .and_then(|params| docker_refusal(state, node, params))
     {
-        return Err(JobError::coded(DOCKER_COMMAND_UNSUPPORTED, reason));
+        return Err(JobError::coded(code, reason));
     }
     send_action(state, node, action, params).await.map_err(|error| {
         let older_agent = error.message().contains("missing field `command`")
@@ -427,10 +461,11 @@ async fn apply_update(
 }
 
 /// The codes of a `process.create` or `process.update` that left the Process as it was: never sent
-/// ([`DOCKER_COMMAND_UNSUPPORTED`]), ended by the agent before any change (a request, account, unit or target that does
+/// ([`docker_refusal`]), ended by the agent before any change (a request, account, unit or target that does
 /// not pass its checks, or a Docker read or pull that failed), or a replaced unit put back with its previous state (`process.activation_failed`).
 const UNCHANGED: &[&str] = &[
     DOCKER_COMMAND_UNSUPPORTED,
+    STARTUP_CHECK_UNSUPPORTED,
     "process.invalid",
     "process.candidate_invalid",
     "process.name_collision",

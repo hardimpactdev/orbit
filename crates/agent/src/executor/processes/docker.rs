@@ -52,6 +52,8 @@ const PULL_SECONDS: u64 = 600;
 const CHANGE_SECONDS: u64 = 180;
 /// How long a start, stop or restart may take.
 const CONTROL_SECONDS: u64 = 60;
+/// How long the check of a container's files may take.
+const CHECK_SECONDS: u64 = 60;
 /// How long a one-shot logs read may take.
 const LOGS_SECONDS: u64 = 30;
 /// Health window after the 5-second stability check for a replacement candidate with an
@@ -161,6 +163,7 @@ impl DockerInput {
         if let Some(startup) = &self.startup
             && (!startup.valid_files()
                 || !startup.valid_healthcheck()
+                || !startup.valid_check()
                 || (startup.host_network && !self.ports.is_empty()))
         {
             return Err(invalid("startup"));
@@ -193,6 +196,8 @@ pub trait Engine {
     fn installed(&self) -> bool;
     fn read(&self, name: &str) -> Result<Option<Found>, String>;
     fn pull(&self, repository: &str, digest: &str) -> Result<(), String>;
+    /// Whether `command` accepts the image and files of `order`, in a container of its own.
+    fn check(&self, order: &Order, command: &[String]) -> Result<(), String>;
     /// Creates or converges the container; answers the changes and the parked previous container after a replace.
     fn apply(&self, order: Order) -> Result<(u32, Option<Box<dyn Parked>>), orbit_docker::Failure>;
     /// Runs the health check in the container.
@@ -333,6 +338,14 @@ impl Engine for Docker {
             client.ensure_image(&reference).await
         })
         .map_err(|f| failure("pull", f))
+    }
+
+    fn check(&self, order: &Order, command: &[String]) -> Result<(), String> {
+        let name = format!("{}.check-{}", order.name, uuid::Uuid::new_v4().simple());
+        engine::run(Duration::from_secs(CHECK_SECONDS), async |client| {
+            client.check(&name, &order.spec, command).await
+        })
+        .map_err(|f| failure("check", f))
     }
 
     fn apply(&self, order: Order) -> Result<(u32, Option<Box<dyn Parked>>), orbit_docker::Failure> {
@@ -567,6 +580,21 @@ fn order(
     })
 }
 
+/// Has the image accept the files of `order` before a container with them replaces the current one.
+fn check_files(
+    engine: &dyn Engine,
+    input: &DockerInput,
+    order: &Order,
+) -> Result<(), ProcessError> {
+    let startup = input.startup.as_ref();
+    match startup.and_then(|startup| startup.check_command.as_deref()) {
+        Some(command) => engine
+            .check(order, command)
+            .map_err(|c| docker_failed("check", c)),
+        None => Ok(()),
+    }
+}
+
 /// Candidate environment file staged for a docker `process.create` or `process.update`.
 struct StagedEnv {
     path: String,
@@ -648,6 +676,7 @@ pub fn create(
         .pull(&repository, &digest)
         .map_err(|c| docker_failed("pull", c))?;
     let order = order(input, &name, place.on_demand, place.prefix)?;
+    check_files(engine, input, &order)?;
     let staged = stage_environment(input, place)?;
     let (changes, parked) = match engine.apply(order) {
         Ok(applied) => applied,
@@ -731,6 +760,7 @@ pub fn update(
         .pull(&repository, &digest)
         .map_err(|c| unchanged(docker_failed("pull", c)))?;
     let order = order(input, &name, place.on_demand, place.prefix)?;
+    check_files(engine, input, &order).map_err(unchanged)?;
     let staged = stage_environment(input, place).map_err(unchanged)?;
     let (changes, parked) = match engine.apply(order) {
         Ok(applied) => applied,
@@ -1146,6 +1176,7 @@ mod tests {
         uninstalled: bool,
         read_error: Cell<Option<&'static str>>,
         pull_error: Cell<Option<&'static str>>,
+        check_error: Cell<Option<&'static str>>,
         reads: Cell<u32>,
         lists: Cell<u32>,
         log: RefCell<Vec<String>>,
@@ -1248,6 +1279,17 @@ mod tests {
                 .push(format!("pull {repository}@{digest}"));
             self.0
                 .pull_error
+                .get()
+                .map_or(Ok(()), |code| Err(code.into()))
+        }
+        fn check(&self, order: &Order, command: &[String]) -> Result<(), String> {
+            self.0.log.borrow_mut().push(format!(
+                "check {} with {}",
+                order.spec.files.values().cloned().collect::<String>(),
+                command.join(" "),
+            ));
+            self.0
+                .check_error
                 .get()
                 .map_or(Ok(()), |code| Err(code.into()))
         }
@@ -1482,6 +1524,7 @@ mod tests {
             host_network: false,
             host_inspection: None,
             healthcheck_command: None,
+            check_command: None,
         });
         unready.health_check = Some(
             serde_json::from_value(json!({
@@ -1695,6 +1738,85 @@ mod tests {
             );
             assert_eq!(env_files(dir.path(), 7), files);
         }
+    }
+
+    /// A configuration that its own program refuses never gets near the container that runs.
+    #[test]
+    fn files_are_checked_before_the_running_container_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = Place {
+            prefix: "orbit",
+            environment_dir: dir.path().to_str().unwrap(),
+            on_demand: false,
+        };
+        let with = |config: &str| {
+            let mut input = input(OLD);
+            input.startup = Some(orbit_proto::docker::DockerStartup {
+                command: None,
+                files: BTreeMap::from([("/etc/app.yml".into(), config.into())]),
+                host_network: true,
+                host_inspection: None,
+                healthcheck_command: None,
+                check_command: Some(vec!["/bin/tool".into(), "check".into()]),
+            });
+            input
+        };
+        let world = Rc::new(World::default());
+        let engine = Fake(world.clone());
+        create(&engine, &place, &with("first")).unwrap();
+        let running = world.spec.borrow().clone();
+        let update_to = |config| {
+            world.log.borrow_mut().clear();
+            update(
+                &engine,
+                &place,
+                &with(config),
+                &Counted::default(),
+                Timing::DEFAULT,
+            )
+        };
+
+        world.check_error.set(Some("docker.check_failed"));
+        let error = update_to("second").unwrap_err();
+        assert_eq!(error.code(), "process.invalid", "{error}");
+        assert!(error.to_string().contains("check: docker.check_failed"));
+        let log = world.log.borrow().clone();
+        assert_eq!(log.last().unwrap(), "check second with /bin/tool check");
+        assert_eq!(log.len(), 2, "only the pull and the check: {log:?}");
+        assert_eq!(*world.spec.borrow(), running);
+        assert_eq!(world.container.borrow().as_ref().unwrap().status, "running");
+
+        // A stopped one is checked and replaced too. It stays stopped, and a start runs the new files.
+        let target = target("docker");
+        control(&engine, "orbit", &target, Control::Stop).unwrap();
+        let update_stopped = |config| {
+            let input = DockerInput {
+                start: false,
+                ..with(config)
+            };
+            update(
+                &engine,
+                &place,
+                &input,
+                &Counted::default(),
+                Timing::DEFAULT,
+            )
+        };
+        assert_eq!(
+            update_stopped("second").unwrap_err().code(),
+            "process.invalid"
+        );
+        assert_eq!(*world.spec.borrow(), running);
+        world.check_error.set(None);
+        assert_eq!(update_stopped("stopped").unwrap()["state"], "exited");
+        assert_ne!(*world.spec.borrow(), running);
+        let staged = world.spec.borrow().clone();
+        control(&engine, "orbit", &target, Control::Start).unwrap();
+        assert_eq!(*world.spec.borrow(), staged);
+
+        assert_eq!(update_to("second").unwrap()["outcome"], "applied");
+        assert_ne!(*world.spec.borrow(), running);
+        assert_eq!(update_to("second").unwrap()["outcome"], "unchanged");
     }
 
     #[test]
@@ -2127,6 +2249,7 @@ mod tests {
             host_network: false,
             host_inspection: None,
             healthcheck_command: None,
+            check_command: None,
         });
         assert_eq!(managed.validate().unwrap_err().code(), "process.invalid");
         managed.command = None;
@@ -2751,6 +2874,7 @@ mod tests {
             host_network: false,
             host_inspection: None,
             healthcheck_command: Some(vec!["/bin/true".into()]),
+            check_command: None,
         });
         with_explicit.health_check = Some(HealthCheck {
             command: vec!["redis-cli".into(), "ping".into()],
@@ -2783,6 +2907,7 @@ mod tests {
             host_network: false,
             host_inspection: None,
             healthcheck_command: Some(vec!["/bin/true".into()]),
+            check_command: None,
         });
         {
             let world = Rc::new(World::default());

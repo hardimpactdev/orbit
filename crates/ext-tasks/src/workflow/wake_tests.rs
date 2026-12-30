@@ -1535,6 +1535,18 @@ impl Host for Fake {
         unreachable!("metrics_exporter_remove")
     }
 
+    fn metrics_cadvisor_converge<'a>(
+        &'a self,
+        node: &'a str,
+        input: orbit_extension::CadvisorConverge,
+    ) -> BoxFuture<'a, HostResult<Result<(), Refusal>>> {
+        unreachable!("metrics_cadvisor_converge")
+    }
+
+    fn metrics_cadvisor_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        unreachable!("metrics_cadvisor_remove")
+    }
+
     fn metrics_caddy_configure<'a>(
         &'a self,
         node: &'a str,

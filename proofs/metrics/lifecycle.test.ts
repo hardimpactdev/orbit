@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { request } from "../lib/api";
+import { cadvisorGaps } from "../lib/cadvisor";
 import { protect } from "../lib/diagnostics";
 import { record, section } from "../lib/evidence";
 import { ask, fixture } from "../lib/fixture";
@@ -37,7 +38,7 @@ test(
         return { id: c.Id, name: c.Name.slice(1), process: Number(c.Config.Labels["orbit.process.id"]), spec: c.Config.Labels["orbit.process.spec"], command: c.Config.Cmd, check: c.Config.Healthcheck?.Test, health: c.State.Health?.Status };
       };
       const current = {
-        command: [`--listen_ip=${ip}`, "--port=19102", "--enable_metrics=cpu,memory", "--store_container_labels=false", "--docker_only=true"],
+        command: [`--listen_ip=${ip}`, "--port=19102", "--enable_metrics=cpu,memory", "--store_container_labels=false", "--docker_only=true", "--raw_cgroup_prefix_whitelist=/lxc.payload."],
         check: ["CMD", "wget", "-q", "-O", "/dev/null", `http://${ip}:19102/healthz`],
       };
       const healthy = () => until("a healthy cAdvisor", 90, () => cadvisor()?.health === "healthy", true);
@@ -91,13 +92,16 @@ test(
         const first = cadvisor()!;
         expect(first).toMatchObject(current);
         await healthy();
-        // It answers on the private address only, and knows this Node's root and its containers, not
-        // the Instances nor their units.
+        // It answers on the private address only, and knows this Node's root, its containers and its Instances, with what
+        // runs inside them, but not the Node's own units.
         expect([http(node, `http://${ip}:19102/healthz`), http(node, "http://127.0.0.1:19102/healthz")]).toEqual(["200", "000"]);
         const groups = [...new Set([...text(node, `http://${ip}:19102/metrics`).matchAll(/[{,]id="([^"]*)"/g)].map((m) => m[1]))];
         expect(groups).toContain("/");
-        expect(groups.length).toBeGreaterThan(1);
-        expect(groups.filter((id) => id !== "/" && !/docker[-/][0-9a-f]{64}(\.scope)?$/.test(id))).toEqual([]);
+        // cAdvisor sees at least itself in Docker, which the Instances cannot stand in for.
+        const container = new RegExp(`^/(system\\.slice/docker-|docker/)${first.id}(\\.scope)?$`);
+        expect(groups.filter((id) => container.test(id))).toHaveLength(1);
+        expect(groups.filter((id) => new RegExp(`^/lxc\\.payload\\.[^/]+_instance-${instance.id}$`).test(id))).toHaveLength(1);
+        expect(groups.filter((id) => id !== "/" && !id.startsWith("/lxc.payload.") && !/docker[-/][0-9a-f]{64}(\.scope)?$/.test(id))).toEqual([]);
         refuse([[409, "process.extension_managed", "PATCH", `/processes/${first.process}`, { restart_policy: "always" }]]);
 
         // Each probe reads the whole answer. One that hung up would leave a line per metric in this log.
@@ -196,8 +200,10 @@ test(
       await section(observations, "discovery", async () => {
         // The converge enrolls the second Node's exporter by itself, now that something scrapes it.
         await converge(other);
-        expect(exporter(other)).toMatchObject({ enabled: true, mode: "host", node_exporter: "running" });
-        const always = [`node_exporter ${node} ${ip}:9100`, `cadvisor ${node} ${ip}:19102`, `caddy ${node} ${ip}:19101 /metrics`, `node_exporter ${other} ${otherIp}:9100`];
+        // It hosts production Instances and has no Docker, so its cAdvisor is a unit.
+        expect(exporter(other)).toMatchObject({ enabled: true, mode: "host", node_exporter: "running", cadvisor: "running" });
+        expect(exec(w, other, ["systemctl", "is-active", "orbit-cadvisor"])).toBe("active");
+        const always = [`node_exporter ${node} ${ip}:9100`, `cadvisor ${node} ${ip}:19102`, `caddy ${node} ${ip}:19101 /metrics`, `node_exporter ${other} ${otherIp}:9100`, `cadvisor ${other} ${otherIp}:19104`];
         expect(targets()).toEqual(expect.arrayContaining(always));
         // A development Instance is watched when it asks for it, while it is awake, and until it takes that back.
         expect([show(instance.id).metrics, targets().includes(watched)]).toEqual([false, false]);
@@ -213,7 +219,13 @@ test(
         facts.push({ targets: up() });
         const query = (q: string) => ask(w, node, `${prometheus}/api/v1/query?query=${encodeURIComponent(q)}`).data.result as any[];
         expect(query(`node_uname_info{node="${node}"}`)).toHaveLength(1);
+        // Whole Instances, Docker containers and the Node are all that Prometheus keeps of cAdvisor.
+        const kept = query(`{job="cadvisor",node="${node}",id!=""}`).map((s) => s.metric);
+        expect(cadvisorGaps(kept, instance.id, cadvisor()!.id)).toEqual([]);
         expect(query(`container_cpu_usage_seconds_total{node="${node}"}`).length).toBeGreaterThan(1);
+        expect(query(`{job="cadvisor",__orbit_reads_instances!=""}`)).toEqual([]);
+        await until("the native cAdvisor to be scraped", 100, () => up().some((t) => t.job === "cadvisor" && t.node === other && t.health === "up"), true);
+        expect(query(`container_cpu_usage_seconds_total{node="${other}",id="/"}`)).toHaveLength(1);
 
         // Reading the list wakes nobody, and a sleeping Instance is not on it.
         await power(instance.id, "sleep");
@@ -231,6 +243,7 @@ test(
         await converge(other);
         expect(exporter(other)).toMatchObject({ enabled: false, mode: "host", node_exporter: "missing", cadvisor: "missing" });
         expect(targets().filter((line) => line.includes(` ${other} `))).toEqual([]);
+        expect(script(w, other, "ls /etc/systemd/system/orbit-cadvisor.service /opt/orbit/cadvisor 2>/dev/null || true")).toBe("");
         // One that somebody else runs is only looked at.
         await enable(other, { mode: "external", port: 19103 }, { status: "failed", code: "metrics.exporter_not_running" });
         exec(w, other, ["systemd-run", "--quiet", "--unit=proof-exporter", "/usr/bin/prometheus-node-exporter", `--web.listen-address=${otherIp}:19103`]);

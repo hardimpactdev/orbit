@@ -4,6 +4,7 @@ mod api;
 mod counters;
 mod exporters;
 mod grafana;
+mod scrape;
 mod stack;
 mod store;
 mod task_insights;

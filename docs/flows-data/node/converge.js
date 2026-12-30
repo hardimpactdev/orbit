@@ -363,7 +363,7 @@
       "      N-->>B: Journaled exporter receipt",
       "      B-->>GW: Deliver receipt",
       "      %%> - reconciles or enrolls host exporters, preserves external, Docker, and disabled selections, and logs failures without changing node convergence results",
-      "      %%> - when Docker is reachable, creates or repairs a missing, stopped, or failed cAdvisor Process with the private WireGuard `/healthz` Docker `HEALTHCHECK`, while leaving an already active running cAdvisor Process and its stored spec unchanged (use `metrics:exporter:enable` to reconcile a running cAdvisor whose spec differs)",
+      "      %%> - when Docker is reachable, creates or repairs a missing, stopped, or failed cAdvisor Process with the private WireGuard `/healthz` Docker `HEALTHCHECK`, while leaving an already active running cAdvisor Process and its stored spec unchanged (use `metrics:exporter:enable` to reconcile a running cAdvisor whose spec differs). Without Docker, a node with an active `app-dev` or `app-prod` role gets a native cAdvisor instead",
       "    end",
       "    opt Each successful Linux task node, with Tasks enabled",
       "      Note over GW: Tasks post-converge hook<br/>retry deferred task wakes in the background",

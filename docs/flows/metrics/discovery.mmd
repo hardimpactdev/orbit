@@ -32,8 +32,13 @@ sequenceDiagram
   end
   Note over P: Grafana queries site outcomes and linked Instance counters
   P->>N: GET /metrics over WireGuard
-  opt Registered cAdvisor Process
+  opt Registered cAdvisor Process, or a native cAdvisor
     P->>D: GET /metrics over WireGuard
+    %%> While a node has both, or its native one can be at either of two ports because an answer of the agent got lost, the Hub asks each of them and the first one that answers as cAdvisor is the target. A native one goes before the one in Docker. When none answers, the first shows as down. Its `instance` label names port 19102 as well, so a series goes on when Docker comes later.
+    opt Target with the label __orbit_reads_instances
+      Note over P: Keep CPU and memory of whole Instances, Docker containers and the node
+      %%> A cAdvisor has it while its node hosts Instances, and as long as it was started to read them. Prometheus uses the label to choose the scrape job and drops it before the scrape, so no series has it.
+    end
   end
   opt Online host node with a configured Caddy metrics listener
     P->>C: GET /metrics over WireGuard
