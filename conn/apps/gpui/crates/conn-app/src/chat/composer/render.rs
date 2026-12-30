@@ -33,10 +33,10 @@ use super::stash::{render_stash_badge, render_stash_menu};
 use super::tokens;
 use super::uploads::{chip_upload, format_byte_size};
 use super::{
-    AttachmentUploadStatus, CARD_PAD_PX, CARD_PAD_TOP_PX, COMPOSER_RADIUS_PX,
+    AttachmentUploadStatus, CARD_PAD_PX, CARD_PAD_TOP_PX, COMPOSER_RADIUS_PX, CONTEXT_STRIP_PX,
     CONTEXT_STRIP_VERTICAL_MARGIN_PX, Composer, ComposerEvent, DictationState, ICON_ATTACH,
     MODEL_LABEL_MAX_WIDTH_PX, MODEL_PICKER_SHORTCUT_LABEL, STRIP_GAP_PX, TEXT_INSET_PX,
-    TOOLS_GAP_PX, chat_attachment_id, chat_attachment_name, composer_card_shadow,
+    TEXT_LINE_PX, TOOLS_GAP_PX, chat_attachment_id, chat_attachment_name, composer_card_shadow,
     composer_surface_colors,
 };
 use crate::a11y::ConnA11yExt as _;
@@ -74,7 +74,7 @@ impl Composer {
             .justify_between()
             .gap(px(8.0))
             .w_full()
-            .h(px(22.0))
+            .h(px(CONTEXT_STRIP_PX))
             .my(px(CONTEXT_STRIP_VERTICAL_MARGIN_PX))
             // Its controls' own 6px puts their icons and labels in the text's column.
             .px(px(super::super::COMPOSER_TEXT_PX - 6.0))
@@ -793,7 +793,7 @@ impl Render for Composer {
                         .appearance(false)
                         .bordered(false)
                         .text_size(px(14.0))
-                        .line_height(px(22.0))
+                        .line_height(px(TEXT_LINE_PX))
                         .text_color(fg)
                         .token(move |ctx, _window, _cx| {
                             if let Some(pres) = tokens::token_presentation(
@@ -1145,11 +1145,12 @@ impl Render for Composer {
                     .into_any_element(),
                 None => card.into_any_element(),
             });
-        if !self.is_draft {
-            root = if self.persist_context_strip {
+        if self.docked {
+            // While a thread launches its strip has nothing to act on yet, but has its place.
+            root = if self.persist_context_strip && !self.is_draft {
                 root.child(self.render_context_strip(&tokens, cx))
             } else {
-                root.pb(px(super::super::COLUMN_INSET_PX))
+                root.pb(px(self.bottom_px()))
             };
         }
 

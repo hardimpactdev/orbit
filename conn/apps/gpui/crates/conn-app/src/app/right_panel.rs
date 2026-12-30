@@ -1329,6 +1329,39 @@ impl ConnMacApp {
         width.max(0.0)
     }
 
+    /// The right panel's content width as drawn: a panel that fills the window has what the sidebar
+    /// leaves. A conversation it shows is laid out for it (`ChatWidth`).
+    pub(super) fn right_panel_drawn_width(&self, viewport_w: f32) -> f32 {
+        if self.right_panel_maximized {
+            (viewport_w - self.chat_column_left(viewport_w)).max(0.0)
+        } else {
+            self.right_panel_effective_width(viewport_w)
+        }
+    }
+
+    /// Whether the terminal stands under the thread. The right panel's Terminal tab shows the same
+    /// view, so the drawer yields to it.
+    pub(super) fn terminal_drawer_visible(&self) -> bool {
+        self.terminal_drawer_open
+            && !(self.layout.right_panel_open
+                && self.layout.right_panel_tab == RightPanelTab::Terminal)
+    }
+
+    /// The height the thread is drawn at in a window `viewport_h` high: its card's content, less
+    /// the terminal under it.
+    pub(super) fn chat_height(&self, viewport_h: f32) -> f32 {
+        let drawer = if self.terminal_drawer_visible() {
+            clamp_terminal_drawer_height(self.terminal_drawer_height, viewport_h)
+        } else {
+            0.0
+        };
+        viewport_h
+            - self.geometry.header_height_px
+            - self.geometry.shell_inset_px
+            - 2.0 * crate::shell::CARD_EDGE_PX
+            - drawer
+    }
+
     /// Keeps the width a finished seam drag ended on, when it moved (`finish` in
     /// `useResizableWidth`).
     pub(super) fn remember_seam_width(&mut self, drag: SeamDrag) {

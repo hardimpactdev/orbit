@@ -781,6 +781,9 @@ impl ChatView {
         };
         let scroll_area = div()
             .relative()
+            .flex()
+            .flex_col()
+            .min_h_0()
             .child(
                 div()
                     .id(SharedString::from(format!("question-scroll-{entry_id}")))

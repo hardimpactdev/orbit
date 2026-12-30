@@ -188,11 +188,7 @@ impl ConnMacApp {
         };
 
         // Conn hosts the terminal as a bottom sheet in the chat card (`ThreadTerminalDrawer`).
-        // The right panel's Terminal tab shows the same view, so the drawer yields to it.
-        let drawer_visible = self.terminal_drawer_open
-            && !(self.layout.right_panel_open
-                && self.layout.right_panel_tab == RightPanelTab::Terminal);
-        let chat = if drawer_visible {
+        let chat = if self.terminal_drawer_visible() {
             let terminal = self.right_panel.read(cx).terminal_entity();
             // A thread shown again with its drawer open starts the shell here, as the tab does.
             terminal.update(cx, |terminal, cx| terminal.ensure_started(cx));
@@ -938,8 +934,10 @@ impl Render for ConnMacApp {
             let chat_width = ChatWidth::of(self.chat_column_width(viewport_w));
             let under_side_cards =
                 narrow && (self.layout.sidebar_open || self.layout.right_panel_open);
+            let chat_height = self.chat_height(viewport_h);
             self.chat.update(cx, |chat, cx| {
                 chat.set_width(chat_width, cx);
+                chat.set_height(chat_height, cx);
                 chat.set_under_side_cards(under_side_cards, cx);
             });
             root = root.child(self.render_chat_column(
@@ -953,6 +951,11 @@ impl Render for ConnMacApp {
         let mut covered_chat = Vec::new();
         let mut covered_panel = Vec::new();
         if self.layout.right_panel_open {
+            // An agent's conversation in the panel is laid out for the panel's width.
+            if let Some(agent) = &self.task_agent {
+                let width = ChatWidth::of(self.right_panel_drawn_width(viewport_w));
+                agent.chat.update(cx, |chat, cx| chat.set_width(width, cx));
+            }
             let column = self.render_right_panel_column(viewport_w, cx);
             root = if narrow && !maximized {
                 let bounds = narrow_panel_bounds(viewport, &self.geometry);

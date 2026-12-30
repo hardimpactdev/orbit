@@ -4,19 +4,22 @@
 //! scrollbar, jump pill, and composer lane stack in a flex column above it. Measuring the
 //! composer lane inside `prepaint` *before* prepainting the timeline gives `EndSpacer` and the
 //! message lane width the exact current frame's geometry with zero frame-to-frame feedback loop.
-//! The timeline is painted only down to the composer (or what is attached above it): the space
-//! around and between them is the thread's card, whose dark fill is translucent and could not
-//! hide a message. It also lets [`super::viewport::TimelineViewport`] commit its pending diff at
-//! the frame boundary, so GPUI's painted wheel listener always operates on the exact tree it
-//! painted.
+//! It also lets [`super::viewport::TimelineViewport`] commit its pending diff at the frame
+//! boundary, so GPUI's painted wheel listener always operates on the exact tree it painted.
+//!
+//! A row shows, and takes the pointer, only down to the composer or what is attached above it
+//! ([`ShownRow`]): the space around and between them is the thread's card, whose dark fill is
+//! translucent and could not hide a message. The list itself reaches under them, so the wheel
+//! scrolls it from anywhere in the thread.
+
+use std::cell::Cell;
+use std::rc::Rc;
 
 use gpui_kit::{
     AnyElement, App, Bounds, ContentMask, Display, Element, ElementId, FlexDirection,
     GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Position, Size, Style,
     Window, px,
 };
-
-use super::COMPOSER_CARD_INSET_PX;
 
 type PrepaintHook = Box<dyn FnOnce(Bounds<Pixels>, Option<Bounds<Pixels>>, &mut Window, &mut App)>;
 
@@ -56,8 +59,7 @@ pub(super) struct TimelineStackLayout {
 
 impl Element for TimelineStack {
     type RequestLayoutState = TimelineStackLayout;
-    /// Where the timeline shows.
-    type PrepaintState = Bounds<Pixels>;
+    type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -119,7 +121,7 @@ impl Element for TimelineStack {
         layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) -> Self::PrepaintState {
+    ) {
         let list_bounds = window.layout_bounds(layout.timeline_id);
         let lane_bounds = layout.composer_id.map(|id| window.layout_bounds(id));
         if let Some(hook) = self.on_prepaint.take() {
@@ -133,12 +135,6 @@ impl Element for TimelineStack {
         for overlay in &mut self.overlays {
             overlay.prepaint(window, cx);
         }
-        let mut shown = list_bounds;
-        if let Some(lane) = lane_bounds {
-            let end = lane.top() + px(COMPOSER_CARD_INSET_PX);
-            shown.size.height = (end.min(list_bounds.bottom()) - list_bounds.top()).max(px(0.0));
-        }
-        shown
     }
 
     fn paint(
@@ -147,13 +143,11 @@ impl Element for TimelineStack {
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
         _layout: &mut Self::RequestLayoutState,
-        shown: &mut Self::PrepaintState,
+        _prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.with_content_mask(Some(ContentMask { bounds: *shown }), |window| {
-            self.timeline.paint(window, cx);
-        });
+        self.timeline.paint(window, cx);
         self.above_composer.paint(window, cx);
         if let Some(lane) = &mut self.composer_lane {
             lane.paint(window, cx);
@@ -165,6 +159,81 @@ impl Element for TimelineStack {
 }
 
 impl IntoElement for TimelineStack {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+/// A timeline row that shows and takes the pointer only in `shown`, which is measured before any
+/// row is prepainted. What a row defers (a menu, a popover) is not held to it.
+pub(super) struct ShownRow {
+    row: AnyElement,
+    shown: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl ShownRow {
+    pub(super) fn new(row: AnyElement, shown: Rc<Cell<Bounds<Pixels>>>) -> Self {
+        Self { row, shown }
+    }
+}
+
+impl Element for ShownRow {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.row.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let bounds = self.shown.get();
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            self.row.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let bounds = self.shown.get();
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            self.row.paint(window, cx);
+        });
+    }
+}
+
+impl IntoElement for ShownRow {
     type Element = Self;
 
     fn into_element(self) -> Self::Element {

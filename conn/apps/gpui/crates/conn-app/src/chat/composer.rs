@@ -66,6 +66,8 @@ use super::composer_state::{
 pub(super) const COMPOSER_PLACEHOLDER: &str = super::composer_state::DEFAULT_COMPOSER_PLACEHOLDER;
 pub(super) const COMPOSER_MIN_LINES: usize = 2;
 pub(super) const COMPOSER_MAX_LINES: usize = 8;
+/// The height of a line of the prompt.
+const TEXT_LINE_PX: f32 = 22.0;
 
 /// The composer's corners, which everything attached to it shares.
 pub(super) const COMPOSER_RADIUS_PX: f32 = conn_ui::chrome::BAR_CONTROL_RADIUS_PX;
@@ -92,6 +94,9 @@ const COMPOSER_SHADOW_ALPHA_LIGHT: f32 = 0.08;
 /// Symmetric vertical margin around the `22px` bottom context strip (`9px` top + `9px` bottom)
 /// so the strip sits visually balanced between the composer card and the bottom of the chat card.
 const CONTEXT_STRIP_VERTICAL_MARGIN_PX: f32 = 9.0;
+const CONTEXT_STRIP_PX: f32 = 22.0;
+/// The bar over the text of a queued message being edited, its line included.
+const EDITING_BAR_PX: f32 = 31.0;
 /// Maximum width of the model name label in the trigger (`max-w-56` = `224px`).
 const MODEL_LABEL_MAX_WIDTH_PX: f32 = 224.0;
 /// Maximum file mention results requested from `projects.searchEntries`.
@@ -262,6 +267,11 @@ pub(crate) struct Composer {
     thread_branch: Option<String>,
     worktree_active: bool,
     is_draft: bool,
+    /// Whether it stands at the thread's bottom, under messages. A draft's does once its first
+    /// message shows, before the server has started the thread.
+    docked: bool,
+    /// The most lines of text shown before the prompt scrolls.
+    max_lines: usize,
     /// Mirrors Conn's `settings.persistComposerContextStrip` (`BranchToolbar.logic.ts:72`).
     persist_context_strip: bool,
     /// What tucks under the card's bottom edge: the chat's goal tray. The card paints over its
@@ -524,6 +534,8 @@ impl Composer {
             thread_branch: None,
             worktree_active: false,
             is_draft: false,
+            docked: true,
+            max_lines: COMPOSER_MAX_LINES,
             persist_context_strip: false,
             below_card: None,
             below_card_focused: None,
@@ -1020,23 +1032,68 @@ impl Composer {
         }
     }
 
-    /// Marks whether the composer is currently composing a new-thread draft and whether launch is
-    /// in flight.
+    /// Marks whether the composer is currently composing a new-thread draft, whether it is `docked`
+    /// under messages, and whether launch is in flight.
     pub(crate) fn set_draft_mode(
         &mut self,
         is_draft: bool,
+        docked: bool,
         submitting: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.is_draft == is_draft && self.submitting == submitting {
+        if (self.is_draft, self.docked, self.submitting) == (is_draft, docked, submitting) {
             return;
         }
         if self.is_draft != is_draft {
             self.close_overlays(cx);
         }
         self.is_draft = is_draft;
+        self.docked = docked;
         self.submitting = submitting;
         cx.notify();
+    }
+
+    /// Shows at most `lines` of the prompt; the rest scrolls.
+    pub(crate) fn set_max_lines(&mut self, lines: usize, cx: &mut Context<'_, Self>) {
+        if self.max_lines != lines {
+            self.max_lines = lines;
+            self.textarea.update(cx, |input, cx| {
+                input.set_auto_grow(COMPOSER_MIN_LINES, lines, cx);
+            });
+        }
+    }
+
+    /// What the docked composer takes besides its text: the card's own parts and what stands under
+    /// the card. The goal is the chat's to count.
+    pub(super) fn height_around_text_px(&self) -> f32 {
+        let editing = self.editing_queued.as_ref();
+        let files = !self.attachments.is_empty()
+            || editing.is_some_and(|run| !run.existing_attachments.is_empty());
+        let mut height = 2.0 * COMPOSER_LINE_PX
+            + CARD_PAD_TOP_PX
+            + TOOLS_GAP_PX
+            + footer::FOOTER_CONTROL_HEIGHT_PX
+            + CARD_PAD_PX;
+        if editing.is_some() {
+            height += EDITING_BAR_PX;
+        }
+        if files {
+            height += STAGED_CHIP_PX + STRIP_GAP_PX;
+        }
+        // A plan's action can take a line of its own beside a narrow panel.
+        if self.plan_follow_up.is_some() && self.chat_width.is_narrow() {
+            height += TOOLS_GAP_PX + footer::FOOTER_CONTROL_HEIGHT_PX;
+        }
+        height + self.bottom_px()
+    }
+
+    /// The space under the docked card: the context strip with its margins, or the card's inset.
+    fn bottom_px(&self) -> f32 {
+        if self.persist_context_strip {
+            CONTEXT_STRIP_PX + 2.0 * CONTEXT_STRIP_VERTICAL_MARGIN_PX
+        } else {
+            super::COLUMN_INSET_PX
+        }
     }
 
     /// Whether the prompt input has the keyboard.
@@ -1183,6 +1240,17 @@ impl Composer {
     pub(crate) fn set_prompt_history(&mut self, entries: Vec<PromptHistoryEntry>) {
         self.prompt_history = entries;
     }
+}
+
+/// The least height of the prompt's text.
+pub(super) fn least_text_px() -> f32 {
+    COMPOSER_MIN_LINES as f32 * TEXT_LINE_PX
+}
+
+/// The lines of the prompt that fit in `height_px`, within what it shows at least and at most.
+pub(super) fn lines_in(height_px: f32) -> usize {
+    let lines = (height_px / TEXT_LINE_PX).floor();
+    (lines.max(0.0) as usize).clamp(COMPOSER_MIN_LINES, COMPOSER_MAX_LINES)
 }
 
 /// Composer card surface fill and border from `conn_theme::Tokens`.

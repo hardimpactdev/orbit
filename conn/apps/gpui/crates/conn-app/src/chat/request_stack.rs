@@ -37,6 +37,18 @@ const LAYER_STEP_PX: f32 = 6.0;
 const MAX_BACK_LAYERS: usize = 2;
 /// Height a panel's header, footer and padding take from its share of the window.
 const PANEL_CHROME_PX: f32 = 120.0;
+/// What a panel draws around its scrolling body: its padding and line, the 36px header, the 52px
+/// row of actions, the gaps between them and the body's own line.
+const PANEL_FRAME_PX: f32 = 2.0 * PANEL_INSET_PX + 1.0 + 36.0 + 52.0 + 2.0 * PANEL_INSET_PX + 1.0;
+/// The least of a body that shows, in a thread too short for more. It scrolls.
+const LEAST_BODY_PX: f32 = 40.0;
+/// From the panel to what it stands on: the queue, or the composer.
+const STACK_GAP_PX: f32 = 8.0;
+
+/// The least height of the stack for `total` waiting requests, with the space under it.
+pub(super) fn min_height_px(total: usize) -> f32 {
+    LAYER_STEP_PX * back_layers(total) as f32 + PANEL_FRAME_PX + LEAST_BODY_PX + STACK_GAP_PX
+}
 
 /// One request in the stack.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -331,6 +343,9 @@ impl ChatView {
             Some(RequestKey::Question(entry_id)) => Some(entry_id.clone()),
             _ => None,
         };
+        if self.request_stack.is_empty() {
+            self.queue.request_left();
+        }
         let open: Vec<&str> = self
             .own_approvals
             .iter()
@@ -373,7 +388,22 @@ impl ChatView {
             RequestKey::Question(_) => self.render_question_panel(window, body_max, cx)?,
             RequestKey::Secret(entry_id) => self.render_secret_panel(entry_id, body_max, cx)?,
         };
-        Some(self.request_deck(panel, total))
+        // What stands under it is part of it for the pointer, so the queue it opened over stays
+        // open on the way from one to the other.
+        let area = div()
+            .id("request-stack-area")
+            .flex()
+            .flex_col()
+            .w_full()
+            // Of what gives way in a short thread, the body of a request is first.
+            .flex_shrink(100.0)
+            .min_h(px(min_height_px(total)))
+            .pb(px(STACK_GAP_PX))
+            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                view.note_request_hover(*hovered, cx);
+            }))
+            .child(self.request_deck(panel, total));
+        Some(area.into_any_element())
     }
 
     /// The current card with its back layers peeking out above it.
@@ -407,7 +437,7 @@ impl ChatView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .mb(px(8.0))
+            .min_h_0()
             .pt(px(LAYER_STEP_PX * layers as f32));
         if layers >= 2 {
             deck = deck.child(layer(16.0, 0.0, 2.0 * LAYER_STEP_PX, 0.70));

@@ -218,6 +218,8 @@ struct Machine {
     launches: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     /// `projects.ensureScratch` waits while this is set.
     hold_scratch: tokio::sync::watch::Sender<bool>,
+    /// `orchestration.launchThread` waits while this is set.
+    hold_launch: tokio::sync::watch::Sender<bool>,
     /// The machine is off: its connections end and new ones get no answer.
     down: tokio::sync::watch::Sender<bool>,
     /// The message `orchestration.launchThread` fails with.
@@ -228,6 +230,7 @@ struct Machine {
 impl Machine {
     fn start(name: &'static str) -> Self {
         let (hold_scratch, held) = tokio::sync::watch::channel(false);
+        let (hold_launch, launch_held) = tokio::sync::watch::channel(false);
         let (down, is_down) = tokio::sync::watch::channel(false);
         let listener = RT
             .block_on(TcpListener::bind("127.0.0.1:0"))
@@ -239,6 +242,7 @@ impl Machine {
             tags: std::sync::Arc::default(),
             launches: std::sync::Arc::default(),
             hold_scratch,
+            hold_launch,
             down,
             refuse_launch: std::sync::Arc::default(),
             uploads: std::sync::Arc::new(std::sync::Mutex::new(UploadAnswer::Store)),
@@ -253,6 +257,7 @@ impl Machine {
                 let (tags, launches) = (tags.clone(), launches.clone());
                 let (refuse_launch, uploads) = (refuse_launch.clone(), uploads.clone());
                 let (mut held, mut is_down) = (held.clone(), is_down.clone());
+                let mut launch_held = launch_held.clone();
                 tokio::spawn(async move {
                     let mut head = [0u8; 4096];
                     let Ok(read) = tcp.peek(&mut head).await else {
@@ -300,6 +305,7 @@ impl Machine {
                                 }
                                 "orchestration.launchThread" => {
                                     launches.lock().expect("launches").push(req.payload);
+                                    let _ = launch_held.wait_for(|held| !*held).await;
                                     match refuse_launch.lock().expect("refusal").clone() {
                                         Some(message) => {
                                             conn_ws::Exit::fail(json!({"message": message}))
@@ -651,6 +657,61 @@ impl FleetApp {
             self.chip(cx).is_some_and(|chip| chip.starts_with(machine)),
             "the draft stays on {machine}"
         );
+    }
+}
+
+/// The first message docks the composer at once, in its place for good: 4px from the thread's card
+/// while the server starts the thread and after. The unsent draft stands in the middle.
+#[gpui_kit::test]
+fn a_launching_thread_docks_its_composer_where_it_stays(cx: &mut TestAppContext) {
+    for context_strip in [false, true] {
+        let agent = Machine::start("agent");
+        let fleet = FleetApp::mount(cx, &[("agent", &agent, true)], &[]);
+        cx.update(|cx| {
+            fleet.app.update(cx, |app, cx| {
+                app.set_persist_composer_context_strip(context_strip, cx);
+            });
+        });
+        fleet.new_thread(cx);
+        let place = |cx: &mut TestAppContext| {
+            cx.update_window(fleet.window, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let card = window.find("chat-composer-card").bounds();
+                let hero = window.try_find("chat-draft-hero").map(|hero| hero.bounds());
+                (card, hero)
+            })
+            .expect("test window")
+        };
+        let (card, hero) = place(cx);
+        let hero = hero.expect("the unsent draft");
+        let (above, below) = (card.top() - hero.top(), hero.bottom() - card.bottom());
+        assert!(
+            (f32::from(above) - f32::from(below)).abs() <= 2.0,
+            "in the middle: {card:?} in {hero:?}"
+        );
+
+        agent.hold_launch.send_replace(true);
+        cx.update(|cx| {
+            fleet
+                .app
+                .update(cx, |app, cx| app.send_prompt("Start it".into(), cx));
+        });
+        assert!(pump_until(cx, |_| agent.launches().len() == 1));
+        let (launching, hero) = place(cx);
+        assert!(hero.is_none(), "the first message shows");
+        assert!(fleet.draft(cx).is_some(), "still launching");
+        // The card stands 4px from the window, and the composer 4px in it.
+        let gap = TEST_WINDOW_HEIGHT - f32::from(launching.bottom());
+        let expected = if context_strip { 4.5 + 40.0 } else { 8.0 };
+        assert!((gap - expected).abs() <= 0.5, "{gap}px while launching");
+
+        agent.hold_launch.send_replace(false);
+        fleet.wait(cx, "the started thread", |app, _| {
+            app.open_draft_for_test().is_none()
+        });
+        let (started, _) = place(cx);
+        assert_eq!(started, launching, "the composer does not move");
     }
 }
 
@@ -2283,7 +2344,7 @@ fn composer_attach_file_uploads_via_background_tokio_runtime(cx: &mut TestAppCon
 
 /// A loopback Conn server that hands out `attachment_id` and answers its first `fail_first`
 /// uploads with a 500. Returns its address and how many uploads reached it.
-fn upload_mock_server(
+pub(super) fn upload_mock_server(
     attachment_id: &'static str,
     fail_first: usize,
 ) -> (
@@ -2387,7 +2448,7 @@ fn upload_mock_server(
 }
 
 /// A connected client for a [`upload_mock_server`].
-fn connect_mock(addr: std::net::SocketAddr) -> Connection {
+pub(super) fn connect_mock(addr: std::net::SocketAddr) -> Connection {
     let base_url = url::Url::parse(&format!("http://{addr}")).expect("loopback URL");
     let (conn, mut events) = Connection::start(
         ServerConfig {

@@ -280,6 +280,7 @@ impl ChatView {
         // Banners float over the timeline; a press on one is its own.
         super::selection::owns_presses(div())
             .w_full()
+            .flex_none()
             .max_w(px(THREAD_COLUMN_PX))
             .mx_auto()
             .mb(px(8.0))
@@ -369,6 +370,7 @@ impl ChatView {
         super::selection::owns_presses(div().id("chat-notice-banner"))
             .a11y(gpui_kit::Role::Status, "chat.notice", message.to_owned())
             .w_full()
+            .flex_none()
             .max_w(px(THREAD_COLUMN_PX))
             .mx_auto()
             .mb(px(8.0))
@@ -608,7 +610,8 @@ impl ChatView {
         outer = outer.pb(px(space_below.max(0.0)));
         #[cfg(test)]
         let outer = gpui_kit::TestSupportExt::test_support(outer);
-        outer.into_any_element()
+        timeline_layout::ShownRow::new(outer.into_any_element(), Rc::clone(&self.timeline_shown))
+            .into_any_element()
     }
 
     /// What `item` shows the block below it (see `timeline_spacing`). `None` for a row that
@@ -711,6 +714,12 @@ impl ChatView {
     ) {
         let Ok(outcome) = view.update(cx, |this, cx| {
             this.timeline_bounds.set(Some(list_bounds));
+            let mut shown = list_bounds;
+            if let Some(lane) = lane_bounds {
+                let end = (lane.top() + px(COMPOSER_CARD_INSET_PX)).min(list_bounds.bottom());
+                shown.size.height = (end - list_bounds.top()).max(px(0.0));
+            }
+            this.timeline_shown.set(shown);
             if let (Some(slots), Some(lane)) = (&this.agent_turning, lane_bounds) {
                 slots.cover(lane);
             }
@@ -934,6 +943,11 @@ impl ChatView {
     }
 }
 
+/// The part of the thread above the composer and what is attached to it, at least `room_px` high.
+fn above_composer(room_px: f32) -> gpui_kit::Div {
+    div().flex_1().min_h(px(room_px)).w_full()
+}
+
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.log_first_paint();
@@ -981,8 +995,10 @@ impl Render for ChatView {
             .map(composer_state::question_answer_draft_key)
             .or(draft_key);
         let pending_request = self.composer_pending_request();
+        let (prompt_lines, latest_room) = self.dock_room(cx);
         self.composer.update(cx, |c, cx| {
             c.set_pending_request(pending_request, cx);
+            c.set_max_lines(prompt_lines, cx);
             c.sync_draft_key(draft_key.as_deref(), window, cx)
         });
 
@@ -1037,7 +1053,7 @@ impl Render for ChatView {
                         .child("Loading thread…"),
                 )
                 .into_any_element();
-            (el, div().flex_1().min_h_0().w_full().into_any_element())
+            (el, above_composer(latest_room).into_any_element())
         } else if empty {
             let el = div()
                 .id("chat-timeline-scroll")
@@ -1063,7 +1079,7 @@ impl Render for ChatView {
                         .child("Send a message to start the conversation."),
                 )
                 .into_any_element();
-            (el, div().flex_1().min_h_0().w_full().into_any_element())
+            (el, above_composer(latest_room).into_any_element())
         } else {
             let list_state = self.viewport.list().clone();
             let scrollbar_handle = self.viewport.scrollbar_handle();
@@ -1138,7 +1154,7 @@ impl Render for ChatView {
 
             // In-flow above the composer lane: scrollbar and "Latest" jump pill sit cleanly above
             // the composer on Frame 1 with zero measured-height lag.
-            let mut above = div().relative().flex_1().min_h_0().w_full().child(
+            let mut above = above_composer(latest_room).relative().child(
                 div()
                     .absolute()
                     .inset_0()
@@ -1170,9 +1186,13 @@ impl Render for ChatView {
         // full-bleed timeline. `TimelineStack::prepaint` reads its laid-out bounds before
         // prepainting the list so `EndSpacer` matches on Frame 1.
         let composer_lane: Option<AnyElement> = (!self.read_only).then(|| {
+            // In a short thread it gives way to the room the latest message keeps: the body of a
+            // request first, then the rows of an open queue.
             let mut lane = div()
                 .relative()
-                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .min_h_0()
                 .w_full()
                 .px(px(COLUMN_INSET_PX))
                 .pt(px(COMPOSER_CARD_INSET_PX));
@@ -1186,7 +1206,13 @@ impl Render for ChatView {
                 // A press between the composer and what is attached to it is on the card, not on
                 // the messages that stop above it.
                 super::selection::owns_presses(div())
+                    // Nor does it take the keyboard from what has it. A control of theirs that is
+                    // pressed takes it first.
+                    .on_any_mouse_down(|_, window, _| window.prevent_default())
                     .relative()
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
                     .w_full()
                     .max_w(px(THREAD_COLUMN_PX))
                     .mx_auto()

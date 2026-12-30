@@ -18,6 +18,7 @@
 //! `queued-message.promote-to-steer` / `queued-run.start`, `queued-run.cancel`, `queued-run.edit`
 //! and `queued-run.reorder` commands. The tray only draws it and emits [`ChatEvent`]s.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use conn_theme::Tokens;
@@ -111,6 +112,17 @@ pub(super) const fn rows_max_height_px() -> f32 {
 
 /// The closed tray's height: its top border, one row, and the tucked part with its bottom border.
 const CLOSED_TRAY_HEIGHT_PX: f32 = LINE_PX + ROW_HEIGHT_PX + TUCK_PX;
+
+/// The closed pile's height for `items` messages, its tucked part included.
+fn closed_pile_px(items: usize) -> f32 {
+    PEEK_PX * peek_cards(items) as f32 + CLOSED_TRAY_HEIGHT_PX
+}
+
+/// The open tray's height for `items` messages, its tucked part included.
+fn open_tray_px(items: usize) -> f32 {
+    let rows = (ROW_HEIGHT_PX + LINE_PX) * items as f32 - LINE_PX;
+    LINE_PX + rows.min(rows_max_height_px()) + TUCK_PX
+}
 
 /// How many cards peek out behind the first in line, for `items` queued and sending messages.
 #[must_use]
@@ -296,6 +308,11 @@ pub(super) struct QueueState {
     tray_hovered: bool,
     /// The pointer is over the pile's closed footprint, peeking cards included.
     pile_hovered: bool,
+    /// The pointer went from the open pile to the request it had pushed up: the pile stays open
+    /// until it leaves that too, so the request's buttons do not move away from it.
+    held_by_request: bool,
+    /// Whether the pile was drawn open, last frame.
+    drawn_open: Cell<bool>,
     scroll: ScrollHandle,
 }
 
@@ -319,8 +336,15 @@ impl QueueState {
             hovered: None,
             tray_hovered: false,
             pile_hovered: false,
+            held_by_request: false,
+            drawn_open: Cell::new(false),
             scroll: ScrollHandle::new(),
         }
+    }
+
+    /// No request waits any more, so none holds the pile open.
+    pub(super) fn request_left(&mut self) {
+        self.held_by_request = false;
     }
 
     /// Whether the `…` menu is open.
@@ -334,6 +358,7 @@ impl QueueState {
     pub(super) fn forget_pointer(&mut self) {
         self.tray_hovered = false;
         self.pile_hovered = false;
+        self.held_by_request = false;
         self.hovered = None;
         self.drop_slot = None;
     }
@@ -640,6 +665,7 @@ impl ChatView {
     pub(super) fn queue_pile_open(&self) -> bool {
         self.queue.tray_hovered
             || self.queue.pile_hovered
+            || self.queue.held_by_request
             || self.queue.menu.is_some()
             || self.queue.dragging.is_some()
             || self.editing_queued_run_id.is_some()
@@ -786,6 +812,23 @@ impl ChatView {
         if slot.is_some() && self.queue.drop_slot != slot {
             self.queue.drop_slot = slot;
             cx.notify();
+        }
+    }
+
+    /// The pointer entered the waiting request or left it.
+    pub(super) fn note_request_hover(&mut self, hovered: bool, cx: &mut Context<'_, Self>) {
+        let held = hovered && self.queue.drawn_open.get();
+        if self.queue.held_by_request != held {
+            self.queue.held_by_request = held;
+            cx.notify();
+        }
+    }
+
+    /// What the closed pile takes above the composer.
+    pub(super) fn queue_closed_px(&self) -> f32 {
+        match self.cache.queued_runs().count() + self.pending_sends.len() {
+            0 => 0.0,
+            items => closed_pile_px(items) - TUCK_PX,
         }
     }
 
@@ -1037,11 +1080,16 @@ impl ChatView {
     pub(super) fn render_queue_tray(&self, cx: &mut Context<'_, Self>) -> Option<AnyElement> {
         let rows = self.queue_rows();
         if rows.is_empty() && self.pending_sends.is_empty() {
+            self.queue.drawn_open.set(false);
             return None;
         }
         let total = rows.len();
         let items = total + self.pending_sends.len();
         let open = self.queue_pile_open();
+        self.queue.drawn_open.set(open);
+        // Over a request the open pile would cover the buttons that answer it. It takes its place
+        // under it instead, and the request moves up.
+        let under_request = open && !self.request_stack.is_empty();
         let shown = if open { items } else { 1 };
         let (fill, border) = tray_surface_colors(&self.tokens);
 
@@ -1060,6 +1108,7 @@ impl ChatView {
             .flex()
             .flex_col()
             .w_full()
+            .min_h_0()
             .max_h(px(rows_max_height_px()))
             .overflow_y_scroll()
             .track_scroll(&self.queue.scroll);
@@ -1125,6 +1174,8 @@ impl ChatView {
             .border_1()
             .border_color(border)
             .overflow_hidden()
+            // In a short thread the pile gets less than it asks for, and its rows scroll.
+            .when(under_request, |tray| tray.top_0().flex().flex_col())
             .when(open, |tray| {
                 tray.shadow(vec![gpui_kit::BoxShadow {
                     color: gpui_kit::hsla(0.0, 0.0, 0.0, shadow_alpha),
@@ -1158,8 +1209,15 @@ impl ChatView {
             .a11y_group("chat.queue.pile", "Queue pile")
             .relative()
             .w_full()
-            // The pile keeps its closed height, open or not, so the composer never moves.
-            .h(px(PEEK_PX * peek_cards(items) as f32 + CLOSED_TRAY_HEIGHT_PX))
+            // Over the thread the pile keeps its closed height, open or not. Either way it grows
+            // upward, so the composer never moves.
+            .h(px(if under_request {
+                open_tray_px(items).max(closed_pile_px(items))
+            } else {
+                closed_pile_px(items)
+            }))
+            .min_h(px(closed_pile_px(items)))
+            .when(!under_request, |pile| pile.flex_none())
             // Runs behind the composer card, which paints over the tucked part.
             .mb(px(-TUCK_PX))
             .child(hover_target("chat-queue-pile-hover", TRAY_INSET_PX, TUCK_PX, cx.listener(

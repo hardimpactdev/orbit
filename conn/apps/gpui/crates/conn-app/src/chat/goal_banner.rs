@@ -36,6 +36,8 @@ use crate::panels::chrome::ConnTooltipExt as _;
 
 /// The tray's one row: a little taller than a queued message, for the chip.
 const ROW_HEIGHT_PX: f32 = 34.0;
+/// What shows of the tray under the composer: its row and its line.
+const TRAY_SHOWN_PX: f32 = ROW_HEIGHT_PX + 1.0;
 /// How far the tray's top runs behind the composer card.
 const TUCK_PX: f32 = 16.0;
 /// The tray's bottom corners: the composer's.
@@ -266,6 +268,15 @@ pub(crate) struct GoalState {
 }
 
 impl GoalState {
+    /// What the tray takes under the composer.
+    pub(super) fn tray_px(&self) -> f32 {
+        if self.banner.is_some() {
+            TRAY_SHOWN_PX
+        } else {
+            0.0
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn banner(&self) -> Option<&GoalBanner> {
         self.banner.as_ref()

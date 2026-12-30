@@ -203,8 +203,15 @@ const ASSISTANT_META_HEIGHT_PX: f32 = ASSISTANT_META_GAP_PX + card_face::CARD_AC
 /// The `pt-0.5` above the actions row under a user bubble, and that row's height.
 const USER_ACTIONS_PAD_TOP_PX: f32 = 2.0;
 const USER_ACTIONS_HEIGHT_PX: f32 = USER_ACTIONS_PAD_TOP_PX + card_face::CARD_ACTION_BOX_PX;
+/// A one-line banner over the composer, its line and the space under it included.
+const BANNER_ROOM_PX: f32 = 46.0;
 /// The composer card's top, under the timeline's bottom edge: the composer lane's own padding.
 const COMPOSER_CARD_INSET_PX: f32 = 8.0;
+/// What the timeline keeps above the composer and what is attached to it in a short thread: a line of
+/// the latest message over its actions row and the end gap.
+const LATEST_ROOM_PX: f32 = 96.0;
+/// The least of it, when everything else is at its least.
+const LATEST_ROOM_MIN_PX: f32 = 40.0;
 /// Work-log row: minimum height, icon size and icon-to-label gap (`min-h-6`, `size-4`). The
 /// icon box is exactly the icon wide, so the icon sits on the row's left edge.
 const WORK_ROW_MIN_HEIGHT_PX: f32 = 24.0;
@@ -610,6 +617,11 @@ pub(crate) struct ChatView {
     sent_lane_px: f32,
     /// The layout for the width the app draws the thread at (`ConnMacApp::chat_column_width`).
     width: ChatWidth,
+    /// The height the app draws the thread at (`ConnMacApp::chat_height`).
+    height_px: f32,
+    /// Where the timeline shows: down to the composer and what is attached to it. Rows are painted
+    /// and take the pointer only there (`timeline_layout::ShownRow`).
+    timeline_shown: Rc<Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
     /// Whether a narrow window's side cards lie over the thread.
     under_side_cards: bool,
     /// The latest run when it was interrupted (`You stopped after ...`).
@@ -942,6 +954,8 @@ impl ChatView {
             thumb_scale: 1.0,
             sent_lane_px: 0.0,
             width: ChatWidth::default(),
+            height_px: f32::MAX,
+            timeline_shown: Rc::default(),
             under_side_cards: false,
             interrupted_run_id: None,
             copied_message_key: None,
@@ -1172,12 +1186,15 @@ impl ChatView {
     pub(crate) fn set_draft(&mut self, draft: Option<DraftViewInfo>, cx: &mut Context<'_, Self>) {
         let is_draft = draft.is_some();
         let launching = draft.as_ref().is_some_and(|d| d.launching);
+        // A draft stands in the middle until its first message shows above it.
+        let docked = draft.as_ref().is_none_or(|d| d.has_optimistic_timeline);
         if self.draft != draft {
             self.draft = draft;
             cx.notify();
         }
-        self.composer
-            .update(cx, |c, cx| c.set_draft_mode(is_draft, launching, cx));
+        self.composer.update(cx, |c, cx| {
+            c.set_draft_mode(is_draft, docked, launching, cx)
+        });
     }
 
     /// True if `entry_id` is currently rendered as an optimistic send bubble.
@@ -1349,10 +1366,48 @@ impl ChatView {
         if self.width == width {
             return;
         }
+        // The minimap moves to another place, where it hears of no pointer that leaves it.
+        if self.width.is_wide() != width.is_wide() {
+            self.toc_hovered_slot = None;
+        }
         self.width = width;
         self.composer
             .update(cx, |c, cx| c.set_chat_width(width, cx));
         cx.notify();
+    }
+
+    /// Lays the composer and what is attached to it out for the height the app draws the thread at.
+    pub(crate) fn set_height(&mut self, height_px: f32, cx: &mut Context<'_, Self>) {
+        if self.height_px != height_px {
+            self.height_px = height_px;
+            cx.notify();
+        }
+    }
+
+    /// The most lines the prompt shows before it scrolls, and the room kept above the composer and
+    /// what is attached to it. A short thread gets fewer lines, so the request, the composer's
+    /// actions and the latest message all keep their place in it. The request's body gives way
+    /// first, down to its least height.
+    fn dock_room(&self, cx: &App) -> (usize, f32) {
+        let banners = self.unstarted_prompts.len()
+            + usize::from(self.error_banner.is_some() || self.visible_notice().is_some());
+        let request = match self.request_stack.len() {
+            0 => 0.0,
+            total => request_stack::min_height_px(total),
+        };
+        let others = LATEST_ROOM_PX
+            + COMPOSER_CARD_INSET_PX
+            + banners as f32 * BANNER_ROOM_PX
+            + request
+            + self.queue_closed_px()
+            + self.goal.tray_px()
+            + self.composer.read(cx).height_around_text_px();
+        let free = self.height_px - others;
+        let missing = (composer::least_text_px() - free).max(0.0);
+        (
+            composer::lines_in(free),
+            (LATEST_ROOM_PX - missing).max(LATEST_ROOM_MIN_PX),
+        )
     }
 
     /// Whether a narrow window's side cards lie over the thread. What stays over the timeline is

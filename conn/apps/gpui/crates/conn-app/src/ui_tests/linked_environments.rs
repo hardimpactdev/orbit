@@ -2876,6 +2876,145 @@ mod task_agent_hub_first {
         hub.assert_passive();
     }
 
+    /// An agent's conversation in the panel is laid out for the panel's width: its minimap stays
+    /// beside the messages' text, which takes the presses on it, and a tick still jumps.
+    #[gpui_kit::test]
+    fn task_agent_minimap_leaves_the_messages_their_presses(cx: &mut TestAppContext) {
+        use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+        const ENV: &str = "env-1559-minimap";
+        const TASK: i64 = 155_901;
+        let (window, app) = mount(cx, ENV, Some(PowerState::Running));
+        let hub = ScriptedHub::live_in(TASK, ENV, THREAD, "working");
+        let _hub = Installed::new(TASK, &hub);
+        open_from_panel(cx, window, &app, ENV, TASK);
+        let chat = cx
+            .read(|cx| app.read(cx).task_agent_chat_for_test())
+            .unwrap_or_else(|| panic!("the agent page is open"));
+
+        // Three turns whose answers fill the page, so text stands beside the ticks.
+        let mut thread = conn_state::ThreadState::new(THREAD);
+        thread.synchronized = true;
+        for turn in 1..=3 {
+            thread.entries.push(conn_state::TimelineEntry::User {
+                id: format!("u-{turn}"),
+                text: format!("Prompt {turn}"),
+                created_by_agent: false,
+                sender: None,
+                created_at: None,
+                attachments: Vec::new(),
+                is_steer: false,
+                review_comments: Vec::new(),
+                run_id: Some(format!("run-{turn}")),
+            });
+            thread.entries.push(conn_state::TimelineEntry::Assistant {
+                id: format!("a-{turn}"),
+                markdown: "Words that fill the whole page beside the ticks. ".repeat(150),
+                streaming: false,
+                created_at: None,
+                run_id: Some(format!("run-{turn}")),
+                status: conn_state::ItemStatus::Completed,
+            });
+        }
+        let settle = |cx: &mut TestAppContext| {
+            for _ in 0..3 {
+                crate::ui_tests::render_twice(cx, window);
+                cx.run_until_parked();
+            }
+        };
+        for (panel_px, whole) in [
+            (900.0, true),
+            (600.0, false),
+            (420.0, false),
+            (700.0, false),
+            (900.0, true),
+        ] {
+            cx.update(|cx| {
+                app.update(cx, |app, cx| {
+                    app.set_right_panel_width_for_test(panel_px, cx)
+                });
+                chat.update(cx, |chat, cx| {
+                    chat.set_thread(
+                        Some(&thread),
+                        None,
+                        |_| crate::chat::SenderView::default(),
+                        cx,
+                    );
+                });
+            });
+            // Off the tick pressed last, whose preview lies over the text.
+            cx.update_window(window, |_, window, cx| {
+                window.pointer_move(
+                    gpui_kit::point(gpui_kit::px(5.0), gpui_kit::px(5.0)),
+                    None,
+                    cx,
+                );
+            })
+            .unwrap_or_else(|e| panic!("window: {e}"));
+            settle(cx);
+            cx.update(|cx| chat.update(cx, |chat, cx| chat.scroll_timeline_by_for_test(-9.0, cx)));
+            settle(cx);
+            let (rail, tick, text) = cx
+                .update_window(window, |_, window, _| {
+                    let page = window.within("tasks-agent-conversation");
+                    let rail = page.find("chat-toc-rail").bounds();
+                    let tick = page.find("chat-toc-tick-1").bounds();
+                    let text = (1..=3)
+                        .filter_map(|turn| page.try_find(format!("assistant-body-a-{turn}")))
+                        .map(|text| text.bounds())
+                        .find(|text| text.top() < tick.top() && text.bottom() > tick.bottom());
+                    (rail, tick, text)
+                })
+                .unwrap_or_else(|e| panic!("window: {e}"));
+            let text = text.unwrap_or_else(|| panic!("text beside the ticks at {panel_px}"));
+            assert!(
+                rail.right() <= text.left(),
+                "at {panel_px}: {rail:?} beside {text:?}"
+            );
+            assert_eq!(f32::from(rail.size.width) > 20.0, whole, "at {panel_px}");
+
+            let anchored =
+                |cx: &mut TestAppContext| cx.read(|cx| chat.read(cx).anchored_prompt_for_test());
+            let before = (
+                anchored(cx),
+                cx.read(|cx| chat.read(cx).timeline_scroll_for_test()),
+            );
+            let from = gpui_kit::point(text.left() + gpui_kit::px(1.0), tick.center().y);
+            let to = from + gpui_kit::point(gpui_kit::px(90.0), gpui_kit::px(0.0));
+            let selected = cx
+                .update_window(window, |_, window, cx| {
+                    window.drag(from, to, cx);
+                    window.render_frame(cx);
+                    gpui_kit::base::TextSelection::selected_text(window, cx)
+                })
+                .unwrap_or_else(|e| panic!("window: {e}"));
+            settle(cx);
+            assert!(
+                !selected.is_empty(),
+                "at {panel_px}: the text is selected from {from:?} in {text:?}, rail {rail:?}, tick {tick:?}"
+            );
+            assert_eq!(
+                (
+                    anchored(cx),
+                    cx.read(|cx| chat.read(cx).timeline_scroll_for_test())
+                ),
+                before,
+                "at {panel_px}: the reading place stays"
+            );
+            cx.update_window(window, |_, window, cx| {
+                window.pointer_move(tick.center(), None, cx);
+                window.pointer_down(tick.center(), gpui_kit::MouseButton::Left, cx);
+                window.pointer_up(tick.center(), gpui_kit::MouseButton::Left, cx);
+            })
+            .unwrap_or_else(|e| panic!("window: {e}"));
+            settle(cx);
+            assert_eq!(
+                anchored(cx).as_deref(),
+                Some("u-1"),
+                "at {panel_px}: a tick jumps"
+            );
+        }
+    }
+
     /// A refusal of the machine ends a live read-only conversation: Work replaces the agent's
     /// conversation with the error alone, no row and no composer, and lets the machine go.
     #[gpui_kit::test]
