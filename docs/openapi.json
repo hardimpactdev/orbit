@@ -43027,7 +43027,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why the run failed, from the provider's structured error and never from its text: `rate_limited`, `server_error`, `transport_lost`, `process_exited`, `context_exhausted`, `quota_exhausted`, `auth_failed`, `instance_unavailable`, `fatal` or `unknown`. A later Hub can add words. Orbit retries only `rate_limited`, `server_error` and `transport_lost`. `unknown`: no evidence, conflicting evidence, or an older Conn Server or agent."
+            "description": "Why the run failed, from the provider's structured error and never from its text: `rate_limited`, `server_error`, `transport_lost`, `process_exited`, `context_exhausted`, `quota_exhausted`, `auth_failed`, `fatal` or `unknown`. Orbit adds what it finds itself: `instance_unavailable`, `stopped`, `stalled`, `unconfirmed`, `no_changes` and, for a flag no run raised, `dispatch_failed`. A later Hub can add words. Orbit continues a failed run only for `rate_limited`, `server_error` and `transport_lost`; a stalled turn and an unsent prompt have their own retries. `unknown`: no evidence, conflicting evidence, or an older Conn Server or agent."
           },
           "error_class": {
             "type": [
