@@ -35,6 +35,11 @@ export interface KeyValueRow {
   readonly enabled: boolean;
 }
 
+/** A form's row, with the encoded field it was read from: what is not changed goes out as that. */
+export interface FormRow extends KeyValueRow {
+  readonly field?: string;
+}
+
 export type AuthType = "none" | "bearer" | "basic" | "apikey";
 
 export interface AuthConfig {
@@ -57,6 +62,8 @@ export interface ApiRequestDraft {
   readonly headers: readonly KeyValueRow[];
   readonly bodyMode: BodyMode;
   readonly body: string;
+  /** The rows of a form as they were edited; `body` holds the ones that are on, encoded. */
+  readonly form: readonly FormRow[];
   readonly auth: AuthConfig;
 }
 
