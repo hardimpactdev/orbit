@@ -10,7 +10,7 @@
 //!    transient unit `<prefix>-agent-remove.service` outside the agent's cgroup
 //!    (`orbit-agent node-remove-finish <plan>`), as `agent_install` does for self-updates.
 //! 3. Inside that transient unit, [`finish`] stops the agent unit first and verifies it is no
-//!    longer active before removing the unit file and the firewall's boot unit, reloading systemd, and deleting the agent's
+//!    longer active before removing the unit file, the firewall's boot unit and Rex's unit, reloading systemd, and deleting the agent's
 //!    credentials, config, and state folder (`seal.key` and `journal/`). If stopping fails or the
 //!    unit stays active, no state is deleted so the still-running agent remains consistent and
 //!    retryable.
@@ -26,6 +26,7 @@ use orbit_command::BoundedCommand;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use orbit_agent::remote_control_terminal::linux as rex;
 use orbit_agent_tools::agent_install::under_systemd;
 
 use super::{Context, tools};
@@ -34,8 +35,9 @@ use super::{Context, tools};
 /// `orbit-agent node-remove-finish <plan>`.
 pub const FINISH_ARG: &str = "node-remove-finish";
 
-/// How long one `systemctl` command in the removal unit may take.
-const COMMAND_LIMIT: Duration = Duration::from_secs(90);
+/// How long one `systemctl` command in the removal unit may take. A stop waits up to systemd's 90 seconds for the unit's
+/// processes, such as what still runs in a Terminal.
+const COMMAND_LIMIT: Duration = Duration::from_secs(120);
 
 /// Whether `node.remove` also deletes the agent's `inet` nftables tables, `<prefix>_firewall` and
 /// `<prefix>_firewall_observe`.
@@ -78,6 +80,11 @@ pub struct Plan {
     pub boot_unit: String,
     /// Its unit file.
     pub boot_unit_file: PathBuf,
+    /// The unit of the Remote Control Terminal ([`rex::UNIT`]). It goes once the relay in front of it is gone with the
+    /// agent. The state folders of its accounts stay.
+    pub rex_unit: String,
+    /// Its unit file.
+    pub rex_unit_file: PathBuf,
     /// The agent environment file (`/etc/<prefix>/agent.env`).
     pub env_file: PathBuf,
     /// The node's NATS credentials file (`ORBIT_NATS_CREDENTIALS`).
@@ -108,6 +115,8 @@ impl Plan {
             unit_file: PathBuf::from("/etc/systemd/system").join(&ctx.agent_unit),
             boot_unit: super::firewall::boot::unit(&ctx.roles.prefix),
             boot_unit_file: super::firewall::boot::file(&ctx.roles.prefix),
+            rex_unit: rex::UNIT.into(),
+            rex_unit_file: rex::unit_file(),
             env_file: etc_dir.join("agent.env"),
             nats_credentials: ctx.nats_credentials.clone(),
             etc_dir,
@@ -375,18 +384,19 @@ pub fn finish(plan: &Plan, plan_file: &Path, host: &mut impl Host) -> Result<(),
     }
 
     let mut errors = Vec::new();
-    let has_boot_unit = plan.boot_unit_file.exists();
-    if has_boot_unit {
-        for (step, done) in [
-            ("stop", host.stop(&plan.boot_unit)),
-            ("disable", host.disable(&plan.boot_unit)),
-        ] {
+    let mut others = vec![
+        (&plan.boot_unit, &plan.boot_unit_file),
+        (&plan.rex_unit, &plan.rex_unit_file),
+    ];
+    others.retain(|(_, file)| file.exists());
+    for (unit, file) in &others {
+        for (step, done) in [("stop", host.stop(unit)), ("disable", host.disable(unit))] {
             if !done {
-                errors.push(format!("{step} {}", plan.boot_unit));
+                errors.push(format!("{step} {unit}"));
             }
         }
-        if let Err(err) = remove_file_if_present(&plan.boot_unit_file) {
-            errors.push(format!("remove {}: {err}", plan.boot_unit_file.display()));
+        if let Err(err) = remove_file_if_present(file) {
+            errors.push(format!("remove {}: {err}", file.display()));
         }
     }
     if plan.unit_file.exists() && !host.disable(&plan.unit) {
@@ -399,8 +409,8 @@ pub fn finish(plan: &Plan, plan_file: &Path, host: &mut impl Host) -> Result<(),
         errors.push("systemctl daemon-reload".into());
     }
     host.reset_failed(&plan.unit);
-    if has_boot_unit {
-        host.reset_failed(&plan.boot_unit);
+    for (unit, _) in &others {
+        host.reset_failed(unit);
     }
     for table in &plan.firewall_tables {
         if let Err(err) = host.remove_firewall_table(table) {
@@ -507,6 +517,8 @@ mod tests {
                 unit_file,
                 boot_unit_file: unit_dir.join(&boot_unit),
                 boot_unit,
+                rex_unit_file: unit_dir.join(rex::UNIT),
+                rex_unit: rex::UNIT.into(),
                 env_file,
                 nats_credentials,
                 etc_dir,
@@ -950,6 +962,59 @@ mod tests {
         };
         finish(&f.plan, &f.plan_file, &mut host).unwrap_err();
         assert!(f.plan.boot_unit_file.exists());
+    }
+
+    /// Rex is only reachable through the relay in the agent, so it goes after the agent. What its accounts kept stays, and
+    /// so do the units of the Rex package.
+    #[test]
+    fn finish_removes_the_terminals_unit_after_the_agent_and_keeps_its_state() {
+        let mut ctx = crate::executor::tests::ctx();
+        ctx.agent_unit = "orbit-agent.service".into();
+        let plan = Plan::from_context(&ctx, FirewallCleanup::Keep).unwrap();
+        assert_eq!(plan.rex_unit, "orbit-rex.service");
+        assert_eq!(
+            plan.rex_unit_file,
+            Path::new("/etc/systemd/system/orbit-rex.service")
+        );
+
+        let f = Fixture::failed_setup_node();
+        let theirs = ["rex.service", "rex.socket", "rex-login-server.service"]
+            .map(|unit| f.plan.rex_unit_file.with_file_name(unit));
+        for file in theirs.iter().chain([&f.plan.rex_unit_file]) {
+            fs::write(file, b"[Unit]\n").unwrap();
+        }
+        let sessions = f.root.path().join("var/lib/orbit-rex/orbit/sessions");
+        fs::create_dir_all(sessions.parent().unwrap()).unwrap();
+        fs::write(&sessions, b"kept").unwrap();
+        let mut host = FakeHost::healthy(vec![f.seal_path.clone()]);
+        finish(&f.plan, &f.plan_file, &mut host).unwrap();
+        assert_eq!(
+            host.calls,
+            [
+                "stop orbit-agent.service",
+                "is_active orbit-agent.service",
+                "stop orbit-rex.service",
+                "disable orbit-rex.service",
+                "disable orbit-agent.service",
+                "daemon-reload",
+                "reset-failed orbit-agent.service",
+                "reset-failed orbit-rex.service",
+            ]
+        );
+        assert!(!f.plan.rex_unit_file.exists() && !f.plan.state.exists());
+        assert!(theirs.iter().all(|unit| unit.exists()));
+        assert_eq!(fs::read(&sessions).unwrap(), b"kept");
+
+        // The agent goes on running, and its Terminal with it.
+        let f = Fixture::failed_setup_node();
+        fs::write(&f.plan.rex_unit_file, b"[Unit]\n").unwrap();
+        let mut host = FakeHost {
+            still_active: true,
+            ..FakeHost::healthy(vec![f.plan.rex_unit_file.clone()])
+        };
+        finish(&f.plan, &f.plan_file, &mut host).unwrap_err();
+        assert!(f.plan.rex_unit_file.exists());
+        assert!(!host.calls.iter().any(|call| call.contains("rex")));
     }
 
     #[test]

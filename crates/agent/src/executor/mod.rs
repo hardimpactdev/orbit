@@ -32,6 +32,7 @@ mod route;
 pub mod scaleset;
 pub mod schedules;
 pub mod storage;
+pub mod terminal;
 pub mod tools;
 pub mod vpn;
 mod websocket;
@@ -98,6 +99,8 @@ pub struct Context {
     pub hub_key: orbit_agent::lane::HubKey,
     /// This node's end of the bulk lane.
     pub lane: Option<std::sync::Arc<orbit_agent::lane::Lane>>,
+    /// The Remote Control Terminal. The bus connection's events reach it before anything else.
+    pub terminal: std::sync::Arc<terminal::Terminal>,
 }
 
 /// Runs one action by its kind, taking ownership of `req` so secret-bearing JSON params (such as
@@ -322,10 +325,10 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             orbit_proto::macos_app_install::error_code::HOST_REFUSED,
             "macos.app_install runs on macOS nodes only",
         )),
-        action::REMOTE_CONTROL_DROP_PEER => Err(ActionError::coded(
-            "remote_control.host_refused",
-            "remote_control.drop_peer runs on macOS hosts only",
-        )),
+        action::REMOTE_CONTROL_DROP_PEER => {
+            orbit_agent::remote_control_terminal::linux::drop_peer(&ctx.terminal, &req.params)
+        }
+        action::REMOTE_CONTROL_TERMINAL_CONVERGE => terminal::converge(ctx, &req.params),
         action::DEVICES_CONVERGE => Err(ActionError::coded(
             "devices.host_refused",
             "devices.converge runs on macOS hosts only",
@@ -495,6 +498,7 @@ pub(crate) mod tests {
             lan_peers_trigger: std::sync::Arc::new(tokio::sync::Notify::new()),
             hub_key: Default::default(),
             lane: None,
+            terminal: terminal::tests::Machine::new().terminal(),
         }
     }
 

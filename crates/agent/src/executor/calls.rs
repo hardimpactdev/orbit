@@ -157,15 +157,19 @@ impl Handler for Calls {
 }
 
 /// The `node_doctor` report: the node state the observer publishes, with each running Instance's Conn Server outcome,
-/// so a Hub that records it as the node's newest report never loses a deferred or failed Conn Server.
-fn doctor_report(
+/// so a Hub that records it as the node's newest report never loses a deferred or failed Conn Server, and with the
+/// Terminal's state. `remote_control_terminal.converge` answers it too.
+pub(super) fn doctor_report(
     ctx: &Context,
     running_since: impl FnMut(&str, &str) -> Result<Option<String>, String>,
 ) -> orbit_proto::state::NodeState {
-    crate::observer::state::with_instance_conn_servers_using(
-        crate::observer::state::observe(&ctx.roles, &ctx.node, &ctx.session_key),
-        &ctx.deferred_conn_servers,
-        running_since,
+    crate::observer::state::with_terminal(
+        crate::observer::state::with_instance_conn_servers_using(
+            crate::observer::state::observe(&ctx.roles, &ctx.node, &ctx.session_key),
+            &ctx.deferred_conn_servers,
+            running_since,
+        ),
+        &ctx.terminal,
     )
 }
 

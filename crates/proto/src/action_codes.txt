@@ -917,7 +917,6 @@ remote.origin.fetch
 remote.origin.pushurl
 remote.origin.url
 remote_control.drop_peer
-remote_control.host_refused
 remote_control.params_invalid
 remote_control.revocation_failed
 remote_control.setup_failed

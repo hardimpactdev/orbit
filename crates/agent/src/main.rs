@@ -411,6 +411,7 @@ fn nats_options(
 async fn connect_nats(
     config: &Config,
     connection: tokio::sync::watch::Sender<(u64, bool)>,
+    terminal: std::sync::Arc<executor::terminal::Terminal>,
     budget: Duration,
 ) -> anyhow::Result<async_nats::Client> {
     let refresh = std::sync::Arc::new(orbit_ai_forwarder::PermissionRefresh::default());
@@ -418,6 +419,8 @@ async fn connect_nats(
     let options = nats_options(&config.nats_credentials, &config.node, &name)?.event_callback({
         let refresh = std::sync::Arc::clone(&refresh);
         move |event| {
+            // First: whoever hears of the new connection finds the Terminal closed and without a digest.
+            orbit_agent::remote_control_terminal::linux::on_bus_event(&terminal, &event);
             let (connection, refresh) = (connection.clone(), std::sync::Arc::clone(&refresh));
             async move {
                 orbit_ai_forwarder::track_connection(&connection, &event);
@@ -506,6 +509,9 @@ async fn serve() -> anyhow::Result<()> {
     ))?);
     observer::websocket_apps::withdraw(&config.roles).context("withdraw old Reverb credentials")?;
     let (connection, connected) = tokio::sync::watch::channel((0, false));
+    let changed = std::sync::Arc::new(tokio::sync::Notify::new());
+    // Admits nobody before the Hub's first order. A Rex that an earlier run left keeps running until then.
+    let terminal = executor::terminal::system(std::sync::Arc::clone(&changed));
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let shutdown = async {
@@ -518,7 +524,12 @@ async fn serve() -> anyhow::Result<()> {
     let client = tokio::select! {
         _ = &mut shutdown => return Ok(()),
         result = boot_connect(&config.roles, executor::firewall::restore, || {
-            connect_nats(&config, connection, Duration::from_secs(10))
+            connect_nats(
+                &config,
+                connection,
+                std::sync::Arc::clone(&terminal),
+                Duration::from_secs(10),
+            )
         }) => match result {
             Ok(client) => client,
             Err(err) => {
@@ -573,7 +584,6 @@ async fn serve() -> anyhow::Result<()> {
     .context("settle an interrupted agent install")?;
     // Presence and state are raw puts on the node's own KV keys; the node holds no JetStream API.
     let js = async_nats::jetstream::new(client.clone());
-    let changed = std::sync::Arc::new(tokio::sync::Notify::new());
     let direct = ai_forwarder::DirectReady::new(std::sync::Arc::clone(&changed));
     let hub_key = orbit_agent::lane::HubKey::new(config.hub_public_key);
     let facts = observer::Facts::read(
@@ -650,6 +660,7 @@ async fn serve() -> anyhow::Result<()> {
         changed.clone(),
         running.clone(),
         std::sync::Arc::clone(&deferred_conn_servers),
+        std::sync::Arc::clone(&terminal),
         observer::state::Broker::new(
             &bootstrap_nats_url,
             hub_switch::Store::in_state_dir(&config.roles.state),
@@ -714,6 +725,7 @@ async fn serve() -> anyhow::Result<()> {
         lan_peers_trigger,
         hub_key,
         lane: Some(lane),
+        terminal,
     };
     let (moving_key, moving_running) = (ctx.hub_key.clone(), running.clone());
     let moving_state = std::path::PathBuf::from(&ctx.roles.state);
@@ -1159,7 +1171,8 @@ mod tests {
             |roles| kernel.restore(roles, || Err(std::io::Error::other("ufw status failed"))),
             || {
                 kernel.assert_deny();
-                connect_nats(&config, connection, Duration::from_millis(20))
+                let terminal = executor::terminal::tests::Machine::new().terminal();
+                connect_nats(&config, connection, terminal, Duration::from_millis(20))
             },
         )
         .await;
