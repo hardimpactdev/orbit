@@ -189,12 +189,14 @@ function Verdict({ issues, history, providers, fresh, open }: { issues: Issues; 
     }),
   ].sort((a, b) => a.at - b.at);
   const safe = safetyWords(history);
+  const state = first ? "failed" : warnings[0] ? "attention" : undefined;
   return (
-    <section className="mcx-dashboard-verdict" aria-label="Verdict">
+    <section className="mcx-dashboard-verdict" aria-label="Verdict" data-state={state}>
+      {state && <StateIcon state={state} />}
       <h3>
         {first ? (
           <>
-            <StateIcon state="failed" /> {link(first.to, first.said)}
+            {link(first.to, first.said)}
             {second && (
               <>
                 {others ? ", " : " and "}
@@ -211,7 +213,7 @@ function Verdict({ issues, history, providers, fresh, open }: { issues: Issues; 
           </>
         ) : warnings[0] ? (
           <>
-            <StateIcon state="attention" /> {link(warnings[0].to, warnings[0].said)}
+            {link(warnings[0].to, warnings[0].said)}
             {warnings.length > 1 && <> and {link({ section: "warnings" }, `${count(warnings.length - 1)} more need a look`)}</>}.
           </>
         ) : fresh ? (

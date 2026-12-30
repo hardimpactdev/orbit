@@ -39,6 +39,19 @@
   padding: 15px var(--dashboard-end) 16px var(--dashboard-start);
   border-bottom: 1px solid var(--list-line);
 }
+/* Its icon has a column of its own, so that both lines, and what wraps, start under the title's first letter. */
+.mcx-dashboard-verdict[data-state] {
+  grid-template-columns: max-content minmax(0, 1fr);
+  column-gap: 8px;
+}
+.mcx-dashboard-verdict > .state-icon {
+  height: 28px;
+  margin-inline-start: -2px;
+  align-items: center;
+}
+.mcx-dashboard-verdict[data-state] > :is(h3, p) {
+  grid-column: 2;
+}
 .mcx .mcx-dashboard-verdict > .mcx-loading {
   padding: 0;
 }
@@ -504,7 +517,7 @@ a.mcx-dashboard-entry:focus-visible {
   .mcx-dashboard-track {
     --what: 176px;
   }
-  .mcx-dashboard-track:not(.mcx-dashboard-ahead, [data-track="vulnerabilities"]) .mcx-dashboard-note {
+  .mcx-dashboard-track:not(.mcx-dashboard-ahead, [data-track="vulnerabilities"], [data-track="updates"]) .mcx-dashboard-note {
     display: none;
   }
 }
@@ -554,6 +567,13 @@ a.mcx-dashboard-entry:focus-visible {
   }
   .mcx-dashboard-value {
     min-width: 0;
+  }
+  /* Of the updates how many are behind stays, and how long goes. */
+  .mcx .mcx-dashboard-track[data-track="updates"] .mcx-dashboard-note {
+    display: block;
+  }
+  .mcx-dashboard-note + .mcx-dashboard-value[data-standing="age"] {
+    display: none;
   }
 }
 @media (prefers-reduced-motion: reduce) {

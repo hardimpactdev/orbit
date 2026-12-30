@@ -195,7 +195,14 @@ const dashboard = async () => {
     const second = (id) => parseInt(document.querySelector(`[data-track="${id}"] .mcx-dashboard-second b`)?.textContent.replace(",", "") ?? "0");
     const said = all('[data-track="vulnerabilities"] [data-standing="urgent"]').map((value) => parseInt(value.textContent) || 1);
     if (said.reduce((sum, count) => sum + count, 0) !== second("vulnerabilities")) fail("safety", `${second("vulnerabilities")} need a person, but ${said.length} are named`, state);
-    const late = all('[data-track="updates"] .mcx-dashboard-value').map((value) => parseInt(value.textContent));
+    const late = all('[data-track="updates"] .mcx-dashboard-entry').map((entry) => {
+      const words = entry.querySelector(".mcx-dashboard-note")?.textContent ?? entry.querySelector(".mcx-dashboard-value").textContent;
+      if (!/behind$/.test(words)) fail("safety", `"${words}" does not say that it is behind`, state);
+      return parseInt(words) || 0;
+    });
+    // Both lines of the verdict start on one line, beside the icon or where the page's words do.
+    const [title, under] = all(".mcx-dashboard-verdict > :is(h3, p)").map((line) => line.getBoundingClientRect().left);
+    if (title !== under) fail("left line", `the verdict's second line starts ${under - title}px from its first`, state);
     if (late.reduce((sum, count) => sum + count, 0) !== second("updates")) fail("safety", `${second("updates")} behind, but ${late.join(" + ")}`, state);
     // A line is only drawn where it was looked up.
     const known = [...document.querySelectorAll(".mcx-dashboard-values tbody tr")].map((row) => row.children[6].textContent !== "–");

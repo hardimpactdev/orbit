@@ -22,8 +22,8 @@ export interface Entry {
   /** What the note says is wrong. */
   readonly tone?: "warning";
   readonly value: string;
-  /** The value is a state in words: a person is needed, or not. */
-  readonly standing?: "urgent" | "quiet";
+  /** The value is a state in words, that needs a person or not, or how long the note's is. */
+  readonly standing?: "urgent" | "quiet" | "age";
   readonly to?: Place;
   readonly tip?: string;
 }
@@ -360,8 +360,14 @@ export function tracksOf(history: History, away: readonly { readonly id: string;
           return {
             key: `updated:${item.id}`,
             name: item.id,
-            value: late === undefined ? "–" : at === undefined ? `${count(late)} of ${count(all)}` : count(late),
-            ...(at === undefined && !!late && { note: `oldest ${plural(oldest, "day")}` }),
+            // Reads on from the name: "tools 7 of 19 behind 26 days"
+            ...(late === undefined
+              ? { value: "–" }
+              : !late
+                ? { value: "none behind", standing: "quiet" as const }
+                : at === undefined
+                  ? { note: `${count(late)} of ${count(all)} behind`, value: plural(oldest, "day"), standing: "age" as const }
+                  : { value: `${count(late)} behind` }),
             to: { view: UPDATE_PAGES[item.id] },
             tip: `${plural(item.total ?? 0, "update")} of ${item.id} in ${span}. ${late ? `${plural(late, item.id.slice(0, -1))} behind, the oldest for ${plural(oldest, "day")}` : "None is behind"}`,
           };

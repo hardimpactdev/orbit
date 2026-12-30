@@ -167,7 +167,8 @@ It says how it is going, what is changing and whether everything is safe, never 
 not add a list or a bare count to it.
 
 - **Verdict:** the only larger line of Mission Control, 22/28. "All is well.", or the two worst problems and how many
-  more, each a link, with a red or amber icon. A machine that is gone comes first, then what is vulnerable and needs a
+  more, each a link, with a red or amber icon in a column of its own, so that every line starts under the first letter.
+  A machine that is gone comes first, then what is vulnerable and needs a
   person, then a site that could not go live. Under it always something about safety ("No known vulnerability needs
   you."), then what will need a person: a limit or a disk that runs out. "11 more are broken" leads to
   `section=critical`, what needs a look to `section=warnings`.
