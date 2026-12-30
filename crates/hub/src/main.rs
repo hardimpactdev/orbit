@@ -269,14 +269,13 @@ fn main() -> ExitCode {
 fn serve() -> ExitCode {
     let (config, release_source, asset_origin) = match Config::from_env().and_then(|c| {
         let source = hub_release::source_from_env()?;
-        // A host that has not moved its settings yet still names the origin under the Hub's former name. Only a
-        // setting that is absent means no origin: one that cannot be read would silently disable the Agent assets.
-        let asset_origin = match orbit_hub_core::state::hub_var("ORBIT_HUB_RELEASE_URL") {
+        // Only a setting that is absent means no origin: one that cannot be read would silently disable the Agent assets.
+        let asset_origin = match std::env::var("ORBIT_HUB_RELEASE_URL") {
             Ok(origin) => Some(orbit_hub_core::release_assets::AssetOrigin::parse(&origin)?),
             Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!(
-                "the release origin (ORBIT_HUB_RELEASE_URL, or its former name) must be UTF-8"
-            ),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                anyhow::bail!("the release origin (ORBIT_HUB_RELEASE_URL) must be UTF-8")
+            }
         };
         c.validate()?;
         Ok((c, source, asset_origin))
@@ -413,7 +412,6 @@ fn bus_config() -> anyhow::Result<zeroize::Zeroizing<String>> {
     let serving = orbit_hub_core::state::Serving::from_env(network)?
         .context("ORBIT_SERVING_NODE and ORBIT_SERVING_ADDRESS are required")?;
     let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
-    orbit_hub_core::state::refuse_competing_database(db_path.as_ref())?;
     let app = app::tool(&db_path, network);
     bus_config_in(app, &serving, db_path.as_ref())
 }
@@ -535,7 +533,10 @@ fn fleet_ca(args: Vec<String>) -> anyhow::Result<()> {
         .filter(|a| *a != "--replace")
         .collect();
     let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
-    orbit_hub_core::state::refuse_competing_database(db_path.as_ref())?;
+    // `generate` and `import` make a new Hub's database, but only at a path that holds nothing yet.
+    if rest.as_slice() == ["show"] || std::path::Path::new(&db_path).is_symlink() {
+        orbit_hub_core::state::require_database(db_path.as_ref())?;
+    }
     let app = app::tool(&db_path, access::WireGuardNetwork::from_env()?);
     let ready = orbit_hub_core::nats_config::holds_roots(db_path.as_ref());
     let run = |work: std::pin::Pin<

@@ -32,7 +32,6 @@ use orbit_hub_core::release_storage::config::{
     is_valid_bucket, is_valid_credential, is_valid_region, validate_https_origin,
 };
 use orbit_hub_core::release_storage::{S3Client, S3Credentials, S3Destination};
-use orbit_hub_core::state::refuse_competing_database;
 use rusqlite::Connection;
 use zeroize::Zeroizing;
 
@@ -59,8 +58,7 @@ ORBIT_HUB_BACKUP_S3_BUCKET, ORBIT_HUB_BACKUP_S3_REGION, ORBIT_HUB_BACKUP_S3_ACCE
 ORBIT_HUB_BACKUP_S3_SECRET_ACCESS_KEY from the environment, never from arguments.
 
   --generation       latest, previous or a backup ID; there is no fallback between them
-  --database         the new Hub's ORBIT_DB; it, its -wal and its -shm must not exist,
-                     nor gateway.db beside hub.db (or the reverse)
+  --database         the new Hub's ORBIT_DB; it, its -wal and its -shm must not exist
   --serving-node     the new serving host's node name (with --serving-address)
   --serving-address  the new serving host's WireGuard address (with --serving-node)
 ";
@@ -357,8 +355,7 @@ impl Target {
         [self.database.clone(), with("-wal"), with("-shm")]
     }
 
-    /// Refuses when the database, its `-wal` or its `-shm` exists, even as a dangling link, or when
-    /// the directory holds the Hub's database under its other name: the Hub would refuse to start.
+    /// Refuses when the database, its `-wal` or its `-shm` exists, even as a dangling link.
     fn refuse_existing(&self) -> anyhow::Result<()> {
         for path in self.sidecars() {
             match fs::symlink_metadata(&path) {
@@ -370,7 +367,7 @@ impl Target {
                 Err(err) => return Err(err).context(format!("check {}", path.display())),
             }
         }
-        refuse_competing_database(&self.database)
+        Ok(())
     }
 }
 

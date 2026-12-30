@@ -11,7 +11,7 @@ use tokio::process::Command;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 use uuid::Uuid;
 
-use super::install::{self, LAYOUTS, Layout};
+use super::install::{self, LAYOUT, Layout};
 use super::{Outcome, ResultRecord, backup, broker_config, records};
 
 pub(super) const ARG: &str = "release-swap";
@@ -26,38 +26,25 @@ const SWAP_TIMEOUT: Duration = Duration::from_secs(480);
 #[serde(deny_unknown_fields)]
 pub(super) struct Plan {
     pub operation: Uuid,
-    /// The launching root owns the journal, including after a successful handover.
+    /// The folder that holds the journal and both releases.
     pub root: PathBuf,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "layout"
-    )]
-    pub previous_layout: Option<Layout>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "layout"
-    )]
-    pub target_layout: Option<Layout>,
+    /// Both are this Hub's own layout. A retained release reads them under these names, and refuses a plan without them.
+    pub previous_layout: Layout,
+    pub target_layout: Layout,
     pub previous: String,
     pub target: String,
     pub snapshot: PathBuf,
     pub restore_from: Option<PathBuf>,
-    #[serde(default)]
     pub rollback: bool,
     pub database: PathBuf,
     pub health_url: String,
 }
 
-/// What became of the start at boot, beside the result in the journal.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Boot {
-    /// The helper that verified the target also gave it the start at boot.
-    HandedOver,
-    /// The target could not take it, so its verified result was withdrawn. Holds the reason.
-    Refused(String),
+/// Why a verified result was withdrawn, beside the result in the journal: `boot.json` with `refused`, as the helper of a
+/// retained release reads it too.
+#[derive(Debug, Serialize, Deserialize)]
+struct Withdrawn {
+    refused: String,
 }
 
 /// How far a target came that renamed what the previous Hub reads, beside the result in the journal. The previous Hub
@@ -69,48 +56,30 @@ pub(super) enum Upgrade {
     Confirmed,
 }
 
-// Omission denotes a legacy plan. An explicit null is a corrupt layout.
-fn layout<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Layout>, D::Error> {
-    Layout::deserialize(de).map(Some)
-}
-
 impl Plan {
-    fn previous_layout(&self) -> &Layout {
-        self.previous_layout
-            .as_ref()
-            .unwrap_or_else(|| install::legacy(&LAYOUTS))
-    }
-
-    fn target_layout(&self) -> &Layout {
-        self.target_layout
-            .as_ref()
-            .unwrap_or_else(|| install::legacy(&LAYOUTS))
+    fn layout(&self) -> &Layout {
+        &self.target_layout
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        self.validate_in(&LAYOUTS)
+        self.validate_in(&LAYOUT)
     }
 
-    fn validate_in(&self, layouts: &[Layout; 2]) -> Result<()> {
-        let legacy = install::legacy(layouts);
-        let previous = self.previous_layout.as_ref().unwrap_or(legacy);
-        let target = self.target_layout.as_ref().unwrap_or(legacy);
+    fn validate_in(&self, layout: &Layout) -> Result<()> {
         ensure!(
             install::is_hex(&self.previous, 40)
                 && install::is_hex(&self.target, 40)
                 && self.previous != self.target
-                && self.root.is_absolute()
                 && self.database.is_absolute()
                 && self.snapshot.is_absolute()
                 && self
                     .restore_from
                     .as_ref()
                     .is_none_or(|path| path.is_absolute())
-                && (self.previous_layout.is_none() || self.restore_from.is_none() || self.rollback)
-                && self.previous_layout.is_some() == self.target_layout.is_some()
-                && self.root == previous.root
-                && layouts.contains(previous)
-                && layouts.contains(target),
+                && (self.restore_from.is_none() || self.rollback)
+                && self.root == layout.root
+                && self.previous_layout == *layout
+                && self.target_layout == *layout,
             "invalid Hub swap plan"
         );
         Ok(())
@@ -135,7 +104,7 @@ impl Plan {
         journal(&self.root, self.operation).join("started.json")
     }
 
-    fn boot_path(&self) -> PathBuf {
+    fn withdrawn_path(&self) -> PathBuf {
         journal(&self.root, self.operation).join("boot.json")
     }
 
@@ -156,7 +125,7 @@ impl Plan {
 
     /// Whether `exe` is the installed binary this release switches to.
     pub(super) fn is_target(&self, exe: &Path) -> bool {
-        install::binary(self.target_layout(), &self.target)
+        install::binary(self.layout(), &self.target)
             .canonicalize()
             .is_ok_and(|binary| exe.canonicalize().is_ok_and(|exe| exe == binary))
     }
@@ -172,7 +141,7 @@ impl Plan {
         if self.restore_from.is_some() {
             backup::recover_original(&self.database, self.operation)?;
         }
-        install::write_json(&self.boot_path(), &Boot::Refused(reason))?;
+        install::write_json(&self.withdrawn_path(), &Withdrawn { refused: reason })?;
         match std::fs::remove_file(self.result_path()) {
             // A Hub that was stopped here withdraws again.
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -182,23 +151,15 @@ impl Plan {
         Ok(())
     }
 
-    /// The launching release's binary runs the helper. A running target of the other layout recovers with its own,
-    /// because a retained launching release may not know how to hand back the start at boot.
-    fn command(&self, recovery: bool, running: &str) -> Command {
-        let (runner, commit) =
-            if recovery && self.previous_layout() != self.target_layout() && running == self.target
-            {
-                (self.target_layout(), &self.target)
-            } else {
-                (self.previous_layout(), &self.previous)
-            };
+    /// The launching release's binary runs the helper, also for the recovery.
+    fn command(&self, recovery: bool) -> Command {
         let mut command = Command::new("systemd-run");
         let suffix = if recovery { "-recover" } else { "" };
-        let launching = self.previous_layout();
+        let layout = self.layout();
         command
             .arg(format!(
                 "--unit={}-release-{}{suffix}",
-                launching.unit(),
+                layout.unit(),
                 self.operation
             ))
             .args([
@@ -210,17 +171,17 @@ impl Plan {
                 "--property=RuntimeMaxSec=450",
             ]);
         // A transient unit starts without the Hub's environment, and the helper validates the plan
-        // against its own layouts.
-        if launching.prefix() != orbit_proto::DEFAULT_NAME_PREFIX {
+        // against its own layout.
+        if layout.prefix() != orbit_proto::DEFAULT_NAME_PREFIX {
             command.arg(format!(
                 "--setenv={}={}",
                 install::PREFIX_ENV,
-                launching.prefix()
+                layout.prefix()
             ));
         }
         command
             .arg("--")
-            .arg(install::binary(runner, commit))
+            .arg(install::binary(layout, &self.previous))
             .arg(ARG)
             .arg(plan_path(&self.root, self.operation));
         command
@@ -235,31 +196,23 @@ pub(super) fn plan_path(root: &Path, operation: Uuid) -> PathBuf {
     journal(root, operation).join("plan.json")
 }
 
-/// Either service can resume the same Operation. Never prepare a second plan
-/// when the launching service has already created a journal.
-pub(super) fn find_plan(layouts: &[Layout; 2], operation: Uuid) -> Result<Option<Plan>> {
-    let mut found = None;
-    for layout in layouts {
-        let dir = journal(&layout.root, operation);
-        if !dir.try_exists()? {
-            continue;
-        }
-        ensure!(found.is_none(), "conflicting Hub release journals");
-        found = Some(read_plan(&dir.join("plan.json"), layouts)?);
+/// Either Hub can resume the same Operation. Never prepare a second plan
+/// when the launching Hub has already created a journal.
+pub(super) fn find_plan(layout: &Layout, operation: Uuid) -> Result<Option<Plan>> {
+    if !journal(&layout.root, operation).try_exists()? {
+        return Ok(None);
     }
-    Ok(found)
+    read_plan(&plan_path(&layout.root, operation), layout).map(Some)
 }
 
-pub(super) fn resume(rec: &records::Record, serving: &Layout) -> Result<Option<Plan>> {
-    let plan = find_plan(&LAYOUTS, rec.operation_id)?;
+pub(super) fn resume(rec: &records::Record) -> Result<Option<Plan>> {
+    let plan = find_plan(&LAYOUT, rec.operation_id)?;
     if let Some(plan) = &plan {
         ensure!(
-            (serving == plan.previous_layout() || serving == plan.target_layout())
-                && plan.previous == rec.previous
+            plan.previous == rec.previous
                 && plan.target == rec.sha
                 && plan.restore_from == rec.restore_from
-                && (plan.previous_layout.is_none()
-                    || plan.rollback == (rec.trigger == records::Trigger::Rollback)),
+                && plan.rollback == (rec.trigger == records::Trigger::Rollback),
             "Hub swap plan conflicts with the admitted release"
         );
     }
@@ -282,16 +235,12 @@ async fn after_helper(plan: Plan) -> Result<Option<ResultRecord>> {
 pub(super) async fn dispatch(plan: &Plan) -> Result<ResultRecord> {
     plan.validate()?;
     let result = run_swap(plan).await?;
-    if let Some(result) = settle_boot(plan, result, &mut System::new(plan)?).await? {
-        // The Operation settles only once an upgraded target has started, or the previous Hub settles it instead.
-        while plan.awaits_start(super::VERSION)? {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        return Ok(result);
+    settle(plan, &result);
+    // The Operation settles only once an upgraded target has started, or the previous Hub settles it instead.
+    while plan.awaits_start(super::VERSION)? {
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    recover(plan).await.context(
-        "the target Hub could not take over the start at boot, and its recovery did not run",
-    )
+    Ok(result)
 }
 
 /// Puts the previous Hub back after the result was withdrawn. This stops the target, which is this process. The previous
@@ -302,40 +251,19 @@ pub(super) async fn recover(plan: &Plan) -> Result<ResultRecord> {
 
 /// Waits until the target serves `/health` as the helper requires it.
 pub(super) async fn serves(plan: &Plan) -> Result<()> {
-    timeout(
-        HEALTH_DEADLINE,
-        System::new(plan)?.probe(plan.target_layout(), &plan.target),
-    )
-    .await
-    .context("the upgraded Hub did not serve /health")
+    timeout(HEALTH_DEADLINE, System::new(plan)?.probe(&plan.target))
+        .await
+        .context("the upgraded Hub did not serve /health")
 }
 
-/// A verified result is final once the target starts at boot. A helper of a retained release from before
-/// [`select_boot`] leaves that to the target. None when the target could not take it: the result is withdrawn.
-async fn settle_boot(
-    plan: &Plan,
-    result: ResultRecord,
-    host: &mut impl Host,
-) -> Result<Option<ResultRecord>> {
-    let provisional = result.outcome == Outcome::Verified
-        && plan.previous_layout() != plan.target_layout()
-        && install::read_json(&plan.boot_path())? != Some(Boot::HandedOver);
-    if provisional
-        && let Err(err) = select_boot(host, plan.target_layout(), plan.previous_layout()).await
-    {
-        let reason = format!("could not make the target Hub start at boot: {err:#}");
-        tracing::error!(operation = %plan.operation, "{reason}; switching back");
-        plan.withdraw(reason)?;
-        return Ok(None);
-    }
-    // Nothing can switch back any more.
+/// Drops the database a restore replaced: with this result nothing can switch back any more.
+fn settle(plan: &Plan, result: &ResultRecord) {
     if plan.restore_from.is_some()
         && result.outcome != Outcome::Failed
         && let Err(err) = backup::forget_original(&plan.database, plan.operation)
     {
         tracing::warn!(operation = %plan.operation, %err, "could not drop the replaced Hub database");
     }
-    Ok(Some(result))
 }
 
 async fn run_swap(plan: &Plan) -> Result<ResultRecord> {
@@ -350,7 +278,7 @@ async fn run_swap(plan: &Plan) -> Result<ResultRecord> {
 }
 
 async fn launch(plan: &Plan, recovery: bool) -> Result<()> {
-    let out = command_output(plan.command(recovery, super::VERSION), SWAP_TIMEOUT).await?;
+    let out = command_output(plan.command(recovery), SWAP_TIMEOUT).await?;
     ensure!(
         out.status.success(),
         "transient Hub swap unit failed ({})",
@@ -376,51 +304,29 @@ async fn continue_swap(
     anyhow::bail!("the transient Hub swap unit left no result")
 }
 
-struct UnitState {
-    loaded: bool,
-    stopped: bool,
+/// Whether `systemctl show` says that no process of the unit runs.
+fn is_stopped(success: bool, properties: &str) -> Result<bool> {
+    let value = |key| properties.lines().find_map(|line| line.strip_prefix(key));
+    // A missing unit can report not-found with a nonzero exit status.
+    let missing = value("LoadState=") == Some("not-found");
+    ensure!(success || missing, "could not query the Hub unit");
+    let no_process = match value("MainPID=") {
+        Some(pid) => pid == "0",
+        None => missing,
+    };
+    Ok(no_process && matches!(value("ActiveState="), Some("inactive" | "failed")))
 }
 
-impl UnitState {
-    fn from_show(success: bool, properties: &str) -> Result<Self> {
-        let value = |key| properties.lines().find_map(|line| line.strip_prefix(key));
-        let load = value("LoadState=");
-        // A missing unit can report not-found with a nonzero exit status.
-        let missing = load == Some("not-found");
-        ensure!(success || missing, "could not query the target Hub unit");
-        let no_process = match value("MainPID=") {
-            Some(pid) => pid == "0",
-            None => missing,
-        };
-        Ok(Self {
-            loaded: load == Some("loaded"),
-            stopped: no_process && matches!(value("ActiveState="), Some("inactive" | "failed")),
-        })
-    }
-}
-
+/// The Hub's unit and files. The unit runs whatever release `current` selects, also when the host boots.
 trait Host {
-    async fn unit_state(&mut self, layout: &Layout) -> Result<UnitState>;
-    async fn check_running(&mut self, layout: &Layout, commit: &str) -> Result<()>;
+    async fn is_stopped(&mut self) -> Result<bool>;
+    async fn check_running(&mut self, commit: &str) -> Result<()>;
     async fn apply_broker_config(&mut self, commit: &str) -> Result<()>;
-    fn flip(&mut self, layout: &Layout, commit: &str) -> Result<()>;
-    async fn stop(&mut self, layout: &Layout) -> Result<()>;
+    fn flip(&mut self, commit: &str) -> Result<()>;
+    async fn stop(&mut self) -> Result<()>;
     async fn restore(&mut self, source: &Path) -> Result<()>;
     async fn undo_restore(&mut self) -> Result<()>;
-    async fn restart_and_probe(&mut self, layout: &Layout, commit: &str) -> Result<()>;
-    async fn starts_at_boot(&mut self, layout: &Layout) -> Result<bool>;
-    async fn enable(&mut self, layout: &Layout) -> Result<()>;
-    async fn disable(&mut self, layout: &Layout) -> Result<()>;
-}
-
-/// Hands the start at boot from `other` to `selected`, so a reboot keeps the release that serves. A host that starts
-/// neither at boot stays that way. `selected` comes first: a crash in between leaves both, never none.
-async fn select_boot(host: &mut impl Host, selected: &Layout, other: &Layout) -> Result<()> {
-    if selected != other && host.starts_at_boot(other).await? {
-        host.enable(selected).await?;
-        host.disable(other).await?;
-    }
-    Ok(())
+    async fn restart_and_probe(&mut self, commit: &str) -> Result<()>;
 }
 
 /// `interrupted` says why an already started swap only recovers the previous Hub.
@@ -439,23 +345,16 @@ async fn switch(plan: &Plan, host: &mut impl Host, interrupted: Option<&str>) ->
             Some(plan.snapshot.clone()),
         );
     }
-    let previous = plan.previous_layout();
-    let target = plan.target_layout();
     let candidate = async {
         if let Some(reason) = interrupted {
             anyhow::bail!("{reason}");
         }
-        if previous != target || plan.restore_from.is_some() {
-            host.stop(previous).await?;
-        }
         if let Some(source) = &plan.restore_from {
+            host.stop().await?;
             host.restore(source).await?;
         }
-        host.flip(target, &plan.target)?;
-        host.restart_and_probe(target, &plan.target).await?;
-        select_boot(host, target, previous)
-            .await
-            .context("could not make the target Hub start at boot")
+        host.flip(&plan.target)?;
+        host.restart_and_probe(&plan.target).await
     }
     .await;
     let Err(err) = candidate else {
@@ -464,22 +363,17 @@ async fn switch(plan: &Plan, host: &mut impl Host, interrupted: Option<&str>) ->
     // Switching back to the previous Hub intentionally keeps any applied broker config in place:
     // the newer broker config is a superset that the previous Hub accepts.
     let recovery: Result<()> = async {
-        // A unit can disappear after preflight. If stop fails, confirm the
-        // target is down before replacing SQLite or starting another writer.
-        if (previous != target || plan.restore_from.is_some())
-            && let Err(stop) = host.stop(target).await
-            && !host.unit_state(target).await?.stopped
-        {
-            return Err(stop.context("could not confirm the target Hub stopped"));
-        }
         if plan.restore_from.is_some() {
+            // If stop fails, confirm the target is down before replacing SQLite.
+            if let Err(stop) = host.stop().await
+                && !host.is_stopped().await?
+            {
+                return Err(stop.context("could not confirm the target Hub stopped"));
+            }
             host.undo_restore().await?;
         }
-        host.flip(previous, &plan.previous)?;
-        // Serving again comes first, also when the boot selection cannot be put back.
-        let boot = select_boot(host, previous, target).await;
-        host.restart_and_probe(previous, &plan.previous).await?;
-        boot.context("could not make the previous Hub start at boot")
+        host.flip(&plan.previous)?;
+        host.restart_and_probe(&plan.previous).await
     }
     .await;
     let snapshot = Some(plan.snapshot.clone());
@@ -506,25 +400,26 @@ struct System<'a> {
 }
 
 impl Host for System<'_> {
-    async fn unit_state(&mut self, layout: &Layout) -> Result<UnitState> {
+    async fn is_stopped(&mut self) -> Result<bool> {
         let output = systemctl_output(&[
             "show",
             "--property=LoadState,ActiveState,MainPID",
-            &layout.service,
+            &self.plan.layout().service,
         ])
         .await?;
-        UnitState::from_show(
+        is_stopped(
             output.status.success(),
             std::str::from_utf8(&output.stdout)?,
         )
     }
 
-    async fn check_running(&mut self, layout: &Layout, commit: &str) -> Result<()> {
+    async fn check_running(&mut self, commit: &str) -> Result<()> {
+        let layout = self.plan.layout();
         self.hub_pid = Some(
             service_pid(layout)
                 .await
                 .filter(|&pid| runs_binary(pid, &install::binary(layout, commit)))
-                .context("the previous unit is not running the selected Hub binary")?,
+                .context("the Hub's unit is not running the selected Hub binary")?,
         );
         Ok(())
     }
@@ -533,17 +428,17 @@ impl Host for System<'_> {
         let pid = self
             .hub_pid
             .context("running Hub process ID is unavailable")?;
-        let new_binary = install::binary(self.plan.target_layout(), commit);
+        let new_binary = install::binary(self.plan.layout(), commit);
         broker_config::apply_on_host(&new_binary, pid, &self.plan.database, false).await?;
         Ok(())
     }
 
-    fn flip(&mut self, layout: &Layout, commit: &str) -> Result<()> {
-        install::flip(&layout.root, commit)
+    fn flip(&mut self, commit: &str) -> Result<()> {
+        install::flip(&self.plan.layout().root, commit)
     }
 
-    async fn stop(&mut self, layout: &Layout) -> Result<()> {
-        systemctl(&["stop", &layout.service]).await?;
+    async fn stop(&mut self) -> Result<()> {
+        systemctl(&["stop", &self.plan.layout().service]).await?;
         Ok(())
     }
 
@@ -555,33 +450,13 @@ impl Host for System<'_> {
         backup::undo_restore(&self.plan.database, self.plan.operation).await
     }
 
-    async fn restart_and_probe(&mut self, layout: &Layout, commit: &str) -> Result<()> {
-        let _ = systemctl(&["reset-failed", &layout.service]).await;
-        systemctl(&["restart", &layout.service]).await?;
-        timeout(HEALTH_DEADLINE, self.probe(layout, commit))
+    async fn restart_and_probe(&mut self, commit: &str) -> Result<()> {
+        let service = &self.plan.layout().service;
+        let _ = systemctl(&["reset-failed", service]).await;
+        systemctl(&["restart", service]).await?;
+        timeout(HEALTH_DEADLINE, self.probe(commit))
             .await
             .with_context(|| format!("Hub did not serve /health at commit {commit}"))?;
-        Ok(())
-    }
-
-    async fn starts_at_boot(&mut self, layout: &Layout) -> Result<bool> {
-        let state = systemctl(&[
-            "show",
-            "--property=UnitFileState",
-            "--value",
-            &layout.service,
-        ])
-        .await?;
-        Ok(state.trim_ascii() == b"enabled")
-    }
-
-    async fn enable(&mut self, layout: &Layout) -> Result<()> {
-        systemctl(&["enable", &layout.service]).await?;
-        Ok(())
-    }
-
-    async fn disable(&mut self, layout: &Layout) -> Result<()> {
-        systemctl(&["disable", &layout.service]).await?;
         Ok(())
     }
 }
@@ -597,7 +472,8 @@ impl<'a> System<'a> {
         })
     }
 
-    async fn probe(&self, layout: &Layout, commit: &str) {
+    async fn probe(&self, commit: &str) {
+        let layout = self.plan.layout();
         let mut ticks = interval(Duration::from_secs(1));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut healthy = None;
@@ -653,45 +529,27 @@ async fn service_pid(layout: &Layout) -> Option<u32> {
         .filter(|&pid| pid != 0)
 }
 
-/// The unit whose main process is this Hub: `<prefix>-hub.service` or `<prefix>-gateway.service`.
+/// The Hub's unit, `<prefix>-hub.service`, when its main process is this Hub.
 pub(crate) async fn serving_unit() -> Result<&'static str> {
-    let main_pids = [
-        service_pid(&LAYOUTS[0]).await,
-        service_pid(&LAYOUTS[1]).await,
-    ];
-    unit_of(&LAYOUTS, main_pids, std::process::id())
+    unit_of(&LAYOUT, service_pid(&LAYOUT).await, std::process::id())
 }
 
-/// The one Hub unit that runs on this host and its main process, for a command that is not the Hub itself.
+/// The Hub's unit and its main process, for a command that is not the Hub itself.
 pub(crate) async fn running_unit() -> Result<(&'static str, u32)> {
-    let mut running = Vec::new();
-    for layout in LAYOUTS.iter() {
-        if let Some(pid) = service_pid(layout).await {
-            running.push((layout.service.as_str(), pid));
-        }
-    }
-    ensure!(
-        running.len() == 1,
-        "expected {} or {} to run on this host, found {} running",
-        LAYOUTS[0].service,
-        LAYOUTS[1].service,
-        running.len()
-    );
-    Ok(running[0])
+    let service = LAYOUT.service.as_str();
+    let pid = service_pid(&LAYOUT)
+        .await
+        .with_context(|| format!("{service} does not run on this host"))?;
+    Ok((service, pid))
 }
 
-fn unit_of(layouts: &[Layout; 2], main_pids: [Option<u32>; 2], pid: u32) -> Result<&str> {
-    layouts
-        .iter()
-        .zip(main_pids)
-        .find(|(_, main)| *main == Some(pid))
-        .map(|(layout, _)| layout.service.as_str())
-        .with_context(|| {
-            format!(
-                "neither {} nor {} runs this Hub",
-                layouts[0].service, layouts[1].service
-            )
-        })
+fn unit_of(layout: &Layout, main_pid: Option<u32>, pid: u32) -> Result<&str> {
+    ensure!(
+        main_pid == Some(pid),
+        "{} does not run this Hub",
+        layout.service
+    );
+    Ok(&layout.service)
 }
 
 fn runs_binary(pid: u32, binary: &Path) -> bool {
@@ -741,9 +599,9 @@ async fn command_output(mut command: Command, budget: Duration) -> Result<Output
     Ok(output)
 }
 
-fn read_plan(path: &Path, layouts: &[Layout; 2]) -> Result<Plan> {
+fn read_plan(path: &Path, layout: &Layout) -> Result<Plan> {
     let plan: Plan = install::read_json(path)?.context("missing Hub swap plan")?;
-    plan.validate_in(layouts)?;
+    plan.validate_in(layout)?;
     ensure!(
         path == plan_path(&plan.root, plan.operation),
         "misplaced Hub swap plan"
@@ -751,14 +609,8 @@ fn read_plan(path: &Path, layouts: &[Layout; 2]) -> Result<Plan> {
     Ok(plan)
 }
 
-async fn worker(path: &Path, layouts: &[Layout; 2]) -> Result<()> {
-    let plan = read_plan(path, layouts)?;
-    for layout in layouts.iter().filter(|l| l.root != plan.root) {
-        ensure!(
-            !journal(&layout.root, plan.operation).try_exists()?,
-            "conflicting Hub release journals"
-        );
-    }
+async fn worker(path: &Path, layout: &Layout) -> Result<()> {
+    let plan = read_plan(path, layout)?;
     run_worker(&plan, &mut System::new(&plan)?).await
 }
 
@@ -774,35 +626,25 @@ async fn run_worker(plan: &Plan, host: &mut impl Host) -> Result<()> {
         Some(false) => anyhow::bail!("invalid Hub swap marker"),
     };
     if !interrupted {
-        let previous = plan.previous_layout();
-        let current = install::current(previous)?;
+        let layout = plan.layout();
+        let current = install::current(layout)?;
         ensure!(
             current.commit == plan.previous,
             "the Hub current link changed before the swap"
         );
-        let target =
-            install::read_version(plan.target_layout(), install::release_id(&plan.target))?;
+        let target = install::read_version(layout, install::release_id(&plan.target))?;
         ensure!(
             target.commit == plan.target,
             "the target Hub release changed before the swap"
         );
-        host.check_running(previous, &plan.previous).await?;
-        if previous != plan.target_layout() {
-            ensure!(
-                host.unit_state(plan.target_layout()).await?.loaded,
-                "the target Hub unit is not loaded"
-            );
-        }
+        host.check_running(&plan.previous).await?;
         install::write_json(&started, &true)?;
     }
-    let reason = match install::read_json(&plan.boot_path())? {
-        Some(Boot::Refused(reason)) => reason,
-        _ => "the release swap was interrupted".into(),
+    let reason = match install::read_json::<Withdrawn>(&plan.withdrawn_path())? {
+        Some(withdrawn) => withdrawn.refused,
+        None => "the release swap was interrupted".into(),
     };
     let result = switch(plan, host, interrupted.then_some(reason.as_str())).await;
-    if result.outcome == Outcome::Verified && plan.previous_layout() != plan.target_layout() {
-        install::write_json(&plan.boot_path(), &Boot::HandedOver)?;
-    }
     install::write_json(&plan.result_path(), &result)?;
     if plan.restore_from.is_some() && result.outcome != Outcome::Failed {
         backup::forget_original(&plan.database, plan.operation)?;
@@ -815,7 +657,7 @@ pub(crate) fn main(path: &Path) -> ExitCode {
         .enable_all()
         .build()
         .map_err(anyhow::Error::from)
-        .and_then(|runtime| runtime.block_on(worker(path, &LAYOUTS)));
+        .and_then(|runtime| runtime.block_on(worker(path, &LAYOUT)));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -832,14 +674,15 @@ pub(crate) fn main(path: &Path) -> ExitCode {
 mod tests {
     use super::*;
 
-    fn plan(root: &Path) -> Plan {
+    fn plan(layout: &Layout) -> Plan {
         let operation = Uuid::new_v4();
+        let root = &layout.root;
         std::fs::create_dir_all(journal(root, operation)).unwrap();
         Plan {
             operation,
-            root: root.into(),
-            previous_layout: None,
-            target_layout: None,
+            root: root.clone(),
+            previous_layout: layout.clone(),
+            target_layout: layout.clone(),
             previous: "a".repeat(40),
             target: "b".repeat(40),
             snapshot: root.join("snapshot"),
@@ -850,25 +693,41 @@ mod tests {
         }
     }
 
+    /// [`plan`] with both releases retained, the previous one selected and the plan in its journal.
+    fn installed(layout: &Layout, rollback: bool) -> Plan {
+        let mut plan = plan(layout);
+        plan.rollback = rollback;
+        for commit in [&plan.previous, &plan.target] {
+            let source = layout.root.join("artifacts").join(commit);
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::write(source.join("orbit-hub"), b"abc").unwrap();
+            std::fs::write(
+                source.join("sha256"),
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            )
+            .unwrap();
+            assert!(install::stage_local(layout, commit).unwrap());
+        }
+        install::flip(&layout.root, &plan.previous).unwrap();
+        install::write_json(&plan_path(&plan.root, plan.operation), &plan).unwrap();
+        find_plan(layout, plan.operation).unwrap().unwrap()
+    }
+
+    /// The plan as the retained releases in `<prefix>-hub` write and read it: both sides of a rollback have to agree.
     #[test]
-    fn pre_rollback_plan_still_launches_the_previous_hub_for_swap_and_recovery() {
-        let legacy = include_str!("fixtures/pre-rollback-plan.json");
+    fn a_plan_keeps_the_form_retained_releases_read_and_launches_the_previous_hub() {
+        let written = include_str!("fixtures/swap-plan.json");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("plan.json");
-        std::fs::write(&path, legacy).unwrap();
+        std::fs::write(&path, written).unwrap();
         let plan: Plan = install::read_json(&path).unwrap().unwrap();
-        plan.validate().unwrap();
-        assert!(!plan.rollback);
+        plan.validate_in(&install::layout(Path::new("/opt"), "orbit"))
+            .unwrap();
         install::write_json(&path, &plan).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(path).unwrap(),
-            legacy
-                .trim_end()
-                .replace(r#""database":"#, r#""rollback":false,"database":"#)
-        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), written.trim_end());
 
         for (recovery, suffix) in [(false, ""), (true, "-recover")] {
-            let command = plan.command(recovery, &plan.previous);
+            let command = plan.command(recovery);
             let command = command.as_std();
             assert_eq!(command.get_program(), "systemd-run");
             let args: Vec<_> = command
@@ -879,7 +738,7 @@ mod tests {
                 args,
                 [
                     format!(
-                        "--unit=orbit-gateway-release-83f207a4-482a-4162-b6d9-25033ba02b30{suffix}"
+                        "--unit=orbit-hub-release-83f207a4-482a-4162-b6d9-25033ba02b30{suffix}"
                     )
                     .as_str(),
                     "--quiet",
@@ -889,9 +748,9 @@ mod tests {
                     "--property=Type=exec",
                     "--property=RuntimeMaxSec=450",
                     "--",
-                    "/opt/orbit-gateway/aaaaaaaaaaaa/bin/orbit-gateway",
+                    "/opt/orbit-hub/aaaaaaaaaaaa/bin/orbit-hub",
                     "release-swap",
-                    "/opt/orbit-gateway/.releases/83f207a4-482a-4162-b6d9-25033ba02b30/plan.json",
+                    "/opt/orbit-hub/.releases/83f207a4-482a-4162-b6d9-25033ba02b30/plan.json",
                 ]
             );
         }
@@ -899,56 +758,88 @@ mod tests {
 
     #[test]
     fn a_hub_restarts_only_the_prefixed_unit_that_runs_it() {
-        let layouts = install::layouts(Path::new("/opt"), "orbit-alt");
-        let unit = |main_pids| unit_of(&layouts, main_pids, 42);
-        assert_eq!(unit([Some(42), None]).unwrap(), "orbit-alt-hub.service");
-        assert_eq!(
-            unit([Some(7), Some(42)]).unwrap(),
-            "orbit-alt-gateway.service"
-        );
-        assert!(unit([Some(7), None]).is_err());
+        let layout = install::layout(Path::new("/opt"), "orbit-alt");
+        let unit = |main_pid| unit_of(&layout, main_pid, 42);
+        assert_eq!(unit(Some(42)).unwrap(), "orbit-alt-hub.service");
+        assert!(unit(Some(7)).is_err());
+        assert!(unit(None).is_err());
+    }
+
+    #[test]
+    fn only_a_unit_without_a_process_is_stopped() {
+        for (success, properties, stopped) in [
+            (
+                true,
+                "LoadState=loaded\nActiveState=inactive\nMainPID=0\n",
+                true,
+            ),
+            (
+                true,
+                "LoadState=loaded\nActiveState=failed\nMainPID=0\n",
+                true,
+            ),
+            (false, "LoadState=not-found\nActiveState=inactive\n", true),
+            (
+                true,
+                "LoadState=loaded\nActiveState=active\nMainPID=42\n",
+                false,
+            ),
+            (
+                true,
+                "LoadState=loaded\nActiveState=deactivating\nMainPID=0\n",
+                false,
+            ),
+            (true, "LoadState=loaded\nActiveState=inactive\n", false),
+        ] {
+            assert_eq!(
+                is_stopped(success, properties).unwrap(),
+                stopped,
+                "{properties}"
+            );
+        }
+        assert!(is_stopped(false, "").is_err());
     }
 
     /// The helper's unit has no Hub environment, so a coexisting Hub hands it the prefix.
     #[test]
     fn a_prefixed_hub_launches_a_helper_that_accepts_its_plan() {
         let dir = tempfile::tempdir().unwrap();
-        let layouts = install::layouts(dir.path(), "orbit-alt");
+        let layout = install::layout(dir.path(), "orbit-alt");
+        let other = install::layout(dir.path(), "orbit");
         for rollback in [false, true] {
-            let plan = bridge(&layouts, rollback);
-            let command = plan.command(true, &plan.previous);
+            let plan = installed(&layout, rollback);
+            let command = plan.command(true);
             let args: Vec<_> = command
                 .as_std()
                 .get_args()
                 .map(|arg| arg.to_str().unwrap())
                 .collect();
-            let name = if rollback { "hub" } else { "gateway" };
             assert_eq!(
                 args[0],
-                format!("--unit=orbit-alt-{name}-release-{}-recover", plan.operation)
+                format!("--unit=orbit-alt-hub-release-{}-recover", plan.operation)
             );
             let setenv = args
                 .iter()
                 .position(|arg| *arg == "--setenv=ORBIT_NAME_PREFIX=orbit-alt")
                 .unwrap();
             assert_eq!(args[setenv + 1], "--");
-            plan.validate_in(&layouts).unwrap();
-            plan.validate_in(&install::layouts(dir.path(), "orbit"))
-                .unwrap_err();
+            // The Hub without a prefix neither takes this plan nor finds its journal.
+            plan.validate_in(&other).unwrap_err();
+            assert!(find_plan(&other, plan.operation).unwrap().is_none());
         }
     }
 
     #[tokio::test]
     async fn worker_rejects_corrupt_and_invalid_plans_before_locking_or_calling_systemd() {
         let dir = tempfile::tempdir().unwrap();
-        let layouts = install::layouts(dir.path(), "orbit");
-        let root = &install::legacy(&layouts).root;
-        let plan = plan(root);
+        let layout = install::layout(dir.path(), "orbit");
+        let root = &layout.root;
+        let plan = plan(&layout);
         let path = plan_path(root, plan.operation);
         let reject = async || {
             let before = std::fs::read(&path).unwrap();
             let error = FORBID_SYSTEMD
-                .scope((), worker(&path, &layouts))
+                .scope((), worker(&path, &layout))
                 .await
                 .unwrap_err();
             assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -976,138 +867,164 @@ mod tests {
                 database: "relative.db".into(),
                 ..plan.clone()
             },
+            Plan {
+                restore_from: Some("/backup".into()),
+                ..plan.clone()
+            },
         ] {
             install::write_json(&path, &plan).unwrap();
-            read_plan(&path, &layouts).expect("a legacy plan in the launching journal is valid");
+            read_plan(&path, &layout).expect("the plan in its journal is valid");
             install::write_json(&path, &invalid).unwrap();
             assert_eq!(reject().await.to_string(), "invalid Hub swap plan");
         }
     }
 
+    /// A plan without a layout, or for one this Hub does not have, changes nothing: not the journal, the selected
+    /// release or a unit. Whoever finds it refuses it: the helper, the Hub that resumes the release and the one that
+    /// would launch the helper.
     #[tokio::test]
-    async fn invalid_layouts_are_rejected_before_locking_or_calling_systemd() {
+    async fn absent_and_unsupported_layouts_are_refused_before_anything_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let mut plan = plan(dir.path());
-        let path = plan_path(dir.path(), plan.operation);
-        let [hub, former] = &*LAYOUTS;
-        plan.root = former.root.clone();
-        plan.previous_layout = Some(former.clone());
-        plan.target_layout = Some(hub.clone());
-        plan.validate().unwrap();
+        let layout = install::layout(dir.path(), "orbit");
+        let plan = installed(&layout, false);
+        let path = plan_path(&layout.root, plan.operation);
         let valid = serde_json::to_value(&plan).unwrap();
-        for (field, value) in [
-            ("previous_layout", serde_json::Value::Null),
-            (
-                "target_layout",
-                serde_json::json!({"service":"orbit-hub.service"}),
-            ),
-            ("root", serde_json::json!("/opt/orbit-hub")),
-            ("binary", serde_json::json!("../bin/orbit-hub")),
-            ("service", serde_json::json!("orbit-gateway.service")),
-            ("root_dir", serde_json::json!("/opt/orbit-gateway")),
-        ] {
-            let mut json = valid.clone();
-            if matches!(field, "binary" | "service" | "root_dir") {
-                json["target_layout"][field] = value;
-            } else {
-                json[field] = value;
+        let unsupported = serde_json::json!({
+            "root": dir.path().join("orbit-other"),
+            "binary": "bin/orbit-other",
+            "service": "orbit-other.service",
+        });
+        let mut plans = Vec::new();
+        for side in ["previous_layout", "target_layout"] {
+            let mut absent = valid.clone();
+            absent.as_object_mut().unwrap().remove(side).unwrap();
+            plans.push(absent);
+            for value in [
+                serde_json::Value::Null,
+                serde_json::json!({"service": "orbit-hub.service"}),
+                unsupported.clone(),
+            ] {
+                let mut json = valid.clone();
+                json[side] = value;
+                plans.push(json);
             }
+            for (field, value) in unsupported.as_object().unwrap() {
+                let mut json = valid.clone();
+                json[side][field] = value.clone();
+                plans.push(json);
+            }
+        }
+        let mut neither = valid.clone();
+        for side in ["previous_layout", "target_layout"] {
+            neither.as_object_mut().unwrap().remove(side).unwrap();
+        }
+        plans.push(neither);
+        let mut both = valid.clone();
+        both["previous_layout"] = unsupported.clone();
+        both["target_layout"] = unsupported.clone();
+        plans.push(both.clone());
+        both["root"] = unsupported["root"].clone();
+        plans.push(both);
+
+        for json in plans {
             install::write_json(&path, &json).unwrap();
+            let before = std::fs::read(&path).unwrap();
             FORBID_SYSTEMD
-                .scope((), worker(&path, &LAYOUTS))
+                .scope((), worker(&path, &layout))
                 .await
-                .unwrap_err();
+                .expect_err(&json.to_string());
+            assert!(find_plan(&layout, plan.operation).is_err(), "{json}");
             if let Ok(invalid) = serde_json::from_value::<Plan>(json) {
-                invalid.validate().unwrap_err();
+                invalid.validate_in(&layout).unwrap_err();
                 FORBID_SYSTEMD
                     .scope((), dispatch(&invalid))
                     .await
                     .unwrap_err();
             }
-            assert!(!path.with_file_name("swap.lock").exists());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            let left = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+            assert_eq!(left, 1, "only the plan is in its journal");
+            assert_eq!(install::current(&layout).unwrap().commit, plan.previous);
         }
-        plan.previous_layout = None;
-        plan.validate().unwrap_err();
+
         // Even a valid plan at the wrong journal path must be refused.
-        install::write_json(&path, &valid).unwrap();
-        FORBID_SYSTEMD
-            .scope((), worker(&path, &LAYOUTS))
+        let misplaced = path.with_file_name("other.json");
+        install::write_json(&misplaced, &valid).unwrap();
+        let error = FORBID_SYSTEMD
+            .scope((), worker(&misplaced, &layout))
             .await
             .unwrap_err();
+        assert_eq!(error.to_string(), "misplaced Hub swap plan");
         assert!(!path.with_file_name("swap.lock").exists());
+    }
+
+    /// A finished release from a layout this Hub does not have: its files are not here and its plan is refused, and it
+    /// is still in the history with everything it recorded.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_finished_release_of_an_unsupported_layout_stays_in_the_history(
+        app: laravel::Application,
+    ) {
+        use crate::api::tests::{HubRequests as _, SERVING_NODE, record_serving};
+
+        record_serving().await;
+        let dir = tempfile::tempdir().unwrap();
+        let layout = install::layout(dir.path(), "orbit");
+        let mut plan = installed(&layout, false);
+        plan.snapshot = dir.path().join("orbit-other/aaaaaaaaaaaa/backups/1");
+        let (mut op, record) = records::admit(
+            SERVING_NODE,
+            records::Admission {
+                commit: &plan.target,
+                trigger: records::Trigger::Deploy,
+                previous: &plan.previous,
+                restore_from: None,
+            },
+        )
+        .await
+        .unwrap();
+        let result = ResultRecord::verified(plan.snapshot.clone());
+        crate::hub_release::finish_hub_release(&mut op, Ok(serde_json::json!(result)))
+            .await
+            .unwrap();
+        let mut json = serde_json::to_value(&plan).unwrap();
+        for side in ["previous_layout", "target_layout"] {
+            json.as_object_mut().unwrap().remove(side).unwrap();
+        }
+        std::fs::create_dir_all(journal(&layout.root, op.id)).unwrap();
+        install::write_json(&plan_path(&layout.root, op.id), &json).unwrap();
+        assert!(find_plan(&layout, op.id).is_err());
+
+        app.get("/api/v1/hub/releases")
+            .await
+            .assert_ok()
+            .assert_json_path("data.0.id", record.id)
+            .assert_json_path("data.0.outcome", "verified")
+            .assert_json_path("data.0.snapshot", plan.snapshot.to_str().unwrap());
+        app.get(format!("/api/v1/hub/releases/{}", record.id))
+            .await
+            .assert_ok()
+            .assert_json_path("data.sha", plan.target.as_str())
+            .assert_json_path("data.previous", install::release_id(&plan.previous));
     }
 
     #[derive(Default)]
     struct Fake {
         events: Vec<String>,
-        units: Vec<String>,
-        flip_links: bool,
-        missing_unit: Option<String>,
-        stop_failure: Option<String>,
+        /// Flips `current` in this layout, too.
+        links: Option<Layout>,
+        /// `systemctl stop` fails, and whether the Hub still runs then.
+        stop_failure: Option<bool>,
         database: Option<(PathBuf, Uuid)>,
         unhealthy: Vec<String>,
         broker_config_error: Option<String>,
-        /// The units that start at boot, and the one systemctl call about them that fails once.
-        enabled: std::collections::BTreeSet<String>,
-        boot_failure: Option<&'static str>,
-    }
-
-    impl Fake {
-        /// What a reboot starts: the one enabled unit, at the release its layout selects.
-        fn boot(&self, layouts: &[Layout; 2]) -> (String, String) {
-            let enabled: Vec<_> = layouts
-                .iter()
-                .filter(|layout| self.enabled.contains(&layout.service))
-                .collect();
-            assert_eq!(enabled.len(), 1, "{:?}", self.enabled);
-            assert!(self.boot_failure.is_none(), "the failure never happened");
-            let commit = install::current(enabled[0]).unwrap().commit;
-            (enabled[0].service.clone(), commit)
-        }
-
-        fn boot_call(&mut self, name: &str) -> Result<()> {
-            ensure!(
-                self.boot_failure
-                    .take_if(|failing| *failing == name)
-                    .is_none(),
-                "systemctl {name} failed"
-            );
-            Ok(())
-        }
     }
 
     impl Host for Fake {
-        async fn starts_at_boot(&mut self, layout: &Layout) -> Result<bool> {
-            self.boot_call("show")?;
-            Ok(self.enabled.contains(&layout.service))
+        async fn is_stopped(&mut self) -> Result<bool> {
+            Ok(self.stop_failure != Some(true))
         }
 
-        async fn enable(&mut self, layout: &Layout) -> Result<()> {
-            self.boot_call("enable")?;
-            self.enabled.insert(layout.service.clone());
-            Ok(())
-        }
-
-        async fn disable(&mut self, layout: &Layout) -> Result<()> {
-            self.boot_call("disable")?;
-            self.enabled.remove(&layout.service);
-            Ok(())
-        }
-
-        async fn unit_state(&mut self, layout: &Layout) -> Result<UnitState> {
-            self.units.push(format!("state {}", layout.service));
-            if self.missing_unit.as_ref() == Some(&layout.service) {
-                UnitState::from_show(false, "LoadState=not-found\nActiveState=inactive\n")
-            } else if self.stop_failure.as_ref() == Some(&layout.service) {
-                UnitState::from_show(true, "LoadState=loaded\nActiveState=active\nMainPID=42\n")
-            } else {
-                UnitState::from_show(true, "LoadState=loaded\nActiveState=inactive\nMainPID=0\n")
-            }
-        }
-
-        async fn check_running(&mut self, layout: &Layout, commit: &str) -> Result<()> {
-            assert!(install::binary(layout, commit).is_file());
-            self.units.push(format!("show {}", layout.service));
+        async fn check_running(&mut self, _: &str) -> Result<()> {
             Ok(())
         }
 
@@ -1120,22 +1037,17 @@ mod tests {
             Ok(())
         }
 
-        fn flip(&mut self, layout: &Layout, commit: &str) -> Result<()> {
-            if self.flip_links {
+        fn flip(&mut self, commit: &str) -> Result<()> {
+            if let Some(layout) = &self.links {
                 install::flip(&layout.root, commit)?;
             }
             self.events.push(format!("flip:{commit}"));
             Ok(())
         }
 
-        async fn stop(&mut self, layout: &Layout) -> Result<()> {
-            self.units.push(format!("stop {}", layout.service));
+        async fn stop(&mut self) -> Result<()> {
             self.events.push("stop".into());
-            ensure!(
-                self.missing_unit.as_ref() != Some(&layout.service)
-                    && self.stop_failure.as_ref() != Some(&layout.service),
-                "target unit stop failed"
-            );
+            ensure!(self.stop_failure.is_none(), "unit stop failed");
             Ok(())
         }
 
@@ -1155,12 +1067,7 @@ mod tests {
             Ok(())
         }
 
-        async fn restart_and_probe(&mut self, layout: &Layout, commit: &str) -> Result<()> {
-            self.units.push(format!("restart {}", layout.service));
-            ensure!(
-                self.missing_unit.as_ref() != Some(&layout.service),
-                "target unit restart failed"
-            );
+        async fn restart_and_probe(&mut self, commit: &str) -> Result<()> {
             self.events.push(format!("probe:{commit}"));
             ensure!(
                 !self.unhealthy.iter().any(|bad| bad == commit),
@@ -1170,95 +1077,43 @@ mod tests {
         }
     }
 
-    fn bridge(layouts: &[Layout; 2], rollback: bool) -> Plan {
-        let [hub, former] = layouts;
-        let (previous, target) = if rollback {
-            (hub, former)
-        } else {
-            (former, hub)
-        };
-        let mut plan = plan(&previous.root);
-        plan.previous_layout = Some(previous.clone());
-        plan.target_layout = Some(target.clone());
-        plan.rollback = rollback;
-        if rollback {
-            std::mem::swap(&mut plan.previous, &mut plan.target);
-        }
-        for (layout, commit) in [(previous, &plan.previous), (target, &plan.target)] {
-            let source = layout.root.join("artifacts").join(commit);
-            std::fs::create_dir_all(&source).unwrap();
-            std::fs::write(
-                source.join(layout.binary.strip_prefix("bin/").unwrap()),
-                b"abc",
-            )
-            .unwrap();
-            std::fs::write(
-                source.join("sha256"),
-                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-            )
-            .unwrap();
-            let selected = install::select(layouts, commit).unwrap().unwrap();
-            assert_eq!(selected, layout);
-            assert!(install::stage_local(selected, commit).unwrap());
-            std::fs::remove_dir_all(source).unwrap();
-            assert_eq!(install::select(layouts, commit).unwrap(), Some(layout));
-        }
-        install::flip(&previous.root, &plan.previous).unwrap();
-        install::write_json(&plan_path(&plan.root, plan.operation), &plan).unwrap();
-        find_plan(layouts, plan.operation).unwrap().unwrap()
-    }
-
     #[tokio::test]
-    async fn missing_target_refuses_before_swap_intent_or_stopping_the_previous_service() {
+    async fn a_missing_target_release_is_refused_before_the_swap_intent() {
         let dir = tempfile::tempdir().unwrap();
-        let plan = bridge(&install::layouts(dir.path(), "orbit"), false);
-        let mut host = Fake {
-            missing_unit: Some(plan.target_layout().service.clone()),
-            ..Fake::default()
-        };
-        let error = run_worker(&plan, &mut host).await.unwrap_err();
-        assert_eq!(error.to_string(), "the target Hub unit is not loaded");
+        let layout = install::layout(dir.path(), "orbit");
+        let plan = installed(&layout, false);
+        std::fs::remove_dir_all(layout.root.join(install::release_id(&plan.target))).unwrap();
+        let mut host = Fake::default();
+        run_worker(&plan, &mut host).await.unwrap_err();
         assert!(!plan.started_path().exists());
-        assert_eq!(
-            host.units,
-            ["show orbit-gateway.service", "state orbit-hub.service"]
-        );
         assert!(host.events.is_empty());
+        assert_eq!(install::current(&layout).unwrap().commit, plan.previous);
     }
 
+    /// `systemctl stop` can fail for a unit that is down all the same. Then the previous Hub still gets its database
+    /// and its place back.
     #[tokio::test]
-    async fn failed_target_restart_and_stop_still_recover_the_previous_service() {
-        for interrupted in [false, true] {
+    async fn a_failed_stop_of_a_hub_that_is_down_still_recovers_the_previous_one() {
+        for interrupted in [None, Some("interrupted")] {
             let dir = tempfile::tempdir().unwrap();
-            let plan = bridge(&install::layouts(dir.path(), "orbit"), false);
+            let layout = install::layout(dir.path(), "orbit");
+            let mut plan = installed(&layout, true);
+            plan.restore_from = Some(dir.path().join("backup"));
             let mut host = Fake {
-                missing_unit: Some(plan.target_layout().service.clone()),
-                flip_links: true,
+                stop_failure: Some(false),
                 ..Fake::default()
             };
-            let result = if interrupted {
-                install::write_json(&plan.started_path(), &true).unwrap();
-                run_worker(&plan, &mut host).await.unwrap();
-                after_helper(plan.clone()).await.unwrap().unwrap()
-            } else {
-                // Model a target disappearing between the preflight and restart.
-                switch(&plan, &mut host, None).await
-            };
+            let result = switch(&plan, &mut host, interrupted).await;
             assert_eq!(result.outcome, Outcome::SwitchedBack);
             assert_eq!(
                 result.error_code.as_deref(),
                 Some("hub.release_switched_back")
             );
-            if !interrupted {
-                assert!(host.units.starts_with(&[
-                    "stop orbit-gateway.service".into(),
-                    "restart orbit-hub.service".into(),
-                ]));
-            }
-            assert!(host.units.ends_with(&[
-                "stop orbit-hub.service".into(),
-                "state orbit-hub.service".into(),
-                "restart orbit-gateway.service".into(),
+            assert!(host.events.ends_with(&[
+                "stop".into(),
+                "undo".into(),
+                format!("flip:{}", plan.previous),
+                format!("probe:{}", plan.previous),
             ]));
         }
     }
@@ -1266,128 +1121,61 @@ mod tests {
     #[tokio::test]
     async fn recovery_never_replaces_sqlite_while_the_target_is_running() {
         let dir = tempfile::tempdir().unwrap();
-        let mut plan = bridge(&install::layouts(dir.path(), "orbit"), true);
+        let mut plan = installed(&install::layout(dir.path(), "orbit"), true);
         plan.restore_from = Some(dir.path().join("backup"));
         let mut host = Fake {
-            stop_failure: Some(plan.target_layout().service.clone()),
+            stop_failure: Some(true),
             ..Fake::default()
         };
         let result = switch(&plan, &mut host, Some("interrupted")).await;
         assert_eq!(result.outcome, Outcome::Failed);
         assert_eq!(host.events, ["stop"]);
-        assert_eq!(
-            host.units,
-            ["stop orbit-gateway.service", "state orbit-gateway.service"]
-        );
     }
 
+    /// The unit runs what `current` selects, also when the host boots. So after a deploy, a rollback and every way back
+    /// from one, a reboot starts the release that serves.
     #[tokio::test]
-    async fn cross_layout_deploy_and_rollback_keep_the_launchers_journal() {
-        let dir = tempfile::tempdir().unwrap();
-        let layouts = install::layouts(dir.path(), "orbit");
-        for rollback in [false, true] {
-            let plan = bridge(&layouts, rollback);
-            let previous = plan.previous_layout();
-            let target = plan.target_layout();
-            let path = plan_path(&previous.root, plan.operation);
-            for recovery in [false, true] {
-                let cmd = plan.command(recovery, &plan.previous);
-                let args: Vec<_> = cmd.as_std().get_args().collect();
-                let suffix = if recovery { "-recover" } else { "" };
-                assert_eq!(
-                    args[0].to_str().unwrap(),
-                    format!(
-                        "--unit={}-release-{}{suffix}",
-                        previous.unit(),
-                        plan.operation
-                    )
-                );
-                assert!(
-                    !args
-                        .iter()
-                        .any(|arg| arg.to_str().unwrap().starts_with("--setenv"))
-                );
-                assert_eq!(
-                    args[args.len() - 3],
-                    install::binary(previous, &plan.previous)
-                );
-                assert_eq!(args.last().unwrap(), &path.as_os_str());
-            }
-            let mut host = Fake {
-                flip_links: true,
-                ..Fake::default()
-            };
-            run_worker(&plan, &mut host).await.unwrap();
-            assert_eq!(
-                host.units,
-                [
-                    format!("show {}", previous.service),
-                    format!("state {}", target.service),
-                    format!("stop {}", previous.service),
-                    format!("restart {}", target.service),
-                ]
-            );
-            assert_eq!(install::current(target).unwrap().commit, plan.target);
-            assert_eq!(install::current(previous).unwrap().commit, plan.previous);
-            assert!(path.with_file_name("swap.lock").is_file());
-            assert!(!journal(&target.root, plan.operation).exists());
-            let resumed = find_plan(&layouts, plan.operation).unwrap().unwrap();
-            let result = continue_swap(&resumed, async |_| panic!("already settled"))
-                .await
-                .unwrap();
-            assert_eq!(result.outcome, Outcome::Verified);
-            std::fs::create_dir_all(journal(&target.root, plan.operation)).unwrap();
-            assert!(find_plan(&layouts, plan.operation).is_err());
-        }
-    }
-
-    #[tokio::test]
-    async fn a_reboot_starts_the_release_that_a_cross_layout_switch_left_serving() {
+    async fn a_reboot_starts_the_release_that_a_switch_left_serving() {
         for prefix in ["orbit", "orbit-alt"] {
             for rollback in [false, true] {
                 let run = async |change: fn(&Plan, &mut Fake)| {
                     let dir = tempfile::tempdir().unwrap();
-                    let layouts = install::layouts(dir.path(), prefix);
-                    let plan = bridge(&layouts, rollback);
+                    let layout = install::layout(dir.path(), prefix);
+                    let plan = installed(&layout, rollback);
                     let mut host = Fake {
-                        flip_links: true,
-                        enabled: [plan.previous_layout().service.clone()].into(),
+                        links: Some(layout.clone()),
                         ..Fake::default()
                     };
                     change(&plan, &mut host);
                     run_worker(&plan, &mut host).await.unwrap();
-                    let result = after_helper(plan.clone()).await.unwrap().unwrap();
-                    let service = |layout: &Layout| layout.service.clone();
-                    let ends = (
-                        (service(plan.previous_layout()), plan.previous.clone()),
-                        (service(plan.target_layout()), plan.target.clone()),
-                    );
-                    (result.outcome, host.boot(&layouts), ends)
+                    assert!(plan.result_path().with_file_name("swap.lock").is_file());
+                    // Whichever Hub starts finds the journal and settles that result, without a second swap.
+                    let resumed = find_plan(&layout, plan.operation).unwrap().unwrap();
+                    let result = continue_swap(&resumed, async |_| panic!("already settled"))
+                        .await
+                        .unwrap();
+                    let served = format!("probe:{}", install::current(&layout).unwrap().commit);
+                    assert_eq!(host.events.last(), Some(&served));
+                    (result.outcome, served, plan)
                 };
 
-                let (outcome, boot, (_, target)) = run(|_, _| {}).await;
-                assert_eq!((outcome, boot), (Outcome::Verified, target));
+                let (outcome, served, plan) = run(|_, _| {}).await;
+                assert_eq!(outcome, Outcome::Verified);
+                assert_eq!(served, format!("probe:{}", plan.target));
 
                 for change in [
                     (|plan, host| host.unhealthy.push(plan.target.clone())) as fn(&Plan, &mut Fake),
-                    |_, host| host.boot_failure = Some("show"),
-                    |_, host| host.boot_failure = Some("enable"),
-                    |_, host| host.boot_failure = Some("disable"),
-                    // The host lost power after the target took over the boot, before the result.
-                    |plan, host| {
-                        install::flip(&plan.target_layout().root, &plan.target).unwrap();
+                    // The host lost power before the target was selected.
+                    |plan, _| install::write_json(&plan.started_path(), &true).unwrap(),
+                    // The same, after that and before the result.
+                    |plan, _| {
                         install::write_json(&plan.started_path(), &true).unwrap();
-                        host.enabled = [plan.target_layout().service.clone()].into();
-                    },
-                    // The same, between enabling the one and disabling the other.
-                    |plan, host| {
-                        install::flip(&plan.target_layout().root, &plan.target).unwrap();
-                        install::write_json(&plan.started_path(), &true).unwrap();
-                        host.enabled.insert(plan.target_layout().service.clone());
+                        install::flip(&plan.root, &plan.target).unwrap();
                     },
                 ] {
-                    let (outcome, boot, (previous, _)) = run(change).await;
-                    assert_eq!((outcome, boot), (Outcome::SwitchedBack, previous));
+                    let (outcome, served, plan) = run(change).await;
+                    assert_eq!(outcome, Outcome::SwitchedBack);
+                    assert_eq!(served, format!("probe:{}", plan.previous));
                 }
             }
         }
@@ -1400,10 +1188,9 @@ mod tests {
         rows.collect::<rusqlite::Result<_>>().unwrap()
     }
 
-    /// A retained Hub from before `select_boot` moved the host to the Hub's layout, as it leaves the journal:
-    /// verified, with its own unit still the one that starts at boot, and without the original of a restore.
-    async fn verified_by_an_old_helper(layouts: &[Layout; 2], restore: bool) -> (Plan, Fake) {
-        let mut plan = bridge(layouts, false);
+    /// A target that a helper verified, and that holds the original of a restore as it does before it answers healthy.
+    async fn verified(layout: &Layout, restore: bool) -> (Plan, Fake) {
+        let mut plan = installed(layout, restore);
         let source = plan.root.join("restored");
         for folder in [&source, &plan.snapshot] {
             std::fs::create_dir_all(folder).unwrap();
@@ -1431,10 +1218,9 @@ mod tests {
                     restore_from: Some(source.clone()),
                 };
                 let (op, _) = records::admit("hub", admission).await.unwrap();
-                let bridged = journal(&plan.root, plan.operation);
-                std::fs::rename(bridged, journal(&plan.root, op.id)).unwrap();
+                let prepared = journal(&plan.root, plan.operation);
+                std::fs::rename(prepared, journal(&plan.root, op.id)).unwrap();
                 plan.operation = op.id;
-                plan.rollback = true;
                 plan.restore_from = Some(source.clone());
                 install::write_json(&plan_path(&plan.root, plan.operation), &plan).unwrap();
             }
@@ -1453,7 +1239,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        install::flip(&plan.target_layout().root, &plan.target).unwrap();
+        install::flip(&plan.root, &plan.target).unwrap();
         // The target starts, and only then answers healthy.
         let app = crate::app::tool(
             plan.database.to_str().unwrap(),
@@ -1465,14 +1251,13 @@ mod tests {
         })
         .await;
         drop(app);
-        let verified = ResultRecord::verified(plan.snapshot.clone());
-        install::write_json(&plan.result_path(), &verified).unwrap();
+        let result = ResultRecord::verified(plan.snapshot.clone());
+        install::write_json(&plan.result_path(), &result).unwrap();
         if restore {
             std::fs::remove_file(backup::original_path(&plan.database, plan.operation)).unwrap();
         }
         let host = Fake {
-            flip_links: true,
-            enabled: [plan.previous_layout().service.clone()].into(),
+            links: Some(layout.clone()),
             database: Some((plan.database.clone(), plan.operation)),
             ..Fake::default()
         };
@@ -1489,30 +1274,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_old_helpers_verified_result_is_final_only_once_the_target_starts_at_boot() {
+    async fn a_verified_result_is_final_until_the_target_withdraws_it() {
         for prefix in ["orbit", "orbit-alt"] {
             for restore in [false, true] {
-                for failure in [None, Some("show"), Some("enable"), Some("disable")] {
+                for withdrawn in [false, true] {
                     let dir = tempfile::tempdir().unwrap();
-                    let layouts = install::layouts(dir.path(), prefix);
-                    let [hub, former] = &layouts;
-                    let (plan, mut host) = verified_by_an_old_helper(&layouts, restore).await;
-                    host.boot_failure = failure;
+                    let layout = install::layout(dir.path(), prefix);
+                    let (plan, mut host) = verified(&layout, restore).await;
                     let read = async || after_helper(plan.clone()).await.unwrap();
 
-                    let verified = read().await.unwrap();
-                    let settled = settle_boot(&plan, verified, &mut host).await.unwrap();
-                    let Some(call) = failure else {
-                        assert_eq!(settled.unwrap().outcome, Outcome::Verified);
-                        let boot = (hub.service.clone(), plan.target.clone());
-                        assert_eq!(host.boot(&layouts), boot);
+                    if !withdrawn {
+                        settle(&plan, &read().await.unwrap());
+                        assert_eq!(read().await.unwrap().outcome, Outcome::Verified);
+                        assert_eq!(install::current(&layout).unwrap().commit, plan.target);
                         assert_eq!(numbers(&plan.database).is_empty(), restore);
                         assert!(leftovers(&plan).is_empty());
                         continue;
-                    };
+                    }
+                    plan.withdraw("the start failed".into()).unwrap();
                     // From here on no Hub that resumes this Operation can settle it as verified.
-                    assert!(settled.is_none());
                     assert!(read().await.is_none());
+                    let marker = std::fs::read_to_string(plan.withdrawn_path()).unwrap();
+                    assert_eq!(marker, r#"{"refused":"the start failed"}"#);
 
                     let result =
                         continue_swap(&plan, async |plan| run_worker(plan, &mut host).await)
@@ -1520,22 +1303,10 @@ mod tests {
                             .unwrap();
                     assert_eq!(result.outcome, Outcome::SwitchedBack);
                     let message = result.message.unwrap();
-                    assert!(
-                        message.contains(&format!("systemctl {call} failed")),
-                        "{message}"
-                    );
+                    assert!(message.contains("the start failed"), "{message}");
                     assert_eq!(read().await.unwrap().outcome, Outcome::SwitchedBack);
-                    let boot = (former.service.clone(), plan.previous.clone());
-                    assert_eq!(host.boot(&layouts), boot);
-                    let stop = host
-                        .units
-                        .iter()
-                        .position(|unit| *unit == format!("stop {}", hub.service));
-                    let start = host
-                        .units
-                        .iter()
-                        .position(|unit| *unit == format!("restart {}", former.service));
-                    assert!(stop.unwrap() < start.unwrap(), "{:?}", host.units);
+                    assert_eq!(install::current(&layout).unwrap().commit, plan.previous);
+                    assert_eq!(host.events.contains(&"stop".into()), restore);
                     // Also the write from after this release's backup, whether or not a restore replaced it.
                     assert_eq!(numbers(&plan.database), [1, 2]);
                     assert_eq!(numbers(&plan.snapshot.join(backup::DATABASE)), [1]);
@@ -1548,64 +1319,24 @@ mod tests {
     #[tokio::test]
     async fn a_release_is_never_withdrawn_onto_its_older_backup() {
         let dir = tempfile::tempdir().unwrap();
-        let layouts = install::layouts(dir.path(), "orbit");
-        let (plan, mut host) = verified_by_an_old_helper(&layouts, true).await;
+        let layout = install::layout(dir.path(), "orbit");
+        let (plan, _) = verified(&layout, true).await;
         backup::forget_original(&plan.database, plan.operation).unwrap();
-        host.boot_failure = Some("enable");
-        let verified = after_helper(plan.clone()).await.unwrap().unwrap();
-        let error = settle_boot(&plan, verified, &mut host).await.unwrap_err();
+        let error = plan.withdraw("the start failed".into()).unwrap_err();
         assert!(error.to_string().contains("not held"), "{error:#}");
         // The target keeps serving what it serves.
+        let result = after_helper(plan.clone()).await.unwrap().unwrap();
+        assert_eq!(result.outcome, Outcome::Verified);
         assert!(numbers(&plan.database).is_empty());
     }
 
     #[tokio::test]
-    async fn a_target_that_the_helper_made_start_at_boot_is_never_switched_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let layouts = install::layouts(dir.path(), "orbit");
-        let plan = bridge(&layouts, false);
-        let mut host = Fake {
-            flip_links: true,
-            enabled: [plan.previous_layout().service.clone()].into(),
-            ..Fake::default()
-        };
-        run_worker(&plan, &mut host).await.unwrap();
-        let verified = after_helper(plan.clone()).await.unwrap().unwrap();
-        host.boot_failure = Some("show");
-        let settled = settle_boot(&plan, verified, &mut host).await.unwrap();
-        assert_eq!(settled.unwrap().outcome, Outcome::Verified);
-        assert_eq!(
-            host.boot_failure,
-            Some("show"),
-            "systemd was not asked again"
-        );
-    }
-
-    #[test]
-    fn a_running_target_recovers_with_its_own_binary_under_the_launchers_unit() {
-        let dir = tempfile::tempdir().unwrap();
-        let plan = bridge(&install::layouts(dir.path(), "orbit"), false);
-        let runner = |recovery, running: &str| {
-            let command = plan.command(recovery, running);
-            let args: Vec<_> = command.as_std().get_args().map(PathBuf::from).collect();
-            let unit = args[0].to_str().unwrap().to_owned();
-            (unit, args[args.len() - 3].clone())
-        };
-        let unit = format!("--unit=orbit-gateway-release-{}-recover", plan.operation);
-        let target = install::binary(plan.target_layout(), &plan.target);
-        assert_eq!(runner(true, &plan.target), (unit.clone(), target));
-        let previous = install::binary(plan.previous_layout(), &plan.previous);
-        assert_eq!(runner(true, &plan.previous), (unit, previous.clone()));
-        assert_eq!(runner(false, &plan.target).1, previous);
-    }
-
-    #[tokio::test]
-    async fn failed_or_interrupted_cross_layout_restore_recovers_the_original_sqlite_file() {
+    async fn failed_or_interrupted_restore_recovers_the_original_sqlite_file() {
         use std::os::unix::fs::MetadataExt as _;
         for interrupted in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let layouts = install::layouts(dir.path(), "orbit");
-            let mut plan = bridge(&layouts, true);
+            let layout = install::layout(dir.path(), "orbit");
+            let mut plan = installed(&layout, true);
             let source = dir.path().join("backup");
             std::fs::create_dir(&source).unwrap();
             let app = crate::app::tool(
@@ -1631,27 +1362,28 @@ mod tests {
                     .await
                     .unwrap();
                 assert_ne!(inode(), original);
-                install::flip(&plan.target_layout().root, &plan.target).unwrap();
+                install::flip(&plan.root, &plan.target).unwrap();
             }
             let mut host = Fake {
                 unhealthy: vec![plan.target.clone()],
-                flip_links: true,
+                links: Some(layout.clone()),
                 database: Some((plan.database.clone(), plan.operation)),
                 ..Fake::default()
             };
-            let resumed = find_plan(&layouts, plan.operation).unwrap().unwrap();
+            let resumed = find_plan(&layout, plan.operation).unwrap().unwrap();
             let result = continue_swap(&resumed, async |plan| run_worker(plan, &mut host).await)
                 .await
                 .unwrap();
             assert_eq!(result.outcome, Outcome::SwitchedBack);
             assert_eq!(host.events.contains(&"restore".to_string()), !interrupted);
-            assert!(host.events.contains(&"undo".to_string()));
-            assert!(host.units.ends_with(&[
-                "stop orbit-gateway.service".into(),
-                "restart orbit-hub.service".into()
+            assert!(host.events.ends_with(&[
+                "stop".into(),
+                "undo".into(),
+                format!("flip:{}", plan.previous),
+                format!("probe:{}", plan.previous),
             ]));
             assert_eq!(inode(), original);
-            assert!(!journal(&plan.target_layout().root, plan.operation).exists());
+            assert_eq!(install::current(&layout).unwrap().commit, plan.previous);
             let replay = continue_swap(&resumed, async |_| panic!("recovery already completed"))
                 .await
                 .unwrap();
@@ -1662,7 +1394,7 @@ mod tests {
     #[tokio::test]
     async fn forward_release_applies_and_reloads_broker_config_before_starting_new_hub() {
         let root = tempfile::tempdir().unwrap();
-        let plan = plan(root.path());
+        let plan = plan(&install::layout(root.path(), "orbit"));
         let mut host = Fake::default();
         let outcome = switch(&plan, &mut host, None).await;
         assert_eq!(outcome.outcome, Outcome::Verified);
@@ -1680,7 +1412,7 @@ mod tests {
     #[tokio::test]
     async fn broker_config_failure_fails_before_swap_so_old_hub_keeps_running() {
         let root = tempfile::tempdir().unwrap();
-        let plan = plan(root.path());
+        let plan = plan(&install::layout(root.path(), "orbit"));
         let mut host = Fake {
             broker_config_error: Some("nats-server -t failed Bearer synthetic-bridge-value".into()),
             ..Fake::default()
@@ -1705,7 +1437,7 @@ mod tests {
     #[tokio::test]
     async fn explicit_rollback_does_not_revert_broker_config() {
         let root = tempfile::tempdir().unwrap();
-        let mut plan = plan(root.path());
+        let mut plan = plan(&install::layout(root.path(), "orbit"));
         plan.rollback = true;
         let mut host = Fake::default();
         let outcome = switch(&plan, &mut host, None).await;
@@ -1722,7 +1454,7 @@ mod tests {
     #[tokio::test]
     async fn a_bad_deploy_switches_back_without_touching_the_database() {
         let root = tempfile::tempdir().unwrap();
-        let plan = plan(root.path());
+        let plan = plan(&install::layout(root.path(), "orbit"));
         let mut host = Fake {
             unhealthy: vec![plan.target.clone()],
             ..Fake::default()
@@ -1745,7 +1477,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_explicit_restore_reinstates_the_original_database_before_restarting() {
         let root = tempfile::tempdir().unwrap();
-        let mut plan = plan(root.path());
+        let mut plan = plan(&install::layout(root.path(), "orbit"));
         plan.rollback = true;
         plan.restore_from = Some(root.path().join("previous-backup"));
         let mut host = Fake {
@@ -1786,11 +1518,8 @@ mod tests {
     #[tokio::test]
     async fn interrupted_swap_replays_the_recorded_recovery_without_relaunching() {
         let root = tempfile::tempdir().unwrap();
-        let plan = plan(root.path());
-        let journal = root
-            .path()
-            .join(".releases")
-            .join(plan.operation.to_string());
+        let plan = plan(&install::layout(root.path(), "orbit"));
+        let journal = journal(&plan.root, plan.operation);
         install::write_json(&journal.join("started.json"), &true).unwrap();
         let mut host = Fake::default();
         let recovered = continue_swap(&plan, async |plan| {
@@ -1835,7 +1564,7 @@ mod tests {
     #[tokio::test]
     async fn a_resumed_hub_consumes_the_result_of_the_helper_it_did_not_launch() {
         let root = tempfile::tempdir().unwrap();
-        let plan = plan(root.path());
+        let plan = plan(&install::layout(root.path(), "orbit"));
         let lock = plan.lock().unwrap();
         let wait = tokio::spawn({
             let plan = plan.clone();

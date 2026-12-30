@@ -216,7 +216,7 @@ pub fn serve(
             .filter_map(|name| std::env::var(name).ok().map(|value| (name, value))),
     );
     let listen = config.listen.clone();
-    let database = sqlite(&config.db_path);
+    let database = orbit_hub_core::app::existing_sqlite(&config.db_path);
     let candidate_listen = config.listen.clone();
     let serving = config.serving.clone();
     let migrating_as = config.serving.clone();

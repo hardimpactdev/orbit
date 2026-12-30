@@ -989,7 +989,7 @@ pub trait Host: Transactions {
         ancestor: &'a str,
         descendant: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<bool>>>;
-    /// The Projects on the Hub's configured release repository (`ORBIT_GATEWAY_RELEASE_REPOSITORY`): their live
+    /// The Projects on the Hub's configured release repository (`ORBIT_HUB_RELEASE_REPOSITORY`): their live
     /// release is the Hub itself, so a `hub.release`, not their default Instance, deploys their commits.
     fn hub_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>>;
     /// Whether the fleet runs everything besides the Hub that merged commit `commit` of Project `project`, on the Hub's

@@ -121,7 +121,7 @@ rm -f "$stub/systemctl.log"
 # shellcheck disable=SC2046
 make_db $(earlier 28); gw_db >/dev/null
 check "a part-way earlier chain moves aside" "$(moved)" moved
-check "the Hub stops and starts on a fresh database" "$(grep -c 'orbit-hub' "$stub/systemctl.log")" 3
+check "the Hub stops, and stays down without a database" "$(cat "$stub/systemctl.log")" "stop orbit-hub"
 aside=("$state"/pre-schema-*/hub.db); check "the old database is kept aside" "${#aside[@]} $([ -f "${aside[0]}" ] && echo file)" "1 file"
 make_db -; gw_db >/dev/null; check "a rusqlite database moves aside" "$(moved)" moved
 make_db; gw_db >/dev/null; check "an empty migrations table moves aside" "$(moved)" moved

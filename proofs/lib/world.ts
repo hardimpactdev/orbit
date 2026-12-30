@@ -365,7 +365,7 @@ function admitNode(w: World, name: Node): string {
     wireguard_ip: host,
     ssh_host_fingerprint: fingerprint,
     ssh_user: "root",
-    ssh_key: "gateway",
+    ssh_key: "hub",
   });
   if (reply.status !== 202) throw Error(`${name} enrollment: ${reply.status} ${reply.code}`);
   return reply.data?.id;

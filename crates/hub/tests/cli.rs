@@ -16,8 +16,27 @@ fn key(byte: u8) -> String {
     format!("base64:{bytes}")
 }
 
-/// Runs `orbit-hub` in `dir` with a configuration that boots as far as the migrations, on a database that does not
-/// exist yet. Nothing listens at its NATS URL.
+/// The database of a Hub that has not migrated it yet, for `ORBIT_DB` in `dir`.
+fn database(dir: &Path) {
+    rusqlite::Connection::open(dir.join("orbit.db"))
+        .unwrap()
+        .execute_batch("CREATE TABLE sample (n INTEGER)")
+        .unwrap();
+}
+
+/// Whether a Hub booted on [`database`] as far as its migrations.
+fn migrated(dir: &Path) -> bool {
+    rusqlite::Connection::open(dir.join("orbit.db"))
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'nodes')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// Runs `orbit-hub` in `dir` with a configuration that boots as far as the migrations. Nothing listens at its NATS URL.
 fn orbit_hub(dir: &Path, args: &[OsString]) -> Output {
     orbit_hub_with::<&str>(dir, args, &[])
 }
@@ -43,74 +62,93 @@ fn orbit_hub_with<V: AsRef<std::ffi::OsStr>>(
         .unwrap()
 }
 
-/// The release origin's setting as a Hub installed before the rename still has it: its host moves to the current
-/// name with its other settings, after the Hub that reads both is running.
-const FORMER_RELEASE_URL: &str = "ORBIT_GATEWAY_RELEASE_URL";
+/// What `serve` says when it refuses `settings`, or nothing when it takes them and boots.
+fn refused<V: AsRef<std::ffi::OsStr>>(settings: &[(&str, V)]) -> Option<String> {
+    let dir = tempfile::tempdir().unwrap();
+    database(dir.path());
+    let output = orbit_hub_with(dir.path(), &["serve".into()], settings);
+    // Without a broker the boot ends once the Hub has migrated.
+    assert!(!output.status.success(), "{output:?}");
+    // A setting `serve` refuses ends it before it touches the database.
+    (!migrated(dir.path())).then(|| String::from_utf8(output.stderr).unwrap())
+}
 
-/// `serve` reads the release origin under its former name when the current one is unset. A Hub that does not has no
-/// origin on such a host: it refuses every Agent rollout (`hub.agent_assets_disabled`) and its release automation
-/// pauses. A process test sees that the value is read by what `serve` says of one that is no HTTPS origin.
+/// Each `ORBIT_HUB_*` setting that `serve` checks is read under that name. A process test sees that by what `serve` says
+/// of a value it cannot use. A setting it does not know is not read, whatever it holds.
 #[test]
-fn serve_reads_the_release_origin_under_its_former_name() {
-    const REFUSED: &str = "ORBIT_HUB_RELEASE_URL must be an HTTPS origin";
-    let serve = |settings: &[(&str, &str)]| {
-        let dir = tempfile::tempdir().unwrap();
-        let output = orbit_hub_with(dir.path(), &["serve".into()], settings);
-        assert!(!output.status.success(), "{output:?}");
-        let refused = String::from_utf8_lossy(&output.stderr).contains(REFUSED);
-        // A setting `serve` refuses ends it before the database exists.
-        assert_eq!(dir.path().join("orbit.db").exists(), !refused, "{output:?}");
-        refused
-    };
-    let (origin, plain) = (
-        "https://releases.example.com",
-        "http://releases.example.com",
-    );
-    assert!(
-        serve(&[(FORMER_RELEASE_URL, plain)]),
-        "the former name is read"
-    );
-    assert!(!serve(&[(FORMER_RELEASE_URL, origin)]));
-    // The current name wins, whatever the former one holds.
-    assert!(!serve(&[
-        ("ORBIT_HUB_RELEASE_URL", origin),
-        (FORMER_RELEASE_URL, plain)
-    ]));
-    assert!(serve(&[
-        ("ORBIT_HUB_RELEASE_URL", plain),
-        (FORMER_RELEASE_URL, origin)
-    ]));
-    // Neither: a Hub without an origin still boots.
-    assert!(!serve(&[]));
+fn serve_reads_each_hub_setting_under_its_one_name() {
+    for (name, valid, invalid) in [
+        (
+            "RELEASE_URL",
+            "https://releases.example.com",
+            "http://releases.example.com",
+        ),
+        ("RELEASE_KEEP", "4", "1"),
+        ("RELEASE_REPOSITORY", "acme/hub", "acme"),
+        ("RELEASE_CHECK", "required", ""),
+        ("HOSTS", "fleet.example.com", "https://fleet.example.com"),
+    ] {
+        let current = format!("ORBIT_HUB_{name}");
+        let unknown = format!("ORBIT_UNKNOWN_{name}");
+        let error = refused(&[(&current, invalid)]).expect(&current);
+        assert!(error.contains(&current), "{error}");
+        assert_eq!(refused(&[(&current, valid)]), None, "{current}");
+        assert_eq!(refused(&[(&unknown, invalid)]), None, "{unknown}");
+        // Beside each other, only the current one counts.
+        assert_eq!(refused(&[(&current, valid), (&unknown, invalid)]), None);
+        assert!(refused(&[(&current, invalid), (&unknown, valid)]).is_some());
+    }
+    // None of them: a Hub without an origin still boots.
+    assert_eq!(refused::<&str>(&[]), None);
 }
 
 /// A release origin that is not UTF-8 is a setting `serve` cannot read, not one that is absent: taken for absent, the
-/// Hub would boot without an origin and refuse every Agent rollout. `serve` refuses it under either name, and never
-/// shows the value. The current name still wins: set and readable, it is used whatever the former one holds.
+/// Hub would boot without an origin and refuse every Agent rollout. `serve` never shows the value.
 #[test]
 fn serve_refuses_a_release_origin_that_is_not_utf8() {
-    const REFUSED: &str =
-        "orbit-hub: the release origin (ORBIT_HUB_RELEASE_URL, or its former name) must be UTF-8\n";
-    let serve = |settings: &[(&str, OsString)]| {
-        let dir = tempfile::tempdir().unwrap();
-        let output = orbit_hub_with(dir.path(), &["serve".into()], settings);
-        assert!(!output.status.success(), "{output:?}");
-        let refused = output.stderr == REFUSED.as_bytes();
-        assert_eq!(dir.path().join("orbit.db").exists(), !refused, "{output:?}");
-        refused
+    let bytes = OsString::from_vec(b"https://releases.example.com/\xff".to_vec());
+    assert_eq!(
+        refused(&[("ORBIT_HUB_RELEASE_URL", bytes)]).as_deref(),
+        Some("orbit-hub: the release origin (ORBIT_HUB_RELEASE_URL) must be UTF-8\n")
+    );
+}
+
+/// A Hub whose database is gone, or was never where `ORBIT_DB` says, would otherwise serve a blank one. Neither `serve`
+/// nor a command that only reads the root makes it; `fleet-ca generate` makes that of a new Hub, and not through a link.
+#[test]
+fn only_fleet_ca_makes_the_database_of_a_new_hub() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("orbit.db");
+    let run = |args: &[&str]| {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        orbit_hub(dir.path(), &args)
     };
-    let origin = || OsString::from("https://releases.example.com");
-    let bytes = || OsString::from_vec(b"https://releases.example.com/\xff".to_vec());
-    assert!(serve(&[("ORBIT_HUB_RELEASE_URL", bytes())]));
-    assert!(serve(&[(FORMER_RELEASE_URL, bytes())]));
-    assert!(serve(&[
-        ("ORBIT_HUB_RELEASE_URL", bytes()),
-        (FORMER_RELEASE_URL, origin()),
-    ]));
-    assert!(!serve(&[
-        ("ORBIT_HUB_RELEASE_URL", origin()),
-        (FORMER_RELEASE_URL, bytes()),
-    ]));
+    let missing = |args: &[&str]| {
+        let output = run(args);
+        let error = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        assert!(error.contains("no Hub database at"), "{args:?}: {error}");
+    };
+    // A database under another name in the same folder is not the one it asks for.
+    std::fs::write(dir.path().join("other.db"), "live").unwrap();
+    for args in [&[][..], &["serve"], &["fleet-ca", "show"]] {
+        missing(args);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+    let gone = dir.path().join("gone.db");
+    std::os::unix::fs::symlink(&gone, &db).unwrap();
+    for args in [&["serve"][..], &["fleet-ca", "generate"]] {
+        missing(args);
+        assert!(!gone.exists(), "{args:?}");
+    }
+    std::fs::remove_file(&db).unwrap();
+
+    let made = run(&["fleet-ca", "generate"]);
+    assert!(made.status.success(), "{made:?}");
+    assert!(migrated(dir.path()));
+    let served = run(&["serve"]);
+    let error = String::from_utf8_lossy(&served.stderr);
+    assert!(!error.contains("no Hub database at"), "{error}");
 }
 
 #[test]
@@ -146,10 +184,11 @@ fn a_refused_command_line_never_touches_the_database() {
 fn bare_and_serve_boot_and_migrate() {
     for args in [vec![], vec!["serve".into()]] {
         let dir = tempfile::tempdir().unwrap();
+        database(dir.path());
         let output = orbit_hub(dir.path(), &args);
         // Without a broker the boot ends once the Hub has migrated.
         assert!(!output.status.success(), "{args:?}: {output:?}");
-        assert!(dir.path().join("orbit.db").exists(), "{args:?}: {output:?}");
+        assert!(migrated(dir.path()), "{args:?}: {output:?}");
     }
 }
 
@@ -367,6 +406,8 @@ async fn live_nats_serve_starts_on_the_receipts_consumer_its_launcher_leaves() {
         .status()
         .unwrap();
     assert!(made.success());
+    let made = orbit_hub(dir.path(), &["fleet-ca".into(), "generate".into()]);
+    assert!(made.status.success(), "{made:?}");
     let log = dir.path().join("hub.log");
     let mut hub = Command::new(env!("CARGO_BIN_EXE_orbit-hub"));
     hub.arg("serve")

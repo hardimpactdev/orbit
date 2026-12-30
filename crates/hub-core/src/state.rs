@@ -105,67 +105,17 @@ fn conn_ports(value: &str) -> anyhow::Result<(u16, u16)> {
     }
 }
 
-/// Reads the Hub setting `ORBIT_HUB_<name>`, else `ORBIT_GATEWAY_<name>`, which a Hub installed before the rename still sets.
+/// Refuses `db_path` when the Hub's database is not there, also when it is a link whose target is gone or a file without
+/// one. Opening it would silently start a blank Hub.
 ///
 /// # Errors
-/// As [`std::env::var`]. A set `ORBIT_HUB_<name>` always wins, also when it is not UTF-8.
-pub fn hub_var(name: &str) -> Result<String, std::env::VarError> {
-    hub_var_from(name, |name| std::env::var(name))
-}
-
-pub(crate) fn hub_var_from(
-    name: &str,
-    read: impl Fn(&str) -> Result<String, std::env::VarError>,
-) -> Result<String, std::env::VarError> {
-    match read(name) {
-        Err(std::env::VarError::NotPresent) => {
-            read(&name.replacen("ORBIT_HUB_", "ORBIT_GATEWAY_", 1))
-        }
-        found => found,
-    }
-}
-
-/// The names the Hub's database file may have: `hub.db`, and `gateway.db` on a host that has not moved to it.
-pub const DATABASE_NAMES: [&str; 2] = ["gateway.db", "hub.db"];
-
-/// Refuses `db_path` when its folder would then hold the Hub's database under both
-/// [`DATABASE_NAMES`]. That covers a configured name that does not exist yet beside the other one:
-/// opening it would silently start a blank Hub, as would opening a link whose target is gone. One
-/// name that links to the other is one database.
-///
-/// # Errors
-/// When two databases compete, or the folder cannot be read.
-pub fn refuse_competing_database(db_path: &std::path::Path) -> anyhow::Result<()> {
-    let folder = db_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
-    let [former, hub] = DATABASE_NAMES.map(|name| folder.join(name));
+/// When there is no database.
+pub fn require_database(db_path: &std::path::Path) -> anyhow::Result<()> {
     anyhow::ensure!(
-        !db_path.is_symlink() || db_path.try_exists()?,
-        "refusing {}: it links to a file that does not exist. Point it at the Hub's database",
+        std::fs::metadata(db_path).is_ok_and(|file| file.is_file() && file.len() > 0),
+        "no Hub database at {}: check ORBIT_DB. `orbit-hub hub-restore` restores one, and `orbit-hub fleet-ca generate` \
+         makes the one of a new Hub",
         db_path.display()
-    );
-    for path in [&former, &hub] {
-        if path.file_name() == db_path.file_name() {
-            continue;
-        }
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(err).context(format!("check {}", path.display())),
-        }
-    }
-    let one_file = matches!(
-        (former.canonicalize(), hub.canonicalize()),
-        (Ok(former), Ok(hub)) if former == hub
-    );
-    anyhow::ensure!(
-        one_file,
-        "refusing {}: {} and {} compete as the Hub's database. Keep the one that holds the Hub's data and move the other away",
-        db_path.display(),
-        former.display(),
-        hub.display()
     );
     Ok(())
 }
@@ -186,7 +136,7 @@ impl Config {
             .filter(|v| !v.is_empty());
         let listen = var("ORBIT_LISTEN", "127.0.0.1:8080");
         let db_path = var("ORBIT_DB", "orbit.db");
-        refuse_competing_database(std::path::Path::new(&db_path))?;
+        require_database(std::path::Path::new(&db_path))?;
         let broker = EffectiveBroker::resolve(
             std::path::Path::new(&db_path),
             std::env::var("ORBIT_NATS_URL").ok(),
@@ -209,14 +159,12 @@ impl Config {
             wireguard_port,
         )?
         .with_bulk(bulk.listen.port());
-        let release_keep = hub_var("ORBIT_HUB_RELEASE_KEEP")
+        let release_keep = std::env::var("ORBIT_HUB_RELEASE_KEEP")
             .unwrap_or_else(|_| "3".into())
             .parse::<usize>()
             .ok()
             .filter(|&keep| keep >= 2)
-            .context(
-                "ORBIT_HUB_RELEASE_KEEP (or ORBIT_GATEWAY_RELEASE_KEEP) must be an integer of at least 2",
-            )?;
+            .context("ORBIT_HUB_RELEASE_KEEP must be an integer of at least 2")?;
         Ok(Self {
             bootstrap: bootstrap::Settings {
                 agent_nats_url: broker.agent_url().to_owned(),
@@ -609,9 +557,7 @@ impl AppState {
         let ssh = bootstrap::SshBootstrap::new(config.bootstrap.clone())
             .await
             .map_err(anyhow::Error::msg)
-            .context(
-                "load the Hub's SSH key (<ORBIT_SSH_KEY_DIR>/hub or <ORBIT_SSH_KEY_DIR>/gateway)",
-            )?;
+            .context("load the Hub's SSH key (<ORBIT_SSH_KEY_DIR>/hub)")?;
         Ok(Self {
             hooks: Box::default(),
             replica_cleanup: Arc::default(),
@@ -1003,58 +949,95 @@ pub async fn refresh_vpn_after_commit() -> db::Result<()> {
 }
 
 #[cfg(test)]
-mod hub_rename_tests {
+mod settings_tests {
     use super::*;
-    use std::env::VarError;
 
+    /// `Config::from_env` reads the process's own environment, so each case runs this test again as a child with exactly
+    /// the settings it names.
     #[test]
-    fn a_hub_setting_wins_over_its_hub_name() {
-        let read = |set: &[(&str, &str)]| {
-            hub_var_from("ORBIT_HUB_RELEASE_KEEP", |name| {
-                set.iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| (*value).to_owned())
-                    .ok_or(VarError::NotPresent)
-            })
+    fn a_hub_reads_only_its_current_settings() {
+        const CHILD: &str = "ORBIT_TEST_SETTINGS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let config = Config::from_env().unwrap();
+            println!(
+                "read: keep={} hosts={} label={:?} prefix={} keys={}",
+                config.release_keep,
+                config.hub_hosts.allows("fleet.example.com"),
+                crate::operations::conn::hub_label(),
+                config.bootstrap.prefix,
+                config.bootstrap.key_dir.display(),
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("CREATE TABLE sample (n INTEGER)")
+            .unwrap();
+        let read = |settings: &[(&str, &str)]| {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "--nocapture",
+                    "state::settings_tests::a_hub_reads_only_its_current_settings",
+                ])
+                .env_clear()
+                .env(CHILD, "1")
+                .env("ORBIT_DB", &db)
+                .env("ORBIT_WIREGUARD_CIDR", "10.44.0.0/24")
+                .env("ORBIT_NATS_SEED", format!("base64:{}=", "A".repeat(43)))
+                .envs(settings.iter().copied())
+                .output()
+                .unwrap();
+            let output = String::from_utf8(child.stdout).unwrap();
+            assert!(child.status.success(), "{output}");
+            let (_, line) = output.split_once("read: ").unwrap();
+            line.lines().next().unwrap().to_owned()
         };
-        let former = ("ORBIT_GATEWAY_RELEASE_KEEP", "4");
-        let hub = ("ORBIT_HUB_RELEASE_KEEP", "5");
-        assert_eq!(read(&[]), Err(VarError::NotPresent));
-        assert_eq!(read(&[former]).as_deref(), Ok("4"));
-        assert_eq!(read(&[former, hub]).as_deref(), Ok("5"));
-        let unreadable = hub_var_from("ORBIT_HUB_HOSTS", |name| match name {
-            "ORBIT_HUB_HOSTS" => Err(VarError::NotUnicode("x".into())),
-            _ => Ok("gw.example.com".into()),
-        });
-        assert!(matches!(unreadable, Err(VarError::NotUnicode(_))));
+        let unset = "keep=3 hosts=false label=None prefix=orbit keys=/etc/orbit/ssh";
+        assert_eq!(read(&[]), unset);
+        // Settings the Hub does not know change nothing, whatever they hold.
+        assert_eq!(
+            read(&[
+                ("ORBIT_UNKNOWN_RELEASE_KEEP", "not a number"),
+                ("ORBIT_UNKNOWN_HOSTS", "fleet.example.com"),
+                ("ORBIT_UNKNOWN_LABEL", "Fleet Hub"),
+            ]),
+            unset
+        );
+        assert_eq!(
+            read(&[
+                ("ORBIT_HUB_RELEASE_KEEP", "5"),
+                ("ORBIT_HUB_HOSTS", "fleet.example.com"),
+                ("ORBIT_HUB_LABEL", "Fleet Hub"),
+                ("ORBIT_NAME_PREFIX", "orbit-alt"),
+            ]),
+            r#"keep=5 hosts=true label=Some("Fleet Hub") prefix=orbit-alt keys=/etc/orbit-alt/ssh"#
+        );
     }
 
     #[test]
-    fn competing_hub_databases_are_refused_before_one_is_created() {
-        for [configured, other] in [["gateway.db", "hub.db"], ["hub.db", "gateway.db"]] {
-            let dir = tempfile::tempdir().unwrap();
-            let [db, other] = [configured, other].map(|name| dir.path().join(name));
-            refuse_competing_database(&db).unwrap();
-            std::fs::write(&db, "live").unwrap();
-            refuse_competing_database(&db).unwrap();
-            std::fs::write(&other, "live").unwrap();
-            let both = refuse_competing_database(&db).unwrap_err().to_string();
-            assert!(both.contains("compete"), "{both}");
-            assert!(refuse_competing_database(&dir.path().join("orbit.db")).is_err());
+    fn a_missing_database_is_refused_and_never_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let refused = || {
+            let error = require_database(&db).unwrap_err().to_string();
+            assert!(error.contains("no Hub database at"), "{error}");
+        };
+        // A database under another name is not this one.
+        std::fs::write(dir.path().join("other.db"), "live").unwrap();
+        refused();
+        assert!(!db.exists());
 
-            // The configured name does not exist: a start would create a blank database.
-            std::fs::remove_file(&db).unwrap();
-            refuse_competing_database(&db).unwrap_err();
-            assert!(!db.exists());
-            refuse_competing_database(&dir.path().join("orbit.db")).unwrap();
-
-            std::os::unix::fs::symlink(&other, &db).unwrap();
-            refuse_competing_database(&db).unwrap();
-            // `scripts/migrate-hub-host.py` leaves `gateway.db` as a link to `hub.db`, and either name may be configured.
-            refuse_competing_database(&other).unwrap();
-            std::fs::remove_file(&other).unwrap();
-            refuse_competing_database(&db).unwrap_err();
-        }
+        let target = dir.path().join("moved.db");
+        std::os::unix::fs::symlink(&target, &db).unwrap();
+        refused();
+        assert!(!target.exists());
+        std::fs::write(&target, "").unwrap();
+        refused();
+        std::fs::write(&target, "live").unwrap();
+        require_database(&db).unwrap();
     }
 }
 
