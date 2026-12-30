@@ -1015,7 +1015,10 @@ fn moving_app<const N: usize>() -> Application {
             let side = params["role"].as_str().unwrap_or("web");
             let address = params["access"]["hosts"][0]["address"].as_str();
             if kind == orbit_proto::action::INSTANCE_DEPLOY {
-                return Ok(json!({"commit": params["commit"]}));
+                return Ok(json!({
+                    "deployed": true, "commit": params["commit"], "seed": {"snapshot": "seed-1"},
+                    "steps": [], "units": [], "started": [],
+                }));
             }
             rebinds
                 .then(|| answers(instance, side, address.unwrap_or_default()))
