@@ -22,8 +22,6 @@ use conn_panel_web_toolbar::{WebToolbar, WebToolbarEvent};
 use conn_preview_driver::{Cdp, PagePolicy};
 use conn_state::BrowserTabId;
 use conn_theme::{Appearance, Rgba, Tokens};
-use conn_ui::chrome::composite_over;
-use conn_ui::color::{Ground, TEXT_CONTRAST, keep_contrast, stepped};
 #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
 use gpui_kit::component::v_flex;
 use gpui_kit::{
@@ -39,6 +37,7 @@ use super::web_bridge::{CAPABILITY_API_SEND, StaticAddonRoot, WebBridgeConfig};
 use super::web_host_bridge::{client_outcome, upstream_pump};
 use crate::isolated_surface::{IsolatedSurface, SurfaceEvent};
 use crate::page_use::PageUse;
+use crate::panel_colours::PanelColours;
 use crate::preview_host::{BrowserHandle, PageFacts};
 use conn_panel_service_proto::{BridgeSessionId, SessionConfig, SessionSnapshot, ShellToService};
 
@@ -414,70 +413,13 @@ fn rgba_to_css(color: Rgba) -> String {
     }
 }
 
-/// How much white the panels' stylesheets lay over a hovered and a chosen row in dark, and how
-/// much black in light.
-const PANEL_ROW_WASHES_DARK: &[f32] = &[0.05, 0.075];
-const PANEL_ROW_WASHES_LIGHT: &[f32] = &[0.03, 0.05, 0.06, 0.09];
-
-/// How much of a status' colour they lay under its text, of the text colour under a muted label,
-/// and of amber under a notice.
-const PANEL_STATUS_TINT: f32 = 0.14;
-const PANEL_MUTED_TINT: f32 = 0.07;
-const PANEL_NOTICE_TINT: f32 = 0.12;
-
 /// Serializes Conn's [`Tokens`] into the `window.__connPanel.setTheme({ appearance, vars })` payload.
 ///
-/// The page is what the card beside it really shows, [`conn_ui::chrome::card_solid_fill`]. The
-/// theme mixes its colours for the opaque `shell_card`, so what stands on the page is sent with
-/// the contrast it has on that ([`keep_contrast`]): lines and the faintest fill on the page alone,
-/// text and glyphs also on a hovered or a chosen row and on a status' tint. Text gets at least
-/// [`TEXT_CONTRAST`] on the page. `--destructive` counts as text, as the panels write the number
-/// of deleted lines in it.
+/// The page is what the card beside it really shows, and what stands on it keeps the contrast the
+/// theme gave it: [`PanelColours`].
 #[must_use]
 pub fn theme_payload(tokens: &Tokens) -> Value {
-    let page = stepped(conn_ui::chrome::card_solid_fill(tokens));
-    let own_page = stepped(tokens.shell_card);
-    let on_page = |at_least| Ground {
-        designed_for: own_page,
-        shown: page,
-        at_least,
-    };
-    // A `share` of a colour over the page: of `own` where the theme designed it, of `now` here.
-    let tinted = |own: Rgba, now: Rgba, share| Ground {
-        designed_for: composite_over(own.with_alpha(share), own_page),
-        shown: composite_over(now.with_alpha(share), page),
-        at_least: 1.0,
-    };
-    let (wash, shares) = match tokens.appearance {
-        Appearance::Dark => (1.0, PANEL_ROW_WASHES_DARK),
-        Appearance::Light => (0.0, PANEL_ROW_WASHES_LIGHT),
-    };
-    let wash = Rgba::new(wash, wash, wash, 1.0);
-    let ink = |color: Rgba, at_least: f32, tint: Option<Ground>| {
-        let rows = shares.iter().map(|share| tinted(wash, wash, *share));
-        let grounds: Vec<_> = std::iter::once(on_page(at_least))
-            .chain(rows)
-            .chain(tint)
-            .collect();
-        stepped(keep_contrast(color, &grounds))
-    };
-    let foreground = ink(tokens.foreground, TEXT_CONTRAST, None);
-    let label = tinted(tokens.foreground, foreground, PANEL_MUTED_TINT);
-    let muted_foreground = ink(tokens.muted_foreground, TEXT_CONTRAST, Some(label));
-    let line = |color| rgba_to_css(keep_contrast(color, &[on_page(1.0)]));
-    let destructive = ink(tokens.destructive, TEXT_CONTRAST, None);
-    let success = ink(tokens.success, 1.0, None);
-    let info = ink(tokens.info, 1.0, None);
-    // The API panel writes its notices in amber on amber, so a lighter amber lightens its ground.
-    let mut warning = tokens.warning;
-    for _ in 0..4 {
-        let notice = tinted(tokens.warning, warning, PANEL_NOTICE_TINT);
-        warning = ink(tokens.warning, 1.0, Some(notice));
-    }
-    let status = |color, own, now| {
-        let tint = tinted(own, now, PANEL_STATUS_TINT);
-        rgba_to_css(ink(color, TEXT_CONTRAST, Some(tint)))
-    };
+    let colours = PanelColours::on_card(tokens);
     let appearance = match tokens.appearance {
         Appearance::Dark => "dark",
         Appearance::Light => "light",
@@ -485,10 +427,13 @@ pub fn theme_payload(tokens: &Tokens) -> Value {
 
     let mut vars = Map::new();
     let entries: [(&str, String); 30] = [
-        ("--background", rgba_to_css(page)),
-        ("--foreground", rgba_to_css(foreground)),
-        ("--muted", line(tokens.muted)),
-        ("--muted-foreground", rgba_to_css(muted_foreground)),
+        ("--background", rgba_to_css(colours.page())),
+        ("--foreground", rgba_to_css(colours.foreground())),
+        ("--muted", rgba_to_css(colours.muted())),
+        (
+            "--muted-foreground",
+            rgba_to_css(colours.muted_foreground()),
+        ),
         ("--card", rgba_to_css(tokens.card)),
         ("--card-foreground", rgba_to_css(tokens.card_foreground)),
         ("--popover", rgba_to_css(tokens.popover)),
@@ -501,43 +446,36 @@ pub fn theme_payload(tokens: &Tokens) -> Value {
             "--secondary-foreground",
             rgba_to_css(tokens.secondary_foreground),
         ),
-        ("--border", line(tokens.border)),
-        ("--ring", line(tokens.ring)),
-        ("--primary", rgba_to_css(tokens.primary)),
+        ("--border", rgba_to_css(colours.border())),
+        ("--ring", rgba_to_css(colours.ring())),
+        ("--primary", rgba_to_css(colours.primary())),
         (
             "--primary-foreground",
-            rgba_to_css(tokens.primary_foreground),
+            rgba_to_css(colours.primary_foreground()),
         ),
         ("--accent", rgba_to_css(tokens.accent)),
         ("--accent-foreground", rgba_to_css(tokens.accent_foreground)),
-        ("--destructive", rgba_to_css(destructive)),
+        ("--destructive", rgba_to_css(colours.destructive())),
         (
             "--destructive-foreground",
-            status(
-                tokens.destructive_foreground,
-                tokens.destructive,
-                destructive,
-            ),
+            rgba_to_css(colours.destructive_foreground()),
         ),
-        ("--success", rgba_to_css(success)),
+        ("--success", rgba_to_css(colours.success())),
         (
             "--success-foreground",
-            status(tokens.success_foreground, tokens.success, success),
+            rgba_to_css(colours.success_foreground()),
         ),
-        ("--warning", rgba_to_css(warning)),
+        ("--warning", rgba_to_css(colours.warning())),
         (
             "--warning-foreground",
-            status(tokens.warning_foreground, tokens.warning, warning),
+            rgba_to_css(colours.warning_foreground()),
         ),
-        ("--info", rgba_to_css(info)),
-        (
-            "--info-foreground",
-            status(tokens.info_foreground, tokens.info, info),
-        ),
+        ("--info", rgba_to_css(colours.info())),
+        ("--info-foreground", rgba_to_css(colours.info_foreground())),
         ("--code-background", rgba_to_css(tokens.code_background)),
         ("--shell-field", rgba_to_css(tokens.shell_field)),
-        ("--shell-control", line(tokens.shell_control)),
-        ("--shell-divider", line(tokens.shell_divider)),
+        ("--shell-control", rgba_to_css(colours.shell_control())),
+        ("--shell-divider", rgba_to_css(colours.shell_divider())),
         ("--radius", "0.5rem".to_owned()),
         ("--control-radius", "0.5rem".to_owned()),
     ];
@@ -4583,7 +4521,9 @@ mod tests {
         }
     }
 
-    /// A card that is the theme's own opaque colour is sent as it is, with every other colour.
+    /// A card that is the theme's own opaque colour is sent as it is. So is every other colour, but
+    /// where a dark theme's red is too faint for text: the red that is sent instead lightens its
+    /// tint, and `panel_colours` has what stands on that follow.
     #[test]
     fn theme_payload_of_an_opaque_card_is_the_themes_own_colours() {
         let light = conn_theme::theme_by_id("conn-light").expect("a built-in theme");
@@ -4591,8 +4531,13 @@ mod tests {
         let reduced = themes.iter().map(|theme| opaque(Tokens::derive(theme)));
         for tokens in reduced.chain([Tokens::derive(&light)]) {
             let payload = theme_payload(&tokens);
+            let page = json!(rgba_to_css(tokens.shell_card));
+            assert_eq!(payload["vars"]["--background"], page);
+            let red = conn_ui::color::contrast(tokens.destructive, tokens.shell_card);
+            if tokens.appearance == Appearance::Dark && red < conn_ui::color::TEXT_CONTRAST {
+                continue;
+            }
             for (name, own) in [
-                ("--background", tokens.shell_card),
                 ("--foreground", tokens.foreground),
                 ("--muted", tokens.muted),
                 ("--muted-foreground", tokens.muted_foreground),
@@ -4610,7 +4555,7 @@ mod tests {
     /// the Pull requests inbox and in Linked items. Then what they draw on it: status glyphs, lines.
     #[test]
     fn theme_payload_text_and_lines_keep_their_contrast_in_every_theme() {
-        use conn_ui::color::contrast;
+        use conn_ui::color::{TEXT_CONTRAST, contrast};
         let mut at_the_limit = Vec::new();
         let mut lost = Vec::new();
         for theme in conn_theme::builtin_themes() {
@@ -4671,7 +4616,8 @@ mod tests {
     /// tint of its colour. Text and glyphs keep there what they had, too.
     #[test]
     fn theme_payload_text_keeps_its_contrast_on_rows_and_pills_in_every_theme() {
-        use conn_ui::color::contrast;
+        use conn_ui::chrome::composite_over;
+        use conn_ui::color::{contrast, stepped};
         let mut lost = Vec::new();
         let mut at_the_limit = Vec::new();
         for theme in conn_theme::builtin_themes() {
@@ -4765,6 +4711,109 @@ mod tests {
                 "iris-dark --foreground on 0.05",
             ]
         );
+    }
+
+    /// Linked items lays a status pill on a hovered or focused row: 14% of the status' colour over
+    /// the row's wash of the text colour, and a muted pill's 7% of that. The menu of a pull request
+    /// asks again on 14% of red.
+    #[test]
+    fn theme_payload_pills_keep_their_contrast_on_a_hovered_row() {
+        let mut lost = Vec::new();
+        for theme in conn_theme::builtin_themes() {
+            let (before, now) = before_and_now(&theme);
+            let row = match theme.appearance {
+                Appearance::Dark => 0.05,
+                Appearance::Light => 0.03,
+            };
+            for (ink, tint, share) in [
+                ("--destructive-foreground", "--destructive", 0.14),
+                ("--success-foreground", "--success", 0.14),
+                ("--warning-foreground", "--warning", 0.14),
+                ("--info-foreground", "--info", 0.14),
+                ("--muted-foreground", "--foreground", 0.07),
+            ] {
+                let pill = [("--foreground", row), (tint, share)];
+                let was = shown(&before, ink, "--background", &pill);
+                let is = shown(&now, ink, "--background", &pill);
+                println!("{} {ink} on a row's pill {was:.3} -> {is:.3}", theme.id);
+                if is < was {
+                    lost.push(format!("{} {ink}: {was:.3} -> {is:.3}", theme.id));
+                }
+            }
+            let confirm = [("--destructive", 0.14)];
+            let ink = "--destructive-foreground";
+            let was = shown(&before, ink, "--popover", &confirm);
+            let is = shown(&now, ink, "--popover", &confirm);
+            if is < was {
+                lost.push(format!("{} menu {ink}: {was:.3} -> {is:.3}", theme.id));
+            }
+        }
+        assert!(lost.is_empty(), "{lost:#?}");
+    }
+
+    /// The count of a reaction the user added is main text on 14% of `--info`, on the page and in
+    /// a thread's raised box.
+    #[test]
+    fn theme_payload_a_chosen_reaction_keeps_the_contrast_of_its_count() {
+        let mut at_the_limit = Vec::new();
+        for theme in conn_theme::builtin_themes() {
+            let (before, now) = before_and_now(&theme);
+            let raised = match theme.appearance {
+                Appearance::Dark => "--shell-field",
+                Appearance::Light => "--card",
+            };
+            for ground in ["--background", raised] {
+                let chosen = [("--info", 0.14)];
+                let was = shown(&before, "--foreground", ground, &chosen);
+                let is = shown(&now, "--foreground", ground, &chosen);
+                println!("{} count on {ground} {was:.3} -> {is:.3}", theme.id);
+                if is < was {
+                    assert_eq!(now["vars"]["--foreground"], "#ffffff", "{}", theme.id);
+                    at_the_limit.push(format!("{} {ground}", theme.id));
+                }
+            }
+        }
+        // No `--info` leaves the glyphs and the outline drawn in it their contrast and white text
+        // its own there.
+        assert_eq!(
+            at_the_limit,
+            ["dark-mono --background", "dark-ocean --background"]
+        );
+    }
+
+    /// What a page got before it had the card's colour, and what it gets now.
+    fn before_and_now(theme: &conn_theme::ThemeDefinition) -> (Value, Value) {
+        let tokens = Tokens::derive(theme);
+        let mut before = Map::new();
+        for (name, own) in [
+            ("--background", tokens.shell_card),
+            ("--foreground", tokens.foreground),
+            ("--muted-foreground", tokens.muted_foreground),
+            ("--destructive", tokens.destructive),
+            ("--destructive-foreground", tokens.destructive_foreground),
+            ("--success", tokens.success),
+            ("--success-foreground", tokens.success_foreground),
+            ("--warning", tokens.warning),
+            ("--warning-foreground", tokens.warning_foreground),
+            ("--info", tokens.info),
+            ("--info-foreground", tokens.info_foreground),
+            ("--card", tokens.card),
+            ("--popover", tokens.popover),
+            ("--shell-field", tokens.shell_field),
+        ] {
+            before.insert(name.to_owned(), json!(rgba_to_css(own)));
+        }
+        (json!({ "vars": before }), theme_payload(&tokens))
+    }
+
+    /// The contrast of `ink` on `layers`, each a share of a colour, over `ground`: all of them
+    /// composited as sent and only then rounded.
+    fn shown(payload: &Value, ink: &str, ground: &str, layers: &[(&str, f32)]) -> f32 {
+        let under = layers.iter().fold(sent(payload, ground), |under, layer| {
+            let over = sent(payload, layer.0).with_alpha(layer.1);
+            conn_ui::chrome::composite_over(over, under)
+        });
+        conn_ui::color::contrast(sent(payload, ink), under)
     }
 
     /// The payload `web_panel_theme.test.mjs` renders a real panel with. Write it anew with

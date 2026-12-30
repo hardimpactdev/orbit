@@ -21,6 +21,7 @@ pub mod load_error_view;
 pub mod local_page;
 pub mod orbit_tasks;
 pub mod page_use;
+mod panel_colours;
 pub mod panel_service;
 pub mod panel_session;
 pub mod preview_host;
