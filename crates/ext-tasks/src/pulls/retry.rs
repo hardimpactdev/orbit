@@ -1,4 +1,4 @@
-//! `task_ci_retries`: the one automatic rerun a pull request head gets for failures its change did not cause. The row is
+//! `task_ci_retries`: the one automatic rerun a pull request head gets for a proven pre-checkout outage. The row is
 //! the whole memory of it: `claimed` before GitHub is asked, `pending` once GitHub accepted, then `cleared` or `held`.
 //! Every change runs under the task lock.
 

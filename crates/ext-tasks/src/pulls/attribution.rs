@@ -68,8 +68,6 @@ pub(super) struct Finding {
     pub excerpt: Option<String>,
     /// The jobs of the base branch's recent pushes that failed the same way.
     pub base: BTreeSet<u64>,
-    /// Whether every recent run of the base branch and other work was listed and read.
-    pub compared: bool,
 }
 
 impl Finding {
@@ -84,7 +82,6 @@ impl Finding {
             history: "not compared".to_owned(),
             excerpt: None,
             base: BTreeSet::new(),
-            compared: false,
         }
     }
 
@@ -117,8 +114,6 @@ pub(super) struct Attribution {
     pub findings: Vec<Finding>,
     /// The checks a required context reports or is known to sum up, by name and job.
     pub required: BTreeSet<(String, Option<u64>)>,
-    /// The failed jobs of the base branch that every identified failure was compared with in full.
-    pub base_jobs: BTreeSet<u64>,
     /// The jobs that also have a failure which was taken out of `findings`, so their log is not the task's alone.
     pub mixed: BTreeSet<Option<u64>>,
 }
@@ -149,25 +144,18 @@ impl Attribution {
             .collect()
     }
 
-    /// Whether it cannot be told if check `name` fails the same way in `jobs`, the jobs that fail it on the base branch
-    /// now. Those jobs alone decide: a scan of older or other work that stopped early leaves nothing open here.
-    pub(super) fn uncompared(&self, name: &str, jobs: &BTreeSet<u64>) -> bool {
-        let read = !jobs.is_empty() && jobs.is_subset(&self.base_jobs);
-        self.of(name)
-            .any(|finding| !finding.compared && (!read || finding.signature.is_none()))
-    }
-
-    /// The jobs whose every failure is known not to be the task's.
-    pub(super) fn elsewhere(&self) -> BTreeSet<u64> {
+    /// A retry must cover only verified outages, including when a job has multiple findings.
+    pub(super) fn outage_jobs(&self) -> Option<BTreeSet<u64>> {
+        if self.findings.is_empty() || !self.mixed.is_empty() {
+            return None;
+        }
         self.findings
             .iter()
-            .filter(|finding| {
-                matches!(
-                    finding.whose,
-                    Whose::Unrelated | Whose::Shared | Whose::Infrastructure
-                )
+            .map(|finding| {
+                finding
+                    .job
+                    .filter(|_| finding.whose == Whose::Infrastructure)
             })
-            .filter_map(|finding| finding.job)
             .collect()
     }
 
@@ -425,9 +413,6 @@ async fn compare(
             }
         )
     };
-    if let Some(history) = &history {
-        result.base_jobs.extend(&history.base_jobs);
-    }
     let listed = if history.as_ref().is_some_and(|history| history.complete) {
         Compared::InFull
     } else {
@@ -468,7 +453,6 @@ async fn compare(
                 history,
                 excerpt: None,
                 base,
-                compared: listed == Compared::InFull,
             });
         }
     }
@@ -769,6 +753,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_nonempty_set_of_verified_outages_can_rerun() {
+        let mut attribution = Attribution::default();
+        assert_eq!(attribution.outage_jobs(), None);
+        let mut outage = Finding::unknown("lint", Some(7), Some(10), "checkout failed");
+        outage.whose = Whose::Infrastructure;
+        attribution.findings.push(outage.clone());
+        assert_eq!(attribution.outage_jobs(), Some(BTreeSet::from([10])));
+        for whose in [
+            Whose::Unrelated,
+            Whose::Shared,
+            Whose::Uncertain,
+            Whose::Related,
+        ] {
+            attribution.findings.push(Finding {
+                whose,
+                ..outage.clone()
+            });
+            assert_eq!(attribution.outage_jobs(), None);
+            attribution.findings.pop();
+        }
+        attribution.findings[0].job = None;
+        assert_eq!(attribution.outage_jobs(), None);
+    }
+
+    #[test]
     fn excerpt_renders_only_for_unidentified_findings_and_never_affects_attribution() {
         let sig = FailureSignature {
             workflow: 7,
@@ -787,7 +796,6 @@ mod tests {
             history: "the base branch failed the same way".into(),
             excerpt: None,
             base: BTreeSet::from([99]),
-            compared: true,
         };
         let identified_b = Finding {
             excerpt: Some("diagnostic tail should be ignored".into()),
@@ -795,12 +803,10 @@ mod tests {
         };
         let attr_a = Attribution {
             findings: vec![identified_a],
-            base_jobs: BTreeSet::from([99]),
             ..Attribution::default()
         };
         let attr_b = Attribution {
             findings: vec![identified_b],
-            base_jobs: BTreeSet::from([99]),
             ..Attribution::default()
         };
         let base_jobs = BTreeSet::from([99]);
@@ -809,7 +815,8 @@ mod tests {
             attr_a.fails_in("lint", &base_jobs),
             attr_b.fails_in("lint", &base_jobs)
         );
-        assert_eq!(attr_a.elsewhere(), attr_b.elsewhere());
+        assert_eq!(attr_a.outage_jobs(), attr_b.outage_jobs());
+        assert_eq!(attr_a.outage_jobs(), None);
         // Identified findings never render a diagnostic tail even if an excerpt were attached.
         assert_eq!(attr_b.diagnostic_tails(&Whose::ALL), "");
         assert_eq!(
