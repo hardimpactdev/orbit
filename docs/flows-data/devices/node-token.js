@@ -106,7 +106,7 @@
       "      end",
       "      opt grant lost, identity changed or node removed",
       "        G->>T: remote_control.drop_peer with the viewer's WireGuard address",
-      "        %%> - Sent whichever of Remote Control and Simulators is on. The Mac ends that peer's connections at once, also in the middle of a stream or an input, and refuses it for 70 seconds.",
+      "        %%> - Sent whichever of Remote Control and Simulators is on, with scope `host` when Hub access was lost and without a scope otherwise. Both cover the device relay. The Mac ends that peer's connections at once, also in the middle of a stream or an input, and refuses it for 70 seconds.",
       "      end",
       "      opt devices_allow_agents turned off",
       "        G->>T: devices.converge with allow_agents off",
