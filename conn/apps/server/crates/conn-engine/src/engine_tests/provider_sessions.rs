@@ -1018,3 +1018,299 @@ async fn delayed_claude_command_rule_leaves_other_providers_alone() {
     let tasks = family.roster(json!([task])).await;
     assert_eq!(tasks, json!([with_run(&task, RUN_B)]));
 }
+
+mod realtime_owner_lifetime {
+    use super::*;
+    use crate::{StartVoiceCall, VoiceCallEvent, VoiceCallRefusal};
+    use conn_provider::realtime::{CallEnd, Sdp};
+
+    type Call = Subscription<VoiceCallEvent, VoiceCallRefusal>;
+
+    const SECRET: &str = "synthetic-ice-pwd";
+
+    fn call(engine: &SqliteEngine, owner: u64, id: &str, thread: &str, kind: &str) -> Call {
+        engine.start_voice_call(StartVoiceCall {
+            owner,
+            call_id: id.into(),
+            thread_id: thread.into(),
+            offer: Sdp::new(format!("v=0\r\ns={kind}\r\na=ice-pwd:{SECRET}\r\n")),
+        })
+    }
+
+    async fn heard(call: &mut Call) -> Result<VoiceCallEvent, VoiceCallRefusal> {
+        timeout(Duration::from_secs(5), call.recv())
+            .await
+            .expect("the call says something")
+            .expect("the call's stream is open")
+    }
+
+    async fn answered(call: &mut Call) {
+        let answer = heard(call).await;
+        let Ok(VoiceCallEvent::Answer(sdp)) = &answer else {
+            panic!("no answer: {answer:?}")
+        };
+        assert_eq!(sdp.expose(), "v=0\r\ns=answer native-1\r\n");
+        assert!(!format!("{answer:?}").contains("native-1"));
+    }
+
+    async fn ended(call: &mut Call) -> CallEnd {
+        let end = heard(call).await;
+        let Ok(VoiceCallEvent::Ended(reason)) = end else {
+            panic!("no end: {end:?}")
+        };
+        assert!(call.recv().await.is_none(), "nothing follows the end");
+        reason
+    }
+
+    /// The refusal of a person's command, which must be retryable.
+    async fn in_call(engine: &SqliteEngine, command: Value) {
+        let Err(EngineError::Rejected(error)) = engine.dispatch(from_json(command).unwrap()).await
+        else {
+            panic!("the call keeps the command out")
+        };
+        let error = to_json(&error);
+        assert_eq!(
+            error["cause"],
+            json!({"_tag": crate::IN_VOICE_CALL_ERROR, "threadId": "t1", "retryable": true})
+        );
+    }
+
+    /// A Codex thread `t1` whose first turn ended, on a clock the test moves.
+    async fn codex(db: &TempDb) -> (SqliteEngine, Arc<FakeProvider>, Arc<crate::ManualClock>) {
+        let clock = Arc::new(crate::ManualClock::at(1_800_000_000_000));
+        let codex = Arc::new(
+            FakeProvider::new("codex")
+                .with_driver("codex")
+                .with_shared_runtime(),
+        );
+        let mut config = EngineConfig::new(db.path());
+        config.projects = vec![ProjectConfig {
+            title: "Project".into(),
+            workspace_root: ROOT.into(),
+        }];
+        config.clock = clock.clone();
+        config.providers = vec![Arc::new(FakeProvider::new("claudeAgent")), codex.clone()];
+        config.idle_session = crate::IdleTimeout::After(Duration::from_secs(60));
+        let engine = SqliteEngine::open(config).unwrap();
+        let mut created = create("t1", "create");
+        created["modelSelection"] = json!({"instanceId": "codex", "model": "m"});
+        dispatch(&engine, created).await;
+        dispatch(&engine, message("t1", "first", "hello")).await;
+        run_to_end(&engine, "t1", "run:t1:1").await;
+        (engine, codex, clock)
+    }
+
+    fn said(codex: &FakeProvider, what: &str) -> usize {
+        crate::lock(&codex.calls)
+            .iter()
+            .filter(|call| *call == what)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn one_call_holds_the_thread_until_its_owner_ends_it() {
+        let db = TempDb::new("voice-owner");
+        let (engine, codex, clock) = codex(&db).await;
+        let mut first = call(&engine, 1, "c", "t1", "one");
+        answered(&mut first).await;
+        assert_eq!(said(&codex, "call native-1"), 1);
+
+        // Another client is busy, and cannot stop this one, even by the same call id.
+        let mut other = call(&engine, 2, "c", "t1", "two");
+        assert_eq!(heard(&mut other).await, Err(VoiceCallRefusal::Busy));
+        assert_eq!(
+            engine.stop_voice_call(2, "t1", "c"),
+            Err(VoiceCallRefusal::NotOwner)
+        );
+        // The idle reaper leaves the session of a silent call alone.
+        clock.advance(Duration::from_secs(3600));
+        engine.release_idle_sessions().await;
+        assert_eq!(engine.inner().live_count(), 1);
+        assert_eq!(said(&codex, "hang up"), 0);
+
+        engine.stop_voice_call(1, "t1", "c").unwrap();
+        engine.stop_voice_call(1, "t1", "c").unwrap();
+        assert_eq!(ended(&mut first).await, CallEnd::Stopped);
+        assert_eq!(said(&codex, "hang up"), 1);
+
+        // A repeated stop for the ended call reaches neither the next call nor a turn.
+        let mut second = call(&engine, 1, "d", "t1", "three");
+        answered(&mut second).await;
+        engine.stop_voice_call(1, "t1", "c").unwrap();
+        // Codex ends that one on its own, and one more starts at once.
+        codex.end_calls(CallEnd::Failed);
+        assert_eq!(ended(&mut second).await, CallEnd::Failed);
+        let mut third = call(&engine, 1, "e", "t1", "four");
+        answered(&mut third).await;
+        assert_eq!(said(&codex, "hang up"), 1);
+
+        // The client leaves: its stream closes, and the call with it.
+        drop(third);
+        timeout(Duration::from_secs(5), async {
+            while engine.inner().voice_calls.holds("t1") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a disconnect frees the thread");
+        assert_eq!(said(&codex, "hang up"), 2);
+        engine.stop_voice_call(1, "t1", "e").unwrap();
+        dispatch(&engine, message("t1", "after", "still here")).await;
+        let view = run_to_end(&engine, "t1", "run:t1:2").await;
+        assert_eq!(view["runs"][1]["status"], "completed");
+
+        // The call was never written down, nor its SDP.
+        let events = format!("{:?}", engine.test_events("t1").await);
+        for hidden in [SECRET, "answer native-1", "ice-pwd"] {
+            assert!(!events.contains(hidden), "{hidden}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_starts_on_a_released_session_and_ends_while_it_starts() {
+        let db = TempDb::new("voice-resumed");
+        let (engine, codex, clock) = codex(&db).await;
+        clock.advance(Duration::from_secs(3600));
+        engine.release_idle_sessions().await;
+        assert_eq!(engine.inner().live_count(), 0);
+        crate::lock(&codex.resumes).clear();
+
+        let mut starting = call(&engine, 1, "c", "t1", "silent");
+        timeout(Duration::from_secs(5), async {
+            while said(&codex, "call native-1") == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the call reaches the resumed native thread");
+        assert_eq!(*crate::lock(&codex.resumes), ["native-1 m"]);
+        engine.stop_voice_call(1, "t1", "c").unwrap();
+        assert_eq!(ended(&mut starting).await, CallEnd::Stopped);
+
+        // A stop that comes before the call is even admitted counts as well.
+        let mut early = call(&engine, 1, "d", "t1", "silent");
+        engine.stop_voice_call(1, "t1", "d").unwrap();
+        assert_eq!(ended(&mut early).await, CallEnd::Stopped);
+
+        // Archiving closes the session under a running call.
+        let mut last = call(&engine, 1, "e", "t1", "again");
+        answered(&mut last).await;
+        dispatch(
+            &engine,
+            json!({"type": "thread.archive", "commandId": "archive", "threadId": "t1"}),
+        )
+        .await;
+        assert_eq!(ended(&mut last).await, CallEnd::Lost);
+        let mut gone = call(&engine, 1, "f", "t1", "again");
+        assert_eq!(
+            heard(&mut gone).await,
+            Err(VoiceCallRefusal::ThreadNotFound)
+        );
+    }
+
+    #[tokio::test]
+    async fn text_and_calls_keep_each_other_out_and_the_queue_waits() {
+        let db = TempDb::new("voice-queue");
+        let (engine, codex, _) = codex(&db).await;
+        // A running turn, then a running goal, keep a call out and go on.
+        dispatch(&engine, message("t1", "hang", "hang")).await;
+        let mut busy = call(&engine, 1, "c", "t1", "one");
+        assert_eq!(heard(&mut busy).await, Err(VoiceCallRefusal::Busy));
+        let mut later = message_with(
+            "t1",
+            "later",
+            "later",
+            json!({"type": "queue_after_active"}),
+            None,
+        );
+        later["messageId"] = json!("message:later");
+        dispatch(&engine, later).await;
+        // Stop holds the queue: that message waits for the user.
+        dispatch(
+            &engine,
+            json!({"type": "thread.stop", "commandId": "stop", "threadId": "t1"}),
+        )
+        .await;
+        run_to_end(&engine, "t1", "run:t1:2").await;
+        let queued = |view: &Value| {
+            let run = &view["runs"][2];
+            (run["status"].clone(), run["queueHeld"].clone())
+        };
+        let before = queued(&projection(&engine, "t1").await);
+        assert_eq!(before, (json!("queued"), json!(true)));
+
+        let mut held = call(&engine, 1, "c", "t1", "one");
+        // The stopped turn's own effects may still settle.
+        let mut first = heard(&mut held).await;
+        for _ in 0..200 {
+            if first != Err(VoiceCallRefusal::Busy) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            held = call(&engine, 1, "c", "t1", "one");
+            first = heard(&mut held).await;
+        }
+        assert!(matches!(first, Ok(VoiceCallEvent::Answer(_))), "{first:?}");
+
+        let prompts = crate::lock(&codex.prompts).len();
+        in_call(&engine, message("t1", "during", "during")).await;
+        in_call(
+            &engine,
+            json!({"type": "queue.resume", "commandId": "resume", "threadId": "t1"}),
+        )
+        .await;
+        in_call(
+            &engine,
+            json!({"type": "queued-run.start", "commandId": "now", "threadId": "t1", "runId": "run:t1:3"}),
+        )
+        .await;
+        // Work nobody typed queues behind the call instead.
+        let mut wake = message("t1", "wake", "from an agent");
+        wake["createdBy"] = json!("agent");
+        wake["creationSource"] = json!("mcp");
+        dispatch(&engine, wake).await;
+        let during = projection(&engine, "t1").await;
+        assert_eq!(queued(&during), before);
+        assert_eq!(during["runs"][3]["status"], "queued");
+        assert_eq!(during["runs"].as_array().unwrap().len(), 4);
+        assert_eq!(crate::lock(&codex.prompts).len(), prompts);
+
+        engine.stop_voice_call(1, "t1", "c").unwrap();
+        assert_eq!(ended(&mut held).await, CallEnd::Stopped);
+        let after = run_to_end(&engine, "t1", "run:t1:4").await;
+        assert_eq!(after["runs"][3]["status"], "completed");
+        assert_eq!(queued(&after), before);
+        // The refused message was not recorded: the same command goes through now.
+        dispatch(&engine, message("t1", "during", "during")).await;
+        let sent = run_to_end(&engine, "t1", "run:t1:5").await;
+        assert_eq!(sent["runs"][4]["status"], "completed");
+    }
+
+    #[tokio::test]
+    async fn only_an_idle_codex_conversation_takes_a_call() {
+        let db = TempDb::new("voice-refusals");
+        let (engine, codex, _) = codex(&db).await;
+        let refusal = async |thread: &str| {
+            let mut refused = call(&engine, 1, "c", thread, "one");
+            heard(&mut refused).await.unwrap_err()
+        };
+        assert_eq!(refusal("nope").await, VoiceCallRefusal::ThreadNotFound);
+        dispatch(&engine, create("claude", "create-claude")).await;
+        assert_eq!(
+            refusal("claude").await,
+            VoiceCallRefusal::Unsupported("Voice calls need a Codex thread.")
+        );
+        let mut empty = create("empty", "create-empty");
+        empty["modelSelection"] = json!({"instanceId": "codex", "model": "m"});
+        dispatch(&engine, empty).await;
+        assert!(matches!(
+            refusal("empty").await,
+            VoiceCallRefusal::Unsupported(_)
+        ));
+        dispatch(&engine, message("t1", "goal", "goal")).await;
+        let view = run_to_end(&engine, "t1", "run:t1:2").await;
+        assert_eq!(view["providerThreads"][0]["goal"]["status"], "active");
+        assert_eq!(refusal("t1").await, VoiceCallRefusal::Busy);
+        assert_eq!(said(&codex, "call native-1"), 0);
+    }
+}

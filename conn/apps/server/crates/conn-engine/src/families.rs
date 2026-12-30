@@ -1112,6 +1112,7 @@ fn wake(
         Err(
             CommandError::Rejected(e)
             | CommandError::ThreadArchived(e)
+            | CommandError::InVoiceCall(e)
             | CommandError::SelectionRefused(commands::SelectionRefusal { message: e, .. }),
         ) => {
             eprintln!("conn-engine: could not wake {thread_id}: {e}")
@@ -1340,6 +1341,7 @@ fn wake_for_question(
         Err(
             CommandError::Rejected(e)
             | CommandError::ThreadArchived(e)
+            | CommandError::InVoiceCall(e)
             | CommandError::SelectionRefused(commands::SelectionRefusal { message: e, .. }),
         ) => {
             eprintln!("conn-engine: could not wake {parent_id} for a question: {e}");
@@ -1545,6 +1547,7 @@ fn wake_for_remote_request(
         Err(
             CommandError::Rejected(e)
             | CommandError::ThreadArchived(e)
+            | CommandError::InVoiceCall(e)
             | CommandError::SelectionRefused(commands::SelectionRefusal { message: e, .. }),
         ) => {
             eprintln!("conn-engine: could not wake {parent_id} for a remote request: {e}");
@@ -1611,6 +1614,7 @@ pub(crate) fn cancel_wake_run(
         Err(
             CommandError::Rejected(e)
             | CommandError::ThreadArchived(e)
+            | CommandError::InVoiceCall(e)
             | CommandError::SelectionRefused(commands::SelectionRefusal { message: e, .. }),
         ) => {
             eprintln!("conn-engine: could not cancel a question wake in {parent_id}: {e}");

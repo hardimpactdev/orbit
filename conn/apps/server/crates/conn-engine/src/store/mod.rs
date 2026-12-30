@@ -157,6 +157,8 @@ pub(crate) struct Store {
     pub(crate) shell_published: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
     /// One wake per subscribed thread, raised by a commit that appended to that thread.
     pub(crate) thread_wakes: std::sync::Arc<ThreadWakes>,
+    /// The threads in a voice call, for the commands that must not run beside one.
+    pub(crate) voice_calls: std::sync::Arc<crate::runner::voice_call::VoiceCalls>,
     pub(crate) limit_recovery_wake: std::sync::Arc<tokio::sync::Notify>,
     /// The engine that may write here ([`Store::take_ownership`]); `None` for a store opened
     /// without an engine.
@@ -263,6 +265,7 @@ pub(crate) struct Tx<'a> {
     shell_published: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
     shell_written: bool,
     thread_wakes: std::sync::Arc<ThreadWakes>,
+    voice_calls: std::sync::Arc<crate::runner::voice_call::VoiceCalls>,
     /// Threads this write appended an event to, for their wakes.
     appended: Vec<String>,
     limit_recovery_wake: std::sync::Arc<tokio::sync::Notify>,
@@ -326,6 +329,7 @@ impl Store {
             published: std::sync::Arc::new(tokio::sync::watch::Sender::new(high)),
             shell_published: std::sync::Arc::new(tokio::sync::watch::Sender::new(high)),
             thread_wakes: std::sync::Arc::default(),
+            voice_calls: std::sync::Arc::default(),
             limit_recovery_wake: Default::default(),
             owner: None,
             #[cfg(test)]
@@ -394,6 +398,7 @@ impl Store {
             shell_published: self.shell_published.clone(),
             shell_written: false,
             thread_wakes: self.thread_wakes.clone(),
+            voice_calls: self.voice_calls.clone(),
             appended: Vec::new(),
             limit_recovery_wake: self.limit_recovery_wake.clone(),
             owner: self.owner.clone(),

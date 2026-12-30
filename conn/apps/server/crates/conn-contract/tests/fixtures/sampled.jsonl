@@ -2265,6 +2265,23 @@
 {"key":"rpc::orchestration::search_threads::Error","value":{"_tag":"EnvironmentAuthorizationError","message":"B{)","requiredScope":"terminal:read","requiredPermission":"�"}}
 {"key":"rpc::orchestration::search_threads::Error","value":{"_tag":"EnvironmentAuthorizationError","message":"]\\/4","requiredScope":"filesystem:write"}}
 {"key":"rpc::orchestration::search_threads::Error","value":{"_tag":"EnvironmentAuthorizationError","message":"0","requiredScope":"preview:operate","requiredPermission":"qm^m"}}
+{"key":"rpc::orchestration::start_voice_call::Payload","value":{"callId":"call-1","threadId":"t1","sdp":"v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\na=ice-pwd:synthetic\r\n"}}
+{"key":"rpc::orchestration::start_voice_call::Item","value":{"kind":"answer","callId":"call-1","sdp":"v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\na=ice-pwd:synthetic\r\n"}}
+{"key":"rpc::orchestration::start_voice_call::Item","value":{"kind":"ended","callId":"call-1","reason":"stopped"}}
+{"key":"rpc::orchestration::start_voice_call::Item","value":{"kind":"ended","callId":"call-1","reason":"closed"}}
+{"key":"rpc::orchestration::start_voice_call::Item","value":{"kind":"ended","callId":"call-1","reason":"failed"}}
+{"key":"rpc::orchestration::start_voice_call::Item","value":{"kind":"ended","callId":"call-1","reason":"lost"}}
+{"key":"rpc::orchestration::start_voice_call::Error","value":{"_tag":"OrchestrationVoiceCallError","threadId":"t1","reason":"unsupported","message":"m","retryable":false}}
+{"key":"rpc::orchestration::start_voice_call::Error","value":{"_tag":"OrchestrationVoiceCallError","threadId":"t1","reason":"thread-not-found","message":"m","retryable":false}}
+{"key":"rpc::orchestration::start_voice_call::Error","value":{"_tag":"OrchestrationVoiceCallError","threadId":"t1","reason":"busy","message":"m","retryable":true}}
+{"key":"rpc::orchestration::start_voice_call::Error","value":{"_tag":"OrchestrationVoiceCallError","threadId":"t1","reason":"not-owner","message":"m","retryable":false}}
+{"key":"rpc::orchestration::start_voice_call::Error","value":{"_tag":"OrchestrationVoiceCallError","threadId":"t1","reason":"timed-out","message":"m","retryable":true}}
+{"key":"rpc::orchestration::start_voice_call::Error","value":{"_tag":"OrchestrationVoiceCallError","threadId":"t1","reason":"failed","message":"m","retryable":true}}
+{"key":"rpc::orchestration::start_voice_call::Error","value":{"_tag":"EnvironmentAuthorizationError","message":"no","requiredScope":"orchestration:operate"}}
+{"key":"rpc::orchestration::stop_voice_call::Payload","value":{"callId":"call-1","threadId":"t1"}}
+{"key":"rpc::orchestration::stop_voice_call::Success","value":null}
+{"key":"rpc::orchestration::stop_voice_call::Error","value":{"_tag":"OrchestrationVoiceCallError","threadId":"t1","reason":"not-owner","message":"m","retryable":false}}
+{"key":"rpc::orchestration::stop_voice_call::Error","value":{"_tag":"EnvironmentAuthorizationError","message":"no","requiredScope":"orchestration:operate"}}
 {"key":"rpc::orchestration::stop_workflow::Payload","value":{"threadId":")la'","subagentId":"0"}}
 {"key":"rpc::orchestration::stop_workflow::Payload","value":{"threadId":"g>xn","subagentId":"�"}}
 {"key":"rpc::orchestration::stop_workflow::Payload","value":{"threadId":"q","subagentId":"0"}}

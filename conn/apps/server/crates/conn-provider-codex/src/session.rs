@@ -29,6 +29,7 @@ use crate::launch;
 
 mod capacity;
 mod oauth;
+pub(crate) mod realtime;
 use crate::mapper::{self, DRIVER, GoalCommand, Mapper, Out};
 pub(crate) use oauth::Logins;
 
@@ -103,6 +104,10 @@ struct Inner {
     child_check_interval: Duration,
     /// `CodexConfig::goal_continuation_grace`.
     goal_continuation_grace: Duration,
+    /// `CodexConfig::call_setup_timeout`.
+    call_setup_timeout: Duration,
+    /// `CodexConfig::call_stop_timeout`.
+    call_stop_timeout: Duration,
     server: Arc<AppServer>,
     /// What the CLI reported, before the Hub's catalog ([`Inner::listing`]).
     catalog: Arc<Mutex<Value>>,
@@ -179,6 +184,8 @@ struct State {
     orphan_turns: HashMap<String, OrphanTurn>,
     /// Whether delegated work will wake the thread (`set_goal_stop_check`).
     goal_stop_check: Option<conn_provider::GoalStopCheck>,
+    /// The voice call on the thread.
+    calls: realtime::Calls,
 }
 
 impl CodexSession {
@@ -339,6 +346,9 @@ impl CodexSession {
         inner.check_open()?;
         if inner.lock().mapper.thread_busy(&native) {
             return Err(failed("start_turn", "the previous turn is still running"));
+        }
+        if inner.lock().calls.active() {
+            return Err(failed("start_turn", "a voice call is active on the thread"));
         }
         if input.restart_continuation_of_run_id.is_none()
             && input.message.attachments.is_empty()
@@ -1075,6 +1085,8 @@ impl CodexSession {
             abandoned_start_timeout: config.abandoned_start_timeout,
             child_check_interval: config.child_check_interval,
             goal_continuation_grace: config.goal_continuation_grace,
+            call_setup_timeout: config.call_setup_timeout,
+            call_stop_timeout: config.call_stop_timeout,
             server,
             catalog,
             model_manifest: config.model_manifest.clone(),
@@ -1110,6 +1122,7 @@ impl CodexSession {
                 restart_loads: HashMap::new(),
                 orphan_turns: HashMap::new(),
                 goal_stop_check: None,
+                calls: Default::default(),
             }),
             progressed: Notify::new(),
             abandon: Notify::new(),
@@ -2040,6 +2053,18 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
         };
         let Some(msg) = msg else { return };
         let Some(inner) = inner.upgrade() else { return };
+        match &msg {
+            SessionMsg::Frame(crate::protocol::Inbound::Notification { method, params })
+                if realtime::READ.contains(&method.as_str()) =>
+            {
+                realtime::on_notification(&inner, method, params);
+                inner.progressed.notify_waiters();
+                continue;
+            }
+            SessionMsg::Overloaded => realtime::interrupt(&inner),
+            SessionMsg::Exited(_) => inner.lock().calls.lost(),
+            _ => {}
+        }
         if let SessionMsg::Frame(crate::protocol::Inbound::Notification { method, params }) = &msg
             && let Some(thread) = params["threadId"].as_str()
         {
@@ -2047,6 +2072,10 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
                 inner.end_orphan_turn(thread, params["turn"]["id"].as_str());
             } else if method == "thread/closed" {
                 inner.end_orphan_turn(thread, None);
+                let mut state = inner.lock();
+                if state.thread.as_ref().is_some_and(|(t, _)| t == thread) {
+                    state.calls.lost();
+                }
             }
             let context = {
                 let mut state = inner.lock();
@@ -3165,6 +3194,24 @@ impl Session for CodexSession {
         true
     }
 
+    fn start_call(
+        &self,
+        input: conn_provider::realtime::StartCallInput,
+    ) -> BoxFuture<
+        '_,
+        Result<conn_provider::realtime::StartedCall, conn_provider::realtime::CallFailure>,
+    > {
+        Box::pin(realtime::start(&self.inner, input))
+    }
+
+    fn stop_call(&self, call: u64) -> BoxFuture<'_, ()> {
+        Box::pin(realtime::stop(
+            &self.inner,
+            call,
+            conn_provider::realtime::CallEnd::Stopped,
+        ))
+    }
+
     /// `hasPendingBackgroundWork`: a command the agent waits on still runs, so the idle
     /// session stays open for its end and wake (the engine's idle pin).
     fn has_pending_background_work(&self) -> bool {
@@ -3601,6 +3648,7 @@ impl Session for CodexSession {
                 }
                 state.thread.clone()
             };
+            realtime::close(inner).await;
             // Whether the process outlives this session decides whether its subagents ended,
             // so it is known before the mapper ends anything. Their threads keep their routes.
             let kept = inner.lock().mapper.open_child_threads();

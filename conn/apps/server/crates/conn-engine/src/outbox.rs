@@ -283,6 +283,20 @@ impl Tx<'_> {
             .map_err(err)
     }
 
+    /// Whether a turn start, a rollback or a close of the thread's session is still to run.
+    pub(crate) fn session_effect_pending(&self, thread_id: &str) -> StoreResult<bool> {
+        self.sql()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM effect_outbox
+                 WHERE thread_id = ?1 AND status IN ('pending', 'running')
+                   AND effect_type IN ('provider-turn.start', 'provider-thread.rollback',
+                     'provider-session.detach', 'provider-session.detach-thread'))",
+                [thread_id],
+                |row| row.get(0),
+            )
+            .map_err(err)
+    }
+
     /// Settles a rollback's row as `outcome`, with `error`, in the write that records its
     /// result, so a restart after that commit never runs it again and a failure stays on
     /// record (pruning takes only succeeded rows). Only this write settles a rollback row: the

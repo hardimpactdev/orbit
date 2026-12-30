@@ -31,6 +31,9 @@
 //! - `usage`: answers `counted`; its provider turn reports `turnTokenUsage` on `fake-model`.
 //! - anything else: streams `echo: <text>` in three chunks and completes.
 //!
+//! A voice call is answered with an SDP that names the thread, unless its offer says `silent`:
+//! then it waits for a stop. [`FakeProvider::end_calls`] ends the running ones.
+//!
 //! A steer into a running turn reports `steer.updated` pending then completed, answers
 //! `steered: <text>` and completes the turn, unless the provider was built with
 //! [`FakeProvider::without_steering`].
@@ -43,6 +46,7 @@ use std::sync::{
 use conn_contract::{
     ProviderCapabilities, ProviderInstanceId, ProviderSessionId, ProviderThread, from_json,
 };
+use conn_provider::realtime::{CallEnd, CallFailure, Sdp, StartCallInput, StartedCall};
 use conn_provider::{
     BoxFuture, Closed, EnsureThreadInput, InterruptInput, McpServer, OpenSessionInput,
     OpenedSession, Provider, ProviderError, ProviderEvent, ProviderResult, ResumeThreadInput,
@@ -50,7 +54,7 @@ use conn_provider::{
     TurnTerminal,
 };
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use conn_support::time::now_iso;
 
@@ -90,6 +94,7 @@ pub struct FakeProvider {
     /// `rollback`, `rolled back`.
     pub calls: Arc<Mutex<Vec<String>>>,
     pub native_controls: Arc<Mutex<Vec<Value>>>,
+    voice: Arc<FakeCalls>,
     /// The `nativeConversationHeadRef` of the provider thread each turn starts on. A rollback
     /// sets it to `rolled-back:<target>`, so a test sees which row a turn continues.
     pub turn_heads: Arc<Mutex<Vec<Value>>>,
@@ -218,6 +223,7 @@ impl FakeProvider {
             resumes: Arc::new(Mutex::new(vec![])),
             calls: Arc::new(Mutex::new(vec![])),
             native_controls: Arc::default(),
+            voice: Arc::default(),
             turn_heads: Arc::default(),
             native_has_turns: Arc::default(),
             hub_window: Arc::default(),
@@ -379,6 +385,11 @@ impl FakeProvider {
         self
     }
 
+    /// Ends every running voice call, as Codex does on its own.
+    pub fn end_calls(&self, end: CallEnd) {
+        self.voice.end(end, |_, _| true);
+    }
+
     pub fn with_native_resume(mut self) -> Self {
         self.capabilities["turns"]["supportsNativeResume"] = json!(true);
         self
@@ -406,6 +417,20 @@ impl FakeProvider {
     pub fn without_background_wait(mut self) -> Self {
         self.background_wait = false;
         self
+    }
+}
+
+/// The running voice calls, by call: the session that holds each, and what ends it.
+#[derive(Default)]
+struct FakeCalls(Mutex<std::collections::HashMap<u64, (String, oneshot::Sender<CallEnd>)>>);
+
+impl FakeCalls {
+    fn end(&self, end: CallEnd, which: impl Fn(u64, &str) -> bool) {
+        for (_, (_, ended)) in
+            crate::lock(&self.0).extract_if(|call, (session, _)| which(*call, session))
+        {
+            let _ = ended.send(end);
+        }
     }
 }
 
@@ -478,6 +503,7 @@ struct FakeSession {
     resumes: Arc<Mutex<Vec<String>>>,
     calls: Arc<Mutex<Vec<String>>>,
     native_controls: Arc<Mutex<Vec<Value>>>,
+    voice: Arc<FakeCalls>,
     turn_heads: Arc<Mutex<Vec<Value>>>,
     native_has_turns: Arc<Mutex<Vec<Option<bool>>>>,
     turn_windows: Arc<Mutex<Vec<Option<u64>>>>,
@@ -663,6 +689,7 @@ impl Provider for FakeProvider {
                     resumes: self.resumes.clone(),
                     calls: self.calls.clone(),
                     native_controls: self.native_controls.clone(),
+                    voice: self.voice.clone(),
                     turn_heads: self.turn_heads.clone(),
                     native_has_turns: self.native_has_turns.clone(),
                     turn_windows: self.turn_windows.clone(),
@@ -897,6 +924,36 @@ impl Session for FakeSession {
 
     fn injects_history(&self) -> bool {
         self.injects
+    }
+
+    fn start_call(&self, input: StartCallInput) -> BoxFuture<'_, Result<StartedCall, CallFailure>> {
+        Box::pin(async move {
+            let native =
+                conn_contract::to_json(&input.provider_thread)["nativeThreadRef"]["nativeId"]
+                    .as_str()
+                    .unwrap_or("-")
+                    .to_owned();
+            crate::lock(&self.calls).push(format!("call {native}"));
+            let (end, mut ended) = oneshot::channel();
+            crate::lock(&self.voice.0).insert(input.call, (self.id.as_str().to_owned(), end));
+            if input.offer.expose().contains("silent") {
+                let _ = (&mut ended).await;
+                return Err(CallFailure::Stopped);
+            }
+            Ok(StartedCall {
+                answer: Sdp::new(format!("v=0\r\ns=answer {native}\r\n")),
+                ended,
+            })
+        })
+    }
+
+    fn stop_call(&self, call: u64) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if crate::lock(&self.voice.0).contains_key(&call) {
+                crate::lock(&self.calls).push("hang up".into());
+            }
+            self.voice.end(CallEnd::Stopped, |c, _| c == call);
+        })
     }
 
     fn inject_history(
@@ -1884,6 +1941,8 @@ impl Session for FakeSession {
 
     fn close(&self) -> BoxFuture<'_, Closed> {
         self.closed.fetch_add(1, Ordering::SeqCst);
+        self.voice
+            .end(CallEnd::Lost, |_, session| session == self.id.as_str());
         #[cfg(test)]
         self.closed_notify.notify_waiters();
         let delay = self.close_delay;

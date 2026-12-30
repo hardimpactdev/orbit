@@ -894,3 +894,220 @@ async fn a_turn_after_an_app_server_restart_names_the_reloaded_model() {
     assert_eq!((count("thread/start"), count("thread/resume")), (1, 1));
     f.finish().await;
 }
+
+/// `thread/realtime/*` as Codex 0.180.0 answers it: the offer's `s=` line picks what happens.
+/// Every stop gets one `closed`, except after `s=deaf`, whose frames all come with the next
+/// start.
+const REALTIME: &str = r#"    *'"method":"thread/realtime/start"'*)
+      say() { emit "{\"method\":\"thread/realtime/$1\",\"params\":{\"threadId\":\"th1\"$2}}"; }
+      ok() { emit "{\"id\":$id,\"result\":{}}"; }
+      started() { say started ',"realtimeSessionId":"rt","version":"v3"'; }
+      answer() { say sdp ",\"sdp\":\"v=0\\r\\ns=answer-$1\\r\\na=ice-pwd:synthetic-pwd\\r\\n\""; }
+      if [ "${deaf:-0}" = 1 ]; then deaf=0; answer stale; say error ',"message":"stale"'; say closed ',"reason":"requested"'; fi
+      case "$line" in
+        *'s=before'*) started; answer before; ok ;;
+        *'s=silent'*) ok ;;
+        *'s=deaf'*) deaf=1; ok; started; answer deaf ;;
+        *'s=broken'*) ok; say error ',"message":"401 synthetic-secret http://private.invalid/v1/live"' ;;
+        *'s=breaks later'*) ok; started; answer later; say error ',"message":"synthetic-secret"' ;;
+        *'s=hangs up'*) ok; started; answer remote; say closed ',"reason":"transport_closed"' ;;
+        *'s=unknown'*) emit "{\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"synthetic-secret\"}}" ;;
+        *'s=huge'*) ok; started; say sdp ",\"sdp\":\"$(head -c 70000 /dev/zero | tr '\0' 'x')\"" ;;
+        *'s=crash'*) ok; started; answer crash; exit 1 ;;
+        *) ok; say transcript/delta ',"delta":"synthetic-secret","role":"user"'; started; answer after ;;
+      esac ;;
+    *'"method":"thread/realtime/stop"'*)
+      emit "{\"id\":$id,\"result\":{}}"
+      if [ "${deaf:-0}" = 0 ]; then emit '{"method":"thread/realtime/closed","params":{"threadId":"th1","reason":"requested"}}'; fi ;;
+    *'"method":"thread/resume"'*) emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"th1\"}}}" ;;
+    *'"method":"turn/start"'*'hold'*)
+      emit "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"held\",\"startedAt\":null}}}" ;;"#;
+
+fn offer(kind: &str) -> conn_provider::realtime::Sdp {
+    conn_provider::realtime::Sdp::new(format!("v=0\r\ns={kind}\r\na=ice-pwd:synthetic-pwd\r\n"))
+}
+
+fn call(f: &Fixture, id: u64, kind: &str) -> conn_provider::realtime::StartCallInput {
+    conn_provider::realtime::StartCallInput {
+        call: id,
+        provider_thread: f.thread.clone(),
+        model_selection: selection(),
+        runtime_policy: policy(),
+        offer: offer(kind),
+    }
+}
+
+fn count(f: &Fixture, method: &str) -> usize {
+    all_frames(f)
+        .iter()
+        .filter(|frame| frame["method"] == method)
+        .count()
+}
+
+async fn end(call: conn_provider::realtime::StartedCall) -> conn_provider::realtime::CallEnd {
+    tokio::time::timeout(Duration::from_secs(10), call.ended)
+        .await
+        .expect("the call ends")
+        .expect("the end has a reason")
+}
+
+/// One call on the session's own native thread, from its v3 offer to its one stop, and what
+/// ends it early. After each end a new call and a new turn work.
+#[tokio::test]
+async fn realtime_owner_lifetime_holds_one_native_call() {
+    tokio::time::timeout(Duration::from_secs(45), holds_one_native_call())
+        .await
+        .expect("no call or stop hangs");
+}
+
+async fn holds_one_native_call() {
+    use conn_provider::realtime::{CallEnd, CallFailure};
+    let mut f = Fixture::open(
+        "realtime",
+        &script_with("null", &[], REALTIME),
+        Duration::from_secs(1),
+    )
+    .await;
+
+    // The answer may come after the start's reply or before it.
+    let first = f.session.start_call(call(&f, 1, "after")).await.unwrap();
+    assert!(first.answer.expose().contains("s=answer-after"));
+    let shown = format!("{first:?} {:?}", call(&f, 1, "after"));
+    assert!(!shown.contains("synthetic-pwd"), "{shown}");
+    let frames = all_frames(&f);
+    let start = frames
+        .iter()
+        .find(|frame| frame["method"] == "thread/realtime/start")
+        .unwrap();
+    assert_eq!(
+        start["params"],
+        json!({
+            "threadId": "th1", "version": "v3", "outputModality": "audio",
+            "transport": {"type": "webrtc", "sdp": offer("after").expose()},
+        })
+    );
+
+    // One call at a time, and no turn beside it.
+    let second = f.session.start_call(call(&f, 2, "after")).await;
+    assert_eq!(second.unwrap_err(), CallFailure::Busy);
+    assert!(
+        f.session
+            .start_turn(turn(&f.thread, 1, "hi"))
+            .await
+            .is_err()
+    );
+    // A stop for another call, such as the refused one, changes nothing.
+    f.session.stop_call(2).await;
+    assert_eq!(count(&f, "thread/realtime/stop"), 0);
+    // Repeated stops share the one that goes out: a second would leave a stray `closed`.
+    tokio::join!(f.session.stop_call(1), f.session.stop_call(1));
+    f.session.stop_call(1).await;
+    assert_eq!(end(first).await, CallEnd::Stopped);
+    assert_eq!(count(&f, "thread/realtime/stop"), 1);
+    assert_eq!(count(&f, "turn/start"), 0);
+
+    let before = f.session.start_call(call(&f, 3, "before")).await.unwrap();
+    assert!(before.answer.expose().contains("s=answer-before"));
+    f.session.stop_call(1).await;
+    f.session.stop_call(3).await;
+    assert_eq!(end(before).await, CallEnd::Stopped);
+
+    // Codex hangs up, or reports an error on a running call, which only a stop then ends.
+    let remote = f.session.start_call(call(&f, 4, "hangs up")).await.unwrap();
+    assert_eq!(end(remote).await, CallEnd::Closed);
+    assert_eq!(count(&f, "thread/realtime/stop"), 2);
+    let later = f
+        .session
+        .start_call(call(&f, 5, "breaks later"))
+        .await
+        .unwrap();
+    assert_eq!(end(later).await, CallEnd::Failed);
+    assert_eq!(count(&f, "thread/realtime/stop"), 3);
+
+    // What fails before an answer leaves nothing behind.
+    for (id, kind, failure, stops) in [
+        (6, "broken", CallFailure::Failed, 4),
+        (7, "unknown", CallFailure::Unsupported, 4),
+        (8, "huge", CallFailure::Failed, 5),
+        (9, "silent", CallFailure::TimedOut, 6),
+    ] {
+        let refused = f.session.start_call(call(&f, id, kind)).await;
+        assert_eq!(refused.unwrap_err(), failure, "{kind}");
+        assert_eq!(count(&f, "thread/realtime/stop"), stops, "{kind}");
+    }
+
+    // A stop during the setup reaches Codex after the start.
+    let (starting, ()) = tokio::join!(f.session.start_call(call(&f, 10, "silent")), async {
+        // The refused second call never reached Codex.
+        while count(&f, "thread/realtime/start") < 9 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        f.session.stop_call(10).await;
+    });
+    assert_eq!(starting.unwrap_err(), CallFailure::Stopped);
+    assert_eq!(count(&f, "thread/realtime/stop"), 7);
+
+    // Text works on the thread as before, and a running turn keeps a call out.
+    f.session
+        .start_turn(turn(&f.thread, 1, "hello"))
+        .await
+        .unwrap();
+    let events = f.until_terminal().await;
+    assert!(!format!("{events:?}").contains("synthetic-"), "{events:?}");
+    f.session
+        .start_turn(turn(&f.thread, 2, "hold"))
+        .await
+        .unwrap();
+    let busy = f.session.start_call(call(&f, 11, "after")).await;
+    assert_eq!(busy.unwrap_err(), CallFailure::Busy);
+    assert_eq!(count(&f, "thread/realtime/start"), 9);
+    f.finish().await;
+}
+
+/// A stop Codex never confirms still frees the thread, and its late frames find no new call.
+/// A lost process frees it too, and the next call loads the thread again.
+#[tokio::test]
+async fn realtime_owner_lifetime_survives_late_frames_and_a_lost_process() {
+    tokio::time::timeout(
+        Duration::from_secs(45),
+        survives_late_frames_and_a_lost_process(),
+    )
+    .await
+    .expect("no call or stop hangs");
+}
+
+async fn survives_late_frames_and_a_lost_process() {
+    use conn_provider::realtime::CallEnd;
+    let f = Fixture::open(
+        "realtime-late",
+        &script_with("null", &[], REALTIME),
+        Duration::from_secs(1),
+    )
+    .await;
+    let deaf = f.session.start_call(call(&f, 1, "deaf")).await.unwrap();
+    f.session.stop_call(1).await;
+    assert_eq!(end(deaf).await, CallEnd::Stopped);
+
+    let next = f.session.start_call(call(&f, 2, "after")).await.unwrap();
+    assert!(next.answer.expose().contains("s=answer-after"));
+    f.session.stop_call(2).await;
+    assert_eq!(end(next).await, CallEnd::Stopped);
+
+    let lost = f.session.start_call(call(&f, 3, "crash")).await.unwrap();
+    assert_eq!(end(lost).await, CallEnd::Lost);
+    let again = f.session.start_call(call(&f, 4, "after")).await.unwrap();
+    let frames = all_frames(&f);
+    let last = |method: &str| {
+        frames
+            .iter()
+            .rposition(|frame| frame["method"] == method)
+            .unwrap()
+    };
+    assert_eq!(frames[last("thread/resume")]["params"]["threadId"], "th1");
+    assert!(last("thread/resume") < last("thread/realtime/start"));
+
+    // Closing the session ends its call.
+    f.session.close().await;
+    assert_eq!(end(again).await, CallEnd::Lost);
+    f.finish().await;
+}

@@ -181,6 +181,8 @@ pub(crate) enum CommandError {
     ThreadArchived(String),
     /// The provider admission hook refused a selection ([`admit_selection`]). Never recorded.
     SelectionRefused(SelectionRefusal),
+    /// The thread is in a voice call ([`admit_beside_call`]). Never recorded.
+    InVoiceCall(String),
     /// The store failed. A defect.
     Store(String),
 }
@@ -193,6 +195,22 @@ impl From<String> for CommandError {
 
 pub(crate) fn reject<T>(message: impl Into<String>) -> Result<T, CommandError> {
     Err(CommandError::Rejected(message.into()))
+}
+
+/// Refuses what a person starts, or takes back, on a thread in a voice call: a new message, a
+/// queued one sent now, a rollback. The queue and every other setting stay as they are.
+pub(crate) fn admit_beside_call(tx: &Tx<'_>, command: &Value) -> Result<(), CommandError> {
+    let manual = match command["type"].as_str() {
+        Some("message.dispatch") => !message::is_non_human(command),
+        Some("queued-run.start" | "queue.resume" | "checkpoint.rollback") => true,
+        _ => false,
+    };
+    if manual && tx.in_voice_call(command["threadId"].as_str().unwrap_or_default()) {
+        return Err(CommandError::InVoiceCall(
+            "This thread is in a voice call. Try again after the call ends.".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) type Outcome = Result<Vec<Effect>, CommandError>;

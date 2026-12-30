@@ -116,6 +116,15 @@ pub(crate) enum Command {
         tx: mpsc::Sender<Value>,
     },
     CancelStream(StreamId),
+    /// A stream of the session that is up now: refused while there is none, never sent again,
+    /// and `exit` hears how it ended. Without an answer to `exit`, the session was lost.
+    StartSessionStream {
+        stream_id: StreamId,
+        tag: String,
+        payload: Value,
+        tx: mpsc::Sender<Value>,
+        exit: oneshot::Sender<Result<(), ClientError>>,
+    },
     /// Bounded liveness probe (wake, iOS foreground, network path change).
     /// When online: optionally rebinds QUIC onto a fresh ephemeral UDP socket, sends one
     /// coalesced Ping, and forces an immediate 0-backoff reconnect only if no server frame
@@ -214,6 +223,7 @@ enum ActiveStream {
     Generic {
         stream_id: StreamId,
         tx: mpsc::Sender<Value>,
+        exit: Option<oneshot::Sender<Result<(), ClientError>>>,
     },
 }
 
@@ -647,6 +657,9 @@ impl DriverState {
             }
             Command::CancelStream(stream_id) => {
                 self.pending_streams.retain(|s| s.stream_id != stream_id);
+            }
+            Command::StartSessionStream { exit, .. } => {
+                let _ = exit.send(Err(ClientError::Connection("not connected".to_owned())));
             }
             Command::Pause(done) => {
                 self.paused = true;
@@ -2075,6 +2088,7 @@ where
             stream.tag,
             stream.payload,
             stream.tx,
+            None,
             ws_write,
         )
         .await?;
@@ -2231,7 +2245,16 @@ where
             payload,
             tx,
         } => {
-            send_generic_stream(state, stream_id, tag, payload, tx, ws_write).await?;
+            send_generic_stream(state, stream_id, tag, payload, tx, None, ws_write).await?;
+        }
+        Command::StartSessionStream {
+            stream_id,
+            tag,
+            payload,
+            tx,
+            exit,
+        } => {
+            send_generic_stream(state, stream_id, tag, payload, tx, Some(exit), ws_write).await?;
         }
         Command::CancelStream(stream_id) => {
             if let Some(request_id) = state.generic_stream_ids.remove(&stream_id) {
@@ -2470,6 +2493,7 @@ async fn send_generic_stream<S>(
     tag: String,
     payload: Value,
     tx: mpsc::Sender<Value>,
+    exit: Option<oneshot::Sender<Result<(), ClientError>>>,
     ws_write: &mut S,
 ) -> Result<(), String>
 where
@@ -2479,9 +2503,14 @@ where
     state
         .generic_stream_ids
         .insert(stream_id, request_id.clone());
-    state
-        .in_flight_streams
-        .insert(request_id.clone(), ActiveStream::Generic { stream_id, tx });
+    state.in_flight_streams.insert(
+        request_id.clone(),
+        ActiveStream::Generic {
+            stream_id,
+            tx,
+            exit,
+        },
+    );
     send_request(ws_write, request_id, &tag, payload).await
 }
 
@@ -2887,7 +2916,7 @@ where
                 }
             }
         }
-        Some(ActiveStream::Generic { stream_id, tx }) => {
+        Some(ActiveStream::Generic { stream_id, tx, .. }) => {
             let stream_id = *stream_id;
             let tx = tx.clone();
             for raw in values {
@@ -2959,6 +2988,23 @@ async fn handle_exit(
     }
 
     if let Some(stream) = state.in_flight_streams.remove(&request_id) {
+        if let ActiveStream::Generic {
+            stream_id,
+            exit: listener,
+            ..
+        } = stream
+        {
+            state.generic_stream_ids.remove(&stream_id);
+            if let Some(listener) = listener {
+                let _ = listener.send(match exit {
+                    Exit::Success { .. } => Ok(()),
+                    Exit::Failure { cause } => Err(ClientError::Rpc(
+                        serde_json::to_value(&cause).unwrap_or(Value::Null),
+                    )),
+                });
+            }
+            return Ok(());
+        }
         let error = match exit {
             Exit::Success { .. } => None,
             Exit::Failure { cause } => Some(
@@ -3062,9 +3108,7 @@ async fn handle_exit(
                     return Err(SessionOutcome::Closed);
                 }
             }
-            ActiveStream::Generic { stream_id, .. } => {
-                state.generic_stream_ids.remove(&stream_id);
-            }
+            ActiveStream::Generic { .. } => {}
         }
     }
 

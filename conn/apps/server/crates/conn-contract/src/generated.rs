@@ -37,6 +37,7 @@ pub mod lit {
     literal!(AnnotationProjectNotFoundError = "AnnotationProjectNotFoundError");
     literal!(AnnotationRemovedError = "AnnotationRemovedError");
     literal!(AnnotationStoreError = "AnnotationStoreError");
+    literal!(Answer = "answer");
     literal!(AppId = "app-id");
     literal!(AppPath = "app-path");
     literal!(AppThreadCreated = "app_thread.created");
@@ -123,6 +124,7 @@ pub mod lit {
     literal!(ElementTree = "element-tree");
     literal!(EmitInbound = "emit_inbound");
     literal!(Emoji = "emoji");
+    literal!(Ended = "ended");
     literal!(EnvironmentAuthInvalidError = "EnvironmentAuthInvalidError");
     literal!(EnvironmentAuthorizationError = "EnvironmentAuthorizationError");
     literal!(EnvironmentCloudEndpointUnavailableError = "EnvironmentCloudEndpointUnavailableError");
@@ -249,6 +251,7 @@ pub mod lit {
     literal!(OrchestrationV2SearchThreadError = "OrchestrationV2SearchThreadError");
     literal!(OrchestrationV2StopWorkflowError = "OrchestrationV2StopWorkflowError");
     literal!(OrchestrationV2ThreadLaunchError = "OrchestrationV2ThreadLaunchError");
+    literal!(OrchestrationVoiceCallError = "OrchestrationVoiceCallError");
     literal!(OrchestrationWorkflowFileError = "OrchestrationWorkflowFileError");
     literal!(Output = "output");
     literal!(PairingCode = "pairing-code");
@@ -13347,6 +13350,125 @@ tagged_union! {
     fallback []
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationStartVoiceCallInput {
+    /// The client's own name for this call. It only has meaning on the connection that sent it.
+    pub call_id: String,
+    pub thread_id: String,
+    /// The WebRTC SDP offer.
+    pub sdp: String,
+}
+
+impl ::std::fmt::Debug for OrchestrationStartVoiceCallInput {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        f.debug_struct("OrchestrationStartVoiceCallInput")
+            .field("call_id", &self.call_id)
+            .field("thread_id", &self.thread_id)
+            .field("sdp", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationStopVoiceCallInput {
+    pub call_id: String,
+    pub thread_id: String,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationVoiceCallAnswer {
+    pub kind: lit::Answer,
+    pub call_id: String,
+    /// The WebRTC SDP answer.
+    pub sdp: String,
+}
+
+impl ::std::fmt::Debug for OrchestrationVoiceCallAnswer {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        f.debug_struct("OrchestrationVoiceCallAnswer")
+            .field("kind", &self.kind)
+            .field("call_id", &self.call_id)
+            .field("sdp", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OrchestrationVoiceCallEndReason {
+    /// The owner hung up.
+    #[serde(rename = "stopped")]
+    Stopped,
+    /// Codex closed the call.
+    #[serde(rename = "closed")]
+    Closed,
+    /// Codex reported an error on the call.
+    #[serde(rename = "failed")]
+    Failed,
+    /// The thread's Codex session went away.
+    #[serde(rename = "lost")]
+    Lost,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationVoiceCallEnded {
+    pub kind: lit::Ended,
+    pub call_id: String,
+    pub reason: OrchestrationVoiceCallEndReason,
+}
+
+tagged_union! {
+    OrchestrationVoiceCallEvent, "kind",
+    variants { Answer(OrchestrationVoiceCallAnswer), Ended(OrchestrationVoiceCallEnded) },
+    dispatch {
+        "answer" => [Answer(OrchestrationVoiceCallAnswer)],
+        "ended" => [Ended(OrchestrationVoiceCallEnded)],
+    },
+    fallback []
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OrchestrationVoiceCallErrorReason {
+    #[serde(rename = "unsupported")]
+    Unsupported,
+    #[serde(rename = "thread-not-found")]
+    ThreadNotFound,
+    #[serde(rename = "busy")]
+    Busy,
+    #[serde(rename = "not-owner")]
+    NotOwner,
+    #[serde(rename = "timed-out")]
+    TimedOut,
+    #[serde(rename = "failed")]
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationVoiceCallError {
+    #[serde(rename = "_tag")]
+    pub tag: lit::OrchestrationVoiceCallError,
+    pub thread_id: String,
+    pub reason: OrchestrationVoiceCallErrorReason,
+    /// Safe to show. It never holds SDP or a provider's own text.
+    pub message: String,
+    /// The same request can succeed later without a change.
+    pub retryable: bool,
+}
+
+tagged_union! {
+    OrchestrationStartVoiceCallError, "_tag",
+    variants { OrchestrationVoiceCallError(OrchestrationVoiceCallError), EnvironmentAuthorizationError(EnvironmentAuthorizationError) },
+    dispatch {
+        "OrchestrationVoiceCallError" => [OrchestrationVoiceCallError(OrchestrationVoiceCallError)],
+        "EnvironmentAuthorizationError" => [EnvironmentAuthorizationError(EnvironmentAuthorizationError)],
+    },
+    fallback []
+}
+
 tagged_union! {
     OrchestrationStopWorkflowError, "_tag",
     variants { OrchestrationV2StopWorkflowError(OrchestrationV2StopWorkflowError), EnvironmentAuthorizationError(EnvironmentAuthorizationError) },
@@ -24800,6 +24922,20 @@ pub mod rpc {
             pub type Payload = OrchestrationV2SearchThreadsInput;
             pub type Success = OrchestrationV2SearchThreadsResult;
             pub type Error = OrchestrationSearchThreadsError;
+        }
+        /// `orchestration.startVoiceCall`
+        pub mod start_voice_call {
+            use crate::{support::*, *};
+            pub type Payload = OrchestrationStartVoiceCallInput;
+            pub type Item = OrchestrationVoiceCallEvent;
+            pub type Error = OrchestrationStartVoiceCallError;
+        }
+        /// `orchestration.stopVoiceCall`
+        pub mod stop_voice_call {
+            use crate::{support::*, *};
+            pub type Payload = OrchestrationStopVoiceCallInput;
+            pub type Success = ();
+            pub type Error = OrchestrationStartVoiceCallError;
         }
         /// `orchestration.stopWorkflow`
         pub mod stop_workflow {

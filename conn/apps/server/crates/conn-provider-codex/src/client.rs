@@ -818,6 +818,11 @@ impl AppServer {
                 return;
             }
             Inbound::Notification { method, params } => {
+                if method.starts_with("thread/realtime/")
+                    && !crate::session::realtime::READ.contains(&method.as_str())
+                {
+                    return;
+                }
                 if method == "mcpServer/oauthLogin/completed" {
                     let state = self.lock();
                     if state

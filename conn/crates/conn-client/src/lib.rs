@@ -25,6 +25,7 @@ pub mod preview;
 pub mod quic;
 pub mod screen;
 pub mod uploads;
+pub mod voice_calls;
 mod wire;
 mod wire_v3;
 
@@ -1442,6 +1443,31 @@ impl Connection {
             tx,
         });
         (stream_id, rx)
+    }
+
+    /// [`Self::stream_json`] for a stream that only means something on the session that is up
+    /// now. It is refused while there is none and never sent again. The second receiver hears
+    /// how the server ended the stream, and nothing when the session was lost first.
+    fn session_stream(
+        &self,
+        tag: &str,
+        payload: Value,
+    ) -> (
+        StreamId,
+        mpsc::Receiver<Value>,
+        oneshot::Receiver<Result<(), ClientError>>,
+    ) {
+        let stream_id = StreamId(self.next_stream_id.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let (exit, exited) = oneshot::channel();
+        let _ = self.cmd_tx.send(Command::StartSessionStream {
+            stream_id,
+            tag: tag.to_owned(),
+            payload,
+            tx,
+            exit,
+        });
+        (stream_id, rx, exited)
     }
 
     /// Cancels an active stream started by [`Self::stream_json`].

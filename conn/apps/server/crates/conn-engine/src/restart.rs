@@ -382,6 +382,7 @@ fn dispatch_continuation(
         Err(
             CommandError::Rejected(e)
             | CommandError::ThreadArchived(e)
+            | CommandError::InVoiceCall(e)
             | CommandError::SelectionRefused(commands::SelectionRefusal { message: e, .. }),
         ) => {
             eprintln!("conn-engine: no restart continuation for {thread_id}: {e}");
