@@ -6664,6 +6664,8 @@ const NETWORK: &str = "10.44.0.0/24";
 /// Nothing is owed, and a new Hub finds nothing to do.
 async fn assert_idle(s: &TestState) {
     assert!(pending().await.is_empty(), "{:?}", pending().await);
+    // The VPN converge that the last change queued may still be sending; its orders are not the new Hub's.
+    vpn_settled().await;
     let before = s.bus.agent().unwrap().runs().len();
     restart(s).await;
     assert_eq!(s.bus.agent().unwrap().runs().len(), before);
