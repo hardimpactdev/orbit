@@ -97,6 +97,8 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
                 revoking: false,
                 ssh_ports: None,
                 boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
+                access: None,
+                switch: None,
                 wireguard_listen_port: None,
                 applied: None,
             }),
@@ -226,7 +228,12 @@ async fn release_node(state: &TestState, name: &str, version: &str) -> Heartbeat
     hb.hub_public_key = Some(db::hub_key::public_key().await.unwrap());
     // They announce `firewall.snapshot` too: the node holds the one the Hub wants.
     let agent = state.bus.agent().unwrap();
-    agent.keep_firewall(name, Default::default());
+    // As every agent that announces all of these, it says which access it confirmed.
+    let firewall = orbit_hub_core::firewall::fake::Node {
+        tells_access: true,
+        ..Default::default()
+    };
+    agent.keep_firewall(name, firewall);
     put_heartbeat(state, &hb).await;
     orbit_hub_core::firewall::snapshot::deliver(state, name)
         .await

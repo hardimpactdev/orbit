@@ -158,6 +158,7 @@ At startup the Hub restores locks and queue order for open Operations (`queued` 
 | `instance.transfer` | The transfer plan in `input` and each recorded forward or rollback step. |
 | `node.converge` | Its nodes and roles in `input`, its recorded `plan` step and the nodes' live state. |
 | `firewall.allow`, `firewall.deny`, `firewall.remove` | The change saved on the node's record. Its order is not sent again: the revision and digest the node reports decide whether it took effect. While the node is away, the Operation waits for its first report. |
+| `firewall.access` | The switch saved on the node's record. Its order is not sent again: what the node reports about that order decides. Until the node can say so, the Operation waits. |
 | `provider.rollout` | Its target versions in `input`, the recorded approved versions, what the machines report, and its recorded messages, release, stop reason and alerts. |
 | `database_server.transfer` | Continues the move or an existing rollback from recorded steps. After ownership switches, it only continues forward on the destination. |
 | `node.role_relocate` | Rebuilds the relocation from its saved input and progress. |
@@ -210,6 +211,7 @@ Startup recovery also puts the records an interrupted Operation held into the st
 | `schedule.create`, `schedule.destroy` | A `provisioning` or `removing` Schedule is `failed`. |
 | `schedule.run` | The Project schedule's `manual` run is `failed`, with `error_code` `operation.interrupted`. |
 | `firewall.allow`, `firewall.deny`, `firewall.remove` | The rule is `failed` when the node does not hold the change, or when it was never sent. |
+| `firewall.access` | Only a restored database backup ends one. The switch is forgotten, and the node says which access it confirmed. |
 | `provider.check` | Nothing changes. Its task and the items it remembers are one write, so both exist or neither does. |
 | any | The [firewall paths](/architecture/firewall-access#what-the-hub-declares) it opened close, except those of [an attachment that may have written](/architecture/firewall-access#an-unfinished-attachment) an Instance's `.env`. This also holds for an Operation that a restored database backup held running. |
 | any | A Process still `creating` without a resumed `instance.create` or `instance.deploy` is `failed`. |

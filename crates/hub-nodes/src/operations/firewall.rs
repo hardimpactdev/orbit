@@ -134,7 +134,7 @@ async fn answer(state: &AppState, op: &Operation, change: &Change, ended: Ended)
 /// What a read of the node's table found.
 pub enum Read {
     /// The table as `firewall.list` answered it.
-    Listed(Report),
+    Listed(Box<Report>),
     /// The node could not be read: the code of why.
     Unverifiable(String),
 }
@@ -178,7 +178,7 @@ pub async fn read_and_record(
     node: &str,
 ) -> Result<(std::collections::HashMap<i64, &'static str>, Read), String> {
     let read = match ask(state, node, &FirewallList {}).await? {
-        Ok(report) => Read::Listed(report),
+        Ok(report) => Read::Listed(Box::new(report)),
         Err(code) => Read::Unverifiable(code),
     };
     let mut drifts = std::collections::HashMap::new();

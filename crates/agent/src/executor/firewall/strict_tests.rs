@@ -466,6 +466,7 @@ fn an_added_allow_is_judged_by_the_access_its_own_snapshot_brings() {
         Apply {
             snapshot,
             adds: Some(9),
+            switch: None,
         }
     };
     let held = || {

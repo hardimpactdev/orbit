@@ -1064,8 +1064,10 @@ pub mod fake {
         match kind {
             kind::PROCESS_LOGS => serde_json::json!({"unit": "unit", "output": ""}),
             kind::TOOL_SCAN => serde_json::json!({"managers": []}),
+            // A node report announces what this build can do (`orbit_proto::CAPABILITIES`), and such an agent always says which
+            // access it confirmed. One that keeps no snapshot has the legacy table of its first start.
             kind::FIREWALL_LIST => serde_json::json!({
-                "table": "orbit_firewall", "present": true, "in_sync": true, "rules": [], "live": []
+                "table": "orbit_firewall", "present": true, "in_sync": true, "rules": [], "live": [], "access": "legacy"
             }),
             kind::DATABASE_QUERY => {
                 serde_json::json!({"columns": [], "row_count": 0, "rows": [], "truncated": false})

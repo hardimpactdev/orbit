@@ -296,6 +296,13 @@ fn copy_firewall_numbers(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             |row| row.get::<_, bool>(0),
         )
     };
+    // A number that the stopped Hub gave out or reserved since is another snapshot's, whatever became of it.
+    if has("live", "nodes", "firewall_highest")? && has("main", "nodes", "firewall_highest")? {
+        tx.execute_batch(
+            "UPDATE main.nodes SET firewall_highest = max(nodes.firewall_highest, l.firewall_highest, l.firewall_revision)
+             FROM live.nodes l WHERE l.id = nodes.id;",
+        )?;
+    }
     let numbers = |schema| has(schema, "nodes", "firewall_ahead");
     let doubts = |schema| has(schema, "instance_unfinished_environments", "side");
     if !numbers("live")? || !numbers("main")? {
@@ -948,6 +955,163 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    /// What becomes of a switch of the node's access around the backup.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Switched {
+        /// It begins and is confirmed since.
+        Since,
+        /// The backup has it under way, and it is confirmed since.
+        During,
+        /// It begins since, and the node puts it back.
+        PutBack,
+    }
+
+    /// The node says which access it confirmed, whatever the backup has, and no number since the backup is given out again.
+    #[tokio::test]
+    async fn a_restore_keeps_the_access_that_a_node_confirmed_and_reuses_no_number() {
+        for switched in [Switched::Since, Switched::During, Switched::PutBack] {
+            access_restored(switched).await;
+        }
+    }
+
+    async fn access_restored(switched: Switched) {
+        use orbit_hub_core::db::Status;
+        use orbit_hub_core::firewall::{fake, snapshot};
+        use orbit_hub_core::operations::interrupt;
+        use orbit_proto::firewall::exposure::Access;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.db");
+        let target = dir.path().join("backup");
+        let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(serde_json::json!({})));
+        let hub = || app::testing_on(&path, &key, std::sync::Arc::clone(&agent));
+        let held = || agent.firewall("data", |f| f.held.clone()).unwrap();
+        let starts = async |state: &crate::AppState| {
+            fake::announce_access(state, "data");
+            let now = chrono::Utc::now();
+            let online = crate::presence::test_come_online(state, "data", now).await;
+            online.unwrap();
+        };
+        let app = hub();
+        let (operation, switch, highest) = app
+            .scope(async || {
+                let state = app.resolve::<crate::AppState>().await;
+                let now = chrono::Utc::now();
+                let settings = orbit_proto::RoleSettings::default();
+                let at = Some("10.44.0.10");
+                db::insert_node_with_settings("data", "10.44.0.10", &[], &settings, at, now)
+                    .await?;
+                db::set_nats_key("data", "synthetic-data").await?;
+                db::record_seal_key("data", &agent.seal_key("data")).await?;
+                let node = fake::Node {
+                    tells_access: true,
+                    reverts: (switched == Switched::PutBack)
+                        .then_some(("firewall.unconfirmed", "no answer")),
+                    ..fake::Node::default()
+                };
+                agent.keep_firewall("data", node);
+                starts(&state).await;
+                snapshot::deliver(&state, "data").await.unwrap();
+                let backs_up = async || {
+                    snapshot_with_keys(&target, ["test app key", "test seed"])
+                        .await
+                        .unwrap();
+                };
+                let begins = async || {
+                    let begun = snapshot::switch::start(&state, "data", Access::Strict).await;
+                    begun.unwrap().unwrap()
+                };
+                let switch = if switched == Switched::During {
+                    agent.hold(true);
+                    let switch = begins().await;
+                    agent.wait_for_held_receipt().await;
+                    backs_up().await;
+                    agent.hold(false);
+                    for (node, receipt) in agent.drain_pending() {
+                        assert!(state.bus.deliver_receipt(&node, receipt));
+                    }
+                    switch
+                } else {
+                    backs_up().await;
+                    begins().await
+                };
+                let limit = Duration::from_secs(10);
+                let ended = operations::wait_settled(&state, switch.id, limit).await;
+                let ended = ended.map_err(|_| laravel::Error::msg("still open"))?;
+                let kept = switched != Switched::PutBack;
+                assert_eq!(ended.status == Status::Succeeded, kept, "{switched:?}");
+                let highest = db::get_node("data").await?.unwrap().firewall.highest;
+                assert_eq!(highest, 2, "{switched:?}");
+                let admission = Admission {
+                    commit: FIRST,
+                    trigger: Trigger::Rollback,
+                    previous: SECOND,
+                    restore_from: Some(target.clone()),
+                };
+                let (op, _) = records::admit("data", admission).await?;
+                laravel::db::default_connection()?.close().await;
+                Ok::<_, laravel::Error>((op.id, switch.id, highest))
+            })
+            .await
+            .unwrap();
+        drop(app);
+        let before = held();
+        restore(&path, &target, operation).await.unwrap();
+
+        let app = hub();
+        app.scope(async || {
+            let state = app.resolve::<crate::AppState>().await;
+            starts(&state).await;
+            interrupt::release_restored(&state).await?;
+            operations::resume(&state).await?;
+            let node = db::get_node("data").await?.unwrap();
+            assert_eq!(node.firewall.access, Access::Legacy, "as the backup has it");
+            assert_eq!(node.firewall.switch, None, "{switched:?}");
+            assert_eq!(node.firewall.highest, highest, "{switched:?}");
+            if switched == Switched::During {
+                let ended = db::get_operation(switch).await?.unwrap();
+                assert_eq!(ended.status, Status::Failed);
+            }
+            let _ = snapshot::deliver(&state, "data").await.unwrap();
+            assert_eq!(held(), before, "nothing goes to the node, {switched:?}");
+            let node = db::get_node("data").await?.unwrap();
+            let kept = switched != Switched::PutBack;
+            assert_eq!(node.firewall.conflict, kept, "{switched:?}");
+            assert_eq!(node.firewall.access == Access::Strict, kept, "{switched:?}");
+            snapshot::overrule(&state, "data").await.unwrap();
+            assert_eq!(held().access, before.access, "{switched:?}");
+            // The next number is one that nobody ever got.
+            let rule = db::firewall::NewRule {
+                node: "data",
+                action: "deny",
+                port: "25",
+                protocol: "tcp",
+                source: "any",
+                label: None,
+            };
+            let rule = db::firewall::insert(&rule, chrono::Utc::now()).await?;
+            let deny = operations::record(
+                "data",
+                "firewall.deny",
+                serde_json::json!({"rule_id": rule}),
+            );
+            let change = db::firewall::Change {
+                operation: deny.await?.id,
+                rule,
+                removes: false,
+                held: false,
+            };
+            snapshot::change(&state, "data", &change).await.unwrap();
+            assert!(held().revision > highest, "{switched:?}");
+            assert_eq!(held().access, before.access, "{switched:?}");
+            laravel::db::default_connection()?.close().await;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .unwrap();
     }
 
     /// What happens to the listener of a worker between the backup and the restore.

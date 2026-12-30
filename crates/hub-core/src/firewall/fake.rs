@@ -4,13 +4,15 @@ use std::collections::BTreeSet;
 
 use chrono::Utc;
 use orbit_proto::firewall::exposure::Access;
+use orbit_proto::firewall::switch::{Failure, NOT_STARTED, Phase, Progress};
 use orbit_proto::firewall::{
     Applied, Apply, FirewallRule, FirewallState, LiveRule, PolicyMode, Report, SNAPSHOT_PARAM,
     Snapshot,
 };
 use orbit_proto::state::NodeState;
 use orbit_proto::{
-    ActionError, FIREWALL_SNAPSHOT_CAPABILITY, FIREWALL_STRICT_CAPABILITY, action, rpc,
+    ActionError, FIREWALL_ACCESS_CAPABILITY, FIREWALL_SNAPSHOT_CAPABILITY,
+    FIREWALL_STRICT_CAPABILITY, action, rpc,
 };
 use serde::Deserialize as _;
 use serde_json::{Value, json};
@@ -38,6 +40,19 @@ pub struct Node {
     pub overtaken_by: Option<Snapshot>,
     /// The ports it keeps for SSH beside 22.
     pub ssh_ports: Vec<u16>,
+    /// It says which access it confirmed, and what became of its last switch.
+    pub tells_access: bool,
+    /// The last switch it began.
+    pub switch: Option<Progress>,
+    /// It puts a switch back with this code and reason.
+    pub reverts: Option<(&'static str, &'static str)>,
+    /// It refuses a switch with this code before it begins.
+    pub never_begins: Option<&'static str>,
+    /// Another change has its turn whenever it is asked, or its table waits for the Hub.
+    pub busy: bool,
+    pub pending: bool,
+    /// What it answers to a cancellation of an order it does not know. None knows no such call.
+    pub cancels: Option<rpc::CancelOrderReply>,
 }
 
 impl Node {
@@ -72,12 +87,14 @@ impl Node {
                     .and_then(|apply| self.apply(apply)),
             ),
             rpc::kind::FIREWALL_LIST => Some(self.list()),
+            <rpc::CancelOrder as rpc::Call>::KIND => self.cancels.map(|reply| Ok(json!(reply))),
             _ => {
                 let snapshot = params.get(SNAPSHOT_PARAM)?;
                 let snapshot = Snapshot::deserialize(snapshot).expect("a snapshot reads");
                 self.apply(Apply {
                     snapshot,
                     adds: None,
+                    switch: None,
                 })
                 .err()
                 .map(Err)
@@ -85,7 +102,46 @@ impl Node {
         }
     }
 
-    fn apply(&mut self, Apply { snapshot, adds }: Apply) -> Result<Value, ActionError> {
+    /// The access of the snapshot it holds.
+    pub fn access(&self) -> Access {
+        let held = self.held.as_ref();
+        held.and_then(|held| held.access).unwrap_or_default()
+    }
+
+    fn apply(&mut self, apply: Apply) -> Result<Value, ActionError> {
+        let Some(order) = apply.switch.clone() else {
+            return self.take(apply);
+        };
+        if !self.tells_access {
+            let error = "an agent from before the member refuses it";
+            return Err(ActionError::coded("firewall.input_invalid", error));
+        }
+        if let Some(code) = self.never_begins {
+            let error = ActionError::coded(code, "refused by the test node");
+            return Err(error.with_details(json!({ NOT_STARTED: true })));
+        }
+        let (candidate, access) = (apply.snapshot.applied(), apply.snapshot.access);
+        let ended = match self.reverts {
+            Some((code, reason)) => Err(ActionError::coded(code, reason)),
+            None => self.take(apply),
+        };
+        self.switch = Some(Progress {
+            order,
+            candidate,
+            access: access.unwrap_or_default(),
+            phase: match ended {
+                Ok(_) => Phase::Confirmed,
+                Err(_) => Phase::Reverted,
+            },
+            failure: ended.as_ref().err().map(|error| Failure {
+                code: error.code().to_owned(),
+                reason: error.message().to_owned(),
+            }),
+        });
+        ended
+    }
+
+    fn take(&mut self, Apply { snapshot, adds, .. }: Apply) -> Result<Value, ActionError> {
         let refuse = |code: &str| Err(ActionError::coded(code, "refused by the test node"));
         let answer = |changed, rules: usize| json!({"table": "orbit_firewall", "changed": changed, "rules": rules});
         if self.earlier {
@@ -159,6 +215,10 @@ impl Node {
             live,
             applied: self.applied().filter(|_| !self.earlier),
             ssh_ports: Some(self.ssh()),
+            access: self.tells_access.then(|| self.access()),
+            switch: self.switch.clone(),
+            pending: self.pending,
+            busy: self.busy,
         }))
     }
 }
@@ -189,12 +249,29 @@ pub async fn announce_strict(state: &AppState, node: &str) {
         .expect("the node is on record");
 }
 
+/// The agent of `node` can be switched between legacy and strict access, and has the one that it confirmed.
+pub fn announce_access(state: &AppState, node: &str) {
+    let capabilities = [
+        FIREWALL_SNAPSHOT_CAPABILITY,
+        FIREWALL_STRICT_CAPABILITY,
+        FIREWALL_ACCESS_CAPABILITY,
+    ];
+    state.node_states.record_known_roles(
+        node,
+        orbit_proto::state::KnownRoles {
+            capabilities: capabilities.map(str::to_owned).into(),
+            ..Default::default()
+        },
+    );
+}
+
 /// The state report `node` sends now: a healthy firewall with the snapshot the test agent keeps for it.
 pub fn report(state: &AppState, node: &str) -> NodeState {
     let agent = state.bus.agent().expect("a fake agent");
-    let (applied, ssh_ports) = agent.firewall(node, |firewall| {
+    let (applied, ssh_ports, access, switch) = agent.firewall(node, |firewall| {
         let applied = firewall.applied().filter(|_| !firewall.earlier);
-        (applied, firewall.ssh())
+        let access = firewall.tells_access.then(|| firewall.access());
+        (applied, firewall.ssh(), access, firewall.switch.clone())
     });
     let mut report: NodeState = serde_json::from_value(json!({
         "node": node, "observed_at": Utc::now(), "roles": {}, "tools": {}, "settings": "",
@@ -210,6 +287,8 @@ pub fn report(state: &AppState, node: &str) -> NodeState {
         unsettled: Default::default(),
         revoking: false,
         boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
+        access,
+        switch,
         wireguard_listen_port: None,
         applied,
         ssh_ports: Some(ssh_ports),

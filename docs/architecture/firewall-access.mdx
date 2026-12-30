@@ -3,7 +3,7 @@ title: "Firewall access"
 description: "What a node opens with legacy and with strict access, the paths the Hub declares for each service, and when a freed address can be used again."
 ---
 
-A snapshot's `access` says what the node's own policy opens beside the operator rules. The Hub sends `legacy`, and a missing `access` means the same. A legacy table ignores source sets and exposures. The Hub sends them all the same, so a node already holds [what it would open](#what-the-hub-declares) under strict access, except the way of [a Router that missed its configuration](/concepts/clusters#a-router-that-missed-its-configuration), which only a strict node keeps.
+A snapshot's `access` says what the node's own policy opens beside the operator rules. The Hub sends the access that the node confirmed last, which is `legacy` until [a switch](/architecture/node-firewall#switch-a-nodes-access) changes it. A missing `access` means `legacy` too. A legacy table ignores source sets and exposures. The Hub sends them all the same, so a node already holds [what it would open](#what-the-hub-declares) under strict access, except the way of [a Router that missed its configuration](/concepts/clusters#a-router-that-missed-its-configuration), which only a strict node keeps.
 
 A `strict` table closes everything but what is declared:
 
