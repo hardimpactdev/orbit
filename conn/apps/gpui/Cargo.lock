@@ -1542,12 +1542,14 @@ name = "conn-orbit"
 version = "0.1.0"
 dependencies = [
  "async-nats",
+ "base64 0.22.1",
  "conn-contract",
  "conn-hub-api",
  "conn-state",
  "futures",
  "indexmap",
  "log",
+ "orbit-bus-client",
  "orbit-github-pr",
  "reqwest",
  "rustls",
@@ -6346,6 +6348,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
+name = "orbit-bus-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "getrandom 0.4.1",
+ "orbit-bus-proto",
+ "quinn",
+ "rustls",
+ "rustls-webpki",
+ "serde",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "orbit-bus-proto"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "postcard",
+ "serde",
+]
+
+[[package]]
 name = "orbit-github-pr"
 version = "0.1.0"
 dependencies = [
@@ -8996,6 +9024,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]

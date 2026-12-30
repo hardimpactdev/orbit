@@ -1040,7 +1040,8 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertTrue(folder.startswith(("conn/", "contracts/")), folder)
                 if folder.startswith("contracts/"):
                     shared.add(folder)
-        self.assertEqual(shared, {SHARED_OPERATIONS, "contracts/github-pr", "contracts/screen-transport"})
+        self.assertEqual(shared, {SHARED_OPERATIONS, "contracts/bus-client", "contracts/bus-proto",
+                                  "contracts/github-pr", "contracts/screen-transport"})
         # Orbit reaches contracts/ only for the operations its Hub answers from (the shared ones
         # and the Hub's own), the message bus's wire format and client, and the shared pure PR helpers.
         # The crates sit below the root, so the root workspace resolves them as members: plan.py plans

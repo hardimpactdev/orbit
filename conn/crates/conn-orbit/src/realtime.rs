@@ -1,8 +1,15 @@
-//! Orbit Omega live invalidations over a single scoped NATS WebSocket.
+//! Live invalidations from the Orbit Hub: over its message bus (`bus`) when it offers one, else over
+//! a single scoped NATS WebSocket.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures::StreamExt as _;
+use orbit_bus_client::proto::ticket::MAX_LEN as MAX_TICKET;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, watch};
@@ -10,8 +17,12 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout};
 use url::Url;
 
-use super::client::{OrbitTasksClient, TasksInvalidation};
+use super::client::{OrbitTasksClient, TasksErrorReason, TasksInvalidation};
 use super::hub::{HubRequest, HubTransport, platform_tls_config};
+
+mod bus;
+#[cfg(test)]
+mod bus_tests;
 
 const BATCH: Duration = Duration::from_millis(250);
 const HANDSHAKE: Duration = Duration::from_secs(15);
@@ -28,13 +39,13 @@ pub enum TasksLiveStatus {
     Polling,
 }
 
-/// App-wide Orbit Hub realtime notice delivered over Orbit NATS (`EVENTS`) so Nodes, Instances, and profiles stay fresh in the background without
-/// polling.
+/// App-wide Orbit Hub realtime notice, delivered over Orbit's message bus or NATS, so Nodes,
+/// Instances, and profiles stay fresh in the background without polling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OrbitRealtimeEvent {
     /// A Node or Instance was created, updated, woken, stopped, deployed, or removed.
     FleetChanged,
-    /// Re-read the bound profile after a notice or a poll without NATS.
+    /// Re-read the bound profile after a notice or a poll without a live connection.
     ProfileChanged,
     /// Orbit Hub updated the fleet-wide pull request projection.
     PullRequestsInvalidated,
@@ -168,6 +179,8 @@ pub struct TasksFollower {
     events: broadcast::Sender<OrbitRealtimeEvent>,
     profile_channel: watch::Sender<Option<String>>,
     profile_id: watch::Sender<Option<i64>>,
+    /// Counts the calls of [`Self::retry_after_access_refresh`].
+    access: watch::Sender<u64>,
     task: JoinHandle<()>,
 }
 
@@ -177,8 +190,7 @@ impl TasksFollower {
         self.status.clone()
     }
 
-    /// Subscribes to app-wide Orbit Hub notices (`FleetChanged`, `ProfileChanged`) arriving
-    /// over Orbit NATS.
+    /// Subscribes to app-wide Orbit Hub notices (`FleetChanged`, `ProfileChanged`).
     pub fn subscribe_events(&self) -> broadcast::Receiver<OrbitRealtimeEvent> {
         self.events.subscribe()
     }
@@ -193,7 +205,7 @@ impl TasksFollower {
         }
     }
 
-    /// Reconnects when the bound profile changes.
+    /// Reconnects to NATS when the bound profile changes. The message bus has one subject for all.
     pub fn set_profile_id(&self, id: Option<i64>) {
         self.profile_id.send_if_modified(|previous| {
             if *previous == id {
@@ -209,6 +221,14 @@ impl TasksFollower {
     pub fn current_profile_channel(&self) -> Option<String> {
         self.profile_channel.borrow().clone()
     }
+
+    /// Asks the Hub again after it refused this device. Call it once the device's access was
+    /// refreshed: until then the follower sends nothing and does not poll. Without a refusal it
+    /// does nothing.
+    pub fn retry_after_access_refresh(&self) {
+        self.access
+            .send_modify(|refreshes| *refreshes = refreshes.wrapping_add(1));
+    }
 }
 
 impl Drop for TasksFollower {
@@ -222,25 +242,112 @@ pub fn follow_orbit_tasks(
     runtime: &tokio::runtime::Handle,
     client: OrbitTasksClient,
 ) -> TasksFollower {
+    follow_orbit_tasks_with_refusal(runtime, client, |_| {})
+}
+
+/// [`follow_orbit_tasks`], and calls `on_refused` each time the Hub refuses this device:
+/// [`TasksErrorReason::NotANode`] for `peer.identity_unknown`, [`TasksErrorReason::AccessRequired`]
+/// for `node_access.required`. The status is [`TasksLiveStatus::Polling`] then, but nothing asks the
+/// Hub until [`TasksFollower::retry_after_access_refresh`]. `on_refused` runs on the follower's own
+/// task, so it must not block.
+pub fn follow_orbit_tasks_with_refusal(
+    runtime: &tokio::runtime::Handle,
+    client: OrbitTasksClient,
+    on_refused: impl Fn(TasksErrorReason) + Send + Sync + 'static,
+) -> TasksFollower {
+    follow(runtime, client, Box::new(on_refused), Timing::default())
+}
+
+type OnRefused = Box<dyn Fn(TasksErrorReason) + Send + Sync>;
+
+fn follow(
+    runtime: &tokio::runtime::Handle,
+    client: OrbitTasksClient,
+    on_refused: OnRefused,
+    timing: Timing,
+) -> TasksFollower {
     let (sender, status) = watch::channel(TasksLiveStatus::Connecting);
     let (events, _) = broadcast::channel(64);
     let (profile_channel, _) = watch::channel(None);
-    let (profile_id, profile_rx) = watch::channel(None);
-    let task = runtime.spawn(run(client, sender, events.clone(), profile_rx));
+    let (profile_id, profile) = watch::channel(None);
+    let (access, access_rx) = watch::channel(0);
+    let outlet_events = events.clone();
+    let task = runtime.spawn(async move {
+        let follower = Follower {
+            transport: client.transport(),
+            status: sender,
+            outlet: Outlet::new(client, outlet_events, timing.poll),
+            profile,
+            access: access_rx,
+            on_refused,
+            timing,
+        };
+        follower.run().await;
+    });
     TasksFollower {
         status,
         events,
         profile_channel,
         profile_id,
+        access,
         task,
+    }
+}
+
+/// How long the follower waits for what. Tests wait less.
+#[derive(Debug, Clone, Copy)]
+struct Timing {
+    /// One request to the Hub, or one attempt to connect.
+    handshake: Duration,
+    /// The first pause before the Hub is asked again. It doubles up to the longest.
+    retry: Duration,
+    longest_retry: Duration,
+    /// How long before its end a bus ticket is renewed: enough for a few attempts.
+    renew_early: Duration,
+    poll: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            handshake: HANDSHAKE,
+            retry: RETRY,
+            longest_retry: Duration::from_secs(30),
+            renew_early: Duration::from_secs(60),
+            poll: ORBIT_TASKS_REFRESH,
+        }
     }
 }
 
 #[derive(Deserialize)]
 struct Grant {
+    /// For NATS. Empty from a Hub that has only the bus.
+    #[serde(default)]
     token: String,
     expires_at: u64,
     replay: Option<Replay>,
+    /// For the bus.
+    ticket: Option<String>,
+}
+
+impl Grant {
+    /// The ticket's bytes; none when the grant has no usable one.
+    fn ticket(&self) -> Option<Vec<u8>> {
+        let ticket = URL_SAFE_NO_PAD.decode(self.ticket.as_deref()?).ok()?;
+        (1..=MAX_TICKET).contains(&ticket.len()).then_some(ticket)
+    }
+
+    /// When to renew the ticket, `early` before it ends. The bus decides when that is: a device whose
+    /// clock is wrong asks more often, and never without a pause.
+    fn renew_at(&self, early: Duration) -> Instant {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let left = Duration::from_secs(self.expires_at)
+            .saturating_sub(now)
+            .min(GRANT_LIFETIME);
+        Instant::now() + left.saturating_sub(early).max(early)
+    }
 }
 
 #[derive(Deserialize)]
@@ -251,21 +358,65 @@ struct Replay {
     after: u64,
 }
 
-async fn get_config(transport: &dyn HubTransport) -> Option<Map<String, Value>> {
+/// Why the Hub gave nothing to follow with.
+enum GrantError {
+    CursorUnavailable,
+    /// It refuses this device until its access is refreshed.
+    Refused(TasksErrorReason),
+    Unavailable,
+}
+
+/// The refusal of this device in an answer, if it is one.
+fn device_refused(status: u16, answer: &Value) -> Option<TasksErrorReason> {
+    if !matches!(status, 401 | 403) {
+        return None;
+    }
+    match answer["error"]["code"].as_str()? {
+        "peer.identity_unknown" => Some(TasksErrorReason::NotANode),
+        "node_access.required" => Some(TasksErrorReason::AccessRequired),
+        _ => None,
+    }
+}
+
+async fn get_config(transport: &dyn HubTransport) -> Result<Map<String, Value>, GrantError> {
     let response = transport
         .send(HubRequest::get("/realtime").at_root())
         .await
-        .ok()?;
-    if response.status != 200 {
-        return None;
+        .map_err(|_| GrantError::Unavailable)?;
+    let mut body: Value =
+        serde_json::from_str(&response.body).map_err(|_| GrantError::Unavailable)?;
+    if let Some(reason) = device_refused(response.status, &body) {
+        return Err(GrantError::Refused(reason));
     }
-    let body: Value = serde_json::from_str(&response.body).ok()?;
-    body.get("data")?.as_object().cloned()
+    match body["data"].take() {
+        Value::Object(config) if response.status == 200 => Ok(config),
+        _ => Err(GrantError::Unavailable),
+    }
 }
 
-enum GrantError {
-    CursorUnavailable,
-    Unavailable,
+/// How the Hub says its notices are heard.
+enum Route {
+    Bus(bus::Offer),
+    Nats(Map<String, Value>),
+}
+
+/// Asks the Hub how to follow it. NATS is only for a Hub that offers no bus: one it offers and this
+/// client cannot use is no reason to go there.
+async fn discover(transport: &dyn HubTransport) -> Result<Route, GrantError> {
+    let config = get_config(transport).await?;
+    if config.get("auth_endpoint").and_then(Value::as_str) != Some("/api/v1/realtime/auth") {
+        return Err(GrantError::Unavailable);
+    }
+    match config.get("bus") {
+        None | Some(Value::Null) => match nats_endpoint(&config) {
+            Ok(Some(_)) => Ok(Route::Nats(config)),
+            _ => Err(GrantError::Unavailable),
+        },
+        Some(offered) => bus::Offer::read(offered).map(Route::Bus).map_err(|why| {
+            log::warn!("The Orbit Hub offers a message bus this client cannot use: {why}");
+            GrantError::Unavailable
+        }),
+    }
 }
 
 async fn get_grant(
@@ -286,6 +437,9 @@ async fn get_grant(
         .await
         .map_err(|_| GrantError::Unavailable)?;
     let value: Value = serde_json::from_str(&response.body).map_err(|_| GrantError::Unavailable)?;
+    if let Some(reason) = device_refused(response.status, &value) {
+        return Err(GrantError::Refused(reason));
+    }
     if response.status != 200 {
         return Err(
             if response.status == 409 && value["error"]["code"] == "realtime.cursor_unavailable" {
@@ -314,15 +468,35 @@ struct Live {
     refresh_at: Instant,
 }
 
-async fn open(transport: &dyn HubTransport, cursor: &mut Cursor) -> Option<Live> {
-    let config = get_config(transport).await?;
-    if config.get("auth_endpoint")?.as_str()? != "/api/v1/realtime/auth" {
-        return None;
+/// Connects to the NATS that `config` names.
+async fn open(
+    transport: &dyn HubTransport,
+    config: &Map<String, Value>,
+    cursor: &mut Cursor,
+) -> Result<Live, GrantError> {
+    let (_, prefix, profile) = subjects(config).ok_or(GrantError::Unavailable)?;
+    let scope = profile.map(|id| (prefix.to_owned(), id));
+    if cursor.scope != scope {
+        *cursor = Cursor { scope, after: None };
     }
-    let url = nats_endpoint(&config).ok()??;
-    let fleet = config.get("subjects")?.get("fleet")?.as_str()?;
+    let grant = match get_grant(transport, profile, cursor.after).await {
+        Err(GrantError::CursorUnavailable) => {
+            cursor.after = None;
+            get_grant(transport, profile, None).await?
+        }
+        grant => grant?,
+    };
+    connect(config, grant, profile, cursor)
+        .await
+        .ok_or(GrantError::Unavailable)
+}
+
+/// The fleet's subject in `config`, its prefix, and the caller's bound profile.
+fn subjects(config: &Map<String, Value>) -> Option<(&str, &str, Option<i64>)> {
+    let subjects = config.get("subjects")?;
+    let fleet = subjects.get("fleet")?.as_str()?;
     let prefix = fleet.strip_suffix(".events.>")?;
-    let profile = config["subjects"]["profile"].as_str().and_then(|subject| {
+    let profile = subjects["profile"].as_str().and_then(|subject| {
         subject
             .strip_prefix(prefix)?
             .strip_prefix(".profiles.")?
@@ -330,18 +504,17 @@ async fn open(transport: &dyn HubTransport, cursor: &mut Cursor) -> Option<Live>
             .parse()
             .ok()
     });
-    let scope = profile.map(|id| (prefix.to_owned(), id));
-    if cursor.scope != scope {
-        *cursor = Cursor { scope, after: None };
-    }
-    let grant = match get_grant(transport, profile, cursor.after).await {
-        Ok(grant) => grant,
-        Err(GrantError::CursorUnavailable) => {
-            cursor.after = None;
-            get_grant(transport, profile, None).await.ok()?
-        }
-        Err(GrantError::Unavailable) => return None,
-    };
+    Some((fleet, prefix, profile))
+}
+
+async fn connect(
+    config: &Map<String, Value>,
+    grant: Grant,
+    profile: Option<i64>,
+    cursor: &mut Cursor,
+) -> Option<Live> {
+    let url = nats_endpoint(config).ok()??;
+    let (fleet, _, _) = subjects(config)?;
     if grant.token.is_empty() || grant.replay.is_some() != profile.is_some() {
         return None;
     }
@@ -557,31 +730,306 @@ impl Pending {
     }
 }
 
-async fn run(
+/// Hands on what changed: in batches, and by the clock while no notice can arrive.
+struct Outlet {
     client: OrbitTasksClient,
-    status: watch::Sender<TasksLiveStatus>,
     events: broadcast::Sender<OrbitRealtimeEvent>,
-    mut profile: watch::Receiver<Option<i64>>,
-) {
-    let transport = client.transport();
-    let mut cursor = Cursor::default();
-    let mut pending = Pending::default();
-    let mut poll =
-        tokio::time::interval_at(Instant::now() + ORBIT_TASKS_REFRESH, ORBIT_TASKS_REFRESH);
-    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        let mut live = tokio::select! {
-            result = timeout(HANDSHAKE, open(&*transport, &mut cursor)) => result.ok().flatten(),
-            Ok(()) = profile.changed() => continue,
-        };
-        status.send_replace(if live.is_some() {
-            TasksLiveStatus::Live
-        } else {
-            TasksLiveStatus::Polling
-        });
-        if live.is_some() {
-            pending.refresh_all();
+    pending: Pending,
+    poll: tokio::time::Interval,
+}
+
+impl Outlet {
+    fn new(
+        client: OrbitTasksClient,
+        events: broadcast::Sender<OrbitRealtimeEvent>,
+        every: Duration,
+    ) -> Self {
+        let mut poll = tokio::time::interval_at(Instant::now() + every, every);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self {
+            client,
+            events,
+            pending: Pending::default(),
+            poll,
         }
+    }
+
+    fn flush(&mut self) {
+        self.pending.flush(&self.client, &self.events);
+    }
+
+    /// Never returns. It loses nothing when it is dropped.
+    async fn tend(&mut self, polls: Polls) {
+        loop {
+            tokio::select! {
+                () = async {
+                    match self.pending.batch_at {
+                        Some(deadline) => sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => self.flush(),
+                _ = self.poll.tick(), if !matches!(polls, Polls::Never) => {
+                    self.pending.poll(matches!(polls, Polls::Live));
+                    self.flush();
+                }
+            }
+        }
+    }
+}
+
+/// What the periodic poll reads.
+#[derive(Clone, Copy)]
+enum Polls {
+    /// Nothing: the bus tells of every change.
+    Never,
+    /// The tasks, beside live NATS.
+    Live,
+    /// All that no notice tells of now.
+    Away,
+}
+
+/// What the follower does next.
+enum Next {
+    /// Ask the Hub again.
+    Ask,
+    /// The Hub offers no bus.
+    Nats(Map<String, Value>),
+    Refused(TasksErrorReason),
+}
+
+/// What the Hub answered one that follows, or wants to follow, the bus.
+enum Asked {
+    /// The bus is where it was, and the connection there has a new ticket.
+    Renewed {
+        renew_at: Instant,
+    },
+    /// The bus is new, or somewhere else.
+    Bus {
+        offer: bus::Offer,
+        ticket: Vec<u8>,
+        renew_at: Instant,
+    },
+    Nats(Map<String, Value>),
+}
+
+/// Asks how to follow the Hub, and for a ticket when that is over the bus. `session` is the one that
+/// goes on when the bus did not move.
+async fn ask(
+    transport: Arc<dyn HubTransport>,
+    session: Option<(bus::Offer, orbit_bus_client::Client)>,
+    timing: Timing,
+) -> Result<Asked, GrantError> {
+    let asked = async {
+        match discover(&*transport).await? {
+            Route::Nats(config) => Ok(Err(config)),
+            Route::Bus(offer) => {
+                let grant = get_grant(&*transport, None, None).await?;
+                Ok(Ok((offer, grant)))
+            }
+        }
+    };
+    let asked = timeout(timing.handshake, asked).await;
+    let (offer, grant) = match asked.unwrap_or(Err(GrantError::Unavailable))? {
+        Ok(bus) => bus,
+        Err(config) => return Ok(Asked::Nats(config)),
+    };
+    let Some(ticket) = grant.ticket() else {
+        log::info!("The Orbit Hub offers a message bus, but gave no ticket for it");
+        return Err(GrantError::Unavailable);
+    };
+    let renew_at = grant.renew_at(timing.renew_early);
+    let Some((_, client)) = session.filter(|(own, _)| *own == offer) else {
+        return Ok(Asked::Bus {
+            offer,
+            ticket,
+            renew_at,
+        });
+    };
+    // Without a connection there is nobody to answer: the next one uses the new ticket.
+    let limit = if client.status().borrow().connected.is_some() {
+        timing.handshake
+    } else {
+        Duration::ZERO
+    };
+    let renewed = timeout(limit, client.refresh_ticket(ticket)).await;
+    if let Ok(Err(orbit_bus_client::Error::Refused(_))) = renewed {
+        return Err(GrantError::Unavailable);
+    }
+    Ok(Asked::Renewed { renew_at })
+}
+
+/// The pauses between attempts.
+struct Backoff {
+    timing: Timing,
+    next: Duration,
+}
+
+impl Backoff {
+    fn new(timing: Timing) -> Self {
+        Self {
+            timing,
+            next: timing.retry,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.next = self.timing.retry;
+    }
+
+    /// When to try again.
+    fn again(&mut self) -> Instant {
+        let pause = self.next;
+        self.next = (pause * 2).min(self.timing.longest_retry);
+        Instant::now() + pause
+    }
+}
+
+struct Follower {
+    transport: Arc<dyn HubTransport>,
+    status: watch::Sender<TasksLiveStatus>,
+    outlet: Outlet,
+    profile: watch::Receiver<Option<i64>>,
+    access: watch::Receiver<u64>,
+    on_refused: OnRefused,
+    timing: Timing,
+}
+
+impl Follower {
+    async fn run(mut self) {
+        let mut cursor = Cursor::default();
+        loop {
+            let mut next = Box::pin(self.follow_bus()).await;
+            if let Next::Nats(config) = next {
+                next = Box::pin(self.follow_nats(&config, &mut cursor)).await;
+            }
+            if let Next::Refused(reason) = next {
+                self.wait_for_access(reason).await;
+            }
+        }
+    }
+
+    /// Asks the Hub how to follow it, and follows the bus for as long as it offers one. A bus that
+    /// cannot be used is tried again.
+    async fn follow_bus(&mut self) -> Next {
+        let mut link: Option<bus::Link> = None;
+        let mut live = false;
+        let mut backoff = Backoff::new(self.timing);
+        let mut ask_at = Instant::now();
+        let mut renew_at = ask_at;
+        let mut asking: Option<Pin<Box<dyn Future<Output = Result<Asked, GrantError>> + Send>>> =
+            None;
+        loop {
+            let polls = if live { Polls::Never } else { Polls::Away };
+            tokio::select! {
+                () = sleep_until(ask_at), if asking.is_none() => {
+                    // Access that was refreshed before this request is no news after it.
+                    self.access.borrow_and_update();
+                    asking = Some(Box::pin(ask(
+                        Arc::clone(&self.transport),
+                        link.as_ref().map(bus::Link::session),
+                        self.timing,
+                    )));
+                }
+                answer = async {
+                    match &mut asking {
+                        Some(asking) => asking.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    asking = None;
+                    match answer {
+                        Ok(Asked::Nats(config)) => return Next::Nats(config),
+                        Err(GrantError::Refused(reason)) => return Next::Refused(reason),
+                        Ok(Asked::Renewed { renew_at: at }) => {
+                            renew_at = at;
+                            if live {
+                                backoff.reset();
+                            }
+                            ask_at = if live { at } else { backoff.again() };
+                        }
+                        Ok(Asked::Bus { offer, ticket, renew_at: at }) => {
+                            if live {
+                                self.lost();
+                            }
+                            live = false;
+                            renew_at = at;
+                            // The former one leaves its bus first.
+                            drop(link.take());
+                            link = bus::Link::open(offer, ticket, self.timing.retry);
+                            ask_at = backoff.again();
+                        }
+                        Err(GrantError::CursorUnavailable | GrantError::Unavailable) => {
+                            if !live {
+                                self.status.send_replace(TasksLiveStatus::Polling);
+                            }
+                            ask_at = backoff.again();
+                        }
+                    }
+                }
+                change = async {
+                    match &mut link {
+                        Some(link) => link.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => match change {
+                    bus::Change::Open => {
+                        live = true;
+                        backoff.reset();
+                        ask_at = renew_at;
+                        self.status.send_replace(TasksLiveStatus::Live);
+                        self.outlet.pending.refresh_all();
+                    }
+                    bus::Change::Notice(notice) => notice.apply(&mut self.outlet.pending),
+                    bus::Change::Missed => self.outlet.pending.refresh_all(),
+                    bus::Change::HubBack => {
+                        // One that hears nothing yet reads everything once it does.
+                        if live {
+                            self.outlet.pending.refresh_all();
+                        }
+                    }
+                    bus::Change::Lost => {
+                        if live {
+                            live = false;
+                            self.lost();
+                            // It connects again on its own, unless the bus moved or lets it in no more.
+                            ask_at = backoff.again();
+                        } else {
+                            self.status.send_replace(TasksLiveStatus::Polling);
+                        }
+                    }
+                },
+                () = self.outlet.tend(polls) => {}
+            }
+        }
+    }
+
+    /// No notice can arrive any more: the poll begins.
+    fn lost(&mut self) {
+        self.status.send_replace(TasksLiveStatus::Polling);
+        self.outlet.poll.reset();
+    }
+
+    /// Follows over the NATS that `config` names until it is time to ask the Hub again.
+    async fn follow_nats(&mut self, config: &Map<String, Value>, cursor: &mut Cursor) -> Next {
+        let opened = tokio::select! {
+            result = timeout(HANDSHAKE, open(&*self.transport, config, cursor)) => {
+                result.unwrap_or(Err(GrantError::Unavailable))
+            }
+            Ok(()) = self.profile.changed() => return Next::Ask,
+        };
+        let mut live = match opened {
+            Ok(live) => Some(live),
+            Err(GrantError::Refused(reason)) => return Next::Refused(reason),
+            Err(GrantError::CursorUnavailable | GrantError::Unavailable) => None,
+        };
+        let polls = if live.is_some() {
+            self.status.send_replace(TasksLiveStatus::Live);
+            self.outlet.pending.refresh_all();
+            Polls::Live
+        } else {
+            self.status.send_replace(TasksLiveStatus::Polling);
+            Polls::Away
+        };
         let retry = live
             .as_ref()
             .map_or_else(|| Instant::now() + RETRY, |live| live.refresh_at);
@@ -589,7 +1037,7 @@ async fn run(
         let disconnected = loop {
             tokio::select! {
                 () = sleep_until(retry) => break false,
-                Ok(()) = profile.changed() => break false,
+                Ok(()) = self.profile.changed() => break false,
                 () = async {
                     if let Some(lost) = &mut lost {
                         let _ = lost.wait_for(|lost| *lost).await;
@@ -608,7 +1056,7 @@ async fn run(
                 } => match frame {
                     Some((sequence, event)) => {
                         if let Some(event) = event {
-                            event.apply(&mut pending);
+                            event.apply(&mut self.outlet.pending);
                         }
                         if sequence.is_some() {
                             cursor.after = sequence;
@@ -616,28 +1064,33 @@ async fn run(
                     }
                     None => break true,
                 },
-                () = async {
-                    if let Some(deadline) = pending.batch_at {
-                        sleep_until(deadline).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => pending.flush(&client, &events),
-                _ = poll.tick() => {
-                    pending.poll(live.is_some());
-                    pending.flush(&client, &events);
-                }
+                () = self.outlet.tend(polls) => {}
             }
         };
         drop(live);
-        pending.flush(&client, &events);
+        self.outlet.flush();
         if disconnected {
-            status.send_replace(TasksLiveStatus::Polling);
+            self.status.send_replace(TasksLiveStatus::Polling);
             tokio::select! {
                 () = tokio::time::sleep(RETRY) => {}
-                _ = profile.changed() => {}
+                _ = self.profile.changed() => {}
             }
         }
+        Next::Ask
+    }
+
+    /// Reports the refusal and leaves the Hub alone until this device's access is refreshed: no
+    /// retry, and no poll that has others ask it.
+    async fn wait_for_access(&mut self, reason: TasksErrorReason) {
+        self.outlet.pending = Pending::default();
+        self.status.send_replace(TasksLiveStatus::Polling);
+        (self.on_refused)(reason);
+        if self.access.changed().await.is_err() {
+            // Its handle is gone, and this task with it.
+            std::future::pending::<()>().await;
+        }
+        self.status.send_replace(TasksLiveStatus::Connecting);
+        self.outlet.poll.reset();
     }
 }
 
@@ -703,7 +1156,10 @@ mod tests {
             scope: Some(("omega".to_owned(), 7)),
             after: Some(41),
         };
-        assert!(open(&transport, &mut cursor).await.is_none());
+        let Ok(Route::Nats(config)) = discover(&transport).await else {
+            panic!("a Hub without a bus is followed over NATS");
+        };
+        assert!(open(&transport, &config, &mut cursor).await.is_err());
         assert_eq!(transport.0.lock().unwrap().len(), 3);
         assert!(cursor.after.is_none());
     }
@@ -898,11 +1354,13 @@ mod tests {
             panic!("the plain grant decodes");
         };
         assert!(fleet.replay.is_none() && fleet.token == "fixture-token");
-        // A Hub beside a message bus adds a ticket for it, which this client does not use.
+        // A Hub beside a message bus adds a ticket for it.
         let Ok(ticketed) = get_grant(&transport, None, None).await else {
             panic!("the grant with a bus ticket decodes");
         };
         assert_eq!(ticketed.token, fleet.token);
+        assert_eq!(ticketed.ticket().as_deref(), Some(&b"fixture-ticket"[..]));
+        assert!(fleet.ticket().is_none());
         assert!(matches!(
             get_grant(&transport, Some(1), Some(41)).await,
             Err(GrantError::CursorUnavailable)
