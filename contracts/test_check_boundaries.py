@@ -1,8 +1,11 @@
 """Unit tests for check_boundaries.py on synthetic `cargo metadata` output."""
 
+import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_boundaries as cb  # noqa: E402
@@ -143,6 +146,17 @@ class Boundaries(unittest.TestCase):
             [path_dep("orbit-agent", "crates/agent", kind="dev")],
         )
         self.assertEqual(self.check(hub_dev), [])
+
+    def test_metadata_never_goes_through_the_compiler_cache(self):
+        answer = subprocess.CompletedProcess([], 0, stdout='{"packages": []}', stderr="")
+        with (
+            mock.patch.dict(os.environ, {"RUSTC_WRAPPER": "/broken/sccache", "KEPT": "yes"}),
+            mock.patch.object(cb.subprocess, "run", return_value=answer) as run,
+        ):
+            self.assertEqual(cb.metadata(ROOT, "x/Cargo.toml", offline=False), {"packages": []})
+        env = run.call_args.kwargs["env"]
+        # Empty also overrides a wrapper from a Cargo config file, which an absent variable would not.
+        self.assertEqual((env["RUSTC_WRAPPER"], env["KEPT"]), ("", "yes"))
 
 
 if __name__ == "__main__":
