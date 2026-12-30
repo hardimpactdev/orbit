@@ -37,6 +37,7 @@ export function createDraft(seedUrl = ""): ApiRequestDraft {
     ],
     bodyMode: "json",
     body: "",
+    form: [],
     auth: defaultAuth(),
   };
 }
@@ -248,6 +249,7 @@ export const useApiPanelStore = create<ApiPanelState>()((set) => ({
         headers: input.headers ?? base.headers,
         bodyMode: input.bodyMode ?? base.bodyMode,
         body: input.body ?? base.body,
+        form: [],
       };
       appliedDraft = updated;
       const nextTabs = existing

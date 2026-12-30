@@ -85,19 +85,22 @@ pub(crate) async fn accept(agent: i64, environment: &str, conversation: &str) ->
     Ok(())
 }
 
-/// Stores the metrics Conn reported for exactly `agent`'s `conversation` on `environment`. A reply about any other
-/// conversation than the agent's current one is stale, from an earlier attempt, and changes nothing.
+/// Stores the metrics Conn reported for exactly `agent`'s `conversation` on `environment`, asked for at `asked_at`. A
+/// reply about any other conversation than the agent's current one is stale, from an earlier attempt, and changes
+/// nothing. Neither does a reply asked for before the stored one was.
 pub(crate) async fn save_metrics(
     agent: i64,
     environment: &str,
     conversation: &str,
     usage: Option<&str>,
     diff: Option<&str>,
+    asked_at: DateTime<Utc>,
 ) -> HostResult<()> {
     sql(
         "UPDATE task_agent_conversations
          SET usage = coalesce(?4, usage), line_diff = coalesce(?5, line_diff), metrics_updated_at = ?6
          WHERE agent_id = ?1 AND environment_id = ?2 AND conversation_id = ?3
+           AND (metrics_updated_at IS NULL OR metrics_updated_at <= ?6)
            AND EXISTS (SELECT 1 FROM task_agents
                        WHERE id = ?1 AND environment_id = ?2 AND conversation_id = ?3)",
     )?
@@ -106,7 +109,7 @@ pub(crate) async fn save_metrics(
     .bind(conversation)
     .bind(usage)
     .bind(diff)
-    .bind(ts(Utc::now()))
+    .bind(ts(asked_at))
     .statement()
     .await
     .map_err(crate::database_error)?;

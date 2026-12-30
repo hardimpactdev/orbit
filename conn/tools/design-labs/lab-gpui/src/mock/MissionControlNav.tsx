@@ -11,6 +11,8 @@ import { PULL_REQUESTS } from "./pullRequestFixture";
 import { BOARD_TASKS } from "./tasksFixture";
 import "./MissionControlNav.css";
 
+export const TASKS_IN_PROGRESS = BOARD_TASKS.filter((task) => task.lane === "In progress").length;
+
 interface Section {
   readonly id: string;
   readonly label: string;
@@ -37,7 +39,7 @@ const groups: readonly { readonly heading?: string; readonly sections: readonly 
         id: "tasks",
         label: "Tasks",
         icon: "checklist",
-        count: BOARD_TASKS.filter((task) => task.lane === "In progress").length,
+        count: TASKS_IN_PROGRESS,
       },
       {
         id: "pull-requests",

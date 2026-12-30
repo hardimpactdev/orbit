@@ -2,10 +2,11 @@ import add from "@/assets/superhero/add.svg?raw";
 import check from "@/assets/superhero/check.svg?raw";
 import chevronDown from "@/assets/superhero/chevron-down.svg?raw";
 import close from "@/assets/superhero/close.svg?raw";
+import code from "@/assets/superhero/code.svg?raw";
 import copy from "@/assets/superhero/copy.svg?raw";
 import errorCircle from "@/assets/superhero/error-circle.svg?raw";
 import list from "@/assets/superhero/list.svg?raw";
-import send from "@/assets/superhero/send.svg?raw";
+import play from "@/assets/superhero/play.svg?raw";
 import spinner from "@/assets/superhero/spinner.svg?raw";
 import { cn } from "@/lib/utils";
 
@@ -16,10 +17,11 @@ const ICONS = {
   check,
   "chevron-down": chevronDown,
   close,
+  code,
   copy,
   "error-circle": errorCircle,
   list,
-  send,
+  play,
   spinner,
 } as const;
 

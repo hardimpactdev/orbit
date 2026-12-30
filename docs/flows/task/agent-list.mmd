@@ -18,7 +18,7 @@ sequenceDiagram
   else allowed
     G->>D: Read persisted agent runs, conversations and turns<br/>no Conn session · no Instance wake
     %%> What it does:
-    %%> - returns what the last workflow checkpoint stored without pulling metrics, opening a Conn session or waking the task instance
+    %%> - returns what the last workflow checkpoint or the last refresh of a running turn (see `task/show`) stored, without pulling metrics, opening a Conn session or waking the task instance
     G-->>C: 200 OK<br/>persisted environment and thread links · usage · turns
     %%> Result:
     %%> - history survives teardown: `conversations`, `usage_total`, `line_diff` and recorded `turns` stay readable after completion or cancellation

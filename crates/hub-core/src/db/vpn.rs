@@ -321,6 +321,17 @@ pub async fn insert_peer(p: &Peer, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// Deletes imported private DNS overrides belonging to a node that is being removed.
+pub async fn delete_node_overrides(node: &str) -> Result<()> {
+    sql(
+        "DELETE FROM private_dns_records WHERE requester = (SELECT id FROM nodes WHERE name = ?1)",
+    )?
+    .bind(node)
+    .statement()
+    .await?;
+    Ok(())
+}
+
 /// Deletes a peer. The answers imported for it are its Node's from then on, when it has registered as one.
 pub async fn delete_peer(name: &str) -> Result<()> {
     sql("UPDATE private_dns_records SET requester = n.id FROM nodes n WHERE requester = ?1 AND n.name = ?1")?

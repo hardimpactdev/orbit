@@ -73,7 +73,7 @@ async fn task_agent_conversations_keep_every_attempt_and_sum_each_once(_app: App
             sample,
             paid(f64::from(u32::try_from(sample).unwrap())),
         );
-        store::save_metrics(agent, ("env", "first"), Some(&reported), None)
+        store::save_metrics(agent, ("env", "first"), Some(&reported), None, Utc::now())
             .await
             .unwrap();
     }
@@ -81,11 +81,11 @@ async fn task_agent_conversations_keep_every_attempt_and_sum_each_once(_app: App
     accept_in(agent, "second").await;
     // A late reply about the first conversation: stale, it changes neither record nor the agent.
     let late = usage("first", 9, paid(9.0));
-    store::save_metrics(agent, ("env", "first"), Some(&late), None)
+    store::save_metrics(agent, ("env", "first"), Some(&late), None, Utc::now())
         .await
         .unwrap();
     let second = usage("second", 3, Some((0.5, CostSource::Estimated)));
-    store::save_metrics(agent, ("env", "second"), Some(&second), None)
+    store::save_metrics(agent, ("env", "second"), Some(&second), None, Utc::now())
         .await
         .unwrap();
 
@@ -126,13 +126,13 @@ async fn task_agent_conversations_preserve_missing_usage_and_partial_cost(_app: 
     accept_in(agent, "second").await;
     let mut unpriced = usage("second", 1, None);
     unpriced.models[0].model = "unknown".into();
-    store::save_metrics(agent, ("env", "second"), Some(&unpriced), None)
+    store::save_metrics(agent, ("env", "second"), Some(&unpriced), None, Utc::now())
         .await
         .unwrap();
     store::new_conversation(agent).await.unwrap();
     accept_in(agent, "third").await;
     let priced = usage("third", 2, Some((1.0, CostSource::ProviderReported)));
-    store::save_metrics(agent, ("env", "third"), Some(&priced), None)
+    store::save_metrics(agent, ("env", "third"), Some(&priced), None, Utc::now())
         .await
         .unwrap();
 
@@ -170,7 +170,7 @@ async fn task_agent_conversations_estimate_a_stored_cost_once_it_has_a_price(_ap
     stored.models[0].model = "late-model".into();
     stored.models.push(stored.models[0].clone());
     stored.models[1].model = "other-model".into();
-    store::save_metrics(agent, ("env", "first"), Some(&stored), None)
+    store::save_metrics(agent, ("env", "first"), Some(&stored), None, Utc::now())
         .await
         .unwrap();
     for column in [
@@ -227,7 +227,7 @@ async fn task_agent_conversations_never_replace_a_stored_cost(_app: Application)
         store::new_conversation(agent).await.unwrap();
         accept_in(agent, thread).await;
         let stored = usage(thread, 1, Some((0.25, source)));
-        store::save_metrics(agent, ("env", thread), Some(&stored), None)
+        store::save_metrics(agent, ("env", thread), Some(&stored), None, Utc::now())
             .await
             .unwrap();
         let view = list(group.id).await.unwrap()[0].clone();
@@ -256,7 +256,7 @@ async fn task_agent_conversations_never_price_unattributed_usage(_app: Applicati
         .unwrap();
     assert_eq!(pulled, mixed);
 
-    store::save_metrics(agent, ("env", "first"), Some(&mixed), None)
+    store::save_metrics(agent, ("env", "first"), Some(&mixed), None, Utc::now())
         .await
         .unwrap();
     let view = list(group.id).await.unwrap()[0].clone();

@@ -123,7 +123,7 @@ export function Settings({
           <PanelBar role="search" label="Search settings">
             <PanelBarSearch label="Search settings" value={query} onChange={setQuery} />
           </PanelBar>
-          <div>
+          <div className="settings-pages side-list">
             {Object.entries(pages).map(([label, icon]) => (
               <button
                 key={label}

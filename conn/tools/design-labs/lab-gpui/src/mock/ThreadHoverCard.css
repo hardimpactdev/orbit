@@ -15,10 +15,6 @@
   width: max-content;
   max-width: min(320px, calc(100vw - 10px));
   box-sizing: border-box;
-  /* `card_shadow` (`shadow-xl shadow-black/25`). */
-  box-shadow:
-    0 20px 25px -5px rgb(0 0 0 / 0.25),
-    0 8px 10px -6px rgb(0 0 0 / 0.25);
   pointer-events: none;
   user-select: none;
   text-align: left;

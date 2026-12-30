@@ -867,10 +867,18 @@ fn json(value: &impl Serialize) -> laravel::Result<String> {
 
 /// An agent's tokens: input with cache reads and writes, output with reasoning, and the usage its provider counted
 /// apart for subagents. Usage with no turn, or with a turn whose usage is missing, is unknown.
-pub(crate) fn agent_tokens(usage: Option<&str>) -> Option<u64> {
+fn agent_tokens(usage: Option<&str>) -> Option<u64> {
     let usage: Usage = serde_json::from_str(usage?).ok()?;
+    (usage.turns_without_usage == 0)
+        .then(|| reported_tokens(&usage))
+        .flatten()
+}
+
+/// The same tokens as far as the provider reported them: a turn whose usage is missing, such as one that just started,
+/// adds nothing and hides nothing. A live card shows them; the report counts complete usage only.
+pub(crate) fn reported_tokens(usage: &Usage) -> Option<u64> {
     let totals = &usage.totals;
-    (totals.turns > 0 && usage.turns_without_usage == 0).then(|| {
+    (totals.turns > 0).then(|| {
         totals.input_tokens
             + totals.output_tokens
             + totals.other_input_tokens
@@ -2470,6 +2478,10 @@ mod tests {
         };
         assert_eq!(agent_tokens(Some(&usage(2, 0))), Some(1237));
         assert_eq!(agent_tokens(Some(&usage(2, 1))), None);
+        // A live card still shows what the finished turns reported.
+        let live = |text: String| reported_tokens(&serde_json::from_str(&text).unwrap());
+        assert_eq!(live(usage(2, 1)), Some(1237));
+        assert_eq!(live(usage(0, 1)), None);
         assert_eq!(agent_tokens(Some(&usage(0, 0))), None);
         assert_eq!(agent_tokens(None), None);
     }

@@ -24,8 +24,8 @@ The full list, `view=summary` and [`task:show`](/api/task/show) return the same 
 | `merged_at` | When the pull request merged. The task can end later. |
 | `pull_request.state`, `pull_request.checks` | `open`, `merged` or `closed`, and `passing`, `pending` or `failing`, as the Hub last observed them. |
 | `pull_request.is_draft`, `pull_request.in_merge_queue` | Whether the pull request is a draft and whether it is in GitHub's merge queue, as the Hub last observed them. Both are `false` once it is closed or merged. `in_merge_queue` is `null` while the Hub cannot tell. |
-| `line_diff` | The pull request's `additions` and `deletions`, as the Hub last observed them. |
-| `tokens` | The known tokens of all the task's agents, cached input included. |
+| `line_diff` | The pull request's `additions` and `deletions`, as the Hub last observed them. Before that, those of the task's checkout since the commit it started from, `null` while nothing changed. |
+| `tokens` | The tokens all the task's agents reported so far, cached input included. |
 | `objective_counts` | The `checked` and `total` objectives. |
 
 ## Behavior

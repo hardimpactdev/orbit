@@ -1,5 +1,5 @@
 /* A container in the corner of the thread's card, which is under the 44px header and `--shell-inset`, or
-   `--panel-gap` beside a panel, from the thread's right side. It floats over messages, so it has a shadow. */
+   `--panel-gap` beside a panel, from the thread's right side. Its look is the hover card's too (`.thread-card`). */
 .thread-inspector {
   position: absolute;
   z-index: 4;
@@ -9,7 +9,6 @@
   max-height: calc(100% - 68px);
   overflow: auto;
   outline: none;
-  box-shadow: 0 8px 24px #0003;
 }
 .desktop[data-panel="true"] .thread-inspector {
   right: calc(var(--panel-gap) + var(--control-inset));

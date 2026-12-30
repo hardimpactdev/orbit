@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use futures::StreamExt as _;
 use orbit_extension::{
     AcceptedTaskTurn, Host, HostResult, OperationStatus, Refusal, ReviewedPullRequest,
     TaskTurnStatus,
@@ -615,6 +616,10 @@ struct TurnProgress {
     line_diff_files: u64,
     line_diff_additions: u64,
     line_diff_deletions: u64,
+    /// Whether the lines compare the checkout with the task's base. The first such reading holds everything the task
+    /// changed so far, so only a later one can show progress. Without it they count the thread's completed turns.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    line_diff_from_base: bool,
     /// Live thread activity, when the agent and Conn reported it. Rows stored before it existed
     /// have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -675,18 +680,25 @@ impl ActivityProgress {
 }
 
 impl TurnProgress {
-    fn from_metrics(usage: Option<&Usage>, line_diff: Option<&LineDiff>) -> Option<Self> {
-        Self::from_probe(usage, line_diff, None, None)
+    /// The metrics stored for `agent`'s conversation.
+    fn stored(agent: &Agent) -> Option<Self> {
+        let reading = metrics::Reading {
+            asked_at: Utc::now(),
+            base: None,
+            usage: agent.usage.clone(),
+            line_diff: agent.line_diff.clone(),
+        };
+        Self::from_probe(&reading, None, None)
     }
 
     /// A probe's snapshot. A source the probe could not read keeps its `previous` values instead
     /// of reading as zero, so a failed read is neither progress nor a settled thread.
     fn from_probe(
-        usage: Option<&Usage>,
-        line_diff: Option<&LineDiff>,
+        reading: &metrics::Reading,
         activity: Option<&ThreadActivity>,
         previous: Option<&Self>,
     ) -> Option<Self> {
+        let (usage, line_diff) = (reading.usage.as_ref(), reading.line_diff.as_ref());
         if usage.is_none() && line_diff.is_none() && activity.is_none() {
             return None;
         }
@@ -701,6 +713,8 @@ impl TurnProgress {
             line_diff_files: line_diff.map_or(prev.line_diff_files, |d| d.files),
             line_diff_additions: line_diff.map_or(prev.line_diff_additions, |d| d.additions),
             line_diff_deletions: line_diff.map_or(prev.line_diff_deletions, |d| d.deletions),
+            line_diff_from_base: line_diff
+                .map_or(prev.line_diff_from_base, |_| reading.base.is_some()),
             activity: activity
                 .map(|a| ActivityProgress::from_activity(a, prev.activity.as_ref()))
                 .or(prev.activity),
@@ -719,7 +733,15 @@ impl TurnProgress {
             || self.output_tokens > 0
             || self.reasoning_tokens > 0
             || self.line_diff_turns > 0
-            || self.line_diff_files > 0
+            || (self.line_diff_files > 0 && !self.line_diff_from_base)
+    }
+
+    fn lines(&self) -> [u64; 3] {
+        [
+            self.line_diff_files,
+            self.line_diff_additions,
+            self.line_diff_deletions,
+        ]
     }
 
     /// Run and item counts need two readings. The work timestamp can first appear mid-turn.
@@ -735,9 +757,8 @@ impl TurnProgress {
             || self.output_tokens > earlier.output_tokens
             || self.reasoning_tokens > earlier.reasoning_tokens
             || self.line_diff_turns > earlier.line_diff_turns
-            || self.line_diff_files != earlier.line_diff_files
-            || self.line_diff_additions != earlier.line_diff_additions
-            || self.line_diff_deletions != earlier.line_diff_deletions
+            || (self.line_diff_from_base == earlier.line_diff_from_base
+                && self.lines() != earlier.lines())
     }
 }
 
@@ -776,10 +797,30 @@ enum Turn {
         /// Latest Conn metrics snapshot observed during this turn.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         progress: Option<Box<TurnProgress>>,
+        /// What Conn answered at the checkpoints of the runs that ended in this turn. Until the watchdog has a snapshot
+        /// of its own, later progress counts against it, never against the agent's stored metrics: those also hold what
+        /// the card's refresh read since.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<Box<TurnProgress>>,
         /// When `TurnFinished` was observed (`ended = true`), to bound waiting on `WorkSettled`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ended_at: Option<DateTime<Utc>>,
     },
+}
+
+impl Turn {
+    /// Keeps `reading` of the checkpoint a run's end took. A part Conn did not answer keeps what an earlier one said.
+    fn checkpointed(&mut self, reading: &metrics::Reading) {
+        if let Self::Accepted {
+            checkpoint,
+            ended: true,
+            ..
+        } = self
+        {
+            *checkpoint =
+                TurnProgress::from_probe(reading, None, checkpoint.as_deref()).map(Box::new);
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1239,7 +1280,7 @@ async fn read_receipts<'a>(
     Ok(receipts)
 }
 
-/// `task:agent:list`: the task's agents with the usage and line diff stored at their last workflow checkpoint. A read
+/// `task:agent:list`: the task's agents with the usage and line diff stored at their last reading ([`metrics`]). A read
 /// never reaches Conn or the task instance.
 pub(crate) async fn list(id: i64) -> HostResult<Value> {
     let task = tasks::find(id).await?;
@@ -1276,7 +1317,10 @@ pub(crate) async fn list(id: i64) -> HostResult<Value> {
 
 pub(crate) async fn complete(host: &dyn Host, group: i64, instance: u64) -> HostResult<()> {
     let agents = store::agents(group, None).await?;
-    metrics::refresh(host, instance, &agents).await
+    if metrics::refresh(host, group, instance, &agents).await? {
+        changed(group).await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn changed(task: i64) -> HostResult<()> {
@@ -2791,10 +2835,9 @@ fn dispatch_inner<'a>(
                         first_accepted = Some(accepted.clone());
                     }
                     let accepted_now = Utc::now();
-                    let baseline =
-                        TurnProgress::from_metrics(agent.usage.as_ref(), agent.line_diff.as_ref())
-                            .filter(|_| agent.unrestricted_review().is_none())
-                            .map(Box::new);
+                    let baseline = TurnProgress::stored(&agent)
+                        .filter(|_| agent.unrestricted_review().is_none())
+                        .map(Box::new);
                     // A settle that arrived while the turn was pending is replayed in the transaction below. Its evidence
                     // is read now, outside it, for the handoff IDs the accepted turn has. A node that does not answer
                     // fails the dispatch as a lost reply does: the turn stays pending and goes out again.
@@ -2865,6 +2908,7 @@ fn dispatch_inner<'a>(
                                             last_progress_at: Some(accepted_now),
                                             baseline_progress: baseline.clone(),
                                             progress: baseline.clone(),
+                                            checkpoint: None,
                                             ended_at: None,
                                         };
                                         remember(&mut active.handoffs, &handoff_id.to_string());
@@ -2929,7 +2973,24 @@ fn dispatch_inner<'a>(
 
                     if let Some(instance_id) = replayed_finish {
                         let agent = store::agent(agent_id).await?;
-                        metrics::refresh(host, instance_id, std::slice::from_ref(&agent)).await?;
+                        if let Some(pulled) =
+                            metrics::checkpoint(host, task, instance_id, &agent).await?
+                        {
+                            tasks::transaction(async {
+                                if let Some(mut workflow) = store::workflow(task).await?
+                                    && let Step::Agent(active) = &mut workflow.step
+                                    && active.id == agent_id
+                                {
+                                    active.turn.checkpointed(&pulled.reading);
+                                    store::save(task, &workflow).await?;
+                                }
+                                if pulled.changed {
+                                    changed(task).await?;
+                                }
+                                Ok(())
+                            })
+                            .await?;
+                        }
                     }
 
                     let Some(workflow) = store::workflow(task).await? else {
@@ -3120,36 +3181,36 @@ async fn observe_with(
     if buffer_pending_observation(task, observation).await? {
         return Ok(false);
     }
-    let (advanced, park_attention) =
-        if let Some(turn) = prepare(task, observation, SettleSource::of(&host, missed)).await? {
-            // The accepted run ended, or the work after it settled: refresh what the agent used.
-            if matches!(
-                observation.event,
-                Event::TurnFinished { .. } | Event::WorkSettled { .. }
-            ) {
-                metrics::refresh(
-                    &*host,
-                    observation.instance_id,
-                    std::slice::from_ref(&turn.agent),
-                )
-                .await?;
-            }
-            // `TurnFinished` (`Transition::Ended`) means Conn is about to send `WorkSettled`: never
-            // trigger a spurious attention park (and extra `Pull::Checkpoint`) between them.
-            let park_attention = !matches!(turn.transition, Transition::Ended);
-            let reviewed = matches!(turn.transition, Transition::Review(..));
-            Box::pin(tasks::transaction(async {
-                advance(task, observation, turn).await?;
-                changed(task).await
-            }))
-            .await?;
-            if reviewed {
-                crate::defects::file_beside(Utc::now()).await;
-            }
-            (true, park_attention)
-        } else {
-            (false, false)
-        };
+    let (advanced, park_attention) = if let Some(mut turn) =
+        prepare(task, observation, SettleSource::of(&host, missed)).await?
+    {
+        // The accepted run ended, or the work after it settled: refresh what the agent used. The step below
+        // publishes the task either way.
+        if matches!(
+            observation.event,
+            Event::TurnFinished { .. } | Event::WorkSettled { .. }
+        ) && let Some(pulled) =
+            metrics::checkpoint(&*host, task, observation.instance_id, &turn.agent).await?
+            && let Step::Agent(active) = &mut turn.workflow.step
+        {
+            active.turn.checkpointed(&pulled.reading);
+        }
+        // `TurnFinished` (`Transition::Ended`) means Conn is about to send `WorkSettled`: never
+        // trigger a spurious attention park (and extra `Pull::Checkpoint`) between them.
+        let park_attention = !matches!(turn.transition, Transition::Ended);
+        let reviewed = matches!(turn.transition, Transition::Review(..));
+        Box::pin(tasks::transaction(async {
+            advance(task, observation, turn).await?;
+            changed(task).await
+        }))
+        .await?;
+        if reviewed {
+            crate::defects::file_beside(Utc::now()).await;
+        }
+        (true, park_attention)
+    } else {
+        (false, false)
+    };
     let Some(workflow) = store::workflow(task).await? else {
         return Ok(advanced);
     };
@@ -5400,11 +5461,14 @@ async fn fail_active_turn(
 }
 
 /// Coordinates of an active turn read unlocked before probing Conn.
+#[derive(PartialEq, Eq)]
 struct ActiveTurnCoords {
     agent_id: i64,
     run_id: String,
     instance_id: Option<i64>,
     conn_ref: Option<(String, String)>,
+    /// The commit the task's copy started from, once recorded.
+    base_commit: Option<String>,
 }
 
 /// Result of probing live Conn state without holding the task lock.
@@ -5615,8 +5679,17 @@ async fn end_missed(host: &Arc<dyn Host>, task: i64, coords: &ActiveTurnCoords) 
         .map(drop)
 }
 
-/// Reads an active non-terminal turn's coordinates without taking the task lock.
+/// Reads an active non-terminal turn's coordinates without taking the task lock. A turn that waits for an answer in
+/// Conn has none: it is not stalled.
 async fn read_active_turn_coords(task: i64) -> HostResult<Option<ActiveTurnCoords>> {
+    Ok(turn_coords(task)
+        .await?
+        .and_then(|(coords, waiting)| (!waiting).then_some(coords)))
+}
+
+/// The coordinates of the task's active non-terminal turn, and whether it waits for an operator's answer or approval in
+/// Conn.
+async fn turn_coords(task: i64) -> HostResult<Option<(ActiveTurnCoords, bool)>> {
     let Some(workflow) = store::workflow(task).await? else {
         return Ok(None);
     };
@@ -5632,10 +5705,6 @@ async fn read_active_turn_coords(task: i64) -> HostResult<Option<ActiveTurnCoord
     else {
         return Ok(None);
     };
-    // An agent explicitly waiting on an operator question or approval in Conn is not stalled.
-    if !requests.is_empty() {
-        return Ok(None);
-    }
     let group = tasks::find(task).await?;
     if group.objectives.is_none() || !tasks::status_of(&group)?.active() {
         return Ok(None);
@@ -5645,12 +5714,75 @@ async fn read_active_turn_coords(task: i64) -> HostResult<Option<ActiveTurnCoord
         .and_then(|binding| binding.instance_id);
     let agent = store::agent(active.id).await?;
     let conn_ref = agent.environment_id.zip(agent.conversation_id);
-    Ok(Some(ActiveTurnCoords {
+    let (base_commit, _) = tasks_store::actual_base(task).await?;
+    let coords = ActiveTurnCoords {
         agent_id: active.id,
         run_id: run_id.clone(),
         instance_id,
         conn_ref,
-    }))
+        base_commit,
+    };
+    Ok(Some((coords, !requests.is_empty())))
+}
+
+/// Periodic work (`Extension::scheduled_work`) that keeps the tokens and changed lines of running turns current
+/// between their checkpoints.
+pub(crate) async fn refresh_active_turns_tick() -> HostResult<()> {
+    let host: Arc<dyn Host> = laravel::resolve::<dyn Host>()
+        .await
+        .map_err(crate::database_error)?
+        .into();
+    if !host.extension_enabled(SLUG).await? {
+        return Ok(());
+    }
+    refresh_active_turns(&*host).await
+}
+
+/// Reads the metrics of every active turn from Conn, at most [`metrics::CONCURRENT_READS`] at once. One task's failure
+/// never holds up another's.
+async fn refresh_active_turns(host: &dyn Host) -> HostResult<()> {
+    futures::stream::iter(store::active_workflows().await?)
+        .for_each_concurrent(metrics::CONCURRENT_READS, async |task| {
+            if let Err(error) = refresh_active_turn(host, task).await {
+                tracing::warn!(
+                    task,
+                    code = error.code,
+                    "Could not refresh a running turn's metrics"
+                );
+            }
+        })
+        .await;
+    Ok(())
+}
+
+/// Reads the active turn's metrics from Conn and stores them while exactly that turn is still active, publishing the
+/// task when its card shows other values. It takes no task lock, so it never refuses a verb, and it changes nothing but
+/// the metrics: neither the turn's progress nor its attention.
+async fn refresh_active_turn(host: &dyn Host, task: i64) -> HostResult<()> {
+    let Some((coords, _)) = turn_coords(task).await? else {
+        return Ok(());
+    };
+    let (Some(instance), Some((environment, thread))) = (
+        coords.instance_id.and_then(|id| u64::try_from(id).ok()),
+        coords.conn_ref.as_ref(),
+    ) else {
+        return Ok(());
+    };
+    let conversation = (environment.as_str(), thread.as_str());
+    let base = coords.base_commit.as_deref();
+    let Some(reading) = metrics::read(host, instance, conversation, base).await? else {
+        return Ok(());
+    };
+    tasks::transaction(async {
+        let same = turn_coords(task)
+            .await?
+            .is_some_and(|(now, _)| now == coords);
+        if same && metrics::save(task, coords.agent_id, conversation, &reading).await? {
+            changed(task).await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Reconciles one task's active `Step::Agent(Turn::Accepted { terminal: false })` turn against live
@@ -5677,11 +5809,18 @@ pub(crate) async fn reconcile_active_turn(
         agent: coords.agent_id,
         run: &coords.run_id,
     };
+    let asked_at = Utc::now();
     let probe = match (coords.instance_id, coords.conn_ref.as_ref()) {
         (None, _) => TurnProbe::MissingInstance,
         (Some(_), None) => TurnProbe::MissingThreadRef,
         (Some(instance_id), Some((environment_id, thread_id))) => match host
-            .task_turn_status(instance_id, environment_id, thread_id, &coords.run_id)
+            .task_turn_status(
+                instance_id,
+                environment_id,
+                thread_id,
+                &coords.run_id,
+                coords.base_commit.as_deref(),
+            )
             .await?
         {
             TaskTurnStatus::Failed { message } => TurnProbe::Failed(message),
@@ -5818,6 +5957,7 @@ pub(crate) async fn reconcile_active_turn(
         last_progress_at,
         baseline_progress,
         progress,
+        checkpoint,
         ended_at,
         ..
     } = &active.turn
@@ -5843,6 +5983,7 @@ pub(crate) async fn reconcile_active_turn(
     let last_progress_at = *last_progress_at;
     let baseline_progress = baseline_progress.as_deref().cloned();
     let stored_progress = progress.as_deref().cloned();
+    let checkpoint = checkpoint.as_deref().cloned();
     let ended_at = *ended_at;
 
     // Conn does not confirm the failure, or the node cannot read a receipt: ask again soon, for a bounded time.
@@ -5952,25 +6093,36 @@ pub(crate) async fn reconcile_active_turn(
             activity,
         } => {
             let agent = store::agent(agent_id).await?;
-            let agent_metrics_before =
-                TurnProgress::from_metrics(agent.usage.as_ref(), agent.line_diff.as_ref());
+            // A turn the watchdog has no snapshot of is measured against its last checkpoint. The agent's stored metrics
+            // never are: the card's refresh writes them too, and what it read is progress of this turn. They only seed
+            // a turn from before the timestamps.
+            let metrics_before = if accepted_at.is_none() && last_progress_at.is_none() {
+                TurnProgress::stored(&agent)
+            } else {
+                checkpoint
+            };
+            let reading = metrics::Reading {
+                asked_at,
+                base: coords.base_commit.clone(),
+                usage,
+                line_diff,
+            };
             // The probe asked about the conversation the turn ran in; a reply for any other is stale.
-            if (usage.is_some() || line_diff.is_some())
+            if (reading.usage.is_some() || reading.line_diff.is_some())
                 && let Some((environment, thread)) = &coords.conn_ref
             {
-                store::save_metrics(
-                    agent_id,
-                    (environment, thread),
-                    usage.as_ref(),
-                    line_diff.as_ref(),
-                )
+                Box::pin(tasks::transaction(async {
+                    if metrics::save(task, agent_id, (environment, thread), &reading).await? {
+                        changed(task).await?;
+                    }
+                    Ok(())
+                }))
                 .await?;
             }
             let fresh = TurnProgress::from_probe(
-                usage.as_ref(),
-                line_diff.as_ref(),
+                &reading,
                 activity.as_deref(),
-                stored_progress.as_ref().or(agent_metrics_before.as_ref()),
+                stored_progress.as_ref().or(metrics_before.as_ref()),
             );
             evaluate_turn_progress(
                 &TurnStallContext {
@@ -5983,7 +6135,7 @@ pub(crate) async fn reconcile_active_turn(
                     ended_at,
                     baseline_progress: baseline_progress.as_ref(),
                     stored_progress: stored_progress.as_ref(),
-                    agent_metrics_before: agent_metrics_before.as_ref(),
+                    metrics_before: metrics_before.as_ref(),
                     now,
                     recovery: if cut_off {
                         StallRecovery::None
@@ -6008,7 +6160,7 @@ struct TurnStallContext<'a> {
     ended_at: Option<DateTime<Utc>>,
     baseline_progress: Option<&'a TurnProgress>,
     stored_progress: Option<&'a TurnProgress>,
-    agent_metrics_before: Option<&'a TurnProgress>,
+    metrics_before: Option<&'a TurnProgress>,
     now: DateTime<Utc>,
     /// A run Conn already cut off is never sent again, however long its thread's other work stalls.
     recovery: StallRecovery,
@@ -6022,7 +6174,7 @@ async fn evaluate_turn_progress(
     // `last_progress_at = now` and the current metrics baseline on the first tick instead of
     // falling back to `group.updated_at` (which is stale on healthy multi-round tasks).
     if ctx.accepted_at.is_none() && ctx.last_progress_at.is_none() {
-        let seed_metrics = fresh.or_else(|| ctx.agent_metrics_before.cloned());
+        let seed_metrics = fresh.or_else(|| ctx.metrics_before.cloned());
         tasks::transaction(async {
             if let Some(mut workflow) = store::workflow(ctx.task).await?
                 && let Step::Agent(active) = &mut workflow.step
@@ -6055,7 +6207,7 @@ async fn evaluate_turn_progress(
 
     // Progress first: continuation runs after `TurnFinished`, a long single run that adds
     // items, or any other observable change keeps the turn alive, ended or not.
-    let previous = ctx.stored_progress.or(ctx.agent_metrics_before);
+    let previous = ctx.stored_progress.or(ctx.metrics_before);
     let progressed = match (&fresh, previous) {
         (Some(current), Some(prev)) => current.advanced_since(prev),
         (Some(current), None) => current.has_progress(),
@@ -6182,7 +6334,8 @@ async fn flag_inactive(
 
 /// Stores the latest metrics snapshot, and `progress_at` as the time of progress when it is set. A baseline taken
 /// before live activity was known gets the first activity seen, so later activity counts against
-/// it. A thread without metrics at acceptance has an empty baseline.
+/// it, and likewise the first lines compared with the task's base. A thread without metrics at acceptance has an empty
+/// baseline.
 async fn save_progress(
     ctx: &TurnStallContext<'_>,
     fresh: Option<TurnProgress>,
@@ -6191,10 +6344,14 @@ async fn save_progress(
     let Some(snapshot) = fresh else {
         return Ok(());
     };
-    let fill_baseline = snapshot.activity.is_some()
+    let fill_baseline = (snapshot.activity.is_some()
         && ctx
             .baseline_progress
-            .is_none_or(|base| base.activity.is_none());
+            .is_none_or(|base| base.activity.is_none()))
+        || (snapshot.line_diff_from_base
+            && ctx
+                .baseline_progress
+                .is_none_or(|base| !base.line_diff_from_base));
     if progress_at.is_none() && !fill_baseline && ctx.stored_progress == Some(&snapshot) {
         return Ok(());
     }
@@ -6218,6 +6375,17 @@ async fn save_progress(
                     last_work_progress_at: None,
                     ..activity.clone()
                 });
+            }
+            if snapshot.line_diff_from_base {
+                let base = stored_baseline.get_or_insert_with(Box::default);
+                if !base.line_diff_from_base {
+                    base.line_diff_from_base = true;
+                    [
+                        base.line_diff_files,
+                        base.line_diff_additions,
+                        base.line_diff_deletions,
+                    ] = snapshot.lines();
+                }
             }
             *stored = Some(Box::new(snapshot));
             store::save(ctx.task, &workflow).await?;
@@ -6420,7 +6588,7 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
     }
     // Reconcile active accepted turns without holding any task lock across remote Conn RPCs.
     for task in active_turns {
-        if reconcile_active_turn(host, task, now).await? {
+        if Box::pin(reconcile_active_turn(host, task, now)).await? {
             settled.push(task);
         }
     }

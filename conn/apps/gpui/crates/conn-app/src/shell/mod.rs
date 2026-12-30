@@ -11,8 +11,10 @@
 //! - Below [`NARROW_WINDOW_PX`] the thread list and the right panel lie over the thread
 //!   ([`narrow_overlay`]).
 
-use conn_theme::{Appearance, Rgba, ShellGeometry, Tokens, color_mix_oklab};
-pub(crate) use conn_ui::chrome::{CardClip, card_corners, card_fill};
+use conn_theme::{ShellGeometry, Tokens};
+pub(crate) use conn_ui::chrome::{
+    CardClip, card_corners, card_fill, muted_on_outer_shell, outer_shell_fill,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Bounds, Corners, Div, InteractiveElement as _, MouseButton, ParentElement as _, Pixels, Size,
@@ -72,27 +74,6 @@ pub(crate) fn narrow_panel_bounds(
 #[must_use]
 pub(crate) fn narrow_panel_width(viewport_w: f32) -> f32 {
     NARROW_PANEL_MAX_WIDTH_PX.min(viewport_w * NARROW_PANEL_WINDOW_FRACTION)
-}
-
-/// The outer shell's fill. The shared `shell_fill` also reaches Conn for iPhone, so the Mac's
-/// darker light shell is mixed here: opaque, as a tint over the window's material would take its
-/// colour from the wallpaper and lose the gaps between the light cards.
-#[must_use]
-pub(crate) fn outer_shell_fill(tokens: &Tokens) -> Rgba {
-    match tokens.appearance {
-        Appearance::Light => color_mix_oklab(tokens.sidebar, 0.95, tokens.foreground),
-        Appearance::Dark => tokens.shell_fill,
-    }
-}
-
-/// `muted` text or an icon as it stands on the outer shell (the headers): darker in light, to
-/// keep a contrast of 4.5:1.
-#[must_use]
-pub(crate) fn muted_on_outer_shell(tokens: &Tokens, muted: Rgba) -> Rgba {
-    match tokens.appearance {
-        Appearance::Light => color_mix_oklab(muted, 0.92, Rgba::new(0.0, 0.0, 0.0, 1.0)),
-        Appearance::Dark => muted,
-    }
 }
 
 /// Which sides of a card have a gap and another card. The gap is a column of its own, so only the

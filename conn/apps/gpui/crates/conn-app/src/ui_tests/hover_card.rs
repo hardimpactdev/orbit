@@ -19,7 +19,7 @@ use super::{
 };
 
 /// The fill painted for the element at `bounds`, and its line, which GPUI may paint in pieces.
-fn painted_card(window: &gpui_kit::Window, bounds: Bounds<Pixels>) -> (Quad, Vec<Quad>) {
+pub(super) fn painted_card(window: &gpui_kit::Window, bounds: Bounds<Pixels>) -> (Quad, Vec<Quad>) {
     let scale = window.scale_factor();
     let close = |a: Pixels, b: Pixels| f32::from(a - b).abs() <= 0.5;
     let boxes: Vec<Quad> = window
@@ -91,6 +91,93 @@ fn hover_card_radius_matches_thread_details_card(cx: &mut TestAppContext) {
             }
         })
         .expect("mounted window");
+    }
+}
+
+/// How much each card darkens what is under it, down from its edge: the hover card's shadow is the
+/// details card's. Measured against a frame without the card, so what lies there does not count.
+#[cfg(target_os = "macos")]
+#[test]
+fn hover_card_has_the_thread_details_cards_shadow() {
+    let mut ctx = super::headless_shot_context();
+    for theme_id in ["dark-ocean", "conn-light"] {
+        let theme = conn_theme::theme_by_id(theme_id).expect("a built-in theme");
+        let tokens = conn_theme::Tokens::derive(&theme);
+        let (window, app) = crate::panels::shots::open(
+            &mut ctx,
+            &tokens.clone(),
+            (1100.0, 900.0),
+            move |window, cx| ConnMacApp::new(theme_id.into(), tokens, None, window, cx),
+        );
+        ctx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_shell(kitchen_sink_shell(), cx);
+                app.set_thread_for_test("thread-selected".to_owned(), kitchen_sink_thread(), cx);
+            });
+        });
+        ctx.run_until_parked();
+        ctx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .expect("the window is open");
+        let plain = ctx.capture_screenshot(window).expect("a screenshot");
+        let mut alphas = Vec::new();
+        for id in ["thread-details-card", "sidebar-thread-hover-card"] {
+            let details = id == "thread-details-card";
+            ctx.update_window(window, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    if details {
+                        app.toggle_thread_details(window, cx);
+                    } else {
+                        app.open_thread_hover_for_test("thread-pinned", cx);
+                    }
+                });
+            })
+            .expect("the window is open");
+            ctx.run_until_parked();
+            let (bounds, scale) = ctx
+                .update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.render_frame(cx);
+                    (window.find(id).bounds(), window.scale_factor())
+                })
+                .expect("the window is open");
+            let image = ctx.capture_screenshot(window).expect("a screenshot");
+            ctx.update_window(window, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    if details {
+                        app.toggle_thread_details(window, cx);
+                    } else {
+                        app.dismiss_thread_hover(cx);
+                    }
+                });
+            })
+            .expect("the window is open");
+            let x = (f32::from(bounds.center().x) * scale) as u32;
+            let at = |down: f32| {
+                let y = ((f32::from(bounds.bottom()) + down) * scale) as u32;
+                let sum = |image: &image::RgbaImage| {
+                    // A few pixels beside each other even out the dither.
+                    (x - 4..x + 4)
+                        .flat_map(|x| image.get_pixel(x, y).0[..3].to_vec())
+                        .map(f32::from)
+                        .sum::<f32>()
+                };
+                1.0 - sum(&image) / sum(&plain)
+            };
+            alphas.push([2.0, 8.0, 16.0, 24.0, 32.0].map(at));
+        }
+        for (details, hover) in alphas[0].iter().zip(&alphas[1]) {
+            assert!(
+                (details - hover).abs() < 0.03,
+                "{theme_id}: {alphas:?} differ"
+            );
+        }
+        assert!(
+            alphas[0][0] > 0.08,
+            "{theme_id}: a shadow at all: {alphas:?}"
+        );
     }
 }
 

@@ -17,7 +17,7 @@ use conn_state::ThreadShell;
 use conn_state::providers::ModelCatalog;
 use conn_theme::Tokens;
 use gpui_kit::{
-    AnyElement, BoxShadow, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
     SharedString, Styled as _, TestSupportExt as _, WeakEntity, anchored, canvas, div, point, px,
 };
 
@@ -94,18 +94,6 @@ impl ConnMacApp {
             cx.notify();
         }
     }
-}
-
-/// `shadow-xl shadow-black/25`: Tailwind's two `shadow-xl` layers recoloured.
-fn card_shadow() -> Vec<BoxShadow> {
-    let layer = |y: f32, blur: f32, spread: f32| BoxShadow {
-        color: gpui_kit::hsla(0.0, 0.0, 0.0, 0.25),
-        offset: point(px(0.0), px(y)),
-        blur_radius: px(blur),
-        spread_radius: px(spread),
-        inset: false,
-    };
-    vec![layer(20.0, 25.0, -5.0), layer(8.0, 10.0, -6.0)]
 }
 
 fn detail_row(
@@ -421,7 +409,6 @@ pub(crate) fn render_thread_hover_card(
         .max_w(px(max_width))
         .px(px(8.0))
         .py(px(4.0))
-        .shadow(card_shadow())
         .child(body);
 
     // `anchored` rounds its way from where it is laid out to `position`, and the card's top may be

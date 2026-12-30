@@ -1353,3 +1353,93 @@ fn settings_modal_nav_and_search_include_passwords(cx: &mut TestAppContext) {
         "Passwords page renders Protection switch"
     );
 }
+
+/// In Settings the first Escape closes only the dialog, also with the keyboard in one of its
+/// fields, and leaves the keyboard in Settings, so that the next one closes that.
+#[gpui_kit::test]
+fn escape_closes_the_dialog_and_then_settings(cx: &mut TestAppContext) {
+    use crate::{SettingsConnectionInfo, SettingsEvent, SettingsModal, SettingsPage};
+
+    let server = Arc::new(FakeServerBackend::new(vec![stored_login()]));
+    let (window, modal) = cx.update(|cx| {
+        let tokens = init(cx);
+        gpui_kit::open_window(tall_window(), cx, |window, cx| {
+            window.activate_window();
+            cx.new(|cx| {
+                let mut modal = SettingsModal::new(
+                    "dark-ocean",
+                    tokens.clone(),
+                    false,
+                    false,
+                    SettingsConnectionInfo::default(),
+                    None,
+                    Vec::new(),
+                    (None, String::new()),
+                    crate::OrbitSettingsInfo::default(),
+                    &[],
+                    window,
+                    cx,
+                );
+                modal.passwords = cx.new(|_| {
+                    PasswordsView::with_backends(
+                        tokens,
+                        ShellGeometry::default(),
+                        Arc::new(FakeLocalBackend::new()),
+                        Some(server as Arc<dyn ServerPasswordsBackend>),
+                    )
+                });
+                modal.select_page(SettingsPage::Passwords, cx);
+                modal
+            })
+        })
+        .expect("window opens")
+    });
+    cx.run_until_parked();
+    let closed = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&closed);
+    let _sub = cx.update(|cx| {
+        cx.subscribe(&modal, move |_, event: &SettingsEvent, _| {
+            if *event == SettingsEvent::Close {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    });
+    let view = cx.update(|cx| modal.read(cx).passwords.clone());
+    let press_escape = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .expect("window");
+        cx.run_until_parked();
+    };
+
+    for in_a_field in [false, true] {
+        let before = closed.load(Ordering::SeqCst);
+        open_edit_dialog(cx, window, &view, stored_login());
+        assert!(has(cx, window, "Edit test login"));
+        if in_a_field {
+            cx.update_window(window, |_, window, cx| {
+                let label = view
+                    .read(cx)
+                    .test_login_dialog
+                    .as_ref()
+                    .expect("dialog")
+                    .label
+                    .clone();
+                label.update(cx, |state, cx| state.focus(window, cx));
+            })
+            .expect("window");
+        }
+        press_escape(cx);
+        assert!(!has(cx, window, "Edit test login"), "{in_a_field}: dialog");
+        assert_eq!(closed.load(Ordering::SeqCst), before, "{in_a_field}");
+        press_escape(cx);
+        assert_eq!(
+            closed.load(Ordering::SeqCst),
+            before + 1,
+            "{in_a_field}: the next Escape closes Settings"
+        );
+    }
+}

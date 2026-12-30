@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { handleToolCall, installSendShortcut, sendActiveDraft } from "../src/bridge";
 import { formatRequestBody, prettyJson } from "../src/lib/jsonFormat";
+import { formBody, formRows } from "../src/lib/requestBody";
 import { formatResponseBody } from "../src/lib/responseView";
+import { COLOUR_LIMIT, highlight, type Language, textLanguage } from "../src/lib/syntax";
 import { createDraft, DEFAULT_OWNER_KEY, useApiPanelStore } from "../src/store/apiStore";
-import type { ApiRequestPayload, ApiResponsePayload } from "../src/types";
+import type { ApiRequestDraft, ApiRequestPayload, ApiResponsePayload } from "../src/types";
 
 const originalFetch = globalThis.fetch;
 const LOSSY = '{"z":9007199254740993,"b":-9007199254740993,"10":1e400,"a":[1.50,"\\u00e9"],"1":{}}';
@@ -42,6 +44,23 @@ function mockBridge() {
     return new Response(JSON.stringify(response), { status: 200 });
   }) as typeof fetch;
   return { sent, release: () => pending.splice(0).forEach((resolve) => resolve()) };
+}
+
+/** The open request, changed as its editor changes it. */
+function edit(patch: Partial<ApiRequestDraft>): ApiRequestDraft {
+  const store = useApiPanelStore.getState();
+  const id = store.byOwner[DEFAULT_OWNER_KEY]!.activeTabId!;
+  store.updateTab(DEFAULT_OWNER_KEY, id, patch);
+  return useApiPanelStore.getState().byOwner[DEFAULT_OWNER_KEY]!.tabs.find((t) => t.id === id)!;
+}
+
+/** What went out for the open request. */
+async function send(bridge: ReturnType<typeof mockBridge>): Promise<ApiRequestPayload> {
+  const sending = sendActiveDraft();
+  await Bun.sleep(0);
+  bridge.release();
+  await sending;
+  return bridge.sent.at(-1)!;
 }
 
 function keydown(target: EventTarget, init: Record<string, unknown>) {
@@ -105,6 +124,144 @@ describe("send shortcut", () => {
     expect(keydown(panel, { metaKey: true }).defaultPrevented).toBe(true);
     expect(bridge.sent).toHaveLength(0);
     dispose();
+  });
+});
+
+describe("the body as it is typed and sent", () => {
+  const POST = { method: "POST", url: "https://app.test/items" } as const;
+  const TEXTS = [
+    LOSSY,
+    '{"a":1,"a":2, "b" : [true,null,-0.0] }\n',
+    '{"open": "never closed, \\u00g1 <b>&amp;</b>',
+    '{\r\n\t"line": "caf\u00e9 \ud83d\ude80"\r\n}  ',
+    "// not JSON {]}",
+    '<?xml version="1.0"?><a b="1 &lt; 2"><!-- c --><script>let x = "</b>"</script></a',
+    "",
+  ];
+
+  beforeEach(reset);
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test("colours show every text as it is, and it goes out byte for byte", async () => {
+    type Piece = { readonly type: string; readonly value?: string; readonly children?: Piece[] };
+    const joined = (pieces: Piece[]): string =>
+      pieces.map((piece) => piece.value ?? joined(piece.children ?? [])).join("");
+    const bridge = mockBridge();
+    for (const body of TEXTS) {
+      for (const language of ["json", "xml"] satisfies Language[]) {
+        expect(joined(highlight(language, body) as Piece[])).toBe(body);
+      }
+      for (const bodyMode of ["json", "raw", "form"] as const) {
+        edit({ ...POST, body, bodyMode });
+        expect((await send(bridge)).body).toBe(body === "" ? null : body);
+      }
+    }
+  });
+
+  test("a body is coloured by its format or its content type, up to a length", () => {
+    expect(textLanguage("application/problem+json", "{}")).toBe("json");
+    expect(textLanguage("application/xml", "<a/>")).toBe("xml");
+    expect(textLanguage("text/html; charset=utf-8", "<a>")).toBe("xml");
+    expect(textLanguage("text/csv", "{}")).toBeNull();
+    expect(textLanguage("json", " ".repeat(COLOUR_LIMIT))).toBe("json");
+    expect(textLanguage("json", " ".repeat(COLOUR_LIMIT + 1))).toBeNull();
+  });
+
+  test("GET, HEAD and None send no body and keep its text", async () => {
+    const bridge = mockBridge();
+    const body = '{"kept":true}';
+    for (const patch of [{ method: "GET" }, { method: "HEAD" }, { bodyMode: "none" }] as const) {
+      const draft = edit({ ...POST, body, bodyMode: "json", ...patch });
+      const payload = await send(bridge);
+      expect(payload.body).toBeNull();
+      expect(payload.headers.some((header) => header.name === "Content-Type")).toBe(false);
+      expect(draft.body).toBe(body);
+    }
+    edit({ ...POST, bodyMode: "json" });
+    expect((await send(bridge)).body).toBe(body);
+  });
+
+  test("Enter in the body sends nothing; ⌘↵, Ctrl+↵ and play send once each", async () => {
+    const bridge = mockBridge();
+    edit({ ...POST, body: '{"a":' });
+    const body = new EventTarget();
+    const dispose = installSendShortcut(body, sendActiveDraft);
+    expect(keydown(body, {}).defaultPrevented).toBe(false);
+    expect(keydown(body, { shiftKey: true }).defaultPrevented).toBe(false);
+    expect(keydown(body, { metaKey: true, isComposing: true }).defaultPrevented).toBe(false);
+    expect(bridge.sent).toHaveLength(0);
+    for (const [index, press] of [
+      () => keydown(body, { metaKey: true }),
+      () => keydown(body, { ctrlKey: true }),
+      () => void sendActiveDraft(),
+    ].entries()) {
+      press();
+      press();
+      expect(await sendActiveDraft()).toBe(false);
+      expect(bridge.sent).toHaveLength(index + 1);
+      bridge.release();
+      await Bun.sleep(0);
+    }
+    expect(new Set(bridge.sent.map((payload) => payload.body))).toEqual(new Set(['{"a":']));
+    dispose();
+  });
+});
+
+describe("a form's rows", () => {
+  const names = (rows: ReturnType<typeof formRows>) =>
+    rows.map((row) => [row.name, row.value, row.enabled]);
+  const read = (body: string, form: ApiRequestDraft["form"] = []) => formRows({ body, form });
+
+  test("show values as they are and send them whole", () => {
+    const body = "team=R%26D&q=foo?bar&?x=1&note=a+b%3Dc&flag";
+    const rows = read(body);
+    expect(names(rows)).toEqual([
+      ["team", "R&D", true],
+      ["q", "foo?bar", true],
+      ["?x", "1", true],
+      ["note", "a b=c", true],
+      ["flag", "", true],
+    ]);
+    expect(formBody(rows)).toBe(body);
+    const added = [...rows, { id: "new", name: "to", value: "R&D #1", enabled: true }];
+    expect(formBody(added)).toBe(`${body}&to=R%26D+%231`);
+  });
+
+  test("keep the bytes they were read with in any order, until their text changes", () => {
+    const body = "city=Orl%E9ans&a=x%20y&a=x+y&nl=1%0D%0A2&flag";
+    const rows = read(body);
+    expect(formBody([...rows].reverse())).toBe("flag&nl=1%0D%0A2&a=x+y&a=x%20y&city=Orl%E9ans");
+    const change = (index: number, patch: { name?: string; value?: string }) =>
+      formBody(rows.map((row, at) => (at === index ? { ...row, ...patch } : row)));
+    expect(change(1, { value: "x z" })).toBe("city=Orl%E9ans&a=x+z&a=x+y&nl=1%0D%0A2&flag");
+    expect(change(0, { name: "to wn" })).toBe("to+wn=Orl%E9ans&a=x%20y&a=x+y&nl=1%0D%0A2&flag");
+    expect(change(4, { value: "1" })).toBe("city=Orl%E9ans&a=x%20y&a=x+y&nl=1%0D%0A2&flag=1");
+  });
+
+  test("rows that are off or empty stay, and are not sent", () => {
+    const rows = [
+      ...read("a=x%20y&b=2").map((row) => (row.name === "a" ? { ...row, enabled: false } : row)),
+      { id: "new", name: "", value: "", enabled: true },
+    ];
+    expect(formBody(rows)).toBe("b=2");
+    expect(read("b=2", rows)).toBe(rows);
+    // Changed elsewhere, the body decides; what is off is kept, with its bytes.
+    const changed = read("c=3", rows);
+    expect(names(changed)).toEqual([
+      ["c", "3", true],
+      ["a", "x y", false],
+    ]);
+    expect(formBody(changed.map((row) => ({ ...row, enabled: true })))).toBe("c=3&a=x%20y");
+  });
+
+  test("a body that only changed its bytes replaces those of the rows", () => {
+    const rows = read("q=a%20b&n=1");
+    const edited = read("q=a+b&n=1", rows).map((row) =>
+      row.name === "n" ? { ...row, value: "2" } : row,
+    );
+    expect(formBody(edited)).toBe("q=a+b&n=2");
   });
 });
 

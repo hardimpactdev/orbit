@@ -2,17 +2,17 @@
 //! bottom sheet in the chat card, with a drag handle on its top edge.
 
 use conn_theme::Tokens;
-use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::v_flex;
 use gpui_kit::{
     Context, CursorStyle, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement as _, Styled as _, div, px,
+    MouseDownEvent, ParentElement as _, Styled as _, TestSupportExt as _, div, px,
 };
 
 use super::ConnMacApp;
 use crate::a11y::ConnA11yExt as _;
 use crate::panels::terminal::TerminalPanel;
-use conn_ui::color::to_hsla;
+use crate::shell::CARD_EDGE_PX;
+use conn_ui::chrome;
 
 /// The drag handle straddles the drawer's top edge (`h-1.5` in Conn).
 const RESIZE_HANDLE_PX: f32 = 6.0;
@@ -24,25 +24,17 @@ pub(crate) fn render_terminal_drawer(
     tokens: &Tokens,
     cx: &mut Context<'_, ConnMacApp>,
 ) -> impl IntoElement + use<> {
-    let stripe = to_hsla(tokens.sidebar_border);
     let handle = div()
         .id("terminal-drawer-resize")
         .a11y_group("shell.terminal-drawer.resize", "Resize terminal drawer")
+        .test_support()
         .absolute()
         .top(px(-RESIZE_HANDLE_PX / 2.0))
         .left_0()
         .right_0()
         .h(px(RESIZE_HANDLE_PX))
-        .flex()
-        .items_center()
-        .group("terminal-drawer-handle")
+        // Only the pointer's shape shows it.
         .cursor(CursorStyle::ResizeUpDown)
-        .child(
-            div()
-                .w_full()
-                .h(px(1.0))
-                .group_hover("terminal-drawer-handle", move |s| s.bg(stripe)),
-        )
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|app, event: &MouseDownEvent, _, cx| {
@@ -58,13 +50,15 @@ pub(crate) fn render_terminal_drawer(
     div()
         .id("terminal-drawer")
         .a11y_group("shell.terminal-drawer", "Terminal drawer")
+        .test_support()
         .relative()
         .flex_shrink_0()
-        .w_full()
+        // The terminal's insets count from the painted card, so the drawer covers its edge too.
+        .mx(px(-CARD_EDGE_PX))
+        .mb(px(-CARD_EDGE_PX))
         .h(px(height))
         .border_t_1()
-        .border_color(to_hsla(tokens.shell_divider))
+        .border_color(chrome::bar_line(tokens))
         .child(v_flex().size_full().child(terminal.clone()))
         .child(handle)
-        .test_support()
 }

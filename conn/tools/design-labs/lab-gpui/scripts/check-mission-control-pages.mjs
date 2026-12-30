@@ -107,6 +107,7 @@ const look = () => {
   const line = root.querySelector('.mcx[aria-label="Dashboard"]') ? 20 : root.querySelector(".mcx-table[data-roomy]") ? 16 : 12;
   starts(".mcx-card", "own", (element) => (roomy(element) ? 16 : 8));
   starts(".mcx-group-head", "own", (element) => (roomy(element) ? 16 : 8));
+  starts(".statistic-cell", "own", 20);
   starts(".mcx-table:not(.mcx-card .mcx-table)", "page", (element) => (element.dataset.roomy ? 16 : 12));
   starts(".mc-properties:not(.mcx-card .mc-properties, dialog .mc-properties)", "page", 12);
   starts(".mc-detail-head h2, .mc-detail-notice, .mcx-cards > p, .mc-detail-content > p, .mc-rows", "page", 12);

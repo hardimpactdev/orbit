@@ -340,7 +340,7 @@ impl Extension for Tasks {
     }
 
     fn scheduled_work(&self) -> &'static [ScheduledWork] {
-        static WORK: [ScheduledWork; 5] = [
+        static WORK: [ScheduledWork; 6] = [
             ScheduledWork {
                 period: workflow::ACTIVE_TURN_RECONCILE_PERIOD,
                 tick: || Box::pin(workflow::reconcile_active_turns_tick()),
@@ -369,6 +369,11 @@ impl Extension for Tasks {
                 // Check the durable week slot on the same cadence as observation.
                 period: std::time::Duration::from_hours(1),
                 tick: || Box::pin(maintenance::routine::tick()),
+                while_disabled: false,
+            },
+            ScheduledWork {
+                period: metrics::REFRESH_PERIOD,
+                tick: || Box::pin(workflow::refresh_active_turns_tick()),
                 while_disabled: false,
             },
         ];

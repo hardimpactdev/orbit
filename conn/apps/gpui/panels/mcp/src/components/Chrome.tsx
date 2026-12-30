@@ -1,42 +1,147 @@
-import { useEffect, useRef, useState, type ReactNode, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type HTMLAttributes,
+  type InputHTMLAttributes,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
+
 import { Icon, type Glyph } from "./Icon";
 
-/** The lab's icon button (`Tool`): a ghost glyph with its label as tooltip and accessible name. */
-export function Tool({
+// The parts the lab's panels share (`tools/design-labs/lab-gpui/src/mock`: `PanelBar`, `Pill`,
+// `Checkbox`, `TextBox`), under the lab's class names.
+
+const classes = (...names: (string | undefined)[]) => names.filter(Boolean).join(" ");
+
+/**
+ * One row of controls, 4px from the edges and from each other. `line` divides it from what follows;
+ * `underLine` is for a nested row right under another one's line, whose tabs need no space above.
+ */
+export function Bar({
+  label,
+  line,
+  underLine,
+  children,
+  ...props
+}: HTMLAttributes<HTMLDivElement> & { label: string; line?: boolean; underLine?: boolean }) {
+  return (
+    <div
+      role="toolbar"
+      aria-label={label}
+      {...props}
+      className="panel-bar"
+      data-line={line || undefined}
+      data-under-line={underLine || undefined}
+    >
+      {children}
+    </div>
+  );
+}
+
+/** Controls that belong together. `wide` takes the width that is left. */
+export const BarGroup = ({
+  wide,
+  className,
+  ...props
+}: HTMLAttributes<HTMLSpanElement> & { wide?: boolean }) => (
+  <span {...props} className={classes("panel-bar-group", className)} data-wide={wide || undefined} />
+);
+
+/** A short line in a group, between a selector and the text beside it. */
+export const BarDivider = () => <i className="panel-bar-divider" aria-hidden="true" />;
+
+/** Pushes what follows to the far end. */
+export const BarSpacer = () => <i className="panel-bar-spacer" />;
+
+/** With only an icon a button is square and `label` is its tooltip; with words they stand beside it. */
+export function BarButton({
   icon,
   label,
-  onClick,
-  disabled,
-  expanded,
-  pressed,
-  busy,
+  caret,
+  children,
   className,
-}: {
-  icon: Glyph;
-  label: string;
-  onClick: () => void;
-  disabled?: boolean;
-  expanded?: boolean;
-  pressed?: boolean;
-  busy?: boolean;
-  className?: string;
-}) {
+  ...props
+}: ComponentProps<"button"> & { icon?: Glyph; label: string; caret?: boolean }) {
   return (
     <button
       type="button"
-      className={className ? "tool " + className : "tool"}
-      data-tip={label}
       aria-label={label}
-      aria-expanded={expanded}
-      aria-pressed={pressed}
-      aria-busy={busy || undefined}
-      disabled={disabled}
-      onClick={onClick}
+      data-tip={children ? undefined : label}
+      {...props}
+      className={classes("panel-bar-button", className)}
+      data-text={children ? true : undefined}
     >
-      <Icon name={icon} />
+      {icon && <Icon name={icon} />}
+      {children}
+      {caret && <Icon name="chevron-down" />}
     </button>
   );
 }
+
+/** The main action on `item`, submitting `form`. `running` is what it says while it waits. */
+export const Play = ({
+  label,
+  item,
+  running,
+  disabled,
+  form,
+}: {
+  label: string;
+  /** What it runs, as the list shows it: for screen readers, which do not have the list in view. */
+  item: string;
+  running?: string | false;
+  disabled?: boolean;
+  form: string;
+}) => (
+  <BarButton
+    type="submit"
+    form={form}
+    icon={running ? "spinner" : "play"}
+    label={(running || label) + " " + item}
+    data-tip={running || label + " (⌘↵)"}
+    data-primary
+    aria-busy={!!running || undefined}
+    disabled={!!running || disabled}
+  />
+);
+
+/** What a pill is about: a state, or the kind of a value, in the colour that kind has in JSON. */
+export type Tone =
+  | "neutral"
+  | "success"
+  | "warning"
+  | "error"
+  | "string"
+  | "number"
+  | "choice"
+  | "object";
+
+/** A word that stands behind a name: a state, a hint, a type. */
+export const Pill = ({
+  tone = "neutral",
+  tip,
+  children,
+}: {
+  tone?: Tone;
+  tip?: string;
+  children: ReactNode;
+}) => (
+  <span className="tone-pill" data-tone={tone} data-tip={tip}>
+    {children}
+  </span>
+);
+
+/** A real checkbox, drawn as a 14px box. */
+export const Checkbox = (props: Omit<InputHTMLAttributes<HTMLInputElement>, "type">) => (
+  <span className="mcp-checkbox">
+    <input type="checkbox" {...props} />
+    <Icon name="check" />
+  </span>
+);
 
 /**
  * One tooltip for every `[data-tip]` element inside `root`, as the lab's desktop tooltip: shown
@@ -56,6 +161,8 @@ export function Tooltip() {
     function show(event: Event) {
       const anchor = anchorOf(event.target);
       if (!tip || !anchor?.dataset.tip || anchor.getAttribute("aria-expanded") === "true") return;
+      // A menu gives the focus back to its button, also after a press
+      if (event.type === "focusin" && !(event.target as Element).matches(":focus-visible")) return;
       tip.textContent = anchor.dataset.tip;
       tip.hidden = false;
       const rect = anchor.getBoundingClientRect();
@@ -92,7 +199,8 @@ export function Tooltip() {
   return <div className="mcp-tooltip" ref={ref} role="tooltip" hidden />;
 }
 
-function navigate(e: KeyboardEvent, selector: string, horizontal: boolean) {
+/** Arrow keys, Home and End between the buttons of a row or a list. */
+export function navigate(e: KeyboardEvent, selector: string, horizontal: boolean) {
   const keys = horizontal ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"];
   if (![...keys, "Home", "End"].includes(e.key)) return;
   const items = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>(selector));
@@ -108,37 +216,52 @@ function navigate(e: KeyboardEvent, selector: string, horizontal: boolean) {
   items[next].focus();
   if (horizontal) items[next].click();
 }
+
+/** Underlined tabs, on the line of the `Bar` they stand in. */
 export function Tabs<T extends string>({
   label,
   items,
   active,
   onSelect,
-  trailing,
 }: {
   label: string;
-  items: readonly { id: T; count?: number }[];
+  /** `error` puts a red pill with that word behind the tab's own. */
+  items: readonly { id: T; count?: number; error?: string }[];
   active: T;
   onSelect: (tab: T) => void;
-  trailing?: ReactNode;
 }) {
+  const strip = useRef<HTMLDivElement>(null);
+  // Without room for all of them the tabs scroll; the chosen one is always in full view
+  useLayoutEffect(() => {
+    const row = strip.current!.getBoundingClientRect();
+    const tab = strip.current!.querySelector('[aria-selected="true"]')!.getBoundingClientRect();
+    strip.current!.scrollLeft +=
+      Math.min(0, tab.left - row.left) + Math.max(0, tab.right - row.right);
+  }, [active]);
   return (
-    <div className="mcp-tabs">
-      <div role="tablist" aria-label={label} onKeyDown={(e) => navigate(e, "button", true)}>
-        {items.map(({ id, count }) => (
-          <button
-            type="button"
-            role="tab"
-            key={id}
-            aria-selected={id === active}
-            tabIndex={id === active ? 0 : -1}
-            onClick={() => onSelect(id)}
-          >
-            {id}
-            {count !== undefined && <span>{count}</span>}
-          </button>
-        ))}
-      </div>
-      {trailing}
+    <div
+      ref={strip}
+      className="panel-bar-tabs"
+      role="tablist"
+      aria-label={label}
+      onKeyDown={(e) => navigate(e, "button", true)}
+    >
+      {items.map(({ id, count, error }) => (
+        <button
+          type="button"
+          role="tab"
+          key={id}
+          className="panel-bar-button"
+          aria-label={error ? id + ", " + error.toLowerCase() : undefined}
+          aria-selected={id === active}
+          tabIndex={id === active ? 0 : -1}
+          onClick={() => onSelect(id)}
+        >
+          {id}
+          {count !== undefined && <small>{count}</small>}
+          {error && <Pill tone="error">{error}</Pill>}
+        </button>
+      ))}
     </div>
   );
 }
@@ -150,6 +273,14 @@ export function Empty({ children }: { children: ReactNode }) {
     </div>
   );
 }
+
+/** What is wrong, or with `quiet` what is only good to know. */
+export const Notice = ({ quiet, children }: { quiet?: boolean; children: ReactNode }) => (
+  <p className="mcp-notice" role={quiet ? "status" : "alert"} data-quiet={quiet || undefined}>
+    {children}
+  </p>
+);
+
 export function Rail({
   kind,
   items,
@@ -169,24 +300,38 @@ export function Rail({
 }) {
   const [filter, setFilter] = useState("");
   const needle = filter.trim().toLowerCase();
-  const shown = items.filter((i) =>
-    (i.label + " " + (i.detail ?? "")).toLowerCase().includes(needle),
-  );
+  const matches = (i: (typeof items)[number]) =>
+    (i.label + " " + (i.detail ?? "")).toLowerCase().includes(needle);
+  const found = items.filter(matches);
+  // What is open beside the list stays in it, at its top, so that what play runs is always seen
+  const kept = items.filter((i) => i.id === selected && !matches(i));
+  const list = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (needle) list.current!.scrollTop = 0;
+  }, [needle]);
+  const label = "Filter " + kind.toLowerCase();
   return (
     <aside className="mcp-items">
-      <div className="mcp-search-bar">
-        <label className="mcp-search">
+      <Bar role="search" label={label}>
+        <label className="panel-bar-field">
           <Icon name="search" />
           <input
             type="search"
-            aria-label={"Filter " + kind.toLowerCase()}
+            aria-label={label}
             placeholder={kind}
+            spellCheck={false}
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key !== "Escape") return;
+              setFilter("");
+              e.currentTarget.blur();
+            }}
           />
         </label>
-      </div>
+      </Bar>
       <div
+        ref={list}
         className="mcp-items-list"
         role="group"
         aria-label={kind}
@@ -198,87 +343,18 @@ export function Rail({
             <span>{error}</span>
           </p>
         )}
-        {shown.map((i) => (
+        {[...kept, ...found].map((i) => (
           <div key={i.id}>
             {!needle && i.id === templates && <small>Templates</small>}
             <button type="button" aria-pressed={i.id === selected} onClick={() => select(i.id)}>
-              {i.label}
+              <span>{i.label}</span>
             </button>
           </div>
         ))}
-        {!shown.length && (
+        {!found.length && (
           <p>{loading ? "Loading…" : needle ? "No matches" : "No " + kind.toLowerCase()}</p>
         )}
       </div>
     </aside>
-  );
-}
-
-/** The Overview's Input list, as the lab's `FieldsList`; tools and prompts share it. */
-export function FieldsList({
-  fields,
-}: {
-  fields: readonly {
-    name: string;
-    type: string;
-    required?: boolean;
-    description?: string | null;
-    options?: readonly string[];
-    examples?: readonly string[];
-  }[];
-}) {
-  return (
-    <section className="mcp-fields-list" aria-label="Input">
-      <p>Input</p>
-      <div>
-        {fields.map((f) => (
-          <div key={f.name}>
-            <span className="mcp-field-name">
-              <code>{f.name}</code>
-              <span>{f.type}</span>
-              {f.required && <span>required</span>}
-            </span>
-            {f.description && <span>{f.description}</span>}
-            {!!f.options?.length && <code>{f.options.join(" | ")}</code>}
-            {!!f.examples?.length && (
-              <span className="mcp-field-examples">
-                {f.examples.length === 1 ? "Example" : "Examples"}{" "}
-                <code>{f.examples.join(", ")}</code>
-              </span>
-            )}
-          </div>
-        ))}
-      </div>
-    </section>
-  );
-}
-
-/** A form field's label column, as the lab's: name, required mark and type; the description is its tooltip. */
-export function FieldLabel({
-  name,
-  type,
-  required,
-  description,
-  descriptionId,
-}: {
-  name: string;
-  type: string;
-  required?: boolean;
-  description?: string | null;
-  descriptionId: string;
-}) {
-  return (
-    <span className="mcp-field-label">
-      <span className="mcp-field-name" data-tip={description || undefined}>
-        <code>{name}</code>
-        {required && <span className="mcp-required">*</span>}
-      </span>
-      <span>{type}</span>
-      {description && (
-        <span id={descriptionId} className="mcp-sr-only">
-          {description}
-        </span>
-      )}
-    </span>
   );
 }

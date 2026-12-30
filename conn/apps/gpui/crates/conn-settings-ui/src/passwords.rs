@@ -34,10 +34,10 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClickEvent, Context, Entity,
-    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, TestSupportExt as _, Transformation, Window, anchored, div, percentage,
-    point, px,
+    FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TestSupportExt as _, Transformation, Window, anchored, div,
+    percentage, point, px,
 };
 use serde_json::{Value, json};
 
@@ -283,7 +283,21 @@ struct TestLoginDialogState {
     otp_secret: Entity<InputState>,
     saving: bool,
     error: Option<String>,
+    /// What had the keyboard before the dialog.
+    return_focus: Option<FocusHandle>,
     _subscriptions: Vec<Subscription>,
+}
+
+impl TestLoginDialogState {
+    fn inputs(&self) -> [&Entity<InputState>; 5] {
+        [
+            &self.url,
+            &self.username,
+            &self.password,
+            &self.label,
+            &self.otp_secret,
+        ]
+    }
 }
 
 /// Settings › Passwords view.
@@ -446,9 +460,18 @@ impl PasswordsView {
         self.test_login_dialog.is_some()
     }
 
-    /// Closes any open Add / Edit test login dialog and clears its input fields.
+    /// Closes any open Add / Edit test login dialog and clears its input fields. The keyboard goes
+    /// back from a field to what had it before: with the field gone nothing would have it, and
+    /// Escape would not reach Settings.
     pub(crate) fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if let Some(dialog) = self.test_login_dialog.take() {
+            let in_a_field = dialog
+                .inputs()
+                .iter()
+                .any(|input| input.focus_handle(cx).is_focused(window));
+            if in_a_field && let Some(handle) = &dialog.return_focus {
+                window.focus(handle, cx);
+            }
             clear_test_login_dialog_inputs(&dialog, window, cx);
             self._test_login_reveal_task = None;
             cx.notify();
@@ -807,6 +830,7 @@ impl PasswordsView {
             otp_secret,
             saving: false,
             error: None,
+            return_focus: window.focused(cx),
             _subscriptions: subscriptions,
         });
         self._test_login_reveal_task = None;
@@ -2055,13 +2079,7 @@ fn clear_test_login_dialog_inputs(
     window: &mut Window,
     cx: &mut Context<'_, PasswordsView>,
 ) {
-    for input in [
-        &dialog.url,
-        &dialog.username,
-        &dialog.password,
-        &dialog.label,
-        &dialog.otp_secret,
-    ] {
+    for input in dialog.inputs() {
         input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
     }
 }

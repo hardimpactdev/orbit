@@ -281,7 +281,12 @@ export const createMcpPanelStore = () =>
   create<McpPanelState>()((set, get, api) => {
     /** Bumps on every connection change, so a server list fetched before it does not undo it. */
     let connectionEpoch = 0;
+    /** The newest call's id. */
     let callCount = 0;
+    /** The newest call shown here; an answer to an older one never replaces it. */
+    let shownCall = 0;
+    /** Per server, the newest call that ended with a session of it; its answer is not shown. */
+    const endedCalls = new Map<string, number>();
     /** Bumps when the panel's owner (thread) changes; late agent results of an earlier owner stay unseen. */
     let ownerEpoch = 0;
     /** Last known transport per server id; survives catalog errors and missing rows. */
@@ -354,6 +359,20 @@ export const createMcpPanelStore = () =>
     function generationOf(serverId: string): number | undefined {
       const state = sessions.get(serverId);
       return state?.kind === "valid" ? state.generation : undefined;
+    }
+
+    /**
+     * A numbered session that opened while an attempt was under way is newer than it: a failure of the
+     * attempt, which has no number, says nothing of it. Were it replaced after all, the host refuses the
+     * next request on it.
+     */
+    function outlives(serverId: string, tag: number): boolean {
+      const generation = generationOf(serverId);
+      const before = activeAttempts.get(tag)?.priorSessions.get(serverId);
+      return (
+        generation !== undefined &&
+        !(before?.kind === "valid" && before.generation === generation)
+      );
     }
 
     function uncertainReasonFor(serverId: string, root: string | undefined): string | null {
@@ -454,6 +473,20 @@ export const createMcpPanelStore = () =>
           "This server's session can no longer be confirmed. Connect again to use it.",
       });
       return true;
+    }
+
+    /** Ends a server's calls, up to one, with the session they ran on: its result goes, the draft stays. */
+    function endCalls(serverId: string, upTo = callCount) {
+      endedCalls.set(serverId, upTo);
+      const { invocation, selectedServerId } = get();
+      if (serverId === selectedServerId && invocation.status !== "idle" && invocation.id <= upTo) {
+        set({ invocation: empty.invocation });
+      }
+    }
+
+    /** An answer that comes after its session ended, or after a newer call was shown, changes nothing here. */
+    function isLate(serverId: string | null, id: number): boolean {
+      return id < shownCall || (serverId !== null && id <= (endedCalls.get(serverId) ?? 0));
     }
 
     function forget(serverId: string) {
@@ -568,10 +601,14 @@ export const createMcpPanelStore = () =>
             ...(info ? info.priorSessions.keys() : []),
           ]);
           for (const id of allIds) {
-            markUncertain(id, attemptRoot, true, reason, info?.priorSessions.get(id));
+            const state = sessions.get(id);
+            if (state?.kind === "valid" && outlives(id, tag))
+              sessions.set(id, { ...state, validatedAt: ++stateClock });
+            else markUncertain(id, attemptRoot, true, reason, info?.priorSessions.get(id));
           }
         } else {
           for (const id of serverIds) {
+            if (outlives(id, tag)) continue;
             markUncertain(
               id,
               attemptRoot,
@@ -612,14 +649,23 @@ export const createMcpPanelStore = () =>
       return target.serverId ? [target.serverId] : null;
     }
 
-    /** Records where a session now runs, if this reply comes from the server's latest attempt. */
+    /**
+     * Records where a session now runs, if it is newer than the one known here: by its number, or on a host
+     * without numbers if this reply comes from the server's latest attempt. It ends the calls of the session
+     * before it; a call that opened its own passes the one before it.
+     */
     function sessionOpened(
       serverId: string,
       root: string | undefined,
       attempt: number,
       generation: number | undefined,
+      lastCall = callCount,
     ) {
-      if (latestAttempt(serverId) > attempt) {
+      const known = generationOf(serverId);
+      const numbered = generation !== undefined && known !== undefined;
+      if (numbered && generation <= known) return;
+      endCalls(serverId, lastCall);
+      if (!numbered && latestAttempt(serverId) > attempt) {
         markUncertain(
           serverId,
           root,
@@ -629,7 +675,7 @@ export const createMcpPanelStore = () =>
         dropUnusable();
         return;
       }
-      targetedAttempts.set(serverId, attempt);
+      targetedAttempts.set(serverId, Math.max(attempt, targetedAttempts.get(serverId) ?? 0));
       sessionEpoch += 1;
       if (generation !== undefined) modernHost = true;
       sessions.set(serverId, {
@@ -794,8 +840,13 @@ export const createMcpPanelStore = () =>
       });
     }
 
-    /** A request bound to a replaced session was refused: mark it uncertain without erasing prior roots. */
-    function sessionReplaced(serverId: string) {
+    /**
+     * A request bound to a replaced session was refused: mark it uncertain without erasing prior roots. A
+     * refusal of an older session's request says nothing of the one that is here now.
+     */
+    function sessionReplaced(serverId: string, generation = generationOf(serverId)) {
+      if (generationOf(serverId) !== generation) return;
+      endCalls(serverId);
       markUncertain(
         serverId,
         undefined,
@@ -813,7 +864,7 @@ export const createMcpPanelStore = () =>
 
     function recordLocalCallRefusal(owner: number, tool: string, reason: string) {
       if (owner !== ownerEpoch) return;
-      callCount += 1;
+      shownCall = callCount += 1;
       set({
         agentNote: null,
         agentError: `An agent's call_tool ${tool} was refused before it ran: ${reason}`,
@@ -1208,6 +1259,7 @@ export const createMcpPanelStore = () =>
             !existing.openedHere &&
             get().selectedServerId !== server.id
           ) {
+            endCalls(server.id);
             sessions.set(server.id, {
               ...existing,
               generation: server.generation,
@@ -1359,6 +1411,7 @@ export const createMcpPanelStore = () =>
         }
         const { serverId } = connection;
         const owner = ownerEpoch;
+        endCalls(serverId);
         clearServerView();
         setConnection(empty.connection);
         if (connection.status === "error") return;
@@ -1395,6 +1448,9 @@ export const createMcpPanelStore = () =>
           return inScope(r.scope) && c.status === "connected" && c.serverId === serverId;
         };
         if (unconfirmed(serverId)) return;
+        const generation = generationOf(serverId);
+        /** Another session took its place: its list is not this one's, nor is its refusal. */
+        const ended = () => generationOf(serverId) !== generation;
         const owner = ownerEpoch;
         // A refresh keeps the list it replaces, so the selected tool and its draft stay usable.
         if (get().tools.status !== "ready") set({ tools: { status: "loading" } });
@@ -1402,17 +1458,17 @@ export const createMcpPanelStore = () =>
           const { value: tools } = await r.host.tools(
             r.projectKey,
             serverId,
-            generationOf(serverId),
+            generation,
           );
-          if (!current()) return;
+          if (!current() || ended()) return;
           set({ tools: { status: "ready", value: tools } });
           const selected = get().selectedTool;
           const shownNow = tools.find((tool) => tool.name === selected);
           if (shownNow) rebaseEditor(shownNow);
           if (selected !== null && !shownNow) clearDraft();
         } catch (error) {
-          if (!inScope(r.scope)) return;
-          if (isReplacedSession(error)) sessionReplaced(serverId);
+          if (!inScope(r.scope) || ended()) return;
+          if (isReplacedSession(error)) sessionReplaced(serverId, generation);
           if (owner !== ownerEpoch) {
             // An earlier thread's failure: the current thread lists the tools itself.
             if (get().tools.status !== "ready") set({ tools: { status: "idle" } });
@@ -1630,11 +1686,10 @@ export const createMcpPanelStore = () =>
           }
         }
         const { serverId } = connection;
-        callCount += 1;
-        const id = callCount;
+        const id = (shownCall = callCount += 1);
         set({ argumentError: null, invocation: { status: "running", id, tool: tool.name } });
-        // The call settles exactly once, whatever happens to the session meanwhile; a thread
-        // switch or a newer call replaces `invocation`, and then this reply is not shown.
+        // The call settles exactly once. The end of its session, a thread switch or a newer call
+        // takes `invocation` from it, and then this reply is not shown.
         const current = () => {
           const s = get();
           return inScope(r.scope) && s.invocation.status === "running" && s.invocation.id === id;
@@ -1676,8 +1731,9 @@ export const createMcpPanelStore = () =>
           });
         } catch (error) {
           // A refused stale generation ran nothing; it is never retried on the replacement.
-          if (inScope(r.scope) && isReplacedSession(error)) sessionReplaced(serverId);
-          if (current()) {
+          const shown = current();
+          if (inScope(r.scope) && isReplacedSession(error)) sessionReplaced(serverId, generation);
+          if (shown) {
             set({
               invocation: {
                 status: "error",
@@ -1692,7 +1748,7 @@ export const createMcpPanelStore = () =>
       },
 
       reportToolError({ tool, message }) {
-        callCount += 1;
+        shownCall = callCount += 1;
         set({
           agentNote: null,
           agentError: `An agent's ${tool} was refused before it ran: ${message}`,
@@ -1805,8 +1861,8 @@ export const createMcpPanelStore = () =>
         const generation = binding.kind === "bind" ? binding.generation : undefined;
         // A bound call never connects, so it needs no attempt; an open one may connect.
         const tag = binding.kind === "open" ? beginAttempt(candidates, root) : null;
-        callCount += 1;
-        const id = callCount;
+        const id = (callCount += 1);
+        const connected = () => get().connection.status === "connected";
         let reply;
         try {
           reply = await r.host.agentCall(r.projectKey, {
@@ -1818,14 +1874,23 @@ export const createMcpPanelStore = () =>
           });
         } catch (error) {
           if (inScope(r.scope)) {
+            // A name says no server; its error would stand in the view of the selected one.
+            const late = isLate(known ?? get().selectedServerId, id);
+            const before = connected();
             if (tag !== null) failAttempt(tag, candidates, error);
-            else if (known !== undefined && isReplacedSession(error)) sessionReplaced(known);
-            if (owner === ownerEpoch)
+            else if (known !== undefined && isReplacedSession(error)) sessionReplaced(known, generation);
+            const agentError = `An agent's call_tool ${tool} failed: ${message(error)}`;
+            if (owner === ownerEpoch && !late) {
+              shownCall = id;
               set({
                 agentNote: null,
-                agentError: `An agent's call_tool ${tool} failed: ${message(error)}`,
+                agentError,
                 invocation: { status: "error", id, tool, error: message(error), byAgent: true },
               });
+            } else if (owner === ownerEpoch && before && !connected()) {
+              // It took the session here down, which is not left unsaid.
+              set({ agentNote: null, agentError });
+            }
             void get().loadServers();
           }
           throw error;
@@ -1833,16 +1898,21 @@ export const createMcpPanelStore = () =>
         const { value } = reply;
         const unsafe = isInexactValue(value.agent);
         if (inScope(r.scope)) {
+          const late = isLate(value.serverId, id);
+          const before = connected();
           if (tag !== null) {
-            sessionOpened(value.serverId, root, tag, reply.generation);
+            sessionOpened(value.serverId, root, tag, reply.generation, id - 1);
             endAttempt(tag);
           }
           // Provenance is recorded for any owner; only the owner who asked sees or uses the result.
-          const here = owner === ownerEpoch && usableHere(value.serverId);
+          const mine = owner === ownerEpoch && !late;
+          const here = mine && usableHere(value.serverId);
           const sameServer = here ? adoptServer(value.serverId) : false;
           const name = value.params.name || tool;
+          const elsewhere = `An agent called ${name} on ${value.serverId} in an earlier workspace; connect it again to use it here.`;
           const shown = here ? selectedToolOf({ tools: get().tools, selectedTool: name }) : null;
-          if (owner === ownerEpoch)
+          if (mine) {
+            shownCall = id;
             set({
               ...(here
                 ? {
@@ -1862,14 +1932,16 @@ export const createMcpPanelStore = () =>
                 durationMs: reply.durationMs,
                 byAgent: true,
               },
-              agentNote: here
-                ? `An agent called ${name} on ${value.serverId}.`
-                : `An agent called ${name} on ${value.serverId} in an earlier workspace; connect it again to use it here.`,
+              agentNote: here ? `An agent called ${name} on ${value.serverId}.` : elsewhere,
               agentError: unsafe ? unsafeResultError(`call_tool ${name}`).message : null,
             });
+          } else if (owner === ownerEpoch && before && !connected()) {
+            // It took the session here down, which is not left unsaid.
+            set({ agentNote: elsewhere, agentError: null });
+          }
           void get().loadServers();
           if (here && (!sameServer || !shown))
-            void refreshAgentTool(name, value.params.arguments, owner);
+            void refreshAgentTool(name, value.params.arguments, id);
         }
         if (unsafe) throw unsafeResultError(`call_tool ${tool}`);
         return value.agent;
@@ -1877,14 +1949,13 @@ export const createMcpPanelStore = () =>
     };
 
     /** Lists the tools again, then opens the agent's tool in the editor if it now exists. */
-    async function refreshAgentTool(name: string, args: Record<string, unknown>, owner: number) {
+    async function refreshAgentTool(name: string, args: Record<string, unknown>, id: number) {
       await get().loadTools();
-      if (owner !== ownerEpoch) return;
       const state = get();
       const tool = selectedToolOf({ tools: state.tools, selectedTool: name });
       if (!tool) return;
-      const invocation = state.invocation;
-      if (invocation.status !== "done" || !invocation.byAgent || invocation.tool !== name) return;
+      // Only while its result is still what is shown
+      if (state.invocation.status !== "done" || state.invocation.id !== id) return;
       set({ selectedTool: name, ...editorFor(tool, args) });
     }
   });

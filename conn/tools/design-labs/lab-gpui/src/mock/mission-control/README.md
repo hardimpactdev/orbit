@@ -109,9 +109,15 @@ as it is.
 </Cards>
 ```
 
-**Sections.** The Dashboard's own, in `dashboard.css`: a line between two, each a title and count on the
-page and one container of a lane's colour with a `roomy` table. A section shows at least five whole rows;
-when the window is too low for that, the page scrolls.
+**Statistics.** `StatisticText` in `../Statistic.tsx` is a number under its name, shared with the Tasks
+page's insights; a `statistic-cell` takes their hover and focus. The Dashboard has eight at its top, each a link
+to its page, with "–" for a count that is not known. Eight stand in a row, then four, then two.
+
+**Sections.** The Dashboard's own `Section`: a line between two, each a title and count on the page and one
+container of a lane's colour with a `roomy` table. A section shows at least five whole rows; when the window
+is too low for that, the page scrolls. Rows that don't fit run to the line under the section and scroll under
+the headings; after the last one the container's corners and 4px of page come into view. The section is one
+scroller, named for the keyboard, with a thin scrollbar of its own over the rows.
 
 **States.** `<Status state={stateOf(route.label)}>{route.label}</Status>`: a state in words (see
 [State colours](#state-colours)). `<Loading />`, `<Failed title="Routes not loaded" message="…" retry={load} />`,

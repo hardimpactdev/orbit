@@ -2,6 +2,7 @@ import add from "@/assets/superhero/add.svg?raw";
 import arrowUp from "@/assets/superhero/arrow-up.svg?raw";
 import check from "@/assets/superhero/check.svg?raw";
 import chevronDown from "@/assets/superhero/chevron-down.svg?raw";
+import chevronRight from "@/assets/superhero/chevron-right.svg?raw";
 import clean from "@/assets/superhero/clean.svg?raw";
 import clearCircle from "@/assets/superhero/clear-circle.svg?raw";
 import close from "@/assets/superhero/close.svg?raw";
@@ -24,6 +25,7 @@ const glyphs = {
   "arrow-up": arrowUp,
   check,
   "chevron-down": chevronDown,
+  "chevron-right": chevronRight,
   clean,
   "clear-circle": clearCircle,
   close,

@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import type { Change, ServerConfig, RowKind, Snapshot } from "@/catalog";
 import { projectKeyOf, useMcpPanelStore } from "@/store";
 import type { McpServerEntry, McpServerInfo } from "@/types";
-import { Tool } from "./Chrome";
+import { BarDivider, BarGroup, Checkbox } from "./Chrome";
 import { Icon } from "./Icon";
 
 export function useConfiguration() {
@@ -113,7 +113,9 @@ export function Edit({
   placeholder,
   saved,
   secret,
+  part,
   disabled,
+  className,
   onSave,
 }: {
   label: string;
@@ -122,7 +124,10 @@ export function Edit({
   /** The placeholder shows the saved value (a display-only target), not a hint. */
   saved?: boolean;
   secret?: boolean;
+  /** What it is in a row of name and value. */
+  part?: "name" | "value";
   disabled?: boolean;
+  className?: string;
   onSave: (v: string) => Promise<boolean>;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
@@ -145,10 +150,13 @@ export function Edit({
     <input
       aria-label={label}
       type={secret ? "password" : "text"}
+      className={className}
       autoComplete="off"
+      spellCheck={false}
       disabled={disabled}
       placeholder={placeholder}
       data-saved={saved || undefined}
+      data-field={part}
       value={draft ?? value}
       onChange={(e) => setDraft(e.target.value)}
       onBlur={() => void save()}
@@ -209,6 +217,7 @@ export function ServerTab({
                 {key === "name" ? "Name" : "Folder on this machine"}
                 {config ? (
                   <Edit
+                    className="text-line"
                     label={key}
                     value={config[key]}
                     placeholder={key === "name" ? server.label : "Project folder"}
@@ -223,79 +232,61 @@ export function ServerTab({
           {(server.transport === "stdio" ? ["env"] : ["headers"]).map((k) => {
             const kind = k as RowKind,
               noun = kind === "env" ? "variable" : "header";
+            const editRow = (
+              rowId: string,
+              edit: { name?: string; value?: string; enabled?: boolean },
+            ) => change({ op: "editRow", serverId: server.id, kind, rowId, ...edit });
             return (
               <div key={k} className="mcp-pairs">
                 <span>{kind === "env" ? "Environment variables" : "Headers"}</span>
                 {config
                   ? config[kind].map((row) => (
-                      <div className="mcp-pair" key={row.id}>
-                        <input
-                          type="checkbox"
+                      <BarGroup
+                        className="name-value-row"
+                        role="group"
+                        aria-label={row.name || "New " + noun}
+                        key={row.id}
+                      >
+                        <Checkbox
                           aria-label={"Enable " + (row.name || noun)}
                           checked={row.enabled}
                           disabled={busy}
-                          onChange={(e) =>
-                            void change({
-                              op: "editRow",
-                              serverId: server.id,
-                              kind,
-                              rowId: row.id,
-                              enabled: e.target.checked,
-                            })
-                          }
+                          onChange={(e) => void editRow(row.id, { enabled: e.target.checked })}
                         />
+                        <BarDivider />
                         <Edit
+                          part="name"
                           label={noun + " name"}
                           value={row.name}
                           placeholder="Name"
                           disabled={busy}
-                          onSave={(v) =>
-                            change({
-                              op: "editRow",
-                              serverId: server.id,
-                              kind,
-                              rowId: row.id,
-                              name: v,
-                            })
-                          }
+                          onSave={(name) => editRow(row.id, { name })}
                         />
-                        <span className="mcp-secret" data-clearable={row.hasValue || undefined}>
-                          <Edit
-                            label={"Replace value for " + (row.name || noun)}
-                            value=""
-                            placeholder={row.hasValue ? "Saved value" : "Value"}
-                            secret={!reveal}
+                        <BarDivider />
+                        <Edit
+                          part="value"
+                          label={"Replace value for " + (row.name || noun)}
+                          value=""
+                          placeholder={row.hasValue ? "Saved value" : "Value"}
+                          secret={!reveal}
+                          disabled={busy}
+                          onSave={(value) => editRow(row.id, { value })}
+                        />
+                        {row.hasValue && (
+                          <button
+                            type="button"
+                            aria-label="Clear saved value"
+                            data-tip="Clear saved value"
                             disabled={busy}
-                            onSave={(v) =>
-                              change({
-                                op: "editRow",
-                                serverId: server.id,
-                                kind,
-                                rowId: row.id,
-                                value: v,
-                              })
-                            }
-                          />
-                          {row.hasValue && (
-                            <Tool
-                              icon="clear-circle"
-                              label="Clear saved value"
-                              disabled={busy}
-                              onClick={() =>
-                                void change({
-                                  op: "editRow",
-                                  serverId: server.id,
-                                  kind,
-                                  rowId: row.id,
-                                  value: "",
-                                })
-                              }
-                            />
-                          )}
-                        </span>
-                        <Tool
-                          icon="close"
-                          label={"Remove " + (row.name || noun)}
+                            onClick={() => void editRow(row.id, { value: "" })}
+                          >
+                            <Icon name="clear-circle" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          aria-label={"Remove " + (row.name || noun)}
+                          data-tip={"Remove " + (row.name || noun)}
                           disabled={busy}
                           onClick={() =>
                             void change({
@@ -305,8 +296,10 @@ export function ServerTab({
                               rowId: row.id,
                             })
                           }
-                        />
-                      </div>
+                        >
+                          <Icon name="close" />
+                        </button>
+                      </BarGroup>
                     ))
                   : (kind === "env" ? server.envNames : server.headerNames).map((n) => (
                       <p key={n}>{n}</p>
@@ -324,11 +317,7 @@ export function ServerTab({
                 )}
                 {config && config[kind].length > 0 && (
                   <label className="mcp-check">
-                    <input
-                      type="checkbox"
-                      checked={reveal}
-                      onChange={(e) => setReveal(e.target.checked)}
-                    />
+                    <Checkbox checked={reveal} onChange={(e) => setReveal(e.target.checked)} />
                     Show typed values
                   </label>
                 )}
