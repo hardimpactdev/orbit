@@ -130,6 +130,8 @@ const look = () => {
     const order = ["h2", ".mcx-facts", ".mc-detail-tabs", ".mcx-recording", ".mcx-recording-ahead", ".mcx-cards"].flatMap((selector) => detail.querySelector(selector) ?? []).filter(visible);
     const tops = order.map((part) => part.getBoundingClientRect().top);
     if (tops.some((top, at) => at && top < tops[at - 1])) fail("order", `${order.map((part) => part.className || part.tagName).join(", ")} stand at ${tops.map(Math.round).join(", ")}px`, detail);
+    for (const fact of detail.querySelectorAll(".mcx-facts > span"))
+      if (fact.getBoundingClientRect().height !== 20) fail("order", `a fact makes its line ${fact.getBoundingClientRect().height}px high, not 20`, fact);
     if (detail.querySelector(":scope > .mc-properties")) fail("order", "properties stand over the tabs, not in a card", detail);
     // While it scrolls the axis stops under what stays on top.
     const axis = detail.querySelector(".mcx-recording-axis");

@@ -344,6 +344,10 @@
   padding: 0;
   color: var(--muted);
 }
+/* A button in it is higher than its words, and makes the line no higher. */
+.mcx-facts > span {
+  height: 20px;
+}
 .mcx-facts > span,
 .mcx-fact {
   display: inline-flex;
@@ -359,9 +363,6 @@
 .panel .mcx-facts .mc-property-link {
   min-width: 0;
   color: var(--ink);
-}
-.mcx-facts .lab-inline-button {
-  margin-block: -2px;
 }
 
 /* Cards, as in the Devices list. */
