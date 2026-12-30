@@ -127,6 +127,7 @@
       "      end",
       "      opt app-dev",
       "        Note over G: New Instances, task copies and transfers on either Node are refused with 409 operation.target_busy",
+      "        %%> - Check the same private Conn address as instance transfer before moving any Instance. A Linux node with a WireGuard address publishes there, even when SSH bootstrap used a relay.",
       "        loop each development Instance, feature copies first and defaults last",
       "          G->>S: Export the Instance",
       "          G->>T: Import, render its environment and wake it",

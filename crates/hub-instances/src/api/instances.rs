@@ -871,7 +871,7 @@ impl TaskNodes {
         if !state.presence.is_online(&node.name)
             || state.node_states.provider_clis_failed(&node.name)
             || (self.nested && nested_ready(state, node).is_err())
-            || super::private_address(node).is_err()
+            || conn_address(node).is_err()
             || db::role_relocation_running("app-dev", Some(&node.name)).await?
         {
             return Ok(Fitness::Unfit);
@@ -1126,6 +1126,29 @@ async fn enforce_pinned_linux_task_capacity(
     }
     refuse_held_up_task_node(state, node).await?;
     refuse_full_task_node(node, db::nested_fleets::slot_weight(project).await?).await
+}
+
+/// Linux bootstrap can use an SSH relay on a different machine. When the node has
+/// its own tunnel address, only that address can serve its Instance listeners.
+pub fn conn_address(node: &db::Node) -> ApiResult<std::net::Ipv4Addr> {
+    if node.platform == "linux"
+        && let Some(ip) = &node.wireguard_ip
+    {
+        return ip
+            .parse::<std::net::Ipv4Addr>()
+            .ok()
+            .filter(std::net::Ipv4Addr::is_private)
+            .ok_or_else(|| {
+                ApiError::validation(
+                    "node",
+                    format!(
+                        "node {} needs a private IPv4 WireGuard address to serve Instances",
+                        node.name
+                    ),
+                )
+            });
+    }
+    super::private_address(node)
 }
 
 /// Admits a macOS runner: its template name is valid, no Linux-only create field comes with it, its Project names the
@@ -1984,7 +2007,7 @@ async fn create_instance(
             idb::set_vm_template(instance.id, &runner.vm_template.name).await?;
         }
         // Its Conn Server's node port is reserved with it, as Orbit's admission reserves the upstream port.
-        let address = super::private_address(&node)?;
+        let address = conn_address(&node)?;
         if cdb::reserve(
             instance.id,
             &node.name,

@@ -128,7 +128,7 @@ async fn admit(a: Admission<'_>) -> ApiResult<Map<String, Value>> {
         admission::check_task_capacity(a.target, task_slots).await?;
     }
     if has_conn(&ordered).await? {
-        crate::api::private_address(a.target)?;
+        crate::api::instances::conn_address(a.target)?;
     }
     ordered.sort();
     let instance_ids: Vec<i64> = ordered.into_iter().map(|(_, id)| id).collect();
