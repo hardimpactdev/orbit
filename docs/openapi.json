@@ -43227,7 +43227,7 @@
                           "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
                         }
                       },
-                      "description": "The commit's checks: a red GitHub check recorded on the current head is `failed`; otherwise the latest check the Hub ran on the delivered commit (`passed`, `failed`, or `pending` while unverified). With none recorded, the current revision of an open pull request is `pending` and any other is `not_applicable`."
+                      "description": "The commit's checks: a red GitHub check recorded on the current head is `failed`, and `passed` once a rerun turned every selected check of that head green, unless GitHub evicted the head from the merge queue for red CI; otherwise the latest check the Hub ran on the delivered commit (`passed`, `failed`, or `pending` while unverified). With none recorded, the current revision of an open pull request is `pending` and any other is `not_applicable`."
                     },
                     "preview": {
                       "type": "object",

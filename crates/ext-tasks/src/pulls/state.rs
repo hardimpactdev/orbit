@@ -236,7 +236,7 @@ pub(crate) async fn observe(project: i64, pull: u64, head: &Commit) -> HostResul
     execute(
         db.query(
             "UPDATE task_pull_state SET failed_sha = NULL, failed_check = NULL, failed_check_id = NULL,
-                failed_run_id = NULL, failed_at = NULL
+                failed_run_id = NULL, failed_at = NULL, recovered_at = NULL
              WHERE project_id = ?1 AND pull_request = ?2 AND failed_sha IS NOT ?3",
         )
         .bind(project)
@@ -274,8 +274,8 @@ pub(crate) async fn closed(project: i64, pull: u64) -> HostResult<()> {
     .await
 }
 
-/// Records `check` as the red check on `head`. The first failure stays: a later one, or a rerun, changes nothing, and
-/// neither does a failure on another head. Only [`observe`] of a new live head clears it.
+/// Records `check` as the red check on `head`. The first failure stays: a later one only ends the recovery recorded
+/// after it, and a failure on another head changes nothing. Only [`observe`] of a new live head clears it.
 pub(super) async fn record_failure(
     project: i64,
     pull: u64,
@@ -303,7 +303,54 @@ pub(super) async fn record_failure(
             .bind(check.run.and_then(|id| i64::try_from(id).ok()))
             .bind(now()),
     )
+    .await?;
+    execute(
+        default_connection()
+            .map_err(database_error)?
+            .query(
+                "UPDATE task_pull_state SET recovered_at = NULL
+                 WHERE project_id = ?1 AND pull_request = ?2 AND failed_sha = ?3",
+            )
+            .bind(project)
+            .bind(number(pull)?)
+            .bind(head.as_str()),
+    )
     .await
+}
+
+/// Records that a live read found every selected check of `head` green after its recorded failure, which stays. The
+/// first such read keeps its time until a newer failure. A head without a recorded failure has nothing to recover.
+pub(super) async fn record_recovery(project: i64, pull: u64, head: &Commit) -> HostResult<()> {
+    execute(
+        default_connection()
+            .map_err(database_error)?
+            .query(
+                "UPDATE task_pull_state SET recovered_at = ?4
+                 WHERE project_id = ?1 AND pull_request = ?2 AND failed_sha = ?3 AND recovered_at IS NULL",
+            )
+            .bind(project)
+            .bind(number(pull)?)
+            .bind(head.as_str())
+            .bind(now()),
+    )
+    .await
+}
+
+/// Whether the failure recorded on `head` is still its last known CI result.
+pub(super) async fn failure_stands(project: i64, pull: u64, head: &Commit) -> HostResult<bool> {
+    let found: Option<i64> = default_connection()
+        .map_err(database_error)?
+        .query(
+            "SELECT 1 FROM task_pull_state
+             WHERE project_id = ?1 AND pull_request = ?2 AND failed_sha = ?3 AND recovered_at IS NULL",
+        )
+        .bind(project)
+        .bind(number(pull)?)
+        .bind(head.as_str())
+        .scalar()
+        .await
+        .map_err(database_error)?;
+    Ok(found.is_some())
 }
 
 /// The first conclusive CI result on a task's pull request head.
@@ -570,6 +617,50 @@ mod tests {
         assert_eq!(state, PullState::default());
         assert_eq!(failure(project).await, (None, None, false));
         assert!(state.hold(&y).is_none());
+    }
+
+    /// A green rerun ends a failure without erasing it. A newer failure ends the recovery, and a new head clears both.
+    #[laravel::test(app = crate::tests::app)]
+    async fn a_green_rerun_recovers_the_failure_it_keeps(_app: Application) {
+        let project = project().await;
+        let (x, y) = (commit('a'), commit('b'));
+        let stands = async |head: &Commit| failure_stands(project, 5, head).await.unwrap();
+        // Green CI without a recorded failure records nothing.
+        record_recovery(project, 5, &x).await.unwrap();
+        assert_eq!(open(project).await, None);
+        assert!(!stands(&x).await);
+
+        let kept = (Some(x.as_str().to_owned()), Some("lint".to_owned()), true);
+        record_failure(project, 5, &x, &check("lint"))
+            .await
+            .unwrap();
+        assert!(stands(&x).await);
+        // Another head's result says nothing about this one.
+        record_recovery(project, 5, &y).await.unwrap();
+        assert!(stands(&x).await && !stands(&y).await);
+        for _ in 0..2 {
+            record_recovery(project, 5, &x).await.unwrap();
+            assert!(!stands(&x).await);
+            record_failure(project, 5, &y, &check("old")).await.unwrap();
+            assert!(!stands(&x).await);
+            assert_eq!(failure(project).await, kept);
+            record_failure(project, 5, &x, &check("test"))
+                .await
+                .unwrap();
+            assert!(stands(&x).await);
+            assert_eq!(failure(project).await, kept);
+        }
+
+        // The recovery of one head never covers a failure of the next.
+        record_recovery(project, 5, &x).await.unwrap();
+        observe(project, 5, &x).await.unwrap();
+        assert!(!stands(&x).await);
+        observe(project, 5, &y).await.unwrap();
+        assert_eq!(failure(project).await, (None, None, false));
+        record_failure(project, 5, &y, &check("test"))
+            .await
+            .unwrap();
+        assert!(stands(&y).await);
     }
 
     #[laravel::test(app = crate::tests::app)]

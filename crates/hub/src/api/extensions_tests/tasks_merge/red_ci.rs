@@ -1951,6 +1951,130 @@ async fn green_ci_rerun_recovers_approved_draft_from_check_failed_and_enqueues()
     .await;
 }
 
+/// The approved resolution of a conflict round fails CI, and a rerun turns it green while the repair turn is at work.
+/// The checks of its revision show that at once. When the turn ends without a new commit, the approval comes back, the
+/// round is complete and the pull request joins the merge queue. The first failure stays recorded throughout.
+#[tokio::test]
+async fn green_ci_rerun_completes_an_approved_conflict_round_and_enqueues() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "on"})).await.0,
+            StatusCode::OK
+        );
+        managed_draft(task, HEAD, DraftReview::Received).await;
+        let round = json!({"head": PENDING, "base": BASE, "base_branch": "main"});
+        for (statement, value) in [
+            (
+                "UPDATE task_workflows SET state = json_set(state, '$.merge_round', json(?2),
+                     '$.conflict_merged', json('true')) WHERE task_id = ?1",
+                round.to_string(),
+            ),
+            (
+                "INSERT INTO task_conflict_rounds (task_id, pull_request, head, base, base_branch, operation_id,
+                     source, request_id, prepared, created_at)
+                 SELECT ?1, 61, json_extract(?2, '$.head'), json_extract(?2, '$.base'), 'main',
+                     '01890000-0000-7000-8000-000000000001', 'event', '01890000-0000-7000-8000-000000000002', 1,
+                     '2026-12-20 10:00:00+00:00'",
+                round.to_string(),
+            ),
+            (
+                "INSERT INTO task_published_revisions (task_id, commit_sha, pr_number, pr_url, published_at)
+                 VALUES (?1, ?2, 61, 'https://github.com/acme/probe-project/pull/61', '2026-12-20 10:00:00+00:00')",
+                HEAD.to_owned(),
+            ),
+        ] {
+            db::sql(statement)
+                .unwrap()
+                .bind(task)
+                .bind(value)
+                .statement()
+                .await
+                .unwrap();
+        }
+        {
+            let mut gh = github.lock().unwrap();
+            gh.pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+            gh.pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
+            gh.actions = vec![failure("lint")];
+            gh.logs.insert("lint", Ok("transient flake".into()));
+        }
+        let shown = async || {
+            let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+            let revision = shown["data"]["delivery_revisions"].as_array().unwrap().last().unwrap().clone();
+            assert_eq!(revision["commit"], HEAD, "{revision}");
+            (shown["data"].clone(), revision["stages"]["checks"].clone())
+        };
+        let evidence = async || {
+            let row = db::sql(
+                "SELECT json_array(p.failed_sha, p.failed_check, p.failed_at, c.head_sha, c.outcome, c.first_check,
+                     c.recorded_at)
+                 FROM task_pull_state p JOIN task_first_ci c ON c.pull_request = p.pull_request
+                 WHERE p.pull_request = 61",
+            )
+            .unwrap()
+            .scalar::<String>()
+            .await
+            .unwrap();
+            serde_json::from_str::<Value>(&row.unwrap()).unwrap()
+        };
+        let open_round = async || -> i64 {
+            db::sql("SELECT count(*) FROM task_conflict_rounds WHERE task_id = ?1 AND completed_at IS NULL")
+                .unwrap()
+                .bind(task)
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        tick().await;
+        assert_eq!(repairs(&s, task).await.len(), 1);
+        // A tick that still reads red CI changes nothing.
+        tick().await;
+        let (_, checks) = shown().await;
+        assert_eq!((&checks["state"], &checks["detail"]), (&json!("failed"), &json!("lint")));
+        let first = evidence().await;
+        assert_eq!(
+            [&first[0], &first[1], &first[3], &first[4], &first[5]],
+            [HEAD, "lint", HEAD, "failed", "lint"]
+        );
+
+        // Green while the repair turn is at work: shown, but the turn and its round go on.
+        github.lock().unwrap().actions = vec![("lint", "completed", Some("success"))];
+        tick().await;
+        let (_, checks) = shown().await;
+        assert_eq!((&checks["state"], &checks["detail"]), (&json!("passed"), &Value::Null));
+        assert_eq!(evidence().await, first);
+        assert_eq!(open_round().await, 1);
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+
+        // The turn delivered the same commit again and has nothing left to run.
+        db::sql(
+            "UPDATE task_workflows SET state = json_set(state, '$.step',
+                 json_object('Checking', json_object('handoff', 1, 'commit', ?2, 'operation', null)))
+             WHERE task_id = ?1",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(HEAD)
+        .statement()
+        .await
+        .unwrap();
+        tick().await;
+        let (data, checks) = shown().await;
+        assert_eq!(data["status"], "waiting_for_review", "{data}");
+        assert_eq!(checks["state"], "passed");
+        assert_eq!(open_round().await, 0);
+        assert_eq!(evidence().await, first);
+        assert_eq!(github.lock().unwrap().ready_calls, 1);
+        assert!(github.lock().unwrap().enqueues.contains(&61));
+    })
+    .await;
+}
+
 /// Puts `task` back where its approved published head only waits for CI, as before its last red read.
 async fn waiting_again(task: i64, github: &MockGitHub) {
     crate::extensions::settle_background().await;
