@@ -1737,6 +1737,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+    outputs:
+      built: ${{ steps.upload.outputs.built }}
     steps:
       - name: Require same run attempt for release artifacts
         env:
@@ -1764,9 +1766,10 @@ jobs:
           pattern: release-*-attempt-${{ github.run_attempt }}
           path: assets/
       # Old builds are pruned after this run, by prune-main-builds.yml.
-      # It ends with a notice of the exact bytes this attempt published, which releasable() in
-      # tools/main_deploy_ready.py reads back: a name or a digest on the release does not say which run put it there.
+      # It starts with a notice of the exact bytes this attempt built, which built_bytes() in
+      # tools/main_deploy_ready.py reads back: a name or a digest on the release does not say who put it there.
       - name: Upload the commit assets to builds-main
+        id: upload
         env:
           GH_TOKEN: ${{ github.token }}
           BINARIES: ${{ needs.admission.outputs.releases }}
@@ -1990,6 +1993,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUSTUP_AUTO_INSTALL: "1"
           PUBLISHED: ${{ needs.publish.result == 'success' && needs.admission.outputs.releases || '[]' }}
+          BUILT: ${{ needs.publish.outputs.built || '{}' }}
         run: python3 tools/main_deploy_ready.py
 
   # Orbit requires every matching check on a SHA to pass. Give skipped runs on other events
@@ -2029,4 +2033,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUSTUP_AUTO_INSTALL: "1"
           PUBLISHED: ${{ needs.publish.result == 'success' && needs.admission.outputs.releases || '[]' }}
+          BUILT: ${{ needs.publish.outputs.built || '{}' }}
         run: python3 tools/main_deploy_ready.py

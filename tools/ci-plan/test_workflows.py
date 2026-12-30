@@ -670,6 +670,11 @@ class WorkflowTests(unittest.TestCase):
         for published, expected in (("success", '["orbit-hub"]'), ("skipped", "[]"), ("failure", "[]")):
             context = {"needs.publish.result": published, "needs.admission.outputs.releases": '["orbit-hub"]'}
             self.assertEqual(str(eval_github_expression(assets["env"]["PUBLISHED"], context)), expected)
+        # What it published counts there only as the bytes its own publish job built.
+        self.assertEqual(self.jobs["publish"]["outputs"], {"built": "${{ steps.upload.outputs.built }}"})
+        self.assertIn("github.py publish assets", next(s for s in self.jobs["publish"]["steps"] if s.get("id") == "upload")["run"])
+        for built, expected in (('{"a":"b"}', '{"a":"b"}'), ("", "{}")):
+            self.assertEqual(str(eval_github_expression(assets["env"]["BUILT"], {"needs.publish.outputs.built": built})), expected)
         results = ("success", "failure", "cancelled", "skipped")
         cases = [(*case, "success", "true") for case in product(results, results, results, ("true", "false"))]
         cases += [("success", "success", "skipped", "false", admission, switch)
@@ -710,6 +715,11 @@ class WorkflowTests(unittest.TestCase):
         for published, expected in (("success", '["orbit-hub"]'), ("skipped", "[]"), ("failure", "[]")):
             context = {"needs.publish.result": published, "needs.admission.outputs.releases": '["orbit-hub"]'}
             self.assertEqual(str(eval_github_expression(assets["env"]["PUBLISHED"], context)), expected)
+        # What it published counts there only as the bytes its own publish job built.
+        self.assertEqual(self.jobs["publish"]["outputs"], {"built": "${{ steps.upload.outputs.built }}"})
+        self.assertIn("github.py publish assets", next(s for s in self.jobs["publish"]["steps"] if s.get("id") == "upload")["run"])
+        for built, expected in (('{"a":"b"}', '{"a":"b"}'), ("", "{}")):
+            self.assertEqual(str(eval_github_expression(assets["env"]["BUILT"], {"needs.publish.outputs.built": built})), expected)
         for results in product(("success", "failure", "cancelled", "skipped"), repeat=3):
             with self.subTest(results=results):
                 required, verdict, publish = results

@@ -297,17 +297,10 @@ def published_pair(uploaded, binary, sha):
     return [name for names in pairs for name in names]
 
 
-def releasable(sha, own_run=0):
-    """{asset name: digest} of the files at `sha` that an accepted run published, and that the Hub would release.
-
-    This is the Linux release policy: a ci.yml push run of main in this repository, for that exact commit, passed its
-    checks. One attempt of it built the binaries on allowed runners, where the Hub, orbit-dns and orbit-bus had to name
-    that commit, and published them after it had checked every digest. Then Linux deploy ready passed. The publish job
-    itself recorded the bytes (github.py publication()). As the Hub does, this refuses a commit on which any run of the
-    check did not pass. A tree proof is no such run, and Linux builds have no attestation. `own_run` is the run that
-    asks: it has not finished, so it vouches for nothing."""
+def commit_runs(sha):
+    """[(run id, latest attempt, {attempt: its jobs by name})] of every ci.yml push run of main for exactly `sha`."""
     repository = os.environ["GITHUB_REPOSITORY"]
-    found = {}
+    found = []
     for run in runs_for_sha(sha):
         key = run_key(run)
         if key is None or (github.field(run, "path"), github.field(run, "event"), github.field(run, "head_branch"),
@@ -315,30 +308,71 @@ def releasable(sha, own_run=0):
                            github.field(run, "head_repository", "full_name")) != (
                 github.WORKFLOW, "push", github.BRANCH, sha, repository, repository):
             continue
-        if key[0] == own_run:
-            continue
-        jobs = github_read(lambda target: github.attempt_job_rows(*target), key)
+        attempts = {number: github_read(lambda target: github.attempt_job_rows(*target), (key[0], number))
+                    for number in range(1, key[1] + 1)}
+        found.append((*key, attempts))
+    return found
 
-        def passed(name):
-            rows = jobs.get(name, [])
-            return len(rows) == 1 and rows[0]["conclusion"] == "success" and (
-                name not in RELEASE_RUNNERS
-                or rows[0].get("labels") in [[label] for label in RELEASE_RUNNERS[name]])
-        if not passed(READY_JOB):
+
+def passed(jobs, name):
+    rows = jobs.get(name, [])
+    return len(rows) == 1 and rows[0]["conclusion"] == "success" and (
+        name not in RELEASE_RUNNERS or rows[0].get("labels") in [[label] for label in RELEASE_RUNNERS[name]])
+
+
+def built_bytes(runs, sha):
+    """{asset name: digests} of the files that an accepted build of `sha` made, whatever is on the release.
+
+    One attempt passed its checks and built the binaries on allowed runners, where the Hub, orbit-dns and orbit-bus had
+    to name that commit. Its publish job, in the same attempt, checked every digest and recorded the files before it
+    wrote any (github.py record_build()). How the publication went does not matter here: what it left behind can be
+    finished by a later attempt, and stays what this one built."""
+    built = {}
+    for _, _, attempts in runs:
+        for number, jobs in attempts.items():
+            def made(name):
+                return passed(jobs, name) and jobs[name][0].get("run_attempt") == number
+            rows = jobs.get(PUBLISH_JOB, [])
+            if (len(rows) != 1 or rows[0].get("run_attempt") != number
+                    or rows[0].get("labels") not in [[label] for label in RELEASE_RUNNERS[PUBLISH_JOB]]
+                    or not passed(jobs, VERDICT_JOB) or not made(LINUX_JOB)):
+                continue
+            agent = made(LINUX_ARM64_AGENT_JOB) and made(DARWIN_AGENT_JOB)
+            for name, digest in github_read(lambda row: github.build_record(row, sha), rows[0]).items():
+                if agent or not name.startswith("orbit-agent-"):
+                    built.setdefault(name, set()).add(digest)
+    return built
+
+
+def origin(sha):
+    """{asset name: digests} of the files that accepted builds of `sha` made, whether the Hub would release it or not."""
+    return built_bytes(commit_runs(sha), sha)
+
+
+def releasable(sha, own_run=0):
+    """{asset name: digests} of the files at `sha` that an accepted run built, and that the Hub would release.
+
+    This is the Linux release policy: a ci.yml push run of main in this repository, for that exact commit, built and
+    published them (built_bytes()) and passed Linux deploy ready. As the Hub does, this refuses a commit on which any
+    run of the check did not pass. A tree proof is no such run, and Linux builds have no attestation. `own_run` is the
+    run that asks: it has not finished, so it does not accept anything."""
+    runs = commit_runs(sha)
+    accepted = False
+    for run_id, latest, attempts in runs:
+        jobs = attempts[latest]
+        if run_id == own_run:
+            continue
+        if not passed(jobs, READY_JOB):
             if READY_JOB in jobs:
                 return {}
             continue
-        if not all(passed(name) for name in (PLAN_JOB, VERDICT_JOB, LINUX_JOB, PUBLISH_JOB)):
-            continue
-        agent = passed(LINUX_ARM64_AGENT_JOB) and passed(DARWIN_AGENT_JOB)
-        makers = [LINUX_JOB, PUBLISH_JOB, *((LINUX_ARM64_AGENT_JOB, DARWIN_AGENT_JOB) if agent else ())]
-        attempts = {jobs[name][0].get("run_attempt") for name in makers}
-        if len(attempts) != 1 or type(attempts.pop()) is not int:
-            continue  # A publication never takes artifacts of another attempt.
-        commit, recorded = github_read(github.publication, jobs[PUBLISH_JOB][0])
-        if commit == sha:
-            found |= {name: digest for name, digest in recorded.items() if agent or not name.startswith("orbit-agent-")}
-    return found
+        accepted = accepted or all(passed(jobs, name) for name in (PLAN_JOB, VERDICT_JOB, LINUX_JOB, PUBLISH_JOB))
+    return built_bytes(runs, sha) if accepted else {}
+
+
+def vouched(digests, built):
+    """Whether every file is, byte for byte, one that `built` ({asset name: digests}) names."""
+    return all(digest in built.get(name, ()) for name, digest in digests.items())
 
 
 def changed_since(sha, binary, deadline):
@@ -346,44 +380,57 @@ def changed_since(sha, binary, deadline):
     return binary in (releases(sha, deadline) if binary in BINARIES else all_releases(sha, deadline))
 
 
-def newest_serves(chain, uploaded, binary, changed):
-    """Whether HEAD can use the newest complete pair of `binary`, on each platform.
+def newest_serves(chain, uploaded, binary, changed, made):
+    """Whether HEAD can use the newest complete pair of `binary`, on each platform, and an accepted build made it.
 
     A main deployment takes that pair and no other: fleet/runtime.rs stops at it even when its commit is red, half
-    published or reverted since, and refuses when it does not fit."""
+    published or reverted since, and refuses when it does not fit. The Hub releases a pair at HEAD as soon as HEAD is
+    ready. Neither can tell who put it there, so this has to."""
     for platform in PLATFORMS[binary]:
         for index, sha in enumerate(chain):
             if names := uploaded_names(uploaded, binary, sha, platform):
-                if not intact(uploaded, names) or (index and changed(sha, binary)):
+                if (not intact(uploaded, names) or (index and changed(sha, binary))
+                        or not vouched({name: uploaded[name]["digest"] for name in names}, made(sha))):
                     return False
                 break
     return True
 
 
-def missing_pairs(chain, assets, deadline, binaries=BINARIES, *, own_run=0, own=()):
+def missing_pairs(chain, assets, deadline, binaries=BINARIES, *, own_run=0, own=(), built=None):
     """{binary: how far back its last verified coverage is} for each binary that HEAD is not covered for.
 
     HEAD is covered when nothing changed since the newest pair that is intact and releasable(), byte for byte, and when
     no other pair in front of it would be taken instead. `own` names what the run that asks, which cannot have passed
-    Linux deploy ready yet, published at HEAD itself."""
+    Linux deploy ready yet, published at HEAD itself, and `built` the bytes it made: a publication never replaces a
+    file, so what is there can be another's. It counts only when this run or an accepted build of HEAD made it."""
     uploaded = {a["name"]: a for a in assets if a["state"] == "uploaded"}
-    missing, verified = {}, {}
+    missing = {}
 
     @cache
     def changed(sha, binary):
         return changed_since(sha, binary, deadline)
+
+    @cache
+    def verified(sha):
+        time_left(deadline, f"the runs of {sha}")
+        return releasable(sha, own_run)
+
+    @cache
+    def made(sha):
+        time_left(deadline, f"the builds of {sha}")
+        found = {name: set(digests) for name, digests in origin(sha).items()}
+        for name, digest in (built or {}).items():  # Every name holds its commit.
+            found.setdefault(name, set()).add(digest)
+        return found
     for binary in binaries:
         for index, sha in enumerate(chain):
             names = published_pair(uploaded, binary, sha)
             if names is None:
                 continue
-            if index or binary not in own:
-                if sha not in verified:
-                    time_left(deadline, f"the runs of {sha}")
-                    verified[sha] = releasable(sha, own_run)
-                if any(verified[sha].get(name) != uploaded[name]["digest"] for name in names):
-                    continue
-            if (index and changed(sha, binary)) or not newest_serves(chain, uploaded, binary, changed):
+            accepted = made(sha) if index == 0 and binary in own else verified(sha)
+            if not vouched({name: uploaded[name]["digest"] for name in names}, accepted):
+                continue
+            if (index and changed(sha, binary)) or not newest_serves(chain, uploaded, binary, changed, made):
                 missing[binary] = index
             break
         else:
@@ -730,12 +777,17 @@ def published_assets():
     return github_read(github.assets, release_id)
 
 
-def wait_for_builds(chain, *, own_run=0, own=()):
-    """Wait until every binary HEAD needs is covered: by what this run published (`own`), or by a verified pair."""
+def wait_for_builds(chain, *, own_run=0, own=(), built=None):
+    """Wait until every binary HEAD needs is covered: by what this run built (`built`) and published (`own`), or by a
+    verified pair."""
     deadline = time.monotonic() + 900
+    uploaded = {}
 
     def uncovered():
-        return missing_pairs(chain, published_assets(), deadline, SUPPLEMENT_BINARIES, own_run=own_run, own=own)
+        assets = published_assets()
+        uploaded.clear()
+        uploaded.update({a["name"]: a for a in assets if a["state"] == "uploaded"})
+        return missing_pairs(chain, assets, deadline, SUPPLEMENT_BINARIES, own_run=own_run, own=own, built=built)
     missing = uncovered()
     while missing:
         waiting = ", ".join(missing)
@@ -751,8 +803,10 @@ def wait_for_builds(chain, *, own_run=0, own=()):
                 if not changed_since(sha, binary, deadline):
                     candidates.append(sha)
             time_left(deadline, binary)
-            # GitHub may still have to show what this run just published.
-            if binary not in own and not has_active_ancestor(binary, candidates, recent, keyed_cache):
+            # GitHub may still have to show what this run just published. A whole pair that is already there and does
+            # not count never will.
+            late = binary in own and published_pair(uploaded, binary, chain[0]) is None
+            if not late and not has_active_ancestor(binary, candidates, recent, keyed_cache):
                 blockers.append(binary)
         remaining = time_left(deadline, waiting)
         if blockers:
@@ -800,7 +854,7 @@ def emit_supplement_plan():
                 uploaded = {a["name"]: a for a in assets if a["state"] == "uploaded"}
                 pairs = {b: names for b in plan_releases if (names := published_pair(uploaded, b, chain[0]))}
                 accepted = releasable(chain[0], own_run) if pairs else {}
-                done = {b for b, names in pairs.items() if all(accepted.get(n) == uploaded[n]["digest"] for n in names)}
+                done = {b for b, names in pairs.items() if vouched({n: uploaded[n]["digest"] for n in names}, accepted)}
                 plan_releases = [b for b in plan_releases if b not in done]
                 plan_packages = {b: package for b, package in plan_packages.items() if b not in done}
                 gw, ag = gw and "orbit-hub" not in done, ag and "orbit-agent" not in done
@@ -843,7 +897,8 @@ def main():
     ).splitlines()
     if not chain or chain[0] != os.environ["GITHUB_SHA"]:
         raise SystemExit("Expected the main push commit at HEAD")
-    wait_for_builds(chain, own_run=int(os.environ["GITHUB_RUN_ID"]), own=json.loads(os.environ["PUBLISHED"]))
+    wait_for_builds(chain, own_run=int(os.environ["GITHUB_RUN_ID"]), own=json.loads(os.environ["PUBLISHED"]),
+                    built=json.loads(os.environ["BUILT"]))
 
 
 if __name__ == "__main__":

@@ -1140,61 +1140,82 @@ class GitHubTests(unittest.TestCase):
                                         f"orbit-hub-{covering}-linux-x86_64.tar.gz",
                                         f"orbit-hub-{covering}-linux-x86_64.tar.gz.sha256"])
 
-    def test_a_publication_records_exactly_the_bytes_that_are_there_and_only_once_all_are(self):
+    def test_a_publication_vouches_for_what_it_built_and_never_for_what_it_found(self):
         repo, sha = "hardimpactdev/orbit", "a" * 40
         hub = f"orbit-hub-{sha}-linux-x86_64.tar.gz"
-        prefix = f"::notice title={github.PUBLICATION}::"
+        prefix = f"::notice title={github.BUILD_RECORD}::"
+        digest = lambda data: f"sha256:{github.hashlib.sha256(data).hexdigest()}"
+        pair = lambda data: {hub: digest(data), f"{hub}.sha256": digest(f"{digest(data)[7:]}  {hub}\n".encode())}
 
-        def publish(fake, gh=None, rebuilt=b""):
-            """The records it printed, with what publication() reads back from each."""
+        def publish(fake, data, gh=None):
+            """What it recorded in its notice and in its output, which are the same."""
             out = io.StringIO()
-            with (tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"GITHUB_REPOSITORY": repo}),
-                  patch.object(github, "gh", gh or fake.gh), contextlib.redirect_stdout(out),
-                  patch("sys.stderr", new_callable=io.StringIO)):
-                self.hub_directory(Path(directory), sha)
-                if rebuilt:
-                    (Path(directory) / hub).write_bytes(rebuilt)
-                    digest = github.hashlib.sha256(rebuilt).hexdigest()
-                    (Path(directory) / f"{hub}.sha256").write_text(f"{digest}  {hub}\n")
-                try:
-                    github.publish(Path(directory), sha, ["orbit-hub"])
-                except subprocess.CalledProcessError:
-                    pass
-            lines = [line.removeprefix(prefix) for line in out.getvalue().splitlines() if line.startswith(prefix)]
-            for line in lines:
-                self.assertNotRegex(line, r"[%\r\n]")  # GitHub would decode them.
-            return lines
+            with tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "output"
+                built = Path(directory) / "assets"
+                built.mkdir()
+                (built / hub).write_bytes(data)
+                (built / f"{hub}.sha256").write_text(f"{digest(data)[7:]}  {hub}\n")
+                with (patch.dict(os.environ, {"GITHUB_REPOSITORY": repo, "GITHUB_OUTPUT": str(output)}),
+                      patch.object(github, "gh", gh or fake.gh), contextlib.redirect_stdout(out),
+                      patch("sys.stderr", new_callable=io.StringIO)):
+                    try:
+                        github.publish(built, sha, ["orbit-hub"])
+                    except subprocess.CalledProcessError:
+                        pass
+                [line] = [line for line in out.getvalue().splitlines() if line.startswith(prefix)]
+                self.assertNotRegex(line.removeprefix(prefix), r"[%\r\n]")  # GitHub would decode them.
+                record = json.loads(line.removeprefix(prefix))
+                self.assertEqual(record["commit"], sha)
+                self.assertEqual(json.loads(output.read_text().removeprefix("built=")), record["assets"])
+            return record["assets"]
 
-        def read(notices, job=None):
-            with patch.object(github, "api", return_value=notices) as api:
-                found = github.publication({"id": 7} if job is None else job)
-            if api.called:
-                api.assert_called_once_with("check-runs/7/annotations?per_page=100")
-            return found
-        fake = TwoReleases(repo)
-        fake.release(github.TAG)
-        [line] = publish(fake)
-        there = {row["name"]: row["digest"] for row in fake.snapshot(github.TAG)}
-        self.assertEqual(set(there), {hub, f"{hub}.sha256"})
-        note = {"title": github.PUBLICATION, "message": line}
-        self.assertEqual(read([{"title": "", "message": "a runner notice"}, note]), (sha, there))
-        # A full rerun builds other bytes, and the published ones stay. The record names those that are there.
-        self.assertEqual(publish(fake, rebuilt=b"other bytes"), [line])
-        self.assertEqual({row["name"]: row["digest"] for row in fake.snapshot(github.TAG)}, there)
-        # A publication that breaks off records nothing.
-        broken = TwoReleases(repo)
-        broken.release(github.TAG)
+        def there(fake):
+            return {row["name"]: row["digest"] for row in fake.snapshot(github.TAG)}
+
+        def release():
+            fake = TwoReleases(repo)
+            fake.release(github.TAG)
+            return fake
+        fake = release()
+        self.assertEqual(publish(fake, b"built"), pair(b"built"))
+        self.assertEqual(there(fake), pair(b"built"))
+        # A full rerun builds other bytes. The published ones stay, and it vouches only for its own.
+        self.assertEqual(publish(fake, b"rebuilt"), pair(b"rebuilt"))
+        self.assertEqual(there(fake), pair(b"built"))
+        # The same for a file nobody can account for, whole or without its checksum. It finishes the pair and still
+        # says nothing about it.
+        for whole in (True, False):
+            fake = release()
+            fake.add(github.TAG, hub, b"unaccounted")
+            if whole:
+                fake.add(github.TAG, f"{hub}.sha256", f"{digest(b'unaccounted')[7:]}  {hub}\n".encode())
+            self.assertEqual(publish(fake, b"built"), pair(b"built"))
+            self.assertEqual(there(fake), pair(b"unaccounted"))
+        # The record comes before any write, so what a publication that breaks off leaves behind is accounted for.
+        fake = release()
 
         def gh(*args, **kwargs):
             if args[:2] == ("release", "upload") and args[-1].endswith(".sha256"):
                 raise subprocess.CalledProcessError(1, "gh", stderr="Forbidden (HTTP 403)")
-            return broken.gh(*args, **kwargs)
-        self.assertEqual(publish(broken, gh), [])
-        # Anything but one whole record is none.
+            return fake.gh(*args, **kwargs)
+        self.assertEqual(publish(fake, b"built", gh), pair(b"built"))
+        self.assertEqual(there(fake), {hub: digest(b"built")})
+
+        def read(notices, job=None, commit=sha):
+            with patch.object(github, "api", return_value=notices) as api:
+                found = github.build_record({"id": 7} if job is None else job, commit)
+            if api.called:
+                api.assert_called_once_with("check-runs/7/annotations?per_page=100")
+            return found
+        note = {"title": github.BUILD_RECORD, "message": json.dumps({"commit": sha, "assets": pair(b"built")})}
+        self.assertEqual(read([{"title": "", "message": "a runner notice"}, note]), pair(b"built"))
+        # Anything but one whole record for this commit is none.
         for notices in ([], [note, note], [note | {"title": "x"}], [note | {"message": None}], [note | {"message": "{"}],
                         [note | {"message": "[]"}], [note | {"message": '{"commit":"%s","assets":{"a":"b"}}' % sha}], [None]):
-            self.assertEqual(read(notices), (None, {}), notices)
-        self.assertEqual(read([note], job={"id": None}), (None, {}))
+            self.assertEqual(read(notices), {}, notices)
+        self.assertEqual(read([note], commit="b" * 40), {})
+        self.assertEqual(read([note], job={"id": None}), {})
         with self.assertRaises(github.Malformed):
             read(None)
 

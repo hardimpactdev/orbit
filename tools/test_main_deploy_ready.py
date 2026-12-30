@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import io
 import itertools
+from itertools import product
 import json
 from pathlib import Path
 import re
@@ -41,6 +42,8 @@ OLD_PAIRS = pair(HUB, OLD) + pair(AGENT, OLD)
 REAL_RELEASES = gate.releases
 REAL_NEEDS_CLEAN = gate.needs_clean_build
 REAL_RELEASABLE = gate.releasable
+REAL_ORIGIN = gate.origin
+REAL_API, REAL_ASSETS, REAL_DELETE = gate.github.api, gate.github.assets, gate.github.delete_asset
 # A planner from before 3P-9a still reads the manifest that 3P-9a deleted.
 CRASHING_PLANNER = (b"raise FileNotFoundError(2, 'No such file or directory', "
                     b"'conn/apps/gpui/panels/bundled-panels.txt')")
@@ -80,8 +83,9 @@ class PlannerTests(unittest.TestCase):
         self.addCleanup(gate.releases.cache_clear)
         self.addCleanup(gate.current_releases.cache_clear)
         # Which run made a pair is DeploymentTests' subject. Here every sound pair is released.
-        self.enterContext(patch.object(gate, "releasable", side_effect=lambda sha, own_run=0: publication(
-            sha, gate.SUPPLEMENT_BINARIES)))
+        for name in ("releasable", "origin"):
+            self.enterContext(patch.object(gate, name, side_effect=lambda sha, own_run=0: digests(
+                publication(sha, gate.SUPPLEMENT_BINARIES))))
 
     def test_only_exact_historical_declaration_enables_releases_only(self):
         for declaration, extra in [
@@ -259,8 +263,13 @@ def publication(sha, binaries):
     return {row["name"]: row["digest"] for binary in binaries for row in pair(binary, sha)}
 
 
+def digests(assets):
+    """`assets` as origin() and releasable() answer."""
+    return {name: {digest} for name, digest in assets.items()}
+
+
 def notice(sha, assets):
-    return {"title": gate.github.PUBLICATION, "message": json.dumps({"commit": sha, "assets": assets})}
+    return {"title": gate.github.BUILD_RECORD, "message": json.dumps({"commit": sha, "assets": assets})}
 
 
 def push_run(run_id, sha, **fields):
@@ -362,6 +371,7 @@ class DeploymentTests(unittest.TestCase):
         # pair is released, except at the commits a test puts in `unreleased`.
         self.unreleased = set()
         self.releasable = self.enterContext(patch.object(gate, "releasable", side_effect=self.all_released))
+        self.origin = self.enterContext(patch.object(gate, "origin", side_effect=self.all_made))
         self.notices = {}
         self.clock = self.enterContext(patch.object(gate.time, "monotonic", return_value=0))
         self.sleep = self.enterContext(patch.object(gate.time, "sleep", side_effect=self.advance))
@@ -379,12 +389,16 @@ class DeploymentTests(unittest.TestCase):
         with patch.object(gate, "published_assets", side_effect=lambda: [*real(), *servers(HEAD)]):
             gate.wait_for_builds(CHAIN, **options)
 
-    def all_released(self, sha, own_run=0):
+    def all_made(self, sha):
+        """Every file that is there came from an accepted build."""
         published = {row["name"]: row["digest"] for row in self.published if f"-{sha}-" in row["name"] and row.get("digest")}
-        return {} if sha in self.unreleased else publication(sha, gate.SUPPLEMENT_BINARIES) | published
+        return digests(publication(sha, gate.SUPPLEMENT_BINARIES) | published)
+
+    def all_released(self, sha, own_run=0):
+        return {} if sha in self.unreleased else self.all_made(sha)
 
     def real_releasable(self):
-        self.releasable.side_effect = REAL_RELEASABLE
+        self.releasable.side_effect, self.origin.side_effect = REAL_RELEASABLE, REAL_ORIGIN
 
     def upload_lock(self, release_id, name, holder, body):
         """GitHub keeps asset names unique, so one of any number of requests creates the lock."""
@@ -1381,6 +1395,17 @@ class DeploymentTests(unittest.TestCase):
         self.run_jobs = {(1, 1): producer(gate.SUPPLEMENT_BINARIES), (5, 1): producer([HUB], ready=None)}
         self.published = OLD_PAIRS + servers(OLD) + pair(HUB, HEAD)
         gate.wait_for_builds(CHAIN, own_run=5, own=[HUB])
+        # Its publish job hands over the same without another request to GitHub.
+        built = publication(HEAD, [HUB])
+        self.notices = {row["id"]: [] for row in self.run_jobs[5, 1]}
+        with self.assertRaisesRegex(SystemExit, "orbit-hub"):
+            gate.wait_for_builds(CHAIN, own_run=5, own=[HUB])
+        gate.wait_for_builds(CHAIN, own_run=5, own=[HUB], built=built)
+        for lie in ({}, dict([*built.items()][:1]), built | {next(iter(built)): "sha256:" + "e" * 64}):
+            with self.assertRaisesRegex(SystemExit, "orbit-hub"):
+                gate.wait_for_builds(CHAIN, own_run=5, own=[HUB], built=lie)
+        self.sleep.assert_not_called()
+        self.notices = {}
         with self.assertRaisesRegex(SystemExit, "orbit-hub"):
             gate.wait_for_builds(CHAIN, own_run=5, own=[])
         # GitHub shows the digest of a fresh upload a moment late.
@@ -1388,6 +1413,154 @@ class DeploymentTests(unittest.TestCase):
         self.assets.side_effect = [OLD_PAIRS + servers(OLD) + late, self.published]
         gate.wait_for_builds(CHAIN, own_run=5, own=[HUB])
         self.sleep.assert_called_once_with(15)
+
+    def foreign(self, binary, sha, platforms=None):
+        """A whole pair of the right name and account, with digests that fit each other. No build ever made it."""
+        rows = pair(binary, sha, platforms)
+        for asset, checksum in zip(rows[::2], rows[1::2]):
+            digest = hashlib.sha256(f"foreign {asset['name']}".encode()).hexdigest()
+            asset["digest"] = f"sha256:{digest}"
+            checksum["digest"] = f"sha256:{hashlib.sha256(f'{digest}  {asset["name"]}{chr(10)}'.encode()).hexdigest()}"
+        return rows
+
+    def test_an_unaccounted_pair_never_becomes_ready_wherever_it_sits(self):
+        """At the commit that asks, whether it published, changed something, reverted or is docs only, and in front of
+        a verified pair. Each time the push builds, no readiness check accepts the file, and the next commit heals."""
+        self.real_releasable()
+        for binary in gate.SUPPLEMENT_BINARIES:
+            halves = [None] if binary != AGENT else [None, ("linux-x86_64",), ("linux-aarch64",)]
+            for where, platforms, changed in product((HEAD, PARENT), halves, ([], [OLD])):
+                with self.subTest(binary=binary, where=where, platforms=platforms, changed=changed):
+                    self.sleep.reset_mock()
+                    self.current_plan.side_effect = lambda sha, deadline: [binary] if sha in changed else []
+                    self.plan.side_effect = lambda sha, deadline: [b for b in [binary] if b in gate.BINARIES and sha in changed]
+                    self.sha_runs = {OLD: [push_run(1, OLD, status="completed")], PARENT: [push_run(3, PARENT, status="completed")],
+                                     HEAD: [push_run(5, HEAD)]}
+                    # The run at each commit is whole and green, and built other bytes, or something else.
+                    self.run_jobs = {(1, 1): producer(gate.SUPPLEMENT_BINARIES), (3, 1): producer([binary]),
+                                     (5, 1): producer([binary], ready=None)}
+                    self.published = OLD_PAIRS + servers(OLD) + self.foreign(binary, where, platforms)
+                    outputs, _ = self.emit_plan(self.published, self.ENV | {"GITHUB_RUN_ID": "5"})
+                    self.assertEqual(json.loads(outputs["releases"]), [binary])
+                    if where == HEAD:
+                        # publish() keeps the file that is there. What this run built is then not on the release.
+                        for own, built in (([binary], publication(HEAD, [binary])), ([binary], {}), ([], {})):
+                            if platforms and own:
+                                continue  # It would have added the missing half, and GitHub shows it later.
+                            with self.assertRaisesRegex(SystemExit, f"{binary} at {HEAD}"):
+                                gate.wait_for_builds(CHAIN, own_run=5, own=own, built=built)
+                        self.sleep.assert_not_called()
+                        self.published += [row for row in pair(binary, HEAD) if platforms and platforms[0] not in row["name"]]
+                        with self.assertRaisesRegex(SystemExit, f"{binary} at {HEAD}"):
+                            gate.wait_for_builds(CHAIN, own_run=5, own=[binary], built=publication(HEAD, [binary]))
+                        # The next push builds at its own commit and is ready.
+                        chain = ["next", *CHAIN]
+                        self.sha_runs["next"] = [push_run(6, "next")]
+                        self.run_jobs[5, 1] = producer([binary], ready="failure")
+                        self.run_jobs[6, 1] = producer([binary], ready=None)
+                        outputs, _ = self.emit_plan(self.published, self.ENV | {"GITHUB_SHA": "next", "GITHUB_RUN_ID": "6"}, chain=chain)
+                        self.assertEqual(json.loads(outputs["releases"]), [binary])
+                        self.published += pair(binary, "next")
+                        gate.wait_for_builds(chain, own_run=6, own=[binary], built=publication("next", [binary]))
+                    else:
+                        with self.assertRaisesRegex(SystemExit, f"{binary} at {HEAD}"):
+                            gate.wait_for_builds(CHAIN, own_run=5)
+                        self.published += pair(binary, HEAD)
+                        gate.wait_for_builds(CHAIN, own_run=5, own=[binary], built=publication(HEAD, [binary]))
+
+    def test_a_duplicate_goes_through_the_real_publisher_without_laundering_what_it_finds(self):
+        """Run 2 of a commit finds a Hub that no build accounts for. It builds, publish() keeps the file as it keeps
+        every published one, and Linux deploy ready is red. With run 1's own bytes there it builds nothing."""
+        from test_github import TwoReleases
+        sha, repo = "5" * 40, "hardimpactdev/orbit"
+        chain, name = [sha, OLD], f"orbit-hub-{sha}-linux-x86_64.tar.gz"
+        self.real_releasable()
+        self.plan.side_effect = lambda commit, deadline: []
+        self.current_plan.side_effect = lambda commit, deadline: []
+        env = self.ENV | {"PLAN_RELEASES": '["orbit-hub"]', "PLAN_HUB_CHANGED": "true", "GITHUB_SHA": sha,
+                          "GITHUB_RUN_ID": "2", "GITHUB_RUN_ATTEMPT": "1"}
+        others = [row for row in OLD_PAIRS + servers(OLD) if not row["name"].startswith(HUB)]
+
+        def publish(fake, data):
+            """The real publish(): returns (what it says it built, its notice)."""
+            out = io.StringIO()
+            with tempfile.TemporaryDirectory() as folder:
+                files, output = Path(folder) / "assets", Path(folder) / "output"
+                files.mkdir()
+                (files / name).write_bytes(data)
+                (files / f"{name}.sha256").write_text(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
+                real = subprocess.run
+                with (patch.dict(gate.os.environ, {"GITHUB_OUTPUT": str(output)}), patch.object(gate.github, "gh", fake.gh),
+                      patch.object(gate.github, "api", REAL_API), patch.object(gate.github, "assets", REAL_ASSETS),
+                      patch.object(gate.github, "delete_asset", REAL_DELETE),
+                      patch.object(gate.github, "rolling_release", return_value=fake.release("builds-main")["id"]), contextlib.redirect_stdout(out),
+                      patch.object(subprocess, "run", side_effect=lambda *a, **k: real(*a, **k | {"stdout": subprocess.DEVNULL}))):
+                    gate.github.publish(files, sha, [HUB])
+                built = json.loads(output.read_text().removeprefix("built="))
+            [line] = [line for line in out.getvalue().splitlines() if line.startswith("::notice")]
+            title, message = line.removeprefix("::notice title=").split("::", 1)
+            return built, [{"title": title, "message": message}]
+
+        def listed(fake):
+            return others + [row | {"size": len(row["data"]), "uploader": {"login": gate.PUBLISHER}} for row in fake.snapshot("builds-main")]
+        self.sha_runs = {OLD: [push_run(9, OLD, status="completed")], sha: [push_run(1, sha, status="completed"), push_run(2, sha)]}
+        for label, first in (("unaccounted", None), ("run 1 built it", b"run 1")):
+            with self.subTest(label):
+                fake = TwoReleases(repo)
+                fake.release("builds-main")
+                self.run_jobs = {(9, 1): producer([AGENT, "orbit-dns", "orbit-bus"]), (1, 1): producer([]), (2, 1): producer([HUB], ready=None)}
+                record = lambda run: next(row["id"] for row in self.run_jobs[run, 1] if row["name"] == gate.PUBLISH_JOB)
+                self.notices = {record(1): [], record(2): []}
+                if first:
+                    _, self.notices[record(1)] = publish(fake, first)
+                else:
+                    publish(fake, b"somebody's bytes")
+                outputs, _ = self.emit_plan(listed(fake), env, chain=chain)
+                self.assertEqual(json.loads(outputs["releases"]), [] if first else [HUB])
+                before = {row["name"]: row["digest"] for row in fake.snapshot("builds-main")}
+                built, self.notices[record(2)] = publish(fake, b"run 2")
+                self.assertEqual({row["name"]: row["digest"] for row in fake.snapshot("builds-main")}, before)
+                self.assertNotEqual(built[name], before[name])
+                self.published = listed(fake)
+                if first:
+                    gate.wait_for_builds(chain, own_run=2, own=[HUB], built=built)
+                    continue
+                with self.assertRaisesRegex(SystemExit, f"{HUB} at {sha}"):
+                    gate.wait_for_builds(chain, own_run=2, own=[HUB], built=built)
+                # Also if that check had passed for whatever reason, no later push takes the file for covered.
+                self.run_jobs[2, 1] = [row | {"conclusion": "success"} for row in self.run_jobs[2, 1]
+                                       if row["name"] not in (gate.LINUX_ARM64_AGENT_JOB, gate.DARWIN_AGENT_JOB)]
+                self.assertNotIn(before[name], gate.releasable(sha).get(name, ()))
+                outputs, _ = self.emit_plan(self.published, self.ENV | {"GITHUB_SHA": "next"}, chain=["next", *chain])
+                self.assertEqual(json.loads(outputs["releases"]), [HUB])
+
+    def test_a_later_attempt_finishes_what_an_earlier_one_built(self):
+        """Attempt 1 uploaded its Hub and broke off. Attempt 2 builds other bytes, keeps the Hub, and is green."""
+        self.real_releasable()
+        self.plan.side_effect = lambda sha, deadline: []
+        rerun = push_run(5, HEAD, run_attempt=2)
+        first = producer([HUB], publish="failure", ready="failure")
+        second = [row | {"run_attempt": 2} for row in producer([HUB])]
+        [other] = [row["id"] for row in second if row["name"] == gate.PUBLISH_JOB]
+        self.notices = {other: [notice(HEAD, {name: "sha256:" + "e" * 64 for name in publication(HEAD, [HUB])})]}
+        self.sha_runs = {OLD: [push_run(1, OLD, status="completed")], HEAD: [rerun]}
+        self.published = pair(HUB, HEAD) + pair(AGENT, OLD) + servers(OLD)
+        self.run_jobs = {(1, 1): producer([AGENT, "orbit-dns", "orbit-bus"]), (5, 1): first, (5, 2): second}
+        gate.wait_for_builds(CHAIN, own_run=5, own=[HUB], built=json.loads(self.notices[other][0]["message"])["assets"])
+        self.assertEqual(gate.releasable(HEAD)[f"orbit-hub-{HEAD}-linux-x86_64"],
+                         {publication(HEAD, [HUB])[f"orbit-hub-{HEAD}-linux-x86_64"], "sha256:" + "e" * 64})
+        # An attempt that did not build, or not on an allowed runner, accounts for nothing.
+        for change in ({"conclusion": "failure"}, {"labels": ["self-hosted"]}, {"run_attempt": 2}):
+            self.run_jobs[5, 1] = [row | change if row["name"] == gate.LINUX_JOB else row for row in first]
+            with self.subTest(change=change), self.assertRaisesRegex(SystemExit, "orbit-hub"):
+                gate.wait_for_builds(CHAIN, own_run=5, own=[HUB], built={})
+        for change in ({"labels": ["self-hosted"]}, {"labels": None}, {"run_attempt": 2}):
+            self.run_jobs[5, 1] = [row | change if row["name"] == gate.PUBLISH_JOB else row for row in first]
+            with self.subTest(publish=change), self.assertRaisesRegex(SystemExit, "orbit-hub"):
+                gate.wait_for_builds(CHAIN, own_run=5, own=[HUB], built={})
+        self.run_jobs[5, 1] = [row | {"conclusion": "failure"} if row["name"] == gate.VERDICT_JOB else row for row in first]
+        with self.assertRaisesRegex(SystemExit, "orbit-hub"):
+            gate.wait_for_builds(CHAIN, own_run=5, own=[HUB], built={})
 
     def test_readiness_never_waits_for_a_superseded_push(self):
         """PARENT gave way and still runs its other jobs. It never gets a pair, so waiting for one is pointless."""
@@ -1531,7 +1704,7 @@ class DeploymentTests(unittest.TestCase):
         self.sha_runs = {PARENT: [good]}
         for change, expected in [({}, {AGENT, HUB}), ({"arm64": "skipped"}, {HUB}), ({"darwin": "failure"}, {HUB})]:
             self.run_jobs = {(4, 1): producer([HUB, AGENT], **change)}
-            self.assertEqual(gate.releasable(PARENT), publication(PARENT, sorted(expected)))
+            self.assertEqual(gate.releasable(PARENT), digests(publication(PARENT, sorted(expected))))
         self.assertEqual(gate.releasable(PARENT, own_run=4), {})
 
     def test_a_corrupt_newest_pair_is_replaced_and_compared_from_the_last_sound_one(self):
@@ -1639,6 +1812,8 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(builds(pair(HUB, HEAD) + pair(AGENT, HEAD, platforms=("linux-x86_64",)) + servers(OLD)), [AGENT])
         # HEAD reverts to what OLD already released. Its own unverified pair still does not stand in for its build.
         self.assertEqual(builds(assets + OLD_PAIRS, runs=[second]), [HUB, AGENT])
+        # The same for a pair that a red run of this very commit built.
+        self.assertEqual(builds(assets + OLD_PAIRS, jobs=producer([HUB, AGENT], ready="failure")), [HUB, AGENT])
         # Nor do bytes that somebody put in the place of those the accepted run published, however well they fit.
         name = assets[0]["name"]
         line = hashlib.sha256(f"{'e' * 64}  {name}\n".encode()).hexdigest()

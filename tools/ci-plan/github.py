@@ -771,29 +771,43 @@ def prune(repo, groups):
         print(f"::warning::{len(left)} old build assets were not pruned: {', '.join(left)}", file=sys.stderr)
 
 
-# The title of the notice publish() leaves on its job: what builds-main holds for the commit once it is done.
-PUBLICATION = "Main build"
+# The title of the notice publish() leaves on its job: the exact bytes this attempt built for the commit.
+BUILD_RECORD = "Main build"
 
 
-def publication(run_job):
-    """{asset name: "sha256:<hex>"} that the publish job `run_job` recorded, with the commit it named, or (None, {}).
+def record_build(sha, files):
+    """State which public files this attempt built, before any of them is written. Returns {asset name: digest}.
+
+    Only what it built itself: a file that is already on the release stays there, whoever put it there, and this job
+    says nothing about it. GITHUB_OUTPUT hands the same to the readiness checks of this run."""
+    built = {file.name: f"sha256:{file_sha256(file)}" for file in files}
+    record = json.dumps({"commit": sha, "assets": built}, separators=(",", ":"), sort_keys=True)
+    print(f"::notice title={BUILD_RECORD}::{record}", flush=True)
+    if output := os.environ.get("GITHUB_OUTPUT"):
+        with open(output, "a", encoding="utf-8") as handle:
+            handle.write(f"built={json.dumps(built, separators=(',', ':'), sort_keys=True)}\n")
+    return built
+
+
+def build_record(run_job, sha):
+    """{asset name: "sha256:<hex>"} that the publish job `run_job` recorded for `sha`, or {}.
 
     GitHub keeps the notice with the job of that one run attempt, and only the job itself can write it. So unlike a
-    name or a digest on the release, it says which run published exactly these bytes."""
+    name or a digest on the release, it says which run built exactly these bytes."""
     if type(field(run_job, "id")) is not int:
-        return None, {}
+        return {}
     notices = [note for note in listed(api(f"check-runs/{run_job['id']}/annotations?per_page=100"))
-               if text(note, "title") == PUBLICATION]
+               if text(note, "title") == BUILD_RECORD]
     try:
         [note] = notices
         record = json.loads(text(note, "message"))
     except ValueError:
-        return None, {}  # None, several, or one that is no record: nothing is vouched for.
-    recorded = field(record, "assets")
-    if not isinstance(recorded, dict) or not all(
-            isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) for digest in recorded.values()):
-        return None, {}
-    return text(record, "commit"), recorded
+        return {}  # None, several, or one that is no record: nothing is vouched for.
+    built = field(record, "assets")
+    if text(record, "commit") != sha or not isinstance(built, dict) or not all(
+            isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) for digest in built.values()):
+        return {}
+    return built
 
 
 def publish(directory, sha, packages, *, channel=MAIN):
@@ -835,6 +849,8 @@ def publish(directory, sha, packages, *, channel=MAIN):
     )
     if not public_binaries:
         raise ValueError("the release needs at least one public Linux asset")
+    if channel == MAIN:
+        record_build(sha, [file for file in files if file.name.removesuffix(".sha256") in public_binaries])
 
     release_id = rolling_release(repo, sha, channel=channel)
     existing = {asset["name"]: asset for asset in assets(release_id)}
@@ -863,7 +879,8 @@ def publish(directory, sha, packages, *, channel=MAIN):
         old = existing.get(binary)
         if old is not None and old["state"] == "uploaded":
             # A retry may produce different bytes. Finish the pair with the digest
-            # of the published binary, which keeps the commit key immutable.
+            # of the published binary, which keeps the commit key immutable. Linux deploy
+            # ready then passes only when an accepted attempt for this commit built it.
             digest = old.get("digest") or ""
             checksum.write_text(f"{digest.removeprefix('sha256:')}  {binary}\n")
         else:
@@ -876,13 +893,6 @@ def publish(directory, sha, packages, *, channel=MAIN):
         pairs = [pool.submit(publish_pair, binary) for binary in public_binaries]
     for pair in pairs:  # Every pair has ended; the first failure in name order is raised.
         pair.result()
-    if channel == MAIN:
-        # A retry keeps what was published before, so the checksum file names the bytes that are there now.
-        sums = {binary: next(file for file in files if file.name == f"{binary}.sha256") for binary in public_binaries}
-        recorded = {binary: f"sha256:{file.read_text().split()[0]}" for binary, file in sums.items()}
-        recorded |= {file.name: f"sha256:{file_sha256(file)}" for file in sums.values()}
-        record = json.dumps({"commit": sha, "assets": recorded}, separators=(",", ":"), sort_keys=True)
-        print(f"::notice title={PUBLICATION}::{record}", flush=True)
 
 
 def prune_builds(sha, *, channel=MAIN):
