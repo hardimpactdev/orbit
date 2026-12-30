@@ -10,7 +10,8 @@ use gpui_kit::{
 use crate::a11y::ConnA11yExt as _;
 use crate::chat::ChatWidth;
 use crate::header::details_card::{
-    DETAILS_CARD_WIDTH_PX, DetailsCardProps, THREAD_DETAILS_CARD_GAP_PX, render_thread_details_card,
+    DETAILS_CARD_BOTTOM_SPACE_PX, DETAILS_CARD_INSET_PX, DETAILS_CARD_SIDE_SPACE_PX,
+    DETAILS_CARD_WIDTH_PX, DetailsCardProps, render_thread_details_card,
 };
 use crate::header::{ChatHeaderProps, render_chat_header};
 use crate::shell::{
@@ -229,8 +230,7 @@ impl ConnMacApp {
             .child(header)
             .child(chat_card);
 
-        // `ThreadDetailsCard` popover: `side="bottom" align="end"` under the `SquareMenu`
-        // toggle, `max-h-[calc(100dvh-6.5rem)]`.
+        // The thread details, in the top right corner of the thread's card.
         if self.thread_details.open
             && self.draft.is_none()
             && let Some(thread) = self.selected_thread_record()
@@ -244,20 +244,15 @@ impl ConnMacApp {
                     self.subagent_children(timeline, self.layout.selected_thread_id.as_deref())
                 })
                 .unwrap_or_default();
-            // Sits inside the chat card with Conn's `THREAD_DETAILS_CARD_GAP` (12px) from its
-            // top and right edges (`threadDetailsCardLayout.ts`); the card has no right margin
-            // when the gap to the right panel follows it. A thread narrower than the card and its
-            // gaps narrows the card to fit.
+            // The thread's card has no right margin when the gap to the right panel follows it.
             let card_right_margin = if beside.right {
                 0.0
             } else {
                 self.geometry.shell_inset_px
             };
-            let card_width = DETAILS_CARD_WIDTH_PX.min(
-                self.chat_column_width(viewport_w)
-                    - card_right_margin
-                    - 2.0 * THREAD_DETAILS_CARD_GAP_PX,
-            );
+            let card_width = DETAILS_CARD_WIDTH_PX
+                .min((self.chat_column_width(viewport_w) - DETAILS_CARD_SIDE_SPACE_PX).max(0.0));
+            let card_top = self.geometry.header_height_px + DETAILS_CARD_INSET_PX;
             let card = render_thread_details_card(
                 &DetailsCardProps {
                     shell: &self.shell,
@@ -274,10 +269,10 @@ impl ConnMacApp {
                     environment_label: &environment_label,
                     width: card_width,
                     max_height: (viewport_h
-                        - self.geometry.header_height_px
+                        - card_top
                         - self.geometry.shell_inset_px
-                        - 2.0 * THREAD_DETAILS_CARD_GAP_PX)
-                        .max(160.0),
+                        - DETAILS_CARD_BOTTOM_SPACE_PX)
+                        .max(0.0),
                     tokens: &self.tokens,
                 },
                 cx,
@@ -288,10 +283,8 @@ impl ConnMacApp {
                     conn_ui::overlay::deferred(
                         div()
                             .absolute()
-                            .top(px(
-                                self.geometry.header_height_px + THREAD_DETAILS_CARD_GAP_PX
-                            ))
-                            .right(px(card_right_margin + THREAD_DETAILS_CARD_GAP_PX))
+                            .top(px(card_top))
+                            .right(px(card_right_margin + DETAILS_CARD_INSET_PX))
                             .child(card),
                     )
                     .with_priority(4)
@@ -814,6 +807,7 @@ impl Render for ConnMacApp {
                         return;
                     }
                     if event.keystroke.key == "escape" && app.escape_shell_popovers(cx) {
+                        app.return_details_focus(window, cx);
                         cx.stop_propagation();
                         return;
                     }

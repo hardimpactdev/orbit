@@ -20,7 +20,8 @@ Use the [desktop design lab](../../../tools/design-labs/lab-gpui/README.md) for 
 | Thread minimum width | `280px` | Beside an open right panel, which gives way first: in a small window it is drawn under its own `360px` minimum (`264px` beside a `208px` sidebar at `760px`). The kept width returns with the room |
 | Sidebar maximum width | `480px` | Less in a small window, as drawn and as dragged: what leaves `640px` after the gap. The kept width returns with the room |
 | Sidebar minimum width | `208px` | Railless sidebar (`SIDEBAR_MIN_WIDTH = 208px`); `Hide`/`Show sidebar` locked at `x = 90px`, update button and `Settings` in header, all `28px` with `20px` clearance |
-| User chat bubble & details/hover cards | `14px` / `16px` | `ThreadDetailsCard` and `ThreadHoverCard` both use `14px`; user bubble uses `14px` (`--radius-bubble`) |
+| User chat bubble | `14px` | `--radius-bubble` |
+| Thread details & hover card | `10px` | `chrome::thread_card`: the control fill, opaque, and a `1px` line. The details stand `4px` from the thread card's top and right, `280px` wide or the thread less `24px`, and scroll from `16px` above its bottom; the hover card stands `4px` right of its row, level with its top, at most `320px` wide |
 | Floating surface (`dropdown-glass`) corner | `12px` (`rounded-xl`) | Rows inside: `8px` (`rounded-lg`), dividers: `--glass-divider` (`fg` @ 8%) |
 | Inset scrollbar | `16px` lane, `6px` thumb | Fully pill-rounded thumb, `5px` inset from card edges |
 
