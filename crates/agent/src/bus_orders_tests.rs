@@ -5,13 +5,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use orbit_bus::Bus;
+use orbit_proto::node_key::NodeKey;
 use orbit_proto::seal::SealKey;
 use orbit_proto::{ActionRequest, action};
 use serde_json::json;
 
 use super::*;
+use crate::bus;
 use crate::orders::{FakeDelivery, FakeReceipts, OrderConsumer, sealed_payload};
-use crate::test_bus::{Fleet, NODE, OTHER, SOON, eventually, logs, now, public};
+use crate::test_bus::{Fleet, Http, NODE, OTHER, SOON, endpoint, eventually, logs, now, public};
 
 const SECRET: &str = "synthetic-hunter2";
 const LARGE: &str = "test.large";
@@ -478,6 +480,80 @@ async fn node_remove_ends_the_agent_only_after_its_receipt_is_stored() {
     platform.stores.store(false, Ordering::SeqCst);
     platform.gate.add_permits(1);
     assert!(world.call(ping).await.unwrap().ok);
+}
+
+/// Both halves together: [`crate::bus`] takes the connection to another bus while an order runs. The orders are served there
+/// without anybody serving them again, two calls that come at once join the action, and it ran once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_order_is_joined_on_the_bus_that_the_connection_moved_to() {
+    let fleet = Fleet::new();
+    let (one, two) = (fleet.any_bus("one").await, fleet.any_bus("two").await);
+    let first = fleet.hub(&one).await;
+    let key = NodeKey::generate().unwrap();
+    let http = Http::start(&fleet, key.public(), &[&one]).await;
+    let state = tempfile::tempdir().unwrap();
+    let connection = bus::Bus::start(bus::Settings {
+        hub: http.url.clone(),
+        address: None,
+        node: NODE.into(),
+        key,
+        hub_key: HubKey::new(Some(public(&fleet.hub_key))),
+        state: state.path().to_owned(),
+        pace: bus::Pace {
+            patience: Duration::from_millis(300),
+            first_pause: Duration::from_millis(50),
+            longest_pause: Duration::from_millis(200),
+            tick: Duration::from_millis(100),
+        },
+    });
+    let connection = connection.unwrap();
+    let client = connection.client().await;
+    let platform = Platform::new(0);
+    let journal = tempfile::tempdir().unwrap();
+    let orders = orders(&fleet, journal.path(), &platform, &client);
+    let _serving = orders.serve(&client).await.unwrap();
+    let bus_id = || {
+        let status = client.status();
+        let status = status.borrow();
+        status.connected.as_ref().map(|on| on.bus_id.clone())
+    };
+    assert_eq!(bus_id().as_deref(), Some("one"));
+
+    let subject = fleet::to_node(NODE, fleet::ORDER);
+    let signed = an_order("op.build.0", action::INSTANCE_SETUP);
+    let signed = Bytes::from(signed.sign(&fleet.hub_key).unwrap());
+    let running = first.call(&subject, signed.clone(), SOON);
+    let left = tokio::time::timeout(Duration::from_millis(300), running);
+    assert!(left.await.is_err());
+    assert_eq!(platform.ran(), 1);
+
+    *http.desk.endpoints.lock().unwrap() = vec![endpoint(&two).to_string()];
+    let second = fleet.hub(&two).await;
+    one.stop().await;
+    eventually("the connection moved", || {
+        bus_id().as_deref() == Some("two")
+    })
+    .await;
+    // As the Hub does, until the node serves its orders there.
+    let call = async || {
+        loop {
+            match second.call(&subject, signed.clone(), SOON).await {
+                Ok(answer) => return serde_json::from_slice::<ActionResult>(&answer).unwrap(),
+                Err(error) => assert_eq!(error.code(), Some(code::NO_SERVICE), "{error}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let release = async {
+        tokio::time::sleep(JOIN_POLL * 4).await;
+        assert_eq!(platform.ran(), 1, "both joined");
+        platform.gate.add_permits(1);
+    };
+    let (a, b, ()) = tokio::join!(call(), call(), release);
+    assert_eq!(a.output, json!({"done": "op.build.0"}));
+    assert_eq!(a, b);
+    assert_eq!(call().await, a, "from the journal");
+    assert_eq!((platform.ran(), entries(journal.path())), (1, 1));
 }
 
 #[tokio::test(flavor = "multi_thread")]
