@@ -15,7 +15,8 @@ use gpui_kit::{
 };
 
 use crate::{
-    DiffLoadState, DiffPanel, DiffScope, DiffViewMode, UI_LINE_HEIGHT_PX, UI_TEXT_PX, muted_text,
+    DiffLoadState, DiffPanel, DiffScope, DiffTotals, DiffViewMode, UI_LINE_HEIGHT_PX, UI_TEXT_PX,
+    muted_text,
 };
 
 /// A panel narrower than this leaves out the number of files.
@@ -704,13 +705,11 @@ impl DiffPanel {
         let tokens = &self.tokens;
         let muted = to_hsla(tokens.muted_foreground);
         let fit = PanelFit::of(self.panel_width.get());
-        let files: &[_] = match &self.state {
-            DiffLoadState::Loaded(files) => files,
-            _ => &[],
+        let totals = match &self.state {
+            DiffLoadState::Loaded(_) => self.totals,
+            _ => DiffTotals::default(),
         };
-        let additions: usize = files.iter().map(|file| file.additions).sum();
-        let deletions: usize = files.iter().map(|file| file.deletions).sum();
-        let file_count = match files.len() {
+        let file_count = match totals.files {
             1 => "1 file".to_owned(),
             count => format!("{count} files"),
         };
@@ -783,7 +782,7 @@ impl DiffPanel {
             .a11y(Role::Toolbar, "panel.diff.toolbar", "Diff toolbar")
             .test_support()
             .child(self.render_source(cx))
-            .when(!files.is_empty() && fit == PanelFit::Full, |el| {
+            .when(totals.files > 0 && fit == PanelFit::Full, |el| {
                 el.child(
                     div()
                         .id("diff-file-count")
@@ -794,7 +793,7 @@ impl DiffPanel {
                 )
             })
             .when(
-                additions + deletions > 0 && fit != PanelFit::Narrow,
+                totals.additions + totals.deletions > 0 && fit != PanelFit::Narrow,
                 |el| {
                     el.child(
                         div()
@@ -802,7 +801,7 @@ impl DiffPanel {
                             .test_support()
                             .flex_shrink_0()
                             .pr(px(8.0))
-                            .child(crate::change_counts(additions, deletions, &self.palette)),
+                            .child(crate::change_counts(totals.additions, totals.deletions, &self.palette)),
                     )
                 },
             )

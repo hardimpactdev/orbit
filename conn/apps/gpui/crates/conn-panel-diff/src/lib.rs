@@ -83,6 +83,10 @@ const FILE_LIST_MIN_WIDTH_PX: f32 = 140.0;
 const FILE_LIST_MAX_WIDTH_PX: f32 = 420.0;
 /// The share of a narrow panel the list takes at most.
 const FILE_LIST_NARROW_SHARE: f32 = 0.45;
+/// What the list leaves the diff in a wider panel: room for a file header's icon, counts and
+/// checkbox, and about what the narrow share leaves it.
+const DIFF_BODY_MIN_WIDTH_PX: f32 = 200.0;
+const SPLIT_LINE_PX: f32 = 1.0;
 /// From one row of the list to the next. Half of it belongs to the row on either side, so the
 /// pointer is always on one.
 const FILE_ROW_GAP_PX: f32 = 2.0;
@@ -435,7 +439,10 @@ fn sticky_push(next_header_top: f32) -> f32 {
 fn file_list_cap(panel_width: Option<f32>) -> f32 {
     match (PanelFit::of(panel_width), panel_width) {
         (PanelFit::Narrow, Some(width)) => width * FILE_LIST_NARROW_SHARE,
-        _ => FILE_LIST_MAX_WIDTH_PX,
+        (_, Some(width)) => {
+            (width - SPLIT_LINE_PX - DIFF_BODY_MIN_WIDTH_PX).min(FILE_LIST_MAX_WIDTH_PX)
+        }
+        (_, None) => FILE_LIST_MAX_WIDTH_PX,
     }
 }
 
@@ -445,13 +452,13 @@ struct SplitDrag {
     from_x: f32,
     /// The list's width on screen when the drag began, so the line follows the pointer at once.
     shown: f32,
-    /// The width the reader had chosen, which a narrow panel may not show in full.
+    /// The width the reader had chosen, which the panel may be too narrow to show in full.
     preferred: f32,
 }
 
 impl SplitDrag {
-    /// The width to keep with the pointer at `x`. At the cap of a narrow panel the wider choice
-    /// of before stays.
+    /// The width to keep with the pointer at `x`. At the panel's cap a wider choice of before
+    /// stays.
     fn width_at(self, x: f32, cap: f32) -> f32 {
         let wanted =
             (self.shown + x - self.from_x).clamp(FILE_LIST_MIN_WIDTH_PX, FILE_LIST_MAX_WIDTH_PX);
@@ -559,13 +566,50 @@ fn find_file_for_path(files: &[DiffFile], path: &str) -> Option<usize> {
     })
 }
 
+/// Begins the key of a branch compared with the automatic base, before the branch that base is.
+const AUTOMATIC_BASE_KEY: &str = "branch:automatic:";
+
 /// Identity of the diff a viewed mark belongs to. Marks survive a refresh of the same scope and
-/// base branch, and come back when the reader returns to that scope.
-fn viewed_scope_key(scope: &DiffScope, base_ref: Option<&str>) -> String {
-    match scope {
-        DiffScope::Branch => format!("branch:{}", base_ref.unwrap_or("auto")),
-        other => format!("{other:?}"),
+/// base branch, and come back when the reader returns to that scope. The automatic base is told
+/// apart from a chosen branch of any name, and from itself once it is another branch.
+fn viewed_scope_key(
+    scope: &DiffScope,
+    base_ref: Option<&str>,
+    resolved_base_ref: Option<&str>,
+) -> String {
+    match (scope, base_ref) {
+        (DiffScope::Branch, Some(name)) => format!("branch:named:{name}"),
+        (DiffScope::Branch, None) => {
+            format!(
+                "{AUTOMATIC_BASE_KEY}{}",
+                resolved_base_ref.unwrap_or_default()
+            )
+        }
+        (other, _) => format!("{other:?}"),
     }
+}
+
+/// Whether two keys come from the same choice in the bar, so that a reload keeps the reader's
+/// file. The automatic base may be another branch by then: that is another comparison for the
+/// marks, but the reader chose nothing else.
+fn is_same_choice(before: &str, now: &str) -> bool {
+    before == now || (before.starts_with(AUTOMATIC_BASE_KEY) && now.starts_with(AUTOMATIC_BASE_KEY))
+}
+
+/// What one read of a thread or Git scope brought.
+struct LoadedScope {
+    /// The scope the panel asked for, and the one read with the thread's current checkpoints.
+    requested: DiffScope,
+    scope: DiffScope,
+    /// The base the reader chose; `None` for the automatic one.
+    base_ref: Option<String>,
+    resolved_base_ref: Option<String>,
+    resolved_head_ref: Option<String>,
+    turns: Vec<i64>,
+    commits: Vec<ReviewBranchCommitsResultCommitsItem>,
+    /// The file on show before the read, and the key of the diff it was in.
+    selected: Option<(String, String)>,
+    files: Result<Vec<DiffFile>, String>,
 }
 
 /// Hash of a file's diff content. A viewed mark holds only while the fingerprint is unchanged.
@@ -587,6 +631,25 @@ fn file_fingerprint(file: &DiffFile) -> u64 {
         }
     }
     hasher.finish()
+}
+
+/// How much the loaded files hold. It is counted once, when they load: the bar shows it on every
+/// scroll step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DiffTotals {
+    files: usize,
+    additions: usize,
+    deletions: usize,
+}
+
+impl DiffTotals {
+    fn of(files: &[DiffFile]) -> Self {
+        Self {
+            files: files.len(),
+            additions: files.iter().map(|file| file.additions).sum(),
+            deletions: files.iter().map(|file| file.deletions).sum(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -671,7 +734,7 @@ pub struct DiffPanel {
     view_mode: DiffViewMode,
     word_wrap: bool,
     file_tree_open: bool,
-    /// The width the reader chose. A narrow panel shows less of it and keeps the choice.
+    /// The width the reader chose. A panel without room for it shows less and keeps the choice.
     file_list_width: f32,
     split_drag: Option<SplitDrag>,
     /// The panel's width at its last layout.
@@ -684,6 +747,7 @@ pub struct DiffPanel {
     loaded_scope_key: String,
     /// Fingerprint of each loaded file, parallel to the loaded files.
     fingerprints: Vec<u64>,
+    totals: DiffTotals,
     /// The continuous diff, flattened into virtualized list rows.
     rows: Vec<DiffRow>,
     /// Header row index of each loaded file.
@@ -789,6 +853,7 @@ impl DiffPanel {
             viewed: HashMap::new(),
             loaded_scope_key: String::new(),
             fingerprints: Vec::new(),
+            totals: DiffTotals::default(),
             rows: Vec::new(),
             file_starts: Vec::new(),
             list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX)),
@@ -1112,6 +1177,7 @@ impl DiffPanel {
         keep_selected: Option<String>,
     ) {
         self.fingerprints = files.iter().map(file_fingerprint).collect();
+        self.totals = DiffTotals::of(&files);
         let revealed = self
             .pending_reveal
             .take()
@@ -1172,6 +1238,18 @@ impl DiffPanel {
         Some(file_for_row(&self.file_starts, top.item_ix))
     }
 
+    /// Whether any of `file` is in the viewport, as last laid out.
+    fn is_file_in_sight(&self, file: usize) -> bool {
+        match (self.top_file(), self.file_starts.get(file)) {
+            (Some(top), Some(_)) if file == top => true,
+            (Some(top), Some(&start)) if file > top => self
+                .list_state
+                .bounds_for_item(start)
+                .is_some_and(|header| header.top() < self.list_state.viewport_bounds().bottom()),
+            _ => false,
+        }
+    }
+
     /// Moves the tree selection to the file under the viewport top after the reader scrolls.
     fn sync_selection_with_scroll(&mut self) {
         let Some(mut file) = self.top_file() else {
@@ -1188,13 +1266,20 @@ impl DiffPanel {
     }
 
     fn toggle_view_mode(&mut self, cx: &mut Context<'_, Self>) {
-        let keep = self.top_file();
+        // The other view has other rows. The reader stays on the chosen file while it is in sight,
+        // and otherwise on the one at the top.
+        let keep = if self.is_file_in_sight(self.selected_index) {
+            Some(self.selected_index)
+        } else {
+            self.top_file()
+        };
         self.view_mode = match self.view_mode {
             DiffViewMode::Unified => DiffViewMode::Split,
             DiffViewMode::Split => DiffViewMode::Unified,
         };
         self.rebuild_rows();
         if let Some(file) = keep {
+            self.selected_index = file;
             self.scroll_to_file(file);
         }
         cx.notify();
@@ -1344,13 +1429,7 @@ impl DiffPanel {
         } else {
             self.scope.clone()
         };
-        let loaded_scope_key = self.loaded_scope_key.clone();
-        let selected_path = match &self.state {
-            DiffLoadState::Loaded(files) => files
-                .get(self.selected_index)
-                .map(|file| file.display_path.clone()),
-            _ => None,
-        };
+        let selected = self.selected_file();
         self.state = DiffLoadState::Loading;
         cx.notify();
 
@@ -1362,9 +1441,6 @@ impl DiffPanel {
             let turns_for_ui = discovered_turns.as_ref().cloned().unwrap_or_default();
             let requested = scope;
             let scope = request_scope(&requested, &turns_for_ui);
-            let scope_key = viewed_scope_key(&scope, base_ref.as_deref());
-            // A refresh of the same scope keeps the reader on the same file.
-            let keep_selected = selected_path.filter(|_| loaded_scope_key == scope_key);
 
             let commits_for_ui = match &workspace_root {
                 Some(cwd) => {
@@ -1413,7 +1489,7 @@ impl DiffPanel {
                                 base_ref: if matches!(scope, DiffScope::WorkingTree) {
                                     None
                                 } else {
-                                    base_ref
+                                    base_ref.clone()
                                 },
                                 commit_sha,
                                 ignore_whitespace: Some(ignore_whitespace),
@@ -1497,27 +1573,65 @@ impl DiffPanel {
                 if panel.generation != generation {
                     return;
                 }
-                if !turns_for_ui.is_empty() {
-                    panel.available_turns = turns_for_ui;
-                }
-                if panel.scope == requested {
-                    panel.scope = scope.clone();
-                }
-                panel.branch_commits = commits_for_ui;
-                panel.resolved_base_ref = resolved_base;
-                panel.resolved_head_ref = resolved_head;
-                match result {
-                    Ok(files) => panel.install_files(files, scope_key, keep_selected),
-                    Err(err) => {
-                        panel.pending_reveal = None;
-                        panel.state = DiffLoadState::Error(err);
-                        panel.rebuild_rows();
-                    }
-                }
+                panel.finish_load(LoadedScope {
+                    requested,
+                    scope,
+                    base_ref,
+                    resolved_base_ref: resolved_base,
+                    resolved_head_ref: resolved_head,
+                    turns: turns_for_ui,
+                    commits: commits_for_ui,
+                    selected,
+                    files: result,
+                });
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// The chosen file's path and the key of the diff it is in.
+    fn selected_file(&self) -> Option<(String, String)> {
+        let DiffLoadState::Loaded(files) = &self.state else {
+            return None;
+        };
+        files
+            .get(self.selected_index)
+            .map(|file| (file.display_path.clone(), self.loaded_scope_key.clone()))
+    }
+
+    /// Shows what a read brought. Only now is the automatic base known, and with it which marks
+    /// belong to the diff.
+    fn finish_load(&mut self, loaded: LoadedScope) {
+        let scope_key = viewed_scope_key(
+            &loaded.scope,
+            loaded.base_ref.as_deref(),
+            loaded.resolved_base_ref.as_deref(),
+        );
+        if !loaded.turns.is_empty() {
+            self.available_turns = loaded.turns;
+        }
+        if self.scope == loaded.requested {
+            self.scope = loaded.scope;
+        }
+        self.branch_commits = loaded.commits;
+        self.resolved_base_ref = loaded.resolved_base_ref;
+        self.resolved_head_ref = loaded.resolved_head_ref;
+        match loaded.files {
+            Ok(files) => {
+                // A refresh of the same scope keeps the reader on the same file.
+                let keep_selected = loaded
+                    .selected
+                    .filter(|(_, key)| is_same_choice(key, &scope_key))
+                    .map(|(path, _)| path);
+                self.install_files(files, scope_key, keep_selected);
+            }
+            Err(err) => {
+                self.pending_reveal = None;
+                self.state = DiffLoadState::Error(err);
+                self.rebuild_rows();
+            }
+        }
     }
 
     /// The changed files. Only the rows in sight are built, so a large change scrolls like a
@@ -1552,7 +1666,9 @@ impl DiffPanel {
                 |el| el.max_w(relative(FILE_LIST_NARROW_SHARE)),
             )
             .h_full()
-            .flex_shrink_0()
+            // It gives way to the diff's own minimum, not to what the diff holds.
+            .min_w_0()
+            .flex_shrink_1()
             .child(rows)
             .into_any_element()
     }
@@ -1749,7 +1865,14 @@ impl DiffPanel {
                             .child(file.display_path.clone()),
                     ),
             )
-            .child(change_counts(file.additions, file.deletions, &pal))
+            // The checkbox stays whole beside counts of any length.
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .flex_shrink_1()
+                    .overflow_hidden()
+                    .child(change_counts(file.additions, file.deletions, &pal)),
+            )
             .child(viewed_checkbox)
             .into_any_element()
     }
@@ -1760,6 +1883,21 @@ impl DiffPanel {
         let DiffLoadState::Loaded(files) = &self.state else {
             return None;
         };
+        let (file, offset) = self.pinned_header()?;
+        let header = self.render_file_header(file, files.get(file)?, true, cx);
+        Some(
+            div()
+                .absolute()
+                .top(px(offset))
+                .left_0()
+                .right_0()
+                .child(header)
+                .into_any_element(),
+        )
+    }
+
+    /// The file whose header is pinned, and how far it has moved up.
+    fn pinned_header(&self) -> Option<(usize, f32)> {
         let file = self.top_file()?;
         let header_row = *self.file_starts.get(file)?;
         let top = self.list_state.logical_scroll_top();
@@ -1774,16 +1912,7 @@ impl DiffPanel {
             .map_or(0.0, |bounds| {
                 sticky_push(f32::from(bounds.top() - viewport_top))
             });
-        let header = self.render_file_header(file, files.get(file)?, true, cx);
-        Some(
-            div()
-                .absolute()
-                .top(px(offset))
-                .left_0()
-                .right_0()
-                .child(header)
-                .into_any_element(),
-        )
+        Some((file, offset))
     }
 
     /// One virtualized row of the continuous diff.
@@ -1933,15 +2062,36 @@ impl DiffPanel {
         .size_full()
         .min_h_0();
         let sticky = self.render_sticky_header(cx);
+        // A scroll to one of the last files stops at the diff's end, which only the layout knows:
+        // another file is at the top then, and its header is still to be pinned.
+        let pinned = self.pinned_header();
+        let panel = cx.weak_entity();
+        let settle = canvas(
+            move |_, _, cx| {
+                let moved = panel.read_with(cx, |panel, _| panel.pinned_header() != pinned);
+                if moved.unwrap_or(false) {
+                    cx.defer(move |cx| {
+                        let _ = panel.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_0();
 
         v_flex()
             .flex_1()
-            .min_w_0()
+            .min_w(px(match PanelFit::of(self.panel_width.get()) {
+                PanelFit::Narrow => 0.0,
+                _ => DIFF_BODY_MIN_WIDTH_PX,
+            }))
             .h_full()
             .child(
                 div()
                     .id("diff-body-scroll")
                     .a11y_group("panel.diff.body", "Diff content")
+                    .test_support()
                     .relative()
                     .flex_1()
                     .min_h_0()
@@ -1949,6 +2099,7 @@ impl DiffPanel {
                     .mb(px(conn_ui::chrome::CARD_BOTTOM_CLEAR_PX))
                     .overflow_hidden()
                     .child(virtual_list)
+                    .child(settle)
                     .when_some(sticky, |el, header| el.child(header))
                     .child(
                         div()
@@ -2046,7 +2197,7 @@ impl Render for DiffPanel {
                         .child(
                             div()
                                 .relative()
-                                .w(px(1.0))
+                                .w(px(SPLIT_LINE_PX))
                                 .h_full()
                                 .flex_shrink_0()
                                 .bg(divider)
@@ -2703,6 +2854,11 @@ diff --git a/c.rs b/c.rs
             panel.toggle_view_mode(cx);
         });
         frames(cx, window);
+        assert_eq!(panel.read_with(cx, |panel, _| panel.selected_index), 270);
+        assert!(
+            shown(cx, window, "diff-file-header-270"),
+            "before a refresh"
+        );
         panel.update(cx, |panel, cx| {
             let files = parse_unified_diff(&large_patch(100, Some(80)));
             let selected = loaded_files(panel).expect("loaded")[panel.selected_index]
@@ -2882,6 +3038,284 @@ diff --git a/c.rs b/c.rs
             })
             .expect("a window");
             assert_eq!(panel.read_with(cx, |panel, _| panel.selected_index), 1);
+        }
+    }
+
+    /// A list at its widest leaves the header's checkbox whole while the panel narrows across the
+    /// 440px breakpoint, and is as wide as before once there is room again.
+    #[gpui_kit::test]
+    fn a_wide_list_never_hides_the_checkbox(cx: &mut gpui_kit::TestAppContext) {
+        let (window, panel) = open_panel_at(cx, 900.0, 160.0, "dark-ocean", |panel| {
+            let mut files = parse_unified_diff(THREE_FILE_PATCH);
+            // The longest counts a header may show.
+            files[0].additions = 123_456;
+            files[0].deletions = 123_456;
+            panel.install_files(files, "turn".to_owned(), None);
+            panel.file_list_width = FILE_LIST_MAX_WIDTH_PX;
+        });
+        for (width, list) in [
+            (900.0, 420.0),
+            (660.0, 420.0),
+            (600.0, 399.0),
+            (441.0, 240.0),
+            (440.0, 239.0),
+            (439.0, 439.0 * 0.45),
+            (360.0, 162.0),
+            (440.0, 239.0),
+            (900.0, 420.0),
+        ] {
+            cx.simulate_window_resize(window, size(px(width), px(160.0)));
+            frames(cx, window);
+            let shown_list = f32::from(bounds(cx, window, "diff-files").size.width);
+            assert!((shown_list - list).abs() < 0.6, "{shown_list} at {width}");
+            assert_eq!(
+                panel.read_with(cx, |panel, _| panel.file_list_width),
+                FILE_LIST_MAX_WIDTH_PX
+            );
+            let tree = bounds(cx, window, "diff-tree-toggle-btn");
+            for (offset, id) in [(0.0, "diff-viewed-0"), (5.0, "diff-sticky-viewed-0")] {
+                scroll_to_row(cx, window, &panel, 0, offset);
+                let hit = bounds(cx, window, id);
+                assert_eq!(hit.size, size(px(28.0), px(28.0)), "{id} at {width}");
+                assert_eq!(hit.center().x, tree.center().x, "{id} at {width}");
+                assert!(
+                    hit.left() > bounds(cx, window, "diff-split-handle").right(),
+                    "{id} at {width}"
+                );
+                // It reacts from its first pixel to its last.
+                for x in [0.5, 27.5] {
+                    let before = viewed_files(cx, &panel)[0];
+                    cx.update_window(window, |_, window, cx| {
+                        window.click_at(id, point(px(x), px(14.0)), cx);
+                    })
+                    .expect("a window");
+                    assert_ne!(viewed_files(cx, &panel)[0], before, "{id} {x} at {width}");
+                }
+            }
+        }
+        // A drag starts from what shows, and a double click brings the first width back.
+        cx.simulate_window_resize(window, size(px(440.0), px(160.0)));
+        frames(cx, window);
+        let from = bounds(cx, window, "diff-split-handle").center();
+        cx.update_window(window, |_, window, cx| {
+            window.drag(from, from - point(px(20.0), px(0.0)), cx);
+        })
+        .expect("a window");
+        frames(cx, window);
+        assert_eq!(bounds(cx, window, "diff-files").size.width, px(219.0));
+        cx.update_window(window, |_, window, cx| {
+            window.double_click("diff-split-handle", cx);
+        })
+        .expect("a window");
+        frames(cx, window);
+        assert_eq!(bounds(cx, window, "diff-files").size.width, px(216.0));
+    }
+
+    /// What a read of the branch's changes brings: `patch` against `base_ref`, which the server
+    /// resolved to `resolved`.
+    fn read_branch(panel: &mut DiffPanel, base_ref: Option<&str>, resolved: &str, patch: &str) {
+        panel.base_ref = base_ref.map(str::to_owned);
+        let loaded = LoadedScope {
+            requested: DiffScope::Branch,
+            scope: DiffScope::Branch,
+            base_ref: panel.base_ref.clone(),
+            resolved_base_ref: Some(resolved.to_owned()),
+            resolved_head_ref: Some("feature".to_owned()),
+            turns: Vec::new(),
+            commits: Vec::new(),
+            selected: panel.selected_file(),
+            files: Ok(parse_unified_diff(patch)),
+        };
+        panel.finish_load(loaded);
+    }
+
+    /// The same patch against another base is another comparison, whatever the base is called.
+    #[gpui_kit::test]
+    fn viewed_marks_stay_with_the_base_they_were_made_on(cx: &mut gpui_kit::TestAppContext) {
+        let panel = test_panel(cx);
+        let read = |cx: &mut gpui_kit::TestAppContext, base, resolved, patch: &str| {
+            panel.update(cx, |panel, _| read_branch(panel, base, resolved, patch));
+            viewed_files(cx, &panel)
+        };
+        let toggle = |cx: &mut gpui_kit::TestAppContext, file| {
+            panel.update(cx, |panel, _| panel.toggle_viewed(file));
+        };
+        let patch = THREE_FILE_PATCH;
+        assert_eq!(read(cx, None, "main", patch), [false; 3]);
+        toggle(cx, 0);
+        // A branch that is named as the automatic base once was, with a mark of its own.
+        assert_eq!(read(cx, Some("auto"), "auto", patch), [false; 3]);
+        toggle(cx, 1);
+        assert_eq!(read(cx, None, "main", patch), [true, false, false]);
+        assert_eq!(read(cx, Some("auto"), "auto", patch), [false, true, false]);
+        // The branch the automatic base is now, chosen by name.
+        assert_eq!(read(cx, Some("main"), "main", patch), [false; 3]);
+        // The automatic base becomes another branch, and then the first again. The reader chose
+        // nothing else, so the file stays chosen.
+        panel.update(cx, |panel, _| read_branch(panel, None, "main", patch));
+        panel.update(cx, |panel, _| panel.selected_index = 2);
+        assert_eq!(read(cx, None, "next", patch), [false; 3]);
+        assert_eq!(panel.read_with(cx, |panel, _| panel.selected_index), 2);
+        toggle(cx, 2);
+        assert_eq!(read(cx, None, "main", patch), [true, false, false]);
+        // A refresh keeps the mark until the file's content changes.
+        assert_eq!(read(cx, None, "main", patch), [true, false, false]);
+        let edited = patch.replace("+new", "+newer");
+        assert_eq!(read(cx, None, "main", &edited), [false; 3]);
+    }
+
+    /// A short last file, chosen under a long one that fills the top of the viewport, stays in
+    /// sight through another view and a refresh.
+    #[gpui_kit::test]
+    fn a_view_switch_keeps_the_chosen_file_in_sight(cx: &mut gpui_kit::TestAppContext) {
+        use std::fmt::Write as _;
+        let mut patch = String::from(
+            "diff --git a/long.rs b/long.rs\n--- a/long.rs\n+++ b/long.rs\n@@ -1,200 +1,200 @@\n",
+        );
+        for line in 0..200 {
+            let _ = writeln!(patch, "-old {line}\n+new {line}");
+        }
+        patch.push_str(
+            "diff --git a/short.rs b/short.rs\n--- a/short.rs\n+++ b/short.rs\n@@ -1,1 +1,1 @@\n-a\n+b\n",
+        );
+        let text = patch.clone();
+        let (window, panel) = open_panel_at(cx, 700.0, 500.0, "dark-ocean", move |panel| {
+            read_branch(panel, None, "main", &text);
+        });
+        // Read again now that the list has its layout: from then on it knows about how high the rows
+        // out of sight are, and the wheel reaches the end.
+        panel.update(cx, |panel, cx| {
+            read_branch(panel, None, "main", &patch);
+            cx.notify();
+        });
+        frames(cx, window);
+        // To the end by wheel: the long file is still at the top.
+        for _ in 0..3 {
+            cx.update_window(window, |_, window, cx| {
+                window.scroll(
+                    "diff-body-scroll",
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-100_000.0))),
+                    cx,
+                );
+            })
+            .expect("a window");
+            frames(cx, window);
+        }
+        assert_eq!(panel.read_with(cx, |panel, _| panel.top_file()), Some(0));
+        click(cx, window, "diff-file-header-path-1");
+
+        let assert_in_sight = |cx: &mut gpui_kit::TestAppContext, case: &str| {
+            assert_eq!(
+                panel.read_with(cx, |panel, _| panel.selected_index),
+                1,
+                "{case}"
+            );
+            let header = bounds(cx, window, "diff-file-header-1");
+            let bar = bounds(cx, window, "diff-toolbar").bottom();
+            assert!(
+                header.top() >= bar && header.bottom() <= px(490.0),
+                "{case}: {header:?}"
+            );
+            // The long file above it has its header pinned, though the jump stopped short.
+            assert!(shown(cx, window, "diff-sticky-header-0"), "{case}");
+        };
+        assert_in_sight(cx, "chosen");
+        for case in ["split", "unified"] {
+            click(cx, window, "diff-mode-toggle-btn");
+            assert_in_sight(cx, case);
+            panel.update(cx, |panel, cx| {
+                read_branch(panel, None, "main", &patch);
+                cx.notify();
+            });
+            frames(cx, window);
+            assert_in_sight(cx, "refreshed");
+        }
+
+        // The jump draws the pinned header itself, without waiting for the next event.
+        panel.update(cx, |panel, cx| panel.select_file(0, cx));
+        cx.run_until_parked();
+        assert!(!shown(cx, window, "diff-sticky-header-0"));
+        panel.update(cx, |panel, cx| panel.select_file(1, cx));
+        cx.run_until_parked();
+        assert_in_sight(cx, "jumped to");
+
+        // A chosen file that is out of sight, as after a drag of the scrollbar, takes no one back.
+        panel.update(cx, |panel, cx| {
+            panel
+                .list_state
+                .set_offset_from_scrollbar(point(px(0.0), px(-400.0)));
+            cx.notify();
+        });
+        frames(cx, window);
+        click(cx, window, "diff-mode-toggle-btn");
+        assert_eq!(panel.read_with(cx, |panel, _| panel.top_file()), Some(0));
+        assert_eq!(panel.read_with(cx, |panel, _| panel.selected_index), 0);
+        assert!(!shown(cx, window, "diff-file-header-1"));
+    }
+
+    /// The bar shows what was counted when the files loaded. A scroll step or a jump counts
+    /// nothing: with other totals in their place, those stay on show.
+    #[gpui_kit::test]
+    fn the_bar_counts_the_files_only_when_they_load(cx: &mut gpui_kit::TestAppContext) {
+        for width in [360.0, 900.0] {
+            let (window, panel) = open_panel_at(cx, width, 500.0, "dark-ocean", |panel| {
+                load(panel, &large_patch(400, None), "turn");
+            });
+            let totals =
+                |cx: &mut gpui_kit::TestAppContext| panel.read_with(cx, |panel, _| panel.totals);
+            let counted = DiffTotals {
+                files: 1200,
+                additions: 1200,
+                deletions: 800,
+            };
+            assert_eq!(totals(cx), counted);
+            let width_shown = |cx: &mut gpui_kit::TestAppContext| {
+                shown(cx, window, "diff-totals")
+                    .then(|| bounds(cx, window, "diff-totals").size.width)
+            };
+            let honest = width_shown(cx);
+            assert_eq!(honest.is_some(), width > 440.0);
+            let other = DiffTotals {
+                files: 1200,
+                additions: 123_456_789,
+                deletions: 123_456_789,
+            };
+            panel.update(cx, |panel, cx| {
+                panel.totals = other;
+                cx.notify();
+            });
+            frames(cx, window);
+            let marked = width_shown(cx);
+            assert!(honest.is_none() || marked > honest);
+            cx.update_window(window, |_, window, cx| {
+                window.scroll(
+                    "diff-file-header-0",
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-300.0))),
+                    cx,
+                );
+            })
+            .expect("a window");
+            frames(cx, window);
+            panel.update(cx, |panel, cx| panel.select_file(1100, cx));
+            frames(cx, window);
+            assert_eq!((totals(cx), width_shown(cx)), (other, marked));
+
+            // A refresh and another scope count anew.
+            panel.update(cx, |panel, cx| {
+                load(panel, &large_patch(400, None), "turn");
+                cx.notify();
+            });
+            frames(cx, window);
+            assert_eq!((totals(cx), width_shown(cx)), (counted, honest));
+            panel.update(cx, |panel, _| load(panel, THREE_FILE_PATCH, "other"));
+            assert_eq!(
+                totals(cx),
+                DiffTotals {
+                    files: 3,
+                    additions: 3,
+                    deletions: 2
+                }
+            );
         }
     }
 
@@ -3451,8 +3885,8 @@ diff --git a/package.json b/package.json
                 .filter_map(|(index, viewed)| viewed.then_some(index))
                 .collect()
         };
-        let main = viewed_scope_key(&DiffScope::Branch, Some("main"));
-        let next = viewed_scope_key(&DiffScope::Branch, Some("next"));
+        let main = viewed_scope_key(&DiffScope::Branch, Some("main"), Some("main"));
+        let next = viewed_scope_key(&DiffScope::Branch, Some("next"), Some("next"));
         panel.update(cx, |panel, _| {
             load(panel, &large_patch(100, None), &main);
             for index in [0, 30, 299] {
@@ -3477,18 +3911,29 @@ diff --git a/package.json b/package.json
 
     #[test]
     fn viewed_scope_key_separates_scopes_and_base_branches() {
-        assert_eq!(viewed_scope_key(&DiffScope::Branch, None), "branch:auto");
+        let branch = |base: Option<&str>, resolved: Option<&str>| {
+            viewed_scope_key(&DiffScope::Branch, base, resolved)
+        };
+        let keys = [
+            branch(None, None),
+            branch(None, Some("main")),
+            branch(None, Some("auto")),
+            branch(None, Some("next")),
+            branch(Some("main"), Some("main")),
+            branch(Some("auto"), Some("auto")),
+            branch(Some("automatic:main"), Some("automatic:main")),
+        ];
+        let distinct: std::collections::HashSet<_> = keys.iter().collect();
+        assert_eq!(distinct.len(), keys.len(), "{keys:?}");
+        assert!(is_same_choice(&keys[1], &keys[3]), "both automatic");
+        assert!(!is_same_choice(&keys[1], &keys[4]));
         assert_ne!(
-            viewed_scope_key(&DiffScope::Branch, Some("main")),
-            viewed_scope_key(&DiffScope::Branch, None)
+            viewed_scope_key(&DiffScope::WorkingTree, None, None),
+            viewed_scope_key(&DiffScope::AllChanges, None, None)
         );
         assert_ne!(
-            viewed_scope_key(&DiffScope::WorkingTree, None),
-            viewed_scope_key(&DiffScope::AllChanges, None)
-        );
-        assert_ne!(
-            viewed_scope_key(&DiffScope::Turn { from: 0, to: 1 }, None),
-            viewed_scope_key(&DiffScope::Turn { from: 1, to: 2 }, None)
+            viewed_scope_key(&DiffScope::Turn { from: 0, to: 1 }, None, None),
+            viewed_scope_key(&DiffScope::Turn { from: 1, to: 2 }, None, None)
         );
     }
 
