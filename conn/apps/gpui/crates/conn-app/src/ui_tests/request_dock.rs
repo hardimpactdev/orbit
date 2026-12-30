@@ -30,6 +30,7 @@ const LINE_INK: f32 = 18.0;
 /// What the thread asks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Asks {
+    Nothing,
     Approval,
     /// A question, of `options` options.
     Question(usize),
@@ -93,8 +94,9 @@ fn thread(asks: Asks, queued: &[&str]) -> ThreadState {
 }
 
 struct Dock {
-    /// The approvals answered, by entry.
+    /// The approvals answered, by entry, and the queued messages saved, by text.
     approved: Rc<RefCell<Vec<String>>>,
+    saved: Rc<RefCell<Vec<String>>>,
     window: AnyWindowHandle,
     app: Entity<ConnMacApp>,
     chat: Entity<ChatView>,
@@ -105,19 +107,23 @@ impl Dock {
         let (window, app) = mount_app(cx);
         let chat = cx.read(|cx| app.read(cx).chat_for_test());
         let approved = Rc::new(RefCell::new(Vec::new()));
+        let saved = Rc::new(RefCell::new(Vec::new()));
         cx.update(|cx| {
-            let approved = Rc::clone(&approved);
-            cx.subscribe(&chat, move |_, event: &ChatEvent, _| {
-                if let ChatEvent::Approval { entry_id, decision } = event
-                    && decision == "accept"
-                {
+            let (approved, saved) = (Rc::clone(&approved), Rc::clone(&saved));
+            cx.subscribe(&chat, move |_, event: &ChatEvent, _| match event {
+                ChatEvent::Approval { entry_id, decision } if decision == "accept" => {
                     approved.borrow_mut().push(entry_id.clone());
                 }
+                ChatEvent::EditQueuedMessage { text, .. } => {
+                    saved.borrow_mut().push(text.clone());
+                }
+                _ => {}
             })
             .detach();
         });
         let dock = Self {
             approved,
+            saved,
             window,
             app,
             chat,
@@ -235,6 +241,47 @@ impl Dock {
         cx.read(|cx| self.chat.read(cx).timeline_scroll_for_test())
     }
 
+    /// Connects the chat to a server, which an answer needs.
+    fn connect(&self, cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (server, _) = upload_mock_server("synthetic", 0);
+        let connection = connect_mock(server);
+        cx.update(|cx| {
+            self.chat
+                .update(cx, |chat, cx| chat.set_connection(Some(connection), cx));
+        });
+        settle_timeline(cx, self.window);
+    }
+
+    /// Loads the queued message `n` into the prompt, as its Edit does.
+    fn edit_queued(&self, cx: &mut TestAppContext, n: usize) {
+        self.act(cx, |window, cx| {
+            self.chat.update(cx, |chat, cx| {
+                chat.edit_queued_run_for_test(&format!("run-q-{n}"), window, cx);
+            });
+        });
+    }
+
+    /// Moves to the middle of `id` from where the pointer is, and presses it there.
+    fn press_on(&self, cx: &mut TestAppContext, id: &str) {
+        let at = self.must(cx, id).center();
+        let from = cx
+            .update_window(self.window, |_, window, _| window.mouse_position())
+            .expect("mounted window");
+        self.travel(cx, from, at);
+        assert_eq!(
+            self.must(cx, id).center(),
+            at,
+            "`{id}` waits for the pointer"
+        );
+        self.press_here(cx, at);
+    }
+
+    fn answer(&self, cx: &mut TestAppContext) -> String {
+        cx.read(|cx| self.chat.read(cx).question_answer_for_test("input-1", "q1"))
+            .unwrap_or_default()
+    }
+
     fn order(&self, cx: &mut TestAppContext) -> Vec<String> {
         cx.read(|cx| self.chat.read(cx).request_stack_order_for_test())
     }
@@ -313,7 +360,6 @@ fn a_message_behind_the_dock_takes_no_press_in_the_gaps(cx: &mut TestAppContext)
 /// pointer that comes from the queue.
 #[gpui_kit::test]
 fn an_open_queue_covers_no_request_and_its_buttons_work(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     for strip in [false, true] {
         for asks in [Asks::Approval, Asks::Question(2), Asks::Both(2)] {
             let at = format!("{asks:?}, strip {strip}");
@@ -327,14 +373,7 @@ fn an_open_queue_covers_no_request_and_its_buttons_work(cx: &mut TestAppContext)
                 // The approval comes while the question is being answered.
                 dock.show(cx, thread(asks, &QUEUED));
             }
-            // Sending an answer needs a server.
-            let (server, _) = upload_mock_server("synthetic", 0);
-            let connection = connect_mock(server);
-            cx.update(|cx| {
-                dock.chat
-                    .update(cx, |chat, cx| chat.set_connection(Some(connection), cx));
-            });
-            settle_timeline(cx, dock.window);
+            dock.connect(cx);
             let order = dock.order(cx);
             let composer = dock.must(cx, "chat-composer-card");
             let closed = dock.must(cx, "request-stack");
@@ -397,11 +436,7 @@ fn an_open_queue_covers_no_request_and_its_buttons_work(cx: &mut TestAppContext)
             assert_eq!(dock.must(cx, "request-stack"), closed, "{at}");
 
             // Editing a queued message holds it open without the pointer.
-            dock.act(cx, |window, cx| {
-                dock.chat.update(cx, |chat, cx| {
-                    chat.edit_queued_run_for_test("run-q-2", window, cx);
-                });
-            });
+            dock.edit_queued(cx, 2);
             assert!(open(cx), "{at}: open while editing");
             assert_eq!(dock.prompt(cx), "second", "{at}");
             attached(cx);
@@ -432,6 +467,282 @@ fn an_open_queue_covers_no_request_and_its_buttons_work(cx: &mut TestAppContext)
             }
         }
     }
+}
+
+/// A queued message being edited has the prompt, and the request over it is still its own: Send
+/// sends the answer typed before, not the edit; an option takes nothing from the edit; Approve
+/// approves. The edit is there until it is saved, also when another request takes the top.
+#[gpui_kit::test]
+fn a_queued_edit_leaves_the_request_to_itself(cx: &mut TestAppContext) {
+    const SEND: &str = "question-submit-input-1";
+    for strip in [false, true] {
+        let open = |dock: &Dock, cx: &mut TestAppContext| {
+            cx.read(|cx| dock.chat.read(cx).queue_pile_open_for_test())
+        };
+
+        // Send answers with the partial answer, with an approval waiting behind the question.
+        for asks in [Asks::Question(2), Asks::Both(2)] {
+            let at = format!("{asks:?}, strip {strip}");
+            let dock = Dock::mount(cx, Asks::Question(2), &QUEUED, strip);
+            dock.connect(cx);
+            dock.type_text(cx, "partial answer");
+            dock.edit_queued(cx, 2);
+            // It comes during the edit, and the answer typed before still keeps it behind.
+            dock.show(cx, thread(asks, &QUEUED));
+            assert_eq!(dock.order(cx)[0], "question:input-1", "{at}");
+            let composer = dock.must(cx, "chat-composer-card");
+            dock.press_on(cx, SEND);
+            assert!(dock.answer(cx).contains("partial answer"), "{at}");
+            assert!(!dock.answer(cx).contains("second"), "{at}");
+            assert!(
+                dock.saved.borrow().is_empty(),
+                "{at}: the edit is not saved"
+            );
+            assert_eq!(dock.must(cx, "chat-composer-card"), composer, "{at}");
+            assert!(open(&dock, cx), "{at}: still editing");
+
+            // The keyboard is the edit's, also once the question is gone.
+            dock.act(cx, |window, cx| window.input("!", cx));
+            let rest = if asks == Asks::Question(2) {
+                Asks::Nothing
+            } else {
+                Asks::Approval
+            };
+            dock.show(cx, thread(rest, &QUEUED));
+            dock.act(cx, |window, cx| window.input("?", cx));
+            let edited = dock.prompt(cx);
+            assert!(
+                edited.contains('!') && edited.contains('?') && edited.contains("second"),
+                "{at}: {edited}"
+            );
+            if rest == Asks::Approval {
+                dock.press_on(cx, "approval-accept-req-1");
+                assert_eq!(*dock.approved.borrow(), ["approval-1"], "{at}");
+                assert_eq!(dock.prompt(cx), edited, "{at}");
+            }
+            dock.act(cx, |window, cx| window.press("enter", cx));
+            assert_eq!(*dock.saved.borrow(), [edited], "{at}: Enter saves the edit");
+            assert_eq!(dock.prompt(cx), "", "{at}: the answer was sent");
+        }
+
+        // An option answers in place of what was typed, which goes to the thread's draft.
+        let at = format!("an option, strip {strip}");
+        let dock = Dock::mount(cx, Asks::Question(2), &QUEUED, strip);
+        dock.connect(cx);
+        dock.type_text(cx, "partial answer");
+        dock.edit_queued(cx, 3);
+        let option = cx
+            .update_window(dock.window, |_, window, _| {
+                let id = gpui_kit::SharedString::from("question-opt-input-1");
+                window.find((id, 1_usize)).bounds().center()
+            })
+            .expect("mounted window");
+        dock.travel(cx, point(px(5.0), px(5.0)), option);
+        dock.press_here(cx, option);
+        assert!(
+            dock.answer(cx).contains("option-1"),
+            "{at}: {}",
+            dock.answer(cx)
+        );
+        assert_eq!(dock.prompt(cx), "third", "{at}: the edit is whole");
+        dock.show(cx, thread(Asks::Nothing, &QUEUED));
+        assert_eq!(dock.prompt(cx), "third", "{at}");
+        dock.act(cx, |window, cx| window.press("escape", cx));
+        assert_eq!(dock.prompt(cx), "partial answer", "{at}: kept as the draft");
+
+        // An approval answered during the edit gives the top to a question. The edit stays, and
+        // the question has the prompt after it.
+        let at = format!("a question follows, strip {strip}");
+        let dock = Dock::mount(cx, Asks::Both(2), &QUEUED, strip);
+        dock.connect(cx);
+        assert_eq!(dock.order(cx)[0], "approval:approval-1", "{at}");
+        dock.type_text(cx, "a note");
+        dock.edit_queued(cx, 4);
+        dock.press_on(cx, "approval-accept-req-1");
+        assert_eq!(*dock.approved.borrow(), ["approval-1"], "{at}");
+        dock.show(cx, thread(Asks::Question(2), &QUEUED));
+        assert_eq!(dock.order(cx), ["question:input-1"], "{at}");
+        assert_eq!(dock.prompt(cx), "fourth", "{at}");
+        dock.act(cx, |window, cx| window.press("escape", cx));
+        assert_eq!(dock.prompt(cx), "", "{at}: the question's own answer");
+        dock.act(cx, |window, cx| window.input("yes", cx));
+        dock.press_on(cx, SEND);
+        assert!(dock.answer(cx).contains("yes"), "{at}: {}", dock.answer(cx));
+        dock.show(cx, thread(Asks::Nothing, &QUEUED));
+        assert_eq!(
+            dock.prompt(cx),
+            "a note",
+            "{at}: the thread's draft is back"
+        );
+    }
+}
+
+/// In the shortest window the terminal under the thread leaves the composer's actions their place,
+/// whatever the draft holds, and gives way itself when the two do not fit.
+#[gpui_kit::test]
+fn the_terminal_drawer_never_covers_the_composers_actions(cx: &mut TestAppContext) {
+    /// What the draft holds or what waits over it, and whether the drawer keeps its 280px.
+    #[derive(Clone, Copy, Debug)]
+    enum Holds {
+        File,
+        Image,
+        ManyFiles,
+        Lines,
+        Request,
+        Queue,
+    }
+    for (holds, strip, kept) in [
+        (Holds::File, false, true),
+        (Holds::File, true, false),
+        (Holds::Image, false, false),
+        (Holds::ManyFiles, false, false),
+        (Holds::Lines, false, true),
+        (Holds::Request, false, false),
+        (Holds::Request, true, false),
+        (Holds::Queue, false, true),
+    ] {
+        let at = format!("{holds:?}, strip {strip}");
+        let (asks, queued) = match holds {
+            Holds::Request => (Asks::Approval, &QUEUED[..0]),
+            Holds::Queue => (Asks::Nothing, &QUEUED[..]),
+            _ => (Asks::Nothing, &QUEUED[..0]),
+        };
+        let dock = Dock::mount(cx, asks, queued, strip);
+        dock.connect(cx);
+        let composer = cx.read(|cx| dock.chat.read(cx).composer_for_test());
+        cx.simulate_window_resize(
+            dock.window,
+            size(px(1000.0), px(crate::MIN_WINDOW_HEIGHT_PX)),
+        );
+        let draft = if matches!(holds, Holds::Lines) {
+            "one\ntwo\nthree\nfour\nfive"
+        } else {
+            "a short draft"
+        };
+        dock.act(cx, |window, cx| {
+            dock.chat
+                .update(cx, |chat, cx| chat.focus_composer(window, cx));
+            composer.update(cx, |composer, cx| {
+                composer.set_text_for_test(draft, window, cx);
+                let mut stage = |name: &str, mime: &str| {
+                    let mut bytes = std::io::Cursor::new(b"synthetic".to_vec());
+                    if mime == "image/png" {
+                        image::RgbaImage::from_pixel(8, 8, image::Rgba([90, 120, 200, 255]))
+                            .write_to(&mut bytes, image::ImageFormat::Png)
+                            .expect("a PNG");
+                    }
+                    composer.stage_image_for_test(name, mime, bytes.into_inner(), window, cx);
+                };
+                match holds {
+                    Holds::File => stage("notes.txt", "text/plain"),
+                    Holds::Image => stage("shot.png", "image/png"),
+                    Holds::ManyFiles => {
+                        for n in 0..8 {
+                            stage(&format!("a-file-with-a-long-name-{n}.txt"), "text/plain");
+                        }
+                    }
+                    Holds::Lines | Holds::Request | Holds::Queue => {}
+                }
+            });
+        });
+        let files = |cx: &mut TestAppContext| {
+            cx.read(|cx| composer.read(cx).attachment_states_for_test())
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()
+        };
+        let staged = files(cx);
+
+        // Everything is whole over the drawer, and the pointer at Send is on Send.
+        let fits = |cx: &mut TestAppContext, step: &str| {
+            let at = format!("{at}, {step}");
+            let drawer = dock.must(cx, "terminal-drawer");
+            let card = dock.must(cx, "chat-composer-card");
+            let tools = dock.must(cx, "chat-composer-actions");
+            let below = if strip { 40.0 } else { 3.5 };
+            assert!(
+                f32::from(drawer.top() - card.bottom()) >= below - 0.5,
+                "{at}: {card:?} over {drawer:?}"
+            );
+            assert!(card.top() >= px(44.0), "{at}: {card:?} under the header");
+            assert!(tools.bottom() < card.bottom() && tools.top() > card.top());
+            assert_eq!(dock.prompt(cx), draft, "{at}");
+            assert_eq!(files(cx), staged, "{at}");
+            drawer
+        };
+        dock.act(cx, |window, cx| window.press("cmd-j", cx));
+        let drawer = fits(cx, "opened");
+        assert_eq!(
+            f32::from(drawer.size.height) == 280.0,
+            kept,
+            "{at}: {drawer:?}"
+        );
+
+        // Dragged up as far as it goes and back down, then closed and opened again.
+        for (step, by) in [("dragged up", -200.0), ("dragged down", 300.0)] {
+            let from = point(drawer.center().x, dock.must(cx, "terminal-drawer").top());
+            dock.act(cx, |window, cx| {
+                window.drag(from, from + point(px(0.0), px(by)), cx);
+            });
+            fits(cx, step);
+        }
+        dock.act(cx, |window, cx| window.press("cmd-j", cx));
+        assert!(dock.find(cx, "terminal-drawer").is_none(), "{at}: closed");
+        assert_eq!(dock.prompt(cx), draft, "{at}");
+        assert_eq!(files(cx), staged, "{at}");
+        dock.act(cx, |window, cx| window.press("cmd-j", cx));
+        fits(cx, "opened again");
+    }
+}
+
+/// The case as it is met: a short draft with a text file, the drawer open at its default. A click
+/// on Send sends the message.
+#[gpui_kit::test]
+fn send_over_the_default_terminal_drawer_sends_a_draft_with_a_file(cx: &mut TestAppContext) {
+    let dock = Dock::mount(cx, Asks::Nothing, &[], false);
+    dock.connect(cx);
+    let composer = cx.read(|cx| dock.chat.read(cx).composer_for_test());
+    cx.simulate_window_resize(
+        dock.window,
+        size(px(1000.0), px(crate::MIN_WINDOW_HEIGHT_PX)),
+    );
+    let file = std::env::temp_dir().join(format!("conn-gpui-drawer-{}.txt", std::process::id()));
+    std::fs::write(&file, b"synthetic").expect("write temp file");
+    dock.type_text(cx, "with a file");
+    dock.act(cx, |window, cx| {
+        composer.update(cx, |composer, cx| {
+            composer.attach_paths(vec![file.clone()], window, cx);
+        });
+    });
+    for _ in 0..200 {
+        cx.run_until_parked();
+        let states = cx.read(|cx| composer.read(cx).attachment_states_for_test());
+        if states.iter().all(|(_, state)| state.starts_with("ready:")) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = std::fs::remove_file(&file);
+    dock.act(cx, |window, cx| window.press("cmd-j", cx));
+    assert_eq!(
+        f32::from(dock.must(cx, "terminal-drawer").size.height),
+        280.0
+    );
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    cx.update(|cx| {
+        let sent = Rc::clone(&sent);
+        cx.subscribe(&dock.chat, move |_, event: &ChatEvent, _| {
+            if let ChatEvent::Send {
+                text, attachments, ..
+            } = event
+            {
+                sent.borrow_mut().push((text.clone(), attachments.len()));
+            }
+        })
+        .detach();
+    });
+    dock.press_on(cx, "chat-composer-send");
+    assert_eq!(*sent.borrow(), [("with a file".to_owned(), 1)]);
 }
 
 /// [`thread`] with its turn over, so the paragraph is the latest message.

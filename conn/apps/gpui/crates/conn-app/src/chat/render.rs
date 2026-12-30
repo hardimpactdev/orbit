@@ -996,10 +996,15 @@ impl Render for ChatView {
             .or(draft_key);
         let pending_request = self.composer_pending_request();
         let (prompt_lines, latest_room) = self.dock_room(cx);
+        // A queued message being edited keeps the prompt when the request on top changes: the draft
+        // that is due shows once the edit ends.
+        let editing = self.draft.is_none() && self.editing_queued_run_id.is_some();
         self.composer.update(cx, |c, cx| {
             c.set_pending_request(pending_request, cx);
             c.set_max_lines(prompt_lines, cx);
-            c.sync_draft_key(draft_key.as_deref(), window, cx)
+            if !(editing && c.is_editing_queued()) {
+                c.sync_draft_key(draft_key.as_deref(), window, cx);
+            }
         });
 
         if self

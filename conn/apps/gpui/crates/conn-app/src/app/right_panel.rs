@@ -14,7 +14,8 @@ use crate::shell::{PANEL_GAP_PX, is_narrow, narrow_panel_width};
 
 use super::{
     ConnMacApp, FilesSubscription, PRIMARY_NOT_READY, PanelOrigin, SeamDrag,
-    TERMINAL_DRAWER_DEFAULT_PX, agent_panel_tab, clamp_terminal_drawer_height,
+    TERMINAL_DRAWER_DEFAULT_PX, TERMINAL_DRAWER_LEAST_PX, agent_panel_tab,
+    clamp_terminal_drawer_height,
 };
 
 impl ConnMacApp {
@@ -1347,19 +1348,26 @@ impl ConnMacApp {
                 && self.layout.right_panel_tab == RightPanelTab::Terminal)
     }
 
-    /// The height the thread is drawn at in a window `viewport_h` high: its card's content, less
-    /// the terminal under it.
-    pub(super) fn chat_height(&self, viewport_h: f32) -> f32 {
-        let drawer = if self.terminal_drawer_visible() {
-            clamp_terminal_drawer_height(self.terminal_drawer_height, viewport_h)
-        } else {
-            0.0
-        };
-        viewport_h
+    /// The heights the thread and the terminal under it are drawn at in a window `viewport_h` high:
+    /// the thread's card's content, less the terminal at the height kept for it. In a short window
+    /// the terminal gives way to the thread's composer and what is attached to it, so its actions
+    /// stay over the terminal. A taller window, or a shorter composer, shows the kept height again.
+    pub(super) fn chat_and_drawer_heights(
+        &self,
+        viewport_h: f32,
+        cx: &mut Context<'_, Self>,
+    ) -> (f32, f32) {
+        let card = viewport_h
             - self.geometry.header_height_px
             - self.geometry.shell_inset_px
-            - 2.0 * crate::shell::CARD_EDGE_PX
-            - drawer
+            - 2.0 * crate::shell::CARD_EDGE_PX;
+        if !self.terminal_drawer_visible() {
+            return (card, 0.0);
+        }
+        let least = self.chat.update(cx, |chat, cx| chat.least_height_px(cx));
+        let drawer = clamp_terminal_drawer_height(self.terminal_drawer_height, viewport_h)
+            .min((card - least).max(TERMINAL_DRAWER_LEAST_PX));
+        (card - drawer, drawer)
     }
 
     /// Keeps the width a finished seam drag ended on, when it moved (`finish` in

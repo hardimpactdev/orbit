@@ -208,10 +208,9 @@ const BANNER_ROOM_PX: f32 = 46.0;
 /// The composer card's top, under the timeline's bottom edge: the composer lane's own padding.
 const COMPOSER_CARD_INSET_PX: f32 = 8.0;
 /// What the timeline keeps above the composer and what is attached to it in a short thread: a line of
-/// the latest message over its actions row and the end gap.
+/// the latest message over its actions row and the end gap. With everything else at its least it
+/// gives way too, to nothing, so the composer's actions always have their place.
 const LATEST_ROOM_PX: f32 = 96.0;
-/// The least of it, when everything else is at its least.
-const LATEST_ROOM_MIN_PX: f32 = 40.0;
 /// Work-log row: minimum height, icon size and icon-to-label gap (`min-h-6`, `size-4`). The
 /// icon box is exactly the icon wide, so the icon sits on the row's left edge.
 const WORK_ROW_MIN_HEIGHT_PX: f32 = 24.0;
@@ -1384,29 +1383,40 @@ impl ChatView {
         }
     }
 
-    /// The most lines the prompt shows before it scrolls, and the room kept above the composer and
-    /// what is attached to it. A short thread gets fewer lines, so the request, the composer's
-    /// actions and the latest message all keep their place in it. The request's body gives way
-    /// first, down to its least height.
-    fn dock_room(&self, cx: &App) -> (usize, f32) {
+    /// What the composer and all that is attached to it take besides the prompt's text, with a
+    /// request at its least.
+    fn dock_around_text_px(&self, cx: &App) -> f32 {
         let banners = self.unstarted_prompts.len()
             + usize::from(self.error_banner.is_some() || self.visible_notice().is_some());
         let request = match self.request_stack.len() {
             0 => 0.0,
             total => request_stack::min_height_px(total),
         };
-        let others = LATEST_ROOM_PX
-            + COMPOSER_CARD_INSET_PX
+        COMPOSER_CARD_INSET_PX
             + banners as f32 * BANNER_ROOM_PX
             + request
             + self.queue_closed_px()
             + self.goal.tray_px()
-            + self.composer.read(cx).height_around_text_px();
-        let free = self.height_px - others;
+            + self.composer.read(cx).height_around_text_px()
+    }
+
+    /// The least height at which the composer and all that is attached to it are whole. The
+    /// requests counted are the ones the next frame shows.
+    pub(crate) fn least_height_px(&mut self, cx: &App) -> f32 {
+        self.refresh_request_stack(cx);
+        self.dock_around_text_px(cx) + composer::least_text_px()
+    }
+
+    /// The most lines the prompt shows before it scrolls, and the room kept above the composer and
+    /// what is attached to it. A short thread gets fewer lines, so the request, the composer's
+    /// actions and the latest message all keep their place in it. The request's body gives way
+    /// first, down to its least height, and that room last.
+    fn dock_room(&self, cx: &App) -> (usize, f32) {
+        let free = self.height_px - LATEST_ROOM_PX - self.dock_around_text_px(cx);
         let missing = (composer::least_text_px() - free).max(0.0);
         (
             composer::lines_in(free),
-            (LATEST_ROOM_PX - missing).max(LATEST_ROOM_MIN_PX),
+            (LATEST_ROOM_PX - missing).max(0.0),
         )
     }
 

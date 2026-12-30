@@ -2,10 +2,11 @@
 //! bottom sheet in the chat card, with a drag handle on its top edge.
 
 use conn_theme::Tokens;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::v_flex;
 use gpui_kit::{
-    Context, CursorStyle, Div, Entity, InteractiveElement as _, MouseButton, MouseDownEvent,
-    ParentElement as _, Stateful, Styled as _, div, px,
+    Context, CursorStyle, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement as _, Styled as _, div, px,
 };
 
 use super::ConnMacApp;
@@ -22,7 +23,7 @@ pub(crate) fn render_terminal_drawer(
     height: f32,
     tokens: &Tokens,
     cx: &mut Context<'_, ConnMacApp>,
-) -> Stateful<Div> {
+) -> impl IntoElement + use<> {
     let stripe = to_hsla(tokens.sidebar_border);
     let handle = div()
         .id("terminal-drawer-resize")
@@ -65,4 +66,5 @@ pub(crate) fn render_terminal_drawer(
         .border_color(to_hsla(tokens.shell_divider))
         .child(v_flex().size_full().child(terminal.clone()))
         .child(handle)
+        .test_support()
 }

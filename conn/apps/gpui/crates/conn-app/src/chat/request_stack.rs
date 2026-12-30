@@ -526,9 +526,11 @@ impl ChatView {
             .child(actions)
     }
 
-    /// The row of buttons under a panel's body.
+    /// The row of buttons under a panel's body. A press on it leaves the keyboard where it is: the
+    /// prompt may hold an answer or an edit.
     pub(super) fn request_actions() -> gpui_kit::Div {
         div()
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .flex()
             .flex_row()
             .flex_none()

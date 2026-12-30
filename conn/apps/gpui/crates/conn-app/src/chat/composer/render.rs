@@ -140,6 +140,34 @@ impl Composer {
     }
 }
 
+impl Composer {
+    /// Reads what the card takes besides its text. `text` has the height of the text's box from the
+    /// same layout, so a prompt that grows or shrinks reads as no change.
+    fn measure_card(
+        &self,
+        text: std::rc::Rc<std::cell::Cell<f32>>,
+        cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement + use<> {
+        let composer = cx.entity().downgrade();
+        let known = self.card_around_text_px;
+        gpui_kit::canvas(
+            move |card, _, cx| {
+                let around = f32::from(card.size.height) - text.get();
+                if (around - known).abs() > 0.5 {
+                    cx.defer(move |cx| {
+                        let _ = composer.update(cx, |composer, cx| {
+                            composer.note_card_around_text(around, cx);
+                        });
+                    });
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+}
+
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         // One popover at a time: opening one closes the others (Nick, #323).
@@ -773,6 +801,7 @@ impl Render for Composer {
         // `Textarea` with `Size::XSmall` applies 4px horizontal / 0px vertical internal
         // editor padding (versus 10px / 8px at the default `Size::Medium`), which counts toward
         // the text's inset.
+        let text_height = std::rc::Rc::new(std::cell::Cell::new(0.0));
         let token_dir = self.thread_directory.clone();
         let token_root = self.workspace_root.clone();
         let token_theme = tokens.clone();
@@ -782,13 +811,28 @@ impl Render for Composer {
         card = card
             .child(
                 div()
+                    .relative()
                     .px(px(TEXT_INSET_PX - 4.0))
                     .pt(px(CARD_PAD_TOP_PX))
                     .pb(px(TOOLS_GAP_PX))
                     .child(
+                        gpui_kit::canvas(
+                            {
+                                let text_height = std::rc::Rc::clone(&text_height);
+                                move |area, _, _| {
+                                    let pads = CARD_PAD_TOP_PX + TOOLS_GAP_PX;
+                                    text_height.set(f32::from(area.size.height) - pads);
+                                }
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(
                     Textarea::new(&self.textarea)
                         .accessibility_id("composer.input")
-                        .disabled(choice_only)
+                        .disabled(choice_only && !is_editing_queued)
                         .with_size(Size::XSmall)
                         .appearance(false)
                         .bordered(false)
@@ -937,7 +981,8 @@ impl Render for Composer {
             .relative()
             .w_full()
             .child(composer_shadow(&tokens))
-            .child(card);
+            .child(card)
+            .child(self.measure_card(text_height, cx));
 
         // The composer floats over the timeline: a press anywhere on it (the prompt, its padding,
         // the footer, the context strip) is the composer's, never a transcript selection's.

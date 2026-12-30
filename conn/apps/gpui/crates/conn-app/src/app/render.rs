@@ -26,7 +26,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 
 use super::{
     ConnMacApp, FocusBrowserAddress, NewRightPanelSurface, NewThread, RENDERS, SeamDrag,
-    ToggleRightPanel, ToggleSidebar, ToggleTerminal, clamp_terminal_drawer_height, regions,
+    ToggleRightPanel, ToggleSidebar, ToggleTerminal, regions,
 };
 
 /// How far one arrow key press moves a focused gap.
@@ -177,6 +177,7 @@ impl ConnMacApp {
     pub(super) fn render_chat_column(
         &self,
         (viewport_w, viewport_h): (f32, f32),
+        drawer_height: f32,
         scale_factor: f32,
         cx: &mut Context<'_, Self>,
     ) -> impl IntoElement {
@@ -204,7 +205,7 @@ impl ConnMacApp {
                 )
                 .child(super::terminal_drawer::render_terminal_drawer(
                     &terminal,
-                    clamp_terminal_drawer_height(self.terminal_drawer_height, viewport_h),
+                    drawer_height,
                     &self.tokens,
                     cx,
                 ))
@@ -934,7 +935,7 @@ impl Render for ConnMacApp {
             let chat_width = ChatWidth::of(self.chat_column_width(viewport_w));
             let under_side_cards =
                 narrow && (self.layout.sidebar_open || self.layout.right_panel_open);
-            let chat_height = self.chat_height(viewport_h);
+            let (chat_height, drawer_height) = self.chat_and_drawer_heights(viewport_h, cx);
             self.chat.update(cx, |chat, cx| {
                 chat.set_width(chat_width, cx);
                 chat.set_height(chat_height, cx);
@@ -942,6 +943,7 @@ impl Render for ConnMacApp {
             });
             root = root.child(self.render_chat_column(
                 (viewport_w, viewport_h),
+                drawer_height,
                 window.scale_factor(),
                 cx,
             ));

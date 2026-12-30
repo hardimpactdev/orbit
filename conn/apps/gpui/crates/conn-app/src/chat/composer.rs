@@ -95,8 +95,6 @@ const COMPOSER_SHADOW_ALPHA_LIGHT: f32 = 0.08;
 /// so the strip sits visually balanced between the composer card and the bottom of the chat card.
 const CONTEXT_STRIP_VERTICAL_MARGIN_PX: f32 = 9.0;
 const CONTEXT_STRIP_PX: f32 = 22.0;
-/// The bar over the text of a queued message being edited, its line included.
-const EDITING_BAR_PX: f32 = 31.0;
 /// Maximum width of the model name label in the trigger (`max-w-56` = `224px`).
 const MODEL_LABEL_MAX_WIDTH_PX: f32 = 224.0;
 /// Maximum file mention results requested from `projects.searchEntries`.
@@ -272,6 +270,8 @@ pub(crate) struct Composer {
     docked: bool,
     /// The most lines of text shown before the prompt scrolls.
     max_lines: usize,
+    /// The height of the card around its text, from the last frame.
+    card_around_text_px: f32,
     /// Mirrors Conn's `settings.persistComposerContextStrip` (`BranchToolbar.logic.ts:72`).
     persist_context_strip: bool,
     /// What tucks under the card's bottom edge: the chat's goal tray. The card paints over its
@@ -536,6 +536,11 @@ impl Composer {
             is_draft: false,
             docked: true,
             max_lines: COMPOSER_MAX_LINES,
+            card_around_text_px: 2.0 * COMPOSER_LINE_PX
+                + CARD_PAD_TOP_PX
+                + TOOLS_GAP_PX
+                + footer::FOOTER_CONTROL_HEIGHT_PX
+                + CARD_PAD_PX,
             persist_context_strip: false,
             below_card: None,
             below_card_focused: None,
@@ -956,14 +961,6 @@ impl Composer {
         }
     }
 
-    /// True while the editor shows a non-empty answer to the question of timeline entry
-    /// `entry_id`: the user is answering it, so the request stack keeps it on top.
-    pub(crate) fn is_answering_question(&self, entry_id: &str, cx: &gpui_kit::App) -> bool {
-        self.drafts.active_key()
-            == Some(super::composer_state::question_answer_draft_key(entry_id).as_str())
-            && !self.textarea.read(cx).value().trim().is_empty()
-    }
-
     /// Sets the pending approval or question a send answers.
     pub(crate) fn set_pending_request(
         &mut self,
@@ -1063,28 +1060,19 @@ impl Composer {
         }
     }
 
-    /// What the docked composer takes besides its text: the card's own parts and what stands under
-    /// the card. The goal is the chat's to count.
+    /// What the docked composer takes besides its text: the card's own parts, as last drawn
+    /// (staged files and tools take more lines in a narrow thread), and what stands under the card.
+    /// The goal is the chat's to count.
     pub(super) fn height_around_text_px(&self) -> f32 {
-        let editing = self.editing_queued.as_ref();
-        let files = !self.attachments.is_empty()
-            || editing.is_some_and(|run| !run.existing_attachments.is_empty());
-        let mut height = 2.0 * COMPOSER_LINE_PX
-            + CARD_PAD_TOP_PX
-            + TOOLS_GAP_PX
-            + footer::FOOTER_CONTROL_HEIGHT_PX
-            + CARD_PAD_PX;
-        if editing.is_some() {
-            height += EDITING_BAR_PX;
+        self.card_around_text_px + self.bottom_px()
+    }
+
+    /// Notes what the card just drawn takes besides its text. A change lays the thread out again.
+    fn note_card_around_text(&mut self, height_px: f32, cx: &mut Context<'_, Self>) {
+        if (self.card_around_text_px - height_px).abs() > 0.5 {
+            self.card_around_text_px = height_px;
+            cx.notify();
         }
-        if files {
-            height += STAGED_CHIP_PX + STRIP_GAP_PX;
-        }
-        // A plan's action can take a line of its own beside a narrow panel.
-        if self.plan_follow_up.is_some() && self.chat_width.is_narrow() {
-            height += TOOLS_GAP_PX + footer::FOOTER_CONTROL_HEIGHT_PX;
-        }
-        height + self.bottom_px()
     }
 
     /// The space under the docked card: the context strip with its margins, or the card's inset.

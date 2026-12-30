@@ -8,7 +8,7 @@ use gpui_kit::{App, Context, Window};
 
 use super::super::composer_state::{
     ComposerDraft, ComposerSendAction, HeldDraft, TypingGuardInput, composer_send_action,
-    prompt_length_message, step_prompt_history,
+    prompt_length_message, question_answer_draft_key, step_prompt_history,
 };
 use super::actions::resolve_dispatch_mode;
 use super::{
@@ -352,21 +352,67 @@ impl Composer {
             .collect()
     }
 
-    /// What the pending question's panel needs from the composer (`pendingPanelActions`).
-    pub(crate) fn question_panel_status(&self, cx: &App) -> QuestionComposerStatus {
-        let uploading = self
-            .attachments
-            .iter()
-            .any(|a| matches!(a.status, AttachmentUploadStatus::Uploading(_)));
+    /// Whether the prompt holds a queued message that is being edited.
+    pub(crate) fn is_editing_queued(&self) -> bool {
+        self.editing_queued.is_some()
+    }
+
+    /// The answer typed for the question of entry `entry_id`. While a queued message is being
+    /// edited it has the prompt, and the answer waits beside it.
+    fn answer_text(&self, entry_id: &str, cx: &App) -> String {
+        let key = question_answer_draft_key(entry_id);
+        match &self.editing_queued {
+            Some(editing) if self.drafts.active_key() == Some(key.as_str()) => {
+                editing.saved_draft.clone()
+            }
+            Some(_) => self.drafts.parked_text(&key).to_owned(),
+            None => self.textarea.read(cx).value().to_string(),
+        }
+    }
+
+    /// True while the user has typed an answer to the question of timeline entry `entry_id`, so
+    /// the request stack keeps it on top.
+    pub(crate) fn is_answering_question(&self, entry_id: &str, cx: &App) -> bool {
+        let shown = self.is_editing_queued()
+            || self.drafts.active_key() == Some(question_answer_draft_key(entry_id).as_str());
+        shown && !self.answer_text(entry_id, cx).trim().is_empty()
+    }
+
+    /// Sends the answer typed for the question of entry `entry_id`: the panel's Send. A queued
+    /// message being edited stays in the prompt.
+    pub(crate) fn submit_answer(
+        &mut self,
+        entry_id: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.is_editing_queued() {
+            self.submit(window, cx);
+            return;
+        }
+        let text = self.take_answer_text(entry_id, window, cx);
+        cx.emit(ComposerEvent::AnswerQuestion { text });
+        cx.notify();
+    }
+
+    /// What the panel of the question of entry `entry_id` needs from the composer
+    /// (`pendingPanelActions`). The files and the dictation of a queued edit are not the answer's.
+    pub(crate) fn question_panel_status(&self, entry_id: &str, cx: &App) -> QuestionComposerStatus {
+        let answering = !self.is_editing_queued();
+        let uploading = answering
+            && self
+                .attachments
+                .iter()
+                .any(|a| matches!(a.status, AttachmentUploadStatus::Uploading(_)));
         QuestionComposerStatus {
-            typed: self.textarea.read(cx).value().to_string(),
-            voice_active: matches!(self.dictation, DictationState::Recording { .. }),
+            typed: self.answer_text(entry_id, cx),
+            voice_active: answering && matches!(self.dictation, DictationState::Recording { .. }),
             uploading,
             blocked: self.environment_unavailable
                 || self.connection.is_none()
                 || self.send_disabled_reason.is_some()
                 || uploading
-                || matches!(self.dictation, DictationState::Transcribing { .. }),
+                || answering && matches!(self.dictation, DictationState::Transcribing { .. }),
         }
     }
 
@@ -374,10 +420,18 @@ impl Composer {
     /// an option replaces the typed answer (`promptRef.current = ""`).
     pub(crate) fn take_answer_text(
         &mut self,
+        entry_id: &str,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> String {
-        let text = self.textarea.read(cx).value().to_string();
+        let text = self.answer_text(entry_id, cx);
+        if self.is_editing_queued() {
+            self.edit_unshown_text(
+                &question_answer_draft_key(entry_id),
+                |_| Some(String::new()),
+            );
+            return text;
+        }
         if !text.is_empty() {
             self.textarea
                 .update(cx, |input, cx| input.set_value("", window, cx));
@@ -386,13 +440,25 @@ impl Composer {
         text
     }
 
-    /// Edits the unsent text of another draft, such as the thread's while a question's answer
-    /// is shown (see [`ComposerDraftStore::edit_parked_text`]).
-    pub(crate) fn edit_parked_text(
+    /// Edits the unsent text of a draft that is not shown, such as the thread's while a question's
+    /// answer is (see [`ComposerDraftStore::edit_parked_text`]), or the one a queued message being
+    /// edited stands in for.
+    pub(crate) fn edit_unshown_text(
         &mut self,
         key: &str,
         edit: impl FnOnce(&str) -> Option<String>,
     ) -> bool {
+        if self.drafts.active_key() == Some(key)
+            && let Some(editing) = &mut self.editing_queued
+        {
+            return match edit(&editing.saved_draft) {
+                Some(text) if text != editing.saved_draft => {
+                    editing.saved_draft = text;
+                    true
+                }
+                _ => false,
+            };
+        }
         self.drafts.edit_parked_text(key, edit)
     }
 

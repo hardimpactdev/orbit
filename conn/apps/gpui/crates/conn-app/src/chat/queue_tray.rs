@@ -1220,7 +1220,7 @@ impl ChatView {
             .when(!under_request, |pile| pile.flex_none())
             // Runs behind the composer card, which paints over the tucked part.
             .mb(px(-TUCK_PX))
-            .child(hover_target("chat-queue-pile-hover", TRAY_INSET_PX, TUCK_PX, cx.listener(
+            .child(hover_target("chat-queue-pile-hover", if under_request { 0.0 } else { TRAY_INSET_PX }, TUCK_PX, cx.listener(
                 |view, hovered: &bool, _, cx| view.note_queue_pile_hover(false, *hovered, cx),
             )));
         for depth in (1..=cards).rev() {
