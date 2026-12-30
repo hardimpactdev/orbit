@@ -343,12 +343,14 @@ pub(super) async fn attend(
     Ok(())
 }
 
-/// The attention one of the task's agents still holds, the most recently created agent's first.
+/// The attention one of the task's agents still holds, with that agent, the most recently created agent's first.
 pub(super) async fn agent_attention(
     task: i64,
-) -> HostResult<Option<(AttentionReason, Option<String>)>> {
-    let Some(row) = sql("SELECT attention_reason, attention_message FROM task_agents
-         WHERE task_id = ?1 AND attention_reason IS NOT NULL ORDER BY id DESC LIMIT 1")?
+) -> HostResult<Option<(i64, AttentionReason, Option<String>)>> {
+    let Some(row) = sql(
+        "SELECT id, attention_reason, attention_message FROM task_agents
+         WHERE task_id = ?1 AND attention_reason IS NOT NULL ORDER BY id DESC LIMIT 1",
+    )?
     .bind(task)
     .select_one()
     .await
@@ -356,10 +358,11 @@ pub(super) async fn agent_attention(
     else {
         return Ok(None);
     };
-    let reason: String = row.try_get(0).map_err(crate::database_error)?;
+    let reason: String = row.try_get(1).map_err(crate::database_error)?;
     Ok(Some((
+        row.try_get(0).map_err(crate::database_error)?,
         AttentionReason::stored(&reason),
-        row.try_get(1).map_err(crate::database_error)?,
+        row.try_get(2).map_err(crate::database_error)?,
     )))
 }
 

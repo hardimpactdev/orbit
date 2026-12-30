@@ -1,5 +1,6 @@
 //! One Route's site as the Hub sends it, and the upstream address (`dial`) Caddy proxies to.
 
+use orbit_proto::cluster::{UpstreamUrl, is_production_host};
 use serde::{Deserialize, Serialize};
 
 /// One Route on this node. The Hub checked it; [`Site::check`] still refuses anything the node cannot serve.
@@ -55,7 +56,7 @@ impl Dial {
     /// The private production hostname to use for both Host and TLS SNI.
     pub fn production_host(&self) -> Option<&str> {
         let (host, _) = self.address.rsplit_once(':')?;
-        (self.tls && host.ends_with(".prod")).then_some(host)
+        is_production_host(self.tls, host).then_some(host)
     }
 
     /// Whether this TLS dial targets an IP literal (which cannot carry a DNS name for SNI).
@@ -88,58 +89,7 @@ impl Dial {
 
     /// The dial of an `http://` or `https://` URL with no path: its host and port, 80 or 443 by default.
     pub fn from_url(url: &str) -> Result<Self, String> {
-        let (tls, rest) = match (url.strip_prefix("http://"), url.strip_prefix("https://")) {
-            (Some(rest), _) => (false, rest),
-            (_, Some(rest)) => (true, rest),
-            _ => return Err(format!("{url:?} is not an http or https URL")),
-        };
-        let (host, port) = match rest.strip_prefix('[') {
-            Some(v6) => {
-                let (addr, after) = v6
-                    .split_once(']')
-                    .ok_or_else(|| format!("{url:?} has an open IPv6 bracket"))?;
-                let port = match after {
-                    "" => None,
-                    a => Some(
-                        a.strip_prefix(':')
-                            .ok_or_else(|| format!("{url:?} has a path"))?,
-                    ),
-                };
-                if addr.is_empty() || !addr.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
-                    return Err(format!("{url:?} has an invalid IPv6 address"));
-                }
-                (format!("[{addr}]"), port)
-            }
-            None => {
-                let (host, port) = match rest.split_once(':') {
-                    Some((h, p)) => (h, Some(p)),
-                    None => (rest, None),
-                };
-                let ok = !host.is_empty()
-                    && host.len() <= 253
-                    && host
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
-                if !ok {
-                    return Err(format!("{url:?} has an invalid host"));
-                }
-                (host.to_owned(), port)
-            }
-        };
-        let port = match port {
-            None => {
-                if tls {
-                    443
-                } else {
-                    80
-                }
-            }
-            Some(p) => p
-                .parse::<u16>()
-                .ok()
-                .filter(|p| *p > 0)
-                .ok_or_else(|| format!("{url:?} has an invalid port"))?,
-        };
+        let UpstreamUrl { tls, host, port } = UpstreamUrl::parse(url)?;
         Ok(Self {
             address: format!("{host}:{port}"),
             tls,

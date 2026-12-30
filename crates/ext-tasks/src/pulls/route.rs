@@ -1,6 +1,6 @@
 //! What red CI on a task's published head leads to once each failure is attributed ([`super::attribution`]): the task
-//! repairs what its change can cause, GitHub runs the rest once more ([`super::retry`]), and a person gets what the
-//! evidence cannot decide or what came back. The attention it sets is its own: every later read replaces or clears it.
+//! repairs what its change can cause, only proven pre-checkout outages get a rerun ([`super::retry`]),
+//! and a person decides other unheld failures. The attention it sets is its own: every later read replaces or clears it.
 
 use std::sync::Arc;
 
@@ -120,6 +120,8 @@ impl<'a> Target<'a> {
     /// Asks a person with the evidence. A question already asked stays as it is, other attention is never replaced, and
     /// a reviewer at work is not interrupted: the read after its verdict asks.
     async fn ask(&self, headline: &str, evidence: &str, diagnostic_tails: &str) -> HostResult<()> {
+        // Job names and paths in structured evidence can also contain credentials.
+        let evidence = orbit_redact::redact_credentials(evidence);
         let header_and_evidence = format!(
             "{NOTE}: {headline}\nTask {} · pull request https://github.com/{}/pull/{} · head {}\n{evidence}",
             self.task,
@@ -127,7 +129,10 @@ impl<'a> Target<'a> {
             self.number,
             self.head.as_str(),
         );
-        let (stable, note) = compose_note(&header_and_evidence, diagnostic_tails);
+        let (stable, note) = compose_note(
+            &header_and_evidence,
+            &orbit_redact::redact_credentials(diagnostic_tails),
+        );
         let group = tasks::find(self.task).await?;
         let same = group.attention.as_ref().is_some_and(|attention| {
             attention
@@ -319,7 +324,7 @@ pub(super) enum Route {
     Repair(Attribution),
     /// Nothing is the task's to do now: a rerun runs, or a person was asked.
     Wait,
-    /// No failure is the task's. The base branch's own repair comes before [`rerun`].
+    /// No failure is the task's. Check for a shared base repair before [`elsewhere`].
     Elsewhere(Attribution),
 }
 
@@ -550,20 +555,15 @@ pub(super) async fn infrastructure(
             .await?;
         return Ok(true);
     }
-    if attribution
-        .findings
-        .iter()
-        .any(|finding| finding.whose != Whose::Infrastructure)
-    {
+    if attribution.outage_jobs().is_none() {
         return Ok(false);
     }
-    rerun(host, reviews, red, failing, attribution).await?;
+    elsewhere(host, reviews, red, failing, attribution).await?;
     Ok(true)
 }
 
-/// Runs failures that are not the task's once more, or asks a person when the evidence, the head's spent rerun or
-/// several workflow runs forbid it.
-pub(super) async fn rerun(
+/// Ask about failures outside the task. Only a proven outage can claim a rerun.
+pub(super) async fn elsewhere(
     host: &Arc<dyn Host>,
     reviews: &Arc<dyn TaskReviews>,
     red: &RedCi<'_>,
@@ -583,37 +583,27 @@ pub(super) async fn rerun(
         return Ok(());
     }
     target.leave_queue().await?;
-    let spent = row.is_some();
-    let attempts: Vec<_> = attribution.attempts.values().collect();
-    let refused = if attribution.any(Whose::Uncertain) {
-        Some(
-            "Orbit cannot tell whether this change caused a failed check. Run it again on GitHub, or use task:start to give the failure to this task.",
-        )
-    } else if spent
-        && attribution
-            .findings
-            .iter()
-            .all(|finding| finding.whose == Whose::Infrastructure)
-    {
-        Some(OUTAGE_AGAIN)
-    } else if spent {
-        Some(
-            "this head already used its one automatic rerun, and other checks fail now. Run them again on GitHub, or use task:start to give the failure to this task.",
-        )
-    } else if attempts.len() != 1 {
-        Some(
-            "failures this change did not cause are in several workflow runs. Run them again on GitHub.",
-        )
-    } else {
-        None
-    };
     reviews
         .set_admission_refusal(red.task, Some(NOT_GREEN.to_owned()))
         .await?;
-    if let Some(headline) = refused {
-        return target.ask(headline, &evidence, &diagnostic_tails).await;
+    let ask = |headline| target.ask(headline, &evidence, &diagnostic_tails);
+    let Some(jobs) = attribution.outage_jobs() else {
+        let headline = if attribution.any(Whose::Uncertain) {
+            "Orbit cannot tell whether this change caused a failed check. Run it again on GitHub, or use task:start to give the failure to this task."
+        } else if row.is_some() {
+            "this head already used its one automatic rerun, and other checks fail now. Run them again on GitHub, or use task:start to give the failure to this task."
+        } else {
+            "the failed checks appear unrelated to this change or shared with other work. Review the evidence or use task:start to give the failure to this task."
+        };
+        return ask(headline).await;
+    };
+    if row.is_some() {
+        return ask(OUTAGE_AGAIN).await;
     }
-    let attempt = attempts[0];
+    let attempts: Vec<_> = attribution.attempts.values().collect();
+    let [attempt] = attempts.as_slice() else {
+        return ask("Orbit could not verify a single workflow run for the outage. Check the failed jobs on GitHub.").await;
+    };
     // GitHub refuses to run jobs of a run that still works. Its end is read again.
     if !attempt.completed || !still_published(red).await? {
         return Ok(());
@@ -623,7 +613,7 @@ pub(super) async fn rerun(
         run: attempt.run,
         attempt: attempt.attempt,
         head: red.ci.head.clone(),
-        jobs: attribution.elsewhere().into_iter().collect(),
+        jobs: jobs.into_iter().collect(),
         summaries: failing
             .iter()
             .filter(|check| check.run == Some(attempt.run) && !check.concrete())

@@ -26,6 +26,7 @@ pub mod panel_session;
 pub mod preview_host;
 pub mod runtime_warmup;
 mod screen_anchor;
+mod toolbar_region;
 pub mod web_bridge;
 pub mod web_host_bridge;
 mod web_keyboard;

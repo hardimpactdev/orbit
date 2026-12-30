@@ -1811,6 +1811,47 @@ async fn turn_failure_insights_preserve_totals(app: Application) {
     assert_eq!(show(cleared).await, Value::Null);
 }
 
+/// A flag no Conn run raised counts under its cause, never as `unknown`. It is no failed run, so neither `runs` nor the task
+/// names one, and a cause a later version stored still reads as `unknown`.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn turn_failure_insights_count_flags_without_a_run(app: Application) {
+    let s = state(&app).await;
+    enable_tasks(&s).await;
+    let alpha = project(&s, "alpha").await;
+    let at = Utc::now().trunc_subsecs(0) - TimeDelta::minutes(5);
+    let mut flagged = 0;
+    for reason in ["dispatch_failed", "dispatch_failed", "a_later_reason"] {
+        flagged = task(alpha, None, "running", Some(at), None, None, None).await;
+        flag_turn_failed(flagged, "Conn did not acknowledge the agent prompt.", at).await;
+        failed_run(
+            flagged,
+            &format!("flag:{flagged}"),
+            reason,
+            0,
+            "stopped",
+            at,
+        )
+        .await;
+    }
+    let stalled = task(alpha, None, "running", Some(at), None, None, None).await;
+    flag_turn_failed(stalled, "The agent turn stalled.", at).await;
+    failed_run(stalled, "run-1", "stalled", 0, "stopped", at).await;
+
+    let failures = &report(&s, "period=3h").await["turn_failures"];
+    let total = json!({"dispatch_failed": 2, "stalled": 1, "unknown": 1});
+    assert_eq!(failures["total"], total);
+    assert_eq!(failures["active"], total);
+    let runs = failures["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["run_id"], "run-1");
+    for (task, failure) in [(flagged, Value::Null), (stalled, json!("stalled"))] {
+        let path = format!("/api/v1/tasks/{task}");
+        let (status, body) = call(&s, Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["attention"]["failure"]["reason"], failure);
+    }
+}
+
 /// Starts a new running task of `project` at `started` after `wait` seconds in todo, `blocked` of them on blockers.
 async fn started_after(project: i64, started: DateTime<Utc>, wait: i64, blocked: i64) -> i64 {
     let id = task(project, None, "running", Some(started), None, None, None).await;

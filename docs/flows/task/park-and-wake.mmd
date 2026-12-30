@@ -103,7 +103,7 @@ sequenceDiagram
       %%> - `task:start` answers once the wake is requested. Before claiming a slot for a queued completion, Orbit checks whether it can finish parked instead (see below)
       G->>D: Check capacity on the task instance's node<br/>pinned Mac host or Linux task node
       %%> Checks:
-      %%> - a stopped VM needs a slot on its original `host`, even when another Mac has the same template. A sleeping Linux container needs room under `task_slots`, counting awake copies and wakes in flight
+      %%> - a stopped VM needs a slot on its original `host`, even when another Mac has the same template. A sleeping Linux container needs its slots free under `task_slots`: `2` when its Project has a `nested_fleet`, else `1`, beside those of awake copies, incoming transfers and other wakes in flight. A wake counts once, from its claim until it settles. The count and the claim are one transaction, so no start or transfer takes the same slots
       opt original Mac offline or node full
         G->>D: Defer the wake until capacity changes<br/>keep the step pending · no wake_failed
         %%> What it does:

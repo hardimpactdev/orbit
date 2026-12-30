@@ -35,6 +35,7 @@ sequenceDiagram
   %%> Development Instance:
   %%> - each node with an active `app-dev` role (`409 instance.node_not_app_dev`)
   %%> - `active` Instance with a container (`409 instance.lifecycle_conflict`), no lifecycle Operation (`409 instance.lifecycle_busy`), no copies when it is a default or a default a promotion replaced (`409 instance.default_has_copies`), not nested, whose inner volume an export does not carry (`409 instance.nested_fleet_transfer_unsupported`), and, if Conn is attached, a destination with a private IPv4 host (`422 validation.failed`) and a free Conn Server port there (`409 conn.port_unavailable`), which admission holds until the transfer settles
+  %%> - a restricted Linux task copy also needs a destination opted in to task Instances (`409 instance.no_eligible_task_node`) with its slots free under `task_slots`: `2` when its Project has a `nested_fleet`, else `1`, beside the slots of awake task copies, incoming transfers and pending wakes there (`429 instance.task_capacity_reached`). The transfer holds them until it settles. A nested Instance is refused before its slots are looked at
   %%> Production Instance:
   %%> - split: the destination is not the `worker_node` (`409 instance.transfer_split_unsupported`), and the destination and the `worker_node` reach each other over the LAN or WireGuard (`409 deployment.peer_unreachable`)
   %%> - each node, and a split Instance's `worker_node`, with an active `app-prod` role (`409 instance.host_unavailable`) and online (`409 instance.node_inactive`); neither the destination nor the `worker_node` being removed (`409 node.removing`); and no production Instance of the same Project on the destination (`409 instance.production_exists`)
@@ -57,13 +58,15 @@ sequenceDiagram
     %% outcome: busy | GW | 409 | instance.lifecycle_busy | Another Operation holds the Instance.
     %% outcome: copies | GW | 409 | instance.default_has_copies | The default has copies.
     %% outcome: nested | GW | 409 | instance.nested_fleet_transfer_unsupported | The export cannot carry a nested fleet.
+    %% outcome: no-task-node | GW | 409 | instance.no_eligible_task_node | The destination takes no task Instances.
+    %% outcome: task-capacity | GW | 429 | instance.task_capacity_reached | The destination has too few free task slots.
     %% outcome: no-port | GW | 409 | conn.port_unavailable | No Conn Server port is available.
     %% outcome: worker-target | GW | 409 | instance.transfer_split_unsupported | The worker cannot receive its own web release.
     %% outcome: peer-unreachable | GW | 409 | deployment.peer_unreachable | The web and worker Nodes cannot reach each other.
     %% outcome: not-production | GW | 409 | instance.host_unavailable | A Node lacks the production role.
     %% outcome: removing | GW | 409 | node.removing | A required Node is being removed.
     %% outcome: existing-production | GW | 409 | instance.production_exists | The Project already has a production Instance there.
-    GW--xC: Error reply<br/>403 · 404 · 409 · 422
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 429
   else admitted
     %% not built yet: pause Instance Schedules before transfer and hold Route-serving nodes
     opt Pause Schedules & hold Route nodes (not built yet)
@@ -77,6 +80,13 @@ sequenceDiagram
     %%> - a node that reports another key fails the transfer before anything stops (`bulk.hub_key_mismatch`), and NATS carries nothing instead; so does a source without a private address for the destination (`bulk.no_path`)
     %%> - the source's receipt says what carries the export (`carrier: bulk` when it staged it for the lane): after a Hub restart, one that an earlier Hub release asked for over NATS goes on over NATS, also when its receipt comes only then
     %%> - a restarted Hub refuses a missing path before anything stops too: itself while no export can have been sent (the transfer waited in the queue, a resumed relocation starts it only now, or a split worker is not quiesced yet), else through the source, which refuses an order it never began (`peer_path: false`) and still answers one that is under way over NATS
+    Note over GW: Open the way from the destination<br/>firewall.path_not_open
+    %%> What it does:
+    %%> - opens the way from the destination to each database server, WebSocket listener and Node service that the Instance attaches on another node, before anything stops. One with strict access has to admit the destination by then, also when its path is on record already. Otherwise the transfer fails with `firewall.path_not_open` and the source keeps serving
+    %%> - development: does the same for the service of a failed attachment that the `.env`, which moves with the container, can still lead to. When stored values replace both its host and its port, nothing opens for it. Production: the import writes the whole `.env`, so on the web side nothing unfinished is left, and those paths close at cutover. A split Instance's worker keeps its own
+    %%> - when the source itself serves an `active` public Route of the Instance, opens the destination's web ports to everyone, under the same condition. A public Route that failed opens nothing
+    %%> - keeps the source's own ways and web ports until the transfer ends. Then only what the records and unfinished environments give stays open
+    %% outcome: path-not-open | GW | failed | firewall.path_not_open | A Node with strict access does not admit the destination, or its visitors.
     %% outcome: pin-mismatch | GW | failed | bulk.hub_key_mismatch | A Node pinned another Hub's public key.
     %% outcome: no-path | GW | failed | bulk.no_path | The source has no private address for the destination.
     %% outcome: address-changed | S | failed | instance.address_changed | The restored source did not regain its recorded address.

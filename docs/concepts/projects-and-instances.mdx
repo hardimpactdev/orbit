@@ -134,6 +134,8 @@ The fleet check reuses the inner runtime whenever it can prove the runtime fits 
 - **Published:** otherwise each binary comes from the recorded runtime when it is unchanged, or else from the newest `builds-main` pair at a `main` commit whose planner finds it unchanged. The node's `orbit-agent` downloads the pair with the Project's read access, so no credential enters the Instance, and checks it against its published checksum before and after it reaches the Instance. The Hub's pair is the archive `orbit-hub-<commit>-linux-x86_64.tar.gz`, or the bare executable published before it. A pair that does not download or verify fails the check with `instance.nested_fleet_unhealthy`; nothing is built in its place.
 - **Built:** a binary with neither source is built in the Instance with `cargo build --locked --release`, but only for a commit that is not on `main`, a checkout that is not clean at the commit or not x86_64, or a repository outside github.com. For a commit on `main`, a missing or unreadable `builds-main` pair fails the check instead, also right after a merge, before CI has published. Deploy again once the build is there. A read that fails, of the node's mirror or of the checkout, fails the check too and is never taken for "not on `main`".
 
+A new task copy is the exception. Its branch starts at the Project's default branch, which can be ahead of the seed, and its fleet stays the one the seed was proved with. The check takes the commit from the seed's name, `seed-<commit>`, and the provenance record must name that commit and the runtime and agent that run. When the record is missing, corrupt or names anything else, the check fails with `instance.nested_fleet_unhealthy` before it repairs, builds or publishes anything. A task that changes the runtime's sources updates its fleet with the fan-out tooling. A task whose branch already exists on the remote follows its checkout, as a feature copy does.
+
 The Instance keeps one copy of the agent, `/srv/orbit-agent`, which the inner Hub's guest and every inner node mount read-only at `/opt/orbit-agent`. A node that still has its own copy is converted by the next check. The agent folder and the runtime folder each hold one build, and two while a new one is being proved. The last proved build stays until then. When a deploy stops before its proof and a newer commit follows, the fleet first returns to the proved build. The newer deploy is refused if that fails, or if connections still run through a proxy of the unproved build after a minute.
 
 After a publish, the check confirms that the inner Hub holds and runs exactly the published binaries. When a publish is cut off before its check passes, the next attempt completes it without building again.
@@ -142,7 +144,7 @@ A nested Instance's [`instance:create`](/api/instance/create) and [`instance:dep
 
 | Field | Meaning |
 | --- | --- |
-| `commit` | The commit the inner fleet was brought onto. |
+| `commit` | The commit the inner fleet was brought onto; for a new task copy, its seed's commit. |
 | `started` | The inner guests the check started. |
 | `changed` | What changed: `runtime` (a publish) and `agents` (nodes restarted on the Hub's agent, or converted to the shared agent folder). |
 | `converged` | Whether a full inner converge ran. |

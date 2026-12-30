@@ -203,14 +203,16 @@ sequenceDiagram
       G->>GH: Read the failed jobs of this run attempt<br/>jobs · log tails · planner scope · changed files
       %%> Checks:
       %%> - Each failed check must be a job of GitHub Actions App 15368 in the latest attempt of its run, on this head, with the same name and conclusion. A rerun during the read discards it.
-      %%> - A failure's identity is its workflow, job without shard number, platform, package and test or compiler error, taken from the redacted log. A check counts when the base branch requires it from its App, or when a required summary needs it by the planner's own list. An optional one is left out, and one nothing ties to a required check is uncertain. A summary job or a bare exit code gives none. When no concrete test or error is identified, a bounded, redacted log tail is carried only as diagnostic context for `check_failed` attention and `task:start` prompts; it is never part of failure identity, attribution, or repeat matching. A log that shows fewer failures than it counts is only shown to a person: nothing in it decides whose a failure is, matches another run or counts as a repeat.
+      %%> - A failure's identity is its workflow, job without shard number, platform, package or test runner, and test, compiler error or error a test runner stopped on at startup, taken from the redacted log. A check counts when the base branch requires it from its App, or when a required summary needs it by the planner's own list. An optional one is left out, and one nothing ties to a required check is uncertain. A summary job or a bare exit code gives none. When no concrete test or error is identified, a bounded, redacted log tail is carried only as diagnostic context for `check_failed` attention and `task:start` prompts; it is never part of failure identity, attribution, or repeat matching. A log that shows fewer failures than it counts is only shown to a person: nothing in it decides whose a failure is, matches another run or counts as a repeat.
       %%> - The `Plan` job of `ci.yml` publishes the scope (`ci-scope-v1-attempt-<n>`): the packages and test suites the whole diff can break, and the jobs `Required checks` needs. A job's name never relates a failure: one job runs several suites. The scope follows packages, through normal, build and dev consumers in both products. The Hub reads it as data of at most 256 KiB and never runs pull request code.
       %%> - The scope must name this repository, workflow, run, attempt and head, hold every path GitHub lists for the pull request (both ends of a rename, deletions), and match the parents and tree of the tested merge commit. Otherwise there is no scope.
       %%> - A change to `.github/`, `tools/ci-plan/` or `monorepo/` relates to the planning jobs and to every failure in the workflow it edits, one of a known package too. Its own scope never proves a failure unrelated.
       G->>GH: Look for the same failures in other work<br/>last 24 hours · on demand
       %%> Checks:
       %%> - A failure on a push to the base branch counts, and one of another pull request whose own verified scope cannot reach it. Failed attempts that a rerun turned green count.
-      %%> - Runs of this pull request, branch or head, merge groups, older runs and pull requests without a valid scope never count. Nothing read is kept. A match whose changed files, scope or merge commit could not be read, or one past the five whose changes are read, leaves the comparison incomplete.
+      %%> - The Hub checks base branch pushes first, newest first. A match there for every failure settles the search. Stopping early leaves the 24-hour history incomplete.
+      %%> - Hub SQLite keeps the failed jobs of completed attempts and complete parses of redacted job logs for seven days, by repository, run, attempt, job and parser version. It keeps no logs or scopes. Only misses use the 60 attempt and 40 log reads. A search reads at most 40 pull request scopes.
+      %%> - Runs of this pull request, branch or head, merge groups, older runs and pull requests without a valid scope never count. An unread log, scope, file list or merge commit leaves the comparison incomplete. The evidence distinguishes GitHub errors, search limits and matches left unchecked after five inconclusive pull requests.
       %%> Decision:
       %%> - Related: the failure names a changed file, or its package or suite owns, reads, builds against or tests a changed path, and the 24 hours were read in full without a match.
       %%> - Unrelated: no changed path reaches its package. Shared: other work fails the same way, and the failure names no changed file.
@@ -221,22 +223,24 @@ sequenceDiagram
         %%> - Failures that are not related stay out of the brief, start no rerun while the repair works, and are attributed again on the next published head.
       else no related failure · base branch tip fails every check the same way
         G->>D: Hold without spending a task repair round
-        %%> - The job that fails the check on the tip now must fail the same way. The same job red with another failure, or an earlier attempt or push that failed this way, is history only. The logs of those jobs alone decide whether a waiting pull request is released, however much of the other recent work was read. When the base branch recovers and is no longer red on a check the pull request waited for, the waiting pull request gets one round to fetch and merge the repaired base branch instead of rerunning CI on its stale unmerged head; when the base branch tip is still red with a different failure, the hold ends without a merge round and each failure is decided again.
+        %%> - Only a matching failure on the current base tip opens a hold. Orbit records the branch and every check the pull request waits for. Each held Actions job must run and succeed on the same base tip before the hold ends. A commit status with the same name cannot replace it. A different failure, a skip, a neutral result or a missing check keeps the hold, even if the pull request now fails fewer checks.
+        %%> - After recovery a still-red pull request gets one round to fetch and merge the repaired branch. If a check disappears or changes name, `problem` shows the stale hold after 60 minutes without progress once no repair is active.
         %%> - A shared repair keeps the failures it was opened for (`task_main_repairs.signatures`). They alone are its task's work, whatever else that check shares.
-      else any other failure uncertain
+      else unheld unrelated, shared or uncertain failure
         G->>D: Leave the merge queue · flag needs_attention · check_failed<br/>failures · job links · scope and history reasons
         %%> - A queued head leaves GitHub's merge queue before attention, a claim, a hold or the repair a task:start gives. When GitHub refuses, or shows another head than the published one, nothing is recorded and a start fails.
         %%> - A review that requests changes still goes back to the implementer, by itself.
-        %%> - `last_admission_refusal` is `tasks.pr_merge.ci_not_green`. A later read with new evidence decides again. task:start gives the failure to the implementer.
-      else all unrelated, shared or infrastructure
+        %%> - `last_admission_refusal` is `tasks.pr_merge.ci_not_green`. Orbit spends no retry and starts no repair round. A later read with new evidence decides again. task:start gives the failure to the implementer.
+      else every attributed failure is a proven pre-checkout outage
         G->>D: Claim the head's one rerun<br/>tasks.ci_retry
+        %%> - Only a verified outage before repository code ran permits an automatic rerun. This includes an ordinary `failure` during checkout. A cancellation or timeout alone proves no outage.
         %%> - Before the claim, confirm the publication, the live head and base and that no other attention holds the task. `last_admission_refusal` is `tasks.pr_merge.ci_retry` until it settles.
         G->>GH: Run the failed jobs of that attempt again, once<br/>actions write · this repository only
         %%> - The run is read again first. A newer attempt sends nothing. One attributed job runs again alone. Several run as every failed job of the attempt, so another failed job refuses the rerun.
         %%> - No duplicate event, timeout or Hub restart repeats the request. A refused, unanswered or unfinished rerun (three hours, also while only a job that no required check needs still runs) flags needs_attention.
         alt green
           G->>D: Clear the rerun · continue as for any green head
-        else the same failure in a newer completed attempt
+        else a newer completed attempt repeats a previously claimed failure
           G->>D: Hold the pull request · flag needs_attention<br/>tasks.pr_merge.ci_repeated_failure
           %%> - The record keeps the failure, task, pull request, head, both attempts and their evidence. Green CI on the same head does not end the hold. Automatic, manual and dependency admission refuse it until a newer approved head is green and the delivery of exactly that commit, or of the commit a carried approval proves it only updates from the base branch, made after the repeat, names it (`ci-repeat-<first 12 characters of the head>`) with its cause and repair in `verification_summary`. Every implementer turn of a held pull request is told so. If the failure comes back on a newer head, also beside a related one, an earlier explanation no longer counts.
         else another failure

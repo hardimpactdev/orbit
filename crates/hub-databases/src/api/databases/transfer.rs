@@ -1,6 +1,10 @@
 //! `database:server:transfer`: moves one database server, cold, with its data volume `<prefix>-<slug>-data`, to
 //! another database node (the `database/server-transfer` chart).
 //!
+//! Before anything stops, the destination admits every node that runs an attached Instance or its workers
+//! ([`paths::open_moving_server`]), or the transfer fails as `firewall.path_not_open`. The source keeps admitting them
+//! until the transfer ends.
+//!
 //! 1. `database_server.transfer_export` on the source: the server leaves the node's active servers file and its
 //!    container stops, the write boundary for PostgreSQL, MySQL and Valkey alike. The archive of the stopped volume is
 //!    staged there, and the destination reads it from the source with the Hub's ticket ([`crate::bulk::deliver`]). While
@@ -47,10 +51,13 @@ use crate::{
     AppState,
     bulk::{Carrier, Kind, PeerArtifact},
     db::{self, databases as ddb},
+    firewall::paths,
     operations::{self, JobError, JobResult, attach, load_step, record_step, send_step},
 };
 
 // Operation step keys recorded in `operation_steps`.
+/// The destination admits every node with an attached Instance. The Operation holds that open, also over a Hub restart.
+const STEP_PATHS_OPEN: &str = "forward.paths_open";
 /// Recorded before the export is sent: from here on a rollback starts the source again.
 const STEP_EXPORT_STARTED: &str = "forward.export_started";
 const STEP_EXPORT: &str = "forward.export";
@@ -281,7 +288,7 @@ async fn server_params(plan: &Plan, node: &str, address: &str) -> Result<Value, 
     server_params_on(&server, node, address, password.as_str()).await
 }
 
-/// The export, its verified copy and the import, then the switch.
+/// The way to the destination, the export, its verified copy and the import, then the switch.
 async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
     let receipt = load_step(STEP_EXPORT).await?;
     // Every release records this step before it sends the export.
@@ -294,6 +301,11 @@ async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
         under_way,
     )
     .await?;
+    if load_step(STEP_PATHS_OPEN).await?.is_none() {
+        let (server, to) = (plan.server_id, &plan.destination);
+        Box::pin(paths::open_moving_server(state, server, to, &plan.address)).await?;
+        record_step(STEP_PATHS_OPEN, &json!({})).await?;
+    }
     let exported = match receipt {
         Some(done) => done,
         None => {

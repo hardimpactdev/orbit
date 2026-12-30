@@ -324,7 +324,9 @@ async fn red_ci_the_base_branch_shares_waits_for_one_shared_repair_instead_of_a_
         }
         read_once(&app, tasks[0]).await;
         assert!(repairs(&s, tasks[0]).await.is_empty());
-        assert_eq!(requested(&github), 1);
+        assert_eq!(requested(&github), 0);
+        assert!(reruns().await.is_empty());
+        assert!(question(&s, tasks[0]).await.contains("tests::other"));
 
         {
             let mut github = github.lock().unwrap();
@@ -337,8 +339,16 @@ async fn red_ci_the_base_branch_shares_waits_for_one_shared_repair_instead_of_a_
         assert_eq!(work.len(), 1);
         assert!(work[0]["brief"].as_str().unwrap().contains("fmt (failure)"));
 
-        // A check red on the pull request alone needs its own round, whatever else main shares.
+        // A new related failure cannot release an existing base hold. Once lint passes,
+        // only the related check goes into the repair brief.
         github.lock().unwrap().actions = vec![failure("lint"), failure("test")];
+        tick().await;
+        crate::extensions::settle_background().await;
+        for &task in &tasks[1..] {
+            assert!(repairs(&s, task).await.is_empty());
+            assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+        }
+        github.lock().unwrap().commits.insert(BASE, vec![("lint", "completed", Some("success"))]);
         tick().await;
         rounds_settled(&app, &tasks).await;
         for &task in &tasks {
@@ -452,10 +462,9 @@ async fn a_finished_repair_task_ends_its_repair_so_a_later_failure_opens_a_new_o
     .await;
 }
 
-/// Once a shared repair ends, the pull requests that waited keep waiting while main's checks run. Then each is decided
-/// again: a failure that was main's starts no round.
+/// A successful verdict on a path-filtered commit says nothing about the missing check.
 #[tokio::test]
-async fn pull_requests_held_by_an_ended_repair_wait_for_main_to_settle_then_are_decided_again() {
+async fn a_missing_base_check_stays_held_until_it_runs_and_passes() {
     let github = MockGitHub::default();
     let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
     app.scope(async || {
@@ -486,7 +495,7 @@ async fn pull_requests_held_by_an_ended_repair_wait_for_main_to_settle_then_are_
             assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
         }
 
-        // Main finished without running lint at all, as a path filter skips it: settled, so each is released.
+        // Main finished without running lint at all, as a path filter skips it.
         github.lock().unwrap().commits.insert(
             BASE,
             vec![
@@ -494,6 +503,22 @@ async fn pull_requests_held_by_an_ended_repair_wait_for_main_to_settle_then_are_
                 ("test", "completed", Some("success")),
             ],
         );
+        tick().await;
+        crate::extensions::settle_background().await;
+        for &task in &tasks {
+            assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+            assert!(repairs(&s, task).await.is_empty());
+            assert_eq!(problem(&s, task).await, Value::Null);
+            hours_ago(task, 2).await;
+            assert_eq!(problem(&s, task).await["cause"], "Target branch is broken");
+        }
+        assert_eq!(resolved_base_sha().await, None);
+        assert!(reruns().await.is_empty());
+        github
+            .lock()
+            .unwrap()
+            .commits
+            .insert(BASE, vec![("lint", "completed", Some("success"))]);
         tick().await;
         rounds_settled(&app, &tasks).await;
         // Main recovered, so each waiting task gets one merge-origin/main round.
@@ -676,10 +701,9 @@ async fn resolved_base_sha() -> Option<String> {
         .flatten()
 }
 
-/// A check main skipped is settled, not green: the held pull requests wait while its repair is active, are released
-/// once it ended, and the repair still counts toward the cap.
+/// A skipped or neutral check proves no recovery, even when the repair task has ended.
 #[tokio::test]
-async fn a_check_main_skipped_releases_held_pull_requests_without_resetting_the_repair_cap() {
+async fn skipped_and_neutral_checks_keep_the_hold_and_repair_cap() {
     let github = MockGitHub::default();
     let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
     app.scope(async || {
@@ -698,8 +722,91 @@ async fn a_check_main_skipped_releases_held_pull_requests_without_resetting_the_
         }
 
         cancel_repair(&app, &s, repair).await;
+        for conclusion in ["skipped", "neutral"] {
+            github
+                .lock()
+                .unwrap()
+                .commits
+                .insert(BASE, vec![("lint", "completed", Some(conclusion))]);
+            tick().await;
+            crate::extensions::settle_background().await;
+            for &task in &tasks {
+                assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+                assert!(repairs(&s, task).await.is_empty());
+            }
+            assert_eq!(resolved_base_sha().await, None);
+            assert!(reruns().await.is_empty());
+        }
+        github
+            .lock()
+            .unwrap()
+            .commits
+            .insert(BASE, vec![("lint", "completed", Some("success"))]);
+        tick().await;
         released_soon(&app, &s, &tasks).await;
-        assert_eq!(resolved_base_sha().await, None);
+        assert_eq!(resolved_base_sha().await.as_deref(), Some(BASE));
+    })
+    .await;
+}
+
+/// A later PR attempt can report a smaller set of failures. The hold still covers the original set.
+#[tokio::test]
+async fn every_original_check_must_pass_on_the_same_base_tip() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions = vec![failure("lint"), failure("test")];
+            gh.commits
+                .insert(BASE, vec![failure("lint"), failure("test")]);
+        }
+        read_once(&app, task).await;
+        assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+        assert_eq!(shared_repairs().await.len(), 2);
+
+        // The fixture also reports a successful commit status named "test" on every base tip.
+        // That status cannot replace the original Actions job.
+        let passed = |name| (name, "completed", Some("success"));
+        github.lock().unwrap().actions = vec![failure("lint")];
+        for checks in [
+            vec![failure("lint"), passed("test")],
+            vec![passed("lint"), failure("test")],
+            vec![passed("lint"), passed("renamed test")],
+            vec![passed("lint"), ("test", "completed", Some("neutral"))],
+        ] {
+            github.lock().unwrap().commits.insert(BASE, checks);
+            read_once(&app, task).await;
+            assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+            assert!(repairs(&s, task).await.is_empty());
+            assert!(reruns().await.is_empty());
+            assert!(question(&s, task).await.is_empty());
+        }
+
+        // Passing on the PR itself cannot stand in for the missing base result either.
+        github.lock().unwrap().actions = vec![passed("lint"), passed("test")];
+        read_once(&app, task).await;
+        assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+        assert!(github.lock().unwrap().enqueues.is_empty());
+
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions = vec![failure("lint")];
+            gh.commits
+                .insert(BASE, vec![passed("lint"), passed("test")]);
+        }
+        read_once(&app, task).await;
+        rounds_settled(&app, &[task]).await;
+        assert_released(&s, &[task]).await;
+        let rounds = repairs(&s, task).await;
+        assert!(
+            rounds[0]["brief"]
+                .as_str()
+                .unwrap()
+                .contains("main is no longer red on lint, test at ")
+        );
     })
     .await;
 }
@@ -1847,6 +1954,12 @@ async fn green_ci_rerun_recovers_approved_draft_from_check_failed_and_enqueues()
 /// Puts `task` back where its approved published head only waits for CI, as before its last red read.
 async fn waiting_again(task: i64, github: &MockGitHub) {
     crate::extensions::settle_background().await;
+    // Each independent scenario reuses the same synthetic run and job IDs.
+    db::sql("DELETE FROM github_failure_history")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
     for statement in [
         "DELETE FROM task_ci_retries WHERE task_id = ?1",
         "DELETE FROM task_feedback_fixups WHERE task_id = ?1",
@@ -1919,6 +2032,20 @@ async fn question(s: &TestState, task: i64) -> String {
 
 fn set(github: &MockGitHub, change: impl FnOnce(&mut super::actions::Actions)) {
     change(&mut github.lock().unwrap().ci);
+}
+
+/// The runner stopped during checkout and the log confirms a GitHub outage.
+fn checkout_outage(ci: &mut super::actions::Actions, conclusion: &str) {
+    ci.raw_logs = HashMap::from([(
+        "lint",
+        "fatal: unable to access: The requested URL returned error: 503\n##[error]exit 128\n"
+            .into(),
+    )]);
+    ci.steps = Some(json!([
+        {"name": "Set up job", "conclusion": "success"},
+        {"name": "Run actions/checkout@v7", "conclusion": conclusion},
+        {"name": "Test", "conclusion": "skipped"},
+    ]));
 }
 
 /// Whose a failure is follows from the whole diff's consumers and from recent independent work, and every missing,
@@ -2035,7 +2162,7 @@ async fn attribution_uses_consumers_and_recent_peers() {
             (
                 "the base branch fails the same way",
                 peers(vec![main()]),
-                "rerun",
+                "ask",
             ),
             (
                 "another test fails there",
@@ -2053,7 +2180,7 @@ async fn attribution_uses_consumers_and_recent_peers() {
             (
                 "an unrelated pull request fails the same way",
                 peers(vec![pull()]),
-                "rerun",
+                "ask",
             ),
             (
                 "that one can cause it too",
@@ -2118,7 +2245,7 @@ async fn attribution_uses_consumers_and_recent_peers() {
             (
                 "main's log is as long and names the same one",
                 verbose(vec![Peer::main(JOB_NAME, &long)]),
-                "rerun",
+                "ask",
             ),
             ("the failure is in a changed file", file(vec![]), "repair"),
             ("yet the base branch has it too", file(vec![main()]), "ask"),
@@ -2147,7 +2274,7 @@ async fn attribution_uses_consumers_and_recent_peers() {
                 ]),
                 "ask",
             ),
-            ("no changed path reaches it", disjoint(), "rerun"),
+            ("no changed path reaches it", disjoint(), "ask"),
             (
                 "the job runs a suite of other inputs",
                 suite("monorepo.test_check.A.test_a"),
@@ -2172,19 +2299,19 @@ async fn attribution_uses_consumers_and_recent_peers() {
                 "ask",
             ),
             ("a rename came from a reachable path", renamed, "ask"),
-            ("both ends of a rename are prose", whole_rename, "rerun"),
+            ("both ends of a rename are prose", whole_rename, "ask"),
             ("the planner did not know a path", unknown_paths, "ask"),
             (
                 "a changed planner vouches for itself",
                 planner(vec![]),
                 "ask",
             ),
-            ("independent work does", planner(vec![main()]), "rerun"),
+            ("independent work does", planner(vec![main()]), "ask"),
             ("no scope and no peer", unscoped(vec![]), "ask"),
             (
                 "no scope, but the base branch",
                 unscoped(vec![main()]),
-                "rerun",
+                "ask",
             ),
         ] {
             {
@@ -2200,11 +2327,36 @@ async fn attribution_uses_consumers_and_recent_peers() {
                 asked.is_empty(),
             ) {
                 (1, 0, true) => "repair",
-                (0, 1, true) => "rerun",
                 (0, 0, false) => "ask",
                 other => panic!("{case}: {other:?} {asked}"),
             };
             assert_eq!(got, wanted, "{case}: {asked}");
+            assert!(reruns().await.is_empty(), "{case}");
+            if wanted == "ask" {
+                assert_eq!(
+                    admission_refusal(&s, task).await,
+                    "tasks.pr_merge.ci_not_green",
+                    "{case}"
+                );
+                assert!(
+                    asked.starts_with("Hosted CI needs a person"),
+                    "{case}: {asked}"
+                );
+                assert!(asked.contains(JOB_NAME), "{case}: {asked}");
+            }
+            match case {
+                "more matches than are checked" => {
+                    assert!(asked.contains("5 inconclusive pull requests"), "{asked}")
+                }
+                "an independent match could not be checked" => {
+                    assert!(asked.contains("GitHub API read failed"), "{asked}")
+                }
+                "a peer's log does not say what failed" => assert!(
+                    asked.contains("a log did not identify every failure"),
+                    "{asked}"
+                ),
+                _ => {}
+            }
             waiting_again(task, &github).await;
         }
     })
@@ -2232,7 +2384,8 @@ async fn only_related_failures_reach_feedback() {
         };
         let red = |checks: Vec<ActionsRun>| github.lock().unwrap().actions = checks;
 
-        // Prose cannot break either test: nobody is woken and the failed jobs run once more.
+        // Prose cannot break either test. Leave the queue and show both failures without a retry.
+        github.lock().unwrap().queued = vec![61];
         red(vec![failure(GPUI), failure("macOS agent"), failure("Required checks")]);
         set(&github, |ci| {
             markdown(ci);
@@ -2242,12 +2395,30 @@ async fn only_related_failures_reach_feedback() {
             ]);
         });
         read_once(&app, task).await;
-        assert!(repairs(&s, task).await.is_empty() && question(&s, task).await.is_empty());
+        assert!(repairs(&s, task).await.is_empty());
+        let asked = question(&s, task).await;
+        for (_, test) in flaky {
+            assert!(asked.contains(test), "{asked}");
+        }
+        assert!(github.lock().unwrap().queued.is_empty());
+        assert_eq!(admission_refusal(&s, task).await, "tasks.pr_merge.ci_not_green");
+        assert_eq!(requested(&github), 0);
+        assert!(reruns().await.is_empty());
+        assert!(webhook::runs(&s, rpc::kind::TASK_TURN).is_empty());
+        waiting_again(task, &github).await;
+
+        // A single attempt with two verified checkout outages can rerun both failed jobs.
+        red(vec![failure("lint"), failure("test"), failure("Required checks")]);
+        set(&github, |ci| {
+            checkout_outage(ci, "failure");
+            ci.raw_logs.insert("test", ci.raw_logs["lint"].clone());
+        });
+        read_once(&app, task).await;
         assert_eq!(
             github.lock().unwrap().ci.requested,
             ["/repositories/1/actions/runs/7/rerun-failed-jobs"]
         );
-        assert!(webhook::runs(&s, rpc::kind::TASK_TURN).is_empty());
+        assert!(repairs(&s, task).await.is_empty() && question(&s, task).await.is_empty());
         waiting_again(task, &github).await;
 
         // A mixed run: one round for the related failures alone, and no rerun while it works.
@@ -2314,27 +2485,23 @@ async fn only_related_failures_reach_feedback() {
         assert!(question(&s, task).await.is_empty());
         waiting_again(task, &github).await;
 
-        // An outage before the checkout spends the same one rerun, and its return only asks.
-        red(vec![failure("lint"), failure("Required checks")]);
-        set(&github, |ci| {
-            ci.raw_logs = HashMap::from([(
-                "lint",
-                "fatal: unable to access: The requested URL returned error: 503\n##[error]exit 128\n".into(),
-            )]);
-            ci.steps = Some(json!([
-                {"name": "Set up job", "conclusion": "success"},
-                {"name": "Run actions/checkout@v7", "conclusion": "failure"},
-                {"name": "Test", "conclusion": "skipped"},
-            ]));
-        });
-        read_once(&app, task).await;
-        assert_eq!((requested(&github), question(&s, task).await), (1, String::new()));
-        read_once(&app, task).await;
-        assert_eq!(requested(&github), 1);
-        assert!(!question(&s, task).await.is_empty());
-        assert_eq!(reruns().await, [(HEAD.to_owned(), "cleared".to_owned())]);
-        assert!(repairs(&s, task).await.is_empty());
-        waiting_again(task, &github).await;
+        // A proven outage qualifies with either an ordinary failure or an infrastructure conclusion.
+        for conclusion in ["failure", "timed_out"] {
+            red(vec![("lint", "completed", Some(conclusion)), failure("Required checks")]);
+            // The fixture only assigns a timed-out job an ID if it has a log.
+            github.lock().unwrap().logs.insert("lint", Ok(String::new()));
+            set(&github, |ci| checkout_outage(ci, conclusion));
+            read_once(&app, task).await;
+            assert_eq!((requested(&github), question(&s, task).await), (1, String::new()), "{conclusion}");
+            assert_eq!(reruns().await, [(HEAD.to_owned(), "pending".to_owned())]);
+            read_once(&app, task).await;
+            assert_eq!(requested(&github), 1);
+            assert!(question(&s, task).await.contains("one rerun"));
+            assert_eq!(reruns().await, [(HEAD.to_owned(), "cleared".to_owned())]);
+            assert!(repairs(&s, task).await.is_empty());
+            github.lock().unwrap().logs.clear();
+            waiting_again(task, &github).await;
+        }
 
         // Findings return at once. The failure beside them comes along only when it is related and required.
         let findings = json!({"commit": HEAD, "verdict": "changes_requested",
@@ -3255,11 +3422,13 @@ async fn an_unproven_early_failure_waits_for_the_settled_read() {
                 }
             }
         }
-        // Settled, the unrelated failure gets its one rerun, as before.
+        // After settlement the unrelated failure goes to a person.
         github.lock().unwrap().actions = vec![failure("lint"), ("test", "completed", Some("success"))];
         read_once(&app, task).await;
-        assert_eq!((requested(&github), repairs(&s, task).await.len()), (1, 0));
-        assert_eq!(admission_refusal(&s, task).await, "tasks.pr_merge.ci_retry");
+        assert_eq!((requested(&github), repairs(&s, task).await.len()), (0, 0));
+        assert_eq!(admission_refusal(&s, task).await, "tasks.pr_merge.ci_not_green");
+        assert!(question(&s, task).await.contains("tests::drains"));
+        assert!(reruns().await.is_empty());
     })
     .await;
 }
@@ -3404,7 +3573,7 @@ async fn a_shared_job_name_neither_holds_wakes_nor_widens_the_rerun() {
         let odd = failed("not-a-package", "tests::odd");
 
         // Main's tip fails another test of the same job: no shared repair opens and the decision stands.
-        for (log, sent) in [(&flake, 1), (&odd, 0)] {
+        for log in [&flake, &odd] {
             {
                 let mut github = github.lock().unwrap();
                 github.actions = vec![failure("lint"), failure("Required checks")];
@@ -3413,9 +3582,12 @@ async fn a_shared_job_name_neither_holds_wakes_nor_widens_the_rerun() {
             }
             read_once(&app, task).await;
             assert!(shared_repairs().await.is_empty() && repairs(&s, task).await.is_empty());
+            assert_eq!(requested(&github), 0);
+            assert!(reruns().await.is_empty());
+            assert!(!question(&s, task).await.is_empty());
             assert_eq!(
-                (requested(&github), question(&s, task).await.is_empty()),
-                (sent, sent == 1)
+                admission_refusal(&s, task).await,
+                "tasks.pr_merge.ci_not_green"
             );
             waiting_again(task, &github).await;
         }
@@ -3427,7 +3599,9 @@ async fn a_shared_job_name_neither_holds_wakes_nor_widens_the_rerun() {
         }
         read_once(&app, task).await;
         assert!(shared_repairs().await.is_empty() && repairs(&s, task).await.is_empty());
-        assert_eq!(requested(&github), 1);
+        assert_eq!(requested(&github), 0);
+        assert!(reruns().await.is_empty());
+        assert!(question(&s, task).await.contains("tests::reconnects"));
         waiting_again(task, &github).await;
         github.lock().unwrap().commits.clear();
 
@@ -3458,7 +3632,7 @@ async fn a_shared_job_name_neither_holds_wakes_nor_widens_the_rerun() {
                     github.actions.push(failure(required));
                 }
                 github.ci.optional = vec!["extra"];
-                github.ci.raw_logs = HashMap::from([("lint", flake.clone())]);
+                checkout_outage(&mut github.ci, "failure");
             }
             read_once(&app, task).await;
             assert!(
@@ -3498,10 +3672,9 @@ async fn a_shared_job_name_neither_holds_wakes_nor_widens_the_rerun() {
     .await;
 }
 
-/// A pull request that waits for main is released once main's own job is seen to fail another way, even when the search
-/// for other matches stopped at the first one it found.
+/// The check must pass even if the latest attempt fails differently.
 #[tokio::test]
-async fn a_newer_attempt_that_fails_another_test_on_main_ends_the_wait() {
+async fn a_newer_attempt_that_fails_another_test_on_main_keeps_the_hold() {
     let github = MockGitHub::default();
     let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
     app.scope(async || {
@@ -3534,12 +3707,12 @@ async fn a_newer_attempt_that_fails_another_test_on_main_ends_the_wait() {
         assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
         assert_eq!(requested(&github), 0);
 
-        // The newer attempt fails another test. The wait ends at the next read, and the failure gets its one rerun.
+        // A different failure still leaves lint red.
         github.lock().unwrap().ci.base_log = Some(failed("probe", "tests::another"));
         read_once(&app, task).await;
-        assert_eq!(requested(&github), 1);
-        assert_eq!(admission_refusal(&s, task).await, "tasks.pr_merge.ci_retry");
-        assert_eq!(reruns().await, [(HEAD.to_owned(), "pending".to_owned())]);
+        assert_eq!(requested(&github), 0);
+        assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+        assert!(reruns().await.is_empty());
         assert!(repairs(&s, task).await.is_empty() && question(&s, task).await.is_empty());
         assert_eq!(shared_repairs().await.len(), 1);
     })
@@ -3693,9 +3866,15 @@ async fn retry_once_across_restart_and_duplicate_webhooks() {
         }
         let queue = app.resolve::<dyn TaskMergeQueue>().await;
         let flake = failed("conn-panel-device", "tests::reconnects");
+        let outage = || {
+            let mut github = github.lock().unwrap();
+            github.actions = vec![failure("lint"), failure("Required checks")];
+            checkout_outage(&mut github.ci, "failure");
+        };
         let red = |log: &str| {
             let mut github = github.lock().unwrap();
             github.actions = vec![failure("lint"), failure("Required checks")];
+            github.ci.steps = None;
             github.ci.raw_logs = HashMap::from([("lint", log.to_owned())]);
         };
         let green = || {
@@ -3707,7 +3886,7 @@ async fn retry_once_across_restart_and_duplicate_webhooks() {
         let states = async || reruns().await.into_iter().map(|(_, state)| state).collect::<Vec<_>>();
 
         // Duplicate deliveries and the tick claim one rerun of the one failed job.
-        red(&flake);
+        outage();
         set(&github, |ci| ci.lags = true);
         let failed_check = check_run(HEAD, "failure");
         let (one, two, _) = tokio::join!(
@@ -3741,7 +3920,7 @@ async fn retry_once_across_restart_and_duplicate_webhooks() {
 
         // An answer that never came, a refused write and a claim from before a restart ask, and never send again.
         for (case, sent) in [("lost", 1), ("denied", 1), ("read only", 0), ("restart", 0)] {
-            red(&flake);
+            outage();
             set(&github, |ci| match case {
                 "lost" => ci.rerun_status = Some(502),
                 "denied" => ci.rerun_status = Some(403),
@@ -3770,7 +3949,7 @@ async fn retry_once_across_restart_and_duplicate_webhooks() {
         }
 
         // A rerun that never ends is bounded.
-        red(&flake);
+        outage();
         read_once(&app, task).await;
         github.lock().unwrap().actions = vec![("lint", "in_progress", None), ("Required checks", "queued", None)];
         read_once(&app, task).await;
@@ -3783,7 +3962,7 @@ async fn retry_once_across_restart_and_duplicate_webhooks() {
 
         // Its required checks failed again, but a job they do not need still waits for a runner, so the run has no result.
         // That wait is bounded too: nothing is sent or held before the run ends.
-        red(&flake);
+        outage();
         read_once(&app, task).await;
         github.lock().unwrap().required_checks = vec![json!({"context": "Required checks", "app_id": 15368})];
         github.lock().unwrap().actions.push(("extra", "queued", None));
@@ -3801,12 +3980,13 @@ async fn retry_once_across_restart_and_duplicate_webhooks() {
         assert!(repairs(&s, task).await.is_empty());
         github.lock().unwrap().actions.pop();
         read_once(&app, task).await;
-        assert_eq!((states().await, requested(&github)), (vec!["held".to_owned()], 1));
+        assert_eq!((states().await, requested(&github)), (vec!["cleared".to_owned()], 1));
+        assert!(question(&s, task).await.contains("one rerun"));
         github.lock().unwrap().required_checks.clear();
         waiting_again(task, &github).await;
 
         // The rerun fails with other errors: judged anew, but nothing runs a second time.
-        red(&flake);
+        outage();
         read_once(&app, task).await;
         red(&failed("orbit-agent", "other"));
         read_once(&app, task).await;
@@ -3814,12 +3994,22 @@ async fn retry_once_across_restart_and_duplicate_webhooks() {
         assert!(question(&s, task).await.contains("orbit-agent other"));
         waiting_again(task, &github).await;
 
-        // One of two claimed failures comes back: held for that one, with both attempts as evidence.
-        red(&failed_all(&[("conn-panel-device", "tests::reconnects"), ("orbit-agent", "once")]));
-        read_once(&app, task).await;
+        // An existing claim from before the outage-only policy must still detect a repeat.
+        claimed_before_restart(task).await;
+        db::sql("UPDATE task_ci_retries SET state = 'pending', signatures = ?1, evidence = 'lint (attempt 1)' WHERE task_id = ?2")
+            .unwrap()
+            .bind(json!([
+                {"workflow": 2, "job": "lint", "platform": "linux", "suite": "conn-panel-device", "identity": "tests::reconnects"},
+                {"workflow": 2, "job": "lint", "platform": "linux", "suite": "orbit-agent", "identity": "once"}
+            ]).to_string())
+            .bind(task)
+            .statement()
+            .await
+            .unwrap();
+        set(&github, |ci| ci.reruns = 1);
         red(&flake);
         read_once(&app, task).await;
-        assert_eq!((states().await, requested(&github)), (vec!["held".to_owned()], 1));
+        assert_eq!((states().await, requested(&github)), (vec!["held".to_owned()], 0));
         let asked = question(&s, task).await;
         for part in ["came back after its one rerun", "tests::reconnects", "(attempt 1)", "(attempt 2)", HEAD, "/pull/61", &format!("Task {task} ")] {
             assert!(asked.contains(part), "{part}: {asked}");
@@ -3882,7 +4072,7 @@ async fn retry_once_across_restart_and_duplicate_webhooks() {
         publish(PENDING).await;
         red(&flake);
         read_once(&app, task).await;
-        assert_eq!((states().await, requested(&github)), (vec!["held".to_owned()], 1));
+        assert_eq!((states().await, requested(&github)), (vec!["held".to_owned()], 0));
         assert!(question(&s, task).await.contains(PENDING));
         green();
         assert!(advance(&app, task).await.is_none());
@@ -4524,16 +4714,7 @@ async fn evicted_group_denied_rerun_with_unfinished_sibling_keeps_claimed_and_at
             gh.workflow_runs.insert("sibling", 8);
             // Make `lint` fail during checkout (`Whose::Infrastructure`) so Orbit claims a rerun,
             // while GitHub denies the rerun (403) leaving `Claimed` + `check_failed` attention.
-            gh.ci.raw_logs = HashMap::from([(
-                "lint",
-                "fatal: unable to access: The requested URL returned error: 503\n##[error]exit 128\n"
-                    .into(),
-            )]);
-            gh.ci.steps = Some(json!([
-                {"name": "Set up job", "conclusion": "success"},
-                {"name": "Run actions/checkout@v7", "conclusion": "failure"},
-                {"name": "Test", "conclusion": "skipped"},
-            ]));
+            checkout_outage(&mut gh.ci, "failure");
             gh.ci.rerun_status = Some(403);
         }
         evict(&s, true).await;

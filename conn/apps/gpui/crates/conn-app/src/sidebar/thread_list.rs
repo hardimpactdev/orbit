@@ -45,7 +45,7 @@ use crate::icons;
 use crate::panels::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
 use crate::shell::{
     Beside, MACOS_TRAFFIC_LIGHTS_INSET_PX, inset_card, is_narrow, muted_on_outer_shell,
-    thread_list_fill, window_drag_area,
+    window_drag_area,
 };
 use crate::sidebar::drafts::{DraftSidebar, render_draft_block, render_draft_undo_notice};
 use crate::sidebar::hover_card::render_thread_hover_card;
@@ -904,7 +904,6 @@ pub(crate) fn render_thread_sidebar(
             left: false,
             right: !narrow,
         },
-        thread_list_fill(tokens),
         div().child(top_row).child(list_scroll).children(
             drafts
                 .undo

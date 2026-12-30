@@ -22,7 +22,7 @@ use orbit_proto::{
 use serde_json::{Value, json};
 
 use super::{
-    Context, WORKSPACE,
+    Context, WORKSPACE, build_jobs,
     check::{agent_argv, agent_prefix, output_tail, runtime_profile},
     container_name,
     github::RESTRICTED,
@@ -149,7 +149,7 @@ fn scope(run: &str) -> String {
 
 /// The command's launch: as root into the run's scope, which stops with the grace the command's own limit gives, then
 /// into `agent` and [`SUPERVISE`].
-fn argv(run: &str, seconds: u32, profile: &str) -> Vec<String> {
+fn argv(run: &str, seconds: u32, profile: &str, jobs: u64) -> Vec<String> {
     let mut argv: Vec<String> = [
         "/usr/bin/systemd-run",
         "--scope",
@@ -163,7 +163,7 @@ fn argv(run: &str, seconds: u32, profile: &str) -> Vec<String> {
     ]
     .map(str::to_owned)
     .into();
-    argv.extend(agent_prefix());
+    argv.extend(agent_prefix(jobs));
     argv.extend(
         [
             "/usr/bin/setpriv",
@@ -206,15 +206,21 @@ impl Guest<'_> {
         self.socket.map_or_else(Local::default, Local::at)
     }
 
-    /// Refuses a container that does not run or that Incus does not hold as a restricted guest.
-    fn admit(&self) -> Result<(), ActionError> {
+    /// Refuses a container that does not run or that Incus does not hold as a restricted guest. Answers the
+    /// `CARGO_BUILD_JOBS` its limits give ([`build_jobs`]).
+    fn admit(&self) -> Result<u64, ActionError> {
         let unreadable = |_| nothing_ran("Could not read the Instance's container; nothing ran.");
         let query = InstanceQuery {
             socket: self.socket.into(),
+            devices: true,
             ..InstanceQuery::new(self.project, self.name, 30).map_err(unreadable)?
         };
-        let InstanceRead::Present { status, config, .. } =
-            orbit_incus::instance_read(&query).map_err(unreadable)?
+        let InstanceRead::Present {
+            status,
+            config,
+            devices: Some(effective),
+            ..
+        } = orbit_incus::instance_read(&query).map_err(unreadable)?
         else {
             return Err(nothing_ran("The Instance has no container on this node."));
         };
@@ -227,7 +233,9 @@ impl Guest<'_> {
         if status != "Running" {
             return Err(nothing_ran("The Instance's container is not running."));
         }
-        Ok(())
+        build_jobs::from_config(&effective.expanded_config).map_err(|_| {
+            nothing_ran("Could not read the memory and CPU limits of the Instance's container; nothing ran.")
+        })
     }
 
     fn exec(
@@ -257,8 +265,13 @@ impl Guest<'_> {
     }
 
     /// `folder` with its links resolved, when it is still in the workspace.
-    fn resolve(&self, folder: &str, cancel: &OutputCancel) -> Result<String, ActionError> {
-        let argv = agent_argv(RESOLVE, &["orbit-resolve", WORKSPACE, folder]);
+    fn resolve(
+        &self,
+        folder: &str,
+        jobs: u64,
+        cancel: &OutputCancel,
+    ) -> Result<String, ActionError> {
+        let argv = agent_argv(jobs, RESOLVE, &["orbit-resolve", WORKSPACE, folder]);
         let ran = self
             .exec(&argv, "/", None, RESOLVE_TIMEOUT, cancel)
             .map_err(|_| nothing_ran("Could not reach the Instance; nothing ran."))?;
@@ -319,13 +332,13 @@ impl Guest<'_> {
                 error
             }
         };
-        self.admit().map_err(or_cancelled)?;
-        let folder = self.resolve(&folder, cancel).map_err(or_cancelled)?;
+        let jobs = self.admit().map_err(or_cancelled)?;
+        let folder = self.resolve(&folder, jobs, cancel).map_err(or_cancelled)?;
         if cancel.is_cancelled() {
             return Err(rpc::cancelled());
         }
         let run = uuid::Uuid::new_v4().simple().to_string();
-        let argv = argv(&run, order.timeout_seconds, self.profile);
+        let argv = argv(&run, order.timeout_seconds, self.profile, jobs);
         let limit = Duration::from_secs(order.timeout_seconds.into());
         let started = Instant::now();
         let ran = self.exec(
@@ -539,7 +552,11 @@ mod tests {
         let incus = Fake::new();
         incus.insert(
             "/1.0/instances/instance-7?project=orbit-instances",
-            json!({"name": "instance-7", "status": status, "config": config}),
+            json!({
+                "name": "instance-7", "status": status, "config": config,
+                "expanded_config": {"limits.memory": "16GiB", "limits.cpu": "8"},
+                "expanded_devices": {},
+            }),
         );
         incus.insert(
             "/1.0/instances/instance-7/snapshots?project=orbit-instances",
@@ -689,6 +706,30 @@ mod tests {
         }
         let absent = run_in(&Fake::new(), &order(910_003, "true")).unwrap_err();
         assert_eq!(absent.code(), error_code::FAILED);
+    }
+
+    #[test]
+    fn instance_exec_builds_with_the_jobs_the_containers_limits_give() {
+        let (incus, ran) = restricted_guest();
+        run_in(&incus, &order(910_020, "true")).unwrap();
+        let commands: Vec<_> = ran.lock().unwrap().clone();
+        let environments = commands
+            .iter()
+            .filter(|argv| argv.iter().any(|arg| arg == "/usr/sbin/runuser"))
+            .inspect(|argv| assert!(argv.iter().any(|arg| arg == "CARGO_BUILD_JOBS=6")));
+        assert_eq!(environments.count(), 2, "the folder and the command");
+
+        let (incus, ran) = restricted_guest();
+        incus.insert(
+            "/1.0/instances/instance-7?project=orbit-instances",
+            json!({
+                "name": "instance-7", "status": "Running", "config": {RESTRICTED: "true"},
+                "expanded_config": {"limits.cpu": "8"}, "expanded_devices": {},
+            }),
+        );
+        let error = run_in(&incus, &order(910_021, "true")).unwrap_err();
+        assert_eq!(error.code(), error_code::FAILED);
+        assert!(ran.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -937,7 +978,7 @@ mod tests {
 
     /// Runs the order's argv here as the container would after `runuser` and `env`, from `setpriv`.
     fn supervised(seconds: u32, command: &str) -> std::process::Child {
-        let argv = argv("r1", seconds, "/nonexistent/runtime.sh");
+        let argv = argv("r1", seconds, "/nonexistent/runtime.sh", 2);
         let from = argv
             .iter()
             .position(|arg| arg == "/usr/bin/setpriv")
@@ -1049,7 +1090,10 @@ mod tests {
         ));
         let size = || std::fs::metadata(&file).unwrap().len();
         let run = uuid::Uuid::new_v4().simple().to_string();
-        let mut child = spawn(&sudo(argv(&run, 60, "/nonexistent/runtime.sh")), &command);
+        let mut child = spawn(
+            &sudo(argv(&run, 60, "/nonexistent/runtime.sh", 2)),
+            &command,
+        );
         std::thread::sleep(Duration::from_secs(2));
         assert!(size() > 0, "{command} never wrote");
         // As Incus does for a cancel: only its own child is killed, which is `runuser`.

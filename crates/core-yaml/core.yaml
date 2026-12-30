@@ -4,9 +4,9 @@
 approved:
   # The AI Router (CLIProxyAPI) Linux amd64 release. The SHA-256 is the release's checksums.txt entry.
   ai-router:
-    version: "8.1.40"
-    url: https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.40/CLIProxyAPI_8.1.40_linux_amd64.tar.gz
-    sha256: 12f37b25f34401284bb98c6848a96abd817fe54c2df86f698b80ba0e4e485d62
+    version: "8.1.41"
+    url: https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.41/CLIProxyAPI_8.1.41_linux_amd64.tar.gz
+    sha256: 184393a5f5496c6745be2cc8724def851edfda3e648e9ca51da33d0f6341dee1
   # One approved model ID per AI Router family, by provider. A family left out has none approved.
   models:
     claude:
@@ -214,14 +214,14 @@ packages:
   # Google manifest SHA-512 checked. Install antigravity as agy.
   agy:
     proofs: [agent-execution]
-    version: "1.6.4"
+    version: "1.6.5"
     artifacts:
       AGY:
-        url: https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/linux-x64/cli_linux_x64.tar.gz
-        sha256: 67034c90fbd89a50bf474a1031c2aef8a4af9233ee9bab085a103636cd417ff0
+        url: https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.5-6320729260687360/linux-x64/cli_linux_x64.tar.gz
+        sha256: 308f1921e3148e6bd0a3414c033b2e131eca530016c633bb3a0283c7c2d5130b
       AGY_DARWIN_ARM64:
-        url: https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/darwin-arm/cli_mac_arm64.tar.gz
-        sha256: 3efb2d78bd8f0d22fa8114b04c915b242511fe7c857ebba16ab70a7126fa5ad8
+        url: https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.5-6320729260687360/darwin-arm/cli_mac_arm64.tar.gz
+        sha256: f90ba4354af22903ceb09fa1ff134eda3ec96613510a7fdd65391550d71c531e
   # xAI Unified standalone agent-host, checked against its named .sha256 file.
   grok:
     proofs: [agent-execution]

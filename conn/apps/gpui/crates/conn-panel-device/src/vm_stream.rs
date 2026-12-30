@@ -3,7 +3,7 @@
 //! The zero-copy decoder in `conn-video` produces `420f` `IOSurface` frames. A recoverable
 //! decode error resets the decoder and requests a keyframe. Only deltas are dropped under
 //! load. Each [`VmFrame`] carries its configuration epoch so input waits for a matching frame.
-//! Dynamic mode resizes the display to the viewport. Fit keeps the Mac's display size.
+//! The Mac's display is resized to the viewport. One that cannot be keeps its size and is fitted.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -97,12 +97,6 @@ const MAX_BACKOFF: Duration = Duration::from_secs(10);
 /// How long a socket must have stayed open for its codeless close to reconnect at once. A
 /// socket that drops sooner (a flapping network, a restarting service) backs off instead.
 pub(super) const STABLE_SESSION: Duration = Duration::from_secs(10);
-/// The stream size Fit asks a VM for, in pixels: its 1440×900 pt display at 2×.
-pub(super) const FIT_RETINA_SIZE: (u32, u32) = (2880, 1800);
-/// The stream size Fit asks a host Mac for, in pixels: the helper's own bound. The helper
-/// keeps within the display's pixels and the codec's level, so a 6K or 5K display streams
-/// at its full resolution.
-pub(super) const HOST_FIT_SIZE: (u32, u32) = (6144, 5120);
 /// How long a hidden viewer keeps its session parked before it disconnects.
 pub(super) const PARK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Why a parked session ended without a terminal close: it does not reconnect while hidden.
@@ -133,16 +127,6 @@ pub(super) const RESIZE_DEBOUNCE: Duration = Duration::from_millis(200);
 /// pixel or two never resizes the Mac's display.
 pub(super) const RESIZE_THRESHOLD: u32 = 8;
 
-/// How the Mac's display fills the viewport. Both stream at 2× Retina.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum VmDisplayMode {
-    /// The Mac's display is resized to the viewport, so its desktop fills it 1:1.
-    #[default]
-    Dynamic,
-    /// The Mac's own 1440×900 pt display, fitted into the viewport.
-    Fit,
-}
-
 /// The display size Dynamic asks for a viewport of `width` by `height` points: clamped to
 /// [`DYNAMIC_WIDTH`] by [`DYNAMIC_HEIGHT`], in even points.
 pub(super) fn dynamic_size(width: f32, height: f32) -> (u32, u32) {
@@ -172,43 +156,22 @@ pub(super) fn is_resize(last: Option<(u32, u32)>, next: (u32, u32)) -> bool {
     })
 }
 
-/// The `configure` for `mode`: Dynamic sizes the display to `viewport` (logical points) at 2×;
-/// Fit asks for the fixed display at 2×, a VM's at 2880×1800 and a `host` Mac's at its
-/// own resolution. Dynamic without a viewport yet sends nothing.
-///
-/// Only the controller may change the Mac's display (the server drops it from anyone else),
-/// so without `control` this asks only for Fit's 2× encoding and leaves the display alone.
-pub(super) fn configure_message(
-    mode: VmDisplayMode,
-    viewport: Option<(u32, u32)>,
-    host: bool,
-) -> Option<ScreenClientMessage> {
-    let fit = if host { HOST_FIT_SIZE } else { FIT_RETINA_SIZE };
-    let codecs = Some(SUPPORTED_CODECS.to_vec());
-    match mode {
-        VmDisplayMode::Dynamic => {
-            let (width, height) = viewport?;
-            Some(ScreenClientMessage::Configure {
-                max_width: Some(width * 2),
-                max_height: Some(height * 2),
-                fps: Some(TARGET_FPS),
-                mode: Some(ScreenDisplayMode::Dynamic),
-                logical_width: Some(width),
-                logical_height: Some(height),
-                codecs,
-            })
-        }
-        VmDisplayMode::Fit => Some(ScreenClientMessage::Configure {
-            max_width: Some(fit.0),
-            max_height: Some(fit.1),
-            fps: Some(TARGET_FPS),
-            mode: Some(ScreenDisplayMode::Fixed),
-            logical_width: None,
-            logical_height: None,
-            codecs,
-        }),
+/// The `configure` that sizes the Mac's display to `width` by `height` points ([`dynamic_size`]) at 2×. A display that
+/// cannot take the size streams no more pixels than fit that viewport.
+pub(super) fn dynamic_configure((width, height): (u32, u32)) -> ScreenClientMessage {
+    ScreenClientMessage::Configure {
+        max_width: Some(width * 2),
+        max_height: Some(height * 2),
+        fps: Some(TARGET_FPS),
+        mode: Some(ScreenDisplayMode::Dynamic),
+        logical_width: Some(width),
+        logical_height: Some(height),
+        codecs: Some(SUPPORTED_CODECS.to_vec()),
     }
 }
+
+/// The error of a helper whose display did not take the size asked for. It streams the Mac's own display instead.
+pub(super) const RESIZE_FAILED: &str = "virtual_display_failed";
 
 /// A running Mac VM that the Hub reports ready for Remote Control.
 #[derive(Clone, Debug)]
@@ -261,11 +224,6 @@ impl ScreenTarget {
             hub: hub.clone(),
             runtime: runtime.clone(),
         })
-    }
-
-    /// Whether this is a host Mac rather than a VM.
-    pub(super) const fn is_host(&self) -> bool {
-        matches!(self, Self::Node { .. })
     }
 
     pub(super) fn key(&self) -> String {
@@ -393,7 +351,7 @@ struct SlotState {
 pub(super) struct VmFrameSlot(Mutex<SlotState>);
 
 impl VmFrameSlot {
-    fn store(
+    pub(super) fn store(
         &self,
         (epoch, generation): (u64, u64),
         surface: SurfaceFrame,
@@ -1847,8 +1805,8 @@ mod tests {
         );
 
         assert_eq!(
-            configure_message(VmDisplayMode::Dynamic, Some((1280, 760)), false),
-            Some(ScreenClientMessage::Configure {
+            dynamic_configure((1280, 760)),
+            ScreenClientMessage::Configure {
                 max_width: Some(2560),
                 max_height: Some(1520),
                 fps: Some(60),
@@ -1856,62 +1814,21 @@ mod tests {
                 logical_width: Some(1280),
                 logical_height: Some(760),
                 codecs: Some(vec![ScreenCodec::Hevc, ScreenCodec::H264]),
-            }),
-            "Dynamic asks for the viewport at 2x, 60 fps, and advertises HEVC + H.264"
+            },
+            "the viewport at 2x, 60 fps, and advertises HEVC + H.264"
         );
         assert!(
             matches!(
-                configure_message(
-                    VmDisplayMode::Dynamic,
-                    Some(dynamic_size(3008.0, 1692.0)),
-                    true
-                ),
-                Some(ScreenClientMessage::Configure {
+                dynamic_configure(dynamic_size(3008.0, 1692.0)),
+                ScreenClientMessage::Configure {
                     max_width: Some(6016),
                     max_height: Some(3384),
                     logical_width: Some(3008),
                     logical_height: Some(1692),
                     ..
-                })
+                }
             ),
             "a full XDR panel asks for its 2x pixels"
-        );
-        assert_eq!(
-            configure_message(VmDisplayMode::Dynamic, None, false),
-            None,
-            "Dynamic waits for the viewport's size"
-        );
-        assert!(
-            matches!(
-                configure_message(VmDisplayMode::Fit, None, false),
-                Some(ScreenClientMessage::Configure {
-                    max_width: Some(2880),
-                    max_height: Some(1800),
-                    fps: Some(60),
-                    mode: Some(ScreenDisplayMode::Fixed),
-                    logical_width: None,
-                    codecs: Some(ref codecs),
-                    ..
-                }) if codecs == &[ScreenCodec::Hevc, ScreenCodec::H264]
-            ),
-            "Fit asks for the fixed display at 2x, 60 fps, and advertises HEVC + H.264"
-        );
-        assert!(
-            matches!(
-                configure_message(VmDisplayMode::Fit, None, true),
-                Some(ScreenClientMessage::Configure {
-                    max_width: Some(6144),
-                    max_height: Some(5120),
-                    mode: Some(ScreenDisplayMode::Fixed),
-                    ..
-                })
-            ),
-            "a host Mac's Fit is not held to a VM's 2880x1800: a 5K or 6K display streams whole"
-        );
-        assert_eq!(
-            VmDisplayMode::default(),
-            VmDisplayMode::Dynamic,
-            "Dynamic is the default"
         );
     }
 

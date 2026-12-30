@@ -12,6 +12,7 @@ import {
   useLabChoice,
   type Column,
   type PageProps,
+  stateOf,
 } from "../shared";
 import { CiNodeCard, PlacesLegend } from "./CiNodeCard";
 import { CI_NODES, JOBS, WINDOW_HOURS, type Job } from "./fixture";
@@ -23,7 +24,7 @@ const STATES = ["ready", "loading", "error", "empty", "refresh failed", "partly 
 
 const isActive = (job: Job) => job.state === "In progress" || job.state === "Queued";
 const JobState = ({ job }: { job: Job }) => (
-  <Status {...(job.state === "Failure" && { state: "failed" })}>{job.state}</Status>
+  <Status state={stateOf(job.state)}>{job.state}</Status>
 );
 const openJob = (job: Job) => window.open(`https://example.com/${job.repository}/actions/jobs/${job.id}`, "_blank", "noopener");
 
@@ -91,7 +92,7 @@ export default function RunnersPage({ open }: PageProps) {
             No node has an active ci-runner role.
           </EmptyState>
         ) : (
-          <Failed title="Runners not loaded" message="Hub did not answer in time." retry={() => setRetried(true)} />
+          <Failed title="Runners not loaded" message="The Hub did not answer in time." retry={() => setRetried(true)} />
         )}
       </Page>
     );
@@ -112,7 +113,7 @@ export default function RunnersPage({ open }: PageProps) {
     <Page label="Runners" search={search} onSearch={setSearch}>
       {state === "refresh failed" && (
         <p className="mcx-runners-note">
-          <Status state="attention">Refresh failed, showing the previous snapshot: Hub did not answer in time.</Status>
+          <Status state="attention">Refresh failed, showing the previous snapshot: the Hub did not answer in time.</Status>
         </p>
       )}
       <div className="mcx-runners-nodes">

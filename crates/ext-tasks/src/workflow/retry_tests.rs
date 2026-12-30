@@ -663,6 +663,39 @@ async fn a_stale_snapshot_of_a_claimed_retry_dispatches_nothing(_app: Applicatio
     assert_eq!(pushes(), before + 1);
 }
 
+/// The same saved prompt fails to go out twice, with a success of the step between: each flag keeps a cause of its own,
+/// and a later refusal on an open flag changes neither its cause nor the retry it had.
+#[laravel::test(app = app)]
+async fn turn_failure_causes_follow_each_refused_dispatch(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let refuse = |code| {
+        *fake.turn_refusal.lock().unwrap() =
+            Some(Refusal::new(503, code, "TOKEN=synthetic-test-value"));
+    };
+    refuse("conn.unavailable");
+    let _ = start_claimed(&host, task).await;
+    refuse("conn.prompt_failed");
+    let _ = dispatch_with_host(&host, task).await;
+    turn_failures::assert_causes(task, &[("dispatch_failed", Some("unavailable"))]).await;
+    assert!(retry(task, RetryKind::TurnDispatch).await.is_some());
+
+    tasks_store::clear(task, Utc::now()).await.unwrap();
+    let _ = dispatch_with_host(&host, task).await;
+    turn_failures::assert_causes(
+        task,
+        &[
+            ("dispatch_failed", Some("unavailable")),
+            ("dispatch_failed", Some("prompt_failed")),
+        ],
+    )
+    .await;
+    // No run failed, so no streak of failed runs starts and no retry but the prompt's own waits.
+    assert_eq!(streak(task).await, None);
+    assert_eq!(rows(task).await, 1);
+}
+
 #[laravel::test(app = app)]
 async fn a_positive_refusal_ends_the_dispatch_retry(_app: Application) {
     let group = task_with_instance().await;

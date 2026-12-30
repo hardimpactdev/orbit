@@ -13,7 +13,7 @@ Everything the user interacts with in Conn Desktop's Files panel is **Conn's own
 | --- | --- | --- |
 | **Lazy directory tree** | `FileTreeState` (`conn-panel-files/src/tree.rs`) with 28 px rows, superheroicons, and resizable 160–560 px navigator split (`navigator.rs`, persisted to `files-navigator.json`). | `projects.listEntries` (`conn-files`) |
 | **Fuzzy file search** | Soft toolbar search field ranking paths live with `ignore` + `nucleo-matcher` on the server. | `projects.searchEntries` (`conn-files`) |
-| **Breadcrumb subheader** | Native GPUI clickable path crumbs with 14 px edge fade (`file_path.rs`). | Local path state |
+| **File bar** | Native GPUI clickable path crumbs with 14 px edge fade (`file_path.rs`), and the file's actions beside them or, in a narrow panel, in the ⋯ menu (`file_bar.rs`). | Local path state |
 | **Syntax-highlighted code preview** | `gpui-kit`'s `Editor` + `EditorState` with `syntect` highlighting, 5 selectable palettes (`One`, `Ayu`, `Gruvbox`, `Tokyo Night`, `Catppuccin`), configurable font size (8–32 px) and line height (1.0–2.5). | `projects.readFile` (`conn-files`) |
 | **Image & document preview** | Native `RenderImage` decoding via `conn-image-cache` (frees window textures on tab close); PDFs hand off to the Browser panel without reading bytes into the text editor. | `projects.readFile` / `conn-web` |
 

@@ -12,6 +12,8 @@ sequenceDiagram
   participant D as Database Node
 
   C->>G: DELETE /api/v1/database-connections/{slug}
+  %%> Guards:
+  %%> - no Instance attaches the database, and none may use it after an attach that failed once it may have written `.env` (`409 database.connection_attached`). Detach it there first
   alt Request is refused
     G-->>C: Error with the reason
   else Request is accepted

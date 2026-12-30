@@ -19,7 +19,7 @@ import {
 import { More } from "../../MissionControlProperties";
 import { RECORDS } from "../instances/fixture";
 import { OPERATIONS } from "../operations/fixture";
-import { healthOf, isProblem, PROCESSES } from "../processes/fixture";
+import { PROCESSES, processState } from "../processes/fixture";
 import { ago, now } from "../processes/workload";
 import { SCHEDULES } from "../schedules/fixture";
 import { DOCTOR_ISSUES, type Check, type NodeRecord } from "./fixture";
@@ -274,14 +274,12 @@ export function NodeOverview({
               label: "Status",
               width: "120px",
               cell: (process) => (
-                <Status {...(healthOf(process) === "failed" ? { state: "failed" } : isProblem(process) && { state: "attention" })}>
-                  {capital(process.status ?? "not observed")}
-                </Status>
+                <Status state={processState(process).state}>{processState(process).words}</Status>
               ),
               sort: (process) => process.status ?? "",
             },
             { key: "cpu", label: "CPU", width: "64px", align: "end", cell: ({ cpu }) => (cpu === undefined ? "—" : `${Math.round(cpu * 100)}%`), sort: ({ cpu }) => cpu ?? -1 },
-            { key: "memory", label: "MEM", width: "64px", align: "end", cell: ({ memory }) => (memory === undefined ? "—" : `${(memory / 1024 ** 3).toFixed(1)}G`), sort: ({ memory }) => memory ?? -1 },
+            { key: "memory", label: "Mem", width: "64px", align: "end", cell: ({ memory }) => (memory === undefined ? "—" : `${(memory / 1024 ** 3).toFixed(1)}G`), sort: ({ memory }) => memory ?? -1 },
           ]}
         />
       </Card>

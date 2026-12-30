@@ -709,6 +709,22 @@ pub async fn flag_attention(
     .await
 }
 
+/// [`flag_attention`] with `turn_failed` for a turn whose prompt never reached Conn, and why.
+pub(crate) async fn flag_turn_failed(
+    task: i64,
+    message: &str,
+    failure: &turn_failures::TurnFailure,
+) -> HostResult<()> {
+    tasks::transaction(async {
+        if store::flag(task, AttentionReason::TurnFailed, Some(message), Utc::now()).await? {
+            turn_failures::flagged(task, None, failure, Utc::now()).await?;
+            tasks::publish(tasks::UPDATED, task).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// The input a task's Operation records: the task's ID only, so `operation:show` and a restart that interrupts it name
 /// the task (`operation.interrupted`). It never holds a prompt, credential or other secret.
 pub(crate) fn operation_input(task: i64) -> Value {

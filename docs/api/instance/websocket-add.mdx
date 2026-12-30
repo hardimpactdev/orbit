@@ -22,6 +22,12 @@ description: "Attach a WebSocket app to an Instance and write its Reverb keys in
 
 Public websocket routing is being built; this endpoint attaches private Reverb access only.
 
+## A node with strict access
+
+The listener's node may have [strict access](/architecture/firewall-access). Orbit then opens its firewall to the Instance's nodes before it writes the environment. When that node does not confirm it, or an operator rule denies it, the Operation fails with `firewall.path_not_open`. No node of the Instance gets an order and nothing changes.
+
+An attach that fails after it may have written `.env` [keeps its path open](/architecture/firewall-access#an-unfinished-attachment), because the running app may already use it. Attach again, or detach to take the values out.
+
 ## Flow
 
 <div className="flow-at" data-chart="instance/websocket-add"></div>
