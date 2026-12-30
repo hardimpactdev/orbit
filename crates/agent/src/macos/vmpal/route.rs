@@ -1020,6 +1020,34 @@ pub(crate) mod fake {
         Ok((listener, SocketAddrV4::new(listen, port)))
     }
 
+    /// The handshake can finish before macOS delivers the connection to the listener.
+    /// Require the new client's peer address, even if an earlier probe is queued.
+    pub(crate) fn assert_holder_accepts(holder: &TcpListener, at: SocketAddrV4) {
+        holder.set_nonblocking(true).unwrap();
+        let client = connect(at).unwrap();
+        let expected = client.local_addr().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match holder.accept() {
+                Ok((_, peer)) if peer == expected => return,
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::ConnectionAborted
+                    ) => {}
+                Err(e) => panic!("holder accept failed: {e}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "holder did not accept {expected}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// A connection to the endpoint `at`.
     pub(crate) fn connect(at: SocketAddrV4) -> std::io::Result<TcpStream> {
         TcpStream::connect(placed(at))
@@ -2885,10 +2913,7 @@ mod tests {
         let error = routes.open(9, taken).unwrap_err();
         assert!(error.starts_with("conn.listen_conflict"), "{error}");
         assert_eq!(routes.at(9), None);
-        holder.set_nonblocking(true).unwrap();
-        let _client = connect(taken).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(holder.accept().is_ok(), "the holder still accepts");
+        assert_holder_accepts(&holder, taken);
 
         // A wildcard listener on the port keeps it too: the route never binds beneath it.
         let wildcard = StdListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();

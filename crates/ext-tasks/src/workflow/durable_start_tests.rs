@@ -137,6 +137,7 @@ async fn a_running_task_with_an_instance_and_no_workflow_is_flagged_and_task_sta
                 last_progress_at: None,
                 baseline_progress: None,
                 progress: None,
+                checkpoint: None,
                 ended_at: None,
             };
         }

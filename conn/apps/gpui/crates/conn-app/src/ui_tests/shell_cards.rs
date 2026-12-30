@@ -52,7 +52,7 @@ pub(super) fn unscaled(quad: &Quad, scale: f32) -> Bounds<Pixels> {
 }
 
 /// The cards in the last frame, from left to right, found by their fill alone.
-fn cards(window: &gpui_kit::Window, tokens: &Tokens) -> Vec<(Bounds<Pixels>, Quad)> {
+pub(super) fn cards(window: &gpui_kit::Window, tokens: &Tokens) -> Vec<(Bounds<Pixels>, Quad)> {
     let scale = window.scale_factor();
     let end = window.viewport_size().height - px(4.0);
     let mut cards: Vec<_> = window

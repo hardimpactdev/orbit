@@ -174,6 +174,10 @@ pub(crate) struct Fake {
     /// While set, a usage reading waits for it, as one a slow Conn Server answers; and how many readings started.
     metrics_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub(super) metrics_reads: std::sync::atomic::AtomicUsize,
+    /// The base commit each usage reading and each live status probe named, in order.
+    metrics_bases: Mutex<Vec<Option<String>>>,
+    /// The kind and data of each live event, in order.
+    live_events: Mutex<Vec<(&'static str, Value)>>,
     /// How the task instance's Conn answers each `task.history` page while set; otherwise it refuses. Each call, in
     /// order, and how long a page takes to answer.
     pub(super) history: Mutex<Option<HistoryAnswer>>,
@@ -1023,16 +1027,19 @@ impl Host for Fake {
     fn task_metrics<'a>(
         &'a self,
         _environment_id: &'a str,
-        _call: orbit_proto::rpc::TaskMetrics,
+        call: orbit_proto::rpc::TaskMetrics,
     ) -> BoxFuture<'a, HostResult<orbit_proto::rpc::TaskMetricsReply>> {
         Box::pin(async move {
             self.metrics_reads
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.metrics_bases.lock().unwrap().push(call.base_commit);
+            // Conn answers what it knew when it was asked, however long the answer takes.
+            let reply = self.metrics_reply.lock().unwrap().clone();
             let gate = self.metrics_gate.lock().unwrap().clone();
             if let Some(gate) = gate {
                 gate.notified().await;
             }
-            if let Some(reply) = self.metrics_reply.lock().unwrap().clone() {
+            if let Some(reply) = reply {
                 return Ok(reply);
             }
             Err(Refusal::conflict(
@@ -1118,8 +1125,13 @@ impl Host for Fake {
         _environment_id: &'a str,
         _thread_id: &'a str,
         _run_id: &'a str,
+        base_commit: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<TaskTurnStatus>> {
         Box::pin(async move {
+            self.metrics_bases
+                .lock()
+                .unwrap()
+                .push(base_commit.map(str::to_owned));
             self.turn_status_reads
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let gate = self.turn_status_gate.lock().unwrap().clone();
@@ -1769,7 +1781,10 @@ impl Host for Fake {
         unreachable!("enabled_dependents")
     }
 
-    fn publish_live(&self, _event: PendingEvent) -> BoxFuture<'_, HostResult<()>> {
+    fn publish_live(&self, event: PendingEvent) -> BoxFuture<'_, HostResult<()>> {
+        let (kind, _, _, data) = event.into_parts();
+        let data = serde_json::from_slice(&data).unwrap();
+        self.live_events.lock().unwrap().push((kind, data));
         Box::pin(async { Ok(()) })
     }
 
@@ -5004,6 +5019,536 @@ async fn a_checkpoint_pulls_metrics_and_estimates_their_cost(_app: Application) 
     // 1M uncached input at 2 USD and 0.1M output at 10 USD per million tokens.
     assert!((usage.cost_usd.unwrap() - 3.0).abs() < 1e-9, "{usage:?}");
     assert_eq!(agents[0].line_diff.as_ref().unwrap().additions, 3);
+}
+
+/// Conn's answer about `thread`: `out` output tokens, ten times as many input tokens, and `lines` added.
+fn metrics_answer(thread: &str, out: u64, lines: u64) -> orbit_proto::rpc::TaskMetricsReply {
+    orbit_proto::rpc::TaskMetricsReply {
+        usage: Ok(sample_usage(thread, 1, 0, out)),
+        line_diff: Ok(LineDiff {
+            thread_id: thread.into(),
+            turns: 0,
+            files: 1,
+            additions: lines,
+            deletions: 0,
+        }),
+        activity: None,
+    }
+}
+
+/// A task whose copy started from [`BASE`], its implementer's turn accepted: the agent, its thread and the run.
+async fn running_turn(host: &Arc<dyn Host>, fake: &Fake) -> (Row, i64, String, String) {
+    let group = task_with_instance().await;
+    tasks_store::record_actual_base(group.id, Some(BASE), None)
+        .await
+        .unwrap();
+    start_claimed(host, group.id).await.unwrap();
+    let coords = read_active_turn_coords(group.id).await.unwrap().unwrap();
+    let thread = coords.conn_ref.unwrap().1;
+    fake.metrics_bases.lock().unwrap().clear();
+    fake.live_events.lock().unwrap().clear();
+    (group, coords.agent_id, thread, coords.run_id)
+}
+
+/// The output tokens and added lines stored for the agent and, the same, for its only conversation.
+async fn stored_metrics(agent: i64) -> (Option<u64>, Option<u64>) {
+    let row = store::agent(agent).await.unwrap();
+    let kept = crate::conversations::of_agents(&[agent]).await.unwrap();
+    let view = kept.last().unwrap().view();
+    let usage = row.usage.map(|usage| usage.totals.output_tokens);
+    let lines = row.line_diff.map(|diff| diff.additions);
+    assert_eq!(view["usage"]["totals"]["outputTokens"].as_u64(), usage);
+    assert_eq!(view["line_diff"]["additions"].as_u64(), lines);
+    (usage, lines)
+}
+
+/// The saved turn with its progress times and stall snapshots, and the task's attention.
+async fn turn_state(task: i64) -> (Value, Option<AttentionReason>) {
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let attention = attention(&tasks::find(task).await.unwrap());
+    (serde_json::to_value(&workflow).unwrap(), attention)
+}
+
+fn finished(thread: &str, run: &str) -> Observation {
+    Observation {
+        instance_id: u64::try_from(INSTANCE).unwrap(),
+        event_id: format!("finished-{run}"),
+        thread_id: thread.into(),
+        project_id: "project".into(),
+        delegated: false,
+        occurred_at: Utc::now(),
+        initial: false,
+        event: Event::TurnFinished { run_id: run.into() },
+    }
+}
+
+#[laravel::test(app = app)]
+async fn every_metrics_writer_names_the_recorded_base_and_saves_its_answer(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (group, agent, thread, run) = running_turn(&host, &fake).await;
+    let answer = |out, lines| {
+        *fake.metrics_reply.lock().unwrap() = Some(metrics_answer(&thread, out, lines));
+    };
+
+    answer(10, 1);
+    refresh_active_turns(&*host).await.unwrap();
+    assert_eq!(stored_metrics(agent).await, (Some(10), Some(1)));
+
+    let probe = metrics_answer(&thread, 20, 2);
+    *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Active {
+        usage: probe.usage.ok(),
+        line_diff: probe.line_diff.ok(),
+        activity: None,
+    });
+    reconcile_active_turn(&host, group.id, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(stored_metrics(agent).await, (Some(20), Some(2)));
+
+    answer(30, 3);
+    observe(Arc::clone(&host), &finished(&thread, &run))
+        .await
+        .unwrap();
+    assert_eq!(stored_metrics(agent).await, (Some(30), Some(3)));
+
+    answer(40, 4);
+    complete(&*host, group.id, u64::try_from(INSTANCE).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(stored_metrics(agent).await, (Some(40), Some(4)));
+
+    let bases = std::mem::take(&mut *fake.metrics_bases.lock().unwrap());
+    assert_eq!(bases, vec![Some(BASE.to_owned()); 4]);
+
+    // Without a recorded base Conn is asked without one.
+    tasks_store::sql("UPDATE task_instances SET actual_base_commit = NULL")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    refresh_active_turns(&*host).await.unwrap();
+    reconcile_active_turn(&host, group.id, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(*fake.metrics_bases.lock().unwrap(), [None, None]);
+}
+
+#[laravel::test(app = app)]
+async fn a_refresh_publishes_the_task_only_when_its_card_changes(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (group, agent, thread, _) = running_turn(&host, &fake).await;
+    let turn = turn_state(group.id).await;
+    let refresh = async |answer: orbit_proto::rpc::TaskMetricsReply| {
+        *fake.metrics_reply.lock().unwrap() = Some(answer);
+        refresh_active_turns(&*host).await.unwrap();
+        std::mem::take(&mut *fake.live_events.lock().unwrap())
+            .into_iter()
+            .map(|(kind, data)| {
+                assert_eq!((kind, &data["id"]), ("task.updated", &json!(group.id)));
+                (data["tokens"].clone(), data["line_diff"].clone())
+            })
+            .collect::<Vec<_>>()
+    };
+    let lines = |additions: u64| json!({"additions": additions, "deletions": 0});
+
+    let first = metrics_answer(&thread, 10, 1);
+    assert_eq!(refresh(first.clone()).await, [(json!(110), lines(1))]);
+    assert_eq!(refresh(first).await, []);
+    // More tokens alone, then more lines alone.
+    let tokens = metrics_answer(&thread, 20, 1);
+    assert_eq!(refresh(tokens).await, [(json!(220), lines(1))]);
+    let mut edited = metrics_answer(&thread, 20, 2);
+    assert_eq!(refresh(edited.clone()).await, [(json!(220), lines(2))]);
+    // The card shows neither the files nor the cost.
+    edited.line_diff.as_mut().unwrap().files = 9;
+    edited.usage.as_mut().unwrap().cost_usd = Some(1.0);
+    assert_eq!(refresh(edited).await, []);
+    let row = store::agent(agent).await.unwrap();
+    assert_eq!(row.line_diff.unwrap().files, 9);
+    // A part Conn does not answer keeps what is known.
+    let mut partial = metrics_answer(&thread, 30, 0);
+    partial.line_diff = Err("conn.unavailable".into());
+    assert_eq!(refresh(partial).await, [(json!(330), lines(2))]);
+
+    // The watchdog saves through the same gate.
+    turn_status(&fake, sample_usage(&thread, 1, 0, 30), None);
+    reconcile_active_turn(&host, group.id, Utc::now())
+        .await
+        .unwrap();
+    assert!(fake.live_events.lock().unwrap().is_empty());
+    turn_status(&fake, sample_usage(&thread, 1, 0, 40), None);
+    let before = turn_state(group.id).await;
+    assert_eq!(turn.1, before.1);
+    reconcile_active_turn(&host, group.id, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(fake.live_events.lock().unwrap().len(), 1);
+}
+
+#[laravel::test(app = app)]
+async fn a_refresh_skips_idle_tasks_and_survives_a_silent_conn(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (group, agent, thread, _) = running_turn(&host, &fake).await;
+    let turn = turn_state(group.id).await;
+    let reads = || fake.metrics_reads.load(std::sync::atomic::Ordering::SeqCst);
+
+    // Conn refuses, answers neither metric, and answers about another conversation.
+    refresh_active_turns(&*host).await.unwrap();
+    let mut neither = metrics_answer(&thread, 1, 1);
+    neither.usage = Err("conn.unavailable".into());
+    neither.line_diff = Err("conn.unavailable".into());
+    for answer in [neither, metrics_answer("another-thread", 1, 1)] {
+        *fake.metrics_reply.lock().unwrap() = Some(answer);
+        refresh_active_turns(&*host).await.unwrap();
+    }
+    assert_eq!(reads(), 3);
+    assert_eq!(stored_metrics(agent).await, (None, None));
+    assert_eq!(turn_state(group.id).await, turn);
+
+    // No Conn reference, no task instance, and no active turn: Conn is not asked.
+    *fake.metrics_reply.lock().unwrap() = Some(metrics_answer(&thread, 1, 1));
+    let run = async |statement: &'static str| {
+        tasks_store::sql(statement)
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+    };
+    for (gone, back) in [
+        (
+            "UPDATE task_agents SET environment_id = NULL",
+            "UPDATE task_agents SET environment_id = (SELECT environment_id FROM task_agent_conversations)",
+        ),
+        (
+            "UPDATE task_instances SET instance_id = NULL",
+            "UPDATE task_instances SET instance_id = 41",
+        ),
+    ] {
+        run(gone).await;
+        refresh_active_turns(&*host).await.unwrap();
+        run(back).await;
+    }
+    assert_eq!(turn_state(group.id).await, turn);
+    published(&group).await;
+    refresh_active_turns(&*host).await.unwrap();
+    assert_eq!(reads(), 3);
+    assert!(fake.live_events.lock().unwrap().is_empty());
+}
+
+/// Holds one refresh in Conn, runs `meanwhile`, then delivers its old answer (99 output tokens, 99 lines).
+async fn late_refresh(fake: &Fake, thread: &str, meanwhile: impl Future<Output = ()>) {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.metrics_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    *fake.metrics_reply.lock().unwrap() = Some(metrics_answer(thread, 99, 99));
+    let asked = fake.metrics_reads.load(std::sync::atomic::Ordering::SeqCst);
+    let (refreshed, ()) = tokio::join!(refresh_active_turns(fake), async {
+        while fake.metrics_reads.load(std::sync::atomic::Ordering::SeqCst) == asked {
+            tokio::task::yield_now().await;
+        }
+        *fake.metrics_gate.lock().unwrap() = None;
+        Box::pin(meanwhile).await;
+        gate.notify_one();
+    });
+    refreshed.unwrap();
+}
+
+/// An answer asked for before a checkpoint arrives after it, while the same turn still waits for its settle: only the
+/// time it was asked for tells it is late.
+#[laravel::test(app = app)]
+async fn a_late_refresh_never_replaces_a_checkpoint(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (group, agent, thread, run) = running_turn(&host, &fake).await;
+    let checkpoint = Mutex::new(None);
+    late_refresh(&fake, &thread, async {
+        *fake.metrics_reply.lock().unwrap() = Some(metrics_answer(&thread, 50, 5));
+        observe(Arc::clone(&host), &finished(&thread, &run))
+            .await
+            .unwrap();
+        let saved = (
+            stored_metrics(agent).await,
+            turn_state(group.id).await,
+            fake.live_events.lock().unwrap().len(),
+        );
+        *checkpoint.lock().unwrap() = Some(saved);
+    })
+    .await;
+
+    // The turn is still the active one.
+    assert!(read_active_turn_coords(group.id).await.unwrap().is_some());
+    let checkpoint = checkpoint.into_inner().unwrap().unwrap();
+    assert_eq!(checkpoint.0, (Some(50), Some(5)));
+    assert_eq!(stored_metrics(agent).await, checkpoint.0);
+    assert_eq!(turn_state(group.id).await, checkpoint.1);
+    assert_eq!(fake.live_events.lock().unwrap().len(), checkpoint.2);
+
+    // The next one is on time again.
+    *fake.metrics_reply.lock().unwrap() = Some(metrics_answer(&thread, 60, 6));
+    refresh_active_turns(&*host).await.unwrap();
+    assert_eq!(stored_metrics(agent).await, (Some(60), Some(6)));
+}
+
+/// No checkpoint stored anything newer here: the turn, run or conversation alone tells that the answer is late.
+#[laravel::test(app = app)]
+async fn a_late_refresh_changes_nothing_once_its_turn_run_or_conversation_is_over(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (group, agent, thread, _) = running_turn(&host, &fake).await;
+    let edit = async |change: &dyn Fn(&mut Turn)| {
+        let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+        let Step::Agent(active) = &mut workflow.step else {
+            panic!("expected an agent turn");
+        };
+        change(&mut active.turn);
+        store::save(group.id, &workflow).await.unwrap();
+    };
+    late_refresh(&fake, &thread, async {
+        edit(&|turn| {
+            if let Turn::Accepted { run_id, .. } = turn {
+                *run_id = "run:next".into();
+            }
+        })
+        .await;
+    })
+    .await;
+    assert_eq!(stored_metrics(agent).await, (None, None));
+
+    late_refresh(&fake, &thread, async {
+        edit(&|turn| {
+            if let Turn::Accepted { terminal, .. } = turn {
+                *terminal = true;
+            }
+        })
+        .await;
+    })
+    .await;
+    assert_eq!(stored_metrics(agent).await, (None, None));
+
+    edit(&|turn| {
+        if let Turn::Accepted { terminal, .. } = turn {
+            *terminal = false;
+        }
+    })
+    .await;
+    late_refresh(&fake, &thread, async {
+        store::new_conversation(agent).await.unwrap();
+        let next = AcceptedTaskTurn {
+            environment_id: "env".into(),
+            thread_id: "next".into(),
+            run_id: "run:next".into(),
+        };
+        store::accept(agent, &next).await.unwrap();
+    })
+    .await;
+    assert_eq!(stored_metrics(agent).await, (None, None));
+    assert!(fake.live_events.lock().unwrap().is_empty());
+}
+
+/// The refresh stores the agent's usage before the watchdog looks. The turn's first look still counts it as progress.
+#[laravel::test(app = app)]
+async fn a_refresh_hides_no_progress_from_the_watchdog(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (group, _, thread, _) = running_turn(&host, &fake).await;
+    *fake.metrics_reply.lock().unwrap() = Some(metrics_answer(&thread, 10, 1));
+    refresh_active_turns(&*host).await.unwrap();
+
+    turn_status(&fake, sample_usage(&thread, 1, 0, 10), None);
+    let look = Utc::now() + TimeDelta::minutes(20);
+    assert!(!reconcile_active_turn(&host, group.id, look).await.unwrap());
+    assert_eq!(last_progress(group.id).await, look);
+}
+
+/// The saved time of the turn's last progress.
+async fn last_progress(task: i64) -> DateTime<Utc> {
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(active) = workflow.step else {
+        panic!("expected an agent turn");
+    };
+    let Turn::Accepted {
+        last_progress_at, ..
+    } = active.turn
+    else {
+        panic!("expected an accepted turn");
+    };
+    last_progress_at.unwrap()
+}
+
+/// Whether the card's refresh reads Conn between the end of a run and the watchdog's look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Card {
+    Untouched,
+    Refreshed,
+}
+
+/// What Conn answers a checkpoint.
+#[derive(Clone, Copy)]
+enum Answer {
+    /// Output tokens and added lines.
+    Both(u64, u64),
+    Silent,
+}
+
+/// Plays a turn in a fresh app: its first run ends at a checkpoint that reads `checkpoints[0]`, each further one ends a
+/// continuation run, then `live` is what Conn knows. On a [`Card::Refreshed`] the card's refresh reads it first. Returns, for the
+/// watchdog's usage and diff probes 5, 14, 16, 19 and 21 minutes later until one stalls the turn, the minute the saved
+/// `last_progress_at` stands at (0 is the end of the last run) and whether it stalled.
+fn continuation(checkpoints: &[Answer], live: (u64, u64), card: Card) -> Vec<(i64, bool)> {
+    laravel::testing::__run(app().scope(async || {
+        let fake = fake("awake").await;
+        let host = fake.host();
+        let (group, _, thread, run) = running_turn(&host, &fake).await;
+        let answers = |answer| {
+            *fake.metrics_reply.lock().unwrap() = match answer {
+                Answer::Both(out, lines) => Some(metrics_answer(&thread, out, lines)),
+                Answer::Silent => None,
+            };
+        };
+        for (index, checkpoint) in checkpoints.iter().enumerate() {
+            answers(*checkpoint);
+            let run = if index == 0 {
+                run.clone()
+            } else {
+                format!("run:continuation-{index}")
+            };
+            observe(Arc::clone(&host), &finished(&thread, &run))
+                .await
+                .unwrap();
+            if card == Card::Refreshed {
+                // Between the runs too: the newest live reading is never what a later look compares with.
+                answers(Answer::Both(live.0, live.1));
+                refresh_active_turns(&*host).await.unwrap();
+            }
+        }
+        let end = last_progress(group.id).await;
+        let mut looks = Vec::new();
+        for minutes in [5, 14, 16, 19, 21] {
+            let probe = metrics_answer(&thread, live.0, live.1);
+            *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Active {
+                usage: probe.usage.ok(),
+                line_diff: probe.line_diff.ok(),
+                activity: None,
+            });
+            let now = end + TimeDelta::minutes(minutes);
+            let stalled = reconcile_active_turn(&host, group.id, now).await.unwrap();
+            looks.push(((last_progress(group.id).await - end).num_minutes(), stalled));
+            if stalled {
+                break;
+            }
+        }
+        looks
+    }))
+}
+
+/// A run can end before the watchdog's first look and leave work that goes on. That look measures against what the
+/// checkpoint read, so the card's refresh in between changes neither the saved progress nor when the turn stalls.
+#[test]
+fn a_refresh_changes_no_stall_decision_after_a_run_ended() {
+    use Answer::{Both, Silent};
+    // The continuation went on until the look at 5 minutes: the settle bound of 15 counts from there.
+    let went_on = vec![(5, false), (5, false), (5, false), (5, false), (5, true)];
+    // Nothing happened after the checkpoint: it counts from the run's end, and no look buys more time.
+    let unchanged = vec![(0, false), (0, false), (0, true)];
+    for (case, checkpoints, live, expected) in [
+        ("tokens", &[Both(50, 3)][..], (60, 3), &went_on),
+        ("lines", &[Both(50, 3)], (50, 4), &went_on),
+        ("nothing", &[Both(50, 3)], (50, 3), &unchanged),
+        // A continuation run ended as well: its own checkpoint is the measure.
+        ("next run", &[Both(50, 3), Both(60, 4)], (60, 4), &unchanged),
+        ("after it", &[Both(50, 3), Both(60, 4)], (70, 4), &went_on),
+        // Conn did not answer the checkpoint, so nothing says that the usage is older.
+        ("silent", &[Silent], (60, 3), &went_on),
+    ] {
+        for card in [Card::Untouched, Card::Refreshed] {
+            let looks = continuation(checkpoints, live, card);
+            assert_eq!(&looks, expected, "{case}, {card:?}");
+        }
+    }
+}
+
+/// A run that ended before Conn's acceptance was saved takes its checkpoint at the dispatch: that is the measure as well.
+#[laravel::test(app = app)]
+async fn a_replayed_end_keeps_its_checkpoint_apart_from_the_refresh(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (group, _, thread, first) = running_turn(&host, &fake).await;
+    // The fake counts its runs, so the next turn's is known before it is sent.
+    let run = first.replace('1', "2");
+    let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+    let Step::Agent(active) = &mut workflow.step else {
+        panic!("expected an agent turn");
+    };
+    active.turn = Turn::Pending {
+        request_id: Uuid::now_v7(),
+        prompt: Some("Go on.".into()),
+        event_id: None,
+        buffered: vec![BufferedObservation::from_observation(&finished(
+            &thread, &run,
+        ))],
+    };
+    store::save(group.id, &workflow).await.unwrap();
+    *fake.metrics_reply.lock().unwrap() = Some(metrics_answer(&thread, 50, 3));
+    dispatch_with_host(&host, group.id).await.unwrap();
+    let coords = read_active_turn_coords(group.id).await.unwrap().unwrap();
+    assert_eq!(coords.run_id, run);
+
+    *fake.metrics_reply.lock().unwrap() = Some(metrics_answer(&thread, 60, 3));
+    refresh_active_turns(&*host).await.unwrap();
+    turn_status(&fake, sample_usage(&thread, 1, 0, 60), None);
+    let end = last_progress(group.id).await;
+    let look = end + TimeDelta::minutes(5);
+    assert!(!reconcile_active_turn(&host, group.id, look).await.unwrap());
+    assert_eq!(last_progress(group.id).await, look);
+}
+
+/// Compared with the task's base, the first lines a turn reports can all be from before it: a turn that does nothing
+/// stalls as early as before. Lines that change later are progress.
+#[laravel::test(app = app)]
+async fn the_watchdog_takes_only_changed_lines_against_the_base_as_progress(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (group, _, thread, _) = running_turn(&host, &fake).await;
+    let start = Utc::now();
+    let look = async |minutes: i64, lines: u64| {
+        *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Active {
+            usage: Some(sample_usage(&thread, 0, 1, 0)),
+            line_diff: metrics_answer(&thread, 0, lines).line_diff.ok(),
+            activity: Some(Box::new(activity(
+                1,
+                2,
+                "2026-12-17T22:00:00.000Z",
+                Some("run:1"),
+                Some(false),
+            ))),
+        });
+        reconcile_active_turn(&host, group.id, start + TimeDelta::minutes(minutes))
+            .await
+            .unwrap()
+    };
+    let saved = turn_state(group.id).await.0;
+    assert!(!look(5, 120).await);
+    // An edit at 10 minutes restarts the wait, and the turn has made progress: 30 minutes of silence are allowed.
+    assert!(!look(10, 121).await);
+    assert!(!look(36, 121).await);
+    assert!(look(41, 121).await);
+
+    // The same turn without the edit made none at all: 25 minutes.
+    store::save(group.id, &serde_json::from_value(saved).unwrap())
+        .await
+        .unwrap();
+    tasks_store::sql("UPDATE tasks SET attention_reason = NULL, status = 'running'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    assert!(!look(5, 120).await);
+    assert!(!look(24, 120).await);
+    assert!(look(26, 120).await);
 }
 
 /// The handoff ID a dispatched prompt names, checked against the exact command it prints.

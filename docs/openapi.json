@@ -26603,7 +26603,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Lists the Hub-managed agents and their Conn conversations. A read never pulls metrics: usage and line diff are the values stored at the last workflow checkpoint. `usage` and `line_diff` are the current conversation's; `conversations` keeps every conversation the agent ran in, and `usage_total` sums them, each once.",
+        "description": "Lists the Hub-managed agents and their Conn conversations. A read never pulls metrics: usage and line diff are the values last stored by a workflow checkpoint or, about every 20 seconds, while a turn runs. `usage` and `line_diff` are the current conversation's; `conversations` keeps every conversation the agent ran in, and `usage_total` sums them, each once.",
         "responses": {
           "200": {
             "description": "The task\u2019s agents, in creation order.",
@@ -28224,7 +28224,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Returns the record for a task or subtask. Backlog tasks include `todo_readiness`. Top-level tasks include `brief_review`, the current brief version and its review. A read never pulls metrics: agents\u2019 usage and line diff are the values stored at the last workflow checkpoint. Read those metrics with task:agent:list. The read adds `evidence`: the Hub's own checks, the delivery and review receipts, every blocking finding, and the agents' conversations with their summed usage, all from stored records.",
+        "description": "Returns the record for a task or subtask. Backlog tasks include `todo_readiness`. Top-level tasks include `brief_review`, the current brief version and its review. A read never pulls metrics: agents\u2019 usage and line diff are the values last stored by a workflow checkpoint or, about every 20 seconds, while a turn runs. Read those metrics with task:agent:list. The read adds `evidence`: the Hub's own checks, the delivery and review receipts, every blocking finding, and the agents' conversations with their summed usage, all from stored records.",
         "responses": {
           "200": {
             "description": "The task or subtask.",
@@ -42030,7 +42030,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "The tokens of every conversation of the task's agents, as `task-insights` counts them: input with cache reads and writes, output with reasoning, and subagent usage. Only conversations with complete usage count, so the total can be partial; null while none has it."
+            "description": "The tokens reported so far by every conversation of the task's agents: input with cache reads and writes, output with reasoning, and subagent usage. It grows while a turn runs, about every 20 seconds. A turn that has reported no usage adds nothing, so the total can be partial; null while no turn has reported any. `task-insights` counts conversations with complete usage only."
           },
           "line_diff": {
             "type": [
@@ -42051,7 +42051,7 @@
                 "minimum": 0
               }
             },
-            "description": "The changed lines of the linked pull request at the Hub's last observation. Null without a pull request, or while the Hub has not observed it."
+            "description": "The changed lines of the linked pull request at the Hub's last observation in the Project's current repository. Until the Hub has observed one, the lines the task's checkout changed since the commit it started from, read about every 20 seconds while a turn runs; null while that is unknown or nothing changed."
           },
           "objective_counts": {
             "type": [
@@ -46754,7 +46754,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "The tokens of every conversation of the task's agents, as `task-insights` counts them: input with cache reads and writes, output with reasoning, and subagent usage. Only conversations with complete usage count, so the total can be partial; null while none has it."
+            "description": "The tokens reported so far by every conversation of the task's agents: input with cache reads and writes, output with reasoning, and subagent usage. It grows while a turn runs, about every 20 seconds. A turn that has reported no usage adds nothing, so the total can be partial; null while no turn has reported any. `task-insights` counts conversations with complete usage only."
           },
           "line_diff": {
             "$ref": "#/components/schemas/Task/properties/line_diff"
@@ -47034,7 +47034,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "The tokens of every conversation of the task's agents, as `task-insights` counts them: input with cache reads and writes, output with reasoning, and subagent usage. Only conversations with complete usage count, so the total can be partial; null while none has it."
+            "description": "The tokens reported so far by every conversation of the task's agents: input with cache reads and writes, output with reasoning, and subagent usage. It grows while a turn runs, about every 20 seconds. A turn that has reported no usage adds nothing, so the total can be partial; null while no turn has reported any. `task-insights` counts conversations with complete usage only."
           },
           "line_diff": {
             "type": [
@@ -47055,7 +47055,7 @@
                 "minimum": 0
               }
             },
-            "description": "The changed lines of the linked pull request at the Hub's last observation. Null without a pull request, or while the Hub has not observed it."
+            "description": "The changed lines of the linked pull request at the Hub's last observation in the Project's current repository. Until the Hub has observed one, the lines the task's checkout changed since the commit it started from, read about every 20 seconds while a turn runs; null while that is unknown or nothing changed."
           },
           "objective_counts": {
             "type": [

@@ -95,8 +95,8 @@ def required(needs, outputs, *, event="push", ref="refs/heads/main", repo="hardi
 class PublishingSwitchTests(unittest.TestCase):
     def test_the_checked_in_switches(self):
         # builds-main keeps Orbit's existing main builds (the Hub and Agent release pipeline);
-        # builds-rehearsal, static-php and core-yaml-nightly stay off until their own reviewed opt-in.
-        self.assertEqual(publishing.load(), {"builds-main": True, "builds-rehearsal": False, "static-php": False, "core-yaml-nightly": False})
+        # static-php publishes proven native builds. builds-rehearsal and core-yaml-nightly stay off until their own reviewed opt-in.
+        self.assertEqual(publishing.load(), {"builds-main": True, "builds-rehearsal": False, "static-php": True, "core-yaml-nightly": False})
 
     def test_the_switch_file_is_strict(self):
         for text in ("", "[]", '{"builds-main": false}', '{"builds-main": "true", "static-php": false, '
@@ -222,6 +222,11 @@ class WorkflowPublicationTests(unittest.TestCase):
         self.assertIn("python3 tools/ci-plan/publishing.py --require static-php",
                       [step.get("run") for step in publish["steps"]])
         base = {"github.event_name": "push", "github.ref": "refs/heads/main", "github.repository": "hardimpactdev/orbit"}
+        base.update({f"needs.{job}.result": "success" for job in publish["needs"]})
+        self.assertIn("always()", publish["if"])
+        for result in ("skipped", "failure", "cancelled"):
+            self.assertFalse(evaluate(publish["if"], base | {"needs.verified.result": result,
+                                                             "needs.publishing.outputs.enabled": "true"}))
         for enabled, runs in (("false", False), ("true", True)):
             self.assertEqual(evaluate(publish["if"], base | {"needs.publishing.outputs.enabled": enabled}), runs)
         self.assertFalse(evaluate(publish["if"], base | {"needs.publishing.outputs.enabled": ""}))

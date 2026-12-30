@@ -383,7 +383,7 @@ async fn tasks_routine_creates_bounded_groups_and_finishes_after_the_last_task()
     app.scope(async || {
         let s = state(&app).await;
         let host = app.resolve::<dyn Host>().await;
-        let [_, _, _, observe, routine] = crate::extensions::registry().find("tasks").unwrap().scheduled_work() else {
+        let [_, _, _, observe, routine, _] = crate::extensions::registry().find("tasks").unwrap().scheduled_work() else {
             panic!("Tasks must schedule observation fourth and the maintenance routine fifth");
         };
         let tick = |work| async move {

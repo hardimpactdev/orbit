@@ -507,7 +507,7 @@ All of them stand on the panel's own surface, with its 14px corners. All but Ter
 
 **Keyboard:** as in the app, unchanged: copy, paste, select all and scrolling back are the panel's own, the other keys go to the shell while the terminal has the focus.
 
-**Unlike the app:** its actions are a 32px round group 8px from the edges, with the machine's name in it, and its first row is centred on those 32px. Under the thread it is the same there too.
+**Unlike the app:** under the thread the app's composer keeps its own distance from the line. In the app a cell's height follows the terminal's settings; the first row stays centred on the actions, but starts at least 4px under the card's top.
 
 ### Diff
 

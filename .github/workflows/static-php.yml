@@ -1,7 +1,8 @@
 name: Static PHP build
 
-# Builds the static PHP CLI and FrankenPHP of the runtime folder from tools/static-php/definition.json, proves both with fresh
-# Laravel 11 and 12 apps, and on main, from a push or a manual run, publishes a build that has no release yet.
+# Builds the static PHP CLI and FrankenPHP of the runtime folder from tools/static-php/definition.json for linux-x86_64 and
+# linux-aarch64, proves both natively with fresh Laravel 11 and 12 apps, and on main, from a push or a manual run, publishes
+# any missing architecture asset without replacing an existing published release or asset.
 # Pull requests and merge groups validate the pins and these scripts in ci.yml (its plan selects them for this folder and
 # this file): compilation is over the five-minute CI budget. A manual run from main with a `ref` builds, proves and
 # publishes that ref's definition.
@@ -33,6 +34,8 @@ jobs:
     runs-on: ubuntu-26.04
     outputs:
       missing: ${{ steps.missing.outputs.builds }}
+      missing_aarch64: ${{ steps.missing.outputs.builds_aarch64 }}
+      publish: ${{ steps.missing.outputs.publish }}
       sha: ${{ steps.source.outputs.sha }}
     steps:
       - name: Check out repository
@@ -52,7 +55,7 @@ jobs:
       - name: Test the build and proof scripts
         run: python3 -m unittest discover -s tools/static-php -p 'test_*.py'
 
-      # A build whose release exists is already proven and published; only a new definition builds.
+      # A build whose architecture asset is already on the release is already proven and published; only missing assets build.
       - name: List the builds without a release
         id: missing
         env:
@@ -63,6 +66,8 @@ jobs:
           # Read the list first: a failure inside a process substitution would not stop the step.
           builds="$(sed -n 's/^builds=//p' "$RUNNER_TEMP/definition" | jq -c '.[]')"
           missing='[]'
+          missing_aarch64='[]'
+          publish='[]'
           while read -r build; do
             [ -n "$build" ] || continue
             # The ref's build.py writes the matrix, so every value later jobs use must have its strict form.
@@ -71,17 +76,53 @@ jobs:
               and .asset == "\(.tag)-linux-x86_64.tar.gz"' <<< "$build" >/dev/null \
               || { echo "::error::The definition names a malformed build."; exit 1; }
             tag="$(jq -r .tag <<< "$build")"
-            # Only a release that does not exist is missing; any other error stops the run.
-            if ! answer="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json tagName 2>&1)"; then
+            x86_asset="$(jq -r .asset <<< "$build")"
+            arm_asset="${tag}-linux-aarch64.tar.gz"
+            arm_build="$(jq -c --arg asset "$arm_asset" '. + {platform: "linux-aarch64", asset: $asset}' <<< "$build")"
+
+            need_x86=false
+            need_arm=false
+            release_exists=false
+            # Only a release that does not exist is missing every asset; an existing release keeps its published assets
+            # immutable and only schedules architecture assets it does not already have. Any other error stops the run.
+            if answer="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json tagName,assets 2>&1)"; then
+              jq -e --arg tag "$tag" '.tagName == $tag and (.assets | type == "array")' <<< "$answer" >/dev/null \
+                || { echo "::error::Unexpected release response for ${tag}: ${answer}"; exit 1; }
+              release_exists=true
+              if ! jq -e --arg name "$x86_asset" '.assets | any(.name == $name)' <<< "$answer" >/dev/null; then
+                need_x86=true
+              fi
+              if ! jq -e --arg name "$arm_asset" '.assets | any(.name == $name)' <<< "$answer" >/dev/null; then
+                need_arm=true
+              fi
+            else
               grep -qx 'release not found' <<< "$answer" || { echo "::error::Cannot read release ${tag}: ${answer}"; exit 1; }
+              need_x86=true
+              need_arm=true
+            fi
+
+            if [ "$need_x86" = true ]; then
               missing="$(jq -c --argjson build "$build" '. + [$build]' <<< "$missing")"
             fi
+            if [ "$need_arm" = true ]; then
+              missing_aarch64="$(jq -c --argjson build "$arm_build" '. + [$build]' <<< "$missing_aarch64")"
+            fi
+            if [ "$need_x86" = true ] || [ "$need_arm" = true ]; then
+              entry="$(jq -c --argjson need_x86 "$need_x86" --argjson need_arm "$need_arm" --argjson exists "$release_exists" --arg arm_asset "$arm_asset" \
+                '{version, php_version, build, tag, x86_64_asset: .asset, aarch64_asset: $arm_asset, need_x86_64: $need_x86, need_aarch64: $need_arm, release_exists: $exists}' <<< "$build")"
+              publish="$(jq -c --argjson entry "$entry" '. + [$entry]' <<< "$publish")"
+            fi
           done <<< "$builds"
-          echo "builds=${missing}" >> "$GITHUB_OUTPUT"
-          echo "Builds without a release: $(jq -r 'map(.tag) | join(", ")' <<< "$missing")"
+          {
+            echo "builds=${missing}"
+            echo "builds_aarch64=${missing_aarch64}"
+            echo "publish=${publish}"
+          } >> "$GITHUB_OUTPUT"
+          echo "linux-x86_64 builds without a release asset: $(jq -r 'map(.tag) | join(", ")' <<< "$missing")"
+          echo "linux-aarch64 builds without a release asset: $(jq -r 'map(.tag) | join(", ")' <<< "$missing_aarch64")"
 
   build:
-    name: Build PHP ${{ matrix.build.php_version }}
+    name: Build PHP ${{ matrix.build.php_version }} (linux-x86_64)
     needs: definition
     # Compilation exceeds the pull request budget. Pin validation stays automatic; main builds after the merge, or a manual run builds a branch.
     if: github.event_name != 'pull_request' && needs.definition.outputs.missing != '[]'
@@ -126,14 +167,14 @@ jobs:
       - name: Upload the build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.build.tag }}
+          name: ${{ matrix.build.tag }}-linux-x86_64
           path: |
             ${{ runner.temp }}/static-php/${{ matrix.build.asset }}
             ${{ runner.temp }}/static-php/SHA256SUMS
           if-no-files-found: error
 
   prove:
-    name: Prove PHP ${{ matrix.build.php_version }}
+    name: Prove PHP ${{ matrix.build.php_version }} (linux-x86_64)
     needs: [definition, build]
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -158,7 +199,7 @@ jobs:
       - name: Download the build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ matrix.build.tag }}
+          name: ${{ matrix.build.tag }}-linux-x86_64
           path: ${{ runner.temp }}/static-php
 
       - name: Unpack the checked archive
@@ -180,7 +221,7 @@ jobs:
 
       # Only glibc stays shared, and with the container's php-cli.ini only the CLI loads the CLI-only extensions, such as PCOV.
       - name: Prove the build
-        run: python3 .proof/tools/static-php/prove.py build --bin "$STATIC" --config "$RUNNER_TEMP/php-config"
+        run: python3 .proof/tools/static-php/prove.py build --bin "$STATIC" --config "$RUNNER_TEMP/php-config" --platform linux-x86_64
 
       - name: Run the PHP command line
         run: |
@@ -233,6 +274,179 @@ jobs:
             ${{ runner.temp }}/static-php/${{ matrix.build.asset }}
             ${{ runner.temp }}/static-php/SHA256SUMS
 
+  build-aarch64:
+    name: Build PHP ${{ matrix.build.php_version }} (linux-aarch64)
+    needs: definition
+    # Compilation exceeds the pull request budget. Pin validation stays automatic; main builds after the merge, or a manual run builds a branch.
+    if: github.event_name != 'pull_request' && needs.definition.outputs.missing_aarch64 != '[]'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 240
+    strategy:
+      matrix:
+        build: ${{ fromJSON(needs.definition.outputs.missing_aarch64) }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.definition.outputs.sha }}
+          persist-credentials: false
+
+      # The proof job saves an archive under its build id and platform only once it passed, so a cached archive is a proven one.
+      - name: Restore a proven build of this definition
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: static-php-${{ matrix.build.build }}-linux-aarch64
+          path: |
+            ${{ runner.temp }}/static-php/${{ matrix.build.asset }}
+            ${{ runner.temp }}/static-php/${{ matrix.build.asset }}.sha256
+            ${{ runner.temp }}/static-php/SHA256SUMS
+
+      # static-php-cli runs on PHP; the build itself compiles every library and PHP from source.
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          php-version: '8.5'
+          extensions: bcmath, curl, dom, intl, mbstring, pcntl, pdo_mysql, pdo_pgsql, pdo_sqlite, zip
+          coverage: none
+          tools: composer:2.10.3
+
+      - name: Build php and frankenphp
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          VERSION: ${{ matrix.build.version }}
+        run: python3 tools/static-php/targets.py build --version "$VERSION" --platform linux-aarch64 --output "$RUNNER_TEMP/static-php"
+
+      - name: Upload the build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.build.tag }}-linux-aarch64
+          path: |
+            ${{ runner.temp }}/static-php/${{ matrix.build.asset }}
+            ${{ runner.temp }}/static-php/${{ matrix.build.asset }}.sha256
+            ${{ runner.temp }}/static-php/SHA256SUMS
+          if-no-files-found: error
+
+  prove-aarch64:
+    name: Prove PHP ${{ matrix.build.php_version }} (linux-aarch64)
+    needs: [definition, build-aarch64]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        build: ${{ fromJSON(needs.definition.outputs.missing_aarch64) }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.definition.outputs.sha }}
+          persist-credentials: false
+
+      # The proof is the run's own commit, main's on a manual run from main: a branch's change to its proof never proves itself.
+      - name: Check out the proof
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .proof
+          persist-credentials: false
+
+      - name: Download the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.build.tag }}-linux-aarch64
+          path: ${{ runner.temp }}/static-php
+
+      - name: Unpack the checked archive
+        working-directory: ${{ runner.temp }}/static-php
+        env:
+          ASSET: ${{ matrix.build.asset }}
+        run: |
+          set -euo pipefail
+          sha256sum --check --strict SHA256SUMS
+          sha256sum --check --strict "${ASSET}.sha256"
+          cmp -s SHA256SUMS "${ASSET}.sha256"
+          tar -xzf "$ASSET"
+          file bin/php bin/frankenphp
+          echo "STATIC=$PWD/bin" >> "$GITHUB_ENV"
+
+      # The proof checkout's script reads the ref's definition as data; no code of the ref runs before the proof.
+      - name: Check both binaries against the definition
+        env:
+          VERSION: ${{ matrix.build.version }}
+        run: python3 .proof/tools/static-php/check.py --definition tools/static-php/definition.json --version "$VERSION" --bin "$STATIC"
+
+      # Only glibc stays shared, and with the container's php-cli.ini only the CLI loads the CLI-only extensions, such as PCOV.
+      - name: Prove the build
+        run: python3 .proof/tools/static-php/prove.py build --bin "$STATIC" --config "$RUNNER_TEMP/php-config" --platform linux-aarch64
+
+      - name: Run the PHP command line
+        run: |
+          set -euo pipefail
+          "$STATIC/php" -v
+          "$STATIC/php" -i | grep -E '^(PHP Version|Thread Safety|Zend Extension Build|Multibyte regex)'
+          "$STATIC/php" -m
+          "$STATIC/php" -d memory_limit=1G -r 'echo ini_get("memory_limit"), "\n";' | grep -x 1G
+          "$STATIC/php" -r 'exit(function_exists("opcache_get_status") && extension_loaded("pdo_pgsql") && function_exists("mb_split") ? 0 : 1);'
+          "$STATIC/frankenphp" version
+          "$STATIC/frankenphp" build-info
+
+      # Laravel 11 and 12 call mb_split on every request (Str::studly). Composer, Artisan and FrankenPHP all run on the static PHP.
+      # Public packages only: Composer needs no GitHub token (2.9.5 refuses the runner token's characters).
+      - name: Serve fresh Laravel 11 and 12 apps with FrankenPHP
+        run: |
+          set -euo pipefail
+          export PATH="$STATIC:$PATH"
+          [ "$(command -v php)" = "$STATIC/php" ]
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/composer.phar" https://getcomposer.org/download/2.9.5/composer.phar
+          echo "c86ce603fe836bf0861a38c93ac566c8f1e69ac44b2445d9b7a6a17ea2e9972a  $RUNNER_TEMP/composer.phar" | sha256sum --check
+          port=8088
+          for laravel in 11 12; do
+            app="$RUNNER_TEMP/laravel-$laravel"
+            composer=("$STATIC/php" "$RUNNER_TEMP/composer.phar" --no-interaction --working-dir "$app")
+            "$STATIC/php" "$RUNNER_TEMP/composer.phar" create-project --no-interaction --prefer-dist --no-install --no-scripts "laravel/laravel:^${laravel}.0" "$app"
+            # Composer blocks every Laravel 11 framework release for advisories. This throwaway app only proves the PHP build.
+            "${composer[@]}" config audit.block-insecure false
+            "${composer[@]}" install --prefer-dist
+            "${composer[@]}" run-script post-root-package-install
+            "${composer[@]}" run-script post-create-project-cmd
+            "$STATIC/php" "$app/artisan" --version
+            "$STATIC/frankenphp" php-server --root "$app/public" --listen "127.0.0.1:$port" > "$RUNNER_TEMP/frankenphp-$laravel.log" 2>&1 &
+            server=$!
+            for _ in $(seq 1 30); do curl -fsS -o /dev/null "http://127.0.0.1:$port/" && break; sleep 1; done
+            status="$(curl -sS -o "$RUNNER_TEMP/laravel-$laravel.html" -w '%{http_code}' "http://127.0.0.1:$port/")"
+            kill "$server"
+            echo "Laravel ${laravel}: GET / answered ${status}"
+            [ "$status" = 200 ] || { cat "$RUNNER_TEMP/frankenphp-$laravel.log"; tail -40 "$app/storage/logs/laravel.log" || true; exit 1; }
+            port=$((port + 1))
+          done
+
+      # Only main's own commits fill main's cache: a manual run of another ref publishes its build, so it needs no cache.
+      - name: Keep the proven build under its build id
+        if: inputs.ref == ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: static-php-${{ matrix.build.build }}-linux-aarch64
+          path: |
+            ${{ runner.temp }}/static-php/${{ matrix.build.asset }}
+            ${{ runner.temp }}/static-php/${{ matrix.build.asset }}.sha256
+            ${{ runner.temp }}/static-php/SHA256SUMS
+
+  verified:
+    name: Require every missing static PHP build to pass its proof
+    needs: [definition, build, prove, build-aarch64, prove-aarch64]
+    if: >-
+      always()
+      && needs.definition.result == 'success'
+      && needs.definition.outputs.publish != '[]'
+      && (needs.definition.outputs.missing == '[]' || (needs.build.result == 'success' && needs.prove.result == 'success'))
+      && (needs.definition.outputs.missing_aarch64 == '[]' || (needs.build-aarch64.result == 'success' && needs.prove-aarch64.result == 'success'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Confirm every missing build passed its proof
+        run: echo "All missing static PHP builds passed their proofs."
+
   # Reviewed opt-in, read from this run's own commit (never a `ref` input): tools/ci-plan/publishing.json.
   publishing:
     name: Publishing switch
@@ -251,16 +465,18 @@ jobs:
 
   publish:
     name: Publish PHP ${{ matrix.build.php_version }}
-    needs: [publishing, definition, prove]
+    needs: [publishing, definition, verified]
     if: >-
-      github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'hardimpactdev/orbit'
+      always() && needs.verified.result == 'success'
+      && needs.publishing.result == 'success' && needs.definition.result == 'success'
+      && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'hardimpactdev/orbit'
       && needs.publishing.outputs.enabled == 'true'
     runs-on: ubuntu-26.04
     permissions:
       contents: write
     strategy:
       matrix:
-        build: ${{ fromJSON(needs.definition.outputs.missing) }}
+        build: ${{ fromJSON(needs.definition.outputs.publish) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -268,32 +484,93 @@ jobs:
       - name: Require the reviewed publishing switch
         run: python3 tools/ci-plan/publishing.py --require static-php
 
-      - name: Download the proven build
+      - name: Download the proven linux-x86_64 build
+        if: matrix.build.need_x86_64
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ matrix.build.tag }}
-          path: release
+          name: ${{ matrix.build.tag }}-linux-x86_64
+          path: staged/x86_64
 
-      # A published build is never replaced: its SHA-256 may already be pinned. SHA256SUMS names its files without a folder,
-      # so the check runs beside them.
+      - name: Download the proven linux-aarch64 build
+        if: matrix.build.need_aarch64
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.build.tag }}-linux-aarch64
+          path: staged/aarch64
+
+      # A published build is never replaced: its SHA-256 may already be pinned. Checksum files name files without a folder,
+      # so each check runs beside them. When the release already exists (for example with x86_64 only), only missing
+      # architecture assets are uploaded without --clobber so existing assets and SHA256SUMS stay immutable.
       - name: Publish the release
-        working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ matrix.build.tag }}
           PHP_VERSION: ${{ matrix.build.php_version }}
           SOURCE: ${{ needs.definition.outputs.sha }}
+          NEED_X86_64: ${{ matrix.build.need_x86_64 }}
+          NEED_AARCH64: ${{ matrix.build.need_aarch64 }}
+          X86_64_ASSET: ${{ matrix.build.x86_64_asset }}
+          AARCH64_ASSET: ${{ matrix.build.aarch64_asset }}
         run: |
           set -euo pipefail
           [[ "$PHP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Malformed PHP version."; exit 1; }
           [[ "$TAG" =~ ^static-php-${PHP_VERSION//./\\.}-[0-9a-f]{12}$ ]] || { echo "::error::Malformed release tag."; exit 1; }
           [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Malformed source commit."; exit 1; }
-          sha256sum --check --strict SHA256SUMS
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::error::Release ${TAG} already exists. Published builds are never replaced."
-            exit 1
+          [[ "$X86_64_ASSET" == "${TAG}-linux-x86_64.tar.gz" ]] || { echo "::error::Malformed linux-x86_64 asset name."; exit 1; }
+          [[ "$AARCH64_ASSET" == "${TAG}-linux-aarch64.tar.gz" ]] || { echo "::error::Malformed linux-aarch64 asset name."; exit 1; }
+          [[ "$NEED_X86_64" == "true" || "$NEED_X86_64" == "false" ]] || { echo "::error::Malformed need_x86_64 flag."; exit 1; }
+          [[ "$NEED_AARCH64" == "true" || "$NEED_AARCH64" == "false" ]] || { echo "::error::Malformed need_aarch64 flag."; exit 1; }
+          [[ "$NEED_X86_64" == "true" || "$NEED_AARCH64" == "true" ]] || { echo "::error::Nothing to publish for ${TAG}."; exit 1; }
+
+          rm -rf release
+          mkdir -p release
+          if [ "$NEED_X86_64" = true ]; then
+            (cd staged/x86_64 && sha256sum --check --strict SHA256SUMS)
+            grep -qxE "[0-9a-f]{64}  ${X86_64_ASSET//./\\.}" staged/x86_64/SHA256SUMS \
+              || { echo "::error::SHA256SUMS does not match ${X86_64_ASSET}."; exit 1; }
+            cp "staged/x86_64/${X86_64_ASSET}" "release/${X86_64_ASSET}"
+            cp staged/x86_64/SHA256SUMS "release/${X86_64_ASSET}.sha256"
           fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SOURCE" --prerelease --latest=false \
-            --title "Static PHP ${PHP_VERSION} (${TAG})" \
-            --notes "The static PHP CLI (with mbregex) and FrankenPHP of the runtime folder, built from ${SOURCE}. See docs/tech-stack.mdx (Static PHP build)." \
-            ./*
+          if [ "$NEED_AARCH64" = true ]; then
+            (cd staged/aarch64 && sha256sum --check --strict SHA256SUMS && sha256sum --check --strict "${AARCH64_ASSET}.sha256")
+            cmp -s staged/aarch64/SHA256SUMS "staged/aarch64/${AARCH64_ASSET}.sha256" \
+              || { echo "::error::Mismatched checksum files for ${AARCH64_ASSET}."; exit 1; }
+            grep -qxE "[0-9a-f]{64}  ${AARCH64_ASSET//./\\.}" "staged/aarch64/${AARCH64_ASSET}.sha256" \
+              || { echo "::error::Checksum file does not match ${AARCH64_ASSET}."; exit 1; }
+            cp "staged/aarch64/${AARCH64_ASSET}" "release/${AARCH64_ASSET}"
+            cp "staged/aarch64/${AARCH64_ASSET}.sha256" "release/${AARCH64_ASSET}.sha256"
+          fi
+
+          if existing="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets 2>&1)"; then
+            jq -e '.assets | type == "array"' <<< "$existing" >/dev/null \
+              || { echo "::error::Unexpected release response for ${TAG}: ${existing}"; exit 1; }
+            # Existing release: never modify or replace existing assets (including existing SHA256SUMS).
+            for path in release/*; do
+              name="$(basename "$path")"
+              if jq -e --arg name "$name" '.assets | any(.name == $name)' <<< "$existing" >/dev/null; then
+                echo "::error::Release ${TAG} already has asset ${name}. Published builds are never replaced."
+                exit 1
+              fi
+            done
+            (
+              cd release
+              for sum in ./*.sha256; do
+                sha256sum --check --strict "$sum"
+              done
+              gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" ./*
+            )
+          else
+            grep -qx 'release not found' <<< "$existing" || { echo "::error::Cannot read release ${TAG}: ${existing}"; exit 1; }
+            (
+              cd release
+              LC_ALL=C cat ./*.sha256 > SHA256SUMS
+              sha256sum --check --strict SHA256SUMS
+              for sum in ./*.sha256; do
+                sha256sum --check --strict "$sum"
+              done
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SOURCE" --prerelease --latest=false \
+                --title "Static PHP ${PHP_VERSION} (${TAG})" \
+                --notes "The static PHP CLI (with mbregex) and FrankenPHP of the runtime folder (linux-x86_64 and linux-aarch64), built from ${SOURCE}. See docs/tech-stack.mdx (Static PHP build)." \
+                ./*
+            )
+          fi

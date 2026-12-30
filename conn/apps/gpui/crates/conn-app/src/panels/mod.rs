@@ -4866,7 +4866,24 @@ impl Render for RightPanel {
                         None => diff,
                     }
                 }
-                RightPanelTab::Terminal => self.terminal.clone().into_any_element(),
+                RightPanelTab::Terminal => {
+                    // Its insets count from the painted card, so it covers the card's edge too.
+                    let edge = if self.chrome {
+                        0.0
+                    } else {
+                        crate::shell::CARD_EDGE_PX
+                    };
+                    div()
+                        .relative()
+                        .size_full()
+                        .child(
+                            div()
+                                .absolute()
+                                .inset(px(-edge))
+                                .child(self.terminal.clone()),
+                        )
+                        .into_any_element()
+                }
                 RightPanelTab::Browser => {
                     if declarative_browser::is_enabled() {
                         self.ensure_declarative_browser(window, cx)
