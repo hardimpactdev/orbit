@@ -182,7 +182,7 @@ pub struct DeliveryStages {
     /// the Hub ran on the delivered commit (`passed`, `failed`, or `pending` while unverified). With none recorded, the
     /// current revision of an open pull request is `pending` and any other is `not_applicable`.
     pub checks: DeliveryStage,
-    /// The interactive task's live private preview, `active` with its `url`; otherwise `not_applicable`.
+    /// The manual task's live private preview, `active` with its `url`; otherwise `not_applicable`.
     pub preview: DeliveryStage,
     /// The pull request: `active` while open, `passed` once merged, `failed` when closed unmerged or the task was
     /// cancelled, and `superseded` for an earlier revision.

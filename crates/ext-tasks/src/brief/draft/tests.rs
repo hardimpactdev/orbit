@@ -187,7 +187,6 @@ async fn a_retry_answers_the_first_task_and_a_changed_request_conflicts(_app: Ap
     // The same request, spelled with the defaults, is the same submission.
     let mut spelled = draft();
     spelled["status"] = json!("backlog");
-    spelled["mode"] = json!("automated");
     spelled["issue"] = Value::Null;
     let again = submit("operator", &spelled).await.unwrap();
     assert_eq!(again["id"].as_i64(), Some(first));

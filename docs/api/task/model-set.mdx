@@ -71,7 +71,7 @@ For each new turn, the Hub freezes the provider instance, concrete ID and effort
 
 ### Turn records and retries
 
-Check `turns` in [`task:agent:list`](/api/task/agent-list) before retrying. Suppose a turn selected `gpt-6.3-astra` and the Hub now selects `gpt-6.10-astra`. For an interactive follow-up, replay [`task:turn`](/api/task/turn) with the same `request_id` and original `prompt`.
+Check `turns` in [`task:agent:list`](/api/task/agent-list) before retrying. Suppose a turn selected `gpt-6.3-astra` and the Hub now selects `gpt-6.10-astra`. For a follow-up edit, replay [`task:turn`](/api/task/turn) with the same `request_id` and original `prompt`.
 
 | Recorded state | What happens on retry |
 | --- | --- |

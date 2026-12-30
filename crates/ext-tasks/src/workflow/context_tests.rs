@@ -49,6 +49,7 @@ async fn task(
             issue: None,
             runner: None,
             mode: None,
+            owner: None,
             ready_at: None,
         },
         Utc::now(),

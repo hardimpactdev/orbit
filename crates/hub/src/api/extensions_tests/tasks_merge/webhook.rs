@@ -1302,9 +1302,9 @@ async fn task_webhook_reactions_run_once_with_auto_merge_off() {
             patch_project(&s, json!({"auto_merge": "off"})).await.0,
             StatusCode::OK
         );
-        // One schedule for the pull request reconciliation, observation and maintenance alike.
+        // One schedule for the pull request reconciliation, observation, maintenance and idle gates alike.
         let tasks = crate::extensions::registry().find("tasks").unwrap();
-        assert_eq!(tasks.scheduled_work().len(), 6);
+        assert_eq!(tasks.scheduled_work().len(), 7);
         task_reactions_run_once(&app, &s, &github, task).await;
         // The Project admits no pull request to the merge queue.
         assert_eq!(
@@ -1593,11 +1593,10 @@ async fn red_ci_starts_nothing_on_a_held_task_and_flags_review_limit_after_two_r
         assert!(repairs(&s, task).await.is_empty());
         assert!(operations("tasks.feedback_dispatch").await.is_empty());
 
-        // An interactive task still being edited before `task:finish`, or with no interactive state yet, takes no
-        // automatic red CI round, and its queued pull request stays queued.
+        // A task still in its edit loop before `task:finish` takes no automatic red CI round, and its queued pull
+        // request stays queued.
         github.lock().unwrap().queued = vec![61];
         set("UPDATE tasks SET mode = 'interactive' WHERE id = ?1").await;
-        accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
         set("UPDATE task_workflows SET state = json_set(state, '$.interactive', json('{\"turns\": 1}')) WHERE task_id = ?1").await;
         accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
         set("UPDATE task_workflows SET state = json_remove(state, '$.interactive') WHERE task_id = ?1").await;
@@ -1683,7 +1682,7 @@ async fn red_ci_on_a_finished_interactive_task_runs_its_round_on_the_task_and_fl
         assert_eq!(runs(&s, rpc::kind::TASK_TURN).len(), 1);
         let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
         assert_eq!(shown["data"]["status"], "running", "{shown}");
-        assert_eq!(shown["data"]["mode"], "interactive", "{shown}");
+        assert_eq!(shown["data"]["mode"], "manual", "{shown}");
         // The round keeps the finished interactive state, so its later rounds are not mistaken for editing.
         let finished = db::sql("SELECT json_extract(state, '$.interactive.finished_commit') FROM task_workflows WHERE task_id = ?1")
             .unwrap().bind(task).scalar::<String>().await.unwrap();

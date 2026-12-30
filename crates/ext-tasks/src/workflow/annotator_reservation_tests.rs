@@ -144,6 +144,7 @@ async fn annotator_reservation_a_late_merge_of_an_earlier_task_keeps_its_success
             issue: None,
             runner: None,
             mode: None,
+            owner: None,
             ready_at: None,
         },
         Utc::now(),

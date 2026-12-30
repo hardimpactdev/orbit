@@ -86,6 +86,7 @@ async fn merged_task(merge_commit_sha: Option<&str>) -> i64 {
             issue: None,
             runner: None,
             mode: None,
+            owner: None,
             ready_at: None,
         },
         Utc::now(),

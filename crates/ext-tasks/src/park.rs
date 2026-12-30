@@ -3,10 +3,11 @@
 //! instances against a node's `task_slots`, and the sleep's power change wakes the start queue. A stopped Mac VM returns
 //! its host slot to the shared pool.
 //!
-//! Nothing polls and no timer runs. The extension looks at parking after each step that can leave a task only
+//! The extension looks at parking after each step that can leave a task only
 //! waiting: a publication or republication that ends ([`crate::publish::schedule`]), the end of a wake
 //! ([`crate::wake`]), a merge round refused because its base was already tried, and once per open task at Hub
-//! start. A step that is still running ends at one of these.
+//! start. A step that is still running ends at one of these. A manual task that waits at a gate parks once it has been
+//! idle for ten minutes, on the scheduler's tick ([`idle_gates`]), or at once when its caller asks ([`asked`]).
 //!
 //! Core stops a Mac VM. On Linux, freeze-only `instance.sleep` freezes the container or leaves it running, so the
 //! agents' Conn threads survive for the next round. A sleep that does not happen (the memory does not fit in swap, an
@@ -15,13 +16,15 @@
 
 use std::{sync::Arc, time::Duration};
 
-use orbit_extension::{Host, HostResult, OperationFacts, OperationStatus};
+use chrono::Utc;
+use orbit_extension::{Host, HostResult, OperationFacts, OperationStatus, Refusal};
 
 use crate::{
     SLUG,
     model::TaskStatus,
     store::{self, Row},
-    tasks, workflow,
+    tasks,
+    workflow::{self, gate::ParkReason},
 };
 
 /// Per-application count of pending background park checks started by [`schedule`]. Scoped per
@@ -74,7 +77,7 @@ pub(crate) fn schedule(task: i64) -> futures::future::BoxFuture<'static, ()> {
             let result = match laravel::resolve::<dyn Host>().await {
                 Ok(host) => {
                     let host: Arc<dyn Host> = host.into();
-                    match begin(&host, task).await {
+                    match begin(&host, task, Cause::Waiting).await {
                         Ok(Some((instance, operation))) => {
                             drop(pending.take());
                             finish(&host, task, instance, operation).await
@@ -115,6 +118,15 @@ impl Drop for Pending {
     }
 }
 
+/// Who wants the task instance to sleep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    /// Orbit, because the task only waits.
+    Waiting,
+    /// The caller of `task:park`.
+    Asked,
+}
+
 /// How long a park waits for its sleep Operation without the task lock: core's answer timeout for a power order, and a
 /// little more.
 const SLEEP_WAIT: Duration = Duration::from_secs(6 * 60 + 30);
@@ -125,21 +137,54 @@ const SLEEP_WAIT: Duration = Duration::from_secs(6 * 60 + 30);
 /// instance held and goes through the wake (`tasks.wake` waits for the sleep, then wakes it). Answers whether it parked.
 /// Errors are the Hub database's only: a sleep that does not happen changes nothing.
 pub(crate) async fn consider(host: &Arc<dyn Host>, task: i64) -> HostResult<bool> {
-    match begin(host, task).await? {
+    match begin(host, task, Cause::Waiting).await? {
         Some((instance, operation)) => finish(host, task, instance, operation).await,
         None => Ok(false),
+    }
+}
+
+/// Looks at parking every task whose gate has been idle for [`workflow::gate::IDLE`]. A task that parked already takes
+/// no lock.
+pub(crate) async fn idle_gates() -> HostResult<()> {
+    for task in workflow::gate::idle(Utc::now()).await? {
+        schedule(task).await;
+    }
+    Ok(())
+}
+
+/// `task:park`, once its admission checked the task: the sleep a park of Orbit's own would order, with its refusal or
+/// failure as the Operation's error.
+pub(crate) async fn asked(host: &Arc<dyn Host>, task: i64) -> HostResult<i64> {
+    let busy = || {
+        Refusal::conflict(
+            "tasks.step_in_flight",
+            "The task moved on before its task instance could park, or the task instance cannot sleep now.",
+        )
+    };
+    let (instance, operation) = begin(host, task, Cause::Asked).await?.ok_or_else(busy)?;
+    if finish(host, task, instance, operation).await? {
+        Ok(instance)
+    } else {
+        Err(Refusal::conflict(
+            "tasks.park_failed",
+            "The task instance did not go to sleep and keeps its slot.",
+        ))
     }
 }
 
 /// The part of [`consider`] up to the sleep: checks the task, reads usage, captures history and, under the task lock, checks
 /// again and starts the sleep. Answers the task instance and its running sleep Operation, or `None` when the task does
 /// not park now.
-async fn begin(host: &Arc<dyn Host>, task: i64) -> HostResult<Option<(i64, OperationFacts)>> {
+async fn begin(
+    host: &Arc<dyn Host>,
+    task: i64,
+    cause: Cause,
+) -> HostResult<Option<(i64, OperationFacts)>> {
     if !host.extension_enabled(SLUG).await? {
         return Ok(None);
     }
     // A first look without the task lock: a task that cannot park takes no lock and reads nothing.
-    let Some(instance) = parkable(&**host, task).await? else {
+    let Some(instance) = parkable(&**host, task, cause).await? else {
         return Ok(None);
     };
     // Save usage and history while the task instance is awake. A parked completion reads neither.
@@ -158,7 +203,7 @@ async fn begin(host: &Arc<dyn Host>, task: i64) -> HostResult<Option<(i64, Opera
     }
     // Under the task lock only the check again and the record of the sleep Operation, which holds the task instance.
     let lock = host.lock(SLUG, &task.to_string()).await?;
-    if parkable(&**host, task).await? != Some(instance) {
+    if parkable(&**host, task, cause).await? != Some(instance) {
         return Ok(None);
     }
     let sleep = host.instance_sleep_frozen(instance).await;
@@ -205,6 +250,8 @@ async fn finish(
     if released {
         crate::queue::wake(host).await;
     }
+    // The owner of the parked task may start its next one, on either platform.
+    crate::owner::resume_free(host).await?;
     tracing::info!(task, instance, "Parked the waiting task's task instance");
     Ok(true)
 }
@@ -221,18 +268,20 @@ fn refused(task: i64, instance: i64, code: &str) {
 /// Task `task`'s awake task instance when the task only waits on its open pull request, on hosted CI of its approved
 /// draft or on human attention with no active turn/check/publication in flight, read under the task lock;
 /// `None` when anything is pending or running, or the task must stay awake.
-async fn parkable(host: &dyn Host, task: i64) -> HostResult<Option<i64>> {
+async fn parkable(host: &dyn Host, task: i64, cause: Cause) -> HostResult<Option<i64>> {
     let Some(row) = store::get(task).await? else {
         return Ok(None);
     };
-    if row.parent_id.is_some()
-        || row.ended_at.is_some()
-        || row.merged_at.is_some()
-        || row.mode.is_interactive()
-    {
+    if row.parent_id.is_some() || row.ended_at.is_some() || row.merged_at.is_some() {
         return Ok(None);
     }
-    let waiting = if only_waiting(&row)? {
+    let reason = match cause {
+        Cause::Asked => ParkReason::Asked,
+        Cause::Waiting => ParkReason::Idle(Utc::now()),
+    };
+    let waiting = if row.mode.is_manual() && workflow::gate::parks(host, task, reason).await? {
+        true
+    } else if only_waiting(&row)? {
         workflow::waits_on_pull_request(task).await?
     } else if let Some(attention) = &row.attention {
         tasks::status_of(&row)?.active()
@@ -269,11 +318,10 @@ async fn parkable(host: &dyn Host, task: i64) -> HostResult<Option<i64>> {
     Ok(ready.then_some(instance))
 }
 
-/// Whether `task` is an automated top-level task that waits for review and is not flagged.
+/// Whether `task` is a top-level task that waits for review and is not flagged.
 fn only_waiting(task: &Row) -> HostResult<bool> {
     Ok(task.parent_id.is_none()
         && task.ended_at.is_none()
         && task.attention.is_none()
-        && !task.mode.is_interactive()
         && tasks::status_of(task)? == TaskStatus::WaitingForReview)
 }

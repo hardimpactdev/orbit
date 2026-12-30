@@ -1277,7 +1277,7 @@ fn within<T>(path: &Path, work: impl AsyncFnOnce() -> T) -> T {
 fn save_schedule(path: &Path, node: &str, created: &str) {
     within(path, async || {
         let spec = serde_json::json!({"calendar": "hourly", "title": "t", "brief": "b", "objectives": [],
-            "runner": {"node": node, "vm_template": "base"}, "mode": "automated"});
+            "runner": {"node": node, "vm_template": "base"}, "mode": "autopilot"});
         orbit_hub_core::db::sql(
             "INSERT INTO project_schedules (id, project_id, name, environments, spec, target_kind, created_at, updated_at)
              VALUES ('schedule', (SELECT id FROM projects), 'nightly', '[]', ?1, 'task', ?2, ?2)",

@@ -300,6 +300,7 @@ async fn drain(host: &Arc<dyn Host>) -> HostResult<()> {
         return Ok(());
     }
     crate::wake::drain_mac(host).await?;
+    crate::owner::resume_beside(host, crate::wake::Platform::Mac).await?;
     let mut tried = Vec::new();
     loop {
         let next = tasks::transaction(async {
@@ -394,6 +395,7 @@ pub(crate) async fn drain_linux(host: &Arc<dyn Host>) -> HostResult<()> {
     }
     // A wake may have come to wait since the first stage looked, while an earlier pass was still at its starts.
     crate::wake::drain_linux(host).await?;
+    crate::owner::resume_beside(host, crate::wake::Platform::Linux).await?;
     let mut waited = Vec::new();
     for task in store::linux_queued_starts().await? {
         if waits(host, task).await {

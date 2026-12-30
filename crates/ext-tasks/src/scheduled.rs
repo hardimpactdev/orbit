@@ -1,4 +1,4 @@
-//! The task a Project schedule creates on each run: an ordinary automated task without subtasks, under the rules of a
+//! The task a Project schedule creates on each run: an ordinary autopilot task without subtasks, under the rules of a
 //! `task:create` in `todo`. The Hub's scheduler owns the runs and calls this module through
 //! [`orbit_extension::task_groups::TaskGroups`].
 //!
@@ -49,9 +49,9 @@ fn parse(fields: &Map<String, Value>) -> HostResult<Parsed> {
     let excluded_changes = draft::excluded(&mut e, fields.get("excluded_changes"));
     if fields
         .get("mode")
-        .is_some_and(|mode| mode != TaskMode::Automated.as_str())
+        .is_some_and(|mode| mode != TaskMode::Autopilot.as_str())
     {
-        e.add("mode", "must be automated");
+        e.add("mode", "must be autopilot");
     }
     let runner = runner::field(fields)?.and_then(runner::Change::runner);
     e.finish()?;
@@ -86,7 +86,7 @@ pub(crate) async fn check(project: i64, fields: &Map<String, Value>) -> HostResu
             objectives: task.objectives.iter().map(|item| json!(item)).collect(),
             runner: task.runner.map(|runner| json!(runner)),
             excluded_changes: task.excluded_changes,
-            mode: TaskMode::Automated.as_str().to_owned(),
+            mode: TaskMode::Autopilot.as_str().to_owned(),
         })
     };
     checked.await.map_err(redacted)
@@ -114,11 +114,12 @@ pub(crate) async fn create(project: i64, run: &str, task: &ScheduledTask) -> Hos
             title,
             brief,
             status: TaskStatus::Todo,
-            mode: TaskMode::Automated,
+            mode: TaskMode::Autopilot,
             issue: None,
             runner,
             objectives,
             blocked_by: Vec::new(),
+            owner: None,
             approved_by: None,
         })
         .await?;

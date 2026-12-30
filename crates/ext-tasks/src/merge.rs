@@ -10,11 +10,12 @@ use orbit_extension::{
 };
 use orbit_proto::instance_check::Commit;
 
-use crate::{conflict, database_error, publish, receipt, store, workflow};
+use crate::{conflict, database_error, interventions, publish, receipt, store, workflow};
 
 /// The latest task reviewer receipt for this commit must belong to the parent or
 /// exactly match the migrated verdict. Check scope after selecting the latest
-/// receipt so an unrelated review never exposes a superseded approval.
+/// receipt so an unrelated review never exposes a superseded approval. Either way it stands only for the objectives it
+/// was given for.
 /// Only admission needs the repair and CI checks, since a fix must publish before its CI can run.
 pub(crate) async fn approval(
     task: i64,
@@ -22,7 +23,7 @@ pub(crate) async fn approval(
 ) -> HostResult<Option<ReviewedPullRequest>> {
     let Some(row) = store::sql(
         "SELECT coalesce(json_extract(w.state,'$.review.migrated')=json_array(h.work_id,h.id), h.work_id=h.task_id),
-                h.receipt FROM task_handoffs h
+                h.receipt, h.objectives_sha256 FROM task_handoffs h
          LEFT JOIN task_workflows w ON w.task_id=h.task_id
          JOIN task_agents a ON a.id = h.agent_id AND a.task_id = h.task_id
          WHERE h.task_id = ?1 AND h.kind = 'review' AND h.commit_sha = ?2
@@ -46,8 +47,52 @@ pub(crate) async fn approval(
     let Ok(review) = serde_json::from_str::<receipt::Review>(&json) else {
         return Ok(None);
     };
+    let assessed: Option<String> = row.try_get(2).map_err(database_error)?;
     let group = crate::tasks::find(task).await?;
+    // An override covers a review's findings, never objectives nobody reviewed.
+    if !assessed_now(&group, assessed.as_deref())? {
+        return Ok(None);
+    }
+    if overrides(&group, commit).await? {
+        return Ok(Some(overridden(&group, commit)));
+    }
     Ok(verified_review(&group, commit, review))
+}
+
+/// Whether the caller of manual task `group` published `commit` over its review, for the objectives it has now.
+async fn overrides(group: &store::Row, commit: &Commit) -> HostResult<bool> {
+    match group.objectives.as_deref() {
+        Some(items) if group.mode.is_manual() => {
+            interventions::overrides_review(group.id, commit, &workflow::carry::digest(items)?)
+                .await
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Whether a review that assessed the objectives with digest `assessed` covers those `group` has now. A review without
+/// one is from before reviews recorded it, when the objectives of a started task never changed.
+fn assessed_now(group: &store::Row, assessed: Option<&str>) -> HostResult<bool> {
+    let (Some(assessed), Some(items)) = (assessed, group.objectives.as_deref()) else {
+        return Ok(true);
+    };
+    Ok(assessed == workflow::carry::digest(items)?)
+}
+
+/// The pull request of a commit the caller of a manual task publishes over its review. The public text names the
+/// decision, never the caller's reason.
+fn overridden(group: &store::Row, commit: &Commit) -> ReviewedPullRequest {
+    ReviewedPullRequest {
+        draft: false,
+        commit: commit.clone(),
+        title: group.title.clone(),
+        body: format!(
+            "Orbit task #{}. Local checks passed on {}. The task's caller published this commit over the findings of its independent review.",
+            group.id,
+            commit.as_str()
+        ),
+        pull_request: None,
+    }
 }
 
 pub(crate) fn verified_review(
@@ -123,11 +168,13 @@ pub(crate) async fn correction_approvals(
         };
         let json: String = row.try_get(1).map_err(database_error)?;
         let reviewed: String = row.try_get(2).map_err(database_error)?;
+        let assessed: Option<String> = row.try_get(3).map_err(database_error)?;
         let approved = if reviewed == approval.commit.as_str() {
-            serde_json::from_str(&json)
-                .is_ok_and(|review| verified_review(task, &approval.commit, review).is_some())
+            assessed_now(task, assessed.as_deref())?
+                && (serde_json::from_str(&json)
+                    .is_ok_and(|review| verified_review(task, &approval.commit, review).is_some())
+                    || overrides(task, &approval.commit).await?)
         } else {
-            let assessed: Option<String> = row.try_get(3).map_err(database_error)?;
             workflow::carry::verified(task, &reviewed, assessed.as_deref(), &json)?.is_some()
         };
         if approved {

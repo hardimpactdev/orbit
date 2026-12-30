@@ -5,7 +5,7 @@ openapi: "/openapi.json GET /api/v1/tasks/{task}"
 description: "Show one task or subtask with its orchestration state and receipts."
 ---
 
-Inspect the [lifecycle status](/concepts/tasks#task-lifecycle), evidence and pull request of a task or subtask. On a task, read `needs_attention` separately from `status`. A published automated draft can still be `reviewing` while hosted checks or review are pending.
+Inspect the [lifecycle status](/concepts/tasks#task-lifecycle), evidence and pull request of a task or subtask. On a task, read `needs_attention` separately from `status`. A published draft can still be `reviewing` while hosted checks or review are pending.
 
 ```bash
 curl -s "$HUB/api/v1/tasks/1"
@@ -19,7 +19,8 @@ For [ordered objectives](/concepts/tasks#ordered-objectives), match each ID acro
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Readiness.** In backlog, `todo_readiness` lists structural and evidence issues. A clean task can move to todo once its runner checks pass. The optional [brief verdict](/api/task/brief-review) applies only to the current version. Implementation review remains mandatory.
 - **Queued starts.** A requested start can wait for blockers or capacity. You can [edit](/api/task/update) or [remove](/api/task/destroy) an unreserved todo task. A null `instance_id` alone cannot tell you whether provisioning has reserved it.
-- **Interactive state**: Interactive tasks (`mode: interactive`) include a durable `interactive` object (`phase`, `turns`, `candidate_commit`, `ready_to_finish`, `pending_request_id`, `last_run_id`, `agent` thread link, and `preview`) without exposing prompt text or conversation history. `preview` is `{ "url", "node" }` for an interactive Linux task whose copy is active with a live private Route, and `null` before then, after cancellation, or on a macOS runner. Automated tasks return `interactive: null`.
+- **Gate**: `manual_gate` and `manual_gate_context` say where a manual task is paused, what its caller decides on and which [`task:step`](/api/task/step) actions it takes. Only this read includes the held turn's prompt. `interventions` lists what callers changed.
+- **Edit state**: Manual tasks include a durable `interactive` object (`phase`, `turns`, `candidate_commit`, `ready_to_finish`, `pending_request_id`, `last_run_id`, `agent` thread link, and `preview`) without exposing prompt text or conversation history. `preview` is `{ "url", "node" }` for a Linux task whose copy is active with a live private Route, and `null` before then, after cancellation, or on a macOS runner. Autopilot tasks return `interactive: null`.
 - **Hub actions.** `hub.available_actions` reflects recorded state. An offered `complete` can still require live merge confirmation. When `request_changes` is offered, send `hub.head_sha` to [task:request-changes](/api/task/request-changes). Orbit checks the published head on GitHub before accepting feedback. The compatibility field `hub.review_approval_id` cannot replace `head_sha`.
 - **Wake action.** An idle sleeping Linux container or parked macOS VM can offer `wake` to a caller with node access. [task:wake](/api/task/wake) rechecks identity and capacity using `hub.instance_id`.
 - **Passive read**: Reading a task never wakes its task instance, never acquires a Conn session, never pulls agent metrics, and never starts, resumes or advances the task, however often it is read. Every Hub fact and all evidence come from the Hub's records.
@@ -79,7 +80,7 @@ A top-level task's `hub` reports four facts that change independently: the task'
 | --- | --- |
 | `review` | The latest review receipt for the commit, or the approval carried to it: `passed` (approved, with `at`), `failed` (changes requested) or `blocked` on historical receipts. Without one, on the current revision while its pull request is open and the task has not ended: `active` while a reviewer works on this exact commit (`at` is when its turn was accepted, when recorded), otherwise `pending`. In every other case `not_applicable`. |
 | `checks` | On the current revision, a red GitHub check recorded on the commit is `failed`, with the check's name in `detail`. Otherwise the latest check the Hub ran on the delivered commit: `passed`, `failed` (also refused or errored) or `pending` (unverified). With no check, `pending` while the current revision's pull request is open and the task has not ended, otherwise `not_applicable`. |
-| `preview` | `active` with its `url` only for the current revision of an interactive task that has not ended and shows a live `interactive.preview`. Otherwise `not_applicable`. |
+| `preview` | `active` with its `url` only for the current revision of a manual task that has not ended and shows a live `interactive.preview`. Otherwise `not_applicable`. |
 | `pr` | `superseded` for an earlier revision. On the current one: `passed` once merged, `failed` when the task was cancelled or the pull request was last seen closed unmerged, otherwise `active` with the pull request `url`. |
 | `queue` | `superseded` for an earlier revision. `passed` once merged, `not_applicable` when the task was cancelled or the Project has `auto_merge` off, `blocked` when GitHub dequeued the commit or the last queue admission was refused (`detail` says why), otherwise `pending`. |
 | `merge` | `superseded` for an earlier revision. `passed` once merged, with the merge commit in `detail`; `not_applicable` for a cancelled task; otherwise `pending`. |

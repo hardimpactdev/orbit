@@ -204,12 +204,12 @@ async fn a_page_of_0_1_and_100_rows_runs_the_same_queries(app: Application) {
     read(&s, &log, "limit=1").await;
     for (filter, field, expected) in [
         (
-            "lane=in_progress&mode=automated",
+            "lane=in_progress&mode=autopilot",
             "/hub/conn_server",
             json!("usable"),
         ),
         (
-            "lane=in_progress&mode=interactive",
+            "lane=in_progress&mode=manual",
             "/hub/instance_state",
             json!("waking"),
         ),
@@ -229,7 +229,7 @@ async fn a_page_of_0_1_and_100_rows_runs_the_same_queries(app: Application) {
                 .map(|row| (row.get("wake_waiting").unwrap(), row))
                 .filter(|(waiting, _)| !waiting.is_null())
                 .collect();
-            if filter.ends_with("mode=automated") {
+            if filter.ends_with("mode=autopilot") {
                 let [(waiting, row)] = waits[..] else {
                     panic!("{filter}{view}: {} rows wait for a wake", waits.len());
                 };
@@ -277,7 +277,7 @@ async fn a_page_of_0_1_and_100_rows_runs_the_same_queries(app: Application) {
         let (_, done) = read(&s, &log, &format!("{view}lane=done&limit=1")).await;
         assert_eq!(few, done, "{view}");
     }
-    let (rows, _) = read(&s, &log, "lane=in_progress&mode=interactive&limit=1").await;
+    let (rows, _) = read(&s, &log, "lane=in_progress&mode=manual&limit=1").await;
     assert_eq!(
         rows[0]["interactive"]["preview"]["url"],
         format!("https://edit-{}.{suffix}", ROWS - 1)

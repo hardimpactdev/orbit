@@ -4340,6 +4340,14 @@
                     ],
                     "description": "Requires the Tasks extension. web_lab ignores a stored task_runner and rejects a non-null task_runner in the update or a task runner override. mac_runner requires a stored or supplied task_runner and refuses admission when unavailable. Omit to keep the declaration or send null to infer placement from runner settings. Provisioned tasks keep their Instances."
                   },
+                  "task_mode": {
+                    "type": "string",
+                    "enum": [
+                      "manual",
+                      "autopilot"
+                    ],
+                    "description": "Requires the Tasks extension. The mode of the Project's new tasks that name none: `manual` pauses at a gate after each step, `autopilot` does not. `manual` until it is set."
+                  },
                   "task_runner": {
                     "oneOf": [
                       {
@@ -15990,7 +15998,7 @@
         "tags": [
           "Project schedules"
         ],
-        "description": "Starts one `schedule.run` Operation on each Instance with a Schedule recorded from the Project schedule, and records a `manual` run for each. It does not wait for the Operations and works while the Project schedule is disabled. An Instance that cannot run it now is named in `unavailable` and gets no run. With `concurrency` `forbid`, an Instance whose earlier manual run is still `queued` or `running` gets a `skipped` run. Send the same `idempotency_key` again to read the runs it recorded and to reach the Instances it did not. An `operation` gets one run, which starts its Operation, or is `skipped` while that Operation already runs. A `task` gets one run, which creates one automated task with `source_link` `orbit:schedule-run:<run id>`, or with `forbid` is `skipped` while an earlier task is open. A `workflow` gets one `queued` run, which starts no Operation and waits until `queue_expires_at` for its claim (`instance-create` with `schedule_run_id`). A refused request records nothing: for a `workflow` `422 tasks.github_app_required`, for a `task` the refusals of `task:create`, such as `422 tasks.github_app_required`.",
+        "description": "Starts one `schedule.run` Operation on each Instance with a Schedule recorded from the Project schedule, and records a `manual` run for each. It does not wait for the Operations and works while the Project schedule is disabled. An Instance that cannot run it now is named in `unavailable` and gets no run. With `concurrency` `forbid`, an Instance whose earlier manual run is still `queued` or `running` gets a `skipped` run. Send the same `idempotency_key` again to read the runs it recorded and to reach the Instances it did not. An `operation` gets one run, which starts its Operation, or is `skipped` while that Operation already runs. A `task` gets one run, which creates one autopilot task with `source_link` `orbit:schedule-run:<run id>`, or with `forbid` is `skipped` while an earlier task is open. A `workflow` gets one `queued` run, which starts no Operation and waits until `queue_expires_at` for its claim (`instance-create` with `schedule_run_id`). A refused request records nothing: for a `workflow` `422 tasks.github_app_required`, for a `task` the refusals of `task:create`, such as `422 tasks.github_app_required`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -16324,7 +16332,7 @@
         "tags": [
           "Project schedules"
         ],
-        "description": "Hands a run whose change fails the Project's checks to one automated task that repairs it in the run's own Instance, which already has the whole change. The run is `handed_off` and names the task in `task_id`. Its `status` stays `running` until the task ends: `succeeded` when the task was completed, else `failed`. The task owns the Instance from then on, and its end destroys it. Of a repair, a publication, a completion and the deadline, the first one gets the run. One that comes second creates no task. A run that is `handed_off` answers the same task again, whatever the request says. Needs access to the Hub itself. HTTP only: MCP has no tool for it.",
+        "description": "Hands a run whose change fails the Project's checks to one autopilot task that repairs it in the run's own Instance, which already has the whole change. The run is `handed_off` and names the task in `task_id`. Its `status` stays `running` until the task ends: `succeeded` when the task was completed, else `failed`. The task owns the Instance from then on, and its end destroys it. Of a repair, a publication, a completion and the deadline, the first one gets the run. One that comes second creates no task. A run that is `handed_off` answers the same task again, whatever the request says. Needs access to the Hub itself. HTTP only: MCP has no tool for it.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ScheduleRunId"
@@ -25718,8 +25726,8 @@
             "schema": {
               "type": "string",
               "enum": [
-                "automated",
-                "interactive"
+                "autopilot",
+                "manual"
               ]
             }
           },
@@ -25893,11 +25901,37 @@
                       "null"
                     ],
                     "enum": [
-                      "automated",
-                      "interactive",
+                      "autopilot",
+                      "manual",
                       null
                     ],
-                    "description": "Execution mode. Defaults to automated. Editable in backlog."
+                    "description": "Who advances the task: `manual` pauses at a gate after each step, `autopilot` does not. Defaults to the Project's `task_mode`. Editable in backlog."
+                  },
+                  "owner": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "required": [
+                      "environment_id",
+                      "thread_id"
+                    ],
+                    "properties": {
+                      "environment_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "description": "The Conn environment of the owning thread."
+                      },
+                      "thread_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "description": "The owning Conn thread."
+                      }
+                    },
+                    "additionalProperties": false,
+                    "description": "The Conn thread that steers the task: both IDs, or null for none. While another task of the same owner holds a task slot, this one waits in todo with `start_waiting.code` `tasks.owner_busy`. When a task of the owner merges, its next todo task whose blockers all completed starts."
                   },
                   "submission_id": {
                     "type": "string",
@@ -26036,7 +26070,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Accepts one annotation batch for the Project's annotator task. HTTP only; there is no MCP tool. `entry: thread` is Entry 1, the owning Conn thread: it names `source_environment_id` and `source_thread_id`, the caller must reach that Conn environment and hold Hub access, and the task records `conn://thread/{environment}/{thread}` as its private source link. `entry: annotator` is Entry 2, an external Annotator: it names no thread. A Project holds one annotator task at a time. A batch that finds the Project free creates an interactive task in backlog with its start requested, in the same transaction that reserves the Project. After commit, promotion to todo checks the brief, evidence and runner. A refusal leaves the request in backlog. The title and brief come from `title` and `brief`, or from the annotations, cut to 160 and 8000 characters; without `objectives` the task gets one review objective, `annotations-addressed`. A later batch goes to the reserved task by its stage: it waits while the task is in backlog or todo, without changing the brief, and goes as the first follow-up turn once the task edits; it goes as a turn while the task edits, waits while it works or is reviewed, goes as a correction round on an open pull request, and starts a new task once the reserved one has ended. The same `batch_id` with the same annotations answers its first placement; with other annotations it is refused `409 tasks.idempotency_conflict`.",
+        "description": "Accepts one annotation batch for the Project's annotator task. HTTP only; there is no MCP tool. `entry: thread` is Entry 1, the owning Conn thread: it names `source_environment_id` and `source_thread_id`, the caller must reach that Conn environment and hold Hub access, and the task records `conn://thread/{environment}/{thread}` as its private source link. `entry: annotator` is Entry 2, an external Annotator: it names no thread. A Project holds one annotator task at a time. A batch that finds the Project free creates a manual task in backlog with its start requested, in the same transaction that reserves the Project. After commit, promotion to todo checks the brief, evidence and runner. A refusal leaves the request in backlog. The title and brief come from `title` and `brief`, or from the annotations, cut to 160 and 8000 characters; without `objectives` the task gets one review objective, `annotations-addressed`. A later batch goes to the reserved task by its stage: it waits while the task is in backlog or todo, without changing the brief, and goes as the first follow-up turn once the task edits; it goes as a turn while the task edits, waits while it works or is reviewed, goes as a correction round on an open pull request, and starts a new task once the reserved one has ended. The same `batch_id` with the same annotations answers its first placement; with other annotations it is refused `409 tasks.idempotency_conflict`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -26156,7 +26190,7 @@
                             "turn",
                             "correction"
                           ],
-                          "description": "Where the batch went: it created the task, waits in the task's queue, went as an interactive follow-up turn, or went as a correction round on the open pull request."
+                          "description": "Where the batch went: it created the task, waits in the task's queue, went as a follow-up edit turn, or went as a correction round on the open pull request."
                         },
                         "stage": {
                           "type": [
@@ -26238,7 +26272,7 @@
                             "turn",
                             "correction"
                           ],
-                          "description": "Where the batch went: it created the task, waits in the task's queue, went as an interactive follow-up turn, or went as a correction round on the open pull request."
+                          "description": "Where the batch went: it created the task, waits in the task's queue, went as a follow-up edit turn, or went as a correction round on the open pull request."
                         },
                         "stage": {
                           "type": [
@@ -27103,7 +27137,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed and installs receipt tooling. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Hub starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. Send `guidance` to steer one more repair round of a parked task. For Linux tasks, admission dynamically selects across the Project's active default node and ready/verified same-cluster replicas (preferring lower utilization ratio, more free slots, higher `task_slots`, default node, then node name) using atomic capacity accounting against the `task_slots` of each node: an awake or creating task Instance takes `2` when its Project has a `nested_fleet`, else `1`, and pending wakes and incoming transfers hold theirs (feature Instances and defaults never count); if no candidate node is opted in (`task_instances: true` with `task_slots >= 1`, outside legacy unconfigured default fallback), provisioning fails fast with `instance.no_eligible_task_node`. While the Project's default is creating, refreshing, failed or catching up (`instance.default_seed_in_flight`), or while every opted-in Linux task node has too few free slots for the copy, is offline, or waiting on a ready replica (`instance.task_capacity_reached`), the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting` (including 1-based FIFO `position` for `instance.task_capacity_reached`), and the Hub resumes it with the same reserved Instance name when admission may have reopened (default create/deploy/auto-deploy/promote, or post-commit Instance destroy, sleep, failed create, replica verification, Linux `app-dev` node online, node task settings enable/raise, or Hub startup), draining Linux capacity waits in FIFO order without head-of-line blocking across Projects. Any other failure ends the wait and is not retried. A macOS task takes a slot on a compatible Mac. If none is free, the task waits in the shared Mac FIFO with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A local capacity refusal tries the remaining compatible Macs before returning to the original queue position. An interactive task (`mode: interactive`) with a macOS runner always starts on it and never falls back to a Linux Instance. Without a macOS runner, an interactive task of a web-serving Project starts on a restricted Linux copy of the Project's development default, placed, counted and queued exactly like every other Linux task copy, and serves a private HTTPS preview at `https://{reserved name}.{private suffix}` once the copy is active and its Route is live; any other Project is refused `422 tasks.macos_runner_required`. When its first turn completes, an interactive task pauses in interactive idle until `task:turn` or `task:finish`. The Hub checks the current todo contract on every first start, retry and release, and again when binding the Instance and saving the first turn. Brief verdicts are optional. A capacity or dependency wait alone leaves the task editable until provisioning reserves it. A todo task whose `blocked_by` names a task that has not completed does not start: the Operation succeeds with `result.waiting` `tasks.blocked`, and the start holds no Instance, slot or queue place and never records `start_failed`. Every start path checks blockers before admission and again right before the copy is bound. Before the first turn, the copy's starting commit must contain the merge commit of each blocker in the same Project (checked on GitHub): a copy from an older seed is removed and the start waits (`tasks.base_behind_blockers`); a blocker without a recorded merge commit, or a check GitHub cannot answer, runs no turn, refuses the start with `409 tasks.blocker_unverified` and flags a resumed start `start_failed`. A blocker in another Project is checked for its completion only.",
+        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed and installs receipt tooling. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Hub starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. Send `guidance` to steer one more repair round of a parked task. For Linux tasks, admission dynamically selects across the Project's active default node and ready/verified same-cluster replicas (preferring lower utilization ratio, more free slots, higher `task_slots`, default node, then node name) using atomic capacity accounting against the `task_slots` of each node: an awake or creating task Instance takes `2` when its Project has a `nested_fleet`, else `1`, and pending wakes and incoming transfers hold theirs (feature Instances and defaults never count); if no candidate node is opted in (`task_instances: true` with `task_slots >= 1`, outside legacy unconfigured default fallback), provisioning fails fast with `instance.no_eligible_task_node`. While the Project's default is creating, refreshing, failed or catching up (`instance.default_seed_in_flight`), or while every opted-in Linux task node has too few free slots for the copy, is offline, or waiting on a ready replica (`instance.task_capacity_reached`), the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting` (including 1-based FIFO `position` for `instance.task_capacity_reached`), and the Hub resumes it with the same reserved Instance name when admission may have reopened (default create/deploy/auto-deploy/promote, or post-commit Instance destroy, sleep, failed create, replica verification, Linux `app-dev` node online, node task settings enable/raise, or Hub startup), draining Linux capacity waits in FIFO order without head-of-line blocking across Projects. Any other failure ends the wait and is not retried. A macOS task takes a slot on a compatible Mac. If none is free, the task waits in the shared Mac FIFO with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A local capacity refusal tries the remaining compatible Macs before returning to the original queue position. A task with a macOS runner always starts on it and never falls back to a Linux Instance. Without a macOS runner it starts on a restricted Linux copy of the Project's development default, placed, counted and queued exactly like every other Linux task copy, and a manual task of a web-serving Project serves a private HTTPS preview at `https://{reserved name}.{private suffix}` once the copy is active and its Route is live. A manual task pauses at a gate after each step until `task:step`, and refuses a start there (`409 tasks.manual_gate`). While another task of its owner holds a task slot, the start waits in todo with `tasks.owner_busy`. The Hub checks the current todo contract on every first start, retry and release, and again when binding the Instance and saving the first turn. Brief verdicts are optional. A capacity or dependency wait alone leaves the task editable until provisioning reserves it. A todo task whose `blocked_by` names a task that has not completed does not start: the Operation succeeds with `result.waiting` `tasks.blocked`, and the start holds no Instance, slot or queue place and never records `start_failed`. Every start path checks blockers before admission and again right before the copy is bound. Before the first turn, the copy's starting commit must contain the merge commit of each blocker in the same Project (checked on GitHub): a copy from an older seed is removed and the start waits (`tasks.base_behind_blockers`); a blocker without a recorded merge commit, or a check GitHub cannot answer, runs no turn, refuses the start with `409 tasks.blocker_unverified` and flags a resumed start `start_failed`. A blocker in another Project is checked for its completion only.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -27156,7 +27190,7 @@
             }
           },
           "422": {
-            "description": "Invalid task ID or body, such as blank or overlong `guidance` (`validation_failed`), the task's macOS runner names a node that does not exist or does not run macOS, or the task or Project has no valid `vm_template` (`validation.failed`; `details.node` names the node). An interactive task without a macOS runner whose Project is not web-serving is refused `tasks.macos_runner_required`. Todo requires a valid brief and objectives.",
+            "description": "Invalid task ID or body, such as blank or overlong `guidance` (`validation_failed`), the task's macOS runner names a node that does not exist or does not run macOS, or the task or Project has no valid `vm_template` (`validation.failed`; `details.node` names the node). Todo requires a valid brief and objectives.",
             "content": {
               "application/json": {
                 "schema": {
@@ -27193,11 +27227,11 @@
       ],
       "post": {
         "operationId": "task-turn",
-        "summary": "Send an interactive follow-up turn",
+        "summary": "Send a follow-up edit turn",
         "tags": [
           "Tasks"
         ],
-        "description": "Sends a user-directed follow-up edit prompt to an active interactive task, reusing the same Instance (a macOS guest, or a restricted Linux copy whose private preview keeps its URL) and Conn agent thread in `/srv/workspace`. Does not trigger check, review, publication, or cleanup when the turn ends. Refuses active turns (`409 tasks.turn_in_progress`), unanswered input or approval waits (`409 tasks.awaiting_input`), or tasks that are already finishing (`409 tasks.already_finishing`). A turn sent while the task instance is asleep or held by another Operation is refused `409 tasks.instance_waking` once its wake is requested, and nothing is recorded or sent: send the same turn again when the task instance is awake. Pass `request_id` (UUID) or `Idempotency-Key` for safe retries after disconnects or lost replies.",
+        "description": "Sends a user-directed follow-up edit prompt to an manual task that an annotation batch created, reusing the same Instance (a macOS guest, or a restricted Linux copy whose private preview keeps its URL) and Conn agent thread in `/srv/workspace`. Does not trigger check, review, publication, or cleanup when the turn ends. Refuses active turns (`409 tasks.turn_in_progress`), unanswered input or approval waits (`409 tasks.awaiting_input`), or tasks that are already finishing (`409 tasks.already_finishing`). A turn sent while the task instance is asleep or held by another Operation is refused `409 tasks.instance_waking` once its wake is requested, and nothing is recorded or sent: send the same turn again when the task instance is awake. Pass `request_id` (UUID) or `Idempotency-Key` for safe retries after disconnects or lost replies.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -27217,7 +27251,7 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 16000,
-                    "description": "Explicit edit instruction for the next interactive turn. Never send private conversation history."
+                    "description": "Explicit edit instruction for the next edit turn. Never send private conversation history."
                   },
                   "request_id": {
                     "type": [
@@ -27251,7 +27285,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Tasks is disabled, the task is not interactive, is not running, is already finishing, is waiting for input/approval (`tasks.awaiting_input`), has an active turn (`tasks.turn_in_progress`), has an unacknowledged dispatch that must be reconciled first (`tasks.dispatch_unacknowledged`), or reuses a request_id with a different prompt (`tasks.idempotency_conflict`), or its task instance is being woken (`tasks.instance_waking`; send the same turn again).",
+            "description": "Tasks is disabled, the task has no edit loop (`tasks.not_interactive`), is not running, is already finishing, is waiting for input/approval (`tasks.awaiting_input`), has an active turn (`tasks.turn_in_progress`), has an unacknowledged dispatch that must be reconciled first (`tasks.dispatch_unacknowledged`), or reuses a request_id with a different prompt (`tasks.idempotency_conflict`), or its task instance is being woken (`tasks.instance_waking`; send the same turn again).",
             "content": {
               "application/json": {
                 "schema": {
@@ -27288,11 +27322,11 @@
       ],
       "post": {
         "operationId": "task-finish",
-        "summary": "Finish an interactive task",
+        "summary": "Finish an annotation batch's task",
         "tags": [
           "Tasks"
         ],
-        "description": "Hands the latest verified delivery receipt candidate of an idle interactive task to the normal guarded Project check (`tasks.check`), independent reviewer, and publication flow once. Refuses busy turns (`409 tasks.turn_in_progress`), unanswered questions or approvals (`409 tasks.awaiting_input`), failed turns (`409 tasks.turn_failed`), or idle turns with no valid delivery receipt (`409 tasks.candidate_missing`). Optionally accepts `candidate_commit` and `pending_request_id` together (never null) for explicit operator recovery of an existing clean commit on the reserved task branch after an initial interactive `dispatch_failed` with zero acknowledged turns: verifies branch, clean `HEAD == candidate_commit`, and strict ancestry from `starting_commit` via the existing isolated `instance.check` without running a command, rechecks exact state and pending request under the task lock, commits `Step::Checking` with no synthetic delivery receipt, and starts the normal `tasks.check` -> independent review -> publication path without resending the initial implementation prompt. Safe to repeat after disconnects or restarts: confirms an in-progress finish (matching `candidate_commit` and `pending_request_id` when recovery fields are supplied) or resumes an interrupted check without starting a second check or review. Finish never pushes, opens or merges on its own: the final approval publishes the task's one ready pull request, and with the Project's `auto_merge` off only a person merges. An interactive Linux task keeps its copy and private preview until `task:complete` or `task:cancel` destroys the Instance.",
+        "description": "Hands the latest verified delivery receipt candidate of an idle task that an annotation batch created to the normal guarded Project check (`tasks.check`), independent reviewer, and publication flow once. Refuses busy turns (`409 tasks.turn_in_progress`), unanswered questions or approvals (`409 tasks.awaiting_input`), failed turns (`409 tasks.turn_failed`), or idle turns with no valid delivery receipt (`409 tasks.candidate_missing`). Optionally accepts `candidate_commit` and `pending_request_id` together (never null) for explicit operator recovery of an existing clean commit on the reserved task branch after an initial interactive `dispatch_failed` with zero acknowledged turns: verifies branch, clean `HEAD == candidate_commit`, and strict ancestry from `starting_commit` via the existing isolated `instance.check` without running a command, rechecks exact state and pending request under the task lock, commits `Step::Checking` with no synthetic delivery receipt, and starts the normal `tasks.check` -> independent review -> publication path without resending the initial implementation prompt. Safe to repeat after disconnects or restarts: confirms an in-progress finish (matching `candidate_commit` and `pending_request_id` when recovery fields are supplied) or resumes an interrupted check without starting a second check or review. Finish never pushes, opens or merges on its own: the final approval publishes the task's one ready pull request, and with the Project's `auto_merge` off only a person merges. A Linux task keeps its copy and private preview until `task:complete` or `task:cancel` destroys the Instance.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -27322,7 +27356,7 @@
                   "pending_request_id": {
                     "type": "string",
                     "format": "uuid",
-                    "description": "Optional recovery guard: exact non-nil `interactive.pending_request_id` of the unacknowledged initial interactive dispatch. Must be supplied with `candidate_commit`."
+                    "description": "Optional recovery guard: exact non-nil `interactive.pending_request_id` of the unacknowledged initial dispatch. Must be supplied with `candidate_commit`."
                   }
                 }
               }
@@ -27347,7 +27381,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Tasks is disabled, the task is not interactive or finishable, has an unacknowledged dispatch (`tasks.dispatch_unacknowledged`), has an active turn or unsettled buffered Conn activity (`tasks.turn_in_progress`), is waiting for input/approval (`tasks.awaiting_input`), failed on its latest turn (`tasks.turn_failed`), has no delivery receipt ready (`tasks.candidate_missing`), is already finishing with a different commit or recovery identity (`tasks.already_finishing`), cannot use explicit recovery (`tasks.recovery_not_applicable`), mismatched `pending_request_id` (`tasks.pending_request_mismatch`), conflicts with the pending request\u2019s delivery receipt after settlement (`tasks.recovery_conflict`), names `starting_commit` (`tasks.recovery_empty_candidate`), failed checkout/baseline verification (`tasks.recovery_checkout_mismatch`), is waking (`tasks.instance_waking`), or has no active awake restricted Instance on an online node.",
+            "description": "Tasks is disabled, the task has no edit loop or is not finishable, has an unacknowledged dispatch (`tasks.dispatch_unacknowledged`), has an active turn or unsettled buffered Conn activity (`tasks.turn_in_progress`), is waiting for input/approval (`tasks.awaiting_input`), failed on its latest turn (`tasks.turn_failed`), has no delivery receipt ready (`tasks.candidate_missing`), is already finishing with a different commit or recovery identity (`tasks.already_finishing`), cannot use explicit recovery (`tasks.recovery_not_applicable`), mismatched `pending_request_id` (`tasks.pending_request_mismatch`), conflicts with the pending request\u2019s delivery receipt after settlement (`tasks.recovery_conflict`), names `starting_commit` (`tasks.recovery_empty_candidate`), failed checkout/baseline verification (`tasks.recovery_checkout_mismatch`), is waking (`tasks.instance_waking`), or has no active awake restricted Instance on an online node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -27979,7 +28013,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task is interactive or not waiting for review with an approved candidate (`tasks.not_correctable`), the task has no open published pull request, or GitHub shows it closed or merged (`tasks.pull_request_not_open`), the approval is not the idle head of the open pull request, its publication has not finished, or trusted feedback waits (`tasks.publication_started`), `head_sha` is not the open pull request's head (`tasks.head_moved`), the task has no active restricted copy of its own (`tasks.instance_unavailable`), or `request_id` was used with a different `head_sha` or `feedback` (`tasks.idempotency_conflict`).",
+            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task is still edited or not waiting for review with an approved candidate (`tasks.not_correctable`), the task has no open published pull request, or GitHub shows it closed or merged (`tasks.pull_request_not_open`), the approval is not the idle head of the open pull request, its publication has not finished, or trusted feedback waits (`tasks.publication_started`), `head_sha` is not the open pull request's head (`tasks.head_moved`), the task has no active restricted copy of its own (`tasks.instance_unavailable`), or `request_id` was used with a different `head_sha` or `feedback` (`tasks.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -28284,7 +28318,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task has ended or its task instance is unassigned, being created, failed, being removed, missing, unverifiable or no longer the `instance_id` sent (`tasks.instance_unavailable`), another Operation such as a sleep or a deploy holds the task instance (`instance.lifecycle_busy`), the Linux node has too few free task slots or the VM's original Mac is offline or has no free VM slot (`instance.task_capacity_reached`), or `request_id` was already used for another task or `instance_id` (`tasks.idempotency_conflict`).",
+            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task has ended or its task instance is unassigned, being created, failed, being removed, missing, unverifiable or no longer the `instance_id` sent (`tasks.instance_unavailable`), another Operation such as a sleep or a deploy holds the task instance (`instance.lifecycle_busy`), the Linux node has too few free task slots or the VM's original Mac is offline or has no free VM slot (`instance.task_capacity_reached`), the task's `owner` already runs another task (`tasks.owner_busy`; repeat the request once that one parks or ends), or `request_id` was already used for another task or `instance_id` (`tasks.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -28295,6 +28329,200 @@
           },
           "422": {
             "description": "Invalid task ID, `request_id` or `instance_id` (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{task}/step": {
+      "parameters": [
+        {
+          "name": "task",
+          "in": "path",
+          "required": true,
+          "description": "The top-level task ID.",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "post": {
+        "operationId": "task-step",
+        "summary": "Take a manual task's next step",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Takes one step of a manual task from the gate it is paused at (`manual_gate`). `implement` sends the implementer the turn the gate holds, or a new one in place of a review or publication, with the optional `guidance`; every gate takes it. `review` starts Orbit's own independent reviewer on the checked commit; only `implement_finished` takes it, once the check passed. `publish` publishes the commit; only `review_finished` takes it, once the check passed and both the check and the review still cover the objectives, and a commit the reviewer did not approve needs an `override_reason`. The reason is recorded with the task and never put in the public pull request. A sleeping task instance is woken first and the step goes out when it is awake. After a publication the task instance parks. Guidance, reasons, overrides and extra turns are recorded in `interventions`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "action"
+                ],
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "implement",
+                      "review",
+                      "publish"
+                    ]
+                  },
+                  "guidance": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 16000,
+                    "description": "Steering for the implementer turn. Only with action implement."
+                  },
+                  "override_reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 16000,
+                    "description": "Why the caller takes this step. Required to publish over the review."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `tasks.step` Operation. Its result names `task_id`, the `gate` left, `action`, `candidate_commit` and `overrides_review`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task is not manual (`tasks.not_manual`) or not paused at a gate (`tasks.not_at_gate`), the gate does not take the action (`tasks.step_not_allowed`), the check did not pass or no longer covers the objectives (`tasks.check_not_passed`), the objectives changed since the review (`tasks.review_outdated`), or the task instance is being woken (`tasks.instance_waking`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task ID or body (`validation_failed`), or a publication over the review without `override_reason` (`tasks.override_required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{task}/park": {
+      "parameters": [
+        {
+          "name": "task",
+          "in": "path",
+          "required": true,
+          "description": "The top-level task ID.",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "post": {
+        "operationId": "task-park",
+        "summary": "Park a manual task's task instance",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Puts the awake task instance of a manual task to sleep and frees its task slot, while no turn, check, publication or wake of the task is under way. The task keeps its gate. task:step wakes it again for its step, and task:wake wakes it on request. Orbit parks a manual task by itself after a publication and after ten idle minutes at a gate.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 16000,
+                    "description": "Why the caller parks it, kept in `interventions`."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `tasks.park` Operation. Its result names `task_id` and `instance_id`. It fails with `tasks.park_failed` when the task instance stays awake.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task is not manual (`tasks.not_manual`), something of it is under way (`tasks.step_in_flight`), its task instance sleeps already (`tasks.instance_asleep`), or it has none (`tasks.instance_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task ID or body (`validation_failed`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -28441,7 +28669,8 @@
                   "brief": {
                     "type": "string",
                     "minLength": 1,
-                    "maxLength": 8000
+                    "maxLength": 8000,
+                    "description": "Editable in backlog and todo, and on a started manual task while no turn, check or publication is under way."
                   },
                   "status": {
                     "type": "string",
@@ -28464,10 +28693,36 @@
                   "mode": {
                     "type": "string",
                     "enum": [
-                      "automated",
-                      "interactive"
+                      "autopilot",
+                      "manual"
                     ],
-                    "description": "Execution mode. Defaults to automated. Editable in backlog."
+                    "description": "Who advances the task: `manual` pauses at a gate after each step, `autopilot` does not. Editable in backlog."
+                  },
+                  "owner": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "required": [
+                      "environment_id",
+                      "thread_id"
+                    ],
+                    "properties": {
+                      "environment_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "description": "The Conn environment of the owning thread."
+                      },
+                      "thread_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "description": "The owning Conn thread."
+                      }
+                    },
+                    "additionalProperties": false,
+                    "description": "The Conn thread that steers the task: both IDs, or null to unbind it. It changes at any step until the task ends (`409 tasks.owner_locked`). A task that holds a task slot moves only to an owner without one (`409 tasks.owner_busy`)."
                   },
                   "blocked_by": {
                     "type": "array",
@@ -28485,7 +28740,7 @@
                     "items": {
                       "$ref": "#/components/schemas/TaskObjectiveInput"
                     },
-                    "description": "Complete checklist in position order. IDs and positions must each be unique. Omit to keep the current checklist."
+                    "description": "Complete checklist in position order. IDs and positions must each be unique. Omit to keep the current checklist. Also editable on a started manual task while no turn, check or publication is under way."
                   }
                 },
                 "additionalProperties": false,
@@ -28520,7 +28775,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The extension is off or a field is locked. A provisioning reservation, even without an Instance ID, refuses edits (tasks.provisioning) except a blocked_by-only change while waiting on blockers.",
+            "description": "The extension is off or a field is locked. A provisioning reservation, even without an Instance ID, refuses edits (tasks.provisioning) except a blocked_by-only change while waiting on blockers. A started manual task takes a new brief or objectives only while nothing of it is under way (`tasks.step_in_flight`) and no other command holds it (`extension.busy`). A task that holds a task slot does not move to an owner that already runs another one (`tasks.owner_busy`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -35023,6 +35278,14 @@
             ],
             "description": "The Project's declared task placement while Tasks is enabled. null means a task uses its own runner, then the Project's runner, otherwise Linux."
           },
+          "task_mode": {
+            "type": "string",
+            "enum": [
+              "manual",
+              "autopilot"
+            ],
+            "description": "Present while Tasks is enabled. The mode of the Project's new tasks that name none: `manual` pauses at a gate after each step, `autopilot` does not. `manual` until it is set."
+          },
           "task_runner": {
             "oneOf": [
               {
@@ -38919,10 +39182,10 @@
           "mode": {
             "type": "string",
             "enum": [
-              "automated"
+              "autopilot"
             ],
-            "default": "automated",
-            "description": "Always `automated`."
+            "default": "autopilot",
+            "description": "Always `autopilot`."
           }
         }
       },
@@ -39062,10 +39325,10 @@
           "mode": {
             "type": "string",
             "enum": [
-              "automated"
+              "autopilot"
             ],
-            "default": "automated",
-            "description": "Always `automated`."
+            "default": "autopilot",
+            "description": "Always `autopilot`."
           }
         }
       },
@@ -42712,10 +42975,52 @@
           "mode": {
             "type": "string",
             "enum": [
-              "automated",
-              "interactive"
+              "autopilot",
+              "manual"
             ],
-            "description": "Task execution mode. Defaults to automated; interactive enables user-directed follow-up turns until explicit task:finish, on a macOS runner when one is set, otherwise on a restricted Linux copy with a private preview for a web-serving Project."
+            "description": "Who advances the task. Both modes run the same implementer and reviewer turns, checks, publication and merge queue. `autopilot` takes every step by itself. `manual` pauses at a gate after each step (see `manual_gate`) until task:step names the next one."
+          },
+          "owner": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "environment_id",
+              "thread_id"
+            ],
+            "properties": {
+              "environment_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "The Conn environment of the owning thread."
+              },
+              "thread_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "The owning Conn thread."
+              }
+            },
+            "additionalProperties": false,
+            "description": "The Conn thread that steers the task, or null. At most one task of an owner holds a task slot at a time."
+          },
+          "manual_gate": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "implement_finished",
+              "review_finished",
+              "post_publish_attention",
+              null
+            ],
+            "description": "The gate a manual task is paused at: after the check of an implementer turn, after the independent review, or when red CI, a conflict or requested changes reach its published pull request. Null while it is not paused, and always for an autopilot task."
+          },
+          "manual_gate_context": {
+            "$ref": "#/components/schemas/TaskManualGate"
           },
           "interactive": {
             "oneOf": [
@@ -42726,7 +43031,7 @@
                 "type": "null"
               }
             ],
-            "description": "Durable interactive state for interactive tasks; null for automated tasks."
+            "description": "The implementer and preview of a manual task, and the edit loop (task:turn, task:finish) of one an annotation batch created; null for an autopilot task."
           },
           "problem": {
             "oneOf": [
@@ -42933,6 +43238,13 @@
               }
             },
             "description": "The task's published pull request, or null. Reads never ask GitHub, so `state`, `is_draft`, `in_merge_queue` and `checks` can be as old as the Hub's last observation."
+          },
+          "interventions": {
+            "type": "array",
+            "description": "What callers changed on this manual task, oldest first. On task:show of a top-level task only.",
+            "items": {
+              "$ref": "#/components/schemas/TaskIntervention"
+            }
           },
           "objectives": {
             "type": "array",
@@ -43273,7 +43585,7 @@
                           "description": "When the stage reached its state (RFC 3339), when recorded, otherwise null."
                         }
                       },
-                      "description": "The interactive task's live private preview, `active` with its `url`; otherwise `not_applicable`."
+                      "description": "The manual task's live private preview, `active` with its `url`; otherwise `not_applicable`."
                     },
                     "pr": {
                       "type": "object",
@@ -44135,7 +44447,7 @@
           "since",
           "position"
         ],
-        "description": "A requested start that waits. `instance.default_seed_in_flight`: the Project's default is creating or refreshing its seed, or catching up with its branch; the Hub rechecks copy admission whenever it may have reopened and resumes the start with the same reserved Instance name. `instance.task_capacity_reached`: every opted-in Linux `app-dev` candidate node for the Project's default has fewer free `task_slots` than the copy needs (`2` when the Project has a `nested_fleet`, else `1`), is offline, misses a ready replica, or is out of Conn ports; the start waits in the durable Linux FIFO queue (preserving `queued_at`) and wakes without timers on post-commit task Instance destroy, sleep, failed create, replica verification, node online, node task settings enable/raise, default readiness/promotion, or Hub startup, draining without head-of-line blocking across Projects: a start that needs `2` slots keeps its place while a later one takes the single free slot. `instance.vm_limit_reached` means the start waits in the shared Mac FIFO for a compatible template and free slot. A template that is not verified for the approved provider CLIs is not compatible: the start waits for its refresh, and `message` says so. Releases, settings changes, reconnects and template reports wake the queue. `tasks.blocked`: a task in `blocked_by` has not completed; the start holds no Instance, host, VM slot or queue place (`position` is null) and `blocker_ids` names the tasks it waits for. The end of a blocker, a change of `blocked_by` or the Hub's start look at it again; the task starts through the normal start path once every blocker completed. A blocker that ended `cancelled` or `failed`, or that was deleted, keeps it waiting and flags it `blocker_ended`. `tasks.base_behind_blockers`: the task's copy started from a commit that does not contain the merge commit of a blocker in the same Project; the copy was removed and the start waits for a newer seed of the default, resuming whenever copy admission may have reopened.",
+        "description": "A requested start that waits. `instance.default_seed_in_flight`: the Project's default is creating or refreshing its seed, or catching up with its branch; the Hub rechecks copy admission whenever it may have reopened and resumes the start with the same reserved Instance name. `instance.task_capacity_reached`: every opted-in Linux `app-dev` candidate node for the Project's default has fewer free `task_slots` than the copy needs (`2` when the Project has a `nested_fleet`, else `1`), is offline, misses a ready replica, or is out of Conn ports; the start waits in the durable Linux FIFO queue (preserving `queued_at`) and wakes without timers on post-commit task Instance destroy, sleep, failed create, replica verification, node online, node task settings enable/raise, default readiness/promotion, or Hub startup, draining without head-of-line blocking across Projects: a start that needs `2` slots keeps its place while a later one takes the single free slot. `instance.vm_limit_reached` means the start waits in the shared Mac FIFO for a compatible template and free slot. A template that is not verified for the approved provider CLIs is not compatible: the start waits for its refresh, and `message` says so. Releases, settings changes, reconnects and template reports wake the queue. `tasks.blocked`: a task in `blocked_by` has not completed; the start holds no Instance, host, VM slot or queue place (`position` is null) and `blocker_ids` names the tasks it waits for. The end of a blocker, a change of `blocked_by` or the Hub's start look at it again; the task starts through the normal start path once every blocker completed. A blocker that ended `cancelled` or `failed`, or that was deleted, keeps it waiting and flags it `blocker_ended`. `tasks.owner_busy`: another task of the same `owner` holds a task slot; the start holds no Instance, host, VM slot or queue place (`position` is null) and goes on, oldest ready first, once that task parks or ends. `tasks.base_behind_blockers`: the task's copy started from a commit that does not contain the merge commit of a blocker in the same Project; the copy was removed and the start waits for a newer seed of the default, resuming whenever copy admission may have reopened.",
         "properties": {
           "code": {
             "type": "string",
@@ -44144,6 +44456,7 @@
               "instance.task_capacity_reached",
               "instance.vm_limit_reached",
               "tasks.blocked",
+              "tasks.owner_busy",
               "tasks.base_behind_blockers"
             ]
           },
@@ -44160,7 +44473,7 @@
               "null"
             ],
             "minimum": 1,
-            "description": "The start's 1-based place in the shared Mac FIFO (`instance.vm_limit_reached`) or the Linux capacity FIFO queue (`instance.task_capacity_reached`); null for a wait on the default's seed or on blockers."
+            "description": "The start's 1-based place in the shared Mac FIFO (`instance.vm_limit_reached`) or the Linux capacity FIFO queue (`instance.task_capacity_reached`); null for a wait on the default's seed, on blockers or on the owner's other task."
           },
           "blocker_ids": {
             "type": [
@@ -44908,6 +45221,50 @@
                 }
               }
             }
+          },
+          "interventions": {
+            "type": "array",
+            "description": "What callers changed on the manual tasks that ended or merged in the window, by Project. A Project whose tasks are mostly untouched is ready for autopilot. Older Hubs omit it.",
+            "items": {
+              "type": "object",
+              "required": [
+                "project_id",
+                "manual_tasks",
+                "untouched_tasks",
+                "untouched_share",
+                "by_kind"
+              ],
+              "properties": {
+                "project_id": {
+                  "type": "integer"
+                },
+                "manual_tasks": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "untouched_tasks": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Those without any intervention."
+                },
+                "untouched_share": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "by_kind": {
+                  "type": "object",
+                  "description": "Interventions by kind (TaskIntervention).",
+                  "additionalProperties": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
           }
         }
       },
@@ -44937,7 +45294,7 @@
               "finishing",
               "ended"
             ],
-            "description": "Current durable phase of an interactive task. `unreachable` is an agent turn whose Conn Server is gone: nobody can tell whether it still works, and it goes on once the Conn Server is back."
+            "description": "Current durable phase of the edit loop. `unreachable` is an agent turn whose Conn Server is gone: nobody can tell whether it still works, and it goes on once the Conn Server is back."
           },
           "turns": {
             "type": "integer",
@@ -44954,7 +45311,7 @@
           },
           "ready_to_finish": {
             "type": "boolean",
-            "description": "True when the interactive task is idle with a valid delivery candidate and no attention flag."
+            "description": "True when the task is idle with a valid delivery candidate and no attention flag."
           },
           "pending_request_id": {
             "type": [
@@ -45019,7 +45376,7 @@
                 ]
               }
             },
-            "description": "The single interactive implementer agent binding; omits prompt and conversation history."
+            "description": "The implementer agent binding; omits prompt and conversation history."
           },
           "preview": {
             "type": [
@@ -45041,7 +45398,7 @@
                 "description": "The Linux node that runs the copy."
               }
             },
-            "description": "The private preview of an interactive Linux task's copy, present once the copy is active and its Route is live; null before then, after cancellation, or on a macOS runner."
+            "description": "The private preview of a manual task's Linux copy, present once the copy is active and its Route is live; null before then, after cancellation, or on a macOS runner."
           }
         }
       },
@@ -47506,6 +47863,15 @@
           "mode": {
             "$ref": "#/components/schemas/Task/properties/mode"
           },
+          "owner": {
+            "$ref": "#/components/schemas/Task/properties/owner"
+          },
+          "manual_gate": {
+            "$ref": "#/components/schemas/Task/properties/manual_gate"
+          },
+          "manual_gate_context": {
+            "$ref": "#/components/schemas/Task/properties/manual_gate_context"
+          },
           "interactive": {
             "$ref": "#/components/schemas/Task/properties/interactive"
           },
@@ -47559,6 +47925,9 @@
           "pull_request": {
             "$ref": "#/components/schemas/Task/properties/pull_request"
           },
+          "interventions": {
+            "$ref": "#/components/schemas/Task/properties/interventions"
+          },
           "objectives": {
             "$ref": "#/components/schemas/Task/properties/objectives"
           },
@@ -47585,6 +47954,9 @@
           "link",
           "status",
           "mode",
+          "owner",
+          "manual_gate",
+          "manual_gate_context",
           "issue",
           "pull_request",
           "last_admission_refusal",
@@ -47713,10 +48085,52 @@
           "mode": {
             "type": "string",
             "enum": [
-              "automated",
-              "interactive"
+              "autopilot",
+              "manual"
             ],
-            "description": "Task execution mode. Defaults to automated; interactive enables user-directed follow-up turns until explicit task:finish, on a macOS runner when one is set, otherwise on a restricted Linux copy with a private preview for a web-serving Project."
+            "description": "Who advances the task. Both modes run the same implementer and reviewer turns, checks, publication and merge queue. `autopilot` takes every step by itself. `manual` pauses at a gate after each step (see `manual_gate`) until task:step names the next one."
+          },
+          "owner": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "environment_id",
+              "thread_id"
+            ],
+            "properties": {
+              "environment_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "The Conn environment of the owning thread."
+              },
+              "thread_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "The owning Conn thread."
+              }
+            },
+            "additionalProperties": false,
+            "description": "The Conn thread that steers the task, or null. At most one task of an owner holds a task slot at a time."
+          },
+          "manual_gate": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "implement_finished",
+              "review_finished",
+              "post_publish_attention",
+              null
+            ],
+            "description": "The gate a manual task is paused at: after the check of an implementer turn, after the independent review, or when red CI, a conflict or requested changes reach its published pull request. Null while it is not paused, and always for an autopilot task."
+          },
+          "manual_gate_context": {
+            "$ref": "#/components/schemas/TaskManualGate"
           },
           "issue": {
             "type": [
@@ -48534,6 +48948,260 @@
         },
         "description": "A page of projected pull requests and how fresh the projection is.",
         "title": "PullRequestList"
+      },
+      "TaskManualGate": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "description": "What the caller of a manual task decides on at its gate; null while the task is not paused.",
+        "required": [
+          "gate",
+          "since",
+          "detail",
+          "candidate_commit",
+          "diff",
+          "check",
+          "review",
+          "environment_id",
+          "next_turn",
+          "actions"
+        ],
+        "properties": {
+          "gate": {
+            "type": "string",
+            "enum": [
+              "implement_finished",
+              "review_finished",
+              "post_publish_attention"
+            ]
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "At post_publish_attention, the red CI, merge conflict or requested change on the published pull request. Redacted."
+          },
+          "candidate_commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The checked, reviewed or published commit the gate is about."
+          },
+          "diff": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The checkout's changes at the implementer's last reading; null before any.",
+            "required": [
+              "files",
+              "additions",
+              "deletions"
+            ],
+            "properties": {
+              "files": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "additions": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "deletions": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "check": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "How the Project check of the commit settled.",
+            "required": [
+              "status",
+              "exit_code",
+              "summary"
+            ],
+            "properties": {
+              "status": {
+                "type": "string"
+              },
+              "exit_code": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "summary": {
+                "type": "string"
+              }
+            }
+          },
+          "review": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The independent reviewer's verdict at review_finished.",
+            "required": [
+              "verdict",
+              "findings"
+            ],
+            "properties": {
+              "verdict": {
+                "type": "string",
+                "enum": [
+                  "approved",
+                  "changes_requested"
+                ]
+              },
+              "findings": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "description": "One blocking finding with its category and description, and its ID and resolution condition when the reviewer numbered it.",
+                  "required": [
+                    "category",
+                    "description"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "category": {
+                      "type": "string"
+                    },
+                    "description": {
+                      "type": "string"
+                    },
+                    "resolution_condition": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "environment_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Conn environment of the task instance."
+          },
+          "next_turn": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The agent turn the gate holds; null when it holds a publication.",
+            "required": [
+              "role",
+              "agent_id",
+              "thread_id"
+            ],
+            "properties": {
+              "role": {
+                "type": "string",
+                "enum": [
+                  "implementer",
+                  "reviewer"
+                ]
+              },
+              "agent_id": {
+                "type": "integer"
+              },
+              "thread_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prompt": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The rendered prompt, on task:show only."
+              }
+            }
+          },
+          "actions": {
+            "type": "array",
+            "description": "The task:step actions the gate takes now.",
+            "items": {
+              "type": "string",
+              "enum": [
+                "implement",
+                "review",
+                "publish"
+              ]
+            }
+          }
+        }
+      },
+      "TaskIntervention": {
+        "type": "object",
+        "description": "One change a caller made to the course a manual task would have taken on autopilot.",
+        "required": [
+          "kind",
+          "gate",
+          "reason",
+          "commit",
+          "at"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "guidance",
+              "extra_turn",
+              "step_override",
+              "review_override",
+              "objective_edit",
+              "brief_edit",
+              "manual_park"
+            ]
+          },
+          "gate": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "implement_finished",
+              "review_finished",
+              "post_publish_attention",
+              null
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The guidance or reason the caller gave. Redacted."
+          },
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
       }
     }
   }

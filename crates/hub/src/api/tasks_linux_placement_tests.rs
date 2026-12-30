@@ -231,7 +231,9 @@ pub(super) async fn create_project(s: &TestState, slug: &str) -> i64 {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{body}");
-    body["data"]["id"].as_i64().unwrap()
+    let project = body["data"]["id"].as_i64().unwrap();
+    super::on_autopilot(project).await;
+    project
 }
 
 async fn begin_start(app: &Application, s: &TestState, task: &Value) -> db::Operation {

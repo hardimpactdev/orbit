@@ -37,7 +37,7 @@ The caller needs Hub access, as for the other task lifecycle commands (see [Auth
 
 The Hub checks every condition again under the task lock, so a concurrent command cannot slip in between the read and the request:
 
-- The record is a top-level task. An interactive task qualifies only after [`task:finish`](/api/task/finish).
+- The record is a top-level task. A task in an edit loop qualifies only after [`task:finish`](/api/task/finish). On a manual task the round pauses at `post_publish_attention` until [`task:step`](/api/task/step).
 - The task is `waiting_for_review` with a verified approved candidate commit.
 - The task has a recorded pull request, and no merge of it is recorded.
 - The approval is that pull request's recorded head, and nothing else holds the task: no publication runs or waits to finish, no conflict round runs, and the task has no `needs_attention` flag.
@@ -91,7 +91,7 @@ If the implementer turn cannot be delivered, the task keeps its round and flags 
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `extension.busy` | Another start, cancel, complete, finish, publication, merge step or correction request holds the task. |
 | `409` | `tasks.subtask_lifecycle` | The record is a subtask; request changes on its top-level task. |
-| `409` | `tasks.not_correctable` | The task is not `waiting_for_review` with an approved candidate, or is an interactive task before `task:finish`. |
+| `409` | `tasks.not_correctable` | The task is not `waiting_for_review` with an approved candidate, or is still edited before `task:finish`. |
 | `409` | `tasks.pull_request_not_open` | The task has no recorded pull request, a merge of it is recorded, or GitHub shows it closed, merged or a draft. |
 | `409` | `tasks.publication_started` | The approval is not the idle head of the open pull request: a publication runs or has not finished, a conflict round runs, the task needs attention, or trusted feedback waits for its fixup round. |
 | `409` | `tasks.head_moved` | `head_sha` is not the head of the task's open pull request, as recorded or as GitHub shows it. |

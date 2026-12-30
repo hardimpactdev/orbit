@@ -53,6 +53,8 @@ pub(crate) struct Summary {
     pub retries: Vec<RetryKind>,
     /// The failed run behind a `turn_failed` flag; `None` when no Conn run is known to have raised it.
     pub failure: Option<turn_failures::Shown>,
+    /// `manual_gate_context` of a task paused at a gate.
+    pub gate: Option<Value>,
     /// `interactive` of a full task; null in a summary.
     pub interactive: Value,
     /// Empty in a summary.

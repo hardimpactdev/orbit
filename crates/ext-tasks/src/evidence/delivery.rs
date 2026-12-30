@@ -70,7 +70,7 @@ struct TaskFacts {
     cancelled: bool,
     ended: bool,
     running: bool,
-    interactive: bool,
+    manual: bool,
     merged_at: Option<DateTime<Utc>>,
     merge_commit_sha: Option<String>,
     deployed_at: Option<DateTime<Utc>>,
@@ -101,7 +101,7 @@ pub(crate) async fn revisions(
         cancelled: status == TaskStatus::Cancelled,
         ended: status.ended(),
         running: status == TaskStatus::Running,
-        interactive: task.mode.is_interactive(),
+        manual: task.mode.is_manual(),
         merged_at: task.merged_at,
         merge_commit_sha: task.deploy.merge_commit_sha.clone(),
         deployed_at: task.deploy.deployed_at,
@@ -242,7 +242,7 @@ fn stages(
     };
 
     let preview = match &facts.preview_url {
-        Some(url) if facts.interactive && current && !facts.ended => DeliveryStage {
+        Some(url) if facts.manual && current && !facts.ended => DeliveryStage {
             url: Some(url.clone()),
             ..stage(State::Active)
         },
@@ -830,7 +830,7 @@ mod tests {
             at: "2026-12-20 10:00:00+00:00".into(),
         };
         let facts = TaskFacts {
-            interactive: true,
+            manual: true,
             preview_url: Some("https://p.example".into()),
             ..merged(Some("verified"), Some(M))
         };
@@ -855,9 +855,9 @@ mod tests {
                 NotApplicable
             ]
         );
-        // The current one of a live interactive task shows its preview.
+        // The current one of a live manual task shows its preview.
         let facts = TaskFacts {
-            interactive: true,
+            manual: true,
             preview_url: Some("https://p.example".into()),
             ..auto()
         };
@@ -890,6 +890,7 @@ mod tests {
                 issue: None,
                 runner: None,
                 mode: None,
+                owner: None,
                 ready_at: None,
             },
             Utc::now(),

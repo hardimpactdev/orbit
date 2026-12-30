@@ -60,7 +60,7 @@ pub(crate) struct Plan {
 }
 
 /// Which objectives a review assesses, whatever progress a delivery reported on them.
-pub(super) fn digest(items: &[TaskObjective]) -> HostResult<String> {
+pub(crate) fn digest(items: &[TaskObjective]) -> HostResult<String> {
     let mut items = items.to_vec();
     for item in &mut items {
         item.checked = false;
@@ -431,6 +431,7 @@ fn settled(workflow: &Workflow) -> bool {
     workflow.merge_round.is_none()
         && workflow.publish_operation.is_none()
         && !workflow.is_interactive_editing()
+        && workflow.gate.is_none()
         && !review.held
         && !review.needs_parent_check
         && review.delivery.is_none()
@@ -538,7 +539,7 @@ pub(crate) async fn pushed(
         return Ok(None);
     };
     let group = tasks::find(task).await?;
-    if !settled(&workflow) || !unheld(&group) || editing(&group, Some(&workflow)) {
+    if !settled(&workflow) || !unheld(&group) || workflow.is_interactive_editing() {
         return Ok(None);
     }
     let reviewed = workflow

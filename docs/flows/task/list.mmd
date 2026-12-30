@@ -30,6 +30,7 @@ sequenceDiagram
     %%> - `task:show`, the default list and the summary return the same card fields: `number`, `todo_since`, `merged_at`, `tokens`, `line_diff`, `objective_counts` and `pull_request` with `state`, `is_draft`, `in_merge_queue` and `checks`. An unknown or not applicable value is null, never 0.
     %%> - `hub.instance_state`, `hub.instance_id`, `pull_request`, `tokens`, `line_diff` and `problem` follow the same rules as `task:show` (see `task/show`).
     %%> - Summary reads check `request_changes` against the page's workflow, review receipt, publication and verified Instance. The command checks current records again.
+    %%> - The default list and the summary include `owner`, `manual_gate` and `manual_gate_context` (see `task/step`), without the held turn's prompt.
     %%> - The default list includes objectives in position order. Only accepted delivery reports mark objectives checked.
     %%> - reads, lists and live events never wake the task instance, acquire a Conn session, or start, resume or advance the task
   end
