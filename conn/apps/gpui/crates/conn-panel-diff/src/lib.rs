@@ -227,9 +227,8 @@ impl DiffPalette {
     /// The right panel's colours.
     #[must_use]
     pub fn new(tokens: &Tokens) -> Self {
-        // Conn derives diff row & gutter backgrounds from `--code-background`, re-rooted to
-        // `--shell-card` in the right panel.
-        Self::on(tokens, tokens.shell_card)
+        // The rows and gutters mix into the card they stand on.
+        Self::on(tokens, conn_ui::chrome::card_solid_fill(tokens))
     }
 
     /// The rule between rows, files and gutters.

@@ -313,8 +313,8 @@ const MONO: &str =
 impl DocumentTheme {
     pub(super) fn from_tokens(tokens: &Tokens) -> Self {
         let dark = matches!(tokens.appearance, Appearance::Dark);
-        // The chat pane's opaque card is the page the document sits on.
-        let page = tokens.shell_card.with_alpha(1.0);
+        // The thread's card is the page the document sits on.
+        let page = conn_ui::chrome::card_solid_fill(tokens);
         let (success, success_foreground, info, info_foreground, chart) = if dark {
             (
                 "#10b981",

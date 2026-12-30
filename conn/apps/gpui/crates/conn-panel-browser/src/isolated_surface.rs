@@ -1784,8 +1784,9 @@ mod tests {
                 }
             })
         });
-        let outside = point(px(8.0), px(2.0));
-        let inside = point(px(8.0), px(7.0));
+        // 14px corners: a curve that is 2px down at 7px from the side, and 4px on the diagonal.
+        let outside = point(px(5.0), px(2.0));
+        let inside = point(px(5.0), px(5.0));
         let button = MouseButton::Left;
         ctx.update_window(window, |_, w, cx| {
             w.render_frame(cx);
@@ -1802,6 +1803,21 @@ mod tests {
                 None,
                 "shell click reached the page"
             );
+        })
+        .unwrap();
+        assert_eq!(inputs.get(), 0);
+        // The other three corners are the card's too.
+        ctx.update_window(window, |_, w, cx| {
+            let end = w.viewport_size();
+            for corner in [
+                point(end.width - px(3.0), px(2.0)),
+                point(px(2.0), end.height - px(3.0)),
+                point(end.width - px(3.0), end.height - px(3.0)),
+            ] {
+                w.pointer_down(corner, button, cx);
+                w.pointer_up(corner, button, cx);
+                assert_eq!(surface.read(cx).last_release, None, "{corner:?}");
+            }
         })
         .unwrap();
         assert_eq!(inputs.get(), 0);

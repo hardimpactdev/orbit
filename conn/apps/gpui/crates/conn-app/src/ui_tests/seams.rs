@@ -6,6 +6,7 @@ use gpui_kit::{
 };
 
 use crate::app::ConnMacApp;
+use crate::shell::header_presses;
 
 use super::{
     TEST_WINDOW_WIDTH, click_row, mount_with_right_panel, release, render_twice, row_center,
@@ -135,34 +136,157 @@ fn dragging_the_sidebar_seam_stops_at_the_minimum_and_the_maximum(cx: &mut TestA
     );
 }
 
-#[gpui_kit::test]
-fn double_clicking_a_seam_resets_its_width(cx: &mut TestAppContext) {
-    let (window, app) = mount_with_right_panel(cx);
-    let seam = seam_x(cx, window, "Resize sidebar");
-    let to = drag_seam(cx, window, seam, 80.0);
-    release(cx, window, to);
-    assert_ne!(layout_widths(cx, &app).0, conn_state::SIDEBAR_DEFAULT_WIDTH);
-    render_twice(cx, window);
-    let seam = seam_x(cx, window, "Resize sidebar");
+/// Two presses at `at`, the second of a double click. The test pointer always reports one click.
+fn double_click(cx: &mut TestAppContext, window: AnyWindowHandle, at: Point<Pixels>) {
     let _ = cx.update_window(window, |_, window, cx| {
-        window.pointer_move(seam, None, cx);
-        // The test pointer always reports one click; the second press of a double click says two.
-        window.pointer_down(seam, MouseButton::Left, cx);
-        window.pointer_up(seam, MouseButton::Left, cx);
+        window.pointer_move(at, None, cx);
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
         window.dispatch_event(
             gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseDownEvent {
                 button: MouseButton::Left,
-                position: seam,
+                position: at,
                 modifiers: window.modifiers(),
                 click_count: 2,
                 first_mouse: false,
             }),
             cx,
         );
-        window.pointer_up(seam, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
         window.render_frame(cx);
     });
-    assert_eq!(layout_widths(cx, &app).0, conn_state::SIDEBAR_DEFAULT_WIDTH);
+}
+
+#[gpui_kit::test]
+fn a_width_survives_closing_and_a_double_click_clears_it(cx: &mut TestAppContext) {
+    let (window, app) = mount_with_right_panel(cx);
+    let saved = |cx: &mut TestAppContext| cx.read(|cx| app.read(cx).saved_panel_widths_for_test());
+    for (label, dx) in [("Resize sidebar", 80.0), ("Resize panel", -80.0)] {
+        let seam = seam_x(cx, window, label);
+        let to = drag_seam(cx, window, seam, dx);
+        release(cx, window, to);
+        render_twice(cx, window);
+    }
+    let dragged = layout_widths(cx, &app);
+    assert_eq!(
+        dragged,
+        (
+            conn_state::SIDEBAR_DEFAULT_WIDTH + 80.0,
+            conn_state::RIGHT_PANEL_DEFAULT_WIDTH + 80.0
+        )
+    );
+    assert_eq!(saved(cx), (Some(dragged.0), Some(dragged.1)));
+    for _ in 0..2 {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.toggle_sidebar(cx);
+                app.toggle_right_panel(cx);
+            })
+        });
+        render_twice(cx, window);
+    }
+    assert_eq!(layout_widths(cx, &app), dragged, "reopened as they were");
+
+    let seam = seam_x(cx, window, "Resize sidebar");
+    double_click(cx, window, seam);
+    assert_eq!(
+        layout_widths(cx, &app),
+        (conn_state::SIDEBAR_DEFAULT_WIDTH, dragged.1)
+    );
+    assert_eq!(saved(cx), (None, Some(dragged.1)));
+    render_twice(cx, window);
+    let seam = seam_x(cx, window, "Resize panel");
+    double_click(cx, window, seam);
+    assert_eq!(
+        layout_widths(cx, &app).1,
+        conn_state::RIGHT_PANEL_DEFAULT_WIDTH
+    );
+    assert_eq!(saved(cx), (None, None));
+}
+
+#[gpui_kit::test]
+fn the_header_moves_and_zooms_the_window_through_a_divider(cx: &mut TestAppContext) {
+    let (window, app) = mount_with_right_panel(cx);
+    let widths = layout_widths(cx, &app);
+    for label in ["Resize sidebar", "Resize panel"] {
+        let seam = seam_x(cx, window, label);
+        header_presses();
+        // On the divider, and on the bare gap above and under it.
+        for y in [2.0, 22.0, 42.0] {
+            let at = Point {
+                x: seam.x,
+                y: px(y),
+            };
+            let to = drag_seam(cx, window, at, 40.0);
+            release(cx, window, to);
+            assert_eq!(
+                header_presses(),
+                [false],
+                "{label} at {y}: moves the window"
+            );
+        }
+        let divider = Point {
+            x: seam.x,
+            y: px(22.0),
+        };
+        double_click(cx, window, divider);
+        assert_eq!(header_presses(), [false, true], "{label}: zooms the window");
+        assert_eq!(layout_widths(cx, &app), widths, "and resizes nothing");
+        // Under the header the gap resizes.
+        let to = drag_seam(
+            cx,
+            window,
+            Point {
+                x: seam.x,
+                y: px(46.0),
+            },
+            0.0,
+        );
+        release(cx, window, to);
+        assert!(header_presses().is_empty(), "{label}");
+    }
+}
+
+/// The minimap starts where the thread list's handle ends: both take their own presses, also
+/// after the list was dragged to a limit and back.
+#[gpui_kit::test]
+fn each_edge_comes_back_from_its_limits_beside_the_minimap(cx: &mut TestAppContext) {
+    let (window, app) = super::narrow_thread::mount_thread(cx);
+    let max = conn_state::sidebar_max_width(TEST_WINDOW_WIDTH, crate::shell::PANEL_GAP_PX);
+    // Past each limit, then 30px back: from the card's side of the handle, next to the minimap.
+    for (past, back, expected) in [
+        (-2000.0, 30.0, conn_state::SIDEBAR_MIN_WIDTH + 30.0),
+        (2000.0, -30.0, max - 30.0),
+    ] {
+        let (list, minimap) = cx
+            .update_window(window, |_, window, _| {
+                (
+                    window.find_by_label("Resize sidebar").bounds(),
+                    window.find("chat-toc-rail").bounds(),
+                )
+            })
+            .expect("mounted window");
+        assert!(
+            minimap.left() >= list.right() - px(crate::shell::CARD_EDGE_PX),
+            "{minimap:?} is beside {list:?}"
+        );
+        let from = Point {
+            x: list.right() - px(1.0),
+            y: minimap.center().y,
+        };
+        let to = drag_seam(cx, window, from, past);
+        let back = Point {
+            x: to.x + px(back),
+            y: to.y,
+        };
+        hold_at(cx, window, back);
+        assert_eq!(layout_widths(cx, &app).0, expected, "at once, from {past}");
+        release(cx, window, back);
+        assert_eq!(
+            cx.read(|cx| app.read(cx).saved_panel_widths_for_test()).0,
+            Some(expected)
+        );
+    }
 }
 
 #[gpui_kit::test]

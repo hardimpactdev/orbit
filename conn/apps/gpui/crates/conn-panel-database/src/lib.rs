@@ -450,6 +450,38 @@ impl DatabasePanel {
         }
     }
 
+    /// Shows `tables` of the chosen connection with the first one picked, and `result` as the
+    /// answer to a query, as finished loads leave them.
+    #[doc(hidden)]
+    pub fn show_result_for_test(
+        &mut self,
+        tables: Vec<String>,
+        result: DatabaseQueryResult,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(connection) = self.selected_connection() else {
+            return;
+        };
+        let key = connection_key(&connection);
+        self.picked = tables.first().map(|table| PickedTable {
+            key: key.clone(),
+            table: table.clone(),
+        });
+        self.tables_load = Some(KeyedLoad {
+            key: format!("{key}:{}", self.refresh_nonce),
+            loading: false,
+            data: Some(tables),
+            error: None,
+        });
+        self.tab = "rows";
+        self.query = Some(QueryState {
+            key,
+            result: Some(Rc::new(result)),
+            error: None,
+        });
+        cx.notify();
+    }
+
     /// A Vault load that tests answer with [`Self::finish_vault_load_for_test`].
     #[doc(hidden)]
     pub fn begin_vault_load_for_test(&mut self) -> u64 {
@@ -1490,7 +1522,7 @@ impl DatabasePanel {
             .overflow_y_scroll()
             .px(px(chrome::BAR_INSET_PX))
             .pt(px(TABLE_LIST_TOP_PX - chrome::BAR_INSET_PX - half_gap))
-            .pb(px(chrome::BAR_INSET_PX - half_gap));
+            .mb(px(chrome::CARD_LIST_CLEAR_PX - half_gap));
 
         if loading {
             rows = rows.child(
@@ -1755,6 +1787,8 @@ impl DatabasePanel {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    // The rows' lines and hover fill reach the card's side.
+                    .mb(px(chrome::CARD_BOTTOM_CLEAR_PX))
                     // The rows scroll in their own view.
                     .when(self.tab != "rows" || result.is_none(), |el| {
                         el.overflow_y_scroll()

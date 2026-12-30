@@ -34,7 +34,7 @@ fn mount_wide(cx: &mut TestAppContext, width: f32) -> (AnyWindowHandle, Entity<D
         };
         gpui_kit::open_window(options, cx, |window, cx| {
             window.activate_window();
-            cx.new(|cx| DevicePanel::new(tokens, window, cx))
+            cx.new(|cx| DevicePanel::new(tokens, Default::default(), window, cx))
         })
         .expect("window opens")
     });
@@ -1659,4 +1659,139 @@ fn after_a_reconnect_only_a_painted_frame_of_the_new_socket_lets_input_through(
     assert_eq!(epoch(cx), None, "no input on a desktop not yet shown");
     painted(cx, 1);
     assert_eq!(epoch(cx), Some(1), "the new socket's frame is on screen");
+}
+
+/// A Mac's picture and the surface around it end at the card's bottom corners, which GPUI cannot
+/// clip a video to. What a point on it means does not change.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_screen_follows_the_cards_corners_and_keeps_its_points() {
+    use conn_ui::chrome::{BAR_HEIGHT_PX, CardClip};
+    use gpui_kit::{Corners, point};
+
+    let rt = idle_runtime();
+    let mut ctx = gpui_kit::HeadlessAppContext::with_platform(
+        std::sync::Arc::new(gpui_apple::AppleTextSystem::new()),
+        std::sync::Arc::new(conn_assets::superhero::AppAssets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    // A 16 by 16 blue picture: the first viewport is square, so the picture fills it.
+    for (width, height, fills) in [
+        (400.0, 400.0 + BAR_HEIGHT_PX, true),
+        (433.3, 433.3 + BAR_HEIGHT_PX, true),
+        (600.0, 400.0 + BAR_HEIGHT_PX, false),
+    ] {
+        let candidate = vm_candidate(&rt);
+        let (window, panel) = ctx.update(|cx| {
+            gpui_kit::init(cx);
+            let theme = conn_theme::theme_by_id("dark-ocean").expect("built-in theme");
+            let tokens = Tokens::derive(&theme);
+            apply_kit_theme(&tokens, cx);
+            let bounds = Bounds::new(Point::default(), size(px(width), px(height)));
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                focus: false,
+                show: false,
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let clip = CardClip::default();
+                clip.set(
+                    Bounds::new(Point::default(), window.viewport_size()),
+                    Corners::all(px(13.5)),
+                );
+                cx.new(|cx| DevicePanel::new(tokens, clip, window, cx))
+            })
+            .expect("window opens")
+        });
+        ctx.update(|cx| {
+            panel.update(cx, |p, cx| {
+                p.set_visible(true, cx);
+                let target = super::vm_stream::ScreenTarget::from(candidate);
+                let key = target.key();
+                p.vm.sessions
+                    .insert(key.clone(), RemoteControlSession::new(target));
+                p.vm.select_for_test(key.clone());
+                p.vm.shown = Some(key);
+                let slot = super::vm_stream::VmFrameSlot::default();
+                slot.store(
+                    (1, 0),
+                    blue_picture(),
+                    std::time::Duration::ZERO,
+                    &Default::default(),
+                );
+                let session = p.vm_session_mut();
+                session.config = Some(super::vm_stream::VmConfig {
+                    epoch: 1,
+                    logical_width: 16,
+                    logical_height: 16,
+                    encoded_width: 16,
+                    encoded_height: 16,
+                    mode: None,
+                    codec: conn_client::screen::ScreenCodec::H264,
+                });
+                session.frame = slot.take();
+                session.frame_epoch = Some(1);
+                cx.notify();
+            });
+        });
+        let scale = ctx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                window.scale_factor()
+            })
+            .expect("window");
+        let image = ctx.capture_screenshot(window).expect("a screenshot");
+        // `inset` points from both sides of a bottom corner.
+        let corner = |right: bool, inset: f32| {
+            let x = if right { width - inset } else { inset };
+            *image.get_pixel((x * scale) as u32, ((height - inset) * scale) as u32)
+        };
+        let is_blue = |pixel: image::Rgba<u8>| pixel.0[2] > 200 && pixel.0[0] < 40;
+        // The bar has no fill of its own: this is what lies under the panel.
+        let under = *image.get_pixel(1, 1);
+        for right in [false, true] {
+            for inset in [1.0, 2.5] {
+                assert_eq!(corner(right, inset), under, "{width} at {inset}");
+            }
+            assert_ne!(corner(right, 5.5), under, "{width}: inside the curve");
+            assert_eq!(is_blue(corner(right, 5.5)), fills, "{width}");
+        }
+        let middle = point(px(width / 2.0), px((height + BAR_HEIGHT_PX) / 2.0));
+        assert!(is_blue(*image.get_pixel(
+            (f32::from(middle.x) * scale) as u32,
+            (f32::from(middle.y) * scale) as u32
+        )));
+        ctx.update(|cx| {
+            let panel = panel.read(cx);
+            let (x, y) = panel.vm_point(middle, false).expect("on the picture");
+            assert!((x - 0.5).abs() < 0.01 && (y - 0.5).abs() < 0.01, "{x} {y}");
+            let start = point(
+                px((width - (height - BAR_HEIGHT_PX)) / 2.0),
+                px(BAR_HEIGHT_PX),
+            );
+            let (x, y) = panel.vm_point(start, true).expect("clamped");
+            assert!(x.abs() < 0.01 && y.abs() < 0.01, "{x} {y}");
+        });
+    }
+}
+
+/// One decoded 16 by 16 frame of blue (`conn-video`'s own test stream).
+#[cfg(target_os = "macos")]
+fn blue_picture() -> conn_video::SurfaceFrame {
+    let sps = vec![
+        0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x1e, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00,
+        0x03, 0x00, 0xc8, 0x3c, 0x48, 0x99, 0x20,
+    ];
+    let pps = vec![0x68, 0xcb, 0x83, 0xcb, 0x20];
+    let picture = [
+        0, 0, 0, 19, 0x65, 0x88, 0x84, 0x0a, 0xf1, 0x18, 0xa0, 0x00, 0x27, 0xa7, 0x1c, 0x00, 0x04,
+        0xbe, 0x23, 0x80, 0x00, 0x82, 0xee,
+    ];
+    conn_video::VideoToolboxDecoder::new_surface(&[sps], &[pps])
+        .expect("a decoder")
+        .decode_avcc_surface(&picture)
+        .expect("a valid picture")
+        .expect("a decoded frame")
 }

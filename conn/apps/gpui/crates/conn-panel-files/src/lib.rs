@@ -1646,7 +1646,7 @@ impl FilesPanel {
             .overflow_y_scroll()
             .gap(px(TREE_ROW_GAP_PX))
             .px(px(chrome::BAR_INSET_PX))
-            .pb(px(chrome::BAR_INSET_PX))
+            .mb(px(chrome::CARD_LIST_CLEAR_PX))
             .pt(px(TREE_TOP_PAD_PX));
 
         // Status lines sit where a top-level row's name sits.
@@ -2085,6 +2085,7 @@ impl FilesPanel {
                 let gutter_pad = px(6.0) + space * 3u32.saturating_sub(digits) as f32;
                 let editor_wrap = div()
                     .id("files-php-editor-wrap")
+                    .test_support()
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -2474,7 +2475,12 @@ impl FilesPanel {
                     file_kind::MAX_TABLE_ROWS
                 ))
         });
-        container.overflow_x_scroll().child(grid).children(note)
+        container
+            // The rows' lines reach the card's sides.
+            .mb(px(chrome::CARD_BOTTOM_CLEAR_PX))
+            .overflow_x_scroll()
+            .child(grid.id("files-table").test_support())
+            .children(note)
     }
 }
 

@@ -1672,6 +1672,7 @@ impl DevicePanel {
         let painted = Rc::clone(&session.painted);
         let painted_id = session.id();
         let paint_entity = entity;
+        let card_clip = self.card_clip.clone();
         let bounds_tracker = canvas(
             move |bounds, window, cx| {
                 // A closing panel may still lay out: its size is not the next viewport's.
@@ -1696,7 +1697,8 @@ impl DevicePanel {
                 // The decoder's own buffer, fitted: Metal samples its planes directly.
                 if let Some(surface) = surface {
                     let shown = (surface.epoch, surface.generation);
-                    if surface.paint(bounds, window, &stats)
+                    let corners = card_clip.frame_corners(bounds);
+                    if surface.paint(bounds, corners, window, &stats)
                         && painted.replace(Some(shown)) != Some(shown)
                     {
                         // Input may follow what is on screen once it is.
@@ -1757,7 +1759,7 @@ impl DevicePanel {
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
-            .bg(to_hsla(tokens.background))
+            .child(self.card_clip.background(to_hsla(tokens.background)))
             .track_focus(&self.vm.focus)
             .when(self.vm_keyboard_epoch().is_some(), |el| {
                 el.key_context("VmScreen")
@@ -2068,10 +2070,11 @@ impl PaintableFrame {
     }
 
     /// Paints the frame fitted into `bounds` (`object-fit: contain`), the same rectangle
-    /// pointer input maps to. True once it is on screen.
+    /// pointer input maps to, within the `corners` of `bounds`. True once it is on screen.
     fn paint(
         self,
         bounds: Bounds<Pixels>,
+        corners: gpui_kit::Corners<Pixels>,
         window: &mut Window,
         stats: &RefCell<VmStreamStats>,
     ) -> bool {
@@ -2085,7 +2088,9 @@ impl PaintableFrame {
         };
         #[cfg(target_os = "macos")]
         {
-            window.paint_surface(fitted, self.buffer);
+            chrome::paint_rounded(bounds, corners, window, |window| {
+                window.paint_surface(fitted, self.buffer.clone());
+            });
             // Metal submits later in this draw. A next-frame callback would add a refresh.
             stats.borrow_mut().present(self.stamp, Instant::now());
             self.presented.mark();
@@ -2093,7 +2098,7 @@ impl PaintableFrame {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (fitted, window, stats, self.stamp, self.presented);
+            let _ = (fitted, corners, window, stats, self.stamp, self.presented);
             false
         }
     }

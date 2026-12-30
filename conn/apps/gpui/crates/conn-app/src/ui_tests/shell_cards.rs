@@ -1,5 +1,6 @@
-//! The shell's cards in every layout: their place, corners and edges, the gaps between them, the
-//! resize handles over the gaps, and the corners what a card shows leaves free.
+//! The shell's cards in every layout: their place, corners and fill, the gaps between them with the
+//! dividers in the header, the resize handles over the gaps, and the corners what a card shows
+//! leaves free.
 
 use conn_state::RightPanelTab;
 use conn_theme::Tokens;
@@ -10,7 +11,7 @@ use gpui_kit::{
 };
 
 use crate::app::ConnMacApp;
-use crate::shell::{INNER_BORDER_PX, PANEL_GAP_PX, card_corners};
+use crate::shell::{PANEL_GAP_PX, card_fill};
 use crate::theme::hsla;
 
 use super::{
@@ -50,18 +51,17 @@ fn unscaled(quad: &Quad, scale: f32) -> Bounds<Pixels> {
     )
 }
 
-/// The card edges in the last frame, from left to right: the quads with the shell's top corners.
+/// The cards in the last frame, from left to right, found by their fill alone.
 fn cards(window: &gpui_kit::Window, tokens: &Tokens) -> Vec<(Bounds<Pixels>, Quad)> {
     let scale = window.scale_factor();
-    let top = card_corners(&conn_theme::ShellGeometry::default()).top_left;
+    let end = window.viewport_size().height - px(4.0);
     let mut cards: Vec<_> = window
         .painted_quads()
         .into_iter()
-        .filter(|quad| {
-            quad.border_color == hsla(tokens.shell_inner_border)
-                && quad.corner_radii.top_left == top.scale(scale)
-        })
+        .filter(|quad| quad.background == hsla(card_fill(tokens)).into())
         .map(|quad| (unscaled(&quad, scale), quad))
+        // In light a bar or a gutter inside a card has the same colour; none is as high.
+        .filter(|(b, _)| b.bottom() == end && b.size.height > px(100.0))
         .collect();
     let place = |b: &Bounds<Pixels>| (f32::from(b.left()), f32::from(b.top()));
     cards.sort_by(|a, b| {
@@ -69,9 +69,21 @@ fn cards(window: &gpui_kit::Window, tokens: &Tokens) -> Vec<(Bounds<Pixels>, Qua
             .partial_cmp(&place(&b.0))
             .expect("finite places")
     });
-    // GPUI paints an edge without a fill in bands, each with the whole edge's bounds.
-    cards.dedup_by(|a, b| a.0 == b.0);
     cards
+}
+
+/// The short dividers in the window's header, from left to right.
+fn dividers(window: &gpui_kit::Window, tokens: &Tokens) -> Vec<Bounds<Pixels>> {
+    let scale = window.scale_factor();
+    let mut dividers: Vec<_> = window
+        .painted_quads()
+        .into_iter()
+        .filter(|quad| quad.background == hsla(tokens.shell_divider_header).into())
+        .map(|quad| unscaled(&quad, scale))
+        .filter(|b| b.size == size(px(1.0), px(16.0)))
+        .collect();
+    dividers.sort_by(|a, b| a.left().partial_cmp(&b.left()).expect("finite places"));
+    dividers
 }
 
 fn has_handle(window: &gpui_kit::Window, label: &str) -> bool {
@@ -79,9 +91,7 @@ fn has_handle(window: &gpui_kit::Window, label: &str) -> bool {
 }
 
 #[gpui_kit::test]
-fn every_card_has_24px_top_and_14px_bottom_corners_and_one_edge_in_every_layout(
-    cx: &mut TestAppContext,
-) {
+fn every_card_has_14px_corners_one_fill_and_no_outline_in_every_layout(cx: &mut TestAppContext) {
     let (window, app) = mount_two_thread_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -92,7 +102,8 @@ fn every_card_has_24px_top_and_14px_bottom_corners_and_one_edge_in_every_layout(
     let wide = TEST_WINDOW_WIDTH;
     let panel_left = wide - conn_state::RIGHT_PANEL_DEFAULT_WIDTH;
     let list = (4.0, sidebar_w, 44.0);
-    // (window width, (thread list, right panel, maximized), each card's left, right and top).
+    // (window width, (thread list, right panel, maximized), each card's left, right and top). A
+    // divider stands in every gap between two of them but the one beside a maximized panel.
     let layouts = [
         (
             wide,
@@ -160,28 +171,53 @@ fn every_card_has_24px_top_and_14px_bottom_corners_and_one_edge_in_every_layout(
                     .collect();
                 places.sort_by(|a, b| a.partial_cmp(b).expect("finite places"));
                 assert_eq!(&places, expected, "{at}");
-                for (_, card) in &shown {
+                for (place, card) in &shown {
                     assert_eq!(
                         card.corner_radii,
-                        card_corners(&conn_theme::ShellGeometry::default()).scale(scale),
+                        gpui_kit::Corners::all(px(14.0)).scale(scale),
                         "{at}"
                     );
-                    let edges = &card.border_widths;
-                    for edge in [edges.top, edges.right, edges.bottom, edges.left] {
-                        assert_eq!(edge, px(INNER_BORDER_PX).scale(scale), "{at}");
-                    }
+                    let outline = window.painted_quads().into_iter().find(|quad| {
+                        let b = unscaled(quad, scale);
+                        let edges = &quad.border_widths;
+                        let line = [edges.top, edges.right, edges.bottom, edges.left]
+                            .iter()
+                            .any(|edge| edge.as_f32() > 0.0);
+                        let around = [
+                            b.left() - place.left(),
+                            b.right() - place.right(),
+                            b.top() - place.top(),
+                            b.bottom() - place.bottom(),
+                        ]
+                        .iter()
+                        .all(|apart| f32::from(*apart).abs() <= 1.0);
+                        around && line && quad.border_color.a > 0.0
+                    });
+                    assert!(outline.is_none(), "{at}: a line around a card {outline:?}");
                 }
-                // Nothing is drawn in a gap: no line, below the header or in it.
+                // Nothing is drawn in a gap but the divider in the header.
+                let mut expected_dividers = Vec::new();
                 let gaps = places
                     .windows(2)
                     .filter(|pair| pair[1].0 - pair[0].1 == 4.0);
                 for gap in gaps {
-                    let line = window.painted_quads().into_iter().find(|quad| {
+                    let (from, to) = (gap[0].1, gap[1].0);
+                    let divider =
+                        Bounds::new(point(px(from + 1.5), px(14.0)), size(px(1.0), px(16.0)));
+                    let drawn = window.painted_quads().into_iter().find(|quad| {
                         let b = unscaled(quad, scale);
-                        f32::from(b.left()) >= gap[0].1 && f32::from(b.right()) <= gap[1].0
+                        // The outer shell is as wide as the window.
+                        b.size.width < px(*width)
+                            && f32::from(b.left()) < to
+                            && f32::from(b.right()) > from
+                            && b != divider
                     });
-                    assert!(line.is_none(), "{at}: a line in the gap {line:?}");
+                    assert!(drawn.is_none(), "{at}: in the gap {drawn:?}");
+                    if !layout.2 {
+                        expected_dividers.push(divider);
+                    }
                 }
+                assert_eq!(dividers(window, &tokens), expected_dividers, "{at}");
                 let beside = *width == wide;
                 let (sidebar, panel, maximized) = *layout;
                 assert_eq!(has_handle(window, HANDLES[0]), beside && sidebar, "{at}");
@@ -312,6 +348,33 @@ fn gap_drag_preserves_panel_bounds(cx: &mut TestAppContext) {
             .update_window(window, |_, window, cx| window.focused(cx))
             .expect("the window is open");
         assert_eq!(now, focused, "{label}: a drag leaves the keyboard alone");
+        // Back from its limit the gap moves at once, on the same drag.
+        for (past, back) in [(-2000.0, 24.0), (2000.0, -24.0)] {
+            let from = handle(cx, window, label).center();
+            let held = Some(MouseButton::Left);
+            let at = |dx: f32| from + point(px(dx), px(0.0));
+            let (limit, returned) = cx
+                .update_window(window, |_, window, cx| {
+                    window.pointer_move(from, None, cx);
+                    window.pointer_down(from, MouseButton::Left, cx);
+                    window.render_frame(cx);
+                    window.pointer_move(at(past), held, cx);
+                    window.render_frame(cx);
+                    let layout = app.read(cx).layout();
+                    let limit = (layout.sidebar_width, layout.right_panel_width);
+                    window.pointer_move(at(past + back), held, cx);
+                    window.render_frame(cx);
+                    let layout = app.read(cx).layout();
+                    let returned = (layout.sidebar_width, layout.right_panel_width);
+                    window.pointer_up(at(past + back), MouseButton::Left, cx);
+                    window.render_frame(cx);
+                    window.render_frame(cx);
+                    (limit, returned)
+                })
+                .expect("the window is open");
+            assert_eq!(moved(limit, returned), back, "{label} back from {past}");
+            assert_cards_abut(cx, window, &app);
+        }
         // 1px past the handle belongs to the card.
         for outside in [-1.0, 13.0] {
             let place = handle(cx, window, label);
@@ -439,7 +502,7 @@ fn a_wide_sidebar_gives_way_in_a_small_window_and_comes_back(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
-fn a_focused_gap_shows_its_stripe_and_moves_with_the_arrow_keys(cx: &mut TestAppContext) {
+fn a_focused_gap_shows_a_line_and_moves_with_the_arrow_keys(cx: &mut TestAppContext) {
     let (window, app) = mount_two_thread_app(cx);
     cx.update(|cx| app.update(cx, |app, cx| lay_out(app, (true, true, false), cx)));
     render_frames(cx, window);
@@ -455,17 +518,33 @@ fn a_focused_gap_shows_its_stripe_and_moves_with_the_arrow_keys(cx: &mut TestApp
             window.render_frame(cx);
             let place = window.find_by_label(label).bounds();
             let scale = window.scale_factor();
-            let stripe = hsla(app.read(cx).tokens_for_test().muted_foreground);
-            assert!(
-                window.painted_quads().iter().any(|quad| {
-                    let b = unscaled(quad, scale);
-                    quad.background == stripe.into()
-                        && b.left() == place.left() + px(4.0)
-                        && b.size.width == px(PANEL_GAP_PX)
-                        && b.size.height == place.size.height
-                }),
-                "{label}: the stripe fills the gap"
+            let muted = hsla(app.read(cx).tokens_for_test().muted_foreground);
+            let lines = |window: &gpui_kit::Window| -> Vec<_> {
+                window
+                    .painted_quads()
+                    .iter()
+                    .filter(|quad| quad.background == muted.into())
+                    .map(|quad| unscaled(quad, scale))
+                    .filter(|b| b.top() == place.top() && b.size.height == place.size.height)
+                    .collect()
+            };
+            assert_eq!(
+                lines(window),
+                [Bounds::new(
+                    point(place.left() + px(5.0), place.top()),
+                    size(px(2.0), place.size.height)
+                )],
+                "{label}: a 2px line in the middle of the gap"
             );
+            // The pointer over the gap, and dragging it, draw nothing: only its shape changes.
+            let at = place.center();
+            window.pointer_move(at, None, cx);
+            window.pointer_down(at, MouseButton::Left, cx);
+            window.render_frame(cx);
+            assert!(app.read(cx).dragged_gap_for_test() == Some(right_panel));
+            assert_eq!(lines(window), [], "{label}: no line for the pointer");
+            window.pointer_up(at, MouseButton::Left, cx);
+            window.render_frame(cx);
         })
         .expect("the window is open");
         let after = widths(cx, &app);
@@ -486,11 +565,157 @@ fn a_focused_gap_shows_its_stripe_and_moves_with_the_arrow_keys(cx: &mut TestApp
     );
 }
 
-/// A rectangle clips what a card shows, so an opaque fill in it could square off a corner.
+/// What stands in the right panel while its corners are looked at.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    /// The tab as it opens, without a server.
+    Tab(&'static str),
+    FileTree,
+    FileSource,
+    FileTable,
+    #[cfg(feature = "panel-database")]
+    DatabaseRows,
+    #[cfg(feature = "panel-web-toolbar")]
+    DockedPage,
+}
+
+#[cfg(target_os = "macos")]
+impl Shown {
+    fn tab(self) -> RightPanelTab {
+        match self {
+            Self::Tab("diff") => RightPanelTab::Diff,
+            Self::Tab("device") => RightPanelTab::Device,
+            Self::Tab("pull-requests") => RightPanelTab::PullRequests,
+            Self::Tab("browser") => RightPanelTab::Browser,
+            Self::Tab(other) => panic!("no tab {other}"),
+            Self::FileTree | Self::FileSource | Self::FileTable => RightPanelTab::Files,
+            #[cfg(feature = "panel-database")]
+            Self::DatabaseRows => RightPanelTab::Database,
+            #[cfg(feature = "panel-web-toolbar")]
+            Self::DockedPage => RightPanelTab::Browser,
+        }
+    }
+
+    /// What is on screen once [`Self::fill`] took.
+    fn content(self) -> Option<&'static str> {
+        match self {
+            Self::Tab(_) => None,
+            Self::FileTree => Some("files-tree-scroll"),
+            Self::FileSource => Some("files-php-editor-wrap"),
+            Self::FileTable => Some("files-table"),
+            #[cfg(feature = "panel-database")]
+            Self::DatabaseRows => Some("db-results-across"),
+            #[cfg(feature = "panel-web-toolbar")]
+            Self::DockedPage => Some("browser-page-viewport"),
+        }
+    }
+
+    /// Fills the open tab past the card's bottom.
+    fn fill(self, app: &mut ConnMacApp, cx: &mut gpui_kit::Context<'_, ConnMacApp>) {
+        let right = app.right_panel_for_test().clone();
+        let numbered = |from: &str, to: &str| -> String {
+            (0..200).map(|n| format!("{from}{n}{to}\n")).collect()
+        };
+        match self {
+            Self::Tab(_) => {}
+            Self::FileTree => right.read(cx).files_for_test().update(cx, |files, cx| {
+                let entries = (0..60)
+                    .map(|n| {
+                        serde_json::from_value(serde_json::json!({
+                            "path": format!("file-{n:02}.rs"),
+                            "kind": "file",
+                        }))
+                        .expect("an entry")
+                    })
+                    .collect();
+                files.set_tree_for_test("/tmp/orbit-parity", vec![("", entries)], &[], None);
+                cx.notify();
+            }),
+            Self::FileSource => right.read(cx).files_for_test().update(cx, |files, cx| {
+                files.show_rendered_for_test("src/lib.rs", &numbered("let n = ", ";"), cx);
+                files.set_render_preview_for_test(false, cx);
+            }),
+            Self::FileTable => right.read(cx).files_for_test().update(cx, |files, cx| {
+                files.show_rendered_for_test("rows.csv", &numbered("a,b,c,d,", ""), cx);
+            }),
+            #[cfg(feature = "panel-database")]
+            Self::DatabaseRows => {
+                let database = right.read(cx).database_for_test().expect("Database");
+                database.update(cx, |database, cx| {
+                    let token = database.begin_vault_load_for_test();
+                    let connection = super::panels::unreachable_database();
+                    database.finish_vault_load_for_test(token, vec![connection], cx);
+                    database.choose_first_connection_for_test(cx);
+                    let rows: Vec<_> = (0..60)
+                        .map(|n| {
+                            serde_json::from_value(serde_json::json!({ "id": n, "title": "Row" }))
+                                .expect("a row")
+                        })
+                        .collect();
+                    database.show_result_for_test(
+                        (0..60).map(|n| format!("table_{n}")).collect(),
+                        conn_database::api::DatabaseQueryResult {
+                            columns: vec!["id".to_owned(), "title".to_owned()],
+                            row_count: rows.len(),
+                            rows,
+                            truncated: false,
+                            duration_ms: 1.0,
+                        },
+                        cx,
+                    );
+                });
+            }
+            #[cfg(feature = "panel-web-toolbar")]
+            Self::DockedPage => {
+                let id = app.right_panel_tabs().browser_ids().last().expect("a tab");
+                let page = app
+                    .browser_weak_for_test(id, cx)
+                    .and_then(|page| page.upgrade())
+                    .expect("Browser");
+                page.update(cx, |page, cx| {
+                    page.restore("https://example.test/", cx);
+                    let image = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 255, 255]));
+                    page.set_frame_for_test(
+                        std::sync::Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(
+                            image,
+                        )])),
+                        cx,
+                    );
+                    page.laravel_toolbar().update(cx, |bar, cx| {
+                        let page = serde_json::json!({ "request_id": "r1", "profiler": {} });
+                        bar.on_page_update(serde_json::from_value(page).expect("a page"), cx);
+                        assert!(bar.is_visible());
+                    });
+                    cx.notify();
+                });
+            }
+        }
+    }
+}
+
+/// A rectangle clips what a card shows, so an opaque fill in it could square off a corner. Every
+/// pixel outside a card's curve is the outer shell's, with the panels full, at whole and
+/// fractional widths, after each switch between them and with the pointer in either corner.
 #[cfg(target_os = "macos")]
 #[test]
 fn what_a_card_shows_leaves_its_corners_to_the_outer_shell() {
+    #[cfg(feature = "panel-web-toolbar")]
+    let _browser_mode = crate::panels::set_test_declarative_browser_enabled(Some(false));
     let mut ctx = headless_shot_context();
+    let shown = [
+        Shown::FileTree,
+        Shown::Tab("diff"),
+        Shown::FileSource,
+        Shown::Tab("browser"),
+        Shown::FileTable,
+        Shown::Tab("device"),
+        #[cfg(feature = "panel-database")]
+        Shown::DatabaseRows,
+        Shown::Tab("pull-requests"),
+        #[cfg(feature = "panel-web-toolbar")]
+        Shown::DockedPage,
+    ];
     for theme_id in ["dark-ocean", "conn-light"] {
         let tokens = theme(theme_id);
         let (window, app) = crate::panels::shots::open(
@@ -502,57 +727,98 @@ fn what_a_card_shows_leaves_its_corners_to_the_outer_shell() {
         ctx.update(|cx| {
             app.update(cx, |app, cx| {
                 app.set_shell(two_project_shell(), cx);
-                app.select_thread("thread-other", cx);
+                app.select_thread("thread-selected", cx);
             });
         });
-        for tab in [
-            RightPanelTab::Files,
-            RightPanelTab::Diff,
-            RightPanelTab::Browser,
-            RightPanelTab::Device,
-            RightPanelTab::Database,
-            RightPanelTab::PullRequests,
-        ] {
+        for shown in shown {
             ctx.update(|cx| {
                 app.update(cx, |app, cx| {
-                    app.add_right_panel_tab(tab.clone(), cx);
+                    app.add_right_panel_tab(shown.tab(), cx);
                     lay_out(app, (true, true, false), cx);
                 });
             });
             ctx.run_until_parked();
-            let (places, scale) = ctx
-                .update_window(window, |_, window, cx| {
-                    window.render_frame(cx);
-                    window.render_frame(cx);
-                    let tokens = app.read(cx).tokens_for_test().clone();
-                    let places: Vec<_> = cards(window, &tokens).into_iter().map(|c| c.0).collect();
-                    (places, window.scale_factor())
-                })
+            ctx.update_window(window, |_, window, cx| window.render_frame(cx))
                 .expect("the window is open");
-            let image = ctx.capture_screenshot(window).expect("a screenshot");
-            if let Some(dir) = std::env::var_os("CONN_SHELL_SHOTS_DIR") {
-                let name = format!("{theme_id}-{tab:?}.png");
-                image
-                    .save(std::path::Path::new(&dir).join(name))
-                    .expect("a saved PNG");
+            ctx.update(|cx| app.update(cx, |app, cx| shown.fill(app, cx)));
+            for width in [560.0, 433.3] {
+                ctx.update(|cx| {
+                    app.update(cx, |app, cx| app.set_right_panel_width_for_test(width, cx));
+                });
+                ctx.run_until_parked();
+                for right_corner in [false, true] {
+                    let at = format!("{theme_id} {shown:?} {width} {right_corner}");
+                    let (places, scale) = ctx
+                        .update_window(window, |_, window, cx| {
+                            window.render_frame(cx);
+                            let tokens = app.read(cx).tokens_for_test().clone();
+                            let places: Vec<_> =
+                                cards(window, &tokens).into_iter().map(|c| c.0).collect();
+                            assert_eq!(places.len(), 3, "{at}");
+                            if let Some(id) = shown.content() {
+                                assert!(window.try_find(id).is_some(), "{at}: no {id}");
+                            }
+                            // A row under the pointer has its hover fill.
+                            let panel = places[2];
+                            let x = if right_corner {
+                                panel.right() - px(12.0)
+                            } else {
+                                panel.left() + px(12.0)
+                            };
+                            let pointer = point(x, panel.bottom() - px(12.0));
+                            window.pointer_move(pointer, None, cx);
+                            window.render_frame(cx);
+                            window.render_frame(cx);
+                            (places, window.scale_factor())
+                        })
+                        .expect("the window is open");
+                    let image = ctx.capture_screenshot(window).expect("a screenshot");
+                    if let Some(dir) = std::env::var_os("CONN_SHELL_SHOTS_DIR") {
+                        let name = format!("{}.png", at.replace([' ', '(', ')', '"'], "-"));
+                        image
+                            .save(std::path::Path::new(&dir).join(name))
+                            .expect("a saved PNG");
+                    }
+                    assert_corners_are_the_shells(&image, &places, scale, &at);
+                }
             }
-            let pixel = |x: Pixels, y: Pixels| {
-                *image.get_pixel((f32::from(x) * scale) as u32, (f32::from(y) * scale) as u32)
-            };
-            assert_eq!(places.len(), 3, "{theme_id} {tab:?}");
-            let shell = pixel(places[0].right() + px(2.0), places[0].center().y);
-            for (index, card) in places.iter().enumerate() {
+        }
+    }
+}
+
+/// Every pixel in a corner of `cards` that is a device pixel or more outside the curve has the
+/// outer shell's colour.
+#[cfg(target_os = "macos")]
+fn assert_corners_are_the_shells(
+    image: &image::RgbaImage,
+    cards: &[Bounds<Pixels>],
+    scale: f32,
+    at: &str,
+) {
+    let device = |v: Pixels| (f32::from(v) * scale).round();
+    let gap = cards[0].right() + px(PANEL_GAP_PX / 2.0);
+    let shell = *image.get_pixel(device(gap) as u32, device(cards[0].center().y) as u32);
+    let radius = 14.0 * scale;
+    for (index, card) in cards.iter().enumerate() {
+        let (left, right) = (device(card.left()), device(card.right()));
+        let (top, bottom) = (device(card.top()), device(card.bottom()));
+        for down in 0..radius as u32 {
+            for across in 0..radius as u32 {
+                let (dx, dy) = (across as f32 + 0.5, down as f32 + 0.5);
+                if (radius - dx).hypot(radius - dy) < radius + 1.0 {
+                    continue;
+                }
                 for (x, y) in [
-                    (card.left() + px(1.0), card.top() + px(1.0)),
-                    (card.right() - px(2.0), card.top() + px(1.0)),
-                    (card.left() + px(1.0), card.bottom() - px(2.0)),
-                    (card.right() - px(2.0), card.bottom() - px(2.0)),
+                    (left + dx, top + dy),
+                    (right - dx, top + dy),
+                    (left + dx, bottom - dy),
+                    (right - dx, bottom - dy),
                 ] {
-                    let corner = pixel(x, y);
+                    let pixel = *image.get_pixel(x as u32, y as u32);
                     // The composer's shadow may tint a corner by a shade; a fill is far off.
                     assert!(
-                        (0..4).all(|c| corner.0[c].abs_diff(shell.0[c]) <= 2),
-                        "{theme_id} {tab:?}: card {index} at {x:?}, {y:?}: {corner:?}, {shell:?}"
+                        (0..4).all(|c| pixel.0[c].abs_diff(shell.0[c]) <= 2),
+                        "{at}: card {index} at {x}, {y} of {card:?}: {pixel:?}, {shell:?}"
                     );
                 }
             }

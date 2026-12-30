@@ -241,7 +241,7 @@ fn shell_panel(
         };
         gpui_kit::open_window(options, cx, |window, cx| {
             window.activate_window();
-            let panel = cx.new(|cx| DevicePanel::new(tokens, window, cx));
+            let panel = cx.new(|cx| DevicePanel::new(tokens, Default::default(), window, cx));
             cx.new(|_| Shell { panel, width })
         })
         .expect("window opens")

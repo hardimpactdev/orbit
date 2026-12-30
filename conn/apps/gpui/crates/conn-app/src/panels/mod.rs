@@ -3136,7 +3136,7 @@ impl RightPanel {
             return device.clone();
         }
         let tokens = self.tokens.clone();
-        let device = cx.new(|cx| DevicePanel::new(tokens, window, cx));
+        let device = cx.new(|cx| DevicePanel::new(tokens, self.card_clip.clone(), window, cx));
         cx.subscribe(&device, |_, _, _: &device::RefreshVirtualMachines, cx| {
             cx.emit(RightPanelEvent::RefreshVirtualMachines);
         })
@@ -4831,7 +4831,7 @@ impl Render for RightPanel {
             self.terminal.update(cx, |p, cx| p.ensure_started(cx));
         }
 
-        let card_bg = to_hsla(self.tokens.shell_card);
+        let card_bg = to_hsla(chrome::card_solid_fill(&self.tokens));
         let divider = to_hsla(self.tokens.shell_divider);
         // During an update handover no Chromium surface mounts until the old process exits.
         let deferred = self.deferred_web_surface();

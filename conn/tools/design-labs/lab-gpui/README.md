@@ -209,7 +209,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Keyboard:** ⌘B list, ⌘J terminal, ⌘⌥B panel, ⌘, Settings. The gap takes the focus and moves 8px with ← and →; focus shows a 2px line in it.
 
-**Unlike the app:** the app has the separate cards and their gaps. Still different: its cards have 24px corners at the top and a half-pixel line around them, and the thread and the panel are darker than the list, whose fill (`thread_list_fill`) all three get. There are no dividers in its top bar. Its buttons and tabs there have 8px corners, "add" is 24px, and the buttons over the thread stand 4px apart.
+**Unlike the app:** the cards, their gaps and the short dividers are the app's too. Still different: the app's buttons and tabs in the top bar have 8px corners, "add" is 24px, and the buttons over the thread stand 4px apart.
 
 **Open:** the terminal that opens under the thread (⌘J, [as the lab has it](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.terminalDrawer=open)) is not designed yet. It keeps its look, inside the thread's new corners.
 

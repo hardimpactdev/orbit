@@ -15,8 +15,8 @@ use super::{
 
 const LONG_TITLE: &str =
     "Let the thread shrink beside a wide right panel without the title running into the controls";
-/// The hairline edge of the thread's card, which its content starts inside.
-const EDGE_PX: f32 = crate::shell::INNER_BORDER_PX;
+/// The edge of the thread's card, which its content starts inside.
+const EDGE_PX: f32 = crate::shell::CARD_EDGE_PX;
 /// The default sidebar and the two 4px gaps beside the chat.
 const BESIDE_CHAT_PX: f32 = conn_state::SIDEBAR_DEFAULT_WIDTH + 8.0;
 
@@ -71,7 +71,7 @@ fn settle(cx: &mut TestAppContext, window: AnyWindowHandle) {
 }
 
 /// A window with the long thread open, a model with an effort word and the right panel open.
-fn mount_thread(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnMacApp>) {
+pub(super) fn mount_thread(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnMacApp>) {
     let (window, app) = mount_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {

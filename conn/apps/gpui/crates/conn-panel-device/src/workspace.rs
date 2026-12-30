@@ -128,14 +128,16 @@ pub(super) fn render_workspace(
     if panel.tools_open {
         let tools = render_tools_panel(panel, open, cx);
         workspace = workspace.child(if panel.overlays_tools() {
-            tools
+            let fill = to_hsla(chrome::card_solid_fill(tokens));
+            div()
                 .absolute()
                 .top(px(BAR_HEIGHT_PX))
                 .right_0()
                 .bottom_0()
                 .max_w_full()
-                .bg(to_hsla(tokens.shell_card))
                 .occlude()
+                .child(panel.card_clip.background(fill))
+                .child(tools.relative().h_full().max_w_full())
         } else {
             tools.h_full()
         });
