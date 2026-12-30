@@ -1381,7 +1381,7 @@ impl Host for Fake {
         })
     }
 
-    fn instance_wake(&self, _id: i64, files: Vec<AgentHomeFile>) -> BoxFuture<'_, HostResult<()>> {
+    fn instance_wake(&self, id: i64, files: Vec<AgentHomeFile>) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async move {
             self.called("instance_wake");
             self.wake_files.lock().unwrap().push(files);
@@ -1397,6 +1397,15 @@ impl Host for Fake {
             // The wake waits for a running sleep to end: then the task instance sleeps.
             if std::mem::take(&mut *self.sleeping.lock().unwrap()) {
                 *self.power.lock().unwrap() = "asleep";
+            }
+            // As core does: a copy that fell asleep since its wake was admitted without slots stays asleep.
+            if self.power() == "asleep"
+                && self.node_task_slots.lock().unwrap().is_some()
+                && !wake::claimed_on("dev").await.contains(&id)
+            {
+                self.called("instance_wake_refused");
+                let code = orbit_extension::INSTANCE_TASK_CAPACITY_REACHED;
+                return Err(Refusal::new(429, code, "It holds no task slots."));
             }
             let error = self.wake_error.lock().unwrap().clone();
             mac_power("instance.wake", error.is_none().then_some("awake")).await?;
@@ -4925,9 +4934,9 @@ mod deferred_wakes {
     use super::*;
     use crate::{queue, teardown};
 
-    const OTHER: i64 = INSTANCE + 1;
+    pub(super) const OTHER: i64 = INSTANCE + 1;
 
-    fn slots(fake: &Fake, cap: u16, used: usize) {
+    pub(super) fn slots(fake: &Fake, cap: u16, used: usize) {
         *fake.node_task_slots.lock().unwrap() = Some(cap);
         *fake.used_task_slots.lock().unwrap() = used;
     }
@@ -4940,18 +4949,18 @@ mod deferred_wakes {
     }
 
     /// A step of `task` asks for its wake.
-    async fn ask(fake: &Arc<Fake>, task: i64) {
+    pub(super) async fn ask(fake: &Arc<Fake>, task: i64) {
         tasks_store::request_wake(task, Utc::now()).await.unwrap();
         signal(fake).await;
     }
 
-    async fn signal(fake: &Arc<Fake>) {
+    pub(super) async fn signal(fake: &Arc<Fake>) {
         queue::wake_linux(&fake.host()).await;
         queue::settled().await;
     }
 
     /// Another running task, with sleeping task instance [`OTHER`].
-    async fn another() -> i64 {
+    pub(super) async fn another() -> i64 {
         let id = tasks_store::insert(
             &tasks_store::New {
                 parent: None,
@@ -4978,7 +4987,7 @@ mod deferred_wakes {
         id
     }
 
-    async fn waiting(task: i64) -> Value {
+    pub(super) async fn waiting(task: i64) -> Value {
         let shown = tasks::show(task).await.unwrap();
         assert_eq!(shown["start_waiting"], Value::Null, "{shown}");
         shown["wake_waiting"].clone()
@@ -4998,7 +5007,7 @@ mod deferred_wakes {
             .collect()
     }
 
-    async fn reserved() -> Vec<String> {
+    pub(super) async fn reserved() -> Vec<String> {
         crate::Tasks.deferred_linux_wake_nodes().await.unwrap()
     }
 
@@ -5251,6 +5260,34 @@ mod deferred_wakes {
         assert_eq!(waiting(group.id).await, Value::Null);
         woken(&fake).await;
         assert_eq!(fake.calls()[0], "instance_wake");
+        assert_eq!(woke(&fake), [group.id]);
+    }
+
+    /// A node that loses its slot limit while it is offline keeps its deferred wakes until it is back.
+    #[laravel::test(app = app)]
+    async fn wake_waiting_outlives_a_slot_limit_removed_offline(_app: Application) {
+        let group = task_with_instance().await;
+        let fake = fake("asleep").await;
+        slots(&fake, 1, 1);
+        ask(&fake, group.id).await;
+        let before = waiting(group.id).await;
+        *fake.node_offline.lock().unwrap() = true;
+        *fake.node_task_slots.lock().unwrap() = None;
+        signal(&fake).await;
+        let offline = waiting(group.id).await;
+        assert_eq!(
+            offline["message"],
+            "Linux task node dev is offline: the wake waits until it comes online."
+        );
+        assert_eq!(offline["since"], before["since"]);
+        assert_eq!(reserved().await, [""; 0]);
+        assert_eq!(woke(&fake), [0; 0]);
+
+        let _gate = hold(&fake);
+        *fake.node_offline.lock().unwrap() = false;
+        signal(&fake).await;
+        signal(&fake).await;
+        assert_eq!(waiting(group.id).await, Value::Null);
         assert_eq!(woke(&fake), [group.id]);
     }
 

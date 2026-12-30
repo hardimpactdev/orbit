@@ -921,7 +921,7 @@ async fn is_counted_linux_task_copy(id: i64) -> Result<bool> {
 
 /// Whether Instance `id` is a sleeping Linux task Instance, whose open wake holds one of its node's `task_slots`
 /// ([`waking_linux_task_slots`]). A feature Instance's wake holds none.
-pub(super) async fn is_sleeping_linux_task_copy(id: i64) -> Result<bool> {
+pub(crate) async fn is_sleeping_linux_task_copy(id: i64) -> Result<bool> {
     is_linux_task_copy(id, power::ASLEEP).await
 }
 

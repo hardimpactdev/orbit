@@ -2745,6 +2745,187 @@ mod nested_fleet_weight {
         assert_eq!(wake_waiting(&s, task).await, Value::Null);
     }
 
+    /// Parks `task`, whose Instance is awake, while the node holds the receipt of its sleep. Answers the sleep's order.
+    async fn held_sleep(s: &TestState, copy: i64) -> String {
+        let agent = s.bus.agent().unwrap();
+        agent.hold_kind(action::INSTANCE_SLEEP_FROZEN);
+        // The Hub's start parks every task that only waits.
+        crate::extensions::reconcile_runtime("tasks").await;
+        ordered(s, action::INSTANCE_SLEEP_FROZEN, copy).await.1
+    }
+
+    /// The copies the node was asked to wake, in order.
+    fn wakes(s: &TestState) -> Vec<i64> {
+        let runs = s.bus.agent().unwrap().runs();
+        let wakes = runs.iter().filter(|run| run.kind == action::INSTANCE_WAKE);
+        wakes
+            .map(|run| run.params["instance_id"].as_i64().unwrap())
+            .collect()
+    }
+
+    async fn wake_waits_for(s: &TestState, task: i64, part: &str) -> Value {
+        let mut waiting = Value::Null;
+        for _ in 0..500 {
+            waiting = wake_waiting(s, task).await;
+            if waiting["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(part))
+            {
+                return waiting;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the wake of task {task} does not wait for {part:?}: {waiting}");
+    }
+
+    /// A step asks for a wake while the node still puts its task Instance to sleep. The slot that sleep frees is not its
+    /// own any more: an older wake that waits for two slots goes first.
+    #[laravel::test(app = linux_app)]
+    async fn a_wake_asked_for_during_a_held_sleep_takes_its_turn_after_it(app: Application) {
+        let Fleet { s, plain, nested } = beast(&app, 2).await;
+        s.bus.agent().unwrap().hold_kind(action::INSTANCE_WAKE);
+        let holder = add_active_task_copy(plain.0, plain.1, "beast", "holder").await;
+        let light = add_active_task_copy(plain.0, plain.1, "beast", "light").await;
+        let (older, heavy) = parked(&app, nested, "heavy").await;
+        ask_wake(&app, older).await;
+        let younger = waiting_task(plain.0, light).await;
+        let sleeping = held_sleep(&s, light).await;
+        ask_wake(&app, younger).await;
+        assert_eq!(wakes(&s), [0; 0]);
+        assert_eq!(taken().await, 2);
+
+        assert!(s.bus.release_order(&sleeping));
+        let waiting = wake_waits_for(&s, younger, "an older wake waits").await;
+        assert_eq!(waiting["code"], INSTANCE_TASK_CAPACITY_REACHED);
+        changed(&app).await;
+        assert_eq!(idb::get(light).await.unwrap().unwrap().power, "asleep");
+        assert_eq!(wakes(&s), [0; 0], "the older wake still lacks a slot");
+        assert_eq!(taken().await, 1);
+        let shown = show(&s, &json!(younger)).await;
+        assert_eq!(shown["needs_attention"], false, "{shown}");
+        assert_eq!(shown["wake_waiting"]["since"], waiting["since"]);
+
+        // The other slot gets free: the older wake, and the younger one after it.
+        sleep(&app, holder).await;
+        let (_, wake) = ordered(&s, action::INSTANCE_WAKE, heavy).await;
+        assert_eq!(wakes(&s), [heavy]);
+        assert!(!wake_waiting(&s, younger).await.is_null());
+        // Its task parks again, and nothing holds that sleep's receipt back any longer than this.
+        s.bus.release_order(&wake);
+        let (_, parks) = ordered(&s, action::INSTANCE_SLEEP_FROZEN, heavy).await;
+        for _ in 0..500 {
+            if s.bus.release_order(&parks) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        ordered(&s, action::INSTANCE_WAKE, light).await;
+        assert_eq!(wakes(&s), [heavy, light], "each once");
+        assert_eq!(wake_waiting(&s, younger).await, Value::Null);
+        s.bus.release_held();
+    }
+
+    /// The other way round: the wake asked for during the sleep is the older one, so neither a younger wake nor a start
+    /// takes the slot that sleep frees.
+    #[laravel::test(app = linux_app)]
+    async fn a_wake_asked_for_during_a_held_sleep_keeps_its_place(app: Application) {
+        let Fleet { s, plain, .. } = beast(&app, 1).await;
+        s.bus.agent().unwrap().hold_kind(action::INSTANCE_WAKE);
+        let first = add_active_task_copy(plain.0, plain.1, "beast", "first").await;
+        let (younger, second) = parked(&app, plain, "second").await;
+        let older = waiting_task(plain.0, first).await;
+        let sleeping = held_sleep(&s, first).await;
+        ask_wake(&app, older).await;
+        ask_wake(&app, younger).await;
+        assert!(!wake_waiting(&s, younger).await.is_null());
+        let (task, waits) = start(&app, &s, plain.0).await;
+        assert!(waits);
+
+        assert!(s.bus.release_order(&sleeping));
+        for _ in 0..500 {
+            if !wakes(&s).is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        changed(&app).await;
+        assert_eq!(wakes(&s), [first], "not {second}");
+        assert!(!wake_waiting(&s, younger).await.is_null());
+        assert!(task_copy(plain.0, &task).await.is_none());
+        s.bus.release_held();
+    }
+
+    /// A deferred safety wake of a cancel outlives its node's maintenance, also when the node loses its slot limit
+    /// meanwhile: nothing is sent and nothing is held for unsaved work. The node's return wakes the Instance once.
+    async fn unlimited_while_offline(app: &Application, enabled: Value) {
+        let Fleet { s, plain, .. } = beast(app, 1).await;
+        patch_task_settings(&s, "beast", enabled.clone(), json!(1)).await;
+        s.bus.agent().unwrap().hold_kind(action::INSTANCE_WAKE);
+        add_active_task_copy(plain.0, plain.1, "beast", "holder").await;
+        let (task, copy) = parked(app, plain, "parked").await;
+        db::sql("DELETE FROM task_publications WHERE task_id = ?1")
+            .unwrap()
+            .bind(task)
+            .statement()
+            .await
+            .unwrap();
+        let path = format!("{T}/{task}/cancel");
+        let (st, body) = call(&s, Method::POST, &path, None).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+        lifecycle_done(app, &body["data"], "tasks.cancel").await;
+        settle_linux_wakeups(app).await;
+        let before = wake_waiting(&s, task).await;
+        assert_eq!(before["code"], INSTANCE_TASK_CAPACITY_REACHED);
+        let pending = async || {
+            db::sql(
+                "SELECT teardown_end || ' ' || wake_requested_at FROM task_instances WHERE task_id = ?1",
+            )
+            .unwrap()
+            .bind(task)
+            .scalar::<String>()
+            .await
+            .unwrap()
+        };
+        let request = pending().await.unwrap();
+        assert!(request.starts_with("cancel "), "{request}");
+
+        crate::presence::test_go_offline(&s, "beast", Utc::now()).await;
+        settle_linux_wakeups(app).await;
+        patch_task_settings(&s, "beast", enabled, json!(null)).await;
+        settle_linux_wakeups(app).await;
+        changed(app).await;
+        assert_eq!(pending().await.as_ref(), Some(&request));
+        let shown = show(&s, &json!(task)).await;
+        assert_eq!(shown["wake_waiting"]["since"], before["since"], "{shown}");
+        let message = shown["wake_waiting"]["message"].as_str().unwrap();
+        assert!(message.contains("offline"), "{message}");
+        assert_eq!(shown["needs_attention"], false, "{shown}");
+        assert_eq!(reserved_nodes().await, [""; 0]);
+        let started =
+            "SELECT COUNT(*) FROM operations WHERE kind IN ('tasks.wake', 'instance.wake')";
+        assert_eq!(super::super::runner::count(started).await, 0);
+
+        crate::presence::test_come_online(&s, "beast", Utc::now())
+            .await
+            .unwrap();
+        ordered(&s, action::INSTANCE_WAKE, copy).await;
+        assert_eq!(wake_waiting(&s, task).await, Value::Null);
+        changed(app).await;
+        assert_eq!(wakes(&s), [copy]);
+        assert_eq!(super::super::runner::count(started).await, 2, "one of each");
+        s.bus.release_held();
+    }
+
+    #[laravel::test(app = linux_app)]
+    async fn a_deferred_safety_wake_outlives_a_slot_limit_removed_offline(app: Application) {
+        unlimited_while_offline(&app, json!(true)).await;
+    }
+
+    #[laravel::test(app = linux_app)]
+    async fn a_deferred_safety_wake_outlives_it_on_a_node_no_setting_opts_in(app: Application) {
+        unlimited_while_offline(&app, json!(null)).await;
+    }
+
     /// The retry of a failed copy on its own node waits behind a deferred wake too, though a slot is free. The end of the
     /// task that waits frees no slot, and still lets the retry go.
     #[laravel::test(app = linux_failing_first_app)]
@@ -3503,6 +3684,60 @@ mod start_failover_respects_placement {
         assert_eq!(copy.node, "shark");
         assert_eq!(wait_create_for(&s, copy.id).await["status"], "succeeded");
         assert_eq!(orders(&s, action::INSTANCE_WAKE, 0), ["shark", "beast"]);
+    }
+
+    /// The cancel of a queued retry waits for its node to remove the failed copy, and holds the task meanwhile. A start
+    /// for another node goes on, and the copy that goes away is never created again.
+    #[laravel::test(app = failing_app)]
+    async fn a_cancel_that_waits_for_its_node_holds_up_no_start_elsewhere(app: Application) {
+        let s = pool(&app, 2).await;
+        let (healthy, default) = project(&s, "healthy").await;
+        let generic = create_project(&s, "generic").await;
+        add_default(generic, "beast").await;
+        let elsewhere = create_project(&s, "elsewhere").await;
+        add_default(elsewhere, "shark").await;
+        let (fleet, nested) = project(&s, "fleet").await;
+        super::nested_fleet_weight::nest(fleet).await;
+
+        let retry = todo_task(&s, generic).await;
+        begin_start(&app, &s, &retry).await;
+        let copy = task_copy(generic, &retry).await.unwrap();
+        assert_eq!(
+            (copy.node.as_str(), copy.status.as_str()),
+            ("beast", "failed")
+        );
+        add_active_task_copy(healthy, default, "beast", "holder").await;
+        let sleeper = add_active_task_copy(fleet, nested, "beast", "sleeper").await;
+        sleep(&app, sleeper).await;
+        ask_wake(&app, waiting_task(fleet, sleeper).await).await;
+        begin_start(&app, &s, &retry).await;
+        settle_linux_wakeups(&app).await;
+        queued_at(&s, generic, &retry, 1).await;
+        assert_eq!(orders(&s, action::INSTANCE_CREATE, 0), ["beast"]);
+
+        let agent = Arc::clone(s.bus.agent().unwrap());
+        agent.hold_kind(action::INSTANCE_DESTROY);
+        let path = format!("{T}/{retry}/cancel");
+        let (st, body) = call(&s, Method::POST, &path, None).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+        agent.wait_for_held_receipt().await;
+        let other = todo_task(&s, elsewhere).await;
+        begin_start(&app, &s, &other).await;
+        let admitted = wait_task_copy(elsewhere, &other).await;
+        assert_eq!(admitted.node, "shark");
+        assert_eq!(
+            wait_create_for(&s, admitted.id).await["status"],
+            "succeeded"
+        );
+        assert_eq!(agent.pending_count(), 1, "the destroy still waits");
+        assert_eq!(show(&s, &retry).await["status"], "todo");
+
+        s.bus.release_held();
+        lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+        settle_linux_wakeups(&app).await;
+        assert_eq!(show(&s, &retry).await["status"], "cancelled");
+        assert!(task_copy(generic, &retry).await.is_none());
+        assert_eq!(orders(&s, action::INSTANCE_CREATE, 0), ["beast", "shark"]);
     }
 
     /// Taking a broken replica node out of task placement leaves the default's node as the only one that takes copies.

@@ -13,9 +13,12 @@
 //! admits the wakes that wait ([`crate::wake::drain_linux`]), then another drains the starts behind them ([`drain_linux`]).
 //! A start's attempt can wait for its node, so the wakes have a worker of their own that never does.
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use chrono::{DateTime, Utc};
@@ -41,6 +44,8 @@ pub(crate) struct Queues {
     /// The Linux wakes, and the epoch of every Linux signal.
     linux: Mutex<Option<Arc<HostQueue>>>,
     linux_starts: Mutex<Option<Arc<HostQueue>>>,
+    /// The tasks whose lock holder removes their copy now ([`removing`]).
+    removals: watch::Sender<HashSet<i64>>,
 }
 
 impl Queues {
@@ -142,6 +147,57 @@ pub(crate) async fn linux_epoch() -> u64 {
         return 0;
     };
     Queues::running(&queues.linux).map_or(0, |queue| queue.requested.load(Ordering::SeqCst))
+}
+
+/// One task in [`Queues::removals`].
+struct Removal {
+    queues: Arc<Queues>,
+    task: i64,
+}
+
+impl Drop for Removal {
+    fn drop(&mut self) {
+        self.queues.removals.send_modify(|tasks| {
+            tasks.remove(&self.task);
+        });
+    }
+}
+
+/// Runs `work`, which holds `task`'s lock and removes its copy, which can take as long as the copy's node does. The
+/// Linux start worker passes the task over meanwhile, also when it waits for the task already ([`removal_begins`]). The
+/// end of `work` signals the queue, so a start that `work` left in the queue is looked at again.
+pub(crate) async fn removing<T>(
+    host: &Arc<dyn Host>,
+    task: i64,
+    work: impl Future<Output = T> + Send,
+) -> T {
+    let Ok(queues) = laravel::resolve::<Queues>().await else {
+        return work.await;
+    };
+    let queues: Arc<Queues> = queues.into();
+    queues.removals.send_modify(|tasks| {
+        tasks.insert(task);
+    });
+    let removal = Removal { queues, task };
+    let done = work.await;
+    drop(removal);
+    wake_linux(host).await;
+    done
+}
+
+/// Waits until `task`'s lock holder removes its copy ([`removing`]), at once if it does now. Never ends otherwise.
+pub(crate) async fn removal_begins(task: i64) {
+    if let Ok(queues) = laravel::resolve::<Queues>().await {
+        let mut removals = queues.removals.subscribe();
+        if removals
+            .wait_for(|tasks| tasks.contains(&task))
+            .await
+            .is_ok()
+        {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 /// Waits until every Linux signal sent so far has had the waiting wakes admitted or deferred again.
@@ -329,6 +385,9 @@ pub(crate) fn is_eligible_linux_task_node(nodes: &[LinuxTaskNode], node: &str) -
 /// fleet-wide shortcut comes first: which nodes take a copy depends on the Project, so it could pass over an older start
 /// and let a younger one take its slot. A slot can also get free after an older start was passed over in this pass. So
 /// before a start goes, the older ones that waited are asked again, and one that need not wait any more goes first.
+///
+/// A start whose task is held by someone who removes its copy is passed over: that can take as long as a node does
+/// ([`removing`]). A start behind any other holder is waited for, so it keeps its place.
 pub(crate) async fn drain_linux(host: &Arc<dyn Host>) -> HostResult<()> {
     if !host.extension_enabled(SLUG).await? {
         return Ok(());

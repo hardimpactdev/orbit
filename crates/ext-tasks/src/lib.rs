@@ -301,9 +301,9 @@ impl Extension for Tasks {
                 .await
                 .map_err(database_error)?
                 .into();
-            lifecycle::resume_waiting(&host, Some(project), lifecycle::Claim::Wait).await?;
+            // The queue first: a resumed start can wait for whoever holds its task.
             queue::wake_linux(&host).await;
-            Ok(())
+            lifecycle::resume_waiting(&host, Some(project), lifecycle::Claim::Wait).await
         })
     }
 

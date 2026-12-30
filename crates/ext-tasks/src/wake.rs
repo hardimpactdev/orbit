@@ -14,12 +14,14 @@
 //!
 //! A sleeping Linux task instance needs its node's `task_slots` to wake. A requested wake that finds too few records why it
 //! waits (`wake_waiting`) and reserves its node: [`drain_linux`] admits the wakes of each node in request order, and core
-//! places no new copy on a node that [`reserved_nodes`] names. Every new wake and every retry goes through the one queue
+//! places no new copy on a node that [`reserved_nodes`] names. A task instance that is awake when its wake is admitted needs
+//! none, but the Operation that holds it may be its sleep. Core never wakes it without slots then: the wake goes back to
+//! the queue and takes its turn ([`send_back`]). Every new wake and every retry goes through the one queue
 //! [`crate::queue::wake_linux`] signals. Reads derive `hub.instance_state` here
 //! ([`observe`]) from records only, without a lock, a wake or a Conn session.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
@@ -51,6 +53,8 @@ pub(crate) const KIND: &str = "tasks.wake";
 pub(crate) struct WakeState {
     pending: tokio::sync::watch::Sender<u64>,
     in_flight: Mutex<HashMap<String, Vec<i64>>>,
+    /// The tasks whose running Linux wake was admitted without slots ([`Unslotted`]).
+    unslotted: Mutex<HashSet<i64>>,
 }
 
 impl Default for WakeState {
@@ -58,6 +62,7 @@ impl Default for WakeState {
         Self {
             pending: tokio::sync::watch::Sender::new(0),
             in_flight: Mutex::default(),
+            unslotted: Mutex::default(),
         }
     }
 }
@@ -114,8 +119,48 @@ impl Drop for WakeSlotGuard {
     }
 }
 
+/// The running wake of a Linux task instance that needed no slot when it was admitted, until its node wake settles. Should
+/// the task instance fall asleep first, the wake counts among those that wait for slots, so nothing younger takes the
+/// slots that sleep frees before the wake asks for them.
+struct Unslotted {
+    state: Arc<WakeState>,
+    task: i64,
+}
+
+impl Unslotted {
+    fn new(state: &Arc<WakeState>, task: i64) -> Self {
+        let unslotted = Self {
+            state: Arc::clone(state),
+            task,
+        };
+        unslotted.tasks().insert(task);
+        unslotted
+    }
+
+    fn tasks(&self) -> std::sync::MutexGuard<'_, HashSet<i64>> {
+        self.state
+            .unslotted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Drop for Unslotted {
+    fn drop(&mut self) {
+        self.tasks().remove(&self.task);
+    }
+}
+
+/// What an admitted wake holds until its node wake settles.
+enum Hold {
+    /// A Mac's slot is durable ([`claim_wake_slot`]).
+    Mac,
+    Slots(#[expect(dead_code, reason = "held until it drops")] WakeSlotGuard),
+    Unslotted(#[expect(dead_code, reason = "held until it drops")] Unslotted),
+}
+
 enum SlotAdmission {
-    Ready(Option<WakeSlotGuard>),
+    Ready(Hold),
     /// The node cannot take the wake now, and why.
     Deferred(String),
 }
@@ -154,11 +199,23 @@ struct Sleeper {
     needed: usize,
 }
 
-/// The deferred Linux wakes whose task instance still sleeps, in request order. One that is gone, being removed or already
-/// awake needs no slot.
+/// The Linux wakes that wait for slots while their task instance sleeps, in request order: those that were refused them, and
+/// those whose task instance fell asleep after they were admitted without ([`Unslotted`]). One that is gone, being removed
+/// or already awake needs no slot.
 async fn sleepers(host: &dyn Host) -> HostResult<Vec<Sleeper>> {
+    let state = state().await;
+    let unslotted = |task: i64| {
+        state
+            .unslotted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&task)
+    };
     let mut sleepers = Vec::new();
-    for wake in store::deferred_linux_wakes().await? {
+    for wake in store::linux_wakes().await? {
+        if !wake.waiting && !unslotted(wake.task) {
+            continue;
+        }
         let Some(facts) = host.instance(wake.instance).await? else {
             continue;
         };
@@ -359,16 +416,26 @@ fn takes_slot(facts: &InstanceFacts) -> bool {
 ///
 /// Wakes take a node's slots in request order: while an older one waits for slots it can get, a later one waits behind it,
 /// even if it would fit. An explicit `task:wake` without a waiting step comes last. A wake that needs more than `cap` can
-/// get none, so nothing waits behind it. While the node is offline a wake that waits goes on waiting, instead of failing.
+/// get none, so nothing waits behind it. While the node is offline a wake that waits goes on waiting, instead of failing,
+/// also when the node lost its `cap` meanwhile. Without a `cap` nothing else makes a wake wait.
 async fn deferral(
     host: &dyn Host,
     task: i64,
     node: &NodeFacts,
-    cap: u16,
     slots: TaskSlots,
 ) -> HostResult<Option<String>> {
     let TaskSlots { used, needed } = slots;
     let name = &node.name;
+    let Some(cap) = node.task_slots else {
+        let waits = !node.online
+            && sleepers(host)
+                .await?
+                .iter()
+                .any(|sleeper| sleeper.node == *name);
+        return Ok(waits.then(|| {
+            format!("Linux task node {name} is offline: the wake waits until it comes online.")
+        }));
+    };
     let whole = usize::from(cap);
     if needed > whole {
         return Ok(Some(format!(
@@ -421,40 +488,38 @@ async fn claim_linux_slot(
     task: i64,
     asker: Asker,
 ) -> HostResult<SlotAdmission> {
+    let unslotted = || Hold::Unslotted(Unslotted::new(state, task));
     let Some(binding) = store::task_instance(task).await? else {
-        return Ok(SlotAdmission::Ready(None));
+        return Ok(SlotAdmission::Ready(unslotted()));
     };
     let Some(instance) = binding.instance_id else {
-        return Ok(SlotAdmission::Ready(None));
+        return Ok(SlotAdmission::Ready(unslotted()));
     };
     let Some(facts) = host.instance(instance).await? else {
-        return Ok(SlotAdmission::Ready(None));
+        return Ok(SlotAdmission::Ready(unslotted()));
     };
     if binding.host.is_some() || facts.vm_template.is_some() {
         if binding.host.as_deref() != Some(facts.node.as_str()) || facts.vm_template.is_none() {
             return Err(unavailable());
         }
         // Mac slots are durable and claimed with the Operation in begin.
-        return Ok(SlotAdmission::Ready(None));
+        return Ok(SlotAdmission::Ready(Hold::Mac));
     }
     if !takes_slot(&facts) {
-        return Ok(SlotAdmission::Ready(None));
+        return Ok(SlotAdmission::Ready(unslotted()));
     }
     tasks::transaction(async {
         let Some(node) = host.node(&facts.node).await? else {
-            return Ok(SlotAdmission::Ready(None));
-        };
-        let Some(cap) = node.task_slots else {
-            return Ok(SlotAdmission::Ready(None));
+            return Ok(SlotAdmission::Ready(unslotted()));
         };
         let slots = host.wake_task_slots(instance).await?;
-        if let Some(message) = deferral(host, task, &node, cap, slots).await? {
+        if let Some(message) = deferral(host, task, &node, slots).await? {
             tracing::info!(
                 task,
                 node = %facts.node,
                 used = slots.used,
                 needed = slots.needed,
-                cap,
+                cap = node.task_slots,
                 "Deferring task instance wake: {message}"
             );
             if asker == Asker::Request
@@ -470,6 +535,9 @@ async fn claim_linux_slot(
             }
             return Ok(SlotAdmission::Deferred(message));
         }
+        if node.task_slots.is_none() {
+            return Ok(SlotAdmission::Ready(unslotted()));
+        }
         state
             .in_flight
             .lock()
@@ -477,7 +545,7 @@ async fn claim_linux_slot(
             .entry(facts.node.clone())
             .or_default()
             .push(instance);
-        Ok(SlotAdmission::Ready(Some(WakeSlotGuard {
+        Ok(SlotAdmission::Ready(Hold::Slots(WakeSlotGuard {
             state: Arc::clone(state),
             node: facts.node.clone(),
             instance_id: instance,
@@ -529,11 +597,11 @@ async fn admit_requested(host: &Arc<dyn Host>, task: i64, lock: HostLock) -> Hos
         crate::merged::schedule(task);
         return Ok(());
     }
-    let slot = match claim_linux_slot(&state().await, &**host, task, Asker::Request).await? {
-        SlotAdmission::Ready(slot) => slot,
+    let hold = match claim_linux_slot(&state().await, &**host, task, Asker::Request).await? {
+        SlotAdmission::Ready(hold) => hold,
         SlotAdmission::Deferred(_) => return Ok(()),
     };
-    match begin(host, task, lock, None, slot).await {
+    match begin(host, task, lock, None, hold).await {
         // A rolled-back admission leaves the original wake request deferred.
         Err(error) if error.code == orbit_extension::INSTANCE_TASK_CAPACITY_REACHED => Ok(()),
         result => result.map(drop),
@@ -608,15 +676,15 @@ async fn claim_wake_slot(host: &dyn Host, task: i64) -> HostResult<()> {
 /// Starts task `task`'s `tasks.wake` Operation, holding `lock` until it ends. The transaction that records the Operation
 /// (and a keyed request's `Idempotency-Key`) also records it as the task's running wake and, for `task:wake`, binds the
 /// request to it; only then is the wake dispatched. A failure there rolls all of it back with nothing sent. A wake for
-/// `request` wakes only the task instance it named. `slot` is the node's task slot the wake of a sleeping Linux task
-/// instance claimed ([`claim_linux_slot`]); it is released once the node wake settles, or when nothing is dispatched.
+/// `request` wakes only the task instance it named. `hold` is what [`claim_linux_slot`] admitted the wake with, such as
+/// the node's task slots; it is released once the node wake settles, or when nothing is dispatched.
 /// Called with [`start_key`] held, after [`running`] found none.
 async fn begin(
     host: &Arc<dyn Host>,
     task: i64,
     lock: HostLock,
     request: Option<Request>,
-    slot: Option<WakeSlotGuard>,
+    hold: Hold,
 ) -> HostResult<Uuid> {
     let worker = Arc::clone(host);
     let admission = Arc::clone(host);
@@ -642,7 +710,7 @@ async fn begin(
             crate::operation_input(task),
             lock,
             admit,
-            Box::pin(async move { wake(&worker, task, request, slot).await }),
+            Box::pin(async move { wake(&worker, task, request, hold).await }),
         )
         .await?;
     Ok(operation.id)
@@ -703,16 +771,16 @@ enum Outcome {
 /// held off runs once it is over.
 ///
 /// A wake that `task:wake` started (`request`) first checks that the task still names the task instance the request
-/// named; if it was replaced since, nothing is sent and the Operation fails with `tasks.instance_unavailable`. `slot`
-/// holds the node's task slot until the node wake settles.
+/// named; if it was replaced since, nothing is sent and the Operation fails with `tasks.instance_unavailable`. `hold`
+/// keeps the node's task slots until the node wake settles.
 async fn wake(
     host: &Arc<dyn Host>,
     task: i64,
     request: Option<Request>,
-    slot: Option<WakeSlotGuard>,
+    hold: Hold,
 ) -> HostResult<OperationOutput> {
     let mut completion_handled = false;
-    let woken = wake_and_resume(host, task, request, slot, &mut completion_handled).await;
+    let woken = wake_and_resume(host, task, request, hold, &mut completion_handled).await;
     if !completion_handled {
         crate::merged::after_hold(task).await?;
     }
@@ -731,14 +799,15 @@ pub(crate) async fn wake_job(
         instance,
         retry: false,
     });
-    wake(host, task, request, None).await
+    let hold = Hold::Unslotted(Unslotted::new(&state().await, task));
+    wake(host, task, request, hold).await
 }
 
 async fn wake_and_resume(
     host: &Arc<dyn Host>,
     task: i64,
     request: Option<Request>,
-    slot: Option<WakeSlotGuard>,
+    hold: Hold,
     completion_handled: &mut bool,
 ) -> HostResult<OperationOutput> {
     let binding = store::task_instance(task).await?;
@@ -748,7 +817,7 @@ async fn wake_and_resume(
             .as_ref()
             .is_some_and(|b| b.host.is_some() && !b.slot_held)
     {
-        give_back(host, slot).await;
+        give_back(host, hold).await;
         return replaced(host, task).await;
     }
     // The one safety wake of a teardown has its own short deadline: its end must not wait long for a task instance that
@@ -767,11 +836,17 @@ async fn wake_and_resume(
         }
         None => Ok(()),
     };
-    if woken.is_err() {
+    if let Err(error) = &woken
+        && error.code == orbit_extension::INSTANCE_TASK_CAPACITY_REACHED
+    {
+        *completion_handled = teardown;
+        return send_back(host, task, request, hold, error).await;
+    }
+    if woken.is_err() || matches!(hold, Hold::Unslotted(_)) {
         // This task's own wake still runs as far as the queue sees, so it is never doubled.
-        give_back(host, slot).await;
+        give_back(host, hold).await;
     } else {
-        drop(slot);
+        drop(hold);
     }
     let output = || {
         OperationOutput::new(Output {
@@ -924,12 +999,43 @@ async fn wake_and_resume(
     output()
 }
 
-/// Gives back the slots of a wake that did not use them, so the wakes and then the starts that wait for them are looked at.
-async fn give_back(host: &Arc<dyn Host>, slot: Option<WakeSlotGuard>) {
-    if slot.is_some() {
-        drop(slot);
+/// Lets go of what a Linux wake held without use, so the wakes and then the starts that waited for it are looked at.
+async fn give_back(host: &Arc<dyn Host>, hold: Hold) {
+    if !matches!(hold, Hold::Mac) {
+        drop(hold);
         crate::queue::wake_linux(host).await;
     }
+}
+
+/// Ends a wake whose task instance fell asleep after the wake was admitted without slots, so core refused it with `error`
+/// and sent nothing. The request goes back to the queue at its old place: from this transaction on it waits for slots as
+/// any deferred wake, and the queue admits it in its turn. Only a request that `task:wake` made itself ends with it.
+async fn send_back(
+    host: &Arc<dyn Host>,
+    task: i64,
+    request: Option<Request>,
+    hold: Hold,
+    error: &Refusal,
+) -> HostResult<OperationOutput> {
+    let lock = host.lock(SLUG, &task.to_string()).await?;
+    tasks::transaction(async {
+        if request.is_some_and(|r| r.retry) && store::teardown(task).await?.is_none() {
+            retire(host, task).await?;
+        }
+        clear_operation(host, task).await?;
+        store::defer_wake(
+            task,
+            orbit_extension::INSTANCE_TASK_CAPACITY_REACHED,
+            "The task instance fell asleep before its wake: the wake waits for its Linux task node's task slots.",
+            Utc::now(),
+        )
+        .await?;
+        workflow::changed(task).await
+    })
+    .await?;
+    drop(lock);
+    give_back(host, hold).await;
+    Err(error.clone())
 }
 
 /// A later sleep can finish after the node wakes but before this task releases
@@ -1399,18 +1505,18 @@ pub(crate) async fn explicit(
         // the wake key waits behind this claim and then finds this wake running. Waking a sleeping Linux task instance
         // takes its node's task slots, as Orbit's own wake does; a node that is full, or whose free slots an older wake
         // waits for, refuses the request and records nothing, and the slots go back if nothing is dispatched.
-        let slot = match claim_linux_slot(&state().await, &*host, id, Asker::Caller).await? {
-            SlotAdmission::Ready(slot) => slot,
+        let hold = match claim_linux_slot(&state().await, &*host, id, Asker::Caller).await? {
+            SlotAdmission::Ready(hold) => hold,
             SlotAdmission::Deferred(why) => return Err(refused_slots(&why)),
         };
-        let claimed = slot.is_some();
+        let linux = !matches!(hold, Hold::Mac);
         let wake = host
             .try_lock(SLUG, &format!("wake:{id}"))
             .unwrap_or_else(|_| HostLock::new(()));
-        match begin(&host, id, wake, Some(request), slot).await {
+        match begin(&host, id, wake, Some(request), hold).await {
             Ok(operation) => operation,
             Err(error) => {
-                if claimed {
+                if linux {
                     // Whoever found the slots taken meanwhile is asked again.
                     crate::queue::wake_linux(&host).await;
                 }

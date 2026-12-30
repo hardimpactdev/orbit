@@ -100,7 +100,8 @@ const TASK_HOLD_WAIT: Duration = Duration::from_hours(2);
 /// waits for an Operation that holds the Instance to end, on the lock map, before it wakes; and the wake waits until the
 /// Instance's Conn Server answers, so the step's first turn, check or export is not refused. An Instance that is not
 /// asleep needs no wake. `503 instance.wake_failed` with the wake's error when it fails, and when the Instance stayed
-/// held for [`TASK_HOLD_WAIT`]. `files` are the current agent home files of a macOS task VM ([`power::wake`]).
+/// held for [`TASK_HOLD_WAIT`]. `429 instance.task_capacity_reached`, with nothing recorded or sent, when the Instance
+/// fell asleep after its wake was admitted without `task_slots`: Tasks asks for them and comes again. `files` are the current agent home files of a macOS task VM ([`power::wake`]).
 pub async fn wake_for_task(state: &AppState, id: i64, files: Vec<AgentHomeFile>) -> ApiResult<()> {
     let op = loop {
         if !ops::wait_until_free(state, id, &ops::busy_kinds(), TASK_HOLD_WAIT).await {
@@ -113,7 +114,17 @@ pub async fn wake_for_task(state: &AppState, id: i64, files: Vec<AgentHomeFile>)
             if crate::operations::instances::busy(id, &ops::busy_kinds()).await {
                 return Ok(None);
             }
-            Ok(Some(record_wake(id, true).await?))
+            let op = record_wake(id, true).await?;
+            if let Some(op) = &op
+                && crate::extensions::wake_lacks_task_slots(id, &op.node).await?
+            {
+                return Err(ApiError::new(
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
+                    format!("Instance {id} fell asleep and holds none of its node's task slots."),
+                ));
+            }
+            Ok(Some(op))
         })
         .await?;
         if let Some(op) = recorded {

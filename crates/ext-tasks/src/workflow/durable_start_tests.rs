@@ -1007,6 +1007,72 @@ async fn a_restart_admits_a_deferred_wake_before_a_queued_start(_app: Applicatio
     assert_eq!(*fake.cloned_names.lock().unwrap(), ["task-start"]);
 }
 
+/// A start queued for Linux task capacity.
+async fn queued_for_capacity(name: &str) -> i64 {
+    let id = task("todo", name).await;
+    tasks_store::request_start(id, Utc::now()).await.unwrap();
+    tasks_store::wait_linux_capacity(
+        id,
+        orbit_extension::INSTANCE_TASK_CAPACITY_REACHED,
+        "No free slot.",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    id
+}
+
+/// The start worker passes over a task whose holder waits for a node to remove its copy, also when it waits for that task
+/// already. The holder's end alone has the start looked at again.
+#[laravel::test(app = app)]
+async fn a_start_whose_copy_is_being_removed_is_passed_over_and_looked_at_again(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let held = queued_for_capacity("task-held").await;
+    queued_for_capacity("task-free").await;
+    let cloned = || fake.cloned_names.lock().unwrap().clone();
+
+    // The worker reaches the task first, and the removal begins while it waits for the task's lock.
+    let locks = Arc::clone(&fake);
+    let key = held.to_string();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    fake.task_lock_barriers
+        .lock()
+        .unwrap()
+        .insert(key.clone(), barrier);
+    crate::queue::wake_linux(&host).await;
+    for _ in 0..500 {
+        if !locks.task_lock_barriers.lock().unwrap().contains_key(&key) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(cloned(), [""; 0]);
+    let node = Arc::new(tokio::sync::Notify::new());
+    let answer = Arc::clone(&node);
+    let removal = laravel::task::spawn(async move {
+        crate::queue::removing(&host, held, answer.notified()).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cloned().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the removal held up another start");
+    // Another signal meanwhile passes it over at once.
+    crate::queue::wake_linux(&fake.host()).await;
+    tokio::time::timeout(Duration::from_secs(5), crate::queue::settled())
+        .await
+        .expect("the removal held up the queue");
+    assert_eq!(cloned(), ["task-free"]);
+
+    node.notify_one();
+    removal.await.unwrap();
+    crate::queue::settled().await;
+    assert_eq!(cloned(), ["task-free", "task-held"]);
+}
+
 /// A Linux start leaves the node its copy failed on once, and survives a restart, a cancel or a newer attempt at every
 /// step of the move ([`crate::failover`]).
 mod start_failover_is_durable {
@@ -1522,5 +1588,48 @@ mod start_failover_is_durable {
         assert_eq!(created(&fake), ["dev"]);
         assert!(!claimed(id).await);
         assert!(tasks::find(id).await.unwrap().attention.is_none());
+    }
+
+    /// A queued start that removes its failed copy waits for that copy's node without the start worker.
+    #[laravel::test(app = app)]
+    async fn removing_a_failed_copy_holds_up_no_other_queued_start(_app: Application) {
+        let fake = fake("awake").await;
+        *fake.placed.lock().unwrap() = Some(Placed {
+            ends: [CreateEnd::Active, CreateEnd::Active].into(),
+            ..Placed::default()
+        });
+        let first = queued_for_capacity(NAME).await;
+        let second = queued_for_capacity("task-second").await;
+        left_failed(&fake, chrono::TimeDelta::seconds(-1));
+        let (entered, node) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let (enter, answer) = (Arc::clone(&entered), Arc::clone(&node));
+        *fake.before_destroy.lock().unwrap() = Some(Arc::new(move || {
+            let (enter, answer) = (Arc::clone(&enter), Arc::clone(&answer));
+            Box::pin(async move {
+                enter.notify_one();
+                answer.notified().await;
+            })
+        }));
+
+        crate::queue::wake_linux(&fake.host()).await;
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the first start removes its failed copy");
+        tokio::time::timeout(Duration::from_secs(5), crate::queue::settled())
+            .await
+            .expect("the removal held up the queue");
+        let provisions = |task: i64| {
+            let runs = fake.operation_inputs();
+            let runs = runs.iter().filter(|(_, kind, input)| {
+                kind == "tasks.provision" && input["task_id"].as_i64() == Some(task)
+            });
+            runs.count()
+        };
+        assert_eq!((provisions(first), provisions(second)), (1, 1));
+        assert_eq!(created(&fake), [""; 0]);
+        node.notify_one();
     }
 }

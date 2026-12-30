@@ -1017,29 +1017,32 @@ pub(crate) async fn clear_wake_waiting(task: i64) -> Result<bool> {
         > 0)
 }
 
-/// A requested wake of a Linux task instance that waits for slots.
-pub(crate) struct DeferredWake {
+/// A requested wake of a Linux task instance.
+pub(crate) struct LinuxWake {
     pub task: i64,
     pub instance: i64,
     pub requested_at: String,
+    /// It was refused its slots and waits for them.
+    pub waiting: bool,
 }
 
-/// The Linux wakes that wait for slots, in request order.
-pub(crate) async fn deferred_linux_wakes() -> Result<Vec<DeferredWake>> {
+/// The requested Linux wakes, in request order.
+pub(crate) async fn linux_wakes() -> Result<Vec<LinuxWake>> {
     sql(
-        "SELECT task_id, instance_id, wake_requested_at FROM task_instances
-         WHERE wake_requested_at IS NOT NULL AND wake_waiting_code IS NOT NULL
-           AND host IS NULL AND instance_id IS NOT NULL
+        "SELECT task_id, instance_id, wake_requested_at, wake_waiting_code IS NOT NULL
+         FROM task_instances
+         WHERE wake_requested_at IS NOT NULL AND host IS NULL AND instance_id IS NOT NULL
          ORDER BY wake_requested_at, task_id",
     )?
     .select()
     .await?
     .iter()
     .map(|r| {
-        Ok(DeferredWake {
+        Ok(LinuxWake {
             task: r.try_get(0)?,
             instance: r.try_get(1)?,
             requested_at: r.try_get(2)?,
+            waiting: r.try_get(3)?,
         })
     })
     .collect()

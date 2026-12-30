@@ -821,6 +821,54 @@ async fn feedback_during_a_held_sleep_is_recorded_at_once_and_its_round_runs_aft
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
 }
 
+/// The task instance still reads awake while the node freezes it, so feedback that comes then asks for no slot. Once it
+/// sleeps, its wake takes its turn behind the older one that waits for two slots.
+#[laravel::test(app = app)]
+async fn feedback_during_a_held_sleep_waits_behind_an_older_deferred_wake(_app: Application) {
+    use super::deferred_wakes::{OTHER, another, ask, reserved, signal, slots, waiting};
+
+    let group = task_with_instance().await;
+    published(&group).await;
+    let older = another().await;
+    let fake = fake("awake").await;
+    *fake.instance_override.lock().unwrap() = Some(Box::new(|facts| {
+        if facts.id == OTHER {
+            facts.power = "asleep".into();
+        }
+    }));
+    fake.needed_task_slots.lock().unwrap().insert(OTHER, 2);
+    slots(&fake, 2, 2);
+    ask(&fake, older).await;
+    let (gate, parking) = park_held(&fake, group.id).await;
+    feedback_round(&fake.host(), &group).await;
+    wake::settled_claims().await;
+    assert_eq!(waiting(group.id).await, Value::Null);
+
+    // The sleep frees one slot; another task instance keeps the other.
+    *fake.used_task_slots.lock().unwrap() = 1;
+    gate.notify_one();
+    assert!(parking.await.unwrap());
+    woken(&fake).await;
+    crate::queue::settled().await;
+    signal(&fake).await;
+    let shown = waiting(group.id).await;
+    let message = shown["message"].as_str().unwrap();
+    assert!(message.contains("an older wake waits"), "{message}");
+    assert!(tasks_store::wake_requested(group.id).await.unwrap());
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+    assert_eq!(fake.power(), "asleep");
+    assert_eq!(reserved().await, ["dev"]);
+    assert!(!fake.calls().contains(&"task_turn"));
+
+    // Both slots are free: the older wake claims them.
+    let wakes = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&wakes));
+    *fake.used_task_slots.lock().unwrap() = 0;
+    signal(&fake).await;
+    assert_eq!(wake::claimed_on("dev").await, [OTHER]);
+    assert_eq!(waiting(group.id).await["since"], shown["since"]);
+}
+
 #[laravel::test(app = app)]
 async fn an_interactive_linux_task_never_parks_also_after_finish_and_publication(
     _app: Application,
