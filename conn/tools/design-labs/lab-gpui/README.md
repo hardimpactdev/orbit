@@ -309,7 +309,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Keyboard:** Escape closes it. It never takes the focus, and does not open while a menu, a dialog or the thread details are open, or while something is dragged.
 
-**Unlike the app:** the app's card has a larger shadow of its own; it also opens while the thread details are open, and Escape does not close it.
+**Unlike the app:** the app's card also opens while the thread details are open, and Escape does not close it.
 
 ### Settings
 
@@ -334,7 +334,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Keyboard:** as in the app: ⌘, opens and closes it, Escape and a click beside it close it, and the focus goes back to where it was. While the search has the focus its container has the focus line.
 
-**Unlike the app:** the pages and the page are one shape there, with a line between them; its search is 30px with 7px corners, its rows are 32px with 8px corners, close is round, and its groups have 8px corners. In light its scrim is lighter, 25%. The list of pages stays the app's, with Editor and Passwords; the lab's "Projects" is only a sample.
+**Unlike the app:** the list of pages stays the app's, with Editor and Passwords; the lab's "Projects" is only a sample.
 
 **Not part of this:** the controls on the pages (switches, fields, choices, forms, tables). They stay as they are in the app, in the groups and rows described here; its switch is 34 by 20px, larger than the one the lab draws here.
 

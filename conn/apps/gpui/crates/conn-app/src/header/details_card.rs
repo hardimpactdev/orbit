@@ -24,9 +24,9 @@ use conn_state::{
 use conn_theme::Tokens;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, BoxShadow, Context, FocusHandle, Hsla, InteractiveElement as _, IntoElement as _,
-    MouseButton, ParentElement as _, Pixels, Point, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, anchored, div, point, px,
+    AnyElement, Context, FocusHandle, Hsla, InteractiveElement as _, IntoElement as _, MouseButton,
+    ParentElement as _, Pixels, Point, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, anchored, div, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
@@ -403,17 +403,6 @@ fn menu_row(
         .child(div().flex_1().min_w_0().truncate().child(text))
 }
 
-/// The lab's `0 8px 24px #0003`, in light and dark.
-fn card_shadow() -> BoxShadow {
-    BoxShadow {
-        color: gpui_kit::hsla(0.0, 0.0, 0.0, 0.20),
-        offset: point(px(0.0), px(8.0)),
-        blur_radius: px(24.0),
-        spread_radius: px(0.0),
-        inset: false,
-    }
-}
-
 /// Renders the anchored Thread Details card.
 #[must_use]
 pub(crate) fn render_thread_details_card(
@@ -533,7 +522,6 @@ pub(crate) fn render_thread_details_card(
         .w(px(props.width))
         .max_h(px(props.max_height))
         .overflow_hidden()
-        .shadow(vec![card_shadow()])
         .floating_surface()
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(body);
