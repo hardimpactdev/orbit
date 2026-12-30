@@ -20,9 +20,22 @@ pub struct Report {
     pub digest: Option<String>,
 }
 
-/// The bus connection an order arrived on. An order that arrived on none, or on an earlier one, is stale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Epoch(Option<u64>);
+/// When an order arrived. It may wait long for its turn, and what happened since outranks it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Arrival {
+    /// The bus connection it arrived on. An order that arrived on none, or on an earlier one, is stale.
+    bus_epoch: Option<u64>,
+    /// The drops before it. A later drop takes its peer out of the order.
+    drops: u64,
+}
+
+/// The last drop of a peer.
+struct Dropped {
+    /// Its place among all drops, from 1.
+    number: u64,
+    /// The peer is refused until then, whatever an order says.
+    until: Instant,
+}
 
 pub(super) struct Admission {
     /// Only grows: each disconnect starts another epoch.
@@ -32,8 +45,10 @@ pub(super) struct Admission {
     open: Option<Arc<Path>>,
     /// The `allowed_peers` in force. Each peer's token is the parent of its streams' tokens.
     peers: HashMap<Ipv4Addr, CancellationToken>,
-    /// Dropped peers, each refused until its deadline whatever an order says.
-    refused: HashMap<Ipv4Addr, Instant>,
+    /// Only grows: each drop takes the next number.
+    drops: u64,
+    /// Kept past the refusal: an order from before the drop may still wait for its turn. One entry for each address.
+    dropped: HashMap<Ipv4Addr, Dropped>,
     report: Report,
 }
 
@@ -45,7 +60,8 @@ impl Admission {
             connected: true,
             open: None,
             peers: HashMap::new(),
-            refused: HashMap::new(),
+            drops: 0,
+            dropped: HashMap::new(),
             report: Report::default(),
         }
     }
@@ -54,12 +70,16 @@ impl Admission {
         self.report.clone()
     }
 
-    pub(super) fn epoch(&self) -> Epoch {
-        Epoch(self.connected.then_some(self.bus_epoch))
+    /// The arrival of an order that is here now.
+    pub(super) fn arrival(&self) -> Arrival {
+        Arrival {
+            bus_epoch: self.connected.then_some(self.bus_epoch),
+            drops: self.drops,
+        }
     }
 
-    pub(super) fn is_current(&self, epoch: Epoch) -> bool {
-        epoch.0 == Some(self.bus_epoch)
+    pub(super) fn is_current(&self, arrival: Arrival) -> bool {
+        arrival.bus_epoch == Some(self.bus_epoch)
     }
 
     /// Admits one connection of `peer`: Rex's socket, and the token that ends the stream. The token is registered when
@@ -67,9 +87,9 @@ impl Admission {
     pub(super) fn admit(&self, peer: Ipv4Addr) -> Option<(Arc<Path>, CancellationToken)> {
         let socket = self.open.as_ref()?;
         if self
-            .refused
+            .dropped
             .get(&peer)
-            .is_some_and(|until| *until > Instant::now())
+            .is_some_and(|dropped| dropped.until > Instant::now())
         {
             return None;
         }
@@ -77,8 +97,19 @@ impl Admission {
         Some((Arc::clone(socket), streams.child_token()))
     }
 
-    /// Makes `allowed` the peers in force. A peer that stays keeps its streams; one that goes loses them.
-    pub(super) fn allow(&mut self, allowed: &[Ipv4Addr]) {
+    /// Makes `allowed`, of the order that arrived at `arrival`, the peers in force, less those dropped since. A peer that
+    /// stays keeps its streams; one that goes loses them.
+    pub(super) fn allow(&mut self, arrival: Arrival, allowed: &[Ipv4Addr]) {
+        let dropped = &self.dropped;
+        let allowed = allowed.iter().copied().filter(|peer| {
+            dropped
+                .get(peer)
+                .is_none_or(|dropped| dropped.number <= arrival.drops)
+        });
+        self.keep(&allowed.collect::<Vec<_>>());
+    }
+
+    fn keep(&mut self, allowed: &[Ipv4Addr]) {
         self.peers.retain(|peer, streams| {
             let stays = allowed.contains(peer);
             if !stays {
@@ -94,7 +125,7 @@ impl Admission {
     /// Admits nobody and ends every stream, while an order brings the Terminal to `status`.
     pub(super) fn close(&mut self, status: Status) {
         self.open = None;
-        self.allow(&[]);
+        self.keep(&[]);
         self.report = Report {
             status: Some(status),
             digest: None,
@@ -104,33 +135,38 @@ impl Admission {
     /// Admits the peers in force to `socket`, unless the order is stale: then only its status counts.
     pub(super) fn ready(
         &mut self,
-        epoch: Epoch,
+        arrival: Arrival,
         socket: &Arc<Path>,
         allowed: &[Ipv4Addr],
         digest: String,
     ) {
         self.report.status = Some(Status::Ready);
-        if self.is_current(epoch) {
+        if self.is_current(arrival) {
             self.open = Some(Arc::clone(socket));
-            // A drop while Rex started took a peer out of this order: what is in force is not the order.
+            // A drop since this order arrived took a peer out of it: what is in force is not the order.
             let whole = allowed.iter().all(|peer| self.peers.contains_key(peer));
             self.report.digest = whole.then_some(digest);
         }
     }
 
     /// Ends an order that serves nobody.
-    pub(super) fn closed(&mut self, epoch: Epoch, status: Status, digest: String) {
+    pub(super) fn closed(&mut self, arrival: Arrival, status: Status, digest: String) {
         self.close(status);
-        self.report.digest = self.is_current(epoch).then_some(digest);
+        self.report.digest = self.is_current(arrival).then_some(digest);
     }
 
-    /// Ends `peer`'s streams, takes it out of the peers in force and refuses it for [`DROP_REFUSAL_SECS`]. True when an
-    /// order allowed it: the Hub must then send its order again, or a peer granted anew under the same digest would
-    /// stay out for good.
+    /// Ends `peer`'s streams, takes it out of the peers in force and of every order that already arrived, and refuses it
+    /// for [`DROP_REFUSAL_SECS`]. True when the order in force allowed it: the Hub must then send its order again, or a
+    /// peer granted anew under the same digest would stay out for good.
     pub(super) fn drop_peer(&mut self, peer: Ipv4Addr) -> bool {
-        let now = Instant::now();
-        self.refused.retain(|_, until| *until > now);
-        self.refused.insert(peer, now + DROP_REFUSAL);
+        self.drops += 1;
+        self.dropped.insert(
+            peer,
+            Dropped {
+                number: self.drops,
+                until: Instant::now() + DROP_REFUSAL,
+            },
+        );
         let Some(streams) = self.peers.remove(&peer) else {
             return false;
         };

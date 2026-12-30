@@ -233,6 +233,19 @@ impl Fixture {
         applying
     }
 
+    /// Hands over `order` behind the one that holds the turn.
+    async fn apply_later(
+        &self,
+        order: RemoteControlTerminalOrder,
+    ) -> tokio::task::JoinHandle<Report> {
+        let relay = Arc::clone(&self.relay);
+        let waiting = tokio::spawn(async move { relay.apply(order).await });
+        // One thread: the order arrives and finds the turn taken.
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        waiting
+    }
+
     fn finish_start(&self) {
         self.starts.add_permits(1);
     }
@@ -394,6 +407,56 @@ async fn admission_drop_while_rex_starts_takes_the_peer_out_of_that_order() {
     fixture.assert_refused(ANN).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn admission_drop_takes_the_peer_out_of_an_order_that_waits_for_its_turn() {
+    let window = Duration::from_secs(DROP_REFUSAL_SECS.unsigned_abs() + 1);
+    // Rex may also take longer to start than the refusal lasts.
+    for slow_start in [false, true] {
+        let mut fixture = Fixture::new();
+        let applying = fixture.apply_until_start(order("orbit", &[ANN])).await;
+        let both = order("orbit", &[ANN, BOB]);
+        let waiting = fixture.apply_later(both.clone()).await;
+        fixture.relay.drop_peer(ANN, DropPeerScope::Terminal);
+        if slow_start {
+            advance(window).await;
+        }
+        fixture.finish_start();
+        applying.await.unwrap();
+        // Not the whole order, so the Hub must send it again.
+        let report = waiting.await.unwrap();
+        assert_eq!((report.status, report.digest), (Some(Status::Ready), None));
+        let mut bob = fixture.stream(BOB).await;
+        fixture.assert_refused(ANN).await;
+        advance(window).await;
+        fixture.assert_refused(ANN).await;
+        assert_open(&mut bob).await;
+
+        // A grant from after the drop counts.
+        let report = fixture.relay.apply(both.clone()).await;
+        assert_eq!(report, reports(Status::Ready, &both));
+        fixture.stream(ANN).await;
+        assert_open(&mut bob).await;
+        assert_eq!(fixture.calls(), ["start orbit", "probe", "listen"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_grant_after_a_drop_waits_for_its_turn_and_the_whole_window() {
+    let mut fixture = Fixture::new();
+    let applying = fixture.apply_until_start(order("orbit", &[ANN])).await;
+    fixture.relay.drop_peer(ANN, DropPeerScope::All);
+    let granted = order("orbit", &[ANN, BOB]);
+    let waiting = fixture.apply_later(granted.clone()).await;
+    fixture.finish_start();
+    applying.await.unwrap();
+    assert_eq!(waiting.await.unwrap(), reports(Status::Ready, &granted));
+    let window = Duration::from_secs(DROP_REFUSAL_SECS.unsigned_abs());
+    advance(window - Duration::from_millis(1)).await;
+    fixture.assert_refused(ANN).await;
+    advance(Duration::from_millis(1)).await;
+    fixture.stream(ANN).await;
+}
+
 /// Real threads, so that the drop lands before, between and after the accept, the admission and the dial.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn admission_drop_racing_a_connect_never_leaves_a_stream_open() {
@@ -423,9 +486,9 @@ async fn admission_drop_racing_a_connect_never_leaves_a_stream_open() {
 
     // The narrowest case: admitted, and dropped before the stream ever ran.
     let mut admission = Admission::unsynced();
-    admission.allow(&[ANN]);
+    admission.allow(admission.arrival(), &[ANN]);
     admission.ready(
-        admission.epoch(),
+        admission.arrival(),
         &Arc::from(Path::new("/rex")),
         &[ANN],
         String::new(),

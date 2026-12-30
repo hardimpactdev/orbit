@@ -116,35 +116,36 @@ impl<S: RexService> Relay<S> {
         lock(&self.admission).report()
     }
 
-    /// Applies `order` after the ones before it, and returns what the agent then reports. The order belongs to the bus
-    /// connection of this call, not of the first poll: once that connection is gone it opens nothing and sets no digest.
+    /// Applies `order` after the ones before it, and returns what the agent then reports. The order arrives with this
+    /// call, not with the first poll. Once the bus connection of that moment is gone it opens nothing and sets no digest,
+    /// and it never admits a peer that was dropped since.
     pub fn apply(
         &self,
         order: RemoteControlTerminalOrder,
     ) -> impl Future<Output = Report> + Send + '_ {
-        let epoch = lock(&self.admission).epoch();
+        let arrival = lock(&self.admission).arrival();
         async move {
             let mut turn = self.turn.lock().await;
             let digest = order.digest();
             let wanted = wanted(&order);
             {
                 let mut admission = lock(&self.admission);
-                if !admission.is_current(epoch) {
+                if !admission.is_current(arrival) {
                     return admission.report();
                 }
                 if let (Ok(Some((user, ip))), Some(serving)) = (wanted, &turn.serving)
                     && serving.login_user == user
                     && serving.listen_ip == ip
                 {
-                    admission.allow(&order.allowed_peers);
-                    admission.ready(epoch, &serving.socket, &order.allowed_peers, digest);
+                    admission.allow(arrival, &order.allowed_peers);
+                    admission.ready(arrival, &serving.socket, &order.allowed_peers, digest);
                     return admission.report();
                 }
                 match wanted {
                     Ok(Some(_)) => {
                         admission.close(Status::Starting);
                         // In force already, so that a drop while Rex starts takes its peer out.
-                        admission.allow(&order.allowed_peers);
+                        admission.allow(arrival, &order.allowed_peers);
                     }
                     Ok(None) => admission.close(Status::Off),
                     Err(_) => admission.close(Status::Failed),
@@ -157,7 +158,7 @@ impl<S: RexService> Relay<S> {
                 Ok(Some((user, ip))) => match self.start(&mut turn, user, ip).await {
                     Ok((listener, socket)) => {
                         let mut admission = lock(&self.admission);
-                        admission.ready(epoch, &socket, &order.allowed_peers, digest);
+                        admission.ready(arrival, &socket, &order.allowed_peers, digest);
                         let mut accepting = JoinSet::new();
                         accepting.spawn(accept(listener, Arc::clone(&self.admission)));
                         turn.serving = Some(Serving {
@@ -185,7 +186,7 @@ impl<S: RexService> Relay<S> {
                 }
             };
             let mut admission = lock(&self.admission);
-            admission.closed(epoch, status, digest);
+            admission.closed(arrival, status, digest);
             admission.report()
         }
     }
