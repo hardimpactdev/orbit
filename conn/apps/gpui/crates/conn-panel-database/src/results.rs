@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 
 use super::store::{CellDisplay, format_cell_value, measure_column_widths};
-use super::views::{RESULT_TEXT_X_PX, hover_fill};
+use super::views::RESULT_TEXT_X_PX;
 
 /// `.lab-db-results th, td`: `padding: 10px 12px` around a 17px line.
 const CELL_PAD_Y_PX: f32 = 10.0;
@@ -127,7 +127,7 @@ impl ResultsGrid {
     ) -> AnyElement {
         let tokens = &self.tokens;
         let muted = to_hsla(tokens.muted_foreground);
-        let hover = hover_fill(tokens);
+        let hover = chrome::hover_fill(tokens);
         let mut line = h_flex()
             .id(SharedString::from(format!("db-row-{row_index}")))
             .a11y_group(

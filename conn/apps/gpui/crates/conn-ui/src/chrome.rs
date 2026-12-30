@@ -13,10 +13,10 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyView, App, BoxShadow, ClickEvent, Context, Div, ElementId, Entity, FontWeight,
-    Hsla, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Render, Role,
-    SharedString, SharedUri, Stateful, StatefulInteractiveElement, Styled, Svg, Window, div, img,
-    point, px,
+    AnyElement, AnyView, App, BoxShadow, ClickEvent, Context, Div, ElementId, Entity, FontFeatures,
+    FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
+    Render, Role, SharedString, SharedUri, Stateful, StatefulInteractiveElement, Styled, Svg,
+    Window, div, img, point, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
@@ -508,6 +508,34 @@ pub fn bar(tokens: &Tokens, edge: BarEdge) -> Div {
         BarEdge::Top => row.border_b(px(BAR_LINE_PX)),
         BarEdge::Bottom => row.border_t(px(BAR_LINE_PX)),
     }
+}
+
+/// The lab's neutral overlays (`desktop.css`): white at `dark` in a dark theme, black at `light`
+/// in a light one, whatever the theme's tint.
+#[must_use]
+pub fn neutral_overlay(tokens: &Tokens, dark: f32, light: f32) -> Hsla {
+    match tokens.appearance {
+        Appearance::Dark => gpui_kit::hsla(0.0, 0.0, 1.0, dark),
+        Appearance::Light => gpui_kit::hsla(0.0, 0.0, 0.0, light),
+    }
+}
+
+/// The lab's `--hover`: a hovered row of a panel's side list.
+#[must_use]
+pub fn hover_fill(tokens: &Tokens) -> Hsla {
+    neutral_overlay(tokens, 0.05, 0.06)
+}
+
+/// The lab's `--selected`: the chosen row of a panel's side list.
+#[must_use]
+pub fn selected_fill(tokens: &Tokens) -> Hsla {
+    neutral_overlay(tokens, 0.075, 0.09)
+}
+
+/// Digits of one width, so numbers under each other line up.
+#[must_use]
+pub fn tabular_numbers() -> FontFeatures {
+    FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
 }
 
 /// The container of a docked bar's controls.
