@@ -90,7 +90,7 @@
   border-radius: var(--control-inner-corner);
 }
 
-/* The table: from edge to edge of its page or card, a line under the headings and between the rows. */
+/* The table: from edge to edge of its page or card, a line between the rows. */
 /* The headings stand on a slightly lighter ground than the rows; in light, where nothing is lighter, a slightly darker. */
 .mcx-table {
   --row-line: var(--list-line);
@@ -218,6 +218,7 @@
 }
 .mcx .mcx-table th {
   height: var(--mcx-head);
+  border-bottom: 0;
   background: var(--mcx-head-fill);
   /* As readable on this ground as muted text is on the page: 4.5:1 or more. */
   color: color-mix(in srgb, var(--muted) 90%, var(--ink));
@@ -225,6 +226,29 @@
   font-weight: 500;
   letter-spacing: 0.03em;
   text-transform: uppercase;
+}
+/* Together the headings are one shape with the inputs' corners at its foot. A corner is cut out in the rows' ground, so
+   that no row shows in it while it scrolls under them. */
+.mcx .mcx-table th:is(:first-child, :last-child) {
+  --cut: #0000 calc(var(--control-corner) - 0.5px), var(--mcx-ground) calc(var(--control-corner) + 0.5px);
+  --foot: var(--control-corner) var(--control-corner);
+  --top: var(--mcx-head-top, 0) var(--mcx-head-top, 0);
+}
+.mcx .mcx-table th:first-child {
+  background:
+    radial-gradient(circle at 100% 0, var(--cut)) 0 100% / var(--foot) no-repeat,
+    radial-gradient(circle at 100% 100%, var(--cut)) 0 0 / var(--top) no-repeat,
+    var(--mcx-head-fill);
+}
+.mcx .mcx-table th:last-child {
+  background:
+    radial-gradient(circle at 0 0, var(--cut)) 100% 100% / var(--foot) no-repeat,
+    radial-gradient(circle at 0 100%, var(--cut)) 100% 0 / var(--top) no-repeat,
+    var(--mcx-head-fill);
+}
+/* Under something else in its card it has them at its top too. */
+.mcx-card > .mcx-table:not(:first-child) {
+  --mcx-head-top: var(--control-corner);
 }
 .mcx .mcx-table td {
   height: calc(var(--mcx-head) + 1px);
