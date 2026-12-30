@@ -2666,6 +2666,24 @@ fn realtime_direct_tail_once() {
                 "assistant",
                 "tokenType: Bearer\r\n  accessToken: syntheticopaquevalue\r\nregion: west",
             ),
+            segment(
+                "rt2",
+                "s8",
+                "user",
+                "accessToken:\n  \"eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\"\nok",
+            ),
+            segment(
+                "rt2",
+                "s9",
+                "user",
+                "type: Bearer\r\n  \"eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\"\r\nok",
+            ),
+            segment(
+                "rt2",
+                "s10",
+                "assistant",
+                "**Token**: synthetic-secret (staging)",
+            ),
         ],
     );
     let events: Vec<Value> = outs
@@ -2708,6 +2726,9 @@ fn realtime_direct_tail_once() {
                 "assistant",
                 "tokenType: Bearer\r\n  accessToken: [REDACTED]\r\nregion: west"
             ),
+            ("user", "accessToken:\n  \"[REDACTED]\"\nok"),
+            ("user", "type: Bearer\r\n  \"[REDACTED]\"\r\nok"),
+            ("assistant", "**Token**: [REDACTED] (staging)"),
         ]
     );
     assert_eq!(events.len(), 2 * messages.len(), "one turn item for each");
@@ -2716,7 +2737,7 @@ fn realtime_direct_tail_once() {
     assert_eq!(messages[0]["createdAt"], "2026-12-30T21:02:24.546Z");
     // Neither row of a message, nor what is printed of it, holds a credential.
     let shown = format!("{events:?}{outs:?}{next:?}");
-    for hidden in ["wrapper", "synthetic", "ZGVtbzpwdw"] {
+    for hidden in ["wrapper", "synthetic", "ZGVtbzpwdw", "eHh4"] {
         assert!(!shown.contains(hidden), "{hidden}");
     }
 

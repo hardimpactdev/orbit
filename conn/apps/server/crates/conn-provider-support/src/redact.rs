@@ -375,6 +375,7 @@ mod tests {
             "Basic auth, or Basic authentication, is what the header needs",
             "a basic One-line fix, the Basic Only mode, a basic getThreadProjection call",
             "`Secret`: a token with a `Debug`, `signing-key`: 32 random bytes",
+            "- **Credential:** the instance's setting, __Token__: an id of the user",
             "the bearer of bad news, a bearer token, Bearer tokens and bearer auth",
             "send Bearer <token> or Bearer $TOKEN",
             "the token is 32 bytes, the password is wrong, my secret is patience",
@@ -547,6 +548,173 @@ mod tests {
                 conversation(&format!("accessToken: {scalar}\n  synthetic\nregion: west")),
                 format!("accessToken: {scalar}\n  [REDACTED]\nregion: west")
             );
+        }
+    }
+
+    /// Base64 with one `=` behind it is a value, in quotes or brackets too, and no key.
+    #[test]
+    fn conversation_knows_padding_from_an_assignment() {
+        let value = conn_support::base64::encode(&[b'x'; 32]);
+        assert!(value.ends_with("g="), "one character of padding");
+        for first in [
+            "accessToken:",
+            "tokenType: Bearer",
+            "Bearer",
+            "secret:",
+            "password: # new",
+        ] {
+            for end in ["\n", "\r\n"] {
+                for (open, close) in [
+                    ("\"", "\""),
+                    ("'", "'"),
+                    ("`", "`"),
+                    ("", ""),
+                    ("(", ")"),
+                    ("<b>", "</b>"),
+                    ("\"", "\","),
+                    ("\\\"", "\\\""),
+                    ("- \"", "\""),
+                    ("**", "**"),
+                    ("_", "_"),
+                ] {
+                    let text = format!("{first}{end}  {open}{value}{close}{end}region: west");
+                    let shown = conversation(&text);
+                    assert!(!shown.contains("eHh4"), "{first:?} {open:?}: a value shows");
+                    assert!(shown.starts_with(first) && shown.ends_with("region: west"));
+                    if ["\"", "'", "`"].contains(&open) {
+                        assert_eq!(shown, text.replace(&value, "[REDACTED]"));
+                    }
+                }
+                // A key in quotes is still one.
+                for key in [
+                    "\"accessToken\": ",
+                    "'accessToken' = ",
+                    "**accessToken:** ",
+                    "TOKEN=",
+                ] {
+                    for quote in ["\"", ""] {
+                        let text = format!("{first}{end}  {key}{quote}{value}{quote}{end}x: y");
+                        assert_eq!(conversation(&text), text.replace(&value, "[REDACTED]"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whatever its label looks like and whatever is noted beside it, a value that is given to
+    /// the name of a credential does not show. The label and the note do.
+    #[test]
+    fn conversation_loses_labelled_values() {
+        let value = conn_support::base64::encode(&[b'x'; 32]);
+        let values = [
+            "synthetic-secret",
+            "syntheticopaquevalue",
+            "Synthetic_9.x~y",
+            "SYNTHETIC",
+            &value,
+            "a/synthetic+b==",
+        ];
+        let labels = [
+            "Token:",
+            "**Token**:",
+            "**Token:**",
+            "__Token__:",
+            "_Token:_",
+            "`Token`:",
+            "`token:`",
+            "\"token\":",
+            "'token' :",
+            "token =",
+            "Token (staging):",
+            "**API key** (old):",
+            "* **Access key**:",
+            "| secret:",
+            "ACCESS_TOKEN=",
+            "client-secret :=",
+            "Password is:",
+        ];
+        let notes = [
+            "",
+            " (staging)",
+            " for staging",
+            " staging",
+            " # staging",
+            " - staging",
+            ", staging",
+            "; staging",
+            " | staging |",
+            " // it is old",
+            " [staging]",
+            " \u{2014} staging",
+            " a b c",
+        ];
+        for before in [
+            "",
+            "see ",
+            "tokenType: Bearer\n",
+            "secret:\r\n  ",
+            "a **note**: ",
+        ] {
+            for label in labels {
+                for join in [" ", "\n  ", "\r\n\t"] {
+                    for quote in ["", "\"", "'", "`"] {
+                        for note in notes {
+                            for value in values {
+                                let text =
+                                    format!("{before}{label}{join}{quote}{value}{quote}{note}");
+                                let shown = conversation(&text);
+                                assert_eq!(
+                                    shown,
+                                    text.replace(value, "[REDACTED]").trim_end(),
+                                    "{before:?} {label:?} {join:?} {quote:?} {note:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same behind "Bearer", on its line or the next.
+    #[test]
+    fn conversation_loses_bearer_values() {
+        let value = conn_support::base64::encode(&[b'x'; 32]);
+        for before in ["", "type: ", "Authorization: ", "send "] {
+            for scheme in ["Bearer", "bearer"] {
+                for gap in [" ", "\n", "\r\n  ", "\n\n\t", "\n  - "] {
+                    for (open, close) in [
+                        ("", ""),
+                        ("\"", "\""),
+                        ("'", "'"),
+                        ("`", "`"),
+                        ("(", ")"),
+                        ("**", "**"),
+                        ("<", ">"),
+                    ] {
+                        for note in [
+                            "",
+                            " (staging)",
+                            " # staging",
+                            ".",
+                            ", ok",
+                            " ok",
+                            "\nregion: west",
+                        ] {
+                            for value in ["synthetic-secret", "syntheticopaquevalue", &value] {
+                                let text =
+                                    format!("{before}{scheme}{gap}{open}{value}{close}{note}");
+                                let shown = conversation(&text);
+                                assert!(
+                                    !shown.contains(value),
+                                    "{before:?} {gap:?} {open:?} {note:?}: a value shows"
+                                );
+                                assert!(shown.ends_with(note.trim_end_matches('.')));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

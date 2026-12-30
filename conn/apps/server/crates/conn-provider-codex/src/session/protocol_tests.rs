@@ -1770,6 +1770,17 @@ async fn initial_items() {
         "tokenType: Bearer\naccessToken: synthetic-secret\nregion: west",
         plain.clone(),
     ));
+    // One `=` of padding in quotes on the next line, and a label with a note.
+    mixed.push(item(
+        "assistant_message",
+        "accessToken:\n  \"eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\"\r\ntype: Bearer\r\n  \"eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\"\r\nok",
+        plain.clone(),
+    ));
+    mixed.push(item(
+        "user_message",
+        "**Token**: synthetic-secret (staging)",
+        plain.clone(),
+    ));
     mixed.push(item("assistant_message", "last answer", plain.clone()));
 
     let mut seed = call(&f, 1, "broken");
@@ -1800,6 +1811,8 @@ async fn initial_items() {
          "text": "like tokenType: Bearer\r\n  accessToken: [REDACTED]\r\nregion: west"},
         {"role": "user",
          "text": "tokenType: Bearer\naccessToken: [REDACTED]\nregion: west"},
+        {"role": "assistant", "text": "accessToken:\n  \"[REDACTED]\"\r\ntype: Bearer\r\n  \"[REDACTED]\"\r\nok"},
+        {"role": "user", "text": "**Token**: [REDACTED] (staging)"},
         {"role": "assistant", "text": "last answer"},
     ]);
     let frames = all_frames(&f);
@@ -1810,7 +1823,12 @@ async fn initial_items() {
         .collect();
     assert_eq!(seeds, [&expected, &expected]);
     let written = std::fs::read_to_string(f.dir.join("codex.stdin")).unwrap();
-    for hidden in ["ZGVtbzpwdw", "synthetic-secret", "syntheticopaquevalue"] {
+    for hidden in [
+        "ZGVtbzpwdw",
+        "synthetic-secret",
+        "syntheticopaquevalue",
+        "eHh4",
+    ] {
         assert!(!written.contains(hidden), "Codex gets a credential");
     }
     assert_eq!(count(&f, "thread/inject_items"), 0);

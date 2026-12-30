@@ -53,7 +53,10 @@ while IFS= read -r line; do
         heard s3 user 'set the header to Basic ZGVtbzpwdw== for basic auth'
         heard s4 assistant 'your password is synthetic1 then'
         heard s5 user 'tokenType: Bearer\naccessToken: synthetic-secret\nregion: west'
-        heard s6 assistant 'tokenType: Bearer\r\n  accessToken: syntheticopaquevalue\r\nregion: west' ;;
+        heard s6 assistant 'tokenType: Bearer\r\n  accessToken: syntheticopaquevalue\r\nregion: west'
+        heard s7 user 'accessToken:\n  \"eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\"\nok'
+        heard s8 user 'type: Bearer\r\n  \"eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\"\r\nok'
+        heard s9 assistant '**Token**: synthetic-secret (staging)' ;;
       esac ;;
     *'"method":"thread/realtime/stop"'*)
       emit "{\"id\":$id,\"result\":{}}"
@@ -329,7 +332,7 @@ async fn a_spoken_credential_is_not_stored() {
     let view = world.view("t1").await;
     let events = world.engine.stored_events(0, 10_000).await.expect("events");
     let stored = format!("{view}{}", serde_json::to_string(&events).expect("json"));
-    for hidden in ["synthetic", "ZGVtbzpwdw", "ice-pwd"] {
+    for hidden in ["synthetic", "ZGVtbzpwdw", "eHh4", "ice-pwd"] {
         assert!(!stored.contains(hidden), "{hidden} is stored");
     }
     for said in [
@@ -339,6 +342,9 @@ async fn a_spoken_credential_is_not_stored() {
         "your password is [REDACTED] then",
         "tokenType: Bearer\naccessToken: [REDACTED]\nregion: west",
         "tokenType: Bearer\r\n  accessToken: [REDACTED]\r\nregion: west",
+        "accessToken:\n  \"[REDACTED]\"\nok",
+        "type: Bearer\r\n  \"[REDACTED]\"\r\nok",
+        "**Token**: [REDACTED] (staging)",
     ] {
         assert_eq!(shown(&view, said), (1, 1), "{said}: {}", view["messages"]);
     }
