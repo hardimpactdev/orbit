@@ -114,6 +114,28 @@ const SETTINGS_KEYS: &[&str] = &[
     "task_slots",
 ];
 
+/// Refuses a setting no request takes.
+fn check_settings_keys(map: &Map<String, Value>) -> Result<(), String> {
+    match map.keys().find(|k| !SETTINGS_KEYS.contains(&k.as_str())) {
+        Some(key) => Err(format!(
+            "unknown setting {key}; settings are {}",
+            SETTINGS_KEYS.join(", ")
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Reads the `settings` of a request that records a node. [`orbit_proto::RoleSettings`] itself skips a member it does not
+/// know, since stored settings and orders may come from another release.
+pub(super) fn request_settings<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<orbit_proto::RoleSettings, D::Error> {
+    use serde::{Deserialize as _, de::Error as _};
+    let map = Map::deserialize(deserializer)?;
+    check_settings_keys(&map).map_err(D::Error::custom)?;
+    serde_json::from_value(Value::Object(map)).map_err(D::Error::custom)
+}
+
 /// The switches of a macOS host. Each is off by default, only Hub authority changes one, and none needs another.
 const MAC_SWITCHES: &[&str] = &["remote_control", "devices", "devices_allow_agents"];
 
@@ -294,15 +316,7 @@ pub(super) fn apply_settings_patch(
             "The settings field must be a JSON object.",
         ));
     };
-    if let Some(key) = map.keys().find(|k| !SETTINGS_KEYS.contains(&k.as_str())) {
-        return Err(ApiError::validation(
-            "settings",
-            format!(
-                "unknown setting {key}; settings are {}",
-                SETTINGS_KEYS.join(", ")
-            ),
-        ));
-    }
+    check_settings_keys(map).map_err(|message| ApiError::validation("settings", message))?;
     let mut next = current.settings.clone();
     if let Some(v) = opt_u16(map, "caddy_http_port")? {
         next.caddy_http_port = v;

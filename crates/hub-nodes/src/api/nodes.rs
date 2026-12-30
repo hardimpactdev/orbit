@@ -398,7 +398,7 @@ struct AddBody {
     instance_proxy: Option<String>,
     /// Per-node role settings (`caddy_http_port`, `caddy_https_port`, `instance_project`,
     /// `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `release_pool_size`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::node_settings::request_settings")]
     settings: orbit_proto::RoleSettings,
     #[serde(default)]
     roles: Vec<String>,

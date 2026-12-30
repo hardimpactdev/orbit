@@ -691,6 +691,51 @@ async fn node_add_records_the_login_user_that_setup_provisions(app: Application)
     assert_eq!(res["data"]["login_user"], Value::Null);
 }
 
+/// Terminal has no switch yet, so neither way to add a node takes one, and a refused request leaves nothing behind.
+#[laravel::test(app = zero_timeout)]
+async fn node_add_refuses_a_setting_it_does_not_know(app: Application) {
+    let state = state(&app).await;
+    let device =
+        json!({"name": "mac", "wireguard_ip": "10.44.0.42", "agent": false, "platform": "macos"});
+    let managed = json!({"name": "web", "host": "h", "wireguard_ip": "10.44.0.43", "ssh_host_fingerprint": FP});
+    let add = async |mut body: Value, settings: Value| {
+        body["settings"] = settings;
+        call(&state, Method::POST, "/api/v1/nodes", Some(body)).await
+    };
+    let operations = async || {
+        let (_, list) = call(&state, Method::GET, "/api/v1/operations", None).await;
+        list["data"].as_array().unwrap().len()
+    };
+    for body in [&device, &managed] {
+        for settings in [
+            json!({"remote_control_terminal": true}),
+            json!({"remote_control_terminal": false}),
+            json!({"remote_control_terminal": null}),
+            json!({"caddy_http_port": 8480, "unknown": 1}),
+        ] {
+            let (status, res) = add(body.clone(), settings.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{settings}: {res}"
+            );
+            assert_eq!(res["error"]["code"], "validation.failed", "{settings}");
+        }
+        let name = body["name"].as_str().unwrap();
+        assert!(db::get_node(name).await.unwrap().is_none(), "{name}");
+    }
+    assert_eq!(operations().await, 0);
+
+    // The same requests are fine with settings the Hub knows.
+    let (status, res) = add(device, json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{res}");
+    let (status, res) = add(managed, json!({"caddy_http_port": 8480})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let web = db::get_node("web").await.unwrap().unwrap();
+    assert_eq!(web.settings.caddy_http_port, Some(8480));
+    assert_eq!(operations().await, 1);
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn node_add_validates_and_refuses_duplicates(app: Application) {
     let state = state(&app).await;
