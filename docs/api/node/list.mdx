@@ -13,6 +13,7 @@ description: "List registered nodes ordered by name with cursor pagination."
 - **Health.** Operator nodes report `agentless`. Offline or unseen agent nodes report `offline`. Online nodes report `drifted` when an item differs from its desired state, `unverified` when an item cannot be checked and no drift is known, or `healthy` when all items match.
 - **Drift.** Nodes you can read with [`node:show`](/api/node/show) include the same `drift` report in the list.
 - **Kernel.** Each node can include the [kernel observation](/concepts/node-maintenance#kernel-status) and a separate OS reboot flag. The MCP tool `node-list` returns the same fields.
+- **Login user.** Each node returns `login_user`, its OS login account, or `null` while none is set. See [`node:show`](/api/node/show).
 - **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
 
 ## Flow

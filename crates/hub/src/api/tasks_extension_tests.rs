@@ -6670,6 +6670,8 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             vm_observations: Default::default(),
             devices: None,
             device_settings: None,
+            remote_control_terminal: None,
+            remote_control_terminal_digest: None,
             vm_templates: Vec::new(),
             running_vm_templates: Vec::new(),
             vm_template_clis: None,

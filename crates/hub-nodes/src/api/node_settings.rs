@@ -9,6 +9,8 @@
 //!   recorded `lan_ip`, never another address. `null` clears it back to the holder's WireGuard address. A change
 //!   re-converges only that node's WireGuard peer; a `lan_ip` resolver must answer the node's check there, or the change
 //!   is undone.
+//! - `login_user` names the OS account the node's Remote Control Terminal runs as; `null` clears it. Only Hub authority
+//!   sets it: a grant to the node is not enough.
 //! - `POST /nodes/{node}/roles/{role}/relocate` with `force: true` and an optional `from`: moves `websocket`
 //!   or `ingress` to `{node}` (Operation `node.role_relocate`, [`crate::operations::relocate`]). The Hub's role stays
 //!   on its serving host: a request to move it is refused with `422 validation.failed`.
@@ -229,7 +231,7 @@ fn opt_bool(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<bool
     }
 }
 
-fn opt_string(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<String>>> {
+pub(super) fn opt_string(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<String>>> {
     match map.get(key) {
         None => Ok(None),
         Some(Value::Null) => Ok(Some(None)),
@@ -504,6 +506,7 @@ async fn update(
             "wireguard_public_key",
             "settings",
             "dns_server_override",
+            "login_user",
             "tags",
         ],
     )?;
@@ -535,7 +538,7 @@ async fn update_node(
     if body.is_empty() {
         return Err(ApiError::validation(
             "body",
-            "The request body must contain at least one of name, platform, lan_ip, wireguard_ip, wireguard_public_key, settings, dns_server_override, or tags.",
+            "The request body must contain at least one of name, platform, lan_ip, wireguard_ip, wireguard_public_key, settings, dns_server_override, login_user, or tags.",
         ));
     }
     let requested_name = string(&body, "name")?;
@@ -625,6 +628,19 @@ async fn update_node(
             }
         }
     };
+    // The account decides what a Terminal on the node may do, so naming it takes more than a grant to the node.
+    if body.contains_key("login_user") {
+        super::require_access(state, caller, &access::Scope::Hub).await?;
+    }
+    let login_user = opt_string(&body, "login_user")?;
+    if let Some(Some(user)) = &login_user
+        && !orbit_proto::is_login_user(user)
+    {
+        return Err(ApiError::validation(
+            "login_user",
+            "The login_user field must be an OS user name other than root.",
+        ));
+    }
     // A grant holder cannot opt a screen or devices into use. Role addition already requires Hub authority.
     if body
         .get("settings")
@@ -850,6 +866,9 @@ async fn update_node(
         && address.is_none()
         && lan_ip.is_none()
         && resolver.is_none()
+        && login_user
+            .as_ref()
+            .is_none_or(|user| *user == current.login_user)
         && tags.is_none();
     let mut committed_lan_ip_none =
         lan_ip.map_or_else(|| current.lan_ip.is_none(), |next| next.is_none());
@@ -923,13 +942,20 @@ async fn update_node(
             Some(id) => needs_router_refresh(&fresh, id, lan_ip, address.is_some()).await?,
             None => false,
         };
+        let fresh_login_user = login_user
+            .as_ref()
+            .filter(|user| **user != fresh.login_user);
         unchanged = name.is_none()
             && platform.is_none()
             && key.is_none()
             && fresh_settings.is_none()
             && address.is_none()
             && lan_ip.is_none()
+            && fresh_login_user.is_none()
             && tags.is_none();
+        if let Some(user) = fresh_login_user {
+            sdb::set_login_user(&fresh.name, user.as_deref()).await?;
+        }
         if let Some(next_tags) = &tags {
             sdb::set_tags(&fresh.name, next_tags).await?;
         }

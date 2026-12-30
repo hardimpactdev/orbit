@@ -1748,6 +1748,7 @@ archive_filename = "acme-cli.zip"
             wireguard_ip: Some("10.44.0.20".into()),
             lan_ip: None,
             dns_server_override: None,
+            login_user: None,
             agent: true,
             settings: orbit_proto::RoleSettings::default(),
             offline_since: None,

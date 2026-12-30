@@ -34,6 +34,7 @@
       "    Note over GW: Read registered nodes<br/>ordered by name · limit + 1",
       "    %%> What it does:",
       "    %%> - reads registered nodes and their role assignments from SQLite, ordered by `name`, taking one extra row to detect another page",
+      "    %%> - each node carries its stored `login_user`, or `null` while none is set",
       "    %%> - A Mac shows `settings.remote_control` (off by default) and, once reported, `remote_control` (ready, needs_permissions or not_running). Check online before relying on the last report.",
       "    %%> - A Mac also shows `settings.devices` and `settings.devices_allow_agents` (off by default). With `devices` on it shows `devices.ios` and `devices.android`: starting, ready, xcode_missing, android_sdk_missing or offline. Without presence both are offline, whatever the Mac reported last. A change emits `node.updated`.",
       "    %%> - starts no Operation and makes no node contact",
