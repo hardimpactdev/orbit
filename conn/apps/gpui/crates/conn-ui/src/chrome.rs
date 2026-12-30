@@ -40,13 +40,17 @@ pub trait FloatingSurfaceExt: InteractiveElement + Sized {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     }
 
-    /// Calls `dismiss` for a press outside this menu. A left press does only that, as beside a
-    /// macOS menu: what lies under the pointer, a sheet or a page, does not act on it.
-    fn dismissed_by_press_outside(self, dismiss: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.on_mouse_down_out(move |event, window, cx| {
-            dismiss(window, cx);
+    /// For a menu that can reach over a sheet ([`SHEET_LAYER_PRIORITY`]): a left press on the sheet
+    /// beside it only calls `dismiss`, and the sheet does not act on it. Presses elsewhere go
+    /// where they always went.
+    fn dismissed_by_press_on_sheet(
+        self,
+        dismiss: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        let dismiss = std::rc::Rc::new(dismiss);
+        self.on_mouse_down_out(move |event, _, cx| {
             if event.button == MouseButton::Left {
-                cx.stop_propagation();
+                crate::overlay::pressed_outside(dismiss.clone(), cx);
             }
         })
     }

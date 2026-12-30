@@ -3471,6 +3471,15 @@ impl BrowserPanel {
             .border_color(border)
             .shadow_lg()
             .floating_surface()
+            .dismissed_by_press_on_sheet({
+                let panel = cx.entity();
+                move |_, cx| {
+                    panel.update(cx, |panel, cx| {
+                        panel.vault_logins.open = false;
+                        cx.notify();
+                    });
+                }
+            })
             .child(
                 h_flex()
                     .items_center()
@@ -3664,12 +3673,11 @@ impl BrowserPanel {
             chrome::BAR_INSET_PX + chrome::BAR_CONTROL_PX + 4.0
         };
         Some(
-            div()
-                .absolute()
-                .top(px(top_px))
-                .right(px(72.0))
-                .child(list)
-                .into_any_element(),
+            conn_ui::overlay::deferred(
+                div().absolute().top(px(top_px)).right(px(72.0)).child(list),
+            )
+            .with_priority(chrome::MENU_LAYER_PRIORITY)
+            .into_any_element(),
         )
     }
 

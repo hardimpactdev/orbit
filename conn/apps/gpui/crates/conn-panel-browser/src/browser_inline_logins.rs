@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::chrome::FloatingSurfaceExt as _;
 
 // ── The extension's numbers (`picker.html`, `inline.js` `position()`) ──────────────────────────
 
@@ -898,6 +899,7 @@ pub(super) fn render_picker<T: 'static>(
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down_out(cx.listener(move |this, _, window, cx| dismiss(this, window, cx)))
+        .dismissed_by_press_on_sheet(|_, _| {})
         .w(px(size.0))
         .max_h(px(size.1))
         .overflow_y_scroll()

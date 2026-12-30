@@ -142,10 +142,8 @@ pub(super) fn render_context_menu<T: 'static>(
     let mut list = menu_surface(SharedString::from("browser-context-menu"), tokens)
         .test_support()
         .a11y(gpui_kit::Role::Menu, "browser.context-menu", "Page menu")
-        .dismissed_by_press_outside({
-            let panel = cx.entity();
-            move |window, cx| panel.update(cx, |this, cx| dismiss(this, window, cx))
-        });
+        .on_mouse_down_out(cx.listener(move |this, _, window, cx| dismiss(this, window, cx)))
+        .dismissed_by_press_on_sheet(|_, _| {});
 
     for (index, entry) in menu.entries.iter().enumerate() {
         match entry {

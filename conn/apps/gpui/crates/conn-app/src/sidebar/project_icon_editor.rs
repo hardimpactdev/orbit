@@ -566,6 +566,10 @@ pub(crate) fn render_project_icon_editor(
         .text_color(fg)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .floating_surface()
+        .dismissed_by_press_on_sheet({
+            let app = cx.entity();
+            move |_, cx| app.update(cx, |app, cx| app.close_project_icon_editor(cx))
+        })
         .child(preview)
         .child(tabs)
         .child(grid)

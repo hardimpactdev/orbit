@@ -22,6 +22,7 @@ use crate::sidebar::submenu_placement::{
 };
 use crate::theme::{hsla, hsla_alpha};
 
+use conn_ui::chrome::FloatingSurfaceExt as _;
 pub(crate) use conn_ui::chrome::{
     MENU_DISABLED_OPACITY, MENU_FONT_PX, MENU_ICON_OPACITY, MENU_ICON_PX, MENU_LINE_PX,
     MENU_ROW_HEIGHT_PX, MENU_ROW_RADIUS_PX, MenuHighlight, menu_surface,
@@ -407,7 +408,13 @@ pub(crate) fn render_thread_action_menu(
         Some(focus),
         tokens,
         cx,
-    );
+    )
+    .dismissed_by_press_on_sheet({
+        let app = cx.entity();
+        move |_, cx| {
+            app.update(cx, |app, cx| app.dismiss_transient_popovers(cx));
+        }
+    });
     conn_ui::overlay::deferred(
         anchored()
             .position(anchor.position)

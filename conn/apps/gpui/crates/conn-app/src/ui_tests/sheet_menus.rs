@@ -5,8 +5,11 @@ use std::sync::{Arc, Mutex};
 
 use conn_panel_web_toolbar::PanelId;
 use conn_state::{PanelSurface, RightPanelTab};
-use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
-use gpui_kit::{Bounds, MouseButton, Pixels, Point, RenderImage, SharedString, Window, point, px};
+use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::{
+    AppContext as _, Bounds, MouseButton, Pixels, Point, RenderImage, SharedString, TestAppContext,
+    Window, point, px,
+};
 use image::RgbaImage;
 
 use crate::app::ConnMacApp;
@@ -276,4 +279,197 @@ fn check(theme: &'static str, width: f32, case: &str) {
     draw!(|w: &mut Window, cx: &mut gpui_kit::App| pull_down(w, header, cx));
     let lower = draw!(|w: &mut Window, _: &mut gpui_kit::App| w.find(SHEET).bounds());
     assert_eq!(lower.top(), sheet.top() + px(60.0), "{case}: its header");
+}
+
+/// A left press on the sheet beside any other menu of the window closes that menu and nothing
+/// more: it starts no resize, saves no height and presses no button. With the menu gone the sheet
+/// takes the same press. The Thread Actions menu reaches over a maximized Browser's sheet, and its
+/// submenu stays its own.
+#[gpui_kit::test]
+fn a_press_on_the_sheet_only_closes_the_windows_other_menus(cx: &mut TestAppContext) {
+    let _mode = set_test_declarative_browser_enabled(Some(true));
+    let (window, app) = super::mount_two_thread_app(cx);
+    let (_, page) = super::open_thread_browser(cx, window, &app, "thread-selected");
+    let page = page.upgrade().expect("the page is alive");
+    let bar = cx.read(|cx| page.read(cx).laravel_toolbar());
+    let dir = tempfile::tempdir().expect("a directory");
+    let saved = dir.path().join("height.json");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| app.toggle_right_panel_maximized(cx));
+        page.update(cx, |page, cx| page.restore(PAGE, cx));
+        bar.update(cx, |bar, cx| {
+            bar.save_height_in_for_test(saved.clone());
+            let data = serde_json::json!({ "request_id": "r1", "profiler": {} });
+            bar.on_page_data(serde_json::from_value(data).ok(), PAGE, cx);
+        });
+        page.update(cx, |_, cx| cx.notify());
+    });
+    super::render_frames(cx, window);
+    let act = |cx: &mut TestAppContext, act: &mut dyn FnMut(&mut Window, &mut gpui_kit::App)| {
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            act(w, cx);
+            w.render_frame(cx);
+        })
+        .expect("the window is open");
+        super::render_frames(cx, window);
+    };
+    act(cx, &mut |w, cx| w.click("laravel-toolbar-item-orbit", cx));
+    cx.update(|cx| bar.update(cx, |bar, cx| bar.fill_page_for_test(cx)));
+    act(cx, &mut |w, cx| {
+        w.pointer_move(point(px(2.0), px(2.0)), None, cx)
+    });
+    // The sheet's place, and its button's: what it says changes once it acts.
+    let look = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            let load = w.find("laravel-toolbar-orbit-load");
+            let says = load.label().map(ToOwned::to_owned);
+            (w.find(SHEET).bounds(), load.bounds().center(), says)
+        })
+        .expect("the window is open")
+    };
+    let untouched = look(cx);
+    let (sheet, load, says) = untouched.clone();
+    assert_eq!(says.as_deref(), Some("Load Orbit controls"));
+    let header = point(sheet.right() - px(60.0), sheet.top() + px(16.0));
+    let labelled = |cx: &mut TestAppContext, label: &str| {
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.find_by_label(label).bounds()
+        })
+        .expect("the window is open")
+    };
+    let open = |cx: &mut TestAppContext, menu: &str| match menu {
+        // Right-clicked near the sidebar's edge, so it reaches over the sheet.
+        "thread" | "submenu" => {
+            let row = labelled(cx, "Selected kitchen-sink thread").center();
+            let at = point(sheet.left() - px(24.0), row.y);
+            act(cx, &mut |w, cx| {
+                w.pointer_move(at, None, cx);
+                w.pointer_down(at, MouseButton::Right, cx);
+                w.pointer_up(at, MouseButton::Right, cx);
+            });
+            act(cx, &mut |w, _| {
+                assert!(
+                    w.find("thread-menu-0").bounds().intersects(&sheet),
+                    "{menu}"
+                );
+            });
+            if menu == "submenu" {
+                let copy = labelled(cx, "Copy").center();
+                act(cx, &mut |w, cx| w.pointer_move(copy, None, cx));
+                assert!(cx.read(|cx| app.read(cx).thread_menu_copy_open_for_test()));
+            }
+        }
+        _ => cx.update(|cx| app.update(cx, |app, cx| app.toggle_sidebar_filter_menu(cx))),
+    };
+    let is_open = |cx: &mut TestAppContext, menu: &str| {
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            match menu {
+                "filter" => w.try_find("sidebar-project-filter-menu").is_some(),
+                _ => app.read(cx).thread_menu_open_for_test(),
+            }
+        })
+        .expect("the window is open")
+    };
+
+    for menu in ["thread", "submenu", "filter"] {
+        for at in [header, load] {
+            open(cx, menu);
+            assert!(is_open(cx, menu), "{menu}");
+            act(cx, &mut |w, cx| {
+                pull_down(w, at, cx);
+                w.pointer_up(at + point(px(0.0), px(60.0)), MouseButton::Left, cx);
+            });
+            assert!(!is_open(cx, menu), "{menu}: the press closes it");
+            assert_eq!(look(cx), untouched, "{menu}: the sheet did not act");
+            // A click, which a button takes where a drag does not.
+            open(cx, menu);
+            act(cx, &mut |w, cx| press(w, at, cx));
+            assert!(!is_open(cx, menu), "{menu}: the click closes it");
+            assert_eq!(look(cx), untouched, "{menu}: the sheet did not act");
+            let pinned = cx.read(|cx| bar.read(cx).pinned_for_test());
+            assert_eq!(pinned, Some(PanelId::Orbit), "{menu}");
+            assert!(!saved.exists(), "{menu}: no height is saved");
+        }
+    }
+
+    // A choice in the submenu is not a press outside, also over the sheet.
+    open(cx, "submenu");
+    let path = labelled(cx, "Path").center();
+    assert!(sheet.contains(&path), "the submenu is over the sheet");
+    cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(String::new())));
+    act(cx, &mut |w, cx| press(w, path, cx));
+    assert!(!is_open(cx, "submenu"));
+    let copied = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert!(
+        copied.is_some_and(|path| path.starts_with('/')),
+        "its choice ran"
+    );
+    assert_eq!(look(cx), untouched);
+
+    // No menu is open: the header resizes the sheet and saves it, and the button acts.
+    act(cx, &mut |w, cx| {
+        pull_down(w, header, cx);
+        w.pointer_up(header + point(px(0.0), px(60.0)), MouseButton::Left, cx);
+    });
+    let (lower, load, _) = look(cx);
+    assert_eq!(lower.top(), sheet.top() + px(60.0));
+    assert!(saved.exists(), "the chosen height is saved");
+    act(cx, &mut |w, cx| press(w, load, cx));
+    assert_ne!(look(cx).2, untouched.2, "the button acts");
+}
+
+/// A chat menu that hangs into a narrow panel's sheet follows the same rule.
+#[gpui_kit::test]
+fn a_press_on_the_sheet_only_closes_a_composer_menu(cx: &mut TestAppContext) {
+    let _mode = set_test_declarative_browser_enabled(Some(true));
+    let (window, app) = super::mount_two_thread_app(cx);
+    let (_, page) = super::open_thread_browser(cx, window, &app, "thread-selected");
+    let page = page.upgrade().expect("the page is alive");
+    let bar = cx.read(|cx| page.read(cx).laravel_toolbar());
+    let dir = tempfile::tempdir().expect("a directory");
+    let saved = dir.path().join("height.json");
+    cx.update(|cx| {
+        page.update(cx, |page, cx| page.restore(PAGE, cx));
+        bar.update(cx, |bar, cx| {
+            bar.save_height_in_for_test(saved.clone());
+            let data = serde_json::json!({ "request_id": "r1", "profiler": {} });
+            bar.on_page_data(serde_json::from_value(data).ok(), PAGE, cx);
+        });
+        page.update(cx, |_, cx| cx.notify());
+    });
+    super::render_frames(cx, window);
+    let mut step = |then: &mut dyn FnMut(&mut Window, &mut gpui_kit::App)| {
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            then(w, cx);
+            w.render_frame(cx);
+        })
+        .expect("the window is open");
+        super::render_frames(cx, window);
+    };
+    step(&mut |w, cx| w.click("laravel-toolbar-item-orbit", cx));
+    step(&mut |w, cx| w.pointer_move(point(px(2.0), px(2.0)), None, cx));
+    let mut sheet = Bounds::default();
+    step(&mut |w, _| sheet = w.find(SHEET).bounds());
+    let header = sheet.origin + point(px(60.0), px(16.0));
+    let popup = "composer-permissions-popup";
+    step(&mut |w, cx| w.click("composer-permissions-chip", cx));
+    step(&mut |w, _| assert!(w.try_find(popup).is_some(), "the menu is open"));
+    step(&mut |w, cx| {
+        pull_down(w, header, cx);
+        w.pointer_up(header + point(px(0.0), px(60.0)), MouseButton::Left, cx);
+    });
+    step(&mut |w, _| {
+        assert!(w.try_find(popup).is_none(), "the press closes it");
+        assert_eq!(w.find(SHEET).bounds(), sheet, "the sheet did not act");
+    });
+    assert!(!saved.exists(), "no height is saved");
+    // Its own chip still closes it, and does not open it again.
+    step(&mut |w, cx| w.click("composer-permissions-chip", cx));
+    step(&mut |w, cx| w.click("composer-permissions-chip", cx));
+    step(&mut |w, _| assert!(w.try_find(popup).is_none(), "closed by its chip"));
 }

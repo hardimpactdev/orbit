@@ -528,6 +528,12 @@ impl WebToolbar {
         cx.notify();
     }
 
+    /// Keeps the height the user chooses in `path`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn save_height_in_for_test(&mut self, path: PathBuf) {
+        self.height_path = path;
+    }
+
     /// The panel a click keeps open.
     #[cfg(any(test, feature = "test-support"))]
     pub fn pinned_for_test(&self) -> Option<PanelId> {
@@ -1050,7 +1056,8 @@ impl WebToolbar {
                     this.leave(cx);
                 }
             }))
-            .child(body);
+            .child(body)
+            .child(conn_ui::overlay::sheet_guard());
         // The sheet's band reaches from the page's top edge to the bar; the page behind stays
         // visible around the sheet.
         deferred(

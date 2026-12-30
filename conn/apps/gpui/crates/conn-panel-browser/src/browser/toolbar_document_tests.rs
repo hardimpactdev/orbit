@@ -251,3 +251,55 @@ fn a_late_report_of_the_first_document_never_brings_its_bar_back(cx: &mut TestAp
         assert!(tab.shown(cx).0, "{declarative}");
     }
 }
+
+/// The Vault logins hang over a pinned panel of the bar: a press on them is theirs, and one on the
+/// panel beside them only closes them.
+#[gpui_kit::test]
+fn the_vault_logins_lie_above_a_pinned_panel_of_the_bar(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt as _;
+    for declarative in [false, true] {
+        let tab = Tab::restored(cx, declarative, FIRST);
+        tab.visit(cx, FIRST, true, Commit::Last);
+        tab.draw(cx);
+        cx.update_window(tab.window, |_, w, cx| {
+            w.click("laravel-toolbar-item-timings", cx);
+        })
+        .expect("a window");
+        cx.update(|cx| {
+            let bar = tab.page.read(cx).laravel_toolbar();
+            bar.update(cx, |bar, cx| bar.fill_page_for_test(cx));
+        });
+        let sheet = |cx: &mut TestAppContext| {
+            tab.draw(cx);
+            cx.update_window(tab.window, |_, w, _| {
+                w.find("laravel-toolbar-sheet").bounds()
+            })
+            .expect("a window")
+        };
+        let pinned = sheet(cx);
+        // Both are on the header that resizes the panel: under the list, and beside it.
+        let on_list = gpui_kit::point(pinned.right() - px(150.0), pinned.top() + px(20.0));
+        let beside = gpui_kit::point(pinned.left() + px(40.0), pinned.top() + px(20.0));
+        for (at, stays) in [(on_list, true), (beside, false)] {
+            cx.update(|cx| {
+                tab.page.update(cx, |page, cx| {
+                    page.vault_logins.open = true;
+                    cx.notify();
+                });
+            });
+            tab.draw(cx);
+            cx.update_window(tab.window, |_, w, cx| {
+                w.pointer_move(at, None, cx);
+                w.pointer_down(at, MouseButton::Left, cx);
+                w.render_frame(cx);
+                let to = at + gpui_kit::point(px(0.0), px(60.0));
+                w.pointer_move(to, Some(MouseButton::Left), cx);
+                w.render_frame(cx);
+            })
+            .expect("a window");
+            assert_eq!(sheet(cx), pinned, "{declarative}: the panel did not act");
+            let open = cx.read(|cx| tab.page.read(cx).vault_logins.open);
+            assert_eq!(open, stays, "{declarative}");
+        }
+    }
+}

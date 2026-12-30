@@ -823,7 +823,7 @@ fn render_route_switcher(switcher: PanelRouteSwitcher<'_>, tokens: &Tokens) -> i
         .border_color(glass_border)
         .shadow(vec![shadow])
         .floating_surface()
-        .dismissed_by_press_outside({
+        .dismissed_by_press_on_sheet({
             let on_dismiss = switcher.on_toggle_menu.clone();
             move |window, cx| on_dismiss(window, cx)
         })
@@ -1126,7 +1126,7 @@ pub(crate) fn render_add_panel_menu(
         .border_color(glass_border)
         .shadow(vec![shadow])
         .floating_surface()
-        .dismissed_by_press_outside(move |window, cx| on_dismiss(window, cx));
+        .dismissed_by_press_on_sheet(move |window, cx| on_dismiss(window, cx));
 
     for item in panel_menu_items(available_tabs, addons, has_project) {
         let slug = item.slug();
