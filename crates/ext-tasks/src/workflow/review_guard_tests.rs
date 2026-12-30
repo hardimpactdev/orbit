@@ -522,12 +522,11 @@ async fn review_progress_bounds_rounds(_app: Application) {
     use Left::{Kept, New};
     type Case<'a> = (&'a [Left], Option<&'a [&'a str]>);
     let first = group_task().await;
-    let cases: [Case<'_>; 18] = [
-        // Real progress finishes by itself, also with one review that only replaced findings or with a final review.
-        (&[Kept(8), Kept(4), New(4), Kept(1), Kept(0)], None),
-        (&[Kept(4), Kept(3), Kept(2), Kept(1), Kept(0)], None),
-        (&[Kept(4), New(3), New(2), New(1), Kept(0)], None),
-        (&[Kept(4), Kept(3), Kept(1), Kept(0)], None),
+    let cases: [Case<'_>; 17] = [
+        // Real progress finishes by itself, also on the last review and after one that only replaced findings.
+        (&[Kept(8), Kept(4), Kept(0)], None),
+        (&[Kept(4), New(4), Kept(0)], None),
+        (&[Kept(4), New(3), Kept(0)], None),
         (&[Kept(2), Kept(0)], None),
         (&[Kept(0)], None),
         // The same findings, or more of them, are no progress.
@@ -540,55 +539,50 @@ async fn review_progress_bounds_rounds(_app: Application) {
             ]),
         ),
         (
+            &[Kept(1), Kept(1)],
+            Some(&["not converging", "1 → 1.", "Still open: F1."]),
+        ),
+        (
             &[Kept(2), New(3)],
             Some(&["not converging", "2 → 3.", "Resolved: F1, F2."]),
         ),
+        // The third review is the last one, also when it went down to one blocker.
+        (
+            &[Kept(5), Kept(4), Kept(3)],
+            Some(&["Review limit reached: 3 reviews", "5 → 4 → 3."]),
+        ),
+        (
+            &[Kept(4), Kept(3), Kept(1)],
+            Some(&["Review limit reached: 3 reviews", "4 → 3 → 1."]),
+        ),
+        (
+            &[Kept(3), Kept(2), New(1)],
+            Some(&["Review limit reached: 3 reviews", "3 → 2 → 1."]),
+        ),
+        (
+            &[Kept(8), New(8), Kept(1)],
+            Some(&["Review limit reached: 3 reviews", "8 → 8 → 1."]),
+        ),
+        // It stops a loop without progress as well.
         (
             &[Kept(4), Kept(2), Kept(2)],
-            Some(&["not converging", "4 → 2 → 2."]),
+            Some(&["Review limit reached: 3 reviews", "4 → 2 → 2."]),
         ),
-        // Replacing findings counts as progress once in a loop.
+        (
+            &[Kept(4), Kept(2), New(3)],
+            Some(&["Review limit reached: 3 reviews", "4 → 2 → 3."]),
+        ),
+        (
+            &[Kept(4), Kept(1), New(1)],
+            Some(&["Review limit reached: 3 reviews", "4 → 1 → 1."]),
+        ),
         (
             &[Kept(3), New(3), New(3)],
-            Some(&[
-                "not converging",
-                "3 → 3 → 3.",
-                "Resolved: F4, F5, F6. Still open: none. New: F7, F8, F9.",
-            ]),
+            Some(&["Review limit reached: 3 reviews", "3 → 3 → 3."]),
         ),
         (
             &[Kept(3), New(3), Kept(3)],
-            Some(&["not converging", "3 → 3 → 3."]),
-        ),
-        // The fourth review is the last one unless it went down to one blocker.
-        (
-            &[Kept(5), Kept(4), Kept(3), Kept(2)],
-            Some(&["Review limit reached: 4 reviews", "5 → 4 → 3 → 2."]),
-        ),
-        (
-            &[Kept(4), New(4), Kept(3), New(3)],
-            Some(&["Review limit reached: 4 reviews", "4 → 4 → 3 → 3."]),
-        ),
-        (
-            &[Kept(4), Kept(3), Kept(1), Kept(1)],
-            Some(&["Review limit reached: 4 reviews", "4 → 3 → 1 → 1."]),
-        ),
-        (
-            &[Kept(4), Kept(3), Kept(1), New(1)],
-            Some(&["Review limit reached: 4 reviews", "4 → 3 → 1 → 1."]),
-        ),
-        // No sixth review, whatever the fifth one left.
-        (
-            &[Kept(4), Kept(3), Kept(2), Kept(1), Kept(1)],
-            Some(&["Review limit reached: 5 reviews", "4 → 3 → 2 → 1 → 1."]),
-        ),
-        (
-            &[Kept(4), Kept(3), Kept(2), Kept(1), New(1)],
-            Some(&["Review limit reached: 5 reviews", "4 → 3 → 2 → 1 → 1."]),
-        ),
-        (
-            &[Kept(8), Kept(4), New(4), New(1), New(1)],
-            Some(&["Review limit reached: 5 reviews", "8 → 4 → 4 → 1 → 1."]),
+            Some(&["Review limit reached: 3 reviews", "3 → 3 → 3."]),
         ),
     ];
     for (case, (counts, stopped)) in cases.into_iter().enumerate() {
@@ -686,14 +680,10 @@ async fn task_start_keeps_the_loop_and_a_correction_after_its_last_review_begins
         Ok::<_, Refusal>(())
     };
     release(None).await.unwrap();
-    assert!(step(3, 2).await.contains("- Repair review:"));
-    assert!(flagged(task).await.is_none(), "3 → 2 goes on");
-    step(4, 1).await;
-    assert!(flagged(task).await.is_none(), "one blocker is left");
-    step(5, 1).await;
+    assert!(step(3, 1).await.contains("- Repair review:"));
     assert_review_limit(
         flagged(task).await,
-        &["Review limit reached", "3 → 3 → 2 → 1 → 1"],
+        &["Review limit reached: 3 reviews", "3 → 3 → 1.", "guidance"],
     );
 
     let before = json!(store::workflow(task).await.unwrap().unwrap());
@@ -703,7 +693,7 @@ async fn task_start_keeps_the_loop_and_a_correction_after_its_last_review_begins
     release(Some("Compute the total on the server."))
         .await
         .unwrap();
-    let prompt = step(6, 2).await;
+    let prompt = step(4, 2).await;
     assert!(prompt.contains("- First review:") && !prompt.contains("Repair diff:"));
     assert!(prompt.contains("- Unresolved findings (1). New ones start at F4:"));
     assert!(
@@ -712,7 +702,7 @@ async fn task_start_keeps_the_loop_and_a_correction_after_its_last_review_begins
     );
     let workflow = store::workflow(task).await.unwrap().unwrap();
     assert_eq!(workflow.review.history.completed(), 1);
-    step(7, 0).await;
+    step(5, 0).await;
     assert!(flagged(task).await.is_none());
     assert_eq!(
         tasks::find(task).await.unwrap().status,
@@ -805,7 +795,7 @@ async fn review_progress_survives_join_and_resume(_app: Application) {
     assert!(!start(task).await);
     assert_eq!(completed().await, (2, Some(sha(3))));
 
-    // Review 3 does not, and a conflict on the same head cannot start another automatic repair.
+    // Review 3 is the last one, and a conflict on the same head cannot start another automatic repair.
     let head = publish_checked(task, 4).await;
     let verdict = leaving(task, &head, 3).await;
     review(task, "review-3", &verdict).await;
@@ -818,18 +808,34 @@ async fn review_progress_survives_join_and_resume(_app: Application) {
     ))
     .await
     .unwrap();
-    assert_review_limit(flagged(task).await, &["not converging", "4 → 3 → 3"]);
+    assert_review_limit(
+        flagged(task).await,
+        &["Review limit reached: 3 reviews", "4 → 3 → 3."],
+    );
     assert!(!dispatch_pending(task).await.unwrap());
     assert_eq!(recovery_of(task).await, Recovery::None);
     assert_eq!(completed().await, (3, Some(sha(4))));
 
-    // The released round is review 4. Red CI joins it with the second CI repair still unspent: the loop stops anyway, and
-    // the repair it holds costs nothing.
-    assert!(start(task).await);
+    // A correction begins the next loop. Red CI joins its last review with the second CI repair still unspent: the loop
+    // stops anyway, and the repair it holds costs nothing.
+    tasks::transaction(Box::pin(prepare_start_with(task, Some("Start over."))))
+        .await
+        .unwrap();
     tasks_store::clear(task, Utc::now()).await.unwrap();
-    let head = publish_checked(task, 5).await;
-    let verdict = leaving(task, &head, 2).await;
-    review(task, "review-4", &verdict).await;
+    assert_eq!(completed().await, (0, None));
+    for (n, left) in [(5, 3), (6, 2)] {
+        let head = publish_checked(task, n).await;
+        let verdict = leaving(task, &head, left).await;
+        review(task, &format!("review-{}", n - 1), &verdict).await;
+        assert!(
+            tasks::transaction(return_findings(task, &head, None))
+                .await
+                .unwrap()
+        );
+    }
+    let head = publish_checked(task, 7).await;
+    let verdict = leaving(task, &head, 1).await;
+    review(task, "review-6", &verdict).await;
     observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
     assert!(
         !tasks::transaction(join(task, &head, Some("lint failed again")))
@@ -838,25 +844,29 @@ async fn review_progress_survives_join_and_resume(_app: Application) {
     );
     assert_review_limit(
         flagged(task).await,
-        &["Review limit reached", "4 → 3 → 3 → 2", "lint failed again"],
+        &[
+            "Review limit reached: 3 reviews",
+            "3 → 2 → 1.",
+            "lint failed again",
+        ],
     );
     assert!(!dispatch_pending(task).await.unwrap());
     assert_eq!(feedback::red_rounds(task).await.unwrap(), 1);
 
-    // A correction begins the next loop. Approval closes it, and red CI on the approved head starts at review 1.
+    // Approval closes the loop after another correction, and red CI on the approved head starts at review 1.
     tasks::transaction(Box::pin(prepare_start_with(task, Some("Start over."))))
         .await
         .unwrap();
     tasks_store::clear(task, Utc::now()).await.unwrap();
     assert_eq!(completed().await, (0, None));
-    let head = publish_checked(task, 6).await;
+    let head = publish_checked(task, 8).await;
     assert_eq!(
         feedback::red_rounds(task).await.unwrap(),
         2,
         "now it is sent"
     );
     let verdict = leaving(task, &head, 0).await;
-    review(task, "review-5", &verdict).await;
+    review(task, "review-7", &verdict).await;
     observe_ci(task, &head, CiOutcome::Green, None)
         .await
         .unwrap();
@@ -871,19 +881,19 @@ async fn review_progress_survives_join_and_resume(_app: Application) {
     assert_eq!(completed().await, (0, None));
 }
 
-/// One blocker is left after four reviews. A replayed verdict, a reload, a start and a conflict round count nothing again
-/// and all keep the one final review, which the Hub sends. A second conflict after it cannot win another.
+/// A replayed verdict, a reload, a start and a conflict round count nothing again and all keep the third review, which the
+/// Hub sends. A conflict after it cannot win a fourth, though only one blocker is left.
 #[laravel::test(app = super::wake_tests::app)]
-async fn the_final_review_survives_replays_a_reload_and_a_conflict(_app: Application) {
+async fn the_third_review_is_the_last_across_replays_a_reload_and_a_conflict(_app: Application) {
     let task = dispatchable().await;
     let fake = super::wake_tests::fake("awake").await;
     let host = fake.host();
     let history = async || store::workflow(task).await.unwrap().unwrap().review.history;
-    for (n, left) in [(1, 4), (2, 3), (3, 2), (4, 1)] {
+    for (n, left) in [(1, 4), (2, 2)] {
         let head = publish_checked(task, n).await;
         let verdict = leaving(task, &head, left).await;
         review(task, &format!("review-{n}"), &verdict).await;
-        if n < 4 {
+        if n < 2 {
             assert!(
                 tasks::transaction(return_findings(task, &head, None))
                     .await
@@ -891,9 +901,9 @@ async fn the_final_review_survives_replays_a_reload_and_a_conflict(_app: Applica
             );
         }
     }
-    let earned = history().await;
-    assert_eq!((earned.completed(), earned.spent()), (4, false));
-    assert_eq!(earned.stop(), None);
+    let open = history().await;
+    assert_eq!((open.completed(), open.spent()), (2, false));
+    assert_eq!(open.stop(), None);
 
     let implementer = store::agent_for(task, Role::Implementer).await.unwrap();
     let conflict = async |head: Commit, base: u8| {
@@ -912,9 +922,9 @@ async fn the_final_review_survives_replays_a_reload_and_a_conflict(_app: Applica
         .await
         .unwrap();
     };
-    conflict(sha(4), 0xb0).await;
+    conflict(sha(2), 0xb0).await;
     assert!(
-        !tasks::transaction(return_findings(task, &sha(4), None))
+        !tasks::transaction(return_findings(task, &sha(2), None))
             .await
             .unwrap(),
         "the conflict round has the findings"
@@ -922,52 +932,120 @@ async fn the_final_review_survives_replays_a_reload_and_a_conflict(_app: Applica
     let saved = store::workflow(task).await.unwrap().unwrap();
     store::save(task, &saved).await.unwrap();
     assert!(!start(task).await);
-    assert_eq!(history().await, earned);
+    assert_eq!(history().await, open);
     assert!(flagged(task).await.is_none());
 
-    publish_checked(task, 5).await;
-    assert_eq!(sent_repair(&fake, &host, task).await, Some(sha(4)));
-    let verdict = leaving(task, &sha(5), 1).await;
+    publish_checked(task, 3).await;
+    assert_eq!(sent_repair(&fake, &host, task).await, Some(sha(2)));
+    let verdict = leaving(task, &sha(3), 1).await;
     answer(task, &verdict).await;
-    conflict(sha(5), 0xb1).await;
+    conflict(sha(3), 0xb1).await;
     assert_review_limit(
         flagged(task).await,
-        &["Review limit reached: 5 reviews", "4 → 3 → 2 → 1 → 1."],
+        &["Review limit reached: 3 reviews", "4 → 2 → 1."],
     );
     assert!(!dispatch_pending(task).await.unwrap());
     assert_eq!(recovery_of(task).await, Recovery::None);
     assert!(history().await.spent());
 }
 
-/// The final review needs proof: a review whose findings are unknown, or a last review of the same commit, earns none.
+/// A history an earlier version stored loads unchanged. Three or more reviews of its loop spend it, whatever they left,
+/// and reviews of loops a correction ended do not.
 #[test]
-fn the_final_review_needs_a_complete_inventory_and_a_new_commit() {
-    let findings = |ids: std::ops::RangeInclusive<u16>| -> Vec<Value> {
-        ids.map(|id| blocker(&format!("F{id}"), "It breaks"))
-            .collect()
+fn a_stored_loop_with_three_or_more_reviews_is_spent() {
+    let round = |n: u8, blockers: Option<u16>| {
+        let blockers = blockers.map(|count| {
+            (1..=count)
+                .map(|id| blocker(&format!("F{id}"), "It breaks"))
+                .collect::<Vec<_>>()
+        });
+        json!({"handoff": n, "commit": sha(n).as_str(), "blockers": blockers})
     };
-    let round = |handoff: i64, commit: u8, blockers: Option<Vec<Value>>| json!({"handoff": handoff, "commit": sha(commit).as_str(), "blockers": blockers});
-    let spent = |rounds: [Value; 4]| {
-        serde_json::from_value::<History>(json!({"rounds": rounds}))
-            .unwrap()
-            .spent()
-    };
-    let first = round(1, 1, Some(findings(1..=4)));
-    let second = round(2, 2, Some(findings(1..=3)));
-    let third = round(3, 3, Some(findings(1..=2)));
-    let last = round(4, 4, Some(findings(1..=1)));
-    assert!(!spent([
-        first.clone(),
-        second.clone(),
-        third.clone(),
-        last.clone()
-    ]));
-    let same = round(4, 3, Some(findings(1..=1)));
-    assert!(spent([first.clone(), second.clone(), third.clone(), same]));
-    let unknown = round(4, 4, None);
-    assert!(spent([first.clone(), second, third.clone(), unknown]));
-    let unread = round(2, 2, None);
-    assert!(spent([first, unread, third, last]));
+    let counted = json!({"handoff": null, "commit": null, "blockers": null});
+    let limit = Some(history::Stop::Limit);
+    let rounds = [
+        round(1, Some(4)),
+        round(2, Some(3)),
+        round(3, Some(1)),
+        round(4, Some(1)),
+    ];
+    for (stored, completed, stop) in [
+        (json!({"rounds": rounds[..2]}), 2, None),
+        (json!({"rounds": rounds[..3]}), 3, limit),
+        // The state in which an earlier version still sent another review.
+        (
+            json!({"rounds": [round(1, Some(4)), round(2, Some(3)), round(3, Some(2)), round(4, Some(1))]}),
+            4,
+            limit,
+        ),
+        (
+            json!({"rounds": [counted, counted, round(3, Some(1))]}),
+            3,
+            limit,
+        ),
+        (
+            json!({"rounds": [round(1, Some(4)), round(2, Some(3)), round(3, None)]}),
+            3,
+            limit,
+        ),
+        (
+            json!({"rounds": [round(1, Some(4)), round(2, None)]}),
+            2,
+            Some(history::Stop::Unknown),
+        ),
+        (json!({"rounds": rounds, "ended": 3}), 1, None),
+    ] {
+        let history: History = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(history.completed(), completed, "{stored}");
+        assert_eq!(history.stop(), stop, "{stored}");
+        assert_eq!(history.spent(), stop == limit, "{stored}");
+        assert_eq!(json!(history), stored);
+    }
+}
+
+/// An earlier version sent a fourth review before the upgrade. Its verdict still counts: an approval wins, and a change
+/// request stops the loop at once.
+#[tokio::test]
+async fn a_fourth_review_sent_before_an_upgrade_approves_or_stops() {
+    for left in [0, 1] {
+        app()
+            .scope(async || {
+                let task = group_task().await.id;
+                for (n, count) in [(1, 4), (2, 2)] {
+                    checked(task, &n.to_string(), &sha(n)).await;
+                    let verdict = leaving(task, &sha(n), count).await;
+                    review(task, &format!("review-{n}"), &verdict).await;
+                }
+                checked(task, "3", &sha(3)).await;
+                // The loop had one more review than this version saw.
+                let mut state = json!(store::workflow(task).await.unwrap().unwrap());
+                let rounds = state["review"]["history"]["rounds"].as_array_mut().unwrap();
+                let mut earlier = rounds[0].clone();
+                earlier["handoff"] = Value::Null;
+                rounds.insert(0, earlier);
+                let workflow: Workflow = serde_json::from_value(state).unwrap();
+                assert!(workflow.review.history.spent() && !workflow.review.held);
+                store::save(task, &workflow).await.unwrap();
+
+                let verdict = leaving(task, &sha(3), left).await;
+                review(task, "review-3", &verdict).await;
+                if left == 0 {
+                    assert!(flagged(task).await.is_none());
+                    assert_eq!(
+                        tasks::find(task).await.unwrap().status,
+                        "waiting_for_review"
+                    );
+                } else {
+                    assert_review_limit(
+                        flagged(task).await,
+                        &["Review limit reached: 4 reviews", "4 → 4 → 2 → 1."],
+                    );
+                    assert!(!dispatch_pending(task).await.unwrap());
+                    assert_eq!(recovery_of(task).await, Recovery::None);
+                }
+            })
+            .await;
+    }
 }
 
 /// A repair of red CI counts once Conn has its turn, however often the turn is sent again.
@@ -1257,7 +1335,7 @@ async fn a_legacy_round_keeps_its_budget_and_never_counts_as_progress(_app: Appl
     assert_review_limit(
         flagged(task).await,
         &[
-            "not converging",
+            "Review limit reached: 3 reviews",
             "unknown → 2 → 3",
             "F1 [regression]",
             "F2 [race]",
@@ -1437,7 +1515,7 @@ async fn an_upgrade_with_a_rejected_draft_keeps_every_earlier_finding() {
 }
 
 /// The saved count of an earlier version left out a review that red CI took along. The handoffs since the last approval
-/// say how many were spent and what each left open, and a loop that already had four starts no fifth.
+/// say how many were spent and what each left open, and a loop that already had more than its limit starts no other.
 #[laravel::test(app = super::wake_tests::app)]
 async fn an_upgrade_counts_every_review_of_the_open_loop(_app: Application) {
     let task = group_task().await.id;
@@ -1525,7 +1603,7 @@ async fn an_upgrade_counts_every_review_of_the_open_loop(_app: Application) {
 }
 
 /// An earlier version kept its count when red CI sent an approved head back. The rejection of the fix is the first review
-/// of the next loop: the reviews before the approval are not charged to it, so it may still take three more.
+/// of the next loop: the reviews before the approval are not charged to it, so it may still take two more.
 #[laravel::test(app = super::wake_tests::app)]
 async fn an_upgrade_charges_no_review_from_before_an_approval(_app: Application) {
     let task = group_task().await.id;

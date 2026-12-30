@@ -157,7 +157,8 @@ async fn guidance_steers_the_held_round_its_check_retry_and_its_review_only(_app
     );
     assert_eq!(count(&reviewer, GUIDANCE), 1, "{reviewer}");
 
-    // The verdict ends the round: the next one, released by a bare start, knows nothing of it.
+    // The verdict ends the round. It was the last review of the loop, so only a new correction goes on, and the round that
+    // starts knows nothing of the earlier guidance.
     review(
         group.id,
         "review-5",
@@ -165,10 +166,13 @@ async fn guidance_steers_the_held_round_its_check_retry_and_its_review_only(_app
     )
     .await;
     assert_eq!(guidance_of(group.id).await, Vec::<String>::new());
-    assert!(super::review_guard_tests::start(group.id).await);
+    let bare = tasks::transaction(Box::pin(prepare_start(group.id))).await;
+    assert_eq!(bare.unwrap_err().code, "tasks.not_ready");
+    assert!(prepare_guided(group.id, OTHER).await.unwrap());
     let next = implementer_prompt(group.id).await;
     assert!(next.contains("Still a finding."), "{next}");
     assert_eq!(count(&next, GUIDANCE), 0, "{next}");
+    assert_eq!(count(&next, OTHER), 1, "{next}");
     tasks_store::clear(group.id, Utc::now()).await.unwrap();
     deliver(group.id, "deliver-6", &sha(6)).await;
     assert!(run_check(group.id).await.is_none());
