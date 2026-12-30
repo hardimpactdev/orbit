@@ -3497,7 +3497,7 @@ async fn a_held_failure_of_a_checked_conflict_draft_is_assigned_in_its_round() {
             .unwrap();
         let before = webhook::runs(&s, rpc::kind::TASK_TURN).len();
         // It was the last review of its loop, so a start needs guidance that corrects the approach.
-        let rounds: Vec<_> = [9001, 9002, 9003, review]
+        let rounds: Vec<_> = [9001, 9002, review]
             .map(|handoff| json!({"handoff": handoff, "commit": HEAD, "blockers": findings["blocking_findings"]}))
             .into();
         db::sql(
