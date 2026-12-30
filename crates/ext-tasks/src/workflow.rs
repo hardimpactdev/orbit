@@ -20,8 +20,8 @@ use orbit_extension::{
 use orbit_hub_operations::task::TaskObjective;
 use orbit_proto::{
     conn::{
-        Event, LineDiff, Observation, ReceiptFile, ThreadActivity, TurnFailureReason, Usage,
-        is_later_run,
+        Event, LineDiff, Observation, ReceiptFile, RequestKind, Standing, ThreadActivity,
+        TurnFailureReason, Usage, is_later_run,
     },
     instance_check::{Checked, Commit, MergeRound},
     rpc::{self, TaskReceipt},
@@ -92,6 +92,8 @@ enum AgentState {
     AwaitingApproval,
     Done,
     Failed,
+    /// Nothing shows that it works, and it is not done.
+    Stopped,
 }
 
 impl AgentState {
@@ -103,6 +105,7 @@ impl AgentState {
             Self::AwaitingApproval => "awaiting_approval",
             Self::Done => "done",
             Self::Failed => "failed",
+            Self::Stopped => "stopped",
         }
     }
 }
@@ -587,6 +590,12 @@ fn push_buffered(buffered: &mut Vec<BufferedObservation>, observation: &Observat
     {
         return false;
     }
+    // Only the newest statement of a chat counts, for all before it.
+    if matches!(observation.event, Event::Current { .. }) {
+        buffered.retain(|item| {
+            item.thread_id != observation.thread_id || !matches!(item.event, Event::Current { .. })
+        });
+    }
     if buffered.len() >= MAX_BUFFERED_OBSERVATIONS {
         // Evict the oldest non-terminal entry first so a terminal completion/failure is never lost.
         let evict = buffered
@@ -596,7 +605,7 @@ fn push_buffered(buffered: &mut Vec<BufferedObservation>, observation: &Observat
                     item.event,
                     Event::TurnFinished { .. }
                         | Event::TurnFailed { .. }
-                        | Event::TurnStopped { .. }
+                        | Event::Current { .. }
                         | Event::WorkSettled { .. }
                 )
             })
@@ -809,6 +818,10 @@ enum Turn {
         /// When `TurnFinished` was observed (`ended = true`), to bound waiting on `WorkSettled`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ended_at: Option<DateTime<Utc>>,
+        /// The node said that nobody can tell how the thread stands, for its Conn Server is gone. The turn is neither
+        /// over nor at work until the node or Conn says more.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unreachable: bool,
     },
 }
 
@@ -843,6 +856,8 @@ enum ObserveMode {
 enum Transition {
     Ignore,
     Attention(AttentionReason),
+    /// Nobody can tell whether the agent still works.
+    Unreachable,
     Resume,
     /// The accepted run ended; the agent may still be at work.
     Ended,
@@ -1024,6 +1039,7 @@ impl ActiveAgent {
             terminal,
             ended,
             later,
+            unreachable,
             ..
         } = &mut self.turn
         else {
@@ -1062,6 +1078,40 @@ impl ActiveAgent {
                 requests.last().map_or(Transition::Resume, |request| {
                     Transition::Attention(request.reason)
                 })
+            }
+            // The whole of what is open, and whether anybody can tell how the thread stands. It ends no turn: a run that
+            // stopped or ended is decided by its end, its settle or Conn's answer.
+            Event::Current {
+                run_id: newest,
+                standing,
+                requests: open,
+            } if !*terminal && (newest == run_id || is_later_run(newest, run_id)) => {
+                let now: Vec<_> = open
+                    .iter()
+                    .filter(|request| matches_run(request.run_id.as_deref(), run_id))
+                    .map(|request| Request {
+                        id: request.request_id.clone(),
+                        reason: match request.kind {
+                            RequestKind::Input => AttentionReason::AgentQuestion,
+                            RequestKind::Approval => AttentionReason::Approval,
+                        },
+                    })
+                    .collect();
+                // A chat that waits for an answer is not shown as at work.
+                let gone = *standing == Standing::Unreachable && now.is_empty();
+                let same = now
+                    .iter()
+                    .map(|it| &it.id)
+                    .eq(requests.iter().map(|it| &it.id));
+                if same && gone == *unreachable {
+                    return Transition::Ignore;
+                }
+                (*requests, *unreachable) = (now, gone);
+                match requests.last() {
+                    Some(request) => Transition::Attention(request.reason),
+                    None if gone => Transition::Unreachable,
+                    None => Transition::Resume,
+                }
             }
             Event::TurnFailed {
                 run_id: observed,
@@ -2914,6 +2964,7 @@ fn dispatch_inner<'a>(
                                             progress: baseline.clone(),
                                             checkpoint: None,
                                             ended_at: None,
+                                            unreachable: false,
                                         };
                                         remember(&mut active.handoffs, &handoff_id.to_string());
                                         taken
@@ -3086,7 +3137,7 @@ async fn buffer_pending_observation(task: i64, observation: &Observation) -> Hos
             &observation.event,
             Event::TurnFinished { run_id, .. }
                 | Event::TurnFailed { run_id, .. }
-                | Event::TurnStopped { run_id }
+                | Event::Current { run_id, .. }
                 | Event::WorkSettled { run_id, .. }
                 if run_id == prior
         )
@@ -3118,7 +3169,7 @@ pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> H
             observation.event,
             Event::TurnFinished { .. }
                 | Event::TurnFailed { .. }
-                | Event::TurnStopped { .. }
+                | Event::Current { .. }
                 | Event::WorkSettled { .. }
         )
     {
@@ -3128,10 +3179,12 @@ pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> H
         && let Some(task) = store::group_for_instance(instance).await?
         && let Some(coords) = read_active_turn_coords(task).await?
         && (left_behind(task, &coords, observation).await?
-            || !matches!(observation.event, Event::TurnFinished { .. })
-                && turn_failures::undecided(task, &coords.run_id)
-                    .await?
-                    .is_some())
+            || matches!(
+                observation.event,
+                Event::TurnFailed { .. } | Event::WorkSettled { .. }
+            ) && turn_failures::undecided(task, &coords.run_id)
+                .await?
+                .is_some())
         && Box::pin(reconcile_active_turn(&host, task, Utc::now())).await?
     {
         crate::park::schedule(task).await;
@@ -3147,12 +3200,20 @@ async fn left_behind(
     observation: &Observation,
 ) -> HostResult<bool> {
     let run = &coords.run_id;
-    let stopped = matches!(observation.event, Event::TurnStopped { .. });
+    let stopped = matches!(
+        observation.event,
+        Event::Current {
+            standing: Standing::Stopped,
+            ..
+        }
+    );
     let over = match &observation.event {
-        Event::TurnStopped { run_id } => run_id == run || is_later_run(run_id, run),
-        Event::TurnFinished { run_id }
-        | Event::TurnFailed { run_id, .. }
-        | Event::WorkSettled { run_id } => is_later_run(run_id, run),
+        Event::Current { run_id, .. } => stopped && (run_id == run || is_later_run(run_id, run)),
+        // The work after a stop settled, and that run has no other end.
+        Event::WorkSettled { run_id } => run_id == run || is_later_run(run_id, run),
+        Event::TurnFinished { run_id } | Event::TurnFailed { run_id, .. } => {
+            is_later_run(run_id, run)
+        }
         _ => false,
     };
     let thread = coords.conn_ref.as_ref().map(|(_, thread)| thread);
@@ -3432,7 +3493,9 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
         ..
     } = &mut active.turn
     {
-        *last_progress_at = Some(observed_now);
+        if !matches!(transition, Transition::Unreachable) {
+            *last_progress_at = Some(observed_now);
+        }
         if *ended && ended_at.is_none() {
             *ended_at = Some(observed_now);
         }
@@ -3440,6 +3503,17 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
     match transition {
         Transition::Ignore => return Ok(()),
         Transition::Attention(reason) => attention(task, active.id, reason).await?,
+        // As when nobody answers the probes of the turn: it is kept, and goes on once it is found at work.
+        Transition::Unreachable => {
+            flag_agent(
+                task,
+                active.id,
+                AgentState::Stopped,
+                AttentionReason::NodeOffline,
+                CONN_SERVER_GONE,
+            )
+            .await?;
+        }
         Transition::Resume => {
             store::state(active.id, AgentState::Working).await?;
             recompute_attention(task).await?;
@@ -3694,6 +3768,28 @@ async fn remind(
     active.correcting = active.candidate.is_none();
     active.queue_prompt(format!("{request}\n\n{checklist}"));
     Ok(())
+}
+
+/// The `node_offline` attention message of a turn whose Conn Server is gone.
+const CONN_SERVER_GONE: &str = "The Conn Server of the task instance cannot be reached, so nobody can tell whether its agent still works. Orbit goes on with the turn once the Conn Server is back.";
+
+/// The task's active turn was found at work: a turn nobody could tell of is shown as at work again. In the caller's
+/// transaction.
+pub(crate) async fn found_at_work(task: i64) -> HostResult<()> {
+    let Some(mut workflow) = store::workflow(task).await? else {
+        return Ok(());
+    };
+    let Step::Agent(active) = &mut workflow.step else {
+        return Ok(());
+    };
+    let Turn::Accepted { unreachable, .. } = &mut active.turn else {
+        return Ok(());
+    };
+    if !std::mem::take(unreachable) {
+        return Ok(());
+    }
+    store::state(active.id, AgentState::Working).await?;
+    store::save(task, &workflow).await
 }
 
 /// The `missing_receipt` attention message. Tasks adds the receipt's diagnosis when it has one.
@@ -7755,7 +7851,8 @@ fn recovery_not_applicable(message: &'static str) -> Refusal {
     Refusal::conflict("tasks.recovery_not_applicable", message)
 }
 
-/// A run can end while delegated work is still active. Only `WorkSettled` clears that thread.
+/// A run can end or be stopped while delegated work is still active. Only a settle clears that thread: `WorkSettled`, or the
+/// node's statement that the thread settled.
 fn check_buffered_activity(buffered: &[BufferedObservation]) -> HostResult<()> {
     #[derive(Default)]
     struct ThreadState<'a> {
@@ -7786,9 +7883,15 @@ fn check_buffered_activity(buffered: &[BufferedObservation]) -> HostResult<()> {
             Event::TurnFinished { .. } | Event::TurnFailed { .. } | Event::WaitRefused { .. } => {
                 state.active = true;
             }
-            Event::WorkSettled { .. } | Event::TurnStopped { .. } => {
+            Event::WorkSettled { .. } => {
                 state.open_requests.clear();
                 state.active = false;
+            }
+            Event::Current {
+                standing, requests, ..
+            } => {
+                state.open_requests = requests.iter().map(|it| it.request_id.as_str()).collect();
+                state.active = *standing != Standing::Settled;
             }
         }
     }
@@ -8728,6 +8831,7 @@ fn interactive_state(
                     Turn::Accepted {
                         requests,
                         terminal: false,
+                        unreachable,
                         ..
                     } => {
                         if let Some(last) = requests.last() {
@@ -8735,6 +8839,8 @@ fn interactive_state(
                                 AttentionReason::Approval => "awaiting_approval",
                                 _ => "waiting_for_input",
                             }
+                        } else if *unreachable {
+                            "unreachable"
                         } else {
                             "working"
                         }

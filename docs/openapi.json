@@ -44890,6 +44890,7 @@
             "enum": [
               "pending",
               "working",
+              "unreachable",
               "waiting_for_input",
               "awaiting_approval",
               "dispatch_failed",
@@ -44898,7 +44899,7 @@
               "finishing",
               "ended"
             ],
-            "description": "Current durable phase of an interactive task."
+            "description": "Current durable phase of an interactive task. `unreachable` is an agent turn whose Conn Server is gone: nobody can tell whether it still works, and it goes on once the Conn Server is back."
           },
           "turns": {
             "type": "integer",

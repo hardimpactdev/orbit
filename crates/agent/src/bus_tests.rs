@@ -417,6 +417,8 @@ fn the_shipped_agent_opens_no_bus_connection() {
         "bus_orders.rs",
         "bus_orders_tests.rs",
         "test_bus.rs",
+        "conn_relay/bus.rs",
+        "conn_relay/bus_tests.rs",
     ];
     let own = own.map(|name| src.join(name));
     let mut files = Vec::new();
@@ -427,6 +429,7 @@ fn the_shipped_agent_opens_no_bus_connection() {
         "orbit_bus_client",
         "bus_orders::",
         "BusOrders",
+        "follow_bus",
         "CERTIFY_PATH",
         "nodes/bus-certificate",
     ];

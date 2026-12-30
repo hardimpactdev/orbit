@@ -99,9 +99,8 @@ pub fn answer_chats(state: &AppState) {
 }
 
 /// Which event of a node's Instance an observation tells. Not how it tells it: an agent that starts anew tells what it finds
-/// again, at another time and as part of its first look, and over the bus it leaves out Conn Server's own words. That is the
-/// same event.
-fn identity(observation: &conn::Observation) -> anyhow::Result<String> {
+/// again, at another time and as part of its first look, and that is the same event.
+fn identity(observation: &conn::Observation, event: &conn::Event) -> anyhow::Result<String> {
     let conn::Observation {
         instance_id: _,
         event_id,
@@ -110,11 +109,26 @@ fn identity(observation: &conn::Observation) -> anyhow::Result<String> {
         delegated,
         occurred_at: _,
         initial: _,
-        event,
+        event: _,
     } = observation;
-    let status = event.status(orbit_redact::plain_word);
-    let told = serde_json::to_vec(&(thread_id, delegated, event_id, status))?;
+    let told = serde_json::to_vec(&(thread_id, delegated, event_id, event))?;
     Ok(HEXLOWER.encode(&Sha256::digest(told)))
+}
+
+/// Every [`identity`] the records may know the observation by. The first is of the event as it came, and is how each Hub ever
+/// noted it: it must not change. Over the bus a node leaves out Conn Server's own words, so an event that has some has a second
+/// one, without them. An [`conn::Event::Current`] has none: it is no event but what is true now, however often it is told.
+fn identities(observation: &conn::Observation) -> anyhow::Result<Vec<String>> {
+    let event = &observation.event;
+    if matches!(event, conn::Event::Current { .. }) {
+        return Ok(Vec::new());
+    }
+    let mut identities = vec![identity(observation, event)?];
+    let status = event.status(orbit_redact::plain_word);
+    if status != *event {
+        identities.push(identity(observation, &status)?);
+    }
+    Ok(identities)
 }
 
 /// How many refused observations the Hub counts at once.
@@ -125,7 +139,7 @@ const REFUSED: usize = 1024;
 /// in the records for as long as the Instance exists ([`db::conn::observation_taken`]), and is not given to them again.
 #[derive(Default)]
 pub struct Chats {
-    /// How often each observation was refused that came over the bus: node, Instance and [`identity`].
+    /// How often each observation was refused that came over the bus: node, Instance and first [`identity`].
     refused: std::sync::Mutex<VecDeque<(LaneKey, String, i64)>>,
     /// One observation of a [`LaneKey`] at a time.
     lanes: std::sync::Mutex<HashMap<LaneKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
@@ -155,18 +169,27 @@ impl Chats {
         deliver: impl Future<Output = anyhow::Result<bool>>,
     ) -> anyhow::Result<bool> {
         let failed = |error: laravel::Error| anyhow::anyhow!("{error}");
-        let (instance, event) = (observation.instance_id, identity(observation)?);
+        let instance = observation.instance_id;
+        let mut unknown = identities(observation)?;
+        let all = unknown.len();
         let _lane = self.lane((node.to_owned(), instance)).await;
-        let taken = db::conn::observation_taken(node, instance, &event).await;
-        if taken.map_err(failed)? {
-            return Ok(true);
+        for event in std::mem::take(&mut unknown) {
+            let taken = db::conn::observation_taken(node, instance, &event).await;
+            if !taken.map_err(failed)? {
+                unknown.push(event);
+            }
         }
-        let taken = deliver.await?;
-        if taken && let Err(error) = db::conn::take_observation(node, instance, &event).await {
-            // They have it all the same, so it is no reason to have it sent again.
-            tracing::warn!(%error, instance, event = %observation.event_id, "cannot note a Conn observation as taken");
+        if unknown.len() == all && !deliver.await? {
+            return Ok(false);
         }
-        Ok(taken)
+        // One known by one of them is known by all from now on, whichever way it comes next.
+        for event in unknown {
+            if let Err(error) = db::conn::take_observation(node, instance, &event).await {
+                // They have it all the same, so it is no reason to have it sent again.
+                tracing::warn!(%error, instance, event = %observation.event_id, "cannot note a Conn observation as taken");
+            }
+        }
+        Ok(true)
     }
 
     /// [`Self::once`] for one that comes over the bus, where nothing else counts how often it was refused. One that was
@@ -178,7 +201,7 @@ impl Chats {
         deliver: impl Future<Output = anyhow::Result<bool>>,
     ) -> anyhow::Result<bool> {
         let lane = (node.to_owned(), observation.instance_id);
-        let event = identity(observation)?;
+        let event = identity(observation, &observation.event)?;
         if self.refusals(&lane, &event) >= HOOK_DELIVERIES {
             return Ok(true);
         }
@@ -188,8 +211,13 @@ impl Chats {
             tracing::warn!(%error, instance, %event, "Conn observation delivery failed");
             false
         });
-        let refusals = self.count(lane, event, taken);
-        Ok(settle(taken, refusals) == Settle::Acknowledge)
+        let refusals = self.count(lane.clone(), event.clone(), taken);
+        let done = settle(taken, refusals) == Settle::Acknowledge;
+        if done && matches!(observation.event, conn::Event::Current { .. }) {
+            // It is true all the same, so the next time it is told it counts again.
+            self.count(lane, event, true);
+        }
+        Ok(done)
     }
 
     /// [`Self::over_bus`], also when the caller gives up: the bus drops the future of a call that the node cancels.
@@ -1571,9 +1599,17 @@ mod tests {
                 event,
                 ..observation(id, "words")
             };
-            tell("n1", &on(event), false).await;
-            tell("n1", &on(status), true).await;
-            assert_eq!(told(), 1);
+            tell("n1", &on(event.clone()), false).await;
+            tell("n1", &on(status.clone()), true).await;
+            tell("n1", &on(event.clone()), false).await;
+            assert_eq!(told(), 1, "NATS first");
+            let other = |event| conn::Observation {
+                thread_id: "another-thread".into(),
+                ..on(event)
+            };
+            tell("n1", &other(status), true).await;
+            tell("n1", &other(event), false).await;
+            assert_eq!(told(), 1, "the bus first");
         }
 
         // Over both at the same moment.
@@ -1591,6 +1627,93 @@ mod tests {
         assert_eq!(known().await, 1);
         db::instances::delete(other.cast_signed()).await.unwrap();
         assert_eq!(known().await, 0);
+    }
+
+    /// A Hub from before the bus carried reports noted the digest of each whole event. What it took stays taken over NATS, and
+    /// once NATS told it again, over the bus too, which leaves Conn Server's own words out.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_observation_an_earlier_hub_took_reaches_no_extension_again() {
+        let [id, _] = instances().await;
+        let calls = AtomicUsize::new(0);
+        let refused = |message: &str| conn::Event::WaitRefused {
+            run_id: "r1".into(),
+            message: message.into(),
+        };
+        let failed = |code: Option<&str>| conn::Event::TurnFailed {
+            run_id: "r1".into(),
+            error_class: Some("provider_error".into()),
+            error_code: code.map(str::to_owned),
+            error_reason: None,
+        };
+        for (name, whole, bare) in [
+            (
+                "refused",
+                refused("synthetic words"),
+                refused(conn::WAIT_REFUSED),
+            ),
+            ("failed", failed(Some("synthetic words")), failed(None)),
+            (
+                "plain",
+                failed(Some("overloaded")),
+                failed(Some("overloaded")),
+            ),
+        ] {
+            let [over_nats, over_bus] = [whole, bare].map(|event| conn::Observation {
+                event,
+                ..observation(id, name)
+            });
+            assert_eq!(
+                over_nats.event.status(orbit_redact::plain_word),
+                over_bus.event
+            );
+            // As that Hub made it: `identity` of `b2df50801`.
+            let told = (
+                &over_nats.thread_id,
+                &over_nats.delegated,
+                &over_nats.event_id,
+                &over_nats.event,
+            );
+            let digest = HEXLOWER.encode(&Sha256::digest(serde_json::to_vec(&told).unwrap()));
+            db::conn::take_observation("n1", id, &digest).await.unwrap();
+            // The Hub restarted with this version.
+            let chats = Chats::default();
+            for _ in 0..2 {
+                let taken = chats.once("n1", &over_nats, extension(&calls, Ok(true)));
+                assert!(taken.await.unwrap());
+            }
+            let taken = chats.over_bus("n1", &over_bus, extension(&calls, Ok(true)));
+            assert!(taken.await.unwrap());
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "{name}");
+        }
+    }
+
+    /// What is true of a chat now counts each time it is told, also after an extension refused it for too long.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn what_is_true_now_is_given_to_the_extensions_each_time() {
+        let [id, _] = instances().await;
+        let chats = Chats::default();
+        let calls = AtomicUsize::new(0);
+        let now = conn::Observation {
+            event: conn::Event::Current {
+                run_id: "r1".into(),
+                standing: conn::Standing::Running,
+                requests: Vec::new(),
+            },
+            ..observation(id, "now")
+        };
+        for attempt in 1..=2 * HOOK_DELIVERIES {
+            let over = chats.over_bus("n1", &now, extension(&calls, Ok(false)));
+            let dropped = attempt % HOOK_DELIVERIES == 0;
+            assert_eq!(over.await.unwrap(), dropped, "{attempt}");
+        }
+        for _ in 0..3 {
+            let over = chats.over_bus("n1", &now, extension(&calls, Ok(true)));
+            assert!(over.await.unwrap());
+        }
+        let all = usize::try_from(2 * HOOK_DELIVERIES + 3).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), all);
+        let noted = db::sql("SELECT count(*) FROM conn_observations_taken").unwrap();
+        assert_eq!(noted.scalar::<i64>().await.unwrap(), Some(0));
     }
 
     /// A thread that nobody touched for long is told again when its agent starts anew, whatever else the Instance did since.

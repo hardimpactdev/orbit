@@ -4,8 +4,11 @@ use std::sync::Mutex;
 
 use axum::http::StatusCode;
 use orbit_bus::Bus;
+use orbit_bus_client::Client;
 use orbit_bus_client::client::{Request, Serving};
-use orbit_bus_client::proto::Refusal;
+use orbit_bus_client::proto::fleet::{self, Notice};
+use orbit_bus_client::proto::{Refusal, control::HubPresence};
+use orbit_proto::ask;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::bytes::Bytes;
@@ -32,6 +35,24 @@ fn read(body: &Bytes) -> Observation {
     serde_json::from_slice(body).unwrap()
 }
 
+/// An observation in short: a statement as the chat's run, standing and open requests, and else the event's ID.
+fn short(body: &Bytes) -> String {
+    let observation = read(body);
+    match observation.event {
+        Event::Current {
+            run_id,
+            standing,
+            requests,
+        } => {
+            let open: Vec<_> = requests.iter().map(|it| &*it.request_id).collect();
+            format!("{run_id} {standing:?} {}", open.join(","))
+                .trim_end()
+                .to_owned()
+        }
+        _ => observation.event_id,
+    }
+}
+
 impl Desk {
     fn answer(&self, request: &Request) -> Result<Bytes, Refusal> {
         if request.subject == fleet::to_hub(ask::CONN_INVENTORY, NODE) {
@@ -51,22 +72,20 @@ impl Desk {
         Ok("null".into())
     }
 
-    /// The events told so far, by their IDs.
-    fn ids(&self) -> Vec<String> {
-        let told = self.told.lock().unwrap();
-        told.iter().map(|body| read(body).event_id).collect()
+    /// What was told so far, each [`short`].
+    fn heard(&self) -> Vec<String> {
+        self.told.lock().unwrap().iter().map(short).collect()
     }
 
-    /// Waits until exactly the events `ids` were told, each chat's in this order, and forgets them.
-    async fn hears(&self, ids: &[&str]) {
-        let what = format!("the Hub hears {ids:?}");
+    /// Waits until exactly `facts` were told, each [`short`] and in this order, and forgets them.
+    async fn hears(&self, facts: &[&str]) {
         let heard = tokio::time::timeout(SOON, async {
-            while self.ids().len() < ids.len() {
+            while self.heard().len() < facts.len() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         });
-        assert!(heard.await.is_ok(), "{what}: {:?}", self.ids());
-        assert_eq!(self.ids(), ids, "{what}");
+        assert!(heard.await.is_ok(), "{facts:?}: {:?}", self.heard());
+        assert_eq!(self.heard(), facts);
         self.told.lock().unwrap().clear();
     }
 }
@@ -83,7 +102,7 @@ struct World {
     desk: Arc<Desk>,
     conn: Conn,
     node: Client,
-    _relay: AbortOnDropHandle<()>,
+    agent: AbortOnDropHandle<()>,
 }
 
 async fn hub(fleet: &Fleet, bus: &Bus, desk: &Arc<Desk>) -> Hub {
@@ -112,6 +131,14 @@ fn relay(origin: &str) -> Relay<Guest> {
     }
 }
 
+/// The agent on `node`, which knows nothing from before.
+fn agent(conn: &Conn, node: &Client) -> AbortOnDropHandle<()> {
+    let (follower, client) = (Arc::new(relay(&conn.origin)), node.clone());
+    AbortOnDropHandle::new(tokio::spawn(async move {
+        follower.follow_bus(client, NODE).await.unwrap();
+    }))
+}
+
 /// A node that follows Instance 7, and the Hub it tells.
 async fn world() -> (World, Hub) {
     let fleet = Fleet::new();
@@ -121,15 +148,13 @@ async fn world() -> (World, Hub) {
     let hub = hub(&fleet, &bus, &desk).await;
     let conn = fake_conn::start().await;
     let node = fleet.node(&bus).await;
-    let (follower, client) = (Arc::new(relay(&conn.origin)), node.clone());
-    let follow = tokio::spawn(async move { follower.follow_bus(client, NODE).await.unwrap() });
     let world = World {
+        agent: agent(&conn, &node),
         fleet,
         bus,
         desk,
         conn,
         node,
-        _relay: AbortOnDropHandle::new(follow),
     };
     (world, hub)
 }
@@ -150,7 +175,6 @@ impl World {
         hub.client.close().await;
         let presence = self.node.hub();
         eventually("the Hub is away", || {
-            use orbit_bus_client::proto::control::HubPresence;
             *presence.borrow() == HubPresence::Offline
         })
         .await;
@@ -187,19 +211,27 @@ async fn the_full_status_is_told_on_connect_and_when_the_hub_is_back() {
     let (mut world, first) = world().await;
     let stream = world.stream().await;
     ended(&stream, "a", "run:a:1");
+    turn(&stream, "b", "turn_started", "run:b:1");
     asks(&stream, "b", "q1");
     turn(&stream, "c", "turn_started", "run:c:1");
     synchronized(&stream);
-    let status = ["a:turn_finished:run:a:1", "b:waiting_for_input:q1"];
-    world.desk.hears(&status).await;
+    let connect = [
+        "a:turn_finished:run:a:1",
+        "run:a:1 Ended",
+        "b:waiting_for_input:q1",
+        "run:b:1 Running q1",
+        "run:c:1 Running",
+    ];
+    world.desk.hears(&connect).await;
     world.settles("a", "run:a:1").await;
-    world.desk.hears(&["a:work_settled:run:a:1"]).await;
+    let settled = ["a:work_settled:run:a:1", "run:a:1 Settled"];
+    world.desk.hears(&settled).await;
 
-    let [end, question] = status;
-    let status = [end, "a:work_settled:run:a:1", question];
+    let [end, _, question, asking, running] = connect;
+    let whole = [end, settled[0], settled[1], question, asking, running];
     world.without(first).await;
     let _second = world.hub().await;
-    world.desk.hears(&status).await;
+    world.desk.hears(&whole).await;
 
     // The bus itself was away, and with it both ends.
     let address = world.bus.address;
@@ -221,10 +253,35 @@ async fn the_full_status_is_told_on_connect_and_when_the_hub_is_back() {
     });
     tokio::time::timeout(SOON, again).await.unwrap().unwrap();
     eventually("the Hub is told of all again", || {
-        world.desk.ids().ends_with(&status.map(str::to_owned))
+        world.desk.heard().ends_with(&whole.map(str::to_owned))
     })
     .await;
     assert!(world.conn.streams.try_recv().is_err(), "the same stream");
+}
+
+/// A run that begins is told as such, also in a chat that settled before and also when it began while the Hub was away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_run_is_told_apart_from_the_settle_before_it() {
+    let (mut world, first) = world().await;
+    let stream = world.stream().await;
+    synchronized(&stream);
+    turn(&stream, "a", "turn_started", "run:a:1");
+    world.desk.hears(&["run:a:1 Running"]).await;
+    ended(&stream, "a", "run:a:1");
+    let end = ["a:turn_finished:run:a:1", "run:a:1 Ended"];
+    world.desk.hears(&end).await;
+    world.settles("a", "run:a:1").await;
+    let settled = ["a:work_settled:run:a:1", "run:a:1 Settled"];
+    world.desk.hears(&settled).await;
+
+    world.without(first).await;
+    turn(&stream, "a", "turn_started", "run:a:2");
+    // The end of another chat shows that the relay read so far.
+    ended(&stream, "delegated-z", "z1");
+    let _second = world.hub().await;
+    eventually("all is told", || world.desk.heard().len() >= 5).await;
+    let heard = world.desk.heard();
+    assert_eq!(heard[..3], [end[0], settled[0], "run:a:2 Running"]);
 }
 
 /// Two turns end while the Hub is away, one question is answered, and another comes and goes. The Hub learns how it is now.
@@ -235,7 +292,8 @@ async fn a_chat_that_ended_while_the_bus_was_away_ends_up_finished() {
     turn(&stream, "a", "turn_started", "run:a:1");
     asks(&stream, "a", "q1");
     synchronized(&stream);
-    world.desk.hears(&["a:waiting_for_input:q1"]).await;
+    let asking = ["a:waiting_for_input:q1", "run:a:1 Running q1"];
+    world.desk.hears(&asking).await;
 
     world.without(first).await;
     resolved(&stream, "a", "q1");
@@ -250,15 +308,42 @@ async fn a_chat_that_ended_while_the_bus_was_away_ends_up_finished() {
     eventually("the wait is answered", || closed.load(Ordering::SeqCst) > 0).await;
     let _second = world.hub().await;
     let now = [
-        "a:input_resolved:q1",
         "a:turn_finished:run:a:2",
         "a:work_settled:run:a:2",
+        "run:a:2 Settled",
     ];
     world.desk.hears(&now).await;
 }
 
-/// The Conn Server stops with two chats at work. It stays away, and then it starts again with one of them cancelled and the
-/// other unknown.
+/// The agent starts anew while one question is answered and another stays open. It knows of neither from before, and still says
+/// all that is open.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_starts_anew_tells_every_open_request_and_that_there_are_none() {
+    let (mut world, _hub) = world().await;
+    let stream = world.stream().await;
+    asks(&stream, "a", "q1");
+    asks(&stream, "b", "q2");
+    asks(&stream, "b", "q3");
+    synchronized(&stream);
+    eventually("the questions are told", || world.desk.heard().len() == 5).await;
+    world.desk.told.lock().unwrap().clear();
+
+    world.agent = agent(&world.conn, &world.node);
+    let stream = world.stream().await;
+    turn(&stream, "a", "turn_started", "run:a:1");
+    turn(&stream, "b", "turn_started", "run:b:1");
+    asks(&stream, "b", "q3");
+    synchronized(&stream);
+    let now = [
+        "run:a:1 Running",
+        "b:waiting_for_input:q3",
+        "run:b:1 Running q3",
+    ];
+    world.desk.hears(&now).await;
+}
+
+/// The Conn Server stops with two chats at work and one whose work did not settle. It stays away, and then it starts again with
+/// one cancelled, one going on after all and one unknown.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_conn_server_leaves_no_chat_running() {
     let (mut world, _hub) = world().await;
@@ -267,28 +352,60 @@ async fn a_stopped_conn_server_leaves_no_chat_running() {
     turn(&stream, "b", "turn_started", "run:b:1");
     turn(&stream, "c", "turn_started", "run:c:1");
     synchronized(&stream);
-    world.desk.hears(&["a:turn_finished:run:a:1"]).await;
+    let work = [
+        "a:turn_finished:run:a:1",
+        "run:a:1 Ended",
+        "run:b:1 Running",
+        "run:c:1 Running",
+    ];
+    world.desk.hears(&work).await;
 
     world.conn.stop().await;
     drop(stream);
     let gone = [
-        "b:conn_server_stopped:run:b:1",
-        "c:conn_server_stopped:run:c:1",
+        "run:a:1 Unreachable",
+        "run:b:1 Unreachable",
+        "run:c:1 Unreachable",
     ];
-    let (told, desk) = (gone.len(), Arc::clone(&world.desk));
-    eventually("both runs are over", || desk.ids().len() == told).await;
-    for body in &*desk.told.lock().unwrap() {
-        let run_id = format!("run:{}:1", read(body).thread_id);
-        assert_eq!(read(body).event, Event::TurnStopped { run_id });
-    }
-    desk.hears(&gone).await;
+    world.desk.hears(&gone).await;
 
     world.conn.restart().await;
     let stream = world.stream().await;
-    ended(&stream, "a", "run:a:1");
     turn(&stream, "b", "turn_interrupted", "run:b:1");
+    turn(&stream, "c", "turn_started", "run:c:1");
     synchronized(&stream);
-    desk.hears(&["b:turn_interrupted:run:b:1"]).await;
+    let back = ["run:a:1 Ended", "run:b:1 Stopped", "run:c:1 Running"];
+    world.desk.hears(&back).await;
+    // The first wait went with the server, and the chat it was for too.
+    world.conn.waits.try_recv().unwrap();
+    world.settles("b", "run:b:1").await;
+    let settled = ["b:work_settled:run:b:1", "run:b:1 Settled"];
+    world.desk.hears(&settled).await;
+}
+
+/// Something in front of the Conn Server still takes connections, and nobody answers: that is no Conn Server either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_port_that_answers_nothing_leaves_no_chat_running() {
+    let (mut world, _hub) = world().await;
+    let stream = world.stream().await;
+    turn(&stream, "b", "turn_started", "run:b:1");
+    synchronized(&stream);
+    world.desk.hears(&["run:b:1 Running"]).await;
+    world.conn.stop().await;
+    let address = world
+        .conn
+        .origin
+        .strip_prefix("http://")
+        .unwrap()
+        .to_owned();
+    let door = tokio::net::TcpListener::bind(address).await.unwrap();
+    let _door = AbortOnDropHandle::new(tokio::spawn(async move {
+        while let Ok((caller, _)) = door.accept().await {
+            drop(caller);
+        }
+    }));
+    drop(stream);
+    world.desk.hears(&["run:b:1 Unreachable"]).await;
 }
 
 /// A restart that the relay sees only as a new stream: what Conn does not say goes on is over.
@@ -301,26 +418,26 @@ async fn a_restarted_conn_server_leaves_no_chat_running() {
         turn(&stream, thread, "turn_started", &run);
     }
     synchronized(&stream);
+    let running = ["b", "c", "d", "e"].map(|thread| format!("run:{thread}:1 Running"));
+    let running: Vec<_> = running.iter().map(String::as_str).collect();
+    world.desk.hears(&running).await;
     drop(stream);
     let stream = world.stream().await;
     turn(&stream, "b", "turn_interrupted", "run:b:1");
     turn(&stream, "c", "turn_started", "run:c:2");
     turn(&stream, "e", "turn_started", "run:e:1");
     synchronized(&stream);
-    let over = [
-        "b:turn_interrupted:run:b:1",
-        "c:conn_server_stopped:run:c:1",
-        "d:conn_server_stopped:run:d:1",
-    ];
-    world.desk.hears(&over).await;
+    let now = ["run:b:1 Stopped", "run:c:2 Running", "run:d:1 Stopped"];
+    world.desk.hears(&now).await;
     // A live stop is told too, and the last one goes on to its end.
     turn(&stream, "c", "turn_interrupted", "run:c:2");
-    world.desk.hears(&["c:turn_interrupted:run:c:2"]).await;
+    world.desk.hears(&["run:c:2 Stopped"]).await;
     ended(&stream, "e", "run:e:1");
-    world.desk.hears(&["e:turn_finished:run:e:1"]).await;
+    let end = ["e:turn_finished:run:e:1", "run:e:1 Ended"];
+    world.desk.hears(&end).await;
 }
 
-/// Both transports carry one status in the same words, by which the Hub counts it once. NATS carries no stopped run.
+/// Both transports carry one event in the same words, by which the Hub counts it once. NATS carries no statement.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_same_status_over_both_transports_is_the_same_to_the_hub() {
     let (mut world, _hub) = world().await;
@@ -341,9 +458,16 @@ async fn the_same_status_over_both_transports_is_the_same_to_the_hub() {
         asks(stream, "c", "q1");
         synchronized(stream);
     }
-    for _ in 0..2 {
-        world.settles("a", "run:a:1").await;
+    let mut waits = Vec::new();
+    while waits.len() < 3 {
+        let wait = tokio::time::timeout(SOON, world.conn.waits.recv());
+        let wait = wait.await.unwrap().unwrap();
+        waits.push(wait.arguments["threadId"].as_str().unwrap().to_owned());
+        let run = format!("run:{}:1", waits.last().unwrap());
+        wait.reply.send(settled(&run)).unwrap();
     }
+    waits.sort();
+    assert_eq!(waits, ["a", "a", "z"], "NATS asks nothing about a stop");
     // What the Hub knows an observation by: all but where in a run of the agent it was seen.
     let identity = |observation: Observation| {
         let Observation {
@@ -363,10 +487,16 @@ async fn the_same_status_over_both_transports_is_the_same_to_the_hub() {
         let next = tokio::time::timeout(SOON, stored.recv());
         on_nats.insert(identity(next.await.unwrap().unwrap()));
     }
-    eventually("the bus has all", || world.desk.ids().len() == 5).await;
-    let told = world.desk.told.lock().unwrap();
-    let mut on_bus: HashSet<_> = told.iter().map(|body| identity(read(body))).collect();
-    on_bus.retain(|(_, _, id, _)| id != "z:turn_interrupted:run:z:1");
+    let events = || {
+        let told = world.desk.told.lock().unwrap();
+        let told: Vec<_> = told.iter().map(read).collect();
+        let events = told
+            .into_iter()
+            .filter(|it| !matches!(it.event, Event::Current { .. }) && it.thread_id != "z");
+        events.map(identity).collect::<HashSet<_>>()
+    };
+    eventually("the bus has all", || events().len() == 4).await;
+    let on_bus = events();
     assert_eq!(on_nats, on_bus);
     assert!(stored.try_recv().is_err());
 }
@@ -387,9 +517,17 @@ async fn a_refused_status_is_told_again_before_what_follows() {
     let stream = world.stream().await;
     ended(&stream, "a", "run:a:1");
     ended(&stream, "b", "run:b:1");
+    turn(&stream, "c", "turn_started", "run:c:1");
     asks(&stream, "c", "q1");
     synchronized(&stream);
-    world.desk.hears(&[end, question]).await;
+    let heard = [
+        end,
+        "run:a:1 Ended",
+        "run:b:1 Ended",
+        question,
+        "run:c:1 Running q1",
+    ];
+    world.desk.hears(&heard).await;
     let refused = world.desk.refused.lock().unwrap().clone();
     assert_eq!(refused, [end, end, end, unreadable]);
 }
@@ -410,7 +548,7 @@ async fn the_relay_follows_the_instances_the_hub_names() {
     let other = other.await.unwrap().unwrap();
     ended(&other, "a", "run:a:1");
     synchronized(&other);
-    eventually("the new one is told of", || !world.desk.ids().is_empty()).await;
+    eventually("the new one is told of", || !world.desk.heard().is_empty()).await;
     assert_eq!(read(&world.desk.told.lock().unwrap()[0]).instance_id, 8);
     assert!(!stream.is_closed(), "the first one stays");
     name(&[8]).await;
@@ -453,10 +591,14 @@ async fn no_message_text_or_credential_leaves_the_node_or_reaches_a_log() {
     let refusal = json!({"isError": true, "content": [{"type": "text", "text": refusal}]});
     let wait = wait.await.unwrap().unwrap();
     wait.reply.send((StatusCode::OK, refusal)).unwrap();
-    eventually("all is told", || world.desk.ids().len() == 3).await;
+    let heard = |fact: &str| world.desk.heard().iter().any(|it| it == fact);
+    eventually("the refusal is told", || {
+        heard("a:wait_refused:a:turn_failed:run:a:1") && heard("run:b:1 Running q1")
+    })
+    .await;
     world.conn.stop().await;
     drop(stream);
-    eventually("the stop is told", || world.desk.ids().len() == 4).await;
+    eventually("the stop is told", || heard("run:b:1 Unreachable q1")).await;
 
     let told = world.desk.told.lock().unwrap().clone();
     let refused = told.iter().map(read).find_map(|it| match it.event {

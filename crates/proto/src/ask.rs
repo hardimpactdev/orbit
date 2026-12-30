@@ -14,6 +14,7 @@ pub const PROGRESS: &str = "progress";
 /// One [`crate::conn::Observation`]. It is answered once every extension took it; until then the node sends it again, and
 /// nothing later of the same Instance. A node keeps no list of what happened: it tells what is true of each chat now, all of
 /// it again on each connection and to each run of the Hub, so the Hub may miss the end of a run that another one followed.
+/// The last of a chat is its [`crate::conn::Event::Current`], which the Hub takes each time it is told.
 pub const CHAT: &str = "chat";
 /// One ended [`crate::ScheduleRun`]. The node keeps it until the Hub answered.
 pub const SCHEDULE_RUN: &str = "schedule-run";

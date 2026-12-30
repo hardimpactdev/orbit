@@ -239,13 +239,7 @@ impl Session {
             .header("accept", "text/event-stream")
             .send()
             .await
-            .map_err(|error| {
-                if error.is_connect() {
-                    EventError::Unreachable
-                } else {
-                    EventError::Disconnected
-                }
-            })?;
+            .map_err(|_| EventError::Unreachable)?;
         match response.status() {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(EventError::Auth),
             StatusCode::OK
@@ -593,7 +587,7 @@ async fn wait_send(request: RequestBuilder) -> Result<Response, WaitEnd> {
 #[derive(Debug)]
 pub(super) enum EventError {
     Auth,
-    /// Nothing listens there.
+    /// Nobody answers there.
     Unreachable,
     Disconnected,
     InvalidResponse(StatusCode),
@@ -603,7 +597,7 @@ impl std::fmt::Display for EventError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Auth => f.write_str("Conn rejected the relay session"),
-            Self::Unreachable => f.write_str("Conn Server cannot be reached"),
+            Self::Unreachable => f.write_str("Conn Server does not answer"),
             Self::Disconnected => f.write_str("Conn event stream disconnected"),
             Self::InvalidResponse(status) => write!(f, "Conn event stream returned HTTP {status}"),
         }

@@ -102,11 +102,46 @@ pub enum Event {
     Cleared {
         request_id: String,
     },
-    /// The run `run_id` was stopped in Conn, or its Conn Server went away under it. It is no result: the Hub asks Conn what
-    /// became of the run. Only the message bus carries it ([`crate::ask::CHAT`]).
-    TurnStopped {
+    /// What is true of the chat now, whole: it takes the place of every earlier one, and whoever hears it for the first time
+    /// needs no other. It is no result of a turn. Only the message bus carries it ([`crate::ask::CHAT`]).
+    Current {
+        /// The chat's newest run.
         run_id: String,
+        standing: Standing,
+        /// Every open question and approval, oldest first. Any other one was answered or dropped.
+        requests: Vec<OpenRequest>,
     },
+}
+
+/// How a chat's newest run stands ([`Event::Current`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Standing {
+    /// It goes on.
+    Running,
+    /// It was stopped, or a Conn Server that started again knows nothing of it. Other work of the chat may go on.
+    Stopped,
+    /// It finished or failed. Other work of the chat may go on.
+    Ended,
+    /// Nothing of the chat goes on ([`Event::WorkSettled`]).
+    Settled,
+    /// Nobody can tell: its Conn Server is gone.
+    Unreachable,
+}
+
+/// One open request of an [`Event::Current`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenRequest {
+    pub request_id: String,
+    pub kind: RequestKind,
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestKind {
+    Input,
+    Approval,
 }
 
 /// What stands for Conn's own words in an [`Event::WaitRefused`] that tells only the status.
@@ -114,8 +149,7 @@ pub const WAIT_REFUSED: &str = "Conn Server refused to report when the agent's w
 
 impl Event {
     /// The event without the text that Conn Server is free to choose. `word` leaves an error's class or code only when it is
-    /// one plain word. This is all that a node tells over the message bus, and what the Hub knows an event by, whichever
-    /// way it came.
+    /// one plain word. This is all that a node tells over the message bus.
     #[must_use]
     pub fn status(&self, word: impl Fn(&str) -> Option<String>) -> Self {
         let mut event = self.clone();
@@ -649,11 +683,18 @@ mod tests {
             message: message.into(),
         };
         assert_eq!(refused("some words").status(word), refused(WAIT_REFUSED));
-        let stopped = Event::TurnStopped {
+        let current = Event::Current {
             run_id: "r1".into(),
+            standing: Standing::Running,
+            requests: vec![OpenRequest {
+                request_id: "q1".into(),
+                kind: RequestKind::Approval,
+                run_id: None,
+            }],
         };
-        assert_eq!(stopped.status(word), stopped);
-        let wire = serde_json::json!({"type": "turn_stopped", "run_id": "r1"});
-        assert_eq!(serde_json::to_value(&stopped).unwrap(), wire);
+        assert_eq!(current.status(word), current);
+        let wire = serde_json::json!({"type": "current", "run_id": "r1", "standing": "running",
+            "requests": [{"request_id": "q1", "kind": "approval", "run_id": null}]});
+        assert_eq!(serde_json::to_value(&current).unwrap(), wire);
     }
 }

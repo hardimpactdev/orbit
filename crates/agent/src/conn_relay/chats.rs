@@ -1,82 +1,24 @@
-//! What is true of each chat of one Instance now, and telling the Hub over the message bus.
+//! What is true of each chat of one Instance now, for the message bus ([`super::bus`]).
 //!
-//! There is no list of what happened. A chat has the end of its last turn with what followed it, whether its run was stopped,
-//! and its open requests. What is newer takes the place of what it makes untrue, whether the Hub had that or not. All of it
-//! is told on each connection of the node and to each run of the Hub. The Hub knows by itself what it had before
-//! ([`orbit_proto::ask::CHAT`]), so nothing here remembers where the Hub was.
-//!
-//! One observation is on its way at a time, and nothing of the Instance goes before the Hub took it.
+//! There is no list of what happened. A chat has the end of its last turn with what followed it, its open requests, and one
+//! statement of how it stands now ([`Event::Current`]). What is newer takes the place of what it makes untrue, whether the Hub
+//! had that or not. The statement is whole, so a Hub that knows more or less than this relay ever saw, as after the agent
+//! started anew, is right again once it has it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 use chrono::Utc;
-use orbit_bus_client::Client;
-use orbit_bus_client::client::Status;
-use orbit_bus_client::proto::Id;
-use orbit_bus_client::proto::control::HubPresence;
-use orbit_proto::ask;
-use orbit_proto::conn::{Event, Observation, is_later_run};
-use tokio::sync::{Notify, watch};
+use orbit_proto::conn::{Event, Observation, OpenRequest, RequestKind, Standing, is_later_run};
+use tokio::sync::Notify;
 
 use super::{Outbox, pending};
-
-/// How long the Hub may take for one observation: its extensions act on it first. What they do goes on after that, and the
-/// next call finds what became of it.
-const ANSWER: Duration = Duration::from_secs(60);
-/// The first pause after an observation that the Hub did not take, and the longest. It doubles each time. The Hub drops one
-/// that its extensions refused five times, and what they wait for, such as a task's lock, can take a minute.
-pub(super) const PAUSE: Duration = Duration::from_secs(5);
-const LONGEST_PAUSE: Duration = Duration::from_secs(30);
-
-/// The Hub as this node reaches it now: the node's connection, and the run of the Hub.
-type Reach = Option<(Id, Id)>;
-
-/// Watches where the Hub is.
-pub(super) struct Hub {
-    status: watch::Receiver<Status>,
-    presence: watch::Receiver<HubPresence>,
-}
-
-impl Hub {
-    pub(super) fn of(client: &Client) -> Self {
-        Self {
-            status: client.status(),
-            presence: client.hub(),
-        }
-    }
-
-    pub(super) fn reach(&self) -> Reach {
-        let connection = self.status.borrow().connected.as_ref()?.connection_id;
-        match *self.presence.borrow() {
-            HubPresence::Online { hub_session_id } => Some((connection, hub_session_id)),
-            HubPresence::Offline => None,
-        }
-    }
-
-    /// Waits until the Hub is reached in another way than `on`, or no more.
-    pub(super) async fn moved(&mut self, on: Reach) {
-        while self.reach() == on {
-            let changed = tokio::select! {
-                changed = self.status.changed() => changed,
-                changed = self.presence.changed() => changed,
-            };
-            if changed.is_err() {
-                // The client holds both senders, and whoever waits here holds the client.
-                std::future::pending::<()>().await;
-            }
-        }
-    }
-}
 
 /// One thing that is true of a chat.
 struct Fact {
     observation: Arc<Observation>,
     /// The Hub did not take it yet on this connection.
     due: bool,
-    /// It went out at least once, so the Hub may know it.
-    sent: bool,
 }
 
 impl Fact {
@@ -84,7 +26,6 @@ impl Fact {
         Self {
             observation: Arc::new(observation),
             due: true,
-            sent: false,
         }
     }
 
@@ -93,242 +34,195 @@ impl Fact {
     }
 }
 
-#[derive(Default)]
 struct Chat {
-    /// The run that goes on, as the [`Event::TurnStopped`] that is true once its Conn Server is gone.
-    running: Option<Observation>,
-    /// Requests that are open no more, and that the Hub may still take for open. Each goes once the Hub took it.
-    cleared: Vec<Fact>,
+    /// Any observation of the chat: it says which chat this is.
+    about: Observation,
+    /// The newest run, once one is known, and how it stands as far as Conn said.
+    run: Option<String>,
+    standing: Standing,
     /// How the last turn ended, and then that its work settled or why nobody can tell.
     ended: Vec<Fact>,
-    /// The run after that end was stopped.
-    stopped: Option<Fact>,
     /// The open requests, oldest first.
     open: Vec<Fact>,
+    /// The chat as it stands, with [`Event::Current`].
+    now: Option<Fact>,
 }
 
 impl Chat {
-    /// In the order the Hub gets them. It asks what became of a stopped run only while no request is open.
-    fn facts(&mut self) -> impl Iterator<Item = &mut Fact> {
-        self.cleared
-            .iter_mut()
-            .chain(&mut self.ended)
-            .chain(&mut self.stopped)
-            .chain(&mut self.open)
+    fn new(about: &Observation) -> Self {
+        Self {
+            about: about.clone(),
+            run: None,
+            standing: Standing::Running,
+            ended: Vec::new(),
+            open: Vec::new(),
+            now: None,
+        }
     }
 
-    /// Nothing goes on that began before `run` ended.
-    fn over(&mut self, run: &str) {
-        self.running
-            .take_if(|stop| !is_later_run(stopped_run(stop), run));
+    /// In the order the Hub gets them: the statement last, as it counts for all before it.
+    fn facts(&mut self) -> impl Iterator<Item = &mut Fact> {
+        self.ended
+            .iter_mut()
+            .chain(&mut self.open)
+            .chain(&mut self.now)
+    }
+
+    /// `run` stands so, unless a later one is known.
+    fn stands(&mut self, run: &str, standing: Standing) {
+        if !self.run.as_ref().is_some_and(|now| is_later_run(now, run)) {
+            self.run = Some(run.to_owned());
+            self.standing = standing;
+        }
     }
 
     fn observe(&mut self, observation: &Observation) {
         let fact = || Fact::new(observation.clone());
         match &observation.event {
             Event::TurnFinished { run_id } | Event::TurnFailed { run_id, .. } => {
-                self.over(run_id);
                 if !self.ended.first().is_some_and(|end| end.is(observation)) {
+                    self.stands(run_id, Standing::Ended);
                     self.ended = vec![fact()];
-                    self.stopped = None;
                 }
             }
             Event::WorkSettled { .. } | Event::WaitRefused { .. } => {
-                if !self.ended.iter().any(|end| end.is(observation)) {
-                    self.ended.truncate(1);
-                    self.ended.push(fact());
+                if self.ended.iter().any(|end| end.is(observation)) {
+                    return;
                 }
-            }
-            Event::TurnStopped { run_id } => {
-                self.over(run_id);
-                if !self.stopped.as_ref().is_some_and(|it| it.is(observation)) {
-                    self.stopped = Some(fact());
+                let settled = matches!(observation.event, Event::WorkSettled { .. });
+                // A run that began since is not what settled.
+                if settled && self.standing != Standing::Running {
+                    self.standing = Standing::Settled;
                 }
+                self.ended.truncate(1);
+                self.ended.push(fact());
             }
-            Event::Input { request_id, .. } | Event::Approval { request_id, .. } => {
-                self.cleared.retain(|it| cleared(it) != Some(request_id));
+            Event::Input { run_id, .. } | Event::Approval { run_id, .. } => {
+                if self.run.is_none() {
+                    self.run.clone_from(run_id);
+                }
                 if !self.open.iter().any(|open| open.is(observation)) {
-                    self.open
-                        .retain(|open| pending(&open.observation.event) != Some(request_id));
+                    self.close(pending(&observation.event));
                     self.open.push(fact());
                 }
             }
-            Event::Cleared { request_id } => {
-                let known = self
-                    .open
-                    .iter()
-                    .position(|open| pending(&open.observation.event) == Some(request_id))
-                    .map(|at| self.open.remove(at));
-                // One that opened and closed here before it went out is nothing to the Hub. One that was open when the relay
-                // began can be known to it from an earlier run of the agent.
-                let unknown = known.is_some_and(|open| !open.sent && !open.observation.initial);
-                if !unknown
-                    && !self
-                        .cleared
-                        .iter()
-                        .any(|it| cleared(it) == Some(request_id))
-                {
-                    self.cleared.push(fact());
+            Event::Cleared { request_id } => self.close(Some(request_id)),
+            Event::Current {
+                run_id, standing, ..
+            } => {
+                // Conn repeats a stop on each stream, also once the work after it settled.
+                let known = self.standing == Standing::Settled && self.run.as_ref() == Some(run_id);
+                if *standing != Standing::Stopped || !known {
+                    self.stands(run_id, *standing);
                 }
             }
         }
     }
 
-    /// The run that goes on, as what its Conn Server's end makes of it. Any other one is over: a Conn Server that restarts goes
-    /// on in a new run.
-    fn runs(&mut self, stop: Observation) {
-        let run = stopped_run(&stop);
+    fn close(&mut self, request: Option<&str>) {
+        self.open
+            .retain(|open| pending(&open.observation.event) != request);
+    }
+
+    /// States the chat as it stands, when that changed.
+    fn state(&mut self, gone: bool) {
+        let Some(run_id) = self.run.clone() else {
+            return;
+        };
+        let request = |open: &Fact| {
+            let (kind, request_id, run_id) = match &open.observation.event {
+                Event::Input { request_id, run_id } => (RequestKind::Input, request_id, run_id),
+                Event::Approval { request_id, run_id } => {
+                    (RequestKind::Approval, request_id, run_id)
+                }
+                _ => return None,
+            };
+            Some(OpenRequest {
+                request_id: request_id.clone(),
+                kind,
+                run_id: run_id.clone(),
+            })
+        };
+        let event = Event::Current {
+            run_id,
+            standing: if gone {
+                Standing::Unreachable
+            } else {
+                self.standing
+            },
+            requests: self.open.iter().filter_map(request).collect(),
+        };
         if self
-            .running
+            .now
             .as_ref()
-            .is_some_and(|it| stopped_run(it) != run)
+            .is_some_and(|now| now.observation.event == event)
         {
-            self.stop();
+            return;
         }
-        self.stopped
-            .take_if(|it| stopped_run(&it.observation) == run);
-        self.running = Some(stop);
-    }
-
-    /// Its run goes on no more, and nobody said how it ended.
-    fn stop(&mut self) {
-        if let Some(stop) = self.running.take() {
-            self.observe(&Observation {
-                occurred_at: Utc::now(),
-                initial: false,
-                ..stop
-            });
-        }
-    }
-}
-
-fn cleared(fact: &Fact) -> Option<&String> {
-    match &fact.observation.event {
-        Event::Cleared { request_id } => Some(request_id),
-        _ => None,
-    }
-}
-
-fn stopped_run(stop: &Observation) -> &str {
-    match &stop.event {
-        Event::TurnStopped { run_id } => run_id,
-        _ => "",
+        let at = Utc::now();
+        self.now = Some(Fact::new(Observation {
+            event_id: format!("{}:current:{}", self.about.thread_id, at.timestamp_micros()),
+            occurred_at: at,
+            initial: false,
+            event,
+            ..self.about.clone()
+        }));
     }
 }
 
 #[derive(Default)]
 struct Known {
     chats: BTreeMap<String, Chat>,
+    /// The Conn Server does not answer.
+    gone: bool,
     /// More of what is true at this moment is still to be noted.
     partial: bool,
 }
 
 /// The chats of one Instance.
+#[derive(Default)]
 pub(super) struct Chats {
     known: Mutex<Known>,
-    changed: Notify,
-    pause: Duration,
+    pub(super) changed: Notify,
 }
 
 impl Chats {
-    pub(super) fn new(pause: Duration) -> Self {
-        Self {
-            known: Mutex::default(),
-            changed: Notify::new(),
-            pause,
-        }
-    }
-
     fn known(&self) -> MutexGuard<'_, Known> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn change(&self, thread: &str, change: impl FnOnce(&mut Chat)) {
-        let mut known = self.known();
-        known.partial = true;
-        change(known.chats.entry(thread.to_owned()).or_default());
-    }
-
     /// The next observation for the Hub.
-    fn next(&self) -> Option<Arc<Observation>> {
+    pub(super) fn next(&self) -> Option<Arc<Observation>> {
         let mut known = self.known();
         if known.partial {
             return None;
         }
-        let fact = known
+        known
             .chats
             .values_mut()
             .flat_map(Chat::facts)
-            .find(|fact| fact.due)?;
-        fact.sent = true;
-        Some(Arc::clone(&fact.observation))
+            .find(|fact| fact.due)
+            .map(|fact| Arc::clone(&fact.observation))
     }
 
     /// The Hub is done with `observation`. It may have become untrue meanwhile: what took its place is still due.
-    fn taken(&self, observation: &Arc<Observation>) {
+    pub(super) fn taken(&self, observation: &Arc<Observation>) {
         let mut known = self.known();
-        let Some(chat) = known.chats.get_mut(&observation.thread_id) else {
-            return;
-        };
-        let same = |fact: &Fact| Arc::ptr_eq(&fact.observation, observation);
-        chat.cleared.retain(|fact| !same(fact));
-        for fact in chat.facts().filter(|fact| same(fact)) {
+        let chat = known.chats.get_mut(&observation.thread_id);
+        let fact = chat.and_then(|chat| {
+            chat.facts()
+                .find(|fact| Arc::ptr_eq(&fact.observation, observation))
+        });
+        if let Some(fact) = fact {
             fact.due = false;
         }
     }
 
     /// Everything is to be told again.
-    fn again(&self) {
+    pub(super) fn again(&self) {
         let mut known = self.known();
         for fact in known.chats.values_mut().flat_map(Chat::facts) {
             fact.due = true;
-        }
-    }
-
-    /// Tells the Hub on `subject` for as long as it is polled.
-    pub(super) async fn tell(&self, client: &Client, subject: &str) {
-        let mut hub = Hub::of(client);
-        let mut on = None;
-        let mut pause = self.pause;
-        loop {
-            let now = hub.reach();
-            if now != on {
-                on = now;
-                pause = self.pause;
-                self.again();
-            }
-            let next = if on.is_some() { self.next() } else { None };
-            let Some(observation) = next else {
-                tokio::select! {
-                    () = hub.moved(on) => {}
-                    () = self.changed.notified() => {}
-                }
-                continue;
-            };
-            let body = serde_json::to_vec(&*observation).expect("Conn observations are JSON");
-            let answer = tokio::select! {
-                biased;
-                // The answer may be lost with the connection, and all is told again anyway.
-                () = hub.moved(on) => continue,
-                answer = client.call(subject, body.into(), ANSWER) => answer,
-            };
-            let Err(error) = answer else {
-                self.taken(&observation);
-                pause = self.pause;
-                continue;
-            };
-            let (instance, code) = (observation.instance_id, error.code().unwrap_or("bus.lost"));
-            if code == ask::INVALID {
-                tracing::warn!(instance, code, "the Hub cannot read a Conn observation");
-                self.taken(&observation);
-                continue;
-            }
-            tracing::debug!(instance, code, "the Hub did not take a Conn observation");
-            tokio::select! {
-                () = hub.moved(on) => {}
-                () = tokio::time::sleep(pause) => {}
-            }
-            pause = (pause * 2).min(LONGEST_PAUSE);
         }
     }
 }
@@ -342,37 +236,45 @@ impl Outbox for Chats {
             event: observation.event.status(orbit_redact::plain_word),
             ..observation.clone()
         };
-        self.change(&status.thread_id, |chat| chat.observe(&status));
-    }
-
-    fn running(&self, stop: Observation) {
-        self.change(&stop.thread_id.clone(), |chat| chat.runs(stop));
+        let mut known = self.known();
+        known.partial = true;
+        known
+            .chats
+            .entry(status.thread_id.clone())
+            .or_insert_with(|| Chat::new(&status))
+            .observe(&status);
     }
 
     fn synchronized(&self, seen: &HashMap<String, bool>) {
         let mut known = self.known();
-        known.partial = true;
+        (known.partial, known.gone) = (true, false);
         known.chats.retain(|thread, chat| {
-            let runs = seen.get(thread).copied();
-            if runs != Some(true) {
-                chat.stop();
+            let goes_on = seen.get(thread).copied();
+            if goes_on != Some(true) && chat.standing == Standing::Running {
+                chat.standing = Standing::Stopped;
             }
-            // A chat that is gone from Conn goes here too, once the Hub knows how it ended.
-            runs.is_some() || chat.facts().any(|fact| fact.due)
+            // A chat that is gone from Conn goes here too, once the Hub knows how it stands.
+            chat.state(false);
+            goes_on.is_some() || chat.facts().any(|fact| fact.due)
         });
     }
 
     fn unreachable(&self) {
         let mut known = self.known();
-        known.partial = true;
-        known.chats.values_mut().for_each(Chat::stop);
+        (known.partial, known.gone) = (true, true);
     }
 
     fn commit(&self) {
-        let partial = std::mem::take(&mut self.known().partial);
-        if partial {
-            self.changed.notify_one();
+        let mut known = self.known();
+        if !std::mem::take(&mut known.partial) {
+            return;
         }
+        let gone = known.gone;
+        for chat in known.chats.values_mut() {
+            chat.state(gone);
+        }
+        drop(known);
+        self.changed.notify_one();
     }
 }
 
