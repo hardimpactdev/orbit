@@ -81,7 +81,7 @@ test("the Metrics images and the vault's CLI are pinned the same way", () => {
   const pins = metricsPins();
   expect(new Set(pins.map((pin) => pin.split("@")[0]))).toEqual(new Set(["prom/prometheus", "grafana/grafana", "prom/node-exporter", "ghcr.io/google/cadvisor"]));
   expect(() => metricsPins(['"prom/prometheus:latest"'])).toThrow("four metrics images");
-  expect(spec(app).metrics).toEqual(["dev"]);
+  expect(spec(app).metrics).toEqual(["dev", "app-a"]);
   for (const input of ["crates/ext-metrics/src/{workload,exporters}.rs", "proofs/fixtures/vault.py"]) expect(inputs).toContain(input);
   // The Hub checks the digest of what it runs there, so the path is nobody else's.
   expect(bw).toStartWith("/var/lib/proof-vault/");

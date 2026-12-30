@@ -85,6 +85,9 @@ orbit-caddy = { path = "../caddy" }
 orbit-bus = { path = "../orbit-bus" }
 orbit-bus-client.workspace = true
 orbit-ext-ai-router = { path = "../ext-ai-router", features = ["test-fixtures"] }
+# Prometheus's rules, as `ext-metrics/testdata/relabel.rs` applies them.
+regex.workspace = true
+serde_yaml_ng = "0.10"
 orbit-broker-handoff = { path = "../broker-handoff", features = ["test-support"] }
 # The Orbit Agent library the scale set, Conn relay, interactive task and dependency tests drive.
 orbit-agent = { path = "../agent" }

@@ -7,6 +7,7 @@
 pub(crate) mod accounts;
 pub mod bulk;
 pub mod bus;
+mod cadvisor;
 pub mod calls;
 mod cancellation;
 mod converge;
@@ -160,6 +161,8 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::METRICS_EXPORTER_CONVERGE => metrics::converge(ctx, &req.params),
         action::METRICS_EXPORTER_REMOVE => metrics::remove(ctx, &req.params),
         action::METRICS_CADDY_CONFIGURE => metrics::configure_caddy(ctx, &req.params),
+        action::METRICS_CADVISOR_CONVERGE => cadvisor::converge(ctx, &req.params),
+        action::METRICS_CADVISOR_REMOVE => cadvisor::remove(ctx),
         action::METRICS_PROMETHEUS_CONFIGURE => prometheus::configure(ctx, &req.params),
         action::ROUTE_CADDY_CONVERGE => {
             route::converge(ctx, &req.params).map_err(ActionError::from)

@@ -3,6 +3,10 @@
 mod api;
 mod exporters;
 mod grafana;
+#[cfg(test)]
+#[path = "../testdata/relabel.rs"]
+mod relabel;
+mod scrape;
 mod stack;
 mod store;
 mod task_insights;

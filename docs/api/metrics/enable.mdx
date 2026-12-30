@@ -17,7 +17,7 @@ curl -s -X POST "$HUB/api/v1/metrics" \
 
 Orbit starts Prometheus with a 32-day retention period. This covers the previous 30 full calendar days, the current day and daylight saving changes. If storage reaches 20 GB first, Prometheus removes older blocks sooner. The size limit includes the write-ahead log. Allow extra disk space for compaction.
 
-Enabling Metrics keeps a running Prometheus Process and its limits. Prometheus checks a changed scrape configuration and reloads it without a restart. If it refuses, the Operation fails with `metrics.exporter_action_failed` and the earlier configuration stays loaded. To apply the limits to an existing stack, stop only the Prometheus Process, then enable Metrics again on the same node. Orbit reuses the data volume. Scraping pauses until Prometheus starts again.
+Enabling Metrics keeps a running Prometheus Process and its limits. Prometheus checks a changed scrape configuration and reloads it without a restart, and what it keeps of each node stays the same. If it refuses, the Operation fails with `metrics.exporter_action_failed` and the earlier configuration stays loaded. To apply the limits to an existing stack, stop only the Prometheus Process, then enable Metrics again on the same node. Orbit reuses the data volume. Scraping pauses until Prometheus starts again.
 
 ## Flow
 

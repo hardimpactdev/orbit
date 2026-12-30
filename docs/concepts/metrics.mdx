@@ -8,7 +8,7 @@ description: "Prometheus and Grafana with native node exporters, HTTP Service Di
 
 | Mode | Exporters |
 | --- | --- |
-| `host` (default) | Native `node_exporter` on WireGuard port `9100` on online Linux and macOS nodes. On Linux, Orbit adds a cAdvisor Process on port `19102` when Docker is reachable. |
+| `host` (default) | Native `node_exporter` on WireGuard port `9100` on online Linux and macOS nodes. On Linux, Orbit adds cAdvisor on port `19102`: as a Process when Docker is reachable, and as a systemd service on `app-dev` and `app-prod` nodes without Docker. |
 | `external` | An independently managed `node_exporter` on the node's WireGuard address. Defaults to port `9100`. Works on nodes without an online Orbit agent. |
 | `docker` | Docker `node_exporter` on port `19100` and cAdvisor on port `19102`. Requires an online Linux agent and Docker. |
 
@@ -20,7 +20,7 @@ When the Metrics stack is ready, a self-enrolled macOS node joins host-mode disc
 
 ## Scrape paths
 
-Prometheus scrapes host exporters over WireGuard, including on enabled `app-dev` nodes. Node exporter and cAdvisor enrollment follows the node's exporter mode and Docker availability. On online host-mode nodes that serve Routes, Orbit configures a Caddy listener on port `19101` for the Metrics node's WireGuard IP. Prometheus reads Caddy metrics at `/metrics` and FrankenPHP metrics for each awake, routed Instance with `metrics` enabled at `/frankenphp/<id>`. Caddy forwards the Instance request to the guest's private metrics listener on port `19180`.
+Prometheus scrapes host exporters over WireGuard, including on enabled `app-dev` nodes. Node exporter and cAdvisor enrollment follows the node's exporter mode, its roles and Docker availability. On online host-mode nodes that serve Routes, Orbit configures a Caddy listener on port `19101` for the Metrics node's WireGuard IP. Prometheus reads Caddy metrics at `/metrics` and FrankenPHP metrics for each awake, routed Instance with `metrics` enabled at `/frankenphp/<id>`. Caddy forwards the Instance request to the guest's private metrics listener on port `19180`.
 
 FrankenPHP scraping defaults to on for production Instances and off for development Instances, including existing Instances. Use [`instance:update`](/api/instance/update) to set `metrics` to `true` or `false`, or pass `null` to restore the default. Prometheus refreshes discovery every 30 seconds. An Instance needs the guest metrics listener on port `19180` for scraping to succeed.
 
@@ -32,7 +32,7 @@ Enabling the stack refreshes its scraper address on online host nodes that serve
 
 ## Container measurements
 
-On a Linux node with Docker, Prometheus keeps the CPU and memory of three things: the node, each Docker container the node runs, and each Instance as a whole. It keeps nothing about the inside of an Instance.
+On a Linux node that runs Instances or Docker, Prometheus keeps the CPU and memory of three things: the node, each Docker container the node runs, and each Instance as a whole. It keeps nothing about the inside of an Instance.
 
 | What | `id` label | Measures |
 | --- | --- | --- |
@@ -51,7 +51,7 @@ sum by (node, instance_id) (label_replace(
 
 cAdvisor cannot stop at an Instance. It accepts a prefix of control groups (`--raw_cgroup_prefix_whitelist=/lxc.payload.`), which also covers everything inside, so Prometheus drops the inside when it scrapes. Dropped series take no storage, but cAdvisor still measures them and sends them once a minute. With 23 Instances and 5,593 series, one scrape took 69 ms of CPU and 0.7 MB, and measuring took another 26 ms of CPU a second. The cost grows with the number of control groups inside the Instances. A node without Instances has none of it.
 
-[`metrics:exporter:enable`](/api/metrics/exporter-enable) applies this to one node. It first gets Prometheus to load the rule without a restart, then replaces a cAdvisor that runs with other settings. Series end when an Instance stops and start when it runs again. A chart can show the last value for up to five minutes after a stop.
+[`metrics:exporter:enable`](/api/metrics/exporter-enable) applies this to one node and changes nothing about any other. It first gets Prometheus to load the rule without a restart, then replaces a cAdvisor that runs with other settings. The Prometheus Process keeps the rule, so it still applies after an update of its image. Series end when an Instance stops and start when it runs again. A chart can show the last value for up to five minutes after a stop.
 
 ## Website efficiency
 

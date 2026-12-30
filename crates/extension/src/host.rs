@@ -9,8 +9,8 @@ use orbit_proto::{HealthCheck, docker::DockerStartup, instance::AgentHomeFile};
 use uuid::Uuid;
 
 use crate::{
-    CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge, ExporterConverged,
-    PrometheusConfigure, Refusal, live::PendingEvent, task_groups::TaskEnd,
+    CaddyMetricsListener, CaddyMetricsTargets, CadvisorConverge, ExporterConverge,
+    ExporterConverged, PrometheusConfigure, Refusal, live::PendingEvent, task_groups::TaskEnd,
 };
 
 /// The result of a Host call, including the core family's refusal.
@@ -1269,8 +1269,16 @@ pub trait Host: Transactions {
         node: &'a str,
         listener: Option<CaddyMetricsListener>,
     ) -> BoxFuture<'a, HostResult<bool>>;
-    /// Gets the running Prometheus of a node to load a changed configuration, which it checks first, without a restart. When that
-    /// fails it keeps the earlier one.
+    /// Runs cAdvisor as a service of a node without Docker.
+    fn metrics_cadvisor_converge<'a>(
+        &'a self,
+        node: &'a str,
+        input: CadvisorConverge,
+    ) -> BoxFuture<'a, HostResult<()>>;
+    /// Removes that service.
+    fn metrics_cadvisor_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>>;
+    /// Gets the running Prometheus of a node to load a changed configuration, which it checks first, without a restart, and keeps
+    /// it in the record of its Process. When that fails both stay as they were.
     fn metrics_prometheus_configure<'a>(
         &'a self,
         node: &'a str,

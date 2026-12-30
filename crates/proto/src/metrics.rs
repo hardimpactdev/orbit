@@ -35,6 +35,13 @@ pub struct ExporterConverged {
     pub caddy_metrics_configured: bool,
 }
 
+/// Where cAdvisor listens as a unit of a node without Docker: params of `metrics.cadvisor_converge`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CadvisorConverge {
+    pub wireguard_ip: Ipv4Addr,
+    pub port: u16,
+}
+
 /// The configuration that the Metrics node's Prometheus runs with: params of `metrics.prometheus_configure`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrometheusConfigure {

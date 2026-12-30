@@ -1,0 +1,26 @@
+# Managed by Orbit. metrics.cadvisor_converge rewrites this file.
+# Measures the Incus containers of a node without Docker, on the node's WireGuard address only.
+[Unit]
+Description=Orbit container measurements: cAdvisor ({{prefix}})
+Documentation=https://github.com/google/cadvisor
+After=orbit-vpn@{{interface}}.service
+Wants=orbit-vpn@{{interface}}.service
+# The tunnel can come up after this unit: it restarts until it binds, and no start limit ever stops those restarts.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart={{binary}} -logtostderr --listen_ip={{address}} --port={{port}} --enable_metrics=cpu,memory --store_container_labels=false --docker_only=true --raw_cgroup_prefix_whitelist=/lxc.payload.
+Restart=always
+RestartSec=2
+# Control groups are readable by everybody, so it needs no rights and changes nothing.
+DynamicUser=yes
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

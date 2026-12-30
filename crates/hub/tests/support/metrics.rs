@@ -33,6 +33,9 @@ use crate::{
     private_https::serve_https_with_certificate_pending,
 };
 
+#[path = "../../../ext-metrics/testdata/relabel.rs"]
+mod relabel;
+
 const NODE: &str = "services";
 const NODE_IP: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 9);
 const METRICS: &str = "/api/v1/metrics";
@@ -1510,9 +1513,15 @@ async fn prometheus_takes_the_rule_before_cadvisor_changes(app: Application) {
         order.params,
         json!({
             "process_id": made["process_id"], "name": made["name"], "address": "127.0.0.1:19090",
-            "path": path, "content": made["startup"]["files"][path],
+            "path": path, "content": order.params["content"],
         })
     );
+    // The stack was made for no node with the rule. This one took it, and the Process keeps it.
+    let content = order.params["content"].as_str().unwrap();
+    let before = made["startup"]["files"][path].as_str().unwrap();
+    assert!(content.len() > before.len() && content.starts_with(before));
+    let kept = prometheus_process().await.spec["startup"]["files"][path].clone();
+    assert_eq!(kept, order.params["content"]);
 
     // A cAdvisor of an earlier release. A converge that comes by itself leaves it and Prometheus alone.
     let owner = db::processes::Owner::Node(EXPORTER.into());
@@ -1524,7 +1533,12 @@ async fn prometheus_takes_the_rule_before_cadvisor_changes(app: Application) {
         .await
         .unwrap();
     let from = agent.runs().len();
-    orbit_hub_core::extensions::node_converged(EXPORTER).await;
+    let exporters = orders(&app, action::METRICS_EXPORTER_CONVERGE).await;
+    converged(&app).await;
+    assert_eq!(
+        orders(&app, action::METRICS_EXPORTER_CONVERGE).await,
+        exporters + 1
+    );
     assert_eq!(changes(from), Vec::<String>::new());
 
     let refused = refused_exporter(&app, json!({"port": port})).await;
@@ -1565,6 +1579,221 @@ async fn prometheus_takes_the_rule_before_cadvisor_changes(app: Application) {
         assert_eq!(row.try_get::<String>(0).unwrap(), "ready");
     }
     assert_eq!(changes(from), [action::METRICS_PROMETHEUS_CONFIGURE; 2]);
+    server.abort();
+}
+
+/// What Metrics does when `EXPORTER` converged, in an Operation as a converge has it: a strict node opens a port for no less.
+async fn converged(app: &Application) {
+    let host = app.resolve::<dyn Host>().await;
+    let lock = host.try_lock("metrics", "converged").unwrap();
+    let hook = Box::pin(async {
+        orbit_hub_core::extensions::node_converged(EXPORTER).await;
+        Ok(())
+    });
+    host.start_operation("metrics.converged", lock, hook)
+        .await
+        .unwrap();
+    // The Operation holds the lock until it ends.
+    drop(host.lock("metrics", "converged").await.unwrap());
+}
+
+const PROMETHEUS_CONFIG: &str = "/etc/prometheus/prometheus.yml";
+/// Every control group of a node, recorded from cAdvisor.
+const CADVISOR_SAMPLE: &str = include_str!("../../../ext-metrics/testdata/cadvisor.prom");
+
+/// The series that a Prometheus with `config` stores of a cAdvisor at `ip`, and the ones that it exports.
+fn stored(config: &str, ip: Ipv4Addr) -> [Vec<std::collections::BTreeMap<String, String>>; 2] {
+    let exported = relabel::scraped(CADVISOR_SAMPLE, &format!("{ip}:19102"));
+    let kept = exported.iter().cloned();
+    let kept = kept.filter_map(|series| relabel::relabel(config, series));
+    [kept.collect(), exported]
+}
+
+/// The configuration that Prometheus runs with: the last one it was made with or took.
+async fn running_config(app: &Application) -> String {
+    let state = state(app).await;
+    let runs = state.bus.agent().unwrap().runs();
+    let config = runs.iter().rev().find_map(|run| {
+        let files = &run.params["startup"]["files"][PROMETHEUS_CONFIG];
+        files.as_str().or_else(|| {
+            let order = run.kind == action::METRICS_PROMETHEUS_CONFIGURE;
+            run.params["content"].as_str().filter(|_| order)
+        })
+    });
+    config.unwrap().to_owned()
+}
+
+async fn prometheus_process() -> db::processes::Process {
+    let owner = db::processes::Owner::Node(NODE.into());
+    let processes = db::processes::list_processes(&owner, None, 10).await;
+    let mut processes = processes.unwrap().into_iter();
+    processes
+        .find(|p| p.name.starts_with("metrics-prometheus-"))
+        .unwrap()
+}
+
+/// Gives the stack the Prometheus of an earlier release: its record holds a configuration without a rule.
+async fn earlier_prometheus() -> String {
+    let prometheus = prometheus_process().await;
+    let mut spec = prometheus.spec.clone();
+    let file = &mut spec["startup"]["files"][PROMETHEUS_CONFIG];
+    let config = file.as_str().unwrap();
+    let config = config.split("    metric_relabel_configs:").next().unwrap();
+    let config = config.to_owned();
+    *file = json!(config);
+    db::processes::set_spec(prometheus.id, &spec, Utc::now())
+        .await
+        .unwrap();
+    config
+}
+
+const OTHER: &str = "app-b";
+const OTHER_IP: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 12);
+
+/// One node at a time: a node that nobody asked to change keeps every series, whatever happens to another or to the stack.
+#[laravel::test(app = failing_updates)]
+async fn the_rule_reaches_only_the_nodes_that_took_it(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    seed_node(&app, OTHER, OTHER_IP).await;
+    // Both ran a cAdvisor for every control group before Prometheus had a rule.
+    db::sql("INSERT INTO metrics_exporters (node, deployment, address, enabled, mode, port, docker_available)
+        SELECT id, 'earlier', ?2, 1, 'host', 9100, 1 FROM nodes WHERE name = ?1")
+        .unwrap().bind(OTHER).bind(OTHER_IP.to_string()).statement().await.unwrap();
+    earlier_prometheus().await;
+    let untouched = async |step: &str| {
+        let [kept, exported] = stored(&running_config(&app).await, OTHER_IP);
+        assert_eq!(kept, exported, "{step}");
+    };
+    let enable_stack = async || {
+        let enabled = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+        settled(&app, &enabled["operation"], "metrics.enable").await;
+    };
+    enable_stack().await;
+    untouched("the stack is enabled").await;
+
+    let (port, server) = start_exporter("text/plain").await;
+    enrolled_exporter(&app, json!({"port": port})).await;
+    untouched("another node takes the rule").await;
+    // What the asked node keeps has the labels it had, and nothing of it is inside an Instance.
+    let [kept, exported] = stored(&running_config(&app).await, Ipv4Addr::LOCALHOST);
+    assert!(kept.len() < exported.len());
+    assert!(kept.iter().all(|series| exported.contains(series)));
+    let inside = |id: &str| id.starts_with("/lxc.payload.") && id[1..].contains('/');
+    assert!(
+        kept.iter()
+            .filter_map(|s| s.get("id"))
+            .all(|id| !inside(id))
+    );
+
+    enable_stack().await;
+    untouched("the stack is enabled again").await;
+    server.abort();
+}
+
+/// What a running Prometheus took is what its record holds, so a replacement from the record keeps it. One that it refused is not.
+#[laravel::test(app = failing_reloads)]
+async fn a_replaced_prometheus_keeps_the_rule_that_it_took(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let (port, server) = start_exporter("text/plain").await;
+    let earlier = earlier_prometheus().await;
+    let replace = async |digit: &str| {
+        let id = prometheus_process().await.id;
+        let image = format!("prom/prometheus@sha256:{}", digit.repeat(64));
+        let update = app
+            .request(Method::PATCH, format!("/api/v1/processes/{id}"))
+            .json(json!({"image": image}))
+            .await;
+        settled(&app, &accepted(&update), "process.update").await;
+        let state = state(&app).await;
+        let runs = state.bus.agent().unwrap().runs();
+        let made = runs.last().unwrap();
+        assert_eq!(made.kind, action::PROCESS_UPDATE);
+        made.params["startup"]["files"][PROMETHEUS_CONFIG].clone()
+    };
+    enrolled_exporter(&app, json!({"port": port})).await;
+    let taken = running_config(&app).await;
+    assert_ne!(taken, earlier);
+    assert_eq!(replace("c").await, json!(taken));
+
+    // The next one is refused: the record keeps what runs.
+    earlier_prometheus().await;
+    refused_exporter(&app, json!({"port": port})).await;
+    assert_eq!(replace("d").await, json!(earlier));
+    server.abort();
+}
+
+const CADVISOR_CONVERGE: &str = "metrics.cadvisor_converge";
+const CADVISOR_REMOVE: &str = "metrics.cadvisor_remove";
+
+/// Nodes on which no Docker answers.
+fn without_docker() -> Application {
+    crate::app::testing_mcp_with(|state| {
+        state.node_http_address = Some((SERVING_IP, 8080).into());
+        let agent = Agent::new(|kind, params| match kind {
+            action::PROCESS_CREATE => Ok(json!({"state": "running"})),
+            rpc::kind::DOCKER_AVAILABLE => Ok(json!(false)),
+            action::METRICS_EXPORTER_CONVERGE => Ok(json!({
+                "docker_available": false,
+                "caddy_metrics_configured": !params["caddy_metrics"].is_null(),
+            })),
+            action::METRICS_CADDY_CONFIGURE => Ok(json!({"caddy_metrics_configured": true})),
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// Incus needs no Docker, and neither does the measurement of its containers.
+#[laravel::test(app = without_docker)]
+async fn a_node_with_instances_and_no_docker_reports_them_as_well(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    let (port, server) = start_exporter("text/plain").await;
+    let kinds = |from: usize| -> Vec<String> {
+        let runs = agent.runs();
+        runs[from..].iter().map(|run| run.kind.clone()).collect()
+    };
+    let from = agent.runs().len();
+    enrolled_exporter(&app, json!({"port": port})).await;
+    let both = [("cadvisor", 19102), ("node-exporter", port)];
+    serves(&app, &both).await;
+    // Prometheus drops the insides before anything reports them.
+    let at = |kind: &str| kinds(from).iter().position(|k| k == kind).unwrap();
+    assert!(at(action::METRICS_PROMETHEUS_CONFIGURE) < at(CADVISOR_CONVERGE));
+    let runs = agent.runs();
+    let order = runs.iter().find(|run| run.kind == CADVISOR_CONVERGE);
+    assert_eq!(
+        order.unwrap().params,
+        json!({"wireguard_ip": "127.0.0.1", "port": 19102})
+    );
+    let [kept, exported] = stored(&running_config(&app).await, Ipv4Addr::LOCALHOST);
+    assert!(kept.len() < exported.len());
+
+    // A converge repairs the unit and leaves Prometheus alone.
+    let from = agent.runs().len();
+    converged(&app).await;
+    assert!(kinds(from).contains(&CADVISOR_CONVERGE.to_owned()));
+    assert!(!kinds(from).contains(&action::METRICS_PROMETHEUS_CONFIGURE.to_owned()));
+    serves(&app, &both).await;
+
+    // A disabled one goes, and a converge does not bring it back.
+    let disabled = app.request(Method::DELETE, EXPORTERS).await;
+    settled(&app, &accepted(&disabled), "metrics.exporter_disable").await;
+    assert_eq!(orders(&app, CADVISOR_REMOVE).await, 1);
+    serves(&app, &[]).await;
+    let from = agent.runs().len();
+    converged(&app).await;
+    assert_eq!(kinds(from), Vec::<String>::new());
+
+    // Without Instances a node gets what it had: its node exporter.
+    db::set_role(EXPORTER, "app-dev", "failed", Utc::now())
+        .await
+        .unwrap();
+    let from = agent.runs().len();
+    enrolled_exporter(&app, json!({"port": port})).await;
+    assert!(!kinds(from).contains(&CADVISOR_CONVERGE.to_owned()));
+    serves(&app, &[("node-exporter", port)]).await;
     server.abort();
 }
 
@@ -3360,7 +3589,8 @@ async fn metrics_probes_native_exporter_and_removes_stale_docker_processes(app: 
         .await
         .assert_json_path("data.exporters.0.mode", "host")
         .assert_json_path("data.exporters.0.node_exporter", "running")
-        .assert_json_path("data.exporters.0.cadvisor", "missing");
+        // Without Docker its cAdvisor is a service, and nothing answers for it here.
+        .assert_json_path("data.exporters.0.cadvisor", "stopped");
     assert!(
         db::processes::list_processes(&processes, None, 10)
             .await

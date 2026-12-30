@@ -4,9 +4,10 @@ import { protect } from "../lib/diagnostics";
 import { record, section } from "../lib/evidence";
 import { ask, fixture } from "../lib/fixture";
 import { exec, script, until, type Guest } from "../lib/incus";
-import { development, instances, records } from "../lib/instances";
+import { development, instances, production, records } from "../lib/instances";
 
-const node = "dev", other = "app-a";
+// `app-b` serves production Instances and has no Docker.
+const node = "dev", other = "app-a", bare = "app-b";
 const exporters = "/metrics/exporters/";
 
 test(
@@ -29,11 +30,11 @@ test(
         exec(w, guest, ["bash", "-c", 'curl -qsS --noproxy "*" --max-time 5 -o /dev/null -w "%{http_code}" "$1" 2>/dev/null || true', "status", url]);
       const text = (guest: Guest, url: string) => exec(w, guest, ["curl", "-qfsS", "--noproxy", "*", "--max-time", "10", url]);
 
-      const cadvisor = () => {
-        const id = exec(w, node, ["docker", "ps", "-aq", "--no-trunc", "--filter", "name=metrics-cadvisor-"]);
+      const cadvisor = (on: Guest = node) => {
+        const id = exec(w, on, ["docker", "ps", "-aq", "--no-trunc", "--filter", "name=metrics-cadvisor-"]);
         if (!id) return undefined;
         expect(id.split("\n")).toHaveLength(1);
-        const [c] = JSON.parse(exec(w, node, ["docker", "inspect", id]));
+        const [c] = JSON.parse(exec(w, on, ["docker", "inspect", id]));
         return { id: c.Id, name: c.Name.slice(1), process: Number(c.Config.Labels["orbit.process.id"]), spec: c.Config.Labels["orbit.process.spec"], command: c.Config.Cmd, check: c.Config.Healthcheck?.Test, health: c.State.Health?.Status };
       };
       const current = {
@@ -43,11 +44,12 @@ test(
       // The control group of an Instance's container, and what Prometheus keeps of it.
       const whole = (container: string) => `/lxc.payload.${development}_${container}`;
       const measures = ["container_cpu_usage_seconds_total", "container_memory_usage_bytes", "container_memory_working_set_bytes"];
+      const rewrite = (what: "record" | "rules", process: number) =>
+        exec(w, "gateway", ["python3", "-I", fixture(w, "gateway", "legacy_cadvisor.py"), what, "/var/lib/orbit/hub.db", "/etc/orbit/hub.env", String(process)]);
       // Puts the cAdvisor of an earlier release in the place of `now`, and answers its container's ID.
-      const earlierCadvisor = (now: { process: number; name: string }) => {
-        const file = fixture(w, "gateway", "legacy_cadvisor.py");
-        exec(w, "gateway", ["python3", "-I", file, "record", "/var/lib/orbit/hub.db", "/etc/orbit/hub.env", String(now.process)]);
-        return exec(w, node, ["python3", "-I", fixture(w, node, "legacy_cadvisor.py"), "container", now.name], "", 60);
+      const earlierCadvisor = (now: { process: number; name: string }, on: Guest = node) => {
+        rewrite("record", now.process);
+        return exec(w, on, ["python3", "-I", fixture(w, on, "legacy_cadvisor.py"), "container", now.name], "", 60);
       };
       const healthy = () => until("a healthy cAdvisor", 90, () => cadvisor()?.health === "healthy", true);
 
@@ -82,7 +84,7 @@ test(
         const instance = await awake((await create("proof-metrics")).id);
         await run("POST", "/routes", { domain: "proof-metrics.test", instance_id: instance.id }, { kind: "route.create", node, seconds: 60 });
         // The Nodes keep their firewall. Only the Hub's own probes come from another host.
-        for (const [on, port] of [[node, "9100"], [other, "9100"], [other, "19103"]] as const)
+        for (const [on, port] of [[node, "9100"], [other, "9100"], [other, "19103"], [bare, "9100"], [bare, "19102"]] as const)
           await run("POST", `/nodes/${on}/firewall-rules`, { action: "allow", protocol: "tcp", port, source: w.ips.gateway }, { kind: "firewall.allow", node: on, seconds: 60 });
         return instance;
       });
@@ -90,7 +92,7 @@ test(
       await section(observations, "exporters", async () => {
         // A guest sees the host's own sensors. They are read one at a time and take seconds on a busy host, longer
         // than a probe may. A Node of its own has none of that.
-        for (const on of [node, other] as const) script(w, on, "mount -t tmpfs none /sys/class/hwmon");
+        for (const on of [node, other, bare] as const) script(w, on, "mount -t tmpfs none /sys/class/hwmon");
         await enable(node);
         expect(exporter(node)).toMatchObject({ enabled: true, mode: "host", port: 9100, node_exporter: "running", cadvisor: "running" });
         const first = cadvisor()!;
@@ -229,88 +231,192 @@ test(
         expect(targets()).not.toContain(watched);
       });
 
-      // An installation of an earlier release: a cAdvisor for every control group, and a Prometheus that keeps all of it.
+      // An installation of an earlier release: two Nodes whose cAdvisor reports every control group, and a Prometheus that keeps
+      // all of it. The Nodes are changed one at a time.
       await section(observations, "what is kept of an Instance", async () => {
-        const query = (q: string) => ask(w, node, `${prometheus}/api/v1/query?query=${encodeURIComponent(q)}`).data.result as { metric: Record<string, string>; value: [number, string] }[];
-        const number = (q: string) => Number(query(q)[0]?.value[1] ?? 0);
-        // When Prometheus last stored a sample, by the clock of cAdvisor. A series that ended keeps its last one.
-        const latest = (id: string) => number(`max(max_over_time(timestamp(container_memory_usage_bytes{node="${node}",id=~"${id}"})[10m:5s]))`);
-        const insides = "/lxc[.]payload[.][^/]+/.+";
+        const api = (path: string) => ask(w, node, prometheus + "/api/v1/" + path).data;
+        const query = (q: string) => api("query?query=" + encodeURIComponent(q)).result as { metric: Record<string, string>; value: [number, string]; values: [number, string][] }[];
+        const number = (q: string) => Number(query(q)[0]?.value[1] ?? Number.NaN);
         const container = instance.container as string;
-        const own = `node="${node}",id="${whole(container)}"`;
+        const insides = "/lxc[.]payload[.][^/]+/.+";
+        // The samples as Prometheus stored them, with the time of each.
+        const samples = (on: string, more: string, range = "30m") => query(`{__name__=~"container_.+",node="${on}"${more}}[${range}]`);
+        const last = (series: { values: [number, string][] }) => series.values.at(-1)![0];
+        const latest = (on: string, id: string) => Math.max(0, ...query(`container_memory_usage_bytes{node="${on}",id=~"${id}"}[30m]`).map(last));
+        const scraped = (on: string) => {
+          const of = (metric: string) => number(`${metric}{job="cadvisor",node="${on}"}`);
+          return { at: number(`timestamp(up{job="cadvisor",node="${on}"})`), exported: of("scrape_samples_scraped"), stored: of("scrape_samples_post_metric_relabeling") };
+        };
+        // Two whole scrapes after `time`: a sample can be up to a minute older than its scrape.
+        const after = (time: number, on: string) => until(`two scrapes of ${on}`, 210, () => scraped(on).at > time + 65, true);
+        const seconds = () => Number(exec(w, node, ["date", "+%s.%N"]));
+
         const docker = (...args: string[]) => exec(w, node, ["docker", ...args], "", 60);
         const file = "/etc/prometheus/prometheus.yml";
-        const server = docker("ps", "-q", "--no-trunc", "--filter", "name=metrics-prometheus-");
-        const config = () => docker("exec", server, "cat", file);
-        const wanted = config();
-        expect(wanted).toContain("metric_relabel_configs:");
+        const server = () => docker("ps", "-q", "--no-trunc", "--filter", "name=metrics-prometheus-");
+        const config = () => docker("exec", server(), "cat", file);
+        const enableStack = () => run("POST", "/metrics", { node }, { kind: "metrics.enable", seconds: 240 });
 
-        const process = cadvisor()!;
-        earlierCadvisor(process);
+        // With the Instance they are at least twenty. Each is a system of its own, with units inside.
+        const fillers = Array.from({ length: 21 }, (_, i) => `proof-filler-${i + 1}`);
+        const incusOn = (on: Guest, ...args: string[]) => exec(w, on, ["incus", ...args], "", 120);
+        const fill = (on: Guest, project: string, names: string[]) => {
+          const [image] = incusOn(on, "image", "list", "--project", project, "-f", "csv", "-c", "f").split("\n");
+          const pool = incusOn(on, "profile", "device", "get", "default", "root", "pool", "--project", project);
+          for (const name of names) incusOn(on, "launch", image, name, "--project", project, "--no-profiles", "--storage", pool, "--quiet");
+        };
+        fill(node, development, fillers);
+
+        const wanted = config();
+        const process = cadvisor()!, unasked = cadvisor(other)!;
+        const old = earlierCadvisor(process), oldOther = earlierCadvisor(unasked, other);
+        rewrite("rules", Number(docker("inspect", "-f", '{{index .Config.Labels "orbit.process.id"}}', server())));
         const earlier = wanted.slice(0, wanted.indexOf("    metric_relabel_configs:"));
-        exec(w, node, ["bash", "-c", 'cat >/run/proof-prometheus.yml && docker cp -q /run/proof-prometheus.yml "$1:$2" && docker kill -s HUP "$1"', "earlier", server, file], earlier);
-        const samples = () => number(`scrape_samples_post_metric_relabeling{job="cadvisor",node="${node}"}`);
-        const series = () => number(`count({__name__=~"container_.+",node="${node}"})`);
-        await until("Prometheus to store the insides of Instances", 150, () => latest(insides) > 0, true);
-        const before = { samples: samples(), series: series() };
+        exec(w, node, ["bash", "-c", 'cat >/run/proof-prometheus.yml && docker cp -q /run/proof-prometheus.yml "$1:$2" && docker kill -s HUP "$1"', "earlier", server(), file], earlier);
+        await after(seconds(), node);
+        await after(seconds() - 60, other);
+        const before = scraped(node);
+        const untouched = (step: string) => {
+          const now = scraped(other);
+          expect({ step, stored: now.stored, cadvisor: cadvisor(other)!.id }).toEqual({ step, stored: now.exported, cadvisor: oldOther });
+          expect(now.stored).toBeGreaterThan(500);
+        };
+        const current3m = samples(node, "", "3m");
+        const containers = (all: typeof current3m) => new Set(all.map(({ metric }) => metric.id).filter((id) => /^\/lxc\.payload\.[^/]+$/.test(id ?? ""))).size;
+        expect(containers(current3m)).toBeGreaterThan(20);
+        expect(latest(node, insides)).toBeGreaterThan(0);
 
         // Everything that runs here and must go on: every other container, and the Instance.
         const others = () => docker("ps", "-q", "--no-trunc").split("\n").filter((id) => id !== cadvisor()!.id).toSorted().map((id) => docker("inspect", "-f", "{{.Id}} {{.State.StartedAt}} {{.State.Pid}}", id));
-        const guest = () => exec(w, node, ["incus", "query", `/1.0/instances/${container}/state?project=${development}`]);
-        const pid = () => JSON.parse(guest()).pid;
-        const running = { others: others(), pid: pid() };
+        const pids = () => [container, ...fillers].map((name) => JSON.parse(incusOn(node, "query", `/1.0/instances/${name}/state?project=${development}`)).pid as number);
+        const running = { others: others(), pids: pids() };
+
+        // Enabling the stack gives no Node a rule that it did not take.
+        await enableStack();
+        expect(config()).toBe(earlier.trimEnd());
 
         // Prometheus cannot check the rule: nothing changes, and the earlier exporter serves on.
-        const old = cadvisor()!.id;
-        const promtool = (from: string, to: string) => docker("exec", "-u", "0", server, "mv", "/bin/" + from, "/bin/" + to);
+        const promtool = (from: string, to: string) => docker("exec", "-u", "0", server(), "mv", "/bin/" + from, "/bin/" + to);
         promtool("promtool", "promtool.off");
         await enable(node, undefined, { status: "failed", code: "metrics.exporter_action_failed" });
         promtool("promtool.off", "promtool");
         expect([cadvisor()!.id, config()]).toEqual([old, earlier.trimEnd()]);
         expect(http(node, `http://${ip}:19102/healthz`)).toBe("200");
 
+        const began = seconds();
         await enable(node);
-        const changed = Date.now() / 1000;
+        const changed = seconds();
         const now = cadvisor()!;
         expect(now).toMatchObject({ ...current, process: process.process, health: "healthy" });
-        expect([now.id === old, config()]).toEqual([false, wanted]);
-        expect({ others: others(), pid: pid() }).toEqual(running);
+        expect(now.id).not.toBe(old);
+        const taken = config();
+        expect(taken).toContain(`${ip.replaceAll(".", "\\.")}:19102`);
+        expect(taken).not.toContain(otherIp.replaceAll(".", "\\."));
+        expect({ others: others(), pids: pids() }).toEqual(running);
         // The second changes nothing.
         const reloaded = () => text(node, prometheus + "/metrics").split("\n").find((line) => line.startsWith("prometheus_config_last_reload_success_timestamp_seconds "));
         const loaded = reloaded();
         await enable(node);
-        expect([cadvisor()!.id, reloaded()]).toEqual([now.id, loaded]);
+        expect([cadvisor()!.id, reloaded(), config()]).toEqual([now.id, loaded, taken]);
 
-        await until("Prometheus to store the Instance after the change", 150, () => latest(whole(container)) > changed, true);
-        // A sample can be up to a minute older than its scrape. The insides end with the change.
-        expect(latest(insides)).toBeLessThan(changed);
-        const kept = query(`count by (__name__) ({__name__=~"container_.+",${own}})`).map(({ metric }) => metric.__name__).toSorted();
-        facts.push({ before, after: { samples: samples() }, kept });
-        expect(samples()).toBeLessThan(before.samples);
-        // One line for each measure across the change, under the name and the labels it had.
-        for (const measure of measures) expect(query(`count_over_time(${measure}{${own}}[15m])`)).toHaveLength(1);
-        expect(number(`resets(container_cpu_usage_seconds_total{${own}}[15m])`)).toBe(0);
-        for (const id of ["/", "/system[.]slice/docker-.+"]) expect(query(`container_cpu_usage_seconds_total{node="${node}",id=~"${id}"}`).length).toBeGreaterThan(0);
+        await after(changed, node);
+        await after(changed, other);
+        untouched("another Node took the rule");
+        const all = samples(node, "");
+        // A series is stored after the change when a sample of it is newer than the change.
+        const kept = all.filter((series) => last(series) > changed);
+        const wholes = new Set(kept.map(({ metric }) => metric.id));
+        expect([...wholes].filter((id) => id !== "/" && !/^\/lxc\.payload\.[^/]+$/.test(id!) && !/^\/system\.slice\/docker-[0-9a-f]{64}\.scope$/.test(id!))).toEqual([]);
+        expect(containers(kept)).toBe(containers(current3m));
+        expect(kept.filter(({ metric }) => metric.id === whole(container)).map(({ metric }) => metric.__name__).toSorted()).toEqual(measures);
+        const size = { instances: containers(current3m), series_before: new Set(current3m.map(({ metric }) => JSON.stringify(metric))).size, series_after: kept.length, samples_before: before.stored, samples_after: scraped(node).stored, exported_after: scraped(node).exported };
+        expect(size.series_after).toBeLessThan(size.series_before / 10);
+
+        // One line for each measure of the Instance, with samples on both sides and no gap beyond the replacement: at most
+        // the scrape that it can miss.
+        const lines = measures.map((measure) => {
+          const [line, ...more] = query(`${measure}{node="${node}",id="${whole(container)}"}[30m]`);
+          expect(more).toEqual([]);
+          const times = line.values.map(([time]) => time);
+          const gaps = times.slice(1).map((time, i) => time - times[i]);
+          return { measure, samples: times.length, before: times.filter((time) => time < began).at(-1)!, after: times.find((time) => time > changed)!, last: times.at(-1)!, largest_gap: Math.max(...gaps) };
+        });
+        for (const line of lines) {
+          expect(line.before).toBeGreaterThan(began - 130);
+          expect(line.after).toBeLessThan(changed + 130);
+          expect(line.largest_gap).toBeLessThan(changed - began + 130);
+          expect(line.last).toBeGreaterThan(changed + 30);
+        }
+        expect(number(`resets(container_cpu_usage_seconds_total{node="${node}",id="${whole(container)}"}[30m])`)).toBe(0);
+        facts.push({ size, change: { began, changed }, lines });
+
+        // Its Process keeps what Prometheus loaded: one that is made again from it starts with the rule.
+        const first = server();
+        const id = Number(docker("inspect", "-f", '{{index .Config.Labels "orbit.process.id"}}', first));
+        await run("PATCH", "/processes/" + id, { restart_policy: "always" }, { kind: "process.update", node, seconds: 180 });
+        expect([server() === first, config()]).toEqual([false, taken]);
+        await enableStack();
+        expect(config()).toBe(taken);
 
         // Turned off and on again, it is the same.
         await disable(node);
         expect(cadvisor()).toBeUndefined();
         await enable(node);
         expect(cadvisor()).toMatchObject(current);
+        expect(config()).toBe(taken);
 
-        // An Instance that comes, stops and goes is followed by the same cAdvisor.
+        // Prometheus follows an Instance that comes, one that stops and one that is removed, through the same cAdvisor.
         const follower = cadvisor()!.id;
-        const reported = (container: string) => measures.filter((measure) => text(node, `http://${ip}:19102/metrics`).split("\n").some((line) => line.startsWith(measure + "{") && line.includes(`id="${whole(container)}"`)));
+        const created = seconds();
         const next = await awake((await create("proof-metrics", "second")).id);
-        await until("the new Instance's series", 60, () => reported(next.container).length === measures.length, true);
-        const state = (action: string) => exec(w, node, ["incus", action, "--project", development, next.container], "", 60);
-        state("stop");
-        await until("the stopped Instance's series to end", 60, () => reported(next.container).length === 0, true);
-        state("start");
-        await until("the started Instance's series", 60, () => reported(next.container).length === measures.length, true);
+        const id2 = whole(next.container), stoppedId = whole(fillers[0]);
+        const times = (id: string) => measures.map((measure) => query(`${measure}{node="${node}",id="${id}"}[30m]`).flatMap(({ values }) => values.map(([time]) => time)));
+        await until("the new Instance in Prometheus", 210, () => times(id2).every((all) => all.length > 0), true);
+        const start = Math.min(...times(id2).flat());
+        expect(start).toBeGreaterThan(created - 1);
+        incusOn(node, "stop", "--project", development, fillers[0]);
         await destroy(next.id);
-        await until("the removed Instance's series to end", 60, () => reported(next.container).length === 0, true);
+        const gone = seconds();
+        await after(gone, node);
+        const ends = [stoppedId, id2].map((id) => Math.max(...times(id).flat()));
+        for (const end of ends) expect(end).toBeLessThan(gone + 1);
+        expect(latest(node, "/lxc[.]payload[.][^/]+")).toBeGreaterThan(gone);
         expect(cadvisor()!.id).toBe(follower);
+        facts.push({ follow: { created, start, gone, ends } });
+        incusOn(node, "delete", "--force", "--project", development, ...fillers);
+
+        // Then the other Node is asked for, and the first keeps the rule.
+        await enable(other);
+        expect(cadvisor(other)!.id).not.toBe(oldOther);
+        const both = seconds();
+        await after(both, other);
+        expect(config()).toContain(otherIp.replaceAll(".", "\\."));
+        expect(config()).toContain(`${ip.replaceAll(".", "\\.")}:19102`);
+        expect(latest(other, insides)).toBeLessThan(both);
+
+        // A Node with Incus and no Docker is measured by a service of its own.
+        expect(script(w, bare, "command -v docker || true")).toBe("");
+        fill(bare, production, ["proof-filler"]);
+        await enable(bare);
+        expect(exporter(bare)).toMatchObject({ enabled: true, mode: "host", node_exporter: "running", cadvisor: "running" });
+        const bareIp = w.ips[bare];
+        expect(targets()).toContain(`cadvisor ${bare} ${bareIp}:19102`);
+        const bareSince = seconds();
+        const unit = () => script(w, bare, "systemctl show -p ActiveState,MainPID,User,DynamicUser orbit-cadvisor.service");
+        const service = unit();
+        expect(service).toContain("ActiveState=active");
+        await enable(bare);
+        expect(unit()).toBe(service);
+        await after(bareSince, bare);
+        const bareKept = samples(bare, "");
+        expect(new Set(bareKept.map(({ metric }) => metric.id).filter(Boolean))).toEqual(new Set(["/", `/lxc.payload.${production}_proof-filler`]));
+        expect(bareKept.filter(({ metric }) => metric.id !== "/" && metric.id).map(({ metric }) => metric.__name__).toSorted()).toEqual(measures);
+        expect(scraped(bare).exported).toBeGreaterThan(scraped(bare).stored);
+        await disable(bare);
+        await converge(bare);
+        expect(exporter(bare)).toMatchObject({ enabled: false, cadvisor: "missing" });
+        expect(script(w, bare, "ls /etc/systemd/system/orbit-cadvisor.service /opt/orbit/cadvisor 2>/dev/null || true")).toBe("");
+        incusOn(bare, "delete", "--force", "--project", production, "proof-filler");
         outcomes.push({ id: "metrics-instances", lane: "LIVE", status: "kept", code: "whole instances only" });
       });
 
@@ -421,5 +527,5 @@ ss -Hltn 'sport = :9100 or sport = :19090 or sport = :13000 or sport = :19101 or
       });
       facts.push({ call: call("GET", "/metrics/status").status });
     }),
-  1_500_000,
+  2_700_000,
 );

@@ -1,13 +1,14 @@
-"""Turn a cAdvisor that Orbit runs into the one an earlier release left behind. Standard library only.
+"""Turn a cAdvisor and a Prometheus that Orbit runs into the ones an earlier release left behind. Standard library only.
 
 That release ran it for every control group and with the image's own health check, and recorded that. No API brings a
 managed Process back to such a state, so a proof edits its own world's record and container:
 
-- `record DATABASE ENV PROCESS`, on the gateway, takes these settings out of the Process's stored spec. The spec is
-  encrypted with the Hub's APP_KEY, which is read from ENV and never printed;
+- `record DATABASE ENV PROCESS`, on the gateway, takes these settings out of the Process's stored spec, and has its node not
+  take the scrape rule yet. The spec is encrypted with the Hub's APP_KEY, which is read from ENV and never printed;
+- `rules DATABASE ENV PROCESS`, in the same place, takes the scrape rule out of the stored spec of Prometheus;
 - `container NAME`, on the Node, replaces the container by one without them and prints the new container's ID.
 
-usage: legacy_cadvisor.py record DATABASE ENV PROCESS | container NAME
+usage: legacy_cadvisor.py record | rules DATABASE ENV PROCESS, or container NAME
 """
 import base64
 import ctypes
@@ -23,6 +24,8 @@ import sys
 import urllib.parse
 
 FLAGS = ('--docker_only=true', '--raw_cgroup_prefix_whitelist=/lxc.payload.')
+CONFIG = '/etc/prometheus/prometheus.yml'
+RULES = '    metric_relabel_configs:'
 
 
 def earlier(spec):
@@ -30,6 +33,13 @@ def earlier(spec):
     startup = spec['startup']
     del startup['healthcheck_command']
     startup['command'] = [arg for arg in startup['command'] if arg not in FLAGS]
+    return spec
+
+
+def without_rules(spec):
+    """The stored spec of Prometheus as the earlier release wrote it."""
+    files = spec['startup']['files']
+    files[CONFIG] = files[CONFIG].split(RULES)[0]
     return spec
 
 
@@ -66,14 +76,16 @@ def unseal(key, stored):
     return aes(key, base64.b64decode(payload['iv']), base64.b64decode(payload['value']), False)
 
 
-def record(database, env, process):
+def record(database, env, process, change):
     with open(env, encoding='utf-8') as file:
         line = next(line for line in file if line.startswith('APP_KEY=base64:'))
     key = base64.b64decode(line.split('base64:', 1)[1])
     with sqlite3.connect(database, timeout=30) as db:
         stored = db.execute('SELECT spec FROM processes WHERE id = ?', (process,)).fetchone()[0]
-        spec = earlier(json.loads(unseal(key, stored)))
+        spec = change(json.loads(unseal(key, stored)))
         db.execute('UPDATE processes SET spec = ? WHERE id = ?', (seal(key, json.dumps(spec, separators=(',', ':')).encode()), process))
+        if change is earlier:
+            db.execute('UPDATE metrics_exporters SET whole_instances = NULL WHERE node = (SELECT node FROM processes WHERE id = ?)', (process,))
 
 
 class Docker(http.client.HTTPConnection):
@@ -114,8 +126,9 @@ def container(name):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:2] == ['record'] and len(sys.argv) == 5:
-        record(sys.argv[2], sys.argv[3], int(sys.argv[4]))
+    changes = {'record': earlier, 'rules': without_rules}
+    if sys.argv[1:2] and sys.argv[1] in changes and len(sys.argv) == 5:
+        record(sys.argv[2], sys.argv[3], int(sys.argv[4]), changes[sys.argv[1]])
     elif sys.argv[1:2] == ['container'] and len(sys.argv) == 3:
         print(container(sys.argv[2]))
     else:

@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
 };
 
@@ -19,29 +19,42 @@ const PROMETHEUS_CONFIG: &str = "/etc/prometheus/prometheus.yml";
 /// Where the control group of every Incus container on a node starts. `<project>_` comes before the container's name in any
 /// project but the default, and the name of an Instance's container holds the ID of the Instance.
 pub(super) const INSTANCE_CGROUPS: &str = "/lxc.payload.";
-/// What Prometheus stores of cAdvisor's control groups: the node, each container that the node's own Docker runs, and
-/// of each Incus container as a whole the measures named here. It drops everything else before storing: what runs inside an
-/// Instance, and the node's systemd units. Series without a control group, such as `machine_*`, are not its concern.
+/// What Prometheus stores of the control groups of the cAdvisors at `targets`: the node, each container that the node's own Docker
+/// runs, and of each Incus container as a whole the measures named here. It drops everything else before storing: what runs
+/// inside an Instance, and the node's systemd units. Series without a control group, such as `machine_*`, and every other target
+/// are not its concern. The targets are named by their address, which a rename of a node keeps.
 ///
 /// The first step marks every control group but the root that is no named Docker container, the next two take the mark off
 /// again. An earlier cAdvisor can report a Docker container without its name.
-const SCRAPE_RULE: &str = r#"    metric_relabel_configs:
-      - source_labels: [job, __name__, id, name]
-        regex: cadvisor;container_[^;]+;/.+;
+fn scrape_rule(targets: &BTreeSet<SocketAddrV4>) -> String {
+    if targets.is_empty() {
+        return String::new();
+    }
+    let targets: Vec<_> = targets
+        .iter()
+        .map(|target| target.to_string().replace('.', "\\."))
+        .collect();
+    let target = format!("cadvisor;(?:{})", targets.join("|"));
+    format!(
+        r#"    metric_relabel_configs:
+      - source_labels: [job, instance, __name__, id, name]
+        regex: {target};container_[^;]+;/.+;
         target_label: __tmp_drop
         replacement: "1"
-      - source_labels: [job, __name__, id, name]
-        regex: cadvisor;container_[^;]+;/(?:docker/|system\.slice/docker-)[0-9a-f]{64}(?:\.scope)?;
+      - source_labels: [__tmp_drop, __name__, id, name]
+        regex: 1;container_[^;]+;/(?:docker/|system\.slice/docker-)[0-9a-f]{{64}}(?:\.scope)?;
         target_label: __tmp_drop
         replacement: ""
-      - source_labels: [job, __name__, id, name]
-        regex: cadvisor;container_(?:cpu_usage_seconds_total|memory_usage_bytes|memory_working_set_bytes);/lxc\.payload\.[^/]+;
+      - source_labels: [__tmp_drop, __name__, id, name]
+        regex: 1;container_(?:cpu_usage_seconds_total|memory_usage_bytes|memory_working_set_bytes);/lxc\.payload\.[^/]+;
         target_label: __tmp_drop
         replacement: ""
       - source_labels: [__tmp_drop]
         regex: "1"
         action: drop
-"#;
+"#
+    )
+}
 const DASHBOARDS: &str = "/etc/grafana/provisioning/dashboards";
 
 #[derive(Clone, Copy)]
@@ -68,6 +81,7 @@ impl Workload {
     pub(super) fn prometheus_configure(
         process: &ProcessFacts,
         hub: SocketAddr,
+        targets: &BTreeSet<SocketAddrV4>,
     ) -> HostResult<PrometheusConfigure> {
         let process_id = u64::try_from(process.id)
             .map_err(|_| Refusal::new(500, "internal", "The Process ID is invalid."))?;
@@ -76,7 +90,7 @@ impl Workload {
             name: process.name.clone(),
             address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, Self::Prometheus.port()),
             path: PROMETHEUS_CONFIG.into(),
-            content: prometheus_config(hub),
+            content: prometheus_config(hub, targets),
         })
     }
 
@@ -99,7 +113,14 @@ impl Workload {
         process.status == "active" && process.runtime_status.as_deref() == Some("running")
     }
 
-    pub(super) fn spec(self, placement: &Stack, hub: SocketAddr, prefix: &str) -> DockerProcess {
+    /// `targets` are the cAdvisors whose Instances Prometheus keeps as a whole.
+    pub(super) fn spec(
+        self,
+        placement: &Stack,
+        hub: SocketAddr,
+        prefix: &str,
+        targets: &BTreeSet<SocketAddrV4>,
+    ) -> DockerProcess {
         let (image, data, command, files, environment) = match self {
             Self::Prometheus => (
                 PROMETHEUS_IMAGE,
@@ -112,7 +133,7 @@ impl Workload {
                     "--storage.tsdb.retention.size=20GB".into(),
                     format!("--web.listen-address={}", self.address()),
                 ]),
-                BTreeMap::from([(PROMETHEUS_CONFIG.into(), prometheus_config(hub))]),
+                BTreeMap::from([(PROMETHEUS_CONFIG.into(), prometheus_config(hub, targets))]),
                 BTreeMap::new(),
             ),
             Self::Grafana => (
@@ -170,9 +191,10 @@ impl Workload {
     }
 }
 
-fn prometheus_config(hub: SocketAddr) -> String {
+fn prometheus_config(hub: SocketAddr, targets: &BTreeSet<SocketAddrV4>) -> String {
+    let rule = scrape_rule(targets);
     format!(
-        "scrape_configs:\n  - job_name: orbit\n    http_sd_configs:\n      - url: http://{hub}/api/v1{DISCOVERY_PATH}\n        refresh_interval: 30s\n{SCRAPE_RULE}"
+        "scrape_configs:\n  - job_name: orbit\n    http_sd_configs:\n      - url: http://{hub}/api/v1{DISCOVERY_PATH}\n        refresh_interval: 30s\n{rule}"
     )
 }
 
@@ -209,64 +231,48 @@ fn grafana_files() -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relabel::{relabel, scraped};
 
-    /// The labels of each series in a scrape of cAdvisor, with the job of its target.
-    fn scraped(text: &str) -> Vec<BTreeMap<String, String>> {
-        let label = regex::Regex::new(r#"([a-z_A-Z0-9]+)="([^"]*)""#).unwrap();
-        let series = text.lines().map(|line| {
-            let name = line.split(['{', ' ']).next().unwrap();
-            let pairs = label.captures_iter(line);
-            pairs
-                .map(|pair| (pair[1].to_owned(), pair[2].to_owned()))
-                .chain([
-                    ("__name__".into(), name.into()),
-                    ("job".into(), "cadvisor".into()),
-                ])
-                .collect()
-        });
-        series.collect()
+    const TARGET: &str = "10.44.0.11:19102";
+    const SAMPLE: &str = include_str!("../testdata/cadvisor.prom");
+
+    fn config_for(targets: &[&str]) -> String {
+        let targets = targets.iter().map(|target| target.parse().unwrap());
+        prometheus_config("10.44.0.7:8080".parse().unwrap(), &targets.collect())
     }
 
-    /// Applies the scrape's rule as Prometheus does: a regex matches the whole joined value, an empty label is none, and
-    /// a dropped series is `None`.
-    fn relabel(
-        config: &serde_yaml_ng::Value,
-        mut labels: BTreeMap<String, String>,
-    ) -> Option<BTreeMap<String, String>> {
-        let steps = &config["scrape_configs"][0]["metric_relabel_configs"];
-        for step in steps.as_sequence().expect("a scrape rule") {
-            let sources = step["source_labels"].as_sequence().unwrap().iter();
-            let values: Vec<_> = sources
-                .map(|label| labels.get(label.as_str().unwrap()).map_or("", |v| v))
-                .collect();
-            let pattern = format!("^(?s:{})$", step["regex"].as_str().unwrap());
-            if !regex::Regex::new(&pattern)
-                .unwrap()
-                .is_match(&values.join(";"))
-            {
-                continue;
-            }
-            match step["action"].as_str() {
-                Some("drop") => return None,
-                None => {
-                    let target = step["target_label"].as_str().unwrap().to_owned();
-                    match step["replacement"].as_str().unwrap() {
-                        "" => drop(labels.remove(&target)),
-                        value => drop(labels.insert(target, value.into())),
-                    }
-                }
-                Some(action) => panic!("unknown action {action}"),
-            }
+    #[test]
+    fn the_scrape_rule_reaches_only_the_targets_it_names() {
+        let kept = |config: &str, target: &str| {
+            let exported = scraped(SAMPLE, target);
+            let all = exported.len();
+            let kept = exported.into_iter().filter_map(|s| relabel(config, s));
+            (kept.count(), all)
+        };
+        // Without a node that took it there is no rule at all.
+        assert!(!config_for(&[]).contains("relabel"));
+        let one = config_for(&[TARGET]);
+        let two = config_for(&[TARGET, "10.44.0.12:19102"]);
+        let (whole, all) = kept(&one, TARGET);
+        assert!(whole < all);
+        for (config, target, wanted) in [
+            (&one, "10.44.0.12:19102", all),
+            (&two, "10.44.0.12:19102", whole),
+            (&two, TARGET, whole),
+            // Neither a longer address nor one that a dot would match.
+            (&one, "110.44.0.11:19102", all),
+            (&one, "10.44.0.11:191020", all),
+            (&one, "10.44x0.11:19102", all),
+        ] {
+            assert_eq!(kept(config, target), (wanted, all), "{target}");
         }
-        Some(labels)
     }
 
     #[test]
     fn prometheus_keeps_the_node_its_docker_containers_and_whole_instances_only() {
-        let hub = "10.44.0.7:8080".parse().unwrap();
-        let config = serde_yaml_ng::from_str(&prometheus_config(hub)).unwrap();
+        let config = config_for(&[TARGET]);
         // Recorded from cAdvisor 0.60.5 for every control group, shortened, with other names and IDs.
-        let before = scraped(include_str!("../testdata/cadvisor.prom"));
+        let before = scraped(SAMPLE, TARGET);
         let after: Vec<_> = before
             .iter()
             .filter_map(|series| relabel(&config, series.clone()))
@@ -320,13 +326,13 @@ mod tests {
 
     #[test]
     fn the_scrape_rule_tells_control_groups_apart_by_their_place() {
-        let hub = "10.44.0.7:8080".parse().unwrap();
-        let config = serde_yaml_ng::from_str(&prometheus_config(hub)).unwrap();
+        let config = config_for(&[TARGET]);
         let id = "0f".repeat(32);
         let stays = |job: &str, group: &str, name: &str| {
             let labels = [
                 ("__name__", "container_memory_usage_bytes"),
                 ("job", job),
+                ("instance", TARGET),
                 ("id", group),
                 ("name", name),
             ];
@@ -376,8 +382,8 @@ mod tests {
             readiness: crate::store::Readiness::Initializing,
         };
         let hub = "10.44.0.7:8080".parse().expect("fixture address");
-        let prometheus = Workload::Prometheus.spec(&stack, hub, "orbit");
-        let grafana = Workload::Grafana.spec(&stack, hub, "orbit");
+        let prometheus = Workload::Prometheus.spec(&stack, hub, "orbit", &BTreeSet::new());
+        let grafana = Workload::Grafana.spec(&stack, hub, "orbit", &BTreeSet::new());
         for spec in [&prometheus, &grafana] {
             assert!(spec.image.contains("@sha256:"));
             assert_eq!(spec.node, "services");

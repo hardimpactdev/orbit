@@ -554,6 +554,10 @@ pub mod action {
     pub const METRICS_EXPORTER_REMOVE: &str = "metrics.exporter_remove";
     /// Applies just the metrics-only Caddy listener when the scraper changes.
     pub const METRICS_CADDY_CONFIGURE: &str = "metrics.caddy_configure";
+    /// Params [`crate::metrics::CadvisorConverge`]. Runs cAdvisor as a systemd service on a node without Docker.
+    pub const METRICS_CADVISOR_CONVERGE: &str = "metrics.cadvisor_converge";
+    /// Removes that service.
+    pub const METRICS_CADVISOR_REMOVE: &str = "metrics.cadvisor_remove";
     /// Params [`crate::metrics::PrometheusConfigure`]. Has Prometheus check a changed configuration, then load it without a
     /// restart. Answers `{"outcome": "applied" | "unchanged"}`.
     pub const METRICS_PROMETHEUS_CONFIGURE: &str = "metrics.prometheus_configure";
@@ -968,6 +972,8 @@ pub mod action {
         METRICS_EXPORTER_CONVERGE,
         METRICS_EXPORTER_REMOVE,
         METRICS_CADDY_CONFIGURE,
+        METRICS_CADVISOR_CONVERGE,
+        METRICS_CADVISOR_REMOVE,
         METRICS_PROMETHEUS_CONFIGURE,
         ROUTE_CADDY_CHANGE,
         ROUTE_CADDY_SWITCH,

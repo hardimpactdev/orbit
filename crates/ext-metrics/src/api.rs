@@ -329,9 +329,12 @@ pub(super) async fn discovery(
             if selected.mode != ExporterMode::Host || !facts.online {
                 continue;
             }
-            if selected.docker_available
-                && exporters::is_registered(&*host, &selected, Exporter::Cadvisor).await?
-            {
+            let cadvisor = if selected.docker_available {
+                exporters::is_registered(&*host, &selected, Exporter::Cadvisor).await?
+            } else {
+                selected.cadvisor_unit
+            };
+            if cadvisor {
                 groups.push(TargetGroup::new(
                     Exporter::Cadvisor.job(),
                     &selected.node,
@@ -525,11 +528,12 @@ async fn exporter_status(
         }
         (true, ExporterMode::Host | ExporterMode::External) => {
             let native = selected.mode == ExporterMode::Host;
+            let client = probe_client.filter(|_| {
+                facts.as_ref().and_then(|node| node.wireguard_address) == Some(selected.address)
+            });
             let probe = async {
                 let mut status = Runtime::Unknown;
-                if facts.as_ref().and_then(|node| node.wireguard_address) == Some(selected.address)
-                    && let Some(client) = probe_client
-                {
+                if let Some(client) = client {
                     status = exporters::probe(
                         client,
                         SocketAddrV4::new(selected.address, selected.port),
@@ -541,6 +545,11 @@ async fn exporter_status(
             let cadvisor = async {
                 if native && selected.docker_available {
                     Ok(runtime(Exporter::Cadvisor).await?.host_cadvisor())
+                } else if native && selected.cadvisor_unit {
+                    Ok(match client {
+                        Some(client) => exporters::probe_unit(client, selected.address).await,
+                        None => Runtime::Unknown,
+                    })
                 } else {
                     Ok(Runtime::Missing)
                 }

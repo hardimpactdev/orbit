@@ -132,7 +132,8 @@ export function createPool(w: World, run = incus, host = command) {
   const available = host(["df", "-B1", "--output=avail", poolFolder ?? "/var/lib/incus"]).split("\n").at(-1);
   // A kept pool also holds the template and the one that replaces it.
   const size = spec(w).poolGiB! * (kept ? 2 : 1);
-  const required = size + 2;
+  // A folder is no disk of its own that could run full, and a world uses less than half of what its disk may grow to.
+  const required = (poolFolder ? size / 2 : size) + 2;
   if (!(Number(available) >= required * 2 ** 30)) throw Error(`need ${required} GiB free for nested world`);
   const place = poolFolder ? `source=${poolFolder}/${name}` : `size=${size}GiB`;
   run("storage", "create", name, "btrfs", place, mountOptions, kept ? "user.proof-golden=pool" : "user.proof=" + w.id);

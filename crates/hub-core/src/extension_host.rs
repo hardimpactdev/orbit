@@ -1594,12 +1594,64 @@ impl<S: Resources> Host for HubHost<S> {
         input: orbit_extension::PrometheusConfigure,
     ) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async move {
+            let id = i64::try_from(input.process_id)
+                .map_err(|_| Refusal::new(500, "internal", "The Process ID is invalid."))?;
+            // Held as an update of the Process holds it, so neither replaces the container from a record that the other changes.
+            let _held = crate::operations::cancel::wait(async {
+                Ok(self
+                    .state
+                    .locks
+                    .claim([crate::operations::kinds::process_key(id)], None)
+                    .await
+                    .expect("an untimed claim waits until free"))
+            })
+            .await
+            .map_err(operation_refusal)?;
             self.metrics_order(
                 node,
                 orbit_proto::action::METRICS_PROMETHEUS_CONFIGURE,
                 serde_json::json!(input),
             )
             .await?;
+            let process = db::processes::get_process(id).await.map_err(db_error)?;
+            let Some(process) = process else {
+                return Ok(());
+            };
+            let mut spec = process.spec.clone();
+            if let Some(files) = spec
+                .get_mut("startup")
+                .and_then(|startup| startup.get_mut("files"))
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                files.insert(input.path, input.content.into());
+            }
+            if spec != process.spec {
+                db::processes::set_spec(id, &spec, chrono::Utc::now())
+                    .await
+                    .map_err(db_error)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn metrics_cadvisor_converge<'a>(
+        &'a self,
+        node: &'a str,
+        input: orbit_extension::CadvisorConverge,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            let kind = orbit_proto::action::METRICS_CADVISOR_CONVERGE;
+            self.metrics_order(node, kind, serde_json::json!(input))
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn metrics_cadvisor_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            let kind = orbit_proto::action::METRICS_CADVISOR_REMOVE;
+            self.metrics_order(node, kind, serde_json::json!({}))
+                .await?;
             Ok(())
         })
     }

@@ -22,7 +22,8 @@ export const topologies = {
     roles: { dev: ["app-dev", "database", "websocket"], "app-a": ["app-prod", "database"], "app-b": "app-prod" },
     pools: { dev: ["instance-pool"], "app-a": ["release-pool"], "app-b": ["release-pool"] },
     composer: true,
-    metrics: ["dev"],
+    // The third Node has Instances and no Docker.
+    metrics: ["dev", "app-a"],
     packages: {
       gateway: ["jq", "sqlite3", "python3"],
       dev: ["docker.io", "python3", "busybox-static", "wireguard-tools"],

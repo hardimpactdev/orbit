@@ -43,6 +43,8 @@ pub(super) struct Exporters {
     /// The port of Caddy's metrics listener. In a mode other than host, one is only on record while the exporter of a host
     /// enrollment that had succeeded is still to be removed ([`Self::gives_back`]).
     pub caddy_metrics_port: Option<u16>,
+    /// Whether cAdvisor runs as a unit of the node, or may still do so. Only a node with Instances and without Docker has one.
+    pub cadvisor_unit: bool,
 }
 
 impl Exporters {
@@ -91,11 +93,12 @@ fn exporter_row(row: &Row) -> HostResult<Exporters> {
             .map(u16::try_from)
             .transpose()
             .map_err(|_| storage_error())?,
+        cadvisor_unit: row.try_get(8).map_err(|_| storage_error())?,
     })
 }
 
 pub(super) async fn exporters(db: &Connection) -> HostResult<Vec<Exporters>> {
-    db.query("SELECT (SELECT name FROM nodes WHERE id = node), deployment, address, enabled, mode, port, docker_available, caddy_metrics_port FROM metrics_exporters ORDER BY (SELECT name FROM nodes WHERE id = node)")
+    db.query("SELECT (SELECT name FROM nodes WHERE id = node), deployment, address, enabled, mode, port, docker_available, caddy_metrics_port, cadvisor_unit FROM metrics_exporters ORDER BY (SELECT name FROM nodes WHERE id = node)")
         .select()
         .await
         .map_err(|_| storage_error())?
@@ -105,7 +108,7 @@ pub(super) async fn exporters(db: &Connection) -> HostResult<Vec<Exporters>> {
 }
 
 pub(super) async fn node_exporters(db: &Connection, node: &str) -> HostResult<Option<Exporters>> {
-    db.query("SELECT (SELECT name FROM nodes WHERE id = node), deployment, address, enabled, mode, port, docker_available, caddy_metrics_port FROM metrics_exporters WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
+    db.query("SELECT (SELECT name FROM nodes WHERE id = node), deployment, address, enabled, mode, port, docker_available, caddy_metrics_port, cadvisor_unit FROM metrics_exporters WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
         .bind(node)
         .select_one()
         .await
@@ -118,11 +121,11 @@ pub(super) async fn node_exporters(db: &Connection, node: &str) -> HostResult<Op
 pub(super) async fn select_exporters(db: &Connection, selected: &Exporters) -> HostResult<()> {
     db.query(
         "INSERT INTO metrics_exporters
-            (node, deployment, address, enabled, mode, port, docker_available, caddy_metrics_port)
-         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            (node, deployment, address, enabled, mode, port, docker_available, caddy_metrics_port, cadvisor_unit)
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT (node) DO UPDATE SET address = excluded.address, enabled = excluded.enabled,
              mode = excluded.mode, port = excluded.port, docker_available = excluded.docker_available,
-             caddy_metrics_port = excluded.caddy_metrics_port",
+             caddy_metrics_port = excluded.caddy_metrics_port, cadvisor_unit = excluded.cadvisor_unit",
     )
     .bind(&selected.node)
     .bind(&selected.deployment)
@@ -136,6 +139,7 @@ pub(super) async fn select_exporters(db: &Connection, selected: &Exporters) -> H
     .bind(i64::from(selected.port))
     .bind(selected.docker_available)
     .bind(selected.caddy_metrics_port.map(i64::from))
+    .bind(selected.cadvisor_unit)
     .statement()
     .await
     .map_err(|_| storage_error())?;
@@ -154,9 +158,59 @@ pub(super) async fn reject_exporters(db: &Connection, node: &str) -> HostResult<
 
 pub(super) async fn clear_exporter_runtime(db: &Connection, node: &str) -> HostResult<()> {
     db.query(
-        "UPDATE metrics_exporters SET docker_available = 0, caddy_metrics_port = NULL WHERE node = (SELECT id FROM nodes WHERE name = ?1)",
+        "UPDATE metrics_exporters SET docker_available = 0, caddy_metrics_port = NULL, cadvisor_unit = 0 WHERE node = (SELECT id FROM nodes WHERE name = ?1)",
     )
         .bind(node)
+        .statement()
+        .await
+        .map_err(|_| storage_error())?;
+    Ok(())
+}
+
+/// The addresses at which Prometheus keeps the Instances of a node as a whole.
+pub(super) async fn whole_instances(db: &Connection) -> HostResult<Vec<Ipv4Addr>> {
+    db.query("SELECT whole_instances FROM metrics_exporters WHERE whole_instances IS NOT NULL")
+        .select()
+        .await
+        .map_err(|_| storage_error())?
+        .iter()
+        .map(|row| {
+            let address: String = row.try_get(0).map_err(|_| storage_error())?;
+            address.parse().map_err(|_| storage_error())
+        })
+        .collect()
+}
+
+/// Whether Prometheus keeps the Instances of the node of `placement` as a whole at its address.
+pub(super) async fn has_whole_instances(
+    db: &Connection,
+    placement: &Exporters,
+) -> HostResult<bool> {
+    let row = db
+        .query("SELECT 1 FROM metrics_exporters WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND whole_instances = ?2")
+        .bind(&placement.node)
+        .bind(placement.address.to_string())
+        .select_one()
+        .await
+        .map_err(|_| storage_error())?;
+    Ok(row.is_some())
+}
+
+pub(super) async fn set_cadvisor_unit(db: &Connection, node: &str, on: bool) -> HostResult<()> {
+    db.query("UPDATE metrics_exporters SET cadvisor_unit = ?2 WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
+        .bind(node)
+        .bind(on)
+        .statement()
+        .await
+        .map_err(|_| storage_error())?;
+    Ok(())
+}
+
+/// Records that Prometheus does so. It stays with the node, also while its exporter is disabled.
+pub(super) async fn take_whole_instances(db: &Connection, placement: &Exporters) -> HostResult<()> {
+    db.query("UPDATE metrics_exporters SET whole_instances = ?2 WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
+        .bind(&placement.node)
+        .bind(placement.address.to_string())
         .statement()
         .await
         .map_err(|_| storage_error())?;

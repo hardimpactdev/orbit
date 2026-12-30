@@ -143,13 +143,19 @@ class LegacyCadvisorTest(unittest.TestCase):
             database, env = f'{folder}/hub.db', Path(folder, 'hub.env')
             env.write_text('ORBIT_DB=x\nAPP_KEY=base64:' + base64.b64encode(self.KEY).decode() + '\n')
             with sqlite3.connect(database) as db:
-                db.execute('CREATE TABLE processes (id INTEGER, spec TEXT)')
-                db.executemany('INSERT INTO processes VALUES (?, ?)', [(n, cadvisor.seal(self.KEY, json.dumps(spec).encode())) for n in (1, 2)])
-            cadvisor.record(database, env, 1)
+                db.execute('CREATE TABLE processes (id INTEGER, spec TEXT, node TEXT)')
+                db.execute('CREATE TABLE metrics_exporters (node TEXT, whole_instances TEXT)')
+                db.executemany('INSERT INTO metrics_exporters VALUES (?, ?)', [('a', '10.0.0.1'), ('b', '10.0.0.2')])
+                db.executemany('INSERT INTO processes VALUES (?, ?, ?)', [(n, cadvisor.seal(self.KEY, json.dumps(spec).encode()), 'ab'[n - 1]) for n in (1, 2)])
+            cadvisor.record(database, env, 1, cadvisor.earlier)
             with sqlite3.connect(database) as db:
                 first, second = (json.loads(cadvisor.unseal(self.KEY, row[0])) for row in db.execute('SELECT spec FROM processes ORDER BY id'))
+                taken = db.execute('SELECT whole_instances FROM metrics_exporters ORDER BY node').fetchall()
+        self.assertEqual(taken, [(None,), ('10.0.0.2',)])
         self.assertEqual(first, {'image': 'x', 'startup': {'command': ['--port=1'], 'host_network': True}})
         self.assertEqual(second, spec)
+        config = {'startup': {'files': {cadvisor.CONFIG: 'scrape_configs:\n' + cadvisor.RULES + '\n      - x\n'}}}
+        self.assertEqual(cadvisor.without_rules(config)['startup']['files'][cadvisor.CONFIG], 'scrape_configs:\n')
         with self.assertRaises(SystemExit):
             cadvisor.unseal(bytes(32), cadvisor.seal(self.KEY, b'{}'))
 

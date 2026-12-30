@@ -24,10 +24,11 @@ sequenceDiagram
         opt Prometheus
           G->>N: Sealed metrics.prometheus_configure order
           Note over N: Check a changed configuration with promtool<br/>and reload it without a restart
-          %%> It holds the address of the Hub's discovery feed and the rule for what Prometheus keeps of cAdvisor (see `metrics:exporter:enable`). An unchanged one is left alone. When the check or the reload fails, the earlier one stays loaded and the Operation fails with `metrics.exporter_action_failed`.
+          %%> It holds the address of the Hub's discovery feed and the rule for the nodes that took it (see `metrics:exporter:enable`). It gives the rule to no other node. The Process keeps what Prometheus loaded. An unchanged one is left alone. When the check or the reload fails, the earlier one stays loaded and the Operation fails with `metrics.exporter_action_failed`.
         end
       else Missing, stopped or marked for replacement
         G->>N: Remove the previous Process if present and start with the named volume
+        Note over N: Prometheus starts with the rule for the nodes that took it<br/>and loads it again when another took it meanwhile
         Note over N: Prometheus retains up to 32 days or 20 GB, whichever comes first
       end
     end

@@ -9,16 +9,16 @@ use std::{
 use axum::{body::Bytes, extract::Path, response::Response};
 use laravel::{container::Inject, db::Connection};
 use orbit_extension::{
-    CADDY_METRICS_PORT, CaddyMetricsListener, DockerProcess, DockerRestart, DockerStartup,
-    DockerVolume, ExporterConverge, ExporterUnit, HOST_ROOT, Host, HostInspection, HostLock,
-    HostResult, NODE_EXPORTER_PORT, NodeExposure, NodeFacts, Refusal, StartProcess,
+    CADDY_METRICS_PORT, CaddyMetricsListener, CadvisorConverge, DockerProcess, DockerRestart,
+    DockerStartup, DockerVolume, ExporterConverge, ExporterUnit, HOST_ROOT, Host, HostInspection,
+    HostLock, HostResult, NODE_EXPORTER_PORT, NodeExposure, NodeFacts, Refusal, StartProcess,
 };
 use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    SLUG,
+    SLUG, scrape,
     stack::{self, settled},
     store::{self, ExporterMode, Exporters, Readiness},
     workload::{INSTANCE_CGROUPS, Workload},
@@ -30,6 +30,8 @@ const CADVISOR_PORT: u16 = 19102;
 const PROBE_BODY_LIMIT: usize = 16 * 1024 * 1024;
 /// The lock on what Prometheus and the exporters know of each other ([`publishing`]).
 const PUBLISH: &str = "publish";
+/// The roles whose nodes run Instances.
+const INSTANCE_ROLES: [&str; 2] = ["app-dev", "app-prod"];
 
 #[derive(Clone, Copy)]
 pub(super) enum Exporter {
@@ -93,7 +95,7 @@ impl Exporter {
                     "--enable_metrics=cpu,memory".into(),
                     "--store_container_labels=false".into(),
                     // The node's own systemd units stay out, and Incus containers come in. The second is a prefix, so it
-                    // also brings what runs inside them: Prometheus drops that (`workload::SCRAPE_RULE`).
+                    // also brings what runs inside them: Prometheus drops that (`crate::scrape`).
                     "--docker_only=true".into(),
                     format!("--raw_cgroup_prefix_whitelist={INSTANCE_CGROUPS}"),
                 ],
@@ -328,6 +330,12 @@ async fn present(
             on.push(*exporter);
         }
     }
+    if placement.mode == ExporterMode::Host
+        && !placement.docker_available
+        && placement.cadvisor_unit
+    {
+        on.push(Exporter::Cadvisor);
+    }
     Ok(on)
 }
 
@@ -458,6 +466,7 @@ fn placement(node: &str, address: Ipv4Addr, mode: ExporterMode, port: u16) -> Ex
         port,
         docker_available: false,
         caddy_metrics_port: None,
+        cadvisor_unit: false,
     }
 }
 
@@ -468,6 +477,7 @@ async fn manages(host: &dyn Host, placement: &Exporters, port: u16) -> HostResul
         ExporterMode::External => return Ok(false),
         ExporterMode::Docker if port == DOCKER_PORT => Exporter::Node,
         ExporterMode::Host if port == placement.port => return Ok(true),
+        ExporterMode::Host if port == CADVISOR_PORT && placement.cadvisor_unit => return Ok(true),
         ExporterMode::Docker | ExporterMode::Host if port == CADVISOR_PORT => Exporter::Cadvisor,
         ExporterMode::Docker | ExporterMode::Host => {
             return Ok(placement.caddy_metrics_port == Some(port));
@@ -506,6 +516,7 @@ async fn select_external(
             }
             if old.mode == ExporterMode::External {
                 remove_process(host, old, Exporter::Cadvisor).await?;
+                remove_unit(host, db, old).await?;
             }
         }
     }
@@ -539,6 +550,7 @@ async fn replace(
     next: &mut Exporters,
 ) -> HostResult<()> {
     if old.mode == ExporterMode::Host && next.mode != ExporterMode::Host {
+        next.cadvisor_unit = old.cadvisor_unit;
         next.docker_available = true;
         // The host enrollment had succeeded, so its unit stops, also when only a repeat gets to it.
         next.caddy_metrics_port = (!old.gives_back()).then_some(CADDY_METRICS_PORT);
@@ -586,6 +598,8 @@ async fn remove_former(
     }
     if next.mode == ExporterMode::External {
         remove_process(host, old, Exporter::Cadvisor).await?;
+        remove_unit(host, db, next).await?;
+        next.cadvisor_unit = false;
     }
     Ok(())
 }
@@ -644,6 +658,10 @@ async fn bring_back(
     if old.mode != ExporterMode::External {
         restart_process(host, db, old, Exporter::Cadvisor).await?;
     }
+    if old.mode == ExporterMode::Host && old.cadvisor_unit {
+        host.metrics_cadvisor_converge(&old.node, unit_order(old))
+            .await?;
+    }
     if !listens {
         host.metrics_caddy_configure(&old.node, caddy_metrics)
             .await?;
@@ -684,7 +702,10 @@ async fn install_docker(
     finish_switch(host, db, existing.as_mut()).await?;
     let mut selected = placement(node, address, ExporterMode::Docker, DOCKER_PORT);
     open(host, db, &selected, &Exporter::ALL).await?;
-    if let Some(old) = &existing {
+    if let Some(old) = &mut existing {
+        // Docker is there now, and its cAdvisor takes the port.
+        remove_unit(host, db, old).await?;
+        old.cadvisor_unit = false;
         if old.address != address {
             store::reject_exporters(db, node).await?;
             uninstall(host, old).await?;
@@ -769,6 +790,7 @@ async fn converge_host(
     let mut selected = placement(node, address, ExporterMode::Host, port);
     if let Some(old) = &existing {
         selected.deployment.clone_from(&old.deployment);
+        selected.cadvisor_unit = old.cadvisor_unit;
     }
     let caddy_metrics = if facts.serves_routes {
         listener(scraper(host, db).await?)
@@ -786,7 +808,7 @@ async fn converge_host(
     let asked = takes_over && facts.platform == "linux";
     let prepared = asked && host.docker_available(node).await?;
     if prepared {
-        ensure_cadvisor(host, db, &selected, running_cadvisor).await?;
+        ensure_cadvisor(host, db, &mut selected, running_cadvisor).await?;
         if existing
             .as_ref()
             .is_some_and(|old| old.mode != ExporterMode::Docker)
@@ -905,7 +927,7 @@ async fn converge_host(
     if selected.docker_available {
         remove_process(host, &selected, Exporter::Node).await?;
         if !asked {
-            ensure_cadvisor(host, db, &selected, running_cadvisor).await?;
+            ensure_cadvisor(host, db, &mut selected, running_cadvisor).await?;
         }
     } else {
         for exporter in Exporter::ALL {
@@ -913,18 +935,79 @@ async fn converge_host(
                 tracing::warn!(node, exporter = exporter.job(), %error, "could not remove stale metrics Process");
             }
         }
+        if runs_instances(facts) {
+            ensure_unit(host, db, &selected, running_cadvisor).await?;
+        } else {
+            remove_unit(host, db, &selected).await?;
+        }
     }
     Ok(())
 }
 
-/// Opens the port of cAdvisor on a node with a native exporter, and gets it to run.
-async fn ensure_cadvisor(
+/// Whether a node runs Instances, which its Incus does without Docker.
+fn runs_instances(facts: &NodeFacts) -> bool {
+    facts.platform == "linux"
+        && facts
+            .roles
+            .iter()
+            .any(|role| INSTANCE_ROLES.contains(&role.as_str()))
+}
+
+fn unit_order(placement: &Exporters) -> CadvisorConverge {
+    CadvisorConverge {
+        wireguard_ip: placement.address,
+        port: CADVISOR_PORT,
+    }
+}
+
+/// Gets cAdvisor to run as a unit of a node without Docker. The record names it before the order, so a disable removes what a
+/// lost answer left.
+async fn ensure_unit(
     host: &dyn Host,
     db: &Connection,
     selected: &Exporters,
     running: RunningProcess,
 ) -> HostResult<()> {
+    // A converge that comes by itself repairs the unit. Prometheus has the rule since the unit is there.
+    if running == RunningProcess::ReconcileSpec || !store::has_whole_instances(db, selected).await?
+    {
+        scrape::take(host, db, selected).await?;
+    }
+    {
+        let _publishing = publishing(host).await?;
+        open(host, db, selected, &[Exporter::Cadvisor]).await?;
+        store::set_cadvisor_unit(db, &selected.node, true).await?;
+    }
+    let order = unit_order(selected);
+    let result = host.metrics_cadvisor_converge(&selected.node, order).await;
+    if result.is_err() && !selected.cadvisor_unit {
+        // The agent leaves nothing of a first one that does not serve. One whose removal it does not confirm stays on record.
+        if host.metrics_cadvisor_remove(&selected.node).await.is_ok() {
+            store::set_cadvisor_unit(db, &selected.node, false).await?;
+        }
+    }
+    result
+}
+
+async fn remove_unit(host: &dyn Host, db: &Connection, placement: &Exporters) -> HostResult<()> {
+    if placement.cadvisor_unit {
+        host.metrics_cadvisor_remove(&placement.node).await?;
+        store::set_cadvisor_unit(db, &placement.node, false).await?;
+    }
+    Ok(())
+}
+
+/// Opens the port of cAdvisor on a node with a native exporter, and gets its container to run.
+async fn ensure_cadvisor(
+    host: &dyn Host,
+    db: &Connection,
+    selected: &mut Exporters,
+    running: RunningProcess,
+) -> HostResult<()> {
     open(host, db, selected, &[Exporter::Cadvisor]).await?;
+    // The one that the node ran before it had Docker holds the port.
+    remove_unit(host, db, selected).await?;
+    selected.cadvisor_unit = false;
     ensure_process(host, db, selected, Exporter::Cadvisor, running).await
 }
 
@@ -1044,7 +1127,7 @@ async fn ensure_process(
     }
     if matches!(exporter, Exporter::Cadvisor) {
         // Before cAdvisor reports the insides of Instances, and before anything of the earlier one changes.
-        stack::configure_prometheus(host, db).await?;
+        scrape::take(host, db, placement).await?;
     }
     if let Some(process) = process {
         if runs {
@@ -1097,6 +1180,9 @@ fn unit_after(placement: &Exporters) -> ExporterUnit {
 async fn uninstall(host: &dyn Host, placement: &Exporters) -> HostResult<()> {
     for exporter in Exporter::ALL.into_iter().rev() {
         remove_process(host, placement, exporter).await?;
+    }
+    if placement.cadvisor_unit {
+        host.metrics_cadvisor_remove(&placement.node).await?;
     }
     if placement.native() {
         host.metrics_exporter_remove(&placement.node, unit_after(placement))
@@ -1172,11 +1258,16 @@ pub(super) fn probe_client(idle: Duration, total: Duration) -> HostResult<Client
 }
 
 pub(super) async fn probe(client: &Client, endpoint: SocketAddrV4) -> Runtime {
-    match client
-        .get(format!("http://{endpoint}/metrics"))
-        .send()
-        .await
-    {
+    probe_path(client, endpoint, "/metrics").await
+}
+
+/// The state of cAdvisor on a node without Docker. Its health answer is short, and its measurements are not.
+pub(super) async fn probe_unit(client: &Client, address: Ipv4Addr) -> Runtime {
+    probe_path(client, Exporter::Cadvisor.address(address), "/healthz").await
+}
+
+async fn probe_path(client: &Client, endpoint: SocketAddrV4, path: &str) -> Runtime {
+    match client.get(format!("http://{endpoint}{path}")).send().await {
         Ok(response) => {
             let content_type = response
                 .headers()
@@ -1408,6 +1499,7 @@ mod tests {
             port: NODE_EXPORTER_PORT,
             docker_available: true,
             caddy_metrics_port: None,
+            cadvisor_unit: false,
         };
         let cadvisor = Exporter::Cadvisor.spec(&placement);
         assert_eq!(
