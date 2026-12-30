@@ -779,6 +779,18 @@ pub async fn get_database(slug: &str) -> Result<Option<Database>> {
     .transpose()
 }
 
+/// The server of the database connection `id`.
+pub async fn server_of(id: i64) -> Result<Option<Server>> {
+    let server = sql("SELECT server_id FROM database_connections WHERE id = ?1")?
+        .bind(id)
+        .scalar::<i64>()
+        .await?;
+    match server {
+        Some(server) => get_server_by_id(server).await,
+        None => Ok(None),
+    }
+}
+
 pub async fn list_databases(
     server_id: Option<i64>,
     after: Option<&str>,

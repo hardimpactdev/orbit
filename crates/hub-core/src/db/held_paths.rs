@@ -252,6 +252,58 @@ pub async fn unfinished(instance: i64) -> Result<Vec<Unfinished>> {
         .collect()
 }
 
+/// An unfinished environment as the web side of its Instance has it on another node, with the paths it needs from there.
+pub struct Carried {
+    pub unfinished: Unfinished,
+    pub openings: Vec<Opening>,
+}
+
+/// The web side of `instance` moved away from the node `from`. Of its unfinished environments the `carried` ones go on in its file on
+/// the new node. Nothing is left of any other one there. A worker keeps what is its own: its file did not move. In the transaction that
+/// moves the Instance.
+pub async fn move_web(instance: i64, from: &str, carried: &[Carried]) -> Result<()> {
+    for mut environment in unfinished(instance).await? {
+        let id = environment.id;
+        let operation: Option<String> =
+            sql("SELECT operation_id FROM instance_unfinished_environments WHERE id = ?1")?
+                .bind(id)
+                .scalar()
+                .await?;
+        let operation = operation
+            .and_then(|operation| operation.parse().ok())
+            .ok_or_else(|| laravel::Error::msg("an unfinished environment names no Operation"))?;
+        environment.written.retain(|side| side.side != Side::Web);
+        sql("DELETE FROM firewall_held_paths WHERE unfinished_id = ?1 AND consumer_node = (SELECT id FROM nodes WHERE name = ?2)")?
+            .bind(id)
+            .bind(from)
+            .delete()
+            .await?;
+        if let Some(moved) = carried.iter().find(|moved| moved.unfinished.id == id) {
+            let written = moved.unfinished.written.iter().cloned();
+            environment.written.extend(written);
+            for opening in &moved.openings {
+                open(operation, opening, Some(id)).await?;
+            }
+        }
+        record(&environment).await?;
+    }
+    Ok(())
+}
+
+/// Records what is still `written` of an unfinished environment. One without any value is finished.
+async fn record(environment: &Unfinished) -> Result<()> {
+    let mut sides = environment.written.iter();
+    if sides.all(|side| side.values.is_empty()) {
+        return abandon(environment.id).await;
+    }
+    sql("UPDATE instance_unfinished_environments SET written = ?2 WHERE id = ?1")?
+        .bind(environment.id)
+        .bind(&sealed(&environment.written).await?)
+        .update()
+        .await?;
+    Ok(())
+}
+
 /// The Instances whose apps may use `attached` because an attachment of it failed on its way. It must stay as long as one does:
 /// only a detach that names it takes it out again.
 pub async fn left_in(attached: Attached) -> Result<Vec<i64>> {
@@ -283,19 +335,7 @@ pub async fn settle(instance: i64, keys: &[&str]) -> Result<()> {
         for side in &mut environment.written {
             side.values.retain(|key, _| !keys.contains(&key.as_str()));
         }
-        if environment
-            .written
-            .iter()
-            .all(|side| side.values.is_empty())
-        {
-            abandon(environment.id).await?;
-            continue;
-        }
-        sql("UPDATE instance_unfinished_environments SET written = ?2 WHERE id = ?1")?
-            .bind(environment.id)
-            .bind(&sealed(&environment.written).await?)
-            .update()
-            .await?;
+        record(&environment).await?;
     }
     Ok(())
 }

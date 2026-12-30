@@ -40,7 +40,7 @@ use crate::{
     AppState,
     db::{
         databases::{self as ddb, Database, Server},
-        held_paths::{self, Attached, Unfinished, Written},
+        held_paths::{self, Attached, Carried, Unfinished, Written},
         instances::{self as idb, Instance},
         node_services as nsdb,
         websockets::{self as wdb, App},
@@ -796,6 +796,214 @@ async fn access_only(i: &Instance, access: Value) -> Result<Change, super::JobEr
     })
 }
 
+/// What the web side of an Instance has now: its access but for the websocket listener, the node behind each endpoint, and the node of
+/// the listener that it was given last for certain. That is not always the one it would get today.
+pub struct WebSide {
+    pub access: Value,
+    pub nodes: Vec<EndpointNode>,
+    pub listener: Option<String>,
+}
+
+pub async fn web_side(i: &Instance, suffix: &str) -> crate::db::Result<WebSide> {
+    let targets = ddb::targets(i.id).await?.into_iter();
+    let prefixes: Vec<String> = targets.map(|target| target.prefix).collect();
+    let services = nsdb::list(i.id).await?;
+    Ok(WebSide {
+        access: access(&i.node, &prefixes, &i.environment, None, suffix, &services),
+        nodes: endpoint_nodes(i, &i.node).await?,
+        listener: wdb::last_listener(i.id, wdb::Side::Web).await?,
+    })
+}
+
+/// What unfinished changes leave in the `.env` of an Instance whose container moves with its file.
+#[derive(Default)]
+pub struct Leftovers {
+    pub carried: Vec<Carried>,
+    /// Every way that they need from the new node, those that nobody could come through too.
+    pub openings: Vec<Opening>,
+    /// The stored keys that go as they are in the file: together with the others of an unfinished attachment they name its service.
+    pub kept: BTreeSet<String>,
+    /// The lines that lead nowhere from the new node, with the value they get there, and the fingerprint of each as it was: a line
+    /// that somebody changed since stays.
+    pub set: Vec<Value>,
+    pub remove: Vec<Value>,
+}
+
+/// The keys of the host and the port that `values` have an app dial together.
+fn endpoint_keys(values: &Map<String, Value>) -> Option<[String; 2]> {
+    values.keys().find_map(|host| {
+        let port = format!("{}_PORT", host.strip_suffix("_HOST")?);
+        values.contains_key(&port).then(|| [host.clone(), port])
+    })
+}
+
+/// Which of the stored keys in `env` go as they are when a file moves that can hold what is `left` ([`Leftovers::kept`]). The host and
+/// the port of an attachment are one endpoint. When the stored values put another one in its place, every stored key is written again
+/// and nothing leads to the service any more. Otherwise all its keys stay together: half an endpoint beside a stored half would name
+/// a service that nobody attached. The keys in `live`, of what is attached, are always written.
+fn kept_keys(
+    env: &Map<String, Value>,
+    left: &[Unfinished],
+    live: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut kept = BTreeSet::new();
+    for web in left.iter().flat_map(|unfinished| &unfinished.written) {
+        let Some(endpoint) = endpoint_keys(&web.values) else {
+            continue;
+        };
+        let line = |value: &Value| super::instances::render_value(value);
+        let same = |key: &String| env.get(key).map(line) == web.values.get(key).map(line);
+        let replaced =
+            endpoint.iter().all(|key| env.contains_key(key)) && !endpoint.iter().all(same);
+        if !replaced && !endpoint.iter().any(|key| live.contains(key)) {
+            kept.extend(
+                web.values
+                    .keys()
+                    .filter(|key| !live.contains(*key))
+                    .cloned(),
+            );
+        }
+    }
+    kept
+}
+
+/// Where a container of `i` reaches database `server` from the node `to`, when `host` and `port` in its file lead there now. What is on
+/// the Instance's own node it reaches over the bridge, and from `to` at the private address. None when the server has left that address:
+/// whoever is there now is not the one that was attached.
+async fn moved_host(
+    i: &Instance,
+    to: &str,
+    server: &Server,
+    (host, port): (Ipv4Addr, u16),
+) -> Result<Option<Ipv4Addr>, super::JobError> {
+    let is = |address: &Option<String>| address.as_deref() == Some(host.to_string().as_str());
+    if server.port != i64::from(port) {
+        return Ok(None);
+    }
+    if is(&server.address) {
+        return Ok(Some(host));
+    }
+    if is(&server.lan_address) {
+        let there = database_address(to, server, ddb::Network::Lan).await;
+        return match there.map_err(db_err)? {
+            Some(there) => Ok(Some(there)),
+            None => Err(super::JobError::coded(
+                "database.network_unavailable",
+                format_args!(
+                    "node {to} does not reach database server {} over the LAN, which an attachment that failed may have left in the Instance: attach it again or detach it",
+                    server.slug
+                ),
+            )),
+        };
+    }
+    let local = server.node == i.node && is(&server.bridge_address);
+    let address = server.address.as_deref().filter(|_| local);
+    Ok(address.and_then(|address| address.parse().ok()))
+}
+
+/// Takes along what unfinished changes may have left in the `.env` of development Instance `i`, which moves to the node `to` and gets
+/// the keys of `env` written there, but for [`Leftovers::kept`]. Answers `access`, that of its attachments there, with the services that
+/// the rest leads to, and that rest. Reverb is reached at the listener that `to` picks, where every app is served.
+pub async fn take_along(
+    state: &AppState,
+    i: &Instance,
+    to: &str,
+    env: &Map<String, Value>,
+    mut access: Value,
+) -> Result<(Value, Leftovers), super::JobError> {
+    let mut out = Leftovers::default();
+    let mut left = held_paths::unfinished(i.id).await.map_err(db_err)?;
+    if left.is_empty() {
+        return Ok((access, out));
+    }
+    for unfinished in &mut left {
+        unfinished.written.retain(|w| w.side == wdb::Side::Web);
+    }
+    let targets = ddb::targets(i.id).await.map_err(db_err)?;
+    let mut live: BTreeSet<String> = targets
+        .iter()
+        .flat_map(|target| database_keys(&target.prefix))
+        .collect();
+    if wdb::target(i.id).await.map_err(db_err)?.is_some() {
+        live.extend(REVERB_KEYS.map(str::to_owned));
+    }
+    out.kept = kept_keys(env, &left, &live);
+    let active = wdb::node_records().await.map_err(db_err)?;
+    let records = Records::load(state, None).await?;
+    for mut unfinished in left {
+        let mut openings = Vec::new();
+        for web in &mut unfinished.written {
+            web.values
+                .retain(|key, _| !env.contains_key(key) || out.kept.contains(key));
+            web.listener = None;
+            let endpoint = endpoint_keys(&web.values).filter(|[host, _]| out.kept.contains(host));
+            let Some([host_key, _]) = endpoint else {
+                continue;
+            };
+            let known = match unfinished.attached {
+                Some(Attached::Database(id)) => {
+                    let server = ddb::server_of(id).await.map_err(db_err)?;
+                    let prefix = host_key.strip_suffix("_HOST");
+                    let dialed = prefix.and_then(|p| database_endpoint(&web.values, p));
+                    let Some((server, (host, port))) = server.zip(dialed) else {
+                        continue;
+                    };
+                    let Some(there) = moved_host(i, to, &server, (host, port)).await? else {
+                        continue;
+                    };
+                    if there != host {
+                        let line = fingerprint(&host_key, &host.to_string());
+                        let there = there.to_string();
+                        out.set.push(json!({"key": host_key, "value": there}));
+                        out.remove
+                            .push(json!({"key": host_key, "fingerprint": line}));
+                        web.values.insert(host_key, there.into());
+                    }
+                    server_nodes(&server, (there, port))
+                }
+                Some(Attached::WebsocketApp(_)) => {
+                    let picked = listener_for(to, &active);
+                    let Some((picked, at)) = picked.zip(listener_at(to, picked)) else {
+                        continue;
+                    };
+                    access = with_listener(access, &state.domain_suffix, Some(at.clone()));
+                    web.listener = Some(at.clone());
+                    EndpointNode {
+                        node: picked.node.clone(),
+                        address: at,
+                        port: REVERB_PORT,
+                    }
+                }
+                // A rewrite of what is attached: that is on record.
+                None => continue,
+            };
+            let endpoint = json!({"address": known.address, "port": known.port});
+            let own = json!({"endpoints": [endpoint]});
+            openings.extend(records.endpoints(to, &own, &[known]));
+            if let Some(endpoints) = access["endpoints"].as_array_mut() {
+                endpoints.push(endpoint);
+                endpoints.sort_by_key(Value::to_string);
+                endpoints.dedup();
+            }
+        }
+        unfinished.written.retain(|web| !web.values.is_empty());
+        if unfinished.written.is_empty() {
+            continue;
+        }
+        out.carried.push(Carried {
+            openings: paths::used(&records, &openings),
+            unfinished,
+        });
+        out.openings.extend(openings);
+    }
+    // Two tries of one attachment leave the same line.
+    for lines in [&mut out.set, &mut out.remove] {
+        lines.sort_by_key(Value::to_string);
+        lines.dedup();
+    }
+    Ok((access, out))
+}
+
 /// What one side of an Instance gets from a change, and the order that takes it there.
 struct Order {
     side: wdb::Side,
@@ -1277,7 +1485,8 @@ where
 /// Renders an attached Instance's `.env` keys and whole container access again for its own node from what it attaches
 /// now, and has its node apply them as [`run`] does, with the orders named after `step`: a database server it attaches
 /// moved to another node (`database:server:transfer`), so each attached database's host is the server's new address.
-/// Only keys whose value changed are written and stored. Answers as [`run`].
+/// Only keys whose value changed are written and stored, and those that an earlier rewrite may have left in the file
+/// ([`unfinished_rewrites`]). Answers as [`run`].
 pub async fn rerender(state: &AppState, instance_id: i64, step: &str) -> JobResult {
     let i = idb::get(instance_id)
         .await
@@ -1286,16 +1495,18 @@ pub async fn rerender(state: &AppState, instance_id: i64, step: &str) -> JobResu
     let (env, access) = for_node(&i, &i.node, &state.domain_suffix)
         .await
         .map_err(NodeRenderError::into_op_error)?;
+    let mut moved = ddb::targets(i.id).await.map_err(db_err)?;
+    let left = held_paths::unfinished(i.id).await.map_err(db_err)?;
+    let unknown = unfinished_rewrites(&left, &moved);
     let set: Map<String, Value> = env
         .into_iter()
-        .filter(|(k, v)| i.environment.get(k) != Some(v))
+        .filter(|(k, v)| i.environment.get(k) != Some(v) || unknown.contains(k))
         .collect();
     let application = super::instances::application_of(i.id)
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("Instance {} has no Project", i.id))?;
-    // Only the databases whose host or port changed. The others stay where the Instance dials them already.
-    let mut moved = ddb::targets(i.id).await.map_err(db_err)?;
+    // Only the databases whose host or port is written. The others stay where the Instance dials them already.
     moved.retain(|target| {
         ["HOST", "PORT"]
             .iter()
@@ -1320,6 +1531,18 @@ pub async fn rerender(state: &AppState, instance_id: i64, step: &str) -> JobResu
     let summary = json!({"instance_id": instance_id});
     let record = || async { Ok(()) };
     Box::pin(run_step(state.clone(), change, summary, step, record)).await
+}
+
+/// The keys of the databases in `targets` that an earlier [`rerender`] may have written before it failed, of those that are `left`
+/// unfinished. The stored value of such a key does not say what the app has: the server can be back where it was before that.
+fn unfinished_rewrites(left: &[Unfinished], targets: &[ddb::Target]) -> BTreeSet<String> {
+    let rewrites = left.iter().filter(|left| left.attached.is_none());
+    let written: BTreeSet<&String> = rewrites
+        .flat_map(|left| &left.written)
+        .flat_map(|side| side.values.keys())
+        .collect();
+    let keys = targets.iter().flat_map(|t| database_keys(&t.prefix));
+    keys.filter(|key| written.contains(key)).collect()
 }
 
 /// [`run`] with the orders named after `step`. Its future is large, and a move holds it deep in its own: box it.
