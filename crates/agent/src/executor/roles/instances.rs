@@ -6397,6 +6397,35 @@ mod tests {
     }
 
     #[test]
+    fn development_reuses_an_existing_file_backed_zfs_pool_without_claiming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = nested_host(dir.path());
+        let fake = orbit_incus::fake::Fake::new();
+        let source = "/var/lib/incus/disks/orbit-alt-instances.img";
+        fake.insert(
+            "/1.0/storage-pools/orbit-alt-instances",
+            json!({
+                "name": "orbit-alt-instances",
+                "driver": "zfs",
+                "config": {"source": source, "size": "128GiB", "zfs.pool_name": "orbit-alt-instances"}
+            }),
+        );
+        let (changes, pool) = converge_pool(
+            &host,
+            Some(&fake.socket()),
+            false,
+            |_| panic!("no nested pool"),
+            |_| panic!("no parent dataset"),
+        )
+        .unwrap();
+        assert_eq!(changes, 0);
+        assert_eq!(pool.driver, "zfs");
+        assert_eq!(pool.config["source"], source);
+        assert!(!pool.config.contains_key(&host.pool_owner));
+        assert!(fake.calls().iter().all(|c| c.method == "GET"));
+    }
+
+    #[test]
     fn a_real_node_with_zfs_parent_dataset_creates_a_tagged_zfs_pool() {
         let dir = std::env::temp_dir().join(format!("orbit-zfs-pool-{}", uuid::Uuid::new_v4()));
         let mut s = settings("orbit-alt");
