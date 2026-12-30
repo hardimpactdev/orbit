@@ -13,6 +13,7 @@ use tokio::runtime::Runtime;
 use super::tests::ctx;
 use super::*;
 use crate::macos::remote_control_terminal::tests::{Agent, Mac, NODE, Session};
+use crate::macos::shared_relay::tests::alone;
 
 /// The peer whose access goes. Loopback, so that it can hold VM connections too.
 const ANN: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -109,6 +110,9 @@ fn terminal_capability_waits_for_the_fixed_path() {
 
 #[test]
 fn terminal_converge_answers_status_digest_and_state_and_wakes_the_publisher() {
+    if !alone() {
+        return;
+    }
     let node = Node::new();
     let mut cached = node.ctx.fast_baseline_node_state();
     assert_eq!(cached.remote_control_terminal, None);

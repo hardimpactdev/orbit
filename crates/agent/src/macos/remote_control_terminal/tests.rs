@@ -17,6 +17,7 @@ use orbit_proto::remote_control::RemoteControlTerminalOrder as Order;
 use tokio::net::{TcpListener, TcpSocket};
 
 use super::*;
+use crate::macos::shared_relay::tests::alone;
 
 pub(in crate::macos) const NODE: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 12);
 const ANN: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 8);
@@ -303,7 +304,7 @@ pub(in crate::macos) struct Agent {
     pub(in crate::macos) terminal: Arc<Terminal>,
     pub(in crate::macos) report_wanted: Arc<Notify>,
     mac: Mac,
-    /// The loopback port the relay listens on, 0 before it does.
+    /// The loopback port the relay listens on, 0 before it does. A test that has it listen again runs [`alone`].
     port: Arc<AtomicU16>,
     wireguard_ip: Arc<Mutex<Option<Ipv4Addr>>>,
     /// The peers by the ports they dial from: a Mac's loopback has one address.
@@ -327,7 +328,9 @@ impl Agent {
         let rex = MacRex::new(mac.host(), move || *address.lock().unwrap());
         let terminal = Relay::listening_on(rex, Arc::clone(&report_wanted), move |ip| {
             assert_eq!(ip, NODE);
-            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            // The same port each time, so that a listener the relay kept fails the next order.
+            let at = bound.load(Ordering::SeqCst);
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, at))?;
             listener.set_nonblocking(true)?;
             bound.store(listener.local_addr()?.port(), Ordering::SeqCst);
             TcpListener::from_std(listener)
@@ -347,15 +350,13 @@ impl Agent {
         apply(&self.terminal, order.clone()).await
     }
 
-    /// Nobody can connect. A process that another test forks holds a copy of a closed listener for a moment, so the port
-    /// gets some time to close.
+    /// The first connection finds nobody, or the relay never listened. Only a refusal says so: a relay that closes a
+    /// connection resets it. For a test that runs [`alone`].
     fn assert_no_listener(&self) {
-        let port = self.port.load(Ordering::SeqCst);
-        let deadline = Instant::now() + PATIENCE;
-        // As nobody: the relay names every peer it accepts, so say who it is not.
-        while port != 0 && self.dial(Ipv4Addr::BROADCAST).is_ok() {
-            assert!(Instant::now() < deadline, "the relay still listens");
-            thread::sleep(Duration::from_millis(50));
+        if self.port.load(Ordering::SeqCst) != 0 {
+            // As nobody: the relay names every peer it accepts, so say who it is not.
+            let refused = self.dial(Ipv4Addr::BROADCAST).expect_err("still listens");
+            assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
         }
     }
 
@@ -520,6 +521,9 @@ fn the_daemon_is_exactly_the_private_one() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_server_inside_rex_app_counts_as_rex() {
+    if !alone() {
+        return;
+    }
     let mac = Mac::new();
     mac.uninstall_rex();
     // Homebrew's `rex`, and the app without its server.
@@ -551,6 +555,9 @@ async fn only_the_server_inside_rex_app_counts_as_rex() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rex_is_ready_after_its_private_socket_answers_and_the_same_order_keeps_it() {
+    if !alone() {
+        return;
+    }
     let mac = Mac::new();
     let agent = Agent::on(&mac);
     assert_eq!(agent.terminal.report(), Report::default(), "unsynced");
@@ -600,6 +607,9 @@ async fn rex_is_ready_after_its_private_socket_answers_and_the_same_order_keeps_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_that_restarts_stays_closed_and_then_adopts_a_healthy_rex() {
+    if !alone() {
+        return;
+    }
     let mac = Mac::new();
     let orbit = order("orbit");
     Agent::on(&mac).apply(&orbit).await;
@@ -668,6 +678,9 @@ async fn an_agent_that_restarts_replaces_a_rex_that_drifted() {
 /// The clock is paused: the wait for a Rex that ended takes no time.
 #[tokio::test(start_paused = true)]
 async fn the_same_order_starts_a_rex_that_ended_and_fails_closed_when_it_cannot() {
+    if !alone() {
+        return;
+    }
     let mac = Mac::new();
     let agent = Agent::on(&mac);
     let orbit = order("orbit");
@@ -690,6 +703,9 @@ async fn the_same_order_starts_a_rex_that_ended_and_fails_closed_when_it_cannot(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failure_removes_the_daemon_and_the_same_order_recovers() {
+    if !alone() {
+        return;
+    }
     let fails: [(&str, Change); 2] = [
         ("bootstrap", |mac| {
             mac.fail("bootstrap", "synthetic failure")
@@ -751,6 +767,9 @@ async fn a_port_that_is_taken_removes_the_daemon() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rex_that_does_not_stop_is_never_joined_by_another() {
+    if !alone() {
+        return;
+    }
     let mac = Mac::new();
     let agent = Agent::on(&mac);
     agent.apply(&order("orbit")).await;
@@ -774,6 +793,9 @@ async fn a_rex_that_does_not_stop_is_never_joined_by_another() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_rex_a_stale_daemon_stops_and_nothing_starts_until_the_next_order() {
+    if !alone() {
+        return;
+    }
     let mac = Mac::new();
     let orbit = order("orbit");
     Agent::on(&mac).apply(&orbit).await;
@@ -810,6 +832,9 @@ async fn without_rex_a_stale_daemon_stops_and_nothing_starts_until_the_next_orde
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_login_user_starts_clean_and_the_former_state_stays_private() {
+    if !alone() {
+        return;
+    }
     let mac = Mac::new();
     let agent = Agent::on(&mac);
     agent.apply(&order("orbit")).await;
@@ -853,6 +878,9 @@ async fn another_login_user_starts_clean_and_the_former_state_stays_private() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn off_removes_only_the_daemon_and_can_be_repeated() {
+    if !alone() {
+        return;
+    }
     let mac = Mac::new();
     let theirs = mac.plist().with_file_name("dev.example.rex.plist");
     fs::write(&theirs, "theirs").unwrap();
@@ -884,6 +912,9 @@ async fn off_removes_only_the_daemon_and_can_be_repeated() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_accounts_root_and_metacharacters_never_reach_launchd() {
+    if !alone() {
+        return;
+    }
     let mac = Mac::new();
     for name in [
         "nobody-here",
@@ -927,6 +958,9 @@ async fn unknown_accounts_root_and_metacharacters_never_reach_launchd() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_macs_active_wireguard_address_is_served() {
+    if !alone() {
+        return;
+    }
     let mac = Mac::new();
     let agent = Agent::on(&mac);
     let orbit = order("orbit");
@@ -957,6 +991,9 @@ async fn only_the_macs_active_wireguard_address_is_served() {
 /// The clock is paused: the wait for Rex takes no time.
 #[tokio::test(start_paused = true)]
 async fn a_rex_that_never_listens_fails_within_its_time_and_goes_away() {
+    if !alone() {
+        return;
+    }
     let mac = Mac::new();
     mac.launchd().deaf = true;
     let agent = Agent::on(&mac);
@@ -978,6 +1015,9 @@ async fn a_rex_that_never_listens_fails_within_its_time_and_goes_away() {
 /// The clock is paused: only a wait without an end would take longer than the test allows.
 #[tokio::test(start_paused = true)]
 async fn a_restarted_agent_replaces_a_rex_whose_socket_leaves_it_waiting() {
+    if !alone() {
+        return;
+    }
     // The first dial alone, or every one.
     for (pending, status) in [(1, Status::Ready), (usize::MAX, Status::Failed)] {
         let mac = Mac::new();

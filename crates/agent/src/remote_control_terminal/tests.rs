@@ -7,7 +7,10 @@
 
 use std::{
     collections::HashMap,
-    os::unix::fs::PermissionsExt as _,
+    os::{
+        fd::{AsFd as _, OwnedFd},
+        unix::fs::PermissionsExt as _,
+    },
     sync::{
         atomic::{AtomicU16, Ordering},
         mpsc::RecvTimeoutError,
@@ -42,24 +45,32 @@ fn reports(status: Status, order: &RemoteControlTerminalOrder) -> Report {
     }
 }
 
-/// How long a closed listener may stay: a process that another test forks just then holds a copy of it for a moment.
-const RELEASE: Duration = Duration::from_secs(5);
-const RELEASE_POLL: Duration = Duration::from_millis(20);
-
-/// Nobody listens on the loopback port `at`. Only a refusal says so: a relay that closes a connection resets it.
-async fn assert_released(at: u16) {
-    let deadline = std::time::Instant::now() + RELEASE;
-    loop {
-        let dialed = TcpStream::connect((Ipv4Addr::LOCALHOST, at)).await;
-        if dialed.is_err_and(|err| err.kind() == io::ErrorKind::ConnectionRefused) {
-            return;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the relay still listens"
-        );
-        std::thread::sleep(RELEASE_POLL);
+/// Whether the calling test has its process to itself. If not, runs it in a process of its own, where it must pass, and
+/// answers false: the caller is done.
+///
+/// A test that proves a listener closed, or binds its port again, needs that. A process that another test forks holds a
+/// copy of every descriptor for a moment, and nothing would tell that copy from a listener the relay kept.
+pub(crate) fn alone() -> bool {
+    const CHILD: &str = "ORBIT_TEST_RELAY_ALONE";
+    let thread = std::thread::current();
+    let name = thread.name().expect("libtest names a test's thread");
+    // libtest runs tests one at a time on its main thread.
+    if std::env::var_os(CHILD).is_some() || name == "main" {
+        return true;
     }
+    let ran = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(CHILD, "1")
+        .args(["--exact", name])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    assert!(
+        ran.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "{name} alone: {}\n{stdout}\n{}",
+        ran.status,
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    false
 }
 
 /// What the fake Rex does next, and what was asked of it.
@@ -72,6 +83,9 @@ struct Script {
     stop_fails: bool,
     /// The next listener finds its port taken.
     bind_fails: bool,
+    /// A copy of the next listener outlives the relay's.
+    keeps_listener: bool,
+    kept: Option<OwnedFd>,
     /// The addresses the relay asked to listen on.
     bound: Vec<Ipv4Addr>,
     echo: Option<JoinSet<()>>,
@@ -212,20 +226,11 @@ impl Fixture {
                 if script.bind_fails {
                     at = taken.local_addr()?.port();
                 }
-                let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, at);
-                let deadline = std::time::Instant::now() + RELEASE;
-                let listener = loop {
-                    match listen(address) {
-                        Err(err)
-                            if err.kind() == io::ErrorKind::AddrInUse
-                                && !script.bind_fails
-                                && std::time::Instant::now() < deadline =>
-                        {
-                            std::thread::sleep(RELEASE_POLL);
-                        }
-                        listener => break listener?,
-                    }
-                };
+                // Once, as the real relay does.
+                let listener = listen(SocketAddrV4::new(Ipv4Addr::LOCALHOST, at))?;
+                if script.keeps_listener {
+                    script.kept = Some(listener.as_fd().try_clone_to_owned()?);
+                }
                 port.store(listener.local_addr()?.port(), Ordering::SeqCst);
                 Ok(listener)
             })
@@ -292,10 +297,17 @@ impl Fixture {
         }
     }
 
-    async fn assert_no_listener(&self) {
+    /// Whether the first connection now finds nobody. Only a refusal says so: a relay that closes a connection resets it.
+    /// For a test that runs [`alone`].
+    async fn is_released(&self) -> bool {
         let port = self.port.load(Ordering::SeqCst);
         assert_ne!(port, 0, "nothing ever listened");
-        assert_released(port).await;
+        let dialed = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await;
+        dialed.is_err_and(|err| err.kind() == io::ErrorKind::ConnectionRefused)
+    }
+
+    async fn assert_no_listener(&self) {
+        assert!(self.is_released().await, "the relay still listens");
     }
 
     /// Starts applying `order` and returns once Rex is starting, held there until [`Self::finish_start`].
@@ -585,12 +597,17 @@ async fn admission_drop_racing_a_connect_never_leaves_a_stream_open() {
 
 #[tokio::test(start_paused = true)]
 async fn admission_ends_with_the_relay() {
+    if !alone() {
+        return;
+    }
     let fixture = Fixture::ready(&[ANN]).await;
     let ann = fixture.stream(ANN).await;
     let Fixture { relay, port, .. } = fixture;
     drop(relay);
     assert_closed(ann).await;
-    assert_released(port.load(Ordering::SeqCst)).await;
+    let address = (Ipv4Addr::LOCALHOST, port.load(Ordering::SeqCst));
+    let refused = TcpStream::connect(address).await.unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
 }
 
 // bus-reconnect-without-stale-grants
@@ -721,6 +738,9 @@ async fn service_is_left_alone_when_only_peers_change() {
 
 #[tokio::test(start_paused = true)]
 async fn service_stops_for_the_old_user_before_it_starts_for_the_new_one() {
+    if !alone() {
+        return;
+    }
     let mut fixture = Fixture::ready(&[ANN]).await;
     let ann = fixture.stream(ANN).await;
     let next = order("nick", &[ANN]);
@@ -750,6 +770,9 @@ async fn service_stops_for_the_old_user_before_it_starts_for_the_new_one() {
 
 #[tokio::test(start_paused = true)]
 async fn service_moves_to_another_address_without_a_stop() {
+    if !alone() {
+        return;
+    }
     let fixture = Fixture::ready(&[ANN]).await;
     let ann = fixture.stream(ANN).await;
     let moved = RemoteControlTerminalOrder::enabled("orbit", OTHER_NODE, [ANN]);
@@ -763,6 +786,9 @@ async fn service_moves_to_another_address_without_a_stop() {
 
 #[tokio::test(start_paused = true)]
 async fn service_failures_close_everything_and_the_same_order_recovers() {
+    if !alone() {
+        return;
+    }
     type Fault = fn(&mut Script, bool);
     let faults: [(Fault, Status, &[&str]); 4] = [
         (
@@ -809,8 +835,44 @@ async fn service_failures_close_everything_and_the_same_order_recovers() {
     }
 }
 
+/// The other tests of a cleanup rest on this: a listener that stays past it shows in the first connection and in the
+/// first bind, however soon it goes.
+#[tokio::test(start_paused = true)]
+async fn service_cleanup_that_leaves_a_listener_fails_its_proof() {
+    if !alone() {
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.set(|script| script.keeps_listener = true);
+    let (on, off) = (
+        order("orbit", &[ANN]),
+        RemoteControlTerminalOrder::disabled(),
+    );
+    fixture.relay.apply(on.clone()).await;
+    fixture.set(|script| script.keeps_listener = false);
+    assert_eq!(
+        fixture.relay.apply(off.clone()).await,
+        reports(Status::Off, &off)
+    );
+    assert!(!fixture.is_released().await);
+    assert_eq!(
+        fixture.relay.apply(on.clone()).await,
+        reports(Status::Failed, &on)
+    );
+    fixture.set(|script| script.kept = None);
+    fixture.assert_no_listener().await;
+    assert_eq!(
+        fixture.relay.apply(on.clone()).await,
+        reports(Status::Ready, &on)
+    );
+    fixture.stream(ANN).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn service_turns_off_without_an_account_or_an_address() {
+    if !alone() {
+        return;
+    }
     let off = RemoteControlTerminalOrder::disabled();
     let fixture = Fixture::ready(&[ANN]).await;
     let ann = fixture.stream(ANN).await;
@@ -835,6 +897,9 @@ async fn service_turns_off_without_an_account_or_an_address() {
 
 #[tokio::test(start_paused = true)]
 async fn service_never_starts_for_an_unsafe_order() {
+    if !alone() {
+        return;
+    }
     let at = |ip| RemoteControlTerminalOrder::enabled("orbit", ip, [ANN]);
     let unsafe_orders = [
         at(Ipv4Addr::UNSPECIFIED),
