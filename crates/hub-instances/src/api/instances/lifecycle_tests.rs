@@ -5366,3 +5366,166 @@ async fn a_resumed_split_transfer_without_a_path_quiesces_no_worker(app: Applica
         );
     }
 }
+
+/// Gives the online node `name` strict access and an agent that keeps its firewall, which holds what the records give it by now.
+async fn make_strict(s: &TestState, name: &str) {
+    use orbit_hub_core::firewall::{exposures::refresh, fake};
+
+    let agent = s.bus.agent().unwrap();
+    // Only an enrolled node confirms a snapshot.
+    db::set_nats_key(name, &format!("synthetic-{name}"))
+        .await
+        .unwrap();
+    db::record_seal_key(name, &agent.seal_key(name))
+        .await
+        .unwrap();
+    agent.keep_firewall(name, fake::Node::default());
+    fake::announce_strict(s, name).await;
+    crate::presence::test_come_online(s, name, Utc::now())
+        .await
+        .unwrap();
+    refresh(s).await;
+}
+
+/// Whether `node` opens anything to the internet now.
+async fn is_public(s: &TestState, node: &str) -> bool {
+    orbit_hub_core::firewall::exposures::refresh(s).await;
+    let held = s.bus.agent().unwrap().firewall(node, |f| f.held.clone());
+    let mut exposures = held.unwrap().exposures.into_iter();
+    exposures.any(|e| e.zone == orbit_proto::firewall::exposure::Zone::Wan)
+}
+
+/// Every site that the Caddy of `node` was sent.
+fn sites_sent(agent: &Agent, node: &str) -> Vec<String> {
+    let runs = agent.runs().into_iter();
+    let sent = runs.filter(|r| r.node == node && r.kind == action::ROUTE_CADDY_CONVERGE);
+    sent.flat_map(|r| r.params["sites"].as_array().cloned().unwrap())
+        .map(|site| site["domain"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// HTTP/3 stays closed on `node`: an operator denies its port over UDP.
+async fn deny_http3(node: &str) -> i64 {
+    let rule = db::firewall::NewRule {
+        node,
+        action: "deny",
+        port: "443",
+        protocol: "udp",
+        source: "any",
+        label: None,
+    };
+    let id = db::firewall::insert(&rule, Utc::now()).await.unwrap();
+    db::sql("UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .statement()
+        .await
+        .unwrap();
+    id
+}
+
+/// Sends one create or clone on strict `node` with `domain` and answers its Operation and the Route.
+async fn publishes(s: &TestState, uri: &str, body: Value) -> (Value, rdb::Route) {
+    let domain = body["domain"].as_str().unwrap().to_owned();
+    let (status, res) = post(s, uri, Some(body)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = finished(s, res["data"]["id"].as_str().unwrap()).await;
+    (done, rdb::by_domain(&domain).await.unwrap().unwrap())
+}
+
+fn path_not_open(done: &Value) {
+    assert_eq!(done["error_code"], "firewall.path_not_open", "{done}");
+    let error = done["error"].as_str().unwrap();
+    assert!(error.contains("denies 443/udp"), "{error}");
+}
+
+/// A new Instance with a public domain goes live only once its strict node lets everyone in, over UDP too. One with a private
+/// domain opens nothing to the internet.
+#[laravel::test(app = default_auto_sleep_app)]
+async fn a_create_with_a_public_domain_waits_for_the_web_ports(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    dev_node("dev", "10.9.0.5", true).await;
+    make_strict(&s, "dev").await;
+    let uri = "/api/v1/instances";
+    let body = async |slug: &str, domain: &str| {
+        let project = json!({"slug": slug, "type": "laravel-app", "default_branch": "main",
+            "repository_url": format!("https://github.com/acme/{slug}.git"), "root": "public"});
+        let (status, res) = post(&s, "/api/v1/projects", Some(project)).await;
+        assert_eq!(status, StatusCode::CREATED, "{res}");
+        json!({"project": slug, "node": "dev", "name": "default", "domain": domain})
+    };
+    let deny = deny_http3("dev").await;
+    let private = body("inside", "inside.orbit").await;
+    let (done, route) = publishes(&s, uri, private).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!((&*route.publication, &*route.status), ("private", "active"));
+    assert!(!is_public(&s, "dev").await);
+
+    let public = body("shop", "shop.example.test").await;
+    let (done, route) = publishes(&s, uri, public.clone()).await;
+    path_not_open(&done);
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+    assert_eq!((&*route.publication, &*route.status), ("public", "failed"));
+    assert!(!sites_sent(agent, "dev").contains(&"shop.example.test".to_owned()));
+    assert!(!is_public(&s, "dev").await);
+
+    db::firewall::delete(deny).await.unwrap();
+    let (done, route) = publishes(&s, uri, public).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(route.status, "active");
+    assert!(sites_sent(agent, "dev").contains(&"shop.example.test".to_owned()));
+    assert!(is_public(&s, "dev").await);
+}
+
+/// The same for the production Instance of a clone.
+#[laravel::test(app = clone_hold_app)]
+async fn a_clone_with_a_public_domain_waits_for_the_web_ports(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    dev_node("dev", "10.9.0.5", true).await;
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    let now = Utc::now();
+    for (node, host) in [
+        ("one", "10.9.0.6"),
+        ("two", "10.9.0.7"),
+        ("three", "10.9.0.8"),
+    ] {
+        db::insert_node(node, host, &["app-prod".into()], now)
+            .await
+            .unwrap();
+        db::set_role(node, "app-prod", "active", now).await.unwrap();
+        make_strict(&s, node).await;
+        if node != "three" {
+            deny_http3(node).await;
+        }
+    }
+    let id = instance_on("dev", "shop", "laravel-app", "active").await;
+    idb::set_container(id, "instance-1", "10.240.0.2", "main", "abc", now)
+        .await
+        .unwrap();
+    let uri = format!("/api/v1/instances/{id}/clone");
+    let clone = async |node: &str, domain: &str| {
+        let body = json!({"node": node, "name": format!("live-{node}"), "domain": domain});
+        publishes(&s, &uri, body).await
+    };
+    let (done, route) = clone("one", "shop.orbit").await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!((&*route.publication, &*route.status), ("private", "active"));
+    assert!(!is_public(&s, "one").await);
+
+    let (done, route) = clone("two", "two.example.test").await;
+    path_not_open(&done);
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+    assert_eq!((&*route.publication, &*route.status), ("public", "failed"));
+    assert_eq!(sites_sent(agent, "two"), [""; 0]);
+    assert!(!is_public(&s, "two").await);
+
+    let (done, route) = clone("three", "three.example.test").await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(route.status, "active");
+    assert_eq!(sites_sent(agent, "three"), ["three.example.test"]);
+    assert!(is_public(&s, "three").await);
+}

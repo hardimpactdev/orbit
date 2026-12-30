@@ -173,6 +173,19 @@ pub async fn open_route(state: &AppState, route: &Route) -> Result<(), JobError>
     open_by(state, records, ways.opened, ways.existing).await
 }
 
+/// Makes sure that the Router of its Cluster reaches `member`, before that gets a new private site: the Router proxies to it once
+/// the Route is on record. Nothing opens that way for the Operation, so a record or an operator's rule has to. The caller holds the
+/// Cluster.
+///
+/// # Errors
+///
+/// As [`open_route`].
+pub async fn open_routed_member(state: &AppState, member: &str) -> Result<(), JobError> {
+    let records = Records::load(state, None).await?;
+    let ways = ways(&records, records.router_dial(member))?;
+    open_by(state, records, ways.opened, ways.existing).await
+}
+
 /// [`open_route`] on `to` for all the public `routes` that the `ingress` role takes there from `from`. The web ports of `to`
 /// count without a Route too: it is about to be the way in. `from` keeps every way to the upstreams that a record gives it until
 /// the relocation ended: it serves the Routes until the switch, and withdraws them after it.
@@ -384,8 +397,13 @@ fn dials<'a>(
 ///
 /// [`NOT_OPEN`] when no record says where one leads, and it can be a strict node.
 fn proxy(records: &Records, node: &str, routes: &[Route]) -> Result<Ways, JobError> {
+    ways(records, dials(records, node, routes))
+}
+
+/// [`proxy`] for these `dials`.
+fn ways(records: &Records, dials: impl IntoIterator<Item = Dial>) -> Result<Ways, JobError> {
     let mut ways = Ways::default();
-    for dial in dials(records, node, routes) {
+    for dial in dials {
         match dial {
             Dial::Recorded(opening) => ways.opened.push(opening),
             Dial::Existing(opening) => ways.existing.push(opening),

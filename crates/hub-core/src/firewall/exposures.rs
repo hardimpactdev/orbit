@@ -981,35 +981,45 @@ impl Records {
         if owner == from || !cluster.nodes.contains(owner) {
             return None;
         }
-        let changing = |what: String| {
-            let why = format!("the Cluster {} is changing {what}", cluster.name);
-            unknown(&mut cluster.nodes.iter(), why)
-        };
         if cluster.retiring_router.is_some() || cluster.router_status.as_deref() != Some("active") {
-            return changing("its Router".into());
+            return Some(changing(cluster, from, "its Router"));
         }
         cluster.active_router()?;
         if !route.active {
-            return changing(format!("the Route of {name}"));
+            return Some(changing(cluster, from, &format!("the Route of {name}")));
         }
-        for node in [from, owner] {
+        self.member_dial(cluster, from, owner)
+    }
+
+    /// Where `router`, that of `cluster`, dials the private sites of `member`.
+    fn member_dial(&self, cluster: &Cluster, router: &str, member: &str) -> Option<Dial> {
+        for node in [router, member] {
             if self.unfinished_addresses.contains(node) {
-                return changing(format!("the address of node {node}"));
+                let what = format!("the address of node {node}");
+                return Some(changing(cluster, router, &what));
             }
         }
-        let member = self.node(owner)?;
-        let upstream = member_upstream(self.node(from)?, member);
+        let node = self.node(member)?;
+        let upstream = member_upstream(self.node(router)?, node);
         let way = upstream.as_deref().and_then(|upstream| {
             let (at, port) = upstream.rsplit_once(':')?;
-            Some(self.dials(from, member, at, port.parse().ok()?))
+            Some(self.dials(router, node, at, port.parse().ok()?))
         });
         Some(match way {
             Some(way) => Dial::Existing(way),
             None => Dial::Unknown {
-                nodes: vec![owner.clone()],
-                why: format!("it has no address that node {from} could dial"),
+                nodes: vec![member.to_owned()],
+                why: format!("it has no address that node {router} could dial"),
             },
         })
+    }
+
+    /// Where the active Router of the Cluster of `member` dials the private sites there. None without one, and on the Router itself.
+    pub(super) fn router_dial(&self, member: &str) -> Option<Dial> {
+        let mut clusters = self.fleet.clusters.iter();
+        let cluster = clusters.find(|cluster| cluster.nodes.iter().any(|name| name == member))?;
+        let router = cluster.active_router().filter(|name| *name != member)?;
+        self.member_dial(cluster, router, member)
     }
 
     /// Takes the records as they are once `node` holds the Cluster configuration that they give, and no other.
@@ -1468,6 +1478,15 @@ fn listens(spec: &str) -> Option<(Ipv4Addr, u16)> {
     let (ip, port) = listen.split_once(':').unwrap_or(("127.0.0.1", listen));
     let ip: Ipv4Addr = ip.parse().ok()?;
     (!ip.is_loopback()).then_some((ip, port.parse().ok()?))
+}
+
+/// The way of `router` to any other member while `cluster` changes `what`: no record tells it.
+fn changing(cluster: &Cluster, router: &str, what: &str) -> Dial {
+    let others = cluster.nodes.iter().filter(|node| *node != router);
+    Dial::Unknown {
+        nodes: others.cloned().collect(),
+        why: format!("the Cluster {} is changing {what}", cluster.name),
+    }
 }
 
 /// The address that `host` is, an IPv6 one with or without brackets. An IPv4 address in IPv6 form is dialled as the one it is.

@@ -13,6 +13,8 @@
 //! them. Private Routes take their certificates from the node's intermediate under the Fleet Root
 //! CA.
 
+use std::collections::BTreeSet;
+
 use crate::operations::JobError;
 
 use axum::{
@@ -25,7 +27,8 @@ use axum::{
 use chrono::Utc;
 use laravel::container::Inject;
 use orbit_extension::{RouteCreate, RoutePublication, RouteTarget};
-use orbit_proto::action;
+use orbit_hub_core::firewall::paths;
+use orbit_proto::{action, firewall::exposure::Access};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -892,7 +895,7 @@ async fn destroy_job(state: AppState, route: Route, previous: String, contact: b
         .await
         .map_err(db_err)?;
     let res = if contact {
-        converge(&state, node, &[], None).await
+        converge(&state, node).await
     } else {
         Ok(json!({"contacted": false}))
     };
@@ -1161,8 +1164,7 @@ impl Change {
             operations::run(state, op, move |s| async move {
                 let member = route.node.clone();
                 let cluster = if routed {
-                    let member = [member.as_str()];
-                    match operations::cluster_routes::RouteChanges::lock(&s, member).await {
+                    match hold_cluster(&s, &member, &route).await {
                         Ok(cluster) => Some(cluster),
                         Err(refused) => {
                             self.fail_create(&route).await?;
@@ -1171,6 +1173,10 @@ impl Change {
                     }
                 } else {
                     None
+                };
+                let _member = match (&cluster, &self) {
+                    (None, Self::Update { .. }) => hold_member(&s, &route).await?,
+                    _ => None,
                 };
                 let published = self.publish(&s, route).await?;
                 let committed = db::transaction(async |_| {
@@ -1203,11 +1209,10 @@ impl Change {
 
     /// Sends the in-flight candidate while SQLite still holds the previous Route and Instance values.
     async fn publish(self, state: &AppState, route: Route) -> Result<PublishedRoute, JobError> {
-        let creating = matches!(self, Self::Create);
-        let publishing = [route.id];
-        let publishing = if creating { publishing.as_slice() } else { &[] };
+        let routes = std::slice::from_ref(&route);
         let send = if matches!(self, Self::Update { switch: true, .. }) {
             let _send = claim_send(state, &route.node).await?;
+            admit(state, &route.node, routes).await?;
             let upstream = route.upstream.clone().ok_or("proxy upstream missing")?;
             operations::send_step(
                 state,
@@ -1221,7 +1226,7 @@ impl Change {
             )
             .await
         } else {
-            converge_step(state, &route.node, publishing, Some(&route), "forward").await
+            publish_step(state, &route.node, routes, "forward").await
         };
         let caddy = match send {
             Ok(caddy) => caddy,
@@ -1314,7 +1319,7 @@ impl PublishedRoute {
         if let Err(again) = self.change.fail_create(&self.route).await {
             error = error.map_message(|text| format!("{text}; marking the Route failed: {again}"));
         }
-        if let Err(again) = converge_step(state, &self.route.node, &[], None, "rollback").await {
+        if let Err(again) = converge_step(state, &self.route.node, "rollback").await {
             tracing::warn!(route = self.route.id, error = %again, "restoring the Route publication failed");
         }
         if let Err(again) = restore_app_url(state, id, &self.route.domain).await {
@@ -1345,7 +1350,7 @@ impl PublishedRoute {
                 ),
             );
             if let Err(again) =
-                converge_step(state, &self.route.node, &[], None, "withdraw").await
+                converge_step(state, &self.route.node, "withdraw").await
             {
                 error = error.map_message(|text| {
                     format!("{text} Rendering the previous Route again failed: {again}")
@@ -1459,9 +1464,11 @@ async fn target_set(
             move |s| async move {
                 let mut candidate = route;
                 candidate.instance_id = Some(target_id);
-                Change::Target.publish(&s, candidate).await
+                let member = hold_member(&s, &candidate).await?;
+                let published = Change::Target.publish(&s, candidate).await?;
+                Ok((published, member))
             },
-            PublishedRoute::commit,
+            |(published, _member)| async move { published.commit().await },
         );
     }
     Ok(accepted(op))
@@ -1709,8 +1716,8 @@ async fn cache_token_rotate(
         move |s| async move {
             let mut candidate = route.clone();
             candidate.edge_cache_purge_token = Some(encrypted.clone());
-            let caddy =
-                converge_step(&s, &candidate.node, &[], Some(&candidate), "forward").await?;
+            let routes = std::slice::from_ref(&candidate);
+            let caddy = publish_step(&s, &candidate.node, routes, "forward").await?;
             Ok((candidate.id, candidate.domain, encrypted, caddy))
         },
         |(route_id, domain, encrypted, caddy)| async move {
@@ -1745,9 +1752,48 @@ async fn converge_node(
         operations::record(&body.node, kind::CADDY_CONVERGE, json!({"node": body.node})).await?;
     let node = body.node.clone();
     operations::run(&state, op.clone(), move |s| async move {
-        converge(&s, &node, &[], None).await
+        converge(&s, &node).await
     });
     Ok(accepted(op))
+}
+
+/// The nodes whose Caddy may have the candidate of a Route change that is still open. Read at a start, before
+/// [`operations::resume`] ends those changes.
+pub async fn unsettled_nodes() -> db::Result<BTreeSet<String>> {
+    let changes = [
+        kind::CREATE,
+        kind::UPDATE,
+        kind::TARGET_SET,
+        kind::CACHE_TOKEN_ROTATE,
+    ];
+    let mut nodes = BTreeSet::new();
+    for (_, op) in db::open_operations_ordered().await? {
+        if !changes.contains(&op.kind.as_str()) {
+            continue;
+        }
+        // The GitHub webhook moves between two nodes. Its record names the one it had.
+        if let Some(id) = op.input["route_id"].as_i64()
+            && let Some(route) = rdb::get(id).await?
+        {
+            nodes.insert(route.node);
+        }
+        nodes.insert(op.node);
+    }
+    Ok(nodes)
+}
+
+/// Has `nodes` serve what the records give them, after a restart ended the changes of [`unsettled_nodes`]: the paths that those
+/// opened for a candidate are closed, and the previous sites still have theirs.
+pub async fn restore_recorded(state: &AppState, nodes: BTreeSet<String>) {
+    for node in nodes {
+        let input = json!({"node": node});
+        match operations::record(&node, kind::CADDY_CONVERGE, input).await {
+            Ok(op) => operations::run(state, op, move |s| async move { converge(&s, &node).await }),
+            Err(error) => {
+                tracing::error!(%node, %error, "could not restore the Routes of a node after a restart");
+            }
+        }
+    }
 }
 
 /// The site the agent serves for one Route: a custom proxy's upstream, or the FrankenPHP port of the Instance an app
@@ -1812,39 +1858,79 @@ pub fn published(routes: Vec<Route>, publishing: &[i64]) -> Vec<Route> {
         .collect()
 }
 
-/// Sends the node every Route it serves. `publishing` names the pending Routes this converge makes live.
-/// A candidate replaces its stored Route for this send. The Routes another running Operation holds go in `keep`: the node
+/// Sends the node every Route it serves by the records. The Routes another running Operation holds go in `keep`: the node
 /// leaves them as it serves them, and their own Operation publishes or withdraws them.
-pub async fn converge(
-    state: &AppState,
-    node: &str,
-    publishing: &[i64],
-    candidate: Option<&Route>,
-) -> JobResult {
-    converge_with(state, node, publishing, candidate, None).await
+pub async fn converge(state: &AppState, node: &str) -> JobResult {
+    let _send = claim_send(state, node).await?;
+    converge_locked(state, node, &[], None).await
 }
 
 /// [`converge`] with an explicit order step name, so multi-step jobs and rollbacks never share or shift order ids on
 /// resume.
-pub async fn converge_step(
-    state: &AppState,
-    node: &str,
-    publishing: &[i64],
-    candidate: Option<&Route>,
-    step: &str,
-) -> JobResult {
-    converge_with(state, node, publishing, candidate, Some(step)).await
+pub async fn converge_step(state: &AppState, node: &str, step: &str) -> JobResult {
+    let _send = claim_send(state, node).await?;
+    converge_locked(state, node, &[], Some(step)).await
 }
 
-async fn converge_with(
+/// [`converge_step`] that publishes the `candidates`: new Routes, still `pending`, and changed ones, which replace their stored
+/// Routes for this send. Caddy gets none of them before every node they lead over lets them through.
+///
+/// # Errors
+///
+/// [`paths::NOT_OPEN`] when one does not. The node then serves what it did.
+pub async fn publish_step(
     state: &AppState,
     node: &str,
-    publishing: &[i64],
-    candidate: Option<&Route>,
-    step: Option<&str>,
+    candidates: &[Route],
+    step: &str,
 ) -> JobResult {
     let _send = claim_send(state, node).await?;
-    converge_locked(state, node, publishing, candidate, step).await
+    admit(state, node, candidates).await?;
+    send_sites(state, node, candidates, Some(step)).await
+}
+
+/// Makes sure that `node` can serve the `candidates`. The caller holds the node's RouteSend claim until it sent them, so nothing
+/// changes in between where this Caddy dials.
+async fn admit(state: &AppState, node: &str, candidates: &[Route]) -> Result<(), JobError> {
+    clear_departed(state, node).await?;
+    for route in candidates {
+        // Callers nest this deep: its state stays off their stack.
+        Box::pin(paths::open_route(state, route)).await?;
+    }
+    Ok(())
+}
+
+/// Holds the Cluster of `member` for a change of `route` that its Router and DNS follow. The Router has to reach the member before
+/// that gets a private site.
+async fn hold_cluster<'a>(
+    state: &'a AppState,
+    member: &'a str,
+    route: &Route,
+) -> Result<operations::cluster_routes::RouteChanges<'a>, JobError> {
+    let cluster = operations::cluster_routes::RouteChanges::lock(state, [member]).await?;
+    if route.publication == "private" {
+        cluster.open_members().await?;
+    }
+    Ok(cluster)
+}
+
+/// Holds the Cluster of a private `route` for a change that its Router and DNS have nothing to follow in, such as another upstream or
+/// Instance. Visitors come through the Router all the same, so a node with strict access has to admit it. One with legacy access
+/// does, and holds nothing up.
+async fn hold_member(
+    state: &AppState,
+    route: &Route,
+) -> Result<Option<crate::locks::Claim>, JobError> {
+    let node = db::get_node(&route.node).await.map_err(db_err)?;
+    let strict = node.is_some_and(|node| node.firewall.access == Access::Strict);
+    if route.publication != "private" || !strict {
+        return Ok(None);
+    }
+    // No admission check keeps every such change apart from those of the Cluster.
+    let cluster =
+        operations::cluster_routes::RouteChanges::lock_managed(state, &route.node).await?;
+    cluster.open_members().await?;
+    Ok(Some(cluster.into_claim()))
 }
 
 pub async fn claim_send(state: &AppState, node: &str) -> Result<crate::locks::Claim, JobError> {
@@ -1866,15 +1952,31 @@ pub async fn claim_send(state: &AppState, node: &str) -> Result<crate::locks::Cl
 async fn converge_locked(
     state: &AppState,
     node: &str,
-    publishing: &[i64],
-    candidate: Option<&Route>,
+    candidates: &[Route],
     step: Option<&str>,
 ) -> JobResult {
-    // A rule left from a Cluster the node is no member of any more would refuse the visitors of a new site. A former Router
-    // whose sites still need the proxies it kept goes on with them.
-    if let Some(clear) = state.hooks.clear_departed_clusters {
-        clear(state, node).await?;
+    clear_departed(state, node).await?;
+    send_sites(state, node, candidates, step).await
+}
+
+/// A rule left from a Cluster the node is no member of any more would refuse the visitors of a new site. A former Router whose
+/// sites still need the proxies it kept goes on with them.
+async fn clear_departed(state: &AppState, node: &str) -> Result<(), JobError> {
+    match state.hooks.clear_departed_clusters {
+        Some(clear) => clear(state, node).await,
+        None => Ok(()),
     }
+}
+
+async fn send_sites(
+    state: &AppState,
+    node: &str,
+    candidates: &[Route],
+    step: Option<&str>,
+) -> JobResult {
+    let candidate = |id: i64| candidates.iter().find(|next| next.id == id);
+    let pending = candidates.iter().filter(|next| next.status == "pending");
+    let publishing: Vec<i64> = pending.map(|next| next.id).collect();
     let current = operations::current_operation();
     let (sites, keep) = {
         // After a stage drops out, its sites are gone or already in the committed Routes.
@@ -1890,20 +1992,18 @@ async fn converge_locked(
                         .held_by_other(&operations::instances::instance_key(i), current)
                 })
         };
-        let (kept, own): (Vec<Route>, Vec<Route>) = all.into_iter().partition(|r| {
-            !publishing.contains(&r.id) && candidate.is_none_or(|next| next.id != r.id) && held(r)
-        });
+        let (kept, own): (Vec<Route>, Vec<Route>) = all
+            .into_iter()
+            .partition(|r| candidate(r.id).is_none() && held(r));
         let mut keep: Vec<i64> = kept.iter().map(|r| r.id).collect();
         // Staged ingress sites live on the destination before their Route rows move there.
         keep.extend(staged);
         keep.sort_unstable();
         keep.dedup();
-        let routes = published(own, publishing);
+        let routes = published(own, &publishing);
         let mut sites = Vec::with_capacity(routes.len());
         for stored in &routes {
-            let r = candidate
-                .filter(|next| next.id == stored.id)
-                .unwrap_or(stored);
+            let r = candidate(stored.id).unwrap_or(stored);
             let target = match r.instance_id {
                 Some(id) => rdb::instance_target(id).await.map_err(db_err)?,
                 None => None,

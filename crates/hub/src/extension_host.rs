@@ -500,7 +500,7 @@ impl Resources for HubResources {
     fn refresh_routes<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async move {
             outside_transaction()?;
-            api::routes::converge(&self.state, node, &[], None)
+            api::routes::converge(&self.state, node)
                 .await
                 .map(|_| ())
                 .map_err(|_| {

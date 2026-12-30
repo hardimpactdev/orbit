@@ -213,6 +213,18 @@ sequenceDiagram
       %%> - a macOS Instance saves its VM instead: the clone name, the NAT address when the answer has one, the branch, the commit, the forwarded host port Conn Server answers on and the Conn environment ID; it has no container, seed or attachment
       %%> - an answer without `container` or `conn.environment_id`, or whose `commit` is not a full Git commit SHA, fails the create (`instance.create_answer_invalid`) and goes to the rollback below
       opt Instance has a reserved Route
+        opt a private Route in a Cluster with an active Router
+          Note over G: Check the Router's way to the node<br/>firewall.path_not_open
+          %%> What it does:
+          %%> - a node with strict access has to admit the Router on its HTTPS port before Caddy gets the Route
+        end
+        opt a public Route
+          Note over G: Open the node's web ports<br/>firewall.path_not_open
+          %%> What it does:
+          %%> - a node with strict access has to confirm that everyone gets in, over TCP and UDP. A private Route opens nothing to the internet
+          %%> Failure:
+          %%> - `firewall.path_not_open` when it does not: Caddy never gets the Route, and the create goes to the rollback below
+        end
         G->>N: Publish route.caddy_converge order<br/>&lt;op&gt;.route.caddy-converge.0 on orbit.agent.{node}.orders
         N->>A: Converge web server sites
         A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
