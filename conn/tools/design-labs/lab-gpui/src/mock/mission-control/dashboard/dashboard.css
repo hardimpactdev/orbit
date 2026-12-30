@@ -93,7 +93,7 @@
   min-height: 93px;
   border-bottom: 1px solid var(--list-line);
 }
-.mcx-dashboard-track[data-form="lines"] {
+.mcx-dashboard-track:is([data-form="lines"], [data-track="operations"]) {
   min-height: 118px;
 }
 .mcx-dashboard-track[data-track="visitors"] {
@@ -188,6 +188,11 @@
   padding: 10px 8px 9px var(--dashboard-start);
   color: inherit;
   text-decoration: none;
+}
+/* What went wrong is a number as large as the first one. */
+.mcx-dashboard-wrong > b {
+  font-size: 18px;
+  font-weight: 500;
 }
 .mcx-dashboard-words {
   overflow: hidden;

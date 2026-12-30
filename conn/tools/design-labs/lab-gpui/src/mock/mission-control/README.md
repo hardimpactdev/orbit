@@ -180,8 +180,12 @@ count to it.
 - **The week ahead:** the last row looks the other way. A line is as long as an AI limit lasts at the rate of now, and
   amber from there until it starts again.
 - **Forms:** columns for what happened, each a step of the Tasks page's line with its soft fill, the running one
-  lighter; a line for how long; a line per machine, on a full scale from 0 to 100%, for how full. A gap is a gap.
-  Nothing has a legend: the names are beside the lines.
+  lighter; a line for how long; a line per machine, on a full scale from 0 to 100%, for how full. A line breaks where
+  nothing was measured: a machine without data, a time in which nothing went live. Nothing has a legend: the names are
+  beside the lines.
+- **One row, one count:** its title, its number, its columns and the figure at their peak are of the same thing. What
+  failed is a part of it: a second number, as large, and the foot of the columns, both red. Times beside names stand
+  under a line that adds them up in words.
 - **Colour:** grey. Red is what failed, amber what runs out. The machines that lead a row have a hue, violet
   `#9585dc` / `#6f5fcb` or teal `#2ea39a` / `#008f84`, the same in all rows; there are only two, and a third leader has
   the text's colour. From 7 machines the others stand back.

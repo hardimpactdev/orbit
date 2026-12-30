@@ -6,8 +6,8 @@ import { Change, StatisticText } from "../../Statistic";
 import { Status, type PageProps, type Place } from "../shared";
 import { bucketAt, Chart, lineAt, middleOf, useSize } from "./Chart";
 import { PERIODS, type History } from "./history";
-import { momentOf, type Entry, type Track, type Words } from "./tracks";
-import { clock, monthDay, percent, shortDay, weekday } from "./words";
+import { momentOf, spokenOf, type Entry, type Track, type Words } from "./tracks";
+import { clock, count as number, monthDay, percent, shortDay, weekday } from "./words";
 
 type Open = PageProps["open"];
 
@@ -46,6 +46,16 @@ function ticksOf({ period, starts }: History, width: number) {
     return words ? [{ at, words, left: middleOf(at - 0.5, starts.length, width) }] : [];
   });
 }
+
+/** The second number of a row, as large as the first. */
+const Wrong = ({ count }: { count: number }) =>
+  count ? (
+    <span className="mcx-dashboard-wrong" data-tone="bad">
+      <b>{number(count)}</b> failed
+    </span>
+  ) : (
+    <span>none failed</span>
+  );
 
 const WordsUnder = ({ words: { text, change, tone } }: { words: Words }) => (
   <span className="mcx-dashboard-words">
@@ -169,7 +179,7 @@ export function Recording({
   }
   /** All of a moment in words, and of the machine that the keys chose. */
   function spoken(index: number) {
-    const all = tracks.map((track) => [`${track.label} ${track.value(index)}`, track.whose?.(index)].filter(Boolean).join(", "));
+    const all = tracks.map((track) => `${track.label} ${spokenOf(track, index)}`);
     const chosen = machines.find(({ key }) => key === line);
     const own = tracks.flatMap(({ id, form, parts }) => {
       const value = form === "lines" ? parts.find(({ key }) => key === chosen?.key)?.values[index] : undefined;
@@ -238,6 +248,7 @@ export function Recording({
             <a className="statistic-cell mcx-dashboard-what" {...linkTo(track.to, open)}>
               <StatisticText label={track.label} value={quiet ? "–" : track.value(at)}>
                 {!quiet && at === undefined && track.change && <Change {...track.change} />}
+                {!quiet && track.wrong && <Wrong count={track.wrong(at)} />}
                 {!quiet && track.whose && <span>{track.whose(at)}</span>}
               </StatisticText>
               {!quiet && <WordsUnder words={track.words(at)} />}
@@ -287,7 +298,7 @@ function Values({ history, tracks }: { history: History; tracks: readonly Track[
               <tr key={time}>
                 <th scope="row">{momentOf(history, at)}</th>
                 {tracks.map((track) => (
-                  <td key={track.id}>{track.value(at)}</td>
+                  <td key={track.id}>{spokenOf(track, at)}</td>
                 ))}
                 {machines.flatMap((track) => track.parts.map((part) => <td key={track.id + part.key}>{part.values[at] === undefined ? "not measured" : track.peak(part.values[at])}</td>))}
               </tr>

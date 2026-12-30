@@ -42,6 +42,8 @@ export interface Track {
   readonly value: (at?: number) => string;
   /** The machine that the number is of, beside it. */
   readonly whose?: (at?: number) => string | undefined;
+  /** How many of them went wrong: a second number, in red. */
+  readonly wrong?: (at?: number) => number;
   readonly change?: { readonly change: string; readonly tone: string };
   readonly words: (at?: number) => Words;
   /** Columns for what happened, a line for how long, a line per machine for how full. */
@@ -88,7 +90,8 @@ export const MORE_LINES = 4;
 export function tracksOf(history: History, away: readonly { readonly id: string; readonly name: string; readonly why: string }[]): readonly Track[] {
   const { live, projects, merged, lead, waited, took, operations, failed, kinds, machines, peaks, visitors, sites, unread } = history;
   const project = (id: string): Place => ({ view: "instances", item: `${id}-production` });
-  const failedShare = operations.total ? (failed.total ?? 0) / operations.total : 0;
+  /** The share of the operations that failed, in this period or the one before. */
+  const failing = (when: "total" | "before") => (operations[when] && failed[when] !== undefined ? percent(failed[when] / operations[when]) : undefined);
   const { span } = PERIODS[history.period];
 
   /** Machines by how full they were, the fullest first. */
@@ -207,22 +210,28 @@ export function tracksOf(history: History, away: readonly { readonly id: string;
     },
     {
       id: "operations",
-      label: "Failed operations",
+      label: "Operations",
       to: { view: "operations", section: "failed" },
       page: "Operations",
-      value: (at) => say(of(failed, at), count),
-      change: tonedChange(failed, "less"),
+      value: (at) => say(of(operations, at), count),
+      wrong: (at) => of(failed, at) ?? 0,
       words: (at) => {
-        const all = of(operations, at) ?? 0;
-        return { text: all ? `of ${count(all)}${at === undefined && failed.total ? `, ${percent(failedShare)}` : ""}` : "None ran" };
+        if (!of(operations, at)) return { text: "None ran" };
+        if (at !== undefined) return { text: "" };
+        const was = failing("before");
+        // "None failed" is said beside the number
+        if (!failed.total) return { text: failed.before ? `Was ${was}` : "" };
+        return { text: `${failing("total")} of them${was ? `, was ${was}` : ""}` };
       },
       form: "columns",
       values: operations.values,
       failed: failed.values,
       parts: [],
       peak: count,
-      entries: (at, pointed) =>
-        listed(
+      entries: (at, pointed) => [
+        // Says what the times under it are: its parts
+        { key: "together", name: "Took in all", value: seconds(sumOf(kinds.map((item) => of(item, at)))) },
+        ...listed(
           kinds,
           LINES,
           pointed,
@@ -236,6 +245,7 @@ export function tracksOf(history: History, away: readonly { readonly id: string;
           },
           "kinds",
         ),
+      ],
       summary: `${count(failed.total ?? 0)} of ${plural(operations.total ?? 0, "operation")} failed in ${span}. ${kinds[0] ? `${kinds[0].id} took most time, ${seconds(kinds[0].total!)}.` : ""}`,
     },
     {
@@ -330,6 +340,9 @@ function tonedChange(measure: Measure, better: "more" | "less") {
   const change = changed(measure.total, measure.before);
   return { change, tone: toneOf(change, better) };
 }
+
+/** A row's number in words, with what went wrong and whose it is. */
+export const spokenOf = ({ value, wrong, whose }: Track, at: number) => [value(at), wrong?.(at) && `${count(wrong(at))} failed`, whose?.(at)].filter(Boolean).join(", ");
 
 /** A moment by name: "Sat 26 Dec, 09:00–12:00". The last one still runs. */
 export function momentOf({ period, starts }: History, at: number) {

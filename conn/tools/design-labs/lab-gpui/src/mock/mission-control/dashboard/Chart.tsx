@@ -45,14 +45,13 @@ export function useSize<T extends Element>() {
   return [ref, size] as const;
 }
 
-/** The stretches of a line: it breaks where nothing was measured. `bridge` draws on over the gaps, for what is only
- *  measured when it happens. */
-function stretches(values: Values, bridge: boolean) {
+/** The stretches of a line: it breaks where nothing was measured. */
+function stretches(values: Values) {
   const found: (readonly [at: number, value: number])[][] = [];
   let open = false;
   values.forEach((value, at) => {
     if (value === undefined) {
-      if (!bridge) open = false;
+      open = false;
       return;
     }
     if (!open) found.push([]);
@@ -97,12 +96,14 @@ export function Chart({
   const side = x(peakAt) < 24 ? "start" : x(peakAt) > width - 24 ? "end" : undefined;
 
   const line = (points: readonly (readonly [number, number])[]) => {
-    // At both ends it runs on to the cell's edge: a point is the middle of its bucket
+    // At both ends it runs on to the cell's edge: a point is the middle of its bucket. How long something took was
+    // measured in all of a bucket, so there a stretch is as wide as the columns over it, also one bucket alone
     const [first, last] = [points[0]!, points.at(-1)!];
+    const own = form === "line";
     return [
-      ...(first[0] === 0 ? [`${INSET},${y(first[1])}`] : []),
+      ...(first[0] === 0 || own ? [`${first[0] ? x(first[0]) - thick / 2 : INSET},${y(first[1])}`] : []),
       ...points.map(([index, value]) => `${x(index)},${y(value)}`),
-      ...(last[0] === buckets - 1 ? [`${width - INSET},${y(last[1])}`] : []),
+      ...(last[0] === buckets - 1 || own ? [`${last[0] < buckets - 1 ? x(last[0]) + thick / 2 : width - INSET},${y(last[1])}`] : []),
     ];
   };
   /** A step of the line, with the same soft fill under it: a count belongs to all of its bucket. */
@@ -118,7 +119,7 @@ export function Chart({
     );
   };
   const draw = (series: Values, name: string, props: Record<string, unknown> = {}, filled = false) =>
-    stretches(series, form === "line").map((points, index) => {
+    stretches(series).map((points, index) => {
       const path = line(points);
       // One measurement alone has no length: a dot
       if (points.length === 1 && path.length === 1)

@@ -167,7 +167,22 @@ const dashboard = async () => {
     const spoken = slider.getAttribute("aria-valuetext");
     for (const [index, name] of all(".mcx-dashboard-what .board-metric-label").slice(0, 8).entries())
       if (!spoken.includes(`${name.textContent} ${now[index]}`)) fail("moment", `"${name.textContent}" is not read out as ${now[index]}`, period);
+    // A row speaks of one thing: the figure at the peak is the highest of what its number counts, and a line is only
+    // drawn where something was measured.
     await press("Escape");
+    const column = (name) => {
+      const at = all(".mcx-dashboard-values thead th").findIndex((head) => head.textContent === name);
+      return all(".mcx-dashboard-values tbody tr").map((row) => row.children[at].textContent);
+    };
+    const ran = column("Operations").map((words) => parseInt(words));
+    const row = document.querySelector('[data-track="operations"]');
+    const [number, peak, failed] = ["strong", ".mcx-dashboard-peak", ".mcx-dashboard-wrong b"].map((selector) => Number(row.querySelector(selector).textContent.replace(",", "")));
+    if (number !== ran.reduce((sum, count) => sum + count, 0) || peak !== Math.max(...ran)) fail("one count", `${number} operations with ${peak} at the peak, but ${ran.join(" ")} ran`, period);
+    if (failed !== column("Operations").reduce((sum, words) => sum + Number(/(\d+) failed/.exec(words)?.[1] ?? 0), 0)) fail("one count", `${failed} failed, but the moments say otherwise`, period);
+    const measured = column("From merge to live").map((words) => words !== "–");
+    const stretches = measured.filter((known, at) => known && !measured[at - 1]).length;
+    const drawn = all('[data-track="lead"] polyline').length;
+    if (drawn !== stretches) fail("gap", `a line in ${drawn} parts, measured in ${stretches}`, period);
     if (numbers().join() !== before.join()) fail("moment", "Escape does not give the period back", period);
     const rows = all(".mcx-dashboard-values tbody tr").length;
     if (rows !== { "24h": 24, "7d": 56, "30d": 30 }[period]) fail("recording", `${rows} moments in the table for screen readers`, period);
