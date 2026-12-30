@@ -1090,7 +1090,11 @@ impl Rollout {
                 });
             }
             let before = previous.as_ref().and_then(|p| p.clis.release(cli));
-            if before != self.target.clis.release(cli)
+            let changed = match (before, self.target.clis.release(cli)) {
+                (Some(old), Some(new)) => new.changes_existing_release(old),
+                (old, new) => old != new,
+            };
+            if changed
                 && !messages.iter().any(|probe| probe.cli == cli)
                 && let Some(model) = self
                     .target

@@ -42,6 +42,17 @@ pub struct Release {
     pub darwin_arm64: Artifact,
 }
 
+impl Release {
+    /// Adding the first Linux ARM64 download leaves every previously approved binary intact.
+    #[must_use]
+    pub fn changes_existing_release(&self, previous: &Self) -> bool {
+        self.version != previous.version
+            || self.linux_x64 != previous.linux_x64
+            || self.darwin_arm64 != previous.darwin_arm64
+            || (previous.linux_arm64.is_some() && self.linux_arm64 != previous.linux_arm64)
+    }
+}
+
 /// The provider CLI releases every machine runs. Exactly the four known CLIs: an order naming any other is refused
 /// when it is read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +324,22 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_first_arm_download_leaves_the_existing_release_unchanged() {
+        let current = synthetic().claude;
+        let mut previous = current.clone();
+        previous.linux_arm64 = None;
+        assert!(!current.changes_existing_release(&previous));
+        previous.linux_x64.sha256 = "11".repeat(32);
+        assert!(current.changes_existing_release(&previous));
+        previous = current.clone();
+        previous.linux_arm64.as_mut().unwrap().sha256 = "22".repeat(32);
+        assert!(current.changes_existing_release(&previous));
+        previous = current.clone();
+        previous.version = "0.9.0".into();
+        assert!(current.changes_existing_release(&previous));
+    }
 
     fn artifact(url: &str, n: u8) -> Artifact {
         Artifact {
