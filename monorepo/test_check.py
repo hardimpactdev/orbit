@@ -2576,7 +2576,7 @@ esac
                 steps, _ = self.cli_steps(*paths)
                 (bus,) = [s for s in steps if s.label == check.LIVE_BUS_LABEL]
                 self.assertEqual((bus.argv, bus.deferred, bus.needs),
-                                 (["conn/crates/conn-orbit/test-live-bus.sh"], "", ""))
+                                 (["conn/crates/conn-orbit/tests/live-bus.sh"], "", ""))
                 self.assertTrue(os.access(ROOT / bus.cwd / bus.argv[0], os.X_OK))
         steps, _ = self.cli_steps("conn/crates/conn-theme/src/lib.rs")
         self.assertNotIn(check.LIVE_BUS_LABEL, [s.label for s in steps])

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Runs conn-orbit's realtime tests, the shared fixtures' among them, with a real `orbit-bus` built from this checkout:
 #
-#   conn/crates/conn-orbit/test-live-bus.sh
+#   conn/crates/conn-orbit/tests/live-bus.sh
 #
 # The `live_bus_*` tests need that program, so a plain `cargo test` ignores them. This fails when one of them did not run
 # and pass. Linux only: `orbit-bus` and dev/cargo.sh are. `monorepo/check.py` runs it for a change that reaches conn-orbit.
 set -euo pipefail
-root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd -P)
 cd "$root"
 export CARGO_INCREMENTAL=0
 

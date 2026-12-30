@@ -377,7 +377,7 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         if sel.core & {"", "conn-orbit"}:
             # Its `live_bus_*` tests need an orbit-bus of this tree, which no Conn crate may depend on. No CI job runs
             # them, so --task-check never defers this step.
-            steps.append(Step("conn-core", LIVE_BUS_LABEL, ".", ["conn/crates/conn-orbit/test-live-bus.sh"],
+            steps.append(Step("conn-core", LIVE_BUS_LABEL, ".", ["conn/crates/conn-orbit/tests/live-bus.sh"],
                               conn_cargo_env(), needs="" if IS_LINUX else "linux (orbit-bus, dev/cargo.sh)", kind="platform"))
     if sel.gpui:
         steps += cargo_group("conn-desktop", "conn/apps/gpui", None, False)

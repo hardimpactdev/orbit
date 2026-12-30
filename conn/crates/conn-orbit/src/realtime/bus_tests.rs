@@ -1,7 +1,7 @@
 //! The follower on Orbit's message bus.
 //!
 //! `live_bus_*` run a real `orbit-bus` on loopback and need its binary in `ORBIT_TEST_BUS_SERVER`.
-//! `conn/crates/conn-orbit/test-live-bus.sh` builds it from this tree and runs them with every other
+//! `conn/crates/conn-orbit/tests/live-bus.sh` builds it from this tree and runs them with every other
 //! realtime test, as the task check does.
 
 use std::collections::{BTreeMap, BTreeSet};
