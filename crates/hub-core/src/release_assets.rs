@@ -860,6 +860,7 @@ mod tests {
             nats_key: None,
             seal_key: None,
             platform: platform.into(),
+            login_user: None,
             wireguard_public_key: None,
             wireguard_ip: None,
             lan_ip: None,

@@ -1938,6 +1938,19 @@ mod tests {
     use crate::bus::{Bus, fake::Agent};
 
     #[test]
+    fn enrollment_accepts_the_linux_architecture_and_rejects_misspelled_settings() {
+        let mut body =
+            json!({"name":"web", "settings":{"linux_architecture":"aarch64","task_slots":2}});
+        let request: super::AddBody = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(
+            request.settings.linux_arch(),
+            orbit_proto::role_settings::LinuxArchitecture::Aarch64
+        );
+        body["settings"]["linux_arch"] = json!("aarch64");
+        assert!(serde_json::from_value::<super::AddBody>(body).is_err());
+    }
+
+    #[test]
     fn vpn_and_dns_are_enrolled_together() {
         for (requested, enrolled) in [
             (&["vpn"][..], &["vpn", "dns"][..]),

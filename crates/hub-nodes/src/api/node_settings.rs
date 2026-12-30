@@ -114,15 +114,22 @@ const SETTINGS_KEYS: &[&str] = &[
     "task_slots",
 ];
 
-/// Refuses a setting no request takes.
-fn check_settings_keys(map: &Map<String, Value>) -> Result<(), String> {
-    match map.keys().find(|k| !SETTINGS_KEYS.contains(&k.as_str())) {
-        Some(key) => Err(format!(
+/// The CPU architecture is fixed when the Hub enrolls a Linux node.
+fn check_settings_keys(map: &Map<String, Value>, enrollment: bool) -> Result<(), String> {
+    let allowed = SETTINGS_KEYS
+        .iter()
+        .copied()
+        .chain(enrollment.then_some("linux_architecture"));
+    if let Some(key) = map
+        .keys()
+        .find(|k| !allowed.clone().any(|name| name == k.as_str()))
+    {
+        return Err(format!(
             "unknown setting {key}; settings are {}",
-            SETTINGS_KEYS.join(", ")
-        )),
-        None => Ok(()),
+            allowed.collect::<Vec<_>>().join(", ")
+        ));
     }
+    Ok(())
 }
 
 /// Reads the `settings` of a request that records a node. [`orbit_proto::RoleSettings`] itself skips a member it does not
@@ -132,7 +139,7 @@ pub(super) fn request_settings<'de, D: serde::Deserializer<'de>>(
 ) -> Result<orbit_proto::RoleSettings, D::Error> {
     use serde::{Deserialize as _, de::Error as _};
     let map = Map::deserialize(deserializer)?;
-    check_settings_keys(&map).map_err(D::Error::custom)?;
+    check_settings_keys(&map, true).map_err(D::Error::custom)?;
     serde_json::from_value(Value::Object(map)).map_err(D::Error::custom)
 }
 
@@ -316,7 +323,7 @@ pub(super) fn apply_settings_patch(
             "The settings field must be a JSON object.",
         ));
     };
-    check_settings_keys(map).map_err(|message| ApiError::validation("settings", message))?;
+    check_settings_keys(map, false).map_err(|message| ApiError::validation("settings", message))?;
     let mut next = current.settings.clone();
     if let Some(v) = opt_u16(map, "caddy_http_port")? {
         next.caddy_http_port = v;

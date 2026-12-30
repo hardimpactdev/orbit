@@ -932,6 +932,7 @@ async fn node_settings_patch_persists_validates_and_guards_active_app_dev(app: A
     // Invalid fields are refused with 422.
     for bad in [
         json!({"settings": {"unknown_key": 1}}),
+        json!({"settings": {"linux_architecture": "aarch64"}}),
         json!({"settings": {"mailpit_smtp_port": 1125}}),
         json!({"settings": {"mailpit_ui_port": null}}),
         json!({"settings": {"caddy_http_port": 8444}}),
