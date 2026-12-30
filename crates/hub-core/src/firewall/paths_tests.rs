@@ -901,6 +901,51 @@ async fn public_web_ports_open_on_the_public_serving_node_alone(app: Application
     assert_eq!(held_paths::list().await.unwrap(), []);
 }
 
+/// The former proxy keeps a way that another record gave it, also when that record goes meanwhile. The new one opens no such way. While
+/// nobody knows how the new one dials, it gets no site.
+#[laravel::test(app = app)]
+async fn a_former_proxy_keeps_every_recorded_way_and_a_stale_router_takes_over_none(
+    app: Application,
+) {
+    let state = fleet(&app).await;
+    let now = chrono::Utc::now();
+    db::set_role("strict", "app-prod", "active", now)
+        .await
+        .unwrap();
+    refresh(&state).await;
+    let op = run(&state, |state| async move {
+        let route = draft("dev", "public", "https://10.44.0.10").await;
+        open_moving_routes(&state, "dev", "other", &[route]).await?;
+        db::delete_role("strict", "app-prod")
+            .await
+            .map_err(db_err)?;
+        refresh(&state).await;
+        assert_eq!(admitted(&state, "strict", DEV), [443]);
+        assert_eq!(admitted(&state, "strict", OTHER), NONE);
+        Ok(json!({}))
+    })
+    .await;
+    succeeded(&op, "the record goes meanwhile");
+    assert_eq!(held_paths::list().await.unwrap(), []);
+    refresh(&state).await;
+    assert_eq!(admitted(&state, "strict", DEV), NONE);
+
+    private_names().await;
+    let cluster = cluster_of("production", &["other", "strict"]).await;
+    active_route("shop.prod", "strict", "private").await;
+    db::clusters::record_departure(cluster, "other", now)
+        .await
+        .unwrap();
+    let op = run(&state, |state| async move {
+        let route = draft("dev", "public", "https://shop.prod").await;
+        open_moving_routes(&state, "dev", "other", &[route]).await?;
+        Ok(json!({}))
+    })
+    .await;
+    failed(&op, NOT_OPEN, "may hold an earlier Cluster configuration");
+    assert_eq!(held_paths::list().await.unwrap(), []);
+}
+
 /// What stays on its node, leaves the fleet, or ends on a legacy node asks for nothing, within an Operation or without.
 #[laravel::test(app = app)]
 async fn a_private_local_or_legacy_proxy_asks_for_nothing(app: Application) {

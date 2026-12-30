@@ -80,7 +80,12 @@ sequenceDiagram
         G->>G: Record the new listener once the node confirms it, the kept paths go
       end
     else ingress
-      T->>T: Stage public proxy Routes in Caddy
+      G->>S: Keep the source's recorded paths to the moving Routes' upstreams until the relocation ends
+      G->>T: Open the destination's web ports (TCP and UDP) to everyone, and its path to every moving Route's upstream, until the relocation ends. Also when no Route moves
+      Note over G,T: Each strict Node behind an upstream, as the destination's own Cluster dials it, and a strict destination have to confirm that first, otherwise the Operation fails with firewall.path_not_open, no site is staged and the source keeps serving
+      Note over T: A strict destination that refuses the firewall sent with the role fails the same way. Any other failed installation keeps its own code
+      Note over G: An upstream port that no Node Process publishes needs a firewall rule or another record that admits the destination
+      T->>T: Stage public proxy Routes in Caddy, nothing when no Route moves
       T->>T: Verify public HTTPS reaches this Node
       T-->>G: Routes ready
     else app-dev

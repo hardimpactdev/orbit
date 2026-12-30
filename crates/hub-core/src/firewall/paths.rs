@@ -174,8 +174,8 @@ pub async fn open_route(state: &AppState, route: &Route) -> Result<(), JobError>
 }
 
 /// [`open_route`] on `to` for all the public `routes` that the `ingress` role takes there from `from`. The web ports of `to`
-/// count without a Route too: it is about to be the way in. `from` keeps its ways to the upstreams until the relocation ended:
-/// it serves the Routes until the switch, and withdraws them after it.
+/// count without a Route too: it is about to be the way in. `from` keeps every way to the upstreams that a record gives it until
+/// the relocation ended: it serves the Routes until the switch, and withdraws them after it.
 ///
 /// # Errors
 ///
@@ -190,8 +190,9 @@ pub async fn open_moving_routes(
     let mut ways = proxy(&records, to, routes)?;
     ways.opened.extend(records.public_web(to, true));
     let used = dials(&records, from, routes).filter_map(|dial| match dial {
-        Dial::Recorded(opening) => Some(opening),
-        Dial::Existing(_) | Dial::Unknown { .. } => None,
+        Dial::Recorded(way) => Some(way),
+        Dial::Existing(way) => records.opens(&way).then_some(way),
+        Dial::Unknown { .. } => None,
     });
     keep(state, used.collect()).await?;
     open_by(state, records, ways.opened, ways.existing).await
@@ -555,6 +556,23 @@ async fn hold(
 pub(crate) fn used(records: &Records, openings: &[Opening]) -> Vec<Opening> {
     let used = |o: &&Opening| o.leaves() && records.sources(o).is_ok();
     openings.iter().filter(used).cloned().collect()
+}
+
+/// What a failed order that carries the firewall of `node` beside its own work means for an Operation that needs a path there: a
+/// strict node that did not take its firewall did not open the path. Any other failure stays as it is.
+///
+/// # Errors
+///
+/// When the record of the node does not read.
+pub async fn refused_beside(node: &str, error: JobError) -> Result<JobError, JobError> {
+    if error.code() == NOT_OPEN || !error.code().starts_with("firewall.") {
+        return Ok(error);
+    }
+    let record = db::get_node(node).await.map_err(db_err)?;
+    if record.is_none_or(|node| node.firewall.access != Access::Strict) {
+        return Ok(error);
+    }
+    Ok(not_open(node, &format!("{} ({error})", error.code())))
 }
 
 fn not_open(node: &str, why: &str) -> JobError {
