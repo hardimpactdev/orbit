@@ -342,6 +342,38 @@ impl CodexSession {
                 inner.loaded_thread(Some(&input.runtime_policy), &model),
             )
             .await?;
+        // Codex has not ended the thread's last voice call yet: it saves what was said there
+        // first, and this turn is to know it.
+        if inner
+            .server
+            .read_realtime(|lines| lines.owes(&native) && !lines.busy(&native))
+        {
+            // The call may have been another session's.
+            let app_thread = input.thread_id.as_str();
+            inner.lock().mapper.begin_call(&native, app_thread);
+            inner
+                .unless_abandoned(run_id, async {
+                    if realtime::settled(inner, &native).await {
+                        return Ok(());
+                    }
+                    let late = "Codex has not ended the thread's last voice call. Try again.";
+                    Err(failed("start_turn", late))
+                })
+                .await?;
+            inner.check_open()?;
+            // It may have ended the call by unloading the thread, or with its process.
+            if !inner.server.is_loaded(&native)
+                && let Some((_, loaded_on)) = &mut inner.lock().thread
+            {
+                *loaded_on = None;
+            }
+            inner
+                .unless_abandoned(
+                    run_id,
+                    inner.loaded_thread(Some(&input.runtime_policy), &model),
+                )
+                .await?;
+        }
         inner.check_open()?;
         if inner.lock().mapper.thread_busy(&native) {
             return Err(failed("start_turn", "the previous turn is still running"));

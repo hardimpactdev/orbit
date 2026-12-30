@@ -1,10 +1,12 @@
 //! What was said in a voice call: Codex's canonical `transcriptSegment` items become messages
 //! of the thread, outside any run. A segment is its thread, its realtime session and its item
 //! id, so the same words said twice stay two messages and a repeated frame changes nothing.
+//! A credential that is said is replaced here, before any row holds it.
 
 use std::collections::VecDeque;
 
 use conn_provider::realtime::speech_id;
+use conn_provider_support::redact::conversation;
 use serde_json::{Value, json};
 
 use super::{DRIVER, Env, Mapper, Out, extend, ids, ms_time, push_event, ref_strong};
@@ -59,7 +61,10 @@ impl<E: Env> Mapper<E> {
         let (Some(session), Some(id), Some(text)) = (
             item["realtimeSessionId"].as_str(),
             item["id"].as_str(),
-            item["text"].as_str().filter(|text| !text.trim().is_empty()),
+            item["text"]
+                .as_str()
+                .map(conversation)
+                .filter(|text| !text.is_empty()),
         ) else {
             return;
         };

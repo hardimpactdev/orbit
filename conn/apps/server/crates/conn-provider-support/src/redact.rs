@@ -56,6 +56,42 @@ fn ends_with_credential_word(key: &str) -> bool {
 
 /// `redactProviderFailureText`.
 pub fn redact(text: &str) -> String {
+    redact_with(text, |_, _, _| true)
+}
+
+/// [`redact`] for what people say or write to each other, where "basic" and "bearer" are words
+/// too: step 3 takes only a value that looks like a credential, or one that an `authorization`
+/// introduces. "The basic idea" stays as it is.
+pub fn conversation(text: &str) -> String {
+    redact_with(text, |before, scheme, value| {
+        let before =
+            before.trim_end_matches(|c| is_space(c) || matches!(c, ':' | '=' | '"' | '\''));
+        let key = before.rsplit(|c| !is_key_char(c)).next();
+        key.is_some_and(|key| key.to_ascii_lowercase().ends_with("authorization"))
+            || looks_random(value)
+            // Hardly a word after "bearer", but well one after "basic".
+            || (scheme == "bearer"
+                && value.len() >= 12
+                && value.trim_end_matches(['.', '=']).contains(['-', '_', '.', '/', '+']))
+    })
+}
+
+/// Whether a word is no word: long, with a digit or letters whose case keeps changing.
+fn looks_random(value: &str) -> bool {
+    value
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| {
+            let rises = part
+                .as_bytes()
+                .windows(2)
+                .filter(|pair| matches!(pair, [a, b] if a.is_ascii_lowercase() && b.is_ascii_uppercase()))
+                .count();
+            part.len() >= 8 && (part.contains(|c: char| c.is_ascii_digit()) || rises >= 2)
+        })
+        || (value.len() >= 16 && value.contains(|c: char| c.is_ascii_digit()))
+}
+
+fn redact_with(text: &str, is_credential: impl Fn(&str, &str, &str) -> bool) -> String {
     let text: String = text
         .chars()
         .map(|c| match c as u32 {
@@ -64,7 +100,7 @@ pub fn redact(text: &str) -> String {
         })
         .collect();
     let text = urls(&text);
-    let text = auth_schemes(&text);
+    let text = auth_schemes(&text, is_credential);
     let text = json_credentials(&text);
     let text = key_value_credentials(&text);
     let text = sk_tokens(&text);
@@ -191,8 +227,9 @@ fn redact_url(matched: &str) -> String {
     format!("{scheme}://{host}{port}{path}{trailing}")
 }
 
-/// Step 3: `\b(Bearer|Basic)\s+[^\s,;]+`, case-insensitive → `$1 [REDACTED]`.
-fn auth_schemes(text: &str) -> String {
+/// Step 3: `\b(Bearer|Basic)\s+[^\s,;]+`, case-insensitive → `$1 [REDACTED]`, where
+/// `is_credential` takes the value, given the text before the scheme and the scheme.
+fn auth_schemes(text: &str, is_credential: impl Fn(&str, &str, &str) -> bool) -> String {
     let c = chars(text);
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -211,7 +248,8 @@ fn auth_schemes(text: &str) -> String {
             while k < c.len() && !is_space(c[k]) && !matches!(c[k], ',' | ';') {
                 k += 1;
             }
-            if j > after && k > j {
+            if j > after && k > j && is_credential(&out, word, &c[j..k].iter().collect::<String>())
+            {
                 out.extend(&c[i..after]);
                 out.push_str(" [REDACTED]");
                 i = k;
@@ -356,6 +394,40 @@ fn sk_tokens(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Conversation keeps its words and loses its credentials.
+    #[test]
+    fn conversation_loses_credentials_and_keeps_words() {
+        for plain in [
+            "the basic idea, and a basic understanding of JavaScript",
+            "Basic JavaScript/TypeScript, the bearer of bad news",
+            "bearer tokens and Basic authentication are basic step-by-step things",
+        ] {
+            assert_eq!(conversation(plain), plain);
+        }
+        for (said, shown) in [
+            (
+                "use api_key=synthetic-key for it",
+                "use api_key=[REDACTED] for it",
+            ),
+            (
+                "send Bearer synthetic0123456789 now",
+                "send Bearer [REDACTED] now",
+            ),
+            (
+                "send basic c3ludGhldGljOnB3 now",
+                "send basic [REDACTED] now",
+            ),
+            ("Bearer synthetic-secret now", "Bearer [REDACTED] now"),
+            (
+                "Authorization: Bearer synthetic then",
+                "Authorization: [REDACTED] [REDACTED] then",
+            ),
+            ("it is sk-synthetic0123456789 ok", "it is [REDACTED] ok"),
+        ] {
+            assert_eq!(conversation(said), shown);
+        }
+    }
 
     /// `failure.test.ts`: "redacts credentials and URL secrets from provider failures".
     #[test]

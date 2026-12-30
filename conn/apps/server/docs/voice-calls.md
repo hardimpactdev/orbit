@@ -51,8 +51,14 @@ agents and other threads stay out, and text that looks like a credential is repl
 only reads these messages; it stores nothing again, however often a call is tried.
 
 What is said without starting a turn becomes ordinary user and assistant messages of the thread,
-each once, with `runId: null`. They are stored before the stream reports `ended`, so the next
-message comes after them. Codex keeps the same words for the next typed turn by itself.
+each once, with `runId: null`. A credential that is said is replaced before anything is stored.
+Codex keeps the same words for the next typed turn by itself.
+
+The words are stored before the stream reports `ended`, also when the server stops during the
+call. If Codex needs more than 5 seconds to end the call, `ended` comes first and the last words
+later. The thread is free by then, but the next typed turn starts, and the next call reads the
+conversation, only once Codex has ended the last one, so neither misses them. Both give up after
+30 seconds: the turn fails and can be sent again, and the call is refused as `timed-out`.
 
 Not covered yet: a rollback leaves what was said in place, and a switch to another provider does
 not hand it over.

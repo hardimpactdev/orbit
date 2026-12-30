@@ -11,7 +11,7 @@ use conn_support::ids::join_id;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use crate::RuntimePolicy;
+use crate::{BoxFuture, RuntimePolicy};
 
 /// The most bytes of SDP one side of a call may send.
 pub const MAX_SDP_BYTES: usize = 64 * 1024;
@@ -94,6 +94,42 @@ impl std::fmt::Debug for HistoryText {
     }
 }
 
+/// The conversation a call starts from, read when the provider is about to send its offer. By
+/// then the thread's last call has ended for the provider too, and everything said in it has
+/// been sent on, so the newest messages are there.
+#[derive(Clone)]
+pub struct History(Arc<dyn Fn() -> BoxFuture<'static, Option<Vec<HistoryText>>> + Send + Sync>);
+
+impl History {
+    pub fn new(
+        read: impl Fn() -> BoxFuture<'static, Option<Vec<HistoryText>>> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(read))
+    }
+
+    /// The newest messages, oldest first. The provider takes what fits. `None` when they
+    /// cannot be read: the call does not start.
+    pub fn read(&self) -> BoxFuture<'static, Option<Vec<HistoryText>>> {
+        (self.0)()
+    }
+}
+
+/// A history that is known already.
+impl From<Vec<HistoryText>> for History {
+    fn from(texts: Vec<HistoryText>) -> Self {
+        Self::new(move || {
+            let texts = texts.clone();
+            Box::pin(async move { Some(texts) })
+        })
+    }
+}
+
+impl std::fmt::Debug for History {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("History(<not read>)")
+    }
+}
+
 /// Marks the ids of what was said in a call.
 const VOICE: &str = "voice";
 
@@ -117,8 +153,7 @@ pub struct StartCallInput {
     pub model_selection: ModelSelection,
     pub runtime_policy: RuntimePolicy,
     pub offer: Sdp,
-    /// The newest messages of the conversation, oldest first. The provider takes what fits.
-    pub history: Vec<HistoryText>,
+    pub history: History,
 }
 
 /// A call the provider answered.

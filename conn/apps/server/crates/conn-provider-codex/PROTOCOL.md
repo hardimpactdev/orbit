@@ -276,7 +276,9 @@ holds the WebRTC media; Conn passes the SDP on and holds the call.
   `thread/closed`, every realtime frame on the thread is dropped and the next call, on any
   session, waits before its offer. The owner is free after 5 s all the same. A stop that fails
   (`-32603 "failed to stop realtime conversation: …"`) leaves the call running, so Conn sends it
-  again until Codex takes it, `thread not found`, or the process ends. Offers and stops go only
+  again until Codex takes it, `thread not found`, or the process ends. A `turn/start` waits for the
+  owed `closed` too, up to 30 s, and a start's `initialItems` are read after it: Codex saves the
+  carryover before it. Offers and stops go only
   to the process that has the thread loaded, and an offer that still waits for room in its input
   is taken back when the owner gives up.
 - **Closed:** any other reason is Codex ending the call.
@@ -291,7 +293,7 @@ holds the WebRTC media; Conn passes the SDP on and holds the call.
   thread, outside any run, known by its thread, realtime session and item id. Speech that is
   still open at a stop comes between the stop and its `closed`. `transcript/done` repeats a part
   of it, and `turnInputAccepted` and `sessionInputSaved` hold text wrapped for the model: Conn
-  uses none of them.
+  uses none of them. Credentials in a segment are replaced before it is mapped.
 - **Carryover:** at the end Codex saves what no turn took to the native thread
   (`sessionInputSaved`, `reason: "sessionEnd"`; 0.180.0 may save it without reporting the item). It asks no
   model, and the next `turn/start` has it. This needs no `flushTranscriptTailOnSessionEnd`, which

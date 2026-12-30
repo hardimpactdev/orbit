@@ -2634,6 +2634,19 @@ fn realtime_direct_tail_once() {
         &[
             segment("rt2", "s1", "user", "yes"),
             segment("rt1", "s2", "user", "yes"),
+            segment(
+                "rt2",
+                "s2",
+                "user",
+                "the basic key: api_key=synthetic-secret, ok?",
+            ),
+            segment(
+                "rt2",
+                "s2",
+                "user",
+                "the basic key: api_key=synthetic-secret, ok?",
+            ),
+            segment("rt2", "s3", "assistant", "Bearer synthetic0123456789"),
         ],
     );
     let events: Vec<Value> = outs
@@ -2663,14 +2676,18 @@ fn realtime_direct_tail_once() {
             ("user", "yes"),
             ("user", "yes"),
             ("assistant", "Noted."),
-            ("user", "yes")
+            ("user", "yes"),
+            ("user", "the basic key: api_key=[REDACTED], ok?"),
+            ("assistant", "Bearer [REDACTED]"),
         ]
     );
     assert_eq!(events.len(), 2 * messages.len(), "one turn item for each");
     let ids: std::collections::HashSet<_> = messages.iter().map(|m| m["id"].to_string()).collect();
     assert_eq!(ids.len(), messages.len());
     assert_eq!(messages[0]["createdAt"], "2026-12-30T21:02:24.546Z");
-    assert!(!format!("{events:?}").contains("wrapper"));
+    // Neither row of a message, nor what is printed of it, holds a credential.
+    let shown = format!("{events:?}{outs:?}{next:?}");
+    assert!(!shown.contains("wrapper") && !shown.contains("synthetic"));
 
     // A long call keeps a bounded memory of what it heard.
     for n in 0..1_000 {

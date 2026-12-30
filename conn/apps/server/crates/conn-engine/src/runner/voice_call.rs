@@ -15,13 +15,16 @@
 //! up; a call that gives up while it waits for another's load leaves nothing behind.
 //!
 //! A call starts from the thread's newest messages ([`recent_history`]), which are only read:
-//! nothing of them is stored again. What is said in the call arrives as ordinary messages
-//! without a run, and all of it is stored before the thread is free, so the next message
-//! comes after it.
+//! nothing of them is stored again. They are read when the provider is about to send the offer,
+//! as the last words of an earlier call may come late. What is said in the call arrives as
+//! ordinary messages without a run. The call's end waits for the store to have them, so the
+//! next message comes after them.
 
 use std::collections::HashMap;
 
-use conn_provider::realtime::{CallEnd, CallFailure, HistoryText, Sdp, Speaker, StartCallInput};
+use conn_provider::realtime::{
+    CallEnd, CallFailure, History, HistoryText, Sdp, Speaker, StartCallInput,
+};
 use tokio::sync::watch;
 
 use super::{
@@ -36,7 +39,7 @@ use crate::store::{StoreResult, Tx};
 const HISTORY_MESSAGES: usize = 128;
 const HISTORY_BYTES: usize = 64 * 1024;
 /// How long the end of a call waits for the store to take what was said.
-const STORE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const STORE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A client's request for a call.
 #[derive(Clone, Debug)]
@@ -150,7 +153,6 @@ struct CallContext {
     instance: String,
     /// The live session holds a scheduled run's side conversation, not the thread's own.
     leaves_side_conversation: bool,
-    history: Vec<HistoryText>,
 }
 
 /// The newest messages of the thread's own conversation, oldest first: what a person sees
@@ -286,10 +288,8 @@ fn admit(tx: &Tx<'_>, calls: &VoiceCalls, owner: u64, tid: &str) -> Result<Admis
                 .and_then(|p| p["workspaceRoot"].as_str().map(str::to_owned)),
         )
     })??;
-    let history = recent_history(tx, tid)?;
     calls.hold(tid, owner);
     Ok(Ok(CallContext {
-        history,
         leaves_side_conversation: provider_thread["id"] != thread["activeProviderThreadId"],
         thread,
         provider_thread,
@@ -410,7 +410,7 @@ impl Inner {
         self: &Arc<Self>,
         thread_id: &str,
         offer: Sdp,
-        mut context: CallContext,
+        context: CallContext,
         stopped: &watch::Receiver<bool>,
         events: &mpsc::Sender<Result<VoiceCallEvent, VoiceCallRefusal>>,
     ) -> Result<CallEnd, VoiceCallRefusal> {
@@ -421,7 +421,6 @@ impl Inner {
         }
         let leaves = gives_up(stopped.clone(), events);
         tokio::pin!(leaves);
-        let history = std::mem::take(&mut context.history);
         let (done, loaded) = oneshot::channel();
         tokio::spawn(Arc::clone(self).load_for_call(thread_id.to_owned(), context, call, done));
         let loaded = tokio::select! {
@@ -446,7 +445,7 @@ impl Inner {
                 model_selection,
                 runtime_policy,
                 offer,
-                history,
+                history: self.call_history(thread_id),
             });
             tokio::select! {
                 biased;
@@ -469,6 +468,31 @@ impl Inner {
         };
         let _ = tokio::time::timeout(STORE_TIMEOUT, self.events_stored(thread_id)).await;
         Ok(end)
+    }
+
+    /// What a call starts from, read once everything the session sent so far is stored.
+    fn call_history(self: &Arc<Self>, thread_id: &str) -> History {
+        let (inner, thread_id) = (Arc::downgrade(self), thread_id.to_owned());
+        History::new(move || {
+            let (inner, tid) = (inner.clone(), thread_id.clone());
+            Box::pin(async move {
+                let inner = inner.upgrade()?;
+                tokio::time::timeout(STORE_TIMEOUT, inner.events_stored(&tid))
+                    .await
+                    .ok()?;
+                let read = inner.db(move |store| {
+                    let tx = store.tx()?;
+                    let history = recent_history(&tx, &tid);
+                    tx.rollback();
+                    history
+                });
+                read.await
+                    .inspect_err(|error| {
+                        eprintln!("conn-engine: could not read a voice call's history: {error}");
+                    })
+                    .ok()
+            })
+        })
     }
 
     /// Waits until no given up call still opens or loads the thread's session.
@@ -527,7 +551,6 @@ impl Inner {
             directory,
             instance,
             leaves_side_conversation,
-            history: _,
         } = context;
         let model_selection: conn_contract::ModelSelection =
             from_json(thread["modelSelection"].clone()).map_err(|e| e.to_string())?;

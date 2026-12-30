@@ -981,7 +981,8 @@ impl Session for FakeSession {
                     .unwrap_or("-")
                     .to_owned();
             crate::lock(&self.calls).push(format!("call {native}"));
-            crate::lock(&self.seeds).push(input.history);
+            let history = input.history.read().await.ok_or(CallFailure::Failed)?;
+            crate::lock(&self.seeds).push(history);
             let (end, mut ended) = oneshot::channel();
             crate::lock(&self.voice.0).insert(input.call, (self.id.as_str().to_owned(), end));
             if input.offer.expose().contains("silent") {

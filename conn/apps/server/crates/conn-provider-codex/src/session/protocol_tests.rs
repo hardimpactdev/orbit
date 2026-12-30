@@ -1002,7 +1002,7 @@ fn call(f: &Fixture, id: u64, kind: &str) -> conn_provider::realtime::StartCallI
         model_selection: selection(),
         runtime_policy: policy(),
         offer: offer(kind),
-        history: Vec::new(),
+        history: Vec::new().into(),
     }
 }
 
@@ -1576,6 +1576,94 @@ async fn direct_tail_once() {
     f.finish().await;
 }
 
+/// Codex saves the last words before its `closed`. A typed turn waits for that, however the
+/// call ends, also in a session opened since. Stop still ends the wait, which has a limit.
+#[tokio::test]
+async fn realtime_direct_tail_once_before_the_next_turn() {
+    tokio::time::timeout(Duration::from_secs(45), async {
+        tokio::join!(
+            Box::pin(turn_waits("slow", false)),
+            Box::pin(turn_waits("slow", true)),
+            Box::pin(turn_waits("unload", false)),
+        );
+    })
+    .await
+    .expect("no turn or stop hangs");
+}
+
+async fn turn_waits(kind: &str, reopen: bool) {
+    let mut f = Fixture::open(
+        "realtime-next",
+        &script_with("null", &[], REALTIME),
+        Duration::from_secs(1),
+    )
+    .await;
+    // Keeps the process when the first session closes.
+    let other = f.second_session().await;
+    waiting(&mut f);
+    let (first, ()) = tokio::join!(f.session.start_call(call(&f, 1, kind)), async {
+        while realtime_starts(&f, "th1") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if kind == "unload" {
+            f.session.stop_call(1).await;
+        }
+    });
+    f.session.stop_call(1).await;
+    drop(first);
+    if reopen {
+        f.session.close().await;
+        let OpenedSession {
+            session, events, ..
+        } = open_session(&f.provider, "s3").await;
+        (f.session, f.events) = (session, events);
+    }
+
+    // Stop takes back a turn that waits.
+    let stopped = turn(&f.thread, 1, "stopped");
+    let abandon = AbandonTurnStartInput {
+        thread_id: stopped.thread_id.clone(),
+        run_id: stopped.run_id.clone(),
+    };
+    let begun = tokio::time::Instant::now();
+    let (refused, ()) = tokio::join!(f.session.start_turn(stopped), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        f.session.abandon_turn_start(abandon).await;
+    });
+    assert!(refused.is_err());
+    assert!(begun.elapsed() < Duration::from_secs(1), "{kind}");
+
+    // Codex stays behind for longer than a turn waits (3 s here).
+    let late = f.session.start_turn(turn(&f.thread, 2, "late")).await;
+    let late = late.unwrap_err().to_string();
+    assert!(late.contains("last voice call"), "{late}");
+
+    let (started, ()) = tokio::join!(f.session.start_turn(turn(&f.thread, 3, "typed")), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(count(&f, "turn/start"), 0, "{kind}: a turn went ahead");
+        std::fs::write(f.dir.join("codex.go"), "").unwrap();
+    });
+    started.unwrap();
+    let speech: Vec<_> = f
+        .until_terminal()
+        .await
+        .into_iter()
+        .filter(|event| event.to_string().contains(":voice:"))
+        .collect();
+    let words: &[_] = if kind == "slow" {
+        &[("user", "one more thing")]
+    } else {
+        &[]
+    };
+    assert_eq!(stored(&speech), said(words), "{kind}");
+    assert_eq!(count(&f, "turn/start"), 1);
+    assert_eq!(count(&f, "thread/realtime/stop"), 1);
+    let loads = usize::from(reopen || kind == "unload");
+    assert_eq!(count(&f, "thread/resume"), loads, "{kind}");
+    other.close().await;
+    f.finish().await;
+}
+
 /// A stored turn item of the thread `t1`, as the engine keeps it.
 fn item(kind: &str, text: &str, more: Value) -> Value {
     let mut item = json!({
@@ -1663,7 +1751,7 @@ async fn initial_items() {
     mixed.push(item("assistant_message", "last answer", plain.clone()));
 
     let mut seed = call(&f, 1, "broken");
-    seed.history = history(&mixed);
+    seed.history = history(&mixed).into();
     let shown = format!("{seed:?}");
     assert!(
         !shown.contains("answer") && !shown.contains("synthetic"),
@@ -1747,7 +1835,7 @@ async fn initial_items() {
     ];
     for (at, (name, items, expected)) in cases.into_iter().enumerate() {
         let mut input = call(&f, 10 + at as u64, "after");
-        input.history = history(&items);
+        input.history = history(&items).into();
         let id = input.call;
         f.session.start_call(input).await.unwrap();
         f.session.stop_call(id).await;

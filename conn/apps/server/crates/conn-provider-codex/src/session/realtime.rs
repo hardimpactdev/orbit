@@ -23,14 +23,16 @@
 //! call's state, and [`crate::mapper::Mapper`] stores each once. A call's end is told only
 //! after them ([`caught_up`]). Codex itself keeps what no turn took for the next turn: at the
 //! end it saves it to the native thread (`sessionInputSaved`, `sessionEnd`) without asking a
-//! model. Conn neither sends that again nor shows it.
+//! model. Conn neither sends that again nor shows it. The save comes before `closed`, so while
+//! a thread owes one, no turn starts there ([`settled`]) and no next call reads the
+//! conversation it starts from: both would miss the last words.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use conn_provider::realtime::{
     CallEnd, CallFailure, HistoryText, MAX_SDP_BYTES, Sdp, Speaker, StartCallInput, StartedCall,
 };
-use conn_provider_support::redact::redact;
+use conn_provider_support::redact::conversation;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -151,8 +153,9 @@ impl Lines {
             .retain(|_, line| line.call.is_some() || line.owes.is_some() || line.writing);
     }
 
-    /// Whether the thread owes the `closed` of an earlier call.
-    fn owes(&self, native: &str) -> bool {
+    /// Whether the thread owes the `closed` of an earlier call. Until that comes, Codex may
+    /// still save what was said to the thread.
+    pub(super) fn owes(&self, native: &str) -> bool {
         self.0
             .get(native)
             .is_some_and(|line| line.owes.is_some() || line.writing)
@@ -369,9 +372,9 @@ pub(super) async fn start(
         ready = ready(inner, &native, &input) => ready,
     };
     let negotiated = match ready {
-        Ok(generation) => tokio::time::timeout(
+        Ok((generation, seed)) => tokio::time::timeout(
             inner.call_setup_timeout,
-            negotiate(inner, &native, generation, &input, answer),
+            negotiate(inner, &native, generation, &input, seed, answer),
         )
         .await
         .unwrap_or(Err(CallFailure::TimedOut)),
@@ -391,21 +394,21 @@ pub(super) async fn start(
 }
 
 /// Waits until the thread is loaded and owes nothing for an earlier call. Returns the process
-/// it is loaded on.
+/// it is loaded on, and the `initialItems` from what the thread holds then.
 async fn ready(
     inner: &Arc<Inner>,
     native: &str,
     input: &StartCallInput,
-) -> Result<u64, CallFailure> {
+) -> Result<(u64, Vec<Value>), CallFailure> {
     let server = &inner.server;
     for _ in 0..LOADS {
         let generation = load(inner, input).await?;
-        let settled = until(server, |lines| !lines.owes(native));
-        tokio::time::timeout(inner.call_setup_timeout, settled)
-            .await
-            .map_err(|_| CallFailure::TimedOut)?;
+        if !settled(inner, native).await {
+            return Err(CallFailure::TimedOut);
+        }
+        let history = input.history.read().await.ok_or(CallFailure::Failed)?;
         if server.generation() == Some(generation) && server.is_loaded(native) {
-            return Ok(generation);
+            return Ok((generation, initial_items(&history)));
         }
         // Codex unloaded the thread meanwhile, or its process ended: the thread loads again.
         if let Some((held, loaded_on)) = &mut inner.lock().thread
@@ -415,6 +418,16 @@ async fn ready(
         }
     }
     Err(CallFailure::Failed)
+}
+
+/// Waits until the thread owes nothing for an earlier call and what was said in it has been
+/// sent on. `false` when that takes too long.
+pub(super) async fn settled(inner: &Inner, native: &str) -> bool {
+    let settled = until(&inner.server, |lines| !lines.owes(native));
+    tokio::time::timeout(inner.call_setup_timeout, settled)
+        .await
+        .is_ok()
+        && caught_up(inner).await
 }
 
 /// Loads the call's thread and checks that no text runs there.
@@ -452,6 +465,7 @@ async fn negotiate(
     native: &str,
     generation: u64,
     input: &StartCallInput,
+    seed: Vec<Value>,
     mut answer: Answer,
 ) -> Result<Sdp, CallFailure> {
     let server = &inner.server;
@@ -463,7 +477,7 @@ async fn negotiate(
         "version": "v3",
         "outputModality": "audio",
         "transport": {"type": "webrtc", "sdp": input.offer.expose()},
-        "initialItems": initial_items(&input.history),
+        "initialItems": seed,
     });
     let reply = {
         let mut writing = Writing {
@@ -515,7 +529,7 @@ fn tokens(text: &str) -> usize {
 fn initial_items(history: &[HistoryText]) -> Vec<Value> {
     let texts: Vec<(Speaker, String)> = history
         .iter()
-        .map(|said| (said.speaker, redact(&said.text)))
+        .map(|said| (said.speaker, conversation(&said.text)))
         .filter(|(_, text)| !text.is_empty())
         .collect();
     let last = |speaker| texts.iter().rposition(|(by, _)| *by == speaker);
@@ -577,14 +591,18 @@ pub(crate) fn is_segment(method: &str, params: &Value) -> bool {
     method == ITEM_COMPLETED && params["item"]["type"] == "transcriptSegment"
 }
 
-/// Waits until the session has sent the events of every frame that came so far.
-pub(super) async fn caught_up(inner: &Inner) {
+/// Waits until the session has sent the events of every frame that came so far. `false` when
+/// it is gone or takes too long.
+pub(super) async fn caught_up(inner: &Inner) -> bool {
     let (done, passed) = oneshot::channel();
     inner
         .server
         .deliver(&inner.inbox, SessionMsg::CaughtUp(done));
     // A session that is gone drops the sender.
-    let _ = tokio::time::timeout(inner.call_stop_timeout, passed).await;
+    matches!(
+        tokio::time::timeout(inner.call_stop_timeout, passed).await,
+        Ok(Ok(()))
+    )
 }
 
 /// The call's end, once what was said before it is on its way to the thread.
