@@ -343,9 +343,6 @@ impl ChatView {
             Some(RequestKey::Question(entry_id)) => Some(entry_id.clone()),
             _ => None,
         };
-        if self.request_stack.is_empty() {
-            self.queue.request_left();
-        }
         let open: Vec<&str> = self
             .own_approvals
             .iter()
@@ -388,22 +385,7 @@ impl ChatView {
             RequestKey::Question(_) => self.render_question_panel(window, body_max, cx)?,
             RequestKey::Secret(entry_id) => self.render_secret_panel(entry_id, body_max, cx)?,
         };
-        // What stands under it is part of it for the pointer, so the queue it opened over stays
-        // open on the way from one to the other.
-        let area = div()
-            .id("request-stack-area")
-            .flex()
-            .flex_col()
-            .w_full()
-            // Of what gives way in a short thread, the body of a request is first.
-            .flex_shrink(100.0)
-            .min_h(px(min_height_px(total)))
-            .pb(px(STACK_GAP_PX))
-            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
-                view.note_request_hover(*hovered, cx);
-            }))
-            .child(self.request_deck(panel, total));
-        Some(area.into_any_element())
+        Some(self.request_deck(panel, total))
     }
 
     /// The current card with its back layers peeking out above it.
@@ -437,7 +419,9 @@ impl ChatView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .min_h_0()
+            // In a short thread its body gives way. Nothing else of the dock does.
+            .min_h(px(min_height_px(total) - STACK_GAP_PX))
+            .mb(px(STACK_GAP_PX))
             .pt(px(LAYER_STEP_PX * layers as f32));
         if layers >= 2 {
             deck = deck.child(layer(16.0, 0.0, 2.0 * LAYER_STEP_PX, 0.70));
@@ -526,11 +510,9 @@ impl ChatView {
             .child(actions)
     }
 
-    /// The row of buttons under a panel's body. A press on it leaves the keyboard where it is: the
-    /// prompt may hold an answer or an edit.
+    /// The row of buttons under a panel's body.
     pub(super) fn request_actions() -> gpui_kit::Div {
         div()
-            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .flex()
             .flex_row()
             .flex_none()

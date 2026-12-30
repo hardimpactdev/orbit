@@ -832,7 +832,7 @@ impl Render for Composer {
                     .child(
                     Textarea::new(&self.textarea)
                         .accessibility_id("composer.input")
-                        .disabled(choice_only && !is_editing_queued)
+                        .disabled(choice_only)
                         .with_size(Size::XSmall)
                         .appearance(false)
                         .bordered(false)

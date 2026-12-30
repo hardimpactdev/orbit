@@ -118,11 +118,6 @@ impl<A> ComposerDraftStore<A> {
         self.parked.get(key)
     }
 
-    /// The text parked under `key`, empty when none is.
-    pub(crate) fn parked_text(&self, key: &str) -> &str {
-        self.parked.get(key).map_or("", |draft| draft.text.as_str())
-    }
-
     /// Every parked draft with its key.
     pub(crate) fn parked_drafts(&self) -> impl Iterator<Item = (&str, &ComposerDraft<A>)> {
         self.parked.iter().map(|(key, draft)| (key.as_str(), draft))

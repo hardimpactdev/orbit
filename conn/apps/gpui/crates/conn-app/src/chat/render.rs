@@ -20,7 +20,7 @@ use super::{
     ASSISTANT_META_HEIGHT_PX, BODY_FONT_PX, BODY_LINE_HEIGHT_PX, COLUMN_INSET_PX,
     COMPOSER_CARD_INSET_PX, COMPOSER_TEXT_PX, ChatEvent, ChatView, THREAD_COLUMN_PX,
     TIMELINE_INSET_PX, UI_FONT_PX, UI_LINE_HEIGHT_PX, USER_ACTIONS_HEIGHT_PX, artifact_template,
-    background_command, background_work, composer_state, icons, markdown, selection,
+    background_command, background_work, composer, composer_state, icons, markdown, selection,
     timeline_layout, timeline_spacing, toc,
 };
 use crate::a11y::ConnA11yExt as _;
@@ -945,7 +945,7 @@ impl ChatView {
 
 /// The part of the thread above the composer and what is attached to it, at least `room_px` high.
 fn above_composer(room_px: f32) -> gpui_kit::Div {
-    div().flex_1().min_h(px(room_px)).w_full()
+    div().flex_1().min_h(px(room_px.max(0.0))).w_full()
 }
 
 impl Render for ChatView {
@@ -995,16 +995,15 @@ impl Render for ChatView {
             .map(composer_state::question_answer_draft_key)
             .or(draft_key);
         let pending_request = self.composer_pending_request();
-        let (prompt_lines, latest_room) = self.dock_room(cx);
-        // A queued message being edited keeps the prompt when the request on top changes: the draft
-        // that is due shows once the edit ends.
-        let editing = self.draft.is_none() && self.editing_queued_run_id.is_some();
+        // What the thread has beyond its least height goes to the prompt. With less, only the room
+        // over the dock gives way.
+        let spare = self.height_px - self.least_height_px(cx);
+        let prompt_lines = composer::lines_with(spare);
+        let latest_room = self.latest_room_px() + spare.min(0.0);
         self.composer.update(cx, |c, cx| {
             c.set_pending_request(pending_request, cx);
             c.set_max_lines(prompt_lines, cx);
-            if !(editing && c.is_editing_queued()) {
-                c.sync_draft_key(draft_key.as_deref(), window, cx);
-            }
+            c.sync_draft_key(draft_key.as_deref(), window, cx)
         });
 
         if self

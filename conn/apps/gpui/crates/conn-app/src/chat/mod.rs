@@ -207,10 +207,11 @@ const USER_ACTIONS_HEIGHT_PX: f32 = USER_ACTIONS_PAD_TOP_PX + card_face::CARD_AC
 const BANNER_ROOM_PX: f32 = 46.0;
 /// The composer card's top, under the timeline's bottom edge: the composer lane's own padding.
 const COMPOSER_CARD_INSET_PX: f32 = 8.0;
-/// What the timeline keeps above the composer and what is attached to it in a short thread: a line of
-/// the latest message over its actions row and the end gap. With everything else at its least it
-/// gives way too, to nothing, so the composer's actions always have their place.
-const LATEST_ROOM_PX: f32 = 96.0;
+/// The room the end of the timeline needs above the composer and what is attached to it: the end gap,
+/// and the last line of a message over its actions row. The lane's own padding is part of it.
+const LATEST_ROOM_PX: f32 =
+    timeline_spacing::END_GAP_PX + ASSISTANT_META_HEIGHT_PX + BODY_LINE_HEIGHT_PX
+        - COMPOSER_CARD_INSET_PX;
 /// Work-log row: minimum height, icon size and icon-to-label gap (`min-h-6`, `size-4`). The
 /// icon box is exactly the icon wide, so the icon sits on the row's left edge.
 const WORK_ROW_MIN_HEIGHT_PX: f32 = 24.0;
@@ -1383,41 +1384,39 @@ impl ChatView {
         }
     }
 
-    /// What the composer and all that is attached to it take besides the prompt's text, with a
-    /// request at its least.
-    fn dock_around_text_px(&self, cx: &App) -> f32 {
+    /// The room the end of the timeline needs over the dock ([`LATEST_ROOM_PX`]). A waiting question's
+    /// own row draws nothing until it is answered, but keeps its gap under the last message.
+    fn latest_room_px(&self) -> f32 {
+        let question_gap = timeline_spacing::BLOCK_GAP_PX
+            - timeline_spacing::BODY_INK_BOTTOM_PX
+            - ASSISTANT_META_HEIGHT_PX
+            - timeline_spacing::WORK_ROW_INK_TOP_PX;
+        if self.request_stack.is_empty() {
+            LATEST_ROOM_PX
+        } else {
+            LATEST_ROOM_PX + question_gap
+        }
+    }
+
+    /// The least height the thread needs: the composer and all that is attached to it, whole, with
+    /// the prompt and a request at their least, under the end of the timeline. The terminal under
+    /// the thread gives way for it, and in a short thread the prompt and the request do.
+    pub(crate) fn least_height_px(&mut self, cx: &App) -> f32 {
+        // The requests the next frame shows.
+        self.refresh_request_stack(cx);
         let banners = self.unstarted_prompts.len()
             + usize::from(self.error_banner.is_some() || self.visible_notice().is_some());
         let request = match self.request_stack.len() {
             0 => 0.0,
             total => request_stack::min_height_px(total),
         };
-        COMPOSER_CARD_INSET_PX
+        self.latest_room_px()
+            + COMPOSER_CARD_INSET_PX
             + banners as f32 * BANNER_ROOM_PX
             + request
             + self.queue_closed_px()
             + self.goal.tray_px()
-            + self.composer.read(cx).height_around_text_px()
-    }
-
-    /// The least height at which the composer and all that is attached to it are whole. The
-    /// requests counted are the ones the next frame shows.
-    pub(crate) fn least_height_px(&mut self, cx: &App) -> f32 {
-        self.refresh_request_stack(cx);
-        self.dock_around_text_px(cx) + composer::least_text_px()
-    }
-
-    /// The most lines the prompt shows before it scrolls, and the room kept above the composer and
-    /// what is attached to it. A short thread gets fewer lines, so the request, the composer's
-    /// actions and the latest message all keep their place in it. The request's body gives way
-    /// first, down to its least height, and that room last.
-    fn dock_room(&self, cx: &App) -> (usize, f32) {
-        let free = self.height_px - LATEST_ROOM_PX - self.dock_around_text_px(cx);
-        let missing = (composer::least_text_px() - free).max(0.0);
-        (
-            composer::lines_in(free),
-            (LATEST_ROOM_PX - missing).max(0.0),
-        )
+            + self.composer.read(cx).least_height_px()
     }
 
     /// Whether a narrow window's side cards lie over the thread. What stays over the timeline is

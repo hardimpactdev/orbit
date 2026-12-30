@@ -14,7 +14,7 @@ use crate::shell::{PANEL_GAP_PX, is_narrow, narrow_panel_width};
 
 use super::{
     ConnMacApp, FilesSubscription, PRIMARY_NOT_READY, PanelOrigin, SeamDrag,
-    TERMINAL_DRAWER_DEFAULT_PX, TERMINAL_DRAWER_LEAST_PX, agent_panel_tab,
+    TERMINAL_DRAWER_DEFAULT_PX, TERMINAL_DRAWER_MIN_PX, agent_panel_tab,
     clamp_terminal_drawer_height,
 };
 
@@ -1350,8 +1350,8 @@ impl ConnMacApp {
 
     /// The heights the thread and the terminal under it are drawn at in a window `viewport_h` high:
     /// the thread's card's content, less the terminal at the height kept for it. In a short window
-    /// the terminal gives way to the thread's composer and what is attached to it, so its actions
-    /// stay over the terminal. A taller window, or a shorter composer, shows the kept height again.
+    /// the terminal gives way to the thread's least height, down to its own. The kept height shows
+    /// again once there is room.
     pub(super) fn chat_and_drawer_heights(
         &self,
         viewport_h: f32,
@@ -1366,7 +1366,7 @@ impl ConnMacApp {
         }
         let least = self.chat.update(cx, |chat, cx| chat.least_height_px(cx));
         let drawer = clamp_terminal_drawer_height(self.terminal_drawer_height, viewport_h)
-            .min((card - least).max(TERMINAL_DRAWER_LEAST_PX));
+            .min((card - least).max(TERMINAL_DRAWER_MIN_PX));
         (card - drawer, drawer)
     }
 

@@ -140,8 +140,6 @@ pub(crate) fn register_keybindings(cx: &mut App) {
 const TERMINAL_DRAWER_DEFAULT_PX: f32 = 280.0;
 /// `MIN_DRAWER_HEIGHT` in `ThreadTerminalDrawer.tsx`.
 const TERMINAL_DRAWER_MIN_PX: f32 = 180.0;
-/// The least of the drawer that shows, in a window too short for it and a whole composer.
-const TERMINAL_DRAWER_LEAST_PX: f32 = 80.0;
 /// `MAX_DRAWER_HEIGHT_RATIO` in `ThreadTerminalDrawer.tsx`.
 const TERMINAL_DRAWER_MAX_RATIO: f32 = 0.75;
 

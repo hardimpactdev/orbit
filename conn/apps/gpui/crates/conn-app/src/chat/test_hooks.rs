@@ -123,16 +123,6 @@ impl ChatView {
         self.anchored_prompt.clone()
     }
 
-    /// Loads a queued message into the composer, as its Edit does.
-    pub(crate) fn edit_queued_run_for_test(
-        &mut self,
-        run_id: &str,
-        window: &mut gpui_kit::Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.edit_queued_run(run_id, window, cx);
-    }
-
     /// Returns the child composer entity for headless GPUI tests.
     pub(crate) fn composer_for_test(&self) -> Entity<Composer> {
         self.composer.clone()

@@ -293,15 +293,15 @@ impl ChatView {
         if !question.allow_custom_answer {
             return;
         }
-        let typed = self.composer.update(cx, |composer, cx| {
-            composer.take_answer_text(entry_id, window, cx)
-        });
+        let typed = self
+            .composer
+            .update(cx, |composer, cx| composer.take_answer_text(window, cx));
         let Some(thread_id) = self.thread_id.as_deref() else {
             return;
         };
         let draft = thread_draft_key(thread_id);
         let moved = self.composer.update(cx, |composer, _| {
-            composer.edit_unshown_text(&draft, |prompt| {
+            composer.edit_parked_text(&draft, |prompt| {
                 Some(carry_displaced_into_prompt(prompt, &typed))
             })
         });
@@ -334,7 +334,7 @@ impl ChatView {
         let key = format!("{entry_id}:{question_id}");
         let displaced = &mut self.question_panel.displaced;
         self.composer.update(cx, |composer, _| {
-            composer.edit_unshown_text(&draft, |prompt| {
+            composer.edit_parked_text(&draft, |prompt| {
                 displaced.withdraw(&draft, &key, value, prompt)
             })
         });
@@ -354,10 +354,10 @@ impl ChatView {
             return;
         }
         self.composer.update(cx, |composer, cx| {
-            if composer.question_panel_status(entry_id, cx).voice_active {
+            if composer.question_panel_status(cx).voice_active {
                 composer.finish_dictation_and_submit(window, cx);
             } else {
-                composer.submit_answer(entry_id, window, cx);
+                composer.submit(window, cx);
             }
         });
     }
@@ -523,18 +523,15 @@ impl ChatView {
         let context_expanded = state.context_expanded;
 
         // Nothing in a choice-only question takes the keyboard, so the digit shortcuts work at
-        // once (Conn's disabled editor does not hold the focus either). A queued message being
-        // edited keeps it until the edit ends.
+        // once (Conn's disabled editor does not hold the focus either).
         if !question.allow_custom_answer
-            && !self.composer.read(cx).is_editing_queued()
             && self.question_panel.focus_claimed.as_ref() != Some(&(entry_id.clone(), index))
         {
             window.focus(&self.question_panel.focus, cx);
             self.question_panel.focus_claimed = Some((entry_id.clone(), index));
         }
 
-        let status = self.composer.read(cx).question_panel_status(&entry_id, cx);
-        let editing_queued = self.composer.read(cx).is_editing_queued();
+        let status = self.composer.read(cx).question_panel_status(cx);
         let typed_active = question.allow_custom_answer && !status.typed.trim().is_empty();
         let answered = typed_active || question.resolve_answer(draft.as_ref()).is_some();
         let primary = question_primary(PrimaryInput {
@@ -828,10 +825,6 @@ impl ChatView {
                 hsla(colors.inner),
             )
             .test_support()
-            .when(editing_queued, |panel| {
-                // The prompt keeps the keyboard for the message in it.
-                panel.on_any_mouse_down(|_, window, _| window.prevent_default())
-            })
             .track_focus(&self.question_panel.focus)
             .on_key_down(cx.listener(|view, event, window, cx| {
                 view.on_question_key(event, window, cx, false);

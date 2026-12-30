@@ -961,6 +961,14 @@ impl Composer {
         }
     }
 
+    /// True while the editor shows a non-empty answer to the question of timeline entry
+    /// `entry_id`: the user is answering it, so the request stack keeps it on top.
+    pub(crate) fn is_answering_question(&self, entry_id: &str, cx: &gpui_kit::App) -> bool {
+        self.drafts.active_key()
+            == Some(super::composer_state::question_answer_draft_key(entry_id).as_str())
+            && !self.textarea.read(cx).value().trim().is_empty()
+    }
+
     /// Sets the pending approval or question a send answers.
     pub(crate) fn set_pending_request(
         &mut self,
@@ -1060,11 +1068,11 @@ impl Composer {
         }
     }
 
-    /// What the docked composer takes besides its text: the card's own parts, as last drawn
-    /// (staged files and tools take more lines in a narrow thread), and what stands under the card.
-    /// The goal is the chat's to count.
-    pub(super) fn height_around_text_px(&self) -> f32 {
-        self.card_around_text_px + self.bottom_px()
+    /// The least height of the docked composer: its card as last drawn (staged files and tools take
+    /// more lines in a narrow thread) with the fewest lines of text, and what stands under it. The
+    /// goal is the chat's to count.
+    pub(super) fn least_height_px(&self) -> f32 {
+        COMPOSER_MIN_LINES as f32 * TEXT_LINE_PX + self.card_around_text_px + self.bottom_px()
     }
 
     /// Notes what the card just drawn takes besides its text. A change lays the thread out again.
@@ -1230,15 +1238,10 @@ impl Composer {
     }
 }
 
-/// The least height of the prompt's text.
-pub(super) fn least_text_px() -> f32 {
-    COMPOSER_MIN_LINES as f32 * TEXT_LINE_PX
-}
-
-/// The lines of the prompt that fit in `height_px`, within what it shows at least and at most.
-pub(super) fn lines_in(height_px: f32) -> usize {
-    let lines = (height_px / TEXT_LINE_PX).floor();
-    (lines.max(0.0) as usize).clamp(COMPOSER_MIN_LINES, COMPOSER_MAX_LINES)
+/// The most lines the prompt shows with `spare_px` more than its least height.
+pub(super) fn lines_with(spare_px: f32) -> usize {
+    let more = (spare_px / TEXT_LINE_PX).clamp(0.0, COMPOSER_MAX_LINES as f32) as usize;
+    (COMPOSER_MIN_LINES + more).min(COMPOSER_MAX_LINES)
 }
 
 /// Composer card surface fill and border from `conn_theme::Tokens`.
