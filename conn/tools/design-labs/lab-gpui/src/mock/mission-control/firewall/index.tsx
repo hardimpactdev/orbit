@@ -51,6 +51,7 @@ export default function FirewallPage({ item, open }: PageProps) {
   return (
     <Page
       label="Firewall"
+      line={false}
       search={search}
       onSearch={setSearch}
       searchLabel="Search rules"
@@ -82,9 +83,10 @@ export default function FirewallPage({ item, open }: PageProps) {
           Allow or deny traffic to add the first one.
         </EmptyState>
       ) : (
-        <div className="mcx-firewall-list">
+        <div className="mcx-list mcx-firewall-list">
           <Table
             label="Firewall"
+            roomy
             rows={shown}
             rowId={(rule) => rule.id}
             onOpen={(rule) => open({ item: rule.id })}
