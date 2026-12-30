@@ -22,6 +22,7 @@ pub mod bus_access;
 pub mod capacity;
 pub mod clusters;
 pub mod conn;
+pub mod counters;
 pub mod create_failures;
 pub mod databases;
 pub mod deployments;
@@ -1201,6 +1202,9 @@ async fn insert_operation_in_tx(op: &mut Operation) -> Result<()> {
             .await?;
     }
     realtime::created(Record::Operation(op.id)).await?;
+    if !op.status.is_open() {
+        counters::count_operation(op).await?;
+    }
     Ok(())
 }
 
@@ -1222,7 +1226,7 @@ async fn store_operation(op: &Operation) -> Result<i64> {
          RETURNING rowid",
     )?
     .bind(op.id.to_string())
-    .bind(node)
+    .bind(&node)
     .bind(&op.kind)
     .bind(input.to_string())
     .bind(op.status.as_str())
@@ -1236,6 +1240,9 @@ async fn store_operation(op: &Operation) -> Result<i64> {
     .await?
     .ok_or_else(|| laravel::Error::msg("insert operation returned no rowid"))?;
     idempotency::admit(op).await?;
+    if op.status.is_open() {
+        counters::expect_operation(&op.kind, &node).await?;
+    }
     Ok(rowid)
 }
 
@@ -1517,7 +1524,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         .bind(op.id.to_string())
         .delete()
         .await?;
-    Ok(())
+    counters::count_operation(op).await
 }
 
 /// The Instance whose ended create or deploy may have changed whether copies of its Project's default are admitted.

@@ -18,10 +18,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use futures::TryStreamExt as _;
+use futures::stream::BoxStream;
 use orbit_bulk::Error;
 use orbit_bulk::session::{Block, Sink};
 use orbit_bulk::staging::Stored;
 use orbit_proto::bulk::Carrier;
+use orbit_proto::object::ReadError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -253,19 +257,22 @@ fn check(input: &StartInput) -> Result<Driver, String> {
 /// Downloads the artifact of a name, size and digest over the bulk lane into a sink. It blocks until the sink holds it all.
 pub type Download = Arc<dyn Fn(&str, &Stored, DumpSink) -> Result<(), Error> + Send + Sync>;
 
+/// Reads an object of this node's in-bucket through the Hub's object relay, chunk by chunk.
+pub type ReadObject =
+    Arc<dyn Fn(&str) -> BoxStream<'static, Result<Bytes, ReadError>> + Send + Sync>;
+
 /// Node settings for a database import.
-pub struct ImportNode<'a> {
+pub struct ImportNode {
     /// This node's end of the bulk lane; none on an agent without one.
     pub download: Option<Download>,
-    pub nats: Option<(&'a async_nats::Client, &'a tokio::runtime::Handle)>,
-    pub subject_prefix: &'a str,
-    pub node: &'a str,
+    /// This node's end of the Hub's object relay, and the runtime that drives it; none on an agent without the Hub.
+    pub relay: Option<(ReadObject, tokio::runtime::Handle)>,
     pub postgres_port: u16,
 }
 
 /// Loads one dump and answers its result. A refusal before the load (the login, the database's identity, a database
 /// with tables, the dump) answers with `database_state: unchanged`.
-pub fn import(node: &ImportNode<'_>, params: &Value) -> Result<Value, String> {
+pub fn import(node: &ImportNode, params: &Value) -> Result<Value, String> {
     let input: StartInput = serde_json::from_value(params.clone()).map_err(|_| {
         "params must hold import, address, database, username, password and dump".to_string()
     })?;
@@ -277,15 +284,11 @@ pub fn import(node: &ImportNode<'_>, params: &Value) -> Result<Value, String> {
                 .ok_or("the agent has no bulk lane for the dump")?,
         ),
         Carrier::Nats => {
-            let (client, runtime) = node
-                .nats
+            let (read, runtime) = node
+                .relay
+                .clone()
                 .ok_or("the agent has no NATS connection for the dump")?;
-            DumpSource::Relay {
-                client: client.clone(),
-                runtime: runtime.clone(),
-                prefix: node.subject_prefix.to_owned(),
-                node: node.node.to_owned(),
-            }
+            DumpSource::Relay { read, runtime }
         }
     };
     let address = session::address(&json!({"address": input.address}))?;
@@ -370,10 +373,8 @@ impl Read for ObjectReader {
 enum DumpSource {
     /// This node's in-bucket, read through the Hub's object relay as this node.
     Relay {
-        client: async_nats::Client,
+        read: ReadObject,
         runtime: tokio::runtime::Handle,
-        prefix: String,
-        node: String,
     },
     /// What the Hub keeps for this node in its artifact store.
     Bulk(Download),
@@ -452,13 +453,8 @@ fn open_object(
 ) -> Result<(ObjectReader, Arc<AtomicU64>), Unopened> {
     let (Opened { chunks, first }, open, stall) = match source {
         DumpSource::Bulk(download) => (open_bulk(download, dump)?, BULK_OPEN, BULK_STALL),
-        DumpSource::Relay {
-            client,
-            runtime,
-            prefix,
-            node,
-        } => (
-            open_relayed(client, runtime, prefix, node, dump)?,
+        DumpSource::Relay { read, runtime } => (
+            open_relayed(read, runtime, dump)?,
             CHECK + Duration::from_secs(1),
             STALL,
         ),
@@ -485,22 +481,19 @@ fn open_object(
 
 /// Opens the object through the Hub's object relay on the agent's runtime and streams it from a thread of its own.
 fn open_relayed(
-    client: &async_nats::Client,
+    read: &ReadObject,
     runtime: &tokio::runtime::Handle,
-    prefix: &str,
-    node: &str,
     dump: &DumpObject,
 ) -> Result<Opened, Unopened> {
     let (opened, first) = mpsc::channel();
     let (sender, chunks) = mpsc::sync_channel(CHUNKS);
-    let (client, runtime) = (client.clone(), runtime.clone());
-    let (prefix, node, name) = (prefix.to_owned(), node.to_owned(), dump.name.clone());
+    let (mut object, runtime) = (read(&dump.name), runtime.clone());
     std::thread::Builder::new()
         .name("database-dump".to_owned())
         .spawn(move || {
             runtime.block_on(async move {
-                let mut reader = orbit_proto::object::Reader::new(client, &prefix, &node, &name);
-                let Ok(Ok(first)) = tokio::time::timeout(CHECK, reader.next()).await else {
+                let first = tokio::time::timeout(CHECK, object.try_next()).await;
+                let Ok(Ok(first)) = first else {
                     let _ = opened.send(Err(Unopened::File));
                     return;
                 };
@@ -514,7 +507,7 @@ fn open_relayed(
                     if sender.send(Ok(chunk.to_vec())).is_err() {
                         return;
                     }
-                    next = match tokio::time::timeout(STALL, reader.next()).await {
+                    next = match tokio::time::timeout(STALL, object.try_next()).await {
                         Ok(Ok(chunk)) => chunk,
                         Ok(Err(_)) | Err(_) => {
                             let _ = sender.send(Err(()));
@@ -1263,12 +1256,10 @@ mod tests {
         assert_eq!(splitter.next_item().unwrap_err().message(), "read failed");
     }
 
-    fn ctx() -> ImportNode<'static> {
+    fn ctx() -> ImportNode {
         ImportNode {
             download: None,
-            nats: None,
-            subject_prefix: "orbit",
-            node: "test",
+            relay: None,
             postgres_port: 5432,
         }
     }

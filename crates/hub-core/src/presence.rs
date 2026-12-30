@@ -3131,6 +3131,70 @@ mod tests {
         assert!(ready());
     }
 
+    /// The agent's own way to the Hub, over a real bus. After its connection was lost, the first report of the same run is above all
+    /// that the Hub took before, so the Hub takes what it says. An answer alone proves nothing: a report that is no newer gets the
+    /// same one, and changes nothing.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_node_that_reconnects_to_the_bus_is_taken_at_its_word_again() {
+        use crate::live_bus::{LiveBus, eventually, identity};
+        use orbit_ai_forwarder::Uplink;
+
+        let state = (*laravel::container::resolve::<AppState>().await.unwrap()).clone();
+        let mut bus = LiveBus::serving(&state).await;
+        let now = Utc::now();
+        db::insert_node("new", "new", &[], now).await.unwrap();
+        db::access::set_address("new", Some("10.44.0.33"))
+            .await
+            .unwrap();
+        let agent = bus.join(&state, "new").await;
+        answer_nodes(&state);
+        let id = identity("new").await;
+        let uplink = Uplink::over_bus(agent.clone(), &id);
+        let sequence = orbit_proto::state::Sequence::default();
+        let seal_key = seal::SealKey::generate().public();
+        let report = |version: &str| {
+            let mut agent = test_agent_state(seal_key.clone());
+            agent.version = version.into();
+            agent.ai_router_direct_ready = true;
+            minimal_state(&id, None, 0, Some(agent))
+        };
+        let version = || state.presence.last_agent("new").map(|agent| agent.version);
+        let ready = || state.presence.ai_router_direct_ready("new");
+        let mut high = report("1");
+        for _ in 0..5 {
+            sequence.stamp(&mut high);
+            uplink.report_state(&high).await.unwrap();
+        }
+        assert_eq!((high.seq, version()), (5, Some("1".into())));
+        eventually(async || ready()).await;
+
+        bus.stop().await;
+        eventually(async || state.presence.transport("new").is_none()).await;
+        assert!(uplink.report_state(&high).await.is_err());
+        assert!(!ready());
+        bus.start().await;
+        let on_bus = Some(Transport::Bus);
+        eventually(async || state.presence.transport("new") == on_bus).await;
+        agent.connected().await;
+
+        // One that starts to count anew is answered, and says nothing to the Hub.
+        let mut anew = report("2");
+        (anew.boot_id, anew.seq) = (high.boot_id, 1);
+        let answered = async || {
+            eventually(async || uplink.report_state(&anew).await.is_ok()).await;
+        };
+        answered().await;
+        assert_eq!(version(), Some("1".into()), "a receipt is no proof");
+        assert!(!ready());
+        // The agent's own next one.
+        let mut next = report("2");
+        sequence.stamp(&mut next);
+        assert_eq!((next.boot_id, next.seq), (high.boot_id, 6));
+        uplink.report_state(&next).await.unwrap();
+        assert_eq!(version(), Some("2".into()));
+        eventually(async || ready()).await;
+    }
+
     /// A report over the bus counts as one over NATS. The bucket keeps the last put from before the node moved, which the Hub
     /// reads again each time it comes back to NATS.
     #[laravel::test(app = crate::testing::testing)]

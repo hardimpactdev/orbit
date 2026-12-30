@@ -1,0 +1,34 @@
+---
+title: "metrics:counters"
+sidebarTitle: "metrics:counters"
+openapi: "/openapi.json GET /api/v1/metrics/counters"
+description: "Scrape the Hub's durable event counters in Prometheus format."
+---
+
+Scrape the totals of finished Operations, production deploys, ended tasks and their final tokens in Prometheus exposition format. [Event counters](/concepts/metrics#event-counters) lists the metrics, their labels and how to read increases.
+
+<div className="flow-at" data-chart="metrics/counters"></div>
+
+```bash
+curl -s "$HUB/api/v1/metrics/counters"
+```
+
+```text
+orbit_counter_epoch_start_timestamp_seconds{epoch="5f0c…"} 1798640000.5
+orbit_operations_total{epoch="5f0c…",kind="node.converge",node="*",status="succeeded"} 4
+orbit_operations_baseline_timestamp_seconds{epoch="5f0c…",kind="node.converge",node="*",status="succeeded",baseline="zero"} 1798640000.5
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity. Peers with Hub access and the node that runs Metrics can read it (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the [`metrics`](/concepts/metrics) extension (`409 extension.disabled` when off). With the [`tasks`](/concepts/tasks) extension off, the scrape leaves out the task and token series. The Hub counts in both cases.
+- **Reads only**: A scrape reads the stored totals. It changes nothing, asks no node and reads no history.
+- **MCP**: Not available. The managed Prometheus reads it over HTTP.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `metrics.scraper_required` | Unknown WireGuard peer, forbidden cross-origin browser request, or a peer that neither has Hub access nor runs Metrics. |
+| `409` | `extension.disabled` | The `metrics` extension switch is off. |

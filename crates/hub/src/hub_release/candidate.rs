@@ -24,7 +24,7 @@ use orbit_hub_core::{
 };
 use uuid::Uuid;
 
-use super::install::{LAYOUTS, Layout};
+use super::install::{LAYOUT, Layout};
 use super::swap::{self, Plan, Upgrade};
 use super::{Health, Outcome, ResultRecord, VERSION, backup};
 use crate::{app, db};
@@ -47,7 +47,7 @@ pub(crate) async fn stand_by(
     broker: impl AsyncFnOnce() -> Result<()>,
 ) -> Result<Option<Provisional>> {
     forget_rehearsals(database)?;
-    let Some(plan) = open_release(&LAYOUTS).await? else {
+    let Some(plan) = open_release(&LAYOUT).await? else {
         return Ok(None);
     };
     let started = plan.upgrade()? == Some(Upgrade::Started);
@@ -125,7 +125,7 @@ async fn is_upgraded() -> Result<bool> {
 }
 
 /// The plan of the release that is open in the journal.
-async fn open_release(layouts: &[Layout; 2]) -> Result<Option<Plan>> {
+async fn open_release(layout: &Layout) -> Result<Option<Plan>> {
     if !has_table("hub_releases").await? {
         return Ok(None);
     }
@@ -135,7 +135,7 @@ async fn open_release(layouts: &[Layout; 2]) -> Result<Option<Plan>> {
         return Ok(None);
     };
     swap::find_plan(
-        layouts,
+        layout,
         operation.parse::<Uuid>().context("invalid open release")?,
     )
 }
@@ -434,15 +434,14 @@ mod tests {
     }
 
     /// The journal the previous Hub leaves for its release of `target`.
-    fn launch(layouts: &[Layout; 2], database: &Path, operation: Uuid, target: &str) {
-        let layout = install::legacy(layouts);
+    fn launch(layout: &Layout, database: &Path, operation: Uuid, target: &str) {
         let root = &layout.root;
         fs::create_dir_all(swap::journal(root, operation)).unwrap();
         let plan = Plan {
             operation,
             root: root.clone(),
-            previous_layout: Some(layout.clone()),
-            target_layout: Some(layout.clone()),
+            previous_layout: layout.clone(),
+            target_layout: layout.clone(),
             previous: PREVIOUS.into(),
             target: target.into(),
             snapshot: root.join("snapshot"),
@@ -455,8 +454,8 @@ mod tests {
     }
 
     /// The installed binary of `commit`, where the previous Hub's plan expects it.
-    fn binary(layouts: &[Layout; 2], commit: &str) -> PathBuf {
-        let binary = install::binary(install::legacy(layouts), commit);
+    fn binary(layout: &Layout, commit: &str) -> PathBuf {
+        let binary = install::binary(layout, commit);
         fs::create_dir_all(binary.parent().unwrap()).unwrap();
         fs::write(&binary, commit).unwrap();
         binary
@@ -464,18 +463,18 @@ mod tests {
 
     /// What a Hub started from the installed `commit` finds, with that commit as its build stamp.
     async fn waiting(
-        layouts: &[Layout; 2],
+        layout: &Layout,
         database: &Path,
         commit: &str,
     ) -> Result<Option<Provisional>> {
-        let Some(plan) = open_release(layouts).await? else {
+        let Some(plan) = open_release(layout).await? else {
             return Ok(None);
         };
         let candidate = Provisional {
             plan,
             database: database.to_owned(),
         };
-        let waits = candidate.waits(&binary(layouts, commit), commit).await?;
+        let waits = candidate.waits(&binary(layout, commit), commit).await?;
         Ok(waits.then_some(candidate))
     }
 
@@ -548,11 +547,7 @@ mod tests {
 
     /// A database as the previous Hub left it when its updater started this one for `operation`, with a finished rollout
     /// and a quarantined macOS assignment.
-    async fn released(
-        layouts: &[Layout; 2],
-        database: &Path,
-        operation: Uuid,
-    ) -> laravel::Result<()> {
+    async fn released(layout: &Layout, database: &Path, operation: Uuid) -> laravel::Result<()> {
         app::migrate_without(&[hub_names::AGENT_SLOT]).await?;
         app::to_present_names().await?;
         write(
@@ -576,7 +571,7 @@ mod tests {
                         'sha', 4, 1, 'job', 5, 'slot-0', 'quarantined', 't', 't');"
             ),
         );
-        launch(layouts, database, operation, TARGET);
+        launch(layout, database, operation, TARGET);
         Ok(())
     }
 
@@ -679,16 +674,16 @@ mod tests {
     async fn a_start_that_fails_after_the_verdict_gives_the_previous_hub_its_database_back() {
         let dir = tempfile::tempdir().unwrap();
         let database = &dir.path().join(backup::DATABASE);
-        let layouts = &install::layouts(dir.path(), "orbit");
+        let layout = &install::layout(dir.path(), "orbit");
         let operation = Uuid::new_v4();
         hub(database)
             .scope(async || {
-                released(layouts, database, operation).await?;
+                released(layout, database, operation).await?;
                 let (former, reads) = (schema(database), previous_reads(database));
                 let mut state = crate::AppState::offline().await;
                 state.nats = async_nats::connect(broker_with_an_account_only().await).await.unwrap();
 
-                let candidate = waiting(layouts, database, TARGET).await.unwrap().unwrap();
+                let candidate = waiting(layout, database, TARGET).await.unwrap().unwrap();
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let account = async || {
                     async_nats::jetstream::new(state.nats.clone()).query_account().await?;
@@ -761,13 +756,13 @@ mod tests {
             let dir = dir.path().join(case);
             fs::create_dir(&dir).unwrap();
             let database = &dir.join(backup::DATABASE);
-            let layouts = &install::layouts(&dir, "orbit");
+            let layout = &install::layout(&dir, "orbit");
             let operation = Uuid::new_v4();
             hub(database)
                 .scope(async || {
-                    released(layouts, database, operation).await?;
+                    released(layout, database, operation).await?;
                     let (former, reads) = (schema(database), previous_reads(database));
-                    let candidate = waiting(layouts, database, TARGET).await.unwrap().unwrap();
+                    let candidate = waiting(layout, database, TARGET).await.unwrap().unwrap();
                     verified(&candidate.plan);
                     candidate.begin().unwrap();
                     let candidate = candidate
@@ -780,7 +775,7 @@ mod tests {
                             // The next start finds the journal as the one before left it, and so does one after that.
                             drop(candidate);
                             for _ in 0..2 {
-                                let plan = open_release(layouts).await.unwrap().unwrap();
+                                let plan = open_release(layout).await.unwrap().unwrap();
                                 assert_eq!(plan.upgrade().unwrap(), Some(Upgrade::Started));
                                 let next = Provisional {
                                     plan,
@@ -816,9 +811,9 @@ mod tests {
                                 .unwrap();
                             let told = told.expect("the Hub hears that it stays").unwrap();
                             assert_eq!(told, upgrade().unwrap(), "once that is recorded");
-                            let plan = open_release(layouts).await.unwrap().unwrap();
+                            let plan = open_release(layout).await.unwrap().unwrap();
                             assert_eq!(plan.upgrade().unwrap(), Some(Upgrade::Confirmed));
-                            assert!(waiting(layouts, database, TARGET).await.unwrap().is_none());
+                            assert!(waiting(layout, database, TARGET).await.unwrap().is_none());
                             assert!(is_upgraded().await.unwrap());
                             return Ok(());
                         }
@@ -847,7 +842,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let database = &dir.path().join(backup::DATABASE);
-        let layouts = &install::layouts(dir.path(), "orbit");
+        let layout = &install::layout(dir.path(), "orbit");
         let live = nats_auth::tests::Live::boot().await;
         let key = nkeys::KeyPair::new_user();
         let archive: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
@@ -898,7 +893,7 @@ mod tests {
         let operation = Uuid::new_v4();
         hub(database)
             .scope(async || {
-                released(layouts, database, operation).await?;
+                released(layout, database, operation).await?;
                 let public = key.public_key();
                 write(
                     database,
@@ -920,7 +915,7 @@ mod tests {
                     assert_eq!(stored.bytes, 4);
                 };
 
-                let candidate = waiting(layouts, database, TARGET).await.unwrap().unwrap();
+                let candidate = waiting(layout, database, TARGET).await.unwrap().unwrap();
                 verified(&candidate.plan);
                 candidate.begin().unwrap();
                 let state = started().await;
@@ -994,24 +989,24 @@ mod tests {
     async fn a_target_with_another_build_stamp_leaves_the_database_alone() {
         let dir = tempfile::tempdir().unwrap();
         let database = &dir.path().join(backup::DATABASE);
-        let layouts = &install::layouts(dir.path(), "orbit");
+        let layout = &install::layout(dir.path(), "orbit");
         let operation = Uuid::new_v4();
         hub(database)
             .scope(async || {
-                released(layouts, database, operation).await?;
+                released(layout, database, operation).await?;
                 let (former, reads) = (schema(database), previous_reads(database));
                 let candidate = Provisional {
-                    plan: open_release(layouts).await.unwrap().unwrap(),
+                    plan: open_release(layout).await.unwrap().unwrap(),
                     database: database.clone(),
                 };
-                let target = binary(layouts, TARGET);
+                let target = binary(layout, TARGET);
                 let refused = candidate
                     .waits(&target, env!("CARGO_PKG_VERSION"))
                     .await
                     .unwrap_err();
                 assert!(refused.to_string().contains("reports version"), "{refused}");
                 let refused = candidate
-                    .waits(&binary(layouts, RETRY), TARGET)
+                    .waits(&binary(layout, RETRY), TARGET)
                     .await
                     .unwrap_err();
                 assert!(
@@ -1061,14 +1056,14 @@ mod tests {
     async fn a_switch_back_leaves_the_previous_hub_its_database_and_the_next_upgrade_its_history() {
         let dir = tempfile::tempdir().unwrap();
         let database = &dir.path().join(backup::DATABASE);
-        let layouts = &install::layouts(dir.path(), "orbit");
+        let layout = &install::layout(dir.path(), "orbit");
         let [failed, retry] = [Uuid::new_v4(), Uuid::new_v4()];
         let now = "2026-12-26T10:00:00Z";
         hub(database)
             .scope(async || {
-                released(layouts, database, failed).await?;
+                released(layout, database, failed).await?;
                 let (former, mut reads) = (schema(database), previous_reads(database));
-                let plan = waiting(layouts, database, TARGET).await.unwrap().unwrap().plan;
+                let plan = waiting(layout, database, TARGET).await.unwrap().unwrap().plan;
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let address = listener.local_addr().unwrap();
                 let refused = prove(&plan, listener, database, None, async || Ok(()), async |_| {
@@ -1102,8 +1097,8 @@ mod tests {
                             VALUES ('{retry}', '{RETRY}', 'deploy', '{PREVIOUS}', 'running', '{now}', '{now}');"
                     ),
                 );
-                launch(layouts, database, retry, RETRY);
-                let plan = waiting(layouts, database, RETRY).await.unwrap().unwrap().plan;
+                launch(layout, database, retry, RETRY);
+                let plan = waiting(layout, database, RETRY).await.unwrap().unwrap().plan;
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 prove(&plan, listener, database, None, async || Ok(()), async |_| Ok(ended(Outcome::Verified)))
                     .await
@@ -1111,7 +1106,7 @@ mod tests {
                 assert_eq!(schema(database), former, "the upgrade is the start's");
                 for _ in 0..2 {
                     app::migrate().await?;
-                    assert!(waiting(layouts, database, RETRY).await.unwrap().is_none());
+                    assert!(waiting(layout, database, RETRY).await.unwrap().is_none());
                     for (id, operation, outcome) in
                         [(5, failed, Outcome::SwitchedBack), (6, retry, Outcome::Running)]
                     {
@@ -1149,12 +1144,12 @@ mod tests {
     async fn a_hub_that_cannot_upgrade_never_answers_and_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let database = &dir.path().join(backup::DATABASE);
-        let layouts = &install::layouts(dir.path(), "orbit");
+        let layout = &install::layout(dir.path(), "orbit");
         let operation = Uuid::new_v4();
         hub(database)
             .scope(async || {
-                released(layouts, database, operation).await?;
-                let plan = waiting(layouts, database, TARGET)
+                released(layout, database, operation).await?;
+                let plan = waiting(layout, database, TARGET)
                     .await
                     .unwrap()
                     .unwrap()

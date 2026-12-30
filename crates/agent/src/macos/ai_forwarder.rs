@@ -636,9 +636,11 @@ async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::
     let policy_connection = connection.clone();
     let policy = |directory| {
         crate::egress_policy::follow(
-            client.clone(),
-            settings.subject_prefix.clone(),
-            settings.node.clone(),
+            orbit_agent::Uplink::over_nats(
+                client.clone(),
+                &settings.subject_prefix,
+                &settings.node,
+            ),
             policy_connection,
             directory,
         )

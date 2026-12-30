@@ -1032,8 +1032,40 @@ async fn rollback_cancels_only_a_queued_deploy_and_preserves_its_block(app: Appl
     assert_eq!(shown["data"]["status"], "queued");
     assert_eq!(shown["data"]["poll_after_seconds"], 2);
 
+    // The cancellation counts last: SQLite refuses it before the rollback's row and its block are there. The other trigger
+    // fails the transaction in its very last write, after both counts.
+    let node = db::node_ids::require("prod").await.unwrap().to_string();
+    let counted = async || orbit_hub_core::testing::counted_operations(DEPLOY, &node).await;
+    let run = async |statement: &'static str| {
+        db::sql(statement).unwrap().statement().await.unwrap();
+    };
+    run("CREATE TRIGGER counted_too_early BEFORE INSERT ON counters
+         WHEN NEW.series = 'operations' AND NEW.label_3 = 'cancelled' AND NEW.value > 0
+              AND NOT (EXISTS (SELECT 1 FROM deployments WHERE kind = 'rollback')
+                       AND EXISTS (SELECT 1 FROM deployment_rollback_blocks))
+         BEGIN SELECT RAISE(ABORT, 'counted before the rollback was recorded'); END")
+    .await;
+    run("CREATE TRIGGER roll_back BEFORE INSERT ON counters
+         WHEN NEW.series = 'operation_ms' AND NEW.label_2 = 'sum' AND NEW.from_zero = 0
+         BEGIN SELECT RAISE(ABORT, 'roll back'); END")
+    .await;
+    let (status, refused) = call(&s, Method::POST, &format!("{base}/rollback"), None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
+    let kept = db::get_operation(queued.id).await.unwrap().unwrap();
+    assert_eq!(kept.status, db::Status::Queued);
+    assert_eq!(counted().await, ([0, 0, 0], 0));
+    assert!(db::deployments::for_instance(id).await.unwrap().is_empty());
+    assert!(
+        db::deployments::rollback_blocks(id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    run("DROP TRIGGER roll_back").await;
+
     let (status, spawned) = call(&s, Method::POST, &format!("{base}/rollback"), None).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{spawned}");
+    assert_eq!(counted().await, ([0, 0, 1], 1));
     let (_, shown) = call(
         &s,
         Method::GET,
@@ -1106,6 +1138,58 @@ async fn rollback_cancels_only_a_queued_deploy_and_preserves_its_block(app: Appl
     let (status, refused) = call(&s, Method::POST, &format!("{base}/rollback"), None).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(refused["error"]["code"], "operation.target_busy");
+}
+
+/// A deploy that a restart runs again before its Operation settled, after it ended without a commit, finds one now and
+/// succeeds. Its row keeps the first outcome whole.
+#[laravel::test(app = crate::app::testing)]
+async fn a_replayed_deploy_leaves_its_ended_row_as_it_was(app: Application) {
+    use crate::operations::{
+        self, JobError,
+        deployments::{Run, resolved, tracked},
+        instances::DEPLOY,
+    };
+
+    let s = state(&app).await;
+    let id = serving(&s).await;
+    let project = idb::get(id).await.unwrap().unwrap().project_id.to_string();
+    let op = operations::record("prod", DEPLOY, json!({"instance_id": id}))
+        .await
+        .unwrap();
+    let (send, rows) = tokio::sync::oneshot::channel();
+    operations::run(&s, op, move |_| async move {
+        let run = || Run {
+            instance_id: id,
+            node: "prod",
+            kind: db::deployments::kind::DEPLOY,
+            origin: db::deployments::origin::MANUAL,
+            branch: Some("main"),
+            commit: None,
+            from_commit: None,
+        };
+        let row = async || db::deployments::for_instance(id).await.unwrap().remove(0);
+        let failed = async { Err(JobError::coded("deployment_config.unavailable", "no head")) };
+        tracked(run(), failed).await.unwrap_err();
+        let first = row().await;
+        let commit = "4".repeat(40);
+        let replay = async {
+            resolved(&commit).await?;
+            Ok(json!({"commit": commit, "live": commit}))
+        };
+        let done = tracked(run(), replay).await;
+        let _ = send.send((first, row().await));
+        done
+    });
+    let (first, replayed) = rows.await.unwrap();
+    assert_eq!(first.status, db::deployments::status::FAILED);
+    assert_eq!(first.commit, None);
+    assert_eq!(replayed, first);
+    let all = db::counters::read().await.unwrap();
+    let deploys = all.deploys.iter().filter(|one| one.labels[0] == project);
+    let deploys: Vec<_> = deploys
+        .map(|one| (one.labels[1].as_str(), one.value))
+        .collect();
+    assert_eq!(deploys, [("failed", 1), ("succeeded", 0)]);
 }
 
 #[laravel::test(app = crate::app::testing)]

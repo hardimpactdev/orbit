@@ -50,6 +50,10 @@ test(
         expect(request(w, "/metrics/grafana/authorize").status).toBe(204);
         const insights = request(w, "/metrics/task-insights");
         expect([insights.status, insights.headers["content-type"]]).toEqual([200, expect.stringContaining("text/plain")]);
+        // The counters count since the Hub started, also while Metrics was off.
+        const counters = request(w, "/metrics/counters");
+        expect([counters.status, counters.headers["content-type"]]).toEqual([200, expect.stringContaining("text/plain")]);
+        expect(counters.text).toMatch(/^orbit_operations_total\{epoch="[0-9a-f]{32}",kind="[^"]+",node="[^"]+",status="succeeded"\} [1-9]/m);
         refuse(
           [
             [409, "metrics.assignment_missing", "GET", "/metrics/credentials"],
@@ -185,6 +189,7 @@ test(
         const asks = (as: Guest, headers: string[] = []) => request(w, "/metrics/grafana/authorize", "GET", undefined, { as, headers }).status;
         expect([asks("gateway"), asks("denied"), asks("gateway", ["X-Orbit-Forwarded-Peer: " + otherIp])]).toEqual([204, 403, 403]);
         refuse([[403, "metrics.scraper_required", "GET", "/metrics/discovery"]]);
+        expect(["denied" as Guest, node].map((as) => request(w, "/metrics/counters", "GET", undefined, { as }).status)).toEqual([403, 200]);
       });
 
       const watched = `frankenphp ${node} ${ip}:19101 /frankenphp/${instance.id}`;
@@ -203,7 +208,7 @@ test(
 
         // Prometheus reads the list and every address on it, over the Nodes' own firewalls.
         const up = () => (ask(w, node, prometheus + "/api/v1/targets?state=active").data.activeTargets as any[]).map((t) => ({ job: t.labels.job, node: t.labels.node ?? "", health: t.health, url: t.scrapeUrl }));
-        const live = ["prometheus", "grafana", "task-insights", "node_exporter", "cadvisor", "caddy", "frankenphp"];
+        const live = ["prometheus", "grafana", "task-insights", "event-counters", "node_exporter", "cadvisor", "caddy", "frankenphp"];
         await until("every target of this Node to be scraped", 100, () => live.every((job) => up().some((t) => t.job === job && (t.node === node || t.node === "") && t.health === "up")), true);
         facts.push({ targets: up() });
         const query = (q: string) => ask(w, node, `${prometheus}/api/v1/query?query=${encodeURIComponent(q)}`).data.result as any[];

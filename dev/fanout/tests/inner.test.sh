@@ -58,6 +58,14 @@ for guest in "gateway gw" "app-dev app" "app-prod app"; do
   check "$name mounts the shared folders read-only" "$(mounts "$name" "$kind")" "$want"
 done
 
+# A fresh Hub guest enables NATS and the Hub only: orbit-bus.service comes with the first build that has an orbit-bus.
+bootstrap=$(sed -n '/^bootstrap_hub() {/,/^GW$/p' "$HERE/inner-setup.sh")
+check "a fresh Hub guest enables its units" "$(grep '^systemctl enable' <<<"$bootstrap")" "systemctl enable --quiet nats-server.service orbit-hub.service"
+check "no unit of a fresh Hub guest starts the bus" "$(grep -cE '^(Wants|Requires)=.*orbit-bus' <<<"$bootstrap")" 0
+# The Hub's address is where bus-config has the bus listen: the guest's own on the fleet's network, never a wildcard.
+check "the bus's address is the Hub guest's own" "$(grep -c '^ORBIT_SERVING_ADDRESS=10.232.2.11$' <<<"$bootstrap") $(grep -c '^GUESTS="[a-z]* 10.232.2.11 ' "$HERE/inner-setup.sh")" "1 1"
+check "no device opens a guest to the outside" "$(grep -cE 'config device add .* proxy' "$HERE/inner-setup.sh")" 0
+
 # After a converge the builds nothing uses go. One that stays only warns: the fleet is proved.
 converge_with() { # converge_with <exit of collect>
   FANOUT_HOST=beast PROG=t bash -c '. "$1/fanout-common.sh"; cx() { echo "$*"; case "$3" in collect) return "$rc" ;; esac; }
@@ -121,7 +129,7 @@ rm -f "$stub/systemctl.log"
 # shellcheck disable=SC2046
 make_db $(earlier 28); gw_db >/dev/null
 check "a part-way earlier chain moves aside" "$(moved)" moved
-check "the Hub stops and starts on a fresh database" "$(grep -c 'orbit-hub' "$stub/systemctl.log")" 3
+check "the Hub stops, and stays down without a database" "$(cat "$stub/systemctl.log")" "stop orbit-hub"
 aside=("$state"/pre-schema-*/hub.db); check "the old database is kept aside" "${#aside[@]} $([ -f "${aside[0]}" ] && echo file)" "1 file"
 make_db -; gw_db >/dev/null; check "a rusqlite database moves aside" "$(moved)" moved
 make_db; gw_db >/dev/null; check "an empty migrations table moves aside" "$(moved)" moved

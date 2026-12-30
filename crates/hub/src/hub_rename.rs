@@ -122,6 +122,7 @@ fn run(command: &str) -> Result<String> {
     );
     let var = |name: &str| std::env::var(name).with_context(|| format!("{name} is required"));
     let database = std::path::absolute(var("ORBIT_DB")?)?;
+    orbit_hub_core::state::check_database(&database)?;
     ensure!(
         database.is_file(),
         "no Hub database at {}",

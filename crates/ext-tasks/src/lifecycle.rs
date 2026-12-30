@@ -12,6 +12,7 @@ use orbit_extension::{
     AgentHomeFile, Elsewhere, Host, HostLock, HostResult, INSTANCE_TASK_CAPACITY_REACHED,
     InstanceFacts, MacRunner, OperationFacts, OperationOutput, OperationStatus, ProjectFacts,
     Refusal, RestrictedClone, RouteFacts, TaskPageFacts,
+    counters::TaskResult,
     task_groups::{PreparedInstance, TaskEnd},
     task_merge::PullRequestState,
 };
@@ -25,7 +26,7 @@ use orbit_proto::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    SLUG, check, dependencies, failover,
+    SLUG, check, counts, dependencies, failover,
     model::{AttentionReason, TaskStatus},
     queue, runner,
     store::{self, Admission, Row},
@@ -2837,14 +2838,27 @@ async fn run(
     }
     tasks::transaction(async {
         // A merge recorded while a cancel tore the task down wins: the task ends completed, with its merge evidence.
-        let (status, ended) = match end {
-            End::Cancel if !merged_now(id).await? => (TaskStatus::Cancelled, TaskEnd::Cancelled),
-            _ => (TaskStatus::Completed, TaskEnd::Completed),
+        let (status, ended, result) = match end {
+            End::Cancel if !merged_now(id).await? => (
+                TaskStatus::Cancelled,
+                TaskEnd::Cancelled,
+                TaskResult::Cancelled,
+            ),
+            _ => (
+                TaskStatus::Completed,
+                TaskEnd::Completed,
+                TaskResult::Completed,
+            ),
         };
-        store::end(id, status, Utc::now()).await?;
+        let first = store::end(id, status, Utc::now()).await?;
         worker.task_ended(id, ended).await?;
         workflow::stop(id).await?;
-        workflow::changed(id).await
+        workflow::changed(id).await?;
+        if first {
+            let ended = counts::ended(id, task.project_id, result).await?;
+            worker.count_ended_task(&ended).await?;
+        }
+        Ok(())
     })
     .await?;
     if slot_host.is_some() {

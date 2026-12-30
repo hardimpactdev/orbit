@@ -210,7 +210,7 @@ impl AdoptOutcome {
 /// `broker-adopt`.
 pub(crate) fn adopt(args: &[String]) -> anyhow::Result<AdoptOutcome> {
     let args = AdoptArgs::parse(args)?;
-    let db_path = PathBuf::from(std::env::var_os("ORBIT_DB").unwrap_or_else(|| "orbit.db".into()));
+    let db_path = orbit_hub_core::state::database_path()?;
     let seed = zeroize::Zeroizing::new(
         std::env::var("ORBIT_NATS_SEED").context("ORBIT_NATS_SEED is required")?,
     );
@@ -297,7 +297,7 @@ pub(crate) fn adopt_with(
 /// `broker-unadopt`: the JSON line it prints.
 pub(crate) fn unadopt(args: &[String]) -> anyhow::Result<String> {
     let node = parse_unadopt(args)?;
-    let db_path = PathBuf::from(std::env::var_os("ORBIT_DB").unwrap_or_else(|| "orbit.db".into()));
+    let db_path = orbit_hub_core::state::database_path()?;
     unadopt_at(&db_path, node)
 }
 

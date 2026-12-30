@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
-use zeroize::Zeroizing;
 
 use crate::node_id::NodeId;
 use crate::ssh::{self, Endpoint, Identity, Payload};
@@ -126,42 +125,20 @@ pub fn valid_key_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-/// The names of the Hub's own key in the key folder, and in a request's `ssh_key`: both name the same key.
-const HUB_KEYS: [&str; 2] = ["hub", "gateway"];
-
-/// `<key_dir>/hub`, else `<key_dir>/gateway`. Two different keys are refused: nodes trust only one of them.
-async fn hub_key(key_dir: &Path) -> Result<PathBuf, String> {
-    let [hub, former] = HUB_KEYS.map(|name| key_dir.join(name));
-    match (key_bytes(&hub).await?, key_bytes(&former).await?) {
-        (Some(new), Some(old)) if *new != *old => Err(format!(
-            "{} and {} hold different SSH keys; keep the one the nodes trust",
-            hub.display(),
-            former.display()
-        )),
-        (Some(_), _) => Ok(hub),
-        (None, _) => Ok(former),
-    }
-}
-
-async fn key_bytes(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
-    match tokio::fs::read(path).await {
-        Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("read SSH key {}: {e}", path.display())),
-    }
-}
+/// The Hub's own key in the key folder, and in a request's `ssh_key`.
+const HUB_KEY: &str = "hub";
 
 /// The Hub's own SSH bootstrap.
 pub struct SshBootstrap {
     settings: Settings,
-    /// The Hub's key (one of [`HUB_KEYS`] in `key_dir`); the login user gets its public half.
-    former: Identity,
+    /// [`HUB_KEY`] in `key_dir`; the login user gets its public half.
+    hub: Identity,
 }
 
 impl SshBootstrap {
     pub async fn new(settings: Settings) -> Result<Self, String> {
-        let former = Identity::load(&hub_key(&settings.key_dir).await?).await?;
-        Ok(Self { settings, former })
+        let hub = Identity::load(&settings.key_dir.join(HUB_KEY)).await?;
+        Ok(Self { settings, hub })
     }
 
     async fn bootstrap(
@@ -173,8 +150,8 @@ impl SshBootstrap {
     ) -> Result<Value, String> {
         let deadline = Instant::now() + BUDGET;
         let endpoint = Endpoint::new(&target.host, target.ssh_port, &target.ssh_user)?;
-        let identity = if HUB_KEYS.contains(&target.ssh_key.as_str()) {
-            self.former.clone()
+        let identity = if target.ssh_key == HUB_KEY {
+            self.hub.clone()
         } else {
             Identity::load(&self.settings.key_dir.join(&target.ssh_key)).await?
         };
@@ -201,7 +178,7 @@ impl SshBootstrap {
             settings: &self.settings,
             target,
             node_id,
-            login_key: self.former.public_key(),
+            login_key: self.hub.public_key(),
             agent,
             seed_len: nats_seed.len(),
             wireguard_len: wg_bytes.as_ref().map(Vec::len),
@@ -296,7 +273,7 @@ impl Bootstrap for SshBootstrap {
     }
 
     fn login_key(&self) -> &str {
-        self.former.public_key()
+        self.hub.public_key()
     }
 }
 
@@ -826,7 +803,7 @@ mod tests {
             host: "10.232.2.12".into(),
             ssh_port: 22,
             ssh_user: "root".into(),
-            ssh_key: "gateway".into(),
+            ssh_key: HUB_KEY.into(),
             ssh_host_fingerprint: "SHA256:x".into(),
             login_user: "orbit".into(),
             http_port: 8080,
@@ -860,21 +837,41 @@ mod tests {
         })
     }
 
+    /// Nodes trust the Hub's own key, so a Hub without it neither takes another one from the folder nor makes one.
     #[tokio::test]
-    async fn the_hub_key_falls_back_to_the_hub_key_and_refuses_two_keys() {
+    async fn a_hub_starts_only_with_its_own_key() {
         let dir = tempfile::tempdir().unwrap();
-        let [hub, former] = HUB_KEYS.map(|name| dir.path().join(name));
-        assert_eq!(hub_key(dir.path()).await.unwrap(), former);
-        std::fs::write(&former, "synthetic-key-a").unwrap();
-        assert_eq!(hub_key(dir.path()).await.unwrap(), former);
-        std::fs::write(&hub, "synthetic-key-b").unwrap();
-        let error = hub_key(dir.path()).await.unwrap_err();
-        assert!(error.contains("different SSH keys"), "{error}");
-        assert!(!error.contains("synthetic-key"), "{error}");
-        std::fs::write(&hub, "synthetic-key-a").unwrap();
-        assert_eq!(hub_key(dir.path()).await.unwrap(), hub);
-        std::fs::remove_file(&former).unwrap();
-        assert_eq!(hub_key(dir.path()).await.unwrap(), hub);
+        let make = |name: &str| {
+            let made = std::process::Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(dir.path().join(name))
+                .status()
+                .unwrap();
+            assert!(made.success());
+        };
+        let start = || {
+            SshBootstrap::new(Settings {
+                key_dir: dir.path().into(),
+                ..settings()
+            })
+        };
+        let files = || std::fs::read_dir(dir.path()).unwrap().count();
+        let refused = async || {
+            let before = files();
+            let error = start().await.err().unwrap();
+            assert!(error.contains("read SSH key"), "{error}");
+            assert!(
+                error.contains(dir.path().join(HUB_KEY).to_str().unwrap()),
+                "{error}"
+            );
+            assert_eq!(files(), before);
+        };
+        refused().await;
+        make("other");
+        refused().await;
+        make(HUB_KEY);
+        let public = std::fs::read_to_string(dir.path().join("hub.pub")).unwrap();
+        assert!(public.starts_with(start().await.unwrap().hub.public_key()));
     }
 
     #[test]

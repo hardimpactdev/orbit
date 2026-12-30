@@ -7,6 +7,7 @@ use crate::db;
 const PATH: &str = "/api/v1/task-insights";
 const TOOL: &str = "task-insights";
 const SCRAPE: &str = "/api/v1/metrics/task-insights";
+const COUNTERS: &str = "/api/v1/metrics/counters";
 
 async fn project(s: &TestState, slug: &str) -> i64 {
     let (status, body) = call(
@@ -1094,6 +1095,85 @@ async fn conversation(agent: i64, thread: &str, tokens: u64) {
     .unwrap();
 }
 
+/// Usage of `(input, output, other input, other output)` in total, as far as `models` name it. Half of the input is cached
+/// and half of the output is reasoning, which the counts include already.
+fn model_usage(totals: [u64; 4], models: &[(&str, &str, [u64; 4])], missing: u64) -> String {
+    let tokens = |[input, output, other_input, other_output]: [u64; 4]| {
+        json!({"inputTokens": input, "cachedInputTokens": input / 2, "cacheCreationTokens": 1,
+               "outputTokens": output, "reasoningTokens": output / 2, "otherInputTokens": other_input,
+               "otherOutputTokens": other_output, "turns": 2})
+    };
+    let models: Vec<Value> = models
+        .iter()
+        .map(|(provider, model, counts)| {
+            let mut row = tokens(*counts);
+            row["provider"] = json!(provider);
+            row["model"] = json!(model);
+            row
+        })
+        .collect();
+    json!({"threadId": "thread", "totals": tokens(totals), "models": models, "turnsWithoutUsage": missing,
+           "costUsd": null, "costSource": "unreported"})
+    .to_string()
+}
+
+/// A kept conversation of `agent` with `usage`.
+async fn kept(agent: i64, thread: &str, usage: String) {
+    db::sql(
+        "INSERT INTO task_agent_conversations (agent_id, environment_id, conversation_id, provider, model, usage)
+         VALUES (?1, 'env', ?2, 'codex', 'selected', ?3)",
+    )
+    .unwrap()
+    .bind(agent)
+    .bind(thread)
+    .bind(usage)
+    .statement()
+    .await
+    .unwrap();
+}
+
+/// Ends `task` with `verb`, `cancel` or `complete`, and waits for its Operation.
+async fn end_task(app: &Application, s: &TestState, task: i64, verb: &str) {
+    let path = format!("/api/v1/tasks/{task}/{verb}");
+    let (status, body) = call(s, Method::POST, &path, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
+    let host = app.resolve::<dyn Host>().await;
+    let limit = std::time::Duration::from_secs(10);
+    let done = host.wait_operation(id, limit).await.unwrap();
+    let operation = db::get_operation(id).await.unwrap().unwrap();
+    assert_eq!(
+        done.status,
+        orbit_extension::OperationStatus::Succeeded,
+        "{operation:?}"
+    );
+}
+
+/// What the counters hold for tasks: the results of `project` (completed, cancelled), the tokens of each model by type, and
+/// the tokens without one.
+async fn counted(project: i64) -> ([u64; 2], Vec<(String, [u64; 4])>, [u64; 4]) {
+    use orbit_extension::counters::TokenCounts;
+    let all = db::counters::read().await.unwrap();
+    let project = project.to_string();
+    let results = ["completed", "cancelled"].map(|result| {
+        let mut found = all.tasks.iter();
+        let one = found.find(|one| one.labels == [project.as_str(), result]);
+        one.map_or(0, |one| one.value)
+    });
+    let mut models: std::collections::BTreeMap<String, [u64; 4]> = Default::default();
+    let place = |kind: &str| TokenCounts::TYPES.iter().position(|one| *one == kind);
+    for one in &all.tokens {
+        let [provider, model, kind] = &one.labels;
+        let counts = models.entry(format!("{provider}/{model}")).or_default();
+        counts[place(kind).unwrap()] = one.value;
+    }
+    let mut unattributed = [0; 4];
+    for one in &all.unattributed {
+        unattributed[place(&one.labels[0]).unwrap()] = one.value;
+    }
+    (results, models.into_iter().collect(), unattributed)
+}
+
 /// `task:insights` for `project` over the last 24 hours.
 async fn current(s: &TestState, project: i64) -> Value {
     report(s, &format!("period=24h&project_id={project}")).await["current"].clone()
@@ -1220,6 +1300,93 @@ async fn tasks_insights_wait_for_automatic_deploys_and_count_each_conversation_o
         (&numbers["touchless_share"], &numbers["tokens"]),
         (&json!(0.5), &json!(1000))
     );
+    assert_eq!(counted(plain).await.0, [0, 0], "none ended here");
+
+    // A merged group ends for the first time. Its implementer was retried in a new conversation, its reviewer still misses
+    // a turn's usage, one subtask was cancelled before and another one ends with the group.
+    let group_project = project(&s, "group").await;
+    let start = Some(now - TimeDelta::hours(1));
+    let group = task(
+        group_project,
+        None,
+        "waiting_for_review",
+        start,
+        None,
+        Some(now),
+        None,
+    )
+    .await;
+    let dropped = task(
+        group_project,
+        Some(group),
+        "cancelled",
+        start,
+        Some(now),
+        None,
+        None,
+    )
+    .await;
+    let open = task(group_project, Some(group), "todo", start, None, None, None).await;
+    db::sql("UPDATE tasks SET position = 2 WHERE id = ?1")
+        .unwrap()
+        .bind(open)
+        .statement()
+        .await
+        .unwrap();
+    let sol = |counts| ("codex", "gpt-sol", counts);
+    let opus = |counts| ("claudeAgent", "claude-opus", counts);
+    let implementer = agent(group, dropped, "implementer", "m", Usage::Complete(9000)).await;
+    let retried = model_usage([400, 40, 7, 3], &[sol([400, 40, 7, 3])], 0);
+    kept(
+        implementer,
+        "abandoned",
+        model_usage([100, 10, 0, 0], &[sol([100, 10, 0, 0])], 0),
+    )
+    .await;
+    // The snapshot is cumulative: each one replaces the one before, on the agent's own row too.
+    kept(
+        implementer,
+        "retry",
+        model_usage([200, 20, 0, 0], &[sol([200, 20, 0, 0])], 0),
+    )
+    .await;
+    for _ in 0..2 {
+        for statement in [
+            "UPDATE task_agent_conversations SET usage = ?2 WHERE agent_id = ?1 AND conversation_id = 'retry'",
+            "UPDATE task_agents SET usage = ?2 WHERE id = ?1",
+        ] {
+            db::sql(statement)
+                .unwrap()
+                .bind(implementer)
+                .bind(&retried)
+                .statement()
+                .await
+                .unwrap();
+        }
+    }
+    let reviewer = agent(group, group, "reviewer", "m", Usage::Partial(9000)).await;
+    let mixed = [sol([1, 2, 3, 4]), opus([50, 6, 0, 0])];
+    kept(reviewer, "mixed", model_usage([61, 8, 3, 4], &mixed, 0)).await;
+    kept(
+        reviewer,
+        "incomplete",
+        model_usage([5000, 5000, 0, 0], &[opus([5000, 5000, 0, 0])], 1),
+    )
+    .await;
+
+    end_task(&app, &s, group, "complete").await;
+    let once = (
+        [1, 0],
+        vec![
+            ("claudeAgent/claude-opus".to_owned(), [50, 6, 0, 0]),
+            ("codex/gpt-sol".to_owned(), [501, 52, 10, 7]),
+        ],
+        [10, 0, 0, 0],
+    );
+    assert_eq!(counted(group_project).await, once);
+    // A repeated end only cleans up again.
+    end_task(&app, &s, group, "complete").await;
+    assert_eq!(counted(group_project).await, once);
 }
 
 /// A person's touch on the pull request on GitHub keeps a merge from being touchless and leaves its first pass. An open
@@ -1486,6 +1653,210 @@ async fn metrics_task_insights_scrapes_tasks_history_and_handles_disabled_switch
         .assert_ok()
         .assert_header("content-type", content_type);
     assert_eq!(disabled.text(), "");
+
+    // What ends while both switches are off counts all the same, and shows once they are back.
+    assert_eq!(switch(&s, "tasks", "enable").await.0, StatusCode::OK);
+    let running = self::task(project, None, "running", Some(end), None, None, None).await;
+    let implementer = agent(running, running, "implementer", "m", Usage::Complete(9000)).await;
+    let usage = model_usage([100, 10, 2, 1], &[("codex", "gpt-sol", [90, 10, 2, 1])], 0);
+    kept(implementer, "only", usage).await;
+    assert_eq!(switch(&s, "metrics", "disable").await.0, StatusCode::OK);
+    app.get(COUNTERS)
+        .await
+        .assert_status(409)
+        .assert_json_path("error.code", "extension.disabled");
+    end_task(&app, &s, running, "cancel").await;
+    assert_eq!(switch(&s, "metrics", "enable").await.0, StatusCode::OK);
+
+    // SQLite refuses every write while the counters are scraped, so a scrape that wrote would fail.
+    let read_only = async |on: bool| {
+        let pragma = match on {
+            true => "PRAGMA query_only = 1",
+            false => "PRAGMA query_only = 0",
+        };
+        db::sql(pragma).unwrap().statement().await.unwrap();
+    };
+    read_only(true).await;
+    assert!(
+        db::sql("UPDATE counters SET value = 0")
+            .unwrap()
+            .statement()
+            .await
+            .is_err()
+    );
+    let response = app.get(COUNTERS).await;
+    response
+        .assert_ok()
+        .assert_header("content-type", content_type)
+        .assert_header("cache-control", "no-store");
+    let shown = response.text();
+    assert_eq!(app.get(COUNTERS).await.text(), shown);
+    read_only(false).await;
+    let epoch = db::counters::read().await.unwrap().epoch;
+    let sample = |metric: &str, labels: &str, value: u64| {
+        let line = format!("{metric}{{epoch=\"{epoch}\",{labels}}} {value}");
+        assert!(shown.lines().any(|shown| shown == line), "{line}\n{shown}");
+    };
+    let node = db::node_ids::require(orbit_hub_core::testing::SERVING_NODE)
+        .await
+        .unwrap();
+    let operation = format!(r#"kind="tasks.cancel",node="{node}",status="#);
+    sample(
+        "orbit_operations_total",
+        &format!(r#"{operation}"succeeded""#),
+        1,
+    );
+    sample(
+        "orbit_operations_total",
+        &format!(r#"{operation}"cancelled""#),
+        0,
+    );
+    let kind = r#"kind="tasks.cancel""#;
+    sample("orbit_operation_duration_seconds_count", kind, 1);
+    let results = format!(r#"project_id="{project}",result="#);
+    sample(
+        "orbit_task_results_total",
+        &format!(r#"{results}"cancelled""#),
+        1,
+    );
+    sample(
+        "orbit_task_results_total",
+        &format!(r#"{results}"completed""#),
+        0,
+    );
+    sample(
+        "orbit_production_deploys_total",
+        &format!(r#"{results}"failed""#),
+        0,
+    );
+    let model = r#"provider="codex",model="gpt-sol",type="#;
+    sample("orbit_task_tokens_total", &format!(r#"{model}"input""#), 90);
+    sample(
+        "orbit_task_unattributed_tokens_total",
+        r#"type="input""#,
+        10,
+    );
+    // The Project's series stood at zero before. Nothing had shown the model's before the task ended.
+    for (metric, labels, baseline) in [
+        (
+            "orbit_task_results",
+            format!(r#"{results}"cancelled""#),
+            "zero",
+        ),
+        ("orbit_task_tokens", format!(r#"{model}"input""#), "missing"),
+    ] {
+        let line = format!(
+            r#"{metric}_baseline_timestamp_seconds{{epoch="{epoch}",{labels},baseline="{baseline}"}} "#
+        );
+        assert!(
+            shown.lines().any(|shown| shown.starts_with(&line)),
+            "{line}\n{shown}"
+        );
+    }
+    let start = format!("orbit_counter_epoch_start_timestamp_seconds{{epoch=\"{epoch}\"}} ");
+    assert!(shown.contains(&start), "{shown}");
+    let every = shown.lines().filter(|line| !line.starts_with('#'));
+    assert!(
+        every
+            .clone()
+            .all(|line| line.contains(&format!("{{epoch=\"{epoch}\"")))
+    );
+
+    // The Tasks switch hides what Tasks counted and nothing else.
+    assert_eq!(switch(&s, "tasks", "disable").await.0, StatusCode::OK);
+    let hidden = app.get(COUNTERS).await.assert_ok().text();
+    assert!(!hidden.contains("orbit_task_"), "{hidden}");
+    assert!(hidden.contains("orbit_operations_total"), "{hidden}");
+    assert!(
+        hidden.contains("orbit_production_deploys_total"),
+        "{hidden}"
+    );
+}
+
+/// A Project that is created after the newest one was destroyed starts at zero, and neither ever counts for the other.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn a_new_project_never_takes_over_the_counts_of_a_destroyed_one(app: Application) {
+    use db::deployments::{self as ddb, Finish, Start, kind, origin};
+
+    let s = state(&app).await;
+    enable_tasks(&s).await;
+    let now = Utc::now();
+    db::insert_node("n", "ssh.example.com", &[], now)
+        .await
+        .unwrap();
+    // One cancelled task, and one failed or succeeded production deploy of an Instance that goes again.
+    let outcomes = async |project: i64, succeeded: bool| {
+        let running = task(project, None, "running", Some(now), None, None, None).await;
+        end_task(&app, &s, running, "cancel").await;
+        instance(project, "production", "production", 0).await;
+        let instance: i64 = db::sql("SELECT id FROM instances WHERE project_id = ?1")
+            .unwrap()
+            .bind(project)
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+        let operation = format!("deploy-{project}-{succeeded}");
+        let start = Start {
+            instance_id: instance,
+            operation: &operation,
+            kind: kind::DEPLOY,
+            origin: origin::MANUAL,
+            branch: None,
+            commit: None,
+            from_commit: None,
+        };
+        ddb::open(&start, now).await.unwrap();
+        let finish = Finish {
+            succeeded,
+            ..Finish::default()
+        };
+        ddb::finish(&operation, &finish, now).await.unwrap();
+        db::sql("DELETE FROM instances WHERE id = ?1")
+            .unwrap()
+            .bind(instance)
+            .statement()
+            .await
+            .unwrap();
+    };
+    // The series of a Project: completed and cancelled tasks, failed and succeeded deploys, and whether all began at zero.
+    let series = async |project: i64| {
+        let all = db::counters::read().await.unwrap();
+        let project = project.to_string();
+        let mut own: Vec<_> = all.tasks.into_iter().chain(all.deploys).collect();
+        own.retain(|one| one.labels[0] == project);
+        own.sort_by(|a, b| a.labels.cmp(&b.labels));
+        let zero = own.iter().all(|one| one.baseline.zero);
+        let values: Vec<_> = own
+            .into_iter()
+            .map(|one| (one.labels[1].clone(), one.value))
+            .collect();
+        (all.epoch, zero, values)
+    };
+    let values = |cancelled, completed, failed, succeeded| {
+        vec![
+            ("cancelled".to_owned(), cancelled),
+            ("completed".to_owned(), completed),
+            ("failed".to_owned(), failed),
+            ("succeeded".to_owned(), succeeded),
+        ]
+    };
+
+    project(&s, "older").await;
+    let old = project(&s, "old").await;
+    outcomes(old, false).await;
+    let before = series(old).await;
+    assert_eq!(before.2, values(1, 0, 1, 0));
+    let (status, body) = call(&s, Method::DELETE, "/api/v1/projects/old", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let new = project(&s, "new").await;
+    let fresh = (before.0.clone(), true, values(0, 0, 0, 0));
+    assert_eq!(series(new).await, fresh, "the new Project starts at zero");
+    assert_eq!(series(old).await, before);
+    outcomes(new, true).await;
+    assert_eq!(series(new).await.2, values(1, 0, 0, 1));
+    assert_eq!(series(old).await, before);
 }
 
 /// Over several agents and conversations, task insights counts complete usage only. The task read also shows what a
@@ -1522,6 +1893,31 @@ async fn a_task_shows_partial_usage_that_task_insights_leaves_out(app: Applicati
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["tokens"], 1800 + 70);
     assert_eq!(body["data"]["number"], 1);
+
+    // The counters leave out the same conversation when such a task ends. Conn named no model for the others, so none is
+    // made up from what the agents were started with.
+    let running = Utc::now() - TimeDelta::minutes(5);
+    let cancelled = self::task(project, None, "running", Some(running), None, None, None).await;
+    let implementer = agent(
+        cancelled,
+        cancelled,
+        "implementer",
+        "m",
+        Usage::Complete(9000),
+    )
+    .await;
+    conversation(implementer, "four", 1000).await;
+    conversation(implementer, "five", 500).await;
+    kept(implementer, "missing", usage_json(70, 1)).await;
+    agent(cancelled, cancelled, "reviewer", "m", Usage::Complete(300)).await;
+    assert_eq!(counted(project).await, ([0, 0], vec![], [0; 4]));
+    for _ in 0..2 {
+        end_task(&app, &s, cancelled, "cancel").await;
+        let (results, models, unattributed) = counted(project).await;
+        assert_eq!((results, models), ([0, 1], vec![]));
+        assert_eq!(unattributed, [1800 - 3 * 30, 3 * 20, 3 * 6, 3 * 4]);
+        assert_eq!(unattributed.iter().sum::<u64>(), 1800);
+    }
 }
 
 #[laravel::test(app = crate::app::testing_mcp)]

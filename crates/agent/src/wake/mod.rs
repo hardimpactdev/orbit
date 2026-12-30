@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use orbit_proto::{PowerNotice, PowerNoticeReply, PowerState, subject};
+use orbit_agent::Uplink;
+use orbit_proto::{PowerNotice, PowerNoticeReply, PowerState, ask};
 
 use crate::executor::Context;
 use orbit_caddy as caddy;
@@ -218,30 +219,25 @@ pub(crate) fn notify(
     power: PowerState,
     observed_at: chrono::DateTime<chrono::Utc>,
 ) {
-    if let Some(nats) = &ctx.nats {
-        let subject = subject::power(&ctx.subject_prefix, &ctx.node);
+    if let Some(link) = &ctx.link {
         let notice = PowerNotice {
             instance_id,
             power,
             observed_at,
         };
-        tokio::spawn(send_notice(nats.client.clone(), subject, notice));
+        tokio::spawn(send_notice(link.uplink.clone(), notice));
     }
 }
 
-async fn send_notice(client: async_nats::Client, subject: String, notice: PowerNotice) {
+async fn send_notice(uplink: Uplink, notice: PowerNotice) {
     let Ok(payload) = serde_json::to_vec(&notice) else {
         return;
     };
     for wait in std::iter::once(Duration::ZERO).chain(NOTICE_RETRIES) {
         tokio::time::sleep(wait).await;
-        let reply = tokio::time::timeout(
-            NOTICE_REPLY,
-            client.request(subject.clone(), payload.clone().into()),
-        )
-        .await;
-        if let Ok(Ok(message)) = reply
-            && serde_json::from_slice::<PowerNoticeReply>(&message.payload).is_ok_and(|r| r.ok)
+        let reply = uplink.ask(ask::POWER, payload.clone(), NOTICE_REPLY).await;
+        if let Ok(reply) = reply
+            && serde_json::from_slice::<PowerNoticeReply>(&reply).is_ok_and(|r| r.ok)
         {
             return;
         }
@@ -378,6 +374,40 @@ pub async fn run(ctx: Arc<Context>, settings: idle::Settings) -> anyhow::Result<
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    /// Over the message bus: a notice goes again until the Hub took it, and then no more.
+    #[tokio::test]
+    async fn a_power_notice_goes_over_the_bus_until_the_hub_took_it() {
+        use crate::test_bus::Line;
+        use orbit_bus_proto::Refusal;
+
+        let mut line = Line::start().await;
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&heard);
+        let answer = move |notice: &[u8]| {
+            let mut told = told.lock().unwrap();
+            told.push(serde_json::from_slice::<PowerNotice>(notice).unwrap());
+            if told.len() == 1 {
+                return Err(Refusal::new("hub.not_ready", "synthetic"));
+            }
+            Ok(serde_json::to_vec(&PowerNoticeReply { ok: true }).unwrap())
+        };
+        line.answer(ask::POWER, answer).await;
+        let notice = PowerNotice {
+            instance_id: 7,
+            power: PowerState::Asleep,
+            observed_at: chrono::Utc::now(),
+        };
+        send_notice(line.uplink(), notice).await;
+        let heard = heard.lock().unwrap();
+        assert_eq!(heard.len(), 2);
+        assert!(heard.iter().all(|notice| notice.instance_id == 7));
+        assert!(
+            heard
+                .iter()
+                .all(|notice| notice.power == PowerState::Asleep)
+        );
+    }
 
     #[test]
     fn only_a_production_visit_wake_counts_as_a_site_wake() {

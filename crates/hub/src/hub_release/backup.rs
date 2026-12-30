@@ -177,8 +177,23 @@ fn copy_releases(staged: &Path, database: &Path) -> Result<()> {
     copy_webhook_events(&tx)?;
     copy_nats_user(&tx)?;
     copy_firewall_numbers(&tx)?;
+    start_counter_epoch(&tx)?;
     tx.commit()?;
     conn.close().map_err(|(_, err)| err)?;
+    Ok(())
+}
+
+/// The restored event counters are behind the ones Prometheus read, so they start another epoch at zero. A database from before
+/// them gets its first epoch from the migration.
+pub(crate) fn start_counter_epoch(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let counts = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name = 'counter_epoch')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if counts {
+        tx.execute_batch(orbit_hub_core::db::counters::ROTATE)?;
+    }
     Ok(())
 }
 
@@ -1196,6 +1211,7 @@ mod tests {
                     .statement()
                     .await?;
                 operations::record("hub", "node.add", serde_json::json!({})).await?;
+                ended("test.before").await?;
                 let (old_op, _) = records::admit(
                     "hub",
                     Admission {
@@ -1233,6 +1249,8 @@ mod tests {
                     .bind(FIRST).bind(SECOND).bind(fleet.id.to_string()).update().await?;
                 db::github::observe_webhook_events(77, Some(&["release".into()])).await?;
                 db::sql("UPDATE sample SET n = 2")?.statement().await?;
+                ended("test.before").await?;
+                ended("test.after").await?;
                 let (op, _) = records::admit(
                     "hub",
                     Admission {
@@ -1250,8 +1268,34 @@ mod tests {
             .await
             .unwrap();
         drop(app);
+        let live = counters(&path);
+        let saved = counters(&target.join(DATABASE));
+        assert_eq!(saved.0, live.0, "the snapshot is of the live epoch");
+        assert_eq!([total(&saved), total(&live)], [1, 3]);
+
+        // A restore that fails before it replaced the database leaves the live epoch and its counts.
+        let broken = dir.path().join("broken");
+        fs::create_dir(&broken).unwrap();
+        fs::copy(target.join(DATABASE), broken.join(DATABASE)).unwrap();
+        open_database(&broken.join(DATABASE))
+            .unwrap()
+            .execute_batch("DROP TABLE hub_fleet_rollout")
+            .unwrap();
+        assert!(restore(&path, &broken, operation).await.is_err());
+        assert_eq!(counters(&path), live);
 
         restore(&path, &target, operation).await.unwrap();
+        // The older counts do not go on as if they were the live ones: every known series is at zero in another epoch.
+        let restored = counters(&path);
+        assert_ne!(restored.0, live.0);
+        assert_eq!(total(&restored), 0);
+        let labels = |of: &Counters| -> Vec<String> {
+            of.1.iter().map(|(labels, ..)| labels.clone()).collect()
+        };
+        assert_eq!(labels(&restored), labels(&saved));
+        assert!(restored.1.iter().all(|(_, _, from_zero)| *from_zero));
+        assert_eq!(counters(&target.join(DATABASE)), saved);
+
         let db = open_database(&path).unwrap();
         let sample: i64 = db
             .query_row("SELECT n FROM sample", [], |row| row.get(0))
@@ -1326,6 +1370,65 @@ mod tests {
             .query_row("SELECT n FROM sample", [], |row| row.get(0))
             .unwrap();
         assert_eq!(sample, 2);
+        db.close().unwrap();
+        assert_eq!(counters(&path), live, "the live epoch goes on");
+
+        // A snapshot from before the counters gets its first epoch from the migration, with the release that runs then.
+        open_database(&target.join(DATABASE))
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE counters; DROP TABLE counter_labels; DROP TABLE counter_epoch;
+                 DELETE FROM migrations WHERE migration = '2026_12_30_130000_event_counters';",
+            )
+            .unwrap();
+        restore(&path, &target, operation).await.unwrap();
+        let network = orbit_hub_core::access::WireGuardNetwork::testing();
+        let app = app::tool(path.to_str().unwrap(), network);
+        app.scope(async || {
+            app::migrate().await?;
+            laravel::db::default_connection()?.close().await;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .unwrap();
+        let first = counters(&path);
+        assert!(![&live.0, &restored.0].contains(&&first.0));
+        assert_eq!(total(&first), 0);
+        let release = |(labels, _, from_zero): &(String, i64, bool)| {
+            *from_zero && labels.starts_with("operations hub.release ")
+        };
+        assert_eq!(first.1.iter().filter(|one| release(one)).count(), 3);
+    }
+
+    /// Records an Operation of `kind` on the Hub's node and ends it.
+    async fn ended(kind: &str) -> laravel::Result<()> {
+        let mut op = operations::record("hub", kind, serde_json::json!({})).await?;
+        op.status = db::Status::Succeeded;
+        op.finished_at = Some(chrono::Utc::now());
+        db::finish_operation(&op).await
+    }
+
+    /// The epoch in a database file, and each series with its labels, its count and whether it stood at zero first.
+    type Counters = (String, Vec<(String, i64, bool)>);
+
+    fn counters(path: &Path) -> Counters {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let epoch = conn.query_row("SELECT epoch FROM counter_epoch", [], |row| row.get(0));
+        let mut rows = conn
+            .prepare(
+                "SELECT concat_ws(' ', series, label_1, label_2, label_3), value, from_zero FROM counters ORDER BY 1",
+            )
+            .unwrap();
+        let rows = rows
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap();
+        (epoch.unwrap(), rows.map(Result::unwrap).collect())
+    }
+
+    /// How many Operations the counters hold.
+    fn total((_, series): &Counters) -> i64 {
+        let operations = series.iter().filter(|(l, ..)| l.starts_with("operations "));
+        operations.map(|(_, value, _)| value).sum()
     }
 
     #[tokio::test]

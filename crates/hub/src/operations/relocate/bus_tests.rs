@@ -648,6 +648,38 @@ async fn a_source_on_nothing_but_its_own_bus_confirms_it_on_the_targets(app: App
     assert!(self::orders(&s).is_empty(), "nothing went over NATS");
 }
 
+/// The source comes to the target's bus when most of the time for that is over. The Hub asks again soon enough that the source
+/// confirms it there and then, and the role does not go back.
+#[laravel::test(app = app::<WORKS>)]
+async fn a_source_that_comes_late_still_confirms_it_in_the_same_trial(app: Application) {
+    let s = state(&app).await;
+    let mut live = live(&s, true).await;
+    let source = async {
+        live.came.stopping.notified().await;
+        live.source.stop().await;
+        while holders().await != active("dst") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let moved = tokio::time::Instant::now();
+        tokio::time::sleep(super::TRIAL * 3 / 4).await;
+        let agent = serves(&s, &live.target, "src", false, &live.came).await;
+        (agent, moved)
+    };
+    let (done, (_agent, moved)) = tokio::join!(relocates_slowly(&s), within("the source", source));
+    let took = moved.elapsed();
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert!(took < super::TRIAL, "it took another trial: {took:?}");
+    assert_eq!(holders().await, active("dst"));
+    let orders = live.came.orders.lock().unwrap().clone();
+    let names: Vec<_> = orders.iter().map(|(name, _)| &**name).collect();
+    assert_eq!(
+        names,
+        ["dst role.add", "src role.remove", "src role.remove"]
+    );
+    assert_eq!(orders[1].1, orders[2].1);
+    assert!(self::orders(&s).is_empty(), "nothing went over NATS");
+}
+
 /// [`relocate`] from `src` for a move that takes longer than most.
 async fn relocates_slowly(s: &TestState) -> Value {
     let (status, reply) = request(s, "dst", "src").await;
@@ -657,11 +689,13 @@ async fn relocates_slowly(s: &TestState) -> Value {
     json!(done.unwrap_or_else(|error| panic!("{error:?}")))
 }
 
-/// The agent of `src` comes to the bus on `dst` as soon as the records name that.
+/// The agent of `src` comes to the bus on `dst` as soon as the records name that and the Hub is there. Before that the bus does not
+/// know the agent's new key and refuses it, and the agent would wait longer after each refusal.
 async fn follows(s: &TestState, bus: &LiveBus, came: &Came) -> (Client, Serving) {
     while holders().await != active("dst") {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    usable(s, "10.44.0.5").await;
     serves(s, bus, "src", false, came).await
 }
 

@@ -36,9 +36,14 @@ mod secrets;
 
 use secrets::{code_of, holds_secrets, withhold};
 
-/// The first and the longest pause before the bus is asked again.
+/// The first and the longest pause before the bus is asked again. Tests give a node seconds to come to the bus instead of minutes,
+/// so the longest is as much shorter there: a node that comes in time is asked in time.
 const RETRY: Duration = Duration::from_millis(250);
-const RETRY_MAX: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_millis(if cfg!(any(test, feature = "test-fixtures")) {
+    500
+} else {
+    5000
+});
 /// How long the Hub asks once what became of an order.
 const OUTCOME_WAIT: Duration = Duration::from_secs(30);
 /// How long after an order's time a node may still take it, as the two clocks may differ.

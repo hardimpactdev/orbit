@@ -9,7 +9,7 @@
 //! The command reads only the generation the operator selected (never falling back from `latest`
 //! to `previous`), verifies it with [`hub_backup::restore::fetch`], writes it into a private
 //! directory beside the target, requires `PRAGMA integrity_check` to answer `ok`, reconciles the
-//! serving identity only as the operator names it, then flushes the file, renames it into place
+//! serving identity only as the operator names it, starts another epoch of the event counters, then flushes the file, renames it into place
 //! and flushes the directory. It refuses to start when the database or its `-wal` or `-shm` file
 //! exists, and leaves nothing behind when it fails.
 
@@ -32,7 +32,6 @@ use orbit_hub_core::release_storage::config::{
     is_valid_bucket, is_valid_credential, is_valid_region, validate_https_origin,
 };
 use orbit_hub_core::release_storage::{S3Client, S3Credentials, S3Destination};
-use orbit_hub_core::state::refuse_competing_database;
 use rusqlite::Connection;
 use zeroize::Zeroizing;
 
@@ -59,8 +58,7 @@ ORBIT_HUB_BACKUP_S3_BUCKET, ORBIT_HUB_BACKUP_S3_REGION, ORBIT_HUB_BACKUP_S3_ACCE
 ORBIT_HUB_BACKUP_S3_SECRET_ACCESS_KEY from the environment, never from arguments.
 
   --generation       latest, previous or a backup ID; there is no fallback between them
-  --database         the new Hub's ORBIT_DB; it, its -wal and its -shm must not exist,
-                     nor gateway.db beside hub.db (or the reverse)
+  --database         the new Hub's ORBIT_DB, named hub.db; it, its -wal and its -shm must not exist
   --serving-node     the new serving host's node name (with --serving-address)
   --serving-address  the new serving host's WireGuard address (with --serving-node)
 ";
@@ -322,7 +320,7 @@ impl RecoveryStorage {
     }
 }
 
-/// The database path and its directory, checked to hold no database yet.
+/// The path of the Hub's `hub.db` and its directory, checked to hold no database yet.
 #[derive(Debug)]
 pub(crate) struct Target {
     database: PathBuf,
@@ -331,6 +329,7 @@ pub(crate) struct Target {
 
 impl Target {
     pub(crate) fn new(database: &Path) -> anyhow::Result<Self> {
+        orbit_hub_core::state::check_database(database)?;
         let parent = database
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -357,8 +356,7 @@ impl Target {
         [self.database.clone(), with("-wal"), with("-shm")]
     }
 
-    /// Refuses when the database, its `-wal` or its `-shm` exists, even as a dangling link, or when
-    /// the directory holds the Hub's database under its other name: the Hub would refuse to start.
+    /// Refuses when the database, its `-wal` or its `-shm` exists, even as a dangling link.
     fn refuse_existing(&self) -> anyhow::Result<()> {
         for path in self.sidecars() {
             match fs::symlink_metadata(&path) {
@@ -370,7 +368,7 @@ impl Target {
                 Err(err) => return Err(err).context(format!("check {}", path.display())),
             }
         }
-        refuse_competing_database(&self.database)
+        Ok(())
     }
 }
 
@@ -412,8 +410,9 @@ pub(crate) async fn restore_with(
 
     if let Serving::Rewrite { from, to } = &change {
         rewrite_serving(&staged, from, to, args.network).await?;
-        integrity_check(&staged).await?;
     }
+    start_counter_epoch(&staged)?;
+    integrity_check(&staged).await?;
     settle(&staged)?;
     fs::File::open(&staged)
         .and_then(|file| file.sync_all())
@@ -605,6 +604,16 @@ async fn rewrite_serving(
     })
     .await
     .map_err(|err| anyhow::anyhow!("rewrite the serving record: {err}"))
+}
+
+/// Starts another epoch of the event counters in the staged copy, as one transaction.
+fn start_counter_epoch(staged: &Path) -> anyhow::Result<()> {
+    let mut conn = Connection::open(staged).context("open the staged database")?;
+    let tx = conn.transaction()?;
+    crate::hub_release::backup::start_counter_epoch(&tx)
+        .context("start another epoch of the event counters")?;
+    tx.commit()
+        .context("start another epoch of the event counters")
 }
 
 /// Folds any write-ahead log into the staged file and leaves it in rollback-journal mode, so the

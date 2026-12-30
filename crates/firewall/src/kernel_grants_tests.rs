@@ -11,7 +11,7 @@ use super::*;
 use crate::conntrack::refused;
 use crate::policy::{
     HostPolicy,
-    grants::{End, Grant},
+    grants::{self, End, Grant},
 };
 use crate::rules;
 use crate::store::Firewall;
@@ -117,6 +117,22 @@ fn the_kernel_ends_a_grant_with_no_agent_running() {
         "{listed}"
     );
 
+    // What the audit reads is what the kernel holds.
+    let open = |firewall: &Firewall<NodeNetfilter>| {
+        let live = firewall.netfilter.read(&firewall.table).unwrap();
+        let mut open = grants::open(&live.elements).unwrap();
+        open.sort_unstable_by_key(|grant| grant.port);
+        for grant in &open {
+            let tuple = (&*grant.interface, grant.source, grant.destination);
+            assert_eq!(tuple, ("wg0", PEER, OWN));
+        }
+        let ends = open.into_iter().map(|grant| (grant.port, grant.left_ms));
+        ends.collect::<Vec<_>>()
+    };
+    let held = open(&firewall);
+    assert!(held[0].1.is_some_and(|left| left <= 3000), "{held:?}");
+    assert_eq!((held[0].0, &held[1..]), (4460, &[(4461, None)][..]));
+
     // A new table takes along what is left of it, and the one that stays is part of the table.
     let mut less = granted;
     less[0].end.as_mut().unwrap().left -= opened.elapsed();
@@ -127,6 +143,7 @@ fn the_kernel_ends_a_grant_with_no_agent_running() {
 
     std::thread::sleep((limit + Duration::from_millis(200)).saturating_sub(opened.elapsed()));
     assert!(!reaches(&lab.peer, (OWN, 4460)), "the kernel ended it");
+    assert_eq!(open(&firewall), [(4461, None)]);
     assert!(reaches(&lab.peer, (OWN, 4461)) && firewall.observe().unwrap().in_sync);
 
     // One that the kernel just took out can still be granted anew and taken away, and an end can move.

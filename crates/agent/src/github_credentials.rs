@@ -16,8 +16,9 @@ use std::{
 
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Bytes, service::service_fn};
+use orbit_ai_forwarder::ANSWER;
 use orbit_http1_server::Limits;
-use orbit_proto::{github_credentials as wire, seal::SealKey, subject};
+use orbit_proto::{ask, github_credentials as wire, seal::SealKey};
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::executor::roles::Settings;
@@ -140,33 +141,17 @@ pub(crate) enum Credential {
 }
 
 async fn relay(ctx: &Context, key: &SealKey, request: wire::Request) -> Credential {
-    let Some(nats) = &ctx.nats else {
+    let Some(link) = &ctx.link else {
         return Credential::Unavailable;
     };
     let Ok(payload) = serde_json::to_vec(&request) else {
         return Credential::Unavailable;
     };
-    let mut headers = async_nats::HeaderMap::new();
-    headers.insert(wire::REQUEST_HEADER, wire::VERSION);
-    let response = nats
-        .client
-        .request_with_headers(
-            subject::object_read(&ctx.subject_prefix, &ctx.node),
-            headers,
-            payload.into(),
-        )
-        .await;
-    let Ok(message) = response else {
+    let answer = link.uplink.ask(ask::GITHUB_CREDENTIAL, payload, ANSWER);
+    let Ok(answer) = answer.await else {
         return Credential::Unavailable;
     };
-    if !message.headers.as_ref().is_some_and(|headers| {
-        headers
-            .get(wire::REQUEST_HEADER)
-            .is_some_and(|version| version.as_str() == wire::VERSION)
-    }) {
-        return Credential::Unavailable;
-    }
-    match serde_json::from_slice(&message.payload) {
+    match serde_json::from_slice(&answer) {
         Ok(wire::Reply::SealedToken(sealed)) => key
             .open_sealed(&sealed)
             .ok()
@@ -234,6 +219,56 @@ fn response(status: StatusCode, body: Bytes) -> Response<Full<Bytes>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Over the message bus: the token comes sealed to the node, each refusal stays what it is, and none of it is logged.
+    #[tokio::test]
+    async fn github_credentials_are_relayed_over_the_bus_and_stay_secret() {
+        use crate::test_bus::{Line, logs};
+        use orbit_bus_proto::Refusal;
+
+        const TOKEN: &str = "ghs_synthetic_hunter2";
+        let (log, _logging) = logs();
+        let mut line = Line::start().await;
+        let key = SealKey::generate();
+        let public = key.public();
+        let answer = move |request: &[u8]| {
+            let request: wire::Request = serde_json::from_slice(request).unwrap();
+            let sealed = |to: &str| orbit_proto::seal::seal(to, TOKEN.as_bytes()).unwrap();
+            let reply = match request.instance_id {
+                1 => wire::Reply::SealedToken(sealed(&public)),
+                2 => wire::Reply::Denied,
+                3 => wire::Reply::Unavailable,
+                4 => wire::Reply::SealedToken(sealed(&SealKey::generate().public())),
+                _ => return Err(Refusal::new("hub.not_ready", "synthetic")),
+            };
+            Ok(serde_json::to_vec(&reply).unwrap())
+        };
+        line.answer(ask::GITHUB_CREDENTIAL, answer).await;
+        let mut ctx = crate::executor::tests::ctx();
+        ctx.link = Some(crate::executor::Link {
+            uplink: line.uplink(),
+            runtime: tokio::runtime::Handle::current(),
+        });
+        let mut answers = Vec::new();
+        for instance_id in 1..=5 {
+            let request = wire::Request {
+                instance_id,
+                repository_path: Some("acme/shop".into()),
+            };
+            answers.push(match relay(&ctx, &key, request).await {
+                Credential::Token(token) => token,
+                Credential::Denied => "denied".into(),
+                Credential::Unavailable => "unavailable".into(),
+            });
+        }
+        let gone = "unavailable";
+        assert_eq!(answers, [TOKEN, "denied", gone, gone, gone]);
+        let logged = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+        assert!(
+            !logged.is_empty() && !logged.contains("hunter2"),
+            "{logged}"
+        );
+    }
 
     #[tokio::test]
     async fn an_unrelated_process_is_no_instance() {

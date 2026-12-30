@@ -5,7 +5,9 @@ use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 use anyhow::{Context as _, ensure};
 use async_nats::{Client, Event, Message};
 use futures::StreamExt as _;
-use orbit_proto::{seal::SealKey, subject, websocket_apps as wire};
+use orbit_agent::{Notice, Uplink};
+use orbit_ai_forwarder::ANSWER;
+use orbit_proto::{ask, seal::SealKey, subject, websocket_apps as wire};
 use serde::Serialize;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
@@ -145,14 +147,13 @@ enum Update {
     Snapshot,
 }
 
-async fn snapshot(client: &Client, topic: &str, seal: &SealKey) -> anyhow::Result<Registry> {
+async fn snapshot(uplink: &Uplink, seal: &SealKey) -> anyhow::Result<Registry> {
     let mut registry = Registry::default();
     let mut request = wire::PageRequest::default();
     loop {
-        let reply = client
-            .request(topic.to_owned(), serde_json::to_vec(&request)?.into())
-            .await?;
-        let plaintext = Zeroizing::new(seal.open_sealed(std::str::from_utf8(&reply.payload)?)?);
+        let page = serde_json::to_vec(&request)?;
+        let reply = uplink.ask(ask::WEBSOCKET_APPS, page, ANSWER).await?;
+        let plaintext = Zeroizing::new(seal.open_sealed(std::str::from_utf8(&reply)?)?);
         let page: wire::Page = serde_json::from_slice(&plaintext)
             .map_err(|_| anyhow::anyhow!("invalid sealed registry snapshot"))?;
         if request.after.is_some()
@@ -192,10 +193,17 @@ fn track_connection(connection: &watch::Sender<(u64, bool)>, event: Event) {
 
 async fn watch_registry(
     config: &Config,
+    (uplink, connected): (&Uplink, &watch::Receiver<(u64, bool)>),
     seal: &SealKey,
+    dir: &Path,
     enabled: watch::Receiver<bool>,
     ready: &watch::Sender<bool>,
 ) -> anyhow::Result<()> {
+    if uplink.nats().is_none() {
+        // The Hub looks up the node's roles at each question, so the agent's one connection does for this too.
+        let connected = connected.clone();
+        return watch_notices(uplink, seal, dir, connected, (&enabled, ready)).await;
+    }
     let (connection, reconnect) = watch::channel((0_u64, false));
     // This connection is opened at role activation, so its auth callout sees the new role.
     let client =
@@ -215,13 +223,12 @@ async fn watch_registry(
             })
             .connect(&config.nats_url)
             .await?;
-    let dir = websocket::apps_dir(&config.roles);
     watch_connection(
         &client,
         &config.subject_prefix,
         &config.node,
         seal,
-        Path::new(&dir),
+        dir,
         reconnect,
         (&enabled, ready),
     )
@@ -237,13 +244,13 @@ async fn watch_connection(
     reconnect: watch::Receiver<(u64, bool)>,
     (enabled, ready): (&watch::Receiver<bool>, &watch::Sender<bool>),
 ) -> anyhow::Result<()> {
-    let topic = &wire::snapshot_subject(subject_prefix, node);
+    let uplink = &Uplink::over_nats(client.clone(), subject_prefix, node);
     let prefix = &wire::subject(subject_prefix, "");
     each_connection(reconnect, ready, |connection| async move {
         // Subscribe first so changes after the snapshot remain queued.
         let mut changes = client.subscribe(format!("{prefix}>")).await?;
         client.flush().await?;
-        let mut registry = snapshot(client, topic, seal).await?;
+        let mut registry = snapshot(uplink, seal).await?;
         if !connection.has_changed()? {
             registry.write_if_enabled(dir, enabled)?;
             ready.send_replace(true);
@@ -259,7 +266,7 @@ async fn watch_connection(
                 Update::Ignore => {}
                 Update::Write => registry.write_if_enabled(dir, enabled)?,
                 Update::Snapshot => {
-                    registry = snapshot(client, topic, seal).await?;
+                    registry = snapshot(uplink, seal).await?;
                     registry.write_if_enabled(dir, enabled)?;
                 }
             }
@@ -268,12 +275,39 @@ async fn watch_connection(
     .await
 }
 
-/// Runs `session` once per NATS connection, and again after every connection change. A session
+/// Follows the registry where the Hub says only that it changed: each time all of it is read again.
+async fn watch_notices(
+    uplink: &Uplink,
+    seal: &SealKey,
+    dir: &Path,
+    connected: watch::Receiver<(u64, bool)>,
+    (enabled, ready): (&watch::Receiver<bool>, &watch::Sender<bool>),
+) -> anyhow::Result<()> {
+    each_connection(connected, ready, |connection| async move {
+        // First, so that a change after the snapshot is told.
+        let mut changes = uplink
+            .changes(Notice::WebsocketApps, |prefix, _| {
+                wire::subject(prefix, wire::REFRESH)
+            })
+            .await?;
+        loop {
+            let registry = snapshot(uplink, seal).await?;
+            if !connection.has_changed()? {
+                registry.write_if_enabled(dir, enabled)?;
+                ready.send_replace(true);
+            }
+            changes.next().await?;
+        }
+    })
+    .await
+}
+
+/// Runs `session` once per connection, and again after every connection change. A session
 /// gets the connection state it started under, so it can tell a snapshot taken across a change.
 ///
 /// A lost connection, a dropped update and a failed session leave `apps.json` as the last session
 /// wrote it. Reverb then keeps serving the apps it knows until the next snapshot replaces them, so
-/// a NATS blip disconnects no app. `ready` is false until that snapshot is written.
+/// a blip disconnects no app. `ready` is false until that snapshot is written.
 async fn each_connection<F>(
     mut reconnect: watch::Receiver<(u64, bool)>,
     ready: &watch::Sender<bool>,
@@ -306,22 +340,26 @@ pub(crate) fn withdraw(settings: &crate::executor::roles::Settings) -> anyhow::R
     Ok(())
 }
 
-/// Keeps the Reverb registry current whenever this node serves the websocket role.
+/// Keeps the Reverb registry current whenever this node serves the websocket role. `connected` is the connection of `uplink`.
 pub(crate) async fn run(
     config: Config,
+    uplink: Uplink,
+    connected: watch::Receiver<(u64, bool)>,
     seal: Arc<SealKey>,
     enabled: watch::Receiver<bool>,
     ready: watch::Sender<bool>,
 ) {
+    let dir = websocket::apps_dir(&config.roles);
     run_enabled(enabled, |enabled| {
-        let config = &config;
+        let (config, dir) = (&config, Path::new(&dir));
+        let link = (&uplink, &connected);
         let seal = &seal;
         let ready = &ready;
         async move {
             // Canceling the observer (role removal) also clears readiness. A failed watch keeps
             // the registry it wrote: the retry's snapshot replaces it.
             let _reset = ResetReady(ready);
-            watch_registry(config, seal, enabled, ready).await
+            watch_registry(config, link, seal, dir, enabled, ready).await
         }
     })
     .await;
@@ -504,6 +542,121 @@ mod tests {
         };
         assert_eq!(failed.to_string(), "snapshot failed");
         assert_eq!(served(), of_session(3));
+    }
+
+    /// On the message bus the agent's one connection does for the registry too: nothing dials the broker. The apps are read
+    /// again after a notice, after a refusal, and after a connection whose notices were missed. Until then Reverb keeps the
+    /// ones it has. Neither an app's secret nor the sealed page gets into the log.
+    #[tokio::test]
+    async fn websocket_apps_over_the_bus_follow_notices_and_reconnects_without_a_nats_dial() {
+        use crate::test_bus::{Line, eventually, logs};
+        use orbit_bus_proto::Refusal;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (log, _logging) = logs();
+        let broker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        broker.set_nonblocking(true).unwrap();
+        let url = format!("nats://{}", broker.local_addr().unwrap());
+        let config = Config::from_env_with(move |name| match name {
+            "ORBIT_NODE" => Some("ws".into()),
+            "ORBIT_NATS_URL" => Some(url.clone()),
+            "ORBIT_NATS_CREDENTIALS" => Some("/nowhere/nats.nkey".into()),
+            _ => None,
+        })
+        .unwrap();
+        let mut line = Line::start().await;
+        let seal = SealKey::generate();
+        let public = seal.public();
+        // The registry's revision and the keys of its apps; none while the Hub refuses.
+        let registry = Arc::new(Mutex::new(Some((1, vec!["one", "two", "three"]))));
+        let (held, asks) = (Arc::clone(&registry), Arc::new(AtomicUsize::new(0)));
+        let asked = Arc::clone(&asks);
+        let page = move |request: &[u8]| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            let held = held.lock().unwrap();
+            let (revision, keys) = held
+                .as_ref()
+                .ok_or_else(|| Refusal::new("hub.not_ready", "synthetic"))?;
+            // Two apps on a page.
+            let request: wire::PageRequest = serde_json::from_slice(request).unwrap();
+            let from = request.after.map_or(0, |after| after.parse().unwrap());
+            let apps = keys.iter().enumerate().skip(from).take(2);
+            let page = wire::Page {
+                epoch: "test-epoch".into(),
+                revision: *revision,
+                apps: apps
+                    .map(|(at, key)| wire::App {
+                        app_id: format!("app-{at}"),
+                        secret: "synthetic-hunter2".into(),
+                        ..app(key)
+                    })
+                    .collect(),
+                next: (from + 2 < keys.len()).then(|| (from + 2).to_string()),
+            };
+            let page = serde_json::to_vec(&page).unwrap();
+            Ok(orbit_proto::seal::seal(&public, &page).unwrap().into())
+        };
+        line.answer(ask::WEBSOCKET_APPS, page).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("apps.json");
+        let served = || -> Option<(i64, Vec<String>)> {
+            let file: serde_json::Value = serde_json::from_slice(&fs::read(&apps).ok()?).ok()?;
+            let keys = file["apps"].as_array()?.iter();
+            let keys = keys.map(|app| app["key"].as_str().unwrap().to_owned());
+            Some((file["revision"].as_i64()?, keys.collect()))
+        };
+        let serves = |revision: i64, keys: &[&str]| {
+            served() == Some((revision, keys.iter().map(|key| (*key).to_owned()).collect()))
+        };
+        let (_enabled, enable) = watch::channel(true);
+        let (ready, readiness) = watch::channel(false);
+        let (uplink, connected) = (line.uplink(), line.connection());
+        let folder = dir.path().to_owned();
+        let watcher = tokio::spawn(async move {
+            run_enabled(enable, |enabled| {
+                let (config, folder, seal, ready) = (&config, &folder, &seal, &ready);
+                let link = (&uplink, &connected);
+                async move {
+                    let _reset = ResetReady(ready);
+                    watch_registry(config, link, seal, folder, enabled, ready).await
+                }
+            })
+            .await;
+        });
+        eventually("the first snapshot", || serves(1, &["one", "two", "three"])).await;
+        eventually("it is ready", || *readiness.borrow()).await;
+
+        *registry.lock().unwrap() = Some((2, vec!["four"]));
+        line.notify(Notice::WebsocketApps).await;
+        eventually("the notice's snapshot", || serves(2, &["four"])).await;
+
+        // The Hub does not answer for a while, and says nothing when it does again.
+        *registry.lock().unwrap() = None;
+        let before = asks.load(Ordering::SeqCst);
+        line.notify(Notice::WebsocketApps).await;
+        eventually("it asks again", || asks.load(Ordering::SeqCst) > before + 1).await;
+        assert!(serves(2, &["four"]) && !*readiness.borrow());
+        *registry.lock().unwrap() = Some((3, vec!["five"]));
+        eventually("the snapshot after a refusal", || serves(3, &["five"])).await;
+
+        line.cut().await;
+        *registry.lock().unwrap() = Some((4, vec![]));
+        eventually("it is not ready", || !*readiness.borrow()).await;
+        assert!(serves(3, &["five"]), "a blip disconnects no app");
+        line.mend().await;
+        eventually("the missed snapshot", || serves(4, &[])).await;
+        eventually("it is ready again", || *readiness.borrow()).await;
+
+        watcher.abort();
+        assert!(
+            broker.accept().is_err(),
+            "something dialed the broker for the registry"
+        );
+        let logged = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+        assert!(logged.contains("refresh Reverb registry"), "{logged}");
+        assert!(!logged.contains("hunter2") && !logged.contains("four"));
     }
 
     #[tokio::test]

@@ -193,6 +193,45 @@ async fn a_node_gets_only_its_own_certificate_and_tickets(app: laravel::Applicat
     }
 }
 
+/// The archive that the Hub stages for one delivery Mac is for that Mac alone, as exactly what was staged, and for nobody once the
+/// delivery took it back.
+#[laravel::test(app = crate::testing::testing)]
+async fn a_staged_ios_archive_opens_for_its_own_mac_until_it_is_taken_back(
+    app: laravel::Application,
+) {
+    use crate::objects::{discard, stage_for_node};
+
+    let state = (*crate::testing::state(&app).await).clone();
+    node("a", "10.44.0.1", None).await;
+    node("b", "10.44.0.2", None).await;
+    let asks = async |node: &str| {
+        let id = db::node_ids::require(node).await.unwrap().to_string();
+        let request = Request::Ticket {
+            artifact: "ios-in-0001".into(),
+            direction: Direction::Download,
+        };
+        answer(Some(&state), &id, &id, request).await
+    };
+    let (carrier, kind) = (Carrier::Bulk, Kind::IosDelivery);
+    let archive = &mut &b"unsigned"[..];
+    let staged = stage_for_node(&state, carrier, "a", "ios-in-0001", kind, archive, 9).await;
+    let staged = staged.unwrap();
+
+    let Reply::Ticket { ticket } = asks("a").await else {
+        panic!("the Mac gets the ticket for its archive");
+    };
+    let ticket = checked(&ticket).await;
+    assert_eq!((ticket.kind, ticket.mode), (kind, Mode::HubDownload));
+    assert_eq!(ticket.sha256.as_deref(), Some(&*staged.sha256));
+    assert_eq!((ticket.max_bytes, staged.bytes), (8, 8));
+    let own = db::node_ids::require("a").await.unwrap().to_string();
+    assert_eq!(ticket.dest, Principal::Node(own));
+    assert!(matches!(asks("b").await, Reply::Refused { .. }));
+
+    discard(&state, carrier, Place::In("a"), "ios-in-0001").await;
+    assert!(matches!(asks("a").await, Reply::Refused { .. }));
+}
+
 #[laravel::test(app = crate::testing::testing)]
 async fn only_the_orders_that_configure_a_node_carry_the_hub_key(_app: laravel::Application) {
     let key = db::hub_key::public_key().await.unwrap();

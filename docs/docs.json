@@ -356,7 +356,8 @@
               "api/firewall-rule/list",
               "api/firewall-rule/create",
               "api/firewall-rule/destroy",
-              "api/firewall/audit"
+              "api/firewall/audit",
+              "api/node/firewall-access-show"
             ]
           },
           {
@@ -545,7 +546,8 @@
               "api/metrics/credentials",
               "api/metrics/credentials-reset",
               "api/metrics/grafana-authorize",
-              "api/metrics/discovery"
+              "api/metrics/discovery",
+              "api/metrics/counters"
             ]
           },
           {

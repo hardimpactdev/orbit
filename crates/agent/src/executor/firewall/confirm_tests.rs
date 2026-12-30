@@ -11,7 +11,7 @@ use orbit_proto::firewall::ClusterLanProtocol;
 use super::super::grants::{End, Tuple};
 use super::super::tests::{TestKernel, lan, only, rule, settings, snapshot, test_ports};
 use super::super::*;
-use super::Hub;
+use super::{Broker, Hub};
 use crate::test_nats::Nats;
 
 fn no_answer(_: Applied) -> Result<(), String> {
@@ -926,13 +926,84 @@ fn credentials(dir: &tempfile::TempDir) -> PathBuf {
 }
 
 fn hub(dir: &tempfile::TempDir, url: String) -> Hub {
-    Hub {
+    Hub::over(Broker {
         bootstrap: url,
         switch: crate::hub_switch::Store::in_state_dir(dir.path()),
         credentials: credentials(dir),
         node: "n1".into(),
         prefix: "orbit".into(),
-    }
+    })
+}
+
+/// Over the message bus: each question goes over a connection that was not there before, and the agent's own one proves nothing.
+/// The answer counts only for this very question.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_firewall_is_confirmed_over_a_new_bus_connection_alone() {
+    use crate::test_bus::{Line, NODE};
+    use orbit_proto::ask::FIREWALL_CONFIRM;
+    use orbit_proto::firewall::confirm::Request;
+
+    let mut line = Line::start().await;
+    // What the Hub does with a question: the snapshot it gave out, and whether it answers for another node.
+    let applied = snapshot(1, Vec::new(), Vec::new()).applied();
+    let other = snapshot(2, vec![deny(2, "25")], Vec::new()).applied();
+    let forges = Arc::new(AtomicBool::new(false));
+    let forged = Arc::clone(&forges);
+    let answer = move |request: &[u8]| {
+        let request: Request = serde_json::from_slice(request).unwrap();
+        if request.applied != applied {
+            return Err(orbit_bus_proto::Refusal::new(
+                "hub.request_denied",
+                "never given out",
+            ));
+        }
+        let node = if forged.load(Ordering::SeqCst) {
+            "n2"
+        } else {
+            NODE
+        };
+        Ok(serde_json::to_vec(&request.confirm(node)).unwrap())
+    };
+    line.answer(FIREWALL_CONFIRM, answer).await;
+
+    let (opens, reached) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let (dial, opened, open) = (line.dial(), Arc::clone(&opens), Arc::clone(&reached));
+    let hub = Hub {
+        node: NODE.into(),
+        dial: Arc::new(move || {
+            opened.fetch_add(1, Ordering::SeqCst);
+            // A table that lets no new connection through. What is open stays open.
+            if !open.load(Ordering::SeqCst) {
+                return Box::pin(std::future::ready(Err("no way through".into())));
+            }
+            dial()
+        }),
+        broker: None,
+    };
+    let ask = |applied, limit| tokio::task::block_in_place(|| hub.ask(applied, limit));
+    let (long, short) = (Duration::from_secs(10), Duration::from_secs(1));
+    ask(applied, long).unwrap();
+    ask(applied, long).unwrap();
+    assert_eq!(opens.load(Ordering::SeqCst), 2, "one for each question");
+
+    let refused = ask(other, short).unwrap_err();
+    assert!(refused.contains("hub.request_denied"), "{refused}");
+    forges.store(true, Ordering::SeqCst);
+    let refused = ask(applied, short).unwrap_err();
+    assert!(refused.contains("confirms another firewall"), "{refused}");
+    forges.store(false, Ordering::SeqCst);
+
+    reached.store(false, Ordering::SeqCst);
+    let refused = ask(applied, short).unwrap_err();
+    assert!(refused.contains("no way through"), "{refused}");
+    // The agent's own connection is answered all the while.
+    let request = Request::fresh(applied);
+    let payload = serde_json::to_vec(&request).unwrap();
+    let answer = line.uplink().ask(FIREWALL_CONFIRM, payload, long).await;
+    assert!(request.confirmed_by(NODE, &answer.unwrap()));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1028,11 +1099,15 @@ async fn live_nats_an_already_open_connection_does_not_confirm() {
 
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(&dir, path.url.clone());
-    let open = crate::nats_options(&hub.credentials, "n1", "orbit-agent n1")
-        .unwrap()
-        .connect(&path.url)
-        .await
-        .unwrap();
+    let open = crate::nats_options(
+        &hub.broker.as_ref().unwrap().credentials,
+        "n1",
+        "orbit-agent n1",
+    )
+    .unwrap()
+    .connect(&path.url)
+    .await
+    .unwrap();
     let applied = snapshot(1, Vec::new(), Vec::new()).applied();
     let limit = Duration::from_secs(2);
     // A new connection reaches the Hub, and is not named like the agent's own.

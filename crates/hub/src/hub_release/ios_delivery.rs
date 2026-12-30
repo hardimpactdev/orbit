@@ -20,6 +20,8 @@
 //!   error); advances to a fresh numbered step (`prepare-<n>` / `deliver-<n>`) ONLY on a settled
 //!   transient failure (`ios_delivery.unavailable`, `ios_delivery.busy`,
 //!   `ios_delivery.session_unavailable`).
+//! - Chooses once per Operation what carries the unsigned archive to the delivery Mac
+//!   ([`delivery_carrier`]) and records it before staging, so no retry, replay or restart switches it.
 //! - Never silently re-signs or retries permanent failures, and never blocks or pauses Hub
 //!   or fleet release automation.
 
@@ -33,6 +35,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use data_encoding::HEXLOWER;
+use orbit_hub_core::bulk::{self, Carrier, Kind};
 use orbit_hub_core::db::{
     self, Operation,
     activities::{self, NewActivity},
@@ -46,14 +49,15 @@ use orbit_hub_core::macos_signing::{
 };
 use orbit_hub_core::objects::{self, Place};
 use orbit_hub_core::operations::{self, JobError, JobResult, Resumed, kinds};
+use orbit_hub_core::presence::Transport;
 use orbit_hub_core::release_pipelines::{
     PipelineIosDelivery, PipelineKind, ReleasePipeline, get_release_pipeline,
 };
 use orbit_proto::action;
 use orbit_proto::ios_delivery::{
-    IosDeliveryOrder, IosDeliveryReceipt, IosDeliveryStatus, IosObjectInput,
-    MACOS_IOS_DELIVERY_CAPABILITY, MAX_UNSIGNED_ARCHIVE_BYTES, error_code, is_valid_device_alias,
-    is_valid_release_id_for, is_valid_repository, release_id_for_target,
+    IOS_DELIVERY_BULK_INPUT_CAPABILITY, IosDeliveryOrder, IosDeliveryReceipt, IosDeliveryStatus,
+    IosObjectInput, MACOS_IOS_DELIVERY_CAPABILITY, MAX_UNSIGNED_ARCHIVE_BYTES, error_code,
+    is_valid_device_alias, is_valid_release_id_for, is_valid_repository, release_id_for_target,
 };
 use orbit_proto::macos_signing::{
     MAX_ARCHIVE_ENTRIES, ObjectKey, Sha256Hex, TRANSFER_TIMEOUT, TargetId, is_valid_source_commit,
@@ -106,6 +110,14 @@ pub(crate) const ERROR_SUPERSEDED: &str = "ios_delivery.superseded";
 /// Error code settled when the delivery host returns a malformed or mismatched receipt.
 pub(crate) const ERROR_BAD_RECEIPT: &str = "ios_delivery.bad_receipt";
 
+/// Error code settled when nothing can bring the unsigned archive to the delivery Mac, or no longer
+/// what the delivery chose for it.
+pub(crate) const ERROR_CARRIER_UNAVAILABLE: &str = "ios_delivery.carrier_unavailable";
+
+/// Step key recorded in `operation_steps` with the [`Carrier`] of the unsigned archive, before anything
+/// is staged on it.
+const STEP_CARRIER: &str = "carrier";
+
 /// Step key recorded in `operation_steps` once `phase = "prepare"` succeeds.
 const STEP_PREPARED: &str = "prepared";
 
@@ -127,7 +139,7 @@ const ZIP_LOCAL_HEADER_MAGIC: [u8; 4] = *b"PK\x03\x04";
 /// ZIP (512 MiB, matching the delivery agent's cap).
 const MAX_IOS_INNER_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Bounded timeout for deleting staged iOS input objects from `<prefix>-in-<node>`.
+/// Bounded timeout for deleting a staged iOS input object from its carrier.
 const OBJECT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum consecutive failed delivery attempts recorded on a `manager = "orbit"` Tool row for
@@ -2286,11 +2298,17 @@ struct ExtractedIosUnsignedZip {
 struct StagingCleanupGuard {
     state: AppState,
     node: String,
+    carrier: Carrier,
     object: Option<ObjectKey>,
 }
 
 impl StagingCleanupGuard {
-    fn disarm(&mut self) {
+    /// Deletes the staged object now. A caller that is dropped meanwhile still leaves it to `Drop`.
+    async fn clean_up(&mut self) {
+        if let Some(object) = &self.object {
+            delete_staged_object_bounded(&self.state, self.carrier, &self.node, object.as_str())
+                .await;
+        }
         self.object = None;
     }
 }
@@ -2302,18 +2320,20 @@ impl Drop for StagingCleanupGuard {
         };
         let state = self.state.clone();
         let node = self.node.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                delete_staged_object_bounded(&state, &node, object.as_str()).await;
+        let carrier = self.carrier;
+        if tokio::runtime::Handle::try_current().is_ok() {
+            // With the job's context, which a job that is dropped still has here: the deletion reads the node's record.
+            laravel::task::spawn(async move {
+                delete_staged_object_bounded(&state, carrier, &node, object.as_str()).await;
             });
         }
     }
 }
 
-async fn delete_staged_object_bounded(state: &AppState, node: &str, name: &str) {
+async fn delete_staged_object_bounded(state: &AppState, carrier: Carrier, node: &str, name: &str) {
     if tokio::time::timeout(
         OBJECT_CLEANUP_TIMEOUT,
-        objects::delete(state, Place::In(node), name),
+        objects::discard(state, carrier, Place::In(node), name),
     )
     .await
     .is_err()
@@ -2321,7 +2341,7 @@ async fn delete_staged_object_bounded(state: &AppState, node: &str, name: &str) 
         tracing::warn!(
             object = name,
             timeout_secs = OBJECT_CLEANUP_TIMEOUT.as_secs(),
-            "timed out deleting staged iOS input object; it will expire by bucket max_age"
+            "timed out deleting staged iOS input object; it will expire in a day"
         );
     }
 }
@@ -2644,6 +2664,94 @@ fn verify_ios_unsigned_inner_zip(zip_bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// What carries this Operation's unsigned archive: what an earlier run or attempt recorded, or what the
+/// delivery Mac is ready for now, which this records. Call it with the Mac's lock held and before anything
+/// is staged.
+///
+/// # Errors
+/// As [`check_carrier`], or the step cannot be read or recorded.
+async fn delivery_carrier(
+    app_state: &AppState,
+    operation_id: Uuid,
+    node: &str,
+    input: &IosOperationInput,
+) -> Result<Carrier, JobError> {
+    let failed = |err: String| JobError::coded("ios_delivery.db_error", err);
+    let recorded = operations::load_step(STEP_CARRIER).await.map_err(failed)?;
+    if let Some(recorded) = recorded {
+        let carrier = serde_json::from_value(recorded).map_err(|err| {
+            JobError::coded(
+                error_code::EVIDENCE_INVALID,
+                format!("corrupt stored carrier step: {err}"),
+            )
+        })?;
+        return check_carrier(app_state, operation_id, node, input, Some(carrier)).await;
+    }
+    // Without the step, an order that went out named no carrier. Its replay has the same id and must be the same order.
+    let sent = db::order_transports::may_have_reached(operation_id, node)
+        .await
+        .map_err(|err| failed(operations::db_err(err)))?;
+    let chosen = sent.then_some(Carrier::Nats);
+    let carrier = check_carrier(app_state, operation_id, node, input, chosen).await?;
+    operations::record_step(STEP_CARRIER, &json!(carrier))
+        .await
+        .map_err(failed)?;
+    Ok(carrier)
+}
+
+/// Whether `chosen` can still bring the archive to `node`, or without one what can: the bulk lane when
+/// [`bulk::hub_carrier`] permits it and the Mac's agent said that it reads the carrier of an iOS input, else the
+/// broker while it reaches the Mac. A pinned Hub key alone says nothing about the agent's iOS orders.
+///
+/// # Errors
+/// [`bulk::PIN_MISMATCH`], [`bulk::NO_ENDPOINT`] or [`ERROR_CARRIER_UNAVAILABLE`], audited. No other carrier takes
+/// the place of `chosen`.
+async fn check_carrier(
+    app_state: &AppState,
+    operation_id: Uuid,
+    node: &str,
+    input: &IosOperationInput,
+    chosen: Option<Carrier>,
+) -> Result<Carrier, JobError> {
+    let known = app_state.node_states.known_roles(node);
+    let ready =
+        if chosen != Some(Carrier::Nats) && known.supports(IOS_DELIVERY_BULK_INPUT_CAPABILITY) {
+            bulk::hub_carrier(app_state, node).await
+        } else {
+            // Nothing goes to a Mac that pinned another Hub's key, over the broker neither.
+            bulk::carrier(app_state, &[node])
+                .await
+                .map(|_| Carrier::Nats)
+        };
+    let refusal = match ready {
+        Ok(ready) => {
+            let presence = &app_state.presence;
+            let bus_only =
+                presence.transport(node) == Some(Transport::Bus) && !presence.on_nats(node);
+            let carrier = chosen.unwrap_or(ready);
+            if carrier == ready && !(carrier == Carrier::Nats && bus_only) {
+                return Ok(carrier);
+            }
+            let why = match carrier {
+                Carrier::Bulk => {
+                    "no longer takes an iOS archive over the bulk lane, which this delivery uses"
+                }
+                Carrier::Nats => {
+                    "is on the message bus alone and takes no iOS archive over the bulk lane for this delivery"
+                }
+            };
+            JobError::coded(
+                ERROR_CARRIER_UNAVAILABLE,
+                format!("iOS delivery host {node} {why}"),
+            )
+        }
+        Err(err) if matches!(err.code(), bulk::PIN_MISMATCH | bulk::NO_ENDPOINT) => err,
+        Err(err) => return Err(JobError::coded("ios_delivery.db_error", err)),
+    };
+    let message = refusal.message().to_owned();
+    Err(fail_and_audit(operation_id, input, refusal.code(), message).await)
+}
+
 async fn run_prepare_phase<G, GF, R, RF, D, DF>(
     ctx: &mut PhaseContext<'_, G, R, D>,
 ) -> Result<PreparedStepRecord, JobError>
@@ -2693,6 +2801,9 @@ where
                 continue;
             }
         };
+
+        let carrier =
+            delivery_carrier(ctx.app_state, ctx.operation_id, ctx.target_node, ctx.input).await?;
 
         let downloaded = match (ctx.download_artifact)(&candidate).await {
             Ok(downloaded) => downloaded,
@@ -2781,16 +2892,19 @@ where
         let mut staging_guard = StagingCleanupGuard {
             state: ctx.app_state.clone(),
             node: ctx.target_node.to_owned(),
+            carrier,
             object: Some(object_key.clone()),
         };
 
         let mut cursor = std::io::Cursor::new(extracted.payload);
         let put_result = tokio::time::timeout(
             TRANSFER_TIMEOUT,
-            objects::put_verified_for_node(
+            objects::stage_for_node(
                 ctx.app_state,
+                carrier,
                 ctx.target_node,
                 object_key.as_str(),
+                Kind::IosDelivery,
                 &mut cursor,
                 ctx.max_inner_bytes,
             ),
@@ -2799,9 +2913,7 @@ where
         let written = match put_result {
             Ok(Ok(written)) => written,
             Ok(Err(msg)) => {
-                delete_staged_object_bounded(ctx.app_state, ctx.target_node, object_key.as_str())
-                    .await;
-                staging_guard.disarm();
+                staging_guard.clean_up().await;
                 drop(claim);
                 let delay = ctx.backoff.delay_for(wait_index);
                 wait_index = wait_index.saturating_add(1);
@@ -2811,7 +2923,7 @@ where
                     commit = %ctx.input.source_commit,
                     delay_secs = delay.as_secs(),
                     message = %msg,
-                    "transient failure staging CI iOS unsigned ZIP into delivery host object bucket; backing off"
+                    "transient failure staging CI iOS unsigned ZIP for the delivery host; backing off"
                 );
                 let _ = record_operation_transient(
                     ctx.operation_id,
@@ -2825,12 +2937,10 @@ where
                 continue;
             }
             Err(_) => {
-                delete_staged_object_bounded(ctx.app_state, ctx.target_node, object_key.as_str())
-                    .await;
-                staging_guard.disarm();
+                staging_guard.clean_up().await;
                 drop(claim);
                 let msg = format!(
-                    "timed out staging CI iOS unsigned ZIP into {} object bucket after {}s",
+                    "timed out staging CI iOS unsigned ZIP for {} after {}s",
                     ctx.target_node,
                     TRANSFER_TIMEOUT.as_secs()
                 );
@@ -2850,8 +2960,7 @@ where
         };
 
         if written.bytes != extracted.bytes || written.sha256 != extracted.sha256.as_str() {
-            delete_staged_object_bounded(ctx.app_state, ctx.target_node, object_key.as_str()).await;
-            staging_guard.disarm();
+            staging_guard.clean_up().await;
             drop(claim);
             return Err(fail_and_audit(
                 ctx.operation_id,
@@ -2881,11 +2990,11 @@ where
                 object_key: object_key.clone(),
                 sha256: extracted.sha256,
                 bytes: extracted.bytes,
+                carrier,
             },
         };
         if let Err(msg) = order.validate() {
-            delete_staged_object_bounded(ctx.app_state, ctx.target_node, object_key.as_str()).await;
-            staging_guard.disarm();
+            staging_guard.clean_up().await;
             drop(claim);
             return Err(fail_and_audit(
                 ctx.operation_id,
@@ -2896,12 +3005,25 @@ where
             .await);
         }
 
+        // The download and the staging took a while: the Mac must still take what the order names.
+        if let Err(err) = check_carrier(
+            ctx.app_state,
+            ctx.operation_id,
+            ctx.target_node,
+            ctx.input,
+            Some(carrier),
+        )
+        .await
+        {
+            staging_guard.clean_up().await;
+            return Err(err);
+        }
+
         let step_name = format!("prepare-{attempt}");
         let reply = send_delivery_step(ctx.app_state, ctx.target_node, &step_name, &order).await;
         // Always delete the staged input object and release the delivery lock before any backoff,
         // audit, or next phase check.
-        delete_staged_object_bounded(ctx.app_state, ctx.target_node, object_key.as_str()).await;
-        staging_guard.disarm();
+        staging_guard.clean_up().await;
         drop(claim);
 
         match reply {
@@ -2983,6 +3105,7 @@ where
                     build = %record.build_number,
                     version = %record.marketing_version,
                     attempt,
+                    ?carrier,
                     "completed iOS delivery prepare phase"
                 );
                 return Ok(record);

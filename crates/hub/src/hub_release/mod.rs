@@ -30,7 +30,7 @@ use crate::{
     operations::{self, Job, JobError, db_err},
 };
 
-use install::{LAYOUTS, Layout};
+use install::{LAYOUT, Layout};
 pub(crate) use install::{Version, is_hex, release_id};
 
 pub use orbit_hub_core::operations::kinds::HUB_RELEASE as KIND;
@@ -39,14 +39,11 @@ pub(crate) const FAILED: &str = "hub.release_failed";
 pub(crate) const SWAP_ARG: &str = swap::ARG;
 pub(crate) use swap::{main as run_helper, running_unit, serving_unit, systemctl};
 
-/// The commit a release build is stamped with: `ORBIT_HUB_BUILD_COMMIT`, else `ORBIT_GATEWAY_BUILD_COMMIT`.
+/// The commit a release build is stamped with.
 ///
 /// Read in this crate, which nothing depends on, and in no crate below it: Cargo rebuilds a crate when a variable
 /// it reads at compile time changes, and every release has another commit.
-const BUILD_COMMIT: Option<&str> = match option_env!("ORBIT_HUB_BUILD_COMMIT") {
-    Some(commit) => Some(commit),
-    None => option_env!("ORBIT_GATEWAY_BUILD_COMMIT"),
-};
+const BUILD_COMMIT: Option<&str> = option_env!("ORBIT_HUB_BUILD_COMMIT");
 
 // Cargo unifies features across selected packages. A stamped Hub must never
 // ship the loopback-only provider client from a test dependency.
@@ -80,9 +77,7 @@ pub(crate) fn health_url(listen: &str) -> Result<String> {
 
 #[derive(Clone)]
 pub(crate) struct Settings {
-    /// Where retained and staged releases are looked up.
-    layouts: &'static [Layout; 2],
-    /// The layout this Hub serves from.
+    /// Where this Hub's releases live.
     layout: &'static Layout,
     database: PathBuf,
     health_url: String,
@@ -92,8 +87,7 @@ pub(crate) struct Settings {
 impl Settings {
     pub fn from_config(db: &str, listen: &str, keep: usize) -> Result<Self> {
         Ok(Self {
-            layouts: &LAYOUTS,
-            layout: install::running(&LAYOUTS, &std::env::current_exe()?),
+            layout: &LAYOUT,
             database: std::path::absolute(db)?,
             health_url: health_url(listen)?,
             keep,
@@ -115,25 +109,16 @@ impl Settings {
     }
 
     pub fn needs_download(&self, commit: &str) -> bool {
-        matches!(install::select(self.layouts, commit), Ok(None))
+        matches!(install::is_local(self.layout, commit), Ok(false))
     }
 
     pub fn version(&self, id: &str) -> Result<Version> {
-        ensure!(is_hex(id, 12), "invalid release version");
-        let mut found = None;
-        for layout in self.layouts {
-            if layout.root.join(id).try_exists()? {
-                ensure!(found.is_none(), "conflicting Hub release layouts");
-                found = Some(install::read_version(layout, id)?);
-            }
-        }
-        found.context("missing Hub release")
+        install::read_version(self.layout, id)
     }
 
     /// Whether the retained release `commit` can serve from this Hub's database, or a backup of it.
     pub fn reads_database(&self, commit: &str) -> Result<bool> {
-        let layout = install::select(self.layouts, commit)?.context("missing Hub release")?;
-        candidate::reads_database(&install::binary(layout, commit))
+        candidate::reads_database(&install::binary(self.layout, commit))
     }
 
     pub(crate) fn database_path(&self) -> &std::path::Path {
@@ -143,8 +128,7 @@ impl Settings {
     /// These settings with every release looked up below `base`.
     #[cfg(test)]
     pub(crate) fn with_releases_in(mut self, base: &std::path::Path) -> Self {
-        self.layouts = Box::leak(Box::new(install::layouts(base, "orbit")));
-        self.layout = &self.layouts[0];
+        self.layout = Box::leak(Box::new(install::layout(base, "orbit")));
         self
     }
 
@@ -237,49 +221,47 @@ async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<
         "invalid recorded release commit"
     );
     let settings = &service.settings;
-    let target = install::select(settings.layouts, &rec.sha)?.unwrap_or(settings.layout);
+    let layout = settings.layout;
     let sha = rec.sha.clone();
     match rec.trigger {
         records::Trigger::Deploy | records::Trigger::Auto => {
-            if !tokio::task::spawn_blocking(move || install::stage_local(target, &sha)).await?? {
-                ensure!(target == settings.layout, "staged Hub release disappeared");
+            if !tokio::task::spawn_blocking(move || install::stage_local(layout, &sha)).await?? {
                 let download = service
                     .source
                     .download(
                         api,
                         crate::github::release::Binary::Hub,
                         &rec.sha,
-                        &target.root,
+                        &layout.root,
                     )
                     .await
                     .context("download the Hub release from builds-main")?
                     .context("no Hub binary was published for this commit")?;
                 let sha = rec.sha.clone();
                 tokio::task::spawn_blocking(move || {
-                    install::stage(target, &sha, download.file.path(), &download.sha256)
+                    install::stage(layout, &sha, download.file.path(), &download.sha256)
                 })
                 .await??;
             }
         }
         records::Trigger::Rollback => {
             tokio::task::spawn_blocking(move || {
-                let version = install::read_version(target, release_id(&sha))?;
+                let version = install::read_version(layout, release_id(&sha))?;
                 ensure!(version.commit == sha, "the rollback version changed");
-                install::verify(&install::binary(target, &sha), &version.sha256)
+                install::verify(&install::binary(layout, &sha), &version.sha256)
             })
             .await??;
         }
     }
 
-    let binary = install::binary(target, &rec.sha);
+    let binary = install::binary(layout, &rec.sha);
     ensure!(
         tokio::task::spawn_blocking(move || candidate::reads_database(&binary)).await??,
         "release {} is from before the Hub's records were renamed and cannot read its database",
         release_id(&rec.sha)
     );
 
-    let snapshot = settings
-        .layout
+    let snapshot = layout
         .root
         .join(release_id(&rec.previous))
         .join("backups")
@@ -290,14 +272,11 @@ async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<
     if let Some(source) = &rec.restore_from {
         backup::check_restore(source, &snapshot).context("check the previous release backup")?;
     }
-    // A plan within the legacy layout names none, so an older retained release can still read it.
-    let legacy = install::legacy(&LAYOUTS);
-    let explicit = settings.layout != legacy || target != legacy;
     let plan = swap::Plan {
         operation: rec.operation_id,
-        root: settings.layout.root.clone(),
-        previous_layout: explicit.then(|| settings.layout.clone()),
-        target_layout: explicit.then(|| target.clone()),
+        root: layout.root.clone(),
+        previous_layout: layout.clone(),
+        target_layout: layout.clone(),
         previous: rec.previous.clone(),
         target: rec.sha.clone(),
         snapshot,
@@ -325,7 +304,7 @@ fn prepare_error(err: &anyhow::Error) -> &'static str {
 
 async fn release(service: &Service, api: &str, rec: &records::Record) -> ResultRecord {
     let settings = &service.settings;
-    let plan = match swap::resume(rec, settings.layout) {
+    let plan = match swap::resume(rec) {
         Ok(Some(plan)) => plan,
         Ok(None) => match prepare(service, api, rec).await {
             Ok(plan) => plan,
@@ -387,12 +366,12 @@ pub(crate) async fn service() -> db::Result<laravel::container::Inject<Service>>
 
 pub(crate) fn source_from_env() -> Result<crate::github::release::Settings> {
     use crate::github::release::{DEFAULT_CHECK, DEFAULT_REPOSITORY, Settings};
-    use orbit_hub_core::state::hub_var;
+    use std::env::var;
     Settings::new(
-        &hub_var("ORBIT_HUB_RELEASE_REPOSITORY").unwrap_or_else(|_| DEFAULT_REPOSITORY.into()),
-        hub_var("ORBIT_HUB_RELEASE_CHECK").unwrap_or_else(|_| DEFAULT_CHECK.into()),
+        &var("ORBIT_HUB_RELEASE_REPOSITORY").unwrap_or_else(|_| DEFAULT_REPOSITORY.into()),
+        var("ORBIT_HUB_RELEASE_CHECK").unwrap_or_else(|_| DEFAULT_CHECK.into()),
     )
-    .context("invalid ORBIT_HUB_RELEASE_REPOSITORY or ORBIT_HUB_RELEASE_CHECK (or their ORBIT_GATEWAY_* names)")
+    .context("invalid ORBIT_HUB_RELEASE_REPOSITORY or ORBIT_HUB_RELEASE_CHECK")
 }
 
 pub(crate) fn start(state: &AppState, operation: db::Operation) {

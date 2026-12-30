@@ -256,14 +256,8 @@ async fn integrity_check_refuses_a_corrupt_copy_before_upload() {
 
 #[test]
 fn hub_backup_status_persists_across_restarts() {
-    for name in orbit_hub_core::state::DATABASE_NAMES {
-        backup_status_persists(name);
-    }
-}
-
-fn backup_status_persists(name: &str) {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(name);
+    let path = dir.path().join("hub.db");
     let first = app::tool(
         path.to_str().unwrap(),
         orbit_hub_core::access::WireGuardNetwork::testing(),

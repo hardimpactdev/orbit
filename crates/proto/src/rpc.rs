@@ -1048,14 +1048,28 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
     if Utc::now() > order.expires_at {
         return refused("rpc.expired: the call expired before the node read it");
     }
-    let params = match order.open(node, key) {
-        Ok(params) => params,
-        Err(err) => {
-            return refused(&format!(
-                "{err}: the call's params do not open with this node's seal key"
-            ));
+    match order.open(node, key) {
+        Ok(params) => decide(&order.kind, params, handler).await,
+        Err(err) => refused(&format!(
+            "{err}: the call's params do not open with this node's seal key"
+        )),
+    }
+}
+
+/// The encoded answer to one [`Request`], which is `payload`: the same as to the call on NATS.
+pub async fn answer_request<H: Handler>(handler: Arc<H>, payload: &[u8]) -> Vec<u8> {
+    match serde_json::from_slice::<Request>(payload) {
+        Ok(mut request) => {
+            let params = std::mem::take(&mut request.params);
+            decide(&request.kind, params, handler).await
         }
-    };
+        // The parser's own words may quote a parameter.
+        Err(_) => refused("rpc.request_invalid: the request is not a call"),
+    }
+}
+
+/// The encoded answer to the call `kind` with `params`, whatever brought it.
+async fn decide<H: Handler>(kind: &str, params: serde_json::Value, handler: Arc<H>) -> Vec<u8> {
     macro_rules! run {
         ($call:ty, $method:ident) => {{
             let call: $call = decode!($call);
@@ -1078,7 +1092,7 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
             }
         };
     }
-    match order.kind.as_str() {
+    match kind {
         kind::MODEL_CATALOG_DELIVER => {
             let Ok(call) = serde_json::from_value(params) else {
                 return refused("validation.failed: invalid model catalog delivery");

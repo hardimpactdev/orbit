@@ -107,14 +107,19 @@ if [ -n "$RUNTIME_FROM" ]; then
   head=$(runtime_on "$dst_host" "incus exec --project $PROJECT $dst_ct -- git -C /srv/workspace -c 'safe.directory=*' rev-parse HEAD" </dev/null)
   [ "$commit" = "$head" ] || die "$src_host:$src_ct runs a runtime of ${commit:0:12}; $dst_host:$dst_ct is at ${head:0:12}. Bring them to one commit first."
   say "relaying the runtime of ${commit:0:12} from $src_host:$src_ct to $dst_host:$dst_ct ($dst_lan)"
-  pack="incus exec --project $PROJECT $src_ct -- tar -cf - -C /srv/orbit-runtime/current/bin orbit-hub -C /srv/orbit-agent/current/bin orbit-agent </dev/null"
-  prepare="incus exec --project $PROJECT $dst_ct -- runuser -u agent -- mkdir -p /srv/workspace/target/release </dev/null"
+  # A runtime with the message bus brings that and its unit. The destination keeps none of an earlier one, which would be of
+  # another build.
+  bus=
+  [ "$(runtime_on "$src_host" "incus exec --project $PROJECT $src_ct -- sh -c 'cd /srv/orbit-runtime/current && if [ -e bin/orbit-bus ]; then echo bus; else echo none; fi'" </dev/null)" != bus ] \
+    || bus="orbit-bus -C /srv/orbit-runtime/current/units orbit-bus.service"
+  pack="incus exec --project $PROJECT $src_ct -- tar -cf - -C /srv/orbit-runtime/current/bin orbit-hub $bus -C /srv/orbit-agent/current/bin orbit-agent </dev/null"
+  prepare="incus exec --project $PROJECT $dst_ct -- runuser -u agent -- sh -c 'mkdir -p /srv/workspace/target/release && cd /srv/workspace/target/release && rm -f orbit-bus orbit-bus.service' </dev/null"
   unpack="incus exec --project $PROJECT $dst_ct -- runuser -u agent -- tar -C /srv/workspace/target/release -xmf -"
   if [ "$src_host" = "$dst_host" ]; then
     runtime_on "$dst_host" "set -eo pipefail; $prepare; $pack | $unpack"
   else
     started=$(date +%s)
-    # Send the two release binaries directly between the hosts over the LAN.
+    # Send the release binaries directly between the hosts over the LAN.
     bytes=$(runtime_on "$src_host" "set -o pipefail; $pack \
       | ssh -o BatchMode=yes $dst_lan 'cat > /tmp/fanout-runtime-$dst_ct.tar && wc -c < /tmp/fanout-runtime-$dst_ct.tar'") \
       || die "the relay to $dst_host failed"
@@ -124,7 +129,7 @@ if [ -n "$RUNTIME_FROM" ]; then
       $unpack < /tmp/fanout-runtime-$dst_ct.tar
       rm -f /tmp/fanout-runtime-$dst_ct.tar" || die "cannot unpack the runtime in $dst_host:$dst_ct"
   fi
-  runtime_on "$dst_host" "cd ~/$REMOTE_DIR && FANOUT_HOST=$dst_host bash -c '. ./fanout-common.sh; hub_env_ensure $dst_ct; hub_proxy_ensure $dst_ct; tooling_push $dst_ct; cx $dst_ct \$RUNTIME_REFRESH; hub_db_ready $dst_ct; nats_auth_ensure $dst_ct; wait_fleet $dst_ct 120; hub_ca_trust $dst_ct; fleet_join $dst_ct; fleet_converge $dst_ct'"
+  runtime_on "$dst_host" "cd ~/$REMOTE_DIR && FANOUT_HOST=$dst_host bash -c '. ./fanout-common.sh; tooling_push $dst_ct; runtime_publish $dst_ct; wait_fleet $dst_ct 120; hub_ca_trust $dst_ct; fleet_join $dst_ct; fleet_converge $dst_ct'"
   say "$dst_host:$dst_ct runs the runtime of ${commit:0:12}"
   exit 0
 fi

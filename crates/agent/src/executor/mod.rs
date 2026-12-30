@@ -43,12 +43,24 @@ use serde_json::Value;
 
 use crate::orders::finalize;
 pub(crate) use accounts::gid as group_id;
+use orbit_agent::Uplink;
 
-/// The agent's NATS connection and the runtime that drives it from blocking actions.
+/// The agent's way to the Hub and the runtime that drives it from blocking actions.
 #[derive(Clone)]
-pub struct Nats {
-    pub client: async_nats::Client,
+pub struct Link {
+    pub uplink: Uplink,
     pub runtime: tokio::runtime::Handle,
+}
+
+impl Link {
+    /// The connection to the broker, for what only that carries.
+    pub fn nats(&self) -> Result<&async_nats::Client, String> {
+        self.uplink.nats().ok_or_else(no_nats)
+    }
+}
+
+fn no_nats() -> String {
+    "NATS is not available on this agent".into()
 }
 
 /// What an action may need to know about the agent.
@@ -68,7 +80,8 @@ pub struct Context {
     pub journal_dir: std::path::PathBuf,
     /// Names, ports and folders the role steps use.
     pub roles: roles::Settings,
-    pub nats: Option<Nats>,
+    /// None only in tests.
+    pub link: Option<Link>,
     /// The NATS subject prefix (`ORBIT_SUBJECT_PREFIX`), which also names this node's object buckets.
     pub subject_prefix: String,
     /// Host forwarding is enabled and app-dev is installed.
@@ -101,6 +114,12 @@ pub struct Context {
     pub lane: Option<std::sync::Arc<orbit_agent::lane::Lane>>,
     /// The Remote Control Terminal. The bus connection's events reach it before anything else.
     pub terminal: std::sync::Arc<terminal::Terminal>,
+}
+
+impl Context {
+    pub fn link(&self) -> Result<&Link, String> {
+        self.link.as_ref().ok_or_else(no_nats)
+    }
 }
 
 /// Runs one action by its kind, taking ownership of `req` so secret-bearing JSON params (such as
@@ -481,7 +500,7 @@ pub(crate) mod tests {
                     path: "/opt/orbit-agent/0123456789ab/bin/orbit-agent".into(),
                 },
             },
-            nats: None,
+            link: None,
             model_forwarding: tokio::sync::watch::Sender::new(false),
             model_access: std::sync::Arc::default(),
             websocket_enabled: tokio::sync::watch::Sender::new(false),

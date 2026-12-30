@@ -513,6 +513,7 @@ hub.endpoint
 hub.failed
 hub.pub
 hub.public_key
+hub.request_denied
 hub_key.invalid
 hub_key.mismatch
 hub_key.pin
@@ -695,6 +696,7 @@ instance.wake_failed
 instance.wake_task
 instance.web_unready
 instance.workspace_unavailable
+ios_delivery.bulk_input
 ios_delivery.busy
 ios_delivery.deliver_failed
 ios_delivery.evidence_invalid
@@ -724,7 +726,9 @@ limits.memory.swap
 limits.processes
 limits.virtual-machines
 log.ended
+log.limit
 log.lines
+log.source_failed
 log.streams_apply
 macos.app_install
 macos.app_install.drift_scan.wire_names
@@ -837,6 +841,7 @@ orbit.process.id
 orbit.process.spec
 orbit.role
 orbit.websocket
+order.answer_too_large
 order.expired
 order.invalid
 order.outcome

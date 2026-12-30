@@ -19,6 +19,7 @@ pub fn testing_with(change: fn(&mut AppState)) -> Application {
             crate::api::node_access::routes(api);
             crate::api::clusters::routes(api);
             crate::api::vpn::routes(api);
+            crate::api::firewall_access::routes(api);
             crate::api::firewall_audit::routes(api);
             crate::api::firewall_rules::routes(api);
         },

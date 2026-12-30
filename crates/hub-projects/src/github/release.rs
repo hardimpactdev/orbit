@@ -32,7 +32,8 @@ use super::{
 
 pub const DEFAULT_REPOSITORY: &str = "hardimpactdev/orbit";
 pub const DEFAULT_CHECK: &str = "Required checks";
-/// CI's check that a main commit passed every test and that builds-main holds its Linux Hub and Agent. It decides
+/// CI's check that a main commit passed every test and that builds-main holds its Linux Hub and Agent. It also passes on
+/// a commit that CI did not build because a newer one that passed it covers it: that one has no pair and is never selected. It decides
 /// alone whether a commit releases its Linux builds: [`DEFAULT_CHECK`] waits for the Apple signing inputs and says
 /// nothing about those pairs, so it only stands in on a commit whose workflow is from before this check. The run also
 /// carries the push's release plan ([`plan`]).
@@ -629,6 +630,75 @@ mod tests {
         }
     }
 
+    /// `FAILED` changed the Hub and orbit-dns. It uploaded the Hub, orbit-dns broke off, and its check is red. `HEAD`
+    /// changed only docs and built both again. Each is released from `HEAD` once that passed, and until then neither
+    /// from `FAILED`, although its Hub pair is whole. The Agent, which nobody changed, stays at `GREEN`.
+    #[laravel::test(app = crate::app::testing)]
+    async fn what_a_red_publication_uploaded_is_released_only_from_the_commit_that_restored_it() {
+        use laravel::http::client;
+        use serde_json::json;
+
+        let hub = Binary::Hub;
+        let dns = Binary::Server(Server::Dns);
+        let agent = Binary::Agent(Platform::LinuxX86_64);
+        let names: Vec<String> = [
+            (hub, GREEN),
+            (dns, GREEN),
+            (agent, GREEN),
+            (hub, FAILED),
+            (hub, HEAD),
+            (dns, HEAD),
+        ]
+        .iter()
+        .flat_map(|(binary, sha)| {
+            let name = binary.asset(sha);
+            [format!("{name}.sha256"), name]
+        })
+        .chain([dns.asset(FAILED)])
+        .collect();
+        let assets = json!(
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| json!({"name": name, "id": i, "size": 1, "state": "uploaded"}))
+                .collect::<Vec<_>>()
+        );
+        for (head, hub_and_dns) in [("success", HEAD), ("failure", GREEN)] {
+            let mut http = client::fake()
+                .with("*/repos/a/shop/releases/tags/builds-main", json!({"id": 7}))
+                .with("*/repos/a/shop/releases/7/assets?*", assets.clone())
+                .with(
+                    "*/repos/a/shop/commits?*",
+                    json!([
+                        {"sha": HEAD, "parents": [{"sha": FAILED}]},
+                        {"sha": FAILED, "parents": [{"sha": GREEN}]},
+                        {"sha": GREEN, "parents": []},
+                    ]),
+                );
+            for (sha, conclusion) in [(HEAD, head), (FAILED, "failure"), (GREEN, "success")] {
+                let run = |name: &str| {
+                    json!({"name": name, "app": {"slug": "github-actions"}, "head_sha": sha,
+                           "status": "completed", "conclusion": conclusion})
+                };
+                http = http.with(
+                    &format!("*/commits/{sha}/check-runs?*"),
+                    json!({"total_count": 2, "check_runs": [run(DEFAULT_CHECK), run(LINUX_CHECK)]}),
+                );
+            }
+            let _http = http.prevent_stray_requests();
+            let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
+            let source = Source {
+                settings: &settings,
+                api: "https://api.github.com",
+                token: "fixture".into(),
+            };
+            for (binary, expected) in [(hub, hub_and_dns), (dns, hub_and_dns), (agent, GREEN)] {
+                let found = source.inspect(binary, None, &HashSet::new()).await.unwrap();
+                assert_eq!(found.green.as_deref(), Some(expected), "{binary:?} {head}");
+            }
+        }
+    }
+
     #[laravel::test(app = crate::app::testing)]
     async fn selective_agent_build_survives_27_unbuilt_first_parents() {
         use laravel::http::client;
@@ -1104,6 +1174,40 @@ mod tests {
             assert_eq!(green.head, HEAD);
             assert_eq!(green.green.as_deref(), expected);
             assert_eq!(checked, [GREEN]);
+        }
+    }
+
+    /// CI gave `FAILED` no build of its own, because `HEAD` was newer and covers it, and its checks are green all the
+    /// same. It is never selected and costs no check request. The release goes to `HEAD`, once that is green.
+    #[tokio::test]
+    async fn a_superseded_commit_is_released_only_through_the_newer_build_that_covers_it() {
+        let superseded = FAILED;
+        for (head_green, expected) in [(true, Some(HEAD)), (false, None)] {
+            let mut checked = Vec::new();
+            let selection = newest_green(
+                async |_| {
+                    Ok(vec![
+                        commit(HEAD, &[superseded]),
+                        commit(superseded, &[DEPLOYED]),
+                        commit(DEPLOYED, &[]),
+                    ])
+                },
+                Some(DEPLOYED),
+                |sha| sha != superseded,
+                |sha| {
+                    let green = sha == superseded || head_green;
+                    checked.push(sha);
+                    std::future::ready(Ok(green))
+                },
+                async |sha, base| {
+                    assert_eq!((sha.as_str(), base.as_str()), (HEAD, DEPLOYED));
+                    Ok(true)
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(selection.green.as_deref(), expected);
+            assert_eq!(checked, [HEAD]);
         }
     }
 

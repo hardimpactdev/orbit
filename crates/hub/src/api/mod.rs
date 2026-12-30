@@ -9,6 +9,7 @@ pub(crate) mod conn_thread_filings;
 pub(crate) mod converge;
 pub use orbit_hub_databases::api::databases;
 pub(crate) mod extensions;
+pub use orbit_hub_nodes::api::firewall_access;
 pub use orbit_hub_nodes::api::firewall_audit;
 pub use orbit_hub_nodes::api::firewall_rules;
 mod hub;
@@ -167,6 +168,7 @@ pub fn routes(route: &mut Router) {
             node_access::routes(route);
             node_settings::routes(route);
             node_relocate::routes(route);
+            firewall_access::routes(route);
             firewall_audit::routes(route);
             firewall_rules::routes(route);
             conn::routes(route);

@@ -130,7 +130,7 @@ fn failed() -> ActionError {
 enum Sender<'c> {
     /// This node's out-bucket.
     Nats {
-        nats: &'c crate::executor::Nats,
+        link: &'c crate::executor::Link,
         bucket: String,
     },
     /// The upload the Hub's artifact store expects.
@@ -142,7 +142,7 @@ impl<'c> Sender<'c> {
     fn of(ctx: &'c Context, carrier: Carrier) -> Option<Self> {
         Some(match carrier {
             Carrier::Nats => Self::Nats {
-                nats: ctx.nats.as_ref()?,
+                link: ctx.link.as_ref()?,
                 bucket: object::out_bucket(&ctx.subject_prefix, &ctx.node),
             },
             Carrier::Bulk => Self::Bulk(ctx.lane.as_ref()?),
@@ -156,9 +156,9 @@ impl<'c> Sender<'c> {
             failed()
         };
         match self {
-            Self::Nats { nats, bucket } => nats
+            Self::Nats { link, bucket } => link
                 .runtime
-                .block_on(Self::put(nats, bucket, name, bundle))
+                .block_on(Self::put(link, bucket, name, bundle))
                 .map_err(generic),
             Self::Bulk(lane) => lane
                 .upload(name, bundle, MAX_BUNDLE_BYTES, UPLOAD_TIMEOUT)
@@ -175,7 +175,7 @@ impl<'c> Sender<'c> {
     }
 
     async fn put(
-        nats: &crate::executor::Nats,
+        link: &crate::executor::Link,
         bucket: &str,
         name: &str,
         bundle: &Path,
@@ -183,7 +183,7 @@ impl<'c> Sender<'c> {
         let mut reader = tokio::fs::File::open(bundle)
             .await
             .map_err(|e| format!("open the bundle: {e}"))?;
-        let js = async_nats::jetstream::new(nats.client.clone());
+        let js = async_nats::jetstream::new(link.nats()?.clone());
         tokio::time::timeout(
             UPLOAD_TIMEOUT,
             object::write(&js, bucket, name, &mut reader, MAX_BUNDLE_BYTES),

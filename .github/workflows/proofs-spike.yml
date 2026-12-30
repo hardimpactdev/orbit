@@ -108,7 +108,7 @@ jobs:
         shell: bash
         run: |
           tar --zstd -cf "$RUNNER_TEMP/candidates.tar.zst" -C "${CARGO_TARGET_DIR:-target}/debug" \
-            orbit-hub orbit-hub-b orbit-agent orbit-dns proof-build.json -C .. proof-conn-server live
+            orbit-hub orbit-hub-b orbit-agent orbit-dns orbit-bus proof-build.json -C .. proof-conn-server live
           digest=$(sha256sum "$RUNNER_TEMP/candidates.tar.zst" | cut -d' ' -f1)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

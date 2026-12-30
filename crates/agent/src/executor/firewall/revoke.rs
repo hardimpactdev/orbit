@@ -168,7 +168,9 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
 
 /// This process's own connections to the Hub's broker.
 pub(super) fn to_hub() -> Result<BTreeSet<Ends>, String> {
-    let port = confirm::hub_port()?;
+    let Some(port) = confirm::hub_port()? else {
+        return Ok(BTreeSet::new());
+    };
     let until = Instant::now() + std::time::Duration::from_secs(5);
     let own = listeners::connected(Path::new("/proc/self"), until)
         .map_err(|error| format!("cannot read the agent's own connections: {error}"))?;

@@ -1,8 +1,11 @@
 use std::{future::Future, pin::Pin};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use orbit_proto::ask;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+
+use crate::uplink::{ANSWER, Uplink};
 
 /// An answer a forwarder waits for.
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -119,18 +122,18 @@ pub enum CredentialDecision {
 
 /// A node's connection to the Hub's per-Instance credential responder.
 #[derive(Debug, Clone)]
-pub struct CredentialClient {
-    client: async_nats::Client,
-    subject: String,
-}
+pub struct CredentialClient(Uplink);
 
 impl CredentialClient {
     /// Uses the node's existing NATS connection and its own request subject.
     pub fn new(client: async_nats::Client, prefix: &str, node: &str) -> Self {
-        Self {
-            client,
-            subject: credential_subject(prefix, node),
-        }
+        Self(Uplink::over_nats(client, prefix, node))
+    }
+
+    /// Uses the way to the Hub that the node has.
+    #[must_use]
+    pub const fn over(uplink: Uplink) -> Self {
+        Self(uplink)
     }
 
     /// The Instance's current credential. The Hub issues one on the first fetch and keeps a revoked Instance revoked;
@@ -151,16 +154,11 @@ impl CredentialClient {
         let Ok(payload) = serde_json::to_vec(request) else {
             return CredentialDecision::Unavailable;
         };
-        match self
-            .client
-            .request(self.subject.clone(), payload.into())
-            .await
-        {
-            Ok(reply) => {
-                serde_json::from_slice(&reply.payload).unwrap_or(CredentialDecision::Unavailable)
-            }
-            Err(_) => CredentialDecision::Unavailable,
-        }
+        let answer = self.0.ask(ask::MODEL_CREDENTIAL, payload, ANSWER).await;
+        answer
+            .ok()
+            .and_then(|answer| serde_json::from_slice(&answer).ok())
+            .unwrap_or(CredentialDecision::Unavailable)
     }
 }
 

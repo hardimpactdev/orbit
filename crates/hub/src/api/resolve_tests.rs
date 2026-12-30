@@ -127,7 +127,7 @@ async fn resolve_is_registered_as_defined_and_listed_read_only(app: Application)
         (registered.method.as_str(), registered.path.as_str()),
         ("GET", "/api/v1/instances/resolve")
     );
-    assert!(registered.tool && registered.audit && registered.extension.is_none());
+    assert!(registered.tool && registered.audit() && registered.extension.is_none());
     let position = |name: &str| catalogue.iter().position(|op| op.name == name).unwrap();
     assert!(position("instance:resolve") < position("instance:show"));
     assert_eq!(
@@ -359,7 +359,7 @@ async fn annotation_resolve_target_is_http_only_and_its_activity_names_nothing(a
         (registered.method.as_str(), registered.path.as_str()),
         ("POST", "/api/v1/annotations/resolve-target")
     );
-    assert!(!registered.tool && registered.audit && registered.extension.is_none());
+    assert!(!registered.tool && registered.audit() && registered.extension.is_none());
     let tools: Value = app
         .post("/mcp")
         .with_ip(ADMIN_IP)

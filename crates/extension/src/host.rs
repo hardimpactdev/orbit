@@ -10,7 +10,9 @@ use uuid::Uuid;
 
 use crate::{
     CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge, ExporterConverged, Refusal,
-    live::PendingEvent, task_groups::TaskEnd,
+    counters::{EndedTask, EventCounters, ModelLabel},
+    live::PendingEvent,
+    task_groups::TaskEnd,
 };
 
 /// The result of a Host call, including the core family's refusal.
@@ -989,7 +991,7 @@ pub trait Host: Transactions {
         ancestor: &'a str,
         descendant: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<bool>>>;
-    /// The Projects on the Hub's configured release repository (`ORBIT_GATEWAY_RELEASE_REPOSITORY`): their live
+    /// The Projects on the Hub's configured release repository (`ORBIT_HUB_RELEASE_REPOSITORY`): their live
     /// release is the Hub itself, so a `hub.release`, not their default Instance, deploys their commits.
     fn hub_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>>;
     /// Whether the fleet runs everything besides the Hub that merged commit `commit` of Project `project`, on the Hub's
@@ -1470,4 +1472,24 @@ pub trait Host: Transactions {
     ///
     /// Returns a refusal if the Hub database is unavailable.
     fn task_ended(&self, task: i64, end: TaskEnd) -> BoxFuture<'_, HostResult<()>>;
+    /// Counts a top-level task that ended and its final tokens in the Hub's durable event counters. Joins the caller's
+    /// transaction: call it last in the one that ends the task first, and never for a repeated end.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Hub database is unavailable.
+    fn count_ended_task<'a>(&'a self, ended: &'a EndedTask) -> BoxFuture<'a, HostResult<()>>;
+    /// Records the token counters of `models` at zero, so that a scrape can see them before a task that used them ends.
+    /// Joins the caller's transaction. One that has counters keeps them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Hub database is unavailable.
+    fn expect_task_models<'a>(&'a self, models: &'a [ModelLabel]) -> BoxFuture<'a, HostResult<()>>;
+    /// Reads the Hub's durable event counters. It writes nothing and reads no history.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Hub database is unavailable.
+    fn event_counters(&self) -> BoxFuture<'_, HostResult<EventCounters>>;
 }

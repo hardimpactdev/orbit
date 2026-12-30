@@ -12,6 +12,9 @@
 //! sends the whole list as one `log.streams_apply` action over NATS (at least every 15 seconds while a viewer
 //! watches), and the agent publishes each stream's events on `<prefix>.logs.<node>.<stream>`. Without a list for 60
 //! seconds, every stream ends (`list_unavailable`).
+//!
+//! On the message bus each stream is a live log of its own ([`open`]), with the same source, limits and events. Its reader's
+//! stay is what keeps it open, so it needs no list.
 
 pub mod controller;
 pub mod docker;
@@ -30,7 +33,7 @@ use super::roles::runtime::Flavor;
 use laravel::{LaravelTail, Unavailable};
 use orbit_redact::Redactor;
 
-pub use controller::Hub;
+pub use controller::{Hub, Stream};
 
 /// The most streams one node runs at once.
 pub const MAX_STREAMS: usize = 16;
@@ -99,7 +102,6 @@ enum Named {
 
 #[derive(Debug, Deserialize)]
 struct Entry {
-    id: String,
     lines: u64,
     source: Named,
 }
@@ -142,6 +144,32 @@ fn resolve(ctx: &Context, named: Named) -> Result<Source, String> {
     }
 }
 
+/// The stream `id` of an entry `{lines, source}`. The reason why there is none holds no secret.
+fn spec(ctx: &Context, id: &str, entry: &Value) -> Result<StreamSpec, String> {
+    let spec = Entry::deserialize(entry)
+        .map_err(|e| format!("invalid stream: {e}"))
+        .and_then(|entry| {
+            if !(1..=MAX_LINES).contains(&entry.lines) {
+                return Err("lines is 1 to 1,000".into());
+            }
+            let lines = usize::try_from(entry.lines).map_err(|e| e.to_string())?;
+            Ok(StreamSpec {
+                id: id.to_owned(),
+                lines,
+                source: resolve(ctx, entry.source)?,
+            })
+        });
+    spec.map_err(|reason| orbit_redact::redact_credentials(&reason))
+}
+
+/// Opens the live log that `request` names, `{lines, source}`, for one reader. Runs on a blocking thread.
+pub fn open(ctx: &Context, request: &[u8]) -> Result<Stream, String> {
+    // The parser's own words may quote the request.
+    let entry = serde_json::from_slice(request).map_err(|_| "the request is no stream")?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    ctx.logs.open(spec(ctx, &id, &entry)?)
+}
+
 /// Parses the stream list. Invalid entries are skipped one by one, with their reason in `refused`; a repeated ID keeps
 /// its first entry; at most 16 streams are kept.
 fn parse_list(ctx: &Context, params: &Value) -> Result<(Vec<StreamSpec>, Vec<Value>), String> {
@@ -157,30 +185,25 @@ fn parse_list(ctx: &Context, params: &Value) -> Result<(Vec<StreamSpec>, Vec<Val
             refused.push(json!({"id": null, "reason": "the stream id is 32 lowercase hexadecimal characters"}));
             continue;
         };
-        let spec = Entry::deserialize(value)
-            .map_err(|e| format!("invalid stream: {e}"))
-            .and_then(|entry| {
-                if !(1..=MAX_LINES).contains(&entry.lines) {
-                    return Err("lines is 1 to 1,000".into());
-                }
-                let lines = usize::try_from(entry.lines).map_err(|e| e.to_string())?;
-                Ok(StreamSpec {
-                    id: entry.id,
-                    lines,
-                    source: resolve(ctx, entry.source)?,
-                })
-            });
-        match spec {
+        match spec(ctx, id, value) {
             Ok(spec) if seen.insert(spec.id.clone()) => streams.push(spec),
             Ok(_) => {}
             Err(reason) => refused.push(json!({
                 "id": id,
-                "reason": orbit_redact::redact_credentials(&reason),
+                "reason": reason,
             })),
         }
     }
     streams.truncate(MAX_STREAMS);
     Ok((streams, refused))
+}
+
+/// How many streams of a list are good, and why the others are not.
+#[cfg(test)]
+pub fn refusals(ctx: &Context, params: &Value) -> (usize, Vec<String>) {
+    let (streams, refused) = parse_list(ctx, params).unwrap();
+    let reason = |entry: &Value| entry["reason"].as_str().unwrap().to_owned();
+    (streams.len(), refused.iter().map(reason).collect())
 }
 
 /// `log.streams_apply`: params `{streams: [{id, lines, source}]}`, the whole list of streams this node serves.

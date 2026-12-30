@@ -1825,6 +1825,17 @@ fn admits(ports: &[(u16, &[&str])]) -> Vec<(u16, Vec<String>)> {
     ports
 }
 
+/// Why the node `router` opens the port of the extension, as `node:firewall-access:show` tells it.
+async fn reasons(app: &Application) -> Vec<serde_json::Value> {
+    let s = state(app).await;
+    let uri = "/api/v1/nodes/router/firewall-access";
+    let (status, shown) = call(&s, Method::GET, uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    let exposures = shown["data"]["exposures"].as_array().unwrap().iter();
+    let ours = exposures.filter(|e| e["name"].as_str().unwrap().starts_with("ai-router-"));
+    ours.map(|e| e["reasons"].clone()).collect()
+}
+
 /// One run of the periodic key check while a router is away.
 async fn fails_to_delete() {
     let registry = crate::extensions::registry();
@@ -1871,6 +1882,8 @@ fn a_disabled_router_admits_the_hub_alone_until_its_last_ended_key_is_deleted() 
             let secrets = [&*gone, &*stays];
             let on = admits(&[(port(&url), &[SERVING_NODE, "gone", "stays", "mac"])]);
             assert_eq!(admitted(&app, &secrets).await, on);
+            let because = |name: &str| json!([{"kind": "record", "name": name}]);
+            assert_eq!(reasons(&app).await, [because("extension ai-router")]);
             // Without a client key no node gets the router, so none sends anything there.
             sql("UPDATE ai_router_setups SET client_key = NULL").await;
             let hub_only = admits(&[(port(&url), &[SERVING_NODE])]);
@@ -1886,6 +1899,8 @@ fn a_disabled_router_admits_the_hub_alone_until_its_last_ended_key_is_deleted() 
             for _ in 0..2 {
                 fails_to_delete().await;
                 assert_eq!(admitted(&app, &secrets).await, hub_only);
+                let cleanup = because("cleanup of extension ai-router");
+                assert_eq!(reasons(&app).await, [cleanup]);
             }
             assert!(router.holds(&gone));
             router.returns().await;

@@ -14,7 +14,10 @@ use orbit_extension::{
     Host, HostLock, HostResult, InstanceFacts, LinuxTaskNode, NodeFacts, OperationFacts,
     OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal,
     RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, TaskPageAsk, TaskPageFacts,
-    TaskSlots, TaskTurnStatus, Transactions, live::PendingEvent, task_groups::TaskEnd,
+    TaskSlots, TaskTurnStatus, Transactions,
+    counters::{EndedTask, EventCounters, ModelLabel},
+    live::PendingEvent,
+    task_groups::TaskEnd,
 };
 use orbit_proto::instance::AgentHomeFile;
 use orbit_proto::instance_check::{Check, Checked, Commit};
@@ -1934,6 +1937,18 @@ impl<S: Resources> Host for HubHost<S> {
                 .await
                 .map_err(db_error)
         })
+    }
+
+    fn count_ended_task<'a>(&'a self, ended: &'a EndedTask) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move { db::counters::count_task(ended).await.map_err(db_error) })
+    }
+
+    fn expect_task_models<'a>(&'a self, models: &'a [ModelLabel]) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move { db::counters::expect_models(models).await.map_err(db_error) })
+    }
+
+    fn event_counters(&self) -> BoxFuture<'_, HostResult<EventCounters>> {
+        Box::pin(async move { db::counters::read().await.map_err(db_error) })
     }
 }
 

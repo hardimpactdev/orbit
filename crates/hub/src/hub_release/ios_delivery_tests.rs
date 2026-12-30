@@ -35,6 +35,9 @@ use crate::github::release::signing::{
 };
 use crate::hub_release::automation::{self, Change, change};
 
+#[path = "ios_delivery_carrier_tests.rs"]
+mod carrier;
+
 const DELIVERY_MAC: &str = "delivery-mac";
 const DELIVERY_MAC_B: &str = "delivery-mac-b";
 const ACME_REPO: &str = "acme/mobile-app";

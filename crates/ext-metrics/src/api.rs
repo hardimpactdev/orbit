@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    SLUG, TASK_INSIGHTS_PATH,
+    COUNTERS_PATH, SLUG, TASK_INSIGHTS_PATH, counters as event_counters,
     exporters::{self, Exporter, Runtime},
     grafana::{self, Grafana},
     stack, store,
@@ -295,6 +295,7 @@ pub(super) async fn discovery(
         }
         if let Some(hub) = hub {
             groups.push(TargetGroup::hub("task-insights", hub, TASK_INSIGHTS_PATH));
+            groups.push(TargetGroup::hub("event-counters", hub, COUNTERS_PATH));
         }
         for selected in store::exporters(&db)
             .await?
@@ -395,12 +396,9 @@ fn web_target_groups(
     groups
 }
 
-pub(super) async fn task_insights(
-    host: Inject<dyn Host>,
-    insights: Inject<dyn TaskInsights>,
-    Extension(caller): Extension<Caller>,
-) -> HostResult<PrometheusText> {
-    if !host.hub_access(&caller).await? {
+/// Admits a peer with Hub access and the node Metrics runs on.
+async fn require_reader(host: &dyn Host, caller: &Caller) -> HostResult<()> {
+    if !host.hub_access(caller).await? {
         let db = host.database()?;
         let placement = store::stack(&db).await?;
         if placement
@@ -410,6 +408,23 @@ pub(super) async fn task_insights(
             return Err(scraper_required());
         }
     }
+    Ok(())
+}
+
+pub(super) async fn counters(
+    host: Inject<dyn Host>,
+    Extension(caller): Extension<Caller>,
+) -> HostResult<PrometheusText> {
+    require_reader(&*host, &caller).await?;
+    Ok(prometheus_text(event_counters::scrape(&*host).await?))
+}
+
+pub(super) async fn task_insights(
+    host: Inject<dyn Host>,
+    insights: Inject<dyn TaskInsights>,
+    Extension(caller): Extension<Caller>,
+) -> HostResult<PrometheusText> {
+    require_reader(&*host, &caller).await?;
     Ok(prometheus_text(
         task_insights::scrape(&*host, &*insights).await?,
     ))
