@@ -411,7 +411,7 @@ impl ToolAudit<'_> {
         arguments: &Value,
         error: &ApiError,
     ) {
-        if !operation.audit {
+        if !operation.audit() {
             return;
         }
         let operation_param = match operation.name {
@@ -457,6 +457,7 @@ impl ToolAudit<'_> {
         audit::Call {
             request_id: self.request_id,
             command: operation.name,
+            activity: operation.activity,
             method: &operation.method,
             path: &path,
             caller_node: self.caller.map(|caller| caller.node.clone()),

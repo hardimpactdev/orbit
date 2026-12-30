@@ -861,6 +861,18 @@ async fn metrics_exporter_enrolls_and_answers_on_a_strict_node(app: Application)
     // The exporter's own record keeps it open once the Operation ended.
     refresh(&state).await;
     assert_eq!(metrics_exposures(agent), open);
+    let preview = format!("/api/v1/nodes/{EXPORTER}/firewall-access");
+    let shown = app.get(preview).await.json();
+    let mut exposures = shown["data"]["exposures"].as_array().unwrap().iter();
+    let exporter = exposures.find(|e| e["name"] == open[0].0).unwrap();
+    let reasons = json!([{"kind": "record", "name": "extension metrics"}]);
+    assert_eq!(exporter["reasons"], reasons);
+    let consumers = exporter["consumers"].as_array().unwrap().iter();
+    let mut consumers: Vec<_> = consumers.map(|c| c["node"].as_str().unwrap()).collect();
+    consumers.sort_unstable();
+    let mut both = [NODE, SERVING_NODE];
+    both.sort_unstable();
+    assert_eq!(consumers, both);
 
     db::extensions::set("metrics", false).await.unwrap();
     refresh(&state).await;

@@ -138,7 +138,7 @@ Its Nodes enroll by their bridge address, so none has a WireGuard interface. The
 | [process/attachments](process/attachments.test.ts) | a Project's Processes, the Node services an Instance names, and the only destinations it may reach | 145 s |
 | [schedule/lifecycle](schedule/lifecycle.test.ts) | Schedules on time on a Node and in an Instance, every run reported | 116 s |
 | [firewall/confirm](firewall/confirm.test.ts) | a changed firewall the Node keeps only when it reaches the Hub with it, one it puts back by itself or after a restart, and an emergency opening the kernel closes | not measured |
-| [firewall/audit](firewall/audit.test.ts) | the peers that reached a Node over WireGuard, by the port they used, through a replaced firewall table | not measured |
+| [firewall/audit](firewall/audit.test.ts) | the peers that reached a Node over WireGuard, by the port they used, through a replaced firewall table; a temporary grant until its time is over; and what strict access would close | not measured |
 | [websocket/lifecycle](websocket/lifecycle.test.ts) | Reverb, its applications in the broker, and what a visitor and an application say through it | 64 s |
 | [metrics/lifecycle](metrics/lifecycle.test.ts) | Prometheus, Grafana, the exporters, and an earlier release's cAdvisor replaced in place | 136 s |
 | [conn/session-events](conn/session-events.test.ts) | sessions, thread filings and annotations by grant, and every request of a turn, once and in order | 115 s |

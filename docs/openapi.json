@@ -17277,6 +17277,57 @@
         }
       }
     },
+    "/api/v1/nodes/{node}/firewall-access": {
+      "get": {
+        "operationId": "node-firewall-access-show",
+        "summary": "Preview strict firewall access",
+        "tags": [
+          "Firewall rules"
+        ],
+        "description": "Shows what strict access would open on one Linux node, what it would close and what is still unknown, from the Hub's records and the node's own audit. It only reports evidence and changes nothing. When the audit cannot be read, `closed_flows.status` is `unknown` and the rest still answers. A side in `unresolved_listeners` blocks strict access until a deploy or an attachment change gives that side a listener.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The access now, the derived exposures, the operator rules and the flows that would close.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/FirewallAccess"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "description": "`firewall_rule.platform_unsupported` for a node that does not run Linux, or `node.agent_required` for one without an agent.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/firewall-rules": {
       "get": {
         "operationId": "firewall-rule-list",
@@ -40124,6 +40175,61 @@
                 "description": "Whether entries were left out to keep the reply small."
               }
             }
+          },
+          "grants": {
+            "type": "object",
+            "description": "The temporary grants the node holds open now. Absent when the node's agent is too old to report them.",
+            "required": [
+              "status",
+              "error_code",
+              "items",
+              "truncated"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "absent",
+                  "inactive",
+                  "error"
+                ],
+                "description": "`ok` when the section was read, `absent` when there is nothing to read, `inactive` when `ufw` is off, `error` when it could not be read."
+              },
+              "error_code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Why the section could not be read, such as `firewall_audit.timed_out`. Null unless `status` is `error`."
+              },
+              "items": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "$ref": "#/components/schemas/FirewallAuditGrant"
+                },
+                "description": "What was read. Null unless `status` is `ok`."
+              },
+              "truncated": {
+                "type": "boolean",
+                "description": "Whether entries were left out to keep the reply small."
+              }
+            }
+          },
+          "wireguard_ports": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "description": "The WireGuard UDP ports the node admits from everywhere: those of the VPN hub, or of a node that is about to become it. Empty on any other node. Null when the policy could not be read. Absent when the node's agent is too old to report them."
           }
         }
       },
@@ -40285,6 +40391,536 @@
               "tcp",
               "udp"
             ]
+          }
+        }
+      },
+      "FirewallAuditGrant": {
+        "type": "object",
+        "description": "One temporary grant: TCP from one peer to one of the node's addresses and ports.",
+        "required": [
+          "interface",
+          "source",
+          "destination",
+          "port",
+          "until"
+        ],
+        "properties": {
+          "interface": {
+            "type": "string",
+            "description": "The interface that holds the address."
+          },
+          "source": {
+            "type": "string",
+            "format": "ipv4"
+          },
+          "destination": {
+            "type": "string",
+            "format": "ipv4"
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it ends by itself. Null when it stays until its owner releases it."
+          }
+        }
+      },
+      "FirewallAccessConsumer": {
+        "type": "object",
+        "description": "A node and the address it comes from.",
+        "required": [
+          "node",
+          "address"
+        ],
+        "properties": {
+          "node": {
+            "type": "string"
+          },
+          "address": {
+            "type": "string"
+          }
+        }
+      },
+      "FirewallAccessReason": {
+        "type": "object",
+        "description": "Why a port is declared.",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "record",
+              "operation",
+              "unfinished"
+            ],
+            "description": "`record` for a role, Route, attachment, grant or extension; `operation` for a running Operation that holds the path; `unfinished` for an attachment that failed after it may have written the Instance's environment, or a websocket listener in doubt."
+          },
+          "name": {
+            "type": "string",
+            "description": "The record, such as `database server main`. Only with `record`."
+          },
+          "operation_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The Operation. Only with `operation`."
+          },
+          "instance_id": {
+            "type": "integer",
+            "description": "The Instance. Only with `unfinished`."
+          }
+        }
+      },
+      "FirewallAccessExposure": {
+        "type": "object",
+        "description": "One port that strict access opens.",
+        "required": [
+          "name",
+          "zone",
+          "port",
+          "protocol",
+          "path",
+          "destination",
+          "consumers",
+          "reasons",
+          "unfinished"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "zone": {
+            "type": "string",
+            "enum": [
+              "wireguard",
+              "incus",
+              "cluster_lan",
+              "wan"
+            ],
+            "description": "The network the traffic comes in on: WireGuard, the Instance bridge, the LAN of the node's recorded address, or the default route."
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "tcp",
+              "udp"
+            ]
+          },
+          "path": {
+            "type": "string",
+            "enum": [
+              "host",
+              "docker"
+            ],
+            "description": "`host` for the node itself, `docker` for a container's published port."
+          },
+          "destination": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The node's address the port is open on. Null for every address."
+          },
+          "consumers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FirewallAccessConsumer"
+            },
+            "description": "The nodes that may use the port. Null for everyone in the zone."
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FirewallAccessReason"
+            }
+          },
+          "unfinished": {
+            "type": "boolean",
+            "description": "Whether one of the reasons is `unfinished`."
+          }
+        }
+      },
+      "FirewallAccessRule": {
+        "type": "object",
+        "description": "One operator rule the node holds, in the order its table checks them.",
+        "required": [
+          "id",
+          "action",
+          "port",
+          "protocol",
+          "source",
+          "label",
+          "effects"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "allow",
+              "deny"
+            ]
+          },
+          "port": {
+            "type": "string",
+            "description": "One port, or a range `first:last`."
+          },
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "tcp",
+              "udp",
+              "any"
+            ]
+          },
+          "source": {
+            "type": "string",
+            "description": "`any`, an address or a CIDR."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The rule's label."
+          },
+          "effects": {
+            "type": "array",
+            "description": "The exposures the rule changes. Empty when it changes none.",
+            "items": {
+              "type": "object",
+              "description": "What the rule does to one exposure.",
+              "required": [
+                "exposure",
+                "effect"
+              ],
+              "properties": {
+                "exposure": {
+                  "type": "string",
+                  "description": "The exposure's `name`."
+                },
+                "effect": {
+                  "type": "string",
+                  "enum": [
+                    "widens",
+                    "blocks"
+                  ],
+                  "description": "`widens` when the rule admits others to the port too, on any interface, `blocks` when it keeps some or all consumers out."
+                }
+              }
+            }
+          }
+        }
+      },
+      "FirewallAccessUnfinishedRule": {
+        "type": "object",
+        "description": "One operator rule that failed, or whose change is not finished.",
+        "required": [
+          "id",
+          "action",
+          "port",
+          "protocol",
+          "source",
+          "status",
+          "error_code",
+          "on_node"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "allow",
+              "deny"
+            ]
+          },
+          "port": {
+            "type": "string",
+            "description": "One port, or a range `first:last`."
+          },
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "tcp",
+              "udp",
+              "any"
+            ]
+          },
+          "source": {
+            "type": "string",
+            "description": "`any`, an address or a CIDR."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "provisioning",
+              "active",
+              "failed",
+              "removing"
+            ]
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the rule failed."
+          },
+          "on_node": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the node holds the rule now. Null when it has not said so yet."
+          }
+        }
+      },
+      "FirewallAccessFlow": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/FirewallAuditFlow"
+          },
+          {
+            "type": "object",
+            "description": "Where the flow comes from.",
+            "required": [
+              "source_node",
+              "uncertain"
+            ],
+            "properties": {
+              "source_node": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The node at `source`. Null when no node has that address."
+              },
+              "uncertain": {
+                "type": "boolean",
+                "description": "True when the end of the flow depends on a temporary grant, the node's own WireGuard port or its SSH ports, and the node did not report those, or not all of them."
+              }
+            }
+          }
+        ]
+      },
+      "FirewallAccessUnresolvedListener": {
+        "type": "object",
+        "description": "One side of an Instance whose websocket listener no record tells for certain. The next deploy or attachment change that gives this side a listener settles it.",
+        "required": [
+          "instance_id",
+          "side",
+          "node",
+          "running"
+        ],
+        "properties": {
+          "instance_id": {
+            "type": "integer"
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "web",
+              "worker"
+            ]
+          },
+          "node": {
+            "type": "string",
+            "description": "The node this side runs on."
+          },
+          "running": {
+            "type": "boolean",
+            "description": "Whether the Operation that raised the doubt still runs. It can settle the side."
+          }
+        }
+      },
+      "FirewallAccessClosedFlows": {
+        "type": "object",
+        "description": "The recorded WireGuard flows that strict access would no longer admit.",
+        "required": [
+          "status",
+          "error_code",
+          "items",
+          "complete",
+          "observed_since"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "unknown"
+            ],
+            "description": "`unknown` when the node's flows could not be read."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the flows are unknown, such as `node.offline` or `firewall_audit.timed_out`. Null when `status` is `ok`."
+          },
+          "items": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FirewallAccessFlow"
+            },
+            "description": "Null when `status` is `unknown`. An empty list means that strict access closes none of the recorded flows."
+          },
+          "complete": {
+            "type": "boolean",
+            "description": "False when the audit does not tell everything: the flows are unknown, the list of flows or of temporary grants was cut, or the node had no room to record another flow."
+          },
+          "observed_since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Since when the node records flows."
+          }
+        }
+      },
+      "FirewallAccess": {
+        "type": "object",
+        "description": "What strict access would open and close on one node.",
+        "required": [
+          "node",
+          "agent",
+          "access",
+          "admin",
+          "ssh_ports",
+          "exposures",
+          "rules",
+          "unfinished_rules",
+          "unresolved_listeners",
+          "closed_flows"
+        ],
+        "properties": {
+          "node": {
+            "type": "string"
+          },
+          "agent": {
+            "$ref": "#/components/schemas/NodeAgent"
+          },
+          "access": {
+            "type": "object",
+            "description": "The access the node has now.",
+            "required": [
+              "current",
+              "mode",
+              "wanted_revision",
+              "applied_revision",
+              "in_sync"
+            ],
+            "properties": {
+              "current": {
+                "type": "string",
+                "enum": [
+                  "legacy",
+                  "strict"
+                ]
+              },
+              "mode": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "enforce",
+                  "coexist",
+                  null
+                ],
+                "description": "The firewall mode the node last reported. Null before its first report."
+              },
+              "wanted_revision": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "description": "The last firewall revision the Hub gave the node."
+              },
+              "applied_revision": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "description": "The revision the node last reported."
+              },
+              "in_sync": {
+                "type": "boolean",
+                "description": "Whether the node reported the snapshot the Hub gave it last, and nothing that one was built from changed since."
+              }
+            }
+          },
+          "admin": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FirewallAccessConsumer"
+            },
+            "description": "The nodes that could reach SSH: the Hub's serving node and every node with a grant to it."
+          },
+          "ssh_ports": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "description": "The ports the node keeps for SSH. Null when its agent does not say."
+          },
+          "exposures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FirewallAccessExposure"
+            }
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FirewallAccessRule"
+            }
+          },
+          "unfinished_rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FirewallAccessUnfinishedRule"
+            }
+          },
+          "unresolved_listeners": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FirewallAccessUnresolvedListener"
+            },
+            "description": "The websocket sides that may use a listener of this node, as far as anyone knows. The node must not get strict access while there is one. Known also when the node's flows are not."
+          },
+          "closed_flows": {
+            "$ref": "#/components/schemas/FirewallAccessClosedFlows"
           }
         }
       },

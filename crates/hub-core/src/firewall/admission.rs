@@ -76,12 +76,25 @@ pub(super) struct Table {
 const EVERYONE: &str = "0.0.0.0/0";
 const EVERYONE_IPV6: &str = "::/0";
 
+/// The name of `protocol` in a rule.
+pub(super) const fn named(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::Tcp => "tcp",
+        Protocol::Udp => "udp",
+    }
+}
+
+/// Whether `rule` matches everything that comes from `source` to `port`.
+pub(super) fn matches(rule: &impl Filter, port: &str, protocol: &str, source: &str) -> bool {
+    let covers = rule.source() == source || contains(rule.source(), source);
+    covers && overlap(rule.protocol(), rule.port(), protocol, port)
+}
+
 /// What the first of the `ordered` rules that matches everything from `source` says about it; none when no rule does.
 fn ruled(rules: &[FirewallRule], port: &str, protocol: &str, source: &str) -> Option<bool> {
-    let mut matching = rules.iter().filter(|rule| {
-        let covers = rule.source == source || contains(&rule.source, source);
-        covers && overlap(rule.protocol(), rule.port(), protocol, port)
-    });
+    let mut matching = rules
+        .iter()
+        .filter(|rule| matches(*rule, port, protocol, source));
     matching.next().map(Filter::allows)
 }
 
@@ -131,10 +144,7 @@ fn is_ssh(table: &Table, opening: &Opening) -> Result<bool, String> {
 ///
 /// What can stop it, for the caller's error text.
 pub(super) fn admits_any_source(table: &Table, opening: &Opening) -> Result<(), String> {
-    let protocol = match opening.protocol {
-        Protocol::Tcp => "tcp",
-        Protocol::Udp => "udp",
-    };
+    let protocol = named(opening.protocol);
     let number = opening.port.to_string();
     let port = format!("{number}/{protocol}");
     if is_ssh(table, opening)? {
@@ -185,10 +195,7 @@ pub(super) fn admits(
     sources: &[IpAddr],
     own: Option<IpAddr>,
 ) -> Result<(), String> {
-    let protocol = match opening.protocol {
-        Protocol::Tcp => "tcp",
-        Protocol::Udp => "udp",
-    };
+    let protocol = named(opening.protocol);
     let number = opening.port.to_string();
     let port = format!("{number}/{protocol}");
     let snapshot = &table.snapshot;

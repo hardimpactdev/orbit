@@ -11,7 +11,7 @@ Call `GET /api/v1/activities?target_type=firewall_rule&target_id=42` to see Acti
 
 The Hub audits HTTP API commands and recognized MCP tool calls under the same command name and caller identity. Each row includes the outcome, the most specific named target, its node when known, and the Operation ID when the call starts one. The `X-Orbit-Request-Id` response header carries the caller's non-nil UUID or a new UUID.
 
-Changes and failures are recorded, including calls refused at admission. Successful reads are sampled once per 60 seconds per command, caller address, and path. Successful `activity:list` and `activity:show` calls are omitted. For the request fields retained in each row, see [activity:show](/api/activity/show).
+Changes and failures are recorded, including calls refused at admission. Successful reads are sampled once per 60 seconds per command, caller address, and path. Successful `activity:list`, `activity:show` and [`node:firewall-access:show`](/api/node/firewall-access-show) calls are omitted. For the request fields retained in each row, see [activity:show](/api/activity/show).
 
 If the Hub fails to read a request body it collects for Activity, it returns `400 bad_request` and records the failed call. The command does not run.
 

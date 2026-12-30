@@ -1,5 +1,6 @@
 pub use orbit_hub_core::api::*;
 pub mod clusters;
+pub mod firewall_access;
 pub mod firewall_audit;
 pub mod firewall_rules;
 pub mod node_access;
