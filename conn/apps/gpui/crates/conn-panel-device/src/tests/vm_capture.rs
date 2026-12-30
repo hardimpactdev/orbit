@@ -646,6 +646,134 @@ fn vm_capture_a_click_outside_gives_the_keyboard_back(cx: &mut TestAppContext) {
     );
 }
 
+/// The card's bottom corners cut the viewport off. A press there is on the outer shell: it takes
+/// neither the VM's focus nor the keyboard and sends nothing, whether the picture fills the
+/// viewport or leaves room around it. A drag from the picture ends there with one release.
+#[gpui_kit::test]
+fn vm_capture_a_press_beyond_the_cards_curve_never_reaches_the_mac(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    for fills in [true, false] {
+        let (window, panel) = capturing(cx, &rt);
+        let viewport = cx
+            .read(|cx| panel.read(cx).vm.viewport.get())
+            .expect("viewport laid out");
+        let (width, height) = (
+            f32::from(viewport.size.width),
+            f32::from(viewport.size.height),
+        );
+        update(cx, window, &panel, |p, window, cx| {
+            // The panel alone fills the window, as it does its card.
+            p.card_clip.set(
+                gpui_kit::Bounds::new(Point::default(), window.viewport_size()),
+                gpui_kit::Corners::all(px(13.5)),
+            );
+            if fills {
+                let config = p.vm_session_mut().config.as_mut().expect("a config");
+                config.encoded_width = width as u32;
+                config.encoded_height = height as u32;
+                config.logical_width = width as u32;
+                config.logical_height = height as u32;
+            }
+            cx.notify();
+        });
+        sent(cx, &panel);
+        let at = |x: f32, y: f32| viewport.origin + Point { x: px(x), y: px(y) };
+        let cutouts = [at(width - 2.0, height - 2.0), at(2.0, height - 2.0)];
+        let press = |cx: &mut TestAppContext, at: Point<gpui_kit::Pixels>| {
+            VisualTestContext::from_window(window, cx).simulate_mouse_down(
+                at,
+                MouseButton::Left,
+                Modifiers::default(),
+            );
+        };
+        let lift = |cx: &mut TestAppContext, at: Point<gpui_kit::Pixels>| {
+            VisualTestContext::from_window(window, cx).simulate_mouse_up(
+                at,
+                MouseButton::Left,
+                Modifiers::default(),
+            );
+        };
+        let focused = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                panel.read(cx).vm.focus.is_focused(window)
+            })
+            .expect("window")
+        };
+        // While it captures, the press gives the keyboard back, as one beside the viewport does.
+        press(cx, cutouts[0]);
+        assert_eq!(sent(cx, &panel), [ScreenClientMessage::ReleaseAll]);
+        lift(cx, cutouts[0]);
+        for cutout in cutouts {
+            press(cx, cutout);
+            lift(cx, cutout);
+            VisualTestContext::from_window(window, cx).simulate_mouse_move(
+                cutout,
+                None,
+                Modifiers::default(),
+            );
+            assert_eq!(sent(cx, &panel), [], "filled {fills}: {cutout:?}");
+            assert!(!focused(cx), "filled {fills}: {cutout:?}");
+            assert!(!capture_on(cx, &panel), "filled {fills}: {cutout:?}");
+        }
+
+        // On the picture nothing moved: its middle is its middle. A drag from there, let go in
+        // a cutout, releases once, at the picture's edge.
+        let middle = viewport_center(cx, &panel);
+        press(cx, middle);
+        assert!(focused(cx) && capture_on(cx, &panel), "filled {fills}");
+        VisualTestContext::from_window(window, cx).simulate_mouse_move(
+            cutouts[0],
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        lift(cx, cutouts[0]);
+        lift(cx, cutouts[0]);
+        let pointer: Vec<_> = sent(cx, &panel)
+            .into_iter()
+            .filter_map(|message| match message {
+                ScreenClientMessage::Pointer { kind, x, y, .. } => Some((kind, x, y)),
+                _ => None,
+            })
+            .collect();
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        assert_eq!(
+            pointer.iter().map(|p| p.0).collect::<Vec<_>>(),
+            [PointerKind::Down, PointerKind::Move, PointerKind::Up],
+            "filled {fills}"
+        );
+        assert!(
+            near(pointer[0].1, 0.5) && near(pointer[0].2, 0.5),
+            "{pointer:?}"
+        );
+        for end in &pointer[1..] {
+            assert!(near(end.1, 1.0) && near(end.2, 1.0), "{pointer:?}");
+        }
+        // Just inside the curve the filled picture takes the press, where it always mapped to.
+        let inside = at(width - 6.0, height - 6.0);
+        press(cx, inside);
+        lift(cx, inside);
+        let presses: Vec<_> = sent(cx, &panel)
+            .into_iter()
+            .filter_map(|message| match message {
+                ScreenClientMessage::Pointer {
+                    kind: PointerKind::Down,
+                    x,
+                    y,
+                    ..
+                } => Some((x, y)),
+                _ => None,
+            })
+            .collect();
+        if fills {
+            assert_eq!(presses.len(), 1);
+            assert!(near(presses[0].0, 1.0 - 6.0 / width), "{presses:?}");
+            assert!(near(presses[0].1, 1.0 - 6.0 / height), "{presses:?}");
+        } else {
+            assert_eq!(presses, [], "beside the picture");
+        }
+    }
+}
+
 fn paste_setup(
     cx: &mut TestAppContext,
     rt: &tokio::runtime::Runtime,

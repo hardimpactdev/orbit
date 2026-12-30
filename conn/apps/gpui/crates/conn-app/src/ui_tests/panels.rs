@@ -949,6 +949,131 @@ fn loaded_browser_page_and_its_dock_follow_the_card_corners() {
     }
 }
 
+/// A drawn Mermaid file runs from the bar to the card's own bottom corners, in what it paints and
+/// in what it takes: both with the explorer closed, only the left one with the explorer beside it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_diagram_in_files_follows_the_card_corners_it_touches() {
+    use crate::panels::shots;
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{MouseButton, RenderImage, point, px};
+    use std::sync::Arc;
+
+    let mut ctx = shots::context();
+    let tokens = shots::tokens_for("dark-ocean");
+    let (window, app) = shots::open(&mut ctx, &tokens.clone(), (1100.0, 420.0), move |w, cx| {
+        ConnMacApp::new("dark-ocean".into(), tokens, None, w, cx)
+    });
+    ctx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.select_thread("thread-selected", cx);
+        })
+    });
+    ctx.run_until_parked();
+    let files = ctx.update(|cx| {
+        app.read(cx)
+            .right_panel_for_test()
+            .read(cx)
+            .files_for_test()
+    });
+    let shown = conn_state::PanelSurface::File("flow.mmd".into());
+    let frame_color = image::Rgba([255, 0, 255, 255]);
+    for (width, explorer) in [(560.0, true), (533.3, true), (533.3, false), (433.3, false)] {
+        // Another tab in between, as a switch away and back. No server answers with the file.
+        ctx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_right_panel_width_for_test(width, cx);
+                app.add_right_panel_tab(conn_state::RightPanelTab::Diff, cx);
+            })
+        });
+        ctx.run_until_parked();
+        ctx.update_window(window, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        ctx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.select_right_panel_surface(shown.clone(), cx)
+            });
+            files.update(cx, |files, cx| {
+                files.show_rendered_for_test("flow.mmd", "flowchart LR\nA-->B", cx)
+            });
+        });
+        ctx.run_until_parked();
+        ctx.update_window(window, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        ctx.update_window(window, |_, w, cx| {
+            if w.try_find("files-navigator-resize").is_some() != explorer {
+                w.click("files-toggle-navigator", cx);
+            }
+        })
+        .unwrap();
+        let surface = ctx.update(|cx| {
+            let surface = files
+                .read(cx)
+                .diagram_surface_for_test()
+                .expect("the diagram's page");
+            surface.update(cx, |surface, cx| {
+                let image = image::RgbaImage::from_pixel(1100, 420, frame_color);
+                let frame = RenderImage::new(vec![image::Frame::new(image)]);
+                surface.set_frame_for_test(Some(Arc::new(frame)), cx);
+            });
+            surface
+        });
+        ctx.run_until_parked();
+        let (card, view, scale) = ctx
+            .update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                w.render_frame(cx);
+                let has_explorer = w.try_find("files-navigator-resize").is_some();
+                assert_eq!(has_explorer, explorer);
+                (
+                    right_panel_card(w, app.read(cx)),
+                    w.find("file-preview-viewport").bounds(),
+                    w.scale_factor(),
+                )
+            })
+            .unwrap();
+        let at = format!("{width} explorer={explorer}");
+        let (left, bottom) = (card.left().as_f32() / scale, card.bottom().as_f32() / scale);
+        assert!((f32::from(view.left()) - left).abs() < 1.0, "{at}");
+        assert!((f32::from(view.bottom()) - bottom).abs() < 1.0, "{at}");
+        let image = ctx.capture_screenshot(window).unwrap();
+        // 3.5px from both sides is outside the card's 13.5px curve, though inside an 11px one.
+        let inset = px(3.5);
+        for (corner, rounded) in [
+            (view.origin + point(inset, inset), false),
+            (view.top_right() + point(-inset, inset), false),
+            (view.bottom_left() + point(inset, -inset), true),
+            (view.bottom_right() - point(inset, inset), !explorer),
+        ] {
+            let pixel = *image.get_pixel(
+                (f32::from(corner.x) * scale) as u32,
+                (f32::from(corner.y) * scale) as u32,
+            );
+            // The curve's own pixels are blended: a corner that is cut is not the page's colour.
+            assert_eq!(pixel != frame_color, rounded, "{at}: paint at {corner:?}");
+            let downs = |ctx: &mut gpui_kit::HeadlessAppContext| {
+                ctx.update(|cx| {
+                    let sent = surface.read(cx).sent_pointer_for_test();
+                    sent.iter().filter(|event| event.0 == "down").count()
+                })
+            };
+            let before = downs(&mut ctx);
+            ctx.update_window(window, |_, w, cx| {
+                w.pointer_move(corner, None, cx);
+                w.pointer_down(corner, MouseButton::Left, cx);
+                w.pointer_up(corner, MouseButton::Left, cx);
+            })
+            .unwrap();
+            assert_eq!(
+                downs(&mut ctx) == before,
+                rounded,
+                "{at}: a press at {corner:?}"
+            );
+        }
+    }
+}
+
 /// Presses at `from`, drags past the page to `to`, and releases there.
 fn drag_out_of_page(
     cx: &mut TestAppContext,

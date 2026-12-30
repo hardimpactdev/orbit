@@ -1281,6 +1281,14 @@ impl DevicePanel {
         }
     }
 
+    /// Whether the viewport shows at `position`: the card's corners cut it off.
+    fn vm_shows(&self, position: Point<Pixels>) -> bool {
+        self.vm.viewport.get().is_none_or(|viewport| {
+            let corners = self.card_clip.frame_corners(viewport);
+            chrome::rounded_contains(viewport, corners, position)
+        })
+    }
+
     pub(super) fn vm_point(&self, position: Point<Pixels>, clamp: bool) -> Option<(f32, f32)> {
         let viewport = self.vm.viewport.get()?;
         let aspect = self.vm.shown_session()?.config?.aspect();
@@ -1338,6 +1346,13 @@ impl DevicePanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        // A press beyond the card's curve is on the outer shell: it leaves the VM as any press
+        // outside the viewport does, and `track_focus` must not take the keyboard for it.
+        if !self.vm_shows(event.position) {
+            window.prevent_default();
+            self.vm_capture_click_outside(window, cx);
+            return;
+        }
         // The click that closes the switcher does only that.
         if self.vm_dismiss_switcher(cx) {
             cx.stop_propagation();
@@ -1414,6 +1429,9 @@ impl DevicePanel {
                 .vm
                 .shown_session()
                 .is_some_and(|session| !session.held_buttons.is_empty());
+        if !dragging && !self.vm_shows(event.position) {
+            return;
+        }
         let Some(point) = self.vm_point(event.position, dragging) else {
             return;
         };
@@ -1440,6 +1458,9 @@ impl DevicePanel {
         let Some(epoch) = self.vm_epoch() else {
             return;
         };
+        if !self.vm_shows(event.position) {
+            return;
+        }
         let Some(point) = self.vm_point(event.position, false) else {
             return;
         };

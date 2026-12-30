@@ -438,7 +438,7 @@ fn a_wide_sidebar_gives_way_in_a_small_window_and_comes_back(cx: &mut TestAppCon
         resize(cx, width);
         assert_cards_abut(cx, window, &app);
         let shown = drawn(cx);
-        assert!(shown[1] >= 184.0, "at {width} the thread shows: {shown:?}");
+        assert!(shown[1] >= 280.0, "at {width} the thread shows: {shown:?}");
         let [list, panel] = HANDLES.map(|label| handle(cx, window, label));
         assert!(
             list.right() < panel.left(),

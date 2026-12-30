@@ -1305,7 +1305,8 @@ impl ConnMacApp {
     }
 
     /// The right panel's width as drawn: the width kept for it, held to what the window and the
-    /// sidebar leave (`getPreviewPanelMaxWidth`), or a narrow window's fixed one.
+    /// sidebar leave beside the thread's minimum (`getPreviewPanelMaxWidth`), or a narrow window's
+    /// fixed one. A wider window shows the kept width again.
     pub(super) fn right_panel_effective_width(&self, viewport_w: f32) -> f32 {
         if is_narrow(viewport_w) {
             return narrow_panel_width(viewport_w);
@@ -1316,7 +1317,6 @@ impl ConnMacApp {
                 viewport_w,
                 self.beside_chat_and_panel_width(viewport_w),
             ))
-            .max(conn_state::RIGHT_PANEL_MIN_WIDTH)
     }
 
     /// The chat column's width as drawn in a window `viewport_w` wide: what the sidebar, the

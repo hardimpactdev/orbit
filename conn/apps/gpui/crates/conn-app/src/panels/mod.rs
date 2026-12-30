@@ -984,8 +984,15 @@ impl RightPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
+        let card_clip = crate::shell::CardClip::default();
         let files = cx.new(|cx| {
-            let mut files = FilesPanel::new(tokens.clone(), connection.clone(), window, cx);
+            let mut files = FilesPanel::new(
+                tokens.clone(),
+                connection.clone(),
+                card_clip.clone(),
+                window,
+                cx,
+            );
             files.set_markdown_renderer(Rc::new(files_markdown));
             files.set_orbit_document_source(Rc::new(crate::orbit_documents::LiveOrbitDocuments));
             files
@@ -1058,7 +1065,7 @@ impl RightPanel {
         let terminal = cx.new(|cx| TerminalPanel::new(tokens.clone(), cx));
 
         Self {
-            card_clip: Default::default(),
+            card_clip,
             tokens,
             tab: RightPanelTab::Files,
             tabs: {

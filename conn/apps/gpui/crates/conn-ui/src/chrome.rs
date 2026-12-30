@@ -1523,6 +1523,32 @@ impl CardClip {
     }
 }
 
+/// Whether `at` is in `bounds` rounded by `corners`: a press outside the curve is not on what is
+/// painted inside it.
+#[must_use]
+pub fn rounded_contains(
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    corners: gpui_kit::Corners<gpui_kit::Pixels>,
+    at: gpui_kit::Point<gpui_kit::Pixels>,
+) -> bool {
+    if !bounds.contains(&at) {
+        return false;
+    }
+    let corners = corners.clamp_radii_for_quad_size(bounds.size);
+    let center = bounds.center();
+    let radius = match (at.x < center.x, at.y < center.y) {
+        (true, true) => corners.top_left,
+        (false, true) => corners.top_right,
+        (true, false) => corners.bottom_left,
+        (false, false) => corners.bottom_right,
+    };
+    let dx =
+        (radius - (at.x - bounds.left()).min(bounds.right() - at.x)).max(gpui_kit::Pixels::ZERO);
+    let dy =
+        (radius - (at.y - bounds.top()).min(bounds.bottom() - at.y)).max(gpui_kit::Pixels::ZERO);
+    f32::from(dx).hypot(f32::from(dy)) <= f32::from(radius)
+}
+
 /// Paints with `paint` inside `bounds` rounded by `corners`, for what GPUI only clips to
 /// rectangles: a video surface. `paint` runs once for each strip of [`rounded_strips`].
 pub fn paint_rounded(

@@ -468,20 +468,60 @@ fn a_saved_panel_width_is_restored_and_drawn_up_to_the_thread_minimum(cx: &mut T
     render_twice(cx, window);
     assert_eq!(layout_widths(cx, &app).1, 1200.0);
     assert_eq!(chat_width(cx, window), 280.0);
-    // In a window too small for both minimums the sidebar is drawn at its 208, the panel keeps
-    // its 360 and the thread has the rest.
-    let minimum = size(
-        px(crate::MIN_WINDOW_WIDTH_PX),
-        px(crate::MIN_WINDOW_HEIGHT_PX),
-    );
-    cx.simulate_window_resize(window, minimum);
-    cx.run_until_parked();
-    render_twice(cx, window);
+    // In a window too small for both minimums the sidebar is drawn at its 208, the thread keeps
+    // its 280 and the panel has the rest: 760 - 208 - 8 - 280 = 264.
+    let resize = |cx: &mut TestAppContext, width: f32| {
+        cx.simulate_window_resize(window, size(px(width), px(crate::MIN_WINDOW_HEIGHT_PX)));
+        cx.run_until_parked();
+        render_twice(cx, window);
+    };
+    let columns = |cx: &mut TestAppContext| {
+        let chat = cx
+            .update_window(window, |_, window, _| {
+                window.find("conn-chat-column").bounds()
+            })
+            .expect("mounted window");
+        let viewport = crate::MIN_WINDOW_WIDTH_PX;
+        (
+            f32::from(chat.left()) - 4.0,
+            f32::from(chat.size.width),
+            viewport - f32::from(chat.right()) - 4.0,
+        )
+    };
+    resize(cx, crate::MIN_WINDOW_WIDTH_PX);
+    assert_eq!(columns(cx), (208.0, 280.0, 264.0));
+    // Neither edge moves there, by drag or by key, and the wider width stays kept.
+    let kept = layout_widths(cx, &app);
+    let saved = cx.read(|cx| app.read(cx).saved_panel_widths_for_test());
+    for (right_panel, label) in ["Resize sidebar", "Resize panel"].into_iter().enumerate() {
+        for dx in [-300.0, -40.0, 40.0, 300.0] {
+            let seam = seam_x(cx, window, label);
+            let to = drag_seam(cx, window, seam, dx);
+            assert_eq!(columns(cx), (208.0, 280.0, 264.0), "{label} by {dx}");
+            release(cx, window, to);
+            assert_eq!(columns(cx), (208.0, 280.0, 264.0), "{label} by {dx}");
+        }
+        for key in ["left", "right"] {
+            cx.update_window(window, |_, window, cx| {
+                let focus = app.read(cx).seam_focus_for_test(right_panel == 1);
+                window.focus(&focus, cx);
+                window.press(key, cx);
+                window.render_frame(cx);
+            })
+            .expect("mounted window");
+            assert_eq!(columns(cx), (208.0, 280.0, 264.0), "{label} {key}");
+        }
+    }
+    assert_eq!(layout_widths(cx, &app), kept);
     assert_eq!(
-        chat_width(cx, window),
-        crate::MIN_WINDOW_WIDTH_PX
-            - conn_state::SIDEBAR_MIN_WIDTH
-            - 8.0
-            - conn_state::RIGHT_PANEL_MIN_WIDTH
+        cx.read(|cx| app.read(cx).saved_panel_widths_for_test()),
+        saved
     );
+    // One point narrower the thread has the window, and the other two lie over it.
+    resize(cx, crate::MIN_WINDOW_WIDTH_PX - 1.0);
+    assert_eq!(chat_width(cx, window), crate::MIN_WINDOW_WIDTH_PX - 1.0);
+    // And a wide one draws the kept width again, up to the thread's 280.
+    resize(cx, TEST_WINDOW_WIDTH);
+    assert_eq!(layout_widths(cx, &app), kept);
+    assert_eq!(chat_width(cx, window), 280.0);
 }
