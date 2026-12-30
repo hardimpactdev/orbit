@@ -92,11 +92,15 @@
 }
 
 /* The table: from edge to edge of its page or column, a line between the rows and on both sides of the headings. Its rows
-   have the page's ground, and so have its headings, with stripes on it. */
+   have the page's ground, its headings a slightly lighter one with stripes. */
 .mcx-table {
   --row-line: var(--list-line);
-  /* 1px at 45 degrees, 3px apart. */
-  --mcx-head-fill: repeating-linear-gradient(135deg, var(--row-line) 0 1px, #0000 1px 4px);
+  /* 1px at 45 degrees, 3px apart, on a ground a little lighter than the rows'; in light a little darker. A stripe comes back
+     every 6px to the side, and is drawn in a tile of that size: on whole pixels all of them are alike. Its edges are soft. */
+  --mcx-stripe: color-mix(in oklab, var(--row-line) 96%, var(--ink));
+  --mcx-head-fill:
+    repeating-linear-gradient(135deg, #0000 0 1.37px, var(--mcx-stripe) 1.87px 2.37px, #0000 2.87px 4.2426px) 0 0 / 6px 6px,
+    color-mix(in oklab, var(--side) 97.5%, var(--ink));
   min-width: 0;
 }
 .mcx .mcx-table table {
@@ -213,10 +217,17 @@
 .mcx .mcx-table tbody tr:last-child td {
   border-bottom: 0;
 }
-/* The stripes are the row's, not a heading's, so that they run on from one to the next; the page's ground is under them for
-   the rows that scroll by. */
-.mcx .mcx-table thead tr {
-  background: var(--mcx-head-fill), var(--side);
+/* One surface under all of the headings, so that the stripes run on from one to the next. */
+.mcx .mcx-table thead {
+  position: relative;
+  isolation: isolate;
+}
+.mcx .mcx-table thead::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  background: var(--mcx-head-fill);
 }
 .mcx .mcx-table th {
   height: var(--mcx-head);
