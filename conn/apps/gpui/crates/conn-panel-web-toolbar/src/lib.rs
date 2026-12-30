@@ -37,9 +37,10 @@ use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AvailableSpace, Bounds, ClickEvent, Context, Corners, Entity, EventEmitter, FontWeight,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Render, Styled, Subscription, Task, Window, canvas, deferred, div, px, relative,
+    AvailableSpace, Bounds, ClickEvent, Context, Corners, DispatchPhase, Entity, EventEmitter,
+    FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Render, Styled, Subscription, Task, Window, canvas, deferred, div, px,
+    relative,
 };
 
 use self::parts::TEXT_PX;
@@ -1073,9 +1074,36 @@ impl WebToolbar {
         .into_any_element()
     }
 
-    /// While a resize drag runs, a transparent layer over the window follows the pointer.
+    /// While a resize drag runs, window-level capture listeners follow the pointer over any surface
+    /// and end the drag on release: the press on the header owns the gesture, whatever lies under
+    /// the pointer since. The transparent layer over the window only shows the cursor.
     fn render_drag_layer(&self, cx: &mut Context<'_, Self>) -> Option<gpui_kit::AnyElement> {
         self.drag?;
+        let bar = cx.entity().downgrade();
+        let gesture = canvas(
+            |_, _, _| {},
+            move |_, (), window, _| {
+                let moved = bar.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let _ = moved.update(cx, |bar, cx| {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            bar.drag_to(f32::from(event.position.y), cx);
+                        } else {
+                            // The button went up while the bar was not drawn.
+                            bar.end_drag(cx);
+                        }
+                    });
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        let _ = bar.update(cx, |bar, cx| bar.end_drag(cx));
+                    }
+                });
+            },
+        );
         Some(
             deferred(
                 div()
@@ -1086,13 +1114,7 @@ impl WebToolbar {
                     .w(px(9000.0))
                     .h(px(9000.0))
                     .cursor_row_resize()
-                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
-                        this.drag_to(f32::from(event.position.y), cx);
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseUpEvent, _window, cx| this.end_drag(cx)),
-                    ),
+                    .child(gesture),
             )
             .with_priority(chrome::SHEET_LAYER_PRIORITY + 1)
             .into_any_element(),

@@ -489,3 +489,111 @@ fn a_page_prompt_keeps_presses_from_what_it_covers(cx: &mut TestAppContext) {
         assert!(saved.exists(), "{case}: and its height is saved");
     }
 }
+
+/// A resize belongs to the panel's header from its press to its release, wherever the pointer is:
+/// let go over a prompt, it ends there with the height it has, and nothing after changes that.
+#[gpui_kit::test]
+fn a_resize_released_over_a_page_prompt_ends_there(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt as _;
+    let message = "Which name goes on the order? ".repeat(12);
+    for declarative in [false, true] {
+        let case = format!("declarative {declarative}");
+        let tab = Tab::restored(cx, declarative, FIRST);
+        tab.visit(cx, FIRST, true, Commit::Last);
+        cx.simulate_window_resize(tab.window, gpui_kit::size(px(360.0), px(800.0)));
+        let dir = tempfile::tempdir().expect("a directory");
+        let file = dir.path().join("height.json");
+        let saved = || std::fs::read_to_string(&file).ok();
+        let bar = cx.read(|cx| tab.page.read(cx).laravel_toolbar());
+        let step = |cx: &mut TestAppContext,
+                    then: &mut dyn FnMut(&mut Window, &mut gpui_kit::App)| {
+            tab.draw(cx);
+            cx.update_window(tab.window, |_, w, cx| then(w, cx))
+                .expect("a window");
+            tab.draw(cx);
+        };
+        let hover = |cx: &mut TestAppContext, at: Point<Pixels>, held: Option<MouseButton>| {
+            step(cx, &mut |w, cx| w.pointer_move(at, held, cx));
+        };
+        step(cx, &mut |w, cx| w.click("laravel-toolbar-item-orbit", cx));
+        cx.update(|cx| {
+            bar.update(cx, |bar, cx| {
+                bar.save_height_in_for_test(file.clone());
+                bar.fill_page_for_test(cx);
+            });
+        });
+        step(cx, &mut |w, cx| {
+            tab.page
+                .update(cx, |page, cx| page.open_prompt_for_test(&message, w, cx));
+        });
+        let places = |cx: &mut TestAppContext| {
+            tab.draw(cx);
+            cx.update_window(tab.window, |_, w, _| {
+                (
+                    w.find("laravel-toolbar-sheet").bounds(),
+                    w.find("browser.prompt").bounds(),
+                )
+            })
+            .expect("a window")
+        };
+        let (sheet, card) = places(cx);
+        let header = sheet.origin + gpui_kit::point(px(200.0), px(20.0));
+        assert!(
+            header.y < card.top(),
+            "{case}: {header:?} is above {card:?}"
+        );
+        let words = gpui_kit::point(header.x, card.top() + px(60.0));
+        let above = gpui_kit::point(header.x, card.top() - px(20.0));
+
+        // The resize starts, and follows the pointer out of the header and onto the prompt.
+        step(cx, &mut |w, cx| {
+            w.pointer_move(header, None, cx);
+            w.pointer_down(header, MouseButton::Left, cx);
+        });
+        hover(cx, above, Some(MouseButton::Left));
+        assert_eq!(
+            places(cx).0.top(),
+            sheet.top() + (above.y - header.y),
+            "{case}: it started"
+        );
+        hover(cx, words, Some(MouseButton::Left));
+        assert_eq!(saved(), None, "{case}: nothing is saved before the release");
+        step(cx, &mut |w, cx| w.pointer_up(words, MouseButton::Left, cx));
+        let height = saved();
+        assert!(
+            height.is_some(),
+            "{case}: the release over the prompt ends it"
+        );
+        let lower = places(cx);
+        assert_eq!(
+            lower.0.top(),
+            sheet.top() + (words.y - header.y),
+            "{case}: it followed"
+        );
+        assert_eq!(lower.1, card, "{case}: the prompt stays");
+
+        // No button is held: the panel stays, and another click saves nothing.
+        let elsewhere = gpui_kit::point(px(20.0), above.y);
+        for at in [above, header, elsewhere, words] {
+            hover(cx, at, None);
+            assert_eq!(places(cx), lower, "{case}: {at:?} with no button");
+        }
+        for at in [elsewhere, words] {
+            step(cx, &mut |w, cx| {
+                w.pointer_move(at, None, cx);
+                w.pointer_down(at, MouseButton::Left, cx);
+                w.pointer_up(at, MouseButton::Left, cx);
+            });
+            assert_eq!(places(cx), lower, "{case}: a click at {at:?}");
+            assert_eq!(saved(), height, "{case}: a click at {at:?}");
+        }
+        let pinned = cx.read(|cx| bar.read(cx).pinned_for_test());
+        assert_eq!(
+            pinned,
+            Some(conn_panel_web_toolbar::PanelId::Orbit),
+            "{case}"
+        );
+        let asked = cx.read(|cx| tab.page.read(cx).prompt_text_for_test(cx));
+        assert_eq!(asked.as_deref(), Some(""), "{case}: the prompt still waits");
+    }
+}
