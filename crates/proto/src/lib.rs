@@ -802,7 +802,8 @@ pub mod action {
     /// "allowed_peers"}`. Turns the node's Remote Control Terminal on or off, and reports the order's digest as
     /// [`crate::state::NodeState::remote_control_terminal_digest`]. Only for an agent that reports
     /// [`super::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY`]. A Linux node answers `{"status", "digest", "state"}`, with
-    /// its whole [`crate::state::NodeState`]; a Terminal that cannot serve is a status, not a failure.
+    /// its whole [`crate::state::NodeState`]; a Terminal that cannot serve is a status, not a failure. The
+    /// order in force again keeps a Rex that answers, with its sessions, and starts one that ended.
     pub const REMOTE_CONTROL_TERMINAL_CONVERGE: &str = "remote_control_terminal.converge";
     /// Applies the complete, numbered firewall snapshot of a node. Uses [`crate::firewall::Apply`]. The Hub sends it, and
     /// [`crate::firewall::SNAPSHOT_PARAM`] beside other orders, only to an agent that reports

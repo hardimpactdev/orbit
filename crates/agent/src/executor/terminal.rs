@@ -2,8 +2,11 @@
 
 use std::sync::Arc;
 
-use orbit_agent::remote_control_terminal::{Relay, linux::LinuxRex};
-use orbit_proto::{ActionError, remote_control::RemoteControlTerminalOrder};
+use orbit_agent::remote_control_terminal::{
+    Relay,
+    linux::{self, LinuxRex},
+};
+use orbit_proto::ActionError;
 use serde_json::{Value, json};
 
 use super::{Context, accounts, calls};
@@ -19,16 +22,10 @@ pub fn system(report_wanted: Arc<tokio::sync::Notify>) -> Arc<Terminal> {
 /// Brings the Terminal to the order in `params`. Answers `{"status", "digest", "state"}`: a Terminal that cannot serve is
 /// a status, not a failed order.
 pub(super) fn converge(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
-    let order: RemoteControlTerminalOrder =
-        serde_json::from_value(params.clone()).map_err(|_| {
-            // Without serde's reason, which quotes the params.
-            ActionError::coded(
-                "remote_control.params_invalid",
-                "a Terminal order takes enabled, login_user, listen_ip and allowed_peers",
-            )
-        })?;
+    let order = linux::read_order(params)?;
     // Orders run on the agent's blocking threads. The relay goes on accepting on its runtime.
-    let report = tokio::runtime::Handle::current().block_on(ctx.terminal.apply(order));
+    let runtime = tokio::runtime::Handle::current();
+    let report = runtime.block_on(linux::converge(&ctx.terminal, order));
     let state = calls::doctor_report(ctx, super::instance::running_since);
     Ok(json!({"status": report.status, "digest": report.digest, "state": state}))
 }
@@ -39,10 +36,22 @@ mod machine;
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::{
+        io::{Read as _, Write as _},
+        net::Ipv4Addr,
+        sync::atomic::{AtomicU16, Ordering},
+        time::Duration,
+    };
+
     use orbit_agent::remote_control_terminal::linux::Host;
     use orbit_proto::{
         ActionRequest, ActionResult, REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY, action,
+        remote_control::RemoteControlTerminalOrder,
         state::{KnownRoles, NodeState},
+    };
+    use tokio::{
+        net::{TcpListener, TcpSocket},
+        runtime::Runtime,
     };
     use uuid::Uuid;
 
@@ -61,19 +70,166 @@ pub(crate) mod tests {
             &self,
             report_wanted: Arc<tokio::sync::Notify>,
         ) -> Arc<Terminal> {
+            Arc::new(Relay::new(self.rex(), report_wanted))
+        }
+
+        fn rex(&self) -> LinuxRex {
             let (systemctl, uid) = (self.clone(), self.clone());
-            let rex = LinuxRex::new(Host {
+            LinuxRex::new(Host {
                 root: self.root(),
                 systemctl: Box::new(move |args| systemctl.systemctl(args)),
                 uid: Box::new(move |name| Ok(uid.uid(name))),
-            });
-            Arc::new(Relay::new(rex, report_wanted))
+            })
         }
+    }
+
+    const PEER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+
+    /// A Terminal on loopback that serves [`PEER`], in an agent whose runtime goes on between its orders.
+    struct Serving {
+        ctx: Context,
+        machine: Machine,
+        port: Arc<AtomicU16>,
+        order: RemoteControlTerminalOrder,
+        runtime: Runtime,
+    }
+
+    impl Serving {
+        fn start() -> Self {
+            let (mut ctx, machine) = (ctx(), Machine::new());
+            let port = Arc::new(AtomicU16::new(0));
+            let bound = Arc::clone(&port);
+            ctx.terminal = Arc::new(linux::relay_on(machine.rex(), Arc::default(), move |_| {
+                let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+                listener.set_nonblocking(true)?;
+                bound.store(listener.local_addr()?.port(), Ordering::SeqCst);
+                TcpListener::from_std(listener)
+            }));
+            let node = "10.44.0.12".parse().unwrap();
+            let serving = Self {
+                ctx,
+                machine,
+                port,
+                order: RemoteControlTerminalOrder::enabled("orbit", node, [PEER]),
+                runtime: Runtime::new().unwrap(),
+            };
+            serving.converge("ready");
+            serving
+        }
+
+        fn run(&self, kind: &str, params: Value) -> ActionResult {
+            run_on(&self.runtime, &self.ctx, kind, params)
+        }
+
+        fn converge(&self, status: &str) {
+            let done = self.run(action::REMOTE_CONTROL_TERMINAL_CONVERGE, json!(self.order));
+            assert_eq!(done.output["status"], status, "{done:?}");
+            assert_eq!(done.output["digest"], self.order.digest());
+        }
+
+        /// A stream of the peer: its end, and Rex's.
+        fn session(&self) -> (std::net::TcpStream, std::os::unix::net::UnixStream) {
+            let to = (Ipv4Addr::LOCALHOST, self.port.load(Ordering::SeqCst));
+            let peer = self.runtime.block_on(async {
+                let socket = TcpSocket::new_v4().unwrap();
+                socket.bind((PEER, 0).into()).unwrap();
+                socket.connect(to.into()).await.unwrap()
+            });
+            let mut peer = peer.into_std().unwrap();
+            peer.set_nonblocking(false).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            peer.write_all(b"in").unwrap();
+            loop {
+                // The probes connected too, and said nothing.
+                let mut rex = self.machine.accept();
+                let mut said = [0; 2];
+                if rex.read_exact(&mut said).is_ok() {
+                    assert_eq!(&said, b"in");
+                    let mut session = (peer, rex);
+                    assert_open(&mut session);
+                    return session;
+                }
+            }
+        }
+    }
+
+    fn assert_open((peer, rex): &mut (std::net::TcpStream, std::os::unix::net::UnixStream)) {
+        rex.write_all(b"out").unwrap();
+        let mut heard = [0; 3];
+        peer.read_exact(&mut heard).unwrap();
+        assert_eq!(&heard, b"out");
+    }
+
+    #[test]
+    fn terminal_orders_without_a_params_object_change_nothing_that_is_live() {
+        let serving = Serving::start();
+        let mut session = serving.session();
+        serving.machine.calls();
+        let before = (serving.ctx.terminal.report(), serving.machine.shows());
+        let peer = PEER.to_string();
+        for (kind, params) in [
+            (action::REMOTE_CONTROL_DROP_PEER, json!([peer, "terminal"])),
+            (action::REMOTE_CONTROL_DROP_PEER, json!([peer])),
+            (
+                action::REMOTE_CONTROL_DROP_PEER,
+                json!({"peer_ip": peer, "scope": {"terminal": null}}),
+            ),
+            (
+                action::REMOTE_CONTROL_TERMINAL_CONVERGE,
+                json!([false, null, null, []]),
+            ),
+            (action::REMOTE_CONTROL_TERMINAL_CONVERGE, json!([false])),
+            (action::REMOTE_CONTROL_TERMINAL_CONVERGE, json!(null)),
+        ] {
+            let done = serving.run(kind, params);
+            assert_eq!(
+                done.error_code.as_deref(),
+                Some("remote_control.params_invalid"),
+                "{done:?}"
+            );
+            assert!(!done.error.unwrap().contains(&peer));
+            assert_open(&mut session);
+        }
+        let after = (serving.ctx.terminal.report(), serving.machine.shows());
+        assert_eq!(after, before);
+        assert!(serving.machine.calls().is_empty());
+
+        // The same as objects.
+        let drop = json!({"peer_ip": peer, "scope": "terminal"});
+        assert!(serving.run(action::REMOTE_CONTROL_DROP_PEER, drop).ok);
+        assert_eq!(session.0.read(&mut [0]).unwrap(), 0);
+        let off =
+            json!({"enabled": false, "login_user": null, "listen_ip": null, "allowed_peers": []});
+        let done = serving.run(action::REMOTE_CONTROL_TERMINAL_CONVERGE, off);
+        assert_eq!(done.output["status"], "off");
+        assert_eq!(serving.machine.running(), None);
+    }
+
+    #[test]
+    fn terminal_converge_again_starts_a_crashed_rex_and_keeps_a_healthy_one() {
+        let serving = Serving::start();
+        let mut session = serving.session();
+        serving.converge("ready");
+        assert_open(&mut session);
+        assert_eq!(serving.machine.starts(), 1);
+
+        serving.machine.crash();
+        serving.converge("ready");
+        assert_eq!(serving.machine.starts(), 2);
+        serving.session();
+
+        serving.machine.crash();
+        serving.machine.fail("start", "synthetic failure");
+        serving.converge("failed");
+        assert_eq!(serving.machine.running(), None);
     }
 
     /// Dispatches as the bus does: on a thread that knows the agent's runtime.
     fn run(ctx: &Context, kind: &str, params: Value) -> ActionResult {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        run_on(&Runtime::new().unwrap(), ctx, kind, params)
+    }
+
+    fn run_on(runtime: &Runtime, ctx: &Context, kind: &str, params: Value) -> ActionResult {
         let _runtime = runtime.enter();
         let req = ActionRequest {
             id: Uuid::new_v4(),

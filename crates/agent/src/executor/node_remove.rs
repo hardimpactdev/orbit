@@ -13,7 +13,8 @@
 //!    longer active before removing the unit file, the firewall's boot unit and Rex's unit, reloading systemd, and deleting the agent's
 //!    credentials, config, and state folder (`seal.key` and `journal/`). If stopping fails or the
 //!    unit stays active, no state is deleted so the still-running agent remains consistent and
-//!    retryable.
+//!    retryable. Rex must stop next, for the same reason: when it does not, everything else stays,
+//!    the plan too, and running the same command again finishes the removal.
 
 use std::fs;
 use std::io;
@@ -38,6 +39,11 @@ pub const FINISH_ARG: &str = "node-remove-finish";
 /// How long one `systemctl` command in the removal unit may take. A stop waits up to systemd's 90 seconds for the unit's
 /// processes, such as what still runs in a Terminal.
 const COMMAND_LIMIT: Duration = Duration::from_secs(120);
+
+/// How often the removal tries to stop Rex, and how long it waits in between. A busy host can refuse a stop once, and the
+/// Hub, which has its answer, sends no second order.
+const REX_STOP_TRIES: usize = 3;
+const REX_STOP_RETRY: Duration = Duration::from_secs(2);
 
 /// Whether `node.remove` also deletes the agent's `inet` nftables tables, `<prefix>_firewall` and
 /// `<prefix>_firewall_observe`.
@@ -173,6 +179,8 @@ pub trait Host {
     fn stop(&mut self, unit: &str) -> bool;
     /// Whether `unit` is still active or transitioning (`ActiveState` other than `inactive` or `failed`).
     fn is_active(&mut self, unit: &str) -> bool;
+    /// Waits before another try to stop Rex.
+    fn pause(&mut self);
     /// Disables `unit` (`systemctl disable -- <unit>`). Returns whether the command succeeded.
     fn disable(&mut self, unit: &str) -> bool;
     /// Reloads systemd (`systemctl daemon-reload`). Returns whether the command succeeded.
@@ -211,6 +219,10 @@ impl Host for System {
         }
         let state = String::from_utf8_lossy(&out.stdout);
         !matches!(state.trim(), "inactive" | "failed")
+    }
+
+    fn pause(&mut self) {
+        std::thread::sleep(REX_STOP_RETRY);
     }
 
     fn disable(&mut self, unit: &str) -> bool {
@@ -362,7 +374,8 @@ pub fn finish_main(plan_file: &Path) -> ExitCode {
 /// credentials, and state folder (`seal.key` and `journal/`).
 ///
 /// If stopping fails or the unit remains active, only `plan_file` is deleted and all agent state
-/// stays intact so the running agent remains consistent and retryable.
+/// stays intact so the running agent remains consistent and retryable. If Rex does not stop, nothing is deleted at all:
+/// `plan_file` is what a retry needs.
 pub fn finish(plan: &Plan, plan_file: &Path, host: &mut impl Host) -> Result<(), String> {
     if !valid_unit_name(&plan.unit) {
         let _ = remove_file_if_present(plan_file);
@@ -383,17 +396,28 @@ pub fn finish(plan: &Plan, plan_file: &Path, host: &mut impl Host) -> Result<(),
         ));
     }
 
+    let has_rex = plan.rex_unit_file.exists();
+    if has_rex && !stop_rex(&plan.rex_unit, host) {
+        return Err(format!(
+            "{} is still active; nothing was deleted. Finish with: orbit-agent {FINISH_ARG} {}",
+            plan.rex_unit,
+            plan_file.display()
+        ));
+    }
+
     let mut errors = Vec::new();
-    let mut others = vec![
-        (&plan.boot_unit, &plan.boot_unit_file),
-        (&plan.rex_unit, &plan.rex_unit_file),
+    let has_boot_unit = plan.boot_unit_file.exists();
+    if has_boot_unit && !host.stop(&plan.boot_unit) {
+        errors.push(format!("stop {}", plan.boot_unit));
+    }
+    let others = [
+        (has_boot_unit, &plan.boot_unit, &plan.boot_unit_file),
+        (has_rex, &plan.rex_unit, &plan.rex_unit_file),
     ];
-    others.retain(|(_, file)| file.exists());
-    for (unit, file) in &others {
-        for (step, done) in [("stop", host.stop(unit)), ("disable", host.disable(unit))] {
-            if !done {
-                errors.push(format!("{step} {unit}"));
-            }
+    let others = others.into_iter().filter(|(present, ..)| *present);
+    for (_, unit, file) in others.clone() {
+        if !host.disable(unit) {
+            errors.push(format!("disable {unit}"));
         }
         if let Err(err) = remove_file_if_present(file) {
             errors.push(format!("remove {}: {err}", file.display()));
@@ -409,7 +433,7 @@ pub fn finish(plan: &Plan, plan_file: &Path, host: &mut impl Host) -> Result<(),
         errors.push("systemctl daemon-reload".into());
     }
     host.reset_failed(&plan.unit);
-    for (unit, _) in &others {
+    for (_, unit, _) in others {
         host.reset_failed(unit);
     }
     for table in &plan.firewall_tables {
@@ -442,6 +466,21 @@ pub fn finish(plan: &Plan, plan_file: &Path, host: &mut impl Host) -> Result<(),
     } else {
         Err(errors.join("; "))
     }
+}
+
+/// Stops Rex, and answers whether systemd says so. What the stop command itself answers does not count: it can fail with
+/// Rex running, and time out with Rex about to end.
+fn stop_rex(unit: &str, host: &mut impl Host) -> bool {
+    for attempt in 1..=REX_STOP_TRIES {
+        host.stop(unit);
+        if !host.is_active(unit) {
+            return true;
+        }
+        if attempt < REX_STOP_TRIES {
+            host.pause();
+        }
+    }
+    false
 }
 
 fn remove_file_if_present(path: &Path) -> io::Result<()> {
@@ -547,6 +586,9 @@ mod tests {
         calls: Vec<String>,
         /// Paths that must still exist when `stop` and `is_active` run.
         must_exist_while_running: Vec<PathBuf>,
+        /// Rex runs, and this many of the next stops of it fail.
+        rex_active: bool,
+        rex_stops_fail: usize,
     }
 
     impl FakeHost {
@@ -558,6 +600,8 @@ mod tests {
                 reload_ok: true,
                 calls: Vec::new(),
                 must_exist_while_running,
+                rex_active: false,
+                rex_stops_fail: 0,
             }
         }
 
@@ -576,13 +620,27 @@ mod tests {
         fn stop(&mut self, unit: &str) -> bool {
             self.assert_state_intact("stop");
             self.calls.push(format!("stop {unit}"));
+            if unit == rex::UNIT {
+                if self.rex_stops_fail > 0 {
+                    self.rex_stops_fail -= 1;
+                    return false;
+                }
+                self.rex_active = false;
+            }
             self.stop_ok
         }
 
         fn is_active(&mut self, unit: &str) -> bool {
             self.assert_state_intact("is_active");
             self.calls.push(format!("is_active {unit}"));
+            if unit == rex::UNIT {
+                return self.rex_active;
+            }
             self.still_active
+        }
+
+        fn pause(&mut self) {
+            self.calls.push("pause".into());
         }
 
         fn disable(&mut self, unit: &str) -> bool {
@@ -986,7 +1044,10 @@ mod tests {
         let sessions = f.root.path().join("var/lib/orbit-rex/orbit/sessions");
         fs::create_dir_all(sessions.parent().unwrap()).unwrap();
         fs::write(&sessions, b"kept").unwrap();
-        let mut host = FakeHost::healthy(vec![f.seal_path.clone()]);
+        let mut host = FakeHost {
+            rex_active: true,
+            ..FakeHost::healthy(vec![f.seal_path.clone(), f.plan.rex_unit_file.clone()])
+        };
         finish(&f.plan, &f.plan_file, &mut host).unwrap();
         assert_eq!(
             host.calls,
@@ -994,6 +1055,7 @@ mod tests {
                 "stop orbit-agent.service",
                 "is_active orbit-agent.service",
                 "stop orbit-rex.service",
+                "is_active orbit-rex.service",
                 "disable orbit-rex.service",
                 "disable orbit-agent.service",
                 "daemon-reload",
@@ -1015,6 +1077,73 @@ mod tests {
         finish(&f.plan, &f.plan_file, &mut host).unwrap_err();
         assert!(f.plan.rex_unit_file.exists());
         assert!(!host.calls.iter().any(|call| call.contains("rex")));
+    }
+
+    /// Nothing but the unit's name leads to a Rex that still runs, so the unit and the plan outlive a failed stop.
+    #[test]
+    fn finish_keeps_everything_for_a_retry_while_the_terminals_unit_is_active() {
+        let mut f = Fixture::failed_setup_node();
+        f.plan.firewall_tables = vec!["orbit_firewall".into()];
+        fs::write(&f.plan_file, serde_json::to_vec(&f.plan).unwrap()).unwrap();
+        let theirs = f.plan.rex_unit_file.with_file_name("rex.service");
+        for file in [&theirs, &f.plan.rex_unit_file, &f.plan.boot_unit_file] {
+            fs::write(file, b"[Unit]\n").unwrap();
+        }
+        let sessions = f.root.path().join("var/lib/orbit-rex/orbit/sessions");
+        fs::create_dir_all(sessions.parent().unwrap()).unwrap();
+        fs::write(&sessions, b"kept").unwrap();
+        let kept = vec![
+            f.plan.rex_unit_file.clone(),
+            f.plan.boot_unit_file.clone(),
+            f.plan.unit_file.clone(),
+            f.plan.env_file.clone(),
+            f.plan.nats_credentials.clone(),
+            f.plan.journal.clone(),
+            f.seal_path.clone(),
+            f.plan_file.clone(),
+        ];
+        let running = |rex_stops_fail| FakeHost {
+            rex_active: true,
+            rex_stops_fail,
+            ..FakeHost::healthy(kept.clone())
+        };
+
+        let mut host = running(REX_STOP_TRIES);
+        let error = finish(&f.plan, &f.plan_file, &mut host).unwrap_err();
+        assert!(
+            error.contains("orbit-rex.service is still active")
+                && error.contains(&f.plan_file.display().to_string()),
+            "{error}"
+        );
+        host.assert_state_intact("the failed removal");
+        let agent = ["stop orbit-agent.service", "is_active orbit-agent.service"];
+        let stop = ["stop orbit-rex.service", "is_active orbit-rex.service"];
+        let tried = [&agent[..], &stop, &["pause"], &stop, &["pause"], &stop].concat();
+        assert_eq!(host.calls, tried);
+
+        // The plan on the disk is all that the same command needs. This time one stop fails.
+        let plan: Plan = serde_json::from_slice(&fs::read(&f.plan_file).unwrap()).unwrap();
+        let mut host = running(1);
+        finish(&plan, &f.plan_file, &mut host).unwrap();
+        assert!(!host.rex_active);
+        let rest = [
+            "stop orbit-agent-firewall.service",
+            "disable orbit-agent-firewall.service",
+            "disable orbit-rex.service",
+            "disable orbit-agent.service",
+            "daemon-reload",
+            "reset-failed orbit-agent.service",
+            "reset-failed orbit-agent-firewall.service",
+            "reset-failed orbit-rex.service",
+            "remove-firewall orbit_firewall",
+        ];
+        assert_eq!(
+            host.calls,
+            [&agent[..], &stop, &["pause"], &stop, &rest].concat()
+        );
+        assert!(kept.iter().all(|path| !path.exists()));
+        assert!(theirs.exists());
+        assert_eq!(fs::read(&sessions).unwrap(), b"kept");
     }
 
     #[test]

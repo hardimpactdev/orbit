@@ -27,6 +27,9 @@ use machine::Machine;
 const ANN: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 const BOB: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
 
+/// What happens to a machine.
+type Change = fn(&Machine);
+
 const ORBIT_UNIT: &str = "\
 # Managed by Orbit. Remote Control Terminal: Orbit Agent relays the peers it allows to this socket.
 [Unit]
@@ -78,11 +81,19 @@ impl Agent {
         }
     }
 
+    async fn apply(&self, order: RemoteControlTerminalOrder) -> Report {
+        converge(&self.relay, order).await
+    }
+
     async fn dial(&self, peer: Ipv4Addr) -> TcpStream {
+        self.try_dial(peer).await.unwrap()
+    }
+
+    async fn try_dial(&self, peer: Ipv4Addr) -> io::Result<TcpStream> {
         let socket = TcpSocket::new_v4().unwrap();
         socket.bind((peer, 0).into()).unwrap();
         let to = (Ipv4Addr::LOCALHOST, self.port.load(Ordering::SeqCst));
-        socket.connect(to.into()).await.unwrap()
+        socket.connect(to.into()).await
     }
 
     /// A Terminal of `peer`: its end, and Rex's.
@@ -184,7 +195,7 @@ async fn rex_is_ready_only_after_its_private_socket_answers() {
 
     let orbit = order("orbit");
     assert_eq!(
-        agent.relay.apply(orbit.clone()).await,
+        agent.apply(orbit.clone()).await,
         reports(Status::Ready, &orbit)
     );
     assert_eq!(machine.calls(), ["daemon-reload", "start"]);
@@ -193,15 +204,104 @@ async fn rex_is_ready_only_after_its_private_socket_answers() {
     assert_eq!(mode(&machine.at("/run/orbit-rex")), 0o700);
     assert_eq!(mode(&machine.socket()), 0o600);
     assert_eq!(mode(&machine.at("/var/lib/orbit-rex/orbit")), 0o700);
-    agent.session(&machine, ANN).await;
+    let mut session = agent.session(&machine, ANN).await;
 
-    // The same order again asks nothing of systemd.
-    let shows = machine.shows();
-    assert_eq!(
-        agent.relay.apply(orbit.clone()).await,
-        reports(Status::Ready, &orbit)
-    );
-    assert_eq!((machine.calls().len(), machine.shows()), (0, shows));
+    // The same order again changes nothing, also when systemd does not answer once.
+    for again in 0..3 {
+        if again == 2 {
+            machine.fail("show", "synthetic failure");
+        }
+        assert_eq!(
+            agent.apply(orbit.clone()).await,
+            reports(Status::Ready, &orbit)
+        );
+        assert_open(&mut session).await;
+    }
+    assert_eq!((machine.calls().len(), machine.starts()), (0, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_same_order_starts_a_rex_that_ended_again() {
+    let breaks: [(&str, Change); 2] = [
+        ("a crash", Machine::crash),
+        ("a Rex that runs without its socket", |machine| {
+            fs::remove_file(machine.socket()).unwrap();
+        }),
+    ];
+    for (name, break_rex) in breaks {
+        let machine = Machine::new();
+        let agent = Agent::on(&machine);
+        let orbit = order("orbit");
+        agent.apply(orbit.clone()).await;
+        let sessions = machine.at("/var/lib/orbit-rex/orbit/sessions");
+        fs::write(&sessions, "kept").unwrap();
+        break_rex(&machine);
+
+        assert_eq!(
+            agent.apply(orbit.clone()).await,
+            reports(Status::Ready, &orbit),
+            "{name}"
+        );
+        assert_eq!(machine.starts(), 2, "{name}");
+        assert_eq!(mode(&machine.socket()), 0o600);
+        assert_eq!(fs::read_to_string(&sessions).unwrap(), "kept");
+        let mut session = agent.session(&machine, ANN).await;
+        // Once it answers again, the order leaves it alone.
+        agent.apply(orbit).await;
+        assert_open(&mut session).await;
+        assert_eq!(machine.starts(), 2, "{name}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rex_that_cannot_start_again_fails_the_order_and_admits_nobody() {
+    let fails: [(Status, Change); 3] = [
+        (Status::Failed, |machine| {
+            machine.fail("start", "synthetic failure");
+        }),
+        (Status::Failed, |machine| machine.set_deaf(true)),
+        (Status::NotInstalled, Machine::uninstall_rex),
+    ];
+    for (status, fail) in fails {
+        let machine = Machine::new();
+        let agent = Agent::on(&machine);
+        let orbit = order("orbit");
+        agent.apply(orbit.clone()).await;
+        machine.crash();
+        fail(&machine);
+        assert_eq!(agent.apply(orbit.clone()).await, reports(status, &orbit));
+        assert_eq!(agent.relay.report(), reports(status, &orbit));
+        assert_removed(&machine);
+        let closed = agent.try_dial(ANN).await.unwrap_err();
+        assert_eq!(closed.kind(), io::ErrorKind::ConnectionRefused);
+    }
+}
+
+/// What happens after an order arrived outranks it, also when it has to start Rex again.
+#[tokio::test(start_paused = true)]
+async fn a_restart_of_rex_keeps_to_the_arrival_of_its_order() {
+    let machine = Machine::new();
+    let agent = Agent::on(&machine);
+    let orbit = order("orbit");
+    agent.apply(orbit.clone()).await;
+    machine.crash();
+    let arrived = converge(&agent.relay, orbit.clone());
+    drop_peer(&agent.relay, &json!({"peer_ip": ANN})).unwrap();
+    let report = arrived.await;
+    assert_eq!((report.status, report.digest), (Some(Status::Ready), None));
+    assert_eq!(machine.starts(), 2);
+    // Past the time a drop refuses its peer in any case.
+    tokio::time::advance(Duration::from_secs(120)).await;
+    agent.assert_refused(ANN).await;
+    agent.session(&machine, BOB).await;
+
+    machine.crash();
+    let arrived = converge(&agent.relay, orbit);
+    on_bus_event(&agent.relay, &async_nats::Event::Disconnected);
+    on_bus_event(&agent.relay, &async_nats::Event::Connected);
+    assert_eq!(arrived.await.digest, None);
+    assert_eq!(machine.starts(), 2, "a stale order starts nothing");
+    agent.assert_refused(BOB).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -213,7 +313,7 @@ async fn a_failed_start_or_probe_stops_rex_and_reports_failed_with_the_digest() 
     for verb in ["show", "daemon-reload", "start"] {
         machine.fail(verb, "synthetic failure");
         assert_eq!(
-            agent.relay.apply(orbit.clone()).await,
+            agent.apply(orbit.clone()).await,
             reports(Status::Failed, &orbit)
         );
         assert_removed(&machine);
@@ -223,7 +323,7 @@ async fn a_failed_start_or_probe_stops_rex_and_reports_failed_with_the_digest() 
     machine.calls();
     let begun = Instant::now();
     assert_eq!(
-        agent.relay.apply(orbit.clone()).await,
+        agent.apply(orbit.clone()).await,
         reports(Status::Failed, &orbit)
     );
     assert!(begun.elapsed() <= PROBE_LIMIT + PROBE_RETRY);
@@ -245,7 +345,7 @@ async fn a_failed_start_or_probe_stops_rex_and_reports_failed_with_the_digest() 
     fs::write(state.join("sessions"), "kept").unwrap();
     machine.set_deaf(false);
     assert_eq!(
-        agent.relay.apply(orbit.clone()).await,
+        agent.apply(orbit.clone()).await,
         reports(Status::Ready, &orbit)
     );
     assert_eq!(fs::read_to_string(machine.unit_file()).unwrap(), ORBIT_UNIT);
@@ -257,13 +357,13 @@ async fn a_failed_start_or_probe_stops_rex_and_reports_failed_with_the_digest() 
 async fn without_rex_a_stale_unit_stops_and_nothing_starts_until_the_next_order() {
     let machine = Machine::new();
     let orbit = order("orbit");
-    Agent::on(&machine).relay.apply(orbit.clone()).await;
+    Agent::on(&machine).apply(orbit.clone()).await;
     machine.uninstall_rex();
     machine.calls();
 
     let agent = Agent::on(&machine);
     let missing = reports(Status::NotInstalled, &orbit);
-    assert_eq!(agent.relay.apply(orbit.clone()).await, missing);
+    assert_eq!(agent.apply(orbit.clone()).await, missing);
     assert_eq!(agent.port.load(Ordering::SeqCst), 0, "nothing listens");
     assert_removed(&machine);
     assert_eq!(
@@ -286,18 +386,15 @@ async fn without_rex_a_stale_unit_stops_and_nothing_starts_until_the_next_order(
 
     // The next `node:converge` sends the order again; an agent that restarts gets it too.
     assert_eq!(
-        agent.relay.apply(orbit.clone()).await,
+        agent.apply(orbit.clone()).await,
         reports(Status::Ready, &orbit)
     );
     machine.uninstall_rex();
-    assert_eq!(
-        Agent::on(&machine).relay.apply(orbit.clone()).await,
-        missing
-    );
+    assert_eq!(Agent::on(&machine).apply(orbit.clone()).await, missing);
     machine.install_rex();
     let restarted = Agent::on(&machine);
     assert_eq!(
-        restarted.relay.apply(orbit.clone()).await,
+        restarted.apply(orbit.clone()).await,
         reports(Status::Ready, &orbit)
     );
 
@@ -307,24 +404,21 @@ async fn without_rex_a_stale_unit_stops_and_nothing_starts_until_the_next_order(
         fs::Permissions::from_mode(0o644),
     )
     .unwrap();
-    assert_eq!(Agent::on(&machine).relay.apply(orbit).await, missing);
+    assert_eq!(Agent::on(&machine).apply(orbit).await, missing);
 }
 
 #[tokio::test(start_paused = true)]
 async fn another_login_user_starts_clean_and_the_former_state_stays_private() {
     let machine = Machine::new();
     let agent = Agent::on(&machine);
-    agent.relay.apply(order("orbit")).await;
+    agent.apply(order("orbit")).await;
     let former = machine.at("/var/lib/orbit-rex/orbit");
     fs::write(former.join("sessions"), "orbit's").unwrap();
     let (peer, _rex) = agent.session(&machine, ANN).await;
     machine.calls();
 
     let ann = order("ann");
-    assert_eq!(
-        agent.relay.apply(ann.clone()).await,
-        reports(Status::Ready, &ann)
-    );
+    assert_eq!(agent.apply(ann.clone()).await, reports(Status::Ready, &ann));
     assert_ended(peer).await;
     assert_eq!(
         machine.calls(),
@@ -353,7 +447,7 @@ async fn another_login_user_starts_clean_and_the_former_state_stays_private() {
     let orbit = order("orbit");
     let restarted = Agent::on(&machine);
     assert_eq!(
-        restarted.relay.apply(orbit.clone()).await,
+        restarted.apply(orbit.clone()).await,
         reports(Status::Ready, &orbit)
     );
     assert_eq!(machine.running().as_deref(), Some(ORBIT_UNIT));
@@ -369,7 +463,7 @@ async fn off_removes_only_the_unit_and_can_be_repeated() {
         fs::write(unit, "theirs").unwrap();
     }
     let agent = Agent::on(&machine);
-    agent.relay.apply(order("orbit")).await;
+    agent.apply(order("orbit")).await;
     let sessions = machine.at("/var/lib/orbit-rex/orbit/sessions");
     fs::write(&sessions, "kept").unwrap();
     let (peer, _rex) = agent.session(&machine, ANN).await;
@@ -379,7 +473,7 @@ async fn off_removes_only_the_unit_and_can_be_repeated() {
     // Cut off after the file went and before systemd knew.
     machine.fail("daemon-reload", "synthetic failure");
     assert_eq!(
-        agent.relay.apply(off.clone()).await,
+        agent.apply(off.clone()).await,
         reports(Status::Failed, &off)
     );
     assert_ended(peer).await;
@@ -388,16 +482,10 @@ async fn off_removes_only_the_unit_and_can_be_repeated() {
         machine.calls(),
         ["stop", "reset-failed", "disable", "daemon-reload"]
     );
-    assert_eq!(
-        agent.relay.apply(off.clone()).await,
-        reports(Status::Off, &off)
-    );
+    assert_eq!(agent.apply(off.clone()).await, reports(Status::Off, &off));
     assert_eq!(machine.calls(), ["daemon-reload"]);
     // A node that has no Terminal is left alone.
-    assert_eq!(
-        agent.relay.apply(off.clone()).await,
-        reports(Status::Off, &off)
-    );
+    assert_eq!(agent.apply(off.clone()).await, reports(Status::Off, &off));
     assert_eq!(machine.calls(), [""; 0]);
 
     assert_removed(&machine);
@@ -425,14 +513,14 @@ async fn unknown_accounts_root_and_metacharacters_never_reach_systemd() {
     ] {
         // An earlier agent left Rex running.
         let agent = Agent::on(&machine);
-        agent.relay.apply(order("orbit")).await;
+        agent.apply(order("orbit")).await;
         machine.calls();
         let starts = machine.starts();
 
         let refused = order(name);
         let restarted = Agent::on(&machine);
         assert_eq!(
-            restarted.relay.apply(refused.clone()).await,
+            restarted.apply(refused.clone()).await,
             reports(Status::Failed, &refused),
             "{name:?}"
         );
@@ -454,7 +542,7 @@ async fn an_agent_that_restarts_adopts_a_healthy_rex_with_its_sessions() {
     let machine = Machine::new();
     let orbit = order("orbit");
     let former = Agent::on(&machine);
-    former.relay.apply(orbit.clone()).await;
+    former.apply(orbit.clone()).await;
     // A program of the account that Rex keeps, which no relay carries.
     let mut program = std::os::unix::net::UnixStream::connect(machine.socket()).unwrap();
     // The probe of the first start came before.
@@ -467,7 +555,7 @@ async fn an_agent_that_restarts_adopts_a_healthy_rex_with_its_sessions() {
     assert_eq!(machine.starts(), 1);
     assert_eq!(agent.relay.report(), Report::default(), "unsynced");
     assert_eq!(
-        agent.relay.apply(orbit.clone()).await,
+        agent.apply(orbit.clone()).await,
         reports(Status::Ready, &orbit)
     );
     assert_eq!(machine.calls(), [""; 0], "nothing changed systemd");
@@ -481,8 +569,7 @@ async fn an_agent_that_restarts_adopts_a_healthy_rex_with_its_sessions() {
 
 #[tokio::test(start_paused = true)]
 async fn an_agent_that_restarts_corrects_a_rex_that_drifted() {
-    type Drift = fn(&Machine);
-    let drifts: [(&str, Drift); 7] = [
+    let drifts: [(&str, Change); 7] = [
         ("another flag", |machine| {
             fs::write(
                 machine.unit_file(),
@@ -513,11 +600,11 @@ async fn an_agent_that_restarts_corrects_a_rex_that_drifted() {
     for (name, drift) in drifts {
         let machine = Machine::new();
         let orbit = order("orbit");
-        Agent::on(&machine).relay.apply(orbit.clone()).await;
+        Agent::on(&machine).apply(orbit.clone()).await;
         drift(&machine);
         let agent = Agent::on(&machine);
         assert_eq!(
-            agent.relay.apply(orbit.clone()).await,
+            agent.apply(orbit.clone()).await,
             reports(Status::Ready, &orbit),
             "{name}"
         );
@@ -534,9 +621,9 @@ async fn an_agent_that_restarts_corrects_a_rex_that_drifted() {
     // The account was made anew: the socket of the former one is not trusted, whoever answers there.
     let machine = Machine::new();
     let orbit = order("orbit");
-    Agent::on(&machine).relay.apply(orbit.clone()).await;
+    Agent::on(&machine).apply(orbit.clone()).await;
     machine.set_uid("orbit", 4_000_000);
-    let failed = Agent::on(&machine).relay.apply(orbit.clone()).await;
+    let failed = Agent::on(&machine).apply(orbit.clone()).await;
     if fs::metadata(machine.root()).unwrap().uid() == 0 {
         assert_eq!(failed, reports(Status::Ready, &orbit));
     } else {
@@ -574,7 +661,7 @@ async fn drop_peer_ends_one_peers_terminals_and_leaves_rex_and_the_others() {
         let machine = Machine::new();
         let agent = Agent::on(&machine);
         let orbit = order("orbit");
-        agent.relay.apply(orbit.clone()).await;
+        agent.apply(orbit.clone()).await;
         let (ann, _rex) = agent.session(&machine, ANN).await;
         let mut bob = agent.session(&machine, BOB).await;
         machine.calls();
@@ -582,7 +669,10 @@ async fn drop_peer_ends_one_peers_terminals_and_leaves_rex_and_the_others() {
         for refused in [
             json!({"peer_ip": ANN, "instance_id": 7}),
             json!({"peer_ip": ANN, "scope": "screen"}),
+            json!({"peer_ip": ANN, "scope": {"terminal": null}}),
             json!({"peer_ip": "ann"}),
+            json!([ANN, "terminal"]),
+            json!([ANN]),
             json!({}),
         ] {
             let error = drop_peer(&agent.relay, &refused).unwrap_err();
@@ -619,7 +709,7 @@ async fn bus_events_keep_live_terminals_and_admit_nobody_new_until_the_next_orde
     let machine = Machine::new();
     let agent = Agent::on(&machine);
     let orbit = order("orbit");
-    agent.relay.apply(orbit.clone()).await;
+    agent.apply(orbit.clone()).await;
     let (ann, _rex) = agent.session(&machine, ANN).await;
     let mut bob = agent.session(&machine, BOB).await;
     machine.calls();
@@ -642,7 +732,7 @@ async fn bus_events_keep_live_terminals_and_admit_nobody_new_until_the_next_orde
     // Ann lost access meanwhile.
     let without = RemoteControlTerminalOrder::enabled("orbit", Ipv4Addr::new(10, 44, 0, 12), [BOB]);
     assert_eq!(
-        agent.relay.apply(without.clone()).await,
+        agent.apply(without.clone()).await,
         reports(Status::Ready, &without)
     );
     assert_ended(ann).await;
