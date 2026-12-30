@@ -410,7 +410,10 @@ const MINI_ENV: &str = "0b0f-environment";
 
 /// A Hub that lists studio, mini and nick, and grants the Screen of `mini` and `nick` unless it `denies`.
 struct Screens {
-    url: String,
+    /// Where the Screens of `mini` and `nick` answer.
+    urls: [(&'static str, String); 2],
+    /// `mini` as the registry has it: offline, or not at all.
+    mini: std::sync::Mutex<Option<bool>>,
     denies: std::sync::atomic::AtomicBool,
     /// The Macs a token was asked for.
     asked: std::sync::Mutex<Vec<String>>,
@@ -431,9 +434,14 @@ impl HubTransport for Screens {
             if self.denies.load(std::sync::atomic::Ordering::SeqCst) {
                 answer(403, json!({"message": "synthetic-secret"}))
             } else {
+                let (_, url) = self
+                    .urls
+                    .iter()
+                    .find(|(name, _)| *name == node)
+                    .expect("a Mac with a Screen");
                 answer(
                     200,
-                    json!({"data": {"url": self.url, "token": "synthetic-secret", "expires_at": 2_000_000_000}}),
+                    json!({"data": {"url": url, "token": "synthetic-secret", "expires_at": 2_000_000_000}}),
                 )
             }
         } else if request.path == "/nodes" {
@@ -441,10 +449,15 @@ impl HubTransport for Screens {
                 json!({"id": format!("node-{name}"), "name": name, "platform": "macos", "host": name,
                     "online": true, "settings": {"remote_control": true}, "remote_control": "ready"})
             };
+            let mut nodes = vec![node("studio"), node("nick")];
             let mut mini = node("mini");
             mini["conn"] = json!({"environment_id": MINI_ENV, "url": "http://127.0.0.1:9",
                 "label": "nick"});
-            answer(200, json!({"data": [node("studio"), mini, node("nick")]}))
+            if let Some(online) = *self.mini.lock().unwrap() {
+                mini["online"] = json!(online);
+                nodes.push(mini);
+            }
+            answer(200, json!({"data": nodes}))
         } else {
             answer(200, json!({"data": []}))
         };
@@ -455,6 +468,7 @@ impl HubTransport for Screens {
 /// Conn on studio with Mini's thread open and the user typing in its composer.
 struct Studio {
     screen: mac_screen::MacScreen,
+    nick: mac_screen::MacScreen,
     hub: Arc<Screens>,
     window: AnyWindowHandle,
     app: gpui_kit::Entity<crate::app::ConnMacApp>,
@@ -466,8 +480,10 @@ impl Studio {
     fn open(cx: &mut TestAppContext) -> Self {
         cx.executor().allow_parking();
         let screen = RT.block_on(mac_screen::MacScreen::start("mini"));
+        let nick = RT.block_on(mac_screen::MacScreen::start("nick"));
         let hub = Arc::new(Screens {
-            url: screen.url.clone(),
+            urls: [("mini", screen.url.clone()), ("nick", nick.url.clone())],
+            mini: std::sync::Mutex::new(Some(true)),
             denies: false.into(),
             asked: std::sync::Mutex::default(),
         });
@@ -498,6 +514,7 @@ impl Studio {
         .expect("window");
         Self {
             screen,
+            nick,
             hub,
             window,
             app,
@@ -559,6 +576,32 @@ impl Studio {
             assert!(!text.contains(private), "{text}");
         }
         response
+    }
+
+    /// The Hub lists `mini` as given from now on, and the app has read it.
+    fn list_mini(&self, cx: &mut TestAppContext, mini: Option<bool>) {
+        *self.hub.mini.lock().unwrap() = mini;
+        let client = OrbitFleetClient::new(self.hub.clone());
+        let fleet = RT.block_on(client.list_fleet(Some("studio"))).unwrap();
+        cx.update(|cx| {
+            self.app.update(cx, |app, _| app.set_fleet_for_test(fleet));
+        });
+    }
+
+    fn select_tab(&self, cx: &mut TestAppContext, tab: RightPanelTab) {
+        cx.update(|cx| {
+            self.app
+                .update(cx, |app, cx| app.select_right_panel_tab(tab, cx));
+        });
+        render_frames(cx, self.window);
+    }
+
+    /// Time for a connection nobody may start to show itself.
+    fn settle(&self, cx: &mut TestAppContext) {
+        for _ in 0..20 {
+            render_frames(cx, self.window);
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn asked(&self) -> Vec<String> {
@@ -729,6 +772,9 @@ fn an_agents_devices_wait_in_a_thread_that_is_not_shown(cx: &mut TestAppContext)
     let screen = studio.ask(cx, MINI_ENV, thread_host());
     let why = studio.answer(cx, screen).unwrap_err();
     assert!(why.contains("another thread"), "{why}");
+    select(cx, "thread-mini");
+    assert!(!studio.shows_devices(cx), "a refused request opens no tab");
+    select(cx, "thread-selected");
     let alone = studio.ask(cx, MINI_ENV, None);
     assert_eq!(studio.answer(cx, alone), Ok(Opening));
     assert_eq!(studio.shown_thread(cx).as_deref(), Some("thread-selected"));
@@ -736,4 +782,53 @@ fn an_agents_devices_wait_in_a_thread_that_is_not_shown(cx: &mut TestAppContext)
     select(cx, "thread-mini");
     assert!(studio.shows_devices(cx));
     assert_eq!(studio.asked(), Vec::<String>::new());
+}
+
+/// The thread had nick's screen open, in a tab hidden for so long that its connection closed. A request for a Mac that
+/// is not there does not bring it back, and one for a Mac that is connects to that one alone.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn an_agents_request_never_reconnects_the_mac_opened_before(cx: &mut TestAppContext) {
+    use conn_contract::AgentPanelDevicesStatus::Live;
+    let studio = Studio::open(cx);
+    studio.nick.show_picture();
+    studio.screen.show_picture();
+    let before = studio.ask(cx, MINI_ENV, node("nick"));
+    assert_eq!(studio.answer(cx, before), Ok(Live));
+    let nicks = || {
+        studio
+            .nick
+            .viewers
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let streams = |cx: &TestAppContext| {
+        cx.read(|cx| {
+            let panel = studio.app.read(cx).right_panel_for_test().read(cx);
+            let device = panel.device_for_test().expect("mounted");
+            device.read(cx).has_active_stream()
+        })
+    };
+    studio.select_tab(cx, RightPanelTab::Files);
+    cx.executor().advance_clock(Duration::from_mins(6));
+    cx.run_until_parked();
+    assert!(!streams(cx), "the park expired");
+
+    for (mini, target, why) in [
+        (Some(false), thread_host(), "mini is offline."),
+        (None, node("mini"), "Devices lists no Mac named mini."),
+    ] {
+        studio.list_mini(cx, mini);
+        let refused = studio.ask(cx, MINI_ENV, target);
+        assert_eq!(studio.answer(cx, refused), Err(why.to_owned()));
+        studio.settle(cx);
+        assert_eq!(studio.asked(), ["nick"], "{why}");
+        assert!(!streams(cx) && nicks() == 1, "{why}");
+        assert!(!labelled(cx, studio.window, "Mac desktop"), "{why}");
+    }
+
+    studio.list_mini(cx, Some(true));
+    let screen = studio.ask(cx, MINI_ENV, thread_host());
+    assert_eq!(studio.answer(cx, screen), Ok(Live));
+    assert_eq!(studio.asked(), ["nick", "mini"]);
+    assert_eq!((nicks(), studio.viewers()), (1, 1));
 }

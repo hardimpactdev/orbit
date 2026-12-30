@@ -1,7 +1,12 @@
 //! An agent's request for one Mac's screen in the thread it works in, and what came of it.
 //!
-//! It opens the row a person would click, by its exact name, without taking the keyboard. Only that Mac answers it: a
-//! row that is missing, ambiguous or not ready fails the request with the reason, and nothing else is opened instead.
+//! It opens the row a person would click, by its exact name, without taking the keyboard. Only that Mac answers it. The
+//! shell takes three steps, so that no other device ever shows or connects on the way:
+//!
+//! 1. [`DevicePanel::await_host_row`] finds the row. Until then the panel stays as it is, and a row that is missing,
+//!    ambiguous or not ready ends the request there;
+//! 2. [`DevicePanel::select_host_screen`] puts the Mac in the place of whatever the thread had open;
+//! 3. the shell shows Devices, and [`DevicePanel::await_host_screen`] says what came.
 
 use std::time::Duration;
 
@@ -13,8 +18,13 @@ use super::macs;
 use super::vm_session::TargetKey;
 use super::vm_stream::VmStatus;
 
-/// How long a request waits for the first frame. The server gives the desktop 15 s, relay included.
+/// How long a request waits for the Hub's registry when the last read has no ready row.
+const HOST_ROW_WAIT: Duration = Duration::from_secs(2);
+/// How long a request waits for the first frame. With [`HOST_ROW_WAIT`] and the relay it stays within the 15 s the
+/// server gives the desktop.
 pub const HOST_SCREEN_WAIT: Duration = Duration::from_secs(10);
+
+const CLOSED: &str = "Conn window closed.";
 
 /// Where a requested screen stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,40 +37,80 @@ pub enum HostScreen {
     Failed(String),
 }
 
-struct HostRequest {
-    owner: PanelOwner,
-    node: String,
-    key: TargetKey,
-    opened: bool,
+fn left(node: &str) -> String {
+    format!("The user left {node}'s screen before it showed a picture.")
 }
 
 impl DevicePanel {
-    /// Opens the screen of the Mac listed as exactly `node` for `owner`, whose thread the panel shows. Answers at its
-    /// first frame, when it fails, or after [`HOST_SCREEN_WAIT`].
-    pub fn open_host_screen(
+    /// Answers once Devices offers the screen of exactly one Mac named `node`, or why it does not. Shows and connects
+    /// nothing.
+    pub fn await_host_row(
+        &mut self,
+        node: &str,
+        cx: &mut Context<'_, Self>,
+    ) -> Task<Result<(), String>> {
+        if self.host_screen_ready(node).is_err() && !self.hub.reading {
+            // The last read can be old while the panel is hidden.
+            self.read_macs(cx);
+        }
+        let node = node.to_owned();
+        let closed = Err(CLOSED.to_owned());
+        self.wait_until(HOST_ROW_WAIT, closed, cx, move |panel, timed_out| {
+            let ready = panel.host_screen_ready(&node);
+            (ready.is_ok() || timed_out || !panel.hub.reading).then_some(ready)
+        })
+    }
+
+    /// Puts the screen of `node` in the place of what `owner`'s thread had open: another Mac parks, and a simulator or
+    /// emulator runs on but its streams end. Changes nothing when it fails.
+    pub fn select_host_screen(
+        &mut self,
+        owner: &PanelOwner,
+        node: &str,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<(), String> {
+        if self.screen_owner() != Some(owner) {
+            return Err(left(node));
+        }
+        self.host_screen_ready(node)?;
+        if self.open_device().is_some() || self.starting_device().is_some() {
+            self.return_to_list(cx);
+        }
+        self.vm_open_unfocused(&host_key(node), cx);
+        Ok(())
+    }
+
+    /// Answers at the first frame of the selected screen of `node`, when it fails, or after [`HOST_SCREEN_WAIT`].
+    pub fn await_host_screen(
         &mut self,
         owner: &PanelOwner,
         node: &str,
         cx: &mut Context<'_, Self>,
     ) -> Task<HostScreen> {
-        if self.hub.macs.is_none() && !self.hub.reading {
-            self.read_macs(cx);
+        let (owner, node) = (owner.clone(), node.to_owned());
+        let closed = HostScreen::Failed(CLOSED.to_owned());
+        self.wait_until(HOST_SCREEN_WAIT, closed, cx, move |panel, timed_out| {
+            panel.host_screen(&owner, &node, timed_out)
+        })
+    }
+
+    /// Asks `check` now, at every change of the panel and once more after `limit`, until it has an answer. The registry,
+    /// the sessions and the paint of a frame all notify the panel.
+    fn wait_until<T: 'static>(
+        &mut self,
+        limit: Duration,
+        closed: T,
+        cx: &mut Context<'_, Self>,
+        check: impl Fn(&Self, bool) -> Option<T> + 'static,
+    ) -> Task<T> {
+        if let Some(answer) = check(self, false) {
+            return Task::ready(answer);
         }
-        let mut request = HostRequest {
-            owner: owner.clone(),
-            node: node.to_owned(),
-            key: format!("node:{node}"),
-            opened: false,
-        };
-        if let Some(done) = self.advance_host_request(&mut request, false, cx) {
-            return Task::ready(done);
-        }
-        // Every change a request waits for notifies the panel: the registry, the session and the paint of a frame.
         let (changed, mut changes) = tokio::sync::mpsc::channel(1);
         let watch = cx.observe_self(move |_, _| {
             let _ = changed.try_send(());
         });
-        let mut deadline = cx.background_executor().timer(HOST_SCREEN_WAIT);
+        let mut deadline = cx.background_executor().timer(limit);
         cx.spawn(async move |this, cx| {
             let _watch = watch;
             loop {
@@ -68,46 +118,30 @@ impl DevicePanel {
                     _ = changes.recv() => false,
                     () = &mut deadline => true,
                 };
-                match this.update(cx, |panel, cx| {
-                    panel.advance_host_request(&mut request, timed_out, cx)
-                }) {
-                    Ok(Some(done)) => return done,
-                    Ok(None) => {}
-                    Err(_) => return HostScreen::Failed("Conn window closed.".to_owned()),
+                match this.read_with(cx, |panel, _| check(panel, timed_out)) {
+                    Ok(Some(answer)) => return answer,
+                    Ok(None) if !timed_out => {}
+                    _ => return closed,
                 }
             }
         })
     }
 
-    /// Opens the screen once its row is ready and says how it stands. `None` while there is something to wait for.
-    fn advance_host_request(
-        &mut self,
-        request: &mut HostRequest,
-        timed_out: bool,
-        cx: &mut Context<'_, Self>,
-    ) -> Option<HostScreen> {
-        let node = &request.node;
-        let left = || {
-            let why = format!("The user left {node}'s screen before it showed a picture.");
-            Some(HostScreen::Failed(why))
-        };
-        if self.screen_owner() != Some(&request.owner) || !self.screen_visible {
-            return left();
+    /// How the selected screen of `node` stands. `None` while there is something to wait for.
+    fn host_screen(&self, owner: &PanelOwner, node: &str, timed_out: bool) -> Option<HostScreen> {
+        if self.screen_owner() != Some(owner) || !self.screen_visible {
+            return Some(HostScreen::Failed(left(node)));
         }
         if let Err(why) = self.host_screen_ready(node) {
-            // A read on its way may know better.
-            return (timed_out || !self.hub.reading).then_some(HostScreen::Failed(why));
+            return Some(HostScreen::Failed(why));
         }
-        if !request.opened {
-            request.opened = true;
-            self.vm_open_unfocused(&request.key, cx);
-        }
+        let key = host_key(node);
         let Some(session) = self
             .vm
             .selected_session()
-            .filter(|session| session.target.key() == request.key)
+            .filter(|session| session.target.key() == key)
         else {
-            return left();
+            return Some(HostScreen::Failed(left(node)));
         };
         let records = session.hello.is_none_or(|hello| hello.tcc.screen_capture);
         match &session.status {
@@ -164,6 +198,10 @@ impl DevicePanel {
         }
         Ok(())
     }
+}
+
+fn host_key(node: &str) -> TargetKey {
+    format!("node:{node}")
 }
 
 fn needs_permission(node: &str) -> String {

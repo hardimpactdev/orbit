@@ -510,8 +510,8 @@ impl ConnMacApp {
         use conn_contract::AgentPanelDevicesStatus as Status;
         use conn_panel_device::HostScreen;
         let closed = || "Conn window closed.".to_owned();
-        let screen = window_handle
-            .ok_or_else(closed)?
+        let window_handle = window_handle.ok_or_else(closed)?;
+        let row = window_handle
             .update(cx, |_, window, cx| {
                 this.update(cx, |app, cx| {
                     app.open_devices(&owner, &request, not_on_thread, window, cx)
@@ -519,9 +519,18 @@ impl ConnMacApp {
             })
             .and_then(|opened| opened)
             .map_err(|_| closed())??;
-        let Some(screen) = screen else {
+        let Some((node, row)) = row else {
             return Ok(Status::Opening);
         };
+        row.await?;
+        let screen = window_handle
+            .update(cx, |_, window, cx| {
+                this.update(cx, |app, cx| {
+                    app.show_host_screen(&owner, &node, not_on_thread, window, cx)
+                })
+            })
+            .and_then(|shown| shown)
+            .map_err(|_| closed())??;
         match screen.await {
             HostScreen::Connecting => Ok(Status::Connecting),
             HostScreen::Live => Ok(Status::Live),
@@ -529,8 +538,13 @@ impl ConnMacApp {
         }
     }
 
-    /// Opens Devices in `owner`'s panel and starts the screen the request names, if any. A thread the user is not
-    /// looking at only gets the tab: its screen would show nobody a frame.
+    /// Opens Devices in `owner`'s panel, or starts looking for the Mac the request names. The panel stays as it is until
+    /// that Mac is ready: showing Devices would reconnect the screen the thread had open before. A thread the user is
+    /// not looking at gets the tab alone, as a screen there would show nobody a frame.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the node and its row's wait, for the one caller above"
+    )]
     fn open_devices(
         &mut self,
         owner: &PanelOwner,
@@ -538,32 +552,51 @@ impl ConnMacApp {
         not_on_thread: &str,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
-    ) -> Result<Option<gpui_kit::Task<conn_panel_device::HostScreen>>, String> {
+    ) -> Result<Option<(String, gpui_kit::Task<Result<(), String>>)>, String> {
         use conn_contract::AgentPanelTarget;
-        if self.thread_panels.owner() != Some(owner) {
-            let refused = self.prepare_background_panel(owner, request, not_on_thread, window, cx);
-            return match (refused, &request.target) {
-                (Some(error), _) => Err(error),
-                (None, Some(_)) => Err(format!("{not_on_thread} Devices is open in its panel.")),
-                (None, None) => Ok(None),
-            };
-        }
-        self.select_right_panel_tab(conn_state::RightPanelTab::Device, cx);
+        let on_thread = self.thread_panels.owner() == Some(owner);
         let node = match &request.target {
-            None => return Ok(None),
+            None if on_thread => {
+                self.select_right_panel_tab(conn_state::RightPanelTab::Device, cx);
+                return Ok(None);
+            }
+            None => {
+                let refused =
+                    self.prepare_background_panel(owner, request, not_on_thread, window, cx);
+                return refused.map_or(Ok(None), Err);
+            }
+            Some(_) if !on_thread => return Err(not_on_thread.to_owned()),
             Some(AgentPanelTarget::ThreadHost(_)) => self.thread_host_node(&owner.environment)?,
             Some(AgentPanelTarget::Node(node)) => node.name.clone(),
         };
-        let action = crate::panels::AgentPanelAction::OpenHostScreen {
-            owner: owner.clone(),
-            node,
-        };
-        match self.right_panel.update(cx, |panel, cx| {
-            panel.dispatch_agent_action(action, window, cx)
-        }) {
-            crate::panels::AgentPanelDispatch::HostScreen(screen) => Ok(Some(screen)),
-            _ => Err("Conn could not open Devices.".to_owned()),
+        // A hidden panel may not have what the app knows by now.
+        self.sync_device_fleet(cx);
+        let device = self
+            .right_panel
+            .update(cx, |panel, cx| panel.ensure_device(window, cx));
+        let row = device.update(cx, |device, cx| device.await_host_row(&node, cx));
+        Ok(Some((node, row)))
+    }
+
+    /// Shows the screen of `node`, whose row is ready, in `owner`'s thread. It is selected before Devices shows, so what
+    /// the thread had open neither shows nor connects.
+    fn show_host_screen(
+        &mut self,
+        owner: &PanelOwner,
+        node: &str,
+        not_on_thread: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<gpui_kit::Task<conn_panel_device::HostScreen>, String> {
+        if self.thread_panels.owner() != Some(owner) {
+            return Err(not_on_thread.to_owned());
         }
+        let device = self
+            .right_panel
+            .update(cx, |panel, cx| panel.ensure_device(window, cx));
+        device.update(cx, |device, cx| device.select_host_screen(owner, node, cx))?;
+        self.select_right_panel_tab(conn_state::RightPanelTab::Device, cx);
+        Ok(device.update(cx, |device, cx| device.await_host_screen(owner, node, cx)))
     }
 
     async fn handle_addon_panel_request(

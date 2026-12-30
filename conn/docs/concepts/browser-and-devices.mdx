@@ -65,7 +65,9 @@ An agent opens the Devices panel in its own thread with `panel_open(panel: "devi
 | `live` | A frame of the Mac's screen is on display. |
 | `failed` | `reason` says why. Desktop never opens another Mac instead. |
 
-The user keeps their thread, keyboard focus and clipboard. When they look at another thread, Devices waits in the agent's thread and a requested screen fails.
+The user keeps their thread, keyboard focus and clipboard. When they look at another thread, Devices opened alone waits in the agent's thread, and a requested screen fails.
+
+A request for a Mac that is not ready changes nothing in the panel. A ready one takes the place of what the thread had open: another Mac's screen parks, and a simulator or emulator keeps running but its streams end. If the Mac goes away, the panel returns to the list.
 
 ## Web-panel add-ons and `conn-panel-proto`
 

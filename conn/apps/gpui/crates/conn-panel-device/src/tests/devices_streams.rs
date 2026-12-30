@@ -52,6 +52,8 @@ struct State {
     refused: usize,
     input: Vec<Vec<u8>>,
     other_calls: Vec<String>,
+    /// Where the Screen of `nick`, another Mac, answers.
+    nick_screen: Option<String>,
 }
 
 impl HubTransport for Mac {
@@ -71,6 +73,12 @@ impl HubTransport for Mac {
                     json!({"data": {"token": token, "url": url, "expires_at": 2_000_000_000}}),
                 )
             }
+        } else if request.path == "/nodes/nick/remote-control/token" {
+            let url = state.nick_screen.clone().expect("nick shares its screen");
+            (
+                200,
+                json!({"data": {"token": "synthetic", "url": url, "expires_at": 2_000_000_000}}),
+            )
         } else {
             state.other_calls.push(request.path);
             (503, json!({}))
@@ -671,6 +679,8 @@ impl Panel {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             cx.run_until_parked();
+            cx.update_window(self.window, |_, window, cx| window.render_frame(cx))
+                .expect("window");
             if cx.read(|cx| done(self.panel.read(cx))) {
                 return;
             }
@@ -840,6 +850,7 @@ struct ScreenHub {
     refuses: Mutex<Option<u16>>,
     /// The Macs a token was asked for.
     asked: Mutex<Vec<String>>,
+    nodes: Mutex<Vec<serde_json::Value>>,
 }
 
 impl HubTransport for ScreenHub {
@@ -866,7 +877,7 @@ impl HubTransport for ScreenHub {
         } else {
             HubResponse {
                 status: 200,
-                body: json!({"data": [screen_node("mini"), screen_node("nick")]}).to_string(),
+                body: json!({"data": *self.nodes.lock().unwrap()}).to_string(),
             }
         };
         Box::pin(async move { Ok(answer) })
@@ -913,6 +924,7 @@ impl ScreenPanel {
     }
 
     fn registry(&self, cx: &mut TestAppContext, nodes: Vec<serde_json::Value>) {
+        self.hub.nodes.lock().unwrap().clone_from(&nodes);
         let fleet = DeviceFleet {
             read: next_read(),
             nodes: Some(
@@ -929,11 +941,23 @@ impl ScreenPanel {
     }
 
     fn ask(&self, cx: &mut TestAppContext, node: &str) -> gpui_kit::Task<HostScreen> {
-        let owner = self.owner();
-        cx.update(|cx| {
-            self.panel
-                .update(cx, |p, cx| p.open_host_screen(&owner, node, cx))
-        })
+        ask_screen(cx, &self.panel, self.owner(), node)
+    }
+
+    /// The answer to a request that waits for the Hub's registry.
+    fn answer(
+        &self,
+        cx: &mut TestAppContext,
+        mut asked: gpui_kit::Task<HostScreen>,
+    ) -> Option<HostScreen> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let answer = answered(cx, &mut asked);
+            if answer.is_some() || Instant::now() > deadline {
+                return answer;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn wait(&self, cx: &mut TestAppContext, what: &str, done: impl Fn(&DevicePanel) -> bool) {
@@ -954,6 +978,34 @@ impl ScreenPanel {
     fn selected(&self, cx: &TestAppContext) -> Option<String> {
         cx.read(|cx| self.panel.read(cx).vm.selected_key().cloned())
     }
+}
+
+/// Asks for `node`'s screen in `owner`'s thread, as the shell does for an agent.
+fn ask_screen(
+    cx: &mut TestAppContext,
+    panel: &Entity<DevicePanel>,
+    owner: conn_state::PanelOwner,
+    node: &str,
+) -> gpui_kit::Task<HostScreen> {
+    let node = node.to_owned();
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            let row = p.await_host_row(&node, cx);
+            cx.spawn(async move |this, cx| {
+                if let Err(why) = row.await {
+                    return HostScreen::Failed(why);
+                }
+                let screen = this.update(cx, |p, cx| {
+                    p.select_host_screen(&owner, &node, cx)
+                        .map(|()| p.await_host_screen(&owner, &node, cx))
+                });
+                match screen.expect("the panel") {
+                    Ok(screen) => screen.await,
+                    Err(why) => HostScreen::Failed(why),
+                }
+            })
+        })
+    })
 }
 
 /// The answer, if it came.
@@ -1115,8 +1167,8 @@ fn devices_an_agents_screen_never_opens_another_mac(cx: &mut TestAppContext) {
         ),
     ] {
         shown.registry(cx, nodes);
-        let mut answer = shown.ask(cx, node);
-        assert_eq!(answered(cx, &mut answer), failed(why));
+        let asked = shown.ask(cx, node);
+        assert_eq!(shown.answer(cx, asked), failed(why));
         assert_eq!(shown.selected(cx), None, "{why}");
     }
     assert!(shown.hub.asked.lock().unwrap().is_empty());
@@ -1124,11 +1176,7 @@ fn devices_an_agents_screen_never_opens_another_mac(cx: &mut TestAppContext) {
     // Another thread's request does not reach this one's panel.
     shown.registry(cx, vec![mini(), nick()]);
     let other = conn_state::PanelOwner::new("env-b", "a");
-    let mut answer = cx.update(|cx| {
-        shown
-            .panel
-            .update(cx, |p, cx| p.open_host_screen(&other, "mini", cx))
-    });
+    let mut answer = ask_screen(cx, &shown.panel, other, "mini");
     assert!(matches!(
         answered(cx, &mut answer),
         Some(HostScreen::Failed(_))
@@ -1167,9 +1215,124 @@ fn devices_an_agents_pending_screen_fails_with_its_reason(cx: &mut TestAppContex
     shown.registry(cx, vec![screen_node("mini"), screen_node("nick")]);
     let left = failed("The user left mini's screen before it showed a picture.");
     let mut closed = shown.ask(cx, "mini");
+    assert_eq!(answered(cx, &mut closed), None);
     cx.update(|cx| shown.panel.update(cx, |p, cx| p.vm_close(cx)));
     assert_eq!(answered(cx, &mut closed), left);
     let mut hidden = shown.ask(cx, "mini");
+    assert_eq!(answered(cx, &mut hidden), None);
     view(cx, &shown.panel, Some(shown.owner()), false, false);
     assert_eq!(answered(cx, &mut hidden), left);
+}
+
+/// The thread has a simulator open on one Mac when an agent asks for another Mac's screen. The simulator's streams end,
+/// and nothing brings them back: not the panel hiding, nor the screen going away while it connects.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn devices_an_agents_screen_ends_the_simulator_it_replaces(cx: &mut TestAppContext) {
+    let on = Panel::open(cx);
+    let screen = conn_ui::RT.block_on(mac_screen::MacScreen::start("nick"));
+    on.mac.state.lock().unwrap().nick_screen = Some(screen.url.clone());
+    let owner = |thread: &str| conn_state::PanelOwner::new("env-a", thread);
+    let list = |cx: &mut TestAppContext, nick: bool| {
+        let mut nodes = vec![json!({
+            "name": "mini", "host": "mini", "platform": "macos", "online": true,
+            "settings": {"remote_control": false, "devices": true},
+            "devices": {"ios": "ready", "android": "ready"},
+        })];
+        nodes.extend(nick.then(|| screen_node("nick")));
+        let fleet = DeviceFleet {
+            read: next_read(),
+            nodes: Some(
+                nodes
+                    .into_iter()
+                    .map(|node| serde_json::from_value(node).expect("node"))
+                    .collect(),
+            ),
+            hub: Some(on.source.hub.clone()),
+            ..DeviceFleet::default()
+        };
+        cx.update(|cx| {
+            on.panel.update(cx, |p, cx| {
+                p.hub.relay = on.source.relay.clone();
+                p.set_fleet(fleet, cx);
+            })
+        });
+    };
+    let show = |cx: &mut TestAppContext, thread: &str, shown: bool| {
+        view(cx, &on.panel, Some(owner(thread)), shown, shown);
+    };
+    let connections = || {
+        ["/helper/ws", "/stream.avcc", "/event-log/events"].map(|path| on.mac.served(path).len())
+    };
+    let open_simulator = |cx: &mut TestAppContext| {
+        let before = connections();
+        on.listed(cx);
+        on.click(cx, "device-open-mini-UDID-1");
+        cx.update(|cx| {
+            on.panel.update(cx, |p, cx| {
+                p.tools_open = true;
+                p.tools_inputs.event_log_open = true;
+                p.sync_event_log_stream(cx);
+            })
+        });
+        on.wait(cx, "video, input and events", |_| {
+            let now = connections();
+            (0..3).all(|i| now[i] > before[i])
+        });
+    };
+    let ask = |cx: &mut TestAppContext| ask_screen(cx, &on.panel, owner("a"), "nick");
+    // No device is open or streams, and none comes back while the panel hides and shows.
+    let gone = |cx: &mut TestAppContext, before: [usize; 3]| {
+        for shown in [true, false, true] {
+            show(cx, "a", shown);
+            for _ in 0..20 {
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cx.read(|cx| {
+                let panel = on.panel.read(cx);
+                assert!(panel.open_device().is_none(), "no device is open");
+                assert!(panel.stream_session.is_none() && panel.event_log_handle.is_none());
+            });
+            assert_eq!(connections(), before);
+        }
+        assert!(!on.shows(cx, "Switch device"));
+    };
+
+    list(cx, true);
+    show(cx, "b", true);
+    open_simulator(cx);
+    show(cx, "a", true);
+    open_simulator(cx);
+
+    // Nick leaves the registry while it connects.
+    let before = connections();
+    let mut pending = ask(cx);
+    on.wait(cx, "the connection", connected);
+    assert_eq!(answered(cx, &mut pending), None);
+    list(cx, false);
+    assert_eq!(
+        answered(cx, &mut pending),
+        failed("Devices lists no Mac named nick.")
+    );
+    gone(cx, before);
+
+    // Nick is back, and its screen comes.
+    list(cx, true);
+    open_simulator(cx);
+    let before = connections();
+    screen.show_picture();
+    let mut answer = ask(cx);
+    on.wait(cx, "a painted frame", |p| {
+        p.vm.selected_session()
+            .is_some_and(|session| session.frame_epoch.is_some())
+    });
+    assert_eq!(answered(cx, &mut answer), Some(HostScreen::Live));
+    gone(cx, before);
+
+    // The simulator itself runs on, and thread b still has it.
+    assert!(on.mac.state.lock().unwrap().devices[0].3);
+    assert!(on.mac.served("shutdown").is_empty());
+    show(cx, "b", true);
+    assert_eq!(on.open_id(cx).as_deref(), Some("UDID-1"));
 }
