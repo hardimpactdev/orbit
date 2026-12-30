@@ -911,6 +911,9 @@ const REALTIME: &str = r#"    *'"method":"thread/start"'*)
       started() { say started ',"realtimeSessionId":"rt","version":"v3"'; }
       answer() { say sdp ",\"sdp\":\"v=0\\r\\ns=answer-$1\\r\\na=ice-pwd:synthetic-pwd\\r\\n\""; }
       closed() { say closed ',"reason":"requested"'; }
+      item() { say item/completed ",\"item\":{\"realtimeSessionId\":\"rt$rt\",\"id\":\"$1\",$2}"; }
+      heard() { item "$1" "\"type\":\"transcriptSegment\",\"role\":\"$2\",\"text\":\"$3\""; }
+      wrapped='"input":"<realtime_delegation>synthetic-wrapper</realtime_delegation>","input_item_id":"w","source_event_ids":[]'
       case "$line" in
         *'"method":"thread/realtime/stop"'*)
           if [ "${refuse:-0}" != 0 ]; then
@@ -921,6 +924,15 @@ const REALTIME: &str = r#"    *'"method":"thread/start"'*)
           fi
           ok
           tail=1
+          if [ "${talks:-0}" = 1 ]; then
+            heard s5 assistant 'and he is thr'
+            heard s2 assistant 'Your dog is Rex.'
+            item saved "\"type\":\"sessionInputSaved\",\"reason\":\"sessionEnd\",$wrapped"
+            closed
+            heard s5 assistant 'and he is thr'
+            talks=0
+            continue
+          fi
           if [ "${behind:-}" = "$th" ]; then
             (
               while [ ! -e "$0.go" ]; do sleep 0.02; done
@@ -928,6 +940,7 @@ const REALTIME: &str = r#"    *'"method":"thread/start"'*)
                 emit "{\"method\":\"thread/closed\",\"params\":{\"threadId\":\"$th\"}}"
               else
                 if [ "$missed" = all ]; then started; answer stale; fi
+                if [ "$missed" = speech ]; then heard s1 user 'one more thing'; fi
                 say error ',"message":"stale"'
                 closed
               fi
@@ -942,7 +955,19 @@ const REALTIME: &str = r#"    *'"method":"thread/start"'*)
             else started; answer stale; fi
             behind=
           fi
+          rt=$((${rt:-0} + 1))
           case "$line" in
+            *'s=talks'*) talks=1; ok; started; answer talks
+              heard s1 user 'What is my dog called?'
+              heard s2 assistant 'Your dog is Rex.'
+              say transcript/done ',"role":"assistant","text":"synthetic-done"'
+              heard s1 user 'What is my dog called?'
+              heard s3 user 'yes'
+              heard blank user ' '
+              item taken "\"type\":\"turnInputAccepted\",\"handoff_id\":\"h\",\"mode\":\"start\",\"turn_id\":\"x\",$wrapped"
+              heard s4 user 'yes' ;;
+            *'s=cut off'*) ok; started; answer cut; heard s1 user 'yes'; say closed ',"reason":"transport_closed"' ;;
+            *'s=slow'*) behind=$th; missed=speech; ok; started; answer slow ;;
             *'s=before'*) started; answer before; ok ;;
             *'s=silent'*) ok ;;
             *'s=mute'*) ;;
@@ -977,6 +1002,7 @@ fn call(f: &Fixture, id: u64, kind: &str) -> conn_provider::realtime::StartCallI
         model_selection: selection(),
         runtime_policy: policy(),
         offer: offer(kind),
+        history: Vec::new(),
     }
 }
 
@@ -1027,6 +1053,7 @@ async fn holds_one_native_call() {
         json!({
             "threadId": "th1", "version": "v3", "outputModality": "audio",
             "transport": {"type": "webrtc", "sdp": offer("after").expose()},
+            "initialItems": [],
         })
     );
 
@@ -1388,4 +1415,374 @@ async fn realtime_owner_lifetime_withdraws_an_offer_that_waits_for_room() {
     })
     .await
     .expect("no call or stop hangs");
+}
+
+/// What the events store: each message with its turn item, which must agree.
+fn stored(events: &[Value]) -> Vec<(String, String)> {
+    let (messages, items): (Vec<_>, Vec<_>) = events
+        .iter()
+        .partition(|event| event["type"] == "message.updated");
+    assert_eq!(messages.len(), items.len(), "{events:?}");
+    let mut ids = std::collections::HashSet::new();
+    messages
+        .iter()
+        .zip(items)
+        .map(|(message, item)| {
+            let (message, item) = (&message["message"], &item["turnItem"]);
+            assert!(ids.insert(message["id"].to_string()), "stored twice");
+            assert!(ids.insert(item["id"].to_string()), "stored twice");
+            assert_eq!(item["messageId"], message["id"]);
+            assert_eq!(item["text"], message["text"]);
+            assert_eq!(
+                item["type"],
+                format!("{}_message", message["role"].as_str().unwrap())
+            );
+            for row in [message, item] {
+                assert_eq!(row["threadId"], "t1");
+                assert_eq!(row["runId"], Value::Null);
+                assert!(conn_provider::realtime::is_speech(
+                    row["id"].as_str().unwrap()
+                ));
+            }
+            (
+                message["role"].as_str().unwrap().to_owned(),
+                message["text"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The events that are there already.
+fn waiting(f: &mut Fixture) -> Vec<Value> {
+    std::iter::from_fn(|| f.events.try_recv().ok())
+        .map(|event| to_json(&event))
+        .collect()
+}
+
+fn said(lines: &[(&str, &str)]) -> Vec<(String, String)> {
+    lines
+        .iter()
+        .map(|(role, text)| ((*role).to_owned(), (*text).to_owned()))
+        .collect()
+}
+
+/// What is said without a turn is stored once, by the time the call's end is told, and the
+/// next typed turn goes on in the same native conversation. Codex keeps the tail for that turn
+/// itself: hanging up asks no model and sends nothing again.
+#[tokio::test]
+async fn realtime_direct_tail_once() {
+    tokio::time::timeout(Duration::from_secs(45), direct_tail_once())
+        .await
+        .expect("no call or stop hangs");
+}
+
+async fn direct_tail_once() {
+    use conn_provider::realtime::CallEnd;
+    let mut f = Fixture::open(
+        "realtime-tail",
+        &script_with("null", &[], REALTIME),
+        Duration::from_secs(1),
+    )
+    .await;
+    waiting(&mut f);
+    let talk = f.session.start_call(call(&f, 1, "talks")).await.unwrap();
+    f.session.stop_call(1).await;
+    // Nothing is waited for here: the speech came before the end.
+    let mut events = waiting(&mut f);
+    assert_eq!(end(talk).await, CallEnd::Stopped);
+    // The repeat behind `closed` adds nothing.
+    f.session
+        .start_turn(turn(&f.thread, 1, "and typed"))
+        .await
+        .unwrap();
+    let (turn_events, late): (Vec<_>, Vec<_>) = f
+        .until_terminal()
+        .await
+        .into_iter()
+        .partition(|event| !event.to_string().contains(":voice:"));
+    events.extend(late);
+    assert_eq!(
+        stored(&events),
+        said(&[
+            ("user", "What is my dog called?"),
+            ("assistant", "Your dog is Rex."),
+            ("user", "yes"),
+            ("user", "yes"),
+            ("assistant", "and he is thr"),
+        ])
+    );
+    let shown = format!("{events:?}{turn_events:?}");
+    for hidden in ["synthetic-wrapper", "synthetic-done", "synthetic-pwd"] {
+        assert!(!shown.contains(hidden), "{hidden}");
+    }
+    // One turn, the typed one, on the thread that was loaded all along.
+    let frames = all_frames(&f);
+    let sent: Vec<&str> = frames
+        .iter()
+        .filter_map(|frame| frame["method"].as_str())
+        .skip_while(|method| *method != "thread/realtime/start")
+        .filter(|method| {
+            !matches!(
+                *method,
+                "thread/goal/get" | "config/read" | "model/list" | "thread/name/set"
+            )
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            "thread/realtime/start",
+            "thread/realtime/stop",
+            "turn/start"
+        ]
+    );
+    let typed = frames.iter().find(|f| f["method"] == "turn/start").unwrap();
+    assert_eq!(typed["params"]["threadId"], "th1");
+    assert!(!typed.to_string().contains("Rex"), "Codex has the tail");
+    let start = frames
+        .iter()
+        .find(|frame| frame["method"] == "thread/realtime/start")
+        .unwrap();
+    assert!(
+        start["params"]
+            .get("flushTranscriptTailOnSessionEnd")
+            .is_none(),
+        "no turn is asked for at the end"
+    );
+
+    // Codex hangs up right behind the words. The next call may use the same item ids.
+    let cut = f.session.start_call(call(&f, 2, "cut off")).await.unwrap();
+    assert_eq!(end(cut).await, CallEnd::Closed);
+    assert_eq!(stored(&waiting(&mut f)), said(&[("user", "yes")]));
+
+    // Codex is behind: the owner is free first, and the words still arrive.
+    let slow = f.session.start_call(call(&f, 3, "slow")).await.unwrap();
+    f.session.stop_call(3).await;
+    assert_eq!(end(slow).await, CallEnd::Stopped);
+    assert!(waiting(&mut f).is_empty());
+    std::fs::write(f.dir.join("codex.go"), "").unwrap();
+    let mut late = Vec::new();
+    while late.len() < 2 {
+        let event = tokio::time::timeout(Duration::from_secs(5), f.events.recv());
+        late.push(to_json(&event.await.expect("the words arrive").unwrap()));
+    }
+    assert_eq!(stored(&late), said(&[("user", "one more thing")]));
+
+    // The session closes in the middle of a call.
+    let open = f.session.start_call(call(&f, 4, "talks")).await.unwrap();
+    f.session.close().await;
+    assert_eq!(end(open).await, CallEnd::Lost);
+    assert_eq!(stored(&waiting(&mut f)).len(), 5);
+    f.finish().await;
+}
+
+/// A stored turn item of the thread `t1`, as the engine keeps it.
+fn item(kind: &str, text: &str, more: Value) -> Value {
+    let mut item = json!({
+        "type": kind, "threadId": "t1", "runId": "run:t1:1", "status": "completed",
+        "text": text, "createdBy": "user",
+    });
+    for (key, value) in more.as_object().unwrap() {
+        item[key] = value.clone();
+    }
+    item
+}
+
+fn history(items: &[Value]) -> Vec<conn_provider::realtime::HistoryText> {
+    items
+        .iter()
+        .filter_map(|item| conn_provider::realtime::HistoryText::of(item, "t1"))
+        .collect()
+}
+
+/// A call starts from the newest visible messages, oldest first and within Codex's limits,
+/// and leaves the thread's history as it was.
+#[tokio::test]
+async fn realtime_initial_items() {
+    tokio::time::timeout(Duration::from_secs(45), initial_items())
+        .await
+        .expect("no call or stop hangs");
+}
+
+async fn initial_items() {
+    use conn_provider::realtime::CallFailure;
+    let mut f = Fixture::open(
+        "realtime-seed",
+        &script_with("null", &[], REALTIME),
+        Duration::from_secs(1),
+    )
+    .await;
+    waiting(&mut f);
+    let plain = json!({});
+    let mut mixed = vec![
+        item("user_message", "first question", plain.clone()),
+        item("reasoning", "hidden reasoning", plain.clone()),
+        item(
+            "command_execution",
+            "hidden",
+            json!({"input": "hidden", "output": "hidden"}),
+        ),
+        item("assistant_message", "first answer", plain.clone()),
+        item("user_message", "hidden wake", json!({"createdBy": "agent"})),
+        item(
+            "user_message",
+            "hidden notice",
+            json!({"createdBy": "system"}),
+        ),
+        item(
+            "user_message",
+            "hidden compaction",
+            json!({"idleCompaction": "onReturn"}),
+        ),
+        item(
+            "user_message",
+            "hidden script",
+            json!({"workflowScript": true}),
+        ),
+        item(
+            "user_message",
+            "hidden draft",
+            json!({"status": "cancelled"}),
+        ),
+        item(
+            "assistant_message",
+            "hidden child",
+            json!({"threadId": "t2"}),
+        ),
+        item("assistant_message", " \n", plain.clone()),
+        item("secret_request", "hidden", plain.clone()),
+    ];
+    mixed.push(item(
+        "user_message",
+        "use api_key=synthetic-secret please",
+        json!({
+            "attachments": [{"type": "image", "name": "hidden.png"}],
+            "context": {"files": ["hidden"]},
+        }),
+    ));
+    mixed.push(item("assistant_message", "last answer", plain.clone()));
+
+    let mut seed = call(&f, 1, "broken");
+    seed.history = history(&mixed);
+    let shown = format!("{seed:?}");
+    assert!(
+        !shown.contains("answer") && !shown.contains("synthetic"),
+        "{shown}"
+    );
+    // The first try fails and the second sends the same.
+    let failed = f.session.start_call(seed.clone()).await;
+    assert_eq!(failed.unwrap_err(), CallFailure::Failed);
+    let retry = conn_provider::realtime::StartCallInput {
+        call: 2,
+        offer: offer("after"),
+        ..seed
+    };
+    f.session.start_call(retry).await.unwrap();
+    f.session.stop_call(2).await;
+    let expected = json!([
+        {"role": "user", "text": "first question"},
+        {"role": "assistant", "text": "first answer"},
+        {"role": "user", "text": "use api_key=[REDACTED] please"},
+        {"role": "assistant", "text": "last answer"},
+    ]);
+    let frames = all_frames(&f);
+    let seeds: Vec<&Value> = frames
+        .iter()
+        .filter(|frame| frame["method"] == "thread/realtime/start")
+        .map(|frame| &frame["params"]["initialItems"])
+        .collect();
+    assert_eq!(seeds, [&expected, &expected]);
+    assert_eq!(count(&f, "thread/inject_items"), 0);
+    assert_eq!(count(&f, "turn/start"), 0);
+    assert!(waiting(&mut f).is_empty(), "a seed is no message");
+
+    let long = "é😀x".repeat(20_000);
+    let turns = |n: usize, text: &str| -> Vec<Value> {
+        (0..n)
+            .map(|i| {
+                let kind = ["user_message", "assistant_message"][i % 2];
+                item(kind, &format!("{i} {text}"), json!({}))
+            })
+            .collect()
+    };
+    let with = |mut older: Vec<Value>, last: [(&str, &str); 2]| {
+        older.extend(last.map(|(kind, text)| item(kind, text, json!({}))));
+        older
+    };
+    let (user, assistant) = ("user_message", "assistant_message");
+    let cases = [
+        ("empty", vec![], 0),
+        ("one side", vec![item(user, &long, json!({}))], 1),
+        ("many", turns(300, "short"), 128),
+        // 8,192 tokens hold 32 of 256, and 31 of 257.
+        ("exact", turns(300, &"y".repeat(1_020)), 32),
+        ("one over", turns(300, &"y".repeat(1_021)), 31),
+        (
+            "both long",
+            with(
+                turns(4, &"a".repeat(200)),
+                [(user, &long), (assistant, &long)],
+            ),
+            2,
+        ),
+        (
+            "long question",
+            with(
+                turns(4, &"a".repeat(200)),
+                [(user, &long), (assistant, "ok")],
+            ),
+            2,
+        ),
+        (
+            "long older one",
+            with(
+                vec![
+                    item(user, "older", json!({})),
+                    item(assistant, &long, json!({})),
+                ],
+                [(user, "why?"), (assistant, "because")],
+            ),
+            2,
+        ),
+    ];
+    for (at, (name, items, expected)) in cases.into_iter().enumerate() {
+        let mut input = call(&f, 10 + at as u64, "after");
+        input.history = history(&items);
+        let id = input.call;
+        f.session.start_call(input).await.unwrap();
+        f.session.stop_call(id).await;
+        let frames = all_frames(&f);
+        let start = frames
+            .iter()
+            .rfind(|frame| frame["method"] == "thread/realtime/start")
+            .unwrap();
+        let sent = start["params"]["initialItems"].as_array().unwrap();
+        assert_eq!(sent.len(), expected, "{name}");
+        let tokens: usize = sent
+            .iter()
+            .map(|item| item["text"].as_str().unwrap().len().div_ceil(4))
+            .sum();
+        assert!(tokens <= 8_192, "{name}: {tokens} tokens");
+        // The newest messages, in order. A shortened one keeps its start and its end.
+        let mut newest = items.iter().skip(items.len() - expected);
+        for item in sent {
+            let source = newest.next().unwrap();
+            assert_eq!(item.as_object().unwrap().len(), 2);
+            let role = source["type"].as_str().unwrap().strip_suffix("_message");
+            assert_eq!(item["role"].as_str(), role, "{name}");
+            let (text, whole) = (
+                item["text"].as_str().unwrap(),
+                source["text"].as_str().unwrap(),
+            );
+            if whole.len() < 4 * 4_096 {
+                assert_eq!(text, whole, "{name}");
+            } else {
+                let (start, end) = text.split_once("\n[…]\n").expect("a shortened text");
+                assert!(!start.is_empty() && whole.starts_with(start), "{name}");
+                assert!(!end.is_empty() && whole.ends_with(end), "{name}");
+                assert!(text.len() > 4 * 4_000, "{name}: {} bytes", text.len());
+            }
+        }
+    }
+    f.finish().await;
 }

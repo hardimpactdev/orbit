@@ -93,6 +93,8 @@ pub enum SessionMsg {
     },
     /// The app-server exited; open turns end.
     Exited(String),
+    /// Answered once every frame before it is mapped and its events are sent.
+    CaughtUp(oneshot::Sender<()>),
     /// Marks of awaited background commands changed: publish the roster in order with the
     /// frames ([`crate::mapper::Mapper::publish_background`]).
     PublishBackground,
@@ -849,7 +851,10 @@ impl AppServer {
             Inbound::Notification { method, params } => {
                 if method.starts_with("thread/realtime/") {
                     realtime::on_notification(self, method, params);
-                    return;
+                    // What was said goes on to the thread's session, like its other items.
+                    if !realtime::is_segment(method, params) {
+                        return;
+                    }
                 }
                 if method == "mcpServer/oauthLogin/completed" {
                     let state = self.lock();
@@ -973,7 +978,7 @@ impl AppServer {
         }
     }
 
-    fn deliver(self: &Arc<Self>, inbox: &mpsc::Sender<SessionMsg>, msg: SessionMsg) {
+    pub(crate) fn deliver(self: &Arc<Self>, inbox: &mpsc::Sender<SessionMsg>, msg: SessionMsg) {
         let mut state = self.lock();
         let relay = state
             .relays

@@ -2050,6 +2050,10 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
             msg = rx.recv() => msg,
         };
         let Some(msg) = msg else { return };
+        if let SessionMsg::CaughtUp(done) = msg {
+            let _ = done.send(());
+            continue;
+        }
         let Some(inner) = inner.upgrade() else { return };
         if matches!(msg, SessionMsg::Overloaded) {
             realtime::interrupt(&inner.server, &inner.id);
@@ -2186,6 +2190,8 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
                     }
                     state.mapper.on_exit(false, "The Codex session could not keep up with provider events. Resume the conversation.")
                 }
+                // Answered above.
+                SessionMsg::CaughtUp(_) => Vec::new(),
                 SessionMsg::Exited(detail) => {
                     state.capacity = None;
                     if let Some(thread) = &mut state.thread {
@@ -3190,11 +3196,11 @@ impl Session for CodexSession {
     }
 
     fn stop_call(&self, call: u64) -> BoxFuture<'_, ()> {
-        Box::pin(realtime::stop(
-            &self.inner.server,
-            call,
-            conn_provider::realtime::CallEnd::Stopped,
-        ))
+        Box::pin(async move {
+            let stopped = conn_provider::realtime::CallEnd::Stopped;
+            realtime::stop(&self.inner.server, call, stopped).await;
+            realtime::caught_up(&self.inner).await;
+        })
     }
 
     /// `hasPendingBackgroundWork`: a command the agent waits on still runs, so the idle
@@ -3633,7 +3639,7 @@ impl Session for CodexSession {
                 }
                 state.thread.clone()
             };
-            realtime::close(&inner.server, &inner.id).await;
+            realtime::close(inner).await;
             // Whether the process outlives this session decides whether its subagents ended,
             // so it is known before the mapper ends anything. Their threads keep their routes.
             let kept = inner.lock().mapper.open_child_threads();

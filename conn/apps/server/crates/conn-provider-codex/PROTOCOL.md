@@ -225,8 +225,8 @@ takes precedence over an outstanding `account/rateLimits/read` response.
 Ignored: `thread/started`, `thread/status/changed`,
 `remoteControl/status/changed`, `configWarning`, `warning`, `deprecationNotice`,
 `item/reasoning/summaryPartAdded`, the fuzzy-search and fs families, and the realtime family
-but for the four notifications under [Voice calls](#voice-calls-conn-only)
-(`thread/realtime/*` transcripts, audio and items are dropped before the session).
+but for the notifications under [Voice calls](#voice-calls-conn-only)
+(all other `thread/realtime/*` frames are dropped before the session).
 
 ## Subagents
 
@@ -264,7 +264,7 @@ the prompt on stdin and writes the last message, a JSON object, to `--output-las
 holds the WebRTC media; Conn passes the SDP on and holds the call.
 
 - **Start:** `thread/realtime/start` `{"threadId", "version": "v3", "outputModality": "audio",
-  "transport": {"type": "webrtc", "sdp": <offer>}}` on the loaded native thread, when no turn,
+  "transport": {"type": "webrtc", "sdp": <offer>}, "initialItems": <seed>}` on the loaded native thread, when no turn,
   active goal or other call runs there. The answer is `{}` at once.
 - **Answer:** `thread/realtime/sdp` `{"threadId", "sdp"}`, before or after that reply. None within
   30 s ends the call.
@@ -280,6 +280,23 @@ holds the WebRTC media; Conn passes the SDP on and holds the call.
   to the process that has the thread loaded, and an offer that still waits for room in its input
   is taken back when the owner gives up.
 - **Closed:** any other reason is Codex ending the call.
+- **Seed:** `initialItems` `[{"role": "user" | "assistant", "text"}]`, the newest visible messages,
+  oldest first; `includeStartupContext` alone gives the call no earlier text. At most 128 items
+  and 8,192 tokens in total, where a text has one token for every 4 bytes of UTF-8, rounded up.
+  Past either, Codex answers the start with `{}` and then sends `thread/realtime/error`. The
+  last message of each side is always in it, shortened in the middle if it must be. Codex gives
+  the seed to the realtime model only: it is in no later prompt, turn or transcript item.
+- **Speech:** `thread/realtime/item/completed` `{"threadId", "item": {"id", "realtimeSessionId",
+  "type": "transcriptSegment", "role", "text", "observedAtMs"?}}`. Each is one message of the
+  thread, outside any run, known by its thread, realtime session and item id. Speech that is
+  still open at a stop comes between the stop and its `closed`. `transcript/done` repeats a part
+  of it, and `turnInputAccepted` and `sessionInputSaved` hold text wrapped for the model: Conn
+  uses none of them.
+- **Carryover:** at the end Codex saves what no turn took to the native thread
+  (`sessionInputSaved`, `reason: "sessionEnd"`; 0.180.0 may save it without reporting the item). It asks no
+  model, and the next `turn/start` has it. This needs no `flushTranscriptTailOnSessionEnd`, which
+  Conn does not send. The saved text is a native turn of its own in `thread/turns/list`, with no
+  `turn/started`.
 
 ## Exit and errors
 

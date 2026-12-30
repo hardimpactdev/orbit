@@ -1636,4 +1636,114 @@ mod realtime_owner_lifetime {
         engine.stop_voice_call(1, "t1", "d").unwrap();
         assert_eq!(ended(&mut next).await, CallEnd::Stopped);
     }
+
+    /// The user and assistant messages of the thread's timeline, in order, with their runs.
+    fn timeline(view: &Value) -> Vec<(String, Value)> {
+        let mut items: Vec<&Value> = view["turnItems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item["type"].as_str(),
+                    Some("user_message" | "assistant_message")
+                )
+            })
+            .collect();
+        items.sort_by_key(|item| item["ordinal"].as_i64());
+        items
+            .iter()
+            .map(|item| (item["text"].as_str().unwrap().into(), item["runId"].clone()))
+            .collect()
+    }
+
+    fn texts(lines: &[(String, Value)]) -> Vec<&str> {
+        lines.iter().map(|(text, _)| text.as_str()).collect()
+    }
+
+    /// A call starts from the visible conversation without writing it again. What is said in it
+    /// is stored before the call's end is told, ahead of the next message and outside any run,
+    /// and the next call starts from it too.
+    #[tokio::test]
+    async fn a_call_starts_from_the_conversation_and_adds_what_was_said() {
+        let db = TempDb::new("voice-history");
+        let (engine, codex, _) = codex(&db).await;
+        let seed = |at: usize| -> Vec<String> {
+            let seeds = crate::lock(&codex.seeds);
+            seeds[at].iter().map(|said| said.text.clone()).collect()
+        };
+        let before = timeline(&projection(&engine, "t1").await);
+        assert_eq!(before.first().unwrap().0, "hello");
+        assert!(before.len() > 1);
+
+        let mut talk = call(&engine, 1, "c", "t1", "talks");
+        answered(&mut talk).await;
+        assert_eq!(seed(0), texts(&before));
+        engine.stop_voice_call(1, "t1", "c").unwrap();
+        assert_eq!(ended(&mut talk).await, CallEnd::Stopped);
+        let after = timeline(&projection(&engine, "t1").await);
+        assert_eq!(after[..before.len()], before);
+        assert_eq!(
+            after[before.len()..],
+            [
+                ("spoken question".to_owned(), Value::Null),
+                ("spoken answer".to_owned(), Value::Null)
+            ]
+        );
+
+        // Speech that comes only once the next run is active still belongs to no run.
+        dispatch(&engine, message("t1", "typed", "hang")).await;
+        timeout(Duration::from_secs(5), async {
+            while said(&codex, "start run:t1:2") == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the run starts");
+        let events = crate::lock(&codex.last_events).clone().unwrap();
+        for event in crate::fake::speech("t1", 99, "user", "late words") {
+            events.upgrade().unwrap().send(event).await.unwrap();
+        }
+        engine.inner().events_stored("t1").await;
+        let view = timeline(&projection(&engine, "t1").await);
+        let typed = view.iter().position(|(text, _)| text == "hang").unwrap();
+        assert_eq!(typed, after.len(), "the message comes after the speech");
+        let late = view.iter().find(|(text, _)| text == "late words").unwrap();
+        assert_eq!(late.1, Value::Null);
+        dispatch(
+            &engine,
+            json!({"type": "run.interrupt", "commandId": "stop", "threadId": "t1",
+                   "runId": "run:t1:2"}),
+        )
+        .await;
+        run_to_end(&engine, "t1", "run:t1:2").await;
+
+        let mut next = call(&engine, 1, "d", "t1", "one");
+        answered(&mut next).await;
+        assert_eq!(
+            seed(1),
+            texts(&timeline(&projection(&engine, "t1").await)),
+            "speech is part of the conversation"
+        );
+        engine.stop_voice_call(1, "t1", "d").unwrap();
+        assert_eq!(ended(&mut next).await, CallEnd::Stopped);
+
+        // A fresh start leaves what came before it behind, speech too.
+        let mut fresh = message("t1", "fresh", "start over");
+        fresh["freshContext"] = json!(true);
+        dispatch(&engine, fresh).await;
+        run_to_end(&engine, "t1", "run:t1:3").await;
+        let mut last = call(&engine, 1, "e", "t1", "one");
+        let Ok(VoiceCallEvent::Answer(_)) = heard(&mut last).await else {
+            panic!("no answer")
+        };
+        let all = timeline(&projection(&engine, "t1").await);
+        let start = all
+            .iter()
+            .position(|(text, _)| text == "start over")
+            .unwrap();
+        assert_eq!(seed(2), texts(&all[start..]));
+        engine.stop_voice_call(1, "t1", "e").unwrap();
+        assert_eq!(ended(&mut last).await, CallEnd::Stopped);
+    }
 }

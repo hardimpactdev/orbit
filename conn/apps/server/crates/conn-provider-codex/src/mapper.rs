@@ -36,6 +36,7 @@ use crate::status::AccountLimit;
 
 mod background;
 mod goals;
+mod speech;
 mod subagents;
 
 mod rate_limits;
@@ -357,6 +358,8 @@ pub struct Mapper<E: Env> {
     /// `runningCommandItemsByTurn` when it settles the lineage).
     stop_processes: VecDeque<(String, Vec<String>)>,
     goals: goals::Goals,
+    /// The latest voice call's thread, and what was said there.
+    speech: Option<speech::Speech>,
     // Timed from the first unanswered retry. Repeated notices only update its failure evidence.
     retries: HashMap<String, retries::Retry>,
     pub(crate) account_limit: AccountLimit,
@@ -511,6 +514,7 @@ impl<E: Env> Mapper<E> {
             closing: false,
             stop_processes: VecDeque::new(),
             goals: goals::Goals::default(),
+            speech: None,
             retries: Default::default(),
             account_limit: AccountLimit::default(),
             limited_item: None,
@@ -549,6 +553,7 @@ impl<E: Env> Mapper<E> {
             ("deferred_terminals", self.deferred_terminals.len()),
             ("stop_processes", self.stop_processes.len()),
             ("goals", self.goals.sizes().iter().sum()),
+            ("speech", self.speech.as_ref().map_or(0, |s| s.heard())),
         ]
     }
 
@@ -1244,6 +1249,7 @@ impl<E: Env> Mapper<E> {
             "thread/goal/updated" | "thread/goal/cleared" => {
                 self.goal_notification(method, p, out);
             }
+            crate::session::realtime::ITEM_COMPLETED => self.said(p, out),
             "thread/closed" => self.thread_closed(p, out),
             "thread/started"
             | "thread/status/changed"

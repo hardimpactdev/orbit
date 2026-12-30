@@ -7,6 +7,8 @@
 use std::sync::Arc;
 
 use conn_contract::{ModelSelection, ProviderThread};
+use conn_support::ids::join_id;
+use serde_json::Value;
 use tokio::sync::oneshot;
 
 use crate::RuntimePolicy;
@@ -39,6 +41,73 @@ impl std::fmt::Debug for Sdp {
     }
 }
 
+/// Who said a [`HistoryText`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Speaker {
+    User,
+    Assistant,
+}
+
+/// One message of the visible conversation, as a call may start from it. `Debug` never shows
+/// what was said.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HistoryText {
+    pub speaker: Speaker,
+    pub text: String,
+}
+
+impl HistoryText {
+    /// What `item`, a stored turn item, says in the conversation of the app thread
+    /// `thread_id`: what the person wrote or said, and what the assistant answered. `None` for
+    /// everything else: tools, reasoning, wakes and other text that the server or an agent
+    /// sent, messages never delivered, and items of another thread. Attachments and the
+    /// context that a client adds to a message are left out.
+    pub fn of(item: &Value, thread_id: &str) -> Option<Self> {
+        if item["threadId"] != thread_id || item["textOmitted"] == true {
+            return None;
+        }
+        let speaker = match item["type"].as_str()? {
+            "user_message"
+                if item["createdBy"] == "user"
+                    && item["idleCompaction"].is_null()
+                    && item["workflowScript"] != true
+                    && !matches!(item["status"].as_str(), Some("pending" | "cancelled")) =>
+            {
+                Speaker::User
+            }
+            "assistant_message" => Speaker::Assistant,
+            _ => return None,
+        };
+        let text = item["text"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())?;
+        Some(Self {
+            speaker,
+            text: text.to_owned(),
+        })
+    }
+}
+
+impl std::fmt::Debug for HistoryText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}(<{} bytes>)", self.speaker, self.text.len())
+    }
+}
+
+/// Marks the ids of what was said in a call.
+const VOICE: &str = "voice";
+
+/// The id of the `kind` row (`message`, `turn-item`) of one transcript segment. A segment is
+/// the provider's `item` of one realtime `session` on one native `thread`.
+pub fn speech_id(kind: &str, driver: &str, thread: &str, session: &str, item: &str) -> String {
+    join_id(kind, &["provider", driver, VOICE, thread, session, item])
+}
+
+/// Whether [`speech_id`] made this row id: the row belongs to a call, so to no run.
+pub fn is_speech(id: &str) -> bool {
+    id.split(':').nth(3) == Some(VOICE)
+}
+
 /// [`crate::Session::start_call`]'s input.
 #[derive(Clone, Debug)]
 pub struct StartCallInput {
@@ -48,6 +117,8 @@ pub struct StartCallInput {
     pub model_selection: ModelSelection,
     pub runtime_policy: RuntimePolicy,
     pub offer: Sdp,
+    /// The newest messages of the conversation, oldest first. The provider takes what fits.
+    pub history: Vec<HistoryText>,
 }
 
 /// A call the provider answered.

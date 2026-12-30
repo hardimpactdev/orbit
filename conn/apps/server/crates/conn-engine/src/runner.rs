@@ -5144,6 +5144,14 @@ fn translate(thread_id: &str, active: Option<&ActiveRun>, event: ProviderEvent) 
             if payload["threadId"].is_null() {
                 payload["threadId"] = json!(thread_id);
             }
+            // What was said in a voice call belongs to no run, also when it comes so late that
+            // the next run is active.
+            if payload["id"]
+                .as_str()
+                .is_some_and(conn_provider::realtime::is_speech)
+            {
+                return Draft::new(thread_id, event_type, payload);
+            }
             if payload.get("runId").is_none_or(Value::is_null) && run_id.is_some() {
                 payload["runId"] = json!(run_id);
             }

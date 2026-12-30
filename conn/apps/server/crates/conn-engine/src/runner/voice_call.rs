@@ -13,10 +13,15 @@
 //! still opening or loading finishes on its own ([`Inner::load_for_call`]), and the next turn
 //! or call waits for it. Only the owner's own task holds the offer, and it drops it as it gives
 //! up; a call that gives up while it waits for another's load leaves nothing behind.
+//!
+//! A call starts from the thread's newest messages ([`recent_history`]), which are only read:
+//! nothing of them is stored again. What is said in the call arrives as ordinary messages
+//! without a run, and all of it is stored before the thread is free, so the next message
+//! comes after it.
 
 use std::collections::HashMap;
 
-use conn_provider::realtime::{CallEnd, CallFailure, Sdp, StartCallInput};
+use conn_provider::realtime::{CallEnd, CallFailure, HistoryText, Sdp, Speaker, StartCallInput};
 use tokio::sync::watch;
 
 use super::{
@@ -25,7 +30,13 @@ use super::{
     start_next_queued, thread_load_key,
 };
 use crate::directory::ThreadDirectory;
-use crate::store::Tx;
+use crate::store::{StoreResult, Tx};
+
+/// How much of the conversation a call is offered: more than any provider takes.
+const HISTORY_MESSAGES: usize = 128;
+const HISTORY_BYTES: usize = 64 * 1024;
+/// How long the end of a call waits for the store to take what was said.
+const STORE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A client's request for a call.
 #[derive(Clone, Debug)]
@@ -139,6 +150,77 @@ struct CallContext {
     instance: String,
     /// The live session holds a scheduled run's side conversation, not the thread's own.
     leaves_side_conversation: bool,
+    history: Vec<HistoryText>,
+}
+
+/// The newest messages of the thread's own conversation, oldest first: what a person sees
+/// there, back to the last fresh start. Also the last message of each side, however far back.
+fn recent_history(tx: &Tx<'_>, tid: &str) -> StoreResult<Vec<HistoryText>> {
+    let runs = tx.entities(tid, "runs")?;
+    let fresh = runs.iter().any(|run| run["freshContext"] == true);
+    let boundary = if fresh {
+        let sent = tx.entities_where(tid, "turnItems", "type", "user_message")?;
+        crate::fresh::boundary(&runs, &sent)
+    } else {
+        0
+    };
+    // The message of the fresh start. What lies before it, speech too, is another conversation.
+    let first = runs
+        .iter()
+        .find(|run| boundary > 0 && run["ordinal"] == boundary)
+        .and_then(|run| run["userMessageId"].as_str());
+    let ordinals: HashMap<&str, (u64, bool)> = runs
+        .iter()
+        .filter_map(|run| {
+            let ordinal = run["ordinal"].as_u64()?;
+            Some((run["id"].as_str()?, (ordinal, run["freshContext"] == true)))
+        })
+        .collect();
+    let visibility = crate::visibility::Visibility::new(&runs, &[]);
+    let mut query = tx
+        .sql()
+        .prepare_cached(
+            "SELECT body FROM entities INDEXED BY turn_items_in_order
+             WHERE thread_id = ?1 AND kind = 'turnItems'
+               AND json_extract(body, '$.type') IN ('user_message', 'assistant_message')
+             ORDER BY ordinal DESC, id DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows = query.query([tid]).map_err(|e| e.to_string())?;
+    let mut newest: Vec<HistoryText> = Vec::new();
+    let mut bytes = 0;
+    let mut at_start = false;
+    while !at_start && let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let body: String = row.get(0).map_err(|e| e.to_string())?;
+        let item: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        if let Some((ordinal, fresh)) = item["runId"].as_str().and_then(|run| ordinals.get(run)) {
+            if *ordinal < boundary {
+                break;
+            }
+            // A schedule's side conversation.
+            if *fresh && *ordinal > boundary {
+                continue;
+            }
+        }
+        at_start = first.is_some() && item["messageId"].as_str() == first;
+        if !visibility.shows(&item) {
+            continue;
+        }
+        let Some(said) = HistoryText::of(&item, tid) else {
+            continue;
+        };
+        let full = newest.len() >= HISTORY_MESSAGES || bytes >= HISTORY_BYTES;
+        let heard = |speaker| newest.iter().any(|said| said.speaker == speaker);
+        if full && heard(Speaker::User) && heard(Speaker::Assistant) {
+            break;
+        }
+        if !full || !heard(said.speaker) {
+            bytes += said.text.len();
+            newest.push(said);
+        }
+    }
+    newest.reverse();
+    Ok(newest)
 }
 
 type Admission = Result<CallContext, VoiceCallRefusal>;
@@ -204,8 +286,10 @@ fn admit(tx: &Tx<'_>, calls: &VoiceCalls, owner: u64, tid: &str) -> Result<Admis
                 .and_then(|p| p["workspaceRoot"].as_str().map(str::to_owned)),
         )
     })??;
+    let history = recent_history(tx, tid)?;
     calls.hold(tid, owner);
     Ok(Ok(CallContext {
+        history,
         leaves_side_conversation: provider_thread["id"] != thread["activeProviderThreadId"],
         thread,
         provider_thread,
@@ -326,7 +410,7 @@ impl Inner {
         self: &Arc<Self>,
         thread_id: &str,
         offer: Sdp,
-        context: CallContext,
+        mut context: CallContext,
         stopped: &watch::Receiver<bool>,
         events: &mpsc::Sender<Result<VoiceCallEvent, VoiceCallRefusal>>,
     ) -> Result<CallEnd, VoiceCallRefusal> {
@@ -337,6 +421,7 @@ impl Inner {
         }
         let leaves = gives_up(stopped.clone(), events);
         tokio::pin!(leaves);
+        let history = std::mem::take(&mut context.history);
         let (done, loaded) = oneshot::channel();
         tokio::spawn(Arc::clone(self).load_for_call(thread_id.to_owned(), context, call, done));
         let loaded = tokio::select! {
@@ -361,6 +446,7 @@ impl Inner {
                 model_selection,
                 runtime_policy,
                 offer,
+                history,
             });
             tokio::select! {
                 biased;
@@ -374,13 +460,15 @@ impl Inner {
             }
         };
         let _ = events.try_send(Ok(VoiceCallEvent::Answer(started.answer)));
-        tokio::select! {
-            end = started.ended => Ok(end.unwrap_or(CallEnd::Lost)),
+        let end = tokio::select! {
+            end = started.ended => end.unwrap_or(CallEnd::Lost),
             () = &mut leaves => {
                 live.session.stop_call(call).await;
-                Ok(CallEnd::Stopped)
+                CallEnd::Stopped
             }
-        }
+        };
+        let _ = tokio::time::timeout(STORE_TIMEOUT, self.events_stored(thread_id)).await;
+        Ok(end)
     }
 
     /// Waits until no given up call still opens or loads the thread's session.
@@ -439,6 +527,7 @@ impl Inner {
             directory,
             instance,
             leaves_side_conversation,
+            history: _,
         } = context;
         let model_selection: conn_contract::ModelSelection =
             from_json(thread["modelSelection"].clone()).map_err(|e| e.to_string())?;

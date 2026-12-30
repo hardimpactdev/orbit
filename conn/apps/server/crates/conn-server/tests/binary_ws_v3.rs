@@ -1050,7 +1050,7 @@ async fn voice_owner_round_trip() {
     let text = async |thread: &str, id: &str, run: usize| {
         send(json!({
             "type": "message.dispatch", "commandId": id, "threadId": thread,
-            "messageId": format!("m-{id}"), "text": "hi", "attachments": [],
+            "messageId": format!("m-{id}"), "text": format!("hi from {id}"), "attachments": [],
             "dispatchMode": {"type": "start_immediately"},
             "createdBy": "user", "creationSource": "web",
         }))
@@ -1229,18 +1229,24 @@ async fn voice_owner_round_trip() {
         .map(|line| serde_json::from_str(line).expect("frame"))
         .map(|frame: Value| frame["params"].clone())
         .collect();
-    let native = |id: &str, thread: &str| {
+    // Each call starts from its own thread's messages, a repeated one from the same.
+    let native = |id: &str, thread: &str, said: &[&str]| {
+        let seed: Vec<Value> = said
+            .iter()
+            .map(|id| json!({"role": "user", "text": format!("hi from {id}")}))
+            .collect();
         json!({
             "threadId": id, "version": "v3", "outputModality": "audio",
             "transport": {"type": "webrtc", "sdp": offer("", thread)["sdp"]},
+            "initialItems": seed,
         })
     };
     assert_eq!(
         starts,
         [
-            native("th1", "t1"),
-            native("th2", "t2"),
-            native("th2", "t2")
+            native("th1", "t1", &["first-t1", "while-off"]),
+            native("th2", "t2", &["first-t2"]),
+            native("th2", "t2", &["first-t2"]),
         ]
     );
 

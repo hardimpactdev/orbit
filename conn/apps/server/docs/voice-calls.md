@@ -42,6 +42,21 @@ reason. A call that is stopped while it starts ends without an answer.
 
 After `ended` the thread is free: a new call or message works at once.
 
+## The conversation
+
+A call starts from the thread's newest messages, back to its last fresh start: what the person
+wrote or said and what the assistant answered, up to 128 messages and about 8,000 tokens. A very
+long last message is shortened in the middle. Tools, reasoning, wakes, attachments, messages from
+agents and other threads stay out, and text that looks like a credential is replaced. Conn
+only reads these messages; it stores nothing again, however often a call is tried.
+
+What is said without starting a turn becomes ordinary user and assistant messages of the thread,
+each once, with `runId: null`. They are stored before the stream reports `ended`, so the next
+message comes after them. Codex keeps the same words for the next typed turn by itself.
+
+Not covered yet: a rollback leaves what was said in place, and a switch to another provider does
+not hand it over.
+
 ## Stop
 
 `orchestration.stopVoiceCall` `{"callId", "threadId"}`, on the connection that started the call.

@@ -31,6 +31,7 @@
 //! - `usage`: answers `counted`; its provider turn reports `turnTokenUsage` on `fake-model`.
 //! - anything else: streams `echo: <text>` in three chunks and completes.
 //!
+//! In a voice call whose offer says `talks`, both sides say something at once.
 //! A voice call is answered with an SDP that names the thread, unless its offer says `silent`:
 //! then it waits for a stop. [`FakeProvider::end_calls`] ends the running ones.
 //!
@@ -46,7 +47,9 @@ use std::sync::{
 use conn_contract::{
     ProviderCapabilities, ProviderInstanceId, ProviderSessionId, ProviderThread, from_json,
 };
-use conn_provider::realtime::{CallEnd, CallFailure, Sdp, StartCallInput, StartedCall};
+use conn_provider::realtime::{
+    CallEnd, CallFailure, HistoryText, Sdp, StartCallInput, StartedCall, speech_id,
+};
 use conn_provider::{
     BoxFuture, Closed, EnsureThreadInput, InterruptInput, McpServer, OpenSessionInput,
     OpenedSession, Provider, ProviderError, ProviderEvent, ProviderResult, ResumeThreadInput,
@@ -95,6 +98,8 @@ pub struct FakeProvider {
     pub calls: Arc<Mutex<Vec<String>>>,
     pub native_controls: Arc<Mutex<Vec<Value>>>,
     voice: Arc<FakeCalls>,
+    /// The history each call was offered, in order.
+    pub seeds: Arc<Mutex<Vec<Vec<HistoryText>>>>,
     /// The `nativeConversationHeadRef` of the provider thread each turn starts on. A rollback
     /// sets it to `rolled-back:<target>`, so a test sees which row a turn continues.
     pub turn_heads: Arc<Mutex<Vec<Value>>>,
@@ -227,6 +232,7 @@ impl FakeProvider {
             calls: Arc::new(Mutex::new(vec![])),
             native_controls: Arc::default(),
             voice: Arc::default(),
+            seeds: Arc::default(),
             turn_heads: Arc::default(),
             native_has_turns: Arc::default(),
             hub_window: Arc::default(),
@@ -511,6 +517,7 @@ struct FakeSession {
     calls: Arc<Mutex<Vec<String>>>,
     native_controls: Arc<Mutex<Vec<Value>>>,
     voice: Arc<FakeCalls>,
+    seeds: Arc<Mutex<Vec<Vec<HistoryText>>>>,
     turn_heads: Arc<Mutex<Vec<Value>>>,
     native_has_turns: Arc<Mutex<Vec<Option<bool>>>>,
     turn_windows: Arc<Mutex<Vec<Option<u64>>>>,
@@ -699,6 +706,7 @@ impl Provider for FakeProvider {
                     calls: self.calls.clone(),
                     native_controls: self.native_controls.clone(),
                     voice: self.voice.clone(),
+                    seeds: self.seeds.clone(),
                     turn_heads: self.turn_heads.clone(),
                     native_has_turns: self.native_has_turns.clone(),
                     turn_windows: self.turn_windows.clone(),
@@ -746,6 +754,36 @@ fn assistant(turn: &Turn, id: &str, text: &str, streaming: bool) -> [ProviderEve
             "updatedAt": now, "type": "assistant_message", "messageId": format!("message:{id}"),
             "text": text, "streaming": streaming,
         }})),
+    ]
+}
+
+/// Something said in the call `call`, as Codex's session reports it.
+pub(crate) fn speech(thread: &str, call: u64, role: &str, text: &str) -> [ProviderEvent; 2] {
+    let now = now_iso();
+    let row = |kind| speech_id(kind, "codex", "native", &call.to_string(), role);
+    let mut item = json!({
+        "id": row("turn-item"), "threadId": thread, "runId": null, "nodeId": null,
+        "providerThreadId": null, "providerTurnId": null, "nativeItemRef": null,
+        "parentItemId": null, "ordinal": 0, "status": "completed", "title": null,
+        "startedAt": now, "completedAt": now, "updatedAt": now, "text": text,
+        "type": format!("{role}_message"), "messageId": row("message"),
+    });
+    if role == "user" {
+        item["createdBy"] = json!("user");
+        item["creationSource"] = json!("provider");
+        item["inputIntent"] = json!("turn_start");
+        item["attachments"] = json!([]);
+    } else {
+        item["streaming"] = json!(false);
+    }
+    [
+        event(json!({"type": "message.updated", "message": {
+            "createdBy": if role == "user" { "user" } else { "agent" },
+            "creationSource": "provider", "id": row("message"), "threadId": thread,
+            "runId": null, "nodeId": null, "role": role, "text": text, "attachments": [],
+            "streaming": false, "createdAt": now, "updatedAt": now,
+        }})),
+        event(json!({"type": "turn_item.updated", "turnItem": item})),
     ]
 }
 
@@ -943,11 +981,20 @@ impl Session for FakeSession {
                     .unwrap_or("-")
                     .to_owned();
             crate::lock(&self.calls).push(format!("call {native}"));
+            crate::lock(&self.seeds).push(input.history);
             let (end, mut ended) = oneshot::channel();
             crate::lock(&self.voice.0).insert(input.call, (self.id.as_str().to_owned(), end));
             if input.offer.expose().contains("silent") {
                 let _ = (&mut ended).await;
                 return Err(CallFailure::Stopped);
+            }
+            if input.offer.expose().contains("talks") {
+                let thread = input.provider_thread.app_thread_id.as_deref();
+                let said = [("user", "spoken question"), ("assistant", "spoken answer")];
+                for (role, text) in said {
+                    let events = speech(thread.unwrap_or("-"), input.call, role, text);
+                    emit(&self.events(), events).await;
+                }
             }
             Ok(StartedCall {
                 answer: Sdp::new(format!("v=0\r\ns=answer {native}\r\n")),

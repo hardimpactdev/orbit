@@ -16,17 +16,26 @@
 //! running, so it is tried again until it holds. [`Lines`] is part of the router's
 //! state ([`AppServer::update_realtime`]) and reads frames in the order they arrive. Offers and
 //! stops are bound to the process that has the thread loaded.
+//!
+//! What was said comes as `transcriptSegment` items (`thread/realtime/item/completed`), also
+//! between a stop and its `closed`: speech that was still open then. They name their thread and
+//! their own realtime session, so they pass by [`Lines`] to the thread's session, whatever the
+//! call's state, and [`crate::mapper::Mapper`] stores each once. A call's end is told only
+//! after them ([`caught_up`]). Codex itself keeps what no turn took for the next turn: at the
+//! end it saves it to the native thread (`sessionInputSaved`, `sessionEnd`) without asking a
+//! model. Conn neither sends that again nor shows it.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use conn_provider::realtime::{
-    CallEnd, CallFailure, MAX_SDP_BYTES, Sdp, StartCallInput, StartedCall,
+    CallEnd, CallFailure, HistoryText, MAX_SDP_BYTES, Sdp, Speaker, StartCallInput, StartedCall,
 };
+use conn_provider_support::redact::redact;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use super::{Inner, State, native_thread_id};
-use crate::client::{AppServer, CallError};
+use crate::client::{AppServer, CallError, SessionMsg};
 use crate::launch;
 
 const START: &str = "thread/realtime/start";
@@ -34,6 +43,13 @@ const STOP: &str = "thread/realtime/stop";
 const SDP: &str = "thread/realtime/sdp";
 const ERROR: &str = "thread/realtime/error";
 const CLOSED: &str = "thread/realtime/closed";
+pub(crate) const ITEM_COMPLETED: &str = "thread/realtime/item/completed";
+
+/// The most `initialItems` Codex takes for a call.
+const SEED_ITEMS: usize = 128;
+/// The most tokens they may hold in total, by Codex's own estimate ([`tokens`]). Past either
+/// limit Codex refuses the call.
+const SEED_TOKENS: usize = 8_192;
 
 /// The calls on one app-server, by native thread. A thread with no call that owes nothing has
 /// no entry.
@@ -210,7 +226,7 @@ impl Lines {
     }
 
     /// Reads one realtime notification. Returns the running call that an error broke: only a
-    /// stop ends it. Transcripts, audio and items are not read, kept or logged.
+    /// stop ends it. Transcripts, audio and items are not read here, and never logged.
     fn on_notification(&mut self, method: &str, params: &Value) -> Option<u64> {
         let native = params["threadId"].as_str()?;
         let line = self.0.get_mut(native)?;
@@ -343,6 +359,9 @@ pub(super) async fn start(
     {
         return Err(CallFailure::Busy);
     }
+    if let Some(app_thread) = input.provider_thread.app_thread_id.as_deref() {
+        inner.lock().mapper.begin_call(&native, app_thread);
+    }
     let ready = tokio::select! {
         biased;
         // Nothing answers a call that sent no offer: it was given up.
@@ -359,7 +378,10 @@ pub(super) async fn start(
         Err(failure) => Err(failure),
     };
     match negotiated {
-        Ok(answer) => Ok(StartedCall { answer, ended }),
+        Ok(answer) => Ok(StartedCall {
+            answer,
+            ended: after_speech(inner, ended),
+        }),
         Err(failure) => {
             // Codex may hold the call all the same, after an error or without an answer.
             stop(&inner.server, input.call, CallEnd::Failed).await;
@@ -441,6 +463,7 @@ async fn negotiate(
         "version": "v3",
         "outputModality": "audio",
         "transport": {"type": "webrtc", "sdp": input.offer.expose()},
+        "initialItems": initial_items(&input.history),
     });
     let reply = {
         let mut writing = Writing {
@@ -478,6 +501,107 @@ async fn negotiate(
             heard(answer.await)
         }
     }
+}
+
+/// Codex's estimate of a text's tokens.
+fn tokens(text: &str) -> usize {
+    text.len().div_ceil(4)
+}
+
+/// `initialItems`: the conversation that a call starts from, oldest first, within
+/// [`SEED_ITEMS`] and [`SEED_TOKENS`]. The last message of each side is always there, shortened
+/// if it must be; then come the newest others, up to the first that does not fit. Codex gives
+/// them to the realtime model only, and keeps them out of the thread's history.
+fn initial_items(history: &[HistoryText]) -> Vec<Value> {
+    let texts: Vec<(Speaker, String)> = history
+        .iter()
+        .map(|said| (said.speaker, redact(&said.text)))
+        .filter(|(_, text)| !text.is_empty())
+        .collect();
+    let last = |speaker| texts.iter().rposition(|(by, _)| *by == speaker);
+    let size = |at: Option<usize>| at.and_then(|at| texts.get(at)).map_or(0, |t| tokens(&t.1));
+    let (user, assistant) = (last(Speaker::User), last(Speaker::Assistant));
+    let mut chosen = std::collections::BTreeMap::new();
+    let mut left = SEED_TOKENS;
+    // Each may take what the other leaves, and at least half.
+    for (at, other) in [(user, assistant), (assistant, user)] {
+        let Some((at, (_, text))) = at.and_then(|at| Some((at, texts.get(at)?))) else {
+            continue;
+        };
+        let room = SEED_TOKENS.saturating_sub(size(other)).max(SEED_TOKENS / 2);
+        let text = shortened(text, room);
+        left = left.saturating_sub(tokens(&text));
+        chosen.insert(at, text);
+    }
+    for (at, (_, text)) in texts.iter().enumerate().rev() {
+        if chosen.contains_key(&at) {
+            continue;
+        }
+        let Some(rest) = left.checked_sub(tokens(text)) else {
+            break;
+        };
+        if chosen.len() == SEED_ITEMS {
+            break;
+        }
+        left = rest;
+        chosen.insert(at, text.clone());
+    }
+    chosen
+        .into_iter()
+        .filter_map(|(at, text)| {
+            let role = match texts.get(at)?.0 {
+                Speaker::User => "user",
+                Speaker::Assistant => "assistant",
+            };
+            Some(json!({"role": role, "text": text}))
+        })
+        .collect()
+}
+
+/// `text` in at most `room` tokens: its start and its end, when it is longer.
+fn shortened(text: &str, room: usize) -> String {
+    const GAP: &str = "\n[…]\n";
+    if tokens(text) <= room {
+        return text.to_owned();
+    }
+    let half = (room * 4).saturating_sub(GAP.len()) / 2;
+    let start = text.floor_char_boundary(half);
+    let end = text.ceil_char_boundary(text.len().saturating_sub(half));
+    let (start, end) = (text.get(..start), text.get(end..));
+    [start.unwrap_or_default(), GAP, end.unwrap_or_default()].concat()
+}
+
+/// Whether a realtime notification says what was said. Everything else about a transcript,
+/// such as `transcript/done`, repeats it or wraps it for the model.
+pub(crate) fn is_segment(method: &str, params: &Value) -> bool {
+    method == ITEM_COMPLETED && params["item"]["type"] == "transcriptSegment"
+}
+
+/// Waits until the session has sent the events of every frame that came so far.
+pub(super) async fn caught_up(inner: &Inner) {
+    let (done, passed) = oneshot::channel();
+    inner
+        .server
+        .deliver(&inner.inbox, SessionMsg::CaughtUp(done));
+    // A session that is gone drops the sender.
+    let _ = tokio::time::timeout(inner.call_stop_timeout, passed).await;
+}
+
+/// The call's end, once what was said before it is on its way to the thread.
+fn after_speech(
+    inner: &Arc<Inner>,
+    ended: oneshot::Receiver<CallEnd>,
+) -> oneshot::Receiver<CallEnd> {
+    let (tell, told) = oneshot::channel();
+    let inner = Arc::downgrade(inner);
+    tokio::spawn(async move {
+        let end = ended.await.unwrap_or(CallEnd::Lost);
+        if let Some(inner) = inner.upgrade() {
+            caught_up(&inner).await;
+        }
+        let _ = tell.send(end);
+    });
+    told
 }
 
 /// A start on its way to the process. Dropped unsent, it takes the offer back.
@@ -573,10 +697,13 @@ pub(crate) fn on_notification(server: &Arc<AppServer>, method: &str, params: &Va
     }
 }
 
-/// The session closes: its call ends before the thread is let go.
-pub(super) async fn close(server: &Arc<AppServer>, session: &str) {
-    if let Some(id) = server.read_realtime(|lines| lines.of_session(session)) {
+/// The session closes: its call ends, and what was said is passed on, before the thread is
+/// let go.
+pub(super) async fn close(inner: &Inner) {
+    let server = &inner.server;
+    if let Some(id) = server.read_realtime(|lines| lines.of_session(&inner.id)) {
         stop(server, id, CallEnd::Lost).await;
+        caught_up(inner).await;
     }
 }
 

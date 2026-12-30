@@ -2565,3 +2565,120 @@ fn a_running_turn_shows_what_it_used_so_far() {
         expected("complete", [130, 100, 35, 6])
     );
 }
+
+/// The frames of a voice call that Codex 0.180.0 sent for direct speech, synthetic words and
+/// ids: only `transcriptSegment` items are messages, each once by its thread, realtime session
+/// and item id.
+#[test]
+fn realtime_direct_tail_once() {
+    let frame = |method: &str, params: Value| {
+        let mut params = params;
+        params["threadId"] = json!("th");
+        json!({"method": format!("thread/realtime/{method}"), "params": params})
+    };
+    let item = |session: &str, id: &str, more: Value| {
+        let mut item = json!({"id": id, "realtimeSessionId": session});
+        item.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        frame("item/completed", json!({ "item": item }))
+    };
+    let segment = |session: &str, id: &str, role: &str, text: &str| {
+        let more = json!({"type": "transcriptSegment", "role": role, "text": text,
+            "observedAtMs": 1_798_664_544_546_u64});
+        item(session, id, more)
+    };
+    let wrapped = json!({"input": "<realtime_delegation>wrapper</realtime_delegation>",
+        "input_item_id": "w", "source_event_ids": []});
+    let saved = |reason: &str| {
+        let mut more = wrapped.clone();
+        more["type"] = json!("sessionInputSaved");
+        more["reason"] = json!(reason);
+        item("rt1", "saved", more)
+    };
+    let mut accepted = wrapped.clone();
+    accepted["type"] = json!("turnInputAccepted");
+
+    let mut mapper = Mapper::new(FixedEnv::default());
+    let early = feed(&mut mapper, &[segment("rt0", "s", "user", "no call")]);
+    assert!(matches!(&early[..], [Out::Skipped(_)]));
+
+    mapper.begin_call("th", "t1");
+    let mut other = segment("rt1", "o", "user", "another thread");
+    other["params"]["threadId"] = json!("elsewhere");
+    let outs = feed(
+        &mut mapper,
+        &[
+            item("rt1", "a", json!({"type": "realtimeSessionStarted"})),
+            segment("rt1", "s1", "user", "yes"),
+            frame("transcript/done", json!({"role": "user", "text": "yes"})),
+            segment("rt1", "s2", "user", "yes"),
+            segment("rt1", "s1", "user", "yes"),
+            other,
+            item("rt1", "b", accepted),
+            saved("chunk"),
+            segment("rt1", "s3", "assistant", "Noted."),
+            saved("sessionEnd"),
+            item(
+                "rt1",
+                "c",
+                json!({"type": "realtimeSessionClosed", "outcome": "ended"}),
+            ),
+            segment("rt1", "s3", "assistant", "Noted."),
+        ],
+    );
+    // The next call: its items are its own, whatever their ids.
+    mapper.begin_call("th", "t1");
+    let next = feed(
+        &mut mapper,
+        &[
+            segment("rt2", "s1", "user", "yes"),
+            segment("rt1", "s2", "user", "yes"),
+        ],
+    );
+    let events: Vec<Value> = outs
+        .iter()
+        .chain(&next)
+        .filter_map(|out| match out {
+            Out::Event(event) => Some(serde_json::to_value(event).unwrap()),
+            Out::Skipped(what) => {
+                assert!(!what.contains("yes") && !what.contains("wrapper"), "{what}");
+                None
+            }
+            _ => panic!("speech writes nothing to Codex"),
+        })
+        .collect();
+    let messages: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "message.updated")
+        .map(|event| &event["message"])
+        .collect();
+    let words: Vec<_> = messages
+        .iter()
+        .map(|m| (m["role"].as_str().unwrap(), m["text"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        words,
+        [
+            ("user", "yes"),
+            ("user", "yes"),
+            ("assistant", "Noted."),
+            ("user", "yes")
+        ]
+    );
+    assert_eq!(events.len(), 2 * messages.len(), "one turn item for each");
+    let ids: std::collections::HashSet<_> = messages.iter().map(|m| m["id"].to_string()).collect();
+    assert_eq!(ids.len(), messages.len());
+    assert_eq!(messages[0]["createdAt"], "2026-12-30T21:02:24.546Z");
+    assert!(!format!("{events:?}").contains("wrapper"));
+
+    // A long call keeps a bounded memory of what it heard.
+    for n in 0..1_000 {
+        let outs = feed(
+            &mut mapper,
+            &[segment("rt3", &format!("n{n}"), "user", "yes")],
+        );
+        assert_eq!(outs.len(), 2);
+    }
+    assert!(mapper.state_sizes().contains(&("speech", 256)));
+}
