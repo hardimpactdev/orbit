@@ -762,9 +762,9 @@ mod tests {
 
     use super::lifecycle::fake::{FakeHost, FakeOrigin, exit_error, model_files, ok};
     use super::route::fake::{
-        FakeGuest, bind_released, claim, claim_released, claimed, claimed_guest, connect, echo,
-        ended, holder, open_stream, rebinds, refused, refuses_now, retry_taken_port, routes_for,
-        stand_in, status, unbound_port, unreachable,
+        FakeGuest, assert_holder_accepts, bind_released, claim, claim_released, claimed,
+        claimed_guest, echo, ended, holder, open_stream, rebinds, refused, refuses_now,
+        retry_taken_port, routes_for, stand_in, status, unbound_port, unreachable,
     };
     use super::*;
     use serde_json::json;
@@ -1665,10 +1665,7 @@ mod tests {
             mac.host.words().iter().filter(|w| *w == "clone").count(),
             clones_before
         );
-        holder.set_nonblocking(true).unwrap();
-        let _client = connect(held).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        assert!(holder.accept().is_ok(), "the holder still accepts");
+        assert_holder_accepts(&holder, held);
         mac.destroy(8).unwrap();
     }
 

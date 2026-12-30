@@ -113,9 +113,11 @@ jobs:
               publish="$(jq -c --argjson entry "$entry" '. + [$entry]' <<< "$publish")"
             fi
           done <<< "$builds"
-          echo "builds=${missing}" >> "$GITHUB_OUTPUT"
-          echo "builds_aarch64=${missing_aarch64}" >> "$GITHUB_OUTPUT"
-          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
+          {
+            echo "builds=${missing}"
+            echo "builds_aarch64=${missing_aarch64}"
+            echo "publish=${publish}"
+          } >> "$GITHUB_OUTPUT"
           echo "linux-x86_64 builds without a release asset: $(jq -r 'map(.tag) | join(", ")' <<< "$missing")"
           echo "linux-aarch64 builds without a release asset: $(jq -r 'map(.tag) | join(", ")' <<< "$missing_aarch64")"
 
