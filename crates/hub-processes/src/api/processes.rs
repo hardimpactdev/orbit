@@ -562,6 +562,7 @@ fn build_docker_spec(process: &orbit_extension::DockerProcess) -> ApiResult<Map<
     if let Some(startup) = &process.startup
         && (!startup.valid_files()
             || !startup.valid_healthcheck()
+            || !startup.valid_check()
             || (startup.host_network && !ports.is_empty()))
     {
         return Err(ApiError::validation(

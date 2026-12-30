@@ -1569,6 +1569,34 @@ impl<S: Resources> Host for HubHost<S> {
         })
     }
 
+    fn metrics_cadvisor_converge<'a>(
+        &'a self,
+        node: &'a str,
+        input: orbit_extension::CadvisorConverge,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            self.metrics_order(
+                node,
+                orbit_proto::action::METRICS_CADVISOR_CONVERGE,
+                serde_json::json!(input),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn metrics_cadvisor_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            self.metrics_order(
+                node,
+                orbit_proto::action::METRICS_CADVISOR_REMOVE,
+                serde_json::json!({}),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn metrics_caddy_configure<'a>(
         &'a self,
         node: &'a str,

@@ -63,6 +63,8 @@ pub(super) async fn enable(
     if published {
         host.refresh_routes(&placement.node).await?;
     }
+    // First, so that a configuration that cannot be used leaves the stack ready as it was.
+    converge_prometheus(host, db).await?;
     for workload in Workload::ALL {
         // An exporter is recorded either before Prometheus asks for its way, or after its Process is on record: no one that
         // Prometheus finds keeps it out.
@@ -117,6 +119,35 @@ pub(super) async fn enable(
     }
     grafana::initialize(host, db, &placement).await?;
     exporters::refresh_listeners(host, db, exporters::scraper(host, db).await?).await
+}
+
+/// Gives a Prometheus that runs the scrape rule of this release. It checks the configuration before it is replaced, and an earlier
+/// one runs on when that or the replacement fails. A Prometheus that does not run gets its configuration when it is made.
+pub(super) async fn converge_prometheus(host: &dyn Host, db: &Connection) -> HostResult<()> {
+    // `metrics.enable` and any number of exporters can want it at once. Nobody who holds it waits for another Metrics lock.
+    let _lock = host.lock(SLUG, "prometheus").await?;
+    let Some(placement) = store::stack(db).await? else {
+        return Ok(());
+    };
+    let name = Workload::Prometheus.name(&placement);
+    let Some(process) = host
+        .process(&placement.node, &name)
+        .await?
+        .filter(|process| process.runtime_status.as_deref() == Some("running"))
+    else {
+        return Ok(());
+    };
+    let hub = host.node_http_address().ok_or_else(|| {
+        Refusal::conflict(
+            "metrics.discovery_unavailable",
+            "Configure the Hub's WireGuard HTTP address.",
+        )
+    })?;
+    let desired = Workload::Prometheus.spec(&placement, hub, host.name_prefix());
+    if let Some(operation) = host.process_reconcile_docker(process.id, desired).await? {
+        settled(host, operation).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn disable(host: &dyn Host, db: &Connection) -> HostResult<()> {

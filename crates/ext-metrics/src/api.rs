@@ -330,7 +330,19 @@ pub(super) async fn discovery(
             if selected.mode != ExporterMode::Host || !facts.online {
                 continue;
             }
-            if selected.docker_available
+            if selected.native_cadvisor {
+                let mut group = TargetGroup::new(
+                    Exporter::Cadvisor.job(),
+                    &selected.node,
+                    exporters::native_cadvisor(&selected).to_string(),
+                );
+                // Its series go on under the same labels when cAdvisor moves into Docker.
+                group.labels.insert(
+                    "instance",
+                    Exporter::Cadvisor.address(selected.address).to_string(),
+                );
+                groups.push(group);
+            } else if selected.docker_available
                 && exporters::is_registered(&*host, &selected, Exporter::Cadvisor).await?
             {
                 groups.push(TargetGroup::new(
@@ -554,7 +566,17 @@ async fn exporter_status(
                 Ok(if native { status.host_probe() } else { status })
             };
             let cadvisor = async {
-                if native && selected.docker_available {
+                if native && selected.native_cadvisor {
+                    let address = facts.as_ref().and_then(|node| node.wireguard_address);
+                    let client = probe_client.filter(|_| address == Some(selected.address));
+                    Ok(match client {
+                        Some(client) => {
+                            let endpoint = exporters::native_cadvisor(&selected);
+                            exporters::probe(client, endpoint).await
+                        }
+                        None => Runtime::Unknown,
+                    })
+                } else if native && selected.docker_available {
                     Ok(runtime(Exporter::Cadvisor).await?.host_cadvisor())
                 } else {
                     Ok(Runtime::Missing)

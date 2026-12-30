@@ -384,6 +384,7 @@ docker.archive_failed
 docker.available
 docker.binding_invalid
 docker.cdi_unavailable
+docker.check_failed
 docker.container_not_owned
 docker.create_failed
 docker.egress_required
@@ -768,6 +769,9 @@ memory.swap.current
 memory.swap.max
 metrics.caddy_configure
 metrics.caddy_discovery
+metrics.cadvisor_converge
+metrics.cadvisor_not_ready
+metrics.cadvisor_remove
 metrics.docker_answers
 metrics.exporter_action_failed
 metrics.exporter_converge

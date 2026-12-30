@@ -43,6 +43,9 @@ pub(super) struct Exporters {
     /// The port of Caddy's metrics listener. In a mode other than host, one is only on record while the exporter of a host
     /// enrollment that had succeeded is still to be removed ([`Self::gives_back`]).
     pub caddy_metrics_port: Option<u16>,
+    /// Whether Orbit gave the node a native cAdvisor that is still there, or may be. In host mode it is the scrape target. In
+    /// another mode it is still to be removed.
+    pub native_cadvisor: bool,
 }
 
 impl Exporters {
@@ -91,11 +94,12 @@ fn exporter_row(row: &Row) -> HostResult<Exporters> {
             .map(u16::try_from)
             .transpose()
             .map_err(|_| storage_error())?,
+        native_cadvisor: row.try_get(8).map_err(|_| storage_error())?,
     })
 }
 
 pub(super) async fn exporters(db: &Connection) -> HostResult<Vec<Exporters>> {
-    db.query("SELECT (SELECT name FROM nodes WHERE id = node), deployment, address, enabled, mode, port, docker_available, caddy_metrics_port FROM metrics_exporters ORDER BY (SELECT name FROM nodes WHERE id = node)")
+    db.query("SELECT (SELECT name FROM nodes WHERE id = node), deployment, address, enabled, mode, port, docker_available, caddy_metrics_port, native_cadvisor FROM metrics_exporters ORDER BY (SELECT name FROM nodes WHERE id = node)")
         .select()
         .await
         .map_err(|_| storage_error())?
@@ -105,7 +109,7 @@ pub(super) async fn exporters(db: &Connection) -> HostResult<Vec<Exporters>> {
 }
 
 pub(super) async fn node_exporters(db: &Connection, node: &str) -> HostResult<Option<Exporters>> {
-    db.query("SELECT (SELECT name FROM nodes WHERE id = node), deployment, address, enabled, mode, port, docker_available, caddy_metrics_port FROM metrics_exporters WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
+    db.query("SELECT (SELECT name FROM nodes WHERE id = node), deployment, address, enabled, mode, port, docker_available, caddy_metrics_port, native_cadvisor FROM metrics_exporters WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
         .bind(node)
         .select_one()
         .await
@@ -118,11 +122,12 @@ pub(super) async fn node_exporters(db: &Connection, node: &str) -> HostResult<Op
 pub(super) async fn select_exporters(db: &Connection, selected: &Exporters) -> HostResult<()> {
     db.query(
         "INSERT INTO metrics_exporters
-            (node, deployment, address, enabled, mode, port, docker_available, caddy_metrics_port)
-         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            (node, deployment, address, enabled, mode, port, docker_available, caddy_metrics_port,
+             native_cadvisor)
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT (node) DO UPDATE SET address = excluded.address, enabled = excluded.enabled,
              mode = excluded.mode, port = excluded.port, docker_available = excluded.docker_available,
-             caddy_metrics_port = excluded.caddy_metrics_port",
+             caddy_metrics_port = excluded.caddy_metrics_port, native_cadvisor = excluded.native_cadvisor",
     )
     .bind(&selected.node)
     .bind(&selected.deployment)
@@ -136,6 +141,7 @@ pub(super) async fn select_exporters(db: &Connection, selected: &Exporters) -> H
     .bind(i64::from(selected.port))
     .bind(selected.docker_available)
     .bind(selected.caddy_metrics_port.map(i64::from))
+    .bind(selected.native_cadvisor)
     .statement()
     .await
     .map_err(|_| storage_error())?;
@@ -154,7 +160,7 @@ pub(super) async fn reject_exporters(db: &Connection, node: &str) -> HostResult<
 
 pub(super) async fn clear_exporter_runtime(db: &Connection, node: &str) -> HostResult<()> {
     db.query(
-        "UPDATE metrics_exporters SET docker_available = 0, caddy_metrics_port = NULL WHERE node = (SELECT id FROM nodes WHERE name = ?1)",
+        "UPDATE metrics_exporters SET docker_available = 0, caddy_metrics_port = NULL, native_cadvisor = 0 WHERE node = (SELECT id FROM nodes WHERE name = ?1)",
     )
         .bind(node)
         .statement()

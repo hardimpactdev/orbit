@@ -553,6 +553,10 @@ pub mod action {
     pub const METRICS_EXPORTER_CONVERGE: &str = "metrics.exporter_converge";
     /// Removes the node's Orbit-managed native metrics configuration.
     pub const METRICS_EXPORTER_REMOVE: &str = "metrics.exporter_remove";
+    /// Installs and converges the native cAdvisor of a node without Docker ([`super::metrics::CadvisorConverge`]).
+    pub const METRICS_CADVISOR_CONVERGE: &str = "metrics.cadvisor_converge";
+    /// Removes the native cAdvisor, if the node has one.
+    pub const METRICS_CADVISOR_REMOVE: &str = "metrics.cadvisor_remove";
     /// Applies just the metrics-only Caddy listener when the scraper changes.
     pub const METRICS_CADDY_CONFIGURE: &str = "metrics.caddy_configure";
     pub const ROUTE_CADDY_CHANGE: &str = "route.caddy_change";
@@ -965,6 +969,8 @@ pub mod action {
         ROUTE_CADDY_CONVERGE,
         METRICS_EXPORTER_CONVERGE,
         METRICS_EXPORTER_REMOVE,
+        METRICS_CADVISOR_CONVERGE,
+        METRICS_CADVISOR_REMOVE,
         METRICS_CADDY_CONFIGURE,
         ROUTE_CADDY_CHANGE,
         ROUTE_CADDY_SWITCH,

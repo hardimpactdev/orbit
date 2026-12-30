@@ -9,7 +9,8 @@ use orbit_proto::{HealthCheck, docker::DockerStartup, instance::AgentHomeFile};
 use uuid::Uuid;
 
 use crate::{
-    CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge, ExporterConverged, Refusal,
+    CaddyMetricsListener, CaddyMetricsTargets, CadvisorConverge, ExporterConverge,
+    ExporterConverged, Refusal,
     counters::{EndedTask, EventCounters, ModelLabel},
     live::PendingEvent,
     task_groups::TaskEnd,
@@ -1265,6 +1266,14 @@ pub trait Host: Transactions {
         node: &'a str,
         unit: ExporterUnit,
     ) -> BoxFuture<'a, HostResult<()>>;
+    /// Applies the native cAdvisor of a node without Docker, and answers once it serves.
+    fn metrics_cadvisor_converge<'a>(
+        &'a self,
+        node: &'a str,
+        input: CadvisorConverge,
+    ) -> BoxFuture<'a, HostResult<()>>;
+    /// Removes the node's native cAdvisor, if there is one.
+    fn metrics_cadvisor_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>>;
     /// Updates the Caddy listener for a different scraper or removes it.
     fn metrics_caddy_configure<'a>(
         &'a self,
