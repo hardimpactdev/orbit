@@ -1,7 +1,7 @@
 //! Bridge ownership shared by the internet proxy and the services forwarder.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     fs::{File, TryLockError},
     io::Read as _,
     net::{IpAddr, Ipv4Addr},
@@ -22,10 +22,21 @@ pub struct OwnerList {
     /// agent restart separately, so either can read a list from before this field: it then names no builder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builder: Option<Ipv4Addr>,
-    /// The owned addresses that may use the node's compiler cache on the services door. A list from before this field
-    /// names nobody.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub sccache_peers: BTreeSet<Ipv4Addr>,
+    /// The owned addresses that may use the node's compiler cache on the services door, each with the domain whose
+    /// entries it shares. A list from before this field names nobody.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sccache_peers: BTreeMap<Ipv4Addr, SccacheDomain>,
+}
+
+/// Which development containers trust what each other compiled. No domain reads or changes another's entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SccacheDomain {
+    /// Development containers without guest restrictions.
+    Unrestricted,
+    /// Restricted clones: the Instances of tasks and Schedule runs.
+    Restricted,
 }
 
 /// The container that owns a bridge address.
@@ -56,8 +67,8 @@ pub enum Identity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SccacheAccess {
-    /// The one container at this address may read and write it.
-    Allowed,
+    /// The one container at this address may read and write the entries of this domain.
+    Allowed(SccacheDomain),
     /// The current list does not name the address.
     Denied,
     /// No current, readable inventory.
@@ -139,10 +150,9 @@ impl OwnerList {
 
     /// An address without a single Instance as its owner is never a peer, whatever the list names.
     fn sccache_access(&self, address: Ipv4Addr) -> SccacheAccess {
-        if self.sccache_peers.contains(&address) && self.owners.contains_key(&address) {
-            SccacheAccess::Allowed
-        } else {
-            SccacheAccess::Denied
+        match self.sccache_peers.get(&address) {
+            Some(&domain) if self.owners.contains_key(&address) => SccacheAccess::Allowed(domain),
+            _ => SccacheAccess::Denied,
         }
     }
 
@@ -165,7 +175,7 @@ impl OwnerList {
             revision,
             owners: HashMap::new(),
             builder: None,
-            sccache_peers: BTreeSet::new(),
+            sccache_peers: BTreeMap::new(),
         };
         for (address, owner) in unique {
             match owner {
@@ -179,12 +189,15 @@ impl OwnerList {
         list
     }
 
-    /// Opens the compiler cache to those of `addresses` that a single Instance owns.
+    /// Opens the compiler cache to those of `peers` whose address a single Instance owns.
     #[must_use]
-    pub fn with_sccache_peers(mut self, addresses: impl IntoIterator<Item = Ipv4Addr>) -> Self {
-        self.sccache_peers = addresses
+    pub fn with_sccache_peers(
+        mut self,
+        peers: impl IntoIterator<Item = (Ipv4Addr, SccacheDomain)>,
+    ) -> Self {
+        self.sccache_peers = peers
             .into_iter()
-            .filter(|address| self.owners.contains_key(address))
+            .filter(|(address, _)| self.owners.contains_key(address))
             .collect();
         self
     }
@@ -197,7 +210,7 @@ impl OwnerList {
         }
         let owners = &self.owners;
         self.sccache_peers
-            .retain(|address| owners.contains_key(address));
+            .retain(|address, _| owners.contains_key(address));
     }
 }
 
@@ -236,6 +249,7 @@ mod tests {
 
     #[test]
     fn only_a_single_owner_is_an_sccache_peer() {
+        use SccacheDomain::{Restricted, Unrestricted};
         let ip = |last| Ipv4Addr::new(10, 1, 0, last);
         let list = OwnerList::from_claims(
             1,
@@ -246,19 +260,38 @@ mod tests {
                 (ip(6), Some(Owner::Builder)),
                 (ip(7), None),
                 (ip(8), Some(Owner::Instance(10))),
+                (ip(9), Some(Owner::Instance(11))),
             ],
         );
-        let mut list = list.with_sccache_peers((4..8).map(ip));
-        assert_eq!(list.sccache_peers, BTreeSet::from([ip(4)]));
-        assert_eq!(list.sccache_access(ip(4)), SccacheAccess::Allowed);
-        for last in 5..9 {
-            assert_eq!(list.sccache_access(ip(last)), SccacheAccess::Denied);
+        let mut list = list.with_sccache_peers(
+            (4..8)
+                .map(|last| (ip(last), Restricted))
+                .chain([(ip(9), Unrestricted)]),
+        );
+        assert_eq!(
+            list.sccache_peers,
+            BTreeMap::from([(ip(4), Restricted), (ip(9), Unrestricted)])
+        );
+        for (last, access) in [
+            (4, SccacheAccess::Allowed(Restricted)),
+            (5, SccacheAccess::Denied),
+            (6, SccacheAccess::Denied),
+            (7, SccacheAccess::Denied),
+            (8, SccacheAccess::Denied),
+            (9, SccacheAccess::Allowed(Unrestricted)),
+        ] {
+            assert_eq!(list.sccache_access(ip(last)), access, "{last}");
         }
         // A list that names an address nobody owns opens nothing to it.
-        list.sccache_peers.insert(ip(7));
+        list.sccache_peers.insert(ip(7), Unrestricted);
         assert_eq!(list.sccache_access(ip(7)), SccacheAccess::Denied);
+        list.sccache_peers.remove(&ip(7));
         list.remove(Owner::Instance(7));
-        assert!(list.sccache_peers.is_empty());
+        assert_eq!(
+            list.sccache_peers,
+            BTreeMap::from([(ip(9), Unrestricted)]),
+            "an owner takes only its own peers along"
+        );
     }
 
     #[test]
@@ -279,7 +312,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let list = OwnerList::from_claims(3, [(Ipv4Addr::LOCALHOST, Some(Owner::Instance(7)))])
-            .with_sccache_peers([Ipv4Addr::LOCALHOST]);
+            .with_sccache_peers([(Ipv4Addr::LOCALHOST, SccacheDomain::Restricted)]);
         fs::write(
             dir.path().join("owners.json"),
             serde_json::to_vec(&list).unwrap(),
@@ -295,7 +328,7 @@ mod tests {
         marker.try_lock().unwrap();
         assert_eq!(
             resolve_sccache(dir.path(), peer).await,
-            SccacheAccess::Allowed
+            SccacheAccess::Allowed(SccacheDomain::Restricted)
         );
         assert_eq!(
             resolve_sccache(dir.path(), "::1".parse().unwrap()).await,

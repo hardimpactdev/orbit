@@ -1329,7 +1329,8 @@ impl Machine for Container<'_> {
         let root_copy_ms = copy.elapsed().as_millis();
         let runtime = Instant::now();
         let (s, project, name) = (&self.ctx.roles, &self.project, &self.name);
-        // The mark decides which environment the clone gets.
+        // Before it can run: until the mark is there, the node takes it for a container without restrictions, which
+        // shares its compiled code with those.
         if self.agent_home_files.is_some() {
             super::github::mark_restricted(project, name)?;
         }
@@ -1409,16 +1410,6 @@ impl Machine for Container<'_> {
                 )?;
                 if self.agent_home_files.is_some() {
                     super::github::restrict(&self.project, &self.name)?;
-                    // A create that stopped after the copy left the default's environment in it. A replica's copy gets
-                    // its own from the rebind.
-                    if !self.is_replica_copy() {
-                        super::rebind::refresh_runtime_env(
-                            self.ctx,
-                            &self.project,
-                            &self.name,
-                            false,
-                        )?;
-                    }
                     // A restricted clone serves another user: it keeps none of the default's personal state, as a
                     // replica from another node does not.
                     copy::scrub_home_state(&mut copy::Container {
@@ -2454,6 +2445,8 @@ mod tests {
                 }),
             });
             m.runtime = Some(selection.clone());
+            // As a task's create: a restricted clone gets the same environment as any development container.
+            m.agent_home_files = Some(Vec::new());
             m
         };
         let gateway = "10.20.0.1";
@@ -2486,6 +2479,9 @@ mod tests {
             },
         )
         .unwrap();
+        assert!(expected.iter().any(|(path, content)| {
+            path.contains("/systemd/") && content.contains(" RUSTC_WRAPPER=")
+        }));
         let recorded = instances::Runtime::of(&config.unwrap());
         assert_eq!(recorded, instances::Runtime::Selected(selection.clone()));
         if !replica {

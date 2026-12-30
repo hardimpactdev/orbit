@@ -1313,22 +1313,6 @@ pub(crate) fn runtime(project: &str, name: &str) -> Result<instances::Runtime, S
     Ok(instances::Runtime::of(&present.config))
 }
 
-/// The runtime development container `name` runs and the development variables it gets, both as its own Incus
-/// configuration records them.
-fn recorded_environment(
-    s: &Settings,
-    project: &str,
-    name: &str,
-) -> Result<(instances::Runtime, instances::Toolset), String> {
-    let present =
-        incus::instance(project, name)?.ok_or_else(|| format!("container {name} not found"))?;
-    let root = super::roles::runtime::root(s);
-    Ok((
-        instances::Runtime::of(&present.config),
-        instances::Toolset::of(&root, FLAVOR, &present.config),
-    ))
-}
-
 /// Refuses a selection with a minor that is not pinned or that the node does not serve yet: the Hub converges the
 /// node's runtimes before it sends an Instance a new minor.
 fn check_selection(s: &Settings, selection: &instances::Selection) -> Result<(), ActionError> {
@@ -1410,17 +1394,13 @@ fn publish_selection(
     let gateway = bridge_gateway(s)?;
     let pkg_cache =
         flavor == Flavor::Development && dev_pkg_cache(s, &orbit_incus::Local::default(), project)?;
-    let toolset = match flavor {
-        Flavor::Development => recorded_environment(s, project, name)?.1,
-        Flavor::Production => instances::Toolset::Production,
-    };
     let mut systemd = false;
     for (path, content) in instances::node_bound_files(
         s,
         &instances::Runtime::Selected(selection.clone()),
         &super::roles::egress::origin(&gateway),
         pkg_cache,
-        toolset,
+        instances::Toolset::of(&super::roles::runtime::root(s), flavor),
     ) {
         if incus::push_file_changed(project, name, &path, 0, 0, "0644", content.as_bytes())? {
             changed = true;

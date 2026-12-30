@@ -25,10 +25,11 @@ use std::{
 
 use anyhow::Context as _;
 use orbit_ai_forwarder::{
-    CredentialClient, Forwarder, PeerIdentity, SccacheCache, SccachePeer, follow_access, node_proof,
+    CredentialClient, Forwarder, PeerIdentity, SccacheBucket, SccacheCache, SccachePeer,
+    follow_access, node_proof,
 };
 use orbit_proto::seal::SealKey;
-use orbit_proxy::identity::{self, Identity, SccacheAccess};
+use orbit_proxy::identity::{self, Identity, SccacheAccess, SccacheDomain};
 use tokio::{
     net::UnixListener,
     sync::{Notify, watch},
@@ -190,8 +191,14 @@ fn sccache_resolver(directory: PathBuf) -> impl Fn(IpAddr) -> orbit_ai_forwarder
         let directory = directory.clone();
         Box::pin(async move {
             match identity::resolve_sccache(&directory, peer).await {
-                SccacheAccess::Allowed => SccachePeer::Allowed,
-                SccacheAccess::Denied => SccachePeer::Denied,
+                SccacheAccess::Allowed(SccacheDomain::Unrestricted) => {
+                    SccachePeer::Allowed(SccacheBucket::Unrestricted)
+                }
+                SccacheAccess::Allowed(SccacheDomain::Restricted) => {
+                    SccachePeer::Allowed(SccacheBucket::Restricted)
+                }
+                // A domain this door has no bucket for shares with nobody.
+                SccacheAccess::Allowed(_) | SccacheAccess::Denied => SccachePeer::Denied,
                 _ => SccachePeer::Unavailable,
             }
         })
@@ -409,21 +416,26 @@ mod tests {
         // An owner is no peer, and neither are a list from an older agent and an image build.
         for list in [
             r#"{"revision":1,"owners":{"127.0.0.1":7}}"#,
-            r#"{"revision":1,"owners":{"127.0.0.1":7},"sccache_peers":["127.0.0.2"]}"#,
-            r#"{"revision":1,"owners":{},"sccache_peers":["127.0.0.1"]}"#,
-            r#"{"revision":1,"owners":{},"builder":"127.0.0.1","sccache_peers":["127.0.0.1"]}"#,
+            r#"{"revision":1,"owners":{"127.0.0.1":7},"sccache_peers":{"127.0.0.2":"restricted"}}"#,
+            r#"{"revision":1,"owners":{},"sccache_peers":{"127.0.0.1":"restricted"}}"#,
+            r#"{"revision":1,"owners":{},"builder":"127.0.0.1","sccache_peers":{"127.0.0.1":"unrestricted"}}"#,
         ] {
             publish(list);
             let response = put(door).await;
             assert!(response.starts_with("HTTP/1.1 403"), "{list}: {response}");
         }
-        publish(r#"{"revision":1,"owners":{"127.0.0.1":7},"sccache_peers":["127.0.0.1"]}"#);
-        let response = put(door).await;
-        assert!(response.starts_with("HTTP/1.1 201"), "{response}");
-        assert_eq!(
-            std::fs::read_to_string(folder.join("a/b/c/abc")).unwrap(),
-            "entry"
-        );
+        // The same request lands where the published domain says. The other domain's entry does not make it a replacement.
+        for domain in ["unrestricted", "restricted"] {
+            publish(&format!(
+                r#"{{"revision":1,"owners":{{"127.0.0.1":7}},"sccache_peers":{{"127.0.0.1":"{domain}"}}}}"#
+            ));
+            let response = put(door).await;
+            assert!(response.starts_with("HTTP/1.1 201"), "{domain}: {response}");
+            assert_eq!(
+                std::fs::read_to_string(folder.join(domain).join("a/b/c/abc")).unwrap(),
+                "entry"
+            );
+        }
         let response = put(plain).await;
         assert!(response.starts_with("HTTP/1.1 404"), "{response}");
         drop(marker);

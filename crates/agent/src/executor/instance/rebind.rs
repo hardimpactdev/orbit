@@ -1297,22 +1297,28 @@ fn stale_runtime_files(prefix: &str) -> &'static [&'static str] {
     }
 }
 
-/// Brings container `name`'s runtime environment and apt proxy ([`instances::node_bound_files`]) up to this
+/// The development variables this node gives its development containers.
+fn toolset(s: &Settings) -> instances::Toolset {
+    let root = super::super::roles::runtime::root(s);
+    instances::Toolset::of(&root, super::FLAVOR)
+}
+
+/// Brings running container `name`'s runtime environment and apt proxy ([`instances::node_bound_files`]) up to this
 /// node's, as `node.converge` does for every running development container. A wake that resumes a frozen container
 /// runs it: the converge skipped that container, so its files may predate the node's runtime folder (such as
 /// `ORBIT_TEST_NATS_SERVER`). Restarts nothing. Answers whether a file changed.
-pub(super) fn refresh_runtime_env(
+pub(super) fn refresh_running_runtime_env(
     ctx: &Context,
     project: &str,
     name: &str,
-    running: bool,
 ) -> Result<bool, String> {
     let s = ctx.roles.effective();
     let gateway = bridge_gateway(&s)?;
     let pkg_cache = super::dev_pkg_cache(&s, &orbit_incus::Local::default(), project)?;
-    let (rt, toolset) = super::recorded_environment(&s, project, name)?;
-    let files = instances::node_bound_files(&s, &rt, &egress::origin(&gateway), pkg_cache, toolset);
-    instances::push_runtime_env(project, name, files, running)
+    let rt = super::runtime(project, name)?;
+    let files =
+        instances::node_bound_files(&s, &rt, &egress::origin(&gateway), pkg_cache, toolset(&s));
+    instances::push_runtime_env(project, name, files, true)
 }
 
 /// Writes this node's [`files`] into container `name`.
@@ -1337,11 +1343,11 @@ pub fn rewrite(ctx: &Context, project: &str, name: &str, web: Option<&Web>) -> R
         }
     }
     let pkg_cache = super::dev_pkg_cache(&s, &client, project)?;
-    let (rt, toolset) = super::recorded_environment(&s, project, name)?;
+    let rt = super::runtime(project, name)?;
     // This node's target for the container, never one it brought from another node. A container without proxies gets
     // them once it runs ([`super::mail_target::after_wake`]).
     let smtp = mailpit::Files::of(&s).target_for(mail::installed(project, name, &s.prefix)?);
-    for file in files(&s, &rt, &gateway, smtp, web, pkg_cache, toolset)? {
+    for file in files(&s, &rt, &gateway, smtp, web, pkg_cache, toolset(&s))? {
         if let Some(marker) = file.only_over {
             let managed = incus::pull_file(project, name, &file.path)?
                 .is_some_and(|(bytes, _)| bytes.starts_with(marker.as_bytes()));

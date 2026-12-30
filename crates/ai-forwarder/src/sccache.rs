@@ -1,6 +1,8 @@
 //! The node's compiler cache: `sccache`'s `WebDAV` storage at `/sccache/<key>` on the services door.
 //!
-//! Every entry is one file `<root>/<key>`. Two proxies serve the same folder while one hands over to the next, so
+//! Every entry is one file `<root>/<bucket>/<key>`. The door picks the [`SccacheBucket`] by who asks, and no request can
+//! name one, so containers that do not trust each other never see or change each other's compiled code. All buckets
+//! share one limit. Two proxies serve the same folder while one hands over to the next, so
 //! nothing about it lives in memory only:
 //!
 //! - An upload is `<root>/.tmp/<pid>-<seq>.tmp` until a rename publishes it. Its file length is its reservation, set
@@ -48,7 +50,7 @@ const READ_CHUNK: usize = 64 * 1024;
 
 const STAGING: &str = ".tmp";
 const QUOTA: &str = ".quota.lock";
-/// `sccache` probes its storage with this entry. It is never evicted.
+/// `sccache` probes its storage with this entry. The one at the top of each bucket is never evicted.
 const PROBE: &str = ".sccache_check";
 const MAX_SEGMENTS: usize = 8;
 const MAX_KEY: usize = 256;
@@ -62,13 +64,33 @@ fn length(bytes: usize) -> u64 {
     u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
-/// An entry's name, checked: a relative path of plain segments that names nothing of the cache's own.
+/// Which containers share an entry. A bucket is a folder of its own, chosen by the door for every request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SccacheBucket {
+    /// For development containers without guest restrictions.
+    Unrestricted,
+    /// For restricted clones: the Instances of tasks and Schedule runs.
+    Restricted,
+}
+
+impl SccacheBucket {
+    fn folder(self) -> &'static str {
+        match self {
+            Self::Unrestricted => "unrestricted",
+            Self::Restricted => "restricted",
+        }
+    }
+}
+
+/// An entry's path below the root: its bucket, then the name the client gave it, checked. That name is a relative path of
+/// plain segments that names nothing of the cache's own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Key(String);
 
 impl Key {
     /// `None` for a name no entry can have. Percent-encoding is refused, never decoded.
-    fn parse(raw: &str) -> Option<Self> {
+    fn parse(bucket: SccacheBucket, raw: &str) -> Option<Self> {
         let plain = |segment: &str| {
             !matches!(segment, "" | "." | ".." | STAGING | QUOTA)
                 && segment
@@ -78,7 +100,7 @@ impl Key {
         (raw.len() <= MAX_KEY
             && raw.split('/').count() <= MAX_SEGMENTS
             && raw.split('/').all(plain))
-        .then(|| Self(raw.to_owned()))
+        .then(|| Self(format!("{}/{raw}", bucket.folder())))
     }
 
     /// Every folder above the entry, from the top.
@@ -110,8 +132,8 @@ struct Store {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SccachePeer {
-    /// A development container the node lets share compiled code.
-    Allowed,
+    /// A development container, with the bucket it shares.
+    Allowed(SccacheBucket),
     /// Any other peer.
     Denied,
     /// The node could not read its container state.
@@ -154,8 +176,14 @@ impl SccacheCache {
         }
     }
 
-    /// Answers one request of a peer that may use the cache. `raw` is what follows `/sccache/`.
-    pub(crate) async fn serve<B>(&self, method: &Method, raw: &str, body: B) -> Response<Body>
+    /// Answers one request of a peer that may use `bucket`. `raw` is what follows `/sccache/`.
+    pub(crate) async fn serve<B>(
+        &self,
+        bucket: SccacheBucket,
+        method: &Method,
+        raw: &str,
+        body: B,
+    ) -> Response<Body>
     where
         B: hyper::body::Body<Data = Bytes> + Unpin,
     {
@@ -168,7 +196,7 @@ impl SccacheCache {
             );
             return response;
         }
-        let Some(key) = Key::parse(raw) else {
+        let Some(key) = Key::parse(bucket, raw) else {
             return refusal(StatusCode::BAD_REQUEST, "invalid_sccache_key");
         };
         let answer = match *method {
@@ -509,18 +537,18 @@ impl Quota<'_> {
         let mut folders = vec![root.clone()];
         while let Some(folder) = folders.pop() {
             let top = folder == *root;
-            let staging = folder.parent() == Some(root) && folder.ends_with(STAGING);
+            let below = folder.parent() == Some(root);
+            let staging = below && folder.ends_with(STAGING);
             for item in fs::read_dir(&folder)? {
                 let item = item?;
                 let path = item.path();
                 let name = item.file_name();
-                let named = |own: &str| top && name == OsStr::new(own);
                 let Some(meta) = present(fs::symlink_metadata(&path))? else {
                     continue;
                 };
                 if meta.is_dir() {
                     folders.push(path);
-                } else if meta.is_file() && !named(QUOTA) {
+                } else if meta.is_file() && !(top && name == OsStr::new(QUOTA)) {
                     let modified = meta.modified()?;
                     let size = charge(meta.len());
                     if staging && self.abandoned(modified) {
@@ -528,7 +556,8 @@ impl Quota<'_> {
                         continue;
                     }
                     found.used += size;
-                    if !staging && !named(PROBE) {
+                    let probe = below && name == OsStr::new(PROBE);
+                    if !staging && !probe {
                         found.entries.push((modified, size, path));
                     }
                 }

@@ -319,8 +319,8 @@ impl Forwarder {
         self
     }
 
-    /// Serves the node's compiler cache at `/sccache/<key>` to the peers `resolve` allows. `sccache` sends no
-    /// credential, so the bridge address decides alone. The route needs neither the agent nor model forwarding.
+    /// Serves the node's compiler cache at `/sccache/<key>` to the peers `resolve` allows, each in the bucket it names.
+    /// `sccache` sends no credential, so the bridge address decides alone. The route needs neither the agent nor model forwarding.
     #[must_use]
     pub fn with_sccache(
         mut self,
@@ -626,10 +626,10 @@ impl Forwarder {
             return refusal(StatusCode::NOT_FOUND, "sccache_not_configured");
         };
         match resolve(peer).await {
-            SccachePeer::Allowed if parts.uri.query().is_none() => {
-                cache.serve(&parts.method, key, body).await
+            SccachePeer::Allowed(bucket) if parts.uri.query().is_none() => {
+                cache.serve(bucket, &parts.method, key, body).await
             }
-            SccachePeer::Allowed => refusal(StatusCode::BAD_REQUEST, "invalid_sccache_key"),
+            SccachePeer::Allowed(_) => refusal(StatusCode::BAD_REQUEST, "invalid_sccache_key"),
             SccachePeer::Denied => {
                 tracing::warn!(%peer, "compiler cache peer refused");
                 refusal(StatusCode::FORBIDDEN, "sccache_peer_refused")

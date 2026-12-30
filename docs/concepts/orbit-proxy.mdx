@@ -44,10 +44,11 @@ Any other path is refused at the door. The caller's credential is only accepted 
 
 ### Compiler cache
 
-Development Instances on one Linux host share what their Rust builds compile. `app-dev` installs a pinned `sccache` and sets `RUSTC_WRAPPER` and its storage address in each Instance, so `cargo` uses the cache without any setup.
+Development Instances on one Linux host, task Instances included, share what their Rust builds compile. `app-dev` installs a pinned `sccache` and sets `RUSTC_WRAPPER` and its storage address in each Instance, so `cargo` uses the cache without any setup.
 
-- **Who:** `sccache` sends no credential, so the door decides by the source address alone. The agent lists the addresses of development containers that have a single owner. Production releases, image builds and restricted copies, which include every task Instance, are not listed, get no `sccache` variables and are refused with `403`.
-- **Where:** Each host has its own cache in `/var/cache/orbit-sccache`. It holds at most 20 GiB, uploads in progress included, and drops the least recently used entries first. One entry is at most 256 MiB.
+- **Who:** `sccache` sends no credential, so the door decides by the source address alone. The agent lists the addresses of development containers that have a single owner. Production releases and image builds are not listed and are refused with `403`. Production containers get no `sccache` variables either.
+- **Separation:** The door keeps two buckets. Restricted copies, the Instances of tasks and Schedule runs, share one, and all other development Instances share the other. The door picks the bucket from the owner list and a request cannot name one, so code compiled in a task never reaches an Instance without restrictions, and the other way round.
+- **Where:** Each host has its own cache in `/var/cache/orbit-sccache`. Both buckets together hold at most 20 GiB, uploads in progress included, and the least recently used entries go first, whichever bucket they are in. One entry is at most 256 MiB.
 - **When it is away:** A build then compiles as it would without a cache. The cache needs only the owner list, so it works while AI Router is off.
 
 ## One Instance identity

@@ -194,7 +194,7 @@ export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-line-tables-only}"
 export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-line-tables-only}"
 # An Orbit Instance holds /etc/orbit/instance and finds the runtime folder's sccache on its PATH. Without the node's cache
-# (a restricted clone) a cache of its own would only fill the container's disk, so there it builds without one.
+# (a node that serves none yet) a cache of its own would only fill the container's disk, so there it builds without one.
 if [ -z "${RUSTC_WRAPPER:-}" ] &&
   { [ -n "${SCCACHE_WEBDAV_ENDPOINT:-}" ] || [ ! -e "${MIG_INSTANCE_FILE:-/etc/orbit/instance}" ]; }; then
   sccache_bin=$(command -v sccache 2>/dev/null || true)

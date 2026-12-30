@@ -36,7 +36,7 @@ pub use files::{
 pub use http::{
     BridgeState, Forwarder, PeerIdentity, PeerLookup, SccacheLookup, container_environment,
 };
-pub use sccache::{SccacheCache, SccachePeer};
+pub use sccache::{SccacheBucket, SccacheCache, SccachePeer};
 pub use watch::{
     Connection, PermissionRefresh, connection_options, follow_access, track_connection,
 };

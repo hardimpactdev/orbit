@@ -53,7 +53,7 @@ impl RealProxyHost {
         // The simulated agent keeps a current inventory across proxy handovers.
         fs::write(
             plan.state.join("owners.json"),
-            r#"{"revision":1,"owners":{"127.0.0.1":7,"127.0.0.2":8,"127.0.0.3":9},"sccache_peers":["127.0.0.2"]}"#,
+            r#"{"revision":1,"owners":{"127.0.0.1":7,"127.0.0.2":8,"127.0.0.3":9,"127.0.0.4":10},"sccache_peers":{"127.0.0.2":"unrestricted","127.0.0.4":"restricted"}}"#,
         )
         .unwrap();
         let marker = plan.state.join("owners.revision");
@@ -763,10 +763,22 @@ fn compiler_cache_uploads_span_a_proxy_handover() {
             "{found}"
         );
     }
-    // Both processes counted into one limit: two entries of one block.
+    // A task's container has the same keys in a bucket of its own, on the new proxy as on the old one.
+    let missing = send("127.0.0.4", "GET", "a/b/old", "");
+    assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    let created = send("127.0.0.4", "PUT", "a/b/old", "task");
+    assert!(created.starts_with("HTTP/1.1 201"), "{created}");
+    for (peer, body) in [("127.0.0.2", "first-last"), ("127.0.0.4", "task")] {
+        let found = send(peer, "GET", "a/b/old", "");
+        assert!(
+            found.starts_with("HTTP/1.1 200") && found.ends_with(body),
+            "{found}"
+        );
+    }
+    // Both processes and both buckets count into one limit: three entries of one block.
     assert_eq!(
         fs::read_to_string(cache.join(".quota.lock")).unwrap(),
-        format!("{:020}", 2 * 4096)
+        format!("{:020}", 3 * 4096)
     );
     assert_eq!(fs::read_dir(staging).unwrap().count(), 0);
 }

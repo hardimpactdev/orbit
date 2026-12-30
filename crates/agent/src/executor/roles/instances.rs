@@ -483,15 +483,14 @@ pub enum Toolset {
 }
 
 impl Toolset {
-    /// What a container of `flavor` that holds `config` gets from the runtime folder `root`. A restricted clone shares
-    /// no compiled code. A runtime folder from before `sccache` has no wrapper to name, and Cargo fails without it.
-    pub(crate) fn of(root: &str, flavor: Flavor, config: &BTreeMap<String, String>) -> Self {
+    /// What a container of `flavor` gets from the runtime folder `root`. A restricted clone gets the same as any other
+    /// development container: the services door decides whose compiled code each of them shares. A runtime folder from
+    /// before `sccache` has no wrapper to name, and Cargo fails without it.
+    pub(crate) fn of(root: &str, flavor: Flavor) -> Self {
         match flavor {
             Flavor::Production => Self::Production,
             Flavor::Development => Self::Development {
-                sccache: !crate::executor::instance::github::restricted_config(|key| {
-                    config.get(key).map(String::as_str)
-                }) && Path::new(&runtime::sccache(root)).exists(),
+                sccache: Path::new(&runtime::sccache(root)).exists(),
             },
         }
     }
@@ -924,7 +923,7 @@ fn image_recipe(inputs: &RecipeInputs<'_>) -> Vec<GuestStep> {
         proxy,
         pkg_cache,
         if development {
-            // The node installs the runtime folder before it builds an image, and an image is no restricted clone.
+            // The node installs the runtime folder before it builds an image.
             Toolset::Development { sccache: true }
         } else {
             Toolset::Production
@@ -2725,6 +2724,23 @@ fn converge_existing_instances(
     );
     let runtime_env = if host.isolated {
         let mut prepare_cache = dev_pkg_cache;
+        let runtimes: BTreeMap<&str, Runtime> = items
+            .iter()
+            .filter_map(|item| {
+                let name = item.get("name").and_then(Value::as_str)?;
+                let config = item
+                    .get("config")
+                    .and_then(Value::as_object)
+                    .map(|config| {
+                        config
+                            .iter()
+                            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some((name, Runtime::of(&config)))
+            })
+            .collect();
         converge_existing_containers(
             &mut maintenance,
             items,
@@ -2737,8 +2753,9 @@ fn converge_existing_instances(
                     prepare_pkg_cache(&host.project, name);
                     prepare_cache = false;
                 }
+                let rt = runtimes.get(name).cloned().unwrap_or(Runtime::Legacy);
                 let changed =
-                    converge_container_runtime_env(host, proxy, dev_pkg_cache, name, running)?;
+                    converge_container_runtime_env(host, &rt, proxy, dev_pkg_cache, name, running)?;
                 let bridge = crate::executor::instance::php_bridge::existing(
                     &host.egress.prefix,
                     &host.project,
@@ -3183,25 +3200,22 @@ fn converge_container_no_dns(
     Ok(changed)
 }
 
-/// Writes a development container's runtime environment for the runtime it records ([`Runtime::of`]). It reads that
-/// again: the listing can be from before a clone was marked as restricted.
+/// Writes a development container's runtime environment for the runtime it records ([`Runtime::of`]).
 fn converge_container_runtime_env(
     host: &Host,
+    rt: &Runtime,
     proxy: &str,
     pkg_cache: bool,
     name: &str,
     running: bool,
 ) -> Result<bool, String> {
-    let Some(present) = crate::executor::instance::incus::instance(&host.project, name)? else {
-        return Ok(false);
-    };
     let files = runtime_env_files(
         &host.egress.prefix,
-        &Runtime::of(&present.config).dirs(&host.runtime).join(":"),
+        &rt.dirs(&host.runtime).join(":"),
         &host.vp_home,
         Some(proxy),
         pkg_cache,
-        Toolset::of(&host.runtime, Flavor::Development, &present.config),
+        Toolset::of(&host.runtime, Flavor::Development),
     );
     push_runtime_env(&host.project, name, files, running)
 }
@@ -4598,7 +4612,7 @@ mod tests {
 
     /// The five variables of the node's compiler cache are there together or not at all.
     #[test]
-    fn only_an_unrestricted_development_container_with_a_proxy_builds_through_the_compiler_cache() {
+    fn only_a_development_container_with_a_proxy_builds_through_the_compiler_cache() {
         let s = settings("orbit-alt");
         let dirs = runtime_dirs(&s, &Runtime::Legacy).join(":");
         let render = |proxy, toolset| {
@@ -4628,7 +4642,7 @@ mod tests {
                 }
             }
         }
-        // No profile of the project carries them: it is every container's, restricted clones included.
+        // The project's profile does not carry them: they come and go with these files alone.
         let Some(Step::InstanceHost(host)) = install(&s, Flavor::Development)
             .into_iter()
             .find(|step| matches!(step, Step::InstanceHost(_)))
@@ -4685,24 +4699,14 @@ mod tests {
     }
 
     #[test]
-    fn a_restricted_clone_and_an_older_runtime_folder_get_no_compiler_cache() {
+    fn a_runtime_folder_from_before_sccache_gives_no_compiler_cache() {
         let root = tempfile::tempdir().unwrap();
-        let toolset = |flavor, config: &[(&str, &str)]| {
-            let config = config
-                .iter()
-                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
-                .collect();
-            Toolset::of(root.path().to_str().unwrap(), flavor, &config)
-        };
-        let dev = Flavor::Development;
-        assert_eq!(toolset(dev, &[]), DEV, "the runtime folder has no sccache");
+        let toolset = |flavor| Toolset::of(root.path().to_str().unwrap(), flavor);
+        assert_eq!(toolset(Flavor::Development), DEV);
         std::fs::create_dir(root.path().join("bin")).unwrap();
         std::fs::write(root.path().join("bin/sccache"), "").unwrap();
-        assert_eq!(toolset(dev, &[]), CACHED);
-        for mark in ["user.orbit.restricted", "user.orbit.restricted_guest"] {
-            assert_eq!(toolset(dev, &[(mark, "true")]), DEV, "{mark}");
-        }
-        assert_eq!(toolset(Flavor::Production, &[]), Toolset::Production);
+        assert_eq!(toolset(Flavor::Development), CACHED);
+        assert_eq!(toolset(Flavor::Production), Toolset::Production);
     }
 
     const PRODUCTION_IDENTITY: &str =

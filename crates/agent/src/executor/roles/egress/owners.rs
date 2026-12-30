@@ -18,7 +18,7 @@ use futures::StreamExt as _;
 use orbit_atomic_file::Publish;
 use orbit_proxy::{
     Ipv4Cidr,
-    identity::{Owner, OwnerList},
+    identity::{Owner, OwnerList, SccacheDomain},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -424,7 +424,7 @@ impl Snapshot {
             dir,
             file,
             list: OwnerList::from_claims(revision, owners.claims())
-                .with_sccache_peers(owners.sccache_addresses()),
+                .with_sccache_peers(owners.sccache_peers()),
             owners,
         }
     }
@@ -845,8 +845,8 @@ struct ContainerEntry {
     claims: Vec<(Ipv4Addr, Option<Owner>)>,
     /// It runs for an owner and has no address yet.
     awaiting_address: bool,
-    /// A development container that is no restricted clone, so it may share compiled code with the others.
-    sccache: bool,
+    /// Whose compiled code it shares: a development container's, by its restriction. No other container shares any.
+    sccache: Option<SccacheDomain>,
 }
 
 impl ContainerEntry {
@@ -879,9 +879,15 @@ impl ContainerEntry {
         {
             owner = None;
         }
-        let sccache = matches!(owner, Some(Owner::Instance(_)))
-            && cfg.dev_projects.contains(&container.project)
-            && !github::restricted_config(|key| container.config.get(key).map(String::as_str));
+        let sccache = (matches!(owner, Some(Owner::Instance(_)))
+            && cfg.dev_projects.contains(&container.project))
+        .then(|| {
+            if github::restricted_config(|key| container.config.get(key).map(String::as_str)) {
+                SccacheDomain::Restricted
+            } else {
+                SccacheDomain::Unrestricted
+            }
+        });
         Self {
             sccache,
             claims: addresses
@@ -961,11 +967,14 @@ impl Owners {
     }
 
     /// The addresses of the containers that may use the compiler cache, whoever else claims them.
-    fn sccache_addresses(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
-        self.entries
-            .values()
-            .filter(|entry| entry.sccache)
-            .flat_map(|entry| entry.claims.iter().map(|&(address, _)| address))
+    fn sccache_peers(&self) -> impl Iterator<Item = (Ipv4Addr, SccacheDomain)> + '_ {
+        self.entries.values().flat_map(|entry| {
+            let domain = entry.sccache;
+            entry
+                .claims
+                .iter()
+                .filter_map(move |&(address, _)| Some((address, domain?)))
+        })
     }
 
     fn awaiting_address(&self) -> bool {
@@ -1907,10 +1916,11 @@ pub(in crate::executor::roles) mod tests {
         assert_eq!(resolve(dir.path(), peer).await, Identity::Instance(7));
     }
 
-    /// Everything the compiler cache trusts is set on the host, and only an unrestricted development container's sole
-    /// address is a peer.
+    /// Everything the compiler cache trusts is set on the host. A development container's sole address is a peer in the
+    /// domain of its restriction, and nothing else is one.
     #[test]
-    fn only_unrestricted_development_containers_are_sccache_peers() {
+    fn development_containers_are_sccache_peers_in_the_domain_of_their_restriction() {
+        use SccacheDomain::{Restricted, Unrestricted};
         let mut settings = crate::executor::roles::tests::settings("orbit");
         settings.role_settings = Some(orbit_proto::RoleSettings {
             nested_fleet: Some(true),
@@ -1939,6 +1949,16 @@ pub(in crate::executor::roles) mod tests {
             // An address two containers claim is nobody's.
             guest("instance-7", &["10.1.0.20", "10.1.0.21"]),
             marked("instance-8", "10.1.0.21", "user.orbit.restricted"),
+            // A task's nested fleet.
+            in_project(
+                marked("instance-9", "10.1.0.22", "user.orbit.restricted"),
+                "orbit-nested",
+            ),
+            // A mark grants a production container nothing.
+            in_project(
+                marked("instance-10-abc", "10.1.0.23", "user.orbit.restricted"),
+                "orbit-releases",
+            ),
         ];
         let listed: Vec<Container> = serde_json::from_value(json!(listed)).unwrap();
         let owners = Owners::inventory(
@@ -1952,11 +1972,18 @@ pub(in crate::executor::roles) mod tests {
         assert!(snapshot.list.builder.is_some());
         assert_eq!(
             snapshot.list.sccache_peers,
-            ["10.1.0.11", "10.1.0.12", "10.1.0.20"]
-                .map(|address| address.parse().unwrap())
-                .into()
+            [
+                ("10.1.0.11", Unrestricted),
+                ("10.1.0.12", Unrestricted),
+                ("10.1.0.15", Restricted),
+                ("10.1.0.16", Restricted),
+                ("10.1.0.20", Unrestricted),
+                ("10.1.0.22", Restricted),
+            ]
+            .map(|(address, domain)| (address.parse().unwrap(), domain))
+            .into()
         );
-        // The next read of one container that became restricted takes it off the list.
+        // The next read of one container that became restricted moves it.
         let restricted: Container =
             serde_json::from_value(marked("instance-1", "10.1.0.11", "user.orbit.restricted"))
                 .unwrap();
@@ -1968,8 +1995,11 @@ pub(in crate::executor::roles) mod tests {
             "10.1.0.0/24".parse().unwrap(),
         );
         let next = snapshot.with(&restricted.id(), Some(entry));
-        assert!(next.list.owners.contains_key(&"10.1.0.11".parse().unwrap()));
-        assert_eq!(next.list.sccache_peers.len(), 2);
+        assert_eq!(
+            next.list.sccache_peers[&"10.1.0.11".parse().unwrap()],
+            Restricted
+        );
+        assert_eq!(next.list.sccache_peers.len(), 6);
     }
 
     #[test]

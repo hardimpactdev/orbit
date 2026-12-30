@@ -26,8 +26,8 @@ const GUEST_DIRECTORY: &str = "/opt/orbit-github-credentials";
 pub(crate) const SOCKET_NAME: &str = "credentials.sock";
 const DEVICE_NAME: &str = "orbit-github";
 pub(super) const RESTRICTED: &str = "user.orbit.restricted_guest";
-/// The mark of a restricted clone that keeps it out of the node's compiler cache. Clones from before it carry only
-/// [`RESTRICTED`], so [`restricted_config`] reads both.
+/// The mark of a restricted clone that gives it the restricted bucket of the node's compiler cache. Clones from before it
+/// carry only [`RESTRICTED`], so [`restricted_config`] reads both.
 pub(crate) const RESTRICTED_CLONE: &str = "user.orbit.restricted";
 
 fn socket_request(socket: &str, operation: &str) -> String {
@@ -119,7 +119,7 @@ pub(super) fn restrict(project: &str, name: &str) -> Result<(), String> {
     restrict_at(project, name, None)
 }
 
-/// Marks a restricted clone. The create does it as soon as the container exists, before anything is written into it.
+/// Marks a restricted clone. The create does it as soon as the container exists, before it runs.
 pub(super) fn mark_restricted(project: &str, name: &str) -> Result<(), String> {
     mark_restricted_at(project, name, None)
 }
