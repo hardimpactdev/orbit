@@ -241,6 +241,7 @@ them. A page for which nothing is measured has none.
 | Instances | visitors, production deployments | the same in production, in development CPU and memory |
 | Operations | operations, with the failed ones | – |
 | AI router | tokens, the week ahead | the same of its models and accounts |
+| Processes | – | CPU, memory |
 
 - **The same rows:** `useFleet()` has the state, the period and the rows of the whole fleet, `rowsOn(fleet, own, ids)`
   picks a page's, `Recording` draws them. A number is made once, so it is the same on both pages. The period

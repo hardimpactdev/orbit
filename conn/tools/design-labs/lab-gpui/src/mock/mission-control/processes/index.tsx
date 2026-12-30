@@ -1,5 +1,8 @@
 // The Processes page: what runs on every node, and one process with its log.
 import { useMemo, useState } from "react";
+import { PeriodFilter, useEachMeasured, useFleet, useRowState } from "../recording/fleet";
+import { Recording } from "../recording/Recording";
+import { tracksOfProcess } from "../recording/workload";
 import {
   Card,
   Cards,
@@ -64,13 +67,13 @@ const COLUMNS: readonly Column<Process>[] = [
   {
     key: "owner",
     label: "Owner",
-    width: "32%",
-    from: 600,
+    width: "30%",
+    from: 700,
     cell: (process) => ownerName(process.owner),
     sort: (process) => ownerName(process.owner),
   },
-  { key: "runtime", label: "Runtime", width: "14%", from: 600, muted: true, cell: (process) => process.runtime, sort: (process) => process.runtime },
-  { key: "status", label: "Status", width: "184px", cell: (process) => <ProcessStatus process={process} />, sort: statusOf },
+  { key: "runtime", label: "Runtime", width: "14%", from: 840, muted: true, cell: (process) => process.runtime, sort: (process) => process.runtime },
+  { key: "status", label: "Status", width: "208px", cell: (process) => <ProcessStatus process={process} />, sort: statusOf },
   { key: "cpu", label: "CPU", width: "72px", align: "end", from: 600, cell: cpuOf, sort: (process) => process.cpu ?? -1 },
   { key: "memory", label: "Mem", width: "72px", align: "end", from: 600, cell: memoryOf, sort: (process) => process.memory ?? -1 },
 ];
@@ -145,6 +148,11 @@ function ProcessPage({
       onClick={() => act(action)}
     />
   );
+  const fleet = useFleet();
+  const each = useEachMeasured();
+  const tracks = tracksOfProcess(fleet.history, process);
+  const opening = useRowState(fleet, "cpu", "CPU");
+  const measured = each || process.owner.type === "node";
   return (
     <>
       <Detail
@@ -152,8 +160,21 @@ function ProcessPage({
         current={process.name}
         onBack={() => open({})}
         title={process.name}
+        rows={
+          tracks.length > 0 &&
+          (measured ? (
+            <Recording history={fleet.history} tracks={tracks} open={open} {...opening} />
+          ) : (
+            <p className="mcx-recording-whole">{ownerNode(process.owner).name} knows its load as a whole, not what each process takes.</p>
+          ))
+        }
         actions={
           <>
+            {tracks.length > 0 && measured && (
+              <PanelBarGroup>
+                <PeriodFilter />
+              </PanelBarGroup>
+            )}
             <PanelBarGroup>
               {button("restart", "retry", "Restart")}
               {running ? button("stop", "stop", "Stop") : button("start", "play", "Start")}
@@ -322,6 +343,7 @@ export default function ProcessesPage({ item, section, open }: PageProps) {
   return (
     <Page
       label="Processes"
+      line={false}
       search={search}
       onSearch={setSearch}
       filters={
@@ -351,6 +373,7 @@ export default function ProcessesPage({ item, section, open }: PageProps) {
               <Card key={node.id} title={node.name} count={rows.length}>
                 <Table
                   label={`Processes on ${node.name}`}
+                  roomy
                   rows={rows}
                   rowId={(process) => process.id}
                   onOpen={(process) => open({ item: process.id })}
