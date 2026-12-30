@@ -22,7 +22,7 @@ use orbit_proto::{ActionError, remote_control::DropPeerScope};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Relay, RexService, StartError, connect, read, reason, wait_for_socket};
+use super::{Relay, RexService, StartError, connect, dial, read, reason, wait_for_socket};
 
 /// The only unit this module touches. The Rex package brings units of its own, which are its user's.
 pub const UNIT: &str = "orbit-rex.service";
@@ -137,7 +137,7 @@ impl RexService for LinuxRex {
             .on_host(move |host| host.runs(&wanted))
             .await
             .map_err(StartError::Failed)?;
-        if current && connect(&self.host.socket(), uid).await.is_ok() {
+        if current && connect(&self.host.socket(), uid, dial).await.is_ok() {
             tracing::debug!(unit = UNIT, "Rex already runs as ordered");
             return Ok(());
         }
@@ -152,7 +152,7 @@ impl RexService for LinuxRex {
         let account = self.account();
         let Account { uid, .. } = account.ok_or_else(|| io::Error::other("Rex was not started"))?;
         let socket = self.host.socket();
-        wait_for_socket(&socket, uid).await?;
+        wait_for_socket(&socket, uid, dial).await?;
         Ok(socket)
     }
 

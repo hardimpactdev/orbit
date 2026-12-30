@@ -22,6 +22,12 @@ pub(super) mod proxy_job;
 mod remote_control_terminal;
 // Native macOS CI Scale Set runner (disabled by default; explicit opt-in via host config/env).
 pub(crate) mod scaleset;
+// The library's own tests of the relay, which the Terminal rests on, run with the agent's: CI's macOS job and the task
+// check of a Mac run the `macos::` tests of this binary.
+#[cfg(test)]
+#[path = "../remote_control_terminal/mod.rs"]
+#[allow(dead_code, unused_imports)]
+mod shared_relay;
 pub mod sync;
 #[cfg(test)]
 mod test_hub;

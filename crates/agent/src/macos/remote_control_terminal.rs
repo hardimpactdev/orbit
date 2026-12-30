@@ -20,8 +20,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures::future::BoxFuture;
 use orbit_agent::remote_control_terminal::{
-    Relay, RexService, StartError, connect, converge as apply, read, read_order, reason,
+    Relay, RexService, StartError, connect, converge as apply, dial, read, read_order, reason,
     wait_for_socket,
 };
 use orbit_atomic_file::Publish;
@@ -193,6 +194,9 @@ trait System: Send + Sync + 'static {
 
     /// Gives `path` itself, never what it links to, to `owner`.
     fn chown(&self, path: &Path, owner: Account) -> io::Result<()>;
+
+    /// Opens a connection to Rex's socket and closes it.
+    fn dial(&self, socket: PathBuf) -> BoxFuture<'static, io::Result<()>>;
 }
 
 struct ThisMac;
@@ -215,6 +219,10 @@ impl System for ThisMac {
 
     fn chown(&self, path: &Path, owner: Account) -> io::Result<()> {
         lchown(path, Some(owner.uid), Some(owner.gid))
+    }
+
+    fn dial(&self, socket: PathBuf) -> BoxFuture<'static, io::Result<()>> {
+        Box::pin(dial(socket))
     }
 }
 
@@ -258,6 +266,12 @@ impl MacRex {
             .map_err(io::Error::other)?
     }
 
+    /// Whether Rex answers now on a socket private to `uid`.
+    async fn answers(&self, uid: u32) -> bool {
+        let dial = |path| self.host.system.dial(path);
+        connect(&self.host.at(SOCKET), uid, dial).await.is_ok()
+    }
+
     fn account(&self) -> Option<(String, u32)> {
         let account = self.account.lock().unwrap_or_else(PoisonError::into_inner);
         account.clone()
@@ -281,7 +295,7 @@ impl RexService for MacRex {
             .on_host(move |host| host.runs(&user))
             .await
             .map_err(StartError::Failed)?;
-        if current && connect(&self.host.at(SOCKET), account.uid).await.is_ok() {
+        if current && self.answers(account.uid).await {
             tracing::debug!(label = LABEL, "Rex already runs as ordered");
             return Ok(());
         }
@@ -297,7 +311,7 @@ impl RexService for MacRex {
         let account = self.account();
         let (_, uid) = account.ok_or_else(|| io::Error::other("Rex was not started"))?;
         let socket = self.host.at(SOCKET);
-        wait_for_socket(&socket, uid).await?;
+        wait_for_socket(&socket, uid, |path| self.host.system.dial(path)).await?;
         Ok(socket)
     }
 

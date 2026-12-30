@@ -42,6 +42,26 @@ fn reports(status: Status, order: &RemoteControlTerminalOrder) -> Report {
     }
 }
 
+/// How long a closed listener may stay: a process that another test forks just then holds a copy of it for a moment.
+const RELEASE: Duration = Duration::from_secs(5);
+const RELEASE_POLL: Duration = Duration::from_millis(20);
+
+/// Nobody listens on the loopback port `at`. Only a refusal says so: a relay that closes a connection resets it.
+async fn assert_released(at: u16) {
+    let deadline = std::time::Instant::now() + RELEASE;
+    loop {
+        let dialed = TcpStream::connect((Ipv4Addr::LOCALHOST, at)).await;
+        if dialed.is_err_and(|err| err.kind() == io::ErrorKind::ConnectionRefused) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the relay still listens"
+        );
+        std::thread::sleep(RELEASE_POLL);
+    }
+}
+
 /// What the fake Rex does next, and what was asked of it.
 #[derive(Default)]
 struct Script {
@@ -192,7 +212,20 @@ impl Fixture {
                 if script.bind_fails {
                     at = taken.local_addr()?.port();
                 }
-                let listener = listen(SocketAddrV4::new(Ipv4Addr::LOCALHOST, at))?;
+                let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, at);
+                let deadline = std::time::Instant::now() + RELEASE;
+                let listener = loop {
+                    match listen(address) {
+                        Err(err)
+                            if err.kind() == io::ErrorKind::AddrInUse
+                                && !script.bind_fails
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(RELEASE_POLL);
+                        }
+                        listener => break listener?,
+                    }
+                };
                 port.store(listener.local_addr()?.port(), Ordering::SeqCst);
                 Ok(listener)
             })
@@ -260,8 +293,9 @@ impl Fixture {
     }
 
     async fn assert_no_listener(&self) {
-        let err = self.dial(ANN).await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        let port = self.port.load(Ordering::SeqCst);
+        assert_ne!(port, 0, "nothing ever listened");
+        assert_released(port).await;
     }
 
     /// Starts applying `order` and returns once Rex is starting, held there until [`Self::finish_start`].
@@ -556,8 +590,7 @@ async fn admission_ends_with_the_relay() {
     let Fixture { relay, port, .. } = fixture;
     drop(relay);
     assert_closed(ann).await;
-    let address = (Ipv4Addr::LOCALHOST, port.load(Ordering::SeqCst));
-    assert!(TcpStream::connect(address).await.is_err());
+    assert_released(port.load(Ordering::SeqCst)).await;
 }
 
 // bus-reconnect-without-stale-grants

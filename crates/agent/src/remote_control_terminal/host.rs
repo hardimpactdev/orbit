@@ -4,7 +4,7 @@
 use std::{
     fs, io,
     os::unix::fs::{FileTypeExt as _, MetadataExt as _},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::{
     net::UnixStream,
-    time::{Instant, sleep, timeout_at},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 
 use super::{Relay, Report, RexService, lock};
@@ -24,6 +24,8 @@ use super::{Relay, Report, RexService, lock};
 /// How long Rex may take from its start until it answers on its socket.
 pub(super) const PROBE_LIMIT: Duration = Duration::from_secs(10);
 pub(super) const PROBE_RETRY: Duration = Duration::from_millis(100);
+/// How long one connection to Rex's socket may take. The kernel answers for a Rex that listens, however busy it is.
+const DIAL_LIMIT: Duration = Duration::from_secs(2);
 
 /// The longest reason of a failed command that an error keeps, in characters.
 const REASON: usize = 300;
@@ -98,11 +100,24 @@ pub fn on_bus_event<S: RexService>(relay: &Relay<S>, event: &async_nats::Event) 
     }
 }
 
-/// Connects to Rex once. Only a socket that `owner` alone may open counts.
+/// Opens a connection to Rex's socket and closes it: the `dial` of [`connect`] outside tests.
+///
+/// # Errors
+/// Why Rex does not answer there.
+pub async fn dial(socket: PathBuf) -> io::Result<()> {
+    UnixStream::connect(socket).await.map(drop)
+}
+
+/// Connects to Rex once, with `dial`. Only a socket that `owner` alone may open counts, and only an answer within
+/// [`DIAL_LIMIT`]: orders wait for this one.
 ///
 /// # Errors
 /// Why Rex does not answer there, or that its socket is open to others.
-pub async fn connect(socket: &Path, owner: u32) -> io::Result<()> {
+pub async fn connect<D: Future<Output = io::Result<()>>>(
+    socket: &Path,
+    owner: u32,
+    dial: impl FnOnce(PathBuf) -> D,
+) -> io::Result<()> {
     let meta = fs::symlink_metadata(socket)?;
     if !meta.file_type().is_socket() || meta.uid() != owner || meta.mode() & 0o777 != 0o600 {
         return Err(io::Error::new(
@@ -110,17 +125,21 @@ pub async fn connect(socket: &Path, owner: u32) -> io::Result<()> {
             "Rex's socket is not private to its account",
         ));
     }
-    UnixStream::connect(socket).await.map(drop)
+    timeout(DIAL_LIMIT, dial(socket.into())).await?
 }
 
 /// Waits until [`connect`] succeeds: a service manager counts Rex as started before it listens.
 ///
 /// # Errors
 /// As the last [`connect`], once Rex had its time.
-pub async fn wait_for_socket(socket: &Path, owner: u32) -> io::Result<()> {
+pub async fn wait_for_socket<D: Future<Output = io::Result<()>>>(
+    socket: &Path,
+    owner: u32,
+    dial: impl Fn(PathBuf) -> D,
+) -> io::Result<()> {
     let deadline = Instant::now() + PROBE_LIMIT;
     loop {
-        let refused = match timeout_at(deadline, connect(socket, owner)).await {
+        let refused = match timeout_at(deadline, connect(socket, owner, &dial)).await {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(refused)) => refused,
             Err(late) => late.into(),

@@ -42,6 +42,8 @@ struct Launchd {
     fails: Option<(&'static str, &'static str)>,
     /// Rex starts but never listens.
     deaf: bool,
+    /// So many connections to Rex's socket stay pending for good.
+    pending_dials: usize,
     /// Rex ignores that it should stop.
     stuck: bool,
     accounts: BTreeMap<&'static str, Account>,
@@ -99,6 +101,15 @@ impl System for Mac {
         assert!(!fs::symlink_metadata(path)?.is_symlink());
         self.launchd().owners.insert(path.to_owned(), owner);
         Ok(())
+    }
+
+    fn dial(&self, socket: PathBuf) -> BoxFuture<'static, io::Result<()>> {
+        let mut launchd = self.launchd();
+        if launchd.pending_dials > 0 {
+            launchd.pending_dials -= 1;
+            return Box::pin(std::future::pending());
+        }
+        Box::pin(dial(socket))
     }
 }
 
@@ -184,11 +195,19 @@ impl Mac {
     fn heal(&self) {
         let mut launchd = self.launchd();
         (launchd.fails, launchd.deaf, launchd.stuck) = (None, false, false);
+        launchd.pending_dials = 0;
     }
 
-    /// Rex ended by itself, and launchd did not get it back.
+    /// Rex ended by itself, and launchd did not get it back. Its socket stays, and nobody listens there.
+    ///
+    /// Closing the listener alone would not do: a process that another test forks just then holds a copy of it for a
+    /// moment, and the socket still answers. So another socket takes its place, one that never listened.
     fn crash(&self) {
         self.launchd().loaded.as_mut().unwrap().1 = None;
+        fs::remove_file(self.socket()).unwrap();
+        let silent = tokio::net::UnixSocket::new_stream().unwrap();
+        silent.bind(self.socket()).unwrap();
+        set_mode(&self.socket(), 0o600);
     }
 
     /// What changed launchd since the last look.
@@ -328,11 +347,16 @@ impl Agent {
         apply(&self.terminal, order.clone()).await
     }
 
-    fn listens(&self) -> bool {
-        let to = (Ipv4Addr::LOCALHOST, self.port.load(Ordering::SeqCst));
+    /// Nobody can connect. A process that another test forks holds a copy of a closed listener for a moment, so the port
+    /// gets some time to close.
+    fn assert_no_listener(&self) {
+        let port = self.port.load(Ordering::SeqCst);
+        let deadline = Instant::now() + PATIENCE;
         // As nobody: the relay names every peer it accepts, so say who it is not.
-        self.port.load(Ordering::SeqCst) != 0
-            && self.dial_to(to.into(), Ipv4Addr::BROADCAST).is_ok()
+        while port != 0 && self.dial(Ipv4Addr::BROADCAST).is_ok() {
+            assert!(Instant::now() < deadline, "the relay still listens");
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn dial_to(&self, to: std::net::SocketAddr, peer: Ipv4Addr) -> io::Result<std::net::TcpStream> {
@@ -389,7 +413,7 @@ impl Agent {
         assert_eq!(self.mac.loaded(), None);
         assert!(!self.mac.plist().exists());
         assert!(!self.mac.socket().exists());
-        assert!(!self.listens());
+        self.assert_no_listener();
     }
 }
 
@@ -530,7 +554,7 @@ async fn rex_is_ready_after_its_private_socket_answers_and_the_same_order_keeps_
     let mac = Mac::new();
     let agent = Agent::on(&mac);
     assert_eq!(agent.terminal.report(), Report::default(), "unsynced");
-    assert!(!agent.listens());
+    agent.assert_no_listener();
 
     let orbit = order("orbit");
     assert_eq!(agent.apply(&orbit).await, reports(Status::Ready, &orbit));
@@ -587,7 +611,7 @@ async fn an_agent_that_restarts_stays_closed_and_then_adopts_a_healthy_rex() {
 
     let agent = Agent::on(&mac);
     assert_eq!(agent.terminal.report(), Report::default(), "unsynced");
-    assert!(!agent.listens());
+    agent.assert_no_listener();
     assert_eq!(agent.apply(&orbit).await, reports(Status::Ready, &orbit));
     assert_eq!((mac.calls().len(), mac.starts()), (0, 1));
     kept.write_all(b"out").unwrap();
@@ -738,7 +762,8 @@ async fn a_rex_that_does_not_stop_is_never_joined_by_another() {
     assert_eq!(mac.loaded().as_deref(), Some(ORBIT_DAEMON));
     assert_eq!(mac.starts(), 1);
     // It runs on, but out of reach and not beyond a boot.
-    assert!(!agent.listens() && !mac.socket().exists() && !mac.plist().exists());
+    agent.assert_no_listener();
+    assert!(!mac.socket().exists() && !mac.plist().exists());
     let off = Order::disabled();
     assert_eq!(agent.apply(&off).await, reports(Status::Failed, &off));
 
@@ -948,6 +973,47 @@ async fn a_rex_that_never_listens_fails_within_its_time_and_goes_away() {
     agent.assert_removed();
     mac.heal();
     assert_eq!(agent.apply(&orbit).await, reports(Status::Ready, &orbit));
+}
+
+/// The clock is paused: only a wait without an end would take longer than the test allows.
+#[tokio::test(start_paused = true)]
+async fn a_restarted_agent_replaces_a_rex_whose_socket_leaves_it_waiting() {
+    // The first dial alone, or every one.
+    for (pending, status) in [(1, Status::Ready), (usize::MAX, Status::Failed)] {
+        let mac = Mac::new();
+        let orbit = order("orbit");
+        Agent::on(&mac).apply(&orbit).await;
+        mac.calls();
+        mac.launchd().pending_dials = pending;
+
+        let agent = Agent::on(&mac);
+        let mut applying = Box::pin(agent.apply(&orbit));
+        let second = Duration::from_secs(1);
+        let early = tokio::time::timeout(second, &mut applying).await;
+        assert!(early.is_err(), "the dial pends");
+        let starting = Report {
+            status: Some(Status::Starting),
+            digest: None,
+        };
+        assert_eq!(agent.terminal.report(), starting);
+        assert_eq!(agent.port.load(Ordering::SeqCst), 0, "nothing listens");
+        // An order that comes meanwhile waits for this one, no longer.
+        let off = Order::disabled();
+        let next = agent.apply(&off);
+
+        let applied = tokio::time::timeout(30 * second, applying).await;
+        assert_eq!(applied.expect("bounded"), reports(status, &orbit));
+        if status == Status::Ready {
+            assert_eq!(mac.calls(), ["bootout", "bootstrap"]);
+            assert_eq!(mac.loaded().as_deref(), Some(ORBIT_DAEMON));
+        } else {
+            assert_eq!(mac.calls(), ["bootout", "bootstrap", "bootout"]);
+            agent.assert_removed();
+        }
+        let turned_off = tokio::time::timeout(second, next).await;
+        assert_eq!(turned_off.expect("bounded"), reports(Status::Off, &off));
+        agent.assert_removed();
+    }
 }
 
 #[tokio::test]
