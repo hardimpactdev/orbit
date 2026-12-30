@@ -16,6 +16,10 @@
 //! Hand-written: the upstream patterns use look-behind, which the `regex` crate lacks, and no
 //! regex engine is in the build.
 
+mod conversation;
+
+pub use conversation::conversation;
+
 /// `MAX_PROVIDER_FAILURE_MESSAGE_LENGTH`, in UTF-16 code units as JavaScript counts.
 pub const MAX_MESSAGE_LENGTH: usize = 4_096;
 /// `MAX_PROVIDER_FAILURE_CODE_LENGTH`.
@@ -56,42 +60,12 @@ fn ends_with_credential_word(key: &str) -> bool {
 
 /// `redactProviderFailureText`.
 pub fn redact(text: &str) -> String {
-    redact_with(text, |_, _, _| true)
+    redact_with(text, |_, _, value| value.len())
 }
 
-/// [`redact`] for what people say or write to each other, where "basic" and "bearer" are words
-/// too: step 3 takes only a value that looks like a credential, or one that an `authorization`
-/// introduces. "The basic idea" stays as it is.
-pub fn conversation(text: &str) -> String {
-    redact_with(text, |before, scheme, value| {
-        let before =
-            before.trim_end_matches(|c| is_space(c) || matches!(c, ':' | '=' | '"' | '\''));
-        let key = before.rsplit(|c| !is_key_char(c)).next();
-        key.is_some_and(|key| key.to_ascii_lowercase().ends_with("authorization"))
-            || looks_random(value)
-            // Hardly a word after "bearer", but well one after "basic".
-            || (scheme == "bearer"
-                && value.len() >= 12
-                && value.trim_end_matches(['.', '=']).contains(['-', '_', '.', '/', '+']))
-    })
-}
-
-/// Whether a word is no word: long, with a digit or letters whose case keeps changing.
-fn looks_random(value: &str) -> bool {
-    value
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|part| {
-            let rises = part
-                .as_bytes()
-                .windows(2)
-                .filter(|pair| matches!(pair, [a, b] if a.is_ascii_lowercase() && b.is_ascii_uppercase()))
-                .count();
-            part.len() >= 8 && (part.contains(|c: char| c.is_ascii_digit()) || rises >= 2)
-        })
-        || (value.len() >= 16 && value.contains(|c: char| c.is_ascii_digit()))
-}
-
-fn redact_with(text: &str, is_credential: impl Fn(&str, &str, &str) -> bool) -> String {
+/// The steps of [`redact`]. Of the value behind `Bearer` or `Basic`, `masked` characters go, given
+/// the text before the scheme, the scheme in lower case and the value.
+fn redact_with(text: &str, masked: impl Fn(&str, &str, &[char]) -> usize) -> String {
     let text: String = text
         .chars()
         .map(|c| match c as u32 {
@@ -100,7 +74,7 @@ fn redact_with(text: &str, is_credential: impl Fn(&str, &str, &str) -> bool) -> 
         })
         .collect();
     let text = urls(&text);
-    let text = auth_schemes(&text, is_credential);
+    let text = auth_schemes(&text, masked);
     let text = json_credentials(&text);
     let text = key_value_credentials(&text);
     let text = sk_tokens(&text);
@@ -227,9 +201,9 @@ fn redact_url(matched: &str) -> String {
     format!("{scheme}://{host}{port}{path}{trailing}")
 }
 
-/// Step 3: `\b(Bearer|Basic)\s+[^\s,;]+`, case-insensitive → `$1 [REDACTED]`, where
-/// `is_credential` takes the value, given the text before the scheme and the scheme.
-fn auth_schemes(text: &str, is_credential: impl Fn(&str, &str, &str) -> bool) -> String {
+/// Step 3: `\b(Bearer|Basic)\s+[^\s,;]+`, case-insensitive → `$1 [REDACTED]`, for as
+/// much of the value as `masked` says ([`redact_with`]).
+fn auth_schemes(text: &str, masked: impl Fn(&str, &str, &[char]) -> usize) -> String {
     let c = chars(text);
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -248,11 +222,15 @@ fn auth_schemes(text: &str, is_credential: impl Fn(&str, &str, &str) -> bool) ->
             while k < c.len() && !is_space(c[k]) && !matches!(c[k], ',' | ';') {
                 k += 1;
             }
-            if j > after && k > j && is_credential(&out, word, &c[j..k].iter().collect::<String>())
-            {
+            let masked = if j > after && k > j {
+                masked(&out, word, &c[j..k])
+            } else {
+                0
+            };
+            if masked > 0 {
                 out.extend(&c[i..after]);
                 out.push_str(" [REDACTED]");
-                i = k;
+                i = j + masked;
                 continue;
             }
         }
@@ -395,38 +373,164 @@ fn sk_tokens(text: &str) -> String {
 mod tests {
     use super::*;
 
-    /// Conversation keeps its words and loses its credentials.
+    /// Conversation keeps its words.
     #[test]
-    fn conversation_loses_credentials_and_keeps_words() {
+    fn conversation_keeps_words() {
         for plain in [
             "the basic idea, and a basic understanding of JavaScript",
-            "Basic JavaScript/TypeScript, the bearer of bad news",
-            "bearer tokens and Basic authentication are basic step-by-step things",
+            "Basic JavaScript/TypeScript, basic HTML5 and CSS3, basic C++.",
+            "a basic step-by-step plan, a basic key-value store, basic 2-factor auth",
+            "basic **rules**, \"basic\" (basic) and basic `node.js`",
+            "Basic auth, or Basic authentication, is what the header needs",
+            "a basic One-line fix, the Basic Only mode, a basic getThreadProjection call",
+            "`Secret`: a token with a `Debug`, `signing-key`: 32 random bytes",
+            "the bearer of bad news, a bearer token, Bearer tokens and bearer auth",
+            "send Bearer <token> or Bearer $TOKEN",
+            "the token is 32 bytes, the password is wrong, my secret is patience",
+            "tokens per second, a password-less login, the API key is missing",
+            "see src/main.rs:42, commit 1dcb62f1fd32bf5b16262fecfb36f39f217158a9",
+            "the id is 01a2c8e9-071d-75a7-ae11-7f9fb8327c3a and it is 10:30",
         ] {
             assert_eq!(conversation(plain), plain);
         }
+    }
+
+    /// A Basic value is masked for what it holds, however it looks and wherever it stands.
+    #[test]
+    fn conversation_loses_basic_credentials() {
+        let encode = conn_support::base64::encode;
+        let url_encode = conn_support::base64::url_encode;
+        assert_eq!(encode(b"demo:pw"), "ZGVtbzpwdw==", "the reported value");
+        for user in [
+            "a",
+            "me",
+            "demo",
+            "admin",
+            "someone@example.test",
+            "Jürgen",
+            "",
+        ] {
+            for password in [
+                "b",
+                "pw",
+                "pass",
+                "hunter",
+                "pä ss",
+                "~~~???>>>",
+                "a:b:c",
+                "",
+            ] {
+                let pair = format!("{user}:{password}");
+                for value in [encode(pair.as_bytes()), url_encode(pair.as_bytes())] {
+                    for (before, after) in [
+                        ("set the header to Basic ", " please"),
+                        ("use basic ", ", then stop"),
+                        ("curl -H \"x: BASIC ", "\" and go"),
+                        ("it is `Basic ", "`."),
+                    ] {
+                        assert_eq!(
+                            conversation(&format!("{before}{value}{after}")),
+                            format!("{before}[REDACTED]{after}"),
+                            "{pair}"
+                        );
+                    }
+                }
+            }
+        }
+        // Any user and password, from a fixed sequence.
+        let mut seed = 88_172_645_463_325_252_u64;
+        let mut next = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % below as u64).unwrap()
+        };
+        let letters: Vec<char> = "abcdefghijklmnopqrstuvwxyzABCXYZ019!@#$%-_ é"
+            .chars()
+            .collect();
+        for _ in 0..3_000 {
+            let mut word = |most: usize| -> String {
+                let length = 1 + next(most);
+                (0..length).map(|_| letters[next(letters.len())]).collect()
+            };
+            let pair = format!("{}:{}", word(10), word(12));
+            for value in [encode(pair.as_bytes()), url_encode(pair.as_bytes())] {
+                let shown = conversation(&format!("the header Basic {value} is"));
+                assert_eq!(shown, "the header Basic [REDACTED] is", "{pair}");
+            }
+        }
+        // Without the scheme next to it.
+        for before in ["Basic auth with ", "the value is ", "basic: "] {
+            let said = format!("{before}ZGVtbzpwdw== here");
+            assert_eq!(conversation(&said), format!("{before}[REDACTED] here"));
+        }
+        // No user and password, but no word either.
+        for value in [
+            "dG9rZW4=",
+            "c3ludGhldGlj0",
+            "synthetic-secret",
+            "a1b2c3d4e5",
+        ] {
+            let said = format!("send Basic {value} now");
+            assert_eq!(conversation(&said), "send Basic [REDACTED] now");
+        }
+    }
+
+    /// The other forms that a credential is quoted in.
+    #[test]
+    fn conversation_loses_other_credentials() {
+        let key = format!(
+            "-----BEGIN {0}-----\nc3lu\ndGhl\n-----END {0}-----",
+            "PRIVATE KEY"
+        );
         for (said, shown) in [
             (
                 "use api_key=synthetic-key for it",
                 "use api_key=[REDACTED] for it",
             ),
+            ("the API key: synthetic now", "the API key: [REDACTED] now"),
             (
-                "send Bearer synthetic0123456789 now",
+                "AWS_SECRET_ACCESS_KEY=synthetic now",
+                "AWS_SECRET_ACCESS_KEY=[REDACTED] now",
+            ),
+            ("passwd: synthetic, ok", "passwd: [REDACTED], ok"),
+            (
+                "{\"api key\": \"synthetic\"}",
+                "{\"api key\": \"[REDACTED]\"}",
+            ),
+            (
+                "the password is synthetic1 ok",
+                "the password is [REDACTED] ok",
+            ),
+            ("my API key is synthetic-1a.", "my API key is [REDACTED]."),
+            ("send Bearer synthetic now", "send Bearer [REDACTED] now"),
+            (
+                "send Bearer synthetic-secret now",
                 "send Bearer [REDACTED] now",
             ),
-            (
-                "send basic c3ludGhldGljOnB3 now",
-                "send basic [REDACTED] now",
-            ),
-            ("Bearer synthetic-secret now", "Bearer [REDACTED] now"),
+            ("`Bearer synthetic0123456789`", "`Bearer [REDACTED]`"),
             (
                 "Authorization: Bearer synthetic then",
                 "Authorization: [REDACTED] [REDACTED] then",
             ),
             ("it is sk-synthetic0123456789 ok", "it is [REDACTED] ok"),
+            ("it is ghp_synthetic0123456789 ok", "it is [REDACTED] ok"),
+            ("(github_pat_synthetic0123456789)", "([REDACTED])"),
+            ("it is AKIASYNTHETIC0123456 ok", "it is [REDACTED] ok"),
+            (
+                "it is eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.c3lu ok",
+                "it is [REDACTED] ok",
+            ),
+            (
+                "clone https://me:synthetic@example.test/x now",
+                "clone https://example.test/x now",
+            ),
+            (&format!("here: {key} done"), "here: [REDACTED] done"),
         ] {
             assert_eq!(conversation(said), shown);
         }
+        // One that is cut off is no less a key.
+        assert_eq!(conversation(&key[..40]), "[REDACTED]");
     }
 
     /// `failure.test.ts`: "redacts credentials and URL secrets from provider failures".

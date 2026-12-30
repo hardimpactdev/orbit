@@ -1748,6 +1748,17 @@ async fn initial_items() {
             "context": {"files": ["hidden"]},
         }),
     ));
+    // Base64 of `demo:pw`, without the name of its header.
+    mixed.push(item(
+        "assistant_message",
+        "a basic idea: set the header to Basic ZGVtbzpwdw== for basic auth",
+        plain.clone(),
+    ));
+    mixed.push(item(
+        "user_message",
+        "or Basic ZGVtbzpwdw then",
+        plain.clone(),
+    ));
     mixed.push(item("assistant_message", "last answer", plain.clone()));
 
     let mut seed = call(&f, 1, "broken");
@@ -1771,6 +1782,9 @@ async fn initial_items() {
         {"role": "user", "text": "first question"},
         {"role": "assistant", "text": "first answer"},
         {"role": "user", "text": "use api_key=[REDACTED] please"},
+        {"role": "assistant",
+         "text": "a basic idea: set the header to Basic [REDACTED] for basic auth"},
+        {"role": "user", "text": "or Basic [REDACTED] then"},
         {"role": "assistant", "text": "last answer"},
     ]);
     let frames = all_frames(&f);
@@ -1780,6 +1794,8 @@ async fn initial_items() {
         .map(|frame| &frame["params"]["initialItems"])
         .collect();
     assert_eq!(seeds, [&expected, &expected]);
+    let written = std::fs::read_to_string(f.dir.join("codex.stdin")).unwrap();
+    assert!(!written.contains("ZGVtbzpwdw"), "Codex gets the credential");
     assert_eq!(count(&f, "thread/inject_items"), 0);
     assert_eq!(count(&f, "turn/start"), 0);
     assert!(waiting(&mut f).is_empty(), "a seed is no message");

@@ -49,7 +49,9 @@ while IFS= read -r line; do
       emit "{\"method\":\"thread/realtime/sdp\",\"params\":{\"threadId\":\"$th\",\"sdp\":\"v=0\\r\\ns=answer\\r\\n\"}}"
       case "$line" in *'s=secret'*)
         heard s1 user 'the basic idea is to use api_key=synthetic-key-1 for it'
-        heard s2 assistant 'I will send Authorization: Bearer synthetic-key-2 then' ;;
+        heard s2 assistant 'I will send Authorization: Bearer synthetic-key-2 then'
+        heard s3 user 'set the header to Basic ZGVtbzpwdw== for basic auth'
+        heard s4 assistant 'your password is synthetic1 then' ;;
       esac ;;
     *'"method":"thread/realtime/stop"'*)
       emit "{\"id\":$id,\"result\":{}}"
@@ -325,13 +327,14 @@ async fn a_spoken_credential_is_not_stored() {
     let view = world.view("t1").await;
     let events = world.engine.stored_events(0, 10_000).await.expect("events");
     let stored = format!("{view}{}", serde_json::to_string(&events).expect("json"));
-    assert!(
-        !stored.contains("synthetic-"),
-        "a credential or SDP is stored"
-    );
+    for hidden in ["synthetic", "ZGVtbzpwdw", "ice-pwd"] {
+        assert!(!stored.contains(hidden), "{hidden} is stored");
+    }
     for said in [
         "the basic idea is to use api_key=[REDACTED] for it",
         "I will send Authorization: [REDACTED] [REDACTED] then",
+        "set the header to Basic [REDACTED] for basic auth",
+        "your password is [REDACTED] then",
     ] {
         assert_eq!(shown(&view, said), (1, 1), "{said}: {}", view["messages"]);
     }

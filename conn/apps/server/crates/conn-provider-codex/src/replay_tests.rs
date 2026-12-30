@@ -2647,6 +2647,13 @@ fn realtime_direct_tail_once() {
                 "the basic key: api_key=synthetic-secret, ok?",
             ),
             segment("rt2", "s3", "assistant", "Bearer synthetic0123456789"),
+            segment(
+                "rt2",
+                "s4",
+                "user",
+                "a basic test: Basic ZGVtbzpwdw== it is",
+            ),
+            segment("rt2", "s5", "user", "my password is synthetic1 now"),
         ],
     );
     let events: Vec<Value> = outs
@@ -2679,6 +2686,8 @@ fn realtime_direct_tail_once() {
             ("user", "yes"),
             ("user", "the basic key: api_key=[REDACTED], ok?"),
             ("assistant", "Bearer [REDACTED]"),
+            ("user", "a basic test: Basic [REDACTED] it is"),
+            ("user", "my password is [REDACTED] now"),
         ]
     );
     assert_eq!(events.len(), 2 * messages.len(), "one turn item for each");
@@ -2687,7 +2696,9 @@ fn realtime_direct_tail_once() {
     assert_eq!(messages[0]["createdAt"], "2026-12-30T21:02:24.546Z");
     // Neither row of a message, nor what is printed of it, holds a credential.
     let shown = format!("{events:?}{outs:?}{next:?}");
-    assert!(!shown.contains("wrapper") && !shown.contains("synthetic"));
+    for hidden in ["wrapper", "synthetic", "ZGVtbzpwdw"] {
+        assert!(!shown.contains(hidden), "{hidden}");
+    }
 
     // A long call keeps a bounded memory of what it heard.
     for n in 0..1_000 {
