@@ -94,6 +94,12 @@
       "conn/tools/design-labs/lab-gpui/src/mock/devicesFixture.ts": {"gatewayUrl": 2}
     }
   },
+  "codex": {
+    "reason": "An error code of Codex, a third party, spelled as its app-server sends it.",
+    "files": {
+      "conn/apps/server/crates/conn-provider-codex/src/mapper/voice.rs": {"gatewaySpendLimitExceeded": 1}
+    }
+  },
   "fallbacks": {
     "reason": "Transition fallbacks and the callers that still need them. naming-handoff.md says when each goes.",
     "files": {
