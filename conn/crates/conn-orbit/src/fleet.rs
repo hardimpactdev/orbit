@@ -1394,8 +1394,10 @@ pub(crate) fn server_url(raw: &str) -> Option<url::Url> {
 }
 
 pub(crate) fn decode_node_target(row: &Value) -> Option<OrbitServerTarget> {
-    // Core Node records are keyed by `name` + `host` (unlike Instance rows, which carry numeric `id`).
-    if row.get("id").is_some() || row.get("host").and_then(Value::as_str).is_none() {
+    // A Node's `id` is a UUID string, an Instance's is a number. Only Nodes have a `host`.
+    if row.get("id").is_some_and(|id| !id.is_string())
+        || row.get("host").and_then(Value::as_str).is_none()
+    {
         return None;
     }
     let conn = row.get("conn")?.as_object()?;
@@ -2149,6 +2151,58 @@ mod tests {
         );
         let updated = client.list_fleet(None).await.unwrap();
         assert!(updated.screen_discovery_instances().next().is_none());
+    }
+
+    /// The Hub gives every Node a UUID string `id`. Both fleet reads offer a registered host once,
+    /// and still refuse Instance rows, unusable URLs and hosts without a registration.
+    #[tokio::test]
+    async fn both_fleet_reads_accept_registered_nodes_with_uuids() {
+        let client = OrbitFleetClient::new(MockHub::new(|request| {
+            let conn = |environment: &str, url: &str| {
+                serde_json::json!({"environment_id": environment, "label": null, "url": url,
+                                   "is_primary_agent": false})
+            };
+            match request.path.as_str() {
+                "/nodes" => rows(serde_json::json!([
+                    {"id": "00000000-0000-4000-8000-000000000001", "name": "studio",
+                     "host": "10.44.0.17", "roles": [],
+                     "conn": conn("env-studio", "http://10.44.0.17:3773")},
+                    {"id": 42, "name": "numeric", "host": "10.44.0.18", "roles": [],
+                     "conn": conn("env-numeric", "http://10.44.0.18:3773")},
+                    {"id": "00000000-0000-4000-8000-000000000003", "name": "bad-url",
+                     "host": "10.44.0.19", "roles": [],
+                     "conn": conn("env-bad-url", "ftp://10.44.0.19:3773")},
+                    {"id": "00000000-0000-4000-8000-000000000004", "name": "no-environment",
+                     "host": "10.44.0.20", "roles": [],
+                     "conn": conn(" ", "http://10.44.0.20:3773")},
+                    {"id": "00000000-0000-4000-8000-000000000005", "name": "not-granted",
+                     "host": "10.44.0.21", "roles": [], "conn": null},
+                    {"id": "00000000-0000-4000-8000-000000000006", "name": "unregistered",
+                     "host": "10.44.0.22", "roles": []}
+                ])),
+                "/instances" => rows(serde_json::json!([
+                    {"id": 43, "name": "task-43", "node": "studio", "status": "active",
+                     "power": "awake",
+                     "conn": {"environment_id": "env-inst-43", "url": "http://10.44.0.17:3801"}}
+                ])),
+                "/projects" => rows(serde_json::json!([])),
+                other => panic!("unexpected path: {other}"),
+            }
+        }));
+        let ids = |targets: &[OrbitServerTarget]| -> Vec<String> {
+            targets.iter().map(|t| t.server_id.clone()).collect()
+        };
+
+        let nodes = client.list_nodes(None).await.expect("nodes");
+        assert_eq!(ids(&nodes.nodes), ["env-studio"]);
+        assert!(nodes.instances.is_empty());
+
+        let fleet = client.list_fleet(None).await.expect("fleet");
+        assert_eq!(ids(&fleet.nodes), ["env-studio"]);
+        assert_eq!(ids(&fleet.instances), ["env-inst-43"]);
+        assert_eq!(fleet.nodes, nodes.nodes);
+        assert_eq!(fleet.nodes[0].node_name(), Some("studio"));
+        assert_eq!(fleet.nodes[0].url, "http://10.44.0.17:3773/");
     }
 
     #[tokio::test]
