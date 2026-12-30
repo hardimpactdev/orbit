@@ -195,8 +195,9 @@ struct ClearScript {
     drops_form_feed: std::sync::atomic::AtomicBool,
     /// The connection goes after the next form feed. The shell answered it, but nobody hears.
     drops_form_feed_answer: std::sync::atomic::AtomicBool,
-    /// What is typed on the prompt. The shell draws it again with it.
-    input: std::sync::Mutex<String>,
+    /// What is typed on the prompt, and how far the cursor stands before its end. The shell draws
+    /// it again like that.
+    input: std::sync::Mutex<(String, usize)>,
 }
 
 /// A loopback server that plays a terminal: like the real one it starts it for an attach that names
@@ -289,7 +290,12 @@ impl ScriptedServer {
 
     /// `input` is typed on the prompt, without Enter.
     fn type_ahead(&self, input: &str) {
-        input.clone_into(&mut self.script.input.lock().expect("input"));
+        self.edit_ahead(input, 0);
+    }
+
+    /// The same, with the cursor moved `left` from its end.
+    fn edit_ahead(&self, input: &str, left: usize) {
+        *self.script.input.lock().expect("input") = (input.to_owned(), left);
     }
 
     fn remembers(&self, text: &str) -> bool {
@@ -462,9 +468,10 @@ async fn scripted_socket(
                                     };
                                 }
                             } else if req.payload["data"] == "\x0c" {
-                                let input = script.input.lock().expect("input").clone();
+                                let (input, left) = script.input.lock().expect("input").clone();
+                                let left = "\x08".repeat(left);
                                 let answer =
-                                    format!("\x1b[H\x1b[2J\x1b[J{PROMPT}{input}\x1b[K");
+                                    format!("\x1b[H\x1b[2J\x1b[J{PROMPT}{input}\x1b[K{left}");
                                 history.push_str(&answer);
                                 unanswered = script
                                     .drops_form_feed_answer
@@ -1178,6 +1185,8 @@ fn assert_the_prompt_comes_back_once(cx: &mut TestAppContext, renewed: bool) {
         /// What stands before the prompt on its row.
         beside: &'static str,
         input: &'static str,
+        /// How often Left is pressed after it.
+        left: usize,
         /// The form feed reached the shell, and only its answer was lost.
         reached: bool,
         /// Printed while the link is away.
@@ -1187,6 +1196,7 @@ fn assert_the_prompt_comes_back_once(cx: &mut TestAppContext, renewed: bool) {
     let prompt = |unseen, expected| Case {
         beside: "",
         input: "echo half",
+        left: 0,
         reached: false,
         unseen,
         expected,
@@ -1210,6 +1220,37 @@ fn assert_the_prompt_comes_back_once(cx: &mut TestAppContext, renewed: bool) {
         Case {
             input: "",
             ..prompt("\x1b[H\x1b[2J$HOME\r\n", &["$HOME", "agent$"])
+        },
+        // The cursor stands before the last letter. The form feed was lost.
+        Case {
+            left: 1,
+            ..prompt(
+                "new-1\r\n\x1b[H\x1b[2Jnew-2\r\n",
+                &["new-1", "new-2", "agent$ echo half"],
+            )
+        },
+        // It arrived.
+        Case {
+            left: 1,
+            reached: true,
+            ..prompt("", &["agent$ echo half"])
+        },
+        Case {
+            left: 4,
+            reached: true,
+            beside: "unfinished old-",
+            ..prompt("", &["agent$ echo half"])
+        },
+        Case {
+            left: 1,
+            reached: true,
+            beside: "unfinished ",
+            ..prompt("", &["agent$ echo half"])
+        },
+        Case {
+            left: 1,
+            reached: true,
+            ..prompt("\r\nnew-1\r\n", &["agent$ echo half", "new-1"])
         },
         // The shell did answer, alone or with more after it. Its prompt is there.
         Case {
@@ -1236,12 +1277,12 @@ fn assert_the_prompt_comes_back_once(cx: &mut TestAppContext, renewed: bool) {
     let once = std::sync::atomic::Ordering::SeqCst;
     for case in &cases {
         let name = format!(
-            "renewed: {renewed}, reached: {}, {:?} beside {:?}, unseen {:?}",
-            case.reached, case.input, case.beside, case.unseen
+            "renewed: {renewed}, reached: {}, {:?} beside {:?}, {} left, unseen {:?}",
+            case.reached, case.input, case.beside, case.left, case.unseen
         );
         let mut server = ScriptedServer::start();
         let (window, panel) = panel_with_old_lines(cx, &server);
-        server.type_ahead(case.input);
+        server.edit_ahead(case.input, case.left);
         let row = format!("{}{PROMPT}{}", case.beside, case.input);
         server.tell(Control::Output(format!("\r\n{}{PROMPT}", case.beside)));
         type_into(cx, &panel, case.input);
@@ -1249,7 +1290,24 @@ fn assert_the_prompt_comes_back_once(cx: &mut TestAppContext, renewed: bool) {
         wait_until(cx, "typing", |cx| {
             terminal_lines(cx, &panel).last().map(String::as_str) == Some(row.trim_end())
         });
-        let typed = usize::from(!case.input.is_empty());
+        // Real arrow keys, which the shell echoes as cursor motion.
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.focus(window, cx));
+        })
+        .expect("the window is open");
+        for _ in 0..case.left {
+            press(cx, window, "left");
+            server.tell(Control::Output("\x08".to_owned()));
+        }
+        let edit = PROMPT.len() + case.input.len() - case.left;
+        let cursor = |cx: &mut TestAppContext| {
+            cx.read(|cx| panel.read(cx).cursor_for_test())
+                .expect("a cursor")
+        };
+        wait_until(cx, "the cursor", |cx| {
+            cursor(cx).1 == case.beside.len() + edit
+        });
+        let typed = usize::from(!case.input.is_empty()) + case.left;
         wait_until(cx, "the keys", |_| server.count("terminal.write") == typed);
         if case.reached {
             server.script.drops_form_feed_answer.store(true, once);
@@ -1271,23 +1329,35 @@ fn assert_the_prompt_comes_back_once(cx: &mut TestAppContext, renewed: bool) {
         server.print_unseen(case.unseen);
         let mut _events = None;
         if renewed {
-            wait_until(cx, "the drop", |cx| reconnecting(cx, &panel));
+            wait_until(cx, "the drop", |cx| {
+                assert_no_cleared_line(&terminal_lines(cx, &panel), &name);
+                reconnecting(cx, &panel)
+            });
             let (connection, events) = server.connect_again();
             _events = Some(events);
             let thread = target(Some("studio"), "thread-a", "/srv/a", true);
             show(cx, &panel, thread, Some(connection));
         }
-        let mut seen = Vec::new();
-        for _ in 0..200 {
-            cx.run_until_parked();
-            seen = terminal_lines(cx, &panel);
-            if seen == case.expected && server.count("terminal.attach") == 2 {
-                break;
+        let settled = settle_on(case.expected, |tries| {
+            if tries > 0 {
+                cx.executor().advance_clock(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(10));
             }
-            cx.executor().advance_clock(Duration::from_millis(300));
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(seen, case.expected, "{name}");
+            cx.run_until_parked();
+            let attached = server.count("terminal.attach") == 2;
+            (terminal_lines(cx, &panel), attached)
+        });
+        assert_eq!(settled, Ok(()), "{name}");
+        let at_the_edit = |cx: &mut TestAppContext, what: &str| {
+            if case
+                .expected
+                .last()
+                .is_some_and(|row| row.starts_with(PROMPT.trim_end()))
+            {
+                assert_eq!(cursor(cx).1, edit, "{name}, {what}");
+            }
+        };
+        at_the_edit(cx, "back");
         // Nothing follows, and a replay shows the same.
         for replay in [false, true] {
             if replay {
@@ -1304,6 +1374,7 @@ fn assert_the_prompt_comes_back_once(cx: &mut TestAppContext, renewed: bool) {
                 cx.run_until_parked();
                 let lines = terminal_lines(cx, &panel);
                 assert_eq!(lines, case.expected, "{name}, replay: {replay}, {height}px");
+                at_the_edit(cx, &format!("replay: {replay}, {height}px"));
             }
         }
         let feeds = if case.reached { 1 } else { 2 };
@@ -1313,9 +1384,55 @@ fn assert_the_prompt_comes_back_once(cx: &mut TestAppContext, renewed: bool) {
     }
 }
 
-/// The lines among `lines` that a Clear took.
+/// Takes samples of the terminal's lines, each with whether it is there again, until they are
+/// `expected`. One cleared line in any of them fails, whatever follows.
+fn settle_on(
+    expected: &[&str],
+    mut sample: impl FnMut(usize) -> (Vec<String>, bool),
+) -> Result<(), String> {
+    let mut last = Vec::new();
+    for tries in 0..200 {
+        let (lines, attached) = sample(tries);
+        let cleared = cleared_lines(&lines);
+        if !cleared.is_empty() {
+            return Err(format!("sample {tries} shows {cleared:?}"));
+        }
+        if attached && lines == expected {
+            return Ok(());
+        }
+        last = lines;
+    }
+    Err(format!("it stays at {last:?}"))
+}
+
+fn assert_no_cleared_line(lines: &[String], case: &str) {
+    assert_eq!(cleared_lines(lines), Vec::<String>::new(), "{case}");
+}
+
+#[test]
+fn a_cleared_line_in_a_single_sample_fails() {
+    let good = || vec!["new-1".to_owned(), "agent$".to_owned()];
+    let expected = ["new-1", "agent$"];
+    let run = |samples: Vec<Vec<String>>| {
+        let mut samples = samples.into_iter().chain(std::iter::repeat_with(good));
+        settle_on(&expected, |_| (samples.next().expect("a sample"), true))
+    };
+    assert_eq!(run(vec![vec![], vec!["agent$".to_owned()]]), Ok(()));
+    let mut transient = good();
+    transient.insert(0, "old-1".to_owned());
+    assert_eq!(
+        run(vec![vec![], transient]),
+        Err("sample 1 shows [\"old-1\"]".to_owned())
+    );
+}
+
+/// The lines among `lines` that a Clear took: they are numbered.
 fn cleared_lines(lines: &[String]) -> Vec<String> {
-    let old = lines.iter().filter(|line| line.contains("old-"));
+    let old = lines.iter().filter(|line| {
+        line.split("old-")
+            .skip(1)
+            .any(|after| after.starts_with(|c: char| c.is_ascii_digit()))
+    });
     old.cloned().collect()
 }
 

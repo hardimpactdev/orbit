@@ -733,6 +733,14 @@ impl TerminalPanel {
         })
     }
 
+    /// Test helper: the row and column of the shown terminal's cursor.
+    #[doc(hidden)]
+    pub fn cursor_for_test(&self) -> Option<(i32, usize)> {
+        let term = self.session()?.term.lock();
+        let cursor = term.grid().cursor.point;
+        Some((cursor.line.0, cursor.column.0))
+    }
+
     /// Test helper: types `text` into the shown terminal, as the keyboard does.
     #[doc(hidden)]
     pub fn type_for_test(&mut self, text: &str, cx: &mut Context<'_, Self>) {
@@ -904,8 +912,8 @@ impl TerminalPanel {
             return;
         };
         let mut term = session.term.lock();
+        let kept = KeptRow::of(&term);
         clear_screen(&mut term, &session.shared);
-        let kept = kept_row(&term, &session.shared);
         drop(term);
         if let Some(link) = &session.remote {
             link.clear(&session.shared, kept);
@@ -1991,55 +1999,161 @@ enum Owed {
     Redraw(KeptRow),
 }
 
-/// The row Clear kept: the prompt with what is typed on it, or the line a program is at.
+/// The row Clear kept, as it was drawn: the prompt with what is typed on it, or the line a program
+/// is at.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct KeptRow {
+    /// The one row that stays on the screen.
     text: String,
-    /// The text before the cursor. It can start with output that shares the prompt's row.
-    prompt: String,
-    /// How `prompt` ends: what is typed, with the last character before it.
-    end: String,
-    /// Something is typed.
-    typed: bool,
+    /// The whole line, with the rows it wraps over.
+    line: Vec<char>,
+    /// Where the cursor stood in `line`.
+    cursor: usize,
+    /// How many columns a row had.
+    columns: usize,
 }
 
 impl KeptRow {
-    /// `typed` can hold more than the row shows, when its echo is late.
-    fn new(text: &str, prompt: &str, typed: &str) -> Self {
-        let (text, prompt) = (text.trim_end(), prompt.trim_end());
-        let shown = typed
-            .char_indices()
-            .map(|(at, c)| typed[..at + c.len_utf8()].trim_end())
-            .rfind(|typed| prompt.ends_with(typed))
-            .unwrap_or_default();
-        let before = prompt[..prompt.len() - shown.len()].trim_end();
-        let end = before
-            .char_indices()
-            .next_back()
-            .map_or(0, |(last, _)| last);
+    /// The row with the cursor. A full-screen program has none.
+    fn of(term: &Term<Listener>) -> Self {
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return Self::default();
+        }
+        let grid = term.grid();
+        let mut first = grid.cursor.point.line;
+        while first > grid.topmost_line() && wraps(grid, first - 1) {
+            first -= 1;
+        }
+        let (mut line, _) = wrapped_line(grid, first);
+        let cursor = cursor_in(grid, first);
+        line.truncate(cursor.max(trimmed(&line).len()));
         Self {
-            text: text.to_owned(),
-            prompt: prompt.to_owned(),
-            end: prompt[end..].to_owned(),
-            typed: !shown.is_empty(),
+            text: cursor_row(term),
+            line,
+            cursor,
+            columns: grid.columns(),
         }
     }
 
-    /// Whether `row` of a replay shows the prompt again. `cleared` says that something cleared the
-    /// screen since: a shell does before it draws its prompt, without what shared its row.
-    fn shows_in(&self, row: &str, cleared: bool) -> bool {
-        if self.prompt.is_empty() {
-            return false;
+    /// Whether `row`, a line of a replay, shows this one again, by nothing but what is drawn.
+    /// `cursor` is the replay's, when it stands in `row`. `cleared` says that the screen was
+    /// cleared since. That is no proof by itself, but a shell does it before it draws its prompt
+    /// anew: without the output that shared its row, and with a new right prompt.
+    fn shows_in(&self, row: &[char], cursor: Option<usize>, cleared: bool) -> bool {
+        let row = trimmed(row);
+        let line = trimmed(&self.line);
+        if line.is_empty() || row == line {
+            return !line.is_empty();
         }
-        row.match_indices(&self.end).any(|(at, end)| {
-            let (prompt, after) = row.split_at(at + end.len());
-            let whole = prompt == self.prompt;
-            // More typed text or output can follow what was typed. Behind a bare prompt it must
-            // stand apart, or the row only starts alike.
-            let apart = self.typed || after.is_empty() || (cleared && after.starts_with(' '));
-            self.prompt.ends_with(prompt) && apart && (whole || cleared)
+        let behind = trimmed(&self.line[self.cursor..]);
+        (0..self.cursor).any(|start| {
+            // Output shares the row up to where the prompt starts: in the middle of a word, with a
+            // row of its own, or behind a blank. There it takes a prompt to tell it from what is
+            // typed.
+            let shared = start > 0;
+            let before = &self.line[start..self.cursor];
+            let starts = before[0] != ' '
+                && (start % self.columns == 0
+                    || self.line[start - 1] != ' '
+                    || has_prompt_sign(before));
+            if shared && !(cleared && starts) {
+                return false;
+            }
+            let Some(rest) = strip_start(row, before) else {
+                return false;
+            };
+            let words = trimmed(before)
+                .iter()
+                .skip_while(|c| **c == ' ')
+                .any(|c| *c == ' ');
+            if rest == behind {
+                // One word behind other output is a bare prompt, with the cursor behind it.
+                // Otherwise it is only the end of what was typed.
+                let bare = has_prompt_sign(before) && cursor == Some(before.len());
+                return !shared || words || bare;
+            }
+            if shared && !words {
+                return false;
+            }
+            // Another right prompt stands apart from the text it follows.
+            let gap = behind.windows(2).position(|pair| pair == [' ', ' ']);
+            let text = &behind[..gap.unwrap_or(behind.len())];
+            let apart = rest
+                .strip_prefix(text)
+                .is_some_and(|after| after.first().is_none_or(|c| *c == ' '));
+            // Keys whose echo came after Clear stand at the cursor.
+            let in_word = words && before.last() != Some(&' ');
+            let typed = rest.ends_with(behind)
+                && (in_word && behind.is_empty()
+                    || cleared
+                        && (words || before.last() == Some(&' '))
+                        && cursor.is_some_and(|at| at > before.len()));
+            cleared && apart || typed
         })
     }
+}
+
+/// Whether a word of `text` ends as a prompt does: in `$`, `%`, `#`, `>` or a symbol such as `❯`.
+fn has_prompt_sign(text: &[char]) -> bool {
+    let sign =
+        |c: char| matches!(c, '$' | '%' | '#' | '>') || !c.is_ascii() && !c.is_alphanumeric();
+    text.iter()
+        .enumerate()
+        .any(|(at, c)| sign(*c) && text.get(at + 1).is_none_or(|next| *next == ' '))
+}
+
+fn trimmed(row: &[char]) -> &[char] {
+    let end = row.iter().rposition(|c| *c != ' ').map_or(0, |at| at + 1);
+    &row[..end]
+}
+
+/// What follows `start` in `row`, whose end is blank.
+fn strip_start<'a>(row: &'a [char], start: &[char]) -> Option<&'a [char]> {
+    let shown = row.len().min(start.len());
+    let blank = start[shown..].iter().all(|c| *c == ' ');
+    (blank && row[..shown] == start[..shown]).then(|| &row[shown..])
+}
+
+fn wraps(grid: &Grid<Cell>, line: GridLine) -> bool {
+    grid[line][grid.last_column()]
+        .flags
+        .contains(Flags::WRAPLINE)
+}
+
+/// The text of the line that starts with row `first`, and the row after it.
+fn wrapped_line(grid: &Grid<Cell>, first: GridLine) -> (Vec<char>, GridLine) {
+    let mut text = Vec::new();
+    let mut line = first;
+    loop {
+        text.extend(row_text(grid, line).chars());
+        line += 1;
+        if line > grid.bottommost_line() || !wraps(grid, line - 1) {
+            return (text, line);
+        }
+    }
+}
+
+/// Where the cursor stands in the line that starts with row `first`.
+fn cursor_in(grid: &Grid<Cell>, first: GridLine) -> usize {
+    let cursor = &grid.cursor;
+    (cursor.point.line - first).0 as usize * grid.columns()
+        + cursor.point.column.0
+        + usize::from(cursor.input_needs_wrap)
+}
+
+/// Whether the terminal shows the row Clear kept again.
+fn shows_kept_row(grid: &Grid<Cell>, kept: &KeptRow, cleared: bool) -> bool {
+    let mut first = grid.topmost_line();
+    while first <= grid.bottommost_line() {
+        let (row, next) = wrapped_line(grid, first);
+        let here = (first..next).contains(&grid.cursor.point.line);
+        let cursor = here.then(|| cursor_in(grid, first));
+        if kept.shows_in(&row, cursor, cleared) {
+            return true;
+        }
+        first = next;
+    }
+    false
 }
 
 /// What a snapshot holds, by the Clears that are owed when it arrives.
@@ -2145,16 +2259,10 @@ fn wipe_kept_row(grid: &mut Grid<Cell>) {
     grid.cursor.input_needs_wrap = false;
 }
 
-/// The row with the cursor, as Clear leaves it. A full-screen program has none.
-fn kept_row(term: &Term<Listener>, shared: &SharedState) -> KeptRow {
-    if term.mode().contains(TermMode::ALT_SCREEN) {
-        return KeptRow::default();
-    }
-    let cursor = term.grid().cursor.point;
-    let row = row_text(term.grid(), cursor.line);
-    let prompt: String = row.chars().take(cursor.column.0).collect();
-    let answer = shared.answer();
-    KeptRow::new(&row, &prompt, &String::from_utf8_lossy(&answer.typed))
+/// The text of the row with the cursor.
+fn cursor_row(term: &Term<Listener>) -> String {
+    let row = row_text(term.grid(), term.grid().cursor.point.line);
+    row.trim_end().to_owned()
 }
 
 /// Clears `grid` but for the row with the cursor.
@@ -2223,25 +2331,14 @@ fn replace_screen(
     if owed.snapshot() == Remembered::Stale {
         clear_screen(&mut term, shared);
         // The row with the cursor stays only as it showed already.
-        if !term.mode().contains(TermMode::ALT_SCREEN)
-            && kept_row(&term, shared).text != owed.kept.text
-        {
+        if !term.mode().contains(TermMode::ALT_SCREEN) && cursor_row(&term) != owed.kept.text {
             wipe_kept_row(term.grid_mut());
         }
     } else if owed.redraw {
         // The form feed may have reached the shell and only its answer got lost. Another one would
         // leave a second prompt, and none would leave the prompt out for good.
         let cleared = history.contains("\x1b[2J");
-        let grid = term.grid();
-        let drawn = if owed.kept.prompt.is_empty() {
-            cleared
-        } else {
-            (grid.topmost_line().0..=grid.bottommost_line().0).any(|line| {
-                let row = row_text(grid, GridLine(line));
-                owed.kept.shows_in(row.trim_end(), cleared)
-            })
-        };
-        owed.redraw = !drawn;
+        owed.redraw = !shows_kept_row(term.grid(), &owed.kept, cleared);
     }
 }
 
@@ -3206,9 +3303,18 @@ mod remote_tests {
         (term, shared)
     }
 
-    /// A prompt that starts with one sign, and what is typed after it.
+    /// What Clear keeps of `row`, with the cursor behind it.
     fn kept(row: &str) -> KeptRow {
-        KeptRow::new(row, row, row.split_once(' ').map_or("", |(_, typed)| typed))
+        kept_at(row, row.chars().count())
+    }
+
+    fn kept_at(row: &str, cursor: usize) -> KeptRow {
+        KeptRow {
+            text: row.trim_end().to_owned(),
+            line: row.chars().collect(),
+            cursor,
+            columns: 80,
+        }
     }
 
     fn event(value: serde_json::Value) -> TerminalAttachStreamEvent {
@@ -3408,38 +3514,130 @@ mod remote_tests {
 
     #[test]
     fn a_replay_shows_the_prompt_only_where_it_is() {
-        // The row before the cursor, what was typed, a row of the replay, and whether that is the
-        // prompt without and with a screen clear before it.
-        for (prompt, typed, row, shown) in [
-            ("$ echo half", "echo half", "$ echo half", [true, true]),
-            ("$ echo half", "echo half", "$ echo halfway", [true, true]),
-            ("$ echo hal", "echo half", "$ echo half", [true, true]),
-            ("$ echo half", "echo half", "$ echo", [false, false]),
-            ("$ echo half", "echo half", "echo half", [false, false]),
+        // The row Clear kept and where its cursor stood, a row of the replay with the cursor when
+        // it is there, and whether that is the row again without and with a screen clear before it.
+        let end = usize::MAX;
+        for (row, cursor, replay, at, shown) in [
+            ("$ echo half", end, "$ echo half", None, [true, true]),
+            ("$ echo half", end, "$ echo halfway", None, [true, true]),
+            ("$ echo hal", end, "$ echo half", None, [true, true]),
+            ("$ echo half", end, "$ echo", None, [false, false]),
+            ("$ echo half", end, "echo half", None, [false, false]),
+            ("$ echo half", end, "echo half", Some(9), [false, false]),
+            ("$ echo half", end, "run $ echo half", None, [false, false]),
+            ("$ echo half", end, "f", Some(1), [false, false]),
+            // The cursor stands in what is typed. The text behind it counts as well.
+            ("$ echo half", 10, "$ echo half", Some(10), [true, true]),
+            ("$ echo half", 10, "$ echo half", None, [true, true]),
+            ("$ echo half", 2, "$ echo half", Some(2), [true, true]),
+            ("$ echo half", 10, "$ echo hal", Some(10), [false, false]),
+            ("$ echo half", 10, "$ echo halt", None, [false, false]),
+            ("$ echo half", 10, "$ echo halxf", Some(11), [false, true]),
+            ("$ echo half", 10, "$ echo halxf", None, [false, false]),
+            // Output shared the row, and the shell drew its prompt without it.
+            ("old$ echo half", end, "$ echo half", None, [false, true]),
+            ("old$ echo half", 13, "$ echo half", Some(10), [false, true]),
             (
-                "$ echo half",
-                "echo half",
-                "run $ echo half",
+                "old$ echo half",
+                13,
+                "$ echo halt",
+                Some(10),
                 [false, false],
             ),
-            // Output shared the row, and the shell drew its prompt without it.
-            ("old$ echo half", "echo half", "$ echo half", [false, true]),
-            ("old$ echo hal", "echo half", "$ echo half", [false, true]),
-            ("old$", "", "$", [false, true]),
+            ("old$ echo hal", end, "$ echo half", None, [false, true]),
+            ("old$", end, "$", Some(1), [false, true]),
+            ("old agent$ ", end, "agent$", Some(7), [false, true]),
+            ("old agent$ ", end, "old", Some(3), [false, false]),
+            ("old $ echo half", end, "$ echo half", None, [false, true]),
+            (
+                "old ❯ echo half",
+                14,
+                "❯ echo half",
+                Some(10),
+                [false, true],
+            ),
+            ("old $ echo half", end, "echo half", Some(9), [false, false]),
+            ("old$", end, "$", None, [false, false]),
             // A bare prompt, and output that only starts alike.
-            ("$ ", "", "$", [true, true]),
-            ("$ ", "", "$HOME", [false, false]),
-            ("$ ", "", "$      12:00", [false, true]),
-            ("é> ü", "ü", "é> ü", [true, true]),
-            ("", "", "$", [false, false]),
+            ("$ ", end, "$", None, [true, true]),
+            ("$ ", end, "$HOME", None, [false, false]),
+            ("$ ", end, "$HOME", Some(5), [false, false]),
+            ("$", end, "$HOME", Some(5), [false, false]),
+            ("$ ", end, "$ make", None, [false, false]),
+            ("$ ", end, "$ make", Some(6), [false, true]),
+            // A right prompt can come, and its clock goes on.
+            ("$ ", end, "$      12:00", None, [false, true]),
+            ("$      12:00", 2, "$      12:01", Some(2), [false, true]),
+            (
+                "$ half     12:00",
+                6,
+                "$ half     12:01",
+                None,
+                [false, true],
+            ),
+            (
+                "$ half     12:00",
+                5,
+                "$ half     12:01",
+                None,
+                [false, true],
+            ),
+            (
+                "$ half     12:00",
+                5,
+                "$ halt     12:01",
+                None,
+                [false, false],
+            ),
+            ("$ half     12:00", 6, "$ half", Some(6), [false, true]),
+            ("$ half     12:00", 5, "$ half", None, [false, true]),
+            ("é> ü", end, "é> ü", None, [true, true]),
+            ("", end, "$", None, [false, false]),
+            ("", end, "", None, [false, false]),
         ] {
-            let kept = KeptRow::new(prompt, prompt, typed);
-            let found = [false, true].map(|cleared| kept.shows_in(row, cleared));
-            assert_eq!(found, shown, "{prompt:?}, {typed:?} typed, {row:?}");
+            let cursor = cursor.min(row.chars().count());
+            let kept = kept_at(row, cursor);
+            let replay_row: Vec<char> = format!("{replay}   ").chars().collect();
+            let found = [false, true].map(|cleared| kept.shows_in(&replay_row, at, cleared));
+            assert_eq!(found, shown, "{row:?} at {cursor}, {replay:?} at {at:?}");
         }
-        // The right prompt is no part of it: its clock goes on.
-        let kept = KeptRow::new("$ half     12:00", "$ half", "half");
-        assert!(kept.shows_in("$ half     12:01", true));
+    }
+
+    /// A long command wraps at another column when the replay is drawn before the new size is
+    /// known, and the cursor can stand in any of its rows.
+    #[test]
+    fn a_wrapped_command_is_found_at_any_width() {
+        let command = format!("$ {}", "word ".repeat(60));
+        for shared in ["", "old", &format!("old%{}\r \r", " ".repeat(76))] {
+            for left in [0, 1, 100, 298] {
+                let draw = |columns: u16, text: &str| {
+                    let (term, _shared) = test_term();
+                    let mut term = term.lock();
+                    term.resize(GridSize {
+                        cols: columns,
+                        ..GridSize::default()
+                    });
+                    let mut processor: AnsiProcessor = AnsiProcessor::new();
+                    processor.advance(&mut *term, text.as_bytes());
+                    let cursor = term.grid().cursor.point;
+                    let at = cursor.line.0 as usize * usize::from(columns) + cursor.column.0;
+                    let to = at - left;
+                    let (line, column) = (to / usize::from(columns), to % usize::from(columns));
+                    let place = format!("\x1b[{};{}H", line + 1, column + 1);
+                    processor.advance(&mut *term, place.as_bytes());
+                    (KeptRow::of(&term), term.grid().clone())
+                };
+                let (kept, _) = draw(77, &format!("{shared}{command}"));
+                for columns in [77, 80, 60] {
+                    let case = format!("{shared:?}, {left} left, {columns} columns");
+                    let (_, grid) = draw(columns, &format!("new-1\r\n{command}"));
+                    assert!(shows_kept_row(&grid, &kept, true), "{case}");
+                    let other = command.replacen("word", "work", 1);
+                    let (_, grid) = draw(columns, &format!("new-1\r\n{other}"));
+                    assert!(!shows_kept_row(&grid, &kept, true), "{case}, another");
+                }
+            }
+        }
     }
 
     #[test]
