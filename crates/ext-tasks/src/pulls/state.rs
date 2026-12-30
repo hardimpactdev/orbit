@@ -304,6 +304,12 @@ pub(super) async fn record_failure(
             .bind(now()),
     )
     .await?;
+    end_recovery(project, pull, head).await
+}
+
+/// Ends the recovery recorded for `head`: a check on it is red again. Its first failure stays as it was recorded, and a
+/// head without one records nothing.
+pub(super) async fn end_recovery(project: i64, pull: u64, head: &Commit) -> HostResult<()> {
     execute(
         default_connection()
             .map_err(database_error)?
@@ -336,13 +342,13 @@ pub(super) async fn record_recovery(project: i64, pull: u64, head: &Commit) -> H
     .await
 }
 
-/// Whether the failure recorded on `head` is still its last known CI result.
-pub(super) async fn failure_stands(project: i64, pull: u64, head: &Commit) -> HostResult<bool> {
+/// Whether a failure is recorded on `head`, also once it recovered: a later read can then change its current result.
+pub(super) async fn failure_recorded(project: i64, pull: u64, head: &Commit) -> HostResult<bool> {
     let found: Option<i64> = default_connection()
         .map_err(database_error)?
         .query(
             "SELECT 1 FROM task_pull_state
-             WHERE project_id = ?1 AND pull_request = ?2 AND failed_sha = ?3 AND recovered_at IS NULL",
+             WHERE project_id = ?1 AND pull_request = ?2 AND failed_sha = ?3",
         )
         .bind(project)
         .bind(number(pull)?)
@@ -624,7 +630,17 @@ mod tests {
     async fn a_green_rerun_recovers_the_failure_it_keeps(_app: Application) {
         let project = project().await;
         let (x, y) = (commit('a'), commit('b'));
-        let stands = async |head: &Commit| failure_stands(project, 5, head).await.unwrap();
+        let recorded = async |head: &Commit| failure_recorded(project, 5, head).await.unwrap();
+        let stands = async |head: &Commit| {
+            let recovered: Option<i64> = default_connection()
+                .unwrap()
+                .query("SELECT recovered_at IS NOT NULL FROM task_pull_state WHERE failed_sha = ?1")
+                .bind(head.as_str())
+                .scalar()
+                .await
+                .unwrap();
+            recovered == Some(0)
+        };
         // Green CI without a recorded failure records nothing.
         record_recovery(project, 5, &x).await.unwrap();
         assert_eq!(open(project).await, None);
@@ -650,6 +666,14 @@ mod tests {
             assert!(stands(&x).await);
             assert_eq!(failure(project).await, kept);
         }
+        // A live read that finds it red again ends the recovery alike, and only for this head.
+        record_recovery(project, 5, &x).await.unwrap();
+        assert!(recorded(&x).await && !recorded(&y).await);
+        end_recovery(project, 5, &y).await.unwrap();
+        assert!(!stands(&x).await);
+        end_recovery(project, 5, &x).await.unwrap();
+        assert!(stands(&x).await);
+        assert_eq!(failure(project).await, kept);
 
         // The recovery of one head never covers a failure of the next.
         record_recovery(project, 5, &x).await.unwrap();
