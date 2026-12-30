@@ -9,6 +9,12 @@ use serde::Deserialize;
 
 use super::github::output;
 
+/// A Core YAML key and the corresponding upstream filename for a version.
+type AssetSpec = (&'static str, fn(&Version) -> String);
+
+/// All architecture pins for one release, updated together.
+type ReleasePins = (Version, Vec<(&'static str, Artifact)>);
+
 #[derive(Deserialize)]
 struct NodeRelease {
     version: String,
@@ -66,8 +72,8 @@ fn github_release(
     repository: &str,
     prefix: &str,
     current: &Version,
-    assets: &[(&'static str, fn(&Version) -> String)],
-) -> Result<Option<(Version, Vec<(&'static str, Artifact)>)>> {
+    assets: &[AssetSpec],
+) -> Result<Option<ReleasePins>> {
     // Every page: a repository that also publishes other releases (this one) can push a
     // product's newest tag past the first hundred.
     let lines = output(
@@ -95,8 +101,8 @@ fn select_release(
     repository: &str,
     prefix: &str,
     current: &Version,
-    assets: &[(&'static str, fn(&Version) -> String)],
-) -> Result<Option<(Version, Vec<(&'static str, Artifact)>)>> {
+    assets: &[AssetSpec],
+) -> Result<Option<ReleasePins>> {
     let Some((version, release)) = releases
         .into_iter()
         .filter(|release| !release.draft && !release.prerelease)
@@ -118,7 +124,7 @@ fn select_release(
     Ok(Some((version, pins)))
 }
 
-fn node_release(current: &Version) -> Result<Option<(Version, Vec<(&'static str, Artifact)>)>> {
+fn node_release(current: &Version) -> Result<Option<ReleasePins>> {
     let releases: Vec<NodeRelease> =
         serde_json::from_str(&fetch("https://nodejs.org/dist/index.json")?)?;
     let Some(version) = releases
@@ -147,7 +153,7 @@ fn node_release(current: &Version) -> Result<Option<(Version, Vec<(&'static str,
     )))
 }
 
-fn composer_release(current: &Version) -> Result<Option<(Version, Vec<(&'static str, Artifact)>)>> {
+fn composer_release(current: &Version) -> Result<Option<ReleasePins>> {
     let mut channels: BTreeMap<String, Vec<ComposerRelease>> =
         serde_json::from_str(&fetch("https://getcomposer.org/versions")?)?;
     let Some((version, release)) = channels
@@ -395,6 +401,35 @@ mod tests {
             .browser_download_url
             .replace("tool-v0.7.5/", "tool-v0.7.4/");
         assert!(pick(vec![moved], "0.7.3").is_err());
+    }
+
+    #[test]
+    fn a_release_missing_the_arm_archive_cannot_update_just_x64() {
+        let version = Version::new(0, 7, 5);
+        let x64 = release(
+            REPOSITORY,
+            "tool-v0.7.5",
+            State::Published,
+            &asset(&version),
+        );
+        let error = select_release(
+            vec![x64],
+            REPOSITORY,
+            PREFIX,
+            &Version::new(0, 7, 3),
+            &[
+                ("TOOL", asset),
+                ("TOOL_LINUX_ARM64", |v| {
+                    format!("tool-{v}-linux-arm64.tar.gz")
+                }),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("missing tool-0.7.5-linux-arm64.tar.gz")
+        );
     }
 
     #[test]
