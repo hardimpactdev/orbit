@@ -141,7 +141,7 @@
       "      G->>I: Once cleared, destroy the task Instance<br/>instance.destroy",
       "      %%> What it does:",
       "      %%> - destroying the Instance stops its agents and their Conn Server turns; core's destroy runs extension teardown before it removes the Instance, so the task's AI Router key goes with it",
-      "      %%> - core's destroy also withdraws the Instance's own Routes, so an interactive web task's private preview stops answering with its copy; only the Route bound to this Instance goes, never a Route of the default, a replica or another task",
+      "      %%> - core's destroy also withdraws the Instance's own Routes, so a manual web task's private preview stops answering with its copy; only the Route bound to this Instance goes, never a Route of the default, a replica or another task",
       "      %%> - core can wake Linux for Project teardown steps or nested fleets without a task slot. A failed wake fails the destroy (see `task/park-and-wake`)",
       "    end",
       "    alt destroy fails",

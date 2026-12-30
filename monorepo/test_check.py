@@ -1040,7 +1040,8 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertTrue(folder.startswith(("conn/", "contracts/")), folder)
                 if folder.startswith("contracts/"):
                     shared.add(folder)
-        self.assertEqual(shared, {SHARED_OPERATIONS, "contracts/github-pr", "contracts/screen-transport"})
+        self.assertEqual(shared, {SHARED_OPERATIONS, "contracts/bus-client", "contracts/bus-proto",
+                                  "contracts/github-pr", "contracts/screen-transport"})
         # Orbit reaches contracts/ only for the operations its Hub answers from (the shared ones
         # and the Hub's own), the message bus's wire format and client, and the shared pure PR helpers.
         # The crates sit below the root, so the root workspace resolves them as members: plan.py plans
@@ -2565,6 +2566,23 @@ esac
                     ["dev/cargo.sh", "clippy", "--locked", *(a for n in omitted for a in ("-p", n)),
                      "--tests", "--", "-D", "warnings"], {"CARGO_INCREMENTAL": "0"}, deferred=check.DEFERRED_REASON))
                 self.assert_owners(paths, steps, {"rust", "rust-clippy", "nats"})
+
+    def test_conn_orbit_runs_its_realtime_tests_with_a_real_bus(self):
+        """No CI job runs the ignored live_bus_* tests, so the task check never defers them, also when the change is
+        cross-cutting and every other Rust test is."""
+        orbit = "conn/crates/conn-orbit/src/realtime.rs"
+        for paths in ([orbit], [orbit, "conn/Cargo.toml", "conn/Cargo.lock"], [orbit, "monorepo/check.py"]):
+            with self.subTest(paths=paths):
+                steps, _ = self.cli_steps(*paths)
+                (bus,) = [s for s in steps if s.label == check.LIVE_BUS_LABEL]
+                self.assertEqual((bus.argv, bus.deferred, bus.needs),
+                                 (["conn/crates/conn-orbit/tests/live-bus.sh"], "", ""))
+                self.assertTrue(os.access(ROOT / bus.cwd / bus.argv[0], os.X_OK))
+        steps, _ = self.cli_steps("conn/crates/conn-theme/src/lib.rs")
+        self.assertNotIn(check.LIVE_BUS_LABEL, [s.label for s in steps])
+        with patch.object(check, "IS_LINUX", False):
+            (bus,) = [s for s in check.plan([orbit])[0] if s.label == check.LIVE_BUS_LABEL]
+            self.assertEqual((bool(bus.needs), bus.kind), (True, "platform"))
 
     def direct_tests(self, *paths):
         """The local unit test steps' arguments after `test --locked`, and the workspace test steps' reasons."""

@@ -99,13 +99,15 @@ pub async fn confirmed(node: &str, applied: Applied) -> Result<()> {
 }
 
 /// The strict nodes that may still admit `address`, by name, when it goes to `node`: those that wait, and those whose last
-/// snapshot names it. For an address that no other node has. A node that has it, or had it, may.
+/// snapshot names it, or the one that makes them strict as soon as they confirm it. For an address that no other node has. A node that has it, or had it, may.
 pub async fn waiting(address: &str, node: &str) -> Result<Vec<String>> {
     sql(
         "SELECT n.name FROM nodes n LEFT JOIN wireguard_address_waits w ON w.node = n.id AND w.address = ?1
-         WHERE n.firewall_access = 'strict' AND w.former_node IS NOT coalesce((SELECT id FROM nodes WHERE name = ?2), '')
-           AND (w.address IS NOT NULL
-                OR EXISTS (SELECT 1 FROM json_each(n.firewall_sources, '$.addresses') WHERE value = ?1))
+         WHERE w.former_node IS NOT coalesce((SELECT id FROM nodes WHERE name = ?2), '')
+           AND (n.firewall_access = 'strict' AND (w.address IS NOT NULL
+                    OR EXISTS (SELECT 1 FROM json_each(n.firewall_sources, '$.addresses') WHERE value = ?1))
+                OR json_extract(n.firewall_switch, '$.access') = 'strict'
+                    AND EXISTS (SELECT 1 FROM json_each(n.firewall_switch, '$.candidate.sources') WHERE value = ?1))
            AND NOT EXISTS (SELECT 1 FROM nodes WHERE name = ?2 AND wireguard_ip = ?1)
          ORDER BY n.name",
     )?

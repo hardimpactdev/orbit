@@ -48,6 +48,8 @@ use std::time::{Duration, Instant};
 use orbit_proto::{ActionError, instance_inventory};
 use serde_json::Value;
 
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use cli::STAND_IN;
 #[cfg(test)]
 pub(crate) use cli::VmpalCommand;
 /// Real VM routes for the tests of a drop, which covers more than VMs.
@@ -65,7 +67,7 @@ pub(crate) use lifecycle::Templates;
 #[cfg(target_os = "macos")]
 pub(super) use lifecycle::template;
 pub(crate) use lifecycle::{Host, ModelFiles, Ownership, clone_address, clone_instances};
-// Only the macOS agent's UDP relay wiring (`nats.rs`) looks clone ownership up from outside.
+// Only the macOS agent's UDP relay wiring (`clones.rs`) looks clone ownership up from outside.
 #[cfg(target_os = "macos")]
 pub(crate) use lifecycle::clone_ownership;
 #[cfg(test)]
@@ -189,20 +191,17 @@ pub(super) fn try_exclusive() -> Result<MutexGuard<'static, ()>, String> {
         .map_err(|_| "VM operations unavailable".to_owned())
 }
 
-/// Runs on a blocking worker, holding the same guard as create until all cleanup has settled.
+/// Runs on a blocking worker, holding the same guard as create until all cleanup has settled. `fetch` brings the Hub's answer to
+/// one [`instance_inventory::Request`] of `node`, who the agent is there.
 pub(super) fn reconcile_task_orphans(
     _guard: MutexGuard<'static, ()>,
     sweep: &TaskSweep<'_>,
-    prefix: &str,
     node: &str,
-    fetch: impl FnOnce(String, Vec<u8>) -> Result<Vec<u8>, String>,
+    fetch: impl FnOnce(Vec<u8>) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u64>, String> {
     lifecycle::reconcile_orphans(sweep, || {
         let request = instance_inventory::Request::fresh();
-        let reply = fetch(
-            instance_inventory::subject(prefix, node),
-            serde_json::to_vec(&request).map_err(|e| e.to_string())?,
-        )?;
+        let reply = fetch(serde_json::to_vec(&request).map_err(|e| e.to_string())?)?;
         request.validate(node, &reply).map_err(str::to_owned)
     })
 }

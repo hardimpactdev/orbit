@@ -959,6 +959,7 @@ mod tests {
                 identity_mismatch: Arc::default(),
                 expected_environment: Arc::default(),
                 active_transport: Arc::default(),
+                session: tokio::sync::watch::channel(0).1,
                 panels: Arc::default(),
             };
             let uploads = Uploads::new(connection);

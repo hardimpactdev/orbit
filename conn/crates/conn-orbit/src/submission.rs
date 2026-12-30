@@ -26,7 +26,7 @@ pub const TASK_TITLE_MAX: usize = 160;
 /// `task:create`'s brief limit, in characters.
 pub const TASK_BRIEF_MAX: usize = 8000;
 
-/// The macOS runner of an interactive task: `{ node, vm_template }`.
+/// The macOS runner of a task: `{ node, vm_template }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TaskRunner {
     pub node: String,
@@ -48,7 +48,7 @@ pub struct TaskDraftSubmission {
     /// Left out, or `"backlog"`. A draft is never submitted in `todo`.
     pub status: Option<String>,
     pub issue: Option<u32>,
-    /// `"automated"` or `"interactive"`.
+    /// `"manual"` or `"autopilot"`.
     pub mode: Option<String>,
     pub runner: Option<TaskRunner>,
     /// A non-nil UUID, kept across retries. Save and start requires one.
@@ -223,9 +223,9 @@ fn validate(draft: &TaskDraftSubmission, start: bool) -> Result<(), TaskSubmitEr
     if draft
         .mode
         .as_deref()
-        .is_some_and(|m| !matches!(m, "automated" | "interactive"))
+        .is_some_and(|m| !matches!(m, "manual" | "autopilot"))
     {
-        errors.add("mode", "must be automated or interactive");
+        errors.add("mode", "must be manual or autopilot");
     }
     match draft.submission_id.as_deref() {
         Some(id) if !is_submission_id(id) => errors.add("submission_id", "must be a non-nil UUID"),

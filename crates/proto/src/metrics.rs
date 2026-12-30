@@ -1,11 +1,57 @@
 //! Exporter configuration and Caddy scrape targets.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use serde::{Deserialize, Serialize};
 
 pub const NODE_EXPORTER_PORT: u16 = 9100;
 pub const CADDY_METRICS_PORT: u16 = 19101;
+/// Where Prometheus listens on the node that runs Metrics, on the loopback address only.
+pub const PROMETHEUS_PORT: u16 = 19090;
+/// How often Prometheus scrapes each target, in seconds.
+pub const SCRAPE_SECONDS: i64 = 60;
+/// The Prometheus job that scrapes the Hub's event counters.
+pub const EVENT_COUNTERS_JOB: &str = "event-counters";
+/// The port of the native cAdvisor, or the first free one after it when node_exporter is there. The one that runs in Docker has
+/// another, so both can run while one takes over.
+pub const NATIVE_CADVISOR_PORT: u16 = 19104;
+/// Has cAdvisor read what is under every Instance's own cgroup, `/lxc.payload.<Incus project>_<container>`.
+const INSTANCES_ARGUMENT: &str = "--raw_cgroup_prefix_whitelist=/lxc.payload.";
+
+/// What cAdvisor reads beside the node itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CadvisorReads {
+    /// The containers of the node's Docker.
+    Docker,
+    /// Those, and the Instances. cAdvisor matches cgroups by prefix only, so the groups inside an Instance come along, and
+    /// Prometheus drops them.
+    Instances,
+}
+
+/// The arguments of cAdvisor, in Docker and native.
+#[must_use]
+pub fn cadvisor_arguments(address: SocketAddrV4, reads: CadvisorReads) -> Vec<String> {
+    let mut arguments = vec![
+        format!("--listen_ip={}", address.ip()),
+        format!("--port={}", address.port()),
+        "--enable_metrics=cpu,memory".into(),
+        "--store_container_labels=false".into(),
+        // Leaves out the systemd units of the node.
+        "--docker_only=true".into(),
+    ];
+    if reads == CadvisorReads::Instances {
+        arguments.push(INSTANCES_ARGUMENT.into());
+    }
+    arguments
+}
+
+/// Whether a cAdvisor with these `arguments` was told to read the Instances ([`cadvisor_arguments`]).
+#[must_use]
+pub fn reads_instances(arguments: &[String]) -> bool {
+    arguments
+        .iter()
+        .any(|argument| argument == INSTANCES_ARGUMENT)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaddyMetricsListener {
@@ -33,6 +79,13 @@ const fn node_exporter_port() -> u16 {
 pub struct ExporterConverged {
     pub docker_available: bool,
     pub caddy_metrics_configured: bool,
+}
+
+/// The native cAdvisor of a node that hosts Instances and has no Docker.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CadvisorConverge {
+    pub wireguard_ip: Ipv4Addr,
+    pub port: u16,
 }
 
 /// The listener and routed Instances Caddy currently serves.

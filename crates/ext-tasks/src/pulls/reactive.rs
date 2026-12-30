@@ -1382,9 +1382,8 @@ async fn reconcile_task(
             {
                 problem::settle(task, Decision::BaseRepair, None).await?;
                 problem::settle(task, Decision::Redraft, None).await?;
-                if crate::workflow::dispatch_pending(task).await? {
-                    crate::workflow::dispatch_with_host(host, task).await?;
-                }
+                // Feedback that waited meanwhile: its turn goes out, or the gate a manual task pauses at wakes it.
+                crate::workflow::dispatch_with_host(host, task).await?;
                 pull = live;
                 red_ci_recovery = None;
             }

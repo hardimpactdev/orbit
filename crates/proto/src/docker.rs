@@ -84,6 +84,10 @@ pub struct DockerStartup {
     /// Override Docker's own `HEALTHCHECK` test command (`CMD`), inheriting image timing settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub healthcheck_command: Option<Vec<String>>,
+    /// A program of the image, with its arguments, that accepts `files` before a container with them takes the place of
+    /// another. It runs in a container of its own, without a network and without the Process's volumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_command: Option<Vec<String>>,
 }
 
 /// Where Docker mounts a monitored host's filesystem inside a trusted container.
@@ -108,6 +112,13 @@ impl DockerStartup {
                 .files
                 .keys()
                 .all(|path| path_ok(path) && !path.contains('\0'))
+    }
+
+    /// Whether the optional check of `files` is a valid exec-form command.
+    pub fn valid_check(&self) -> bool {
+        self.check_command
+            .as_deref()
+            .is_none_or(crate::health_check::valid_command)
     }
 
     /// Whether the optional Docker `HEALTHCHECK` command is a valid exec-form command.
@@ -337,10 +348,13 @@ mod tests {
             host_network: true,
             host_inspection: Some(HostInspection::Cgroups),
             healthcheck_command: None,
+            check_command: None,
         };
         let wire = serde_json::to_value(&plain).unwrap();
+        // A container that was made before these existed keeps the hash of its spec.
         assert!(wire.get("healthcheck_command").is_none(), "{wire}");
-        assert!(plain.valid_healthcheck());
+        assert!(wire.get("check_command").is_none(), "{wire}");
+        assert!(plain.valid_healthcheck() && plain.valid_check());
         let decoded: DockerStartup = serde_json::from_value(wire).unwrap();
         assert_eq!(decoded, plain);
 
@@ -367,10 +381,15 @@ mod tests {
             vec!["wget".into(), "http://10.44.0.3:19102/healthz\n".into()],
         ] {
             let invalid = DockerStartup {
-                healthcheck_command: Some(bad),
+                healthcheck_command: Some(bad.clone()),
                 ..plain.clone()
             };
             assert!(!invalid.valid_healthcheck(), "{invalid:?}");
+            let invalid = DockerStartup {
+                check_command: Some(bad),
+                ..plain.clone()
+            };
+            assert!(!invalid.valid_check(), "{invalid:?}");
         }
     }
 }

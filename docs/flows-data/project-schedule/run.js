@@ -59,7 +59,7 @@
       "      G->>D: Create the task and link the run<br/>tasks · task_provenance · project_schedule_runs",
       "      %%> What it does:",
       "      %%> - judges the spec and the Project again with the rules of a `task:create` in `todo`",
-      "      %%> - one transaction creates an automated task without subtasks in `todo`, with `source_link` `orbit:schedule-run:<run id>`, and gives the run its `task_id` and `running`. The task starts once that commits, as in `task/start`",
+      "      %%> - one transaction creates an autopilot task without subtasks in `todo`, with `source_link` `orbit:schedule-run:<run id>`, and gives the run its `task_id` and `running`. The task starts once that commits, as in `task/start`",
       "      %%> - a refusal leaves no task and takes the queued run back, so the key can be used again",
       "    end",
       "  else target_kind workflow",

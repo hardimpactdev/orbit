@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use orbit_bus_client::client::LogReader;
 use orbit_proto::conn::{ReceiptFile, Work};
+use orbit_proto::dashboard;
 use orbit_proto::dependencies::Inventory;
 use orbit_proto::firewall::Report;
 use orbit_proto::rpc::{Answer, Call, kind};
@@ -28,6 +29,8 @@ struct Desk {
     go_on: Option<Arc<Notify>>,
     running: AtomicUsize,
     ended: AtomicUsize,
+    /// How often it was looked at an order that never ends.
+    looks: AtomicUsize,
 }
 
 impl Desk {
@@ -116,6 +119,18 @@ impl rpc::Handler for Desk {
         self.note(&call);
         Ok(None)
     }
+    async fn metrics_dashboard(&self, call: dashboard::Query) -> Result<dashboard::Reply, String> {
+        self.note(&call);
+        Ok(dashboard::Reply::gap(&call, dashboard::Reason::TimedOut))
+    }
+    fn order_outcome(&self, id: &str) -> Result<rpc::OrderOutcomeReply, String> {
+        if id == "op.long" {
+            self.looks.fetch_add(1, Ordering::SeqCst);
+            return Ok(rpc::OrderOutcomeReply::Running);
+        }
+        self.handled.lock().unwrap().push(rpc::OrderOutcome::KIND);
+        Ok(rpc::OrderOutcomeReply::Ended(ended(id)))
+    }
     fn cancel_order(&self, call: rpc::CancelOrder) -> Result<rpc::CancelOrderReply, String> {
         self.note(&call);
         Ok(rpc::CancelOrderReply::Finished)
@@ -188,6 +203,10 @@ impl rpc::Handler for Desk {
         self.note(&call);
         Ok(rows(call.sql.len()))
     }
+}
+
+fn ended(id: &str) -> orbit_proto::ActionResult {
+    orbit_proto::ActionResult::success(uuid::Uuid::nil(), json!({"id": id}))
 }
 
 fn work(instance: u64) -> Work {
@@ -287,6 +306,12 @@ fn valid_calls() -> Vec<Case> {
         serde_json::from_value(models["list"]["answer"]["catalog"].clone()).unwrap();
     let revision = catalog.revision;
     let handoff = uuid::Uuid::from_u128(9);
+    let counted = dashboard::Query {
+        scope: dashboard::Scope::Node { id: handoff },
+        epoch: handoff,
+        end: "2026-12-30T10:42:00Z".parse().unwrap(),
+        period: dashboard::Period::Day,
+    };
     vec![
         valid(
             &rpc::ModelCatalogDeliver {
@@ -368,6 +393,10 @@ fn valid_calls() -> Vec<Case> {
         valid(&rpc::DockerAvailable, Ok(true)),
         valid(&rpc::CaddyMetricsDiscovery, Ok(None)),
         valid(
+            &counted,
+            Ok(dashboard::Reply::gap(&counted, dashboard::Reason::TimedOut)),
+        ),
+        valid(
             &rpc::WebsocketHealth(App {
                 app_id: "chat".into(),
                 key: "key".into(),
@@ -430,6 +459,13 @@ fn valid_calls() -> Vec<Case> {
             Ok(broker(&[4222, 4253])),
         ),
         valid(
+            &rpc::OrderOutcome {
+                id: "op.0".into(),
+                wait_seconds: 5,
+            },
+            Ok(rpc::OrderOutcomeReply::Ended(ended("op.0"))),
+        ),
+        valid(
             &rpc::CancelOrder {
                 id: "op.0".into(),
                 kind: "node.converge".into(),
@@ -457,13 +493,17 @@ fn process_logs(name: &str) -> rpc::ProcessLogs {
     }
 }
 
-/// Every kind that the node answers has exactly one valid call here. The two whose names stand apart from [`kind::ALL`] are calls
+/// Every kind that the node answers has exactly one valid call here. Those whose names stand apart from [`kind::ALL`] are calls
 /// too.
 fn assert_complete(calls: &[Case]) {
     let mut own: Vec<_> = calls.iter().map(|call| call.kind).collect();
     let mut all = [
         kind::ALL,
-        &[rpc::CancelOrder::KIND, rpc::DependencyScan::KIND],
+        &[
+            rpc::OrderOutcome::KIND,
+            rpc::CancelOrder::KIND,
+            rpc::DependencyScan::KIND,
+        ],
     ]
     .concat();
     own.sort_unstable();
@@ -670,6 +710,37 @@ async fn at_most_so_many_calls_run_and_one_that_began_is_finished() {
     })
     .await;
     assert_eq!(running(), rpc::SLOTS);
+}
+
+/// However many ask about an order that goes on, the calls that do something get their slots. Each question is answered in the time that
+/// it names, and nobody looks after that.
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_for_an_order_to_end_holds_up_no_call() {
+    let line = Line::start().await;
+    let desk = Arc::new(Desk::default());
+    let _calls = serve_calls(&line.node, NODE, Arc::clone(&desk))
+        .await
+        .unwrap();
+    let ask = json!({"id": "op.long", "wait_seconds": 3});
+    let looks = || desk.looks.load(Ordering::SeqCst);
+    let began = std::time::Instant::now();
+    let asked = (0..2 * rpc::SLOTS).map(|_| over_bus(&line, rpc::OrderOutcome::KIND, &ask));
+    let other = async {
+        eventually("all of them look", || looks() >= 2 * rpc::SLOTS).await;
+        let answer = over_bus(&line, kind::DOCKER_AVAILABLE, &Value::Null).await;
+        (said(&answer), began.elapsed())
+    };
+    let (answers, (other, after)) = tokio::join!(futures::future::join_all(asked), other);
+    assert_eq!(other, Ok(json!(true)));
+    let waited = Duration::from_secs(3);
+    assert!(after < waited, "it was held up for {after:?}");
+    assert!(began.elapsed() >= waited);
+    for answer in answers {
+        assert_eq!(said(&answer), Ok(json!("running")));
+    }
+    let before = looks();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(looks(), before);
 }
 
 /// Logs that a test writes. The request is the log's name.

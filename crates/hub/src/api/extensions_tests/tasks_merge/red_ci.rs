@@ -1430,7 +1430,8 @@ async fn a_real_failure_the_task_ignores_after_ci_infrastructure_ends_the_wait()
         crate::extensions::settle_background().await;
         for &task in &tasks {
             assert_eq!(admission_refusal(&s, task).await, CI_INFRA_FAILURE);
-            db::sql("UPDATE tasks SET mode = 'interactive' WHERE id = ?1")
+            // A task still in its edit loop takes no red CI round.
+            db::sql("UPDATE task_workflows SET state = json_set(state, '$.interactive', json('{\"turns\": 1}')) WHERE task_id = ?1")
                 .unwrap()
                 .bind(task)
                 .statement()
@@ -1947,6 +1948,70 @@ async fn green_ci_rerun_recovers_approved_draft_from_check_failed_and_enqueues()
         assert_eq!(shown["data"]["needs_attention"], json!(false), "{shown}");
         assert_eq!(github.lock().unwrap().ready_calls, 1);
         assert!(github.lock().unwrap().enqueues.contains(&61));
+    })
+    .await;
+}
+
+/// A manual task paused for red CI gets a review comment, and then the rerun is green: the comment opens the next gate on
+/// an awake task instance, and the head does not merge past it.
+#[tokio::test]
+async fn green_ci_rerun_of_a_manual_task_pauses_for_the_feedback_that_waited() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "on"})).await.0,
+            StatusCode::OK
+        );
+        db::sql("UPDATE tasks SET mode = 'interactive' WHERE id = ?1")
+            .unwrap()
+            .bind(task)
+            .statement()
+            .await
+            .unwrap();
+        {
+            let mut gh = github.lock().unwrap();
+            gh.pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
+            gh.actions = vec![failure("lint")];
+            gh.logs.insert("lint", Ok("transient flake".into()));
+        }
+        let gate = async || {
+            let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+            shown["data"].clone()
+        };
+        tick().await;
+        let shown = gate().await;
+        assert_eq!(shown["manual_gate"], "post_publish_attention", "{shown}");
+        db::sql(
+            "INSERT INTO task_feedback_fixups (task_id, source, brief, ci_charge)
+             VALUES (?1, 'review:5', 'Handle an empty cart.', 'none')",
+        )
+        .unwrap()
+        .bind(task)
+        .statement()
+        .await
+        .unwrap();
+
+        github.lock().unwrap().actions = vec![("lint", "completed", Some("success"))];
+        tick().await;
+        let shown = gate().await;
+        assert_eq!(shown["manual_gate"], "post_publish_attention", "{shown}");
+        let detail = &shown["manual_gate_context"]["detail"];
+        assert_eq!(detail, "Handle an empty cart.", "{shown}");
+        let asleep = db::sql(
+            "SELECT json_extract(state, '$.gate.wake') FROM task_workflows WHERE task_id = ?1",
+        )
+        .unwrap()
+        .bind(task)
+        .scalar::<Option<bool>>()
+        .await
+        .unwrap()
+        .flatten();
+        assert_eq!(asleep, None, "the gate has its awake task instance");
+        // The fixture's two other tasks are green too; this one stays out of the queue.
+        assert_eq!(github.lock().unwrap().enqueues, [62, 63]);
     })
     .await;
 }

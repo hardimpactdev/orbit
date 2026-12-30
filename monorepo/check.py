@@ -79,6 +79,7 @@ import plan as ci_plan  # noqa: E402
 import surfaces  # noqa: E402
 
 REMOTE_CONTROL = surfaces.REMOTE_CONTROL.rstrip("/")
+LIVE_BUS_LABEL = "realtime tests with a real orbit-bus"
 LIVE_NATS_ARGS = ("live_nats_", "--", "--ignored", "--test-threads=4")
 WORKSPACE_DIRS = [ws.dir for ws in surfaces.CONN_WORKSPACES] + [".", REMOTE_CONTROL]
 # Lockfiles that must not change during a check run (the fixture lockfile included).
@@ -382,6 +383,11 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         ]
     if sel.core:
         steps += cargo_group("conn-core", "conn", None if "" in sel.core else sorted(sel.core), True)
+        if sel.core & {"", "conn-orbit"}:
+            # Its `live_bus_*` tests need an orbit-bus of this tree, which no Conn crate may depend on. No CI job runs
+            # them, so --task-check never defers this step.
+            steps.append(Step("conn-core", LIVE_BUS_LABEL, ".", ["conn/crates/conn-orbit/tests/live-bus.sh"],
+                              conn_cargo_env(), needs="" if IS_LINUX else "linux (orbit-bus, dev/cargo.sh)", kind="platform"))
     if sel.gpui:
         steps += cargo_group("conn-desktop", "conn/apps/gpui", None, False)
     if sel.server:

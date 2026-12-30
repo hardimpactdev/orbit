@@ -157,8 +157,6 @@ com.apple.security.print
 com.apple.systemevents
 com.example.app
 com.exampleevil.app
-com.orbit.agent
-com.orbit.agent.swap
 com.wireguard.macos
 com.wireguard.macos.network-extension
 command.deadline_exceeded
@@ -385,6 +383,7 @@ docker.archive_failed
 docker.available
 docker.binding_invalid
 docker.cdi_unavailable
+docker.check_failed
 docker.container_not_owned
 docker.create_failed
 docker.egress_required
@@ -429,6 +428,7 @@ file.input_invalid
 file.source_link
 file.source_missing
 file.source_not_file
+firewall.access
 firewall.admin_set_empty
 firewall.allow
 firewall.allow_unavailable
@@ -770,6 +770,10 @@ memory.swap.current
 memory.swap.max
 metrics.caddy_configure
 metrics.caddy_discovery
+metrics.cadvisor_converge
+metrics.cadvisor_not_ready
+metrics.cadvisor_remove
+metrics.dashboard
 metrics.docker_answers
 metrics.exporter_action_failed
 metrics.exporter_converge
@@ -808,22 +812,7 @@ node.unsupported_platform
 node.wireguard_converge
 node.wireguard_lan_peers
 object.missing
-op.0
-op.1
-op.after_drop
-op.after_flush_err
-op.after_flush_timeout
-op.check.1
-op.fenced
-op.late_cancel
-op.new.1
-op.new.2
 op.process-create.0
-op.queued.1
-op.short.1
-op.sign.0
-op.sign.1
-op.sign.2
 operation.cancel
 operation.cancel_failed
 operation.cancelled
@@ -847,6 +836,7 @@ order.answer_too_large
 order.expired
 order.invalid
 order.outcome
+order.outcome_failed
 order.unavailable
 order.wrong_node
 org.cef.framework
@@ -897,6 +887,7 @@ process.restart_failed
 process.rollback_failed
 process.start
 process.start_failed
+process.startup_check
 process.status_failed
 process.stop
 process.stop_failed

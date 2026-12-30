@@ -389,3 +389,61 @@ fn devices_panel_target_and_status_are_exact() {
     }
     assert!(answer("failed").is_err(), "a failure is not ok");
 }
+
+/// The voice call signaling: both methods, every event and refusal the samples hold, and SDP
+/// that no `Debug` shows.
+#[test]
+fn voice_owner_round_trip() {
+    use conn_contract::{
+        OrchestrationVoiceCallErrorReason as Reason, OrchestrationVoiceCallEvent as Event,
+        from_json, rpc::orchestration as rpc, to_json,
+    };
+    use serde_json::json;
+    for (tag, stream) in [
+        ("orchestration.startVoiceCall", true),
+        ("orchestration.stopVoiceCall", false),
+    ] {
+        let method = conn_contract::method(tag).expect("in the contract");
+        assert_eq!((method.stream, method.origin.as_str()), (stream, "fork"));
+    }
+    let voice: Vec<Fixture> = sampled()
+        .into_iter()
+        .filter(|f| f.key.contains("_voice_call::"))
+        .collect();
+    let values = |key: &str, field: &str| -> std::collections::BTreeSet<String> {
+        voice
+            .iter()
+            .filter(|f| f.key == format!("rpc::orchestration::{key}"))
+            .filter_map(|f| f.value.get(field)?.as_str().map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(values("start_voice_call::Item", "kind").len(), 2);
+    assert_eq!(values("start_voice_call::Item", "reason").len(), 4);
+    assert_eq!(values("start_voice_call::Error", "reason").len(), 6);
+    report("voice", check(voice));
+
+    let sdp = "v=0\r\na=ice-pwd:synthetic\r\n";
+    let start = json!({"callId": "c", "threadId": "t", "sdp": sdp});
+    let answer = json!({"kind": "answer", "callId": "c", "sdp": sdp});
+    let decoded: rpc::start_voice_call::Payload = from_json(start.clone()).expect("offer");
+    let event: rpc::start_voice_call::Item = from_json(answer.clone()).expect("answer");
+    assert!(matches!(&event, Event::Answer(a) if a.sdp == sdp));
+    for shown in [
+        format!("{decoded:?}"),
+        format!("{event:?}"),
+        format!("{event:#?}"),
+    ] {
+        assert!(!shown.contains("synthetic"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
+    }
+    assert_eq!((to_json(&decoded), to_json(&event)), (start, answer));
+
+    for missing in [
+        json!({"callId": "c", "threadId": "t"}),
+        json!({"threadId": "t", "sdp": sdp}),
+    ] {
+        assert!(from_json::<rpc::start_voice_call::Payload>(missing).is_err());
+    }
+    assert!(from_json::<rpc::start_voice_call::Item>(json!({"kind": "ringing"})).is_err());
+    assert_eq!(to_json(&Reason::NotOwner), json!("not-owner"));
+}

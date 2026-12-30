@@ -2052,6 +2052,8 @@ pub(super) mod tests {
                     revoking: false,
                     ssh_ports: None,
                     boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
+                    access: None,
+                    switch: None,
                     wireguard_listen_port: None,
                     applied: None,
                 }),

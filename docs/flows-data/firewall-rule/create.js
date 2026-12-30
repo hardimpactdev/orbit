@@ -60,7 +60,7 @@
       "        Note over GW: Build and number the snapshot<br/>Save it with the rule change",
       "        %%> What it does:",
       "        %%> - holds everything the Hub decides about the node's firewall: the operator rules, the transport ports and the Cluster LAN peers. Roles, SSH ports and bridges stay facts the agent reads itself; it renders the snapshot on the ones the Hub confirmed, so a failed role order never comes in with a rule",
-      "        %%> - for an agent that announces `firewall.strict` it also names the node's access, which is `legacy`, and its LAN address. Any other agent never gets these members; a missing `access` means `legacy`. For one that announces `firewall.grants` it names the node's own addresses that its peers dial (`peer_addresses`)",
+      "        %%> - for an agent that announces `firewall.strict` it also names the access that the node confirmed, and its LAN address. Any other agent never gets these members; a missing `access` means `legacy`. For one that announces `firewall.grants` it names the node's own addresses that its peers dial (`peer_addresses`)",
       "        %%> - a rule belongs to it when the last acknowledged snapshot held it or this change adds it; no other sender carries this rule before the change is settled",
       "        %%> - at the first contact with an agent that takes snapshots, the node's own `firewall.list` says which recorded rules it holds",
       "        %%> - the revision rises only when the content differs from the last numbered one. Before it gives out a new one, the Hub asks the node what it holds (`firewall.list`); its last report can be older than a revocation",

@@ -143,7 +143,7 @@ async fn unrelated_defects_are_filed_as_idle_backlog_tasks_and_leave_the_verdict
                 .contains(&format!("| {symbol} loses the last row\n"))
         );
         assert_eq!((new.project_id, new.status.as_str()), (1, "backlog"));
-        assert_eq!(new.mode, crate::model::TaskMode::Automated);
+        assert_eq!(new.mode, crate::model::TaskMode::Autopilot);
         assert!(new.runner.is_none() && new.issue.is_none());
         assert!(new.ready_at.is_none() && new.started_at.is_none());
         let objectives = new.objectives.as_ref().unwrap();

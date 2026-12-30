@@ -36,6 +36,7 @@ pub mod terminal;
 mod test_logins;
 mod text_generation;
 pub mod vcs;
+mod voice_calls;
 
 /// Services handlers may use. `None` until the owning track wires it in `main.rs`.
 #[derive(Clone, Default)]
@@ -93,6 +94,9 @@ pub struct Deps {
     /// Graceful shutdown coordinator that signals active WebSockets to send Close `1012`
     /// (`"service restart"`) and lets `serve.rs` wait briefly for close frames to flush.
     pub shutdown: Option<crate::session::Shutdown>,
+    /// Admits voice calls from clients (`voice_calls`). The one switch, off in production until
+    /// ORB-1004 tracks the turns a spoken request starts; tests turn it on.
+    pub voice_calls: bool,
 }
 
 impl std::fmt::Debug for Deps {
@@ -107,6 +111,7 @@ impl std::fmt::Debug for Deps {
 pub fn register_all(table: &mut MethodTable, deps: &Deps) {
     server::register(table, deps);
     orchestration::register(table, deps);
+    voice_calls::register(table, deps);
     projects::register(table, deps);
     preview::register(table, deps);
     local_servers::register(table, deps);

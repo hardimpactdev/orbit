@@ -2438,6 +2438,8 @@ mod tests {
             revoking: false,
             ssh_ports: None,
             boot: Some(BootUnitState::Enabled.into()),
+            access: None,
+            switch: None,
             wireguard_listen_port: None,
             applied: None,
         };
@@ -2479,6 +2481,8 @@ mod tests {
             revoking: false,
             ssh_ports: None,
             boot: Some(BootUnitState::Enabled.into()),
+            access: None,
+            switch: None,
             wireguard_listen_port: None,
             applied: None,
         };
@@ -2624,6 +2628,8 @@ mod tests {
                 revoking: false,
                 ssh_ports: None,
                 boot: Some(BootUnitState::Enabled.into()),
+                access: None,
+                switch: None,
                 wireguard_listen_port: None,
                 applied,
             });
@@ -2712,6 +2718,8 @@ mod tests {
                 revoking: false,
                 ssh_ports: None,
                 boot: Some(BootUnitState::Enabled.into()),
+                access: None,
+                switch: None,
                 wireguard_listen_port: None,
                 applied: None,
             });
@@ -3129,6 +3137,8 @@ mod tests {
             revoking: false,
             ssh_ports: None,
             boot: Some(BootUnitState::Enabled.into()),
+            access: None,
+            switch: None,
             wireguard_listen_port: None,
             applied: None,
         });

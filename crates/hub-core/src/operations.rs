@@ -126,6 +126,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::ROLE_ADD
         | action::ROLE_REMOVE
         | action::METRICS_EXPORTER_CONVERGE
+        | action::METRICS_CADVISOR_CONVERGE
         | action::NODE_APT_UPGRADE
         | action::NODE_CONVERGE
         | action::DEVICES_CONVERGE
@@ -225,6 +226,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::CONN_SESSION_REVOKE => CONN_SESSION_ACTION_TIMEOUT,
         action::WEBSOCKET_LISTENER
         | action::METRICS_EXPORTER_REMOVE
+        | action::METRICS_CADVISOR_REMOVE
         | action::INCUS_PEER_CLIENT_IDENTITY => WEBSOCKET_LISTENER_TIMEOUT,
         action::INCUS_PEER_TRUST_ENSURE => WEBSOCKET_LISTENER_TIMEOUT + confirm::TURN,
         // The node keeps the changed table only once it reached this Hub over a new connection.
@@ -250,6 +252,8 @@ pub fn call_timeout(kind: &str) -> Duration {
         rpc::kind::WEBSOCKET_HEALTH
         | rpc::kind::DOCKER_PROCESS_STATE
         | rpc::kind::CADDY_METRICS_DISCOVERY => Duration::from_secs(4),
+        // The agent stops by itself before that, and then says so.
+        rpc::kind::METRICS_DASHBOARD => orbit_proto::dashboard::BUDGET + Duration::from_secs(5),
         // The agent asks Docker for up to three seconds.
         rpc::kind::DOCKER_AVAILABLE | <rpc::DependencyScan as rpc::Call>::KIND => {
             Duration::from_secs(10)
@@ -1273,7 +1277,7 @@ pub fn conclude(op: &mut Operation, outcome: JobResult) {
 /// The Operation kinds a Hub restart resumes. Agent jobs resend under the same order IDs and
 /// read the agent's journal. The Hub release job reads the transient swap unit's journal.
 /// Every other kind ends at restart as `failed` ([`interrupt`]).
-pub const DURABLE: [&str; 16] = [
+pub const DURABLE: [&str; 17] = [
     kind::NODE_ADD,
     kinds::instances::CREATE,
     kinds::instances::DEPLOY,
@@ -1292,6 +1296,7 @@ pub const DURABLE: [&str; 16] = [
     kinds::firewall::ALLOW,
     kinds::firewall::DENY,
     kinds::firewall::REMOVE,
+    kinds::firewall::ACCESS,
 ];
 
 /// After a Hub restart: every running durable Operation runs again and waits for the orders it already sent;
@@ -1674,7 +1679,9 @@ async fn send_order_to(
     }
     // Held until the order ended: no other sender numbers a firewall snapshot while this one is under way.
     let firewall = Box::pin(crate::firewall::snapshot::beside(state, node, kind)).await?;
-    let snapshot = firewall.as_ref().map(|(_, snapshot)| snapshot);
+    let snapshot = firewall
+        .as_ref()
+        .and_then(|(_, snapshot)| snapshot.as_ref());
     state
         .firewall_ports
         .configure_order(kind, &mut params.0, snapshot)?;
@@ -2029,6 +2036,9 @@ pub(crate) mod tests {
         ] {
             assert!(budget(kind) >= worst_case + ACTION_TIMEOUT, "{kind}");
         }
+        // One that switches the access is confirmed in the same time.
+        let switch = json!({"snapshot": {"access": "strict"}, "switch": "firewall-switch-1"});
+        assert!(order_timeout(action::FIREWALL_APPLY, &switch) >= worst_case + ACTION_TIMEOUT);
         for kind in [
             action::HUB_SWITCH_EXECUTE,
             action::HUB_SWITCH_CONFIRM,

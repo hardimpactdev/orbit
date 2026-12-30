@@ -160,6 +160,9 @@ pub(crate) struct Fake {
     pub(super) gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// The error the next wake fails with; `None` wakes the task instance.
     wake_error: Mutex<Option<String>>,
+    /// The task instances whose Mac refuses to start another VM, and the task instance of each wake, in order.
+    pub(crate) vm_full: Mutex<Vec<i64>>,
+    pub(crate) wake_instances: Mutex<Vec<i64>>,
     /// The agent home files each wake carried, in order.
     pub(super) wake_files: Mutex<Vec<Vec<AgentHomeFile>>>,
     /// The code a freeze-only sleep refuses with; `None` puts the task instance to sleep.
@@ -227,7 +230,7 @@ pub(crate) struct Fake {
     /// While set, core keeps the start's copy across clones, lookups and destroys.
     pub(super) placed: Mutex<Option<Placed>>,
     /// How core refuses the next restricted clones, while set; otherwise the Project has no default Instance.
-    pub(super) clone_refusal: Mutex<Option<Refusal>>,
+    pub(crate) clone_refusal: Mutex<Option<Refusal>>,
     /// The restricted clones core was asked for.
     clones: std::sync::atomic::AtomicUsize,
     /// While set, a restricted clone succeeds at once with Instance [`INSTANCE`], as core's does once its node made the
@@ -235,14 +238,14 @@ pub(crate) struct Fake {
     pub(crate) clone_succeeds: std::sync::atomic::AtomicBool,
     /// While set, the next restricted clone notifies `clone_entered` and answers only once it is notified, as a slow
     /// core does: a test holds a start attempt mid-clone with it.
-    pub(super) clone_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
-    pub(super) clone_entered: Arc<tokio::sync::Notify>,
+    pub(crate) clone_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    pub(crate) clone_entered: Arc<tokio::sync::Notify>,
     /// While set, a transaction that leaves a task publication recorded rolls back, as a failed commit would.
     rollback_publication: Mutex<bool>,
     /// Optional `task_slots` reported for the fake Linux node (`None` = uncapped).
-    node_task_slots: Mutex<Option<u16>>,
+    pub(crate) node_task_slots: Mutex<Option<u16>>,
     /// The `task_slots` the fake Linux node's other task instances take.
-    used_task_slots: Mutex<usize>,
+    pub(crate) used_task_slots: Mutex<usize>,
     /// Whether the task instance's Project has a nested fleet, so its wake needs two `task_slots`.
     nested_fleet: Mutex<bool>,
     /// The `task_slots` the wake of a given task instance needs, before `nested_fleet` says it for all.
@@ -1385,6 +1388,13 @@ impl Host for Fake {
         Box::pin(async move {
             self.called("instance_wake");
             self.wake_files.lock().unwrap().push(files);
+            self.wake_instances.lock().unwrap().push(id);
+            if self.vm_full.lock().unwrap().contains(&id) {
+                return Err(Refusal::conflict(
+                    orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED,
+                    "The Mac runs two VMs.",
+                ));
+            }
             let gate = self.gate.lock().unwrap().clone();
             if let Some(gate) = gate {
                 gate.notified().await;
@@ -1535,6 +1545,18 @@ impl Host for Fake {
         unreachable!("metrics_exporter_remove")
     }
 
+    fn metrics_cadvisor_converge<'a>(
+        &'a self,
+        node: &'a str,
+        input: orbit_extension::CadvisorConverge,
+    ) -> BoxFuture<'a, HostResult<Result<(), Refusal>>> {
+        unreachable!("metrics_cadvisor_converge")
+    }
+
+    fn metrics_cadvisor_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        unreachable!("metrics_cadvisor_remove")
+    }
+
     fn metrics_caddy_configure<'a>(
         &'a self,
         node: &'a str,
@@ -1548,6 +1570,22 @@ impl Host for Fake {
         node: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<CaddyMetricsTargets>>> {
         unreachable!("metrics_caddy_targets")
+    }
+
+    fn dashboard_access<'a>(
+        &'a self,
+        caller: &'a orbit_extension::Caller,
+        scope: orbit_extension::dashboard::Scope,
+    ) -> BoxFuture<'a, HostResult<Option<Uuid>>> {
+        unreachable!("dashboard_access")
+    }
+
+    fn metrics_dashboard<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_extension::dashboard::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::dashboard::Reply>> {
+        unreachable!("metrics_dashboard")
     }
 
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>> {
@@ -2160,6 +2198,7 @@ pub(super) async fn task_with_instance() -> Row {
             issue: None,
             runner: None,
             mode: None,
+            owner: None,
             ready_at: None,
         },
         Utc::now(),
@@ -2453,6 +2492,7 @@ async fn a_merge_round_wakes_before_it_fetches_the_base(_app: Application) {
         round.clone(),
         Uuid::new_v4(),
         "Merge the base.",
+        crate::conflict::Source::Event,
     ))
     .await
     .unwrap();
@@ -2675,13 +2715,15 @@ pub(super) async fn interactive_started() -> Row {
             status: "running",
             issue: None,
             runner: None,
-            mode: Some(crate::model::TaskMode::Interactive),
+            mode: Some(crate::model::TaskMode::Manual),
+            owner: None,
             ready_at: None,
         },
         Utc::now(),
     )
     .await
     .unwrap();
+    crate::annotation::created_for_test(id).await;
     tasks_store::reserve_instance(id, NAME).await.unwrap();
     tasks_store::provisioned(id, INSTANCE, Utc::now())
         .await
@@ -4041,6 +4083,7 @@ async fn an_unreadable_workflow_state_falls_back_to_updated_at_without_failing_r
                 issue: None,
                 runner: None,
                 mode: None,
+                owner: None,
                 ready_at: None,
             },
             Utc::now(),
@@ -4246,25 +4289,25 @@ async fn assert_silent_work_stalls(live: orbit_proto::conn::ThreadActivity) {
 
 #[laravel::test(app = app)]
 async fn reconcile_watchdog_waits_for_a_settle_while_conn_holds_delegated_work(_app: Application) {
-    assert_silent_work_stalls(activity(
+    Box::pin(assert_silent_work_stalls(activity(
         1,
         30,
         "2026-12-17T22:47:19.000Z",
         None,
         Some(false),
-    ))
+    )))
     .await;
 }
 
 #[laravel::test(app = app)]
 async fn reconcile_watchdog_waits_for_a_settle_while_conn_reports_a_live_run(_app: Application) {
-    assert_silent_work_stalls(activity(
+    Box::pin(assert_silent_work_stalls(activity(
         2,
         31,
         "2026-12-17T22:47:19.000Z",
         Some("run:2"),
         None,
-    ))
+    )))
     .await;
 }
 
@@ -4972,6 +5015,7 @@ mod deferred_wakes {
                 issue: None,
                 runner: None,
                 mode: None,
+                owner: None,
                 ready_at: None,
             },
             Utc::now(),
@@ -5408,6 +5452,9 @@ mod park_tests;
 
 #[path = "turn_tests.rs"]
 mod turn_tests;
+
+#[path = "gate_tests.rs"]
+mod gate_tests;
 
 #[path = "task_teardown_safety.rs"]
 mod task_teardown_safety;

@@ -37,9 +37,8 @@ use serde_json::{Value, json};
 use tokio::{runtime::Handle, sync::Notify};
 
 use super::{
-    host,
-    nats::{self, MacContext},
-    vmpal,
+    context::{self, MacContext},
+    host, vmpal,
     wireguard::WireGuardManager,
 };
 
@@ -67,7 +66,7 @@ pub(super) type Terminal = Relay<MacRex>;
 
 /// The Terminal of this Mac, closed until its first order. `report_wanted` wakes the state publisher.
 pub(super) fn system(wireguard: WireGuardManager, report_wanted: Arc<Notify>) -> Arc<Terminal> {
-    let rex = MacRex::new(Host::system(), move || nats::wireguard_ip(&wireguard));
+    let rex = MacRex::new(Host::system(), move || context::wireguard_ip(&wireguard));
     Arc::new(Relay::new(rex, report_wanted))
 }
 

@@ -5,11 +5,11 @@
 //! later batch is held under the reserved task in the same transaction, then routed by that task's [`Stage`]:
 //!
 //! - [`Stage::Pending`] (`backlog` or `todo`): the batch waits, appended to the task's queue.
-//! - [`Stage::Editing`] (an interactive task its own turns still edit): it goes as one follow-up turn through the same
+//! - [`Stage::Editing`] (its own turns still edit the task): it goes as one follow-up turn through the same
 //!   admission as `task:turn`, under a request ID the batch keeps, so a replay is that turn again.
 //! - [`Stage::Finishing`] (at work, being checked or reviewed, or waiting for a publication): it waits. Nothing touches
 //!   the frozen candidate; the batch goes once the pull request is open, or with the next turn should review send the
-//!   interactive task back to editing.
+//!   task back to editing.
 //! - [`Stage::PullRequestOpen`]: it goes as a correction round on the open pull request, through the same
 //!   approved-head checks as `task:request-changes`; while those refuse (a feedback, conflict or publication round),
 //!   it waits.
@@ -62,7 +62,7 @@ pub(crate) enum Route {
     Created,
     /// The batch waits in the task's queue.
     Held,
-    /// The batch went as an interactive follow-up turn.
+    /// The batch went as a follow-up turn of the edit loop.
     Turn,
     /// The batch went as a correction round on the open pull request.
     Correction,
@@ -103,6 +103,36 @@ pub(crate) struct Arrival {
     pub carried: Vec<String>,
 }
 
+/// Whether an annotation batch created `task`: such a task edits in turns of its own until `task:finish`.
+pub(crate) async fn created_task(task: i64) -> HostResult<bool> {
+    Ok(store::sql(
+        "SELECT EXISTS (SELECT 1 FROM task_annotation_batches WHERE task_id = ?1 AND route = 'created')",
+    )?
+    .bind(task)
+    .scalar::<bool>()
+    .await
+    .map_err(database_error)?
+    .unwrap_or(false))
+}
+
+/// Makes `task` one an annotation batch created, for a test of its edit loop.
+#[cfg(test)]
+pub(crate) async fn created_for_test(task: i64) {
+    let project = tasks::find(task).await.unwrap().project_id;
+    let batch = format!("batch-of-{task}");
+    record(
+        project,
+        Kind::Annotator,
+        &batch,
+        task,
+        None,
+        "",
+        Route::Created,
+    )
+    .await
+    .unwrap();
+}
+
 /// The reserved task's stage.
 pub(crate) async fn stage(task: &Row) -> HostResult<Stage> {
     let status = tasks::status_of(task)?;
@@ -112,7 +142,7 @@ pub(crate) async fn stage(task: &Row) -> HostResult<Stage> {
     if matches!(status, TaskStatus::Backlog | TaskStatus::Todo) {
         return Ok(Stage::Pending);
     }
-    if workflow::interactive_editing(task).await? {
+    if workflow::interactive_editing(task.id).await? {
         return Ok(Stage::Editing);
     }
     if status == TaskStatus::WaitingForReview && publish::pull_request(task.id).await?.is_some() {
@@ -521,7 +551,7 @@ async fn delivered(task: i64, delivery: Uuid, route: Route) -> HostResult<()> {
     Ok(())
 }
 
-/// Sends a delivery as an interactive follow-up turn, through `task:turn`'s admission under the task lock. A turn the
+/// Sends a delivery as a follow-up turn of the edit loop, through `task:turn`'s admission under the task lock. A turn the
 /// task refuses now (busy, waking, waiting for input, or a dispatch Conn did not acknowledge) leaves the batches held
 /// under the same request ID.
 async fn send_turn(

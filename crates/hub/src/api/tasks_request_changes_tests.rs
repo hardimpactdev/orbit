@@ -467,9 +467,8 @@ async fn an_unpublished_approval_is_refused_and_ineligible_requests_change_nothi
         set("UPDATE instances SET status = 'failed' WHERE id = (SELECT instance_id FROM task_instances WHERE task_id = ?1)", &task).await;
         refused(&s, &task, &head, "tasks.instance_unavailable").await;
         set("UPDATE instances SET status = 'active' WHERE id = (SELECT instance_id FROM task_instances WHERE task_id = ?1)", &task).await;
-        // An interactive task still edited before `task:finish` is refused; after it, it is offered as an automated one.
+        // A task still in its edit loop is refused; after `task:finish` it is offered as any other.
         set("UPDATE tasks SET mode = 'interactive' WHERE id = ?1", &task).await;
-        refused(&s, &task, &head, "tasks.not_correctable").await;
         interactive_state(&task, &json!({"turns": 1})).await;
         refused(&s, &task, &head, "tasks.not_correctable").await;
         interactive_state(&task, &json!({"turns": 1, "finished_commit": C2})).await;

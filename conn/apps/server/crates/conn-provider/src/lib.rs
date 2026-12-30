@@ -23,6 +23,7 @@ pub mod goal;
 pub mod manifest;
 pub mod mcp_apps;
 pub mod mcp_results;
+pub mod realtime;
 mod retention;
 mod set;
 pub mod tool_output;
@@ -519,6 +520,24 @@ pub trait Session: Send + Sync {
         _input: AwaitBackgroundTasksInput,
     ) -> BoxFuture<'_, ProviderResult<Vec<String>>> {
         unsupported("await_background_tasks")
+    }
+
+    /// Starts a voice call on the native thread and waits for its answer. One call at a time.
+    /// When it fails, the provider holds nothing of the call any more. To give up, call
+    /// [`Session::stop_call`] and keep polling this future: dropping it leaves the call behind.
+    /// The stop finds the call from this future's first poll on, also while the thread loads,
+    /// and a call stopped before its offer went out is never sent.
+    fn start_call(
+        &self,
+        _input: realtime::StartCallInput,
+    ) -> BoxFuture<'_, Result<realtime::StartedCall, realtime::CallFailure>> {
+        Box::pin(async { Err(realtime::CallFailure::Unsupported) })
+    }
+
+    /// Ends the call `call`, also while it starts, and returns once the provider let go of it.
+    /// Any other id, such as one that ended already, changes nothing.
+    fn stop_call(&self, _call: u64) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
     }
 
     /// `uploadFeedback`: sends this provider thread and the provider's logs to the vendor
@@ -1283,6 +1302,11 @@ impl std::error::Error for ProviderError {}
 #[doc(hidden)]
 pub mod testing {
     use serde_json::{Value, json};
+
+    /// How many hold this SDP, `sdp` itself included.
+    pub fn sdp_holders(sdp: &crate::realtime::Sdp) -> usize {
+        std::sync::Arc::strong_count(&sdp.0)
+    }
 
     /// A received Hub catalog that has `model` for `provider`, for a test whose CLI is not
     /// probed.

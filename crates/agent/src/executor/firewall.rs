@@ -55,6 +55,8 @@ mod revoke;
 mod ssh;
 #[cfg(test)]
 mod strict_tests;
+#[cfg(test)]
+mod switch_tests;
 mod transaction;
 
 use facts::{Facts, Moved, Part};
@@ -177,6 +179,14 @@ impl Stored {
             snapshot.exposures = strict.exposures;
         }
         Some(snapshot.digest())
+    }
+
+    /// The access this content gives.
+    const fn access(&self) -> Access {
+        match self.strict {
+            Some(_) => Access::Strict,
+            None => Access::Legacy,
+        }
     }
 
     /// The policy this content gives on `facts` of the node, of which a step can have `moved` one already.
@@ -1166,8 +1176,21 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
 
     /// `firewall.apply`: applies a newer snapshot. A repeat of the applied one changes nothing.
     fn apply_snapshot(&self, input: &Apply) -> Result<Value, ActionError> {
-        let _turn = self.turn(confirm::TURN).map_err(store_failure)?;
-        let (mode, confirmed) = self.configured().map_err(store_failure)?;
+        let order = input.switch.as_deref();
+        let turn = self.turn_of(order)?;
+        let apply = || self.apply_in_turn(input, turn.mode, &turn.confirmed);
+        match order {
+            Some(order) => self.switch(order, &input.snapshot, apply),
+            None => apply(),
+        }
+    }
+
+    fn apply_in_turn(
+        &self,
+        input: &Apply,
+        mode: PolicyMode,
+        confirmed: &Stored,
+    ) -> Result<Value, ActionError> {
         let answer = |held: &Stored, changed: bool| {
             json!({
                 "table": table(&self.roles.prefix),
@@ -1178,11 +1201,11 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
         };
         if !confirmed.is_older_than(&input.snapshot)? {
             // It is not applied while `ufw` still holds rules that it takes away.
-            if self.applied(&confirmed).map_err(store_failure)? != confirmed.applied() {
-                let loaded = self.load_confirmed(&confirmed).map_err(store_failure)?;
+            if self.applied(confirmed).map_err(store_failure)? != confirmed.applied() {
+                let loaded = self.load_confirmed(confirmed).map_err(store_failure)?;
                 finished(loaded.unfinished)?;
             }
-            return Ok(answer(&confirmed, false));
+            return Ok(answer(confirmed, false));
         }
         let sent = Sent::Snapshot(Box::new(input.snapshot.clone()));
         if let Some(id) = input.adds {
@@ -1193,8 +1216,8 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
                 .find(|rule| rule.id == id)
                 .ok_or_else(input_invalid)?;
             rules::check(rule).map_err(coded)?;
-            if self.makes_unnecessary(mode, &confirmed, &sent, rule)? {
-                let mut out = answer(&confirmed, false);
+            if self.makes_unnecessary(mode, confirmed, &sent, rule)? {
+                let mut out = answer(confirmed, false);
                 out["protected"] = true.into();
                 return Ok(out);
             }
@@ -1205,7 +1228,7 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             diagnostics,
             unfinished,
         } = self
-            .change(&sent, None, Part::Nothing)
+            .change_from(confirmed, &sent, None, Part::Nothing)
             .map_err(store_failure)?;
         finished(unfinished)?;
         let mut out = answer(&self.held().map_err(store_failure)?, changed);
@@ -1266,16 +1289,34 @@ impl<N: Kernel + Copy> HostFirewall<'_, N> {
             revoking: self.is_revoking(),
             ssh_ports: Some(firewall.policy.ssh_ports.iter().copied().collect()),
             boot: (mode == PolicyMode::Enforce).then(|| self.boot_unit()),
+            access: Some(stored.access()),
+            switch: self.candidates()?.switch,
         }))
     }
 
     /// The node's rules, its table and its snapshot. It answers before the external firewall could be checked too, with
     /// the coexistence table such a node runs: the Hub needs the rules to build the first snapshot.
+    ///
+    /// All of it is read in one turn, so that it fits together. While another change has the turn it is read all the same and
+    /// says so: that change can wait for this very Hub, which must not wait for it.
     fn list(&self) -> Result<Report, String> {
+        let turn = match self.turn(std::time::Duration::ZERO) {
+            Err(error) if error.starts_with("firewall.busy") => None,
+            turn => Some(turn?),
+        };
         let stored = self.held()?;
-        self.confirmed_firewall(&stored)
+        let candidates = self.candidates()?;
+        let listed = self
+            .confirmed_firewall(&stored)
             .list(self.applied(&stored)?)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        Ok(Report {
+            access: Some(stored.access()),
+            pending: candidates.is_pending(),
+            switch: candidates.switch,
+            busy: turn.is_none(),
+            ..listed
+        })
     }
 
     fn set_lan_database(
@@ -2220,6 +2261,7 @@ pub(crate) mod tests {
         Apply {
             snapshot,
             adds: None,
+            switch: None,
         }
     }
 
@@ -2736,6 +2778,7 @@ pub(crate) mod tests {
         let held = (kernel.ruleset(), kernel.applied(&settings));
         for port in ["51821", "51822"] {
             let refused = host.apply_snapshot(&Apply {
+                switch: None,
                 snapshot: snapshot(2, vec![rule(1, Verdict::Deny, port)], Vec::new()),
                 adds: Some(1),
             });
@@ -3731,6 +3774,7 @@ pub(crate) mod tests {
         let first = snapshot(1, vec![rule(1, Verdict::Allow, "8080")], Vec::new());
         host.apply_snapshot(&only(first.clone())).unwrap();
         let add = |revision, added: FirewallRule| Apply {
+            switch: None,
             adds: Some(added.id),
             snapshot: snapshot(
                 revision,

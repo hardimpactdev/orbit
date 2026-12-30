@@ -773,6 +773,10 @@ fn listen_error(endpoint: impl std::fmt::Display, error: &std::io::Error) -> Str
     format!("{code}: cannot listen on {endpoint}: {error}")
 }
 
+/// Where Linux tests ask for an IPv4 wildcard ([`unclaimed_wildcard`]).
+#[cfg(all(test, target_os = "linux"))]
+const WILDCARD_PROBE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+
 /// Refuses a port a wildcard socket holds: a probe binds each wildcard with `SO_REUSEADDR`, which only an exact holder
 /// refuses, and is dropped without listening.
 fn unclaimed_wildcard(port: u16) -> Result<(), String> {
@@ -793,7 +797,7 @@ fn unclaimed_wildcard(port: u16) -> Result<(), String> {
         // still conflicts with every IPv4 wildcard listener. Keep the IPv6 probe IPv6-only.
         #[cfg(all(test, target_os = "linux"))]
         let wildcard = if wildcard.is_ipv4() {
-            SocketAddr::from(([127, 0, 0, 2], port))
+            SocketAddr::from((WILDCARD_PROBE, port))
         } else {
             rustix::net::sockopt::set_ipv6_v6only(&probe, true).expect("IPv6-only wildcard probe");
             wildcard
@@ -1077,7 +1081,35 @@ pub(crate) mod fake {
     }
 
     /// Sockets tests bound on private endpoints, each waiting for the route that binds its address.
-    static CLAIMS: Mutex<Vec<(SocketAddrV4, TcpSocket)>> = Mutex::new(Vec::new());
+    static CLAIMS: Mutex<Vec<(SocketAddrV4, Claimed)>> = Mutex::new(Vec::new());
+
+    /// What a claim holds: the endpoint, and on Linux its port on [`WILDCARD_PROBE`] as well.
+    struct Claimed {
+        socket: TcpSocket,
+        _probed: Option<TcpSocket>,
+    }
+
+    /// Holds `port` where the route asks for a wildcard that has it. The kernel would give the port to a listener of another test
+    /// there, and the route would refuse it.
+    #[cfg(target_os = "linux")]
+    fn hold_probed(at: SocketAddrV4) -> std::io::Result<Option<TcpSocket>> {
+        if *at.ip() == WILDCARD_PROBE {
+            // The claim itself is there.
+            return Ok(None);
+        }
+        let socket = TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        socket.bind((WILDCARD_PROBE, at.port()).into())?;
+        // Nobody else binds beside it, as with the claim itself.
+        socket.set_reuseaddr(false)?;
+        Ok(Some(socket))
+    }
+
+    /// macOS asks for the wildcards themselves ([`wildcard_free`]).
+    #[cfg(not(target_os = "linux"))]
+    fn hold_probed(_at: SocketAddrV4) -> std::io::Result<Option<TcpSocket>> {
+        Ok(None)
+    }
 
     /// How many loopback ports a test's setup tries before it gives up on finding one that is also free on the private
     /// address.
@@ -1088,7 +1120,8 @@ pub(crate) mod fake {
     pub(super) fn take_claim(at: SocketAddrV4) -> Option<TcpSocket> {
         let mut claims = CLAIMS.lock().unwrap_or_else(PoisonError::into_inner);
         let index = claims.iter().position(|(claimed, _)| *claimed == at)?;
-        let socket = claims.swap_remove(index).1;
+        // The port is free where the route asks next.
+        let Claimed { socket, .. } = claims.swap_remove(index).1;
         socket
             .set_reuseaddr(true)
             .expect("SO_REUSEADDR on a claimed socket");
@@ -1113,6 +1146,18 @@ pub(crate) mod fake {
     /// # Errors
     /// Another socket holds `at` (`AddrInUse`), or the socket cannot be made.
     pub(crate) fn claim(at: SocketAddrV4) -> std::io::Result<Claim> {
+        let picks = if at.port() == 0 { CLAIM_ATTEMPTS } else { 1 };
+        let mut tried = 1;
+        loop {
+            match claim_once(at) {
+                // The port that the system picked is taken where the route asks for a wildcard.
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tried < picks => tried += 1,
+                claimed => return claimed,
+            }
+        }
+    }
+
+    fn claim_once(at: SocketAddrV4) -> std::io::Result<Claim> {
         let at = numbered(at)?;
         let socket = TcpSocket::new_v4()?;
         socket.set_reuseaddr(true)?;
@@ -1128,10 +1173,14 @@ pub(crate) mod fake {
                 at.port()
             },
         );
+        let claimed = Claimed {
+            socket,
+            _probed: hold_probed(at)?,
+        };
         CLAIMS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push((at, socket));
+            .push((at, claimed));
         Ok(Claim { at })
     }
 
@@ -1870,6 +1919,27 @@ mod tests {
     /// How the route refuses a port that a wildcard socket holds. No socket of a route or of these tests is one, unlike
     /// the holder of the exact endpoint, which `cannot listen on` names.
     const WILDCARD_TAKEN: &str = "conn.listen_conflict: a socket on ";
+
+    /// The route also asks whether a wildcard holds its port, which Linux tests ask of 127.0.0.2. A listener of another test
+    /// there would be refused as one, so a claim keeps the port there too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claim_holds_its_port_where_the_route_looks_for_a_wildcard() {
+        let elsewhere = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
+        let port = elsewhere.local_addr().unwrap().port();
+        let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let error = claim(at).map(drop).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        drop(elsewhere);
+
+        let held = claim_released(at);
+        let there = || std::net::TcpListener::bind(("127.0.0.2", port));
+        assert_eq!(there().unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+        // The route gets both, and its own check passes.
+        drop(bind(at).unwrap());
+        drop(held);
+        drop(released(there).unwrap());
+    }
 
     /// Runs `attempt` on a port reserved as [`claimed_datagrams`] does. On macOS any other process can still take that
     /// port on a wildcard address before the route binds it, as an ephemeral `0.0.0.0:0` listener does. That says nothing
@@ -2794,6 +2864,9 @@ mod tests {
             drop(probe);
             let at = claim.at;
             if foreign.is_none() {
+                // Without the claim the route refuses the wildcard at once, instead of waiting for it to go away. On Linux the
+                // claim would also keep the listener from the port.
+                drop(claim);
                 match wildcard_listener(at.port()) {
                     Ok(listener) => foreign = Some((listener, at)),
                     // Another process was faster, so this port is no use to provoke the refusal on.
@@ -2802,8 +2875,6 @@ mod tests {
                     }
                     Err(e) => panic!("no wildcard listener beside {at}: {e}"),
                 }
-                // Without the claim the route refuses the wildcard at once, instead of waiting for it to go away.
-                drop(claim);
             }
             test.routes.hold(7, at).map(|()| at)
         });
@@ -2827,7 +2898,7 @@ mod tests {
         assert_eq!(attempts, 1);
     }
 
-    /// Another process's wildcard listener on a port a test claimed. Linux has none beside a claimed loopback port, so it
+    /// Another process's wildcard listener on a port a test chose. Linux has none beside a loopback guest, so it
     /// listens where the route's own check looks for one there.
     fn wildcard_listener(port: u16) -> std::io::Result<StdListener> {
         let wildcard = if cfg!(target_os = "linux") {

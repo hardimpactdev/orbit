@@ -31,6 +31,7 @@ async fn new_task(project: i64) -> Result<i64, Refusal> {
             issue: None,
             runner: None,
             mode: None,
+            owner: None,
             ready_at: None,
         },
         Utc::now(),

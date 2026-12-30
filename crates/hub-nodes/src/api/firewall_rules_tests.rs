@@ -916,6 +916,8 @@ async fn hub_serving_host_and_local_wireguard_port_refuse_denies(app: Applicatio
             revoking: false,
             ssh_ports: None,
             boot: Some(orbit_proto::firewall::BootUnitState::Enabled.into()),
+            access: None,
+            switch: None,
             wireguard_listen_port: NonZeroU16::new(port),
             applied: None,
         }),

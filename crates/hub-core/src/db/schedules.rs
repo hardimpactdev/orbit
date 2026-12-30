@@ -1337,6 +1337,20 @@ pub mod tests {
         assert!(for_instance(i).await.unwrap().is_empty());
     }
 
+    /// The mode of a scheduled task is no saved choice: a schedule from before the mode was called `autopilot` runs on it.
+    #[test]
+    fn a_saved_task_schedule_runs_on_autopilot_whatever_mode_it_names() {
+        for mode in [json!("automated"), json!("autopilot"), Value::Null] {
+            let saved = json!({
+                "calendar": "hourly", "title": "Refresh the catalog", "brief": "Private brief.",
+                "objectives": [{"id": "tests"}], "excluded_changes": ["prices"], "mode": mode,
+            });
+            let spec = ProjectScheduleSpec::from_map(saved.as_object().unwrap().clone()).unwrap();
+            assert_eq!(json!(spec)["mode"], "autopilot");
+            assert_eq!(json!(spec)["excluded_changes"], json!(["prices"]));
+        }
+    }
+
     #[laravel::test(app = crate::testing::testing)]
     async fn project_schedules_keep_their_spec_encrypted() {
         let p = project("shop").await;

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     net::Ipv4Addr,
     sync::{
         Arc, Mutex,
@@ -16,8 +17,9 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use laravel::{Application, crypt::Encrypted, testing::TestResponse};
-use orbit_extension::{Host, OperationStatus};
-use orbit_proto::{action, rpc};
+use orbit_ext_metrics::dashboard::{Ask, query};
+use orbit_extension::{Caller, Host, OperationStatus};
+use orbit_proto::{action, dashboard, rpc};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
 use tokio_rustls::{
@@ -141,9 +143,10 @@ impl Drop for Grafana {
 fn testing() -> Application {
     crate::app::testing_mcp_with(|state| {
         state.node_http_address = Some((SERVING_IP, 8080).into());
-        let agent = Agent::new(|kind, _| match kind {
+        let agent = Agent::new(|kind, params| match kind {
             action::PROCESS_CREATE => Ok(json!({"state": "running"})),
             action::PROCESS_STOP => Ok(json!({"state": "exited"})),
+            rpc::kind::METRICS_DASHBOARD => counted(params),
             _ => Ok(json!({})),
         });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
@@ -161,6 +164,337 @@ async fn tool(app: &Application, name: &str, arguments: Value) -> Value {
     response.assert_ok();
     let result = response.json();
     serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+/// How much the stub agent counts for a resource in each hour: another number for each.
+fn pace(scope: dashboard::Scope) -> f64 {
+    match scope {
+        dashboard::Scope::Project { id } => id as f64 + 0.25,
+        dashboard::Scope::Node { id } => f64::from(id.as_fields().0) + 0.5,
+    }
+}
+
+/// The stub agent's answer to a Dashboard question. Over a week it has more to say than was asked, and over a month it fails.
+fn counted(params: &Value) -> Result<Value, orbit_proto::ActionError> {
+    let query: dashboard::Query = serde_json::from_value(params.clone()).unwrap();
+    let mut reply = dashboard::Reply::build(&query, None, |_, _, _| {
+        dashboard::Count::new(Some(pace(query.scope)), BTreeSet::new())
+    });
+    match query.period {
+        dashboard::Period::Day => {}
+        dashboard::Period::Week => {
+            let buckets = reply.series[0].buckets.clone();
+            reply.series[0].buckets.extend(buckets);
+        }
+        dashboard::Period::Month => {
+            return Err(orbit_proto::ActionError::coded(
+                "rpc.unknown",
+                "synthetic-hunter2",
+            ));
+        }
+    }
+    Ok(serde_json::to_value(reply).unwrap())
+}
+
+async fn identity(node: &str) -> uuid::Uuid {
+    let id = db::node_ids::require(node).await.unwrap();
+    id.to_string().parse().unwrap()
+}
+
+async fn node_caller(node: &str) -> Caller {
+    Caller::Node {
+        id: identity(node).await.to_string(),
+        name: node.into(),
+    }
+}
+
+fn ask(scope: Option<dashboard::Scope>, period: &str) -> Ask {
+    Ask {
+        scope,
+        end: Utc::now(),
+        period: period.into(),
+    }
+}
+
+/// A Dashboard question reaches only the node Metrics is placed on, only about one resource its caller has access to, and
+/// brings back only what that resource counted.
+async fn assert_dashboard_stays_in_scope(app: &Application) {
+    use dashboard::{Reason, Reply, Scope};
+
+    let state = state(app).await;
+    let agent = state.bus.agent().unwrap();
+    let host = app.resolve::<dyn Host>().await;
+    for (id, node) in [(42, EXPORTER), (43, NODE)] {
+        db::sql(
+            "INSERT INTO projects (id, name, slug, code, type, source_access, node, created_at, updated_at)
+                 VALUES (?1, 'P' || ?1, 'p' || ?1, 'p' || ?1, 'laravel', 'public', (SELECT id FROM nodes WHERE name = ?2), ?3, ?3)",
+        )
+        .unwrap()
+        .bind(id)
+        .bind(node)
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+    }
+    let hub = node_caller(SERVING_NODE).await;
+    let exporter = node_caller(EXPORTER).await;
+    let (own, other) = (
+        Scope::Node {
+            id: identity(EXPORTER).await,
+        },
+        Scope::Node {
+            id: identity(NODE).await,
+        },
+    );
+    let (project, foreign) = (Scope::Project { id: 42 }, Scope::Project { id: 43 });
+    let asked = || {
+        let runs = agent.runs().into_iter();
+        let runs = runs.filter(|run| run.kind == rpc::kind::METRICS_DASHBOARD);
+        runs.collect::<Vec<_>>()
+    };
+    let refused = async |caller: &Caller, ask: Ask| {
+        let error = query(&*host, caller, ask).await.unwrap_err();
+        (error.status, error.code)
+    };
+
+    // Nothing of these reaches the agent.
+    let invalid = (422, "validation.failed");
+    assert_eq!(refused(&hub, ask(None, "24h")).await, invalid);
+    for period in ["", "1h", "24H", "24h]) or vector(1"] {
+        assert_eq!(refused(&hub, ask(Some(project), period)).await, invalid);
+    }
+    let future = Ask {
+        end: Utc::now() + chrono::Duration::minutes(5),
+        ..ask(Some(project), "24h")
+    };
+    assert_eq!(refused(&hub, future).await, invalid);
+    let denied = (403, "metrics.scope_required");
+    for (caller, scope) in [
+        (&exporter, foreign),
+        (&exporter, other),
+        (&Caller::Unidentified, project),
+        (&hub, Scope::Project { id: 44 }),
+        (
+            &hub,
+            Scope::Node {
+                id: uuid::Uuid::from_u128(7),
+            },
+        ),
+    ] {
+        assert_eq!(refused(caller, ask(Some(scope), "24h")).await, denied);
+    }
+    let role = async |status: &str| {
+        db::set_role(NODE, "app-prod", status, Utc::now())
+            .await
+            .unwrap()
+    };
+    role("failed").await;
+    let unfit = (409, "metrics.node_unavailable");
+    assert_eq!(refused(&hub, ask(Some(project), "24h")).await, unfit);
+    role("active").await;
+    assert_eq!(asked().len(), 0);
+
+    let epoch = db::counters::epoch().await.unwrap();
+    // Each resource gets its own numbers, as the agent computed them, and the question names nothing else.
+    let mut replies = Vec::new();
+    for (caller, scope) in [
+        (&exporter, project),
+        (&exporter, own),
+        (&hub, project),
+        (&hub, foreign),
+        (&hub, other),
+    ] {
+        let reply = query(&*host, caller, ask(Some(scope), "24h"))
+            .await
+            .unwrap();
+        assert_eq!((reply.scope, reply.series[0].buckets.len()), (scope, 24));
+        let numbers = reply.series.iter().flat_map(|one| &one.buckets);
+        for bucket in numbers.filter(|bucket| !bucket.partial) {
+            assert_eq!(bucket.count.value, Some(pace(scope)), "{scope:?}");
+        }
+        assert!(reply.series.iter().all(|one| one.change.is_some()));
+        replies.push(reply);
+    }
+    let sent = asked();
+    assert!(sent.iter().all(|run| run.node == NODE), "{sent:?}");
+    let scopes: Vec<_> = sent.iter().map(|run| run.params["scope"].clone()).collect();
+    let expected = [project, own, project, foreign, other];
+    assert_eq!(json!(scopes), json!(expected));
+    for run in &sent {
+        let mut keys: Vec<_> = run.params.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["end", "epoch", "period", "scope"]);
+        assert_eq!(run.params["epoch"], json!(epoch));
+    }
+
+    // Asking again, also when the agent was away for a moment, only reads.
+    let before = (agent.runs().len(), operation_count().await);
+    agent.fail_next_calls_with_no_responders(1);
+    let again = Ask {
+        scope: Some(project),
+        end: replies[0].current.end,
+        period: "24h".into(),
+    };
+    for _ in 0..2 {
+        let reply = query(&*host, &exporter, again.clone()).await.unwrap();
+        assert_eq!(reply, replies[0]);
+    }
+    assert_eq!(
+        (agent.runs().len(), asked().len()),
+        (before.0 + 2, sent.len() + 2)
+    );
+    assert_eq!(operation_count().await, before.1);
+
+    // Too long, failed or late: every bucket is there, and says that nothing is known.
+    let late = AppState {
+        bus: Arc::new(
+            Bus::new(state.nats.clone(), &state.subject_prefix)
+                .with_agent(Arc::clone(agent))
+                .with_call_delay(Duration::from_mins(1)),
+        ),
+        ..(*state).clone()
+    };
+    let github = (*app.resolve::<orbit_github_api::GitHubApi>().await).clone();
+    let late = crate::extension_host::host(Arc::new(late), github);
+    let late: &dyn Host = &late;
+    for (host, period, reason) in [
+        (&*host, "7d", Reason::TooLarge),
+        (&*host, "30d", Reason::Unavailable),
+        (late, "24h", Reason::TimedOut),
+    ] {
+        let reply = query(host, &hub, ask(Some(project), period)).await.unwrap();
+        let asked = dashboard::Query {
+            scope: project,
+            epoch,
+            end: reply.current.end,
+            period: reply.period,
+        };
+        assert_eq!(reply, Reply::gap(&asked, reason));
+        assert!(reply.series.iter().all(|one| one.current.value.is_none()));
+    }
+
+    // Another node takes the name. It is another resource, and has no access to the one that had the name before.
+    db::sql("UPDATE nodes SET name = 'moved' WHERE name = ?1")
+        .unwrap()
+        .bind(EXPORTER)
+        .statement()
+        .await
+        .unwrap();
+    seed_node(app, EXPORTER, Ipv4Addr::new(10, 44, 0, 12)).await;
+    let successor = node_caller(EXPORTER).await;
+    assert_eq!(refused(&successor, ask(Some(own), "24h")).await, denied);
+    let moved = node_caller("moved").await;
+    let successor_scope = Scope::Node {
+        id: identity(EXPORTER).await,
+    };
+    // Who asked before the rename is still the node that moved, whatever its name says by now.
+    db::sql("UPDATE projects SET node = ?1 WHERE id = 43")
+        .unwrap()
+        .bind(identity(EXPORTER).await.to_string())
+        .statement()
+        .await
+        .unwrap();
+    let count = asked().len();
+    for scope in [successor_scope, foreign] {
+        assert_eq!(refused(&exporter, ask(Some(scope), "24h")).await, denied);
+        query(&*host, &successor, ask(Some(scope), "24h"))
+            .await
+            .unwrap();
+    }
+    for scope in [own, project] {
+        query(&*host, &exporter, ask(Some(scope), "24h"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(asked().len(), count + 4);
+    // A caller whose node is gone is nobody.
+    let gone = Caller::Node {
+        id: uuid::Uuid::from_u128(4).to_string(),
+        name: SERVING_NODE.into(),
+    };
+    assert_eq!(refused(&gone, ask(Some(project), "24h")).await, denied);
+
+    // A restore starts another epoch and turns the Project numbers back. The agent hears of the new one only, and finds nothing
+    // that an earlier Project with the number counted.
+    let (rotate, _) = db::counters::ROTATE.split_once(';').unwrap();
+    let rotated = db::sql(rotate).unwrap().update().await.unwrap();
+    assert_eq!(rotated, 1);
+    query(&*host, &hub, ask(Some(project), "24h"))
+        .await
+        .unwrap();
+    let restored = db::counters::epoch().await.unwrap();
+    assert_ne!(restored, epoch);
+    assert_eq!(asked().pop().unwrap().params["epoch"], json!(restored));
+    for (caller, scope) in [(&successor, successor_scope), (&moved, own)] {
+        query(&*host, caller, ask(Some(scope), "24h"))
+            .await
+            .unwrap();
+        let last = asked().pop().unwrap();
+        assert_eq!(last.params["scope"], json!(scope));
+        assert!(!last.params.to_string().contains(EXPORTER));
+    }
+}
+
+/// The node's answer as it really travels: as JSON over the message bus. The Hub shows its numbers as they are, and checks only
+/// that they answer the question and compare what is complete.
+#[laravel::test(app = testing)]
+async fn a_dashboard_answer_keeps_its_change_over_the_message_bus(app: Application) {
+    use dashboard::{Count, Period, Query, Reason, Reply, Scope};
+    use orbit_bus_proto::fleet;
+
+    seed_metrics_node(&app).await;
+    let state = (*state(&app).await).clone();
+    let bus = crate::live_bus::LiveBus::serving(&state).await;
+    let agent = bus.join(&state, NODE).await;
+    let node = crate::live_bus::identity(NODE).await;
+    // The previous window counted 11 and the current one 1. A question about Project 2 gets that change without the history.
+    let subject = fleet::to_node(&node, fleet::RPC);
+    let serving = agent.serve_calls(&subject, |request| async move {
+        let request: rpc::Request = serde_json::from_slice(&request.payload).unwrap();
+        let asked: Query = serde_json::from_value(request.params.clone()).unwrap();
+        let (now, before) = (asked.current().start, asked.previous().start);
+        let mut reply = Reply::build(&asked, None, |_, _, hour| {
+            let count = [(now, 1.0), (before, 11.0)];
+            let count = count.iter().find(|(start, _)| *start == hour.start);
+            Count::new(Some(count.map_or(0.0, |(_, n)| *n)), BTreeSet::new())
+        });
+        if asked.scope == (Scope::Project { id: 2 }) {
+            let short = BTreeSet::from([Reason::MissedScrapes]);
+            reply.series[0].previous = Count::new(Some(11.0), short);
+        }
+        Ok(serde_json::to_vec(&rpc::Answer::Ok(reply)).unwrap().into())
+    });
+    let _serving = serving.await.unwrap();
+
+    let host = app.resolve::<dyn Host>().await;
+    let ask = async |id| {
+        let query = Query {
+            scope: Scope::Project { id },
+            epoch: uuid::Uuid::from_u128(1),
+            end: "2026-12-30T10:42:05Z".parse().unwrap(),
+            period: Period::Day,
+        };
+        (query, host.metrics_dashboard(&node, &query).await.unwrap())
+    };
+    let (_, reply) = ask(1).await;
+    for series in &reply.series {
+        assert_eq!(
+            (series.previous.value, series.current.value),
+            (Some(11.0), Some(1.0))
+        );
+        let change = series.change.unwrap();
+        assert_eq!(change.difference, -10.0);
+        assert!((change.ratio.unwrap() + 10.0 / 11.0).abs() < 1e-12);
+    }
+    let (query, reply) = ask(2).await;
+    assert_eq!(reply, Reply::gap(&query, Reason::Unavailable));
+    agent.close().await;
+}
+
+async fn operation_count() -> i64 {
+    let count = db::sql("SELECT count(*) FROM operations").unwrap();
+    count.scalar::<i64>().await.unwrap().unwrap()
 }
 
 /// The Operation `response` accepted. Any other answer panics at the caller with its status and body.
@@ -227,6 +561,16 @@ async fn seed_node(app: &Application, node: &str, ip: Ipv4Addr) {
     let seal_key = agent.seal_key(node);
     db::record_seal_key(node, &seal_key).await.unwrap();
     crate::presence::test_heartbeat(node, now).await.unwrap();
+    reports(&state, node, orbit_proto::CAPABILITIES);
+}
+
+/// The agent of `node` says what it can do.
+fn reports(state: &AppState, node: &str, capabilities: &[&str]) {
+    let known = orbit_proto::state::KnownRoles {
+        capabilities: capabilities.iter().map(ToString::to_string).collect(),
+        ..Default::default()
+    };
+    state.node_states.record_known_roles(node, known);
 }
 
 #[laravel::test(app = testing)]
@@ -367,6 +711,7 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
                 && line.ends_with(r#",status="succeeded"} 1"#)),
         "{scraped}"
     );
+    assert_dashboard_stays_in_scope(&app).await;
 
     let id = runs[1].params["process_id"].as_i64().unwrap();
     db::processes::set_state(id, "active", Some("stopped"), Some("exited"), Utc::now())
@@ -383,7 +728,8 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
 
     let started = tool(&app, "metrics-disable", json!({})).await;
     settled(&app, &started["operation"], "metrics.disable").await;
-    let runs = agent.runs();
+    let mut runs = agent.runs();
+    runs.retain(|run| run.kind != rpc::kind::METRICS_DASHBOARD);
     let kinds: Vec<_> = runs[3..].iter().map(|run| run.kind.as_str()).collect();
     assert_eq!(
         kinds,
@@ -596,7 +942,7 @@ async fn metrics_exporters_reconcile_discovery_and_report_live_docker_state(app:
     let mut groups = before.as_array().unwrap().clone();
     groups.extend([
         json!({"targets": ["10.44.0.11:19100"], "labels": {"job": "node_exporter", "node": EXPORTER}}),
-        json!({"targets": ["10.44.0.11:19102"], "labels": {"job": "cadvisor", "node": EXPORTER}}),
+        json!({"targets": ["10.44.0.11:19102"], "labels": {"job": "cadvisor", "node": EXPORTER, "__orbit_reads_instances": "true"}}),
     ]);
     discover().await.assert_exact_json(json!(groups));
     let delete = || {
@@ -3077,7 +3423,7 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
     };
     let mut expected = vec![
         json!({"targets": [format!("127.0.0.1:{port}")], "labels": {"job": "node_exporter", "node": EXPORTER}}),
-        json!({"targets": ["127.0.0.1:19102"], "labels": {"job": "cadvisor", "node": EXPORTER}}),
+        json!({"targets": ["127.0.0.1:19102"], "labels": {"job": "cadvisor", "node": EXPORTER, "__orbit_reads_instances": "true"}}),
         json!({"targets": ["127.0.0.1:19101"], "labels": {"job": "caddy", "node": EXPORTER, "__metrics_path__": "/metrics"}}),
     ];
     assert_eq!(exporter_groups(&discover().await.json()), expected);
@@ -3277,7 +3623,8 @@ async fn metrics_probes_native_exporter_and_removes_stale_docker_processes(app: 
         .await
         .assert_json_path("data.exporters.0.mode", "host")
         .assert_json_path("data.exporters.0.node_exporter", "running")
-        .assert_json_path("data.exporters.0.cadvisor", "missing");
+        // A native cAdvisor took over from the one in Docker. Nothing listens on its port here.
+        .assert_json_path("data.exporters.0.cadvisor", "stopped");
     assert!(
         db::processes::list_processes(&processes, None, 10)
             .await
@@ -3543,6 +3890,8 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
         "--enable_metrics=cpu,memory",
         "--store_container_labels=false",
         "--docker_only=true",
+        // The node has the app-dev role.
+        "--raw_cgroup_prefix_whitelist=/lxc.payload.",
     ]);
     assert_eq!(cadvisor.spec["startup"]["command"], expected_command);
     let mut all_cgroups_spec = cadvisor.spec.clone();
@@ -3829,6 +4178,18 @@ async fn a_placement_whose_node_is_gone_gives_its_name_no_privilege(app: Applica
     );
     server.abort();
     seed_node(&app, NODE, REPLACEMENT_IP).await;
+    let scope = dashboard::Scope::Node {
+        id: identity(NODE).await,
+    };
+    let host = app.resolve::<dyn Host>().await;
+    let hub_caller = node_caller(SERVING_NODE).await;
+    let asked = query(&*host, &hub_caller, ask(Some(scope), "24h")).await;
+    assert_eq!(asked.unwrap_err().code, "metrics.node_unavailable");
+    let kinds = agent.runs().into_iter().map(|run| run.kind);
+    assert_eq!(
+        kinds.filter(|k| k == rpc::kind::METRICS_DASHBOARD).count(),
+        0
+    );
     for path in [DISCOVERY, TASK_INSIGHTS] {
         app.get(path)
             .with_ip(REPLACEMENT_IP)
@@ -3864,4 +4225,1179 @@ fn testing_interrupted() -> Application {
         });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
     })
+}
+
+/// What a test on [`instance_host`] says about it.
+struct InstanceHost {
+    /// Whether Docker answers.
+    docker: AtomicBool,
+    /// The kind of the next order that fails, with the code of the failure. Each fails once.
+    failures: Mutex<Vec<(&'static str, &'static str)>>,
+}
+
+impl InstanceHost {
+    const fn new(docker: bool) -> Self {
+        Self {
+            docker: AtomicBool::new(docker),
+            failures: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn fail(&self, kind: &'static str, code: &'static str) {
+        self.failures.lock().unwrap().push((kind, code));
+    }
+}
+
+/// A fleet whose nodes host Instances, where Docker comes and goes and orders fail as `node` says.
+fn instance_host(node: &'static InstanceHost) -> Application {
+    crate::app::testing_mcp_with(move |state| {
+        state.node_http_address = Some((SERVING_IP, 8080).into());
+        let agent = Agent::new(move |kind, params| {
+            let mut failures = node.failures.lock().unwrap();
+            if let Some(at) = failures.iter().position(|(failing, _)| *failing == kind) {
+                let (_, code) = failures.remove(at);
+                return Err(orbit_proto::ActionError::coded(code, "synthetic failure"));
+            }
+            let docker = node.docker.load(Ordering::Relaxed);
+            match kind {
+                action::PROCESS_CREATE | action::PROCESS_START => Ok(json!({"state": "running"})),
+                action::PROCESS_STOP => Ok(json!({"state": "exited"})),
+                action::PROCESS_UPDATE => {
+                    let state = if params["start"] == true {
+                        "running"
+                    } else {
+                        "exited"
+                    };
+                    Ok(json!({"outcome": "applied", "state": state}))
+                }
+                rpc::kind::DOCKER_PROCESS_STATE => Ok(json!("running")),
+                rpc::kind::DOCKER_AVAILABLE => Ok(json!(docker)),
+                action::METRICS_EXPORTER_CONVERGE => Ok(json!({
+                    "docker_available": docker,
+                    "caddy_metrics_configured": !params["caddy_metrics"].is_null(),
+                })),
+                action::METRICS_CADDY_CONFIGURE => Ok(json!({
+                    "caddy_metrics_configured": !params["caddy_metrics"].is_null(),
+                })),
+                _ => Ok(json!({})),
+            }
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// What cAdvisor says of itself before anything else.
+const CADVISOR_TEXT: &str =
+    "# TYPE cadvisor_version_info gauge\ncadvisor_version_info{cadvisorVersion=\"v0.60.5\"} 1\n";
+
+/// Serves the metrics of a node_exporter on `port` of `ip`, or on a free one.
+async fn listen(ip: Ipv4Addr, port: u16) -> (u16, JoinHandle<()>) {
+    listen_with(ip, port, METRICS_TEXT).await
+}
+
+/// Serves the metrics of a cAdvisor on `port` of `ip`.
+async fn listen_cadvisor(ip: Ipv4Addr, port: u16) -> JoinHandle<()> {
+    listen_with(ip, port, CADVISOR_TEXT).await.1
+}
+
+async fn listen_with(ip: Ipv4Addr, port: u16, text: &'static str) -> (u16, JoinHandle<()>) {
+    let listener = TcpListener::bind((ip, port)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let answer = move || async move { ([(header::CONTENT_TYPE, "text/plain")], text) };
+    let router = Router::new().route("/metrics", get(answer));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (port, server)
+}
+
+/// The orders `node` got since `from`, as kinds, without the calls that only read.
+async fn kinds_since(app: &Application, node: &str, from: usize) -> Vec<String> {
+    let reads = [
+        rpc::kind::DOCKER_PROCESS_STATE,
+        rpc::kind::DOCKER_AVAILABLE,
+        rpc::kind::CADDY_METRICS_DISCOVERY,
+    ];
+    let runs = state(app).await.bus.agent().unwrap().runs();
+    let runs = runs[from..]
+        .iter()
+        .filter(|run| run.node == node && !reads.contains(&run.kind.as_str()));
+    runs.map(|run| run.kind.clone()).collect()
+}
+
+async fn all_orders(app: &Application) -> usize {
+    state(app).await.bus.agent().unwrap().runs().len()
+}
+
+/// The groups of job `cadvisor` that Prometheus finds on `EXPORTER`.
+async fn cadvisor_targets(app: &Application) -> Vec<Value> {
+    let groups = app.get(DISCOVERY).with_ip(NODE_IP).await.json();
+    let groups = groups.as_array().unwrap().iter();
+    let ours = groups.filter(|group| {
+        group["labels"]["node"] == EXPORTER && group["labels"]["job"] == "cadvisor"
+    });
+    ours.cloned().collect()
+}
+
+/// The target of the native cAdvisor on `ip`: its series carry the port of the one in Docker.
+fn native_target(ip: Ipv4Addr) -> Value {
+    json!({
+        "targets": [format!("{ip}:19104")],
+        "labels": {"job": "cadvisor", "node": EXPORTER, "instance": format!("{ip}:19102"), "__orbit_reads_instances": "true"},
+    })
+}
+
+/// The target of the cAdvisor in Docker on `ip`, which reads Instances.
+fn docker_target(ip: Ipv4Addr) -> Value {
+    let mut target = plain_docker_target(ip);
+    target["labels"]["__orbit_reads_instances"] = json!("true");
+    target
+}
+
+/// The same on a node that hosts none.
+fn plain_docker_target(ip: Ipv4Addr) -> Value {
+    json!({"targets": [format!("{ip}:19102")], "labels": {"job": "cadvisor", "node": EXPORTER}})
+}
+
+/// The Process on `node` whose name starts with `name`.
+async fn metrics_process(node: &str, name: &str) -> Option<db::processes::Process> {
+    let owner = db::processes::Owner::Node(node.into());
+    let processes = db::processes::list_processes(&owner, None, 10)
+        .await
+        .unwrap();
+    processes.into_iter().find(|p| p.name.starts_with(name))
+}
+
+static WITHOUT_DOCKER: InstanceHost = InstanceHost::new(false);
+
+fn without_docker() -> Application {
+    instance_host(&WITHOUT_DOCKER)
+}
+
+/// An Incus host without Docker is measured too. Instances that come, change and go are none of the exporter's business.
+#[laravel::test(app = without_docker)]
+async fn an_instance_host_without_docker_gets_a_native_cadvisor(app: Application) {
+    const IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 31);
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, IP).await;
+    let stack = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &stack["operation"], "metrics.enable").await;
+    strict_node(&*state(&app).await, EXPORTER).await;
+    let (port, _unit) = listen(IP, 0).await;
+    let enable = json!({"port": port});
+
+    // It does not come up: the Operation says so, and Prometheus shows the target as down.
+    WITHOUT_DOCKER.fail(
+        action::METRICS_CADVISOR_CONVERGE,
+        "metrics.cadvisor_not_ready",
+    );
+    let failed = refused_exporter(&app, enable.clone()).await;
+    assert_eq!(
+        failed.error_code.as_deref(),
+        Some("metrics.exporter_action_failed")
+    );
+    assert_eq!(cadvisor_targets(&app).await, [native_target(IP)]);
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.mode", "host")
+        .assert_json_path("data.exporters.0.node_exporter", "running")
+        .assert_json_path("data.exporters.0.cadvisor", "stopped");
+
+    let native = listen_cadvisor(IP, 19104).await;
+    enrolled_exporter(&app, enable.clone()).await;
+    let runs = state(&app).await.bus.agent().unwrap().runs();
+    let order = runs
+        .iter()
+        .rfind(|run| run.kind == action::METRICS_CADVISOR_CONVERGE)
+        .unwrap();
+    assert_eq!(order.node, EXPORTER);
+    assert_eq!(order.params, json!({"wireguard_ip": IP, "port": 19104}));
+    assert_eq!(cadvisor_targets(&app).await, [native_target(IP)]);
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.cadvisor", "running");
+    assert!(metrics_process(EXPORTER, "metrics-").await.is_none());
+    // The same readers as any other exporter has.
+    orbit_hub_core::firewall::exposures::refresh(&*state(&app).await).await;
+    let readers = vec![SERVING_IP.to_string(), NODE_IP.to_string()];
+    let open = metrics_exposures(state(&app).await.bus.agent().unwrap());
+    assert!(
+        open.contains(&("cadvisor-19104-tcp-wireguard".to_owned(), readers)),
+        "{open:?}"
+    );
+    assert!(!open.iter().any(|(name, _)| name.contains("19102")));
+
+    // Nobody can register what listens there as an external exporter.
+    let taken = refused_exporter(&app, json!({"mode": "external", "port": 19104})).await;
+    assert_eq!(
+        taken.error_code.as_deref(),
+        Some("metrics.exporter_port_managed")
+    );
+
+    db::sql(
+        "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+        VALUES (42, 'Site', 'site', 'site', 'laravel', 'public', ?1, ?1)",
+    )
+    .unwrap()
+    .bind(db::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+    let before = all_orders(&app).await;
+    for change in [
+        "INSERT INTO instances (id, project_id, node, name, status, address, power, created_at, updated_at)
+            SELECT 57, 42, id, 'one', 'active', '10.253.0.8', 'awake', '2026-01-01', '2026-01-01' FROM nodes WHERE name = 'app-dev'",
+        "UPDATE instances SET name = 'two' WHERE id = 57",
+        "UPDATE instances SET power = 'asleep' WHERE id = 57",
+        "UPDATE instances SET node = (SELECT id FROM nodes WHERE name = 'services') WHERE id = 57",
+        "DELETE FROM instances WHERE id = 57",
+    ] {
+        db::sql(change).unwrap().statement().await.unwrap();
+        assert_eq!(cadvisor_targets(&app).await, [native_target(IP)], "{change}");
+    }
+    assert_eq!(
+        kinds_since(&app, EXPORTER, before).await,
+        Vec::<String>::new()
+    );
+
+    // A converged node stays enrolled, and a disabled one gets nothing back by itself.
+    orbit_hub_core::extensions::node_converged(EXPORTER).await;
+    assert_eq!(cadvisor_targets(&app).await, [native_target(IP)]);
+    let disable = app.request(Method::DELETE, EXPORTERS).await;
+    settled(&app, &accepted(&disable), "metrics.exporter_disable").await;
+    assert_eq!(orders(&app, action::METRICS_CADVISOR_REMOVE).await, 1);
+    assert_eq!(cadvisor_targets(&app).await, Vec::<Value>::new());
+    let before = all_orders(&app).await;
+    orbit_hub_core::extensions::node_converged(EXPORTER).await;
+    assert_eq!(all_orders(&app).await, before);
+    native.abort();
+}
+
+static DOCKER_LATER: InstanceHost = InstanceHost::new(false);
+
+fn docker_later() -> Application {
+    instance_host(&DOCKER_LATER)
+}
+
+/// Docker comes to a node with a native cAdvisor. Until the one in Docker answers, the native one serves.
+#[laravel::test(app = docker_later)]
+async fn a_native_cadvisor_serves_until_the_one_in_docker_answers(app: Application) {
+    const IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 32);
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, IP).await;
+    let stack = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &stack["operation"], "metrics.enable").await;
+    let (port, _unit) = listen(IP, 0).await;
+    let _native = listen_cadvisor(IP, 19104).await;
+    let host = json!({"port": port});
+    enrolled_exporter(&app, host.clone()).await;
+    DOCKER_LATER.docker.store(true, Ordering::Relaxed);
+
+    let still_native = async || {
+        assert_eq!(orders(&app, action::METRICS_CADVISOR_REMOVE).await, 0);
+        assert_eq!(cadvisor_targets(&app).await, [native_target(IP)]);
+        app.get(METRICS_STATUS)
+            .await
+            .assert_json_path("data.exporters.0.mode", "host")
+            .assert_json_path("data.exporters.0.cadvisor", "running");
+    };
+    // The image does not come, for host mode, for Docker mode and for a node that converges by itself.
+    for body in [host.clone(), json!({"mode": "docker"})] {
+        DOCKER_LATER.fail(action::PROCESS_CREATE, "process.converge_failed");
+        refused_exporter(&app, body).await;
+        still_native().await;
+    }
+    DOCKER_LATER.fail(action::PROCESS_CREATE, "process.converge_failed");
+    orbit_hub_core::extensions::node_converged(EXPORTER).await;
+    still_native().await;
+
+    // Its container runs, and nothing answers yet.
+    let creates = orders(&app, action::PROCESS_CREATE).await;
+    let put = app.request(Method::PUT, EXPORTERS).json(host.clone()).await;
+    let switch = accepted(&put);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while metrics_process(EXPORTER, "metrics-cadvisor-")
+            .await
+            .is_none_or(|process| process.status != "active")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(orders(&app, action::PROCESS_CREATE).await, creates + 1);
+    still_native().await;
+    let _docker = listen_cadvisor(IP, 19102).await;
+    settled(&app, &switch, "metrics.exporter_enable").await;
+    assert_eq!(orders(&app, action::METRICS_CADVISOR_REMOVE).await, 1);
+    assert_eq!(cadvisor_targets(&app).await, [docker_target(IP)]);
+
+    // A repeat changes no cAdvisor.
+    let before = all_orders(&app).await;
+    enrolled_exporter(&app, host.clone()).await;
+    assert_eq!(
+        kinds_since(&app, EXPORTER, before).await,
+        [action::METRICS_EXPORTER_CONVERGE]
+    );
+
+    // A container of an earlier release that comes back with Docker reads no Instances. It has to before the native one goes, also
+    // when the node converges by itself.
+    let cadvisor = metrics_process(EXPORTER, "metrics-cadvisor-")
+        .await
+        .unwrap();
+    let mut earlier = cadvisor.spec.clone();
+    let arguments = earlier["startup"]["command"].as_array_mut().unwrap();
+    assert_eq!(
+        arguments.pop().unwrap(),
+        "--raw_cgroup_prefix_whitelist=/lxc.payload."
+    );
+    db::processes::set_spec(cadvisor.id, &earlier, Utc::now())
+        .await
+        .unwrap();
+    db::sql("UPDATE metrics_exporters SET native_cadvisor_port = 19104")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let before = all_orders(&app).await;
+    orbit_hub_core::extensions::node_converged(EXPORTER).await;
+    assert_eq!(
+        kinds_since(&app, EXPORTER, before).await,
+        [
+            action::METRICS_EXPORTER_CONVERGE,
+            action::PROCESS_UPDATE,
+            action::METRICS_CADVISOR_REMOVE
+        ]
+    );
+    let removed = orders(&app, action::METRICS_CADVISOR_REMOVE).await;
+
+    // Docker goes, and comes back while the node changes to Docker mode. The native one makes way there as well.
+    DOCKER_LATER.docker.store(false, Ordering::Relaxed);
+    enrolled_exporter(&app, host).await;
+    assert_eq!(cadvisor_targets(&app).await, [native_target(IP)]);
+    DOCKER_LATER.docker.store(true, Ordering::Relaxed);
+    enrolled_exporter(&app, json!({"mode": "docker"})).await;
+    assert_eq!(
+        orders(&app, action::METRICS_CADVISOR_REMOVE).await,
+        removed + 1
+    );
+    assert_eq!(cadvisor_targets(&app).await, [docker_target(IP)]);
+}
+
+static WITHOUT_INSTANCES: InstanceHost = InstanceHost::new(false);
+
+fn without_instances() -> Application {
+    instance_host(&WITHOUT_INSTANCES)
+}
+
+/// A node that hosts no Instances has what it had: node_exporter alone without Docker, and with it cAdvisor for its containers.
+#[laravel::test(app = without_instances)]
+async fn a_node_without_instances_keeps_its_exporters(app: Application) {
+    const IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 33);
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, IP).await;
+    let stack = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &stack["operation"], "metrics.enable").await;
+    let (port, _unit) = listen(IP, 0).await;
+    let enable = json!({"port": port});
+    let role = |status| db::set_role(EXPORTER, "app-dev", status, Utc::now());
+
+    role("failed").await.unwrap();
+    let before = all_orders(&app).await;
+    enrolled_exporter(&app, enable.clone()).await;
+    assert_eq!(
+        kinds_since(&app, EXPORTER, before).await,
+        [action::METRICS_EXPORTER_CONVERGE]
+    );
+    assert_eq!(cadvisor_targets(&app).await, Vec::<Value>::new());
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.node_exporter", "running")
+        .assert_json_path("data.exporters.0.cadvisor", "missing");
+
+    // Once it hosts Instances the next convergence measures them, and it stops when the node no longer does.
+    role("active").await.unwrap();
+    orbit_hub_core::extensions::node_converged(EXPORTER).await;
+    assert_eq!(cadvisor_targets(&app).await, [native_target(IP)]);
+    role("failed").await.unwrap();
+    orbit_hub_core::extensions::node_converged(EXPORTER).await;
+    assert_eq!(orders(&app, action::METRICS_CADVISOR_REMOVE).await, 1);
+    assert_eq!(cadvisor_targets(&app).await, Vec::<Value>::new());
+
+    WITHOUT_INSTANCES.docker.store(true, Ordering::Relaxed);
+    enrolled_exporter(&app, enable).await;
+    let cadvisor = metrics_process(EXPORTER, "metrics-cadvisor-")
+        .await
+        .unwrap();
+    let arguments = cadvisor.spec["startup"]["command"].as_array().unwrap();
+    assert_eq!(arguments.last().unwrap(), "--docker_only=true");
+    assert_eq!(cadvisor_targets(&app).await, [plain_docker_target(IP)]);
+}
+
+type Spec = serde_json::Map<String, Value>;
+
+const PROMETHEUS_YML: &str = "/etc/prometheus/prometheus.yml";
+
+/// The stored spec of `prometheus` as a release without the scrape rule wrote it.
+fn earlier_prometheus(prometheus: &db::processes::Process) -> Spec {
+    let mut spec = prometheus.spec.clone();
+    let startup = spec["startup"].as_object_mut().unwrap();
+    startup.remove("check_command");
+    startup["files"][PROMETHEUS_YML] = json!(format!(
+        "scrape_configs:\n  - job_name: orbit\n    http_sd_configs:\n      - url: http://{SERVING_IP}:8080{DISCOVERY}\n        refresh_interval: 30s\n"
+    ));
+    spec
+}
+
+/// The stored spec of `cadvisor` as a release that read every cgroup wrote it.
+fn earlier_cadvisor(cadvisor: &db::processes::Process) -> Spec {
+    let mut spec = cadvisor.spec.clone();
+    let startup = spec["startup"].as_object_mut().unwrap();
+    startup.remove("healthcheck_command").unwrap();
+    startup["command"].as_array_mut().unwrap().truncate(4);
+    spec
+}
+
+static LEGACY: InstanceHost = InstanceHost::new(true);
+
+fn legacy_fleet() -> Application {
+    instance_host(&LEGACY)
+}
+
+/// The Prometheus and the cAdvisor of an earlier release go one after the other, and each stays when its successor cannot come.
+#[laravel::test(app = legacy_fleet)]
+async fn an_earlier_release_converges_in_steps_that_keep_what_works(app: Application) {
+    const IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 34);
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, IP).await;
+    let deploy = async || {
+        let stack = app.post(METRICS).json(json!({"node": NODE})).await;
+        accepted(&stack)
+    };
+    settled(&app, &deploy().await, "metrics.enable").await;
+    let (port, _unit) = listen(IP, 0).await;
+    let enable = json!({"port": port});
+    enrolled_exporter(&app, enable.clone()).await;
+
+    let prometheus = metrics_process(NODE, "metrics-prometheus-").await.unwrap();
+    let cadvisor = metrics_process(EXPORTER, "metrics-cadvisor-")
+        .await
+        .unwrap();
+    let old_prometheus = earlier_prometheus(&prometheus);
+    let old_cadvisor = earlier_cadvisor(&cadvisor);
+    for (process, spec) in [(&prometheus, &old_prometheus), (&cadvisor, &old_cadvisor)] {
+        db::processes::set_spec(process.id, spec, Utc::now())
+            .await
+            .unwrap();
+    }
+    // Both run and serve, each with the given spec.
+    let runs = async |prometheus_spec, cadvisor_spec| {
+        for (id, spec) in [
+            (prometheus.id, prometheus_spec),
+            (cadvisor.id, cadvisor_spec),
+        ] {
+            let process = db::processes::get_process(id).await.unwrap().unwrap();
+            assert_eq!(process.status, "active");
+            assert_eq!(&process.spec, spec);
+        }
+        assert_eq!(cadvisor_targets(&app).await, [docker_target(IP)]);
+        app.get(CREDENTIALS).await.assert_ok();
+    };
+    let changes = async |from: usize| {
+        let all = state(&app).await.bus.agent().unwrap().runs();
+        let changes = all[from..].iter().filter(|run| {
+            [
+                action::PROCESS_UPDATE,
+                action::PROCESS_CREATE,
+                action::PROCESS_DESTROY,
+            ]
+            .contains(&run.kind.as_str())
+        });
+        changes
+            .map(|run| (run.kind.clone(), run.params["process_id"].as_i64().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let update = |process: &db::processes::Process| (action::PROCESS_UPDATE.to_owned(), process.id);
+
+    // Prometheus refuses the configuration, so the exporter that would need it does not change.
+    let before = all_orders(&app).await;
+    LEGACY.fail(action::PROCESS_UPDATE, "process.invalid");
+    let failed = refused_exporter(&app, enable.clone()).await;
+    assert_eq!(failed.error_code.as_deref(), Some("metrics.child_failed"));
+    assert_eq!(changes(before).await, [update(&prometheus)]);
+    let all = state(&app).await.bus.agent().unwrap().runs();
+    let order = all.iter().rfind(|run| run.kind == action::PROCESS_UPDATE);
+    assert_eq!(
+        order.unwrap().params["startup"]["check_command"],
+        json!([
+            "/bin/promtool",
+            "check",
+            "config",
+            "/etc/prometheus/prometheus.yml"
+        ])
+    );
+    runs(&old_prometheus, &old_cadvisor).await;
+
+    // The same through `metrics.enable`, which leaves Grafana open.
+    LEGACY.fail(action::PROCESS_UPDATE, "process.invalid");
+    let failed = deploy().await;
+    assert_eq!(
+        outcome(&app, &failed, "metrics.enable").await,
+        OperationStatus::Failed
+    );
+    runs(&old_prometheus, &old_cadvisor).await;
+    settled(&app, &deploy().await, "metrics.enable").await;
+    runs(&prometheus.spec, &old_cadvisor).await;
+
+    // Then the image of cAdvisor does not come.
+    let before = all_orders(&app).await;
+    LEGACY.fail(action::PROCESS_UPDATE, "process.invalid");
+    refused_exporter(&app, enable.clone()).await;
+    assert_eq!(changes(before).await, [update(&cadvisor)]);
+    runs(&prometheus.spec, &old_cadvisor).await;
+
+    enrolled_exporter(&app, enable.clone()).await;
+    runs(&prometheus.spec, &cadvisor.spec).await;
+    let before = all_orders(&app).await;
+    enrolled_exporter(&app, enable.clone()).await;
+    settled(&app, &deploy().await, "metrics.enable").await;
+    assert_eq!(changes(before).await, []);
+
+    // One enable takes a node from an earlier release the whole way, Prometheus first.
+    for (process, spec) in [(&prometheus, &old_prometheus), (&cadvisor, &old_cadvisor)] {
+        db::processes::set_spec(process.id, spec, Utc::now())
+            .await
+            .unwrap();
+    }
+    enrolled_exporter(&app, enable).await;
+    assert_eq!(
+        changes(before).await,
+        [update(&prometheus), update(&cadvisor)]
+    );
+    runs(&prometheus.spec, &cadvisor.spec).await;
+}
+
+/// A fleet with Metrics on `NODE` and a host exporter with cAdvisor on `EXPORTER` at `ip`, both as an earlier release left them.
+/// Answers the two Processes with the specs they had before that, and the body that enables the exporter.
+async fn earlier_fleet(
+    app: &Application,
+    ip: Ipv4Addr,
+) -> (db::processes::Process, db::processes::Process, Value) {
+    seed_metrics_node(app).await;
+    seed_node(app, EXPORTER, ip).await;
+    let stack = app.post(METRICS).json(json!({"node": NODE})).await;
+    settled(app, &accepted(&stack), "metrics.enable").await;
+    let (port, _unit) = listen(ip, 0).await;
+    let enable = json!({"port": port});
+    enrolled_exporter(app, enable.clone()).await;
+    let prometheus = metrics_process(NODE, "metrics-prometheus-").await.unwrap();
+    let cadvisor = metrics_process(EXPORTER, "metrics-cadvisor-")
+        .await
+        .unwrap();
+    for (process, spec) in [
+        (&prometheus, earlier_prometheus(&prometheus)),
+        (&cadvisor, earlier_cadvisor(&cadvisor)),
+    ] {
+        db::processes::set_spec(process.id, &spec, Utc::now())
+            .await
+            .unwrap();
+    }
+    (prometheus, cadvisor, enable)
+}
+
+async fn spec_of(process: &db::processes::Process) -> Spec {
+    let process = db::processes::get_process(process.id).await.unwrap();
+    process.unwrap().spec
+}
+
+/// The orders since `from` that change a container, in order.
+async fn container_orders(app: &Application, from: usize) -> Vec<(String, i64)> {
+    let runs = state(app).await.bus.agent().unwrap().runs();
+    let changes = [
+        action::PROCESS_UPDATE,
+        action::PROCESS_CREATE,
+        action::PROCESS_DESTROY,
+        action::PROCESS_START,
+        action::PROCESS_STOP,
+    ];
+    let runs = runs[from..]
+        .iter()
+        .filter(|run| changes.contains(&run.kind.as_str()));
+    runs.map(|run| (run.kind.clone(), run.params["process_id"].as_i64().unwrap()))
+        .collect()
+}
+
+static HUB_FIRST: InstanceHost = InstanceHost::new(true);
+
+fn hub_first() -> Application {
+    instance_host(&HUB_FIRST)
+}
+
+/// The Hub is updated before the agents. An agent that would drop the check of the configuration gets no configuration.
+#[laravel::test(app = hub_first)]
+async fn an_agent_that_cannot_check_a_configuration_replaces_no_prometheus(app: Application) {
+    let _grafana = Grafana::start(&app, false).await;
+    let (prometheus, cadvisor, enable) = earlier_fleet(&app, Ipv4Addr::new(127, 0, 0, 35)).await;
+    let state = state(&app).await;
+    let before: Vec<_> = orbit_proto::CAPABILITIES
+        .iter()
+        .copied()
+        .filter(|capability| !capability.contains("check"))
+        .collect();
+    let deploy = async || accepted(&app.post(METRICS).json(json!({"node": NODE})).await);
+
+    // It says what it can do, or has not reported since the Hub started.
+    for capabilities in [before.as_slice(), &[]] {
+        reports(&state, NODE, capabilities);
+        let from = all_orders(&app).await;
+        let refused = refused_exporter(&app, enable.clone()).await;
+        assert_eq!(
+            refused.error_code.as_deref(),
+            Some("process.startup_check_unsupported")
+        );
+        assert!(refused.error.unwrap().contains(NODE));
+        let deployed = deploy().await;
+        assert_eq!(
+            outcome(&app, &deployed, "metrics.enable").await,
+            OperationStatus::Failed
+        );
+        assert_eq!(container_orders(&app, from).await, []);
+        assert_eq!(spec_of(&prometheus).await, earlier_prometheus(&prometheus));
+        assert_eq!(spec_of(&cadvisor).await, earlier_cadvisor(&cadvisor));
+        app.get(CREDENTIALS).await.assert_ok();
+    }
+
+    reports(&state, NODE, orbit_proto::CAPABILITIES);
+    let from = all_orders(&app).await;
+    enrolled_exporter(&app, enable).await;
+    let update = |process: &db::processes::Process| (action::PROCESS_UPDATE.to_owned(), process.id);
+    assert_eq!(
+        container_orders(&app, from).await,
+        [update(&prometheus), update(&cadvisor)]
+    );
+    assert_eq!(spec_of(&prometheus).await, prometheus.spec);
+    assert_eq!(spec_of(&cadvisor).await, cadvisor.spec);
+}
+
+static AT_REST: InstanceHost = InstanceHost::new(true);
+
+fn at_rest() -> Application {
+    instance_host(&AT_REST)
+}
+
+/// Somebody stopped Prometheus. It stays so, and has the rule by the time that they start it again.
+#[laravel::test(app = at_rest)]
+async fn a_stopped_prometheus_gets_the_rule_before_an_exporter_needs_it(app: Application) {
+    let _grafana = Grafana::start(&app, false).await;
+    let (prometheus, cadvisor, enable) = earlier_fleet(&app, Ipv4Addr::new(127, 0, 0, 36)).await;
+    let control = async |verb: &str| {
+        let path = format!("/api/v1/processes/{}/{verb}", prometheus.id);
+        let kind = format!("process.{verb}");
+        settled(&app, &accepted(&app.post(&path).await), &kind).await;
+    };
+    let at_rest = async || {
+        let process = db::processes::get_process(prometheus.id).await.unwrap();
+        let process = process.unwrap();
+        assert_eq!(
+            (
+                process.status.as_str(),
+                process.desired_state.as_str(),
+                process.runtime_status.as_deref()
+            ),
+            ("active", "stopped", Some("exited"))
+        );
+    };
+    control("stop").await;
+    at_rest().await;
+
+    // Where the rule cannot come, the exporter does not change either.
+    let from = all_orders(&app).await;
+    AT_REST.fail(action::PROCESS_UPDATE, "process.invalid");
+    refused_exporter(&app, enable.clone()).await;
+    let update = |process: &db::processes::Process| (action::PROCESS_UPDATE.to_owned(), process.id);
+    assert_eq!(container_orders(&app, from).await, [update(&prometheus)]);
+    assert_eq!(spec_of(&cadvisor).await, earlier_cadvisor(&cadvisor));
+    at_rest().await;
+
+    let from = all_orders(&app).await;
+    enrolled_exporter(&app, enable.clone()).await;
+    assert_eq!(
+        container_orders(&app, from).await,
+        [update(&prometheus), update(&cadvisor)]
+    );
+    let runs = state(&app).await.bus.agent().unwrap().runs();
+    let staged = runs[from..]
+        .iter()
+        .find(|run| run.kind == action::PROCESS_UPDATE)
+        .unwrap();
+    assert_eq!(staged.params["start"], false);
+    assert_eq!(spec_of(&prometheus).await, prometheus.spec);
+    at_rest().await;
+
+    let from = all_orders(&app).await;
+    enrolled_exporter(&app, enable).await;
+    assert_eq!(container_orders(&app, from).await, []);
+    control("start").await;
+    assert_eq!(
+        container_orders(&app, from).await,
+        [(action::PROCESS_START.to_owned(), prometheus.id)]
+    );
+    assert_eq!(spec_of(&prometheus).await, prometheus.spec);
+}
+
+/// A rule of `relabel_configs` or `metric_relabel_configs`.
+struct Rule {
+    labels: Vec<String>,
+    whole: regex::Regex,
+    /// `keep`, `drop`, or the default `replace` with the label it sets and the value.
+    action: String,
+    sets: (String, String),
+}
+
+/// The jobs of `prometheus.yml` as Orbit writes it: what each does to a target, and to a sample.
+fn scrape_jobs(config: &str) -> Vec<(Vec<Rule>, Vec<Rule>)> {
+    let rules = |job: &str, list: &str| -> Vec<Rule> {
+        let Some((_, rest)) = job.split_once(&format!("\n    {list}:\n")) else {
+            return Vec::new();
+        };
+        let own = rest.lines().take_while(|line| line.starts_with("      "));
+        let own = own.collect::<Vec<_>>().join("\n");
+        let field = |rule: &str, name: &str| {
+            let line = rule.lines().find_map(|line| line.trim().strip_prefix(name));
+            line.map(|value| value.trim().trim_matches('\'').to_owned())
+        };
+        let rule = |rule: &str| {
+            let labels = field(rule, "source_labels:").unwrap();
+            let labels = labels.trim_matches(['[', ']']).split(", ");
+            Rule {
+                labels: labels.map(str::to_owned).collect(),
+                whole: regex::Regex::new(&format!("^(?s:{})$", field(rule, "regex:").unwrap()))
+                    .unwrap(),
+                action: field(rule, "action:").unwrap_or_else(|| "replace".into()),
+                sets: (
+                    field(rule, "target_label:").unwrap_or_default(),
+                    field(rule, "replacement:").unwrap_or_default(),
+                ),
+            }
+        };
+        let own = own.split("      - ").filter(|rule| !rule.is_empty());
+        own.map(rule).collect()
+    };
+    let jobs = config.split("  - job_name: ").skip(1);
+    jobs.map(|job| {
+        (
+            rules(job, "relabel_configs"),
+            rules(job, "metric_relabel_configs"),
+        )
+    })
+    .collect()
+}
+
+type Labels = std::collections::BTreeMap<String, String>;
+
+/// `labels` after `rules`, unless one of them drops it.
+fn relabel(rules: &[Rule], mut labels: Labels) -> Option<Labels> {
+    for rule in rules {
+        let value = |name: &String| labels.get(name).cloned().unwrap_or_default();
+        let joined = rule.labels.iter().map(value).collect::<Vec<_>>().join(";");
+        let matches = rule.whole.is_match(&joined);
+        match rule.action.as_str() {
+            "keep" if !matches => return None,
+            "drop" if matches => return None,
+            "keep" | "drop" => {}
+            "replace" if matches => {
+                let (name, value) = rule.sets.clone();
+                labels.insert(name, value);
+                labels.retain(|_, value| !value.is_empty());
+            }
+            "replace" => {}
+            other => panic!("unknown action {other}"),
+        }
+    }
+    Some(labels)
+}
+
+/// What the Prometheus on record stores when every target of `job` that it discovers on `EXPORTER` answers `text`.
+async fn stores(app: &Application, job: &str, text: &str) -> Vec<Labels> {
+    let prometheus = metrics_process(NODE, "metrics-prometheus-").await.unwrap();
+    let config = prometheus.spec["startup"]["files"][PROMETHEUS_YML]
+        .as_str()
+        .unwrap();
+    let label = regex::Regex::new(r#"([a-z_]+)="([^"]*)""#).unwrap();
+    let mut stored = Vec::new();
+    for group in app
+        .get(DISCOVERY)
+        .with_ip(NODE_IP)
+        .await
+        .json()
+        .as_array()
+        .unwrap()
+    {
+        let target: Labels = serde_json::from_value(group["labels"].clone()).unwrap();
+        if target["job"] != job || target.get("node").is_none_or(|node| node != EXPORTER) {
+            continue;
+        }
+        for (targets, samples) in scrape_jobs(config) {
+            let Some(target) = relabel(&targets, target.clone()) else {
+                continue;
+            };
+            for line in text.lines().filter(|line| !line.starts_with('#')) {
+                let end = line.find(['{', ' ']).unwrap();
+                // Labels of a target that start with two underscores are gone by the time of the scrape.
+                let lasting = target.clone().into_iter();
+                let mut sample: Labels = lasting
+                    .filter(|(name, _)| !name.starts_with("__"))
+                    .collect();
+                sample.insert("__name__".into(), line[..end].into());
+                let read = label.captures_iter(&line[end..]);
+                sample.extend(read.map(|found| (found[1].to_owned(), found[2].to_owned())));
+                stored.extend(relabel(&samples, sample));
+            }
+        }
+    }
+    stored
+}
+
+static MIXED: InstanceHost = InstanceHost::new(true);
+
+fn mixed_fleet() -> Application {
+    instance_host(&MIXED)
+}
+
+/// The rule is for nodes that host Instances. Any other node with Docker keeps every sample that it had, as it was.
+#[laravel::test(app = mixed_fleet)]
+async fn only_nodes_with_instances_lose_samples_to_the_rule(app: Application) {
+    const IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 37);
+    const SAMPLE: &str = include_str!("../../../ext-metrics/src/scrape/cadvisor.prom");
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, IP).await;
+    let stack = app.post(METRICS).json(json!({"node": NODE})).await;
+    settled(&app, &accepted(&stack), "metrics.enable").await;
+    let (port, _unit) = listen(IP, 0).await;
+    let role = |status| db::set_role(EXPORTER, "app-dev", status, Utc::now());
+    let prometheus = metrics_process(NODE, "metrics-prometheus-").await.unwrap();
+    let use_config = async |spec: Spec| {
+        db::processes::set_spec(prometheus.id, &spec, Utc::now())
+            .await
+            .unwrap();
+    };
+
+    for body in [json!({"port": port}), json!({"mode": "docker"})] {
+        role("failed").await.unwrap();
+        enrolled_exporter(&app, body.clone()).await;
+        use_config(earlier_prometheus(&prometheus)).await;
+        let before = stores(&app, "cadvisor", SAMPLE).await;
+        assert_eq!(
+            before.len(),
+            SAMPLE.lines().filter(|line| !line.starts_with('#')).count()
+        );
+        use_config(prometheus.spec.clone()).await;
+        assert_eq!(stores(&app, "cadvisor", SAMPLE).await, before, "{body}");
+
+        role("active").await.unwrap();
+        enrolled_exporter(&app, body.clone()).await;
+        let kept = stores(&app, "cadvisor", SAMPLE).await;
+        assert_eq!(kept.len(), 26, "{body}");
+        // Each is one from before, without a label more.
+        assert!(kept.iter().all(|sample| before.contains(sample)), "{body}");
+        assert!(kept.iter().all(|sample| {
+            sample
+                .get("id")
+                .is_none_or(|id| id.matches('/').count() == 1 || id.contains("docker"))
+        }));
+        // The other exporter of the same node keeps everything.
+        let node = stores(&app, "node_exporter", SAMPLE).await;
+        assert_eq!(node.len(), before.len(), "{body}");
+
+        // What cAdvisor reads counts, and that outlasts a role that fails for a while.
+        role("failed").await.unwrap();
+        assert_eq!(stores(&app, "cadvisor", SAMPLE).await, kept, "{body}");
+    }
+}
+
+static CUSTOM_PORT: InstanceHost = InstanceHost::new(false);
+
+fn custom_port() -> Application {
+    instance_host(&CUSTOM_PORT)
+}
+
+/// A node_exporter can have been on any port before a native cAdvisor needed one.
+#[laravel::test(app = custom_port)]
+async fn a_native_cadvisor_leaves_node_exporter_its_port(app: Application) {
+    const IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 38);
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, IP).await;
+    let stack = app.post(METRICS).json(json!({"node": NODE})).await;
+    settled(&app, &accepted(&stack), "metrics.enable").await;
+    let role = |status| db::set_role(EXPORTER, "app-dev", status, Utc::now());
+    let targets = async || {
+        let groups = app.get(DISCOVERY).with_ip(NODE_IP).await.json();
+        let groups = groups.as_array().unwrap().iter();
+        let ours = groups.filter(|group| group["labels"]["node"] == EXPORTER);
+        let ours = ours.filter(|group| group["labels"]["job"] != "caddy");
+        ours.map(|group| {
+            let job = group["labels"]["job"].as_str().unwrap();
+            format!("{job} {}", group["targets"][0].as_str().unwrap())
+        })
+        .collect::<Vec<_>>()
+    };
+    let cadvisor = async |expected: &str| {
+        app.get(METRICS_STATUS)
+            .await
+            .assert_json_path("data.exporters.0.node_exporter", "running")
+            .assert_json_path("data.exporters.0.cadvisor", expected);
+    };
+
+    // The selection of an earlier release, on a node that hosts no Instances: it stays as it is, however often it is asked for.
+    role("failed").await.unwrap();
+    let (other, _other) = listen(IP, 0).await;
+    enrolled_exporter(&app, json!({"port": other})).await;
+    db::sql("UPDATE metrics_exporters SET port = 19104")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let (_, _unit) = listen(IP, 19104).await;
+    let custom = json!({"port": 19104});
+    for _ in 0..2 {
+        enrolled_exporter(&app, custom.clone()).await;
+        orbit_hub_core::extensions::node_converged(EXPORTER).await;
+        assert_eq!(targets().await, [format!("node_exporter {IP}:19104")]);
+        cadvisor("missing").await;
+    }
+
+    // With Instances, cAdvisor gets a port of its own, by itself and when asked.
+    role("active").await.unwrap();
+    let both = [
+        format!("node_exporter {IP}:19104"),
+        format!("cadvisor {IP}:19105"),
+    ];
+    orbit_hub_core::extensions::node_converged(EXPORTER).await;
+    assert_eq!(targets().await, both);
+    cadvisor("stopped").await;
+    enrolled_exporter(&app, custom.clone()).await;
+    assert_eq!(targets().await, both);
+    let runs = state(&app).await.bus.agent().unwrap().runs();
+    let native = runs
+        .iter()
+        .rfind(|run| run.kind == action::METRICS_CADVISOR_CONVERGE)
+        .unwrap();
+    assert_eq!(native.params, json!({"wireguard_ip": IP, "port": 19105}));
+
+    // Something that is no cAdvisor does not pass for one.
+    let (_, impostor) = listen(IP, 19105).await;
+    cadvisor("stopped").await;
+    impostor.abort();
+    assert!(impostor.await.unwrap_err().is_cancelled());
+    let native = listen_cadvisor(IP, 19105).await;
+    cadvisor("running").await;
+
+    // cAdvisor stays where it is when node_exporter leaves for another port, and makes way when node_exporter comes to its own.
+    enrolled_exporter(&app, json!({"port": other})).await;
+    assert_eq!(
+        targets().await,
+        [
+            format!("node_exporter {IP}:{other}"),
+            format!("cadvisor {IP}:19105")
+        ]
+    );
+    native.abort();
+    assert!(native.await.unwrap_err().is_cancelled());
+    let (_, _unit) = listen(IP, 19105).await;
+    let from = all_orders(&app).await;
+    enrolled_exporter(&app, json!({"port": 19105})).await;
+    assert_eq!(
+        kinds_since(&app, EXPORTER, from).await,
+        [
+            action::METRICS_CADVISOR_CONVERGE,
+            action::METRICS_EXPORTER_CONVERGE
+        ]
+    );
+    assert_eq!(
+        targets().await,
+        [
+            format!("node_exporter {IP}:19105"),
+            format!("cadvisor {IP}:19104")
+        ]
+    );
+}
+
+/// Sends `body` to the exporter of `EXPORTER` and loses the agent's answer to its next order of `kind`. Meanwhile `node` does on
+/// the node what the test says the agent did with the order. Answers the failed Operation.
+async fn enable_unheard<T>(
+    app: &Application,
+    body: Value,
+    kind: &'static str,
+    node: impl AsyncFnOnce() -> T,
+) -> (db::Operation, T) {
+    let state = state(app).await;
+    let agent = state.bus.agent().unwrap();
+    let nth = agent.runs().iter().filter(|run| run.kind == kind).count() + 1;
+    agent.hold_nth_kind(kind, nth);
+    let put = app.request(Method::PUT, EXPORTERS).json(body).await;
+    let operation = accepted(&put);
+    agent.wait_for_held_receipt().await;
+    let done = node().await;
+    let order = agent
+        .runs()
+        .iter()
+        .rfind(|run| run.kind == kind)
+        .unwrap()
+        .order
+        .clone();
+    assert!(state.bus.lose_order_reply(&order));
+    agent.hold(false);
+    let status = outcome(app, &operation, "metrics.exporter_enable").await;
+    assert_eq!(status, OperationStatus::Failed);
+    let id = operation["id"].as_str().unwrap().parse().unwrap();
+    (db::get_operation(id).await.unwrap().unwrap(), done)
+}
+
+async fn gone(server: JoinHandle<()>) {
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}
+
+/// The ports of cAdvisor that `EXPORTER` opens to its readers.
+async fn open_cadvisor_ports(app: &Application) -> Vec<u16> {
+    let state = state(app).await;
+    orbit_hub_core::firewall::exposures::refresh(&state).await;
+    let readers = vec![SERVING_IP.to_string(), NODE_IP.to_string()];
+    let open = metrics_exposures(state.bus.agent().unwrap()).into_iter();
+    open.filter_map(|(name, admits)| {
+        let port = name.strip_prefix("cadvisor-")?.split('-').next()?;
+        assert_eq!(admits, readers, "{name}");
+        port.parse().ok()
+    })
+    .collect()
+}
+
+static UNHEARD_MOVE: InstanceHost = InstanceHost::new(false);
+
+fn unheard_move() -> Application {
+    instance_host(&UNHEARD_MOVE)
+}
+
+/// node_exporter goes to the port of the native cAdvisor, which moves first. The Hub never hears whether it did. Prometheus, the
+/// readers' access and the status follow the cAdvisor that serves, wherever that is, and nobody has to ask again.
+#[laravel::test(app = unheard_move)]
+async fn a_native_cadvisor_is_found_after_a_move_that_nobody_heard_of(app: Application) {
+    const IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 39);
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, IP).await;
+    let stack = app.post(METRICS).json(json!({"node": NODE})).await;
+    settled(&app, &accepted(&stack), "metrics.enable").await;
+    strict_node(&*state(&app).await, EXPORTER).await;
+    let (port, _unit) = listen(IP, 0).await;
+    let first = listen_cadvisor(IP, 19104).await;
+    enrolled_exporter(&app, json!({"port": port})).await;
+    assert_eq!(open_cadvisor_ports(&app).await, [19104]);
+    let serves_at = async |cadvisor: u16| {
+        let mut target = native_target(IP);
+        target["targets"] = json!([format!("{IP}:{cadvisor}")]);
+        assert_eq!(cadvisor_targets(&app).await, [target]);
+        assert!(open_cadvisor_ports(&app).await.contains(&cadvisor));
+        app.get(METRICS_STATUS)
+            .await
+            .assert_json_path("data.exporters.0.mode", "host")
+            .assert_json_path("data.exporters.0.port", port)
+            .assert_json_path("data.exporters.0.node_exporter", "running")
+            .assert_json_path("data.exporters.0.cadvisor", "running");
+    };
+    let onto_its_port = json!({"port": 19104});
+
+    // The agent said no, and has the one from before running. The record is as it was.
+    UNHEARD_MOVE.fail(
+        action::METRICS_CADVISOR_CONVERGE,
+        "metrics.cadvisor_not_ready",
+    );
+    refused_exporter(&app, onto_its_port.clone()).await;
+    serves_at(19104).await;
+    assert_eq!(open_cadvisor_ports(&app).await, [19104]);
+
+    // The order never got there, or gets there only after the Hub gave up on it.
+    let converge = action::METRICS_CADVISOR_CONVERGE;
+    enable_unheard(&app, onto_its_port.clone(), converge, async || ()).await;
+    serves_at(19104).await;
+    gone(first).await;
+    let second = listen_cadvisor(IP, 19105).await;
+    serves_at(19105).await;
+    // A Hub that restarts knows no less.
+    let hub = state(&app).await;
+    orbit_hub_core::operations::resume(&hub, |_, _| None)
+        .await
+        .unwrap();
+    serves_at(19105).await;
+
+    // Back at 19104 before the next try, whose order does get there.
+    gone(second).await;
+    let first = listen_cadvisor(IP, 19104).await;
+    serves_at(19104).await;
+    let (_, second) = enable_unheard(&app, onto_its_port.clone(), converge, async || {
+        gone(first).await;
+        Some(listen_cadvisor(IP, 19105).await)
+    })
+    .await;
+    serves_at(19105).await;
+
+    // Asked again, both have an endpoint of their own, and only cAdvisor's is open for it.
+    let (_, _moved) = listen(IP, 19104).await;
+    enrolled_exporter(&app, onto_its_port).await;
+    let mut target = native_target(IP);
+    target["targets"] = json!([format!("{IP}:19105")]);
+    assert_eq!(cadvisor_targets(&app).await, [target]);
+    assert_eq!(open_cadvisor_ports(&app).await, [19105]);
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.port", 19104)
+        .assert_json_path("data.exporters.0.node_exporter", "running")
+        .assert_json_path("data.exporters.0.cadvisor", "running");
+    drop(second);
+}
+
+static UNHEARD_REMOVAL: InstanceHost = InstanceHost::new(false);
+
+fn unheard_removal() -> Application {
+    instance_host(&UNHEARD_REMOVAL)
+}
+
+/// The one in Docker answers, and the native one goes. When the Hub never hears of that, Prometheus still reads the one that is left.
+#[laravel::test(app = unheard_removal)]
+async fn a_removed_native_cadvisor_that_nobody_heard_of_hides_no_other(app: Application) {
+    const IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 40);
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, IP).await;
+    let stack = app.post(METRICS).json(json!({"node": NODE})).await;
+    settled(&app, &accepted(&stack), "metrics.enable").await;
+    strict_node(&*state(&app).await, EXPORTER).await;
+    let (port, _unit) = listen(IP, 0).await;
+    let native = listen_cadvisor(IP, 19104).await;
+    let _docker = listen_cadvisor(IP, 19102).await;
+    enrolled_exporter(&app, json!({"port": port})).await;
+    assert_eq!(cadvisor_targets(&app).await, [native_target(IP)]);
+
+    UNHEARD_REMOVAL.docker.store(true, Ordering::Relaxed);
+    let removal = action::METRICS_CADVISOR_REMOVE;
+    // It did not get there: the native one goes on.
+    enable_unheard(&app, json!({"port": port}), removal, async || ()).await;
+    assert_eq!(cadvisor_targets(&app).await, [native_target(IP)]);
+    enable_unheard(&app, json!({"port": port}), removal, async || {
+        gone(native).await
+    })
+    .await;
+    assert_eq!(cadvisor_targets(&app).await, [docker_target(IP)]);
+    assert!(open_cadvisor_ports(&app).await.contains(&19102));
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.cadvisor", "running");
+
+    enrolled_exporter(&app, json!({"port": port})).await;
+    assert_eq!(cadvisor_targets(&app).await, [docker_target(IP)]);
+    assert_eq!(open_cadvisor_ports(&app).await, [19102]);
 }

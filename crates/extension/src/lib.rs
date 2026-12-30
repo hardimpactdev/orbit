@@ -14,6 +14,7 @@ pub mod counters;
 mod host;
 /// What the Hub tells a node about over the message bus ([`Host::notify`]).
 pub use orbit_bus_proto::fleet::Notice;
+pub use orbit_proto::dashboard;
 pub use orbit_proto::docker::{DockerStartup, HOST_ROOT, HostInspection};
 pub use orbit_proto::health_check::HealthCheck;
 pub use orbit_proto::ingress::{FORWARDED_PEER_HEADER, RestrictedProxy};
@@ -21,8 +22,10 @@ pub use orbit_proto::instance::{
     AgentHomeFile, INSTANCE_NO_ELIGIBLE_TASK_NODE, INSTANCE_TASK_CAPACITY_REACHED,
 };
 pub use orbit_proto::metrics::{
-    CADDY_METRICS_PORT, CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge,
-    ExporterConverged, NODE_EXPORTER_PORT, page_key,
+    CADDY_METRICS_PORT, CaddyMetricsListener, CaddyMetricsTargets, CadvisorConverge, CadvisorReads,
+    EVENT_COUNTERS_JOB, ExporterConverge, ExporterConverged, NATIVE_CADVISOR_PORT,
+    NODE_EXPORTER_PORT, PROMETHEUS_PORT, SCRAPE_SECONDS, cadvisor_arguments, page_key,
+    reads_instances,
 };
 pub mod live;
 mod rotation;

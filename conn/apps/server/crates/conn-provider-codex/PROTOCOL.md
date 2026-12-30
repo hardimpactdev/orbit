@@ -224,8 +224,9 @@ takes precedence over an outstanding `account/rateLimits/read` response.
 
 Ignored: `thread/started`, `thread/status/changed`,
 `remoteControl/status/changed`, `configWarning`, `warning`, `deprecationNotice`,
-`item/reasoning/summaryPartAdded`, and the realtime,
-fuzzy-search and fs families.
+`item/reasoning/summaryPartAdded`, the fuzzy-search and fs families, and the realtime family
+but for the four notifications under [Voice calls](#voice-calls-conn-only)
+(`thread/realtime/*` transcripts, audio and items are dropped before the session).
 
 ## Subagents
 
@@ -257,6 +258,29 @@ Thread titles with Codex as the title model do not use the app-server: see the R
 "Text generation". `codex mcp list --json` prints `[{name, enabled}]`; `codex exec` reads
 the prompt on stdin and writes the last message, a JSON object, to `--output-last-message`.
 
+## Voice calls (Conn only)
+
+`src/session/realtime.rs`, checked against CLI 0.180.0's `--experimental` schema. The client
+holds the WebRTC media; Conn passes the SDP on and holds the call.
+
+- **Start:** `thread/realtime/start` `{"threadId", "version": "v3", "outputModality": "audio",
+  "transport": {"type": "webrtc", "sdp": <offer>}}` on the loaded native thread, when no turn,
+  active goal or other call runs there. The answer is `{}` at once.
+- **Answer:** `thread/realtime/sdp` `{"threadId", "sdp"}`, before or after that reply. None within
+  30 s ends the call.
+- **Error:** `thread/realtime/error` `{"threadId", "message"}`. Nothing closes until a stop, so
+  Conn sends one. The message can hold a private URL: it is never shown or logged.
+- **Stop:** `thread/realtime/stop` `{"threadId"}`. Each stop gets one `thread/realtime/closed`
+  `{"threadId", "reason": "requested"}`, also when no call runs. These frames name no call, so
+  Conn sends one stop per call. From then on the thread owes one `closed`: until it comes, or
+  `thread/closed`, every realtime frame on the thread is dropped and the next call, on any
+  session, waits before its offer. The owner is free after 5 s all the same. A stop that fails
+  (`-32603 "failed to stop realtime conversation: …"`) leaves the call running, so Conn sends it
+  again until Codex takes it, `thread not found`, or the process ends. Offers and stops go only
+  to the process that has the thread loaded, and an offer that still waits for room in its input
+  is taken back when the owner gives up.
+- **Closed:** any other reason is Codex ending the call.
+
 ## Exit and errors
 
 - The process exits: the event stream fails, so every open turn ends.
@@ -273,6 +297,6 @@ the prompt on stdin and writes the last message, a JSON object, to `--output-las
 ## Not used by upstream here
 
 `review/start`, `command/exec`, the `fs/*`, `plugin/*` and `skills/*` families, and the
-realtime methods. Rollback (`thread/read`, `thread/turns/list`, `thread/revert`) and fork (`thread/fork`)
+realtime methods (Conn uses them, see [Voice calls](#voice-calls-conn-only)). Rollback (`thread/read`, `thread/turns/list`, `thread/revert`) and fork (`thread/fork`)
 use the native RPCs. The adapter also supports goals (`thread/goal/*`), compaction
 (`thread/compact/start`) and history injection (`thread/inject_items`).

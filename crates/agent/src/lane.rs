@@ -118,11 +118,6 @@ pub fn mismatch() -> ActionError {
 /// Asks the Hub something about the bulk lane, as this node.
 pub type Ask = Box<dyn Fn(Request) -> BoxFuture<'static, Result<Reply, Error>> + Send + Sync>;
 
-/// Asks [`over`] the node's NATS connection.
-pub fn over_nats(client: async_nats::Client, prefix: &str, node: &str) -> Ask {
-    over(Uplink::over_nats(client, prefix, node))
-}
-
 /// Asks the Hub as the node that `uplink` is there, and again while the Hub restarts.
 pub fn over(uplink: Uplink) -> Ask {
     Box::new(move |request| {
@@ -433,7 +428,7 @@ impl Lane {
     /// Removes a received artifact, whole or not, once its order used it or gave it up.
     pub fn discard(&self, name: &str) {
         if let Err(error) = self.incoming.remove(name) {
-            tracing::warn!(%error, artifact = name, "remove a received artifact");
+            tracing::warn!(%error, "remove a received artifact");
         }
     }
 
@@ -648,7 +643,15 @@ mod tests {
         let ticket = fleet.signed(&fleet.ticket("transfer-1", &stored, &[serve(&a)]));
         a.check_offer(&ticket).unwrap();
 
+        let (log, logging) = crate::test_bus::logs();
         let path = b.receive(&ticket, &stored, LIMIT).unwrap();
+        drop(logging);
+        // Whoever looks into a transfer finds it by its name, which the live proof of a transfer reads too.
+        let logged = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+        let done = logged
+            .lines()
+            .find(|line| line.contains("bulk download done"));
+        assert!(done.unwrap().contains("transfer-1"), "{logged}");
         assert!(std::fs::read(path).unwrap() == bytes);
         a.staged().remove("transfer-1").unwrap();
         let path = b.receive(&ticket, &stored, LIMIT).unwrap();

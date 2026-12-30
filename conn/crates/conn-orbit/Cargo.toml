@@ -39,8 +39,15 @@ tokio.workspace = true
 url.workspace = true
 # Orbit NATS: record events over NATS WSS with the platform TLS config (`realtime.rs`).
 async-nats.workspace = true
+# Orbit's message bus: change notices over QUIC (`realtime/bus.rs`), and the ticket that lets it in.
+base64 = "0.22"
+orbit-bus-client.workspace = true
 
 [dev-dependencies]
+# `realtime/bus_tests.rs`: a fleet's root CA, certificates and tickets for a local `orbit-bus`.
+ed25519-dalek = { version = "2", default-features = false }
+orbit-bus-proto = { workspace = true, features = ["authority"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 # `tests/restored_remote/reauthorization.rs`: a real client connection against the fake

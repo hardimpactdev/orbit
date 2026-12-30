@@ -114,7 +114,7 @@ async fn queued_task_edit_annotator_promotes_once_without_verdict(_app: Applicat
             "held_batches": [], "status": "todo"})
     );
     let row = tasks::find(task).await.unwrap();
-    assert_eq!(row.mode, crate::model::TaskMode::Interactive);
+    assert_eq!(row.mode, crate::model::TaskMode::Manual);
     assert_eq!(row.title, "Annotations: Fix the footer.");
     assert_eq!(
         draft::view(task, draft::SourceLink::Shown).await.unwrap()["source_link"],
@@ -211,10 +211,10 @@ async fn annotator_entry_two_reserves_the_project_caps_its_brief_and_replays(_ap
         })
     );
 
-    // The non-web Project still needs a runner. Record findings independently.
+    // Its start needs neither a macOS runner nor a web Project. Findings are recorded independently.
     verdict(task, "changes_requested").await;
     let shown = tasks::show(task).await.unwrap();
-    assert_eq!(shown["status"], "backlog");
+    assert_eq!(shown["status"], "todo");
     assert_eq!(shown["brief_review"]["state"], "changes_requested");
 
     // The same batch again answers the same task; other text under its ID is refused.
@@ -268,7 +268,7 @@ async fn annotator_late_batch_stays_held_while_pending_then_goes_once_as_a_turn(
     assert_eq!(
         answer,
         json!({"task_id": task, "route": "held", "stage": "pending", "replayed": false, "carried": [],
-            "held_batches": ["b"], "status": "backlog"})
+            "held_batches": ["b"], "status": "todo"})
     );
     // The brief stays as the first batch made it, with one version: the late batch never joins it.
     assert_eq!(tasks::find(task).await.unwrap().brief, brief);

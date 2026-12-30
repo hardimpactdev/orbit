@@ -944,14 +944,14 @@ async fn interactive_edit_fails(learned: Learned, activity: ThreadActivity) {
 async fn turn_failure_reconciles_real_state_keeps_an_interactive_failure_from_its_event(
     _app: Application,
 ) {
-    interactive_edit_fails(Learned::ByEvent, failed_run()).await;
+    Box::pin(interactive_edit_fails(Learned::ByEvent, failed_run())).await;
 }
 
 #[laravel::test(app = app)]
 async fn turn_failure_reconciles_real_state_keeps_an_interactive_failure_whose_event_was_lost(
     _app: Application,
 ) {
-    interactive_edit_fails(Learned::ByState, failed_run()).await;
+    Box::pin(interactive_edit_fails(Learned::ByState, failed_run())).await;
 }
 
 #[laravel::test(app = app)]
@@ -962,7 +962,7 @@ async fn turn_failure_reconciles_real_state_keeps_an_interactive_failure_behind_
         work_settled: Some(false),
         ..failed_run()
     };
-    interactive_edit_fails(Learned::ByState, busy).await;
+    Box::pin(interactive_edit_fails(Learned::ByState, busy)).await;
 }
 
 async fn delivery_task(base: Option<&str>) -> i64 {

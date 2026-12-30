@@ -2,8 +2,10 @@
 
 mod api;
 mod counters;
+pub mod dashboard;
 mod exporters;
 mod grafana;
+mod scrape;
 mod stack;
 mod store;
 mod task_insights;

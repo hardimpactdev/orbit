@@ -9,7 +9,8 @@ use orbit_proto::{HealthCheck, docker::DockerStartup, instance::AgentHomeFile};
 use uuid::Uuid;
 
 use crate::{
-    CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge, ExporterConverged, Refusal,
+    CaddyMetricsListener, CaddyMetricsTargets, CadvisorConverge, ExporterConverge,
+    ExporterConverged, Refusal,
     counters::{EndedTask, EventCounters, ModelLabel},
     live::PendingEvent,
     task_groups::TaskEnd,
@@ -444,6 +445,8 @@ pub struct ProcessFacts {
     pub status: String,
     /// The latest runtime state reported through the Process family.
     pub runtime_status: Option<String>,
+    /// The arguments that its extension starts the container with.
+    pub arguments: Vec<String>,
 }
 
 /// What becomes of the unit of a native exporter that is removed.
@@ -1269,6 +1272,15 @@ pub trait Host: Transactions {
         node: &'a str,
         unit: ExporterUnit,
     ) -> BoxFuture<'a, HostResult<()>>;
+    /// Applies the native cAdvisor of a node without Docker, and answers once it serves. The inner refusal is the agent's: the node
+    /// has the cAdvisor from before. The outer one means that no answer came, so nobody knows which one the node has.
+    fn metrics_cadvisor_converge<'a>(
+        &'a self,
+        node: &'a str,
+        input: CadvisorConverge,
+    ) -> BoxFuture<'a, HostResult<Result<(), Refusal>>>;
+    /// Removes the node's native cAdvisor, if there is one.
+    fn metrics_cadvisor_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>>;
     /// Updates the Caddy listener for a different scraper or removes it.
     fn metrics_caddy_configure<'a>(
         &'a self,
@@ -1280,6 +1292,21 @@ pub trait Host: Transactions {
         &'a self,
         node: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<CaddyMetricsTargets>>>;
+    /// The epoch of the event counters in which `scope` is the resource that `caller` may see: it is that node or has access to
+    /// it, or has access to the Project. `None` without access, and for a resource that does not exist. The caller counts by its
+    /// identity, whatever name it came with.
+    fn dashboard_access<'a>(
+        &'a self,
+        caller: &'a crate::Caller,
+        scope: crate::dashboard::Scope,
+    ) -> BoxFuture<'a, HostResult<Option<Uuid>>>;
+    /// Asks the node with the identity `node_id` a Dashboard question that its Metrics answers. It changes nothing there. When
+    /// the node gives no answer to it, the answer is a gap that says why.
+    fn metrics_dashboard<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a crate::dashboard::Query,
+    ) -> BoxFuture<'a, HostResult<crate::dashboard::Reply>>;
     /// IDs of awake, active web Instances with effective `FrankenPHP` metrics enabled, sorted ascending.
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>>;
     /// A Route by domain.

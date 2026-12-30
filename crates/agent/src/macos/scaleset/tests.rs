@@ -7831,3 +7831,59 @@ echo "apple-env-scoped-ok"
     assert!(outcome.cleanup_verified);
     assert!(outcome.output_tail.contains("apple-env-scoped-ok"));
 }
+
+/// A Mac that is trusted with scale sets, for the tests of what brings their orders. Each job notes its start and runs until
+/// [`Self::release`].
+#[cfg(target_os = "macos")]
+pub(in crate::macos) struct Fixture {
+    runner: NativeRunner<OfflineUnixHost>,
+    starts: PathBuf,
+    gate: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl Fixture {
+    pub(in crate::macos) fn new(root: &Path) -> Self {
+        let (starts, gate) = (root.join("starts"), root.join("gate"));
+        let script = write_script(root, "bootstrap.sh", MACOS_BOOTSTRAP_CONTRACT);
+        let job = format!(
+            "#!/bin/sh\nset -eu\necho \"$ORBIT_CI_RUN_ID\" >> \"{}\"\nwhile [ ! -f \"{}\" ]; do sleep 0.02; done\n",
+            starts.display(),
+            gate.display()
+        );
+        let source = create_pinned_runner_source(root, &job);
+        let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(root));
+        host.mutate(|s| s.profile.runner_session = RunnerSessionState::Headless);
+        let config = test_config(root, script, source);
+        Self {
+            runner: NativeRunner::with_host(&root.join("scaleset"), config, host),
+            starts,
+            gate,
+        }
+    }
+
+    /// The parameters of a job's order.
+    pub(in crate::macos) fn job(run_id: &str, runner_name: &str, jit: &str) -> serde_json::Value {
+        let job = sample_macos_wire_assignment(run_id, runner_name, jit, 60, 10);
+        serde_json::to_value(job).unwrap()
+    }
+
+    pub(in crate::macos) fn run(
+        &self,
+        order: &str,
+        request: &mut orbit_proto::ActionRequest,
+    ) -> orbit_proto::ActionResult {
+        self.runner
+            .execute_order_action_with_cancel(order, request.id, &mut request.params, None)
+    }
+
+    /// The run of each job that started.
+    pub(in crate::macos) fn started(&self) -> Vec<String> {
+        let starts = fs::read_to_string(&self.starts).unwrap_or_default();
+        starts.lines().map(str::to_owned).collect()
+    }
+
+    pub(in crate::macos) fn release(&self) {
+        fs::write(&self.gate, "").unwrap();
+    }
+}

@@ -49,7 +49,7 @@ use crate::problem::STALE_REFUSAL;
 const WEEKS: i32 = 12;
 
 /// The Activities of an operator on a ready task that make it not touchless. Moving a task from the backlog to todo
-/// (`task:update`) and the `task:finish` gate of an interactive task are its intended path, so they do not count.
+/// (`task:update`) and the `task:finish` of an edit loop, `task:step` and `task:park` are its intended path, so they do not count.
 const OPERATOR_VERBS: [&str; 8] = [
     "task:start",
     "task:wake",
@@ -178,6 +178,20 @@ struct Report {
     attention_causes: AttentionCauses,
     /// Why agent runs failed, beside the unchanged `turn_failed` count of `attention_causes`.
     turn_failures: TurnFailures,
+    /// How often callers changed the course of the manual tasks that ended or merged in the window, by Project.
+    interventions: Vec<ProjectInterventions>,
+}
+
+/// The manual tasks of one Project, and what their callers changed (`task_interventions`). A Project whose tasks are
+/// mostly untouched is ready for autopilot.
+#[derive(Debug, Default, PartialEq, Serialize)]
+struct ProjectInterventions {
+    project_id: i64,
+    manual_tasks: u64,
+    /// Those no caller intervened in.
+    untouched_tasks: u64,
+    untouched_share: Option<f64>,
+    by_kind: BTreeMap<String, u64>,
 }
 
 /// The top-level tasks that have not ended and are out of the backlog, as they are now.
@@ -469,7 +483,8 @@ async fn report(
         projects: summarize(db, project_id, window.clone()).await?,
         open: open(db, project_id, now).await?,
         attention_causes: attention_causes(db, project_id, window.clone()).await?,
-        turn_failures: turn_failures(db, project_id, window).await?,
+        turn_failures: turn_failures(db, project_id, window.clone()).await?,
+        interventions: interventions(db, project_id, window).await?,
     })
 }
 
@@ -1321,6 +1336,53 @@ async fn attention_causes(
     Ok(causes)
 }
 
+async fn interventions(
+    db: &Connection,
+    project_id: Option<i64>,
+    window: Range<DateTime<Utc>>,
+) -> laravel::Result<Vec<ProjectInterventions>> {
+    let rows = db
+        .query(
+            "SELECT t.project_id, t.id, v.kind, count(v.id)
+             FROM tasks t LEFT JOIN task_interventions v ON v.task_id = t.id
+             WHERE t.parent_id IS NULL AND t.task_mode = 'manual' AND (?1 IS NULL OR t.project_id = ?1)
+               AND unixepoch(coalesce(t.merged_at, t.ended_at), 'subsec') >= ?2 / 1000.0
+               AND unixepoch(coalesce(t.merged_at, t.ended_at), 'subsec') < ?3 / 1000.0
+             GROUP BY 1, 2, 3 ORDER BY 1, 2",
+        )
+        .bind(project_id)
+        .bind(window.start.timestamp_millis())
+        .bind(window.end.timestamp_millis())
+        .select()
+        .await?;
+    let mut projects: Vec<ProjectInterventions> = Vec::new();
+    let mut last = None;
+    for row in rows {
+        let project: i64 = row.try_get(0)?;
+        let task: i64 = row.try_get(1)?;
+        if projects.last().is_none_or(|p| p.project_id != project) {
+            projects.push(ProjectInterventions {
+                project_id: project,
+                ..ProjectInterventions::default()
+            });
+        }
+        let Some(counts) = projects.last_mut() else {
+            continue;
+        };
+        if last.replace(task) != Some(task) {
+            counts.manual_tasks += 1;
+        }
+        match row.try_get::<Option<String>>(2)? {
+            Some(kind) => *counts.by_kind.entry(kind).or_default() += row.try_get::<u64>(3)?,
+            None => counts.untouched_tasks += 1,
+        }
+    }
+    for counts in &mut projects {
+        counts.untouched_share = share(counts.untouched_tasks, counts.manual_tasks);
+    }
+    Ok(projects)
+}
+
 async fn turn_failures(
     db: &Connection,
     project_id: Option<i64>,
@@ -1450,6 +1512,8 @@ fn cycle_time(mut seconds: Vec<f64>) -> TaskCycleTime {
 
 #[cfg(test)]
 mod tests {
+    use orbit_proto::dashboard;
+
     use super::*;
 
     #[test]
@@ -1555,6 +1619,70 @@ mod tests {
                 (at(before)..at(from), at(from)..at(to)),
                 "{period:?} at {now}"
             );
+        }
+
+        // The Dashboard's question to the Metrics node has the same boundaries. Its windows end where the bucket in progress has
+        // come to, so that both hold as much time, and a boundary ends the bucket before it.
+        for (period, buckets, now, before, from, whole) in [
+            (
+                dashboard::Period::Day,
+                24,
+                "2026-12-12T10:42:05.5Z",
+                "2026-12-10T11:00:00Z",
+                "2026-12-11T11:00:00Z",
+                "2026-12-12T11:00:00Z",
+            ),
+            (
+                dashboard::Period::Week,
+                56,
+                "2026-12-12T10:42:05.5Z",
+                "2026-11-28T12:00:00Z",
+                "2026-12-05T12:00:00Z",
+                "2026-12-12T12:00:00Z",
+            ),
+            (
+                dashboard::Period::Month,
+                30,
+                "2026-12-12T10:42:05.5Z",
+                "2026-10-14T00:00:00Z",
+                "2026-11-13T00:00:00Z",
+                "2026-12-13T00:00:00Z",
+            ),
+            (
+                dashboard::Period::Day,
+                24,
+                "2027-01-01T00:00:00Z",
+                "2026-12-30T00:00:00Z",
+                "2026-12-31T00:00:00Z",
+                "2027-01-01T00:00:00Z",
+            ),
+            // Time that has passed since the boundary is in the next bucket.
+            (
+                dashboard::Period::Month,
+                30,
+                "2026-12-30T00:00:59Z",
+                "2026-11-01T00:00:00Z",
+                "2026-12-01T00:00:00Z",
+                "2026-12-31T00:00:00Z",
+            ),
+        ] {
+            let query = dashboard::Query {
+                scope: dashboard::Scope::Project { id: 1 },
+                epoch: uuid::Uuid::from_u128(1),
+                end: at(now),
+                period,
+            };
+            let (previous, current) = (query.previous(), query.current());
+            assert_eq!((previous.start, current.start), (at(before), at(from)));
+            assert_eq!(current.end, at(now));
+            assert_eq!(
+                current.end - current.start,
+                previous.end - previous.start,
+                "{period:?} at {now}"
+            );
+            let parts = current.split(period.bucket());
+            assert_eq!(parts.len(), buckets, "{period:?} at {now}");
+            assert_eq!(parts[buckets - 1].start + period.bucket(), at(whole));
         }
     }
 

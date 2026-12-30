@@ -46,7 +46,7 @@
       "  %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`)",
       "  %%> - a `request_id` already recorded on this task with a different `head_sha` or `feedback` (`409 tasks.idempotency_conflict`); with the same inputs it replays, whatever happened to the task or its pull request since",
       "  %%> - no other start, cancel, complete, finish, publication, merge step or correction request holds the task (`409 extension.busy`)",
-      "  %%> - under the task lock: the task is `waiting_for_review` with a verified approved candidate and is not an interactive task still edited before `task:finish` (`409 tasks.not_correctable`)",
+      "  %%> - under the task lock: the task is `waiting_for_review` with a verified approved candidate and is not a task still edited before `task:finish` (`409 tasks.not_correctable`)",
       "  %%> - it has a recorded pull request with no `merged_at` and no merged attention (`409 tasks.pull_request_not_open`)",
       "  %%> - its approval is that pull request's recorded head with no publication Operation, no conflict round and no `needs_attention`, and no trusted feedback waits for its fixup round (`409 tasks.publication_started`)",
       "  %%> - its Instance is its own active restricted copy in the task's Project, not a production Instance (`409 tasks.instance_unavailable`)",

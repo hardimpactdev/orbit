@@ -971,6 +971,8 @@ async fn handles_recovery_retries_interrupted_check_and_mismatched_replays(_app:
         .unwrap_err();
     assert_eq!(err.code, "tasks.already_finishing");
 
+    // The failed task parks while nobody is there; the retry finds its task instance awake again.
+    super::wake_tests::rested(&fake).await;
     // Gate the retried `tasks.check` so we can verify in-flight idempotent retries.
     let check_entered = Arc::new(Notify::new());
     let check_gate = Arc::new(Notify::new());

@@ -208,6 +208,7 @@ async fn conclude(
     // Only now has the publication committed; a rolled-back one returned above and announces nothing.
     let published = result?;
     announce(task, &published).await;
+    tasks::transaction(workflow::gate::next_feedback(task)).await?;
     workflow::dispatch_with_host(host, task).await
 }
 
@@ -546,6 +547,7 @@ mod tests {
                 issue: None,
                 runner: None,
                 mode: None,
+                owner: None,
                 ready_at: None,
             },
             first,
@@ -673,6 +675,7 @@ mod tests {
                 issue: None,
                 runner: None,
                 mode: None,
+                owner: None,
                 ready_at: None,
             },
             Utc::now(),
@@ -742,6 +745,7 @@ mod tests {
                 issue: None,
                 runner: None,
                 mode: None,
+                owner: None,
                 ready_at: None,
             },
             Utc::now(),
@@ -822,6 +826,7 @@ mod tests {
                 issue: None,
                 runner: None,
                 mode: None,
+                owner: None,
                 ready_at: None,
             },
             now,

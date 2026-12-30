@@ -8,6 +8,48 @@
     "status": 200,
     "answer": {"data": {"token": "fixture-token", "expires_at": 1765530000, "ticket": "Zml4dHVyZS10aWNrZXQ"}}
   },
+  "bus_show": {
+    "status": 200,
+    "answer": {
+      "data": {
+        "url": "wss://nats.example.test:4223/",
+        "subject": "orbit.events.>",
+        "subjects": {"fleet": "orbit.events.>", "profile": null},
+        "auth_endpoint": "/api/v1/realtime/auth",
+        "events": ["instance.updated"],
+        "bus": {
+          "endpoints": ["quic://10.6.0.1:4470"],
+          "root": "-----BEGIN CERTIFICATE-----\nMIIBmjCCAUGgAwIBAgIUKhlw3WgFppju8PasRvaYsOBXMLUwCgYIKoZIzj0EAwIw\nIjEgMB4GA1UEAwwXU3ludGhldGljIEZsZWV0IFJvb3QgQ0EwIBcNMjYxMjMwMTQx\nNDI2WhgPMjEyNjEyMDYxNDE0MjZaMCIxIDAeBgNVBAMMF1N5bnRoZXRpYyBGbGVl\ndCBSb290IENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVPEX0DlJ6TCX/cUs\nDfQXiO2WprDwUfvjcyeYan1lvkD0qajGedyijBwwANnUmlHXKDCm7E888xKVp2O/\nnKdrNqNTMFEwHQYDVR0OBBYEFKvdLg33/e28z5zv9+L45LIrnWONMB8GA1UdIwQY\nMBaAFKvdLg33/e28z5zv9+L45LIrnWONMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZI\nzj0EAwIDRwAwRAIgZ7grckbWnTiNmMT9M+YKrof0QO7KTfWrjm9lYobBLzICIATr\nOhMLMQXou1TPWYlNbYaGzyYqYTjj5tjtMadzwxOZ\n-----END CERTIFICATE-----\n",
+          "subject": "conn.events"
+        }
+      }
+    }
+  },
+  "bus_only_show": {
+    "status": 200,
+    "answer": {
+      "data": {
+        "auth_endpoint": "/api/v1/realtime/auth",
+        "bus": {
+          "endpoints": ["quic://10.6.0.1:4470"],
+          "root": "-----BEGIN CERTIFICATE-----\nMIIBmjCCAUGgAwIBAgIUKhlw3WgFppju8PasRvaYsOBXMLUwCgYIKoZIzj0EAwIw\nIjEgMB4GA1UEAwwXU3ludGhldGljIEZsZWV0IFJvb3QgQ0EwIBcNMjYxMjMwMTQx\nNDI2WhgPMjEyNjEyMDYxNDE0MjZaMCIxIDAeBgNVBAMMF1N5bnRoZXRpYyBGbGVl\ndCBSb290IENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVPEX0DlJ6TCX/cUs\nDfQXiO2WprDwUfvjcyeYan1lvkD0qajGedyijBwwANnUmlHXKDCm7E888xKVp2O/\nnKdrNqNTMFEwHQYDVR0OBBYEFKvdLg33/e28z5zv9+L45LIrnWONMB8GA1UdIwQY\nMBaAFKvdLg33/e28z5zv9+L45LIrnWONMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZI\nzj0EAwIDRwAwRAIgZ7grckbWnTiNmMT9M+YKrof0QO7KTfWrjm9lYobBLzICIATr\nOhMLMQXou1TPWYlNbYaGzyYqYTjj5tjtMadzwxOZ\n-----END CERTIFICATE-----\n",
+          "subject": "conn.events"
+        }
+      }
+    }
+  },
+  "bus_only_grant": {
+    "status": 200,
+    "answer": {"data": {"expires_at": 1765530000, "ticket": "Zml4dHVyZS10aWNrZXQ"}}
+  },
+  "identity_unknown": {
+    "status": 403,
+    "answer": {"error": {"code": "peer.identity_unknown", "message": "Active WireGuard peer identity required."}}
+  },
+  "access_required": {
+    "status": 403,
+    "answer": {"error": {"code": "node_access.required", "message": "Node access is required."}}
+  },
   "replay_grant": {
     "status": 200,
     "answer": {

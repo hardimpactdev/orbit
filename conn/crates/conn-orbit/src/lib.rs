@@ -117,7 +117,8 @@ pub use pull_requests::{
     PullRequestState, PullRequestViewKind, PullRequestViewQuery, PullRequestsListQuery,
 };
 pub use realtime::{
-    OrbitRealtimeEvent, TasksFollower, TasksLiveStatus, follow_orbit_tasks, orbit_realtime_event,
+    OrbitRealtimeEvent, TasksFollower, TasksLiveStatus, follow_orbit_tasks,
+    follow_orbit_tasks_with_refusal, orbit_realtime_event,
 };
 pub use submission::{TaskDraftSubmission, TaskRunner, TaskSubmitError};
 pub use tasks::{

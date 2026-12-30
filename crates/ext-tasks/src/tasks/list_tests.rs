@@ -27,6 +27,7 @@ async fn seed(project_id: i64, status: &str, parent: Option<(i64, i64)>, mode: T
             issue: Some(12),
             runner: None,
             mode: Some(mode),
+            owner: None,
             ready_at: None,
         },
         if parent.is_some() {
@@ -99,15 +100,15 @@ async fn a_page_runs_the_same_queries_for_0_1_and_100_rows(_app: Application) {
         caller: &orbit_extension::testing::caller("operator"),
     };
     for number in 1..=100 {
-        let running = seed(1, "todo", None, TaskMode::Automated).await;
-        let done = seed(1, "completed", None, TaskMode::Automated).await;
+        let running = seed(1, "todo", None, TaskMode::Autopilot).await;
+        let done = seed(1, "completed", None, TaskMode::Autopilot).await;
         store::reserve_instance(running, &format!("copy-{number}"))
             .await
             .unwrap();
         store::provisioned(running, number, Utc::now())
             .await
             .unwrap();
-        seed(1, "completed", Some((running, 1)), TaskMode::Automated).await;
+        seed(1, "completed", Some((running, 1)), TaskMode::Autopilot).await;
         for (task, number) in [(done, number), (running, 1000 + number)] {
             store::sql("INSERT INTO task_publications (task_id,pull_request) VALUES (?1,?2)")
                 .unwrap()
@@ -166,7 +167,7 @@ async fn linux_capacity_prioritizes_nested_fleets_then_fifo_in_both_views(_app: 
     let now = Utc::now();
     let mut ids = Vec::new();
     for (n, project) in (0_i64..).zip([1, 2, 1, 2]) {
-        let task = seed(project, "todo", None, TaskMode::Automated).await;
+        let task = seed(project, "todo", None, TaskMode::Autopilot).await;
         let at = now + chrono::Duration::seconds(n);
         store::reserve_instance(task, &format!("queued-{n}"))
             .await
@@ -211,7 +212,7 @@ async fn summaries_match_full_rows_for_both_access_levels(_app: Application) {
     projects().await;
     let host = fake("asleep").await;
     let now = "2026-01-01T00:00:00Z".parse().unwrap();
-    let running = seed(1, "todo", None, TaskMode::Automated).await;
+    let running = seed(1, "todo", None, TaskMode::Autopilot).await;
     store::reserve_instance(running, NAME).await.unwrap();
     store::provisioned(running, INSTANCE, now).await.unwrap();
     store::flag(
@@ -222,11 +223,11 @@ async fn summaries_match_full_rows_for_both_access_levels(_app: Application) {
     )
     .await
     .unwrap();
-    seed(1, "reviewing", Some((running, 1)), TaskMode::Automated).await;
-    seed(1, "completed", Some((running, 2)), TaskMode::Automated).await;
-    let draft = seed(1, "backlog", None, TaskMode::Interactive).await;
+    seed(1, "reviewing", Some((running, 1)), TaskMode::Autopilot).await;
+    seed(1, "completed", Some((running, 2)), TaskMode::Autopilot).await;
+    let draft = seed(1, "backlog", None, TaskMode::Manual).await;
     store::enqueue(draft, "draft", now).await.unwrap();
-    let todo = seed(1, "todo", None, TaskMode::Automated).await;
+    let todo = seed(1, "todo", None, TaskMode::Autopilot).await;
     store::reserve_instance(todo, "queued").await.unwrap();
     store::request_start(todo, now).await.unwrap();
     store::wait_linux_capacity(
@@ -237,7 +238,7 @@ async fn summaries_match_full_rows_for_both_access_levels(_app: Application) {
     )
     .await
     .unwrap();
-    let blocked = seed(1, "todo", None, TaskMode::Automated).await;
+    let blocked = seed(1, "todo", None, TaskMode::Autopilot).await;
     store::reserve_instance(blocked, "blocked").await.unwrap();
     store::request_start(blocked, now).await.unwrap();
     store::wait(blocked, dependencies::BLOCKED, "Waiting", now)
@@ -246,7 +247,7 @@ async fn summaries_match_full_rows_for_both_access_levels(_app: Application) {
     dependencies::set(blocked, &[running], Utc::now())
         .await
         .unwrap();
-    let done = seed(2, "completed", None, TaskMode::Automated).await;
+    let done = seed(2, "completed", None, TaskMode::Autopilot).await;
     store::sql("INSERT INTO task_publications (task_id,pull_request) VALUES (?1,?2)")
         .unwrap()
         .bind(done)
@@ -357,7 +358,7 @@ async fn lane_filters_and_counts_share_the_board_scope(_app: Application) {
     ];
     for (_, statuses) in &lanes {
         for status in statuses {
-            seed(1, status, None, TaskMode::Automated).await;
+            seed(1, status, None, TaskMode::Autopilot).await;
         }
     }
     let counts = json!({"backlog":1,"todo":2,"in_progress":4,"done":3});
@@ -385,9 +386,9 @@ async fn lane_filters_and_counts_share_the_board_scope(_app: Application) {
             }
         }
     }
-    seed(2, "todo", None, TaskMode::Automated).await;
-    seed(1, "running", None, TaskMode::Interactive).await;
-    let flagged = seed(1, "failed", None, TaskMode::Automated).await;
+    seed(2, "todo", None, TaskMode::Autopilot).await;
+    seed(1, "running", None, TaskMode::Manual).await;
+    let flagged = seed(1, "failed", None, TaskMode::Autopilot).await;
     store::flag(
         flagged,
         crate::model::AttentionReason::TurnFailed,
@@ -396,7 +397,7 @@ async fn lane_filters_and_counts_share_the_board_scope(_app: Application) {
     )
     .await
     .unwrap();
-    let mut query = json!({"project_id":1,"mode":"automated","needs_attention":false,"view":"summary","lane":"done","limit":1});
+    let mut query = json!({"project_id":1,"mode":"autopilot","needs_attention":false,"view":"summary","lane":"done","limit":1});
     let first = page(reader, query.clone()).await;
     assert_eq!(first["meta"]["lane_counts"], counts);
     assert_eq!(first["data"][0]["status"], "cancelled");
@@ -424,7 +425,7 @@ async fn approved_summaries_reuse_page_records(_app: Application) {
         caller: &orbit_extension::testing::caller("operator"),
     };
     for instance in [41, 42] {
-        let task = seed(1, "todo", None, TaskMode::Automated).await;
+        let task = seed(1, "todo", None, TaskMode::Autopilot).await;
         store::reserve_instance(task, &format!("copy-{instance}"))
             .await
             .unwrap();

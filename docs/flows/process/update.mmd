@@ -26,6 +26,7 @@ sequenceDiagram
   %%> - every attached Node service endpoint (the address and TCP port an Instance's attachment recorded) that the stored spec serves is still served by the same container port (`409 process.node_service_endpoint_in_use`). A binding serves an endpoint when its host port matches and its host address is the endpoint's or `0.0.0.0`. Other bindings may change freely, and an endpoint the stored spec does not serve blocks nothing
   %%> - `systemd`: optional `tool` updates the linked Tool (`null` clears); `docker`: pinned `image` (`repository@sha256:<64 hex>`)
   %%> - `docker` `command`: left out keeps the stored one, a list of 1 to 64 one-line arguments replaces it, `null` clears it so the image's `CMD` runs, and `[]` is refused (`422 validation.failed`). A container whose startup an extension manages refuses the member (`422 validation.failed`)
+  %%> - an extension's update that has the image check its files first (`startup.check_command`) needs the capability `process.startup_check` in the same way (`409 process.startup_check_unsupported`)
   %%> - when the merged `docker` spec has a `command` and the update sends an order, the node's agent has reported the capability `process.docker_command` (`409 process.docker_command_unsupported`)
   %%> Result:
   %%> - records the merged spec encrypted at rest (retaining replaced environment values for log redaction) and starts a `process.update` Operation

@@ -564,6 +564,7 @@ async fn waiting_start() -> i64 {
             issue: None,
             runner: None,
             mode: None,
+            owner: None,
             ready_at: None,
         },
         Utc::now(),

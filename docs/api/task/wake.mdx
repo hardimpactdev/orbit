@@ -52,6 +52,7 @@ Every accepted request returns `202 Accepted` with a `tasks.wake` Operation, the
 | `awake`, no pending step or publication retry and nothing holds it | `202` with a `tasks.wake` Operation that has already succeeded | Same Operation | Nothing is sent to the node. `outcome` is `already_awake`. |
 | Held by another Operation, with no pending step or publication retry | `409 instance.lifecycle_busy` | `isError: true`, status `409`, same code | Nothing is recorded. Repeat once it ends. |
 | Too few free Linux [task slots](/api/node/update#task-slots), or the pinned Mac offline or out of VM slots | `409 instance.task_capacity_reached` | `isError: true`, status `409`, same code | The Hub records no wake and leaves retries unchanged. Repeat the request when capacity returns. |
+| The task's `owner` already runs another task | `409 tasks.owner_busy` | `isError: true`, status `409`, same code | The Hub records no wake and leaves retries unchanged. Repeat the request once that task parks or ends. |
 | Not eligible (see above), or another task instance than `instance_id` | `409 tasks.instance_unavailable` | `isError: true`, status `409`, same code | Nothing is recorded. |
 | `request_id` already used for another task or another `instance_id` | `409 tasks.idempotency_conflict` | `isError: true`, status `409`, same code | Nothing is recorded. |
 | The Hub cannot record the wake | `500 internal` | `isError: true`, status `500`, same code | The Operation fails, nothing is sent to the node, and the same `request_id` starts the wake once on a retry. |
@@ -99,6 +100,7 @@ The Hub also checks the task instance again when the wake job runs, just before 
 | `409` | `tasks.instance_unavailable` | The task has ended, never had a task instance, or its task instance is being created (also before the task records it), failed, is being removed, is missing, cannot be verified, or is not the task instance `instance_id` names. The same code ends a wake Operation whose task instance changed before the wake reached the node. |
 | `409` | `instance.lifecycle_busy` | Another Operation, such as a sleep or a deploy, holds the task instance. |
 | `409` | `instance.task_capacity_reached` | The Linux node has too few free [task slots](/api/node/update#task-slots), or the parked VM's original Mac is offline or has no free VM slot. The Hub refuses the request before admission. |
+| `409` | `tasks.owner_busy` | The task's `owner` already runs another task. Park that one, or repeat the request once it parks or ends. |
 | `409` | `tasks.idempotency_conflict` | `request_id` was already used for another task or another `instance_id`. |
 | `422` | `validation_failed` | Invalid task ID, a missing, invalid or nil `request_id`, a missing, null, non-integer or `instance_id` below 1, or a field that `task:wake` does not take. |
 | `500` | `internal` | The Hub could not record the wake. The Operation fails and nothing is sent to the node. |

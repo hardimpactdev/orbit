@@ -10,7 +10,7 @@ sequenceDiagram
   participant D as Database<br/>task records
   participant I as Task Instance<br/>Conn Server · reviewer
   participant GH as GitHub<br/>pull request · checks
-  opt automated task
+  opt autopilot task
     G->>GH: Publish the locally checked commit as a draft
     %%> - Export and push through the Hub only. A failed publication stops review. See `task/publish-and-merge`.
     opt any objective requires_hosted_ci
@@ -67,13 +67,14 @@ sequenceDiagram
   %%> - a nudge after a turn that ended without a valid receipt stays in the same implementer turn: the review history and the rejected commit are unchanged, and a nudged delivery of the rejected commit is refused like any other
   %%> - `task:start` after `turn_failed`, `missing_receipt` or a handoff's `unsaved_work` resends the same turn on the same piece of work and keeps both, and never allows a second nudge; after a `check_failed` that ended on the unchanged candidate refusal it sends the implementer one new turn with the refusal and the last findings instead of checking the same commit again, with the count of Project repairs back to zero and the review history kept (see `task/start`)
   %%> - both live in the task's stored workflow record, so a Hub restart keeps them; the restart's recovery never sends a turn held by `review_limit`
-  %%> - an interactive task runs this loop after `task:finish`, so the same refusal and limit apply there; the user-directed `task:turn` edits before `task:finish` are not review rounds
+  %%> - a manual task runs the same reviews before it publishes. It starts each one, each repair and the publication with `task:step`, so the limits of this loop never hold it (see `task/step`)
+  %%> - a task an annotation batch created runs this loop after `task:finish`, so the same refusal and limit apply there; the user-directed `task:turn` edits before `task:finish` are not review rounds
   %%> - a new piece of work (a fixup round on the open pull request, also one `task:request-changes` starts) starts at review 1; an approval ends the loop. An automatic repair, retry, resume or conflict round never starts a new one. A green rerun of an earlier approved head changes nothing while a loop is open
   %%> - a workflow saved before the review history was kept gets it from the review handoffs since the last approval. Reviews before that approval are never charged to it. Only without an approval does the saved count show that handoffs are missing. A review whose findings are missing stays unknown and stops the loop, and one whose reviews are used up starts no other
   %%> - `task:start` after a loop that did not converge sends the held repair for one more review in the same loop. After the last review it needs `guidance`: that explicit correction starts the next loop at review 1, which covers the whole change and still decides the unresolved findings (see `task/start`)
   G->>D: Final approval · waiting_for_review<br/>approved commit · no publication after a recorded merge
   opt no recorded merge
-    G->>GH: Mark the automated draft Ready after verifying approval, holds and live CI
-    %%> - Interactive tasks publish after approval. Keep the task Instance alive.
+    G->>GH: Mark the autopilot draft Ready after verifying approval, holds and live CI
+    %%> - Manual tasks publish after approval, or over the review when their caller overrides it. Keep the task Instance alive.
     %%> - Publication failures flag `publish_failed`. Outside conflict rounds Orbit retries transient failures (see `task/turn-failure`) and `task:start` retries publication. Use `task:resolve-conflicts` for a conflict repair. See `task/publish-and-merge`.
   end
