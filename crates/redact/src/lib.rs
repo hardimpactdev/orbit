@@ -260,6 +260,21 @@ pub fn redact_text(text: &str) -> String {
     into_string(redact_after_pem(&pem))
 }
 
+/// The longest [`plain_word`].
+pub const MAX_WORD: usize = 64;
+
+/// `text` when it is one plain identifier or number that no redaction rule touches: what may be shown or sent on of a code
+/// that somebody else chose, such as a provider's error code.
+#[must_use]
+pub fn plain_word(text: &str) -> Option<String> {
+    let text = text.trim();
+    let name = text.starts_with(|c: char| c.is_ascii_alphabetic())
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let number = text.parse::<i32>().is_ok();
+    ((name || number) && text.len() <= MAX_WORD && redact_credentials(&redact_text(text)) == text)
+        .then(|| text.to_owned())
+}
+
 /// [`redact_text`], after dropping terminal escape sequences and every standalone run of exactly 64 hexadecimal digits, as the Hub's `redactText` does with
 /// `credentialHex`: for command output, where such a run is more likely a credential than a digest worth keeping.
 pub fn redact_credentials(text: &str) -> String {

@@ -269,6 +269,7 @@ fn mutate(tx: &mut Tx<'_>, input: &Value) -> ProjectResult<(Value, Vec<Effect>)>
                     Err(
                         CommandError::Rejected(message)
                         | CommandError::ThreadArchived(message)
+                        | CommandError::InVoiceCall(message)
                         | CommandError::SelectionRefused(commands::SelectionRefusal {
                             message, ..
                         }),

@@ -7,7 +7,7 @@ description: "Discover active Prometheus HTTP Service Discovery scrape targets."
 
 Return Prometheus HTTP Service Discovery target groups to the Metrics node's WireGuard identity.
 
-Host mode publishes the native exporter on port `9100` by default and cAdvisor on `19102` when the node is online and its cAdvisor Process is registered. Discovery publishes web targets only for online host-mode nodes with a configured Caddy metrics listener on port `19101`. Host exporters and node-level Caddy metrics include eligible `app-dev` nodes.
+Host mode publishes the native exporter on port `9100` by default and cAdvisor on `19102` when the node is online and its cAdvisor Process is registered. A native cAdvisor is published on its own port instead, `19104` by default, with an `instance` label that names port `19102`, so its series go on when Docker comes later. A cAdvisor that reads Instances has the label `__orbit_reads_instances`, which tells Prometheus to apply the [scrape rule](/concepts/metrics#container-metrics) and is not stored. Discovery publishes web targets only for online host-mode nodes with a configured Caddy metrics listener on port `19101`. Host exporters and node-level Caddy metrics include eligible `app-dev` nodes.
 
 The `__metrics_path__` label selects `/metrics` for Caddy or `/frankenphp/<id>` for an awake, routed Instance with effective `metrics: true`. FrankenPHP groups also carry `orbit_instance`. The setting defaults to `true` for production Instances and `false` for development Instances. Override it with [`instance:update`](/api/instance/update).
 

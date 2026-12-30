@@ -266,7 +266,9 @@ async fn task_instance(state: &crate::api::tests::TestState, project: i64, name:
     db::instances::set_status(instance.id, "active", now)
         .await
         .unwrap();
-    db::instances::restrict_guest(instance.id).await.unwrap();
+    db::instances::restrict_guest(instance.id, db::instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     db::conn::reserve(instance.id, NODE, "127.0.0.1", (11000, 11001), now)
         .await
         .unwrap()

@@ -192,6 +192,18 @@ impl Tx<'_> {
             .is_none_or(|host| host.queue_instance_enabled(project, instance))
     }
 
+    /// Whether `instance` is on for `project` (all, without a host).
+    pub(crate) fn provider_enabled(&self, project: Option<&str>, instance: &str) -> bool {
+        self.host
+            .as_ref()
+            .is_none_or(|host| host.provider_instance_enabled(project, instance))
+    }
+
+    /// Whether the thread is in a voice call: no turn starts on it until the call ends.
+    pub(crate) fn in_voice_call(&self, thread_id: &str) -> bool {
+        self.voice_calls.holds(thread_id)
+    }
+
     /// Milliseconds since the epoch of a command's time string, as upstream's `DateTime.make`.
     pub(crate) fn date_input_millis(&self, text: &str) -> Option<i64> {
         crate::time::date_input_millis(text, &self.zone)

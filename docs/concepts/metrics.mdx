@@ -8,19 +8,19 @@ description: "Prometheus and Grafana with native node exporters, HTTP Service Di
 
 | Mode | Exporters |
 | --- | --- |
-| `host` (default) | Native `node_exporter` on WireGuard port `9100` on online Linux and macOS nodes. On Linux, Orbit adds a cAdvisor Process on port `19102` when Docker is reachable. |
+| `host` (default) | Native `node_exporter` on WireGuard port `9100` on online Linux and macOS nodes. On Linux, Orbit adds a cAdvisor Process on port `19102` when Docker is reachable. A node that hosts Instances and has no Docker gets a native cAdvisor on port `19104`, or on the next free port when `node_exporter` is there. |
 | `external` | An independently managed `node_exporter` on the node's WireGuard address. Defaults to port `9100`. Works on nodes without an online Orbit agent. |
 | `docker` | Docker `node_exporter` on port `19100` and cAdvisor on port `19102`. Requires an online Linux agent and Docker. |
 
 On Linux, Orbit runs the Debian package as a systemd service. On macOS, Orbit installs `node_exporter` through Homebrew and runs it as a launchd job bound to the node's WireGuard address. If WireGuard is still coming up, launchd's `KeepAlive` restarts the exporter with a five-second throttle. While a macOS agent awaits fixed-path activation in `/opt/orbit-agent/live/bin/orbit-agent`, `metrics.exporter_converge` is deferred with `tool.agent_migration_pending` while `metrics.exporter_remove` remains permitted.
 
-When the Metrics stack is ready, a self-enrolled macOS node joins host-mode discovery after its first agent check-in and a successful scrape probe. On Linux, [`node:add`](/api/node/add) and [`node:converge`](/api/node/converge) enroll eligible Linux nodes in host mode. Node convergence reconciles existing enabled host selections and preserves external, Docker, and disabled selections. When Docker is reachable, node convergence creates or repairs a missing, stopped, or failed cAdvisor Process with the private WireGuard `/healthz` health check, and leaves an already active running cAdvisor Process and its stored spec unchanged. If an agent needs an upgrade, Orbit logs the exporter error and completes the node Operation. To reconcile an active running cAdvisor Process whose spec differs, move a Docker selection to host mode, or re-enable a disabled exporter, use [`metrics:exporter:enable`](/api/metrics/exporter-enable).
+When the Metrics stack is ready, a self-enrolled macOS node joins host-mode discovery after its first agent check-in and a successful scrape probe. On Linux, [`node:add`](/api/node/add) and [`node:converge`](/api/node/converge) enroll eligible Linux nodes in host mode. Node convergence reconciles existing enabled host selections and preserves external, Docker, and disabled selections. When Docker is reachable, node convergence creates or repairs a missing, stopped, or failed cAdvisor Process with the private WireGuard `/healthz` health check, and leaves an already active running cAdvisor Process and its stored spec unchanged. On a node that hosts Instances without Docker, it converges the native cAdvisor. If an agent needs an upgrade, Orbit logs the exporter error and completes the node Operation. To reconcile an active running cAdvisor Process whose spec differs, move a Docker selection to host mode, or re-enable a disabled exporter, use [`metrics:exporter:enable`](/api/metrics/exporter-enable).
 
 <div className="flow-at" data-chart="metrics/exporter-enable"></div>
 
 ## Scrape paths
 
-Prometheus scrapes host exporters over WireGuard, including on enabled `app-dev` nodes. Node exporter and cAdvisor enrollment follows the node's exporter mode and Docker availability. cAdvisor reports the node's Docker containers and root totals, not Incus containers or systemd units. On online host-mode nodes that serve Routes, Orbit configures a Caddy listener on port `19101` for the Metrics node's WireGuard IP. Prometheus reads Caddy metrics at `/metrics` and FrankenPHP metrics for each awake, routed Instance with `metrics` enabled at `/frankenphp/<id>`. Caddy forwards the Instance request to the guest's private metrics listener on port `19180`.
+Prometheus scrapes host exporters over WireGuard, including on enabled `app-dev` nodes. Node exporter and cAdvisor enrollment follows the node's exporter mode, its roles and Docker availability. See [Container metrics](#container-metrics) for what Prometheus keeps of cAdvisor. On online host-mode nodes that serve Routes, Orbit configures a Caddy listener on port `19101` for the Metrics node's WireGuard IP. Prometheus reads Caddy metrics at `/metrics` and FrankenPHP metrics for each awake, routed Instance with `metrics` enabled at `/frankenphp/<id>`. Caddy forwards the Instance request to the guest's private metrics listener on port `19180`.
 
 FrankenPHP scraping defaults to on for production Instances and off for development Instances, including existing Instances. Use [`instance:update`](/api/instance/update) to set `metrics` to `true` or `false`, or pass `null` to restore the default. Prometheus refreshes discovery every 30 seconds. An Instance needs the guest metrics listener on port `19180` for scraping to succeed.
 
@@ -29,6 +29,52 @@ The Instance setting controls only FrankenPHP discovery. Host exporters and node
 Enabling the stack refreshes its scraper address on online host nodes that serve Routes. Disabling the stack clears their Caddy metrics listeners and keeps the selected node exporters. Offline nodes and nodes whose listener updates fail reconcile their listeners on the next successful convergence.
 
 <div className="flow-at" data-chart="metrics/discovery"></div>
+
+## Container metrics
+
+Every Linux node that hosts Instances, so every node with an active `app-dev` or `app-prod` role, runs cAdvisor. Prometheus applies one rule to all of these nodes. It keeps CPU and memory of:
+
+- each whole Instance, as `id="/lxc.payload.<Incus project>_<container>"`
+- each Docker container of the node, with its `name` and `image`
+- the node itself, as `id="/"`
+
+It drops the groups inside an Instance, such as its services, user sessions and own Docker containers, and the node's systemd units. The rule does not touch nodes without Instances: there cAdvisor reports the Docker containers and the node, and Prometheus keeps every metric of it.
+
+| Metric | What it measures |
+| --- | --- |
+| `container_cpu_usage_seconds_total` | CPU time used, with `cpu="total"` |
+| `container_memory_usage_bytes` | Memory in use, with the page cache |
+| `container_memory_working_set_bytes` | Memory in use that cannot be reclaimed easily |
+| `container_spec_memory_limit_bytes` | Memory limit, `0` without one |
+| `machine_cpu_cores` | CPU cores of the node |
+| `machine_memory_bytes` | Memory of the node |
+
+There are no disk or network metrics per Instance. For the node, use `node_exporter`.
+
+### Find an Instance
+
+The container's name holds the ID of the Instance, which stays the same when the Instance is renamed, sleeps, moves to another node or is deployed again. Read the ID from the `id` label, never a display name. The Incus project is part of the label:
+
+```promql
+sum by (node, orbit_instance) (
+  label_replace(
+    rate(container_cpu_usage_seconds_total{id=~"/lxc[.]payload[.].+"}[5m]),
+    "orbit_instance", "$1", "id", "/lxc\\.payload\\.[^/_]+_instance-([0-9]+)(?:-[0-9a-f]+)?"
+  )
+)
+```
+
+cAdvisor finds Instances by itself as they come and go. An Instance that sleeps frozen keeps its series. One that is stopped has none until it wakes.
+
+### What a scrape costs
+
+cAdvisor can include cgroups by the start of their name, but cannot stop at whole Instances. So it still reads and sends every group inside them, and Prometheus drops those before it stores them. That saves storage and makes queries faster. It does not reduce the work of cAdvisor, the traffic of a scrape or the parsing in Prometheus: each group takes about 4 KB of every scrape. Compare `scrape_samples_scraped{job="cadvisor"}` with `scrape_samples_post_metric_relabeling{job="cadvisor"}` to see both sides on a node.
+
+### Apply it to a node
+
+Run [`metrics:exporter:enable`](/api/metrics/exporter-enable) on one node at a time. When Prometheus does not have this rule, Orbit gives it to Prometheus first, which checks the new configuration before it takes the place of the current one. A Prometheus that you stopped gets it too and stays stopped. [`metrics:enable`](/api/metrics/enable) does the same. The `orbit-agent` on the Metrics node has to report that it can run this check. Otherwise the call fails with `process.startup_check_unsupported` and changes nothing, so update that agent first. Then Orbit updates the node's cAdvisor, which leaves a short gap in its series. When the check, an image or a replacement fails, the running Prometheus and cAdvisor stay. Repeating a successful call changes nothing.
+
+When Docker comes to a node with a native cAdvisor, the next convergence starts cAdvisor in Docker beside it. Orbit removes the native one only after the other answers. If Orbit loses contact with the node during such a change, Prometheus reads whichever cAdvisor answers, and the next convergence completes the change.
 
 ## Event counters
 

@@ -253,7 +253,9 @@ async fn admission_refuses_what_cannot_move_before_anything_changes(app: Applica
 
     // An awake task copy runs a task's work; a sleeping one needs a task slot on the target.
     let task = copy(shop, "task-1", "src").await;
-    idb::restrict_guest(task).await.unwrap();
+    idb::restrict_guest(task, idb::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     refused("operation.target_busy").await;
     idb::set_power(task, idb::power::ASLEEP, Utc::now())
         .await
@@ -289,7 +291,9 @@ async fn admission_sums_the_slot_weights_of_the_task_copies(app: Application) {
         (shop, "task-3", "dst"),
     ] {
         let id = copy(of, name, node).await;
-        idb::restrict_guest(id).await.unwrap();
+        idb::restrict_guest(id, idb::RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         idb::set_power(id, idb::power::ASLEEP, Utc::now())
             .await
             .unwrap();
@@ -322,6 +326,39 @@ async fn admission_sums_the_slot_weights_of_the_task_copies(app: Application) {
             assert_eq!(role("dst").await, None);
         }
     }
+}
+
+/// A restricted copy that a caller created moves awake, as any feature Instance, to a target whose one slot is taken or
+/// that takes no tasks.
+#[laravel::test(app = app::<0>)]
+async fn a_callers_restricted_copy_moves_awake_without_a_task_slot(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, &["app-dev"]).await;
+    let shop = instance_on("src", "shop", "laravel-app", idb::status::ACTIVE).await;
+    let probe = copy(shop, "probe", "src").await;
+    idb::restrict_guest(probe, idb::RestrictedGuestOwner::Caller)
+        .await
+        .unwrap();
+    let holder = copy(shop, "task-1", "dst").await;
+    idb::restrict_guest(holder, idb::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
+    let mut settings = db::get_node("dst").await.unwrap().unwrap().settings;
+    settings.task_instances = Some(true);
+    settings.task_slots = Some(1);
+    db::node_settings::set_settings("dst", &settings)
+        .await
+        .unwrap();
+
+    let (status, reply) = relocate(&s).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let done = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(node_of(probe).await, "dst");
+    assert_eq!(
+        idb::taken_linux_task_slots("dst", &[], None).await.unwrap(),
+        1
+    );
 }
 
 #[laravel::test(app = app::<2>)]

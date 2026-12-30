@@ -203,6 +203,8 @@ pub struct Spec {
     pub files: BTreeMap<String, String>,
     /// Use the host's network namespace instead of the Docker bridge.
     pub host_network: bool,
+    /// Have no network at all.
+    pub offline: bool,
     /// Read-only host filesystem and namespace access for trusted workloads.
     pub host_inspection: Option<HostInspection>,
     /// Immutable OCI policy and the CDI device that installs it before each start.
@@ -798,6 +800,50 @@ impl Client {
         }
     }
 
+    /// Runs `command` once in a container of its own with the image and files of `spec`, without a network, ports or the volumes
+    /// of `spec`. Whatever happens, the container goes, and the volumes its image makes for it.
+    ///
+    /// # Errors
+    /// Returns `docker.check_failed` when the command does not exit with 0, or a daemon failure.
+    pub async fn check(&self, name: &str, spec: &Spec, command: &[String]) -> Result<()> {
+        let (program, arguments) = command
+            .split_first()
+            .ok_or(Failure::new("docker.input_invalid"))?;
+        let once = Spec {
+            image: spec.image.clone(),
+            files: spec.files.clone(),
+            labels: spec.labels.clone(),
+            entrypoint: Some(vec![program.clone()]),
+            command: Some(arguments.to_vec()),
+            offline: true,
+            ..Spec::default()
+        };
+        let id = self.create(name, once).await?;
+        let run = async {
+            self.start(&id).await?;
+            let mut exit = std::pin::pin!(
+                self.0
+                    .wait_container(&id, None::<bollard::query_parameters::WaitContainerOptions>)
+            );
+            match exit.try_next().await {
+                Ok(Some(exit)) if exit.status_code == 0 => Ok(()),
+                Ok(_) | Err(Error::DockerContainerWaitError { .. }) => {
+                    Err(Failure::new("docker.check_failed"))
+                }
+                Err(error) => Err(error.into()),
+            }
+        };
+        let result = tokio::time::timeout(self.1, run)
+            .await
+            .unwrap_or(Err(Failure::new("docker.timeout")));
+        let removal = RemoveContainerOptionsBuilder::default()
+            .force(true)
+            .v(true)
+            .build();
+        optional(self.0.remove_container(&id, Some(removal)).await)?;
+        result
+    }
+
     /// Runs an auto-removed, network-isolated container with a private tmpfs and secret stdin.
     /// The command prints the supplied completion line after it has shut down cleanly.
     ///
@@ -1053,7 +1099,11 @@ fn create_body(spec: Spec) -> Result<ContainerCreateBody> {
         host_config: Some(HostConfig {
             mounts: Some(mounts),
             port_bindings: Some(ports),
-            network_mode: spec.host_network.then(|| "host".into()),
+            network_mode: match (spec.offline, spec.host_network) {
+                (true, _) => Some("none".into()),
+                (false, true) => Some("host".into()),
+                (false, false) => None,
+            },
             pid_mode: (spec.host_inspection == Some(HostInspection::Filesystem))
                 .then(|| "host".into()),
             cgroupns_mode: (spec.host_inspection == Some(HostInspection::Cgroups))

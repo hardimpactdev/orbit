@@ -49,7 +49,9 @@ use crate::{
     AppState,
     db::{
         self, conn as cdb, databases as ddb,
-        instances::{self as idb, ARM_DEFAULT, DEFAULT, Instance, NewInstance, status},
+        instances::{
+            self as idb, ARM_DEFAULT, DEFAULT, Instance, NewInstance, RestrictedGuestOwner, status,
+        },
         projects::{self as pdb, Project},
         routes::{self as rdb, NewRoute},
     },
@@ -691,6 +693,12 @@ fn is_linux_app_dev(node: &db::Node) -> bool {
             .any(|r| r.role == "app-dev" && r.status == "active")
 }
 
+/// The guest credential restrictions a new Instance gets, and the files its agent's home starts with.
+struct Guest {
+    owner: RestrictedGuestOwner,
+    files: Vec<orbit_proto::instance::AgentHomeFile>,
+}
+
 struct ReadyTaskCandidate {
     node: db::Node,
     occupied: usize,
@@ -738,22 +746,22 @@ pub async fn check_linux_task_placement(
     Ok(())
 }
 
-/// Atomically derives eligible Linux task nodes for a fresh restricted clone inside
-/// [`create_instance`]'s SQLite write transaction and picks the deterministic load-spreading
-/// winner across the Project's default node and ready/verified same-cluster replicas.
-async fn select_linux_task_placement(
+/// Places a fresh restricted Linux clone for `owner` inside [`create_instance`]'s SQLite write transaction, on the
+/// Project's default node or a node with a ready, verified same-cluster replica: a task Instance where task slots are free
+/// ([`linux_task_node`]), a caller's as any feature Instance ([`caller_node`]).
+async fn select_restricted_placement(
     state: &AppState,
     p: &Project,
     kind: ProjectType,
     c: &Create,
+    owner: RestrictedGuestOwner,
 ) -> ApiResult<(Create, db::Node, Instance, bool)> {
-    let (selected, seed, nested) = linux_task_node(
-        state,
-        p,
-        kind,
-        c.elsewhere.as_ref().map(|e| e.node.as_str()),
-    )
-    .await?;
+    let (selected, seed, nested) = if owner.is_task() {
+        let excluded = c.elsewhere.as_ref().map(|e| e.node.as_str());
+        linux_task_node(state, p, kind, excluded).await?
+    } else {
+        caller_node(state, p, kind).await?
+    };
     let placed = Create {
         node: selected.name.clone(),
         root: seed.root.clone(),
@@ -924,7 +932,8 @@ pub async fn other_linux_task_node(state: &AppState, project: i64, node: &str) -
 
 /// With `excluded`, a start already failed on that node: it is no candidate, but it still counts for the fleet's opt-in.
 /// The start then waits only while another node can still take it, which is checked before anything else, so a seed in
-/// flight or a full fleet never hides that the last one is lost. A slot that a wake holds is taken for it, recorded or not.
+/// flight or a full fleet never hides that the last one is lost. A slot that a wake holds is taken for it, recorded or not,
+/// and a node whose next free slots a deferred wake waits for takes no copy, also while it still has a free slot.
 async fn linux_task_node(
     state: &AppState,
     p: &Project,
@@ -935,11 +944,7 @@ async fn linux_task_node(
     if excluded.is_none() {
         settled_seed(&nodes.seed).await?;
     }
-    if let Some(r) = &nodes.seed.root {
-        let mut e = Errors::default();
-        rules::check_root(&mut e, r, kind);
-        e.finish()?;
-    }
+    check_seed_root(&nodes.seed, kind)?;
 
     let selected = if excluded.is_none() && !nodes.explicit() {
         // Legacy unconfigured fallback: treat `seed.node` alone as opted in (respecting its
@@ -958,6 +963,7 @@ async fn linux_task_node(
         }
         refuse_held_up_task_node(state, &node).await?;
         refuse_full_task_node(&node, nodes.needed).await?;
+        refuse_reserved_task_node(&node).await?;
         node
     } else {
         // Explicit opt-in mode, or a start that left a node: only the candidates are eligible.
@@ -993,8 +999,12 @@ async fn linux_task_node(
             }
             settled_seed(&nodes.seed).await?;
         }
+        let reserved = crate::extensions::linux_nodes_reserved_for_wakes().await?;
         let mut ready = Vec::new();
         for (node, cap) in fit {
+            if reserved.contains(&node.name) {
+                continue;
+            }
             if cdb::free_port(&node.name, state.conn_ports)
                 .await?
                 .is_none()
@@ -1017,7 +1027,7 @@ async fn linux_task_node(
                 axum::http::StatusCode::TOO_MANY_REQUESTS,
                 orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
                 format!(
-                    "Every eligible Linux task node for project {} currently has fewer than {} free task slots, is offline, or waits on a ready replica.",
+                    "Every eligible Linux task node for project {} currently has fewer than {} free task slots, keeps them for a task wake that waits, is offline, or waits on a ready replica.",
                     p.slug, nodes.needed
                 ),
             ));
@@ -1041,6 +1051,92 @@ async fn linux_task_node(
 
     let selected_seed = nodes.seed_for(&selected).clone();
     Ok((selected, selected_seed, nodes.nested))
+}
+
+fn check_seed_root(seed: &Instance, kind: ProjectType) -> ApiResult<()> {
+    let mut e = Errors::default();
+    if let Some(root) = &seed.root {
+        rules::check_root(&mut e, root, kind);
+    }
+    e.finish()
+}
+
+/// The node for a caller's restricted Instance: the first that can take it, the default's node first. No node's
+/// `task_instances` or `task_slots` matter. When none can, the refusal is the first one's.
+async fn caller_node(
+    state: &AppState,
+    p: &Project,
+    kind: ProjectType,
+) -> ApiResult<(db::Node, Instance, bool)> {
+    let mut nodes = TaskNodes::read(p).await?;
+    settled_seed(&nodes.seed).await?;
+    check_seed_root(&nodes.seed, kind)?;
+    nodes.replica_nodes.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut refused = None;
+    for node in nodes.seed_node.iter().chain(&nodes.replica_nodes) {
+        if !is_linux_app_dev(node) || (nodes.nested && node.is_linux_arm64()) {
+            continue;
+        }
+        match caller_seed(state, &nodes, node).await {
+            Ok(seed) => return Ok((node.clone(), seed, nodes.nested)),
+            Err(error) => refused = refused.or(Some(error)),
+        }
+    }
+    Err(refused.unwrap_or_else(|| {
+        ApiError::conflict(
+            orbit_proto::instance::INSTANCE_NO_ELIGIBLE_TASK_NODE,
+            format!(
+                "No Linux app-dev node is available to host an Instance of project {}.",
+                p.slug
+            ),
+        )
+    }))
+}
+
+/// The seed that a caller's restricted Instance on `node` clones, when the node can take the Instance now.
+async fn caller_seed(state: &AppState, nodes: &TaskNodes, node: &db::Node) -> ApiResult<Instance> {
+    caller_node_ready(state, node, nodes.nested).await?;
+    conn_address(node)?;
+    let seed = seed_ready(state, nodes.seed_for(node).clone(), &node.name).await?;
+    if cdb::free_port(&node.name, state.conn_ports)
+        .await?
+        .is_none()
+    {
+        return Err(conn_port_unavailable(state, node));
+    }
+    Ok(seed)
+}
+
+/// Refuses to start the create of a caller's restricted Instance on `node` while the node is offline, moves its Instances
+/// away, could not activate its approved provider CLIs, or is not ready for a `nested` one.
+async fn caller_node_ready(state: &AppState, node: &db::Node, nested: bool) -> ApiResult<()> {
+    let unavailable = |why: &str| {
+        ApiError::conflict(
+            "instance.host_unavailable",
+            format!("node {} {why}", node.name),
+        )
+    };
+    if !state.presence.is_online(&node.name) {
+        return Err(unavailable("is offline"));
+    }
+    crate::api::refuse_app_dev_relocation(&node.name).await?;
+    if state.node_states.provider_clis_failed(&node.name) {
+        return Err(unavailable("could not activate the approved provider CLIs"));
+    }
+    if nested {
+        nested_ready(state, node)?;
+    }
+    Ok(())
+}
+
+fn conn_port_unavailable(state: &AppState, node: &db::Node) -> ApiError {
+    ApiError::conflict(
+        "conn.port_unavailable",
+        format!(
+            "node {} has no free Conn Server port in {}-{}",
+            node.name, state.conn_ports.0, state.conn_ports.1
+        ),
+    )
 }
 
 /// What a copy that needs `needed` of Linux node `node`'s `task_slots` finds there.
@@ -1071,6 +1167,25 @@ pub(crate) async fn refuse_full_task_node(node: &db::Node, needed: usize) -> Api
     ))
 }
 
+/// Makes a Linux task start wait while a deferred wake waits for `node`'s next free `task_slots`: the start would take them
+/// again and again. The wake's admission or end wakes the start.
+async fn refuse_reserved_task_node(node: &db::Node) -> ApiResult<()> {
+    if !crate::extensions::linux_nodes_reserved_for_wakes()
+        .await?
+        .contains(&node.name)
+    {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
+        format!(
+            "Linux task node {} keeps its next free task slots for a task wake that waits.",
+            node.name
+        ),
+    ))
+}
+
 /// Makes a Linux task start wait while `node` takes no new work: an app-dev relocation empties it, or it could not
 /// activate its approved provider CLIs, so a create there would fail. The end of either wakes the start.
 async fn refuse_held_up_task_node(state: &AppState, node: &db::Node) -> ApiResult<()> {
@@ -1096,7 +1211,7 @@ async fn refuse_held_up_task_node(state: &AppState, node: &db::Node) -> ApiResul
     Ok(())
 }
 
-/// Enforces live readiness and `task_slots` capacity on the pinned node before retrying a `failed` restricted Linux copy (`status::FAILED -> status::CREATING`). A copy already in
+/// Enforces live readiness, `task_slots` capacity and the reservation of a deferred wake on the pinned node before retrying a `failed` Linux task Instance (`status::FAILED -> status::CREATING`). A copy already in
 /// `creating` or `active` already holds its slot and replays without calling this.
 async fn enforce_pinned_linux_task_capacity(
     state: &AppState,
@@ -1125,7 +1240,8 @@ async fn enforce_pinned_linux_task_capacity(
         ));
     }
     refuse_held_up_task_node(state, node).await?;
-    refuse_full_task_node(node, db::nested_fleets::slot_weight(project).await?).await
+    refuse_full_task_node(node, db::nested_fleets::slot_weight(project).await?).await?;
+    refuse_reserved_task_node(node).await
 }
 
 /// Linux bootstrap can use an SSH relay on a different machine. When the node has
@@ -1540,11 +1656,13 @@ async fn create_restricted(
         preview: false,
         elsewhere: None,
     };
-    clone_restricted(state, clone).await
+    clone_restricted(state, RestrictedGuestOwner::Caller, clone).await
 }
 
+/// Starts the create of a restricted Instance for `owner`, or replays or retries the one it has under the name.
 pub async fn clone_restricted(
     state: &AppState,
+    owner: RestrictedGuestOwner,
     clone: orbit_extension::RestrictedClone,
 ) -> ApiResult<(i64, db::Operation)> {
     let project = pdb::get_project_by_id(clone.project)
@@ -1556,6 +1674,10 @@ pub async fn clone_restricted(
             "a restricted clone needs its own Instance name",
         ));
     }
+    let guest = Some(Guest {
+        owner,
+        files: clone.files,
+    });
     // A macOS runner clones its typed VMPal template on its own node; no default, seed or Linux role is involved.
     if let Some(runner) = clone.runner {
         if clone.preview {
@@ -1579,7 +1701,7 @@ pub async fn clone_restricted(
             runner: Some(runner),
             elsewhere: None,
         };
-        return create_instance(state, request, Some(clone.files)).await;
+        return create_instance(state, request, guest).await;
     }
     // The preview is the copy's own private Route under the configured suffix, named after its reserved name, so no
     // caller picks a public or foreign domain and every retry asks for the same one.
@@ -1602,14 +1724,18 @@ pub async fn clone_restricted(
         runner: None,
         elsewhere: clone.elsewhere,
     };
-    create_instance(state, request, Some(clone.files)).await
+    create_instance(state, request, guest).await
 }
 
 async fn create_instance(
     state: &AppState,
     c: Create,
-    files: Option<Vec<orbit_proto::instance::AgentHomeFile>>,
+    guest: Option<Guest>,
 ) -> ApiResult<(i64, db::Operation)> {
+    let (owner, files) = match guest {
+        Some(guest) => (Some(guest.owner), Some(guest.files)),
+        None => (None, None),
+    };
     if let Some(domain) = &c.domain {
         crate::api::routes::assert_domain_available(domain, &state.domain_suffix)?;
     }
@@ -1628,13 +1754,13 @@ async fn create_instance(
             ));
         }
         let name = resolve_name(&p, &c.name);
-        if files.is_some() && matches!(name.as_str(), DEFAULT | ARM_DEFAULT) {
+        if owner.is_some() && matches!(name.as_str(), DEFAULT | ARM_DEFAULT) {
             return Err(ApiError::validation(
                 "name",
                 "a restricted clone needs its own Instance name",
             ));
         }
-        let recorded = recorded_placement(&p, &c, files.is_some()).await?;
+        let recorded = recorded_placement(&p, &c, owner.is_some()).await?;
         // Core removes the copy on the node a start leaves before the start asks again; one found there is never replayed.
         if let Some(recorded) = &recorded
             && c.elsewhere.as_ref().is_some_and(|e| e.node == recorded.node)
@@ -1644,14 +1770,14 @@ async fn create_instance(
                 "Instance placement is immutable.",
             ));
         }
-        let linux_restricted = files.is_some() && c.runner.is_none();
+        let linux_owner = owner.filter(|_| c.runner.is_none());
         let mut existing = idb::by_name(p.id, &name).await?;
         // A rolled-back capacity refusal can relinquish its name and ports for
         // a different Mac or a corrected template. Recheck inside admission before
         // replacing the record so a running VM or failed rollback stays pinned.
-        if let (Some(copy), Some(runner), Some(_)) = (&existing, &c.runner, &files)
+        if let (Some(copy), Some(runner), Some(_)) = (&existing, &c.runner, owner)
             && copy.status == status::FAILED
-            && idb::restricted_guest(copy.id).await?
+            && idb::guest_owner(copy.id).await? == owner
             && let Some(template) = idb::vm_template(copy.id).await?
             && (copy.node != runner.node || template != runner.vm_template.name)
             && idb::vm_create_refused(copy.id).await?
@@ -1661,7 +1787,7 @@ async fn create_instance(
             idb::delete(copy.id).await?;
             existing = None;
         }
-        if linux_restricted
+        if linux_owner.is_some()
             && recorded.is_none()
             && let Some(existing) = &existing
         {
@@ -1677,14 +1803,16 @@ async fn create_instance(
             ));
         }
         let (placed_request, selected_node, preselected_default, preselected_nested) =
-            if linux_restricted && recorded.is_none() {
+            if let Some(owner) = linux_owner
+                && recorded.is_none()
+            {
                 let (req, node, seed, nested) =
-                    Box::pin(select_linux_task_placement(state, &p, kind, &c)).await?;
+                    Box::pin(select_restricted_placement(state, &p, kind, &c, owner)).await?;
                 (Some(req), Some(node), Some(seed), Some(nested))
             } else {
                 (recorded, None, None, None)
             };
-        let task_placed = selected_node.is_some();
+        let hub_placed = selected_node.is_some();
         let c = placed_request.as_ref().unwrap_or(&c);
         if selected_node.is_none()
             && let Some(r) = &c.root
@@ -1714,9 +1842,9 @@ async fn create_instance(
                 node
             }
         };
-        // A replay follows its record; a new Instance does not land on a node an app-dev relocation empties. Task
-        // placement already passed over such a node.
-        if c.runner.is_none() && existing.is_none() && !task_placed {
+        // A replay follows its record; a new Instance does not land on a node an app-dev relocation empties. The Hub's
+        // own placement already passed over such a node.
+        if c.runner.is_none() && existing.is_none() && !hub_placed {
             crate::api::refuse_app_dev_relocation(&node.name).await?;
         }
         let arm_build = name == ARM_DEFAULT;
@@ -1827,10 +1955,10 @@ async fn create_instance(
         }
         if let Some(existing) = existing {
             assert_retry(&existing, &p, &node.name, c)?;
-            if idb::restricted_guest(existing.id).await? != files.is_some() {
+            if idb::guest_owner(existing.id).await? != owner {
                 return Err(ApiError::conflict(
                     "instance.placement_conflict",
-                    "An Instance's guest credential restrictions are immutable.",
+                    "An Instance's guest credential restrictions and their owner are immutable.",
                 ));
             }
             // A retry clones the template its Instance was made from.
@@ -1921,10 +2049,13 @@ async fn create_instance(
                         ));
                     }
                     let source = retry_source(state, &existing, &node.name).await?;
-                    if linux_restricted {
-                        enforce_pinned_linux_task_capacity(state, p.id, &node, nested).await?;
-                    } else if nested {
-                        nested_ready(state, &node)?;
+                    match linux_owner {
+                        Some(owner) if owner.is_task() => {
+                            enforce_pinned_linux_task_capacity(state, p.id, &node, nested).await?;
+                        }
+                        Some(_) => caller_node_ready(state, &node, nested).await?,
+                        None if nested => nested_ready(state, &node)?,
+                        None => {}
                     }
                     hold_seed(&mut input, source.as_ref());
                     if c.runner.is_none() {
@@ -2000,8 +2131,8 @@ async fn create_instance(
             )
             .await?;
         }
-        if files.is_some() {
-            idb::restrict_guest(instance.id).await?;
+        if let Some(owner) = owner {
+            idb::restrict_guest(instance.id, owner).await?;
         }
         if let Some(runner) = &c.runner {
             idb::set_vm_template(instance.id, &runner.vm_template.name).await?;
@@ -2018,13 +2149,7 @@ async fn create_instance(
         .await?
         .is_none()
         {
-            return Err(ApiError::conflict(
-                "conn.port_unavailable",
-                format!(
-                    "node {} has no free Conn Server port in {}-{}",
-                    node.name, state.conn_ports.0, state.conn_ports.1
-                ),
-            ));
+            return Err(conn_port_unavailable(state, &node));
         }
         // A macOS VM also gets a second node port from the same range, for its guest's Remote Control.
         if c.runner.is_some()
@@ -2141,10 +2266,10 @@ async fn record(id: &str) -> ApiResult<Value> {
     full_view(i, &p).await
 }
 
-/// Whether `i` is a task's own copy: restricted, and neither production nor any of the Project's defaults (`nested` is
-/// `Some(true)` for a staged one, `previous` for one a promotion replaced).
-fn task_copy(i: &Instance, nested: Option<bool>, previous: bool, restricted: bool) -> bool {
-    !i.is_production() && !i.is_default() && nested != Some(true) && !previous && restricted
+/// Whether `i` is a copy of its own, neither production nor any of the Project's defaults (`nested` is `Some(true)` for a
+/// staged one, `previous` for one a promotion replaced).
+fn is_copy(i: &Instance, nested: Option<bool>, previous: bool) -> bool {
+    !i.is_production() && !i.is_default() && nested != Some(true) && !previous
 }
 
 /// [`view`] with the Instance's Conn environment, task classification (`is_task`, `purpose`), and
@@ -2154,7 +2279,10 @@ async fn full_view(i: Instance, p: &Project) -> ApiResult<Value> {
     let conn = cdb::get(i.id).await?;
     let nested = db::nested_fleets::instance(i.id).await?;
     let previous = db::nested_fleets::previous_default(p.id).await? == Some(i.id);
-    let is_task = task_copy(&i, nested, previous, idb::restricted_guest(i.id).await?);
+    let is_task = is_copy(&i, nested, previous)
+        && idb::guest_owner(i.id)
+            .await?
+            .is_some_and(RestrictedGuestOwner::is_task);
     let purpose = if i.is_production() {
         "production"
     } else if i.has_own_seed() || nested == Some(true) || previous {

@@ -350,6 +350,14 @@ impl Daemon {
             ("POST", Some("start")) => held.status = "running",
             ("POST", Some("stop")) => held.status = "exited",
             ("POST", Some("rename")) => held.name = name.into(),
+            ("PUT", Some("archive")) => return (200, None),
+            ("POST", Some("wait")) => {
+                let refuses = held.body["Entrypoint"][0] == "/bin/refuses";
+                return (
+                    200,
+                    Some(serde_json::json!({"StatusCode": i32::from(refuses)})),
+                );
+            }
             ("DELETE", None) => {
                 self.0.remove(at);
             }
@@ -434,6 +442,44 @@ async fn a_container_that_cannot_be_inspected_is_unchanged() {
     );
     let error = failed.await.expect_err("nobody answers");
     assert_eq!(error.previous, Previous::Unchanged);
+}
+
+/// The check sees the files of the spec and nothing else of it, and leaves no container, whatever its answer.
+#[tokio::test]
+async fn a_check_runs_offline_beside_the_container_and_is_gone_after_it() {
+    let dir = tempfile::tempdir().expect("socket directory");
+    let daemon = std::sync::Arc::new(std::sync::Mutex::new(Daemon::default()));
+    let client = serve(dir.path(), std::sync::Arc::clone(&daemon));
+    let spec = Spec {
+        image: "app@sha256:1".into(),
+        command: Some(vec!["--serve".into()]),
+        files: BTreeMap::from([("/etc/app.yml".into(), "a: 1\n".into())]),
+        host_network: true,
+        mounts: vec![Mount {
+            kind: MountKind::Volume,
+            source: "data".into(),
+            target: "/data".into(),
+            read_only: false,
+        }],
+        ..Spec::default()
+    };
+    client.create("app", spec.clone()).await.expect("app");
+    let before = daemon.lock().expect("daemon").0.clone();
+    for (program, code) in [
+        ("/bin/accepts", None),
+        ("/bin/refuses", Some("docker.check_failed")),
+    ] {
+        let command = [program.to_owned(), "check".to_owned()];
+        let result = client.check("app.check-1", &spec, &command).await;
+        assert_eq!(result.err().map(|failure| failure.code), code);
+        assert_eq!(daemon.lock().expect("daemon").0, before);
+    }
+    let offline = create_body(Spec {
+        offline: true,
+        ..Spec::default()
+    });
+    let host = offline.expect("body").host_config.expect("host config");
+    assert_eq!(host.network_mode.as_deref(), Some("none"));
 }
 
 #[tokio::test]

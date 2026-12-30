@@ -9,7 +9,8 @@ use orbit_proto::{HealthCheck, docker::DockerStartup, instance::AgentHomeFile};
 use uuid::Uuid;
 
 use crate::{
-    CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge, ExporterConverged, Refusal,
+    CaddyMetricsListener, CaddyMetricsTargets, CadvisorConverge, ExporterConverge,
+    ExporterConverged, Refusal,
     counters::{EndedTask, EventCounters, ModelLabel},
     live::PendingEvent,
     task_groups::TaskEnd,
@@ -444,6 +445,8 @@ pub struct ProcessFacts {
     pub status: String,
     /// The latest runtime state reported through the Process family.
     pub runtime_status: Option<String>,
+    /// The arguments that its extension starts the container with.
+    pub arguments: Vec<String>,
 }
 
 /// What becomes of the unit of a native exporter that is removed.
@@ -1197,6 +1200,10 @@ pub trait Host: Transactions {
     ///
     /// `files` are the current [`RestrictedClone::files`]: a macOS VM's wake brings them and its Conn Server up to date
     /// before it answers. Empty updates neither.
+    ///
+    /// Refuses with `instance.task_capacity_reached`, and sends nothing, when a Linux task Instance sleeps on a node with
+    /// `task_slots` and its wake [claimed](crate::Extension::claimed_linux_wakes) none: it was awake when the wake was
+    /// admitted, and the Operation that held it put it to sleep.
     fn instance_wake(&self, id: i64, files: Vec<AgentHomeFile>) -> BoxFuture<'_, HostResult<()>>;
     /// Starts putting awake restricted Instance `id` to sleep for Tasks, freeze only: an `instance.sleep` Operation whose
     /// container is frozen, or keeps running when its memory does not fit in swap (`instance.sleep_would_stop`); it is
@@ -1265,6 +1272,15 @@ pub trait Host: Transactions {
         node: &'a str,
         unit: ExporterUnit,
     ) -> BoxFuture<'a, HostResult<()>>;
+    /// Applies the native cAdvisor of a node without Docker, and answers once it serves. The inner refusal is the agent's: the node
+    /// has the cAdvisor from before. The outer one means that no answer came, so nobody knows which one the node has.
+    fn metrics_cadvisor_converge<'a>(
+        &'a self,
+        node: &'a str,
+        input: CadvisorConverge,
+    ) -> BoxFuture<'a, HostResult<Result<(), Refusal>>>;
+    /// Removes the node's native cAdvisor, if there is one.
+    fn metrics_cadvisor_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>>;
     /// Updates the Caddy listener for a different scraper or removes it.
     fn metrics_caddy_configure<'a>(
         &'a self,

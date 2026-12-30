@@ -20,6 +20,8 @@ tracing.workspace = true
 tryhard = "0.5"
 uuid.workspace = true
 
+[dev-dependencies]
+regex.workspace = true
 
 [lints]
 workspace = true

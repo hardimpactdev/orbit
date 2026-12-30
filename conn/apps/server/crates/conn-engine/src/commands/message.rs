@@ -78,6 +78,10 @@ fn delivery(
 ) -> Result<(Delivery, Option<Value>), CommandError> {
     let active = active_run(tx, &c.thread_id)?;
     let Some(active) = active else {
+        if tx.in_voice_call(&c.thread_id) {
+            let first = c.steer_follow_up_of_run_id.is_some();
+            return Ok((Delivery::Queue { first }, None));
+        }
         return Ok((Delivery::Start, None));
     };
     // A steer the provider declined waits first in line: it was meant for this turn.
@@ -312,7 +316,7 @@ pub(super) fn goal_stops_run(
 /// Whether nobody typed `command`'s message: a schedule, a wake, a continuation or an agent
 /// sent it. A scheduled task's message says `createdBy: user` and `creationSource: web` like a
 /// person's own, so the markers decide before the actor does.
-fn is_non_human(command: &Value) -> bool {
+pub(super) fn is_non_human(command: &Value) -> bool {
     [
         "scheduledTaskId",
         "notification",
@@ -456,6 +460,7 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
             .entities(&c.thread_id, "runs")?
             .iter()
             .any(|run| run["status"] == "queued" || is_active(run))
+            || tx.in_voice_call(&c.thread_id)
             || tx
                 .entities(&c.thread_id, "subagents")?
                 .iter()
@@ -669,6 +674,8 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
         || hold_follow_up
         || (queued
             && !wake_skips_hold
+            // Without the call it would have started past the held ones.
+            && !tx.in_voice_call(&c.thread_id)
             && queued_runs(tx, &c.thread_id)?
                 .iter()
                 .any(|r| r["queueHeld"] == true));

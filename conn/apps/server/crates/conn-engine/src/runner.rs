@@ -6,6 +6,7 @@
 //! at a Markdown boundary or after it was idle. What is stored stays in the log.
 
 mod native_history;
+pub(crate) mod voice_call;
 
 use std::{
     sync::{Arc, Mutex, atomic::Ordering},
@@ -110,6 +111,8 @@ struct LiveState {
     background_turns: std::collections::HashSet<String>,
     /// Per-server identity and expiry for an MCP browser sign-in on this native session.
     mcp_sign_ins: std::collections::HashMap<String, (Arc<()>, u64)>,
+    /// A voice call runs on the session, or is about to ([`voice_call`]).
+    voice_call: bool,
     /// `responseStreamingMode` of the run's project, read at each turn start, as upstream's
     /// `RunExecutionService` reads it per run.
     streaming_mode: crate::ResponseStreamingMode,
@@ -230,7 +233,7 @@ impl LiveThread {
         let elapsed = |since: u64| Duration::from_millis(now.saturating_sub(since));
         let state = lock(&self.state);
         let has_sign_in = state.mcp_sign_ins.values().any(|(_, until)| *until > now);
-        let active = state.active.is_some();
+        let active = state.active.is_some() || state.voice_call;
         drop(state);
         if active || has_sign_in || elapsed(*lock(&self.last_used)) < idle {
             return false;
@@ -261,6 +264,7 @@ impl LiveThread {
     pub(crate) fn is_busy(&self) -> bool {
         let state = lock(&self.state);
         state.active.is_some()
+            || state.voice_call
             || !state.background_turns.is_empty()
             || !state.mcp_sign_ins.is_empty()
             || self.session.has_pending_background_work()
@@ -1403,6 +1407,7 @@ impl Inner {
         if context.run["status"] != "starting" {
             return Err(StartError::Abandoned);
         }
+        self.session_loaded(thread_id).await;
         // Upstream starts a turn under the checkout's lease, which worktree cleanup removes it under:
         // a start waits out a removal, and cleanup's last read sees a started run.
         let lease = match (&self.checkpoints, &context.cwd) {

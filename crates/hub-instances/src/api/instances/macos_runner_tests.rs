@@ -204,9 +204,13 @@ async fn a_macos_clone_sends_the_typed_template_and_no_source(app: Application) 
     mac_node(&s, NODE, "macos", true).await;
     let project = project().await;
 
-    let (id, operation) = super::clone_restricted(&s, clone(project, NODE, "mac-base"))
-        .await
-        .unwrap();
+    let (id, operation) = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        clone(project, NODE, "mac-base"),
+    )
+    .await
+    .unwrap();
     assert_eq!(operation.kind, "instance.create");
     assert_eq!(operation.node, NODE);
     assert_eq!(operation.input["vm_template"], json!({"name": "mac-base"}));
@@ -298,9 +302,13 @@ async fn a_task_wake_sends_the_current_files_to_a_macos_vm(app: Application) {
     let s = state(&app).await;
     mac_node(&s, NODE, "macos", true).await;
     let project = project().await;
-    let (id, operation) = super::clone_restricted(&s, clone(project, NODE, "mac-base"))
-        .await
-        .unwrap();
+    let (id, operation) = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        clone(project, NODE, "mac-base"),
+    )
+    .await
+    .unwrap();
     super::tests::settle(&s, &json!({"id": operation.id.to_string()})).await;
     let current = AgentHomeFile {
         path: ".orbit/orbit-receipt".into(),
@@ -334,19 +342,31 @@ async fn a_retried_clone_keeps_its_template(app: Application) {
     let s = state(&app).await;
     mac_node(&s, NODE, "macos", true).await;
     let project = project().await;
-    let (id, operation) = super::clone_restricted(&s, clone(project, NODE, "mac-base"))
-        .await
-        .unwrap();
+    let (id, operation) = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        clone(project, NODE, "mac-base"),
+    )
+    .await
+    .unwrap();
     super::tests::settle(&s, &json!({"id": operation.id.to_string()})).await;
 
     // The same placement replays the finished create; another template cannot take the Instance over.
-    let (again, _) = super::clone_restricted(&s, clone(project, NODE, "mac-base"))
-        .await
-        .unwrap();
+    let (again, _) = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        clone(project, NODE, "mac-base"),
+    )
+    .await
+    .unwrap();
     assert_eq!(again, id);
-    let refused = super::clone_restricted(&s, clone(project, NODE, "mac-other"))
-        .await
-        .unwrap_err();
+    let refused = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        clone(project, NODE, "mac-other"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refused.code, "instance.placement_conflict");
     assert_eq!(instances().await, 1);
 }
@@ -423,9 +443,13 @@ async fn a_refused_macos_clone_leaves_nothing_behind(app: Application) {
             "validation.failed",
         ),
     ] {
-        let refused = super::clone_restricted(&s, clone(project, node, template))
-            .await
-            .unwrap_err();
+        let refused = super::clone_restricted(
+            &s,
+            idb::RestrictedGuestOwner::Task,
+            clone(project, node, template),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(refused.status(), status, "{node} {template}");
         assert_eq!(refused.code, code, "{node} {template}");
         // The refusal rolled back: no Instance, no Conn port and no Operation exist.
@@ -449,9 +473,13 @@ async fn a_macos_node_without_a_free_conn_port_refuses_at_once(app: Application)
         .unwrap();
     let before = (instances().await, reservations().await);
 
-    let refused = super::clone_restricted(&s, clone(project, NODE, "mac-base"))
-        .await
-        .unwrap_err();
+    let refused = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        clone(project, NODE, "mac-base"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refused.status(), StatusCode::CONFLICT);
     assert_eq!(refused.code, "conn.port_unavailable");
     // The Instance inserted before its port was asked for goes with the refusal.
@@ -468,6 +496,7 @@ async fn a_linux_clone_still_needs_the_default(app: Application) {
     let project = project().await;
     let refused = super::clone_restricted(
         &s,
+        idb::RestrictedGuestOwner::Task,
         RestrictedClone {
             runner: None,
             ..clone(project, NODE, "mac-base")
@@ -500,9 +529,13 @@ async fn a_macos_create_without_an_address_succeeds(app: Application) {
     let s = state(&app).await;
     mac_node(&s, NODE, "macos", true).await;
     let project = project().await;
-    let (id, operation) = super::clone_restricted(&s, clone(project, NODE, "mac-base"))
-        .await
-        .unwrap();
+    let (id, operation) = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        clone(project, NODE, "mac-base"),
+    )
+    .await
+    .unwrap();
     super::tests::settle(&s, &json!({"id": operation.id.to_string()})).await;
 
     let done = operation_view(&s, operation.id).await;
@@ -519,9 +552,13 @@ async fn create_without_a_valid_commit_fails(app: Application) {
     let s = state(&app).await;
     mac_node(&s, NODE, "macos", true).await;
     let project = project().await;
-    let (id, operation) = super::clone_restricted(&s, clone(project, NODE, "mac-base"))
-        .await
-        .unwrap();
+    let (id, operation) = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        clone(project, NODE, "mac-base"),
+    )
+    .await
+    .unwrap();
     super::tests::settle(&s, &json!({"id": operation.id.to_string()})).await;
 
     let done = operation_view(&s, operation.id).await;
@@ -560,9 +597,13 @@ async fn a_failed_rollback_destroy_fails_the_create_with_its_own_code(app: Appli
     let s = state(&app).await;
     mac_node(&s, NODE, "macos", true).await;
     let project = project().await;
-    let (id, operation) = super::clone_restricted(&s, clone(project, NODE, "mac-base"))
-        .await
-        .unwrap();
+    let (id, operation) = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        clone(project, NODE, "mac-base"),
+    )
+    .await
+    .unwrap();
     super::tests::settle(&s, &json!({"id": operation.id.to_string()})).await;
 
     let done = operation_view(&s, operation.id).await;
@@ -595,9 +636,13 @@ async fn a_project_without_a_default_branch_is_refused(app: Application) {
     let s = state(&app).await;
     mac_node(&s, NODE, "macos", true).await;
     let project = project_branching_from(None).await;
-    let refused = super::clone_restricted(&s, clone(project, NODE, "mac-base"))
-        .await
-        .unwrap_err();
+    let refused = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        clone(project, NODE, "mac-base"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(refused.code, "validation.failed");
     assert_eq!(instances().await, 0);

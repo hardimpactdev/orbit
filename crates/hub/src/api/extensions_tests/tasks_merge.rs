@@ -68,6 +68,9 @@ const GROUP: &str = "ffffffffffffffffffffffffffffffffffffffff";
 const ACTIONS_TOKEN: &str = "ghs_tasks_actions";
 /// The token that may only run failed jobs again.
 const RERUN_TOKEN: &str = "ghs_tasks_actions_rerun";
+/// The trees `.github` and `.github/workflows` of the head whose root tree was read last.
+const GITHUB_TREE: &str = "1111111111111111111111111111111111111111";
+const WORKFLOWS_TREE: &str = "2222222222222222222222222222222222222222";
 /// The first job ID the fixture gives a run with a log.
 const JOB: u64 = 9000;
 const BUILD_NODE: &str = "factory-build";
@@ -98,6 +101,16 @@ struct GitHub {
     /// Raw pages for malformed responses and checks from other Apps.
     check_page: Option<Value>,
     status_page: Option<Value>,
+    /// GitHub reports no check run and no commit status on a pull request's head while set.
+    silent: bool,
+    /// The files in `.github/workflows` by head. A head without any has no `.github` either.
+    workflows: HashMap<String, Vec<&'static str>>,
+    /// How GitHub answers the root tree of a head, in place of the live one.
+    root_tree: Option<(StatusCode, Value)>,
+    /// The head whose root tree was read last.
+    tree_head: String,
+    /// What changes once, right after the read of a head's root tree, which is the last read of its CI.
+    after_tree: Option<fn(&mut GitHub)>,
     /// A push between reconciliation and the admission read under the task lock.
     push_after_checks: Option<&'static str>,
     queue_reply: Option<Value>,
@@ -251,6 +264,7 @@ fn serve(github: MockGitHub) -> String {
         .route("/pulls/{number}", get(pull).patch(close_pull))
         .route("/pulls/{number}/files", get(actions::files))
         .route("/git/commits/{sha}", get(actions::commit))
+        .route("/git/trees/{sha}", get(git_tree))
         .route("/pulls/{number}/reviews", get(pull_reviews))
         .route("/pulls/{number}/merge", axum::routing::put(merge_pull))
         .route(
@@ -603,6 +617,9 @@ async fn checks(
     if let Some(page) = &github.check_page {
         return Ok(Json(page.clone()));
     }
+    if github.silent && !matches!(sha.as_str(), BASE | GROUP) {
+        return Ok(Json(json!({"total_count": 0, "check_runs": []})));
+    }
     if sha == BASE && github.base_fails {
         return Err(StatusCode::BAD_GATEWAY);
     }
@@ -668,6 +685,9 @@ async fn statuses(
     if let Some(page) = &github.status_page {
         return Json(page.clone());
     }
+    if github.silent && !matches!(sha.as_str(), BASE | GROUP) {
+        return Json(json!({"sha": sha, "total_count": 0, "statuses": []}));
+    }
     let status = if let Some(known) = known {
         known
     } else if matches!(sha.as_str(), BASE | GROUP) {
@@ -682,6 +702,50 @@ async fn statuses(
     Json(json!({"sha": sha, "total_count": 1, "statuses": [
         {"context": "test", "state": status}
     ]}))
+}
+
+/// One directory of a pull request's exact live head. Any other commit or tree fails the test.
+async fn git_tree(
+    State(github): State<MockGitHub>,
+    Path(sha): Path<String>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    token_auth(&headers);
+    assert_eq!(query, None, "one directory at a time");
+    let mut github = github.lock().unwrap();
+    let directory = |name: &str, sha: &str| json!([{"path": name, "type": "tree", "sha": sha}]);
+    let files = |github: &GitHub, head: &str| github.workflows.get(head).cloned();
+    let entries = match sha.as_str() {
+        GITHUB_TREE => directory("workflows", WORKFLOWS_TREE),
+        WORKFLOWS_TREE => files(&github, &github.tree_head)
+            .unwrap()
+            .iter()
+            .map(|file| json!({"path": file, "type": "blob", "sha": BASE}))
+            .collect(),
+        head => {
+            assert!(
+                github
+                    .pulls
+                    .values()
+                    .any(|pull| pull["head"]["sha"] == head),
+                "{head} is no pull request's head"
+            );
+            head.clone_into(&mut github.tree_head);
+            let entries = files(&github, head)
+                .map_or_else(|| json!([]), |_| directory(".github", GITHUB_TREE));
+            let answer = github.root_tree.clone();
+            if let Some(change) = github.after_tree.take() {
+                change(&mut github);
+            }
+            if let Some((status, body)) = answer {
+                return (status, Json(body)).into_response();
+            }
+            entries
+        }
+    };
+    Json(json!({"sha": sha, "tree": entries, "truncated": false})).into_response()
 }
 
 /// The job the fixture's run named `name` reports, when it has a log.
@@ -917,7 +981,9 @@ async fn task(project: i64, branch: &str, node: &str) -> (i64, i64) {
     )
     .await
     .unwrap();
-    instances::restrict_guest(instance.id).await.unwrap();
+    instances::restrict_guest(instance.id, instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     instances::set_status(instance.id, "active", now)
         .await
         .unwrap();

@@ -265,6 +265,16 @@ fn start_waiting(data: &Summary) -> Value {
     }))
 }
 
+/// Why the task's requested wake waits for its Linux node's `task_slots`. Null once it is admitted or not needed.
+fn wake_waiting(data: &Summary) -> Value {
+    json!(
+        data.wake
+            .waiting
+            .as_ref()
+            .map(|w| { json!({"code": w.code, "message": w.message, "since": w.since}) })
+    )
+}
+
 fn readiness(r: &Row, project: Option<&ProjectInfo>) -> Option<brief::Readiness> {
     (r.status == "backlog").then(|| {
         brief::readiness(
@@ -344,6 +354,7 @@ fn task_view(r: &Row, data: &Summary, page: &Loaded, lane: Option<&str>) -> Resu
         "project": project_view(project.map(|p| &p.project), r.project_id),
         "instance_id": instance,
         "start_waiting": start_waiting(data),
+        "wake_waiting": wake_waiting(data),
         "start_requested_at": time(data.start.as_ref().and_then(|i| i.requested_at)),
         "title": r.title,
         "link": task_link(r.id, &r.title),
@@ -683,6 +694,7 @@ fn summary_view(r: &Row, data: &Summary, page: &Loaded) -> Result<Value, Refusal
         "project": project_view(project.map(|p| &p.project), r.project_id),
         "instance_id": data.binding().and_then(|s| s.instance_id),
         "start_waiting": start_waiting(data),
+        "wake_waiting": wake_waiting(data),
         "start_requested_at": data.start.as_ref().and_then(|s| s.requested_at),
         "title": r.title,
         "link": task_link(r.id, &r.title),

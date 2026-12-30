@@ -1189,7 +1189,7 @@ async fn guided_restart_after_exhausted_prior_approved_conflict_round_uses_whole
     let (task, fake, host) =
         start_prior_approved_conflict_round(crate::model::TaskMode::Automated).await;
 
-    // Exhaust the 4-review budget while leaving 2 unresolved blockers (`F4`, `F5`).
+    // Exhaust the 3-review budget while leaving 2 unresolved blockers (`F3`, `F4`).
     let verdicts = [
         (
             reviews::sha(2),
@@ -1201,7 +1201,6 @@ async fn guided_restart_after_exhausted_prior_approved_conflict_round_uses_whole
                     reviews::blocker("F2", "Fix issue 2."),
                     reviews::blocker("F3", "Fix issue 3."),
                     reviews::blocker("F4", "Fix issue 4."),
-                    reviews::blocker("F5", "Fix issue 5."),
                 ],
             ),
         ),
@@ -1214,7 +1213,6 @@ async fn guided_restart_after_exhausted_prior_approved_conflict_round_uses_whole
                     ("F2", "still_blocking"),
                     ("F3", "still_blocking"),
                     ("F4", "still_blocking"),
-                    ("F5", "still_blocking"),
                 ],
                 &[],
             ),
@@ -1227,19 +1225,6 @@ async fn guided_restart_after_exhausted_prior_approved_conflict_round_uses_whole
                     ("F2", "resolved"),
                     ("F3", "still_blocking"),
                     ("F4", "still_blocking"),
-                    ("F5", "still_blocking"),
-                ],
-                &[],
-            ),
-        ),
-        (
-            reviews::sha(5),
-            reviews::blocked(
-                &reviews::sha(5),
-                &[
-                    ("F3", "resolved"),
-                    ("F4", "still_blocking"),
-                    ("F5", "still_blocking"),
                 ],
                 &[],
             ),
@@ -1289,8 +1274,8 @@ async fn guided_restart_after_exhausted_prior_approved_conflict_round_uses_whole
     assert_eq!(restarted.conflict_scope(), context::ConflictScope::Draft);
     assert_eq!(restarted.reviewed_endpoint(), None);
 
-    let next_candidate = reviews::sha(6);
-    reviews::deliver(task, "deliver-5", &next_candidate).await;
+    let next_candidate = reviews::sha(5);
+    reviews::deliver(task, "deliver-4", &next_candidate).await;
     assert!(reviews::run_check(task).await.is_none());
     tasks::transaction(crate::workflow::published(task, &next_candidate))
         .await

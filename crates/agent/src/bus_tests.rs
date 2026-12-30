@@ -458,6 +458,8 @@ fn the_shipped_agent_opens_no_bus_connection() {
         "hub_calls.rs",
         "hub_calls_tests.rs",
         "test_bus.rs",
+        "conn_relay/bus.rs",
+        "conn_relay/bus_tests.rs",
     ];
     let own = own.map(|name| src.join(name));
     let mut files = Vec::new();
@@ -468,6 +470,7 @@ fn the_shipped_agent_opens_no_bus_connection() {
         "orbit_bus_client",
         "bus_orders::",
         "BusOrders",
+        "follow_bus",
         "CERTIFY_PATH",
         "nodes/bus-certificate",
         // What carries the binary's own questions, settings and reports. It makes only the one over NATS.

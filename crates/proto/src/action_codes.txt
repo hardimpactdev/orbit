@@ -49,6 +49,7 @@ bus.forbidden
 bus.hub_offline
 bus.hub_superseded
 bus.install_required
+bus.lost
 bus.no_service
 bus.orbit.invalid
 bus.pin_invalid
@@ -384,6 +385,7 @@ docker.archive_failed
 docker.available
 docker.binding_invalid
 docker.cdi_unavailable
+docker.check_failed
 docker.container_not_owned
 docker.create_failed
 docker.egress_required
@@ -514,6 +516,7 @@ hub.failed
 hub.pub
 hub.public_key
 hub.request_denied
+hub.request_invalid
 hub_key.invalid
 hub_key.mismatch
 hub_key.pin
@@ -768,6 +771,9 @@ memory.swap.current
 memory.swap.max
 metrics.caddy_configure
 metrics.caddy_discovery
+metrics.cadvisor_converge
+metrics.cadvisor_not_ready
+metrics.cadvisor_remove
 metrics.dashboard
 metrics.docker_answers
 metrics.exporter_action_failed
@@ -896,6 +902,7 @@ process.restart_failed
 process.rollback_failed
 process.start
 process.start_failed
+process.startup_check
 process.status_failed
 process.stop
 process.stop_failed

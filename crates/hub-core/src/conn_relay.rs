@@ -13,7 +13,6 @@ use std::{
 };
 
 use async_nats::jetstream::Message;
-use data_encoding::HEXLOWER;
 use futures::{StreamExt as _, stream::FuturesUnordered};
 use orbit_extension::{AcceptedTaskTurn, Extension, HostResult, Refusal};
 use orbit_proto::{
@@ -25,7 +24,6 @@ use orbit_proto::{
     },
     stream,
 };
-use sha2::{Digest as _, Sha256};
 
 use crate::asks::{self, Failure};
 use crate::bus::Callee;
@@ -82,9 +80,12 @@ pub fn answer_chats(state: &AppState) {
     state.asks.on(ask::CHAT, move |node: String, payload| {
         let state = app.clone();
         async move {
-            let observation: conn::Observation = asks::read(&payload)?;
+            let chat: ask::Chat = asks::read(&payload)?;
+            if !chat.is_valid() {
+                return Err(asks::Refusal::new(asks::INVALID, "the request is malformed").into());
+            }
             let chats = std::sync::Arc::clone(&state.chats);
-            let taken = chats.to_the_end(node, observation, |node, observation| async move {
+            let taken = chats.to_the_end(node, chat, |node, observation| async move {
                 deliver(&node, &observation).await
             });
             if taken.await? {
@@ -98,23 +99,6 @@ pub fn answer_chats(state: &AppState) {
     });
 }
 
-/// Which event of a node's Instance an observation tells. Not how it tells it: an agent that starts anew tells what it finds
-/// again, at another time and as part of its first look, and that is the same event.
-fn identity(observation: &conn::Observation) -> anyhow::Result<String> {
-    let conn::Observation {
-        instance_id: _,
-        event_id,
-        thread_id,
-        project_id: _,
-        delegated,
-        occurred_at: _,
-        initial: _,
-        event,
-    } = observation;
-    let told = serde_json::to_vec(&(thread_id, delegated, event_id, event))?;
-    Ok(HEXLOWER.encode(&Sha256::digest(told)))
-}
-
 /// How many refused observations the Hub counts at once.
 const REFUSED: usize = 1024;
 
@@ -123,7 +107,8 @@ const REFUSED: usize = 1024;
 /// in the records for as long as the Instance exists ([`db::conn::observation_taken`]), and is not given to them again.
 #[derive(Default)]
 pub struct Chats {
-    /// How often each observation was refused that came over the bus: node, Instance and [`identity`].
+    /// How often each observation was refused that came over the bus: node, Instance and
+    /// [`conn::Observation::identity`].
     refused: std::sync::Mutex<VecDeque<(LaneKey, String, i64)>>,
     /// One observation of a [`LaneKey`] at a time.
     lanes: std::sync::Mutex<HashMap<LaneKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
@@ -152,15 +137,31 @@ impl Chats {
         observation: &conn::Observation,
         deliver: impl Future<Output = anyhow::Result<bool>>,
     ) -> anyhow::Result<bool> {
+        let identity = observation.identity();
+        self.known_as(&identity, node, observation, deliver).await
+    }
+
+    /// [`Self::once`] for the observation that the records know as `identity`.
+    async fn known_as(
+        &self,
+        identity: &str,
+        node: &str,
+        observation: &conn::Observation,
+        deliver: impl Future<Output = anyhow::Result<bool>>,
+    ) -> anyhow::Result<bool> {
         let failed = |error: laravel::Error| anyhow::anyhow!("{error}");
-        let (instance, event) = (observation.instance_id, identity(observation)?);
+        let instance = observation.instance_id;
         let _lane = self.lane((node.to_owned(), instance)).await;
-        let taken = db::conn::observation_taken(node, instance, &event).await;
+        if matches!(observation.event, conn::Event::Current { .. }) {
+            // No event, but what is true now: it counts each time it is told.
+            return deliver.await;
+        }
+        let taken = db::conn::observation_taken(node, instance, identity).await;
         if taken.map_err(failed)? {
             return Ok(true);
         }
         let taken = deliver.await?;
-        if taken && let Err(error) = db::conn::take_observation(node, instance, &event).await {
+        if taken && let Err(error) = db::conn::take_observation(node, instance, identity).await {
             // They have it all the same, so it is no reason to have it sent again.
             tracing::warn!(%error, instance, event = %observation.event_id, "cannot note a Conn observation as taken");
         }
@@ -172,37 +173,43 @@ impl Chats {
     async fn over_bus(
         &self,
         node: &str,
-        observation: &conn::Observation,
+        chat: &ask::Chat,
         deliver: impl Future<Output = anyhow::Result<bool>>,
     ) -> anyhow::Result<bool> {
+        let observation = &chat.observation;
         let lane = (node.to_owned(), observation.instance_id);
-        let event = identity(observation)?;
+        let event = chat.identity();
         if self.refusals(&lane, &event) >= HOOK_DELIVERIES {
             return Ok(true);
         }
-        let taken = self.once(node, observation, deliver).await;
+        let taken = self.known_as(&event, node, observation, deliver).await;
         let taken = taken.unwrap_or_else(|error| {
             let (instance, event) = (observation.instance_id, &observation.event_id);
             tracing::warn!(%error, instance, %event, "Conn observation delivery failed");
             false
         });
-        let refusals = self.count(lane, event, taken);
-        Ok(settle(taken, refusals) == Settle::Acknowledge)
+        let refusals = self.count(lane.clone(), event.clone(), taken);
+        let done = settle(taken, refusals) == Settle::Acknowledge;
+        if done && matches!(observation.event, conn::Event::Current { .. }) {
+            // It is true all the same, so the next time it is told it counts again.
+            self.count(lane, event, true);
+        }
+        Ok(done)
     }
 
     /// [`Self::over_bus`], also when the caller gives up: the bus drops the future of a call that the node cancels.
     async fn to_the_end<D, F>(
         self: std::sync::Arc<Self>,
         node: String,
-        observation: conn::Observation,
+        chat: ask::Chat,
         deliver: D,
     ) -> anyhow::Result<bool>
     where
         D: FnOnce(String, conn::Observation) -> F,
         F: Future<Output = anyhow::Result<bool>> + Send + 'static,
     {
-        let deliver = deliver(node.clone(), observation.clone());
-        let told = async move { self.over_bus(&node, &observation, deliver).await };
+        let deliver = deliver(node.clone(), chat.observation.clone());
+        let told = async move { self.over_bus(&node, &chat, deliver).await };
         laravel::task::spawn(told).await?
     }
 
@@ -1089,6 +1096,67 @@ mod tests {
         }
     }
 
+    /// The relay serves the restricted Instance of every owner alike: to its own node and to a node with a grant to it, never
+    /// to another node. An unrestricted Instance is never served.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn the_relay_serves_restricted_instances_of_every_owner_behind_the_grant(
+        app: laravel::Application,
+    ) {
+        use db::instances::{self as idb, RestrictedGuestOwner};
+
+        let state = crate::testing::state(&app).await;
+        let now = chrono::Utc::now();
+        for (node, host) in [("host", "10.44.0.5"), ("laptop", "10.44.0.6")] {
+            db::insert_node(node, host, &[], now).await.unwrap();
+        }
+        db::record_seal_key("host", "synthetic-seal-key")
+            .await
+            .unwrap();
+        crate::presence::test_seen("host", "0.1.0", now)
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for (slug, owner) in [
+            ("task", Some(RestrictedGuestOwner::Task)),
+            ("run", Some(RestrictedGuestOwner::ScheduleRun)),
+            ("caller", Some(RestrictedGuestOwner::Caller)),
+            ("plain", None),
+        ] {
+            let slug = format!("{slug}-shop");
+            let id = crate::testing::instance_on("host", &slug, "laravel-app", idb::status::ACTIVE)
+                .await;
+            if let Some(owner) = owner {
+                idb::restrict_guest(id, owner).await.unwrap();
+            }
+            db::conn::reserve(id, "host", "10.44.0.5", (3800, 3999), now)
+                .await
+                .unwrap()
+                .unwrap();
+            db::conn::set_environment_id(id, &format!("env-{id}"), now)
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let (plain, restricted) = ids.split_last().unwrap();
+        let every: HashMap<i64, String> = restricted
+            .iter()
+            .map(|id| (*id, format!("env-{id}")))
+            .collect();
+        let served =
+            async |consumer: &str| task_environments(&state, &ids, consumer).await.unwrap();
+        assert_eq!(served("host").await, every);
+        assert_eq!(served("laptop").await, HashMap::new(), "without a grant");
+        db::access::add_grant("laptop", "host", now).await.unwrap();
+        assert_eq!(served("laptop").await, every, "with a grant");
+
+        for id in restricted {
+            let environment = task_environment(&state, *id).await.unwrap();
+            assert_eq!(environment, Some(format!("env-{id}")));
+        }
+        let refused = task_environment(&state, *plain).await.unwrap_err();
+        assert_eq!(refused.code, "conn.instance_unavailable");
+    }
+
     struct Hook {
         slug: &'static str,
         refuses: bool,
@@ -1464,6 +1532,14 @@ mod tests {
         assert_eq!(settle(true, 1), Settle::Acknowledge);
     }
 
+    /// `observation` as the Hub reads it after a node told it over the bus.
+    fn as_told(observation: &conn::Observation) -> ask::Chat {
+        let told = ask::Chat::of(observation, orbit_redact::plain_word);
+        let read = asks::read::<ask::Chat>(&serde_json::to_vec(&told).unwrap()).unwrap();
+        assert_eq!(read, told);
+        read
+    }
+
     /// Extensions that `answer`, and how often they were asked.
     async fn extension(calls: &AtomicUsize, answer: anyhow::Result<bool>) -> anyhow::Result<bool> {
         calls.fetch_add(1, Ordering::SeqCst);
@@ -1488,7 +1564,7 @@ mod tests {
             let chats = Arc::clone(&chats.borrow());
             let deliver = extension(&calls, Ok(true));
             let taken = if bus {
-                chats.over_bus(node, observation, deliver).await
+                chats.over_bus(node, &as_told(observation), deliver).await
             } else {
                 chats.once(node, observation, deliver).await
             };
@@ -1538,6 +1614,47 @@ mod tests {
         }
         assert_eq!(told(), 0);
 
+        // A node leaves Conn Server's own words out over the bus.
+        for (event, status) in [
+            (
+                conn::Event::WaitRefused {
+                    run_id: "r1".into(),
+                    message: "synthetic words".into(),
+                },
+                conn::Event::WaitRefused {
+                    run_id: "r1".into(),
+                    message: conn::WAIT_REFUSED.into(),
+                },
+            ),
+            (
+                conn::Event::TurnFailed {
+                    run_id: "r1".into(),
+                    error_class: Some("provider_error".into()),
+                    error_code: Some("synthetic words".into()),
+                    error_reason: None,
+                },
+                conn::Event::TurnFailed {
+                    run_id: "r1".into(),
+                    error_class: Some("provider_error".into()),
+                    error_code: None,
+                    error_reason: None,
+                },
+            ),
+        ] {
+            for (thread, ways) in [("nats", [false, true, false]), ("bus", [true, false, true])] {
+                let one = conn::Observation {
+                    event: event.clone(),
+                    thread_id: thread.into(),
+                    ..observation(id, "words")
+                };
+                assert_eq!(as_told(&one).observation.event, status);
+                for bus in ways {
+                    tell("n1", &one, bus).await;
+                }
+                assert_eq!(told(), 1, "{thread} first");
+            }
+        }
+
         // Over both at the same moment.
         let moment = observation(id, "moment");
         tokio::join!(tell("n1", &moment, false), tell("n1", &moment, true));
@@ -1553,6 +1670,99 @@ mod tests {
         assert_eq!(known().await, 1);
         db::instances::delete(other.cast_signed()).await.unwrap();
         assert_eq!(known().await, 0);
+    }
+
+    /// The records of a Hub from before the bus carried reports, by the digests that the Hub of `b2df50801` noted for these
+    /// events. What it took stays taken: over NATS, and over the bus alone, which leaves Conn Server's own words out.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_observation_an_earlier_hub_took_reaches_no_extension_again() {
+        let ids = instances().await;
+        let calls = AtomicUsize::new(0);
+        let failed = |code: &str| conn::Event::TurnFailed {
+            run_id: "r1".into(),
+            error_class: Some("provider_error".into()),
+            error_code: Some(code.into()),
+            error_reason: None,
+        };
+        let refused = conn::Event::WaitRefused {
+            run_id: "r1".into(),
+            message: "synthetic words".into(),
+        };
+        for (name, event, noted) in [
+            (
+                "refused",
+                refused,
+                "8e0ee7b4d02f84ed272e38bb3dcd46355ae196323e8d2ad0b1d490301de21946",
+            ),
+            (
+                "failed",
+                failed("synthetic words"),
+                "4abf3de748b3b736390a2f4c9e018f2fb06f7146b03c4fd70407434d0155b12a",
+            ),
+            (
+                "plain",
+                failed("overloaded"),
+                "0f06c6b41156a17a60bbfed2f7fd4c705094d64954a1e27c0d8b1728f2f8b2fb",
+            ),
+        ] {
+            // Each Instance hears it in another order, from a Hub that just started with this version.
+            for (id, ways) in ids
+                .into_iter()
+                .zip([[false, false, true], [true, true, false]])
+            {
+                db::conn::take_observation("n1", id, noted).await.unwrap();
+                let chats = Chats::default();
+                let whole = conn::Observation {
+                    event: event.clone(),
+                    ..observation(id, name)
+                };
+                let bare = as_told(&whole);
+                let sent = serde_json::to_string(&bare).unwrap();
+                assert!(!sent.contains("synthetic words"), "{sent}");
+                for bus in ways {
+                    let deliver = extension(&calls, Ok(true));
+                    let taken = if bus {
+                        chats.over_bus("n1", &bare, deliver).await
+                    } else {
+                        chats.once("n1", &whole, deliver).await
+                    };
+                    assert!(taken.unwrap());
+                }
+                assert_eq!(calls.load(Ordering::SeqCst), 0, "{name}");
+            }
+        }
+        let noted = db::sql("SELECT count(*) FROM conn_observations_taken").unwrap();
+        assert_eq!(noted.scalar::<i64>().await.unwrap(), Some(6), "no other");
+    }
+
+    /// What is true of a chat now counts each time it is told, also after an extension refused it for too long.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn what_is_true_now_is_given_to_the_extensions_each_time() {
+        let [id, _] = instances().await;
+        let chats = Chats::default();
+        let calls = AtomicUsize::new(0);
+        let now = conn::Observation {
+            event: conn::Event::Current {
+                run_id: "r1".into(),
+                standing: conn::Standing::Running,
+                requests: Vec::new(),
+            },
+            ..observation(id, "now")
+        };
+        let now_told = as_told(&now);
+        for attempt in 1..=2 * HOOK_DELIVERIES {
+            let over = chats.over_bus("n1", &now_told, extension(&calls, Ok(false)));
+            let dropped = attempt % HOOK_DELIVERIES == 0;
+            assert_eq!(over.await.unwrap(), dropped, "{attempt}");
+        }
+        for _ in 0..3 {
+            let over = chats.over_bus("n1", &now_told, extension(&calls, Ok(true)));
+            assert!(over.await.unwrap());
+        }
+        let all = usize::try_from(2 * HOOK_DELIVERIES + 3).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), all);
+        let noted = db::sql("SELECT count(*) FROM conn_observations_taken").unwrap();
+        assert_eq!(noted.scalar::<i64>().await.unwrap(), Some(0));
     }
 
     /// A thread that nobody touched for long is told again when its agent starts anew, whatever else the Instance did since.
@@ -1581,9 +1791,10 @@ mod tests {
             occurred_at: chrono::Utc::now(),
             ..old
         };
+        let again_told = as_told(&again);
         let over_nats = chats.once("n1", &again, extension(&calls, Ok(true)));
         assert!(over_nats.await.unwrap());
-        let over_bus = chats.over_bus("n1", &again, extension(&calls, Ok(true)));
+        let over_bus = chats.over_bus("n1", &again_told, extension(&calls, Ok(true)));
         assert!(over_bus.await.unwrap());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
@@ -1639,6 +1850,8 @@ mod tests {
         let [id, _] = instances().await;
         let chats = Chats::default();
         let [refused, taken] = ["a", "b"].map(|event| observation(id, event));
+        let refused_told = as_told(&refused);
+        let taken_told = as_told(&taken);
         let calls = AtomicUsize::new(0);
         for attempt in 1..=HOOK_DELIVERIES {
             let answer = if attempt == 1 {
@@ -1647,11 +1860,11 @@ mod tests {
                 Ok(false)
             };
             let over = chats
-                .over_bus("n1", &refused, extension(&calls, answer))
+                .over_bus("n1", &refused_told, extension(&calls, answer))
                 .await;
             assert_eq!(over.unwrap(), attempt == HOOK_DELIVERIES, "{attempt}");
         }
-        let over = chats.over_bus("n1", &refused, extension(&calls, Ok(true)));
+        let over = chats.over_bus("n1", &refused_told, extension(&calls, Ok(true)));
         assert!(over.await.unwrap());
         assert_eq!(calls.swap(0, Ordering::SeqCst), 5, "it is over");
         // Nobody took it, so what JetStream has of it is still worth a try.
@@ -1660,7 +1873,7 @@ mod tests {
         assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
 
         for (answer, over) in [(false, false), (true, true), (true, true)] {
-            let got = chats.over_bus("n1", &taken, extension(&calls, Ok(answer)));
+            let got = chats.over_bus("n1", &taken_told, extension(&calls, Ok(answer)));
             assert_eq!(got.await.unwrap(), over);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -1676,15 +1889,17 @@ mod tests {
         let (finish, finished) = tokio::sync::oneshot::channel::<()>();
         let one = observation(id, "a");
         let seen = Arc::clone(&calls);
-        let call = Arc::clone(&chats).to_the_end("n1".into(), one.clone(), |_, _| async move {
-            seen.fetch_add(1, Ordering::SeqCst);
-            finished.await?;
-            Ok(true)
-        });
+        let one_told = as_told(&one);
+        let call =
+            Arc::clone(&chats).to_the_end("n1".into(), one_told.clone(), |_, _| async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                finished.await?;
+                Ok(true)
+            });
         let cancelled = tokio::time::timeout(Duration::from_millis(100), call).await;
         assert!(cancelled.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let again = chats.over_bus("n1", &one, extension(&calls, Ok(true)));
+        let again = chats.over_bus("n1", &one_told, extension(&calls, Ok(true)));
         let (taken, ()) = tokio::join!(again, async { finish.send(()).unwrap() });
         assert!(taken.unwrap());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1713,6 +1928,10 @@ mod tests {
         assert_eq!(stranger.unwrap_err(), UNKNOWN_NODE);
         let malformed = ask(ask::CHAT, "n1", b"synthetic-secret".to_vec()).await;
         assert_eq!(malformed.unwrap_err(), INVALID);
+        let mut no_digest = serde_json::to_value(observation(id, "b")).unwrap();
+        no_digest["whole"] = "synthetic-secret".into();
+        let no_digest = ask(ask::CHAT, "n1", serde_json::to_vec(&no_digest).unwrap()).await;
+        assert_eq!(no_digest.unwrap_err(), INVALID);
         let follows = ask(ask::CONN_INVENTORY, "n1", Vec::new()).await.unwrap();
         assert_eq!(follows, r#"{"instances":[]}"#);
     }

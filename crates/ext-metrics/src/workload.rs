@@ -2,10 +2,10 @@ use std::{collections::BTreeMap, net::SocketAddr};
 
 use orbit_extension::{
     DockerProcess, DockerRestart, DockerStartup, DockerVolume, HealthCheck, PROMETHEUS_PORT,
-    ProcessFacts, SCRAPE_SECONDS, Secret, StartProcess,
+    ProcessFacts, Secret, StartProcess,
 };
 
-use crate::{DISCOVERY_PATH, store::Stack};
+use crate::{scrape, store::Stack};
 
 // Docker Hub manifest digests for Prometheus v3.8.1 and Grafana 12.3.1.
 const PROMETHEUS_IMAGE: &str =
@@ -67,12 +67,7 @@ impl Workload {
                     "--storage.tsdb.retention.size=20GB".into(),
                     format!("--web.listen-address={}", self.address()),
                 ]),
-                BTreeMap::from([(
-                    PROMETHEUS_CONFIG.into(),
-                    format!(
-                        "global:\n  scrape_interval: {SCRAPE_SECONDS}s\nscrape_configs:\n  - job_name: orbit\n    http_sd_configs:\n      - url: http://{hub}/api/v1{DISCOVERY_PATH}\n        refresh_interval: 30s\n"
-                    ),
-                )]),
+                BTreeMap::from([(PROMETHEUS_CONFIG.into(), scrape::config(hub))]),
                 BTreeMap::new(),
             ),
             Self::Grafana => (
@@ -125,6 +120,12 @@ impl Workload {
                 host_network: true,
                 host_inspection: None,
                 healthcheck_command: None,
+                // A configuration that Prometheus refuses never replaces the one it runs with.
+                check_command: matches!(self, Self::Prometheus).then(|| {
+                    ["/bin/promtool", "check", "config", PROMETHEUS_CONFIG]
+                        .map(String::from)
+                        .into()
+                }),
             }),
         }
     }
@@ -193,11 +194,17 @@ mod tests {
         let flags = startup.command.expect("Prometheus flags");
         assert!(flags.contains(&"--storage.tsdb.retention.time=32d".into()));
         assert!(flags.contains(&"--storage.tsdb.retention.size=20GB".into()));
-        // The Dashboard counts scrapes by this interval.
-        assert!(startup.files[PROMETHEUS_CONFIG].starts_with("global:\n  scrape_interval: 60s\n"));
         assert!(
             startup.files[PROMETHEUS_CONFIG]
                 .contains("http://10.44.0.7:8080/api/v1/metrics/discovery")
+        );
+        assert_eq!(
+            startup.check_command.as_deref(),
+            Some(
+                ["/bin/promtool", "check", "config", PROMETHEUS_CONFIG]
+                    .map(String::from)
+                    .as_slice()
+            )
         );
         assert_eq!(prometheus.volumes[0].target, "/prometheus");
         assert_eq!(grafana.volumes[0].target, "/var/lib/grafana");

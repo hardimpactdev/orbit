@@ -93,6 +93,7 @@ fn dispatch_with_handoff(agent: &mut ActiveAgent, handoff: &str, run: &str) {
         progress: None,
         checkpoint: None,
         ended_at: None,
+        unreachable: false,
     };
     remember(&mut agent.handoffs, handoff);
 }
@@ -122,6 +123,7 @@ pub(super) fn active(candidate: Option<Commit>) -> ActiveAgent {
             progress: None,
             checkpoint: None,
             ended_at: None,
+            unreachable: false,
         },
     }
 }
@@ -1339,6 +1341,7 @@ pub(super) async fn accept(
         progress: None,
         checkpoint: None,
         ended_at: None,
+        unreachable: false,
     };
     // The tests name each dispatch's handoff ID after its run.
     remember(&mut active.handoffs, run);

@@ -1995,7 +1995,9 @@ async fn node_list_and_show_expose_live_task_slots_used(app: Application) {
             .await
             .unwrap();
             if restricted {
-                db::instances::restrict_guest(i.id).await.unwrap();
+                db::instances::restrict_guest(i.id, db::instances::RestrictedGuestOwner::Task)
+                    .await
+                    .unwrap();
             }
             db::instances::set_status(i.id, db::instances::status::ACTIVE, now)
                 .await

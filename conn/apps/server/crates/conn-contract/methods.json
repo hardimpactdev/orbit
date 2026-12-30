@@ -302,6 +302,16 @@
       "origin": "official"
     },
     {
+      "tag": "orchestration.startVoiceCall",
+      "stream": true,
+      "origin": "fork"
+    },
+    {
+      "tag": "orchestration.stopVoiceCall",
+      "stream": false,
+      "origin": "fork"
+    },
+    {
       "tag": "orchestration.stopWorkflow",
       "stream": false,
       "origin": "official"

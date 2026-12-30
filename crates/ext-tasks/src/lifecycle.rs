@@ -182,7 +182,7 @@ enum Trigger {
     /// The task entered `todo`, the Project's default finished refreshing, or the Hub started, while the start
     /// waited.
     Resumed,
-    /// The single Linux FIFO capacity drain worker (`queue::drain_linux`).
+    /// The Linux FIFO start worker (`queue::drain_linux`).
     LinuxDrain,
 }
 
@@ -830,9 +830,14 @@ pub(crate) async fn linux_start_waits(host: &Arc<dyn Host>, id: i64) -> HostResu
 
 /// Starts one waiting Linux task from the FIFO capacity queue ([`queue`]). Awaits only the core
 /// admission decision (never the container build) so the FIFO worker preserves strict admission
-/// order without head-of-line blocking later tasks. Answers whether the start keeps its place without an attempt.
+/// order without head-of-line blocking later tasks. Answers whether the start keeps its place without an attempt. A task
+/// whose holder removes its copy is left to that holder ([`queue::removing`]).
 pub(crate) async fn start_linux_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<bool> {
-    let lock = host.lock(SLUG, &id.to_string()).await?;
+    let lock = tokio::select! {
+        biased;
+        () = queue::removal_begins(id) => return Ok(false),
+        lock = host.lock(SLUG, &id.to_string()) => lock?,
+    };
     // A start whose blockers have not all completed leaves the queue and waits for them.
     if dependencies::held(host, id).await? {
         return Ok(false);
@@ -859,7 +864,12 @@ pub(crate) async fn start_linux_queued(host: &Arc<dyn Host>, id: i64) -> HostRes
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     start_resumed(host, lock, id, Trigger::LinuxDrain, Some(tx)).await?;
-    let _ = rx.await;
+    // The attempt goes on without the worker once it removes a failed copy, before core admitted another.
+    tokio::select! {
+        biased;
+        _ = rx => {}
+        () = queue::removal_begins(id) => {}
+    }
     Ok(false)
 }
 
@@ -1739,7 +1749,8 @@ async fn fail_over(
         ))));
     }
     still_owns(id, attempt).await?;
-    if let Err(error) = remove_failed(&**host, project, name, copy.id).await {
+    let removed = queue::removing(host, id, remove_failed(&**host, project, name, copy.id)).await;
+    if let Err(error) = removed {
         return Ok(Some(Provisioned::Stopped(stopped(
             Some(&first),
             &format!(
@@ -2754,8 +2765,21 @@ pub(crate) async fn close(
     run(worker, id, end, check, Asked::Hub).await
 }
 
-/// [`close`], for whoever `asked`.
+/// [`close`], for whoever `asked`. A queued start of the task is passed over from here on, and looked at again if the
+/// end is refused or fails ([`queue::removing`]).
 async fn run(
+    worker: &Arc<dyn Host>,
+    id: i64,
+    end: End,
+    check: teardown::Check,
+    asked: Asked,
+) -> HostResult<()> {
+    let end = Box::pin(end_held(worker, id, end, check, asked));
+    queue::removing(worker, id, end).await
+}
+
+/// [`run`], while the Linux start worker passes the task over.
+async fn end_held(
     worker: &Arc<dyn Host>,
     id: i64,
     end: End,
@@ -2850,6 +2874,8 @@ async fn run(
                 TaskResult::Completed,
             ),
         };
+        // A wake that waited for slots reserved its node: the end reopens it.
+        crate::wake::retire(worker, id).await?;
         let first = store::end(id, status, Utc::now()).await?;
         worker.task_ended(id, ended).await?;
         workflow::stop(id).await?;

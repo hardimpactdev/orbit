@@ -29,7 +29,7 @@ use crate::node_id::NodeId;
 /// The Hub does not answer this yet. The node asks again.
 pub const NOT_READY: &str = "hub.not_ready";
 /// The request is not what its name says.
-pub const INVALID: &str = "hub.request_invalid";
+pub const INVALID: &str = orbit_proto::ask::INVALID;
 /// The Hub could not answer. Its log says why.
 pub const FAILED: &str = "hub.failed";
 /// The node is not one the Hub records, or asked with credentials that ended.

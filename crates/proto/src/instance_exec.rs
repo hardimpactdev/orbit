@@ -28,7 +28,7 @@ pub mod error_code {
     pub const TIMEOUT: &str = "instance.exec_timeout";
     /// The agent stopped while the command ran. The command is never run again under the same order.
     pub const INTERRUPTED: &str = "instance.exec_interrupted";
-    /// The Instance is not a restricted Linux task Instance.
+    /// The Instance is not a restricted Linux Instance.
     pub const RESTRICTED_REQUIRED: &str = "instance.restricted_required";
 }
 

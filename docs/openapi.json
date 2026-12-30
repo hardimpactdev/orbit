@@ -4992,7 +4992,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.create` Operation. Orbit prepares the container and checkout, writes `.env`, configures development mail using the Project's `mail` setting, then runs setup steps. It starts FrankenPHP and Processes and takes a seed snapshot for a `default` Instance. The result includes a `mail` receipt and `phases.mail`. With `restricted: true` it makes a disposable Linux copy of the default without guest credentials, for a caller with access to the Hub itself: the Hub picks the node, and the branch has the name of the Instance. With `schedule_run_id` it claims that queued run of a `workflow` and names the Instance after it.",
+        "description": "Starts an `instance.create` Operation. Orbit prepares the container and checkout, writes `.env`, configures development mail using the Project's `mail` setting, then runs setup steps. It starts FrankenPHP and Processes and takes a seed snapshot for a `default` Instance. The result includes a `mail` receipt and `phases.mail`. With `restricted: true` it makes a disposable Linux copy of the default without guest credentials, for a caller with access to the Hub itself: the Hub picks the node, and the branch has the name of the Instance. Such an Instance is a feature Instance: it takes no task slot and sleeps when idle as any other. With `schedule_run_id` it claims that queued run of a `workflow` and names the Instance after it. That one is a task Instance and takes task slots.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -5169,7 +5169,7 @@
             }
           },
           "429": {
-            "description": "Every node that could take a restricted Instance is full (`instance.task_capacity_reached`). A run stays `queued` and can be claimed again.",
+            "description": "With `schedule_run_id`: every node that could take the Instance is full (`instance.task_capacity_reached`). The run stays `queued` and can be claimed again. A restricted Instance with a `name` takes no task slot and never waits for one.",
             "content": {
               "application/json": {
                 "schema": {
@@ -17995,7 +17995,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Host mode (default) installs node_exporter on an online Linux or macOS node's WireGuard address, port 9100 by default. Linux uses systemd and runs cAdvisor on port 19102 when Docker is reachable. With a ready Metrics stack, Linux nodes that serve Routes get a Caddy listener on port 19101 for direct Caddy and FrankenPHP scrapes. macOS uses the Homebrew package and an Orbit launchd job with KeepAlive and a five-second throttle. With a ready Metrics stack, a self-enrolled macOS node without a selection joins host mode after its first agent check-in. The Hub verifies /metrics before saving host or external selections and retries briefly for a starting host service. External mode registers an independently managed node_exporter, including on nodes without an online Orbit agent. Docker mode manages node_exporter and cAdvisor Processes on Linux. An older agent fails host enrollment with metrics.agent_upgrade_required and preserves the existing selection.",
+        "description": "Host mode (default) installs node_exporter on an online Linux or macOS node's WireGuard address, port 9100 by default. Linux uses systemd and runs cAdvisor on port 19102 when Docker is reachable. Without Docker, a node with an active app-dev or app-prod role gets a native cAdvisor on port 19104, or on the next free port when node_exporter is there. With a ready Metrics stack, Linux nodes that serve Routes get a Caddy listener on port 19101 for direct Caddy and FrankenPHP scrapes. macOS uses the Homebrew package and an Orbit launchd job with KeepAlive and a five-second throttle. With a ready Metrics stack, a self-enrolled macOS node without a selection joins host mode after its first agent check-in. The Hub verifies /metrics before saving host or external selections and retries briefly for a starting host service. External mode registers an independently managed node_exporter, including on nodes without an online Orbit agent. Docker mode manages node_exporter and cAdvisor Processes on Linux. An older agent fails host enrollment with metrics.agent_upgrade_required and preserves the existing selection.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -18107,7 +18107,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The stack placement, Docker runtime state, and concurrent HTTP probes. Disabled selections remain visible with enabled set to false and both exporter states set to missing. Host node_exporter probes report running, missing, or unreachable. External probes run even when the node is offline and report running, stopped, or unknown. Host mode reports cAdvisor from its Docker Process when available on Linux. Both macOS host mode and external mode report cAdvisor as missing.",
+            "description": "The stack placement, Docker runtime state, and concurrent HTTP probes. Disabled selections remain visible with enabled set to false and both exporter states set to missing. Host node_exporter probes report running, missing, or unreachable. External probes run even when the node is offline and report running, stopped, or unknown. Host mode reports cAdvisor from its Docker Process, or from a probe of the native cAdvisor, on Linux. Both macOS host mode and external mode report cAdvisor as missing.",
             "content": {
               "application/json": {
                 "schema": {
@@ -18349,7 +18349,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Prometheus HTTP Service Discovery for the Metrics node's WireGuard identity. Host mode publishes node_exporter on port 9100 by default and registered cAdvisor Processes on port 19102 when the agent is online. Online host-mode nodes with a configured Caddy listener publish direct web targets on port 19101. The __metrics_path__ label selects /metrics for Caddy and /frankenphp/<id> for awake, routed Instances with effective metrics enabled (true by default for production and false for development). Host exporters and node-level Caddy metrics include eligible app-dev nodes. Discovery omits disabled selections. External node_exporter targets remain visible when the WireGuard address matches, even if the agent is offline. The Hub itself is a target twice: task-insights at /api/v1/metrics/task-insights and event-counters at /api/v1/metrics/counters.",
+        "description": "Prometheus HTTP Service Discovery for the Metrics node's WireGuard identity. Host mode publishes node_exporter on port 9100 by default and registered cAdvisor Processes on port 19102, or a native cAdvisor on its own port, when the agent is online. Online host-mode nodes with a configured Caddy listener publish direct web targets on port 19101. The __metrics_path__ label selects /metrics for Caddy and /frankenphp/<id> for awake, routed Instances with effective metrics enabled (true by default for production and false for development). Host exporters and node-level Caddy metrics include eligible app-dev nodes. Discovery omits disabled selections. External node_exporter targets remain visible when the WireGuard address matches, even if the agent is offline. The Hub itself is a target twice: task-insights at /api/v1/metrics/task-insights and event-counters at /api/v1/metrics/counters.",
         "responses": {
           "200": {
             "description": "The live scrape target groups. The array is empty before the stack is deployed.",
@@ -23535,11 +23535,11 @@
     "/api/v1/instances/{instance}/exec": {
       "post": {
         "operationId": "instance-exec",
-        "summary": "Run a bounded command in a restricted task Instance",
+        "summary": "Run a bounded command in a restricted Instance",
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.exec` Operation: runs one Bash script (with `-e`) as `agent` inside the container of an active, awake, restricted Linux task Instance, and kills it when its time is up. Needs access to the Hub itself; a grant to the Instance's node is not enough. A command that ends by itself succeeds whatever its `exit_code`. When the node cannot confirm that everything it started has stopped, the Operation fails with `instance.exec_failed` and keeps the `result`. One that runs out of time fails with `instance.exec_timeout` and keeps its `result`. The command runs at most once: after `instance.exec_interrupted`, `instance.exec_failed` or `operation.interrupted` it may have run. Follow the Operation with `operation-show`; its `result` is an `InstanceExecResult`. HTTP only: MCP has no tool for it.",
+        "description": "Starts an `instance.exec` Operation: runs one Bash script (with `-e`) as `agent` inside the container of an active, awake, restricted Linux Instance, whether a task, a schedule run or a caller owns it, and kills it when its time is up. Needs access to the Hub itself; a grant to the Instance's node is not enough. A command that ends by itself succeeds whatever its `exit_code`. When the node cannot confirm that everything it started has stopped, the Operation fails with `instance.exec_failed` and keeps the `result`. One that runs out of time fails with `instance.exec_timeout` and keeps its `result`. The command runs at most once: after `instance.exec_interrupted`, `instance.exec_failed` or `operation.interrupted` it may have run. Follow the Operation with `operation-show`; its `result` is an `InstanceExecResult`. HTTP only: MCP has no tool for it.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -23608,7 +23608,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Instance is not a restricted Linux task Instance (`instance.restricted_required`), it is not active and awake (`instance.exec_unavailable`), another Operation holds it (`operation.target_busy`), its node is offline (`node.offline`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
+            "description": "The Instance is not a restricted Linux Instance (`instance.restricted_required`), it is not active and awake (`instance.exec_unavailable`), another Operation holds it (`operation.target_busy`), its node is offline (`node.offline`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -34188,7 +34188,7 @@
           "task_slots_used": {
             "type": "integer",
             "minimum": 0,
-            "description": "The `task_slots` that awake Linux task Instances take on this node: `2` for each one whose Project has a `nested_fleet`, `1` for each other one. Creating, active and destroying restricted Linux task copies count; defaults, feature Instances, sleeping task copies and macOS VMs never do. Slots that admission holds for a pending wake or an incoming transfer are not part of it."
+            "description": "The `task_slots` that awake Linux task Instances take on this node: `2` for each one whose Project has a `nested_fleet`, `1` for each other one. Creating, active and destroying restricted Linux copies of tasks and schedule runs count; defaults, feature Instances (also the restricted ones that a caller created), sleeping task copies and macOS VMs never do. Slots that admission holds for a pending wake or an incoming transfer are not part of it."
           },
           "conn": {
             "oneOf": [
@@ -36145,7 +36145,7 @@
           },
           "is_task": {
             "type": "boolean",
-            "description": "Whether the Instance is a restricted task copy (shown by `instance:list`, `instance:show`, and `instance:promote`)."
+            "description": "Whether the Instance is the restricted copy of a task or a schedule run (shown by `instance:list`, `instance:show`, and `instance:promote`). False for a restricted Instance that a caller created, whose `purpose` is `feature`."
           },
           "purpose": {
             "type": "string",
@@ -42428,6 +42428,7 @@
           "brief_review",
           "ready_at",
           "start_waiting",
+          "wake_waiting",
           "archived_at",
           "provenance",
           "start_requested_at",
@@ -42562,6 +42563,17 @@
                 "type": "null"
               }
             ]
+          },
+          "wake_waiting": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskWakeWaiting"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the wake that a step of the task asked for waits for its Linux node's `task_slots`. Null once the wake is admitted, or when no wake waits. While it is set, `hub.instance_state` is `waking`. A refused `task:wake` never sets it."
           },
           "status": {
             "type": "string",
@@ -44162,6 +44174,32 @@
           }
         }
       },
+      "TaskWakeWaiting": {
+        "type": "object",
+        "required": [
+          "code",
+          "message",
+          "since"
+        ],
+        "description": "A requested wake of a sleeping Linux task Instance that waits for its node's `task_slots`. The Hub tries it again, without a timer, whenever task capacity changes, a Linux task node comes online or converges, or the Hub starts. Wakes on one node go in request order, and before any `todo` start: while the node can hold the wake at all, it takes no new task copy. A wake on an offline node, or one that needs more than the node's whole `task_slots`, keeps waiting without holding the node back for others.",
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "instance.task_capacity_reached"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "description": "The node, its task slots and what the wake waits for."
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the wake was first refused its slots. Later refusals keep it."
+          }
+        }
+      },
       "TaskRunner": {
         "type": "object",
         "required": [
@@ -44890,6 +44928,7 @@
             "enum": [
               "pending",
               "working",
+              "unreachable",
               "waiting_for_input",
               "awaiting_approval",
               "dispatch_failed",
@@ -44898,7 +44937,7 @@
               "finishing",
               "ended"
             ],
-            "description": "Current durable phase of an interactive task."
+            "description": "Current durable phase of an interactive task. `unreachable` is an agent turn whose Conn Server is gone: nobody can tell whether it still works, and it goes on once the Conn Server is back."
           },
           "turns": {
             "type": "integer",
@@ -47353,6 +47392,7 @@
           "brief_review",
           "ready_at",
           "start_waiting",
+          "wake_waiting",
           "archived_at",
           "provenance",
           "start_requested_at",
@@ -47414,6 +47454,9 @@
           },
           "start_waiting": {
             "$ref": "#/components/schemas/Task/properties/start_waiting"
+          },
+          "wake_waiting": {
+            "$ref": "#/components/schemas/Task/properties/wake_waiting"
           },
           "status": {
             "type": "string",
@@ -47536,6 +47579,7 @@
           "project",
           "instance_id",
           "start_waiting",
+          "wake_waiting",
           "start_requested_at",
           "title",
           "link",
@@ -47622,6 +47666,17 @@
                 "type": "null"
               }
             ]
+          },
+          "wake_waiting": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskWakeWaiting"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the wake that a step of the task asked for waits for its Linux node's `task_slots`. Null once the wake is admitted, or when no wake waits. While it is set, `hub.instance_state` is `waking`. A refused `task:wake` never sets it."
           },
           "start_requested_at": {
             "type": [

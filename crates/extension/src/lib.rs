@@ -22,9 +22,10 @@ pub use orbit_proto::instance::{
     AgentHomeFile, INSTANCE_NO_ELIGIBLE_TASK_NODE, INSTANCE_TASK_CAPACITY_REACHED,
 };
 pub use orbit_proto::metrics::{
-    CADDY_METRICS_PORT, CaddyMetricsListener, CaddyMetricsTargets, EVENT_COUNTERS_JOB,
-    ExporterConverge, ExporterConverged, NODE_EXPORTER_PORT, PROMETHEUS_PORT, SCRAPE_SECONDS,
-    page_key,
+    CADDY_METRICS_PORT, CaddyMetricsListener, CaddyMetricsTargets, CadvisorConverge, CadvisorReads,
+    EVENT_COUNTERS_JOB, ExporterConverge, ExporterConverged, NATIVE_CADVISOR_PORT,
+    NODE_EXPORTER_PORT, PROMETHEUS_PORT, SCRAPE_SECONDS, cadvisor_arguments, page_key,
+    reads_instances,
 };
 pub mod live;
 mod rotation;
@@ -498,6 +499,14 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Vec::new() })
     }
 
+    /// The Linux nodes that a sleeping task Instance's wake waits for: it was refused its task slots, its node is online
+    /// and the node's whole `task_slots` can hold it. Core places no new task copy on them, so a start cannot keep taking
+    /// the slots the wake needs. The waiting wake takes no slot: core never counts it as usage. Called inside core's
+    /// admission transaction, so it only reads and must not wait.
+    fn deferred_linux_wake_nodes(&self) -> BoxFuture<'_, HostResult<Vec<String>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// A Mac's capacity, eligibility or template inventory may have changed.
     /// The extension rechecks admission after commit without waiting for provisioning.
     fn vm_capacity_raised<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
@@ -506,7 +515,7 @@ pub trait Extension: Send + Sync + 'static {
 
     /// The typed signal that Linux task Instance capacity or eligible node readiness may have changed, sent after the
     /// change commits (an Instance destroyed, slept, or failed creation; a replica verified; a Linux `app-dev` node
-    /// came online; or node task settings enabled/raised). It is only an invalidation: core clone admission still
+    /// came online; a sleeping task Instance awake again; or node task settings enabled/raised). It is only an invalidation: core clone admission still
     /// decides. The hook must not wait for the work it starts.
     fn linux_task_capacity_changed(&self) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })

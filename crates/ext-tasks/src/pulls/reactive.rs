@@ -9,6 +9,7 @@ use orbit_extension::{
     task_merge::{ConflictCheck, FailedCheck, MergeEvent, TaskPublicationMatch, is_orbit},
     task_pull_requests::TaskPullRequests,
 };
+use orbit_hub_operations::task::TaskObjective;
 use orbit_proto::instance_check::Commit;
 
 use super::{
@@ -713,27 +714,18 @@ async fn record_named(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MergePolicy {
-    Auto,
-    Manual,
-}
-
-impl MergePolicy {
-    async fn of(host: &dyn Host, project: i64) -> HostResult<Self> {
-        Ok(if auto_merge(host, project).await? {
-            Self::Auto
-        } else {
-            Self::Manual
-        })
-    }
-}
-
-/// A reviewed draft on a manual-merge repository with no CI checks (`CiScope::All`, zero runs
-/// and statuses, and no `requires_hosted_ci` objectives) can promote straight to Ready instead of
-/// waiting forever for a GitHub check webhook that will never arrive.
-fn draft_no_checks_ready(draft: &crate::workflow::Draft, ci: &Ci, policy: MergePolicy) -> bool {
-    policy == MergePolicy::Manual && !draft.needs_evidence && draft.reviewed && ci.no_checks()
+/// Whether a reviewed draft becomes Ready without CI, with `auto_merge` on or off: its head never gets a check
+/// ([`Ci::no_checks`]), so no delivery would ever end the wait. The task's `objectives` say whether it needs hosted CI,
+/// which `needs_evidence` no longer tells once it was spent.
+fn draft_no_checks_ready(
+    draft: &crate::workflow::Draft,
+    ci: &Ci,
+    objectives: Option<&[TaskObjective]>,
+) -> bool {
+    !objectives.is_some_and(crate::objective::needs_hosted_ci)
+        && !draft.needs_evidence
+        && draft.reviewed
+        && ci.no_checks()
 }
 
 /// Whether a managed draft is still the task's own publication.
@@ -928,8 +920,8 @@ async fn candidate(
         }
     } else {
         let ci = live_ci?;
-        let no_checks =
-            !hosted && draft_no_checks_ready(draft, &ci, MergePolicy::of(&**host, project).await?);
+        let objectives = crate::tasks::find(task).await?.objectives;
+        let no_checks = !hosted && draft_no_checks_ready(draft, &ci, objectives.as_deref());
         if ci.settled() || no_checks {
             (Some(ci), Early::default())
         } else {
@@ -1047,7 +1039,8 @@ async fn candidate(
         }
         return Ok(None);
     };
-    let no_checks = draft_no_checks_ready(&draft, &ci, MergePolicy::of(&**host, project).await?);
+    // `group` was read under the lock, and so was that no carried approval waits for hosted results.
+    let no_checks = draft_no_checks_ready(&draft, &ci, group.objectives.as_deref());
     if !ci.green && !no_checks {
         if let Some(failed) = ci.failure() {
             state::record_failure(project, pull.number, head, &failed).await?;
@@ -1080,11 +1073,12 @@ async fn candidate(
     if live.mergeable != Some(true) {
         return Ok(None);
     }
-    let eligible = if no_checks {
-        super::eligible_no_checks(reviews, task, repository, &live, Some(&ci)).await
+    let gate = if no_checks {
+        CiGate::AllowNoChecks
     } else {
-        super::eligible(reviews, task, repository, &live, Some(&ci)).await
+        CiGate::Required
     };
+    let eligible = eligible_with(reviews, task, repository, &live, Ok(Some(&ci)), gate).await;
     if let Err(refusal) = eligible {
         if RECORDED.contains(&refusal.code) {
             refuse(reviews, task, refusal.code).await?;
@@ -1294,11 +1288,7 @@ async fn reconcile_task(
             ci => ci?,
         };
         // No reviewer saw the results of a head that needs hosted CI, so its rerun must be verified first.
-        let hosted = crate::tasks::find(task)
-            .await?
-            .objectives
-            .as_deref()
-            .is_some_and(crate::objective::needs_hosted_ci);
+        let hosted = super::needs_hosted_ci(task).await?;
         let verified = ci.settled()
             && ci.green
             && (!hosted
@@ -1456,14 +1446,16 @@ async fn reconcile_task(
         }
         // A task waiting for shared repairs keeps that refusal through a read that settles nothing. One waiting for CI
         // infrastructure to run its checks again keeps it only while they still run or the read failed: settled red CI
-        // the task does not act on, ignored or past its rounds, is refused as admission says.
+        // the task does not act on, ignored or past its rounds, is refused as admission says. A head that never gets a
+        // check has none to wait for.
         if !acted {
-            let unsettled = matches!(red, Err(_) | Ok(Red::Not)) && !ci.green;
+            let awaited = !ci.green && !ci.no_checks();
+            let unsettled = matches!(red, Err(_) | Ok(Red::Not)) && awaited;
             let refusal = reviews.admission_refusal(task).await?;
             let keeps = match refusal.as_deref() {
                 Some(super::repairs::MAIN_RED) => {
                     red.is_err()
-                        || !ci.green
+                        || awaited
                         || recorded.evicted_for_ci(&head)
                         || super::repairs::waiting(task, repository, &pull.base.name).await?
                 }
@@ -2289,75 +2281,95 @@ mod tests {
     }
 
     #[test]
-    fn zero_ci_draft_promotes_only_when_reviewed_without_auto_merge_or_checks() {
+    fn a_draft_without_ci_promotes_only_when_reviewed_and_nothing_needs_a_check() {
         let head = Commit::parse(HEAD).unwrap();
-        let reviewed: crate::workflow::Draft = serde_json::from_value(json!({
-            "head": HEAD,
-            "needs_evidence": false,
-            "reviewed": true,
-            "ci": null,
-            "ready": false,
-        }))
-        .unwrap();
-        let empty = Ci::from_checks(
-            "hardimpactdev/orbit-panel",
-            "main",
-            head.clone(),
-            vec![],
-            vec![],
-            &[],
-        );
+        let draft = |reviewed: bool, needs_evidence: bool| -> crate::workflow::Draft {
+            serde_json::from_value(json!({
+                "head": HEAD, "needs_evidence": needs_evidence, "reviewed": reviewed, "ci": null, "ready": false,
+            }))
+            .unwrap()
+        };
+        // Every read here claims the proof, so only the checks and the scope decide.
+        let ci = |repository: &str, runs, statuses, required: &[_]| {
+            let mut ci =
+                Ci::from_checks(repository, "main", head.clone(), runs, statuses, required);
+            assert!(!ci.nothing_reports, "the checks alone prove nothing");
+            ci.nothing_reports = true;
+            ci
+        };
+        let plain = crate::objective::review("tests", "Verify");
+        let hosted = TaskObjective {
+            requires_hosted_ci: true,
+            ..plain.clone()
+        };
+        let (none, needed) = ([plain.clone()], [plain, hosted]);
+        let empty = ci("acme/panel", vec![], vec![], &[]);
         assert!(draft_no_checks_ready(
-            &reviewed,
+            &draft(true, false),
             &empty,
-            MergePolicy::Manual
+            Some(&none)
         ));
-        // Auto-merge repositories, Orbit's aggregate-gated repo, required checks, unreviewed drafts,
-        // and objectives requiring hosted CI never bypass CI settlement.
-        assert!(!draft_no_checks_ready(&reviewed, &empty, MergePolicy::Auto));
-        let orbit_empty = Ci::from_checks(
-            "hardimpactdev/orbit",
-            "main",
-            head.clone(),
-            vec![],
-            vec![],
-            &[],
-        );
+        // The task's objectives decide, also once the draft's own flag was spent.
         assert!(!draft_no_checks_ready(
-            &reviewed,
-            &orbit_empty,
-            MergePolicy::Manual
-        ));
-        let mut needs_ci = reviewed.clone();
-        needs_ci.needs_evidence = true;
-        assert!(!draft_no_checks_ready(
-            &needs_ci,
+            &draft(true, false),
             &empty,
-            MergePolicy::Manual
+            Some(&needed)
         ));
-        let mut unreviewed = reviewed.clone();
-        unreviewed.reviewed = false;
         assert!(!draft_no_checks_ready(
-            &unreviewed,
+            &draft(true, true),
             &empty,
-            MergePolicy::Manual
+            Some(&none)
         ));
-        let run: orbit_github_repository::CheckRun = serde_json::from_value(json!({
-            "id": 1, "name": "ci", "status": "in_progress", "conclusion": null, "head_sha": HEAD
-        }))
-        .unwrap();
-        let pending = Ci::from_checks(
-            "hardimpactdev/orbit-panel",
-            "main",
-            head,
-            vec![run],
-            vec![],
-            &[],
-        );
         assert!(!draft_no_checks_ready(
-            &reviewed,
-            &pending,
-            MergePolicy::Manual
+            &draft(false, false),
+            &empty,
+            Some(&none)
         ));
+
+        let mut unproven = ci("acme/panel", vec![], vec![], &[]);
+        unproven.nothing_reports = false;
+        let run = |status: &str, conclusion: Option<&str>| -> orbit_github_repository::CheckRun {
+            serde_json::from_value(json!({
+                "id": 1, "name": "ci", "status": status, "conclusion": conclusion, "head_sha": HEAD
+            }))
+            .unwrap()
+        };
+        let status = |state: &str| -> orbit_github_repository::CommitStatus {
+            serde_json::from_value(json!({"context": "ci", "state": state, "target_url": null}))
+                .unwrap()
+        };
+        let required: orbit_github_repository::RequiredCheck =
+            serde_json::from_value(json!({"context": "ci", "app_id": null})).unwrap();
+        for (name, ci) in [
+            ("unproven", unproven),
+            ("orbit", ci("hardimpactdev/orbit", vec![], vec![], &[])),
+            ("required", ci("acme/panel", vec![], vec![], &[required])),
+            (
+                "pending run",
+                ci("acme/panel", vec![run("in_progress", None)], vec![], &[]),
+            ),
+            (
+                "failed run",
+                ci(
+                    "acme/panel",
+                    vec![run("completed", Some("failure"))],
+                    vec![],
+                    &[],
+                ),
+            ),
+            (
+                "pending status",
+                ci("acme/panel", vec![], vec![status("pending")], &[]),
+            ),
+            (
+                "failed status",
+                ci("acme/panel", vec![], vec![status("failure")], &[]),
+            ),
+        ] {
+            assert!(
+                !draft_no_checks_ready(&draft(true, false), &ci, Some(&none)),
+                "{name}"
+            );
+        }
     }
 }

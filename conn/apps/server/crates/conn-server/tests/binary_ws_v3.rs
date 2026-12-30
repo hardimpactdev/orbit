@@ -884,3 +884,410 @@ async fn bench_m21_10mib_snapshot_and_2000_token_streaming_v2_vs_v3() {
         percentile_ms(&v3_frame_latencies_ms, 0.95),
     );
 }
+
+/// A Codex app-server that answers a realtime start with SDP naming the thread, and ends the
+/// call on a stop. An `s=offer-late` start puts it behind: every frame of that call comes after
+/// its stop once `<script>.go` exists or the next call starts. Each thread gets its own native id; its turns complete at once.
+const VOICE_APP_SERVER: &str = r#"#!/bin/sh
+emit() { printf '%s\n' "$1"; }
+field() { printf '%s' "$line" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
+n=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$0.stdin"
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) emit "{\"id\":$id,\"result\":{\"userAgent\":\"Conn/0.180.0 (x)\"}}" ;;
+    *'"method":"config/read"'*) emit "{\"id\":$id,\"result\":{\"config\":{}}}" ;;
+    *'"method":"thread/start"'*)
+      n=$((n+1))
+      emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"th$n\",\"createdAt\":1,\"updatedAt\":2}}}" ;;
+    *'"method":"turn/start"'*)
+      emit "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"tu$id\",\"startedAt\":null}}}"
+      emit "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"$(field threadId)\",\"turn\":{\"id\":\"tu$id\",\"status\":\"completed\",\"completedAt\":3}}}" ;;
+    *'"method":"thread/realtime/start"'*)
+      th=$(field threadId)
+      emit "{\"id\":$id,\"result\":{}}"
+      case "$line" in *'s=offer-late'*) late=1; continue ;; esac
+      if [ "${late:-0}" = 1 ]; then
+        : > "$0.go"
+        while [ ! -e "$0.done" ]; do sleep 0.02; done
+        late=0
+      fi
+      emit "{\"method\":\"thread/realtime/started\",\"params\":{\"threadId\":\"$th\",\"version\":\"v3\"}}"
+      emit "{\"method\":\"thread/realtime/sdp\",\"params\":{\"threadId\":\"$th\",\"sdp\":\"v=0\\r\\ns=answer-$th\\r\\na=ice-pwd:synthetic-answer\\r\\n\"}}" ;;
+    *'"method":"thread/realtime/stop"'*)
+      emit "{\"id\":$id,\"result\":{}}"
+      if [ "${late:-0}" = 1 ]; then
+        (
+          while [ ! -e "$0.go" ]; do sleep 0.02; done
+          emit '{"method":"thread/realtime/started","params":{"threadId":"th1","version":"v3"}}'
+          emit '{"method":"thread/realtime/sdp","params":{"threadId":"th1","sdp":"v=0 synthetic-stale"}}'
+          emit '{"method":"thread/realtime/closed","params":{"threadId":"th1","reason":"requested"}}'
+          : > "$0.done"
+        ) &
+        continue
+      fi
+      emit "{\"method\":\"thread/realtime/closed\",\"params\":{\"threadId\":\"$(field threadId)\",\"reason\":\"requested\"}}" ;;
+    '{"id":'*'"method":'*) emit "{\"id\":$id,\"result\":{}}" ;;
+  esac
+done
+"#;
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// One reply on a request: a stream item, or its exit (`Err`: the failure's cause).
+#[derive(Debug, PartialEq)]
+enum Heard {
+    Item(Value),
+    Exit(Result<Value, Value>),
+}
+
+async fn ask(socket: &mut Socket, id: i64, tag: &str, payload: &Value) {
+    let request = encode_frame(&ClientFrame::Request(RpcRequest {
+        id: WireRequestId::Number(id),
+        tag: tag.to_owned(),
+        payload_json: serde_json::to_vec(payload).expect("payload json"),
+        headers: Vec::new(),
+        is_notification: false,
+        discard: false,
+    }))
+    .expect("encode request");
+    socket
+        .send(Message::Binary(request.into()))
+        .await
+        .expect("send request");
+}
+
+/// The next reply for request `id`. Replies to other requests fail the test.
+async fn hear(socket: &mut Socket, id: i64) -> Heard {
+    let (request, heard) = hear_any(socket).await;
+    assert_eq!(request, WireRequestId::Number(id), "{heard:?}");
+    heard
+}
+
+/// The next reply and its request. A stream item is acknowledged, as clients do.
+async fn hear_any(socket: &mut Socket) -> (WireRequestId, Heard) {
+    let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+        .await
+        .expect("a reply in time")
+        .expect("an open socket")
+        .expect("a frame");
+    let Message::Binary(bytes) = message else {
+        panic!("a binary frame, got {message:?}")
+    };
+    let parse = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).expect("reply json");
+    match decode_frame_with_limit(&bytes, MAX_WIRE_FRAME_BYTES).expect("decode reply") {
+        ServerFrame::Chunk { request_id, items } => {
+            let [StreamChunkItem::JsonBytes(item)] = items.as_slice() else {
+                panic!("one JSON item per chunk")
+            };
+            let item = parse(item);
+            let ack = encode_frame(&ClientFrame::Ack {
+                request_id: request_id.clone(),
+            })
+            .expect("encode ack");
+            socket
+                .send(Message::Binary(ack.into()))
+                .await
+                .expect("send ack");
+            (request_id, Heard::Item(item))
+        }
+        ServerFrame::Exit { request_id, exit } => {
+            let exit = match exit {
+                RpcExit::Success { value_json } => Ok(parse(&value_json)),
+                RpcExit::Failure { cause } => Err(match cause.first() {
+                    Some(conn_proto::RpcCause::Fail { error_json }) => parse(error_json),
+                    Some(conn_proto::RpcCause::Die { defect_json }) => parse(defect_json),
+                    other => panic!("a failure with a cause, got {other:?}"),
+                }),
+            };
+            (request_id, Heard::Exit(exit))
+        }
+        other => panic!("a chunk or an exit, got {other:?}"),
+    }
+}
+
+/// Two owners with the same request and call ids, each on its own thread, through the real
+/// method table, scopes, limits, engine and Codex provider. With the production default, the
+/// same calls are "not supported" and text goes on.
+#[tokio::test]
+async fn voice_owner_round_trip() {
+    use conn_engine::{Engine, EngineConfig, ProjectConfig, SqliteEngine};
+    const START: &str = "orchestration.startVoiceCall";
+    const STOP: &str = "orchestration.stopVoiceCall";
+
+    let dir = temp_state_dir("voice-engine");
+    let root = dir.join("project").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&root).expect("project folder");
+    let script = dir.join("codex");
+    conn_support::test_util::executable(&script, VOICE_APP_SERVER).expect("write script");
+    let codex = conn_provider_codex::CodexProvider::new(
+        "codex".into(),
+        conn_provider_codex::CodexConfig {
+            binary: script.clone(),
+            home_path: Some(dir.clone()),
+            status_probe: false,
+            model_manifest: conn_provider::testing::hub_catalog("codex", "gpt-6-luna"),
+            call_stop_timeout: Duration::from_millis(300),
+            ..Default::default()
+        },
+    );
+    let mut config = EngineConfig::new(dir.join("engine.sqlite"));
+    config.projects = vec![ProjectConfig {
+        title: "P".into(),
+        workspace_root: root.clone(),
+    }];
+    config.providers = vec![
+        Arc::new(codex),
+        Arc::new(conn_engine::fake::FakeProvider::new("claudeAgent")),
+    ];
+    let engine = Arc::new(SqliteEngine::open(config).expect("open engine"));
+    let send = async |command: Value| {
+        let command = conn_contract::from_json(command).expect("a command");
+        engine.dispatch(command).await.expect("accepted");
+    };
+    let text = async |thread: &str, id: &str, run: usize| {
+        send(json!({
+            "type": "message.dispatch", "commandId": id, "threadId": thread,
+            "messageId": format!("m-{id}"), "text": "hi", "attachments": [],
+            "dispatchMode": {"type": "start_immediately"},
+            "createdBy": "user", "creationSource": "web",
+        }))
+        .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let view = engine.get_thread_projection(thread.into()).await;
+                let view = conn_contract::to_json(&view.expect("projection"));
+                if view["runs"][run]["status"] == "completed" {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the turn completes");
+    };
+    for (thread, instance) in [("t1", "codex"), ("t2", "codex"), ("claude", "claudeAgent")] {
+        send(json!({
+            "type": "thread.create", "commandId": format!("create-{thread}"), "threadId": thread,
+            "projectId": SqliteEngine::project_id_for(&root), "title": "T",
+            "modelSelection": {"instanceId": instance, "model": "gpt-6-luna"},
+            "runtimeMode": "full-access", "interactionMode": "default",
+            "branch": null, "worktreePath": null, "createdBy": "user", "creationSource": "web",
+        }))
+        .await;
+        text(thread, &format!("first-{thread}"), 0).await;
+    }
+    let table = |voice_calls: bool| {
+        let mut table = MethodTable::new();
+        let deps = Deps {
+            engine: Some(engine.clone()),
+            voice_calls,
+            ..Deps::default()
+        };
+        conn_server::methods::register_all(&mut table, &deps);
+        table
+    };
+    let offer = |call: &str, thread: &str| {
+        json!({
+            "callId": call, "threadId": thread,
+            "sdp": format!("v=0\r\ns=offer-{thread}\r\na=ice-pwd:synthetic-offer\r\n"),
+        })
+    };
+    let answer = |call: &str, native: &str| {
+        Heard::Item(json!({
+            "kind": "answer", "callId": call,
+            "sdp": format!("v=0\r\ns=answer-{native}\r\na=ice-pwd:synthetic-answer\r\n"),
+        }))
+    };
+    let reason = |heard: Heard| match heard {
+        Heard::Exit(Err(error)) => {
+            let shown = error.to_string();
+            assert!(!shown.contains("synthetic-"), "{shown}");
+            (error["_tag"].clone(), error["reason"].clone())
+        }
+        other => panic!("a refusal, got {other:?}"),
+    };
+    let refused = |why: &str| (json!("OrchestrationVoiceCallError"), json!(why));
+
+    // The production default.
+    assert!(
+        !Deps::default().voice_calls,
+        "voice calls are off by default"
+    );
+    let off = start_server("voice-off", table(false)).await;
+    let url = format!("ws://{}/ws?orchestrationProtocol=3", off.addr);
+    let mut client = ws_connect(&url, &off.bearer).await;
+    for tag in [START, STOP] {
+        ask(&mut client, 1, tag, &offer("call", "t1")).await;
+        let Heard::Exit(Err(defect)) = hear(&mut client, 1).await else {
+            panic!("{tag} is refused")
+        };
+        assert_eq!(defect["name"], "ConnServerNotSupported", "{tag}");
+        assert!(!defect.to_string().contains("synthetic-"), "{tag}");
+    }
+    text("t1", "while-off", 1).await;
+    let written = std::fs::read_to_string(dir.join("codex.stdin")).expect("stdin log");
+    assert!(!written.contains("thread/realtime/"), "Codex hears nothing");
+
+    // Admission on, as only tests turn it on.
+    let on = start_server("voice-on", table(true)).await;
+    let url = format!("ws://{}/ws?orchestrationProtocol=3", on.addr);
+    let reader = on
+        .auth
+        .issue_session(conn_server::auth::SessionRequest {
+            scopes: vec!["orchestration:read".to_owned()],
+            label: None,
+            subject: None,
+            ttl_ms: 60_000,
+        })
+        .expect("read-only session");
+    let mut reader = ws_connect(&url, &reader.token).await;
+    for tag in [START, STOP] {
+        ask(&mut reader, 1, tag, &offer("call", "t1")).await;
+        let (tag, _) = reason(hear(&mut reader, 1).await);
+        assert_eq!(tag, "EnvironmentAuthorizationError");
+    }
+
+    let mut one = ws_connect(&url, &on.bearer).await;
+    let mut two = ws_connect(&url, &on.bearer).await;
+    let mut huge = offer("call", "t1");
+    huge["sdp"] = json!(format!("v=0 synthetic-{}", "x".repeat(65_536)));
+    ask(&mut one, 1, START, &huge).await;
+    let (tag, _) = reason(hear(&mut one, 1).await);
+    assert!(tag.is_null(), "an oversized offer is a defect");
+    ask(&mut one, 2, START, &offer("call", "claude")).await;
+    assert_eq!(reason(hear(&mut one, 2).await), refused("unsupported"));
+
+    // The same request id and call id on both connections.
+    ask(&mut one, 7, START, &offer("call", "t1")).await;
+    assert_eq!(hear(&mut one, 7).await, answer("call", "th1"));
+    ask(&mut two, 7, START, &offer("call", "t2")).await;
+    assert_eq!(hear(&mut two, 7).await, answer("call", "th2"));
+
+    ask(
+        &mut two,
+        8,
+        STOP,
+        &json!({"callId": "call", "threadId": "t1"}),
+    )
+    .await;
+    assert_eq!(reason(hear(&mut two, 8).await), refused("not-owner"));
+    ask(&mut two, 9, START, &offer("other", "t1")).await;
+    assert_eq!(reason(hear(&mut two, 9).await), refused("busy"));
+
+    // Each owner's stop ends its own call: `hear` fails on anything of the other's.
+    ask(
+        &mut one,
+        7_000,
+        STOP,
+        &json!({"callId": "call", "threadId": "t1"}),
+    )
+    .await;
+    let mut rest = Vec::new();
+    for _ in 0..3 {
+        rest.push(hear_any(&mut one).await);
+    }
+    let number = WireRequestId::Number;
+    let ended = json!({"kind": "ended", "callId": "call", "reason": "stopped"});
+    for expected in [
+        (number(7_000), Heard::Exit(Ok(Value::Null))),
+        (number(7), Heard::Item(ended)),
+        (number(7), Heard::Exit(Ok(Value::Null))),
+    ] {
+        assert!(rest.contains(&expected), "{expected:?} in {rest:?}");
+    }
+    ask(&mut two, 10, "server.probe", &json!({})).await;
+    assert!(
+        matches!(hear(&mut two, 10).await, Heard::Exit(_)),
+        "the other call heard nothing of it"
+    );
+
+    // A closed connection ends its call. The next one is told nothing and starts afresh.
+    drop(two);
+    let mut back = ws_connect(&url, &on.bearer).await;
+    let mut id = 1;
+    let first = loop {
+        ask(&mut back, id, START, &offer("call", "t2")).await;
+        let heard = hear(&mut back, id).await;
+        if matches!(heard, Heard::Item(_)) {
+            break heard;
+        }
+        assert_eq!(reason(heard), refused("busy"));
+        assert!(id < 500, "the closed connection's call ends");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        id += 1;
+    };
+    assert_eq!(first, answer("call", "th2"));
+    drop(back);
+
+    let written = std::fs::read_to_string(dir.join("codex.stdin")).expect("stdin log");
+    let starts: Vec<Value> = written
+        .lines()
+        .filter(|line| line.contains("thread/realtime/start"))
+        .map(|line| serde_json::from_str(line).expect("frame"))
+        .map(|frame: Value| frame["params"].clone())
+        .collect();
+    let native = |id: &str, thread: &str| {
+        json!({
+            "threadId": id, "version": "v3", "outputModality": "audio",
+            "transport": {"type": "webrtc", "sdp": offer("", thread)["sdp"]},
+        })
+    };
+    assert_eq!(
+        starts,
+        [
+            native("th1", "t1"),
+            native("th2", "t2"),
+            native("th2", "t2")
+        ]
+    );
+
+    // Codex falls behind on a call whose owner leaves before the answer. The next owner, on
+    // another connection, gets its own call and nothing of the old one's.
+    let mut leaver = ws_connect(&url, &on.bearer).await;
+    let mut late = offer("call", "t1");
+    late["sdp"] = json!("v=0\r\ns=offer-late\r\n");
+    let log = || std::fs::read_to_string(dir.join("codex.stdin")).expect("stdin log");
+    ask(&mut leaver, 1, START, &late).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !log().contains("offer-late") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the offer reaches Codex");
+    let stops = log().matches("thread/realtime/stop").count();
+    drop(leaver);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while log().matches("thread/realtime/stop").count() == stops {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the closed connection stops its call");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut heir = ws_connect(&url, &on.bearer).await;
+    ask(&mut heir, 1, START, &offer("call", "t1")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::fs::write(dir.join("codex.go"), "").expect("let Codex catch up");
+    assert_eq!(hear(&mut heir, 1).await, answer("call", "th1"));
+    ask(&mut heir, 2, "server.probe", &json!({})).await;
+    assert!(matches!(hear(&mut heir, 2).await, Heard::Exit(_)));
+    assert_eq!(
+        log().matches("thread/realtime/stop").count(),
+        stops + 1,
+        "one stop for the call left behind, and the new one goes on"
+    );
+    drop(heir);
+
+    // No signaling in the durable log.
+    let events = engine.stored_events(0, 10_000).await.expect("events");
+    let events = serde_json::to_string(&events).expect("events json");
+    for hidden in ["synthetic-", "ice-pwd", "answer-th", "offer-t"] {
+        assert!(!events.contains(hidden), "{hidden} is stored");
+    }
+    engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

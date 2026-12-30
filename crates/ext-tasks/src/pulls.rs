@@ -20,8 +20,8 @@ use orbit_extension::{
 use orbit_proto::instance_check::Commit;
 
 use crate::github::{
-    CheckRun, CommitStatus, DraftState, Error, PullRequest, QueueError, QueueState, Refresh,
-    RepositoryClient, RequiredCheck, Ruleset,
+    BranchRules, CheckRun, CommitStatus, DraftState, Error, PullRequest, QueueError, QueueState,
+    Refresh, RepositoryClient, RequiredCheck, Ruleset,
 };
 
 mod attribution;
@@ -594,6 +594,16 @@ async fn change_draft(
     Ok(after)
 }
 
+/// Whether an objective of `task`, as it is now, needs verified GitHub Actions results. What a draft or a carried approval
+/// recorded about it can be spent already.
+async fn needs_hosted_ci(task: i64) -> HostResult<bool> {
+    Ok(crate::tasks::find(task)
+        .await?
+        .objectives
+        .as_deref()
+        .is_some_and(crate::objective::needs_hosted_ci))
+}
+
 /// Manual, automatic and dependency admission use the same review, holds and CI for the live head. `cached` is the CI the
 /// caller read, or why it could not: that is the answer once every check before CI passed.
 async fn admissible(
@@ -610,8 +620,10 @@ async fn admissible(
     let gate = if orbit::protects(host, repository).await? {
         orbit::target(host, repository, pull).await?;
         CiGate::Orbit
-    } else {
+    } else if needs_hosted_ci(task).await? {
         CiGate::Required
+    } else {
+        CiGate::AllowNoChecks
     };
     eligible_with(reviews, task, repository, pull, cached, gate).await
 }
@@ -621,43 +633,9 @@ enum CiGate {
     Required,
     /// [`Self::Required`], under rules of the base branch that [`orbit::policy`] accepts.
     Orbit,
+    /// [`Self::Required`], or a head that never gets a check ([`Ci::no_checks`]). Only for a task whose objectives need no
+    /// hosted CI.
     AllowNoChecks,
-}
-
-async fn eligible(
-    reviews: &dyn TaskReviews,
-    task: i64,
-    repository: &Repository,
-    pull: &PullRequest,
-    cached: Option<&Ci>,
-) -> HostResult<Commit> {
-    eligible_with(
-        reviews,
-        task,
-        repository,
-        pull,
-        Ok(cached),
-        CiGate::Required,
-    )
-    .await
-}
-
-async fn eligible_no_checks(
-    reviews: &dyn TaskReviews,
-    task: i64,
-    repository: &Repository,
-    pull: &PullRequest,
-    cached: Option<&Ci>,
-) -> HostResult<Commit> {
-    eligible_with(
-        reviews,
-        task,
-        repository,
-        pull,
-        Ok(cached),
-        CiGate::AllowNoChecks,
-    )
-    .await
 }
 
 async fn eligible_with(
@@ -709,33 +687,31 @@ async fn eligible_with(
             "The checks holding this pull request have not all passed on the base branch.",
         ));
     }
-    if ci_gate != CiGate::AllowNoChecks || hosted {
-        let read;
-        let ci = match cached {
-            Err(unread) => return Err(unread.clone()),
-            Ok(Some(ci)) if ci.head == head && ci.base == pull.base.name => ci,
-            Ok(_) => {
-                read = Ci::read(repository, &pull.base.name, head.clone()).await?;
-                &read
-            }
-        };
-        // This task's own read, also when another task's delivery or a person asked for it.
-        orbit::policy_read(reviews, repository, task).await?;
-        if ci_gate == CiGate::Orbit {
-            orbit::policy(ci)?;
+    let read;
+    let ci = match cached {
+        Err(unread) => return Err(unread.clone()),
+        Ok(Some(ci)) if ci.head == head && ci.base == pull.base.name => ci,
+        Ok(_) => {
+            read = Ci::read(repository, &pull.base.name, head.clone()).await?;
+            &read
         }
-        if !ci.green {
-            return Err(ci_not_green());
-        }
-        if hosted {
-            verify_hosted(
-                task,
-                repository,
-                pull.base.repo.as_ref().map(|repo| repo.id),
-                ci,
-            )
-            .await?;
-        }
+    };
+    // This task's own read, also when another task's delivery or a person asked for it.
+    orbit::policy_read(reviews, repository, task).await?;
+    if ci_gate == CiGate::Orbit {
+        orbit::policy(ci)?;
+    }
+    if !ci.green && (ci_gate != CiGate::AllowNoChecks || hosted || !ci.no_checks()) {
+        return Err(ci_not_green());
+    }
+    if hosted {
+        verify_hosted(
+            task,
+            repository,
+            pull.base.repo.as_ref().map(|repo| repo.id),
+            ci,
+        )
+        .await?;
     }
     // A previous approval of a different revision must never admit a head
     // that moved independently of this task's publication.
@@ -751,12 +727,12 @@ async fn eligible_with(
         ));
     }
     // Only this exact approved, green publication can end the hold of a repeated failure, and only with its repair
-    // documented.
+    // documented. A head without any check proves no repair, so the hold stays.
     let repeated = retry::Pull {
         project: repository.project,
         number: pull.number,
     };
-    if ci_gate != CiGate::AllowNoChecks {
+    if ci.green {
         retry::repaired(repeated, task, &head).await?;
     }
     if let Some(hold) = retry::hold(repeated).await? {
@@ -820,13 +796,21 @@ struct Ci {
     ruleset: Option<Ruleset>,
     /// The workflow runs that report one of them so far.
     required_runs: BTreeSet<u64>,
+    /// Whether it is proven that nothing reports a check on this head: the base branch's rules wait for no result and the
+    /// head has no workflow file. `false` while that is unknown or was not asked, as beside any reported check.
+    nothing_reports: bool,
 }
 
 impl Ci {
     /// Whether the base branch has no required checks (outside Orbit's aggregate-gated repo)
     /// and GitHub reports zero check runs and zero commit statuses for this head.
-    fn no_checks(&self) -> bool {
+    fn unreported(&self) -> bool {
         self.scope == CiScope::All && self.runs.is_empty() && self.statuses.is_empty()
+    }
+
+    /// Whether this head has no check and never gets one, so waiting for CI would never end.
+    fn no_checks(&self) -> bool {
+        self.unreported() && self.nothing_reports
     }
 
     /// Whether the base branch requires this very check from the App that reports it.
@@ -1021,20 +1005,45 @@ impl Ci {
     async fn read(repository: &Repository, base: &str, head: Commit) -> HostResult<Self> {
         let github = &repository.github;
         let unread = |error| orbit::unread(repository, base, error);
-        let (runs, statuses, ruleset, protection) = futures::try_join!(
+        let (runs, statuses, rules, protection) = futures::try_join!(
             github.check_runs(head.as_str()).map_err(github_error),
             github.commit_statuses(head.as_str()).map_err(github_error),
             github.ruleset(base).map_err(unread),
             github.protection_checks(base).map_err(unread),
         )?;
+        // Classic protection was read too, or this read failed. A plan without rulesets has no other rules.
+        let (ruleset, awaits_nothing) = match rules {
+            BranchRules::Known(rules) => {
+                let awaits_nothing = !rules.other_results;
+                (Some(rules), awaits_nothing)
+            }
+            BranchRules::UnavailableByPlan => (None, true),
+            BranchRules::Unread => (None, false),
+        };
         let mut required = ruleset
             .as_ref()
             .map_or_else(Vec::new, |rules| rules.checks.clone());
         required.extend(protection);
-        Ok(Self {
+        let mut ci = Self {
             ruleset,
             ..Self::from_checks(&repository.name, base, head, runs, statuses, &required)
-        })
+        };
+        if awaits_nothing && ci.unreported() {
+            ci.nothing_reports = match github.has_workflows(ci.head.as_str()).await {
+                Ok(found) => !found,
+                // The checks were read, so the head only goes on waiting for CI. The next read asks again.
+                Err(error) => {
+                    tracing::warn!(
+                        project = repository.project,
+                        head = ci.head.as_str(),
+                        %error,
+                        "Could not read whether the head has workflows"
+                    );
+                    false
+                }
+            };
+        }
+        Ok(ci)
     }
 
     fn from_checks(
@@ -1132,6 +1141,7 @@ impl Ci {
             required: required.to_vec(),
             ruleset: None,
             required_runs,
+            nothing_reports: false,
         }
     }
 }
@@ -1823,6 +1833,241 @@ mod tests {
                 .is_err()
         );
         server.abort();
+    }
+
+    /// [`Ci::read`] of one head without the reads it does not need: how GitHub answers each, and what that proves.
+    #[tokio::test]
+    async fn a_read_proves_the_absence_of_ci_and_asks_for_trees_only_when_nothing_else_decides() {
+        use axum::{Json, Router, extract::Path, routing::get};
+        use serde_json::{Value, json};
+        use std::sync::Mutex;
+
+        const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const GITHUB: &str = "1111111111111111111111111111111111111111";
+        const WORKFLOWS: &str = "2222222222222222222222222222222222222222";
+        #[derive(Clone)]
+        struct Answers {
+            rules: (StatusCode, Value),
+            protection: Value,
+            runs: Value,
+            statuses: Value,
+            root: (StatusCode, Value),
+            files: Value,
+        }
+        let plan = json!({"message": "Upgrade to GitHub Pro or make this repository public to enable this feature."});
+        let bare = Answers {
+            rules: (StatusCode::OK, json!([])),
+            protection: json!({"required_status_checks": {"contexts": [], "checks": []}}),
+            runs: json!([]),
+            statuses: json!([]),
+            root: (StatusCode::OK, json!({"tree": [], "truncated": false})),
+            files: json!([]),
+        };
+        let with = |change: &dyn Fn(&mut Answers)| {
+            let mut answers = bare.clone();
+            change(&mut answers);
+            answers
+        };
+        let nested = |files: Value| {
+            with(&move |gh| {
+                gh.root.1["tree"] = json!([{"path": ".github", "type": "tree", "sha": GITHUB}]);
+                gh.files.clone_from(&files);
+            })
+        };
+        let refused = |status, message: &str| {
+            let body = json!({"message": message});
+            with(&move |gh| gh.rules = (status, body.clone()))
+        };
+        let run = |status: &str, conclusion: Value| {
+            let runs = json!([{"name": "ci", "head_sha": HEAD, "status": status, "conclusion": conclusion}]);
+            with(&move |gh| gh.runs.clone_from(&runs))
+        };
+        let status = |state: &str| {
+            let statuses = json!([{"context": "ci", "state": state, "target_url": null}]);
+            with(&move |gh| gh.statuses.clone_from(&statuses))
+        };
+        let (app, orbit) = ("acme/panel", "hardimpactdev/orbit");
+        // Each read, whether it proves that the head never gets a check, and how many trees it asked for.
+        let cases = [
+            ("no rules, no .github", app, bare.clone(), true, 1),
+            ("no workflow file", app, nested(json!([])), true, 3),
+            (
+                "a free plan",
+                app,
+                with(&|gh| gh.rules = (StatusCode::FORBIDDEN, plan.clone())),
+                true,
+                1,
+            ),
+            (
+                "a merge queue",
+                app,
+                with(&|gh| gh.rules.1 = json!([{"type": "merge_queue"}])),
+                true,
+                1,
+            ),
+            (
+                "a workflow",
+                app,
+                nested(json!([{"path": "ci.yml", "type": "blob", "sha": GITHUB}])),
+                false,
+                3,
+            ),
+            (
+                "a truncated tree",
+                app,
+                with(&|gh| gh.root.1["truncated"] = json!(true)),
+                false,
+                1,
+            ),
+            (
+                "an unread tree",
+                app,
+                with(&|gh| gh.root.0 = StatusCode::NOT_FOUND),
+                false,
+                1,
+            ),
+            (
+                "a failed tree read",
+                app,
+                with(&|gh| gh.root.0 = StatusCode::BAD_GATEWAY),
+                false,
+                1,
+            ),
+            (
+                "rules without access",
+                app,
+                refused(
+                    StatusCode::FORBIDDEN,
+                    "Resource not accessible by integration",
+                ),
+                false,
+                0,
+            ),
+            (
+                "rules not found",
+                app,
+                refused(StatusCode::NOT_FOUND, "Not Found"),
+                false,
+                0,
+            ),
+            (
+                "required workflows",
+                app,
+                with(&|gh| gh.rules.1 = json!([{"type": "workflows", "parameters": {}}])),
+                false,
+                0,
+            ),
+            (
+                "a required check",
+                app,
+                with(&|gh| {
+                    gh.rules.1 = json!([{"type": "required_status_checks", "parameters": {
+                        "required_status_checks": [{"context": "ci"}]
+                    }}]);
+                }),
+                false,
+                0,
+            ),
+            (
+                "classic protection on a free plan",
+                app,
+                with(&|gh| {
+                    gh.rules = (StatusCode::FORBIDDEN, plan.clone());
+                    gh.protection["required_status_checks"]["contexts"] = json!(["ci"]);
+                }),
+                false,
+                0,
+            ),
+            (
+                "a pending run",
+                app,
+                run("in_progress", Value::Null),
+                false,
+                0,
+            ),
+            (
+                "a failed run",
+                app,
+                run("completed", json!("failure")),
+                false,
+                0,
+            ),
+            ("a pending status", app, status("pending"), false, 0),
+            ("a failed status", app, status("failure"), false, 0),
+            ("Orbit", orbit, bare.clone(), false, 0),
+        ];
+        for (case, name, answers, proven, trees) in cases {
+            let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+            let seen = Arc::clone(&asked);
+            let Answers {
+                rules,
+                protection,
+                runs,
+                statuses,
+                root,
+                files,
+            } = answers;
+            let count = |list: &Value| list.as_array().unwrap().len();
+            let runs = json!({"total_count": count(&runs), "check_runs": runs});
+            let statuses =
+                json!({"sha": HEAD, "total_count": count(&statuses), "statuses": statuses});
+            let repo = Router::new()
+                .route(
+                    "/rules/branches/main",
+                    get(move || async move { (rules.0, Json(rules.1)) }),
+                )
+                .route(
+                    "/branches/main",
+                    get(move || async move { Json(json!({"protection": protection})) }),
+                )
+                .route(
+                    &format!("/commits/{HEAD}/check-runs"),
+                    get(move || async move { Json(runs) }),
+                )
+                .route(
+                    &format!("/commits/{HEAD}/status"),
+                    get(move || async move { Json(statuses) }),
+                )
+                .route(
+                    "/git/trees/{sha}",
+                    get(move |Path(sha): Path<String>| async move {
+                        seen.lock().unwrap().push(sha.clone());
+                        match sha.as_str() {
+                            HEAD => (root.0, Json(root.1)),
+                            GITHUB => (
+                                StatusCode::OK,
+                                Json(json!({"truncated": false, "tree": [
+                                    {"path": "workflows", "type": "tree", "sha": WORKFLOWS}
+                                ]})),
+                            ),
+                            WORKFLOWS => (
+                                StatusCode::OK,
+                                Json(json!({"truncated": false, "tree": files})),
+                            ),
+                            _ => panic!("{case}: unexpected tree {sha}"),
+                        }
+                    }),
+                );
+            let routes = Router::new().nest(&format!("/repos/{name}"), repo);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+            let repository = Repository {
+                github: RepositoryClient::new(&api, name, "ghs_fixture").unwrap(),
+                project: 1,
+                name: name.into(),
+                app_slug: "orbit".into(),
+                bot: Arc::default(),
+            };
+            let ci = Ci::read(&repository, "main", Commit::parse(HEAD).unwrap())
+                .await
+                .unwrap_or_else(|refusal| panic!("{case}: {}", refusal.code));
+            assert_eq!(ci.no_checks(), proven, "{case}");
+            assert!(!ci.green, "{case}");
+            let asked = asked.lock().unwrap().clone();
+            assert_eq!(asked, [HEAD, GITHUB, WORKFLOWS][..trees], "{case}");
+            server.abort();
+        }
     }
 
     #[test]

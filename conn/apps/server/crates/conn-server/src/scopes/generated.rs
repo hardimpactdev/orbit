@@ -68,6 +68,8 @@ pub(super) const SCOPES: &[(&str, &str)] = &[
     ("orchestration.searchThread", "orchestration:read"),
     ("orchestration.searchThreadStream", "orchestration:read"),
     ("orchestration.searchThreads", "orchestration:read"),
+    ("orchestration.startVoiceCall", "orchestration:operate"),
+    ("orchestration.stopVoiceCall", "orchestration:operate"),
     ("orchestration.stopWorkflow", "orchestration:operate"),
     ("orchestration.subscribeCommandOutput", "orchestration:read"),
     (

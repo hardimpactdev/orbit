@@ -165,25 +165,40 @@ impl<S> HubHost<S> {
         kind: &str,
         params: serde_json::Value,
     ) -> HostResult<serde_json::Value> {
+        self.metrics_receipt(node, kind, params)
+            .await?
+            .into_result()
+            .map_err(|error| metrics_refusal(&error))
+    }
+
+    /// The agent's answer to a Metrics order. An error means that there is none: nobody knows whether the agent did the order, or
+    /// still will.
+    async fn metrics_receipt(
+        &self,
+        node: &str,
+        kind: &str,
+        params: serde_json::Value,
+    ) -> HostResult<orbit_proto::ActionResult> {
         outside_transaction()?;
         // A resumed node lifecycle reads current Metrics placement again and sends fresh intent.
-        crate::operations::send_order(&self.state, node, kind, params, Uuid::new_v4().to_string())
+        let id = Uuid::new_v4().to_string();
+        crate::operations::send_order_receipt(&self.state, node, kind, params, id)
             .await
-            .map_err(|error| {
-                let code = match error.code() {
-                    "action.unknown" | "node.unsupported_platform" => {
-                        "metrics.agent_upgrade_required"
-                    }
-                    orbit_proto::rpc::CANCELLED => orbit_proto::rpc::CANCELLED,
-                    _ => "metrics.exporter_action_failed",
-                };
-                Refusal::conflict(code, orbit_redact::redact_credentials(error.message()))
-            })
+            .map_err(|error| metrics_refusal(&error))
     }
 
     pub fn new(state: Arc<AppState>, resources: S) -> Self {
         Self { state, resources }
     }
+}
+
+fn metrics_refusal(error: &orbit_proto::ActionError) -> Refusal {
+    let code = match error.code() {
+        "action.unknown" | "node.unsupported_platform" => "metrics.agent_upgrade_required",
+        orbit_proto::rpc::CANCELLED => orbit_proto::rpc::CANCELLED,
+        _ => "metrics.exporter_action_failed",
+    };
+    Refusal::conflict(code, orbit_redact::redact_credentials(error.message()))
 }
 
 pub fn db_error(error: laravel::Error) -> Refusal {
@@ -1453,6 +1468,14 @@ impl<S: Resources> Host for HubHost<S> {
                     name: p.name,
                     status: p.status,
                     runtime_status: p.runtime_status,
+                    arguments: p
+                        .spec
+                        .get("startup")
+                        .and_then(|startup| startup["command"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|argument| argument.as_str().map(str::to_owned))
+                        .collect(),
                 }))
         })
     }
@@ -1591,6 +1614,33 @@ impl<S: Resources> Host for HubHost<S> {
             };
             self.metrics_order(node, orbit_proto::action::METRICS_EXPORTER_REMOVE, params)
                 .await?;
+            Ok(())
+        })
+    }
+
+    fn metrics_cadvisor_converge<'a>(
+        &'a self,
+        node: &'a str,
+        input: orbit_extension::CadvisorConverge,
+    ) -> BoxFuture<'a, HostResult<Result<(), Refusal>>> {
+        Box::pin(async move {
+            let kind = orbit_proto::action::METRICS_CADVISOR_CONVERGE;
+            let receipt = self
+                .metrics_receipt(node, kind, serde_json::json!(input))
+                .await?;
+            let answer = receipt.into_result().map(drop);
+            Ok(answer.map_err(|error| metrics_refusal(&error)))
+        })
+    }
+
+    fn metrics_cadvisor_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            self.metrics_order(
+                node,
+                orbit_proto::action::METRICS_CADVISOR_REMOVE,
+                serde_json::json!({}),
+            )
+            .await?;
             Ok(())
         })
     }
@@ -2255,7 +2305,9 @@ mod tests {
         instances::set_status(copy.id, instances::status::ACTIVE, now)
             .await
             .unwrap();
-        instances::restrict_guest(copy.id).await.unwrap();
+        instances::restrict_guest(copy.id, instances::RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         assert_eq!(
             crate::extensions::taken_linux_task_slots("beast", None)
                 .await
@@ -2337,7 +2389,9 @@ mod tests {
         instances::set_status(copy.id, instances::status::ACTIVE, now)
             .await
             .unwrap();
-        instances::restrict_guest(copy.id).await.unwrap();
+        instances::restrict_guest(copy.id, instances::RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         let wakes = async {
             for _ in 0..500 {
                 let mut wake = db::Operation {

@@ -126,6 +126,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::ROLE_ADD
         | action::ROLE_REMOVE
         | action::METRICS_EXPORTER_CONVERGE
+        | action::METRICS_CADVISOR_CONVERGE
         | action::NODE_APT_UPGRADE
         | action::NODE_CONVERGE
         | action::DEVICES_CONVERGE
@@ -225,6 +226,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::CONN_SESSION_REVOKE => CONN_SESSION_ACTION_TIMEOUT,
         action::WEBSOCKET_LISTENER
         | action::METRICS_EXPORTER_REMOVE
+        | action::METRICS_CADVISOR_REMOVE
         | action::INCUS_PEER_CLIENT_IDENTITY => WEBSOCKET_LISTENER_TIMEOUT,
         action::INCUS_PEER_TRUST_ENSURE => WEBSOCKET_LISTENER_TIMEOUT + confirm::TURN,
         // The node keeps the changed table only once it reached this Hub over a new connection.

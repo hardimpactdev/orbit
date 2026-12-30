@@ -728,7 +728,9 @@ async fn a_nodes_state_follows_its_instances_credentials(app: Application) {
         db::instances::set_vm_template(id, "mac-base")
             .await
             .unwrap();
-        db::instances::restrict_guest(id).await.unwrap();
+        db::instances::restrict_guest(id, db::instances::RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         id
     };
     let state = async || (hub.fixture.state)(&*hub.host, "mac").await.unwrap();
@@ -2460,7 +2462,9 @@ async fn live_nats_an_agent_of_the_previous_release_keeps_its_models_without_any
             orbit_hub_test_support::instance_on("first", name, "laravel-app", "active").await
         };
         let (task, fresh) = (instance("task").await, instance("fresh").await);
-        db::instances::restrict_guest(task).await.unwrap();
+        db::instances::restrict_guest(task, db::instances::RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         db::sql("INSERT INTO ai_router_guarded_instances (instance_id) VALUES (?1)")
             .unwrap()
             .bind(task)
