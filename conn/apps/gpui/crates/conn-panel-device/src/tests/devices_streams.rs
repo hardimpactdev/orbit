@@ -729,6 +729,134 @@ impl Panel {
     }
 }
 
+fn settle(cx: &mut TestAppContext) {
+    for _ in 0..30 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Covering and uncovering the panel asks for nothing.
+fn stays_quiet(cx: &mut TestAppContext, on: &Panel) {
+    settle(cx);
+    let asked = on.asked();
+    for _ in 0..2 {
+        show(cx, &on.panel, false);
+        settle(cx);
+        show(cx, &on.panel, true);
+        settle(cx);
+    }
+    assert_eq!(on.asked(), asked, "nobody asked");
+}
+
+/// A Mac may be granted to a device the Hub refuses otherwise. Refresh lists its simulators once, whether the Mac was
+/// known or came with the answer to that Refresh.
+#[gpui_kit::test]
+fn devices_refresh_lists_a_granted_macs_simulators_after_a_refusal(cx: &mut TestAppContext) {
+    for known in [true, false] {
+        let on = Panel::open(cx);
+        if known {
+            on.hand_over(cx, true, true);
+        } else {
+            let fleet = DeviceFleet {
+                read: next_read(),
+                hub: Some(on.source.hub.clone()),
+                refused: true,
+                ..DeviceFleet::default()
+            };
+            cx.update(|cx| on.panel.update(cx, |p, cx| p.set_fleet(fleet, cx)));
+        }
+        show(cx, &on.panel, true);
+        stays_quiet(cx, &on);
+        assert_eq!(on.asked(), (0, 0));
+        on.click(
+            cx,
+            if known {
+                "device-refresh"
+            } else {
+                "device-retry"
+            },
+        );
+        settle(cx);
+        // The app read the registry, and the follower was refused again before that.
+        on.hand_over(cx, true, true);
+        on.listed(cx);
+        assert!(on.shows(cx, "Open iPhone 16 on mini"));
+        settle(cx);
+        assert_eq!(on.asked(), (1, 0), "one list, known: {known}");
+        on.hand_over(cx, true, true);
+        stays_quiet(cx, &on);
+        assert_eq!(on.asked(), (1, 0));
+    }
+}
+
+/// What the user powers off or starts after a refusal shows as it is then, also when its answer comes to a hidden panel.
+#[gpui_kit::test]
+fn devices_a_refused_panel_follows_what_the_user_stops_and_starts(cx: &mut TestAppContext) {
+    let on = Panel::open(cx);
+    on.mac.lists(&[
+        ("UDID-1", "iPhone 16", "ios", true),
+        ("emulator-5554", "Pixel_9", "android", true),
+        ("Pixel_8", "Pixel_8", "android", false),
+    ]);
+    on.registry(cx, true);
+    show(cx, &on.panel, true);
+    on.listed(cx);
+    on.hand_over(cx, true, true);
+    stays_quiet(cx, &on);
+
+    on.click(cx, "device-power-off-mini-UDID-1");
+    on.wait(cx, "powered off", |p| p.hub.stopping.is_empty());
+    settle(cx);
+    assert!(on.shows(cx, "Start iPhone 16 on mini"));
+    assert!(!on.shows(cx, "Power off iPhone 16 on mini"));
+
+    on.click(cx, "device-open-mini-Pixel_8");
+    on.wait(cx, "started", |p| p.open_device().is_some());
+    settle(cx);
+    cx.update(|cx| on.panel.update(cx, |p, cx| p.return_to_list(cx)));
+    settle(cx);
+    assert!(on.shows(cx, "Open Pixel_8 on mini"));
+    assert!(!on.shows(cx, "Start Pixel_8 on mini"));
+
+    // Hidden before the answer.
+    on.click(cx, "device-power-off-mini-emulator-5554");
+    show(cx, &on.panel, false);
+    on.wait(cx, "powered off", |p| p.hub.stopping.is_empty());
+    settle(cx);
+    show(cx, &on.panel, true);
+    settle(cx);
+    assert!(on.shows(cx, "Start Pixel_9 on mini"));
+
+    // Back on the list before it started.
+    on.click(cx, "device-open-mini-UDID-1");
+    cx.update(|cx| on.panel.update(cx, |p, cx| p.return_to_list(cx)));
+    settle(cx);
+    assert!(on.shows(cx, "Open iPhone 16 on mini"));
+    stays_quiet(cx, &on);
+}
+
+/// The open device waits for its Mac's list, which a refused panel does not read by itself. It says so, and Reconnect
+/// reads it.
+#[gpui_kit::test]
+fn devices_reconnect_finds_the_device_after_a_refusal(cx: &mut TestAppContext) {
+    let on = Panel::open(cx);
+    on.registry(cx, true);
+    show(cx, &on.panel, true);
+    on.listed(cx);
+    on.click(cx, "device-open-mini-UDID-1");
+    on.wait(cx, "input", |p| p.input_connected);
+    on.registry(cx, false);
+    on.hand_over(cx, true, true);
+    settle(cx);
+    assert!(on.open_id(cx).is_none(), "not confirmed");
+    let waits = cx.read(|cx| on.panel.read(cx).waits_for_mac());
+    assert!(matches!(waits, Some(StreamStatus::Error(_))), "{waits:?}");
+    cx.update(|cx| on.panel.update(cx, |p, cx| p.reconnect_device(cx)));
+    on.wait(cx, "input again", |p| p.input_connected);
+    assert_eq!(on.open_id(cx).as_deref(), Some("UDID-1"));
+}
+
 /// The Hub refused this device while a simulator is open. Its stream goes on. Covered and shown again it asks for no new
 /// token, and neither does the list. Both come back by themselves once access was refreshed.
 #[gpui_kit::test]

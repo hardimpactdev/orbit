@@ -328,7 +328,7 @@ impl DevicePanel {
             // Coming into view is no request of the user: Reconnect is.
             self.stop_stream_session(cx);
             self.stop_event_log_stream();
-            self.stream_status = StreamStatus::Error(fleet::REFUSED.to_owned());
+            self.stream_status = StreamStatus::Error(fleet::REFUSED_STREAM.to_owned());
         } else {
             self.sync_stream_session(cx);
             self.sync_event_log_stream(cx);

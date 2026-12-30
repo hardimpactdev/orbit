@@ -412,6 +412,9 @@ enum Answers {
     Lists(&'static str),
     /// It lists one Mac that sets its simulators up, so Devices reads its Tools every 5 seconds.
     SetsUp(&'static str),
+    /// It refuses this device its notices at once. The Mac of this name is granted to it, simulators included, and is
+    /// listed once [`Outage::opens`].
+    Grants(&'static str),
     /// It cannot be reached.
     Nothing,
     /// It refuses this device with this code.
@@ -421,6 +424,8 @@ enum Answers {
 /// A Hub that goes away, comes back and refuses, and keeps every path it was asked for. It offers no realtime.
 struct Outage {
     answers: std::sync::Mutex<Answers>,
+    /// Lets the answers of [`Answers::Grants`] but the refusal go.
+    opens: tokio::sync::watch::Sender<bool>,
     /// The panels of the profile this device is bound to, if it is.
     panels: std::sync::Mutex<Option<serde_json::Value>>,
     asked: std::sync::Mutex<Vec<String>>,
@@ -454,51 +459,78 @@ impl HubTransport for Outage {
                 body: body.to_string(),
             })
         };
-        let answer = match *self.answers.lock().unwrap() {
+        let answers = *self.answers.lock().unwrap();
+        let waits = matches!(answers, Answers::Grants(_)) && request.path != "/realtime";
+        let mut opens = self.opens.subscribe();
+        let answer = match answers {
+            Answers::Grants(_) if request.path == "/realtime" => answer(
+                403,
+                json!({"error": {"code": "node_access.required", "message": "refused"}}),
+            ),
+            Answers::Grants(_) if request.path == "/nodes/mini/devices/token" => {
+                assert_eq!(request.query["scope"], "read");
+                answer(
+                    200,
+                    json!({"data": {"token": "synthetic", "url": "http://10.44.0.9:3790",
+                        "expires_at": 2_000_000_000}}),
+                )
+            }
             Answers::Nothing => Err(HubError::Timeout),
             Answers::Refuses(code) => {
                 answer(403, json!({"error": {"code": code, "message": "refused"}}))
             }
-            listed @ (Answers::Lists(mac) | Answers::SetsUp(mac)) => match request.path.as_str() {
-                "/nodes" => {
-                    let mut node = json!({"name": mac, "platform": "macos", "host": mac, "online": true,
+            listed @ (Answers::Lists(mac) | Answers::SetsUp(mac) | Answers::Grants(mac)) => {
+                match request.path.as_str() {
+                    "/nodes" => {
+                        let mut node = json!({"name": mac, "platform": "macos", "host": mac, "online": true,
                         "settings": {"remote_control": true}, "remote_control": "ready"});
-                    if matches!(listed, Answers::SetsUp(_)) {
-                        node["settings"]["devices"] = json!(true);
-                        node["devices"] = json!({"ios": "starting", "android": "starting"});
+                        if matches!(listed, Answers::SetsUp(_)) {
+                            node["settings"]["devices"] = json!(true);
+                            node["devices"] = json!({"ios": "starting", "android": "starting"});
+                        }
+                        if matches!(listed, Answers::Grants(_)) {
+                            node["settings"]["devices"] = json!(true);
+                            node["devices"] =
+                                json!({"ios": "ready", "android": "android_sdk_missing"});
+                        }
+                        answer(200, json!({"data": [node]}))
                     }
-                    answer(200, json!({"data": [node]}))
-                }
-                "/instances" if project.is_some() => answer(
-                    200,
-                    json!({"data": [{"id": 1, "name": mac, "project": project, "status": "active",
-                        "url": format!("https://{mac}.site.test")}]}),
-                ),
-                "/profiles/1/settings" => {
-                    let panels = json!({"schema": 2, "items": *self.panels.lock().unwrap()});
-                    answer(
+                    "/instances" if project.is_some() => answer(
                         200,
-                        json!({"data": {"profile_id": 1, "version": 2, "updated_at": "now",
+                        json!({"data": [{"id": 1, "name": mac, "project": project, "status": "active",
+                        "url": format!("https://{mac}.site.test")}]}),
+                    ),
+                    "/profiles/1/settings" => {
+                        let panels = json!({"schema": 2, "items": *self.panels.lock().unwrap()});
+                        answer(
+                            200,
+                            json!({"data": {"profile_id": 1, "version": 2, "updated_at": "now",
                             "settings": {"workspaces": [], "panels": panels},
                             "sections": {"panels": {"version": 2}}}}),
-                    )
+                        )
+                    }
+                    "/me" => {
+                        let contract: serde_json::Value = serde_json::from_str(include_str!(
+                            "../../../../../../../../contracts/conn-me.json"
+                        ))
+                        .unwrap();
+                        let bound = self.panels.lock().unwrap().is_some();
+                        answer(
+                            200,
+                            contract[if bound { "bound" } else { "unbound" }].clone(),
+                        )
+                    }
+                    "/realtime" => answer(503, json!({"error": {"code": "unavailable"}})),
+                    _ => answer(200, json!({"data": []})),
                 }
-                "/me" => {
-                    let contract: serde_json::Value = serde_json::from_str(include_str!(
-                        "../../../../../../../../contracts/conn-me.json"
-                    ))
-                    .unwrap();
-                    let bound = self.panels.lock().unwrap().is_some();
-                    answer(
-                        200,
-                        contract[if bound { "bound" } else { "unbound" }].clone(),
-                    )
-                }
-                "/realtime" => answer(503, json!({"error": {"code": "unavailable"}})),
-                _ => answer(200, json!({"data": []})),
-            },
+            }
         };
-        Box::pin(async move { answer })
+        Box::pin(async move {
+            if waits {
+                let _ = opens.wait_for(|open| *open).await;
+            }
+            answer
+        })
     }
 }
 
@@ -516,6 +548,7 @@ impl Away {
         let (window, app) = mount_app(cx);
         let hub = Arc::new(Outage {
             answers: std::sync::Mutex::new(Answers::Lists("mini")),
+            opens: tokio::sync::watch::channel(false).0,
             panels: std::sync::Mutex::default(),
             asked: std::sync::Mutex::default(),
         });
@@ -909,6 +942,83 @@ fn refreshing_devices_asks_a_hub_that_refused_again(cx: &mut TestAppContext) {
     away.settle(cx);
     assert!(labelled(cx, away.window, "Open nick screen"));
     assert_eq!(away.hub.asked_for("/me"), 1, "access was asked for once");
+}
+
+/// The device relay of a Mac with one simulator.
+fn simulator_relay() -> (url::Url, tokio::task::JoinHandle<()>) {
+    use futures::{SinkExt as _, StreamExt as _};
+    let listener = RT.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = RT.spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                while let Some(Ok(message)) = socket.next().await {
+                    if message.is_text() {
+                        let list = json!({"type": "inventory", "devices": [{"id": "UDID-1",
+                            "name": "iPhone 16", "platform": "ios", "running": true}]});
+                        let list = tokio_tungstenite::tungstenite::Message::text(list.to_string());
+                        let _ = socket.send(list).await;
+                    }
+                }
+            });
+        }
+    });
+    (url::Url::parse(&url).unwrap(), task)
+}
+
+/// This device is granted one Mac and not the Hub, so its follower is refused each time, before the Mac is listed.
+/// Refresh in Devices lists that Mac's simulators all the same.
+#[gpui_kit::test]
+fn refreshing_devices_lists_the_simulators_of_a_granted_mac(cx: &mut TestAppContext) {
+    const TOKEN: &str = "/nodes/mini/devices/token";
+    let away = Away::open(cx);
+    let (relay, relay_task) = simulator_relay();
+    cx.update(|cx| {
+        let panel = away.app.read(cx).right_panel_for_test().clone();
+        let device = panel.read(cx).device_for_test().expect("Devices").clone();
+        device.update(cx, |device, _| device.set_relay_for_test(relay));
+    });
+    away.hub.answer(Answers::Grants("mini"));
+    cx.update(|cx| {
+        away.app.update(cx, |app, cx| {
+            let tasks = conn_desktop::orbit::OrbitTasksClient::new(away.hub.clone());
+            let runtime = crate::orbit_tasks::OrbitTasksRuntime::following(tasks);
+            app.follow_orbit_for_test(away.hub.clone(), runtime, cx);
+        })
+    });
+    let refused = crate::orbit_sync::OrbitSyncStatus::Refused(
+        conn_desktop::orbit::TasksErrorReason::AccessRequired,
+    );
+    wait_until(cx, |cx| away.says(cx) == refused);
+    let quiet = |cx: &mut TestAppContext| {
+        away.reconnects();
+        away.toggle_settings(cx);
+        away.toggle_settings(cx);
+        away.select(cx, RightPanelTab::Files);
+        away.select(cx, RightPanelTab::Device);
+        away.is_quiet(cx);
+    };
+    let asked = away.hub.asked();
+    quiet(cx);
+    assert_eq!((away.hub.asked(), away.hub.asked_for(TOKEN)), (asked, 0));
+
+    click_row(cx, away.window, "Refresh devices", MouseButton::Left);
+    wait_until(cx, |cx| {
+        away.hub.asked_for("/realtime") == 2 && away.says(cx) == refused
+    });
+    away.settle(cx);
+    away.hub.opens.send_replace(true);
+    wait_until(cx, |cx| labelled(cx, away.window, "Open iPhone 16 on mini"));
+    away.settle(cx);
+    assert_eq!(away.says(cx), refused);
+    assert_eq!(away.hub.asked_for(TOKEN), 1);
+
+    let asked = away.hub.asked();
+    quiet(cx);
+    assert_eq!(away.hub.asked(), asked, "nobody asked");
+    assert!(labelled(cx, away.window, "Open iPhone 16 on mini"));
+    relay_task.abort();
 }
 
 /// The route menu of a hosted panel lists the Instances of its Project, read at each opening. After a refusal it shows

@@ -91,7 +91,7 @@ pub(super) struct DeviceSource {
     pub(super) hub: OrbitFleetClient,
     pub(super) http: HttpClient,
     /// A local relay instead of the one the Hub names.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) relay: Option<url::Url>,
 }
 
@@ -118,7 +118,7 @@ impl DeviceSource {
                         Failure::Stop("The Hub's answer could not be used.".to_owned())
                     }
                 })?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let grant = conn_orbit::fleet::DeviceGrant {
             url: self.relay.clone().unwrap_or(grant.url),
             token: grant.token,
