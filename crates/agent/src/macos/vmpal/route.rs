@@ -1307,7 +1307,7 @@ pub(crate) mod fake {
         Some(found.clone())
     }
 
-    pub(super) fn private_addresses() -> Vec<(String, Ipv4Addr)> {
+    fn private_addresses() -> Vec<(String, Ipv4Addr)> {
         interfaces()
             .into_iter()
             .filter(|(_, addr)| addr.is_private())
@@ -3356,10 +3356,10 @@ mod tests {
     #[test]
     fn a_stand_in_that_goes_away_leaves_no_test_on_an_address_that_never_delivered() {
         isolated_test(&[], || {
-            let Some(lan) = private_addresses().first().cloned() else {
-                return;
-            };
-            let bridge = ("bridge100".to_owned(), Ipv4Addr::new(192, 168, 64, 201));
+            // Neither address has to be this host's: an endpoint on the one is never bound, and on the other it is on
+            // loopback. So this proves the same on every host, also one with loopback alone.
+            let lan = ("en0".to_owned(), Ipv4Addr::new(10, 99, 0, 1));
+            let bridge = ("bridge100".to_owned(), Ipv4Addr::new(192, 168, 64, 1));
             let on_loopback = |addr| placed(SocketAddrV4::new(addr, 4000)).ip().is_loopback();
 
             let both = [lan.clone(), bridge.clone()];
