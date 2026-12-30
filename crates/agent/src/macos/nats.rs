@@ -185,6 +185,8 @@ impl MacContext {
             vm_observations: self.links.observations(),
             devices: self.devices.platforms(),
             device_settings: self.devices.digest(),
+            remote_control_terminal: None,
+            remote_control_terminal_digest: None,
             vm_templates,
             running_vm_templates,
             vm_template_clis,
@@ -316,6 +318,8 @@ impl MacContext {
             vm_observations: self.links.observations(),
             devices: self.devices.platforms(),
             device_settings: self.devices.digest(),
+            remote_control_terminal: None,
+            remote_control_terminal_digest: None,
             vm_templates: Vec::new(),
             running_vm_templates: Vec::new(),
             // Not read yet, which must not look like a Mac that holds no template.

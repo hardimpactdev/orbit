@@ -1383,7 +1383,7 @@
                     "maxLength": 64,
                     "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,63}$",
                     "default": "root",
-                    "description": "SSH user for the bootstrap session: 1 to 64 ASCII letters, digits, `_`, or `-`, starting with a letter or `_`."
+                    "description": "SSH user for the bootstrap session: 1 to 64 ASCII letters, digits, `_`, or `-`, starting with a letter or `_`. It is for this connection only and never becomes the node's `login_user`."
                   },
                   "ssh_key": {
                     "type": "string",
@@ -1399,7 +1399,7 @@
                     "maxLength": 32,
                     "pattern": "^[a-z_][a-z0-9_-]{0,31}$",
                     "default": "orbit",
-                    "description": "Linux login user created or reused on the node (must not be `root`): 1 to 32 lowercase ASCII letters, digits, `_`, or `-`, starting with a lowercase letter or `_`."
+                    "description": "Linux login user created or reused on the node (must not be `root`): 1 to 32 lowercase ASCII letters, digits, `_`, or `-`, starting with a lowercase letter or `_`. `node.setup` provisions the account, and the node stores it as its `login_user`. A node without an agent stores none."
                   },
                   "http_port": {
                     "type": "integer",
@@ -1688,7 +1688,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Changes a node's name, platform, LAN address, operator-device WireGuard public key, per-node role settings, or private resolver override. Answers at once; no Operation runs. A new name is saved whole or not at all, and changes only what the node is called: its `id`, credentials, connections, roles, grants and records stay as they are, and its agent does not restart. Its private DNS names, `<name>.<domain>` and every name below it, move to the new name, and the former ones stop answering. A `dns_server_override` change re-converges only that node's WireGuard peer before answering.",
+        "description": "Changes a node's name, platform, LAN address, operator-device WireGuard public key, per-node role settings, private resolver override, or login user. Answers at once; no Operation runs. A new name is saved whole or not at all, and changes only what the node is called: its `id`, credentials, connections, roles, grants and records stay as they are, and its agent does not restart. Its private DNS names, `<name>.<domain>` and every name below it, move to the new name, and the former ones stop answering. A `dns_server_override` change re-converges only that node's WireGuard peer before answering.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -1746,6 +1746,20 @@
                     "format": "ipv4",
                     "description": "The node's private resolver: the WireGuard address or recorded `lan_ip` of the node holding the active `dns` role. Send null to clear it back to that node's WireGuard address; omit it to keep the stored value. Needs Hub access and a managed Linux VPN peer. A `lan_ip` resolver must answer the node's check within 60 seconds, or the change is undone with `502 node.dns_server_override_unreachable` and the node gets its previous resolver after the order already sent.",
                     "example": "192.168.6.1"
+                  },
+                  "login_user": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 32,
+                    "pattern": "^[a-z_][a-z0-9_-]{0,31}$",
+                    "not": {
+                      "const": "root"
+                    },
+                    "description": "The OS account that Remote Control Terminal runs as on the node, never `root`. Terminal is not available yet. Send null to clear it; omit it to keep the stored value. Needs Hub access: a grant to the node is not enough.",
+                    "example": "orbit"
                   },
                   "tags": {
                     "type": "array",
@@ -29369,7 +29383,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Enables Orbit Agent (`orbit-agent`) on the calling Linux or macOS WireGuard peer in place and issues a fresh per-node NATS nkey seed (returned once). The existing node record keeps its WireGuard address and public key, roles, access grants, Conn environments, held sessions, and metrics exporters. Does not SSH, run `node.setup`, or start an Operation. iPhone and iPad peers (`ios` or `ipados`) are refused. A node whose agent has already connected needs `reenroll: true` from a caller with Hub authority. With a ready Metrics stack, the first agent check-in on a macOS node enrolls host mode if it has no existing exporter selection.",
+        "description": "Enables Orbit Agent (`orbit-agent`) on the calling Linux or macOS WireGuard peer in place and issues a fresh per-node NATS nkey seed (returned once). The existing node record keeps its WireGuard address and public key, roles, access grants, Conn environments, held sessions, and metrics exporters. A Mac may name its own account as `primary_user` to set a `login_user` that is still null. Does not SSH, run `node.setup`, or start an Operation. iPhone and iPad peers (`ios` or `ipados`) are refused. A node whose agent has already connected needs `reenroll: true` from a caller with Hub authority. With a ready Metrics stack, the first agent check-in on a macOS node enrolls host mode if it has no existing exporter selection.",
         "requestBody": {
           "required": false,
           "content": {
@@ -29382,6 +29396,14 @@
                     "type": "boolean",
                     "default": false,
                     "description": "Issue a new NATS key for a node whose agent has already connected. Requires Hub authority. The previous key then stops working."
+                  },
+                  "primary_user": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "The Mac's own account. A macOS node whose `login_user` is null stores it when it is a valid login user name other than `root`. An omitted, null or invalid value leaves `login_user` null, and the node still enrolls. A stored `login_user` is never replaced. A Linux node ignores it.",
+                    "example": "alex"
                   }
                 }
               }
@@ -33701,6 +33723,7 @@
           "lan_ip",
           "dns_server",
           "dns_server_override",
+          "login_user",
           "roles",
           "online",
           "last_seen",
@@ -33804,6 +33827,13 @@
             ],
             "format": "ipv4",
             "description": "The node's private resolver override: the active `dns` node's WireGuard address or its recorded `lan_ip`. Null, the default, uses the `dns` node's WireGuard address."
+          },
+          "login_user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The OS account that Remote Control Terminal runs as on the node, never `root`. Terminal is not available yet. `node-add` stores the account it sets up on a Linux node, a Mac may name its own when it enrolls, and `node-update` changes it with Hub access. Null while none is set."
           },
           "tags": {
             "type": "array",

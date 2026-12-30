@@ -167,6 +167,13 @@ pub struct NodeState {
     /// applied: its settings, and the identity its device relay serves under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_settings: Option<String>,
+    /// How this node's Remote Control Terminal stands, from an agent that reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_control_terminal: Option<NodeRemoteControlTerminalStatus>,
+    /// The [`crate::remote_control::RemoteControlTerminalOrder::digest`] of the
+    /// [`crate::action::REMOTE_CONTROL_TERMINAL_CONVERGE`] order the node last applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_control_terminal_digest: Option<String>,
     /// A macOS node's sealed VM templates: the names of the stopped VMPal VMs that are not Orbit's ephemeral clones,
     /// sorted. Linux nodes and older macOS agents report none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -218,6 +225,19 @@ pub struct NodeState {
     /// paths.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ios_delivery_targets: BTreeMap<String, Vec<String>>,
+}
+
+/// How a node's Remote Control Terminal stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeRemoteControlTerminalStatus {
+    /// The node was not told to serve a Terminal.
+    Off,
+    /// The Terminal is on, and its software is not on the node.
+    NotInstalled,
+    Starting,
+    Ready,
+    Failed,
 }
 
 /// Facts about the running agent itself, matching [`crate::Heartbeat`] so Hub can read them from
@@ -461,6 +481,8 @@ mod tests {
             vm_observations: Default::default(),
             devices: None,
             device_settings: None,
+            remote_control_terminal: None,
+            remote_control_terminal_digest: None,
             vm_templates: Vec::new(),
             running_vm_templates: Vec::new(),
             vm_template_clis: None,
@@ -495,6 +517,57 @@ mod tests {
             serde_json::to_value(&observed).unwrap()["devices"],
             report["devices"]
         );
+    }
+
+    #[test]
+    fn terminal_reports_are_optional_and_round_trip() {
+        const CAPABILITY: &str = crate::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY;
+        assert_eq!(CAPABILITY, "remote_control_terminal.converge");
+        assert_eq!(crate::action::REMOTE_CONTROL_TERMINAL_CONVERGE, CAPABILITY);
+        assert!(crate::action::ALL.contains(&crate::action::REMOTE_CONTROL_TERMINAL_CONVERGE));
+        assert!(!crate::CAPABILITIES.contains(&CAPABILITY));
+
+        // An agent that knows no Terminal says nothing of it, and its report reads as before.
+        let without = state();
+        let plain = serde_json::to_value(&without).unwrap();
+        assert!(plain.get("remote_control_terminal").is_none());
+        assert!(plain.get("remote_control_terminal_digest").is_none());
+        assert_eq!(
+            serde_json::from_value::<NodeState>(plain.clone()).unwrap(),
+            without
+        );
+        let supports = |report: &serde_json::Value| {
+            let known: KnownRoles = serde_json::from_value(report.clone()).unwrap();
+            known.supports(CAPABILITY)
+        };
+        assert!(!supports(&plain));
+
+        // The capability alone changes nothing else in the report.
+        let mut able = without.clone();
+        able.extra_capabilities = vec![CAPABILITY.into()];
+        let mut announced = serde_json::to_value(&able).unwrap();
+        assert!(supports(&announced));
+        let capabilities = announced["capabilities"].as_array_mut().unwrap();
+        assert_eq!(capabilities.pop(), Some(serde_json::json!(CAPABILITY)));
+        assert_eq!(announced, plain);
+
+        use NodeRemoteControlTerminalStatus as Status;
+        let digest = crate::remote_control::RemoteControlTerminalOrder::disabled().digest();
+        for (status, name) in [
+            (Status::Off, "off"),
+            (Status::NotInstalled, "not_installed"),
+            (Status::Starting, "starting"),
+            (Status::Ready, "ready"),
+            (Status::Failed, "failed"),
+        ] {
+            let mut reported = without.clone();
+            reported.remote_control_terminal = Some(status);
+            reported.remote_control_terminal_digest = Some(digest.clone());
+            let json = serde_json::to_value(&reported).unwrap();
+            assert_eq!(json["remote_control_terminal"], name);
+            assert_eq!(json["remote_control_terminal_digest"], digest);
+            assert_eq!(serde_json::from_value::<NodeState>(json).unwrap(), reported);
+        }
     }
 
     #[test]
