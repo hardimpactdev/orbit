@@ -3888,6 +3888,12 @@ fn findings_prompt(commit: &Commit, findings: &[Finding], history: &History) -> 
     if let Some(steer) = repair_steer(findings, history) {
         let _ = writeln!(prompt, "{steer}");
     }
+    if !findings.is_empty() {
+        let _ = writeln!(
+            prompt,
+            "For each behavioral finding, reproduce the failure with a failing test before editing production code, then confirm it passes after the fix."
+        );
+    }
     let ids: Vec<_> = findings
         .iter()
         .filter_map(|finding| finding.id)

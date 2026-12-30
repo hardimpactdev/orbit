@@ -1193,6 +1193,31 @@ fn a_repair_prompt_steers_by_the_reviews_of_earlier_loops_too() {
     assert_eq!(repair_steer(&findings[..1], &history), later);
 }
 
+/// Every repair asks for a failing test before the fix: a first one with a short or a long list, one after a repair that did
+/// not pass, and one whose findings have no numbers. Without findings there is nothing to reproduce.
+#[test]
+fn a_repair_prompt_asks_to_reproduce_each_finding_first() {
+    const REPRODUCE: &str = "For each behavioral finding, reproduce the failure with a failing test before editing production code, then confirm it passes after the fix.\n";
+    let numbered: Finding = serde_json::from_value(blocker("F1", "Totals are wrong.")).unwrap();
+    let unnumbered = Finding {
+        id: None,
+        ..numbered.clone()
+    };
+    let first = History::default();
+    let mut later = History::default();
+    later.spend(2);
+    for history in [&first, &later] {
+        for finding in [&numbered, &unnumbered] {
+            for count in [1, MANY_BLOCKERS] {
+                let prompt = findings_prompt(&sha(1), &vec![finding.clone(); count], history);
+                assert_eq!(prompt.matches(REPRODUCE).count(), 1, "{prompt}");
+            }
+        }
+        let prompt = findings_prompt(&sha(1), &[], history);
+        assert!(!prompt.contains("reproduce the failure"), "{prompt}");
+    }
+}
+
 /// A workflow saved before the history was kept: its rounds stay spent, its last findings are numbered from the stored
 /// receipt, and a verdict that reports no outcome for them resolves nothing.
 #[laravel::test(app = app)]

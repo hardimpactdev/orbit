@@ -20,6 +20,9 @@ import check  # noqa: E402
 from check import ROOT, surfaces  # noqa: E402
 import gate_names  # noqa: E402  (tools/ci-plan, on sys.path through check)
 
+# Many tests plan a change to orbit-hub, whose whole source each plan reads.
+check.rust_code = cache(check.rust_code)
+
 # A direct unittest invocation resolves the real graphs before check.main() ever runs.
 check.ensure_metadata_cargo()
 GRAPHS = check._root_graphs()
@@ -2616,6 +2619,353 @@ esac
                     if reason:
                         self.assertEqual(deferred, f"{check.DEFERRED_REASON}: {reason}")
 
+    HUB = "crates/hub/src"
+
+    def hub_filters(self, *paths):
+        """The module filters of the targeted orbit-hub step, or None without one."""
+        steps, _ = self.cli_steps(*paths)
+        found = [s for s in steps if s.label == check.HUB_TARGETED_TEST_LABEL]
+        if not found:
+            return None
+        step, = found
+        command = ["dev/cargo.sh", "test", "--locked", "-p", "orbit-hub", "--bin", "orbit-hub", "--", "--test-threads=4"]
+        self.assertEqual((step.group, step.cwd, step.argv[:len(command)], step.deferred), ("orbit", ".", command, ""))
+        suite, = [s for s in steps if (s.group, s.label) == ("orbit", "test")]
+        self.assertEqual((step.env, suite.deferred), (suite.env, check.DEFERRED_REASON))
+        self.assertLess(steps.index(step), steps.index(suite))
+        return step.argv[len(command):]
+
+    def integration_tests(self, *paths):
+        """The local integration test steps as {(group, crate): (folder, targets)}."""
+        steps, _ = self.cli_steps(*paths)
+        found = {}
+        for s in steps:
+            if not s.label.startswith(check.DIRECT_INTEGRATION_TEST_LABEL):
+                continue
+            head, tail = s.argv[:s.argv.index("--test")], s.argv[s.argv.index("--test"):]
+            name = head[-1]
+            cargo = "dev/cargo.sh" if s.group == "orbit" else "cargo"
+            self.assertEqual(head, [cargo, "test", "--locked", "-p", name])
+            self.assertEqual(s.label, f"{check.DIRECT_INTEGRATION_TEST_LABEL} ({name})")
+            self.assertEqual((tail[-2:], set(tail[:-2:2]), s.deferred), (["--", "--test-threads=4"], {"--test"}, ""))
+            suite, = [t for t in steps if (t.group, t.label) == (s.group, "test")]
+            self.assertTrue(suite.deferred)
+            self.assertEqual(s.env, suite.env)
+            self.assertLess(steps.index(s), steps.index(suite))
+            self.assertNotIn((s.group, name), found)
+            found[s.group, name] = (s.cwd, tail[1:-2:2])
+        return found
+
+    PACKAGE = '[package]\nname = "c"\n'
+
+    @contextlib.contextmanager
+    def rust_tree(self, files):
+        with tempfile.TemporaryDirectory() as folder, patch.object(check, "ROOT", Path(folder)):
+            for name, text in files.items():
+                (Path(folder) / name).parent.mkdir(parents=True, exist_ok=True)
+                (Path(folder) / name).write_text(text)
+            yield
+
+    def test_changed_hub_modules_run_their_own_unit_tests(self):
+        for paths, expected in (
+            (["api/resource_tests/route_publication.rs"], ["api::resource_tests::route_publication::"]),
+            # Nested #[path] modules whose names differ from their files.
+            (["api/extensions_tests/tasks_merge/eviction.rs"],
+             ["api::extensions::tests::tasks_merge::merge_queue::eviction::"]),
+            # A test file inside a changed module adds no second filter.
+            (["operations/relocate/dns.rs", "operations/relocate/dns_tests.rs"], ["operations::relocate::dns::"]),
+            # A module with too many tests is left out, not the proof beside it.
+            (["api/extensions.rs", "api/extensions_tests/tasks_insights.rs"],
+             ["api::extensions::tests::tasks_insights::"]),
+            (["api/mod.rs"], None), (["main.rs"], None),
+            # A helper without tests, and live NATS tests that are all ignored.
+            (["api/extensions_tests/tasks_merge/actions.rs"], None), (["core_tests/core_nats_config.rs"], None),
+            (["api/deleted_tests.rs"], None),
+        ):
+            with self.subTest(paths=paths):
+                self.assertEqual(self.hub_filters(*(f"{self.HUB}/{p}" for p in paths)), expected)
+        vault = "crates/hub/tests/support/vault.rs"
+        self.assertEqual(self.hub_filters(vault), ["vault_tests::"])
+        self.assertEqual(self.integration_tests(vault), {})
+
+    def test_targeted_hub_tests_keep_the_gate_of_direct_tests(self):
+        proof = f"{self.HUB}/api/resource_tests/route_publication.rs"
+        others = [f"crates/{name}/src/lib.rs" for name in ("redact", "git", "host", "power")]
+        for extra in (["Cargo.lock"], ["tools/ci-plan/plan.py"], others):
+            with self.subTest(extra=extra):
+                self.assertIsNone(self.hub_filters(proof, *extra))
+                self.assertEqual(self.integration_tests("crates/hub/tests/cli.rs", *extra), {})
+        local, _ = self.direct_tests(proof, others[0])
+        self.assertEqual(local, {"orbit": (".", ["-p", "orbit-redact", "--lib", "--bins"])})
+
+    def test_the_hub_budget_counts_what_the_filters_run(self):
+        def tests(count):
+            return "#[test]\nfn t() {}\n" * count
+        limit = check.HUB_TARGETED_TEST_LIMIT
+        with self.rust_tree({
+            "crates/hub/Cargo.toml": self.PACKAGE,
+            check.HUB_ROOT: "mod full; mod half; mod rest; mod one; mod wide; mod near; mod over_near;",
+            f"{self.HUB}/full.rs": tests(limit), f"{self.HUB}/half.rs": "mod inner;" + tests(limit // 2),
+            f"{self.HUB}/half/inner.rs": tests(1), f"{self.HUB}/rest.rs": tests(limit - limit // 2 - 1),
+            f"{self.HUB}/one.rs": tests(1), f"{self.HUB}/wide.rs": tests(limit + 1),
+            f"{self.HUB}/near.rs": tests(1), f"{self.HUB}/over_near.rs": tests(limit),
+        }):
+            for names, expected in (
+                (["full"], ["full::"]), (["full", "one"], []), (["wide"], []), (["wide", "one"], ["one::"]),
+                # Exactly at the limit: the tests of half::inner count once.
+                (["half", "half/inner", "rest"], ["half::", "rest::"]), (["half", "rest", "one"], []),
+                # libtest also runs over_near's tests for the filter `near::`.
+                (["near"], []),
+            ):
+                with self.subTest(names=names):
+                    filters = check.hub_test_filters([f"{self.HUB}/{name}.rs" for name in names])
+                    self.assertEqual([f"{m}::" for m in filters], expected)
+
+    def test_the_rust_module_walk_reads_only_what_linux_builds_and_runs(self):
+        with self.rust_tree({
+            "c/src/main.rs": '''
+                // mod line; #[test]
+                /* mod block; /* nested */ #[test] */
+                const A: &str = "mod quoted; #[test] {"; const B: &str = r#"mod raw; " #[test] {"#; const C: char = '"';
+                pub(crate) mod plain;
+                #[cfg(target_os = "macos")] mod mac;
+                #[cfg(target_os = "windows")] mod windows;
+                #[cfg(not(target_os = "linux"))] mod other;
+                #[cfg(not(test))] mod untested;
+                #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+                #[path = "../shared/support.rs"] pub mod renamed;
+                mod missing;
+                #[path = "main.rs"] mod cycle;
+                #[cfg(test)] mod tests { mod deep; #[test] fn a() {} }
+                #[cfg(windows)] mod gone { mod deep; #[test] fn a() {} }
+            ''',
+            "c/src/plain/mod.rs": "mod child;", "c/src/plain/child.rs": "mod leaf;",
+            "c/src/plain/child/leaf.rs": '''
+                #[test] fn a() {}
+                #[tokio::test(flavor = "multi_thread")] async fn b() {}
+                #[laravel::test(app = app)] /// Documented.
+                #[cfg(target_os = "linux")] async fn c() {}
+                #[test] #[ignore = "live"] fn d() {}
+                #[ignore] #[test] fn e() {}
+                #[cfg(target_os = "macos")] #[test] fn f() {}
+                #[cfg(test)] fn g() {}
+                #[test_helper] fn h() {}
+            ''',
+            # A #[path] file looks for its modules beside itself.
+            "c/shared/support.rs": "mod beside;", "c/shared/beside.rs": "#[test] fn a() {}",
+            "c/src/tests/deep.rs": "#[test] fn a() {}",
+            **{f"c/src/{name}.rs": "#[test] fn a() {}" for name in
+               ("line", "block", "quoted", "raw", "mac", "windows", "other", "untested")},
+        }):
+            files, tests = check.rust_tests("c/src/main.rs", set())
+        self.assertEqual(files, {
+            "c/src/main.rs": [""], "c/src/plain/mod.rs": ["plain"], "c/src/plain/child.rs": ["plain::child"],
+            "c/src/plain/child/leaf.rs": ["plain::child::leaf"], "c/shared/support.rs": ["renamed"],
+            "c/shared/beside.rs": ["renamed::beside"], "c/src/tests/deep.rs": ["tests::deep"],
+        })
+        self.assertEqual(tests, {"plain::child::leaf": 3, "renamed::beside": 1, "tests": 1, "tests::deep": 1})
+
+    def test_changed_integration_test_targets_run(self):
+        for paths, expected in (
+            (["crates/hub/tests/extension_boundary.rs"], {("orbit", "orbit-hub"): (".", ["extension_boundary"])}),
+            (["crates/hub/tests/cli.rs", "crates/hub/tests/extension_boundary.rs", "crates/agent/tests/conn_relay.rs"],
+             {("orbit", "orbit-hub"): (".", ["cli", "extension_boundary"]),
+              ("orbit", "orbit-agent"): (".", ["conn_relay"])}),
+            # A folder is a target only with a main.rs.
+            (["crates/orbit-bus/tests/bus/fleet.rs"], {("orbit", "orbit-bus"): (".", ["bus"])}),
+            (["crates/proto/tests/support/mod.rs"], {}),
+            # A module of a target, in a folder without a main.rs.
+            (["conn/crates/conn-orbit/tests/restored_remote/reauthorization.rs"],
+             {("conn-core", "conn-orbit"): ("conn", ["restored_remote"])}),
+            # Built only with `runner`, a default feature of the crate.
+            (["conn/crates/conn-database/tests/helper_stdio.rs"],
+             {("conn-core", "conn-database"): ("conn", ["helper_stdio"])}),
+            (["conn/crates/conn-state/tests/reducers.rs"], {("conn-core", "conn-state"): ("conn", ["reducers"])}),
+            # An Orbit member too: tested once.
+            (["contracts/hub-shared-operations/tests/session_contract.rs"],
+             {("contracts", "orbit-hub-shared-operations"): ("contracts", ["session_contract"])}),
+            (["crates/agent/tests/deleted.rs"], {}), (["crates/orbit-bus/src/lib.rs"], {}),
+        ):
+            with self.subTest(paths=paths):
+                self.assertEqual(self.integration_tests(*paths), expected)
+
+    def test_integration_targets_need_a_runnable_test_and_a_main_file(self):
+        with self.rust_tree({
+            "c/Cargo.toml": self.PACKAGE,
+            "c/tests/plain.rs": "#[test] fn a() {}", "c/tests/ignored.rs": "#[test] #[ignore] fn a() {}",
+            "c/tests/mac.rs": '//! Doc.\n#![cfg(target_os = "macos")]\n#[test] fn a() {}',
+            "c/tests/feature.rs": '#![cfg(feature = "runner")]\n#[test] fn a() {}',
+            "c/tests/suite/main.rs": "mod part;", "c/tests/suite/part.rs": "#[test] fn a() {}",
+            "c/tests/empty/main.rs": "mod part;", "c/tests/empty/part.rs": "",
+            # The helper folder of a target never replaces the target.
+            "c/tests/plain/helper.rs": "", "c/tests/support/mod.rs": "#[test] fn a() {}", "c/tests/data.json": "{}", "cc/tests/other.rs": "#[test] fn a() {}",
+        }):
+            paths = [str(p.relative_to(check.ROOT)) for p in check.ROOT.rglob("*") if p.is_file()]
+            for order in (sorted(paths), sorted(paths, reverse=True)):
+                self.assertEqual(check.integration_targets([*order, "c/tests/deleted.rs"], "c"), ["plain", "suite"])
+
+    def test_integration_targets_are_the_ones_cargo_builds(self):
+        test = "#[test] fn a() {}"
+        declared = '''
+            [features]
+            default = ["on"]
+            on = []
+            off = []
+            [[test]]
+            name = "renamed"
+            path = "tests/original.rs"
+            [[test]]
+            name = "elsewhere"
+            path = "checks/run.rs"
+            [[test]]
+            name = "plain"
+            [[test]]
+            name = "folder"
+            [[test]]
+            name = "own_main"
+            harness = false
+            [[test]]
+            name = "enabled"
+            required-features = ["on"]
+            [[test]]
+            name = "disabled"
+            required-features = ["off"]
+        '''
+        files = {
+            "c/tests/original.rs": "mod shared; " + test, "c/checks/run.rs": "mod beside; " + test,
+            "c/checks/beside.rs": "", "c/tests/plain.rs": test, "c/tests/folder/main.rs": test,
+            "c/tests/own_main.rs": test, "c/tests/enabled.rs": test, "c/tests/disabled.rs": test,
+            "c/tests/found.rs": 'mod shared; #[path = "found/part.rs"] mod part;', "c/tests/found/part.rs": test,
+            "c/tests/shared.rs": "", "c/tests/suite/main.rs": test,
+        }
+        for autotests, discovered in (("", ["found", "suite"]), ("autotests = true\n", ["found", "suite"]),
+                                      ("autotests = false\n", [])):
+            with self.subTest(autotests=autotests), self.rust_tree(
+                    {**files, "c/Cargo.toml": self.PACKAGE + autotests + declared}):
+                for paths, expected in (
+                    (files, sorted(["elsewhere", "enabled", "folder", "plain", "renamed", *discovered])),
+                    (["c/tests/original.rs"], ["renamed"]), (["c/checks/beside.rs"], ["elsewhere"]),
+                    (["c/tests/found/part.rs"], [t for t in discovered if t == "found"]),
+                    # Every target that holds the changed module.
+                    (["c/tests/shared.rs"], sorted(["renamed", *(t for t in discovered if t == "found")])),
+                    (["c/tests/own_main.rs", "c/tests/disabled.rs"], []),
+                ):
+                    self.assertEqual(check.integration_targets(list(paths), "c"), expected)
+
+    def test_default_features_decide_what_is_built(self):
+        manifest = {"features": {
+            "default": ["a", "dep:x", "x/y", "x?/z"], "a": ["b", "implicit"], "b": ["a"], "off": ["other"], "other": []}}
+        self.assertEqual(check.default_features(manifest), {"default", "a", "b", "implicit"})
+        self.assertEqual(check.default_features({}), set())
+        self.assertEqual(check.default_features({"features": {"off": []}}), set())
+        table = '[features]\ndefault = ["on"]\non = ["deep"]\ndeep = []\noff = []\n'
+        gated = "".join(f'#[cfg(feature = "{name}")] mod {name}; ' for name in ("deep", "off"))
+        with self.rust_tree({
+            "c/Cargo.toml": self.PACKAGE + table, "crates/hub/Cargo.toml": self.PACKAGE + table,
+            check.HUB_ROOT: gated, **{f"{self.HUB}/{name}.rs": "#[test] fn a() {}" for name in ("deep", "off")},
+            **{f"c/tests/{name}.rs": f'#![cfg(feature = "{name}")]\n#[test] fn a() {{}}' for name in ("deep", "off")},
+            "c/tests/without.rs": '#[cfg(not(feature = "deep"))] #[test] fn a() {}',
+        }):
+            self.assertEqual(check.integration_targets(
+                [f"c/tests/{name}.rs" for name in ("deep", "off", "without")], "c"), ["deep"])
+            self.assertEqual(check.hub_test_filters([f"{self.HUB}/{name}.rs" for name in ("deep", "off")]), ["deep"])
+
+    def test_a_macro_that_writes_tests_has_no_known_count(self):
+        test = "#[test] fn a() {}"
+        for body, unbounded in (
+            ("{ ($($n:ident)*) => { $(#[test] fn $n() { if true {} })* }; }", True),
+            ("( ($n:ident) => [ #[tokio::test(start_paused = true)] async fn $n() {} ] );", True),
+            ("[ ($n:ident) => { #[laravel::test(app = app)] async fn $n() {} } ];", True),
+            ("{ ($n:ident) => { #[test] #[ignore] fn $n() {} }; }", False),
+            ('{ ($n:ident) => { #[cfg(target_os = "macos")] #[test] fn $n() {} }; }', False),
+            ("{ () => {{ let quoted = \"#[test] fn a() {}\"; quoted }}; }", False),
+        ):
+            with self.subTest(body=body), self.rust_tree({
+                "crates/hub/Cargo.toml": self.PACKAGE, "c/Cargo.toml": self.PACKAGE,
+                check.HUB_ROOT: "mod outer; mod beside;", f"{self.HUB}/beside.rs": test,
+                f"{self.HUB}/outer.rs": f"mod writer; mod plain; {test}",
+                f"{self.HUB}/outer/writer.rs": f"macro_rules! cases {body} mod caller; {test}",
+                f"{self.HUB}/outer/writer/caller.rs": "cases! { a } " + test, f"{self.HUB}/outer/plain.rs": test,
+                "c/tests/written.rs": f"macro_rules! cases {body} cases!(a);",
+            }):
+                def filters(*names):
+                    return check.hub_test_filters([f"{self.HUB}/{name}.rs" for name in names])
+                self.assertEqual(filters("outer", "beside"), ["beside"] if unbounded else ["beside", "outer"])
+                self.assertEqual(filters("outer/writer"), [] if unbounded else ["outer::writer"])
+                self.assertEqual(filters("outer/writer/caller"), [] if unbounded else ["outer::writer::caller"])
+                self.assertEqual(filters("outer/plain"), ["outer::plain"])
+                self.assertEqual(check.integration_targets(["c/tests/written.rs"], "c"), ["written"] if unbounded else [])
+        # The one macro of orbit-hub writes no test.
+        _, tests = check.rust_tests(check.HUB_ROOT, set())
+        self.assertNotIn(check.math.inf, tests.values())
+
+    def test_only_a_macro_that_writes_tests_and_escapes_its_module_defers_the_whole_crate(self):
+        test = "#[test] fn a() {}"
+        cases = "macro_rules! cases { ($n:ident) => { #[test] fn $n() {} }; }"
+        mac = '#![cfg(target_os = "macos")]'
+        everything, others = ["caller", "plain", "writer"], ["caller", "plain"]
+        for writer, expected in (
+            (cases, others),
+            (f"{cases} use cases as local; pub(crate) use other::thing;", others),
+            (f"#[macro_export] {cases}", []),
+            (f"{cases} pub(crate) use cases;", []),
+            (f"{cases} pub(super) use {{other, cases as renamed}};", []),
+            (f"{cases} mod inner {{ pub use super::*; }}", []),
+            (f"#[macro_use] mod inner {{ {cases} }} pub(crate) use cases;", []),
+            (f'{cases} #[cfg(target_os = "macos")] pub(crate) use cases;', others),
+            # Nothing a disabled module defines, calls or re-exports counts.
+            (f"mod mac {{ {mac} {cases} pub(crate) use cases; cases!(b); }}", everything),
+            # An ordinary macro of the same name, with or without a disabled one that writes tests.
+            ("macro_rules! cases { ($n:ident) => { fn $n() {} }; } pub(crate) use cases;", everything),
+            (f"mod mac {{ {mac} {cases} }} macro_rules! cases {{ () => {{}}; }} cases!();", everything),
+        ):
+            with self.subTest(writer=writer), self.rust_tree({
+                "crates/hub/Cargo.toml": self.PACKAGE, check.HUB_ROOT: "mod caller; mod plain; mod writer;",
+                f"{self.HUB}/writer.rs": f"{writer} {test}", f"{self.HUB}/plain.rs": test,
+                f"{self.HUB}/caller.rs": f"use crate::cases as generate; generate!(b); {test}",
+            }):
+                self.assertEqual(check.hub_test_filters([f"{self.HUB}/{name}.rs" for name in everything]), expected)
+        # The crate root's macros are visible everywhere. #[macro_use] hands a module's macros to its parent.
+        # A module that shadows a private macro of another one keeps its count.
+        shadow = "macro_rules! cases { () => {}; } cases!(); " + test
+        for root, expected in ((f"{cases} mod writer; mod plain;", []), ("#[macro_use] mod writer; mod plain;", []),
+                               ("mod writer; mod plain;", ["plain"])):
+            with self.subTest(root=root), self.rust_tree({
+                "crates/hub/Cargo.toml": self.PACKAGE, check.HUB_ROOT: root,
+                f"{self.HUB}/writer.rs": cases, f"{self.HUB}/plain.rs": shadow,
+            }):
+                self.assertEqual(check.hub_test_filters([f"{self.HUB}/plain.rs"]), expected)
+
+    def test_inner_cfgs_decide_for_their_file_or_inline_module(self):
+        mac = '#![cfg(target_os = "macos")]'
+        with self.rust_tree({
+            "c/Cargo.toml": self.PACKAGE, "c/tests/top.rs": f"//! Doc.\n#![allow(unused)]\n{mac}\n#[test] fn a() {{}}",
+            "c/tests/inline.rs": f"mod mac {{ {mac} mod part; #[test] fn a() {{}} mod deep {{ #[test] fn b() {{}} }} }}",
+            "c/tests/inline/mac/part.rs": "#[test] fn a() {}", "c/tests/mac/part.rs": "#[test] fn a() {}",
+            "c/tests/both.rs": f'''
+                mod mac {{ #![allow(unused)] {mac} #[test] fn a() {{}} }}
+                mod linux {{ #![cfg(target_os = "linux")] #[test] fn a() {{}} }}
+                #[test] fn a() {{}}
+            ''',
+        }):
+            self.assertEqual(check.integration_targets(
+                [p.relative_to(check.ROOT).as_posix() for p in check.ROOT.rglob("*.rs")], "c"), ["both"])
+            self.assertEqual(check.rust_tests("c/tests/both.rs", set())[1], {"linux": 1, "": 1})
+            self.assertEqual(check.rust_tests("c/tests/inline.rs", set()), ({"c/tests/inline.rs": [""]}, {}))
+            self.assertEqual(check.rust_tests("c/tests/top.rs", set()), ({}, {}))
+
+    def test_too_many_changed_integration_targets_stay_in_hosted_ci(self):
+        agent = [f"crates/agent/tests/{name}.rs" for name in
+                 ("action_codes", "cli", "conn_guest", "conn_relay", "provisioning_shell")]
+        paths = [*agent, "crates/hub/tests/cli.rs", "crates/hub/tests/extension_boundary.rs",
+                 "crates/proto/tests/dependencies.rs"]
+        found = self.integration_tests(*paths)
+        self.assertEqual(sum(len(targets) for _, targets in found.values()), check.DIRECT_INTEGRATION_TEST_LIMIT)
+        # The limit is shared by all workspaces, and leaves the unit tests alone.
+        paths.append("contracts/hub-shared-operations/tests/session_contract.rs")
+        self.assertEqual(self.integration_tests(*paths), {})
+        self.assertEqual(set(self.direct_tests(*paths)[0]), {"orbit", "contracts"})
+
     def test_orbit_direct_clippy_includes_non_member_inputs_and_excludes_inert_sources(self):
         proto = "crates/proto/src/lib.rs"
         for path, extra in (
@@ -2656,6 +3006,7 @@ esac
         ):
             with self.subTest(paths=paths):
                 steps, info = self.cli_steps(*paths)
+                steps = [s for s in steps if s.label != check.HUB_TARGETED_TEST_LABEL]
                 full, original = check.plan(paths)
                 expected = [s for s in check.task_check_profile(full) if s.group == "orbit"]
                 expected[0].argv = fmt_argv
