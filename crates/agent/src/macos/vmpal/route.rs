@@ -1039,27 +1039,48 @@ pub(crate) mod fake {
     /// The handshake can finish before macOS delivers the connection to the listener.
     /// Require the new client's peer address, even if an earlier probe is queued.
     pub(crate) fn assert_holder_accepts(holder: &TcpListener, at: SocketAddrV4) {
-        holder.set_nonblocking(true).unwrap();
         let client = connect(at).unwrap();
+        if let Err(missed) = accepts_client(holder, &client, Duration::from_secs(3)) {
+            // Whether the host delivers to this address now, whatever became of the one connection.
+            let delivers = accepts(*placed(at).ip());
+            panic!("{missed}; a new listener on its address gets a connection: {delivers}");
+        }
+    }
+
+    /// Waits up to `limit` until `holder` accepts `client`. Otherwise it answers what came instead: a connection that is
+    /// never delivered and one that comes from another peer are different failures.
+    pub(super) fn accepts_client(
+        holder: &TcpListener,
+        client: &TcpStream,
+        limit: Duration,
+    ) -> Result<(), String> {
+        holder.set_nonblocking(true).unwrap();
         let expected = client.local_addr().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + limit;
+        let (mut others, mut aborted) = (Vec::new(), 0);
         loop {
             match holder.accept() {
-                Ok((_, peer)) if peer == expected => return,
-                Ok(_) => {}
+                Ok((_, peer)) if peer == expected => return Ok(()),
+                Ok((_, peer)) => others.push(peer),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => aborted += 1,
                 Err(e)
                     if matches!(
                         e.kind(),
-                        std::io::ErrorKind::WouldBlock
-                            | std::io::ErrorKind::Interrupted
-                            | std::io::ErrorKind::ConnectionAborted
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
                     ) => {}
                 Err(e) => panic!("holder accept failed: {e}"),
             }
-            assert!(
-                Instant::now() < deadline,
-                "holder did not accept {expected}"
-            );
+            if Instant::now() >= deadline {
+                let came = if others.is_empty() {
+                    "nobody else came".to_owned()
+                } else {
+                    format!("it accepted {others:?} instead")
+                };
+                return Err(format!(
+                    "holder did not accept {expected}: {came}, {aborted} aborted, client error {:?}",
+                    client.take_error()
+                ));
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -2925,6 +2946,43 @@ mod tests {
         // Another session's stream carries on.
         assert_eq!(echo(&mut other, b"still here"), b"still here");
         routes.close(7);
+    }
+
+    /// A holder that does not get its client fails either way, and says whether nobody came or somebody else did.
+    #[test]
+    fn a_holder_without_its_client_says_who_came_instead() {
+        let listen = || StdListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let to = |listener: &StdListener| {
+            std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap()
+        };
+        let (holder, elsewhere) = (listen(), listen());
+        let limit = Duration::from_millis(500);
+
+        // An earlier connection in the queue does not stand in for the client, and does not hide it.
+        let earlier = to(&holder);
+        let client = to(&holder);
+        assert_eq!(accepts_client(&holder, &client, limit), Ok(()));
+        drop(earlier);
+
+        // This client is another listener's, as one that never reaches the holder.
+        let lost = to(&elsewhere);
+        let expected = lost.local_addr().unwrap();
+        let nobody = accepts_client(&holder, &lost, limit).unwrap_err();
+        assert!(
+            nobody.contains(&format!("did not accept {expected}")),
+            "{nobody}"
+        );
+        assert!(nobody.contains("nobody else came"), "{nobody}");
+
+        let other = to(&holder);
+        let somebody = accepts_client(&holder, &lost, limit).unwrap_err();
+        assert!(
+            somebody.contains(&format!("did not accept {expected}")),
+            "{somebody}"
+        );
+        let other = other.local_addr().unwrap().to_string();
+        assert!(somebody.contains(&other), "{somebody}");
+        assert!(!somebody.contains("nobody else came"), "{somebody}");
     }
 
     #[test]
