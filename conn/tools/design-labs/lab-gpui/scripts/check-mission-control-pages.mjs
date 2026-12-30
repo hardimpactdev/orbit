@@ -117,7 +117,7 @@ const look = () => {
   // Dashboard's, as the Tasks page's statistics.
   const line = root.querySelector(".mcx-table[data-roomy]") ? 16 : 12;
   // A card with a roomy table has its words on that line too, and so has its title.
-  starts(".mcx-card, .mcx-group-head", "own", (element) => (element.closest(".mcx-group")?.querySelector(":scope > .mcx-card > .mcx-table[data-roomy]") ? 12 : 8));
+  starts(".mcx-card, .mcx-group-head", "own", (element) => (element.closest(".mcx-runners-nodes") || element.closest(".mcx-group")?.querySelector(":scope > .mcx-card > .mcx-table[data-roomy]") ? 12 : 8));
   starts(".mcx-recording-what, .mcx-dashboard-verdict", "page", (element) => (element.closest(".mc-detail") ? 12 : 16));
   starts(".mcx-table:not(.mcx-card .mcx-table)", "page", (element) => (element.dataset.roomy ? 16 : 12));
   starts(".mc-properties:not(.mcx-card .mc-properties, dialog .mc-properties)", "page", 12);

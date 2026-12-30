@@ -110,7 +110,7 @@ export default function RunnersPage({ open }: PageProps) {
   );
   const where = (job: Job) => `${job.repository} · ${job.workflow}`;
   return (
-    <Page label="Runners" search={search} onSearch={setSearch}>
+    <Page label="Runners" line={false} search={search} onSearch={setSearch}>
       {state === "refresh failed" && (
         <p className="mcx-runners-note">
           <Status state="attention">Refresh failed, showing the previous snapshot: the Hub did not answer in time.</Status>
@@ -134,6 +134,7 @@ export default function RunnersPage({ open }: PageProps) {
         <Card title="Running and queued" count={active.length}>
           <Table
             label="Running and queued"
+            roomy
             rows={active}
             rowId={(job) => String(job.id)}
             columns={activeColumns}
@@ -146,6 +147,7 @@ export default function RunnersPage({ open }: PageProps) {
         <Card title={`Runners, ${SPAN}`} count={runners.length}>
           <Table
             label={`Runners, ${SPAN}`}
+            roomy
             rows={runners}
             rowId={(runner) => runner.name}
             columns={runnerColumns}
@@ -157,6 +159,7 @@ export default function RunnersPage({ open }: PageProps) {
         <Card title={`Recent jobs, ${SPAN}`} count={recent.length}>
           <Table
             label={`Recent jobs, ${SPAN}`}
+            roomy
             rows={recent}
             rowId={(job) => String(job.id)}
             columns={recentColumns}
