@@ -433,6 +433,17 @@ fn bounds_of(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str)
         .expect("the window is open")
 }
 
+/// The last card as painted, its edge included: the right panel's, or the thread's without one.
+fn painted_last_card(cx: &mut TestAppContext, window: AnyWindowHandle) -> Bounds<Pixels> {
+    let theme = conn_theme::theme_by_id("dark-ocean").expect("dark-ocean is built in");
+    let tokens = Tokens::derive(&theme);
+    cx.update_window(window, |_, window, _| {
+        let cards = super::shell_cards::cards(window, &tokens);
+        cards.last().expect("a card").0
+    })
+    .expect("the window is open")
+}
+
 /// Drags from `from` to `to` and returns what that selects.
 fn select(
     cx: &mut TestAppContext,
@@ -452,8 +463,8 @@ fn select(
 }
 
 /// Prints a mark in the first and the last cell of the terminal as it is drawn now, and finds both
-/// under the pointer. The actions float 4px from the top and right of `frame`, and the first row
-/// is centred on them.
+/// under the pointer. `frame` is the painted card, or its part under the drawer's line: the
+/// actions float 4px from its top and right, and the first row is centred on them.
 fn assert_grid_under_actions(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
@@ -695,13 +706,11 @@ fn the_terminal_under_the_thread_is_the_right_panels_own(cx: &mut TestAppContext
     press(cx, window, "cmd-j");
     assert!(cx.read(|cx| app.read(cx).right_panel_state_for_test().1));
     wait_until(cx, "the shell", |cx| first_row(cx, &terminal) == "agent$");
-    // What the 1px line over the terminal leaves.
+    // What the 1px line over the terminal leaves of the thread's painted card.
     let under_the_line = |cx: &mut TestAppContext| {
-        let drawer = bounds_of(cx, window, "terminal-drawer");
-        Bounds::from_corners(
-            point(drawer.left(), drawer.top() + px(1.0)),
-            point(drawer.right(), drawer.bottom()),
-        )
+        let card = painted_last_card(cx, window);
+        let line = bounds_of(cx, window, "terminal-drawer").top() + px(1.0);
+        Bounds::from_corners(point(card.left(), line), card.bottom_right())
     };
     let height = |cx: &mut TestAppContext| bounds_of(cx, window, "terminal-drawer").size.height;
     render_frames(cx, window);
@@ -768,14 +777,27 @@ fn the_terminal_under_the_thread_is_the_right_panels_own(cx: &mut TestAppContext
     let all = cx.read(|cx| terminal.read(cx).selection_for_test());
     let all = all.expect("the terminal has the keyboard");
     assert!(all.contains("A 675px high"), "{all:?}");
-    let frame = bounds_of(cx, window, "terminal-panel");
+    let frame = painted_last_card(cx, window);
     assert_grid_under_actions(cx, window, &terminal, &server, frame, "at the right");
     wait_for_size(cx, &terminal, &mut server);
+
+    // A card of 741px holds 9px, 40 rows of 18px and 12px: its edge costs no row.
+    cx.simulate_window_resize(window, size(px(1_200.0), px(44.0 + 741.0 + 4.0)));
+    render_frames(cx, window);
+    let frame = painted_last_card(cx, window);
+    assert_eq!(frame.size.height, px(741.0));
+    let (cell, _, rows) = drawn(cx, &terminal);
+    assert_eq!((cell.size.height, rows), (px(18.0), 40));
+    let end = cell.top() + cell.size.height * f32::from(rows);
+    assert_eq!(frame.bottom() - end, px(12.0));
+    assert_grid_under_actions(cx, window, &terminal, &server, frame, "741px high");
+    wait_for_size(cx, &terminal, &mut server);
+    assert_eq!(heard_size(&mut server).map(|(_, rows)| rows), Some(40));
 
     // A smaller window, then a larger font.
     cx.simulate_window_resize(window, size(px(1_000.0), px(620.0)));
     render_frames(cx, window);
-    let frame = bounds_of(cx, window, "terminal-panel");
+    let frame = painted_last_card(cx, window);
     assert_grid_under_actions(cx, window, &terminal, &server, frame, "small");
     let (cell, ..) = drawn(cx, &terminal);
     cx.update(|cx| {

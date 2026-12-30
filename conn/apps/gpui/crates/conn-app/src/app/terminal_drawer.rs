@@ -11,6 +11,7 @@ use gpui_kit::{
 use super::ConnMacApp;
 use crate::a11y::ConnA11yExt as _;
 use crate::panels::terminal::TerminalPanel;
+use crate::shell::CARD_EDGE_PX;
 use conn_ui::chrome;
 
 /// The drag handle straddles the drawer's top edge (`h-1.5` in Conn).
@@ -52,7 +53,9 @@ pub(crate) fn render_terminal_drawer(
         .test_support()
         .relative()
         .flex_shrink_0()
-        .w_full()
+        // The terminal's insets count from the painted card, so the drawer covers its edge too.
+        .mx(px(-CARD_EDGE_PX))
+        .mb(px(-CARD_EDGE_PX))
         .h(px(height))
         .border_t_1()
         .border_color(chrome::bar_line(tokens))
