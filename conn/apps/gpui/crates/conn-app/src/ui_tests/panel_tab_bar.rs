@@ -313,6 +313,14 @@ fn the_widest_open_tab_fits_the_narrowest_panel(cx: &mut TestAppContext) {
     let away = bar.scroll_away(cx);
     render_frames(cx, bar.window);
     assert_eq!(bar.measure(cx).1, away);
+    // A page that retitles itself changes how close the controls stand, and still moves nothing.
+    for title in ["Short", "A page with a much longer title"] {
+        cx.update(|cx| page.update(cx, |page, cx| page.title_changed_for_test(title, cx)))
+            .expect("the browser is there");
+        render_frames(cx, bar.window);
+        let (strip, tab, _) = bar.measure(cx);
+        assert!(tab.right() > strip.right(), "{title}: {tab:?}");
+    }
     resize(cx, super::TEST_WINDOW_WIDTH);
     let again = assert_header(cx, false, "wide again");
     assert_eq!(again, roomy, "with room everything stands as designed");
@@ -326,6 +334,7 @@ fn the_widest_open_tab_fits_the_narrowest_panel(cx: &mut TestAppContext) {
         app.set_panel_addons_for_test(vec![addon], cx);
         app.select_right_panel_tab(RightPanelTab::Addon(ROUTED.to_owned()), cx);
     });
+    let mut strip_at_420 = px(0.0);
     for (window, panel) in [
         (super::TEST_WINDOW_WIDTH, 900.0),
         (super::TEST_WINDOW_WIDTH, 420.0),
@@ -334,11 +343,36 @@ fn the_widest_open_tab_fits_the_narrowest_panel(cx: &mut TestAppContext) {
     ] {
         resize(cx, window);
         bar.set_width(cx, panel);
-        assert_header(
+        let controls = assert_header(
             cx,
             true,
             &format!("a route, {panel}px in a {window}px window"),
         );
+        if panel == 420.0 {
+            strip_at_420 = controls[0].size.width;
+        }
+    }
+
+    // Scrolled away by hand, then narrower. The route takes up the whole change, so the strip is
+    // as wide as before, and the tab is back in the first frame all the same.
+    resize(cx, super::TEST_WINDOW_WIDTH);
+    for (from, to) in [(420.0, 360.0), (360.0, 420.0), (420.0, 400.0)] {
+        bar.set_width(cx, from);
+        let away = bar.scroll_away(cx);
+        for _ in 0..3 {
+            bar.update(cx, |_, _| {});
+        }
+        assert_eq!(bar.measure(cx).1, away, "a repaint at {from}px");
+        cx.update(|cx| {
+            bar.app.update(cx, |app, cx| {
+                app.set_drawer_and_width_for_test(false, to);
+                cx.notify();
+            })
+        });
+        cx.update_window(bar.window, |_, window, cx| window.render_frame(cx))
+            .expect("the window is open");
+        bar.assert_open_tab_is_whole(cx, &format!("{from}px to {to}px, the first frame"));
+        assert_eq!(bar.measure(cx).0.size.width, strip_at_420, "{to}px");
     }
 }
 

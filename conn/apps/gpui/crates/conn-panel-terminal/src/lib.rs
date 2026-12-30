@@ -14,7 +14,7 @@
 use conn_ui::a11y::ConnA11yExt as _;
 use conn_ui::chrome::{self, BarButtonState, ConnTooltipExt as _};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -255,14 +255,18 @@ struct RemoteState {
     size: AtomicU32,
     /// The server has this session attached: requests may go out. False while it reattaches.
     online: watch::Sender<bool>,
+    /// A `terminal.clear` is on its way.
+    clearing: watch::Sender<bool>,
 }
 
 impl RemoteState {
     fn new(size: GridSize) -> Self {
         let (online, _) = watch::channel(false);
+        let (clearing, _) = watch::channel(false);
         let state = Self {
             size: AtomicU32::new(0),
             online,
+            clearing,
         };
         state.set_size(size);
         state
@@ -295,8 +299,8 @@ struct RemoteLink {
 }
 
 impl RemoteLink {
-    fn clear(&self, shared: &SharedState) {
-        shared.owed().ask();
+    fn clear(&self, shared: &SharedState, row: String) {
+        shared.owed().ask(row);
         let _ = self.ops.send(RemoteOp::Clear);
     }
 }
@@ -385,8 +389,8 @@ pub struct TerminalPanel {
     connection: Option<Connection>,
     sessions: HashMap<SessionKey, TerminalSession>,
     /// Terminals whose session went before their server had carried out a Clear. The next session
-    /// asks for it again.
-    owed_clears: HashSet<SessionKey>,
+    /// asks for it again. Each with the text of the row it kept.
+    owed_clears: HashMap<SessionKey, String>,
     /// The last request for each terminal that has had its shell ([`TerminalStart::Asked`]).
     served: HashMap<SessionKey, u64>,
     /// When each session was last on screen (a tick of [`Self::shown_tick`]), so the cap on
@@ -431,7 +435,7 @@ impl TerminalPanel {
             target: TerminalTarget::default(),
             connection: None,
             sessions: HashMap::new(),
-            owed_clears: HashSet::new(),
+            owed_clears: HashMap::new(),
             served: HashMap::new(),
             shown_at: HashMap::new(),
             shown_tick: 0,
@@ -546,9 +550,12 @@ impl TerminalPanel {
     fn remove_session(&mut self, key: &SessionKey) -> Option<TerminalSession> {
         self.shown_at.remove(key);
         let session = self.sessions.remove(key)?;
-        if session.shared.owed().unanswered > 0 {
-            self.owed_clears.insert(key.clone());
+        let mut owed = session.shared.owed();
+        if owed.any() {
+            self.owed_clears
+                .insert(key.clone(), std::mem::take(&mut owed.row));
         }
+        drop(owed);
         Some(session)
     }
 
@@ -842,7 +849,7 @@ impl TerminalPanel {
 
     fn start_as(&mut self, start: TerminalStart, fresh: bool, cx: &mut Context<'_, Self>) {
         let key = self.target.key.clone();
-        let owed = self.owed_clears.contains(&key);
+        let owed = self.owed_clears.get(&key).cloned();
         let session = if start == TerminalStart::Never
             || (start == TerminalStart::Join && !self.target.remote)
         {
@@ -897,9 +904,12 @@ impl TerminalPanel {
         let Some(session) = self.session() else {
             return;
         };
-        clear_screen(&mut session.term.lock(), &session.shared);
+        let mut term = session.term.lock();
+        clear_screen(&mut term, &session.shared);
+        let row = kept_row(&term);
+        drop(term);
         if let Some(link) = &session.remote {
-            link.clear(&session.shared);
+            link.clear(&session.shared, row);
         } else {
             self.write_bytes(FORM_FEED.as_bytes().to_vec());
         }
@@ -983,7 +993,7 @@ impl TerminalPanel {
         connection: Connection,
         join: bool,
         fresh: bool,
-        owed: bool,
+        owed: Option<String>,
         cx: &mut Context<'_, Self>,
     ) -> TerminalSession {
         let config = terminal_config(&settings::current(cx));
@@ -1002,8 +1012,8 @@ impl TerminalPanel {
         let (ops_tx, ops_rx) = mpsc::unbounded_channel();
         let state = Arc::new(RemoteState::new(session.size));
         // A restart deletes the history itself. This comes before the reader hears a snapshot.
-        if owed && !fresh {
-            session.shared.owed().ask();
+        if let Some(row) = owed.filter(|_| !fresh) {
+            session.shared.owed().ask(row);
             let _ = ops_tx.send(RemoteOp::Clear);
         }
         let reader = remote_reader(
@@ -1021,7 +1031,7 @@ impl TerminalPanel {
             thread_id,
             session.shared.clone(),
             ops_rx,
-            state.online.subscribe(),
+            state.clone(),
         );
         session.remote = Some(RemoteLink {
             connection,
@@ -1095,6 +1105,7 @@ impl TerminalPanel {
             return;
         }
         session.input_lost = false;
+        session.shared.answer().typed(&bytes);
         if let Some(link) = &session.remote {
             for chunk in write_chunks(&bytes) {
                 let _ = link.ops.send(RemoteOp::Write(chunk));
@@ -1678,30 +1689,72 @@ const FORM_FEED: &str = "\x0c";
 ///
 /// The shell clears the screen, and Alacritty moves a cleared screen into the scrollback, the row
 /// Clear kept with it. So that one clear becomes an erase, which moves nothing. It is the shell's
-/// only while the output has not left that row: once a line is complete, or a terminal busy with a
-/// program shows the form feed as `^L`, what the screen holds is new output, and a clear moves it
-/// into the scrollback as ever.
-#[derive(Debug, Default)]
+/// only while nothing new is on the screen: until then the output may echo what was typed, and
+/// style and edit the row. Anything else, such as other text, a line feed or a cursor that leaves
+/// the row, comes from a program, whose clear moves the screen into the scrollback as ever.
+#[derive(Default)]
 struct ClearAnswer {
     awaited: bool,
-    /// How many bytes of [`ERASE_ALL`] the output ends with.
-    seen: usize,
-    /// The output ends with a caret.
-    caret: bool,
+    /// What was typed since the last key that is no text. Its echo can be late.
+    typed: Vec<u8>,
+    /// The text since the output last moved in the row.
+    text: Vec<u8>,
+    /// The cursor just went to the first cell, as a shell has it do before it clears the screen.
+    home: bool,
+    escape: Escape,
 }
 
-const ERASE_ALL: &[u8] = b"\x1b[2J";
+/// How far the output is in an escape sequence.
+#[derive(Default)]
+enum Escape {
+    #[default]
+    None,
+    Started,
+    Charset,
+    /// `ESC [` and the parameters so far.
+    Csi(Vec<u8>),
+    /// `ESC ]`, and whether an escape that may end it was last.
+    Osc(bool),
+}
 
-/// What stands in for the last byte of [`ERASE_ALL`]: it drops the sequence so far, then erases
-/// from the first cell on, with the cursor back where it was.
-const ERASE_IN_PLACE: &[u8] = b"\x18\x1b7\x1b[H\x1b[J\x1b8";
+/// What a byte of the output means for the answer.
+enum Heard {
+    Nothing,
+    Answer,
+    Other,
+}
+
+/// More typed text than this is a paste, whose echo does not wait for a Clear.
+const TYPED_BYTES: usize = 4096;
+
+/// What stands in for the last byte of `ESC [ 2 J`: it drops the sequence so far, then erases from
+/// the cursor on. The cursor is in the first cell.
+const ERASE_FROM_HOME: &[u8] = b"\x18\x1b[J";
+/// The same with the cursor elsewhere in the row Clear kept, the first one: the row up to the
+/// cursor goes too. Neither moves the cursor or replaces the one a program saved.
+const ERASE_AROUND: &[u8] = b"\x18\x1b[1J\x1b[J";
 
 impl ClearAnswer {
     fn await_it(&mut self, awaited: bool) {
         *self = Self {
             awaited,
+            typed: std::mem::take(&mut self.typed),
             ..Self::default()
         };
+    }
+
+    fn typed(&mut self, input: &[u8]) {
+        if input == FORM_FEED.as_bytes() {
+            return;
+        }
+        let text = input.iter().rposition(|byte| is_control(*byte));
+        if text.is_some() {
+            self.typed.clear();
+        }
+        self.typed
+            .extend_from_slice(&input[text.map_or(0, |at| at + 1)..]);
+        let excess = self.typed.len().saturating_sub(TYPED_BYTES);
+        self.typed.drain(..excess);
     }
 
     /// The output as the emulator gets it.
@@ -1710,24 +1763,111 @@ impl ClearAnswer {
             return Cow::Borrowed(output);
         }
         for (at, &byte) in output.iter().enumerate() {
-            let shown = self.caret && byte == b'L';
-            if shown || matches!(byte, b'\n' | b'\x0b' | b'\x0c') {
-                self.awaited = false;
-                break;
-            }
-            self.caret = byte == b'^';
-            self.seen = match byte {
-                b'\x1b' => 1,
-                _ if ERASE_ALL.get(self.seen) == Some(&byte) => self.seen + 1,
-                _ => 0,
-            };
-            if self.seen == ERASE_ALL.len() {
-                self.awaited = false;
-                return Cow::Owned([&output[..at], ERASE_IN_PLACE, &output[at + 1..]].concat());
+            match self.hear(byte) {
+                Heard::Nothing => {}
+                Heard::Other => {
+                    self.await_it(false);
+                    break;
+                }
+                Heard::Answer => {
+                    let erase = if self.home {
+                        ERASE_FROM_HOME
+                    } else {
+                        ERASE_AROUND
+                    };
+                    self.await_it(false);
+                    return Cow::Owned([&output[..at], erase, &output[at + 1..]].concat());
+                }
             }
         }
         Cow::Borrowed(output)
     }
+
+    fn hear(&mut self, byte: u8) -> Heard {
+        let (escape, heard) = match std::mem::take(&mut self.escape) {
+            Escape::None => match byte {
+                b'\x1b' => (Escape::Started, Heard::Nothing),
+                b'\x07' => (Escape::None, Heard::Nothing),
+                b'\r' | b'\x08' if !self.home => {
+                    self.text.clear();
+                    (Escape::None, Heard::Nothing)
+                }
+                _ => (Escape::None, self.hear_text(byte)),
+            },
+            Escape::Started => match byte {
+                b'[' => (Escape::Csi(Vec::new()), Heard::Nothing),
+                b']' => (Escape::Osc(false), Heard::Nothing),
+                b'(' | b')' => (Escape::Charset, Heard::Nothing),
+                b'=' | b'>' => (Escape::None, Heard::Nothing),
+                _ => (Escape::None, Heard::Other),
+            },
+            Escape::Charset => (Escape::None, Heard::Nothing),
+            Escape::Csi(mut params) => match byte {
+                0x20..=0x3f if params.len() < 64 => {
+                    params.push(byte);
+                    (Escape::Csi(params), Heard::Nothing)
+                }
+                _ => (Escape::None, self.hear_sequence(&params, byte)),
+            },
+            Escape::Osc(ending) => match byte {
+                b'\x07' => (Escape::None, Heard::Nothing),
+                b'\\' if ending => (Escape::None, Heard::Nothing),
+                _ => (Escape::Osc(byte == b'\x1b'), Heard::Nothing),
+            },
+        };
+        self.escape = escape;
+        heard
+    }
+
+    fn hear_text(&mut self, byte: u8) -> Heard {
+        if self.home || is_control(byte) {
+            return Heard::Other;
+        }
+        self.text.push(byte);
+        let blank = self.text.iter().all(|byte| *byte == b' ');
+        let echo = self
+            .typed
+            .windows(self.text.len())
+            .any(|typed| typed == self.text);
+        if blank || echo {
+            Heard::Nothing
+        } else {
+            Heard::Other
+        }
+    }
+
+    fn hear_sequence(&mut self, params: &[u8], last: u8) -> Heard {
+        let in_row = match last {
+            b'J' if params == b"2" => return Heard::Answer,
+            b'H' | b'f' if matches!(params, b"" | b";" | b"1" | b"1;1") => {
+                self.home = true;
+                return Heard::Nothing;
+            }
+            b'm' => return Heard::Nothing,
+            b'h' | b'l' => {
+                // Application cursor, wrapping, the cursor's look, focus reports, bracketed paste
+                // and synchronized output leave the screen alone.
+                let modes: [&[u8]; 7] =
+                    [b"?1", b"?7", b"?12", b"?25", b"?1004", b"?2004", b"?2026"];
+                return if modes.contains(&params) {
+                    Heard::Nothing
+                } else {
+                    Heard::Other
+                };
+            }
+            b'J' => matches!(params, b"" | b"0"),
+            _ => b"KCDGPX@ncqu".contains(&last),
+        };
+        if !in_row || self.home {
+            return Heard::Other;
+        }
+        self.text.clear();
+        Heard::Nothing
+    }
+}
+
+fn is_control(byte: u8) -> bool {
+    byte < b' ' || byte == 0x7f
 }
 
 /// A local shell's PTY, whose output passes [`ClearAnswer`].
@@ -1752,7 +1892,7 @@ impl WatchedPty {
 impl Read for WatchedOutput {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         // The output grows at most once, by less than what stands in.
-        let room = buf.len().saturating_sub(ERASE_IN_PLACE.len());
+        let room = buf.len().saturating_sub(ERASE_AROUND.len());
         if room == 0 {
             return self.file.read(buf);
         }
@@ -1818,39 +1958,71 @@ impl OnResize for WatchedPty {
 /// holds what was cleared.
 #[derive(Debug, Default)]
 struct OwedClears {
-    /// Clears without an answer yet.
-    unanswered: usize,
-    /// Clears the stream has not told of yet (`cleared`), so a snapshot on its way may be from
-    /// before them.
+    /// Clears not sent yet.
+    unsent: usize,
+    /// One is sent, and its answer is not here yet.
+    in_flight: bool,
+    /// Clears the stream has not told of yet (`cleared`). A server that drops a slow viewer's
+    /// events for a new snapshot never tells.
     unheard: usize,
+    /// The text of the row the last Clear kept.
+    row: String,
+}
+
+/// What a snapshot holds, by the Clears that are owed when it arrives.
+#[derive(Debug, PartialEq, Eq)]
+enum Remembered {
+    /// Nothing that was cleared.
+    Fresh,
+    /// What a Clear not sent yet will clear.
+    Stale,
+    /// Either: a Clear is on its way, or its answer overtook the stream. Only a new attach tells.
+    InDoubt,
 }
 
 impl OwedClears {
-    fn ask(&mut self) {
-        self.unanswered += 1;
+    fn ask(&mut self, row: String) {
+        self.unsent += 1;
         self.unheard += 1;
+        self.row = row;
     }
 
-    fn answered(&mut self) {
-        self.unanswered = self.unanswered.saturating_sub(1);
+    fn send(&mut self) {
+        self.unsent = self.unsent.saturating_sub(1);
+        self.in_flight = true;
+    }
+
+    /// The one sent came to an end. One whose connection went is to be sent again.
+    fn settle(&mut self, answered: bool) {
+        self.in_flight = false;
+        if !answered {
+            self.unsent += 1;
+        }
     }
 
     fn heard(&mut self) {
         self.unheard = self.unheard.saturating_sub(1);
     }
 
+    fn any(&self) -> bool {
+        self.unsent > 0 || self.in_flight
+    }
+
     /// A new attach starts. Its snapshot is from after every Clear the server has answered.
     fn attach(&mut self) {
-        if self.unanswered == 0 {
+        if !self.any() {
             self.unheard = 0;
         }
     }
 
-    /// Whether the snapshot that arrives may still hold what was cleared.
-    fn stale_snapshot(&mut self) -> bool {
-        let stale = self.unanswered > 0 || self.unheard > 0;
-        self.attach();
-        stale
+    fn snapshot(&self) -> Remembered {
+        if self.unsent > 0 {
+            Remembered::Stale
+        } else if self.in_flight || self.unheard > 0 {
+            Remembered::InDoubt
+        } else {
+            Remembered::Fresh
+        }
     }
 }
 
@@ -1871,6 +2043,15 @@ fn clear_screen(term: &mut Term<Listener>, shared: &SharedState) {
         term.selection = None;
     }
     shared.answer().await_it(!full_screen);
+}
+
+/// The row with the cursor, as Clear leaves it.
+fn kept_row(term: &Term<Listener>) -> String {
+    if term.mode().contains(TermMode::ALT_SCREEN) {
+        return String::new();
+    }
+    let row = row_text(term.grid(), term.grid().cursor.point.line);
+    row.trim_end().to_owned()
 }
 
 /// Clears `grid` but for the row with the cursor.
@@ -1906,6 +2087,9 @@ struct RemoteOutcome {
     ready: bool,
     /// The screen changed.
     redraw: bool,
+    /// The snapshot may be from before a Clear and does not show. A new attach brings one that is
+    /// not.
+    again: bool,
     /// The shell ended or the server refused it.
     end: Option<RemoteEnd>,
 }
@@ -1929,8 +2113,16 @@ fn replace_screen(
     // RIS resets the emulator, then the scrollback goes (`ESC [ 3 J`).
     processor.advance(&mut *term, b"\x1bc\x1b[3J");
     processor.advance(&mut *term, history.as_bytes());
-    if shared.owed().stale_snapshot() {
+    let owed = shared.owed();
+    if owed.snapshot() == Remembered::Stale {
         clear_screen(&mut term, shared);
+        // The row with the cursor stays only where it showed already.
+        let shown = !owed.row.is_empty() && kept_row(&term).starts_with(&owed.row);
+        if !shown && !term.mode().contains(TermMode::ALT_SCREEN) {
+            let grid = term.grid_mut();
+            grid.reset_region(..=GridLine(0));
+            grid.cursor.point.column = Column(0);
+        }
     }
 }
 
@@ -1943,6 +2135,14 @@ fn apply_remote_event(
 ) -> RemoteOutcome {
     use conn_contract::TerminalSessionStatus as Status;
     match event {
+        TerminalAttachStreamEvent::Snapshot(_) | TerminalAttachStreamEvent::Restarted(_)
+            if shared.owed().snapshot() == Remembered::InDoubt =>
+        {
+            RemoteOutcome {
+                again: true,
+                ..RemoteOutcome::default()
+            }
+        }
         TerminalAttachStreamEvent::Snapshot(event) => {
             let snapshot = event.snapshot;
             replace_screen(term, shared, processor, &snapshot.history);
@@ -1958,6 +2158,7 @@ fn apply_remote_event(
             RemoteOutcome {
                 ready: true,
                 redraw: true,
+                again: false,
                 end,
             }
         }
@@ -1966,6 +2167,7 @@ fn apply_remote_event(
             RemoteOutcome {
                 ready: true,
                 redraw: true,
+                again: false,
                 end: None,
             }
         }
@@ -2043,16 +2245,21 @@ fn remote_reader(
                 return;
             };
             shared.owed().attach();
-            let (_stream, mut events) = connection.stream_json("terminal.attach", payload);
+            let (stream, mut events) = connection.stream_json("terminal.attach", payload);
             let started = Instant::now();
             let mut ended = false;
             let mut heard = false;
+            let mut again = false;
             while let Some(raw) = events.recv().await {
                 heard = true;
                 let Ok(event) = serde_json::from_value::<TerminalAttachStreamEvent>(raw) else {
                     continue;
                 };
                 let outcome = apply_remote_event(&term, &shared, &mut processor, event);
+                if outcome.again {
+                    again = true;
+                    break;
+                }
                 if outcome.ready {
                     // The shell is there. Without a folder a later attach only joins it: a server
                     // that lost it meanwhile starts no other behind the user's back.
@@ -2085,6 +2292,21 @@ fn remote_reader(
             }
             if ended {
                 return;
+            }
+            if again {
+                // The shell is there. The Clear on its way settles first, then the next snapshot
+                // tells what there is.
+                connection.cancel_stream(stream);
+                asked.cwd = None;
+                state.online.send_replace(false);
+                let mut clearing = state.clearing.subscribe();
+                if clearing.wait_for(|on| !*on).await.is_err() {
+                    return;
+                }
+                if !shared.owed().any() {
+                    continue;
+                }
+                // It is still owed, so the connection went under it.
             }
             // Without a folder the server only joins. When it has no such terminal the stream ends
             // before any event. So does a connection that drops just then, but not every time.
@@ -2133,8 +2355,9 @@ fn remote_writer(
     thread_id: String,
     shared: Arc<SharedState>,
     mut ops: mpsc::UnboundedReceiver<RemoteOp>,
-    mut online: watch::Receiver<bool>,
+    state: Arc<RemoteState>,
 ) -> Task<()> {
+    let mut online = state.online.subscribe();
     cx.background_executor().spawn(async move {
         let session = serde_json::json!({
             "threadId": thread_id,
@@ -2153,18 +2376,35 @@ fn remote_writer(
                     ("terminal.resize", None)
                 }
                 RemoteOp::Clear => {
-                    // It goes out again with the next attach when the connection drops under it,
-                    // or with the next session when this one ends first.
-                    while let Err(ClientError::Connection(_) | ClientError::Closed) =
-                        clear_on_server(&connection, &session).await
-                    {
-                        if online.changed().await.is_err()
-                            || online.wait_for(|up| *up).await.is_err()
-                        {
+                    // What a dropping connection swallowed goes out again with the next attach,
+                    // or with the next session when this one ends first. The form feed goes on its
+                    // own: a second Clear would take what was printed since the first.
+                    loop {
+                        shared.owed().send();
+                        state.clearing.send_replace(true);
+                        let cleared = connection
+                            .call_json("terminal.clear", payload.clone())
+                            .await;
+                        let answered = !connection_lost(&cleared);
+                        shared.owed().settle(answered);
+                        state.clearing.send_replace(false);
+                        if answered {
+                            break;
+                        }
+                        if !attached_again(&mut online).await {
                             return;
                         }
                     }
-                    shared.owed().answered();
+                    payload["data"] = FORM_FEED.into();
+                    while connection_lost(
+                        &connection
+                            .call_json("terminal.write", payload.clone())
+                            .await,
+                    ) {
+                        if !attached_again(&mut online).await {
+                            return;
+                        }
+                    }
                     continue;
                 }
             };
@@ -2181,19 +2421,17 @@ fn remote_writer(
     })
 }
 
-/// Empties the server's history of the terminal, then has the shell draw its prompt into it, so
-/// that the next attach shows the prompt too.
-async fn clear_on_server(
-    connection: &Connection,
-    session: &serde_json::Value,
-) -> Result<(), ClientError> {
-    connection
-        .call_json("terminal.clear", session.clone())
-        .await?;
-    let mut redraw = session.clone();
-    redraw["data"] = FORM_FEED.into();
-    connection.call_json("terminal.write", redraw).await?;
-    Ok(())
+/// Whether a request may not have reached the server because its connection went.
+fn connection_lost<T>(answer: &Result<T, ClientError>) -> bool {
+    matches!(
+        answer,
+        Err(ClientError::Connection(_) | ClientError::Closed)
+    )
+}
+
+/// Waits for the attach after the one the last request went out with. False when none comes.
+async fn attached_again(online: &mut watch::Receiver<bool>) -> bool {
+    online.changed().await.is_ok() && online.wait_for(|up| *up).await.is_ok()
 }
 
 /// Whether two optional connections are the same one.
@@ -2907,42 +3145,66 @@ mod remote_tests {
         assert_eq!(lines(), ["% half"]);
     }
 
-    /// A snapshot from before an owed Clear shows nothing of what that Clear is to clear. One from
-    /// after it is shown whole.
+    /// A snapshot shows nothing of what an owed Clear is to clear. When it can be from before or
+    /// after one, it does not show and a new attach is asked for.
     #[test]
     fn a_snapshot_shows_nothing_an_owed_clear_is_to_clear() {
         let (term, shared) = test_term();
         let mut processor = AnsiProcessor::new();
         let mut hear = |value| {
-            apply_remote_event(&term, &shared, &mut processor, event(value));
+            let outcome = apply_remote_event(&term, &shared, &mut processor, event(value));
             let term = term.lock();
             let grid = term.grid();
-            (grid.topmost_line().0..=grid.bottommost_line().0)
+            let lines = (grid.topmost_line().0..=grid.bottommost_line().0)
                 .map(|line| row_text(grid, GridLine(line)).trim_end().to_owned())
                 .filter(|row| !row.is_empty())
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (lines, outcome.again)
         };
+        let shows = |lines: &[&str]| (lines.iter().map(ToString::to_string).collect(), false);
+        let keeps = |lines: &[&str]| (lines.iter().map(ToString::to_string).collect(), true);
         let cleared = || json!({ "type": "cleared", "threadId": "t", "terminalId": "term-1" });
         let old: String = (1..=40).map(|n| format!("old-{n}\r\n")).collect();
         let before = || snapshot(&format!("{old}% half"), "running");
         let after = || snapshot("new-1\r\nnew-2\r\n% ", "running");
+        let new = ["new-1", "new-2", "%"];
 
-        shared.owed().ask();
-        shared.owed().ask();
+        // Two Clears, neither sent: the snapshot is from before both.
+        shared.owed().ask("% half".to_owned());
+        shared.owed().ask("% half".to_owned());
         shared.owed().attach();
-        assert_eq!(hear(before()), ["% half"]);
-        assert_eq!(hear(cleared()), ["% half"]);
-        assert_eq!(hear(before()), ["% half"], "the second Clear is still owed");
-        shared.owed().answered();
-        shared.owed().answered();
-        // The answer can overtake the stream it belongs to.
-        assert_eq!(hear(before()), ["% half"]);
-        assert_eq!(hear(cleared()), ["% half"]);
-        assert_eq!(hear(after()), ["new-1", "new-2", "%"]);
-        shared.owed().ask();
-        shared.owed().answered();
+        assert_eq!(hear(before()), shows(&["% half"]));
+        // Its last row can be output this viewer never showed.
+        let unfinished = snapshot(&format!("{old}old-41 is unfin"), "running");
+        assert_eq!(hear(unfinished), shows(&[]));
+        assert_eq!(hear(before()), shows(&["% half"]));
+        shared.owed().send();
+        assert_eq!(hear(cleared()), shows(&["% half"]));
+        shared.owed().settle(true);
+        assert_eq!(hear(before()), shows(&["% half"]), "one is still owed");
+        // It is on its way: before or after, nobody can tell.
+        shared.owed().send();
+        assert_eq!(hear(before()), keeps(&["% half"]));
+        // Its answer overtook the stream, or the stream dropped `cleared`.
+        shared.owed().settle(true);
+        assert_eq!(hear(before()), keeps(&["% half"]));
+        assert_eq!(hear(after()), keeps(&["% half"]));
         shared.owed().attach();
-        assert_eq!(hear(after()), ["new-1", "new-2", "%"], "attached since");
+        assert_eq!(hear(after()), shows(&new), "attached since");
+        assert_eq!(hear(after()), shows(&new), "and again on the same stream");
+
+        // In order: sent, told, answered.
+        shared.owed().ask(String::new());
+        shared.owed().send();
+        assert_eq!(hear(cleared()), shows(&["%"]));
+        shared.owed().settle(true);
+        assert_eq!(hear(after()), shows(&new));
+        // Its connection went: it is owed again.
+        shared.owed().ask("%".to_owned());
+        shared.owed().send();
+        shared.owed().settle(false);
+        shared.owed().attach();
+        assert_eq!(hear(before()), shows(&["% half"]));
     }
 
     #[test]
@@ -3050,6 +3312,11 @@ mod clear_tests {
             self.print(cx, &answer);
         }
 
+        /// Keys the shell has not echoed yet.
+        fn press(&self, cx: &mut TestAppContext, text: &str) {
+            cx.update(|cx| self.panel.update(cx, |panel, cx| panel.send_text(text, cx)));
+        }
+
         fn clear(&self, cx: &mut TestAppContext) {
             cx.update(|cx| self.panel.update(cx, |panel, cx| panel.clear_terminal(cx)));
         }
@@ -3108,7 +3375,9 @@ mod clear_tests {
     fn an_answer_in_pieces_or_after_more_typing_leaves_one_prompt(cx: &mut TestAppContext) {
         let mut shell = Shell::new(cx);
         shell.print_lines(cx, "old", 30);
+        shell.press(cx, "echo hal");
         shell.print(cx, "% echo hal");
+        shell.press(cx, "f");
         shell.clear(cx);
         shell.print(cx, "f");
         shell.print(cx, "\x1b[H\x1b[2J");
@@ -3136,7 +3405,9 @@ mod clear_tests {
             let case = format!("{count} lines, {late:?} typed late");
             let mut shell = Shell::new(cx);
             shell.print_lines(cx, "old", count);
+            shell.press(cx, "echo hal");
             shell.print(cx, "old$ echo hal");
+            shell.press(cx, late);
             shell.clear(cx);
             shell.assert_only(cx, &["old$ echo hal"], &format!("{case}, unanswered"));
             shell.print(cx, late);
@@ -3178,25 +3449,96 @@ mod clear_tests {
         }
     }
 
+    /// A program that turned the echo off and draws with the cursor sends no line feed and shows no
+    /// form feed. What it wrote since Clear stays, and its saved cursor is its own.
+    #[gpui_kit::test]
+    fn a_program_that_moves_the_cursor_keeps_its_output_and_its_saved_place(
+        cx: &mut TestAppContext,
+    ) {
+        let draws: [(&str, &[&str], (i32, usize)); 9] = [
+            (
+                "\x1b[2;5H\x1b7done\x1b[H\x1b[2J\x1b8next",
+                &["step 1", "    done", "    next"],
+                (1, 4),
+            ),
+            (
+                "\x1b[2;5Hdone\x1b7\x1b[H\x1b[2J\x1b8next",
+                &["step 1", "    done", "        next"],
+                (1, 8),
+            ),
+            (
+                "\x1b[Bdone\x1b[H\x1b[2Jnext",
+                &["step 1", "      done", "next"],
+                (0, 0),
+            ),
+            // On the same row, behind the old text, over it, and in a colour.
+            (
+                " done\x1b[H\x1b[2Jstep 10",
+                &["step 1 done", "step 10"],
+                (0, 0),
+            ),
+            ("\rstep 2\x1b[H\x1b[2Jstep 3", &["step 2", "step 3"], (0, 0)),
+            (
+                "\x1b[10G\x1b[32mdone\x1b[m\x1b[H\x1b[2Jnext",
+                &["step 1   done", "next"],
+                (0, 0),
+            ),
+            ("\x1b[H\x1b[Knew\x1b[2J\x1b[Hnext", &["new", "next"], (0, 0)),
+            // Nothing new was drawn. The place it saved before Clear still holds.
+            ("\x1b[H\x1b[2J\x1b8next", &["      next"], (0, 6)),
+            ("\x1b[2J\x1b8next", &["      next"], (0, 6)),
+        ];
+        for (output, expected, (row, col)) in draws {
+            for cut in 0..=output.len() {
+                let case = format!("{output:?} cut at {cut}");
+                let mut shell = Shell::new(cx);
+                shell.print_lines(cx, "old", 40);
+                shell.print(cx, "step 1\x1b7");
+                shell.clear(cx);
+                shell.print(cx, &output[..cut]);
+                shell.print(cx, &output[cut..]);
+                let at = cx.read(|cx| {
+                    let panel = shell.panel.read(cx);
+                    let term = panel.session().expect("a session").term.lock();
+                    term.grid()[GridLine(row)][Column(col)].c
+                });
+                let last = expected.last().expect("a line").trim_start();
+                assert_eq!(Some(at), last.chars().next(), "{case}");
+                if cut == 0 {
+                    shell.assert_only(cx, expected, &case);
+                } else {
+                    assert_eq!(shell.lines(cx), expected, "{case}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_answer_is_erased_in_place_wherever_the_output_is_cut() {
-        let output = b"f\x1b[H\x1b[2J$ half\x1b[2J";
-        let expected = [
-            b"f\x1b[H\x1b[2".as_slice(),
-            ERASE_IN_PLACE,
-            b"$ half\x1b[2J",
-        ]
-        .concat();
-        for cut in 0..=output.len() {
-            let mut answer = ClearAnswer::default();
-            answer.await_it(true);
-            let (head, tail) = output.split_at(cut);
-            let mut passed = answer.pass(head).into_owned();
-            passed.extend_from_slice(&answer.pass(tail));
-            assert_eq!(passed, expected, "cut at {cut}");
+        for (output, before, erase) in [
+            ("f\x1b[H\x1b[2", "f\x1b[H\x1b[2", ERASE_FROM_HOME),
+            ("\x1b[?25l\x1b[1;1H\x1b[0m\x1b[2", "", ERASE_FROM_HOME),
+            (
+                "\x1b]133;A\x07\x1b[32mlf\x1b[m\x08 \x08\x1b[2",
+                "",
+                ERASE_AROUND,
+            ),
+        ] {
+            let before = if before.is_empty() { output } else { before };
+            let output = format!("{output}J$ half\x1b[2J");
+            let expected = [before.as_bytes(), erase, b"$ half\x1b[2J"].concat();
+            for cut in 0..=output.len() {
+                let mut answer = ClearAnswer::default();
+                answer.typed(b"\x1b[Ahalf");
+                answer.await_it(true);
+                let (head, tail) = output.as_bytes().split_at(cut);
+                let mut passed = answer.pass(head).into_owned();
+                passed.extend_from_slice(&answer.pass(tail));
+                assert_eq!(passed, expected, "{output:?} cut at {cut}");
+            }
+            let mut idle = ClearAnswer::default();
+            assert!(matches!(idle.pass(output.as_bytes()), Cow::Borrowed(_)));
         }
-        let mut idle = ClearAnswer::default();
-        assert!(matches!(idle.pass(output), Cow::Borrowed(_)));
     }
 
     #[gpui_kit::test]

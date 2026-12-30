@@ -310,6 +310,8 @@ struct TabBar {
     open: Option<TabId>,
     tabs: Vec<(TabId, SharedString)>,
     width: Pixels,
+    /// The header's width. Its controls can take up a change of it, so that the bar keeps its own.
+    header: Option<f32>,
 }
 
 impl TabBarScroll {
@@ -418,9 +420,11 @@ impl Element for OpenTab {
 }
 
 impl TabBar {
+    /// The bar's own width follows the open tab's title in a narrow header.
     fn differs_only_in_titles(&self, other: &Self) -> bool {
         self.open == other.open
-            && self.width == other.width
+            && self.header == other.header
+            && self.tabs != other.tabs
             && self.tabs.len() == other.tabs.len()
             && self.tabs.iter().zip(&other.tabs).all(|(a, b)| a.0 == b.0)
     }
@@ -768,12 +772,14 @@ pub(crate) fn render_panel_header(
     // Placed before the strip and as wide, so the strip scrolls in the frame that changed it.
     let settle = {
         let (tab_bar, open) = (props.tab_bar.clone(), props.active_tab.cloned());
+        let header = props.room.map(|(width, _)| width);
         canvas(
             move |bounds, window, _| {
                 let bar = TabBar {
                     open,
                     tabs: titles,
                     width: bounds.size.width,
+                    header,
                 };
                 let tab = open_layout.get().map(|id| window.layout_bounds(id));
                 tab_bar.settle(bar, bounds, tab);
