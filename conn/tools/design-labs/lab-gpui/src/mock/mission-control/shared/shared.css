@@ -434,6 +434,10 @@
 .mcx-card .mc-rows {
   --page-pad: var(--mcx-text);
 }
+/* A table has its own room over its headings and under its last row. */
+.mcx-card > :first-child:is(.mcx-table, :has(> .mcx-table:first-child)) {
+  margin-top: -4px;
+}
 .mcx-card > :last-child:is(.mcx-table, :has(.mcx-table)) {
   margin-bottom: -4px;
 }
