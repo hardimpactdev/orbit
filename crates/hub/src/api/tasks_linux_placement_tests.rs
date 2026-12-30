@@ -197,7 +197,9 @@ pub(super) async fn add_active_task_copy(
     name: &str,
 ) -> i64 {
     let id = add_active_feature(project, default_id, node, name).await;
-    idb::restrict_guest(id).await.unwrap();
+    idb::restrict_guest(id, idb::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     id
 }
 

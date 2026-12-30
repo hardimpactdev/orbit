@@ -209,7 +209,9 @@ async fn copy(project: i64, task: i64) -> u64 {
     db::instances::set_status(instance.id, "active", now)
         .await
         .unwrap();
-    db::instances::restrict_guest(instance.id).await.unwrap();
+    db::instances::restrict_guest(instance.id, db::instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     db::conn::reserve(instance.id, NODE, "10.44.0.20", (3800, 3899), now)
         .await
         .unwrap()

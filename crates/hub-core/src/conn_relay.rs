@@ -1089,6 +1089,67 @@ mod tests {
         }
     }
 
+    /// The relay serves the restricted Instance of every owner alike: to its own node and to a node with a grant to it, never
+    /// to another node. An unrestricted Instance is never served.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn the_relay_serves_restricted_instances_of_every_owner_behind_the_grant(
+        app: laravel::Application,
+    ) {
+        use db::instances::{self as idb, RestrictedGuestOwner};
+
+        let state = crate::testing::state(&app).await;
+        let now = chrono::Utc::now();
+        for (node, host) in [("host", "10.44.0.5"), ("laptop", "10.44.0.6")] {
+            db::insert_node(node, host, &[], now).await.unwrap();
+        }
+        db::record_seal_key("host", "synthetic-seal-key")
+            .await
+            .unwrap();
+        crate::presence::test_seen("host", "0.1.0", now)
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for (slug, owner) in [
+            ("task", Some(RestrictedGuestOwner::Task)),
+            ("run", Some(RestrictedGuestOwner::ScheduleRun)),
+            ("caller", Some(RestrictedGuestOwner::Caller)),
+            ("plain", None),
+        ] {
+            let slug = format!("{slug}-shop");
+            let id = crate::testing::instance_on("host", &slug, "laravel-app", idb::status::ACTIVE)
+                .await;
+            if let Some(owner) = owner {
+                idb::restrict_guest(id, owner).await.unwrap();
+            }
+            db::conn::reserve(id, "host", "10.44.0.5", (3800, 3999), now)
+                .await
+                .unwrap()
+                .unwrap();
+            db::conn::set_environment_id(id, &format!("env-{id}"), now)
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let (plain, restricted) = ids.split_last().unwrap();
+        let every: HashMap<i64, String> = restricted
+            .iter()
+            .map(|id| (*id, format!("env-{id}")))
+            .collect();
+        let served =
+            async |consumer: &str| task_environments(&state, &ids, consumer).await.unwrap();
+        assert_eq!(served("host").await, every);
+        assert_eq!(served("laptop").await, HashMap::new(), "without a grant");
+        db::access::add_grant("laptop", "host", now).await.unwrap();
+        assert_eq!(served("laptop").await, every, "with a grant");
+
+        for id in restricted {
+            let environment = task_environment(&state, *id).await.unwrap();
+            assert_eq!(environment, Some(format!("env-{id}")));
+        }
+        let refused = task_environment(&state, *plain).await.unwrap_err();
+        assert_eq!(refused.code, "conn.instance_unavailable");
+    }
+
     struct Hook {
         slug: &'static str,
         refuses: bool,

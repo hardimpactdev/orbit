@@ -1000,7 +1000,9 @@ async fn task_recovery_before_a_conversation_requires_authority_and_instance_ide
     )
     .await
     .unwrap();
-    db::instances::restrict_guest(instance.id).await.unwrap();
+    db::instances::restrict_guest(instance.id, db::instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     db::instances::set_status(instance.id, "active", now)
         .await
         .unwrap();
@@ -3400,7 +3402,9 @@ async fn wake_bind_on(
     db::instances::set_status(instance.id, instance_status, now)
         .await
         .unwrap();
-    db::instances::restrict_guest(instance.id).await.unwrap();
+    db::instances::restrict_guest(instance.id, db::instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     wake_sql(
         "UPDATE instances SET power = ?2 WHERE id = ?1",
         instance.id,
@@ -5684,7 +5688,9 @@ async fn wake_replace(project: i64, task: &Value, old: i64) -> i64 {
     db::instances::set_status(new.id, "active", now)
         .await
         .unwrap();
-    db::instances::restrict_guest(new.id).await.unwrap();
+    db::instances::restrict_guest(new.id, db::instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     wake_sql(
         "UPDATE instances SET power = ?2 WHERE id = ?1",
         new.id,

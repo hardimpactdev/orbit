@@ -2162,7 +2162,9 @@ mod tests {
         instances::set_status(copy.id, instances::status::ACTIVE, now)
             .await
             .unwrap();
-        instances::restrict_guest(copy.id).await.unwrap();
+        instances::restrict_guest(copy.id, instances::RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         assert_eq!(
             crate::extensions::taken_linux_task_slots("beast", None)
                 .await
@@ -2244,7 +2246,9 @@ mod tests {
         instances::set_status(copy.id, instances::status::ACTIVE, now)
             .await
             .unwrap();
-        instances::restrict_guest(copy.id).await.unwrap();
+        instances::restrict_guest(copy.id, instances::RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         let wakes = async {
             for _ in 0..500 {
                 let mut wake = db::Operation {

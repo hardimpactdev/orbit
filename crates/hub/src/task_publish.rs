@@ -561,7 +561,9 @@ mod tests {
             .statement()
             .await
             .unwrap();
-        instances::restrict_guest(id).await.unwrap();
+        instances::restrict_guest(id, instances::RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         (id, Commit::parse(&"c".repeat(40)).unwrap())
     }
 

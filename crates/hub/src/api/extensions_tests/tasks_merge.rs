@@ -917,7 +917,9 @@ async fn task(project: i64, branch: &str, node: &str) -> (i64, i64) {
     )
     .await
     .unwrap();
-    instances::restrict_guest(instance.id).await.unwrap();
+    instances::restrict_guest(instance.id, instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     instances::set_status(instance.id, "active", now)
         .await
         .unwrap();

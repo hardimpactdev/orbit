@@ -1211,7 +1211,9 @@ async fn a_new_model_credential_is_told_on_the_bus(app: Application) {
     db::instances::set_vm_template(id, "mac-base")
         .await
         .unwrap();
-    db::instances::restrict_guest(id).await.unwrap();
+    db::instances::restrict_guest(id, db::instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     let mut notices = agent
         .subscribe(&format!("node.{}.notice.*", identity("mac").await))
         .await

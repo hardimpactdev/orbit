@@ -281,7 +281,7 @@ async fn live_nats_ai_router_credentials_are_never_guarded_and_never_for_product
         let ([node, _], (default, task, guarded)) = fleet(&live, &keys).await;
         enable_models().await;
         exec(
-            "INSERT INTO instance_restricted_guests (instance_id) VALUES (?1)",
+            "INSERT INTO instance_restricted_guests (instance_id, owner) VALUES (?1, 'task')",
             task,
         )
         .await;
@@ -336,7 +336,9 @@ async fn mac_instance(node: &str) -> i64 {
         .await
         .unwrap();
     let id = orbit_hub_test_support::instance_on(node, node, "laravel-app", "active").await;
-    db::instances::restrict_guest(id).await.unwrap();
+    db::instances::restrict_guest(id, db::instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     id
 }
 

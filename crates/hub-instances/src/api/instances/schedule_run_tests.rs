@@ -139,6 +139,7 @@ async fn a_restricted_create_is_a_disposable_copy_the_hub_places(app: Applicatio
     assert_eq!((i.name.as_str(), i.node.as_str()), ("probe", "dev"));
     assert_eq!(i.branch.as_deref(), Some("probe"));
     assert!(idb::restricted_guest(id).await.unwrap());
+    let restricted = id;
 
     // `restricted: false` is an ordinary create.
     let (status, op) = create(
@@ -150,6 +151,17 @@ async fn a_restricted_create_is_a_disposable_copy_the_hub_places(app: Applicatio
     let id = op["data"]["input"]["instance_id"].as_i64().unwrap();
     assert!(!idb::restricted_guest(id).await.unwrap());
     finished(&s, op["data"]["id"].as_str().unwrap()).await;
+
+    // Both are feature Instances that sleep when idle. Only the unrestricted one gets a GitHub App token.
+    for (id, repository) in [(id, Some("github.com/a/shop")), (restricted, None)] {
+        let (_, shown) = call(&s, Method::GET, &format!("{INSTANCES}/{id}"), None).await;
+        assert_eq!(shown["data"]["is_task"], false, "{shown}");
+        assert_eq!(shown["data"]["purpose"], "feature", "{shown}");
+        assert!(idb::allows_idle_sleep(id, "dev").await.unwrap());
+        let found = db::github::instance_repository("dev", id).await.unwrap();
+        assert_eq!(found.as_deref(), repository);
+    }
+    assert_eq!(idb::awake_linux_task_slots("dev").await.unwrap(), 0);
     let before = operation_count().await;
 
     let run = uuid::Uuid::new_v4().to_string();
@@ -213,7 +225,9 @@ async fn a_restricted_create_never_takes_over_another_instance(app: Application)
         preview: false,
         elsewhere: None,
     };
-    let refused = super::clone_restricted(&s, clone).await.unwrap_err();
+    let refused = super::clone_restricted(&s, idb::RestrictedGuestOwner::Caller, clone)
+        .await
+        .unwrap_err();
     assert_eq!(refused.code, "instance.placement_conflict");
     assert_eq!(idb::get(taken.id).await.unwrap().unwrap(), taken);
 }
@@ -281,6 +295,11 @@ async fn a_queued_run_is_claimed_once_with_an_instance_of_its_own(app: Applicati
     assert_eq!(Some(&i.name), workflow.instance_name.as_ref());
     assert_eq!(i.branch.as_ref(), Some(&i.name));
     assert!(idb::restricted_guest(instance).await.unwrap());
+    // It is a task Instance, and takes a slot.
+    let (_, shown) = call(&s, Method::GET, &format!("{INSTANCES}/{instance}"), None).await;
+    assert_eq!(shown["data"]["is_task"], true, "{shown}");
+    assert_eq!(shown["data"]["purpose"], "task", "{shown}");
+    assert_eq!(idb::awake_linux_task_slots("dev").await.unwrap(), 1);
     // Nothing of a workflow goes into it.
     assert_eq!(won.1["data"]["input"]["agent_home_files"], json!([]));
 
@@ -382,6 +401,34 @@ async fn a_run_that_is_not_the_projects_or_no_longer_waits_is_not_claimed(app: A
         assert_eq!(run(id).await.1.lifecycle_phase, Phase::Queued);
     }
     db::set_role("dev", "app-dev", "active", Utc::now())
+        .await
+        .unwrap();
+    // Its node is full: the run waits for a slot. A caller's restricted Instance starts there and takes none.
+    let mut settings = db::get_node("dev").await.unwrap().unwrap().settings;
+    settings.task_instances = Some(true);
+    settings.task_slots = Some(1);
+    db::node_settings::set_settings("dev", &settings)
+        .await
+        .unwrap();
+    let holder = instance_on("dev", "news", "laravel-app", status::ACTIVE).await;
+    db::sql("UPDATE instances SET name = 'task-holder' WHERE id = ?1")
+        .unwrap()
+        .bind(holder)
+        .statement()
+        .await
+        .unwrap();
+    idb::restrict_guest(holder, idb::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
+    let probe = json!({"project": "shop", "name": "probe", "restricted": true});
+    let (status, answer) = create(&s, probe).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    finished(&s, answer["data"]["id"].as_str().unwrap()).await;
+    let (status, answer) = create(&s, ask(&own)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{answer}");
+    assert_eq!(code(&answer), "instance.task_capacity_reached");
+    assert_eq!(run(&own).await.1.lifecycle_phase, Phase::Queued);
+    idb::set_power(holder, idb::power::ASLEEP, Utc::now())
         .await
         .unwrap();
     let (status, answer) = create(&s, ask(&own)).await;

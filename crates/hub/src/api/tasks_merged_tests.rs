@@ -232,7 +232,9 @@ async fn published(project: i64, status: &str, approved: &str) -> (i64, i64) {
     )
     .await
     .unwrap();
-    instances::restrict_guest(instance.id).await.unwrap();
+    instances::restrict_guest(instance.id, instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     instances::set_status(instance.id, "active", now)
         .await
         .unwrap();
