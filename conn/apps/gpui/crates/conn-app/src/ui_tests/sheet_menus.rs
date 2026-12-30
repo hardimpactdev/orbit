@@ -588,3 +588,105 @@ fn the_add_menu_takes_its_clicks_over_open_vault_logins(cx: &mut TestAppContext)
         assert_eq!(kept, pinned.then_some(PanelId::Orbit), "{case}");
     }
 }
+
+/// A page's `prompt()` shares the panel with the menus: the add menu opened over it takes the
+/// clicks on its rows, and a press on the prompt beside an open menu closes the menu and leaves
+/// the prompt, the sheet and the page as they are.
+#[gpui_kit::test]
+fn the_windows_menus_work_over_and_beside_a_page_prompt(cx: &mut TestAppContext) {
+    let message = "Which name goes on the order? ".repeat(12);
+    for declarative in [true, false] {
+        let _mode = set_test_declarative_browser_enabled(Some(declarative));
+        let (window, app) = super::mount_two_thread_app(cx);
+        let (_, page) = super::open_thread_browser(cx, window, &app, "thread-selected");
+        let page = page.upgrade().expect("the page is alive");
+        let bar = cx.read(|cx| page.read(cx).laravel_toolbar());
+        cx.update(|cx| {
+            app.update(cx, |app, cx| app.set_right_panel_width_for_test(360.0, cx));
+            page.update(cx, |page, cx| page.restore(PAGE, cx));
+            bar.update(cx, |bar, cx| {
+                let data = serde_json::json!({ "request_id": "r1", "profiler": {} });
+                bar.on_page_data(serde_json::from_value(data).ok(), PAGE, cx);
+            });
+            page.update(cx, |_, cx| cx.notify());
+        });
+        // Low, so the prompt at the page's centre reaches the add menu.
+        cx.simulate_window_resize(window, gpui_kit::size(px(1440.0), px(520.0)));
+        super::render_frames(cx, window);
+        let step = |cx: &mut TestAppContext,
+                    then: &mut dyn FnMut(&mut Window, &mut gpui_kit::App)| {
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                then(w, cx);
+                w.render_frame(cx);
+            })
+            .expect("the window is open");
+            super::render_frames(cx, window);
+        };
+        step(cx, &mut |w, cx| w.click("laravel-toolbar-item-orbit", cx));
+        step(cx, &mut |_, cx| {
+            bar.update(cx, |bar, cx| bar.fill_page_for_test(cx));
+        });
+        step(cx, &mut |w, cx| {
+            page.update(cx, |page, cx| page.open_prompt_for_test(&message, w, cx));
+        });
+        let mut places = None;
+        step(cx, &mut |w, _| {
+            places = Some((w.find(SHEET).bounds(), w.find("browser.prompt").bounds()));
+        });
+        let (sheet, prompt) = places.expect("both are shown");
+        let as_before = |cx: &mut TestAppContext, when: &str| {
+            step(cx, &mut |w, cx| {
+                assert_eq!(w.find(SHEET).bounds(), sheet, "{declarative}: {when}");
+                assert_eq!(w.find("browser.prompt").bounds(), prompt, "{when}");
+                assert_eq!(page.read(cx).prompt_text_for_test(cx).as_deref(), Some(""));
+                let sent = page.read(cx).sent_pointer_for_test();
+                assert!(sent.iter().all(|(kind, ..)| *kind != "down"), "{when}");
+            });
+        };
+
+        // Beside each menu, on the prompt's padding.
+        let padding = prompt.origin + point(px(6.0), prompt.size.height - px(6.0));
+        step(cx, &mut |w, cx| w.click("right-panel-add-btn", cx));
+        step(cx, &mut |w, cx| {
+            let menu = w.find(ADD_MENU).bounds();
+            assert!(menu.intersects(&prompt) && !menu.contains(&padding));
+            press(w, padding, cx);
+        });
+        step(cx, &mut |w, _| {
+            assert!(w.try_find(ADD_MENU).is_none(), "the press closes +")
+        });
+        as_before(cx, "beside +");
+        step(cx, &mut |_, cx| {
+            app.update(cx, |app, cx| {
+                app.open_thread_menu("thread-selected".to_owned(), point(px(40.0), px(200.0)), cx);
+            });
+        });
+        assert!(cx.read(|cx| app.read(cx).thread_menu_open_for_test()));
+        step(cx, &mut |w, cx| press(w, padding, cx));
+        assert!(
+            !cx.read(|cx| app.read(cx).thread_menu_open_for_test()),
+            "{declarative}: the press closes Thread Actions"
+        );
+        as_before(cx, "beside Thread Actions");
+
+        // A row of + over the prompt.
+        step(cx, &mut |w, cx| w.click("right-panel-add-btn", cx));
+        let mut over = None;
+        step(cx, &mut |w, _| {
+            over = RightPanelTab::MENU_ORDER.into_iter().find_map(|tab| {
+                let label = panel_tab_label(&tab, &[]).to_owned();
+                let row = w.find(SharedString::from(format!("right-panel-add-{label}")));
+                let at = row.bounds().center();
+                (tab != RightPanelTab::Browser && prompt.contains(&at)).then_some((tab, at))
+            });
+        });
+        let (tab, at) = over.expect("a choice over the prompt");
+        step(cx, &mut |w, cx| press(w, at, cx));
+        let active = cx.read(|cx| {
+            let tabs = app.read(cx).right_panel_tabs();
+            tabs.active().map(PanelSurface::kind)
+        });
+        assert_eq!(active, Some(tab), "{declarative}: its panel opens");
+    }
+}

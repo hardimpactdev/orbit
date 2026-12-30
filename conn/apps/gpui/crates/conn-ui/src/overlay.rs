@@ -138,9 +138,9 @@ pub(crate) fn pressed_outside(dismiss: Dismiss, cx: &mut App) {
     cx.defer(|_| PRESSED_OUTSIDE.with(|menus| menus.borrow_mut().clear()));
 }
 
-/// The last child of a sheet that stays open under the window's menus. A left press on the sheet
-/// beside an open menu closes the menu and goes no further: the sheet does not act on it. Every
-/// other press, and the pointer, pass through to the sheet.
+/// The last child of a sheet, or of a card such as a page's prompt, that stays open under the
+/// window's menus. A left press on it beside an open menu closes the menu and goes no further: it
+/// does not act on the press. Every other press, and the pointer, pass through to it.
 pub fn sheet_guard() -> impl IntoElement {
     gpui_kit::div().absolute().inset_0().on_mouse_down(
         gpui_kit::MouseButton::Left,

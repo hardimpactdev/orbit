@@ -1965,6 +1965,7 @@ impl BrowserPanel {
                             .text_size(px(13.0))
                             .line_height(px(20.0))
                             .text_color(fg)
+                            .floating_surface()
                             .child(
                                 div()
                                     .text_color(muted)
@@ -1978,7 +1979,8 @@ impl BrowserPanel {
                                     .gap(px(8.0))
                                     .child(button("browser.prompt.cancel", "Cancel", false, cx))
                                     .child(button("browser.prompt.ok", "OK", true, cx)),
-                            ),
+                            )
+                            .child(conn_ui::overlay::sheet_guard()),
                     ),
             )
             .with_priority(chrome::PANEL_POPOVER_LAYER_PRIORITY)
@@ -2363,6 +2365,31 @@ impl BrowserPanel {
     }
 
     /// Shows the menu Chromium asks for on a right-click, as the view's callback does.
+    /// The page asks `prompt(message)`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_prompt_for_test(
+        &mut self,
+        message: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.prompt_dialog = Some(PromptDialog {
+            page: conn_web_proto::PageId(1),
+            id: conn_web_proto::DialogId(1),
+            origin: "http://bridged.test".to_owned(),
+            message: message.to_owned(),
+            input: cx.new(|cx| InputState::new(window, cx)),
+        });
+        cx.notify();
+    }
+
+    /// The text in the open prompt; `None` once it is answered.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn prompt_text_for_test(&self, cx: &gpui_kit::App) -> Option<String> {
+        let prompt = self.prompt_dialog.as_ref()?;
+        Some(prompt.input.read(cx).value().to_string())
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn open_context_menu_for_test(
         &mut self,

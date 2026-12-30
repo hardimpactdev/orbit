@@ -316,13 +316,7 @@ fn a_page_prompt_lies_above_the_vault_logins(cx: &mut TestAppContext) {
             page.laravel_toolbar
                 .update(cx, |bar, cx| bar.fill_page_for_test(cx));
             page.vault_logins.open = true;
-            page.prompt_dialog = Some(PromptDialog {
-                page: conn_web_proto::PageId(1),
-                id: conn_web_proto::DialogId(1),
-                origin: ORIGIN.to_owned(),
-                message: "Name?".to_owned(),
-                input: cx.new(|cx| InputState::new(w, cx)),
-            });
+            page.open_prompt_for_test("Name?", w, cx);
             cx.notify();
         });
     })
@@ -342,4 +336,156 @@ fn a_page_prompt_lies_above_the_vault_logins(cx: &mut TestAppContext) {
         cx.read(|cx| tab.page.read(cx).prompt_dialog.is_none()),
         "answered"
     );
+}
+
+/// The visible prompt owns the pointer: its words and its padding keep a press from the pinned
+/// panel they cover, and from the page. Its field and its buttons work, and what it covered works
+/// again once it is answered.
+#[gpui_kit::test]
+fn a_page_prompt_keeps_presses_from_what_it_covers(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt as _;
+    // Long enough that its words lie over the panel's header and its first button at once.
+    let message = "Which name goes on the order? ".repeat(12);
+    for declarative in [false, true] {
+        let case = format!("declarative {declarative}");
+        let tab = Tab::restored(cx, declarative, FIRST);
+        tab.visit(cx, FIRST, true, Commit::Last);
+        cx.simulate_window_resize(tab.window, gpui_kit::size(px(360.0), px(800.0)));
+        let dir = tempfile::tempdir().expect("a directory");
+        let saved = dir.path().join("height.json");
+        let bar = cx.read(|cx| tab.page.read(cx).laravel_toolbar());
+        cx.update(|cx| {
+            bar.update(cx, |bar, _| bar.save_height_in_for_test(saved.clone()));
+        });
+        let step = |cx: &mut TestAppContext,
+                    then: &mut dyn FnMut(&mut Window, &mut gpui_kit::App)| {
+            tab.draw(cx);
+            cx.update_window(tab.window, |_, w, cx| then(w, cx))
+                .expect("a window");
+            tab.draw(cx);
+        };
+        let ask = |cx: &mut TestAppContext| {
+            step(cx, &mut |w, cx| {
+                tab.page
+                    .update(cx, |page, cx| page.open_prompt_for_test(&message, w, cx));
+            });
+        };
+        let drag = |cx: &mut TestAppContext, from: Point<Pixels>, by: Pixels| {
+            step(cx, &mut |w, cx| {
+                let to = from + gpui_kit::point(px(0.0), by);
+                w.pointer_move(from, None, cx);
+                w.pointer_down(from, MouseButton::Left, cx);
+                w.render_frame(cx);
+                w.pointer_move(to, Some(MouseButton::Left), cx);
+                w.render_frame(cx);
+                w.pointer_up(to, MouseButton::Left, cx);
+            });
+        };
+        let click = |cx: &mut TestAppContext, at: Point<Pixels>| {
+            step(cx, &mut |w, cx| {
+                w.pointer_move(at, None, cx);
+                w.pointer_down(at, MouseButton::Left, cx);
+                w.pointer_up(at, MouseButton::Left, cx);
+            });
+        };
+        // The panel's place, and its button's place and words, which change once it acts. It asks
+        // no Hub here: the thread has no environment.
+        let panel = |cx: &mut TestAppContext| {
+            tab.draw(cx);
+            cx.update_window(tab.window, |_, w, _| {
+                let load = w.find("laravel-toolbar-orbit-load");
+                (
+                    w.find("laravel-toolbar-sheet").bounds(),
+                    load.bounds().center(),
+                    load.label().map(ToOwned::to_owned),
+                )
+            })
+            .expect("a window")
+        };
+        let pinned = |cx: &mut TestAppContext| cx.read(|cx| bar.read(cx).pinned_for_test());
+        let downs = |cx: &mut TestAppContext| {
+            cx.read(|cx| {
+                let sent = tab.page.read(cx).sent_pointer_for_test();
+                sent.iter().filter(|(kind, ..)| *kind == "down").count()
+            })
+        };
+
+        step(cx, &mut |w, cx| w.click("laravel-toolbar-item-orbit", cx));
+        // Its header goes under the prompt's first words.
+        ask(cx);
+        let mut words = Bounds::default();
+        step(cx, &mut |w, _| words = w.find("browser.prompt").bounds());
+        step(cx, &mut |w, cx| w.click("browser.prompt.cancel", cx));
+        let header = |sheet: Bounds<Pixels>| sheet.origin + gpui_kit::point(px(200.0), px(20.0));
+        let from = header(panel(cx).0);
+        drag(cx, from, words.top() + px(50.0) - from.y);
+        std::fs::remove_file(&saved).expect("a drag saves the height");
+        let covered = panel(cx);
+        let (sheet, load, says) = covered.clone();
+        let header = header(sheet);
+
+        ask(cx);
+        step(cx, &mut |w, _| {
+            let card = w.find("browser.prompt").bounds();
+            let field = w.find("browser.prompt.cancel").bounds().top() - px(48.0);
+            for at in [header, load] {
+                assert!(
+                    card.contains(&at) && at.y < field,
+                    "{case}: {at:?} in {card:?}"
+                );
+            }
+        });
+        let before = downs(cx);
+        for at in [header, load] {
+            drag(cx, at, px(40.0));
+            assert_eq!(panel(cx), covered, "{case}: a drag on the prompt");
+            click(cx, at);
+            assert_eq!(panel(cx), covered, "{case}: a click on the prompt");
+        }
+        // Its padding too, which covers the page beside the panel's band.
+        let mut padding = gpui_kit::point(px(0.0), px(0.0));
+        step(cx, &mut |w, _| {
+            padding = w.find("browser.prompt").bounds().origin + gpui_kit::point(px(6.0), px(6.0));
+        });
+        click(cx, padding);
+        assert!(!saved.exists(), "{case}: no height is saved");
+        assert_eq!(pinned(cx), Some(conn_panel_web_toolbar::PanelId::Orbit));
+        assert_eq!(downs(cx), before, "{case}: nor does the page get a press");
+
+        // Its field takes the keyboard, and its buttons answer.
+        let text =
+            |cx: &mut TestAppContext| cx.read(|cx| tab.page.read(cx).prompt_text_for_test(cx));
+        assert_eq!(text(cx).as_deref(), Some(""), "{case}: still asked");
+        step(cx, &mut |w, cx| {
+            // The field stands between the words and the buttons.
+            let cancel = w.find("browser.prompt.cancel").bounds();
+            let field = cancel.origin - gpui_kit::point(px(60.0), px(24.0));
+            w.pointer_move(field, None, cx);
+            w.pointer_down(field, MouseButton::Left, cx);
+            w.pointer_up(field, MouseButton::Left, cx);
+            w.input("Ada", cx);
+        });
+        assert_eq!(text(cx).as_deref(), Some("Ada"), "{case}");
+        step(cx, &mut |w, cx| w.click("browser.prompt.ok", cx));
+        assert_eq!(text(cx), None, "{case}: OK answers");
+        ask(cx);
+        step(cx, &mut |w, cx| w.click("browser.prompt.cancel", cx));
+        assert_eq!(text(cx), None, "{case}: Cancel answers");
+        assert_eq!(
+            panel(cx),
+            covered,
+            "{case}: the panel under them did not act"
+        );
+
+        // What the prompt covered works again.
+        click(cx, load);
+        assert_ne!(panel(cx).2, says, "{case}: the button acts");
+        drag(cx, header, px(40.0));
+        assert_eq!(
+            panel(cx).0.top(),
+            sheet.top() + px(40.0),
+            "{case}: the header"
+        );
+        assert!(saved.exists(), "{case}: and its height is saved");
+    }
 }
