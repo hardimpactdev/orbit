@@ -91,7 +91,7 @@ A call (`process.logs`, `tool.scan`, `database.tables`, `database.schema`, `data
 - **Results journal and receipts.** When a step finishes, `orbit-agent` writes the order's **kind** and result atomically (write temp file, fsync, rename) to its root-only local results journal (`0700` directory, `0600` files, retained for 7 days), publishes the receipt, waits until JetStream stores the receipt, and only then acknowledges the order. A resent order with the same ID and kind returns the journaled answer without running twice; the agent refuses an order whose ID already ran as a different action kind, never returning another action's result.
 - **Receipt routing.** One durable Hub consumer routes every receipt to its waiting job. A receipt claiming another node's order is refused. A receipt arriving while its Operation is still `running` with no waiting job yet is returned to the stream (retried after 2 seconds) so a resumed job picks it up.
 
-See [Architecture](/architecture#main-flow) for the JetStream stream layout.
+See [Hub and agent messages](/architecture/messages) for the JetStream stream layout.
 
 ## The Operation record
 
@@ -210,7 +210,7 @@ Startup recovery also puts the records an interrupted Operation held into the st
 | `schedule.run` | The Project schedule's `manual` run is `failed`, with `error_code` `operation.interrupted`. |
 | `firewall.allow`, `firewall.deny`, `firewall.remove` | The rule is `failed` when the node does not hold the change, or when it was never sent. |
 | `provider.check` | Nothing changes. Its task and the items it remembers are one write, so both exist or neither does. |
-| any | The [firewall paths](/architecture#what-the-hub-declares) it opened close, except those of [an attachment that may have written](/architecture#an-unfinished-attachment) an Instance's `.env`. This also holds for an Operation that a restored database backup held running. |
+| any | The [firewall paths](/architecture/firewall-access#what-the-hub-declares) it opened close, except those of [an attachment that may have written](/architecture/firewall-access#an-unfinished-attachment) an Instance's `.env`. This also holds for an Operation that a restored database backup held running. |
 | any | A Process still `creating` without a resumed `instance.create` or `instance.deploy` is `failed`. |
 
 Protected-port `firewall.allow` repeats complete synchronously and record a succeeded Operation.

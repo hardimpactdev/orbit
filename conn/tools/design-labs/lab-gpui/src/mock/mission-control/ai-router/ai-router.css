@@ -3,7 +3,7 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  vertical-align: middle;
+  vertical-align: top;
 }
 .mcx-ai-router-provider > .icon {
   width: 14px;

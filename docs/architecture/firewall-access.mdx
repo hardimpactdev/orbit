@@ -1,0 +1,87 @@
+---
+title: "Firewall access"
+description: "What a node opens with legacy and with strict access, the paths the Hub declares for each service, and when a freed address can be used again."
+---
+
+A snapshot's `access` says what the node's own policy opens beside the operator rules. The Hub sends `legacy`, and a missing `access` means the same. A legacy table ignores source sets and exposures. The Hub sends them all the same, so a node already holds [what it would open](#what-the-hub-declares) under strict access.
+
+A `strict` table closes everything but what is declared:
+
+| | `legacy` | `strict` |
+| --- | --- | --- |
+| WireGuard | The whole interface, and every published Docker port | Exposures |
+| SSH | From anywhere but Docker and the Instance bridge | On WireGuard, from the `admin` source set |
+| Role ports | From anywhere but Docker | Exposures. Instances still reach the node's own Caddy over the Instance bridge |
+| Managed databases on the LAN | From the /24 of their address | Exposures |
+| Cluster LAN peers | By source address | By source address, on the LAN interface and to the node's LAN address |
+
+Both keep loopback, established connections, ICMP, DHCP, WireGuard UDP on the hub, the message bus on WireGuard, private DNS on the LAN, [temporary grants](/architecture/node-firewall#temporary-grants), the Instance bridge's own rules, Docker egress, the emergency opening and the operator rules. On a strict node, an operator's allow or an exposure that covers a port `sshd` listens on opens it to nobody else: the operator's rule stays and opens the other ports it names.
+
+- **Source sets.** `source_sets` gives each name its IPv4 and IPv6 addresses, without networks. Each one becomes two nftables sets, `source_<name>_ipv4` and `source_<name>_ipv6`. Rules see host addresses, so Instances behind one node share its address. The Hub gives ports with the same members one set.
+- **Exposures.** An exposure only allows. It has a `name`, a `zone`, a `source` (`"any"` or `{"set": "<name>"}`), a `destination` (`"any"` or `{"address": "<IPv4>"}`), a `port`, a `protocol` and a `path`. All of them must match. `path` is `host` for the node itself, or `docker` for a container's published port, matched by the address and port the client used before Docker's DNAT. An operator's deny comes first. A node holds up to 256 exposures and 32 source sets of 1,024 addresses.
+- **Zones.** A zone is an interface: `wireguard`, `incus` (the Instance bridge), `cluster_lan` (the one that holds the node's recorded `lan_address`) or `wan` (the one of the default route, looked up apart for IPv4 and IPv6). On a node with one network card, `cluster_lan` and `wan` are the same interface, so name a source or a destination to keep a LAN exposure off the internet. Any other interface is in no zone, and strict opens no exposure there.
+- **When zones are looked up.** The agent resolves them when it applies a snapshot, and when an operator converges the node. It saves them with the confirmed policy, so a reboot or a lost route does not change the table. At boot the table is loaded [before the network starts](/architecture/node-firewall#load-the-table-before-the-network-starts), when none of these interfaces has to exist: rules match an interface by its name.
+- **What is refused.** A strict snapshot with an empty `admin` set, an unknown set name or a zone without an interface is refused before the kernel changes. On a shared host with an active `ufw`, access has no effect: `ufw` decides there.
+
+## What the Hub declares
+
+The Hub derives each Linux node's source sets and exposures from its own records. Rules name nodes, not Instances: the network ACL of an Instance and the login of each service still decide which Instance gets in. What a node has of itself it reaches without its own firewall, so it needs no exposure.
+
+| Service | Who gets in | From |
+| --- | --- | --- |
+| SSH (the `admin` set) | The node that runs the Hub, and every node with a grant to it | WireGuard |
+| Web ports, HTTPS also over UDP | Everyone, on a node with a web role | WireGuard and the Instance bridge |
+| | The Cluster's Router and the ingress nodes on the same LAN | The LAN |
+| | Everyone, on an `ingress` node and on one that serves a public Route itself | The internet |
+| Private DNS, NATS and the message bus | Everyone, on the node with that role | WireGuard |
+| | Everyone, on the node that NATS moves away from, until the Hub has stored the new broker | WireGuard |
+| Database servers | The nodes whose Instances attach one, worker nodes included | The network of the attachment |
+| Node Processes | The nodes whose Instances attach one, and those whose Routes proxy to one | The network of the address they use |
+| Mailpit | The `app-dev` nodes | WireGuard |
+| Reverb | The nodes whose Instances were given that listener | The network of its address |
+| Conn Server, port 3773 over TCP and UDP | The nodes in its host's `accessible_by` | WireGuard |
+| [AI Router](/concepts/ai-router), on the port of its `cliproxy_url`, while the extension is on | The `app-dev` nodes and the Macs, which send it model requests, and the Hub | The network of the address each one reaches it at |
+| A router with node keys that ended and still have to be deleted | The Hub | The network of its address |
+| [Metrics](/concepts/metrics) exporters: `node_exporter` and cAdvisor, while the extension is on | The node that runs Prometheus, and the Hub, which probes them itself | WireGuard |
+| The Caddy metrics of a node with a host exporter, port 19101 | The node that runs Prometheus | WireGuard |
+| The other services of an enabled extension | The nodes the extension names | WireGuard |
+
+- **Kept current.** Every five seconds the Hub reads its records once, derives all nodes from them and compares each with what it numbered last. Only a node whose content changed gets a new revision. A node that is away gets it with its next report. A node that is removed or gets another address leaves every set.
+- **Sent again.** A node that stays connected and does not take a revision gets the same one again, after 10 seconds at first and at most five minutes apart. That revision can be the one that takes access away. A revision conflict and a rule change that waits for its answer are left alone.
+- **Opened before use.** An Operation can need a path before a record gives it. It then opens the path itself, and the path ends with the Operation, whatever its outcome and also after a Hub restart or a restored database backup. Only [an unfinished attachment](#an-unfinished-attachment) keeps its path longer. On a strict node the Operation continues only when the node reports the revision that opens the path and that revision lets the connection through: an operator's deny comes before an exposure. A port that `sshd` listens on only counts as open for the `admin` set over WireGuard. The node reports those ports, and without that report no path to a TCP port of the node itself counts as open. A path that is on record already gets the same check, and its node can be away if it holds the current revision. Otherwise the Operation fails with `firewall.path_not_open`, which names the node. Outside an Operation, asking for a path to a strict node fails with `firewall.path_without_operation`, also when a record gives that path. Nothing waits for a node with legacy access, and a connection from a node to itself needs no path. These Operations open paths this way, and the other kinds are being built:
+  - [Moving `nats` or `bus`](/api/node/role-relocate) opens the role's ports on the destination before anything is installed there, and keeps those of the source open until the relocation ends. For `nats`, the source also opens the handoff port, 4290 over TCP, to the destination alone. That port opens before the store is staged and closes when every agent has confirmed the new broker.
+  - Enabling [Metrics](/concepts/metrics) or an exporter opens the exporter ports before the Hub probes them and before Prometheus starts.
+  - Installing `app-dev` opens the fleet's Mailpit to the node before the order goes out.
+  - Creating an Instance, a deploy and a production rollback open what the Instance attaches before their first order to its nodes. A split Instance opens the paths of both its nodes before either gets an order.
+  - Attaching a [database](/api/instance/database-add), a [WebSocket app](/api/instance/websocket-add) or a [Node service](/api/instance/node-service-attach) opens what is new to the Instance before either of its nodes gets an order, also when another Instance on the node uses the same service already. What the Instance had before is left alone. A detach opens nothing, so the node of the service can be away.
+- **Addresses and names.** An address on record only counts while its node still has it. When a node loses its LAN address, what was attached over the LAN opens nothing, on WireGuard neither. Two Clusters can use the same LAN address, so an address in a Route's upstream only means a node on the proxy's own LAN. For the same reason a port on the LAN only admits consumers on the LAN of its node: when the worker of a split Instance is in another Cluster than its web side, its LAN address is left out. A node outside every Cluster is left out too when another node on that LAN has the same address. A name counts as the address that the private DNS answers the proxy. A name it does not know opens nothing.
+- **Containers.** A port that a Docker container publishes on the address its consumers dial, or on every address, is a `docker` path. A container that publishes the same port on another address of the node leaves this one to the node's own listener.
+- **Roles.** A role opens its ports from the start of its installation. When the installation fails they close, unless the role was active before. A role that was active keeps its ports until its removal succeeds.
+- **Reverb.** The Hub records which listener the web side and the worker side of an Instance were given. A listener whose removal failed admits only the nodes that still have it. Before the Hub sends an order that can change a side's listener, it marks the side as unresolved. The node's confirmation settles it. After a lost answer the mark stays: only the last confirmed listener and that of [an unfinished attachment](#an-unfinished-attachment) let the side in, and the Hub logs the Instance. The next deploy or attachment change that succeeds settles it. A change of a database or a Node service leaves the listener as it is, also when another one comes first by then. After a Hub rollback, an earlier release can give out listeners without recording them. The next start of a release that does works them out from the Operations, and marks a side where they allow more than one. A node with such a listener must not get strict access before that.
+- **Extensions.** The Hub asks only the enabled ones what their services use. It asks every extension, enabled or not, what its cleanup still has to reach, and opens that to the Hub alone. When one does not answer, every node keeps the revision it has.
+- **AI Router.** The host in `cliproxy_url` can be an address or a private name, and both open the same port of the same node. A name counts for each node as the address that the private DNS answers it. When a Route serves that name on the port in the URL, nothing more opens: the Route has its web access. A host outside the fleet opens nothing. Without a client key in the setup only the Hub gets in, because the nodes send nothing there. After you replace or destroy the setup, or turn the extension off, no node gets in any more. The Hub keeps its way to the router only while a node key that ended still has to be deleted there, over failed attempts and restarts. A new setup, a destroy and the switch count with the next derivation.
+- **Metrics.** Only an enabled exporter opens its port, and only while its node still has the address it listens on. The port of a container opens once that container was made, so an image that never came opens nothing. A later change to that container that fails does not close it. Prometheus gets in from when its container is on the way: every exporter that it can find lets it in before it starts. Without Prometheus only the Hub gets in, also when a first one failed to come. Rules name nodes, so anything on the node of Prometheus can reach the exporters. Disabling an exporter closes its ports. Turning the extension off closes all of them, and removing the stack leaves the exporters open to the Hub alone.
+
+## An unfinished attachment
+
+An attachment writes the Instance's `.env` first and is recorded after that. When it fails in between, the running app may already use the new values. So the Hub saves them before the first order, encrypted, as an unfinished environment, and keeps its paths open.
+
+- **When it is kept.** After every failure that can come later than the write, also after a lost answer, a Hub restart or a restored backup. On a split Instance, one written side is enough. The other paths of the Operation close.
+- **When nothing is kept.** The node says in its receipt that it wrote nothing (`environment_written: false`), and it was the first to get an order. The text of the error decides nothing.
+- **How it ends.** Attach again with success, or detach. The detach takes out the lines Orbit wrote on both sides. A key that the Instance stored before gets that value back, and a line somebody changed since stays. Deleting the Instance ends it too.
+- **Which detach.** Only one of the database connection or WebSocket app that the attach was for, whatever its names and addresses are by then. Another connection with the same database and login name on another server is `database.attachment_missing`. Until that detach, [`database:destroy`](/api/database/destroy) and [`websocket:app:destroy`](/api/websocket/app-destroy) are refused, so what it needs stays.
+- **Other changes leave it alone.** Every order replaces the container's whole network access. So a change of another attachment also carries what the unfinished one may use on each side, with the name that leads to Reverb. It never waits for that service's node.
+- **An earlier agent**, from before unfinished attachments, refuses a detach that has to give a former value back or to find several values of one key. It changes nothing then, and the Hub keeps the record. Repeat the detach once the node's agent is updated.
+- **One owner.** Every unfinished environment has its own paths. When one ends, those of another Instance stay open, also on the same node and port.
+- **Which listener an app has** is a question of its own: the container may have taken the access before the write failed. The side stays unresolved, as [Reverb](#what-the-hub-declares) describes.
+
+## Freed addresses
+
+A strict node admits its peers by WireGuard address. An address that a node leaves, because it is removed or gets another one, must not give the next node the former one's access. So the Hub reserves it until every strict node has confirmed a firewall revision without it.
+
+- **What ends the wait.** The strict node's own report that it applied a revision this Hub issued without the address, or a later one. A node that is offline, or comes back with its former table, keeps the address reserved. When a revision that was already under way still names the address, the wait starts again.
+- **What you see.** [`node:add`](/api/node/add) and [`node:update`](/api/node/update) refuse a reserved address with `409 node.wireguard_ip_held` and name the nodes that still wait. The Hub's own serving address follows the same rule at its start and in `hub-restore`.
+- **What to do.** Bring those nodes online, choose another address, or remove a node that does not come back. A removed node holds back nothing.
+- **What never waits.** A node can take back its own former address at once. Nodes with legacy access hold back no address.
+
+The Hub stores the waits, so a restart loses none.

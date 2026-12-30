@@ -9,6 +9,7 @@ pub mod chat_mermaid;
 mod definition;
 mod diagram_annotations;
 pub mod editor_settings;
+mod file_bar;
 mod file_kind;
 pub mod file_path;
 mod mermaid;
@@ -50,7 +51,7 @@ pub use self::orbit_document::{
 };
 use self::tree::FileTreeState;
 use conn_contract::source::{SourceLines, SourceSelection};
-use conn_ui::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
+use conn_ui::chrome::{self, BarButtonState, ConnTooltipExt as _, FloatingSurfaceExt as _};
 use conn_ui::color::to_hsla;
 use conn_ui::file_icons;
 use conn_ui::icons::superhero_icon;
@@ -58,9 +59,8 @@ use gpui_kit::component::input::{
     Editor, EditorState, RangeDecoration, RangeDecorationStyle, RopeExt as _,
 };
 
-/// Space above a rendered Markdown document: it clears the file controls floating over the
-/// preview's top edge, so a card that opens the document keeps its own buttons clickable.
-const RENDERED_TOP_PAD_PX: f32 = TOOLBAR_PAD_PX + TOOLBAR_HEIGHT_PX + 8.0;
+/// Space above and below a rendered Markdown document.
+const RENDERED_PAD_Y_PX: f32 = 12.0;
 /// What the preview says when a linked file is not on the thread's machine.
 const FILE_NOT_FOUND: &str = "This file does not exist.";
 /// The answer to a line or range request when the user switches to the rendered view before
@@ -77,9 +77,17 @@ pub const FOLDER_REFUSED: &str = "This thread's folder binding is not valid.";
 /// Width of the fade at a breadcrumb trail edge that has more crumbs beyond it.
 const CRUMB_FADE_PX: f32 = 14.0;
 const TREE_ROW_HEIGHT_PX: f32 = 28.0;
-const TREE_LABEL_GAP_PX: f32 = 5.0;
-/// Corner radius of the Files tree hover and selection highlight.
-const TREE_ROW_RADIUS_PX: f32 = 5.0;
+/// Between two rows of the tree.
+const TREE_ROW_GAP_PX: f32 = 2.0;
+/// From the bar's bottom to the first row: with the bar's own space, 8px under the search.
+const TREE_TOP_PAD_PX: f32 = 8.0 - chrome::BAR_INSET_PX;
+/// From a row's edge to its icon, and from there to its name: under the search's icon and text.
+const TREE_ROW_PAD_PX: f32 = 9.5;
+const TREE_LABEL_GAP_PX: f32 = 5.5;
+const TREE_ICON_PX: f32 = 16.0;
+const TREE_ROW_END_PAD_PX: f32 = 12.0;
+/// How much further in every level stands.
+const TREE_LEVEL_PX: f32 = 19.0;
 /// Standard panel UI text size (`text-ui`: 13px / 20px).
 const UI_TEXT_PX: f32 = 13.0;
 const UI_LINE_HEIGHT_PX: f32 = 20.0;
@@ -87,27 +95,8 @@ const FILE_TEXT_INSET_PX: f32 = 12.0;
 const CRUMB_PAD_PX: f32 = 2.0;
 /// Breadcrumb text size.
 const BREADCRUMB_TEXT_PX: f32 = 13.0;
-/// Shared search and path toolbar padding.
-const TOOLBAR_PAD_PX: f32 = 8.0;
-const TOOLBAR_HEIGHT_PX: f32 = 32.0;
-const TOOLBAR_INNER_PAD_PX: f32 = 3.0;
-const TOOLBAR_BTN_SIZE_PX: f32 = 25.0;
-/// Space between floating control groups.
-const CONTROL_GROUP_GAP_PX: f32 = 6.0;
-/// Space between the words and badges of a chart's title.
-const TITLE_GAP_PX: f32 = 8.0;
-/// Space before the word "Flow" in a chart's title.
-const TITLE_PAD_PX: f32 = 12.0;
-/// The narrowest title worth showing; a narrower pane drops it.
-const TITLE_MIN_PX: f32 = 72.0;
-/// A floating pill's left and right borders. A canvas that measures a pill spans only the
-/// space inside them.
-const PILL_BORDERS_PX: f32 = 2.0;
-/// Inset of the breadcrumb trail on the panel, which has no path pill around it.
-const PATH_INSET_PX: f32 = 4.0;
-/// Left padding of a tree status line: where a top-level row's name starts
-/// (indent 8 + 16px icon slot + 5px gap).
-const TREE_STATUS_INDENT_PX: f32 = 8.0 + 16.0 + TREE_LABEL_GAP_PX;
+/// Left padding of a tree status line: where a top-level row's name starts.
+const TREE_STATUS_INDENT_PX: f32 = TREE_ROW_PAD_PX + TREE_ICON_PX + TREE_LABEL_GAP_PX;
 
 #[derive(Clone, Debug)]
 enum PreviewState {
@@ -197,11 +186,19 @@ struct CrumbMenu {
     load: MenuLoad,
 }
 
-/// A file or folder's context menu (`showEntryContextMenu`), and the preview's `Open in` menu.
+/// The file actions of a tree row (`showEntryContextMenu`), or of the open file.
 #[derive(Clone, Debug)]
 struct RowMenu {
     path: String,
-    position: Point<Pixels>,
+    place: MenuPlace,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MenuPlace {
+    /// Where the row was right-clicked.
+    Pointer(Point<Pixels>),
+    /// Under the file bar's "More actions" button.
+    MoreButton,
 }
 
 /// The chip that follows the pointer while a row is dragged toward the composer.
@@ -243,68 +240,7 @@ struct MermaidView {
     /// The zoom level the page last reported. `None` until the page draws the chart, so the
     /// title and zoom control stay hidden while it loads and when it cannot draw the chart.
     zoom: Option<u16>,
-    fit: Rc<ChromeFit>,
     _events: Subscription,
-}
-
-/// What the floating row over a chart drops when the pane is too narrow for all of it: the
-/// title's review status, then the word "Flow", then the title, then the zoom group. The
-/// action group always stays whole. The space left beside the title, measured after each
-/// layout, decides; the next frame shows the result.
-struct ChromeFit {
-    /// How many parts are dropped, 0 to 4.
-    dropped: Cell<usize>,
-    /// The room each part needs to come back, in the order they go.
-    room: [Cell<Pixels>; 4],
-    /// The title's width in the last layout.
-    title_width: Cell<Pixels>,
-}
-
-impl Default for ChromeFit {
-    fn default() -> Self {
-        Self {
-            dropped: Cell::new(0),
-            room: [
-                Cell::default(),
-                Cell::default(),
-                Cell::new(px(TITLE_MIN_PX + CONTROL_GROUP_GAP_PX)),
-                Cell::default(),
-            ],
-            title_width: Cell::default(),
-        }
-    }
-}
-
-impl ChromeFit {
-    /// Takes the space left beside the title. Returns whether the row should change.
-    fn measure(&self, spare: Pixels) -> bool {
-        let dropped = self.dropped.get();
-        let crowded = spare < px(0.5);
-        let next = match dropped {
-            // The kind is cut short: drop the status, then "Flow".
-            0 | 1 if crowded => dropped + 1,
-            // The kind is too short to read: drop the title.
-            2 if crowded && self.title_width.get() < px(TITLE_MIN_PX) => 3,
-            // The groups still overflow: drop the zoom group.
-            3 if crowded => 4,
-            // A part comes back with a pixel to spare, so the row never flips back.
-            1.. if spare >= self.room[dropped - 1].get() + px(1.0) => dropped - 1,
-            _ => dropped,
-        };
-        self.dropped.replace(next) != next
-    }
-
-    /// Draws nothing; passes its parent's width inside any border to `record` after each
-    /// layout.
-    fn note(self: &Rc<Self>, record: impl Fn(&Self, Pixels) + 'static) -> impl IntoElement {
-        let fit = self.clone();
-        canvas(
-            move |bounds, _, _| record(&fit, bounds.size.width),
-            |_, (), _, _| {},
-        )
-        .absolute()
-        .size_full()
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -389,6 +325,8 @@ pub struct FilesPanel {
     menu_generation: u64,
     /// The thread whose workspace the files belong to: the server signs file addresses per thread.
     row_menu: Option<RowMenu>,
+    /// Where the open file's actions stand: in its bar or in the "More actions" menu.
+    file_bar: file_bar::Placement,
     /// The breadcrumb trail's sideways scroll, and the path it was last scrolled to the end for.
     crumb_scroll: gpui_kit::ScrollHandle,
     crumbs_scrolled_for: std::cell::RefCell<Option<String>>,
@@ -442,11 +380,14 @@ impl FilesPanel {
     ) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files"));
         let sub = cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                let query = input.read(cx).value().to_string();
-                this.tree.set_query(query);
-                this.schedule_search(cx);
-                cx.notify();
+            match event {
+                InputEvent::Change => {
+                    let query = input.read(cx).value().to_string();
+                    this.set_tree_query(query, cx);
+                }
+                // The field draws its own focus line.
+                InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                InputEvent::PressEnter { .. } => {}
             }
         });
         let prefs_path = view_prefs::ViewPrefs::path();
@@ -505,6 +446,7 @@ impl FilesPanel {
             crumb_menu: None,
             menu_generation: 0,
             row_menu: None,
+            file_bar: file_bar::Placement::default(),
             crumb_scroll: gpui_kit::ScrollHandle::new(),
             crumbs_scrolled_for: std::cell::RefCell::new(None),
             preview_scroll: gpui_kit::ScrollHandle::new(),
@@ -666,6 +608,7 @@ impl FilesPanel {
     pub fn reset_preview(&mut self, cx: &mut Context<'_, Self>) {
         self.preview_generation = self.preview_generation.wrapping_add(1);
         self.drop_orbit_document(cx);
+        self.close_more_menu();
         let previous = std::mem::replace(&mut self.preview, PreviewState::Empty);
         release_preview_image(previous, cx);
         self.mermaid = None;
@@ -815,6 +758,13 @@ impl FilesPanel {
             self.mermaid = None;
         }
         self.tokens = tokens;
+        cx.notify();
+    }
+
+    /// Filters the tree by `query`.
+    fn set_tree_query(&mut self, query: String, cx: &mut Context<'_, Self>) {
+        self.tree.set_query(query);
+        self.schedule_search(cx);
         cx.notify();
     }
 
@@ -1081,6 +1031,7 @@ impl FilesPanel {
     /// Draws the Files tree.
     pub fn show_tree(&mut self, cx: &mut Context<'_, Self>) {
         self.showing_preview = false;
+        self.close_more_menu();
         self.mermaid = None;
         self.definition_press = None;
         self.definition_handled_on_down = false;
@@ -1313,6 +1264,7 @@ impl FilesPanel {
             self.reload_prefs();
             self.render_preview = next.path().is_some_and(|path| self.opens_rendered(path));
             self.crumb_menu = None;
+            self.close_more_menu();
         }
         let previous = std::mem::replace(&mut self.preview, next);
         if switched {
@@ -1330,6 +1282,10 @@ impl FilesPanel {
     fn open_file(&mut self, path: String, cx: &mut Context<'_, Self>) {
         self.preview_generation = self.preview_generation.wrapping_add(1);
         let generation = self.preview_generation;
+        let leaves_document = self
+            .preview
+            .path()
+            .is_some_and(orbit_document::is_orbit_path);
         self.drop_orbit_document(cx);
         self.pending_path = None;
         self.definition_lookup = None;
@@ -1411,9 +1367,11 @@ impl FilesPanel {
             && let Some(cached) = self.recent_text.remove(index)
         {
             self.present(cached, cx);
-        } else if !self.preview.has_content() {
+        } else if leaves_document || !self.preview.has_content() {
+            // A file stays on screen until the next one is read, an Orbit document does not:
+            // without its header its text would pass for a file of the workspace.
             self.present(PreviewState::Loading(path.clone()), cx);
-            self.loading_hint = false;
+            self.loading_hint = leaves_document;
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(150))
@@ -1564,316 +1522,112 @@ impl FilesPanel {
         .detach();
     }
 
-    /// A round preview toolbar button; a pressed toggle brightens its glyph.
-    fn toolbar_button(
-        &self,
-        id: &'static str,
-        ax_id: &'static str,
-        label: &str,
-        icon: &'static str,
-        pressed: bool,
-        on_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-    ) -> gpui_kit::Stateful<gpui_kit::Div> {
-        self.untitled_toolbar_button(id, ax_id, label, icon, pressed, on_press)
-            .conn_tooltip(label.to_owned(), &self.tokens)
-    }
-
-    /// [`Self::toolbar_button`] without its tooltip, for a button whose tooltip says more than
-    /// its label.
-    fn untitled_toolbar_button(
-        &self,
-        id: &'static str,
-        ax_id: &'static str,
-        label: &str,
-        icon: &'static str,
-        pressed: bool,
-        on_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-    ) -> gpui_kit::Stateful<gpui_kit::Div> {
-        let hover_bg = to_hsla(self.tokens.shell_highlight);
-        let color = if pressed {
-            to_hsla(self.tokens.foreground)
-        } else {
-            to_hsla(self.tokens.muted_foreground)
-        };
-        div()
-            .id(id)
-            .a11y_button(ax_id, label.to_owned())
-            .size(px(TOOLBAR_BTN_SIZE_PX))
-            .rounded(px(9999.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .on_mouse_down(MouseButton::Left, on_press)
-            .child(superhero_icon(icon, 14.0, color))
-    }
-
-    /// The explorer's search toolbar. `beside_file` is the narrow column next to an open file,
-    /// whose toolbar has no divider under it.
+    /// The explorer's search and its buttons, one part with the tree under it.
     fn render_tree_toolbar(
         &self,
-        beside_file: bool,
+        window: &Window,
         cx: &mut Context<'_, Self>,
-    ) -> impl IntoElement {
-        let field_bg = to_hsla(self.tokens.shell_field);
-        let control_bg = to_hsla(self.tokens.shell_control);
-        let control_border = to_hsla(self.tokens.shell_divider_header);
-        let hover_bg = to_hsla(self.tokens.shell_highlight);
-        let muted = to_hsla(self.tokens.muted_foreground);
-
+    ) -> impl IntoElement + use<> {
+        use gpui_kit::Focusable as _;
         // `RefreshIcon refreshing={isPending}`: the refresh glyph spins while files load.
         let refreshing = self.tree.is_loading() || self.search_pending;
-        let refresh_icon = superhero_icon("superhero/refresh.svg", 14.0, muted);
-        let refresh_icon = if refreshing {
-            refresh_icon
-                .with_animation(
-                    "files-refresh-spin",
-                    Animation::new(std::time::Duration::from_secs(1)).repeat(),
-                    |icon, delta| {
-                        icon.with_transformation(Transformation::rotate(percentage(delta)))
-                    },
-                )
-                .into_any_element()
-        } else {
-            refresh_icon.into_any_element()
-        };
-        let all_expanded = self.tree.all_directories_expanded();
-        let has_dirs = self.tree.has_directories();
-        let expand_icon = if all_expanded {
-            "superhero/chevrons-down-up.svg"
-        } else {
-            "superhero/chevrons-up-down.svg"
-        };
-
-        // Explorer toolbar sits directly over the 256px tree column so the soft search field
-        // starts 8px from the panel edge and its search icon aligns at 16px with the tree icons.
-        let mut explorer_actions = h_flex()
-            .flex_shrink_0()
-            .h(px(TOOLBAR_HEIGHT_PX))
-            .px(px(TOOLBAR_INNER_PAD_PX))
-            .gap(px(2.0))
-            .items_center()
-            .rounded(px(9999.0))
-            .bg(control_bg)
-            .border_1()
-            .border_color(control_border)
-            .child(
-                div()
-                    .id("files-refresh-btn")
-                    .a11y_button("panel.files.refresh", "Refresh workspace files")
-                    .size(px(TOOLBAR_BTN_SIZE_PX))
-                    .rounded(px(9999.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .conn_tooltip(
-                        if refreshing {
-                            "Refreshing\u{2026}"
-                        } else {
-                            "Refresh files"
-                        },
-                        &self.tokens,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| this.refresh_files(cx)),
-                    )
-                    .child(refresh_icon),
-            );
-
-        if has_dirs {
-            explorer_actions = explorer_actions.child(
-                div()
-                    .id("files-toggle-expand-btn")
-                    .a11y_button(
-                        "panel.files.toggle-expand",
-                        if all_expanded {
-                            "Collapse all folders"
-                        } else {
-                            "Expand all folders"
-                        },
-                    )
-                    .conn_tooltip(
-                        if all_expanded {
-                            "Collapse all folders"
-                        } else {
-                            "Expand all folders"
-                        },
-                        &self.tokens,
-                    )
-                    .size(px(TOOLBAR_BTN_SIZE_PX))
-                    .rounded(px(9999.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| this.toggle_expand_all(cx)),
-                    )
-                    .child(superhero_icon(expand_icon, 14.0, muted)),
-            );
-        }
-
-        conn_ui::chrome::toolbar_row(&self.tokens)
-            .p(px(TOOLBAR_PAD_PX))
-            .when(beside_file, |row| row.border_b_0())
-            .child(
-                // Soft search field (`InputGroup variant="soft"`): h-8, pill radius, --shell-field fill.
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(TOOLBAR_HEIGHT_PX))
-                    .rounded(px(9999.0))
-                    .bg(field_bg)
-                    .border_1()
-                    .border_color(control_border)
-                    .px(px(9.0))
-                    .gap(px(TREE_LABEL_GAP_PX))
-                    .items_center()
-                    // `FileSearchField`: Escape clears the search and leaves the field.
-                    .on_key_down(
-                        cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
-                            if event.keystroke.key == "escape" {
-                                this.search_input
-                                    .update(cx, |input, cx| input.set_value("", window, cx));
-                                window.blur(cx);
-                                cx.stop_propagation();
-                            }
-                        }),
-                    )
-                    .child(superhero_icon("superhero/search.svg", 14.0, muted))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.search_input)
-                                .appearance(false)
-                                .pl_0()
-                                .text_size(px(UI_TEXT_PX)),
-                        ),
-                    ),
+        const REFRESH: &str = "files-refresh-btn";
+        let idle = BarButtonState::Idle;
+        let refresh = chrome::bar_button(REFRESH, &self.tokens, idle)
+            .test_support()
+            .a11y_button("panel.files.refresh", "Refresh workspace files")
+            .conn_tooltip(
+                if refreshing {
+                    "Refreshing\u{2026}"
+                } else {
+                    "Refresh files"
+                },
+                &self.tokens,
             )
-            .child(explorer_actions)
-    }
-
-    fn render_preview_subheader(
-        &self,
-        navigator: Entity<navigator::Navigator>,
-        cx: &mut Context<'_, Self>,
-    ) -> impl IntoElement {
-        let fg = to_hsla(self.tokens.foreground);
-        let muted = to_hsla(self.tokens.muted_foreground);
-        let control_border = to_hsla(self.tokens.shell_divider_header);
-        let mut row = conn_ui::chrome::toolbar_row(&self.tokens).p(px(TOOLBAR_PAD_PX));
-        // An Orbit document has no breadcrumbs or explorer: its read-only header instead.
-        if let Some(header) = self.render_orbit_header(cx) {
-            return row.child(header);
-        }
-        if let Some(path) = self.preview.path() {
-            // The path sits straight on the panel: no back button and no pill, a 4px inset.
-            row = row
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(TOOLBAR_HEIGHT_PX))
-                        .items_center()
-                        .px(px(PATH_INSET_PX))
-                        .child(self.render_breadcrumbs(path, fg, muted, cx)),
-                )
-                .children(self.render_crumb_menu(path, cx))
-                .children(self.render_preview_actions(cx));
-        }
-        if self.workspace_root.is_some() {
-            let open = navigator.read(cx).open;
-            let label = if open {
-                "Hide file explorer"
+            .on_mouse_down(MouseButton::Left, file_bar::keep_focus)
+            .on_click(cx.listener(|this, _, _, cx| this.refresh_files(cx)))
+            .child(file_bar::spinning_icon(
+                "files-refresh-spin",
+                chrome::bar_icon(REFRESH, "superhero/refresh.svg", &self.tokens, idle),
+                refreshing,
+            ));
+        let expand = self.tree.has_directories().then(|| {
+            let (icon, label) = if self.tree.all_directories_expanded() {
+                ("superhero/chevrons-down-up.svg", "Collapse all folders")
             } else {
-                "Show file explorer"
+                ("superhero/chevrons-up-down.svg", "Expand all folders")
             };
-            row = row.child(
-                conn_ui::chrome::icon_button(
-                    "files-toggle-navigator",
-                    "superhero/file-tree.svg",
+            self.bar_icon_button(
+                "files-toggle-expand-btn",
+                "panel.files.toggle-expand",
+                label,
+                label,
+                icon,
+                idle,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_expand_all(cx)))
+            .test_support()
+        });
+        let focused = self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        chrome::bar_row(&self.tokens)
+            .id("files-tree-bar")
+            .test_support()
+            .a11y(
+                gpui_kit::Role::Toolbar,
+                "panel.files.toolbar",
+                "Files toolbar",
+            )
+            .child(
+                chrome::bar_field(
                     &self.tokens,
-                    false,
-                    cx.listener(move |_, _, _, cx| {
-                        navigator.update(cx, |state, _| state.toggle());
-                        cx.notify();
+                    focused,
+                    "superhero/search.svg",
+                    Input::new(&self.search_input)
+                        .appearance(false)
+                        .h(px(chrome::BAR_BUTTON_PX))
+                        .px_0()
+                        .text_size(px(UI_TEXT_PX)),
+                    None,
+                )
+                .id("files-search")
+                .test_support()
+                // A press beside the text lands in it too.
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        window.prevent_default();
+                        this.search_input
+                            .update(cx, |input, cx| input.focus(window, cx));
                     }),
                 )
-                .a11y_button("panel.files.toggle-navigator", label)
-                .test_support()
-                .aria_expanded(open)
-                .tab_index(0)
-                .conn_tooltip(label, &self.tokens)
-                .size(px(TOOLBAR_HEIGHT_PX))
-                .flex_shrink_0()
-                .border_1()
-                .border_color(control_border)
-                .bg(to_hsla(self.tokens.shell_control)),
-            );
-        }
-        row
+                // `FileSearchField`: Escape clears the search and leaves the field.
+                .on_key_down(
+                    cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            // The input reports no change that is not typed.
+                            this.search_input
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            this.set_tree_query(String::new(), cx);
+                            window.blur(cx);
+                            cx.stop_propagation();
+                        }
+                    }),
+                ),
+            )
+            .child(
+                chrome::bar_group(&self.tokens)
+                    .child(refresh)
+                    .children(expand),
+            )
     }
 
-    fn render_preview_actions(&self, cx: &mut Context<'_, Self>) -> Option<impl IntoElement> {
-        let path = self.preview.path()?;
-        let control_bg = to_hsla(self.tokens.shell_card).blend(to_hsla(self.tokens.shell_control));
-        let control_border = to_hsla(self.tokens.shell_divider_header);
-        let kind = file_kind::preview_kind(path);
-        let loaded = matches!(self.preview, PreviewState::Loaded { .. });
-        let document = matches!(self.preview, PreviewState::Document { .. });
-        let mut group = h_flex()
-            .flex_shrink_0()
-            .h(px(TOOLBAR_HEIGHT_PX))
-            .px(px(TOOLBAR_INNER_PAD_PX))
-            .gap(px(2.0))
-            .items_center()
-            .rounded(px(9999.0))
-            .bg(control_bg)
-            .border_1()
-            .border_color(control_border);
-        let mut buttons = 0;
-        if kind.opens_in_browser() && (loaded || document) {
-            group = group.child(self.toolbar_button(
-                "files-preview-browser-btn",
-                "panel.files.preview-browser",
-                "Open file in browser",
-                "superhero/globe.svg",
-                false,
-                cx.listener(|this, _, _, cx| this.open_in_browser(cx)),
-            ));
-            buttons += 1;
-        }
-        if self.has_selection(cx) {
-            group = group.child(self.toolbar_button(
-                "files-preview-attach-btn",
-                "panel.files.attach",
-                "Add selection",
-                "superhero/attach.svg",
-                false,
-                cx.listener(|panel, _, _, cx| {
-                    if let Some(source) = panel.selected_source(cx) {
-                        cx.emit(FilesEvent::Attach(source));
-                    }
-                }),
-            ));
-            buttons += 1;
-        }
-        (buttons > 0).then_some(group)
-    }
-
-    /// The file tree. `beside_file` is the explorer column next to an open file: no top padding,
-    /// since its toolbar has no divider.
-    fn render_tree_column(
-        &self,
-        beside_file: bool,
-        cx: &mut Context<'_, Self>,
-    ) -> impl IntoElement {
+    /// The file tree: rows with the shape of the search over them.
+    fn render_tree_column(&self, cx: &mut Context<'_, Self>) -> impl IntoElement + use<> {
         let muted = to_hsla(self.tokens.muted_foreground);
         let fg = to_hsla(self.tokens.foreground);
         // Pierre tree theme (`pierre-tree-theme.ts`):
@@ -1890,9 +1644,10 @@ impl FilesPanel {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
-            .px(px(8.0))
-            .pb(px(8.0))
-            .pt(px(if beside_file { 0.0 } else { 8.0 }));
+            .gap(px(TREE_ROW_GAP_PX))
+            .px(px(chrome::BAR_INSET_PX))
+            .pb(px(chrome::BAR_INSET_PX))
+            .pt(px(TREE_TOP_PAD_PX));
 
         // Status lines sit where a top-level row's name sits.
         if let Some(status) = self.unavailable_status() {
@@ -1929,7 +1684,7 @@ impl FilesPanel {
         for row in rows {
             let is_dir = row.kind == ProjectEntryKind::Directory;
             let is_selected = selected == Some(row.path.as_str());
-            let indent_px = 8.0 + (row.depth as f32) * 19.0;
+            let indent_px = TREE_ROW_PAD_PX + (row.depth as f32) * TREE_LEVEL_PX;
             let row_path = row.path.clone();
             let text_color = if row.ignored && !is_selected {
                 muted
@@ -1950,10 +1705,10 @@ impl FilesPanel {
                 .h(px(TREE_ROW_HEIGHT_PX))
                 .flex_shrink_0()
                 .pl(px(indent_px))
-                .pr(px(8.0))
+                .pr(px(TREE_ROW_END_PAD_PX))
                 .gap(px(TREE_LABEL_GAP_PX))
                 .items_center()
-                .rounded(px(TREE_ROW_RADIUS_PX))
+                .rounded(px(chrome::BAR_CONTROL_RADIUS_PX))
                 .cursor_pointer()
                 .when(is_selected, |el| el.bg(selected_bg))
                 .when(!is_selected, |el| el.hover(move |s| s.bg(hover_bg)))
@@ -1985,7 +1740,7 @@ impl FilesPanel {
                             cx.stop_propagation();
                             this.row_menu = Some(RowMenu {
                                 path: path.clone(),
-                                position: event.position,
+                                place: MenuPlace::Pointer(event.position),
                             });
                             cx.notify();
                         }
@@ -2009,15 +1764,17 @@ impl FilesPanel {
                 )
                 .child(
                     div()
-                        .w(px(16.0))
+                        .w(px(TREE_ICON_PX))
                         .flex()
                         .flex_shrink_0()
                         .items_center()
                         .justify_center()
-                        .child(file_icons::icon_img(icon.asset, 16.0)),
+                        .child(file_icons::icon_img(icon.asset, TREE_ICON_PX)),
                 )
                 .child(
                     div()
+                        .id("tree-row-name")
+                        .test_support()
                         .flex_1()
                         .min_w_0()
                         .truncate()
@@ -2031,360 +1788,24 @@ impl FilesPanel {
         col
     }
 
-    /// A floating pill of round icon buttons, like the Terminal's action group.
-    fn control_group(&self, id: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
-        h_flex()
-            .id(id)
-            .flex_none()
-            .h(px(TOOLBAR_HEIGHT_PX))
-            .px(px(TOOLBAR_INNER_PAD_PX))
-            .gap(px(2.0))
-            .items_center()
-            .rounded(px(9999.0))
-            .bg(to_hsla(self.tokens.shell_control))
-            .border_1()
-            .border_color(to_hsla(self.tokens.shell_divider_header))
-    }
-
-    /// The file's floating controls, over the editor's top edge like the Terminal's action
-    /// group (`absolute right-2 top-2`): they take no row, so line 1 starts at the same height
-    /// as in any file. The action group sits in the top-right corner with round icon-only
-    /// buttons: the rendered view (Markdown preview, table), word wrap, copy, and an ellipsis
-    /// with the other file actions. A drawn Mermaid chart adds its title in the top-left corner
-    /// and its zoom group beside the action group.
-    fn render_file_controls(&self, cx: &mut Context<'_, Self>) -> Option<impl IntoElement> {
-        let loaded = matches!(self.preview, PreviewState::Loaded { .. });
-        let document = matches!(self.preview, PreviewState::Document { .. });
-        let path = self.preview.path().filter(|_| loaded || document)?;
-        let kind = file_kind::preview_kind(path);
-        let rendered = kind.has_rendered_view() && self.render_preview;
-        let diagram = self
-            .mermaid
-            .as_ref()
-            .filter(|_| rendered && kind == PreviewKind::Mermaid)
-            .filter(|view| view.zoom.is_some());
-        let mut group = self.control_group("files-file-controls");
-        // A file without a path from the project root takes no annotations.
-        if diagram.is_some() && self.diagram_file().is_some() {
-            group = group
-                .relative()
-                .child(self.render_diagram_annotations_button(cx))
-                .children(self.render_diagram_annotations_popover(cx));
+    /// Switches the open file between its rendered view and its source.
+    fn toggle_rendered_view(&mut self) {
+        self.render_preview = !self.render_preview;
+        // The rendered view cannot show lines, so a request still waiting for this file's source
+        // is answered now. A request for a file still being read, while this one stays on
+        // screen, keeps waiting.
+        if self.render_preview
+            && self.held_file().is_none()
+            && let Some(reveal) = self.reveal.take()
+        {
+            reveal.finish(Err(REVEAL_LEFT_SOURCE.to_owned()));
         }
-        if loaded {
-            let switch = match kind {
-                PreviewKind::Markdown if !self.render_preview => {
-                    Some(("superhero/show.svg", "Preview Markdown"))
-                }
-                PreviewKind::Mermaid if !self.render_preview => {
-                    Some(("superhero/show.svg", "Preview Mermaid"))
-                }
-                PreviewKind::Delimited { .. } if !self.render_preview => {
-                    Some(("superhero/table.svg", "Show table"))
-                }
-                kind if kind.has_rendered_view() => Some(("superhero/code.svg", "Show source")),
-                _ => None,
-            };
-            if let Some((icon, label)) = switch {
-                group = group.child(
-                    self.toolbar_button(
-                        "files.preview-render",
-                        "panel.files.preview-render",
-                        label,
-                        icon,
-                        self.render_preview,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.render_preview = !this.render_preview;
-                            // The rendered view cannot show lines, so a request still waiting
-                            // for this file's source is answered now. A request for a file
-                            // still being read, while this one stays on screen, keeps waiting.
-                            if this.render_preview
-                                && this.held_file().is_none()
-                                && let Some(reveal) = this.reveal.take()
-                            {
-                                reveal.finish(Err(REVEAL_LEFT_SOURCE.to_owned()));
-                            }
-                            // Only the Mermaid choice is saved; Markdown and tables switch the
-                            // open file alone.
-                            if kind == PreviewKind::Mermaid {
-                                this.mermaid = None;
-                                this.prefs.mermaid_preview = this.render_preview;
-                                this.prefs.save(this.prefs_path.as_deref());
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .test_support(),
-                );
-            }
-            if !rendered {
-                group = group.child(
-                    self.toolbar_button(
-                        "files-preview-wrap-btn",
-                        "panel.files.preview-wrap",
-                        if self.prefs.word_wrap {
-                            "Disable word wrap"
-                        } else {
-                            "Enable word wrap"
-                        },
-                        "superhero/wrap-lines.svg",
-                        self.prefs.word_wrap,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.set_word_wrap(!this.prefs.word_wrap, window, cx);
-                        }),
-                    )
-                    .test_support(),
-                );
-            }
-            group = group.child(
-                self.toolbar_button(
-                    "files-preview-copy-btn",
-                    "panel.files.preview-copy",
-                    if self.copied {
-                        "Copied"
-                    } else {
-                        "Copy contents"
-                    },
-                    if self.copied {
-                        "superhero/check.svg"
-                    } else {
-                        "superhero/copy.svg"
-                    },
-                    self.copied,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        if let PreviewState::Loaded { raw_contents, .. } = &this.preview {
-                            cx.write_to_clipboard(ClipboardItem::new_string(raw_contents.clone()));
-                            this.show_copied(cx);
-                        }
-                    }),
-                )
-                .test_support(),
-            );
+        // Only the Mermaid choice is saved; Markdown and tables switch the open file alone.
+        if self.preview.path().map(file_kind::preview_kind) == Some(PreviewKind::Mermaid) {
+            self.mermaid = None;
+            self.prefs.mermaid_preview = self.render_preview;
+            self.prefs.save(self.prefs_path.as_deref());
         }
-        let menu_path = path.to_owned();
-        // An Orbit document's file actions (add to chat, reveal, copy path) do not apply.
-        let more = !orbit_document::is_orbit_path(path);
-        if more {
-            group = group.child(
-                self.toolbar_button(
-                    "files-preview-more-btn",
-                    "panel.files.preview-more",
-                    "More actions",
-                    "superhero/more-horizontal.svg",
-                    self.row_menu.is_some(),
-                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.row_menu = Some(RowMenu {
-                            path: menu_path.clone(),
-                            position: event.position,
-                        });
-                        cx.notify();
-                    }),
-                )
-                .test_support(),
-            );
-        }
-        Some(
-            h_flex()
-                .absolute()
-                .top(px(TOOLBAR_PAD_PX))
-                .left(px(TOOLBAR_PAD_PX))
-                .right(px(TOOLBAR_PAD_PX))
-                .gap(px(CONTROL_GROUP_GAP_PX))
-                .items_center()
-                .children(
-                    diagram
-                        .filter(|view| view.fit.dropped.get() < 3)
-                        .map(|view| self.render_mermaid_title(view)),
-                )
-                .child(match diagram {
-                    // Measures the space left beside the title.
-                    Some(view) => {
-                        let (fit, panel) = (view.fit.clone(), cx.entity().downgrade());
-                        let measure = move |bounds: gpui_kit::Bounds<Pixels>,
-                                            _: &mut Window,
-                                            cx: &mut App| {
-                            if fit.measure(bounds.size.width) {
-                                let _ = panel.update(cx, |_, cx| cx.notify());
-                            }
-                        };
-                        canvas(measure, |_, (), _, _| {})
-                            .flex_1()
-                            .into_any_element()
-                    }
-                    None => div().flex_1().into_any_element(),
-                })
-                .children(
-                    diagram
-                        .filter(|view| view.fit.dropped.get() < 4)
-                        .and_then(|view| Some(self.render_mermaid_zoom(&view.fit, view.zoom?, cx))),
-                )
-                // Over a chart, clicks between the buttons stay off it too.
-                .child(
-                    group
-                        .when(diagram.is_some(), |group| group.block_mouse_except_scroll())
-                        .test_support(),
-                ),
-        )
-    }
-
-    /// The chart's title in the top-left corner, as Orbit's own header shows it: "Flow", the
-    /// chart's kind and its review status. It gives way to the controls in a narrow pane.
-    fn render_mermaid_title(&self, view: &MermaidView) -> impl IntoElement {
-        let chart = &view.chart;
-        let fit = &view.fit;
-        let dropped = fit.dropped.get();
-        let muted = to_hsla(self.tokens.muted_foreground);
-        let badge = |text: SharedString, color: gpui_kit::Hsla| {
-            div()
-                .h(px(TOOLBAR_BTN_SIZE_PX))
-                .px(px(8.0))
-                .rounded(px(9999.0))
-                .bg(color.opacity(0.12))
-                .text_color(color)
-                .text_size(px(12.0))
-                .line_height(px(TOOLBAR_BTN_SIZE_PX))
-                .truncate()
-                .child(text)
-        };
-        let label = match chart.status {
-            Some(status) => format!("Flow {}, {status}", chart.kind),
-            None => format!("Flow {}", chart.kind),
-        };
-        h_flex()
-            .id("files-mermaid-title")
-            .test_support()
-            // A narrow pane can shorten the title, so its tooltip names the chart in full.
-            .conn_tooltip(format!("{label}. Click a step for details · ↑ ↓ move"), &self.tokens)
-            .a11y_group("panel.files.mermaid-title", label)
-            // Hover and clicks stay off the chart under it; scrolling still pans the chart.
-            .block_mouse_except_scroll()
-            .min_w_0()
-            .overflow_hidden()
-            .h(px(TOOLBAR_HEIGHT_PX))
-            .pl(px(if dropped < 2 {
-                TITLE_PAD_PX
-            } else {
-                TOOLBAR_INNER_PAD_PX
-            }))
-            .pr(px(TOOLBAR_INNER_PAD_PX))
-            .gap(px(TITLE_GAP_PX))
-            .items_center()
-            .rounded(px(9999.0))
-            .bg(to_hsla(self.tokens.shell_control))
-            .border_1()
-            .border_color(to_hsla(self.tokens.shell_divider_header))
-            .relative()
-            .child(fit.note(|fit, width| fit.title_width.set(width + px(PILL_BORDERS_PX))))
-            .when(dropped < 2, |title| {
-                title.child(
-                    div()
-                        .flex_none()
-                        .relative()
-                        .text_size(px(UI_TEXT_PX))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(to_hsla(self.tokens.foreground))
-                        .child("Flow")
-                        .child(fit.note(|fit, width| {
-                            // Its gap, and the title's wider padding before it.
-                            let extra = TITLE_GAP_PX + TITLE_PAD_PX - TOOLBAR_INNER_PAD_PX;
-                            fit.room[1].set(width + px(extra));
-                        })),
-                )
-            })
-            .child(
-                badge(chart.kind.clone().into(), muted)
-                    .min_w_0()
-                    .font_family(SharedString::from(conn_ui::theme::MONO_FONT)),
-            )
-            .children(chart.status.filter(|_| dropped == 0).map(|status| {
-                let color = if status == "reviewed" {
-                    self.tokens.success
-                } else {
-                    self.tokens.warning
-                };
-                badge(status.into(), to_hsla(color))
-                    .id("files-mermaid-status")
-                    .flex_none()
-                    .relative()
-                    .child(fit.note(|fit, width| fit.room[0].set(width + px(TITLE_GAP_PX))))
-                    .test_support()
-            }))
-    }
-
-    /// The chart's zoom group, beside the action group: zoom out, the level the page reports,
-    /// zoom in and fit.
-    fn render_mermaid_zoom(
-        &self,
-        fit: &Rc<ChromeFit>,
-        zoom: u16,
-        cx: &Context<'_, Self>,
-    ) -> impl IntoElement {
-        let button = |id, ax_id, label, tooltip, icon, command| {
-            self.untitled_toolbar_button(
-                id,
-                ax_id,
-                label,
-                icon,
-                false,
-                cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.mermaid_command(command, window, cx);
-                }),
-            )
-            .conn_tooltip(tooltip, &self.tokens)
-            .test_support()
-        };
-        self.control_group("files-mermaid-zoom")
-            .a11y_group("panel.files.mermaid-zoom", "Diagram zoom")
-            .block_mouse_except_scroll()
-            .relative()
-            .child(fit.note(|fit, width| {
-                fit.room[3].set(width + px(PILL_BORDERS_PX + CONTROL_GROUP_GAP_PX))
-            }))
-            .child(button(
-                "files-mermaid-zoom-out",
-                "panel.files.mermaid-zoom-out",
-                "Zoom out",
-                "Zoom out (⌘−)",
-                "superhero/remove.svg",
-                mermaid::Command::ZoomOut,
-            ))
-            .child(
-                div()
-                    .id("files-mermaid-zoom-level")
-                    .test_support()
-                    .a11y(
-                        gpui_kit::Role::Status,
-                        "panel.files.mermaid-zoom-level",
-                        format!("Zoom {zoom}%"),
-                    )
-                    .min_w(px(40.0))
-                    .text_center()
-                    .text_size(px(12.0))
-                    .text_color(to_hsla(self.tokens.muted_foreground))
-                    .child(format!("{zoom}%")),
-            )
-            .child(button(
-                "files-mermaid-zoom-in",
-                "panel.files.mermaid-zoom-in",
-                "Zoom in",
-                "Zoom in (⌘+)",
-                "superhero/add.svg",
-                mermaid::Command::ZoomIn,
-            ))
-            .child(button(
-                "files-mermaid-fit",
-                "panel.files.mermaid-fit",
-                "Fit diagram",
-                "Fit diagram (⌘0)",
-                "superhero/fit-scan.svg",
-                mermaid::Command::Fit,
-            ))
-            .test_support()
     }
 
     /// Keeps the zoom group in step with the page: pinch, scroll, keys and the group's own
@@ -2536,7 +1957,6 @@ impl FilesPanel {
                                 surface,
                                 chart,
                                 zoom: None,
-                                fit: Rc::default(),
                                 _events: events,
                             }
                         });
@@ -2551,14 +1971,12 @@ impl FilesPanel {
                         let (path, raw_contents) = (path.clone(), raw_contents.clone());
                         container
                             .px(px(16.0))
-                            .pt(px(RENDERED_TOP_PAD_PX))
-                            .pb(px(12.0))
+                            .py(px(RENDERED_PAD_Y_PX))
                             .child(self.render_orbit_markdown(&path, &raw_contents, cx))
                     }
                     _ => container
                         .px(px(16.0))
-                        .pt(px(RENDERED_TOP_PAD_PX))
-                        .pb(px(12.0))
+                        .py(px(RENDERED_PAD_Y_PX))
                         .child(self.render_markdown(&format!("file-preview-{path}"), raw_contents, cx)),
                 }
             }
@@ -2670,7 +2088,7 @@ impl FilesPanel {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .mb(px(conn_ui::chrome::CARD_BOTTOM_CLEAR_PX))
+                    .mb(px(chrome::CARD_BOTTOM_CLEAR_PX))
                     .child(
                         Editor::new(editor)
                             .font_family(family)
@@ -2782,103 +2200,124 @@ impl FilesPanel {
         cx.notify();
     }
 
-    /// The context menu of a tree row, or the preview's `Open in` menu: Open with the default
-    /// app and Reveal in Finder (these need the file on this Mac), then the copy actions.
-    fn render_row_menu(&self, cx: &mut Context<'_, Self>) -> Option<gpui_kit::AnyElement> {
-        let menu = self.row_menu.as_ref()?;
+    /// A line of the file actions' menu, with a check when it is `marked`.
+    fn menu_row(
+        &self,
+        key: &str,
+        label: String,
+        icon: &'static str,
+        marked: bool,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let tokens = &self.tokens;
-        let fg = to_hsla(tokens.popover_foreground);
         let muted = to_hsla(tokens.muted_foreground);
-        let hover = conn_ui::chrome::MenuHighlight::new(tokens);
-        let divider = to_hsla(tokens.shell_divider);
-        let local = self.workspace_root.as_deref().is_some_and(|root| {
-            std::path::Path::new(&file_path::absolute_path(root, &menu.path)).exists()
-        });
+        let hover = chrome::MenuHighlight::new(tokens);
+        let group = SharedString::from(format!("files-row-menu-{key}"));
+        let glyph = |icon| {
+            superhero_icon(icon, 14.0, muted)
+                .group_hover(group.clone(), move |s| s.text_color(hover.fg))
+        };
+        h_flex()
+            .id(group.clone())
+            .group(group.clone())
+            .a11y_button(format!("panel.files.row-menu.{key}"), label.clone())
+            .items_center()
+            .gap(px(8.0))
+            .min_h(px(28.0))
+            .px(px(8.0))
+            .rounded(px(8.0))
+            .cursor_pointer()
+            .text_size(px(UI_TEXT_PX))
+            .line_height(px(UI_LINE_HEIGHT_PX))
+            .text_color(to_hsla(tokens.popover_foreground))
+            .hover(move |s| hover.hover_style(s))
+            .child(glyph(icon))
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .children(marked.then(|| glyph("superhero/check.svg")))
+    }
 
-        let item = |id: &str,
-                    label: String,
-                    icon: &'static str,
-                    action: RowAction,
-                    cx: &mut Context<'_, Self>| {
-            let path = menu.path.clone();
-            let group = SharedString::from(format!("files-row-menu-{id}"));
-            h_flex()
-                .id(group.clone())
-                .group(group.clone())
-                .a11y_button(format!("panel.files.row-menu.{id}"), label.clone())
-                .test_support()
-                .items_center()
-                .gap(px(8.0))
-                .min_h(px(28.0))
-                .px(px(8.0))
-                .rounded(px(8.0))
-                .cursor_pointer()
-                .text_size(px(UI_TEXT_PX))
-                .line_height(px(UI_LINE_HEIGHT_PX))
-                .text_color(fg)
-                .hover(move |s| hover.hover_style(s))
+    /// The file actions' menu for `path`: `tools`, the open file's own actions that have no room
+    /// in its bar; then Open with the default app and Reveal in Finder (these need the file on
+    /// this Mac), and the copy actions. An Orbit document has only its `tools`.
+    fn render_menu_card(
+        &self,
+        path: &str,
+        tools: &[file_bar::FileTool],
+        cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement + use<> {
+        let tokens = &self.tokens;
+        let divider = to_hsla(tokens.shell_divider);
+        let separator = || div().my(px(3.0)).h(px(1.0)).bg(divider);
+        let item = |key: &str, label: &str, icon, action: RowAction, cx: &mut Context<'_, Self>| {
+            let path = path.to_owned();
+            self.menu_row(key, label.to_owned(), icon, false)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.run_row_action(action, &path, cx);
                 }))
-                .child(
-                    superhero_icon(icon, 14.0, muted)
-                        .group_hover(group, move |s| s.text_color(hover.fg)),
-                )
-                .child(div().flex_1().min_w_0().truncate().child(label))
+                .test_support()
         };
-        let separator = || div().my(px(3.0)).h(px(1.0)).bg(divider);
 
-        let mut list = v_flex().gap(px(1.0));
-        if local {
+        let mut list = v_flex()
+            .gap(px(1.0))
+            .children(tools.iter().map(|tool| self.render_tool_row(*tool, cx)));
+        if !orbit_document::is_orbit_path(path) {
+            let local = self.workspace_root.as_deref().is_some_and(|root| {
+                std::path::Path::new(&file_path::absolute_path(root, path)).exists()
+            });
+            if !tools.is_empty() {
+                list = list.child(separator());
+            }
+            if local {
+                list = list
+                    .child(item(
+                        "open",
+                        "Open",
+                        "superhero/external-link.svg",
+                        RowAction::Open,
+                        cx,
+                    ))
+                    .child(item(
+                        "reveal",
+                        "Reveal in Finder",
+                        "superhero/folder.svg",
+                        RowAction::Reveal,
+                        cx,
+                    ))
+                    .child(separator());
+            }
             list = list
                 .child(item(
-                    "open",
-                    "Open".to_owned(),
-                    "superhero/external-link.svg",
-                    RowAction::Open,
+                    "copy-relative",
+                    "Copy relative path",
+                    "superhero/copy.svg",
+                    RowAction::CopyRelativePath,
                     cx,
                 ))
                 .child(item(
-                    "reveal",
-                    "Reveal in Finder".to_owned(),
-                    "superhero/folder.svg",
-                    RowAction::Reveal,
+                    "copy-full",
+                    "Copy full path",
+                    "superhero/copy.svg",
+                    RowAction::CopyFullPath,
                     cx,
                 ))
-                .child(separator());
+                .child(item(
+                    "copy-mention",
+                    "Copy mention",
+                    "superhero/copy.svg",
+                    RowAction::CopyMention,
+                    cx,
+                ))
+                .child(item(
+                    "add-to-chat",
+                    "Add to chat",
+                    "superhero/comment-text.svg",
+                    RowAction::AddToChat,
+                    cx,
+                ));
         }
-        list = list
-            .child(item(
-                "copy-relative",
-                "Copy relative path".to_owned(),
-                "superhero/copy.svg",
-                RowAction::CopyRelativePath,
-                cx,
-            ))
-            .child(item(
-                "copy-full",
-                "Copy full path".to_owned(),
-                "superhero/copy.svg",
-                RowAction::CopyFullPath,
-                cx,
-            ))
-            .child(item(
-                "copy-mention",
-                "Copy mention".to_owned(),
-                "superhero/copy.svg",
-                RowAction::CopyMention,
-                cx,
-            ))
-            .child(item(
-                "add-to-chat",
-                "Add to chat".to_owned(),
-                "superhero/comment-text.svg",
-                RowAction::AddToChat,
-                cx,
-            ));
 
-        let card = v_flex()
+        v_flex()
             .id("files-row-menu")
+            .test_support()
             .a11y(gpui_kit::Role::Menu, "panel.files.row-menu", "File actions")
             .w(px(220.0))
             .p(px(4.0))
@@ -2886,15 +2325,28 @@ impl FilesPanel {
             .bg(to_hsla(tokens.popover))
             .border_1()
             .border_color(to_hsla(tokens.foreground.with_alpha(0.08)))
-            .shadow(vec![conn_ui::chrome::dropdown_glass_shadow(tokens)])
+            .shadow(vec![chrome::dropdown_glass_shadow(tokens)])
             .floating_surface()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                // The button closes its own menu.
+                if this.more_menu_open() && this.on_more_button(event.position) {
+                    return;
+                }
                 this.row_menu = None;
                 cx.notify();
             }))
-            .child(list);
+            .child(list)
+    }
+
+    /// The context menu of a tree row, where it was right-clicked.
+    fn render_row_menu(&self, cx: &mut Context<'_, Self>) -> Option<gpui_kit::AnyElement> {
+        let menu = self.row_menu.as_ref()?;
+        let MenuPlace::Pointer(position) = menu.place else {
+            return None;
+        };
+        let card = self.render_menu_card(&menu.path, &[], cx);
         Some(
-            deferred(anchored().position(menu.position).child(card))
+            deferred(anchored().position(position).child(card))
                 .with_priority(7)
                 .into_any_element(),
         )
@@ -3030,14 +2482,12 @@ impl Render for FilesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let navigator = navigator::Navigator::state(window, cx);
         if self.showing_preview {
-            let header = self
-                .render_preview_subheader(navigator.clone(), cx)
-                .into_any_element();
-            let editor = v_flex()
+            let file = v_flex()
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
                 .h_full()
+                .child(Self::file_bar(navigator.clone(), cx))
                 .child(
                     v_flex()
                         .id("file-preview-viewport")
@@ -3052,166 +2502,31 @@ impl Render for FilesPanel {
                         }))
                         .child(self.render_preview_column(window, cx))
                         .children(self.render_diagram_overlays(cx))
-                        .children(self.render_file_controls(cx)),
+                        .children(self.render_mermaid_zoom(cx)),
                 )
                 .into_any_element();
             let body = if self.orbit.is_some() {
-                editor
+                file
             } else {
-                self.render_file_split(editor, navigator, cx)
+                self.render_file_split(file, navigator, window, cx)
             };
             return v_flex()
                 .size_full()
                 .min_w_0()
-                .child(header)
                 .child(body)
                 .children(self.render_row_menu(cx))
                 .into_any_element();
         }
         v_flex()
             .size_full()
-            .child(self.render_tree_toolbar(false, cx))
-            .child(self.render_tree_column(false, cx))
+            .child(self.render_tree_toolbar(window, cx))
+            .child(self.render_tree_column(cx))
             .children(self.render_row_menu(cx))
             .into_any_element()
     }
 }
 
 impl FilesPanel {
-    /// The breadcrumb trail (`FileBreadcrumbs`): the project, each folder and the file. A folder
-    /// crumb reveals that folder in the tree; the chevron after it opens its contents menu.
-    fn render_breadcrumbs(
-        &self,
-        path: &str,
-        fg: gpui_kit::Hsla,
-        muted: gpui_kit::Hsla,
-        cx: &mut Context<'_, Self>,
-    ) -> impl IntoElement {
-        let active_bg = to_hsla(self.tokens.shell_highlight);
-        let project = self.project_name();
-        let crumbs = file_path::breadcrumbs(&project, path);
-        let last = crumbs.len().saturating_sub(1);
-        let mut row = h_flex()
-            .id("files-breadcrumbs")
-            .test_support()
-            .a11y_group("panel.files.breadcrumbs", "File path")
-            .w_full()
-            .items_center()
-            .overflow_x_scroll()
-            .track_scroll(&self.crumb_scroll)
-            .text_size(px(BREADCRUMB_TEXT_PX))
-            .line_height(px(UI_LINE_HEIGHT_PX));
-        // A long trail scrolls, kept at its end where the file is; a new path scrolls to its end.
-        if self.crumbs_scrolled_for.borrow().as_deref() != Some(path) {
-            // Each folder contributes a label and a separator.
-            self.crumb_scroll.scroll_to_item(last * 2);
-            cx.notify();
-            *self.crumbs_scrolled_for.borrow_mut() = Some(path.to_owned());
-        }
-        for (index, crumb) in crumbs.into_iter().enumerate() {
-            let Crumb {
-                label,
-                path: crumb_path,
-                is_file,
-            } = crumb;
-            let slug = format!("{index}");
-            let crumb_id = format!("panel.files.crumb.{slug}");
-            let item = div()
-                .id(SharedString::from(format!("files-crumb-{slug}")))
-                .flex_shrink_0()
-                .max_w(px(160.0))
-                .px(px(CRUMB_PAD_PX));
-            let item = if is_file {
-                item.a11y_group(crumb_id, label.clone())
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(fg)
-            } else {
-                let reveal_path = crumb_path.clone();
-                item.a11y_button(crumb_id, label.clone())
-                    .cursor_pointer()
-                    .text_color(muted)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.reveal_folder(reveal_path.clone(), cx);
-                    }))
-            };
-            row = row.child(
-                item.child(
-                    div()
-                        .relative()
-                        .top(px(-1.0))
-                        .truncate()
-                        .child(label.clone()),
-                ),
-            );
-            if index < last {
-                let menu_root = crumb_path;
-                let open = self
-                    .crumb_menu
-                    .as_ref()
-                    .is_some_and(|m| m.root == menu_root);
-                row = row.child(
-                    div()
-                        .id(SharedString::from(format!("files-crumb-menu-{slug}")))
-                        .a11y_button(
-                            format!("panel.files.crumb-menu.{slug}"),
-                            format!("Browse {label}"),
-                        )
-                        .flex_shrink_0()
-                        .mx(px(2.0))
-                        .w(px(16.0))
-                        .h(px(20.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .when(open, |el| el.bg(active_bg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.open_crumb_menu(menu_root.clone(), event.position, cx);
-                            }),
-                        )
-                        .child(superhero_icon(
-                            "superhero/chevron-right.svg",
-                            12.0,
-                            muted.opacity(0.6),
-                        )),
-                );
-            }
-        }
-        // Fades at the edges that have more crumbs beyond them (`FileBreadcrumbs` mask).
-        let offset = f32::from(self.crumb_scroll.offset().x);
-        let reach = f32::from(self.crumb_scroll.max_offset().x);
-        // The trail sits on the panel, so the edges fade into the card.
-        let card = to_hsla(self.tokens.shell_card);
-        let fade = |left: bool| {
-            let (from, to) = (card, card.opacity(0.0));
-            let el = div().absolute().top_0().bottom_0().w(px(CRUMB_FADE_PX));
-            if left {
-                el.left_0().bg(gpui_kit::linear_gradient(
-                    90.0,
-                    gpui_kit::linear_color_stop(from, 0.0),
-                    gpui_kit::linear_color_stop(to, 1.0),
-                ))
-            } else {
-                el.right_0().bg(gpui_kit::linear_gradient(
-                    90.0,
-                    gpui_kit::linear_color_stop(to, 0.0),
-                    gpui_kit::linear_color_stop(from, 1.0),
-                ))
-            }
-        };
-        div()
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .child(row)
-            .when(offset < -0.5, |el| el.child(fade(true)))
-            .when(reach + offset > 0.5, |el| el.child(fade(false)))
-    }
-
     /// The folder contents menu of a breadcrumb (`BreadcrumbMenuContent`): Back to the parent,
     /// then the folder's folders and files; a file opens, a folder lists its own contents.
     fn render_crumb_menu(
@@ -3223,7 +2538,7 @@ impl FilesPanel {
         let tokens = &self.tokens;
         let fg = to_hsla(tokens.popover_foreground);
         let muted = to_hsla(tokens.muted_foreground);
-        let hover = conn_ui::chrome::MenuHighlight::new(tokens);
+        let hover = chrome::MenuHighlight::new(tokens);
         let project = self.project_name();
 
         let row = |id: String, ax: String, icon: &'static str, label: String| {
@@ -3360,7 +2675,7 @@ impl FilesPanel {
             .bg(to_hsla(tokens.popover))
             .border_1()
             .border_color(to_hsla(tokens.foreground.with_alpha(0.08)))
-            .shadow(vec![conn_ui::chrome::dropdown_glass_shadow(tokens)])
+            .shadow(vec![chrome::dropdown_glass_shadow(tokens)])
             .floating_surface()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.crumb_menu = None;
@@ -3394,7 +2709,7 @@ fn tree_status_row() -> gpui_kit::Div {
         .min_h(px(TREE_ROW_HEIGHT_PX))
         .items_center()
         .pl(px(TREE_STATUS_INDENT_PX))
-        .pr(px(8.0))
+        .pr(px(TREE_ROW_END_PAD_PX))
         .text_size(px(UI_TEXT_PX))
         .line_height(px(UI_LINE_HEIGHT_PX))
 }
@@ -3501,8 +2816,13 @@ mod tests {
             window.render_frame(cx);
             let editor = window.find("file-preview-viewport").bounds();
             let tree = window.find("files-navigator").bounds();
-            assert_eq!(editor.right(), tree.left());
-            assert_eq!(editor.top(), tree.top());
+            let bar = window.find("files-file-bar").bounds();
+            // Two columns, each with its own bar, on one level and without a line under it.
+            assert_eq!((bar.right(), editor.right()), (tree.left(), tree.left()));
+            assert_eq!(bar.top(), tree.top());
+            assert_eq!(bar.top(), window.find("files-tree-bar").bounds().top());
+            assert_eq!(bar.size.height, px(36.));
+            assert_eq!(editor.top(), bar.bottom());
             window.click("tree-row-second.txt", cx);
         })
         .unwrap();
@@ -3536,6 +2856,15 @@ mod tests {
         beside_file: bool,
         setup: impl FnOnce(&mut FilesPanel) + 'static,
     ) -> gpui_kit::AnyWindowHandle {
+        tree_window(cx, beside_file, setup).0
+    }
+
+    /// [`tree_panel`]'s window with its panel.
+    fn tree_window(
+        cx: &mut TestAppContext,
+        beside_file: bool,
+        setup: impl FnOnce(&mut FilesPanel) + 'static,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<FilesPanel>) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
@@ -3551,7 +2880,6 @@ mod tests {
                 })
             })
             .unwrap()
-            .0
         })
     }
 
@@ -3564,10 +2892,10 @@ mod tests {
     }
 
     /// Every tree status line is a 28px row at the left edge of a top-level row, with the text
-    /// at 29px: indent 8 + 16px slot + 5px gap.
+    /// where its name starts, under the search's text: 10px + 15px icon + 6px gap.
     #[gpui_kit::test]
     fn tree_status_lines_sit_where_a_top_level_file_name_sits(cx: &mut TestAppContext) {
-        assert_eq!(TREE_STATUS_INDENT_PX, 29.0);
+        assert_eq!(TREE_STATUS_INDENT_PX, 31.0);
         // A file row, for the alignment to compare against.
         let window = tree_panel(cx, false, |files| {
             files
@@ -3786,35 +3114,113 @@ mod tests {
         });
     }
 
-    /// The explorer column beside an open file has no divider under its toolbar and no padding
-    /// above its tree, so its first row sits right under the toolbar. The tree view keeps both.
-    #[gpui_kit::test]
-    fn the_explorer_beside_a_file_has_no_toolbar_divider_and_no_tree_top_padding(
-        cx: &mut TestAppContext,
-    ) {
-        let setup = |files: &mut FilesPanel| {
-            files
-                .tree
-                .set_directory_entries("", vec![file_entry("a.txt")]);
-        };
-        let first_row_gap = |cx: &mut TestAppContext, beside_file: bool| {
-            let window = tree_panel(cx, beside_file, setup);
-            cx.update_window(window, |_, window, cx| {
-                window.render_frame(cx);
-                let scroll = window.find("files-tree-scroll").bounds();
-                let row = window.find("tree-row-a.txt").bounds();
-                row.top() - scroll.top()
-            })
-            .unwrap()
-        };
-        assert_eq!(first_row_gap(cx, true), px(0.));
-        assert_eq!(first_row_gap(cx, false), px(TOOLBAR_PAD_PX));
+    fn folder_entry(path: &str) -> conn_contract::ProjectEntry {
+        conn_contract::ProjectEntry {
+            kind: ProjectEntryKind::Directory,
+            ..file_entry(path)
+        }
     }
 
-    /// The path sits straight on the panel: no "Back to files" button, no pill around the
-    /// trail, and a 4px inset.
+    /// The search has no line under it, in the Files tab and beside a file: the first row stands
+    /// 8px under it with its shape, rows are 28px and 2px apart, and a level is 19px further in.
+    /// Filtering to nothing and clearing brings the same rows back, with their selection.
     #[gpui_kit::test]
-    fn the_path_subheader_has_no_back_button_or_pill(cx: &mut TestAppContext) {
+    fn the_explorer_has_no_toolbar_divider_and_keeps_its_rows_through_a_search(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::test::TestQueryExt as _;
+        let rows = [
+            "tree-row-src",
+            "tree-row-src/panels",
+            "tree-row-src/panels/open.txt",
+            "tree-row-a.txt",
+        ];
+        for beside_file in [false, true] {
+            let (window, files) = tree_window(cx, false, |files| {
+                files.set_tree_for_test(
+                    "/project",
+                    vec![
+                        ("", vec![folder_entry("src"), file_entry("a.txt")]),
+                        ("src", vec![folder_entry("src/panels")]),
+                        ("src/panels", vec![file_entry("src/panels/open.txt")]),
+                    ],
+                    &["src", "src/panels"],
+                    Some("src/panels/open.txt"),
+                );
+            });
+            let names = |window: &mut Window| {
+                [rows[0], rows[1], rows[2]]
+                    .map(|row| window.within(row).find("tree-row-name").bounds().left())
+            };
+            let places = |window: &Window| rows.map(|row| window.find(row).bounds());
+            let (before, lefts, column) = cx
+                .update_window(window, |_, window, cx| {
+                    if beside_file {
+                        files.update(cx, |files, cx| {
+                            files.show_preview("src/panels/open.txt".into(), cx)
+                        });
+                    }
+                    window.render_frame(cx);
+                    let search = window.find("files-search").bounds();
+                    let bar = window.find("files-tree-bar").bounds();
+                    let before = places(window);
+                    assert_eq!(bar.bottom() - search.bottom(), px(4.), "no line");
+                    assert_eq!(before[0].top() - search.bottom(), px(8.));
+                    assert_eq!(before[0].left(), search.left());
+                    for pair in before.windows(2) {
+                        assert_eq!(pair[0].size.height, px(28.));
+                        assert_eq!(pair[1].top() - pair[0].bottom(), px(2.));
+                    }
+                    let lefts = names(window);
+                    // The window snaps a half pixel at 1x.
+                    let indent = lefts[0] - before[0].left();
+                    assert!(
+                        (indent - px(TREE_STATUS_INDENT_PX)).abs() <= px(0.5),
+                        "{indent}"
+                    );
+                    assert_eq!(lefts[1] - lefts[0], px(19.));
+                    assert_eq!(lefts[2] - lefts[1], px(19.));
+                    let column = window.find("files-tree-scroll").bounds();
+
+                    // A press beside the text lands in the search.
+                    window.click_at("files-search", gpui_kit::point(px(12.), px(14.)), cx);
+                    window.input("zzz", cx);
+                    (before, lefts, column)
+                })
+                .unwrap();
+            cx.update_window(window, |_, window, cx| {
+                files.update(cx, |files, cx| {
+                    files.search_pending = false;
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                assert_eq!(files.read(cx).tree.query(), "zzz");
+                assert!(window.try_find("tree-row-src").is_none());
+                let status = window.find("files-tree-status").bounds();
+                assert_eq!(status.origin, before[0].origin);
+
+                window.press("escape", cx);
+                window.render_frame(cx);
+                assert_eq!(files.read(cx).tree.query(), "", "Escape clears the filter");
+                assert_eq!(files.read(cx).search_input.read(cx).value(), "");
+                assert_eq!(places(window), before);
+                assert_eq!(names(window), lefts);
+                assert_eq!(window.find("files-tree-scroll").bounds(), column);
+                assert_eq!(files.read(cx).tree.selected(), Some("src/panels/open.txt"));
+                assert!(
+                    window
+                        .try_find_by_label("Refresh workspace files")
+                        .is_some()
+                );
+                assert!(window.try_find_by_label("Collapse all folders").is_some());
+            })
+            .unwrap();
+        }
+    }
+
+    /// The path stands in a container of the bar, its first letter where an address's would be.
+    #[gpui_kit::test]
+    fn the_path_stands_in_the_bar_without_a_back_button(cx: &mut TestAppContext) {
         use gpui_kit::test::TestQueryExt as _;
         let window = tree_panel(cx, true, |files| {
             files
@@ -3824,9 +3230,11 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find_by_label("Back to files").is_none());
-            let crumbs = window.find("files-breadcrumbs").bounds();
-            // 8px toolbar padding + the 4px inset.
-            assert_eq!(crumbs.left(), px(TOOLBAR_PAD_PX + PATH_INSET_PX));
+            let path = window.find("files-path").bounds();
+            let crumb = window.find("files-crumb-0").bounds();
+            assert_eq!(path.left(), px(4.));
+            assert_eq!(path.size.height, px(28.));
+            assert_eq!(crumb.left() + px(CRUMB_PAD_PX), px(14.));
         })
         .unwrap();
     }
@@ -3841,6 +3249,8 @@ mod tests {
         NoMatches,
         Error,
         OpenFile,
+        /// The open file with its "More actions" menu.
+        OpenMenu,
     }
 
     #[cfg(target_os = "macos")]
@@ -3859,7 +3269,9 @@ mod tests {
                 ]
             };
             match self {
-                Self::Rows | Self::OpenFile => files.tree.set_directory_entries("", entries()),
+                Self::Rows | Self::OpenFile | Self::OpenMenu => {
+                    files.tree.set_directory_entries("", entries());
+                }
                 Self::Loading => files.tree.mark_loading(""),
                 Self::Empty => files.tree.set_directory_entries("", vec![]),
                 Self::NoMatches => {
@@ -3869,7 +3281,14 @@ mod tests {
                 }
                 Self::Error => files.tree_error = Some("Could not read the folder.".into()),
             }
-            if matches!(self, Self::OpenFile) {
+            if matches!(self, Self::OpenMenu) {
+                files.prefs.word_wrap = true;
+                files.row_menu = Some(RowMenu {
+                    path: "crates/conn-app/src/panels/README.md".into(),
+                    place: MenuPlace::MoreButton,
+                });
+            }
+            if matches!(self, Self::OpenFile | Self::OpenMenu) {
                 files.showing_preview = true;
                 files.preview = PreviewState::Loaded {
                     path: "crates/conn-app/src/panels/README.md".into(),
@@ -3926,7 +3345,7 @@ mod tests {
             std::sync::Arc::new(()),
             gpui_kit::platform::current_headless_renderer,
         );
-        let scenes: [(&str, f32, f32, &[Shot]); 3] = [
+        let scenes: [(&str, f32, f32, &[Shot]); 5] = [
             (
                 "status",
                 1500.0,
@@ -3941,6 +3360,8 @@ mod tests {
             ),
             ("explorer", 760.0, 360.0, &[Shot::OpenFile]),
             ("breadcrumb", 420.0, 140.0, &[Shot::OpenFile]),
+            ("actions", 900.0, 140.0, &[Shot::OpenFile]),
+            ("menu", 520.0, 360.0, &[Shot::OpenMenu]),
         ];
         for (theme_id, theme_label) in [("dark-ocean", "dark"), ("conn-light", "light")] {
             for (name, width, height, shots) in scenes {
@@ -3991,7 +3412,7 @@ mod tests {
         }
     }
 
-    fn open_panel(
+    pub(crate) fn open_panel(
         cx: &mut TestAppContext,
         path: &str,
         contents: &str,
@@ -3999,7 +3420,7 @@ mod tests {
         open_panel_with(cx, path, contents, Default::default())
     }
 
-    fn open_panel_with(
+    pub(crate) fn open_panel_with(
         cx: &mut TestAppContext,
         path: &str,
         contents: &str,
@@ -4025,13 +3446,7 @@ mod tests {
         })
     }
 
-    /// Where the source editor, and so line 1, starts.
-    fn editor_top(files: &Entity<FilesPanel>, cx: &gpui_kit::App) -> gpui_kit::Pixels {
-        let editor = files.read(cx).editor.clone().expect("a source editor");
-        editor.read(cx).input_bounds().top()
-    }
-
-    fn loaded(path: &str, contents: &str) -> PreviewState {
+    pub(crate) fn loaded(path: &str, contents: &str) -> PreviewState {
         PreviewState::Loaded {
             path: path.into(),
             raw_contents: contents.into(),
@@ -4054,9 +3469,8 @@ mod tests {
             assert!(window.try_find_by_label("Show source").is_some());
             let group = window.find("files-file-controls").bounds();
             let document = window.find("file-preview-viewport").bounds();
-            // Floats inside the editor's top-right corner (`right-2 top-2`), like the Terminal.
-            assert!(group.top() >= document.top());
-            assert_eq!(group.right(), document.right() - px(TOOLBAR_PAD_PX));
+            // In the bar, so nothing covers the document.
+            assert!(group.bottom() <= document.top());
             window.scroll(
                 "file-preview-viewport",
                 gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-250.))),
@@ -4068,77 +3482,6 @@ mod tests {
             assert!(window.try_find_by_label("Preview Markdown").is_some());
             assert!(!files.read(cx).render_preview);
             assert!(files.read(cx).editor.is_some());
-        })
-        .unwrap();
-    }
-
-    /// The controls float over the editor's top-right corner as round icon-only buttons: they
-    /// take no row, so line 1 starts at the same height as in any other file.
-    #[gpui_kit::test]
-    fn file_controls_float_without_shifting_the_editor(cx: &mut TestAppContext) {
-        use gpui_kit::test::TestQueryExt as _;
-        let (md_window, md_files) = open_panel(cx, "AGENTS.md", "@AGENTS.md\n\n");
-        let (md_editor, md_viewport, group) = cx
-            .update_window(md_window, |_, window, cx| {
-                window.render_frame(cx);
-                let group = window.find("files-file-controls").bounds();
-                let viewport = window.find("file-preview-viewport").bounds();
-                for label in [
-                    "Preview Markdown",
-                    "Enable word wrap",
-                    "Copy contents",
-                    "More actions",
-                ] {
-                    let button = window.find_by_label(label).bounds();
-                    assert_eq!(button.size.width, button.size.height, "{label} is round");
-                    // Inside the file, in the floating group: not in the panel's top toolbar.
-                    assert!(
-                        group.contains(&button.origin) && button.top() >= viewport.top(),
-                        "{label}"
-                    );
-                }
-                // The old text pill, the "Open in" button and its chevron are gone.
-                for label in ["Open in Cursor", "More ways to open"] {
-                    assert!(window.try_find_by_label(label).is_none(), "{label}");
-                }
-                (
-                    editor_top(&md_files, cx),
-                    window.find("file-preview-viewport").bounds(),
-                    window.find("files-file-controls").bounds(),
-                )
-            })
-            .unwrap();
-        // Floats 8px from the editor's top and right edges and takes no row.
-        assert_eq!(group.top(), md_viewport.top() + px(8.0));
-        assert_eq!(group.right(), md_viewport.right() - px(8.0));
-
-        let (rs_window, rs_files) = open_panel(cx, "main.rs", "fn main() {}\n");
-        let (rs_editor, rs_viewport) = cx
-            .update_window(rs_window, |_, window, cx| {
-                window.render_frame(cx);
-                // The eye shows on Markdown only; the rest of the group is on every file.
-                assert!(window.try_find_by_label("Preview Markdown").is_none());
-                for label in ["Enable word wrap", "Copy contents", "More actions"] {
-                    assert!(window.try_find_by_label(label).is_some(), "{label}");
-                }
-                (
-                    editor_top(&rs_files, cx),
-                    window.find("file-preview-viewport").bounds(),
-                )
-            })
-            .unwrap();
-        // Line 1 sits at the same offset from the editor's top in Markdown and Rust files.
-        assert_eq!(md_editor - md_viewport.top(), rs_editor - rs_viewport.top());
-
-        // Clicking still toggles the preview.
-        cx.update_window(md_window, |_, window, cx| {
-            assert!(!md_files.read(cx).render_preview);
-            window.click("files.preview-render", cx);
-            assert!(md_files.read(cx).render_preview);
-            assert!(window.try_find_by_label("Show source").is_some());
-            window.click("files.preview-render", cx);
-            assert!(!md_files.read(cx).render_preview);
-            assert!(window.try_find_by_label("Preview Markdown").is_some());
         })
         .unwrap();
     }
@@ -4417,232 +3760,6 @@ mod tests {
         let _ = std::fs::remove_file(&saved);
     }
 
-    /// A drawn chart gets its title in the top-left corner and a zoom group beside the action
-    /// group, all in one row and one style. The zoom level follows the page; a narrow pane
-    /// shortens the title, not the controls; code mode shows neither.
-    #[gpui_kit::test]
-    fn mermaid_title_and_zoom_float_with_the_file_controls(cx: &mut TestAppContext) {
-        use gpui_kit::test::TestQueryExt as _;
-        let source =
-            "sequenceDiagram\n%% kind: tool.sync\n%% status: draft\nparticipant A\nA->>A: hi";
-        // What the page reports. Its events reach the panel once the update that sent them ends.
-        let report = |cx: &mut TestAppContext, files: &Entity<FilesPanel>, message| {
-            cx.update(|cx| {
-                let view = files.read(cx).mermaid.as_ref().expect("a drawn chart");
-                view.surface
-                    .clone()
-                    .update(cx, |_, cx| cx.emit(SurfaceEvent::Message(message)));
-            });
-        };
-        let (window, files) = open_panel(cx, "docs/flows/tool/sync.mmd", source);
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            window.click("files.preview-render", cx);
-            window.render_frame(cx);
-            // Nothing shows before the page has drawn the chart.
-            assert!(window.try_find("files-mermaid-zoom").is_none());
-            assert!(window.try_find("files-mermaid-title").is_none());
-        })
-        .unwrap();
-
-        report(cx, &files, serde_json::json!({"zoom": 88}));
-        let (wide_title, wide_zoom) = cx
-            .update_window(window, |_, window, cx| {
-                window.render_frame(cx);
-                let viewport = window.find("file-preview-viewport").bounds();
-                let title = window.find("files-mermaid-title").bounds();
-                let zoom = window.find("files-mermaid-zoom").bounds();
-                let actions = window.find("files-file-controls").bounds();
-                assert_eq!(actions.top(), viewport.top() + px(TOOLBAR_PAD_PX));
-                assert_eq!(actions.right(), viewport.right() - px(TOOLBAR_PAD_PX));
-                assert_eq!(title.left(), viewport.left() + px(TOOLBAR_PAD_PX));
-                assert_eq!(zoom.right(), actions.left() - px(CONTROL_GROUP_GAP_PX));
-                for group in [title, zoom] {
-                    assert_eq!(group.top(), actions.top());
-                    assert_eq!(group.size.height, actions.size.height);
-                }
-                let more = window.find_by_label("More actions").bounds();
-                for label in ["Zoom out", "Zoom in", "Fit diagram"] {
-                    let button = window.find_by_label(label).bounds();
-                    assert_eq!(button.size, more.size, "{label}");
-                    assert!(zoom.contains(&button.origin), "{label}");
-                    assert_eq!(button.center().y, more.center().y, "{label}");
-                }
-                assert!(window.try_find_by_label("Flow tool.sync, draft").is_some());
-                assert!(window.try_find("files-mermaid-status").is_some());
-                assert!(window.try_find_by_label("Zoom 88%").is_some());
-                (title.size.width, zoom.size.width)
-            })
-            .unwrap();
-
-        // Pinch, scroll and keys zoom in the page; it reports each new level. Junk is ignored.
-        report(cx, &files, serde_json::json!({"zoom": 120}));
-        report(cx, &files, serde_json::json!({"zoom": "lots"}));
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.try_find_by_label("Zoom 120%").is_some());
-            // A zoom button leaves the preview and the file menu as they are.
-            window.click("files-mermaid-fit", cx);
-            assert!(files.read(cx).render_preview);
-            assert!(files.read(cx).row_menu.is_none());
-            window.click("files.preview-render", cx);
-            window.render_frame(cx);
-            assert!(window.try_find("files-mermaid-zoom").is_none());
-            assert!(window.try_find("files-mermaid-title").is_none());
-            assert!(window.try_find_by_label("Preview Mermaid").is_some());
-        })
-        .unwrap();
-
-        // A narrow pane drops parts of the title, then the title, then the zoom group. The
-        // action group always stays whole and in place.
-        let narrow = |cx: &mut TestAppContext, width: f32| {
-            let (window, files) = open_panel_with(
-                cx,
-                "docs/flows/tool/sync.mmd",
-                source,
-                gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                        gpui_kit::Point::default(),
-                        gpui_kit::size(px(width), px(400.0)),
-                    ))),
-                    ..Default::default()
-                },
-            );
-            cx.update_window(window, |_, window, cx| {
-                window.render_frame(cx);
-                window.click("files.preview-render", cx);
-            })
-            .unwrap();
-            report(cx, &files, serde_json::json!({"zoom": 30}));
-            window
-        };
-        let window = narrow(cx, 360.0);
-        cx.update_window(window, |_, window, cx| {
-            // Each frame measures the room; the row settles within a few.
-            for _ in 0..4 {
-                window.render_frame(cx);
-            }
-            let viewport = window.find("file-preview-viewport").bounds();
-            let title = window.find("files-mermaid-title").bounds();
-            let zoom = window.find("files-mermaid-zoom").bounds();
-            let actions = window.find("files-file-controls").bounds();
-            // The review status goes first, so the kind keeps its room.
-            assert!(window.try_find("files-mermaid-status").is_none());
-            assert!(window.try_find_by_label("Flow tool.sync, draft").is_some());
-            assert_eq!(actions.right(), viewport.right() - px(TOOLBAR_PAD_PX));
-            assert_eq!(zoom.right(), actions.left() - px(CONTROL_GROUP_GAP_PX));
-            assert_eq!(zoom.size.width, wide_zoom);
-            assert_eq!(title.left(), viewport.left() + px(TOOLBAR_PAD_PX));
-            assert!(title.right() <= zoom.left() - px(CONTROL_GROUP_GAP_PX));
-            assert!(title.size.width < wide_title);
-            assert!(title.size.width >= px(TITLE_MIN_PX));
-        })
-        .unwrap();
-
-        // Beside the open file explorer the preview can be narrower than both groups.
-        let window = narrow(cx, 200.0);
-        cx.update_window(window, |_, window, cx| {
-            for _ in 0..6 {
-                window.render_frame(cx);
-            }
-            let viewport = window.find("file-preview-viewport").bounds();
-            let actions = window.find("files-file-controls").bounds();
-            assert!(window.try_find("files-mermaid-title").is_none());
-            assert!(window.try_find("files-mermaid-zoom").is_none());
-            assert_eq!(actions.right(), viewport.right() - px(TOOLBAR_PAD_PX));
-            assert!(actions.left() >= viewport.left() + px(TOOLBAR_PAD_PX));
-            assert!(window.find_by_label("More actions").bounds().right() <= viewport.right());
-        })
-        .unwrap();
-    }
-
-    /// The row settles at every width: no part comes back on one frame and goes the next.
-    #[gpui_kit::test]
-    fn mermaid_chrome_settles_at_every_narrow_width(cx: &mut TestAppContext) {
-        let source =
-            "sequenceDiagram\n%% kind: tool.sync\n%% status: draft\nparticipant A\nA->>A: hi";
-        for width in 200..=520 {
-            let (window, files) = open_panel_with(
-                cx,
-                "docs/flows/tool/sync.mmd",
-                source,
-                gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                        gpui_kit::Point::default(),
-                        gpui_kit::size(px(width as f32), px(300.0)),
-                    ))),
-                    ..Default::default()
-                },
-            );
-            cx.update_window(window, |_, window, cx| {
-                window.render_frame(cx);
-                window.click("files.preview-render", cx);
-            })
-            .unwrap();
-            cx.update(|cx| {
-                let view = files.read(cx).mermaid.as_ref().expect("a drawn chart");
-                view.surface.clone().update(cx, |_, cx| {
-                    cx.emit(SurfaceEvent::Message(serde_json::json!({"zoom": 30})));
-                });
-            });
-            cx.update_window(window, |_, window, cx| {
-                let dropped = |cx: &App| files.read(cx).mermaid.as_ref().unwrap().fit.dropped.get();
-                for _ in 0..6 {
-                    window.render_frame(cx);
-                }
-                let settled = dropped(cx);
-                for _ in 0..3 {
-                    window.render_frame(cx);
-                    assert_eq!(dropped(cx), settled, "the row flips at {width}px");
-                }
-                window.remove_window();
-            })
-            .unwrap();
-        }
-    }
-
-    /// A narrow row drops the status, then "Flow", then a title too short to read, then the
-    /// zoom group, and takes each back only with room for it, so it never flips between frames.
-    #[test]
-    fn mermaid_chrome_drops_parts_in_order_and_takes_them_back_with_room() {
-        let fit = ChromeFit::default();
-        fit.room[0].set(px(58.0));
-        fit.room[1].set(px(50.0));
-        fit.room[3].set(px(135.0));
-        fit.title_width.set(px(120.0));
-        assert!(!fit.measure(px(20.0)), "room left: everything stays");
-        assert!(
-            fit.measure(px(0.0)),
-            "the kind is cut short: the status goes"
-        );
-        assert!(fit.measure(px(0.0)), "still short: \"Flow\" goes");
-        assert!(!fit.measure(px(0.0)), "a readable kind stays");
-        fit.title_width.set(px(TITLE_MIN_PX - 1.0));
-        assert!(fit.measure(px(0.0)), "too short to read: the title goes");
-        assert!(
-            fit.measure(px(0.0)),
-            "the groups overflow: the zoom group goes"
-        );
-        assert!(!fit.measure(px(0.0)), "the action group always stays");
-        assert_eq!(fit.dropped.get(), 4);
-        assert!(
-            !fit.measure(px(135.0)),
-            "the zoom group needs a pixel to spare"
-        );
-        assert!(fit.measure(px(136.0)));
-        assert!(
-            !fit.measure(px(TITLE_MIN_PX)),
-            "the title needs its readable width"
-        );
-        assert!(fit.measure(px(TITLE_MIN_PX + CONTROL_GROUP_GAP_PX + 1.0)));
-        fit.title_width.set(px(TITLE_MIN_PX + 1.0));
-        // Showing it leaves 1px, so the next frame keeps it.
-        assert!(!fit.measure(px(1.0)));
-        assert!(fit.measure(px(51.0)), "room for \"Flow\"");
-        assert!(fit.measure(px(60.0)), "room for the status");
-        assert_eq!(fit.dropped.get(), 0);
-    }
-
     /// Every Markdown file opens rendered. Show source switches only the open file: new
     /// content for it keeps the source, and the next file, or the same one opened again,
     /// starts rendered.
@@ -4716,14 +3833,44 @@ mod tests {
         })
         .unwrap();
 
-        // A fresh panel (the next run) reads the choice back.
-        let (window, restarted) = open_panel(cx, "main.rs", "fn main() {}\n");
-        cx.update_window(window, |_, _, cx| {
-            restarted.update(cx, |files, _| {
+        // A fresh panel (the next run) reads the choice back. It is too narrow for the actions,
+        // so its menu switches the same choices.
+        let narrow = || gpui_kit::WindowOptions {
+            window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
+                Point::default(),
+                gpui_kit::size(px(220.0), px(400.0)),
+            ))),
+            ..Default::default()
+        };
+        let open_saved = |files: &Entity<FilesPanel>, cx: &mut App| {
+            files.update(cx, |files, _| {
                 files.prefs_path = Some(saved.clone());
                 files.reload_prefs();
-                assert!(files.prefs.word_wrap);
             });
+            files.read(cx).prefs
+        };
+        let (window, restarted) = open_panel_with(cx, "main.rs", "fn main() {}\n", narrow());
+        cx.update_window(window, |_, window, cx| {
+            assert!(open_saved(&restarted, cx).word_wrap);
+            window.render_frame(cx);
+            assert!(window.try_find("files-preview-wrap-btn").is_none());
+            window.click("files-preview-more-btn", cx);
+            window.click("files-row-menu-wrap", cx);
+            assert!(!restarted.read(cx).prefs.word_wrap);
+            restarted.update(cx, |files, cx| {
+                files.present(loaded("flow.mmd", "flowchart LR\nA --> B"), cx)
+            });
+            window.render_frame(cx);
+            assert!(!restarted.read(cx).render_preview);
+            window.click("files-preview-more-btn", cx);
+            window.click("files-row-menu-render", cx);
+            assert!(restarted.read(cx).render_preview);
+        })
+        .unwrap();
+        let (window, third) = open_panel(cx, "main.rs", "fn main() {}\n");
+        cx.update_window(window, |_, _, cx| {
+            let prefs = open_saved(&third, cx);
+            assert!(!prefs.word_wrap && prefs.mermaid_preview);
         })
         .unwrap();
 
@@ -5350,6 +4497,43 @@ mod php_navigation_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("condition did not become true within timeout");
+    }
+
+    /// An answer for a file that was left does not bring it back: the file opened after it, its
+    /// row in the tree and its bar stay.
+    #[gpui_kit::test]
+    fn a_stale_load_never_reopens_the_previous_file(cx: &mut TestAppContext) {
+        let server = MockDefinitionServer::start(Arc::new(|_, _| ("404 Not Found", "{}".into())));
+        let (mut visual, files, _events) =
+            mount_php_panel(cx, server.conn.clone(), "<?php\n".into());
+        files.update(&mut visual, |files, cx| {
+            files.tree.set_directory_entries("", Vec::new());
+            files.show_preview("notes/slow.txt".into(), cx);
+            assert_eq!(files.pending_path.as_deref(), Some("notes/slow.txt"));
+            // The next file needs no read, so the first one's answer comes after it.
+            files.show_preview("notes/next.pdf".into(), cx);
+            assert_eq!(files.preview.path(), Some("notes/next.pdf"));
+        });
+        for _ in 0..20 {
+            visual.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        files.read_with(&visual, |files, _| {
+            assert_eq!(files.preview.path(), Some("notes/next.pdf"));
+            assert!(matches!(files.preview, PreviewState::Document { .. }));
+            assert_eq!(files.pending_path, None);
+            assert_eq!(files.tree.selected(), Some("notes/next.pdf"));
+        });
+        // The answer to the file that is still wanted does land.
+        files.update(&mut visual, |files, cx| {
+            files.show_preview("notes/slow.txt".into(), cx);
+        });
+        wait_until(&mut visual, |visual| {
+            files.read_with(visual, |files, _| {
+                files.preview.path() == Some("notes/slow.txt") && files.pending_path.is_none()
+            })
+        });
     }
 
     #[gpui_kit::test]

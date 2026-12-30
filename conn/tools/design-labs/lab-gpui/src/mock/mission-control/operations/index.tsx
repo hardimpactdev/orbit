@@ -286,7 +286,7 @@ function OperationPage({
             )}
             {partly && (
               <DetailNotice tone="question" lead={active ? "Not up to date." : "Not all of it could be loaded."}>
-                The Orbit Hub did not answer. {active && "Trying again…"}
+                The Hub did not answer in time. {active && "Trying again…"}
               </DetailNotice>
             )}
             {outcome.view}
@@ -538,7 +538,7 @@ export default function OperationsPage({ item, section, sub, open }: PageProps) 
       {state === "loading" ? (
         <Loading label="Loading operations…" />
       ) : state === "error" && failed ? (
-        <Failed title="Operations not loaded" message="The Orbit Hub did not answer." retry={() => setFailed(false)} />
+        <Failed title="Operations not loaded" message="The Hub did not answer in time." retry={() => setFailed(false)} />
       ) : state === "empty" ? (
         <EmptyState icon="fast" title="No operations">
           What Orbit does on a node shows here, from the moment it starts.

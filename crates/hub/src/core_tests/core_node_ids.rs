@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use laravel::config::Env;
-use orbit_hub_core::db::{hub_names, node_ids::upgrade, node_wire, replicas};
+use orbit_hub_core::db::{hub_names, node_ids::upgrade, node_wire};
 use orbit_hub_core::node_id::NodeId;
 use rusqlite::{Connection, types::Value};
 
@@ -191,9 +191,7 @@ fn former(path: &Path) {
         // These tests are about the identities alone. What builds on them has its own
         // (`what_builds_on_the_identities_survives_the_way_back`).
         let done = "INSERT INTO migrations (migration, batch) VALUES (?1, 0)";
-        // The labels go with the identities on the way back, so that release has none.
-        let kept = |migration: &&str| *migration != replicas::LABELS_MIGRATION;
-        for migration in app::ON_IDENTITIES.into_iter().filter(kept) {
+        for migration in built_later() {
             db.execute(done, [migration]).unwrap();
         }
         db.execute_batch(&format!(
@@ -298,9 +296,15 @@ pub(super) fn undo(path: &Path) {
     }));
 }
 
-/// The next start of the [`former`] Hub also makes what strict access needs.
+/// What builds on the identities, other than the transports of the orders: strict access and everything since.
+fn built_later() -> impl Iterator<Item = &'static str> {
+    let later = |migration: &&str| *migration > node_wire::MIGRATION;
+    app::built_on_identities().into_iter().filter(later)
+}
+
+/// The next start of the [`former`] Hub also makes what builds on the identities.
 fn with_access(db: &Connection) {
-    for migration in app::ON_IDENTITIES {
+    for migration in built_later() {
         let forget = "DELETE FROM migrations WHERE migration = ?1";
         db.execute(forget, [migration]).unwrap();
     }
