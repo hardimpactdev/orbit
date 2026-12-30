@@ -30,6 +30,7 @@ sequenceDiagram
     %%> - buckets start at multiples of their length in UTC. The last one is the one that the end is in. It ends there and is marked `partial`. An end on a boundary ends the bucket before it
     %%> - the previous window is the current one a period earlier, so as much time has passed in both
     %%> - estimates keep their fractions. An hour without an observation has no value and is never zero
+    %%> - scrapes are counted up to the very end. When the last minute before it has none, the one that was due is missing
     alt Every scrape is there and has the counter
       Note over A: complete
     else A scrape is missed or lacks the counter, or a counter goes back, starts above zero or continues in another epoch

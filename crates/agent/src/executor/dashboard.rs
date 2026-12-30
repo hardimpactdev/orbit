@@ -135,13 +135,13 @@ fn runs(window: Window) -> Vec<Run> {
 enum Probe {
     /// How much the counters of each group went up.
     Increase(Metric),
-    /// How many scrapes had a counter of each group, by the one that most had.
+    /// How many of those scrapes had a counter of each group, by the one that most had.
     Observed(Metric),
     /// How many counters of each group went back.
     Resets(Metric),
     /// How many counters of each group were above zero when they were first seen.
     UnknownStart(Metric),
-    /// How often the counters were scraped.
+    /// How often the counters were scraped, as [`Due`] counts it.
     Scrapes,
     /// How many epochs and addresses the counters had.
     Sources,
@@ -166,11 +166,10 @@ impl Probe {
     /// one and the first of the next. `increase` estimates for its whole range, so the estimate is cut back to the hour.
     fn expression(self, query: &Query, length: i64) -> String {
         let range = length + SCRAPE;
-        let steady = Steady::of(length);
-        let (counted, late) = (steady.scrapes * SCRAPE, steady.late);
         let epoch =
             format!("orbit_counter_epoch_start_timestamp_seconds{{job=\"{EVENT_COUNTERS_JOB}\"}}");
         let of = |metric| (selector(metric, query), names(metric).1);
+        let scrapes = |by: &str, series: &str| Due::of(length).expression(by, series);
         match self {
             // After a reset `increase` takes all that a counter stands at for new.
             Self::Increase(metric) => {
@@ -181,7 +180,7 @@ impl Probe {
             }
             Self::Observed(metric) => {
                 let (series, group) = of(metric);
-                format!("max by ({group}) (count_over_time({series}[{counted}ms] offset {late}ms))")
+                scrapes(&format!("max by ({group}) "), &series)
             }
             Self::Resets(metric) => {
                 let (series, group) = of(metric);
@@ -193,9 +192,7 @@ impl Probe {
                     "count by ({group}) (min_over_time({series}[{range}ms]) > 0 unless last_over_time({series}[{SCRAPE}ms] offset {length}ms))"
                 )
             }
-            Self::Scrapes => {
-                format!("sum(count_over_time({epoch}[{counted}ms] offset {late}ms))")
-            }
+            Self::Scrapes => scrapes("sum", &epoch),
             Self::Sources => format!("count(count_over_time({epoch}[{range}ms]))"),
             Self::Minutes => {
                 format!("count_over_time(count(last_over_time({epoch}[5m]))[{length}ms:60s])")
@@ -204,20 +201,36 @@ impl Probe {
     }
 }
 
-/// The scrapes that a span must have whatever second of the minute they take place at: the one before it, and one for each of
-/// its whole minutes. Whether there is another in what is left at its end depends on that second.
-struct Steady {
-    scrapes: i64,
-    /// What is left, in milliseconds.
-    late: i64,
+/// The scrapes that must be there for a span to be observed up to its end, whatever second of the minute they take place at.
+///
+/// The one before the span and those of its whole minutes are counted first. What is left at its end can have another one: so the
+/// last minute before the end is counted too, which has exactly one wherever it begins. Without it the newest scrape that was
+/// due is missing. Both counts are there or neither is, as `+` has no result for one side alone.
+struct Due {
+    /// The scrape before the span and one for each of its whole minutes.
+    whole: i64,
+    /// What is left of the span after them, in milliseconds.
+    left: i64,
 }
 
-impl Steady {
+impl Due {
     const fn of(length: i64) -> Self {
         Self {
-            scrapes: length / SCRAPE + 1,
-            late: length % SCRAPE,
+            whole: length / SCRAPE + 1,
+            left: length % SCRAPE,
         }
+    }
+
+    /// How many [`Self::expression`] counts when none is missing.
+    const fn scrapes(&self) -> i64 {
+        self.whole + 1
+    }
+
+    fn expression(&self, by: &str, series: &str) -> String {
+        let (whole, left) = (self.whole * SCRAPE, self.left);
+        format!(
+            "{by}(count_over_time({series}[{whole}ms] offset {left}ms)) + {by}(count_over_time({series}[{SCRAPE}ms]))"
+        )
     }
 }
 
@@ -232,7 +245,8 @@ impl Found {
             self.0.get(&key).copied()
         };
         let number = |probe| get(probe).unwrap_or(0.0);
-        let expected = Steady::of((hour.end - hour.start).num_milliseconds()).scrapes as f64;
+        let length = (hour.end - hour.start).num_milliseconds();
+        let expected = Due::of(length).scrapes() as f64;
         let scrapes = number(Probe::Scrapes);
         let restored = number(Probe::Sources) > 1.0;
         let reasons = [
@@ -254,7 +268,7 @@ impl Found {
             .filter_map(|(found, reason)| found.then_some(reason))
             .collect();
         // Over a hole of more than five minutes the increase would only bridge what nobody saw.
-        let whole = number(Probe::Minutes) >= expected - 1.0;
+        let whole = number(Probe::Minutes) >= (length / SCRAPE) as f64;
         let value = get(Probe::Increase(metric)).filter(|_| whole);
         if value.is_none() && reasons.is_empty() {
             reasons.insert(Reason::Pending);

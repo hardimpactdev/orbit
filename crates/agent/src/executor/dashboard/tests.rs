@@ -149,34 +149,36 @@ fn increase(samples: &[(i64, f64)], t: i64, range: i64) -> Option<f64> {
 /// What a function makes of the samples of one series.
 type Reading<'a> = dyn Fn(&[(i64, f64)]) -> Option<f64> + 'a;
 
-/// `pattern`, compiled once: a query is read again for each of its hours.
-fn regex(pattern: &str) -> Regex {
-    static KNOWN: Mutex<Option<HashMap<String, Regex>>> = Mutex::new(None);
-    let mut known = KNOWN.lock().unwrap();
-    let known = known.get_or_insert_default();
-    let new = || Regex::new(pattern).unwrap();
-    known.entry(pattern.to_owned()).or_insert_with(new).clone()
-}
-
-/// What a fixed query finds at `t`, by group. A query of any other form is none of this module's.
-fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64)> {
-    let form = |form: &str| {
+/// The parts of `expression` in the places of `form`, if it has that form. Each is read once: a query has many hours.
+fn parts(expression: &str, form: &'static str) -> Option<Vec<String>> {
+    type Read = HashMap<(String, &'static str), Option<Vec<String>>>;
+    static READ: Mutex<Option<Read>> = Mutex::new(None);
+    let mut read = READ.lock().unwrap();
+    let read = read.get_or_insert_default();
+    let parse = || {
         let pattern = regex::escape(form)
             .replace("LABEL", r"(\w+)")
             .replace("SERIES", r"(\w+\{[^}]*\})")
             .replace("N", r"(\d+)");
-        let found = regex(&format!("^{pattern}$"));
-        found.captures(expression).map(|found| {
-            let parts = found.iter().skip(1);
-            parts
-                .map(|p| p.unwrap().as_str().to_owned())
-                .collect::<Vec<_>>()
-        })
+        let found = Regex::new(&format!("^{pattern}$")).unwrap();
+        let found = found.captures(expression)?;
+        let parts = found.iter().skip(1);
+        Some(parts.map(|p| p.unwrap().as_str().to_owned()).collect())
     };
+    let key = (expression.to_owned(), form);
+    read.entry(key).or_insert_with(parse).clone()
+}
+
+/// What a fixed query finds at `t`, by group. A query of any other form is none of this module's.
+fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64)> {
+    let form = |form: &'static str| parts(expression, form);
     let number = |text: &str| text.parse::<i64>().unwrap();
     let label = |series: &str, name: &str| {
-        let found = regex(&format!("[{{,]{name}=\"([^\"]*)\""));
-        found.captures(series).unwrap()[1].to_owned()
+        let mut labels = series
+            .split(['{', ',', '}'])
+            .filter_map(|l| l.split_once('='));
+        let (_, value) = labels.find(|(own, _)| *own == name).unwrap();
+        value.trim_matches('"').to_owned()
     };
     // Adds up by group what `of` finds in the samples of each series.
     let grouped = |group: &str, selector: &str, of: &Reading| {
@@ -224,24 +226,36 @@ fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64
             (least > 0.0 && before.is_empty()).then_some(1.0)
         });
     }
-    if let Some(p) = form("sum(count_over_time(SERIES[Nms] offset Nms))") {
-        return grouped("", &p[0], &|samples| {
-            let count = within(samples, t - number(&p[2]), number(&p[1])).len();
-            (count > 0).then_some(count as f64)
-        });
+    // Two counts of scrapes added up: without one of them there is no sum.
+    let scrapes = |samples: &[(i64, f64)], p: &[String]| {
+        let whole = within(samples, t - number(&p[1]), number(&p[0])).len();
+        (whole as f64, within(samples, t, number(&p[3])).len() as f64)
+    };
+    let both = |whole: f64, last: f64| (whole > 0.0 && last > 0.0).then_some(whole + last);
+    if let Some(p) =
+        form("sum(count_over_time(SERIES[Nms] offset Nms)) + sum(count_over_time(SERIES[Nms]))")
+    {
+        assert_eq!(p[0], p[3]);
+        let counts = world.select(&p[0]).into_iter();
+        let counts = counts.map(|(_, samples)| scrapes(samples, &p[1..]));
+        let (whole, last) = counts.fold((0.0, 0.0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+        let sum = both(whole, last);
+        return Vec::from_iter(sum.map(|sum| (String::new(), String::new(), sum)));
     }
-    if let Some(p) = form("max by (LABEL) (count_over_time(SERIES[Nms] offset Nms))") {
-        let mut most: Vec<(String, String, f64)> = Vec::new();
+    if let Some(p) = form(
+        "max by (LABEL) (count_over_time(SERIES[Nms] offset Nms)) + max by (LABEL) (count_over_time(SERIES[Nms]))",
+    ) {
+        assert_eq!((&p[0], &p[1]), (&p[4], &p[5]));
+        let mut most: HashMap<String, (f64, f64)> = HashMap::new();
         for (series, samples) in world.select(&p[1]) {
-            let count = within(samples, t - number(&p[3]), number(&p[2])).len() as f64;
-            let own = label(series, &p[0]);
-            match most.iter_mut().find(|(_, seen, _)| *seen == own) {
-                Some((_, _, most)) => *most = most.max(count),
-                None if count > 0.0 => most.push((p[0].clone(), own, count)),
-                None => {}
-            }
+            let parts = [&p[1..4], &p[5..]].concat();
+            let one = scrapes(samples, &parts[1..]);
+            let most = most.entry(label(series, &p[0])).or_default();
+            *most = (most.0.max(one.0), most.1.max(one.1));
         }
-        return most;
+        let sums = most.into_iter();
+        let sums = sums.filter_map(|(own, (w, l))| Some((p[0].clone(), own, both(w, l)?)));
+        return sums.collect();
     }
     if let Some(p) = form("count(count_over_time(SERIES[Nms]))") {
         return grouped("", &p[0], &|samples| {
@@ -1006,4 +1020,125 @@ async fn dashboard_tells_resources_and_moments_apart_with_a_real_prometheus() {
         beginnings(Backend::Prometheus),
         first_moments(Backend::Prometheus)
     );
+}
+
+/// Midnight, which every period has a bucket boundary at, and the day before it.
+const MIDNIGHT: &str = "2026-12-30T00:00:00Z";
+const DAY: i64 = 24 * 3600;
+
+/// A Project whose counter goes from 3 to 4 at midnight, without the scrape at `missing`: of all counters, or of this one only.
+fn one_scrape_less(missing: Option<i64>, only_its_own: bool) -> World {
+    World::new("2026-12-27T22:00:00Z", |t| {
+        !only_its_own && Some(t) == missing
+    })
+    .one_epoch()
+    .with(
+        DEPLOYS,
+        "epoch=\"e2\",project_id=\"7\",result=\"succeeded\"",
+        |t| (Some(t) != missing).then_some(if t >= at(MIDNIGHT) { 4.0 } else { 3.0 }),
+    )
+}
+
+/// The scrape that was due in the last seconds of a window counts as much as any other, on either side. The bucket stays there.
+async fn last_seconds(backend: Backend) {
+    let query = Query {
+        end: "2026-12-30T00:01:30Z".parse().unwrap(),
+        ..query(PROJECT, Period::Day)
+    };
+    let due = at("2026-12-30T00:01:17Z");
+    let ask = async |missing| {
+        let source = backend.store(one_scrape_less(missing, false)).await;
+        source.ask(&query).await
+    };
+    let (full, now, before) = futures::join!(ask(None), ask(Some(due)), ask(Some(due - DAY)));
+    let control = group(&full, "succeeded");
+    assert_eq!(control.current.coverage, Coverage::Complete);
+    assert_eq!(control.previous.coverage, Coverage::Complete);
+    assert!(control.change.is_some());
+    let missed = BTreeSet::from([Reason::MissedScrapes]);
+    for (reply, current, previous) in [
+        (&now, Coverage::Incomplete, Coverage::Complete),
+        (&before, Coverage::Complete, Coverage::Incomplete),
+    ] {
+        let series = group(reply, "succeeded");
+        assert_eq!(series.current.coverage, current, "{:?}", series.current);
+        assert_eq!(series.previous.coverage, previous, "{:?}", series.previous);
+        assert_eq!(series.change, None);
+        let last = series.buckets.last().unwrap();
+        assert!(last.partial && last.count.value.is_some());
+        let reasons = if current == Coverage::Incomplete {
+            &missed
+        } else {
+            &BTreeSet::new()
+        };
+        assert_eq!(&last.count.reasons, reasons);
+    }
+}
+
+#[tokio::test]
+async fn dashboard_misses_a_scrape_that_was_due_in_the_last_seconds() {
+    last_seconds(Backend::StandIn).await;
+}
+
+/// As [`dashboard_windows_are_the_same_from_a_real_prometheus`].
+#[tokio::test]
+#[ignore = "runs a real Prometheus"]
+async fn dashboard_misses_the_same_scrape_with_a_real_prometheus() {
+    last_seconds(Backend::Prometheus).await;
+}
+
+/// Ends a day's window at many seconds after midnight, over a history without the scrape at `missing`.
+async fn sweep(missing: Option<i64>, only_its_own: bool) {
+    let source = Backend::StandIn
+        .store(one_scrape_less(missing, only_its_own))
+        .await;
+    let reason = if only_its_own {
+        Reason::Absent
+    } else {
+        Reason::MissedScrapes
+    };
+    for past in [
+        0, 5, 16, 17, 18, 30, 59, 60, 76, 77, 78, 90, 119, 120, 137, 150,
+    ] {
+        let query = Query {
+            end: DateTime::from_timestamp(at(MIDNIGHT) + past, 0).unwrap(),
+            ..query(PROJECT, Period::Day)
+        };
+        let reply = source.ask(&query).await;
+        assert_eq!(reply.fault(&query), None);
+        let series = group(&reply, "succeeded");
+        let case = format!("{past} s, without {missing:?}, own {only_its_own}: {series:?}");
+        let within = |window: Window| {
+            let from = window.start.timestamp() - 60;
+            missing.is_some_and(|t| from < t && t <= window.end.timestamp())
+        };
+        // After midnight the first scrape is due at 17 seconds.
+        let begun = (1..17).contains(&past);
+        for (count, window) in [
+            (&series.current, reply.current),
+            (&series.previous, reply.previous),
+        ] {
+            assert_eq!(count.reasons.contains(&reason), within(window), "{case}");
+            let complete = !begun && !within(window);
+            assert_eq!(count.coverage == Coverage::Complete, complete, "{case}");
+        }
+        let comparable = !begun && !within(reply.current) && !within(reply.previous);
+        assert_eq!(series.change.is_some(), comparable, "{case}");
+        assert_eq!(series.buckets.last().unwrap().partial, past > 0, "{case}");
+    }
+}
+
+/// Wherever a window ends, one missing scrape between the last one before the window and its end is noticed, and one that is not
+/// due yet is not. So it is for the scrape as a whole, and for the counter that was asked about alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dashboard_notices_each_missing_scrape_around_the_end_of_a_window() {
+    let first = at("2026-12-29T23:57:17Z");
+    let near = (first..at(MIDNIGHT) + 240).step_by(60);
+    let missing = near.flat_map(|t| [Some(t), Some(t - DAY)]).chain([None]);
+    let mut sweeps = tokio::task::JoinSet::new();
+    for missing in missing {
+        sweeps.spawn(sweep(missing, false));
+        sweeps.spawn(sweep(missing, true));
+    }
+    assert_eq!(sweeps.join_all().await.len(), 30);
 }
