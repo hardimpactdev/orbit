@@ -166,7 +166,7 @@ pub trait Releases {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct Asset {
+pub(super) struct Asset {
     id: u64,
     name: String,
     state: String,
@@ -405,7 +405,7 @@ impl Releases for GitHub {
 
 /// The first complete pair of `binary` at `commit`. A pair never takes its asset from one name and its checksum from
 /// another.
-fn published_pair(
+pub(super) fn published_pair(
     assets: &HashMap<String, Asset>,
     binary: Binary,
     commit: &str,
