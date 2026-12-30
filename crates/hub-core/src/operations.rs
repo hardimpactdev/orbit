@@ -1675,7 +1675,9 @@ async fn send_order_to(
     }
     // Held until the order ended: no other sender numbers a firewall snapshot while this one is under way.
     let firewall = Box::pin(crate::firewall::snapshot::beside(state, node, kind)).await?;
-    let snapshot = firewall.as_ref().map(|(_, snapshot)| snapshot);
+    let snapshot = firewall
+        .as_ref()
+        .and_then(|(_, snapshot)| snapshot.as_ref());
     state
         .firewall_ports
         .configure_order(kind, &mut params.0, snapshot)?;

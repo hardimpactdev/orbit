@@ -153,7 +153,7 @@ async fn revision_rises_only_when_content_changes(app: Application) {
         .unwrap();
     state
         .firewall_ports
-        .configure_order(action::NODE_CONVERGE, &mut params, Some(&snapshot))
+        .configure_order(action::NODE_CONVERGE, &mut params, snapshot.as_ref())
         .unwrap();
     drop(queue);
     assert_eq!(params["firewall_snapshot"]["revision"], 2);

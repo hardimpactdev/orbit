@@ -304,20 +304,22 @@ fn switch_json(switch: &Switch) -> Result<String> {
 }
 
 /// Reserves the number of `switch` for `node`, in the transaction that records its Operation. From then on the node may have
-/// it confirmed, and nobody else gets that number, whatever becomes of the switch.
+/// it confirmed, and nobody else gets that number, whatever becomes of the switch. An open one goes in the same write, and only
+/// when it is the one that this `replaces`: nobody confirms that one any more.
 ///
 /// # Errors
 ///
 /// When another switch of the node is open.
-pub async fn reserve_switch(node: &str, switch: &Switch) -> Result<()> {
+pub async fn reserve_switch(node: &str, switch: &Switch, replaces: Option<&Switch>) -> Result<()> {
     let revision = revision_of(switch.candidate.applied)?;
     let reserved = sql(
         "UPDATE nodes SET firewall_switch = ?2, firewall_highest = max(firewall_highest, ?3)
-         WHERE name = ?1 AND firewall_switch IS NULL",
+         WHERE name = ?1 AND json_extract(firewall_switch, '$.operation') IS ?4",
     )?
     .bind(node)
     .bind(switch_json(switch)?)
     .bind(revision)
+    .bind(replaces.map(|open| open.operation.to_string()))
     .update()
     .await?;
     if reserved == 0 {
@@ -747,6 +749,18 @@ pub async fn number(
 fn revision_of(applied: Applied) -> Result<i64> {
     i64::try_from(applied.revision)
         .map_err(|_| laravel::Error::msg("the firewall revision is out of range"))
+}
+
+/// Keeps the number of `named`, which `node` itself named, as given out: a Hub restored from a backup may not know of it. The next number is
+/// above it, also after a restart.
+pub async fn raise_highest(node: &str, named: Applied) -> Result<()> {
+    let revision = revision_of(named)?;
+    sql("UPDATE nodes SET firewall_highest = ?2 WHERE name = ?1 AND max(firewall_highest, firewall_revision) < ?2")?
+        .bind(node)
+        .bind(revision)
+        .update()
+        .await?;
+    Ok(())
 }
 
 /// Keeps the last number of `node`, with the access it was given for, before another one or another access takes its place.

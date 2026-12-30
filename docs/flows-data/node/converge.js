@@ -261,7 +261,7 @@
       "      end",
       "      Note over N: Reconcile the firewall<br/>host policy · Hub snapshot",
       "      %%> What it does:",
-      "      %%> - the order carries the node's complete firewall snapshot (`firewall_snapshot`) beside `transport_ports`; the Hub holds the node's firewall queue until the order ends, so it waits for a running rule change and never carries an unsettled one",
+      "      %%> - the order carries the node's complete firewall snapshot (`firewall_snapshot`) beside `transport_ports`. A node whose agent announces `firewall.strict` is asked first what it holds, and gets no snapshot that it already has; the Hub holds the node's firewall queue until the order ends, so it waits for a running rule change and never carries an unsettled one",
       "      %%> - after the roles, makes the node's firewall table match its host policy, the roles' ports, and the snapshot's rules, transport ports and Cluster LAN peers. The snapshot names no message bus port: a `bus` node opens its fixed `4470/udp`",
       "      %%> - only the `vpn` node, or one whose hub switch authorizes its own listener, forwards between WireGuard peers. For a `strict` snapshot, a converge that an operator starts also looks up again which interfaces hold the LAN address and the default routes, and fails with `firewall.zone_unresolved` when one it needs is missing",
       "      %%> - an order with a lower revision, or the applied one with other content, fails; a repeat only repairs the table",

@@ -16,7 +16,10 @@
 //! - A strict node's report also says which freed WireGuard addresses it no longer admits ([`db::address_waits`]).
 //! - A node that stays connected and does not take a revision gets it again ([`outstanding`]).
 //! - A new number is given out only right after the node itself said what it holds ([`Queue::prepare`]). Its last report
-//!   does not count: it can be older than a revocation this Hub, restored from a backup, knows nothing about.
+//!   does not count: it can be older than a revocation this Hub, restored from a backup, knows nothing about. The number is above
+//!   every one that the node names, also that of a switch it put back ([`Queue::ask`]).
+//! - What a node that can be strict just said that it holds goes to it in no order, neither one of its own nor one that
+//!   configures it. So a switch it confirmed is never sent twice.
 //! - A node that reports no revision (its agent takes no snapshots, or such an agent changed its rules) is judged by the
 //!   rules it says it holds. A missing capability alone says nothing about a change ([`took`]).
 //! - A node that holds something this Hub never sent it (a Hub restored from a backup) gets nothing: only a converge an
@@ -646,9 +649,10 @@ pub async fn admit(state: &AppState, node: &str, planned: db::clusters::Cluster)
     Ok(answer)
 }
 
-/// The snapshot an order that configures `node` carries, with the queue its sender holds until the order ended. None for
-/// an agent that takes none, while the node holds something this Hub never sent it, and while nothing tells which access it
-/// confirmed: the order is about something else, and the node keeps its firewall.
+/// The snapshot an order that configures `node` carries, with the queue its sender holds until the order ended. The queue comes
+/// without one when a node that can be strict just said that it holds what the Hub wants. None for an agent that takes none,
+/// while the node holds something this Hub never sent it, and while nothing tells which access it confirmed: the order is about
+/// something else, and the node keeps its firewall.
 ///
 /// # Errors
 ///
@@ -657,7 +661,7 @@ pub async fn beside<'a>(
     state: &'a AppState,
     node: &'a str,
     kind: &str,
-) -> Result<Option<(Queue<'a>, Snapshot)>, JobError> {
+) -> Result<Option<(Queue<'a>, Option<Snapshot>)>, JobError> {
     if !super::configures(kind) {
         return Ok(None);
     }
@@ -669,14 +673,19 @@ pub async fn beside<'a>(
         return Ok(None);
     }
     let queue = Queue::enter(state, node).await?;
-    let snapshot = match queue.prepare(None, false, None).await {
-        Ok(Some(prepared)) => prepared.snapshot,
+    let prepared = match queue.prepare(None, false, None).await {
+        Ok(Some(prepared)) => prepared,
         Ok(None) => return Ok(None),
         Err(error) if error.code() == switch::UNKNOWN => return Ok(None),
         Err(error) => return Err(error),
     };
-    state.firewall_attempts.mark(state, node, snapshot.revision);
-    Ok(Some((queue, snapshot)))
+    // Such an agent was just asked. Any other holds no switch, and takes a repeat as it is.
+    let known = state.node_states.known_roles(node);
+    let exposes = known.supports(FIREWALL_STRICT_CAPABILITY);
+    let revision = prepared.snapshot.revision;
+    state.firewall_attempts.mark(state, node, revision);
+    let is_held = exposes && prepared.held == Some(prepared.snapshot.applied());
+    Ok(Some((queue, (!is_held).then_some(prepared.snapshot))))
 }
 
 /// A converge an operator started: when `node` holds something this Hub never sent it, the Hub's own records get a
@@ -840,11 +849,17 @@ impl<'a> Queue<'a> {
         self.state.node_states.latest(self.node)?.firewall?.applied
     }
 
-    /// Asks the node what it holds now.
+    /// Asks the node what it holds now. Every number it names is taken from then on, also one that only it remembers.
     async fn ask(&self) -> Result<Report, JobError> {
-        call(self.state, self.node, &FirewallList {})
-            .await
-            .map_err(JobError::from)
+        let report = call(self.state, self.node, &FirewallList {}).await?;
+        let put_back = report.switch.as_ref().map(|switch| switch.candidate);
+        let named = [report.applied, put_back].into_iter().flatten();
+        if let Some(highest) = named.max_by_key(|named| named.revision) {
+            fdb::raise_highest(self.node, highest)
+                .await
+                .map_err(db_err)?;
+        }
+        Ok(report)
     }
 
     /// Settles what an earlier sender left open, then builds and numbers the next snapshot, saved with `change` before
@@ -868,7 +883,7 @@ impl<'a> Queue<'a> {
                 "the Hub was restored from a backup and has yet to look at the revisions since",
             ));
         }
-        let mut answered = None;
+        let mut settled_by = None;
         if let Some(switch) = numbered.switch.take() {
             let report = self.ask().await?;
             self.settle_switch(&switch, &report).await?;
@@ -877,7 +892,7 @@ impl<'a> Queue<'a> {
                 return Ok(None);
             }
             numbered = self.record().await?.firewall;
-            answered = Some(report);
+            settled_by = Some(report);
         }
         let mut rules = fdb::list(Some(self.node)).await.map_err(db_err)?;
         let first = numbered.wanted.is_none() || rules.iter().any(|rule| rule.held.is_none());
@@ -891,21 +906,25 @@ impl<'a> Queue<'a> {
         if numbered.access == Access::Strict && !can_be_strict {
             return Err(switch::unrendered(self.node));
         }
-        let ask = first
+        // Neither the records nor a report from before can tell that a node did not become strict, or legacy, since: a Hub
+        // restored from a backup may agree with an old report in everything.
+        let ask = can_be_strict
+            || first
             || operator
             || numbered.change.is_some()
             || reported.is_none_or(|held| held.conflicts_with(numbered.wanted))
-            // Something will be sent, and a report from before can hide that the node has another access since.
-            || can_be_strict && reported != numbered.wanted
-            || self.reported_access().is_some_and(|access| access != numbered.access)
             || self
                 .differs(&numbered, &rules, change, planned.clone())
                 .await?;
-        let report = match answered {
+        let report = match settled_by {
             Some(report) => Some(report),
             None if ask => Some(self.ask().await?),
             None => None,
         };
+        if report.is_some() {
+            // It may name a number that is not on record.
+            numbered.highest = self.record().await?.firewall.highest;
+        }
         let applied = report.as_ref().map_or(reported, |report| report.applied);
         // Without a revision the node's rules must be the ones on record: leaving out or adding one would change access.
         let contradicts = applied.is_none()
@@ -934,7 +953,9 @@ impl<'a> Queue<'a> {
             self.settle(saved, &ended).await?;
         }
         let access = match &report {
-            Some(report) if can_be_strict => self.adopt_access(&numbered, report).await,
+            Some(report) if can_be_strict || report.access.is_some() => {
+                self.adopt_access(&numbered, report).await
+            }
             _ => Ok(None),
         };
         if conflict && !operator {
@@ -1020,11 +1041,6 @@ impl<'a> Queue<'a> {
     fn takes_addresses(&self) -> bool {
         let known = self.state.node_states.known_roles(self.node);
         known.supports(FIREWALL_GRANTS_CAPABILITY)
-    }
-
-    /// The access the node last said it confirmed.
-    fn reported_access(&self) -> Option<Access> {
-        self.state.node_states.latest(self.node)?.firewall?.access
     }
 
     async fn content(

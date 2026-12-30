@@ -8,13 +8,13 @@
 //!   order and snapshot.
 //! - A report that leaves something out or contradicts itself settles nothing. The switch stays open, and no other snapshot goes
 //!   to the node meanwhile ([`UNSETTLED`]). The next report is another try. When the Operation was cancelled meanwhile, a new
-//!   switch takes the place of the open one.
+//!   switch can take the place of the open one ([`gives_way`]). Both happen in one write, or the open one stays as it is.
 //! - An order that never began changed nothing: the Hub did not send it, the node refused it before it did anything, or its
 //!   journal fenced it ([`fence`]).
 //! - A switch that was taken back keeps its number, and nobody confirms its snapshot any more.
 
 use orbit_proto::firewall::PolicyMode;
-use orbit_proto::firewall::switch::{Failure, NOT_STARTED, Phase};
+use orbit_proto::firewall::switch::{Failure, NOT_STARTED, Phase, Progress};
 use orbit_proto::rpc::{CancelOrder, CancelOrderReply};
 use orbit_proto::{ActionResult, FIREWALL_ACCESS_CAPABILITY};
 
@@ -45,7 +45,9 @@ enum Standing {
     Open { why: &'static str, unheard: bool },
 }
 
-/// Reads `report` for `switch`. An agent that `tells` its access also keeps what became of the order.
+/// Reads `report` for `switch`. It ends one only when the node says so of this very order and snapshot, nothing in the report
+/// speaks against it, and the node holds what fits: which snapshot it holds alone proves nothing. An agent that `tells` its
+/// access also keeps what became of the order.
 fn standing(switch: &Switch, report: &Report, tells: bool) -> Standing {
     let open = |why| Standing::Open {
         why,
@@ -54,44 +56,66 @@ fn standing(switch: &Switch, report: &Report, tells: bool) -> Standing {
     if !report.is_stable() {
         return open("another change of its firewall is under way");
     }
-    let holds = |applied, access| {
-        report.applied == Some(applied) && (report.access == Some(access) || !tells)
+    let holds = |applied, access| report.applied == Some(applied) && report.access == Some(access);
+    let Some(told) = about(switch, report) else {
+        // An order that never went out can have changed nothing. An agent that says nothing of its access is known by the number,
+        // which this Hub gave out for the former one.
+        let is_former = holds(switch.former, switch.former_access)
+            || !tells && report.applied == Some(switch.former);
+        if switch.sent || !is_former {
+            return Standing::Open {
+                why: "it says nothing about the order",
+                unheard: switch.sent && is_former,
+            };
+        }
+        let refused = switch.refused.clone();
+        return Standing::Reverted(refused.unwrap_or_else(|| Failure {
+            code: interrupt::CODE.into(),
+            reason: format!(
+                "{}: the switch ended before its order went out",
+                interrupt::CODE
+            ),
+        }));
     };
-    let is_former = holds(switch.former, switch.former_access);
-    let is_candidate = holds(switch.candidate.applied, switch.access);
-    let about = report.switch.as_ref();
-    match about.filter(|told| told.order == switch.order) {
-        Some(told)
-            if told.candidate != switch.candidate.applied || told.access != switch.access =>
-        {
-            open("it names another snapshot for the order")
-        }
-        Some(told) => match (told.phase, &told.failure) {
-            (Phase::Confirmed, _) if is_candidate => Standing::Confirmed,
-            (Phase::Reverted, Some(failure)) if is_former => Standing::Reverted(failure.clone()),
-            (Phase::Reverted, None) if is_former => open("it does not say why it went back"),
-            (Phase::Confirmed | Phase::Reverted, _) => {
-                open("the snapshot it holds contradicts how it says the switch ended")
-            }
-            (Phase::Pending | Phase::Unknown, _) => open("it has yet to end the switch"),
-        },
-        // The number is this order's alone. An agent that an update brought back says no more than that.
-        None if !tells && is_candidate => Standing::Confirmed,
-        None if !switch.sent && is_former => {
-            let refused = switch.refused.clone();
-            Standing::Reverted(refused.unwrap_or_else(|| Failure {
-                code: interrupt::CODE.into(),
-                reason: format!(
-                    "{}: the switch ended before its order went out",
-                    interrupt::CODE
-                ),
-            }))
-        }
-        None => Standing::Open {
-            why: "it says nothing about the order",
-            unheard: switch.sent && is_former,
-        },
+    if told.candidate != switch.candidate.applied || told.access != switch.access {
+        return open("it names another snapshot for the order");
     }
+    match (told.phase, &told.failure) {
+        (Phase::Confirmed, None) if holds(switch.candidate.applied, switch.access) => {
+            Standing::Confirmed
+        }
+        (Phase::Reverted, Some(failure)) if holds(switch.former, switch.former_access) => {
+            Standing::Reverted(failure.clone())
+        }
+        (Phase::Confirmed, Some(_)) => open("it says that it kept the switch, and why it did not"),
+        (Phase::Reverted, None) => open("it does not say why it went back"),
+        (Phase::Confirmed | Phase::Reverted, _) => {
+            open("what it holds contradicts how it says the switch ended")
+        }
+        (Phase::Pending | Phase::Unknown, _) => open("it has yet to end the switch"),
+    }
+}
+
+/// What `report` says of the order of `switch`.
+fn about<'a>(switch: &Switch, report: &'a Report) -> Option<&'a Progress> {
+    let told = report.switch.as_ref();
+    told.filter(|told| told.order == switch.order)
+}
+
+/// Whether another switch can take the place of the `open` one, whose Operation is over: the node is at rest, says which access it
+/// has, holds one of the two snapshots, and knows nothing of the order. The next number then comes after both of them. What it
+/// does know of the order is still to settle that one.
+fn gives_way(open: &Switch, report: &Report) -> bool {
+    let holds = [
+        (open.former, open.former_access),
+        (open.candidate.applied, open.access),
+    ];
+    report.is_stable()
+        && about(open, report).is_none()
+        && report
+            .applied
+            .zip(report.access)
+            .is_some_and(|held| holds.contains(&held))
 }
 
 /// `failure` for the records: another build of the agent may have left something in it.
@@ -135,11 +159,16 @@ pub(super) fn tells(state: &AppState, node: &str) -> bool {
 /// Before that the node gets everything else the Hub wants, so the switch changes nothing but the access. The Operation, the
 /// switch and its number are one write.
 ///
+/// A switch can still be open whose Operation is over, because somebody cancelled it. It is settled first when the node can say
+/// what became of it. Otherwise this one takes its place in the same write, also when it asks for the access that the node has:
+/// the node then confirms that one by a number of its own. Until that write the open one stays as it is.
+///
 /// # Errors
 ///
 /// - [`UNSUPPORTED`], [`UNAVAILABLE`], `node.offline` or `node.not_found`: the node cannot be switched.
 /// - `operation.target_busy`: a rule change or another switch runs.
 /// - [`REVISION_CONFLICT`]: the node holds something this Hub never sent it.
+/// - [`UNSETTLED`], [`BUSY`]: another switch is open, and the node says too little for this one to take its place.
 /// - Why the node did not take what the Hub wants already.
 pub async fn start(
     state: &AppState,
@@ -172,16 +201,12 @@ pub async fn start(
     if fdb::change_running(node).await.map_err(db_err)? {
         return Err(busy(node));
     }
-    let brought = match queue.deliver(None).await {
-        // The Operation of the open switch is over, so somebody wants this one instead.
-        Err(error) if error.code() == UNSETTLED => {
-            queue.give_way().await?;
-            queue.deliver(None).await?
-        }
-        brought => brought?,
-    };
-    if brought["skipped"] == REVISION_CONFLICT {
-        return Err(conflict(node));
+    match queue.deliver(None).await {
+        Ok(brought) if brought["skipped"] == REVISION_CONFLICT => return Err(conflict(node)),
+        Ok(_) => {}
+        // An open switch keeps everything else back. Whether this one can take its place is judged below.
+        Err(error) if error.code() == UNSETTLED => {}
+        Err(error) => return Err(error),
     }
     let report = queue.ask().await?;
     let numbered = queue.record().await?.firewall;
@@ -191,26 +216,37 @@ pub async fn start(
             format_args!("another change of the firewall of node {node} is under way"),
         ));
     }
-    // It got it since its last report.
-    if report
-        .applied
-        .is_some_and(|held| held.conflicts_with(numbered.wanted))
-    {
-        fdb::set_conflict(node).await.map_err(db_err)?;
-        return Err(conflict(node));
-    }
-    let (Some(former), true) = (report.applied, report.applied == numbered.wanted) else {
-        return Err(JobError::coded(
-            REVISION_MISMATCH,
-            format_args!("node {node} does not hold the firewall revision the Hub sent it"),
-        ));
+    let replaces = numbered.switch.as_deref();
+    let (former, former_access) = match replaces {
+        Some(open) if gives_way(open, &report) => (report.applied, report.access),
+        Some(_) => {
+            return Err(unsettled(
+                node,
+                "the open one has to end before another begins",
+            ));
+        }
+        None => {
+            let held = report.applied;
+            // It got it since its last report.
+            if held.is_some_and(|held| held.conflicts_with(numbered.wanted)) {
+                fdb::set_conflict(node).await.map_err(db_err)?;
+                return Err(conflict(node));
+            }
+            if held != numbered.wanted {
+                return Err(JobError::coded(
+                    REVISION_MISMATCH,
+                    format_args!("node {node} does not hold the firewall revision the Hub sent it"),
+                ));
+            }
+            if report.access == Some(numbered.access) && numbered.access == access {
+                return Ok(None);
+            }
+            (held, report.access.filter(|held| *held == numbered.access))
+        }
     };
-    if report.access != Some(numbered.access) {
+    let (Some(former), Some(former_access)) = (former, former_access) else {
         return Err(unknown(node));
-    }
-    if numbered.access == access {
-        return Ok(None);
-    }
+    };
     let (snapshot, recorded) = queue.candidate(&numbered, access).await?;
     let reserved = db::transaction(async |_| {
         let now = db::get_node(node).await?;
@@ -233,11 +269,11 @@ pub async fn start(
                 recorded,
             },
             former,
-            former_access: numbered.access,
+            former_access,
             sent: false,
             refused: None,
         };
-        fdb::reserve_switch(node, &switch).await?;
+        fdb::reserve_switch(node, &switch, replaces).await?;
         Ok(Some((operation, switch)))
     });
     let Some((operation, switch)) = reserved.await.map_err(db_err)? else {
@@ -359,7 +395,7 @@ impl Queue<'_> {
         let records = records.with_access(self.node, access);
         let (mut snapshot, recorded) =
             content(self.state, self.node, &rules, None, None, Some(&records)).await?;
-        snapshot.revision = next_revision(numbered, numbered.wanted);
+        snapshot.revision = next_revision(numbered, None);
         Ok((snapshot, recorded))
     }
 
@@ -471,21 +507,6 @@ impl Queue<'_> {
             call(self.state, self.node, &order).await,
             Ok(CancelOrderReply::Fenced)
         )
-    }
-
-    /// Takes the open switch back, whose Operation is over, for one that somebody asks for now.
-    async fn give_way(&self) -> Result<(), JobError> {
-        let Some(open) = self.record().await?.firewall.switch else {
-            return Ok(());
-        };
-        let failure = Failure {
-            code: UNSETTLED.into(),
-            reason: format!("{UNSETTLED}: another switch of the access took its place"),
-        };
-        fdb::take_back_switch(self.node, &open, failure)
-            .await
-            .map_err(db_err)
-            .map_err(JobError::from)
     }
 
     /// Takes the access that the node just said it confirmed for its own, before anything is built for it: a Hub restored from

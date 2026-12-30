@@ -124,31 +124,83 @@ async fn restarts(state: &AppState) -> AppState {
     state
 }
 
-/// Puts back what a backup had on record of `n1`.
-async fn restores(backup: &fdb::Numbered) {
-    let access = match backup.access {
-        Access::Legacy => "legacy",
-        Access::Strict => "strict",
-    };
-    let wanted = backup.wanted.unwrap();
-    let revision = i64::try_from(wanted.revision).unwrap();
+/// Everything a backup has on record of the firewall of `n1`: its whole row, and its former numbers.
+async fn backs_up() -> String {
     db::sql(
-        "UPDATE nodes SET firewall_access = ?1, firewall_revision = ?2, firewall_digest = ?3, firewall_highest = ?2,
-             firewall_switch = NULL WHERE name = 'n1'",
+        "SELECT json_object(
+             'revision', firewall_revision, 'digest', firewall_digest, 'change', firewall_change, 'stale', firewall_stale,
+             'conflict', firewall_conflict, 'peer_addresses', firewall_peer_addresses, 'access', firewall_access,
+             'exposures', firewall_exposures, 'recorded', firewall_recorded, 'ahead', firewall_ahead,
+             'sources', firewall_sources, 'switch', firewall_switch, 'highest', firewall_highest,
+             'former', json((SELECT json_group_array(json_object('revision', revision, 'digest', digest, 'access', access))
+                             FROM firewall_revisions WHERE node = nodes.id)))
+         FROM nodes WHERE name = 'n1'",
     )
     .unwrap()
-    .bind(access)
-    .bind(revision)
-    .bind(wanted.digest.to_string())
-    .statement()
+    .scalar::<String>()
     .await
-    .unwrap();
-    db::sql("DELETE FROM firewall_revisions WHERE revision >= ?1")
-        .unwrap()
-        .bind(revision)
-        .statement()
-        .await
-        .unwrap();
+    .unwrap()
+    .unwrap()
+}
+
+/// Puts all of that back, and nothing else: no database is left to copy anything from.
+async fn restores(backup: &str) {
+    for statement in [
+        "UPDATE nodes SET
+             firewall_revision = json_extract(?1, '$.revision'), firewall_digest = json_extract(?1, '$.digest'),
+             firewall_change = json_extract(?1, '$.change'), firewall_stale = json_extract(?1, '$.stale'),
+             firewall_conflict = json_extract(?1, '$.conflict'), firewall_peer_addresses = json_extract(?1, '$.peer_addresses'),
+             firewall_access = json_extract(?1, '$.access'), firewall_exposures = json_extract(?1, '$.exposures'),
+             firewall_recorded = json_extract(?1, '$.recorded'), firewall_ahead = json_extract(?1, '$.ahead'),
+             firewall_sources = json_extract(?1, '$.sources'), firewall_switch = json_extract(?1, '$.switch'),
+             firewall_highest = json_extract(?1, '$.highest')
+         WHERE name = 'n1'",
+        "DELETE FROM firewall_revisions WHERE ?1 IS NOT NULL AND node = (SELECT id FROM nodes WHERE name = 'n1')",
+        "INSERT INTO firewall_revisions (node, revision, digest, access)
+         SELECT (SELECT id FROM nodes WHERE name = 'n1'), json_extract(value, '$.revision'), json_extract(value, '$.digest'),
+                json_extract(value, '$.access') FROM json_each(?1, '$.former')",
+    ] {
+        let statement = db::sql(statement).unwrap().bind(backup.to_owned());
+        statement.statement().await.unwrap();
+    }
+}
+
+/// The snapshots that `n1` was sent, in orders of their own and in those that configure it.
+fn snapshots(state: &AppState) -> Vec<Snapshot> {
+    let runs = state.bus.agent().unwrap().runs();
+    let sent = runs.iter().filter(|run| run.node == "n1");
+    let sent = sent.filter_map(|run| {
+        let mut members = ["snapshot", "firewall_snapshot"].into_iter();
+        members.find_map(|member| run.params.get(member))
+    });
+    sent.map(|sent| serde_json::from_value(sent.clone()).unwrap())
+        .collect()
+}
+
+/// How often `n1` was sent `candidate`, in whatever order.
+fn dispatches(state: &AppState, candidate: Applied) -> usize {
+    let sent = snapshots(state);
+    sent.iter()
+        .filter(|sent| sent.applied() == candidate)
+        .count()
+}
+
+/// An order about something else that configures `n1`, as every job sends it.
+async fn configures(state: &AppState) -> JobResult {
+    operations::send_action(state, "n1", action::NODE_CONVERGE, json!({"roles": []})).await
+}
+
+/// The node's agent is another build: with `tells` one that says which access it confirmed.
+fn agent_is(state: &AppState, tells: bool) {
+    announce_access(state, "n1");
+    if !tells {
+        let mut known = state.node_states.known_roles("n1");
+        known
+            .capabilities
+            .retain(|name| name != FIREWALL_ACCESS_CAPABILITY);
+        state.node_states.record_known_roles("n1", known);
+    }
+    on(state, |f| f.tells_access = tells);
 }
 
 #[laravel::test(app = app)]
@@ -286,6 +338,12 @@ async fn an_ordinary_snapshot_during_or_after_a_failed_switch_carries_legacy(app
     assert_eq!(candidate.access, Some(Access::Strict));
     // The row says what is confirmed, and another sender waits for its turn.
     assert_eq!(access().await, Access::Legacy);
+    // Something else changes meanwhile, which only this sender brings.
+    db::sql("UPDATE nodes SET lan_ip = '192.168.6.10' WHERE name = 'n1'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
     let hub = state.clone();
     let during = laravel::task::spawn(async move {
         operations::send_action(&hub, "n1", action::NODE_CONVERGE, json!({"roles": []})).await
@@ -299,14 +357,17 @@ async fn an_ordinary_snapshot_during_or_after_a_failed_switch_carries_legacy(app
         .iter()
         .rfind(|run| run.kind == action::NODE_CONVERGE)
         .unwrap();
-    assert_eq!(converge.params["firewall_snapshot"]["access"], "legacy");
+    let carried = &converge.params["firewall_snapshot"];
+    assert_eq!(carried["access"], "legacy");
+    assert_eq!(carried["lan_address"], "192.168.6.10");
+    // It gets a number of its own, though the node never kept that of the switch.
+    assert_eq!(carried["revision"], candidate.revision + 1);
     assert_eq!(over(&operation).await.status, Status::Failed);
 
-    // The next one gets a number of its own, though the node never kept that of the switch.
     held(state, "n1", "deny", "25").await;
     let next = last_sent(state);
     assert_eq!(next.access, Some(Access::Legacy));
-    assert_eq!(next.revision, candidate.revision + 1);
+    assert_eq!(next.revision, candidate.revision + 2);
 }
 
 #[laravel::test(app = app)]
@@ -659,7 +720,7 @@ async fn a_restored_legacy_backup_takes_over_the_strict_access_the_node_confirme
 ) {
     let state = &*crate::testing::state(&app).await;
     node(state, "n1").await;
-    let backup = numbered("n1").await;
+    let backup = backs_up().await;
     switched_to(state, Access::Strict).await;
     let strict = on(state, |f| f.clone());
     for by in ["catch-up", "converge", "operator", "rule"] {
@@ -732,7 +793,7 @@ async fn a_restored_strict_backup_never_makes_a_newer_legacy_node_strict(app: Ap
     let state = &*crate::testing::state(&app).await;
     node(state, "n1").await;
     switched_to(state, Access::Strict).await;
-    let backup = numbered("n1").await;
+    let backup = backs_up().await;
     let was_strict = on(state, |f| f.clone());
     switched_to(state, Access::Legacy).await;
     let legacy = applied(state).unwrap();
@@ -991,4 +1052,343 @@ async fn a_new_switch_takes_the_place_of_an_open_one_whose_operation_is_over(app
     assert_eq!(ended.status, Status::Succeeded);
     assert_eq!(ended.result.unwrap()["revision"], candidate.revision + 1);
     assert!(!fdb::issued("n1", candidate).await.unwrap());
+}
+
+/// The same, but the one who asks wants the node to stay as it is. The node confirms that by a number after the open one, so an
+/// order of that one that is still under way comes too late.
+#[laravel::test(app = app)]
+async fn an_open_switch_can_be_replaced_by_the_access_the_node_has(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    node(state, "n1").await;
+    // The node put it back, or kept it, and its agent forgot which order that was.
+    for (kept, stays) in [(false, Access::Legacy), (true, Access::Strict)] {
+        let former = on(state, |f| f.clone());
+        let operation = unanswered(state, Access::Strict).await;
+        let candidate = last_sent(state).applied();
+        if !kept {
+            on(state, |f| *f = former);
+        }
+        on(state, |f| f.switch = None);
+        lose_answer(state);
+        while state.locks.try_claim([Queue::key("n1")]).is_err() {
+            tokio::task::yield_now().await;
+        }
+        assert!(state.operation_runs.request(operation.id));
+        assert_eq!(over(&operation).await.status, Status::Cancelled);
+        let ended = switched_to(state, stays).await;
+        assert_eq!(ended.status, Status::Succeeded, "{:?}", ended.error);
+        let row = numbered("n1").await;
+        assert_eq!((row.access, row.switch), (stays, None));
+        assert_eq!(row.wanted.unwrap().revision, candidate.revision + 1);
+        assert_eq!(row.wanted, applied(state));
+        assert!(!fdb::issued("n1", candidate).await.unwrap());
+    }
+}
+
+/// The backup is complete, and the last report the Hub has is from the time of the backup: they agree in everything. The node
+/// switched since.
+#[laravel::test(app = app)]
+async fn a_backup_and_an_old_report_that_agree_never_decide_the_access(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    node(state, "n1").await;
+    for (had, has) in [
+        (Access::Legacy, Access::Strict),
+        (Access::Strict, Access::Legacy),
+    ] {
+        let backup = backs_up().await;
+        switched_to(state, has).await;
+        let kept = applied(state);
+        for by in ["catch-up", "converge"] {
+            restores(&backup).await;
+            let row = db::get_node("n1").await.unwrap().unwrap();
+            assert_eq!(row.firewall.access, had);
+            let cached = state.node_states.latest("n1").unwrap().firewall.unwrap();
+            assert_eq!(
+                (cached.applied, cached.access),
+                (row.firewall.wanted, Some(had))
+            );
+            assert!(
+                current(state, &row).await.unwrap(),
+                "the records say the same"
+            );
+
+            let hub = restarted(state);
+            let before = snapshots(state).len();
+            if by == "catch-up" {
+                let queue = Queue::enter(&hub, "n1").await.unwrap();
+                queue.catch_up().await.unwrap();
+            } else {
+                configures(&hub).await.unwrap();
+            }
+            assert_eq!(snapshots(state).len(), before, "{by}: nothing with {had:?}");
+            assert_eq!(applied(state), kept, "{by}");
+            let row = numbered("n1").await;
+            assert_eq!((row.access, row.conflict), (has, true), "{by}");
+        }
+        overrule(&restarted(state), "n1").await.unwrap();
+        assert_eq!(last_sent(state).access, Some(has));
+        reports(state, "n1").await;
+    }
+}
+
+/// The backup knows nothing of a switch that the node put back since, and no database is left that does. The node does.
+#[laravel::test(app = app)]
+async fn a_restored_hub_gives_out_no_number_that_the_node_says_it_put_back(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    node(state, "n1").await;
+    let backup = backs_up().await;
+    on(state, |f| {
+        f.reverts = Some(("firewall.unconfirmed", "no answer"))
+    });
+    assert_eq!(
+        switched_to(state, Access::Strict).await.status,
+        Status::Failed
+    );
+    on(state, |f| f.reverts = None);
+    let retired = on(state, |f| f.switch.clone().unwrap().candidate);
+    let put_back = on(state, |f| f.clone());
+    for by in ["a rule", "the same switch"] {
+        restores(&backup).await;
+        on(state, |f| *f = put_back.clone());
+        assert!(numbered("n1").await.highest < retired.revision);
+        // Whoever asks the node keeps what it says, also when the Hub restarts before it gives out a number.
+        deliver(&restarted(state), "n1").await.unwrap();
+        assert_eq!(numbered("n1").await.highest, retired.revision, "{by}");
+        on(state, |f| f.switch = None);
+        let hub = restarted(state);
+        if by == "a rule" {
+            let rule = held(&hub, "n1", "deny", "25").await;
+            assert!(revision("n1").await > retired.revision);
+            fdb::delete(rule.rule).await.unwrap();
+        } else {
+            let ended = switched_to(&hub, Access::Strict).await;
+            assert_eq!(ended.result.unwrap()["revision"], retired.revision + 1);
+            // It has the content of the first one. Only the number tells them apart.
+            assert_eq!(applied(state).unwrap().digest, retired.digest);
+        }
+        assert!(!fdb::issued("n1", retired).await.unwrap(), "{by}");
+    }
+}
+
+/// What the node holds is not enough. It has to say of this very order that it kept it, and nothing against that.
+#[laravel::test(app = app)]
+async fn a_switch_is_confirmed_only_by_what_the_node_says_of_its_order(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    node(state, "n1").await;
+    let operation = unanswered(state, Access::Strict).await;
+    let kept = on(state, |f| f.clone());
+    let progress = kept.switch.clone().unwrap();
+    let foreign = Progress {
+        order: "firewall-switch-other".into(),
+        ..progress.clone()
+    };
+    let contradicts = Progress {
+        failure: Some(Failure {
+            code: "firewall.unconfirmed".into(),
+            reason: "no answer".into(),
+        }),
+        ..progress.clone()
+    };
+    let sent = snapshots(state).len();
+    on(state, |f| f.switch = None);
+    agent_is(state, false);
+    lose_answer(state);
+    for (why, tells, says) in [
+        ("an earlier agent, no order", false, None),
+        (
+            "an earlier agent, another order",
+            false,
+            Some(foreign.clone()),
+        ),
+        ("an earlier agent, the order", false, Some(progress.clone())),
+        ("another order", true, Some(foreign)),
+        ("kept, and why it was not", true, Some(contradicts)),
+    ] {
+        on(state, |f| f.switch = says);
+        agent_is(state, tells);
+        for hub in [state, &restarted(state)] {
+            assert_eq!(
+                deliver(hub, "n1").await.unwrap_err().code(),
+                UNSETTLED,
+                "{why}"
+            );
+            assert_eq!(
+                configures(hub).await.unwrap_err().code(),
+                UNSETTLED,
+                "{why}"
+            );
+        }
+        let row = numbered("n1").await;
+        assert!(
+            row.switch.is_some() && row.access == Access::Legacy,
+            "{why}"
+        );
+        assert!(
+            fdb::switched(operation.id).await.unwrap().is_none(),
+            "{why}"
+        );
+        assert!(is_running(&operation).await, "{why}");
+        assert_eq!(snapshots(state).len(), sent, "{why}");
+    }
+    agent_is(state, true);
+    on(state, |f| f.switch = Some(progress));
+    reports(state, "n1").await;
+    assert_eq!(over(&operation).await.status, Status::Succeeded);
+    assert_eq!(access().await, Access::Strict);
+}
+
+/// Somebody cancelled the Operation of an open switch and asks for one again. Until that one is recorded, the open one stays.
+#[laravel::test(app = app)]
+async fn a_switch_that_cannot_begin_leaves_the_open_one_as_it_is(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    node(state, "n1").await;
+    let former = on(state, |f| f.clone());
+    let operation = unanswered(state, Access::Strict).await;
+    let kept = on(state, |f| f.clone());
+    let candidate = applied(state).unwrap();
+    let progress = kept.switch.clone().unwrap();
+    on(state, |f| {
+        *f = Node {
+            busy: true,
+            ..kept.clone()
+        }
+    });
+    lose_answer(state);
+    while state.locks.try_claim([Queue::key("n1")]).is_err() {
+        tokio::task::yield_now().await;
+    }
+    assert!(state.operation_runs.request(operation.id));
+    assert_eq!(over(&operation).await.status, Status::Cancelled);
+    let open = numbered("n1").await;
+    assert!(open.switch.is_some());
+    let sent = snapshots(state).len();
+    for (why, says) in [
+        (
+            "busy",
+            Node {
+                busy: true,
+                ..kept.clone()
+            },
+        ),
+        (
+            "pending",
+            Node {
+                pending: true,
+                ..former.clone()
+            },
+        ),
+        (
+            "it put the order back, and holds its snapshot",
+            Node {
+                switch: Some(Progress {
+                    phase: Phase::Reverted,
+                    ..progress.clone()
+                }),
+                ..kept.clone()
+            },
+        ),
+        (
+            "it kept the order, and holds the former snapshot",
+            Node {
+                switch: Some(progress.clone()),
+                ..former.clone()
+            },
+        ),
+        (
+            "it holds nothing",
+            Node {
+                held: None,
+                switch: None,
+                ..kept.clone()
+            },
+        ),
+    ] {
+        on(state, |f| *f = says);
+        for wanted in [Access::Strict, Access::Legacy] {
+            start(state, "n1", wanted).await.unwrap_err();
+            assert_eq!(numbered("n1").await, open, "{why}");
+            assert!(fdb::issued("n1", candidate).await.unwrap(), "{why}");
+            assert!(!fdb::change_running("n1").await.unwrap(), "{why}");
+        }
+        assert_eq!(
+            deliver(state, "n1").await.unwrap_err().code(),
+            UNSETTLED,
+            "{why}"
+        );
+        assert_eq!(
+            configures(state).await.unwrap_err().code(),
+            UNSETTLED,
+            "{why}"
+        );
+        assert_eq!(snapshots(state).len(), sent, "{why}");
+    }
+    // What it says of the first order still settles it.
+    on(state, |f| *f = kept);
+    reports(state, "n1").await;
+    let row = numbered("n1").await;
+    assert_eq!(
+        (row.access, row.switch, row.wanted),
+        (Access::Strict, None, Some(candidate))
+    );
+    assert_eq!(snapshots(state).len(), sent);
+}
+
+/// The answer to the switch is lost, and the next order configures the node: it has the snapshot, and gets no second one.
+#[laravel::test(app = app)]
+async fn an_order_that_configures_the_node_repeats_no_snapshot_it_just_confirmed(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    node(state, "n1").await;
+    for (wanted, absent, restart) in [
+        (Access::Strict, false, false),
+        (Access::Legacy, true, false),
+        (Access::Strict, true, true),
+        (Access::Legacy, false, true),
+    ] {
+        reports(state, "n1").await;
+        let operation = unanswered(state, wanted).await;
+        let candidate = applied(state).unwrap();
+        if absent {
+            state.node_states.forget("n1");
+            announce_access(state, "n1");
+        }
+        let hub = if restart {
+            restarts(state).await
+        } else {
+            lose_answer(state);
+            state.clone()
+        };
+        assert_eq!(over(&operation).await.status, Status::Succeeded);
+        configures(&hub).await.unwrap();
+        overrule(&hub, "n1").await.unwrap();
+        configures(&hub).await.unwrap();
+        assert_eq!(
+            dispatches(state, candidate),
+            1,
+            "{wanted:?} {absent} {restart}"
+        );
+        let runs = state.bus.agent().unwrap().runs();
+        assert!(runs.last().unwrap().params["transport_ports"].is_object());
+
+        // Changed content still goes with it.
+        let last = if absent { 20 } else { 30 } + u8::from(restart);
+        let lan = [192, 168, 6, last].into();
+        // The change marks nobody here: the order itself has to bring it.
+        presence::test_go_offline(state, "n1", Utc::now()).await;
+        db::node_settings::set_lan_ip("n1", Some(lan))
+            .await
+            .unwrap();
+        presence::test_come_online(state, "n1", Utc::now())
+            .await
+            .unwrap();
+        let before = snapshots(state).len();
+        configures(&hub).await.unwrap();
+        let sent = snapshots(state);
+        assert_eq!(sent.len(), before + 1);
+        let sent = sent.last().unwrap();
+        assert_eq!((sent.access, sent.lan_address), (Some(wanted), Some(lan)));
+        assert_eq!(applied(state), Some(sent.applied()));
+        if restart {
+            lose_answer(state);
+        }
+    }
 }

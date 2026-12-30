@@ -123,6 +123,30 @@ fn a_switch_is_reported_as_pending_and_then_confirmed_under_its_order() {
     assert_eq!(after.switch, kept);
 }
 
+/// A Hub that wants the node to stay as it is, after a switch that nobody could settle, orders that by a number of its own.
+#[test]
+fn a_switch_to_the_access_the_node_has_is_confirmed_under_its_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings(&dir);
+    let kernel = TestKernel::confirmed_by(|applied| {
+        assert_eq!(applied.revision, 1, "an equal table needs no Hub");
+        Ok(())
+    });
+    let host = node(&kernel, &settings, &[]);
+    host.apply_snapshot(&only(with_access(1, Access::Legacy)))
+        .unwrap();
+    let table = kernel.ruleset();
+    let sent = switch(3, Access::Legacy);
+    host.apply_snapshot(&sent).unwrap();
+    let report = listed(&host);
+    assert_eq!(report.applied, Some(sent.snapshot.applied()));
+    assert_eq!(report.switch, Some(progress(&sent, Phase::Confirmed, None)));
+    assert_eq!(kernel.ruleset(), table);
+    // The one before it comes too late.
+    let late = host.apply_snapshot(&only(with_access(2, Access::Strict)));
+    assert_eq!(late.unwrap_err().code(), "firewall.revision_stale");
+}
+
 #[test]
 fn a_list_reads_in_one_turn_and_says_so_when_another_change_has_it() {
     let dir = tempfile::tempdir().unwrap();
