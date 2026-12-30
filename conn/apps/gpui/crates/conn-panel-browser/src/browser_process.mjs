@@ -11,6 +11,8 @@ export function signalGroup(child, signal) {
     return true;
   } catch (error) {
     if (error.code === "ESRCH") return false;
+    // macOS says this of a group of our own whose last processes have exited but are not reaped yet.
+    if (error.code === "EPERM" && process.platform === "darwin") return false;
     throw error;
   }
 }
