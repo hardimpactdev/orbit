@@ -205,7 +205,7 @@
       "proofs/lib/traffic.ts": {"gateway": 1},
       "proofs/lib/vpn.ts": {"gateway": 2},
       "proofs/lib/world.ts": {"gateway": 16},
-      "proofs/metrics/lifecycle.test.ts": {"gateway": 9},
+      "proofs/metrics/lifecycle.test.ts": {"gateway": 7},
       "proofs/node/converge.test.ts": {"gateway": 2},
       "proofs/node/lifecycle.test.ts": {"gateway": 17},
       "proofs/offline/api.test.ts": {"gateway": 1},

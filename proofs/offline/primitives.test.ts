@@ -1,11 +1,11 @@
 import "./env";
 import { test, expect } from "bun:test";
-import { bind } from "../diff";
+import { bind as bindTo } from "../diff";
 import { parseInventory } from "../lib/containers";
 import { diagnostic, protect, serialize, withCleanup } from "../lib/diagnostics";
-import { record } from "../lib/evidence";
+import { changed, record } from "../lib/evidence";
 import { interruptions, parseSamples, summarize, type Sample } from "../lib/https";
-import { awake, boot, command, gate, opened, type World } from "../lib/incus";
+import { awake, boot, command, gate, members, opened, type Guest, type World } from "../lib/incus";
 import { identityDigest } from "../lib/world";
 
 test("incomplete inventory is distinct from an empty project", () => {
@@ -192,8 +192,10 @@ test("binding checks the expected chart independently of the world, build and pr
     chart,
     initial: live,
     identity: live,
+    sources: { tree: "7".repeat(40), changed: [] as string[] },
     passed: true,
   };
+  const bind = (receipt: any, world: World, made: typeof build, now: typeof live, expected: string, sources = binding.sources) => bindTo(receipt, world, made, now, expected, sources);
   bind(binding, w, build, live, chart);
   // Outcomes are a record. Neither missing nor unknown ones affect identity.
   bind({ ...binding, outcomes: [{ id: "not-in-any-chart" }] }, w, build, live, chart);
@@ -206,6 +208,11 @@ test("binding checks the expected chart independently of the world, build and pr
   }
   expect(() => bind(binding, w, build, { ...live, digest: "0".repeat(64) }, chart)).toThrow("identity");
   expect(() => bind(binding, { ...w, golden: "f".repeat(64) }, build, live, chart)).toThrow("identity");
+  // The build says nothing about the proof that ran. Its own files have to be those of the commit, when it starts and when it is bound.
+  const edited = { ...binding.sources, changed: [" M proofs/lib/apps.ts"] };
+  for (const sources of [undefined, edited, { ...edited, changed: [], tree: "8".repeat(40) }])
+    expect(() => bind({ ...binding, sources }, w, build, live, chart)).toThrow("sources of the commit");
+  expect(() => bind(binding, w, build, live, chart, edited)).toThrow("sources of the commit");
   const release = { commit: "1".repeat(40), sha256: "2".repeat(64) };
   expect(() => bind({ ...binding, release }, w, { ...build, release }, live, chart)).toThrow("wrong candidate");
   for (const change of [
@@ -221,6 +228,23 @@ test("binding checks the expected chart independently of the world, build and pr
     { image_fingerprint: "f".repeat(64) },
   ])
     expect(() => bind({ ...binding, ...change }, w, build, live, chart)).toThrow();
+});
+
+test("only a guest that a proof restarts may come back with other processes", () => {
+  const row = (guest: Guest, service: string, pid: number) => ({ guest, service, pid });
+  const hub = members({ topology: "app" } as World)[0]!;
+  const before = [row(hub, "orbit-hub", 10), row(hub, "orbit-bus", 11), row("dev", "orbit-agent", 20), row("app-a", "orbit-agent", 30), row("app-b", "orbit-agent", 40)];
+  const after = (...restarted: [Guest, string][]) => before.map((p) => (restarted.some(([g, s]) => g === p.guest && s === p.service) ? { ...p, pid: p.pid + 1000 } : p));
+  expect(changed(before, before, false)).toEqual([]);
+  expect(changed(before, after(["dev", "orbit-agent"]), false)).toEqual(["dev orbit-agent"]);
+  // The planned restart of one machine passes, and hides nobody else's.
+  expect(changed(before, after(["dev", "orbit-agent"]), ["dev"])).toEqual([]);
+  for (const other of [["app-a", "orbit-agent"], ["app-b", "orbit-agent"], [hub, "orbit-hub"], [hub, "orbit-bus"]] as [Guest, string][])
+    expect(changed(before, after(["dev", "orbit-agent"], other), ["dev"])).toEqual([other.join(" ")]);
+  // One that is gone or new is a change, also on a machine that restarts.
+  expect(changed(before, before.filter((p) => p.guest !== "dev"), ["dev"])).toEqual(["dev orbit-agent"]);
+  expect(changed(before, [...before, row("allowed", "orbit-agent", 50)], ["dev"])).toEqual(["allowed orbit-agent"]);
+  expect(changed(before, after(["app-a", "orbit-agent"]), true)).toEqual([]);
 });
 
 test("a failed request belongs to the change it fell into, and to nothing else", () => {

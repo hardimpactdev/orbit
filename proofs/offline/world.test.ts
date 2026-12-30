@@ -11,7 +11,7 @@ import { bus, busUsable, verifyProcess, disks, down, enroll, losetup, manage, ru
 import { diagnostic, serialize } from "../lib/diagnostics";
 import { natsServer, pinnedNats, runtimeNats } from "../lib/nats";
 import { apps, spec, subnet, topologies, worlds, type Topology } from "../lib/topology";
-import { allVolumes, createPool, nestedSetting, volumeConfig } from "../lib/apps";
+import { allVolumes, createPool, idsMapped, nestedSetting, volumeConfig } from "../lib/apps";
 import { checkHost, complete, digestFiles, inputs, publish, recipe, stale, connServers, superseded, templateName, type Inventory } from "../lib/golden";
 import { catalog, everyProof, leaks, parse as parseRun, runLane, shard, SLOTS, spread, type Lane, type Selection } from "../run";
 import { buildEnv } from "../build";
@@ -143,7 +143,11 @@ test("a failed snapshot lets its siblings finish and starts nothing", async () =
 
 test("app volumes are named and tagged for one world, and never block volumes on a shared zpool", () => {
   const world = { ...w, topology: "transfer-prod", pool: "shared" } as World;
-  expect(volumeConfig(world)).toEqual({ "security.shifted": "true", "user.proof": w.id });
+  const mounts = (options: string) => () => `/ rw,relatime\n/var/lib/incus/storage-pools/${w.id} rw,relatime,${options}space_cache=v2`;
+  expect(volumeConfig(world, mounts(""))).toEqual({ "security.shifted": "true", "user.proof": w.id });
+  // Inside a container the pool can be an idmapped mount already, and the kernel maps none twice.
+  expect(volumeConfig(world, mounts("idmapped,"))).toEqual({ "security.shifted": "false", "user.proof": w.id });
+  expect(volumeConfig({ ...world, id: "op9876543210ab" }, mounts("idmapped,"))["security.shifted"]).toBe("true");
   expect(volumePool(world)).toBe(w.id);
   expect(volumePool({ ...world, slot: 2, cidr: subnet("transfer-prod", 2) })).toBe("golden-transfer-prod-2");
   expect(allVolumes(world).map((v) => v.volume)).toEqual([
@@ -151,6 +155,12 @@ test("app volumes are named and tagged for one world, and never block volumes on
     w.id + "-app-b-release-pool",
     w.id + "-app-dev-instance-pool",
   ]);
+});
+
+test("a Node needs the ids of a nested fleet, not those of a single container", () => {
+  const checked = (map: string) => Bun.spawnSync(["bash", "-eu", "-c", idsMapped("/dev/stdin")], { stdin: Buffer.from(map) }).success;
+  expect(["0 1000000 1000000000", "0 1000000 10000000", "0 1000000 1000000"].map(checked)).toEqual([true, true, true]);
+  expect(["0 1000000 65536", "0 1000000 999999", "1 1000000 1000000000", ""].map(checked)).toEqual([false, false, false, false]);
 });
 
 test("partial cleanup requires ownership, attempts remaining resources and reports failure", async () => {

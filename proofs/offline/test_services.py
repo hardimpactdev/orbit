@@ -1,8 +1,10 @@
 """The services a proof puts beside a Hub: they answer what they claim to, and refuse what a real one would."""
 import base64
 import hashlib
+import io
 import json
 import sqlite3
+import tarfile
 import tempfile
 import threading
 import time
@@ -152,6 +154,58 @@ class LegacyCadvisorTest(unittest.TestCase):
         self.assertEqual(second, spec)
         with self.assertRaises(SystemExit):
             cadvisor.unseal(bytes(32), cadvisor.seal(self.KEY, b'{}'))
+
+    PROMETHEUS = ('scrape_configs:\n  - job_name: orbit\n    http_sd_configs:\n      - url: http://10.0.0.1:8080/api/v1/metrics/discovery\n'
+                  '        refresh_interval: 30s\n    metric_relabel_configs:\n      - regex: x\n        action: keep\n')
+    EARLIER = ('scrape_configs:\n  - job_name: orbit\n    http_sd_configs:\n      - url: http://10.0.0.1:8080/api/v1/metrics/discovery\n'
+               '        refresh_interval: 30s\n')
+
+    def test_prometheus_loses_its_rule_and_its_check(self):
+        startup = {'command': ['--x'], 'files': {cadvisor.CONFIG: self.PROMETHEUS}, 'check_command': ['/bin/promtool']}
+        self.assertEqual(cadvisor.earlier({'startup': startup}), {'startup': {'command': ['--x'], 'files': {cadvisor.CONFIG: self.EARLIER}}})
+
+        def archive(name, text):
+            out = io.BytesIO()
+            with tarfile.open(fileobj=out, mode='w') as made:
+                entry = tarfile.TarInfo(name)
+                entry.size, entry.mode = len(text), 0o644
+                made.addfile(entry, io.BytesIO(text.encode()))
+            return out.getvalue()
+
+        with tarfile.open(fileobj=io.BytesIO(cadvisor.config_archive(archive('prometheus.yml', self.PROMETHEUS)))) as made:
+            self.assertEqual([(m.name, m.mode) for m in made], [('etc/prometheus/prometheus.yml', 0o644)])
+            self.assertEqual(made.extractfile('etc/prometheus/prometheus.yml').read().decode(), self.EARLIER)
+
+    def test_simulated_instances_have_the_groups_of_a_real_one(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root, started = Path(folder), []
+
+            def run(command, **_):
+                started.append(command)
+                return type('Worker', (), {'pid': 40 + len(started)})
+
+            cadvisor.payloads(7, 2, ['system.slice/web.service', 'init.scope', 'system.slice', ''], root, run)
+            for n, name in enumerate(('7', '8'), 41):
+                top = root / ('lxc.payload.orbit-instances_instance-' + name)
+                self.assertEqual(sorted(str(p.relative_to(top)) for p in top.rglob('*') if p.is_dir()), ['init.scope', 'system.slice', 'system.slice/web.service'])
+                # A group with controllers for others holds no process itself.
+                self.assertEqual(sorted(str(p.parent.relative_to(top)) for p in top.rglob('cgroup.subtree_control')), ['.', 'system.slice'])
+                self.assertEqual((top / 'init.scope/cgroup.procs').read_text(), str(n))
+            self.assertEqual(len(started), 2)
+
+    def test_promtool_refuses_for_as_long_as_it_is_told_to(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tool = Path(folder, 'layer/fs/bin/promtool')
+            tool.parent.mkdir(parents=True)
+            tool.write_text('real')
+            layers = (folder + '/*/fs', folder + '/none/*')
+            cadvisor.refuse(True, layers)
+            self.assertIn('/bin/promtool.real check config', tool.read_text())
+            self.assertEqual((tool.stat().st_mode & 0o777, tool.with_name('promtool.real').read_text()), (0o755, 'real'))
+            cadvisor.refuse(False, layers)
+            self.assertEqual((tool.read_text(), sorted(p.name for p in tool.parent.iterdir())), ('real', ['promtool']))
+            with self.assertRaises(SystemExit):
+                cadvisor.refuse(True, (folder + '/none/*',))
 
 
 class PusherTest(unittest.TestCase):
