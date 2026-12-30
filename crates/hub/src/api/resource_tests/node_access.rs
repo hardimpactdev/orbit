@@ -712,9 +712,14 @@ fn scopes_follow_the_matched_route_and_its_parameters() {
         (Method::POST, "/api/v1/nodes/converge"),
         (Method::POST, "/api/v1/nodes/{node}/roles"),
         (Method::POST, "/api/v1/nodes/{node}/roles/{role}/relocate"),
+        (Method::PUT, "/api/v1/nodes/{node}/firewall-access"),
     ] {
         assert_eq!(scope(&method, route, &node), Scope::Hub, "{route}");
     }
+    assert_eq!(
+        scope(&Method::GET, "/api/v1/nodes/{node}/firewall-access", &node),
+        Scope::Node("sabre".into())
+    );
     assert_eq!(
         scope(&Method::GET, "/api/v1/instances/{instance}", &instance),
         Scope::Instance(7)
@@ -1743,6 +1748,40 @@ async fn a_firewall_preview_needs_a_grant_to_its_node(app: Application) {
     let (status, body) = read(MAC, "sabre").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["closed_flows"]["error_code"], "node.offline");
+}
+
+/// The grant that shows the preview does not switch the node, nor does the node itself. A grant to the Hub does.
+#[laravel::test(app = crate::app::testing)]
+async fn a_firewall_switch_needs_hub_authority(app: Application) {
+    let sabre = Ipv4Addr::new(10, 44, 0, 21);
+    let (address, settings) = (sabre.to_string(), orbit_proto::RoleSettings::default());
+    let at = Some(address.as_str());
+    db::insert_node_with_settings("sabre", &address, &[], &settings, at, Utc::now())
+        .await
+        .unwrap();
+    operator(&app, "nick", &MAC.to_string(), "macos").await;
+    grant(&app, "sabre", "nick").await;
+    let switch = async |ip: Ipv4Addr| {
+        let uri = "/api/v1/nodes/sabre/firewall-access";
+        let request = app.request(Method::PUT, uri).with_ip(IpAddr::V4(ip));
+        let reply = request.json(json!({"access": "strict"})).await;
+        (reply.status(), reply.json())
+    };
+    for ip in [MAC, sabre] {
+        let (status, body) = switch(ip).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{ip}: {body}");
+        assert_eq!(body["error"]["code"], "node_access.required");
+        let serving = &body["error"]["details"]["serving_node"]["name"];
+        assert_eq!(serving, SERVING_NODE, "{ip}");
+    }
+    let (status, body) = switch(Ipv4Addr::new(10, 44, 0, 99)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "peer.identity_unknown");
+    grant(&app, SERVING_NODE, "nick").await;
+    let (status, body) = switch(MAC).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "node.offline");
+    assert!(!db::firewall::change_running("sabre").await.unwrap());
 }
 
 #[laravel::test(app = crate::app::testing)]

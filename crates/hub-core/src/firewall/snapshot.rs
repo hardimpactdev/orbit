@@ -1183,6 +1183,7 @@ impl<'a> Queue<'a> {
                             .unwrap_or_default(),
                         revision: wanted.revision,
                     });
+                    self.state.firewall_attempts.take(self.node, Some(wanted));
                     self.settle(change, &ended).await?;
                     return Ok(Answer::Ended(ended));
                 }

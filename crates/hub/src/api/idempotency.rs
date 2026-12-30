@@ -331,6 +331,7 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "/api/v1/nodes/{}/firewall-rules/{}",
         "firewall.remove",
     ),
+    endpoint("PUT", "/api/v1/nodes/{}/firewall-access", "firewall.access"),
     // Instances
     endpoint(
         "POST",

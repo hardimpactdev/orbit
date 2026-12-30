@@ -1015,13 +1015,15 @@ mod tests {
                 agent.keep_firewall("data", node);
                 starts(&state).await;
                 snapshot::deliver(&state, "data").await.unwrap();
+                let report = fake::report(&state, "data");
+                crate::presence::test_report(&state, report, now).await?;
                 let backs_up = async || {
                     snapshot_with_keys(&target, ["test app key", "test seed"])
                         .await
                         .unwrap();
                 };
                 let begins = async || {
-                    let begun = snapshot::switch::start(&state, "data", Access::Strict).await;
+                    let begun = snapshot::switch::request(&state, "data", Access::Strict).await;
                     begun.unwrap().unwrap()
                 };
                 let switch = if switched == Switched::During {

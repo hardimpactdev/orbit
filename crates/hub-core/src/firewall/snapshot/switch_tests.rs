@@ -10,6 +10,7 @@ use super::super::tests::{
 };
 use super::*;
 use crate::db::Status;
+use crate::db::websockets::Binding;
 use crate::firewall::fake::{self, Node, announce_access};
 use crate::operations::{Job, Resumed};
 use crate::presence;
@@ -71,6 +72,35 @@ async fn over(operation: &Operation) -> Operation {
 async fn is_running(operation: &Operation) -> bool {
     let now = db::get_operation(operation.id).await.unwrap().unwrap();
     now.status == Status::Running
+}
+
+/// Asks for a switch of `node`, and answers once its number is reserved. None when the node had the access already. The error is why
+/// nothing was reserved, whether the request was refused or the Operation in its turn.
+async fn start(
+    state: &AppState,
+    node: &str,
+    access: Access,
+) -> Result<Option<Operation>, JobError> {
+    let asked = request(state, node, access).await.unwrap();
+    let operation = asked.map_err(refused)?;
+    loop {
+        let now = db::get_operation(operation.id).await.unwrap().unwrap();
+        let order = json!(format!("firewall-switch-{}", operation.id));
+        let runs = state.bus.agent().unwrap().runs();
+        let sent = runs.iter().any(|run| run.params["switch"] == order);
+        let open = numbered(node).await.switch;
+        if sent || open.is_some_and(|open| open.operation == operation.id) {
+            return Ok(Some(operation));
+        }
+        match now.status {
+            Status::Running => tokio::time::sleep(Duration::from_millis(2)).await,
+            Status::Succeeded => return Ok(None),
+            _ => {
+                let error = now.error.unwrap_or_default();
+                return Err(JobError::from_parts(error, now.error_code, None));
+            }
+        }
+    }
 }
 
 /// Switches `n1` and waits for the end.
@@ -949,6 +979,12 @@ async fn an_earlier_agent_gets_a_legacy_snapshot_only_on_evidence_that_it_is_leg
     assert_eq!(orders(state), sent + 1);
 
     // One that lost its record of being strict is never sent a legacy table by an agent that renders no other.
+    announce_access(state, "n1");
+    let settled = "UPDATE firewall_rules SET status = 'active', held = 1";
+    let settled = db::sql(settled).unwrap().statement().await;
+    settled.unwrap();
+    deliver(state, "n1").await.unwrap();
+    reports(state, "n1").await;
     switched_to(state, Access::Strict).await;
     let (sent, strict) = (orders(state), applied(state));
     fake::announce(state, "n1");
@@ -975,7 +1011,7 @@ async fn only_a_node_that_can_be_switched_is(app: Application) {
     presence::test_report(state, report, Utc::now())
         .await
         .unwrap();
-    assert_eq!(refusal(Access::Strict).await, UNAVAILABLE);
+    assert_eq!(refusal(Access::Strict).await, UFW_ACTIVE);
     reports(state, "n1").await;
     presence::test_go_offline(state, "n1", Utc::now()).await;
     assert_eq!(refusal(Access::Strict).await, "node.offline");
@@ -1567,4 +1603,138 @@ async fn a_replacement_that_is_not_recorded_records_nothing_of_the_open_one(app:
     let row = numbered("n1").await;
     assert_eq!((row.access, row.wanted), (Access::Strict, Some(kept)));
     assert_eq!(row.switch.unwrap().operation, next.operation);
+}
+
+/// A node with a websocket listener, and an Instance of another one that has it.
+async fn listens(state: &AppState) -> i64 {
+    node(state, "n1").await;
+    let now = Utc::now();
+    db::insert_node("dev", "10.0.0.6", &[], now).await.unwrap();
+    db::set_role("n1", "websocket", "active", now)
+        .await
+        .unwrap();
+    let instance = crate::testing::instance_on("dev", "shop", "laravel-app", "active").await;
+    binds(instance, Binding::To("n1".into())).await;
+    deliver(state, "n1").await.unwrap();
+    reports(state, "n1").await;
+    instance
+}
+
+async fn binds(instance: i64, binding: Binding) {
+    let side = crate::db::websockets::Side::Web;
+    crate::db::websockets::bind(instance, side, &binding)
+        .await
+        .unwrap();
+}
+
+/// Everything that a refused switch leaves alone.
+async fn untouched(state: &AppState) -> (fdb::Numbered, Option<Snapshot>, usize) {
+    let table = on(state, |f| f.held.clone());
+    (numbered("n1").await, table, switches(state))
+}
+
+#[laravel::test(app = app)]
+async fn a_listener_in_doubt_refuses_strict_access_and_nothing_else(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    let instance = listens(state).await;
+    node(state, "n2").await;
+    binds(instance, Binding::Unresolved).await;
+    let before = untouched(state).await;
+    let refusal = request(state, "n1", Access::Strict).await.unwrap();
+    let refusal = refusal.unwrap_err();
+    assert_eq!((refusal.status, refusal.code), (409, LISTENER_UNRESOLVED));
+    let named = format!("Instance {instance} (web side, on node dev)");
+    assert!(refusal.message.contains(&named), "{}", refusal.message);
+    assert_eq!(
+        refusal.details.unwrap(),
+        json!({"unresolved_listeners": [
+            {"instance_id": instance, "side": "web", "node": "dev", "running": false}
+        ]})
+    );
+    assert!(!fdb::change_running("n1").await.unwrap());
+    assert_eq!(untouched(state).await, before);
+
+    // The other node has no listener, so the doubt is none of its.
+    let other = request(state, "n2", Access::Strict).await.unwrap().unwrap();
+    assert_eq!(over(&other).await.status, Status::Succeeded);
+    // What a deploy or an attachment change records settles it.
+    binds(instance, Binding::To("n1".into())).await;
+    let ended = switched_to(state, Access::Strict).await;
+    assert_eq!(ended.status, Status::Succeeded, "{:?}", ended.error);
+    // The way back needs no certainty.
+    binds(instance, Binding::Unresolved).await;
+    let ended = switched_to(state, Access::Legacy).await;
+    assert_eq!(ended.status, Status::Succeeded, "{:?}", ended.error);
+    assert_eq!(on(state, |f| f.access()), Access::Legacy);
+}
+
+/// The request was fine. The doubt comes while the Operation waits for its turn, or while the node takes the last ordinary snapshot
+/// before the strict one is numbered.
+#[laravel::test(app = app)]
+async fn a_listener_that_comes_into_doubt_before_the_number_refuses_it(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    let instance = listens(state).await;
+    let agent = state.bus.agent().unwrap();
+    for when in ["queued", "numbering"] {
+        let busy = state.locks.try_claim([Queue::key("n1")]);
+        let busy = busy.unwrap_or_else(|_| panic!("{when}: the queue is free"));
+        let operation = request(state, "n1", Access::Strict).await.unwrap();
+        let operation = operation.unwrap();
+        if when == "queued" {
+            binds(instance, Binding::Unresolved).await;
+            drop(busy);
+        } else {
+            // The node lacks something, so it gets that first.
+            let lan = Some([192, 168, 6, 10].into());
+            db::node_settings::set_lan_ip("n1", lan).await.unwrap();
+            agent.hold_kind(action::FIREWALL_APPLY);
+            drop(busy);
+            agent.wait_for_held_receipt().await;
+            binds(instance, Binding::Unresolved).await;
+            agent.hold(false);
+            for (node, receipt) in agent.drain_pending() {
+                assert!(state.bus.deliver_receipt(&node, receipt));
+            }
+        }
+        let ended = over(&operation).await;
+        assert_eq!(ended.status, Status::Failed, "{when}");
+        assert_eq!(
+            ended.error_code.as_deref(),
+            Some(LISTENER_UNRESOLVED),
+            "{when}"
+        );
+        let result = ended.result.unwrap();
+        assert_eq!(
+            (&result["access"], &result["requested"]),
+            (&json!("legacy"), &json!("strict"))
+        );
+        assert_eq!(result["unresolved_listeners"][0]["instance_id"], instance);
+        let row = numbered("n1").await;
+        assert_eq!((row.access, &row.switch), (Access::Legacy, &None), "{when}");
+        assert_eq!(row.highest, row.wanted.unwrap().revision, "no number went");
+        assert_eq!(row.wanted, applied(state), "{when}");
+        assert_eq!(on(state, |f| f.access()), Access::Legacy, "{when}");
+        assert_eq!(switches(state), 0, "{when}");
+        assert!(!fdb::becomes_strict("n1").await.unwrap(), "{when}");
+        binds(instance, Binding::To("n1".into())).await;
+        deliver(state, "n1").await.unwrap();
+        reports(state, "n1").await;
+    }
+}
+
+/// The Hub stops while the Operation still waits for its turn. Nothing went to the node, and nothing does later.
+#[laravel::test(app = app)]
+async fn a_restart_ends_a_switch_that_has_no_number(app: Application) {
+    let state = &*crate::testing::state(&app).await;
+    node(state, "n1").await;
+    let _busy = state.locks.try_claim([Queue::key("n1")]);
+    let operation = request(state, "n1", Access::Strict).await.unwrap();
+    let operation = operation.unwrap();
+    assert!(fdb::becomes_strict("n1").await.unwrap());
+    let before = untouched(state).await;
+    restarts(state).await;
+    let ended = over(&operation).await;
+    assert_eq!(ended.error_code.as_deref(), Some(interrupt::CODE));
+    assert_eq!(untouched(state).await, before);
+    assert!(!fdb::becomes_strict("n1").await.unwrap());
 }

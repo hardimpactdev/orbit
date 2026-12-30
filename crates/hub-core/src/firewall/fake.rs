@@ -11,8 +11,8 @@ use orbit_proto::firewall::{
 };
 use orbit_proto::state::NodeState;
 use orbit_proto::{
-    ActionError, FIREWALL_ACCESS_CAPABILITY, FIREWALL_SNAPSHOT_CAPABILITY,
-    FIREWALL_STRICT_CAPABILITY, action, rpc,
+    ActionError, FIREWALL_ACCESS_CAPABILITY, FIREWALL_GRANTS_CAPABILITY,
+    FIREWALL_SNAPSHOT_CAPABILITY, FIREWALL_STRICT_CAPABILITY, action, rpc,
 };
 use serde::Deserialize as _;
 use serde_json::{Value, json};
@@ -254,6 +254,7 @@ pub fn announce_access(state: &AppState, node: &str) {
     let capabilities = [
         FIREWALL_SNAPSHOT_CAPABILITY,
         FIREWALL_STRICT_CAPABILITY,
+        FIREWALL_GRANTS_CAPABILITY,
         FIREWALL_ACCESS_CAPABILITY,
     ];
     state.node_states.record_known_roles(

@@ -92,4 +92,5 @@ Run these checks before you reopen normal access:
 3. **`hub.orbit` resolves to the new host.** From a WireGuard node, run `dig +short hub.orbit` and expect the new serving address. The [VPN hub](/concepts/vpn#private-dns-answers) answers it from the serving host's record.
 4. **Nodes reconnect over NATS.** Nodes report `online` again within seconds of reaching the broker. Orders and receipts that only the old broker's JetStream store held do not come back. See [What a backup leaves out](/concepts/hub-backups#what-a-backup-leaves-out).
 5. **Access matches today.** Reapply every revocation, grant change and credential rotation made after the restored backup's time.
-6. **Backups run again.** Within a few minutes of start, the Hub logs `hub backup promoted` with a new backup ID. Until it does, the new Hub has no backup of its own.
+6. **Every node keeps the firewall access it confirmed.** A node that switched since the backup shows `firewall.revision_conflict` and gets no firewall until you converge it. [When the Hub is restored from a backup](/guides/switch-firewall-access#when-the-hub-is-restored-from-a-backup) says what the Hub takes over in either direction.
+7. **Backups run again.** Within a few minutes of start, the Hub logs `hub backup promoted` with a new backup ID. Until it does, the new Hub has no backup of its own.

@@ -1,0 +1,103 @@
+sequenceDiagram
+  %% command: node:firewall-access:set
+  %% kind: firewall.access
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=hub pill=intent tone=blue
+  %% lane D icon=database pill=state tone=purple
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Hub<br/>orbit-hub
+  participant D as Database<br/>Hub records
+  participant N as Target node<br/>orbit-agent
+  %% path: main
+  C->>GW: node:firewall-access:set<br/>PUT /api/v1/nodes/{node}/firewall-access
+  %%> Input:
+  %%> - `access`: `strict` or `legacy`, and nothing else; there is no way to force it
+  Note over GW: Check Hub authority, the node<br/>and that it is ready for the access
+  %%> Requirements:
+  %%> - Hub authority: a grant to the node shows the preview and does not switch it
+  %%> - the node runs Linux with an online agent that announces `firewall.snapshot`, `firewall.strict` and `firewall.access`, and no other firewall Operation runs on it
+  %%> Requirements for `strict`:
+  %%> - the agent announces `firewall.grants` and reports which access it confirmed
+  %%> - no `ufw` decides on the node, and the unit that loads its firewall before the network starts is on and did not fail
+  %%> - the live table is the confirmed one, no changed table waits, and the node holds the revision the Hub numbered last
+  %%> - every operator rule is active on the node
+  %%> - no side of an Instance may use a websocket listener of this node without a record that says so
+  %%> Allowed:
+  %%> - `legacy` while rules failed, a listener is in doubt, the table drifted or the boot unit is off: it is the way out
+  %%> - an operator's allow or deny; it stays in force under either access
+  alt refused
+    %% path: refused
+    %% outcome: unknown-peer | GW | 403 | peer.identity_unknown | The Hub cannot identify the WireGuard peer.
+    %% outcome: forbidden-origin | GW | 403 | peer.origin_forbidden | The browser request comes from a forbidden origin.
+    %% outcome: missing-access | GW | 403 | node_access.required | The peer lacks Hub authority.
+    %% outcome: unknown-node | GW | 404 | not_found | No Node has this name.
+    %% outcome: offline-node | GW | 409 | node.offline | The Node is offline.
+    %% outcome: unsupported-agent | GW | 409 | firewall.access_unsupported | The Node's agent lacks a capability the switch needs, or does not say which access it confirmed.
+    %% outcome: target-busy | GW | 409 | operation.target_busy | Another firewall Operation runs on this Node.
+    %% outcome: ufw-active | GW | 409 | firewall.ufw_active | An active ufw decides who reaches the Node.
+    %% outcome: boot-unit-missing | GW | 409 | firewall.boot_unit_missing | The unit that loads the firewall at boot is not installed.
+    %% outcome: boot-unit-disabled | GW | 409 | firewall.boot_unit_disabled | The unit that loads the firewall at boot is off.
+    %% outcome: boot-unit-failed | GW | 409 | firewall.boot_unit_failed | The unit that loads the firewall failed at the last boot.
+    %% outcome: boot-unit-unknown | GW | 409 | firewall.boot_unit_unknown | The Node cannot tell whether its firewall loads at boot.
+    %% outcome: out-of-sync | GW | 409 | firewall.out_of_sync | The Node's table or revision is not the one it should hold.
+    %% outcome: revision-conflict | GW | 409 | firewall.revision_conflict | The Node holds a firewall this Hub never sent it.
+    %% outcome: change-waits | GW | 409 | firewall.busy | An earlier change of the Node's firewall is not settled.
+    %% outcome: rules-unfinished | GW | 409 | firewall.rules_unfinished | An operator rule failed or is not finished.
+    %% outcome: listener-unresolved | GW | 409 | firewall.listener_unresolved | Nobody can tell whether a side of an Instance uses the Node's websocket listener.
+    %% outcome: invalid-request | GW | 422 | validation.failed | The body names no access, another one, or an unknown field.
+    %% outcome: unsupported-platform | GW | 422 | firewall_rule.platform_unsupported | The Node does not run Linux.
+    %% outcome: no-agent | GW | 422 | node.agent_required | The Node runs no agent.
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422
+    %%> Result:
+    %%> - no Operation is recorded, nothing is numbered and the node is not contacted
+    %%> - `firewall.rules_unfinished` names the rules, and `firewall.listener_unresolved` each Instance, its side and the node that side runs on
+  else admitted
+    %% path: switch
+    GW->>D: Record the Operation<br/>firewall.access · running
+    %%> Result:
+    %%> - from here on a switch to `strict` holds up every Operation that is about to use a path to this node, such as an attachment, a deploy or a Route, also while the switch still waits for its turn
+    %%> - such an Operation saves its path first, so the strict snapshot has it. It writes nothing before the switch is over, and then goes by the table that came of it: a strict one has to admit the path, a legacy one admits it anyway
+    %%> - one that was let through before the switch was recorded has its path in the strict snapshot too
+    %%> - a path to another node waits for nothing
+    par HTTP response and follow-up
+      GW-->>C: 202 Accepted<br/>Operation ID
+      loop every 2 s until terminal
+        C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+        GW-->>C: status + result
+      end
+    and Operation
+      Note over GW: Take the node's firewall queue<br/>Check the node again
+      %%> How:
+      %%> - the queue is the one of every other firewall change; a cancel while the Operation waits here ends it, and nothing was reserved
+      GW->>N: Bring it to what the Hub wants already<br/>firewall.list · firewall.apply when it differs
+      N-->>GW: Confirmed access, snapshot, last switch
+      alt the node has the access already
+        Note over GW: Succeed with its revision<br/>no order
+      else the node is not ready
+        %% path: not-ready
+        %% outcome: later-refusal | GW | failed | firewall.listener_unresolved | A listener came into doubt after the request.
+        Note over GW: Fail with the code of the refusal<br/>the node keeps its access
+        %%> When:
+        %%> - in the transaction that numbers the snapshot, everything that strict access requires is checked once more, so nothing that came up since the request is overlooked
+      else it can be switched
+        GW->>D: Number the snapshot<br/>and save the switch
+        GW->>N: Switch once<br/>firewall.apply · switch
+        Note over N: Load the table and reach the Hub<br/>over a new connection within 20 seconds
+        N-->>GW: Kept, or put back with the reason
+        alt kept
+          %% path: confirmed
+          GW->>D: The node has the new access
+          Note over GW: Succeed<br/>access · revision
+        else put back
+          %% path: reverted
+          %% outcome: unconfirmed | N | failed | firewall.unconfirmed | The Node did not reach the Hub over a new connection with the changed table, and keeps the access it had.
+          Note over GW: Fail with the reason<br/>and the access the node has
+          %%> - the confirmation proves the way to the Hub alone, not that each service of the node can be reached
+          %%> - a node that goes back to `legacy` by itself opens SSH to the internet again, as an ordered return does. Only a block outside Orbit's table keeps it closed
+        end
+      end
+    end
+    Note over GW: Let the waiting Operations go on
+  end

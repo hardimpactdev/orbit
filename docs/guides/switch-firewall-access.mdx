@@ -1,0 +1,133 @@
+---
+title: "Switch a node's firewall access"
+description: "Give one node strict firewall access, check it, and take it back, without opening SSH to the internet or locking yourself out."
+---
+
+[Strict access](/architecture/firewall-access) closes everything on a node but what Orbit declares and what your firewall rules allow. This guide switches one node, checks it, and shows the way back. Switch a disposable node first, then real nodes one at a time. Finish every check on one node before you start the next, and leave the `vpn` node for last.
+
+The examples use the node `node-a` at `10.44.0.5` on WireGuard, with the public addresses `203.0.113.10` and `2001:db8::10`, and SSH on ports 22 and 2222.
+
+## Stop unless SSH is safe without Orbit
+
+<Warning>
+Legacy access opens every SSH port of the node to the internet. The node has legacy access before the switch, after a strict switch that failed and was put back by itself, and after you ordered it back. Do these checks before each switch, **in either direction**. Stop when one of them is not verified. Don't switch the node to find out.
+</Warning>
+
+<Steps>
+  <Step title="List every SSH port" titleSize="h3">
+    Read the ports from the node itself, and compare them with `ssh_ports` in the [preview](/api/node/firewall-access-show):
+
+    ```bash
+    sudo sshd -T | grep -i '^port '
+    sudo ss -Hltnp | grep sshd
+    ```
+
+    Check the remaining steps for each of these ports, on IPv4 and on IPv6.
+  </Step>
+
+  <Step title="Prove that no public SSH path exists, or block it for good" titleSize="h3">
+    One of these must be true for every port and both address families:
+
+    - **There is no public path.** The node has no public address, and no router, load balancer or cloud NAT forwards a port to its SSH. Look for forwarded ports that have another number outside, such as `203.0.113.1:2201` to port 22 of the node.
+    - **Something other than Orbit's table blocks it.** A provider firewall or an upstream router is best. It has to stay in force while Orbit loads another table, while the node puts its former table back by itself, and through a reboot. A [firewall rule](/api/firewall-rule/create) in Orbit doesn't count: it is part of the table that changes, and Orbit refuses a deny on SSH.
+
+    Then try from a machine outside your networks and outside WireGuard. Every new connection has to fail:
+
+    ```bash
+    for port in 22 2222; do
+      nc -4 -vz -w 5 203.0.113.10 "$port"
+      nc -6 -vz -w 5 2001:db8::10 "$port"
+    done
+    ```
+
+    Try each forwarded port too. When the node is strict already, a failure here proves nothing about the block, because strict access refuses the connection as well. Read the provider's or router's own rules then.
+  </Step>
+
+  <Step title="Log in as an administrator over WireGuard" titleSize="h3">
+    Use a node from `admin` in the preview, and open a fresh connection. An open session or a shared one stays up through a switch and hides a lockout:
+
+    ```bash
+    ssh -o ControlMaster=no -o ControlPath=none -p 22 admin@10.44.0.5 true
+    ```
+  </Step>
+
+  <Step title="Log in on the console" titleSize="h3">
+    Use the provider's or the machine's console, which needs neither SSH nor WireGuard, and become root. From there you can [open SSH and WireGuard for a limited time](/architecture/node-firewall#open-ssh-and-wireguard-from-the-console). That also opens SSH to the internet unless your own block is in place.
+  </Step>
+</Steps>
+
+## Clear the preview
+
+[`node:firewall-access:show`](/api/node/firewall-access-show) shows what strict access would open and close. You decide what its answer means. Orbit doesn't refuse a switch because of a broad rule or a flow that would close.
+
+```bash
+curl -s "$HUB/api/v1/nodes/node-a/firewall-access"
+```
+
+1. **Review your broad rules.** Read every entry in `rules`, most of all those with `any` as source, a port range or the effect `widens`. A rule stays in force under strict access and keeps its port open to everyone it names. Narrow it to one source and port, or remove it. Remove or repair everything in `unfinished_rules`.
+2. **Remove ports nobody needs.** Unpublish container ports without a consumer. Keep a service that only this node uses on loopback, a Unix socket or a private container network.
+3. **Correct missing managed access where it belongs.** When something Orbit manages is in `closed_flows`, such as an Instance that uses a database here, its attachment, Route, role or grant is missing: correct that. When the record is right and `exposures` still lacks the port, the derivation is wrong. Have it fixed before you switch. Don't cover it with a rule.
+4. **Keep explicit exceptions for services outside Orbit.** Add one [firewall rule](/api/firewall-rule/create) with the exact source, port and protocol, and say in its `label` who needs it.
+5. **Check every temporary path.** Each `reasons` entry of the kind `operation` or `unfinished`, and each grant in [`firewall:audit`](/api/firewall/audit), needs a real owner, a narrow scope and an end: a time it expires, or the Operation, deploy or detach that settles it. Settle what has none.
+6. **Settle unresolved listeners.** Deploy each Instance in `unresolved_listeners`, or change its attachments. Orbit refuses strict access until this list is empty.
+
+`closed_flows` covers WireGuard over IPv4 only. Check traffic from the LAN and the internet yourself, and give rarely used paths time to show up. Read the preview again after each correction. Continue when nothing in it is left without an explanation.
+
+## Switch to strict access
+
+```bash
+curl -s -X PUT -H 'Content-Type: application/json' -d '{"access":"strict"}' \
+  "$HUB/api/v1/nodes/node-a/firewall-access"
+```
+
+[Follow the Operation](/guides/follow-an-operation) until it ends. Attachments, deploys and Routes that need a path to this node wait meanwhile.
+
+- **It succeeded.** The node reached the Hub with the strict table. That proves the way to the Hub and nothing else, so do the checks below at once.
+- **It failed.** The node has the access that `result.access` names. After `firewall.unconfirmed` that is its former access. When it is `legacy`, check from the outside that your own block still refuses SSH. The [error codes](/api/node/firewall-access-set#error-codes) say what to correct.
+
+## Check the node
+
+Do all of these after the switch, and again after a reboot of the node:
+
+1. **Private SSH.** A fresh login over WireGuard from an `admin` node works, as in [the safety checks](#stop-unless-ssh-is-safe-without-orbit).
+2. **Public SSH.** From the outside, a new connection to every SSH port fails on IPv4 and IPv6, forwarded ports included.
+3. **What has to work.** Conn Server on the node answers a node with a grant to it, Prometheus still scrapes its exporters, and an Instance on another node reaches the database or service it attaches here.
+4. **What has to be closed.** A port that nothing declares refuses a node that reached it before. A node without the attachment can't reach the attached service either.
+5. **Attach something.** Attach a service of this node to a test Instance on another node, use it, and detach it. No firewall rule is needed.
+
+Keep your own SSH block in place afterwards. It is what protects the node when it goes back to legacy access.
+
+## Go back to legacy access
+
+When a check fails and you can't correct the cause quickly, take the node back. Do [the safety checks](#stop-unless-ssh-is-safe-without-orbit) first, also in a hurry: this opens SSH in Orbit's table.
+
+```bash
+curl -s -X PUT -H 'Content-Type: application/json' -d '{"access":"legacy"}' \
+  "$HUB/api/v1/nodes/node-a/firewall-access"
+```
+
+This works while the node is online, also with failed rules or an unresolved listener. Then check private and public SSH again, and once more after a reboot. If the node can't reach the Hub, use its console.
+
+## When the Hub is restored from a backup
+
+A restored backup doesn't change which access a node has. The backup can be older than the last switch, so the Hub asks the node:
+
+| The backup says | The node confirmed since | What happens |
+| --- | --- | --- |
+| `legacy` | `strict` | The Hub takes over `strict`, and never sends the node a legacy table because of the backup. |
+| `strict` | `legacy`, with a newer revision than any the backup knows | The Hub takes over `legacy`. SSH stays open in Orbit's table, so your own block still matters. |
+| `strict` | It says `legacy`, with a revision from before it became strict | The Hub keeps `strict` and sends the node its current strict table again. |
+
+- **The node waits for a converge.** In the first two rows the node holds a revision the restored Hub never gave out. The Hub shows `firewall.revision_conflict` and sends no firewall until you run [`node:converge`](/api/node/converge). The converge sends the restored records with the access the node confirmed. Compare rules, grants and attachments with what you changed since the backup before you run it.
+- **A switch that the backup has under way** ends as interrupted. The node says which access it kept, and the revision of the switch is never used again.
+- **Before you switch again**, run the safety checks and read the preview. An Instance's listener can be in doubt again after a restore.
+
+[Restore a Hub](/guides/restore-a-hub#check-the-restored-hub) has the other checks after a restore.
+
+## Continue with the next node
+
+Switch the next node when this one passed every check, after its reboot too. Go in this order:
+
+1. A disposable node: to strict access and back, with a reboot in between.
+2. Nodes that serve no one but you, then the others, one at a time and each with a clear preview of its own.
+3. The `vpn` node last, with its console open. Every other node reaches the Hub through it, so a mistake there cuts off more than one node.

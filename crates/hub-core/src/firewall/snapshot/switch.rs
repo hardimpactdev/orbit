@@ -1,8 +1,12 @@
 //! Switches one node between legacy and strict access.
 //!
-//! - The row of a node has the access that the node confirmed. What somebody asks for instead is a [`Switch`]: it is saved with
-//!   its Operation and its number in one transaction ([`start`]), and the row changes only once the node says that it confirmed
-//!   it.
+//! - The Operation is recorded when somebody asks ([`request`]), and does everything else in its turn of the node's firewall queue.
+//!   From its record on, a switch to strict access holds up every Operation that is about to use a path to the node
+//!   ([`super::super::paths`]): none of them writes by the legacy table that is about to go.
+//! - A node that is not ready for strict access is refused before anything changes ([`refusal`]): when somebody asks, when the
+//!   Operation has its turn, and in the transaction that numbers the snapshot.
+//! - The row of a node has the access that the node confirmed. What the Operation asks for instead is a [`Switch`]: it is saved with
+//!   its number in one transaction ([`Queue::reserve`]), and the row changes only once the node says that it confirmed it.
 //! - The order goes out once. Whatever becomes of its answer, or of this Hub, the switch is settled from a `firewall.list` that
 //!   the node answers afterwards ([`standing`]). It counts only when the node was at rest, and only what it says about this very
 //!   order and snapshot.
@@ -14,11 +18,13 @@
 //!   journal fenced it ([`fence`]).
 //! - A switch that was taken back keeps its number, and nobody confirms its snapshot any more.
 
-use orbit_proto::firewall::PolicyMode;
+use orbit_extension::Refusal;
 use orbit_proto::firewall::switch::{Failure, NOT_STARTED, Phase, Progress};
+use orbit_proto::firewall::{BootUnitState, FirewallState, PolicyMode, Unconfirmed};
 use orbit_proto::rpc::{CancelOrder, CancelOrderReply};
 use orbit_proto::{ActionResult, FIREWALL_ACCESS_CAPABILITY};
 
+use super::super::{exposures, preview};
 use super::*;
 use crate::db::Operation;
 use crate::db::firewall::{Given, Switch, Switched};
@@ -26,14 +32,22 @@ use crate::operations::{interrupt, kinds};
 
 /// The node has yet to say what became of a switch, so nothing else is sent to it.
 pub const UNSETTLED: &str = "firewall.switch_unsettled";
-/// The node's agent does not say which access it confirmed, so it cannot be switched.
+/// The node's agent lacks something that the switch needs, or does not say which access it confirmed.
 pub const UNSUPPORTED: &str = "firewall.access_unsupported";
 /// `ufw` decides on this node, so strict access would have no effect.
-pub const UNAVAILABLE: &str = "firewall.access_unavailable";
+pub const UFW_ACTIVE: &str = "firewall.ufw_active";
+/// The node does not hold what its records and facts ask for, so nobody knows what strict access would begin from.
+pub const OUT_OF_SYNC: &str = "firewall.out_of_sync";
+/// An operator rule failed, or has yet to reach the node or to leave it.
+pub const RULES_UNFINISHED: &str = "firewall.rules_unfinished";
+/// A side of an Instance may use a websocket listener of this node, and no record tells.
+pub const LISTENER_UNRESOLVED: &str = "firewall.listener_unresolved";
 /// Nothing tells which access the node confirmed.
 pub const UNKNOWN: &str = "firewall.access_unknown";
 /// Another change of the node's firewall runs.
 const BUSY: &str = "firewall.busy";
+/// Another firewall Operation of the node runs.
+const TARGET_BUSY: &str = "operation.target_busy";
 
 /// Where an open switch is, by a report that the node answered after its order went out.
 #[derive(Debug, PartialEq, Eq)]
@@ -156,148 +170,272 @@ pub(super) fn tells(state: &AppState, node: &str) -> bool {
     known.supports(FIREWALL_ACCESS_CAPABILITY)
 }
 
-/// Records that `node` is to have `access` and starts the Operation that carries it out. None when the node has it already.
+/// Why `node` cannot be given `access`, by the records and what the node last said of itself. None when nothing speaks against it.
+/// Asks nobody and changes nothing, so it also runs inside a transaction.
 ///
-/// Before that the node gets everything else the Hub wants, so the switch changes nothing but the access. The Operation, the
-/// switch and its number are one write.
-///
-/// A switch can still be open whose Operation is over, because somebody cancelled it. It is settled first when the node can say
-/// what became of it. Otherwise this one takes its place in the same write, also when it asks for the access that the node has:
-/// the node then confirms that one by a number of its own. Until that write the open one stays as it is.
+/// Legacy access needs an agent that is there and can switch, and nothing else: it is the way out of whatever else is wrong. A node
+/// that is strict already is not judged again.
 ///
 /// # Errors
 ///
-/// - [`UNSUPPORTED`], [`UNAVAILABLE`], `node.offline` or `node.not_found`: the node cannot be switched.
-/// - `operation.target_busy`: a rule change or another switch runs.
-/// - [`REVISION_CONFLICT`]: the node holds something this Hub never sent it.
-/// - [`UNSETTLED`], [`BUSY`]: another switch is open, and the node says too little for this one to take its place.
-/// - Why the node did not take what the Hub wants already.
-pub async fn start(
+/// When the records do not read.
+pub async fn refusal(
+    state: &AppState,
+    node: &db::Node,
+    access: Access,
+) -> db::Result<Option<Refusal>> {
+    let name = &node.name;
+    let refuse = |code, why: String| Ok(Some(Refusal::conflict(code, why)));
+    if !state.presence.is_online(name) {
+        return refuse("node.offline", format!("node {name} is offline"));
+    }
+    let known = state.node_states.known_roles(name);
+    let grants = (access == Access::Strict).then_some(FIREWALL_GRANTS_CAPABILITY);
+    let missing: Vec<&str> = [
+        FIREWALL_SNAPSHOT_CAPABILITY,
+        FIREWALL_STRICT_CAPABILITY,
+        FIREWALL_ACCESS_CAPABILITY,
+    ]
+    .into_iter()
+    .chain(grants)
+    .filter(|capability| !known.supports(capability))
+    .collect();
+    if !node.agent || node.platform != "linux" {
+        return refuse(UNSUPPORTED, format!("node {name} runs no Linux agent"));
+    }
+    if !missing.is_empty() {
+        return refuse(
+            UNSUPPORTED,
+            format!(
+                "the agent of node {name} cannot switch its access: it lacks {}; update it first",
+                missing.join(", ")
+            ),
+        );
+    }
+    let numbered = &node.firewall;
+    let is_strict = numbered.access == Access::Strict && numbered.switch.is_none();
+    if access == Access::Legacy || is_strict {
+        return Ok(None);
+    }
+    let told = state.node_states.latest(name);
+    let Some(told) = told.and_then(|report| report.firewall) else {
+        return refuse(
+            UNSUPPORTED,
+            format!("node {name} has yet to report its firewall"),
+        );
+    };
+    if let Some((code, why)) = unready(&told) {
+        return refuse(code, format!("node {name} cannot get strict access: {why}"));
+    }
+    if numbered.conflict {
+        return refuse(REVISION_CONFLICT, conflict(name).message().to_owned());
+    }
+    if numbered.change.is_some() {
+        return refuse(
+            BUSY,
+            format!("node {name} has yet to say what became of an earlier rule change"),
+        );
+    }
+    let rules = fdb::list(Some(name)).await?;
+    let unfinished =
+        |rule: &&fdb::Rule| rule.status != fdb::status::ACTIVE || rule.held != Some(true);
+    let unfinished: Vec<i64> = rules
+        .iter()
+        .filter(unfinished)
+        .map(|rule| rule.id)
+        .collect();
+    if !unfinished.is_empty() {
+        let ids: Vec<String> = unfinished.iter().map(i64::to_string).collect();
+        let why = format!(
+            "node {name} has firewall rules that failed or are not finished: {}; create each again or remove it",
+            ids.join(", ")
+        );
+        let refusal = Refusal::conflict(RULES_UNFINISHED, why);
+        return Ok(Some(refusal.with_details(json!({"rule_ids": unfinished}))));
+    }
+    let unresolved = exposures::unresolved_on(node).await?;
+    if !unresolved.is_empty() {
+        let sides = unresolved.iter().map(|side| {
+            format!(
+                "Instance {} ({} side, on node {})",
+                side.instance_id, side.side, side.consumer
+            )
+        });
+        let why = format!(
+            "nobody can tell whether these use the websocket listener of node {name}: {}; deploy each Instance, or change its attachments, to settle it",
+            sides.collect::<Vec<_>>().join(", ")
+        );
+        let refusal = Refusal::conflict(LISTENER_UNRESOLVED, why);
+        let sides = preview::unresolved(&unresolved);
+        return Ok(Some(
+            refusal.with_details(json!({"unresolved_listeners": sides})),
+        ));
+    }
+    Ok(None)
+}
+
+/// What in the node's own report speaks against strict access: a table that nobody would load at the next boot, that `ufw` overrules,
+/// or that is not the one its facts ask for.
+fn unready(told: &FirewallState) -> Option<(&'static str, &'static str)> {
+    if [Some(told.mode), told.detected_mode].contains(&Some(PolicyMode::Coexist)) {
+        return Some((
+            UFW_ACTIVE,
+            "ufw decides there, and Orbit's table only adds to it",
+        ));
+    }
+    if told.access.is_none() {
+        return Some((UNSUPPORTED, "it does not say which access it confirmed"));
+    }
+    let boot = told.boot.as_ref();
+    match boot.map_or(BootUnitState::Missing, |unit| unit.state) {
+        BootUnitState::Enabled => {}
+        BootUnitState::Disabled => {
+            return Some((
+                "firewall.boot_unit_disabled",
+                "the unit that loads its firewall before the network starts is off",
+            ));
+        }
+        BootUnitState::Missing => {
+            return Some((
+                "firewall.boot_unit_missing",
+                "the unit that loads its firewall before the network starts is missing",
+            ));
+        }
+        BootUnitState::Unknown => {
+            return Some((
+                "firewall.boot_unit_unknown",
+                "it cannot tell whether its firewall is loaded before the network starts",
+            ));
+        }
+    }
+    if boot.is_some_and(|unit| unit.failure.is_some()) {
+        return Some((
+            "firewall.boot_unit_failed",
+            "the unit that loads its firewall failed at the last boot",
+        ));
+    }
+    match told.unconfirmed {
+        Some(Unconfirmed::Waiting | Unconfirmed::Untried) => {
+            return Some((BUSY, "a changed table of it has yet to be confirmed"));
+        }
+        Some(Unconfirmed::Reverted) => {
+            return Some((
+                OUT_OF_SYNC,
+                "it put a changed table back; converge the node first",
+            ));
+        }
+        None => {}
+    }
+    (told.in_sync != Some(true) || told.detected_mode.is_none()).then_some((
+        OUT_OF_SYNC,
+        "its live table is not the one it confirmed; converge the node first",
+    ))
+}
+
+/// Whether the node said that it holds what the Hub numbered last, and nothing marked that since.
+fn holds_wanted(state: &AppState, node: &db::Node) -> bool {
+    let numbered = &node.firewall;
+    let told = state.node_states.latest(&node.name);
+    let applied = told.and_then(|report| report.firewall?.applied);
+    let took = state.firewall_attempts.took(&node.name);
+    numbered.wanted.is_some() && !numbered.stale && [applied, took].contains(&numbered.wanted)
+}
+
+/// Records that `node` is to have `access`, and starts the Operation that carries it out in its turn of the node's firewall queue.
+/// Nothing of the firewall changes before that turn.
+///
+/// The Operation succeeds without an order when the node has the access already. Otherwise the node first gets everything else that
+/// the Hub wants, so the switch changes nothing but the access.
+///
+/// A switch can still be open whose Operation is over, because somebody cancelled it. It is settled first when the node can say
+/// what became of it. Otherwise this one takes its place in one write, also when it asks for the access that the node has:
+/// the node then confirms that one by a number of its own. Until that write the open one stays as it is.
+///
+/// Answers the [`refusal`] instead, and for strict access also [`OUT_OF_SYNC`] while the node does not hold what the Hub numbered
+/// last. `operation.target_busy` is for one that has another firewall Operation.
+///
+/// # Errors
+///
+/// When the records do not read or write.
+pub async fn request(
     state: &AppState,
     node: &str,
     access: Access,
-) -> Result<Option<Operation>, JobError> {
-    let queue = Queue::enter(state, node).await?;
-    let record = queue.record().await?;
-    let known = state.node_states.known_roles(node);
-    if !takes(state, &record)
-        || !known.supports(FIREWALL_STRICT_CAPABILITY)
-        || !known.supports(FIREWALL_ACCESS_CAPABILITY)
-    {
-        return Err(JobError::coded(
-            UNSUPPORTED,
-            format_args!("the agent of node {node} cannot switch its access; update it first"),
-        ));
-    }
-    require_online(state, node)
-        .await
-        .map_err(|e| JobError::coded("node.offline", e))?;
-    let mode = state.node_states.latest(node);
-    let mode = mode.and_then(|report| report.firewall.map(|firewall| firewall.mode));
-    if access == Access::Strict && mode == Some(PolicyMode::Coexist) {
-        return Err(JobError::coded(
-            UNAVAILABLE,
-            format_args!("an external firewall decides on node {node}"),
-        ));
-    }
-    if fdb::change_running(node).await.map_err(db_err)? {
-        return Err(busy(node));
-    }
-    match queue.deliver(None).await {
-        Ok(brought) if brought["skipped"] == REVISION_CONFLICT => return Err(conflict(node)),
-        Ok(_) => {}
-        // An open switch keeps everything else back. Whether this one can take its place is judged below.
-        Err(error) if error.code() == UNSETTLED => {}
-        Err(error) => return Err(error),
-    }
-    let report = queue.ask().await?;
-    let numbered = queue.record().await?.firewall;
-    if !report.is_stable() {
-        return Err(JobError::coded(
-            BUSY,
-            format_args!("another change of the firewall of node {node} is under way"),
-        ));
-    }
-    let replaces = numbered.switch.as_deref();
-    let (former, former_access) = match replaces {
-        Some(open) if gives_way(open, &report) => (report.applied, report.access),
-        Some(_) => {
-            return Err(unsettled(
-                node,
-                "the open one has to end before another begins",
-            ));
+) -> db::Result<Result<Operation, Refusal>> {
+    let recorded = db::transaction(async |_| {
+        let Some(record) = db::get_node(node).await? else {
+            let why = format!("node {node} not found");
+            return Ok(Err(Refusal::new(404, "node.not_found", why)));
+        };
+        if fdb::change_running(node).await? {
+            let why = busy(node).message().to_owned();
+            return Ok(Err(Refusal::conflict(TARGET_BUSY, why)));
         }
-        None => {
-            let held = report.applied;
-            // It got it since its last report.
-            if held.is_some_and(|held| held.conflicts_with(numbered.wanted)) {
-                fdb::set_conflict(node).await.map_err(db_err)?;
-                return Err(conflict(node));
-            }
-            if held != numbered.wanted {
-                return Err(JobError::coded(
-                    REVISION_MISMATCH,
-                    format_args!("node {node} does not hold the firewall revision the Hub sent it"),
-                ));
-            }
-            if report.access == Some(numbered.access) && numbered.access == access {
-                return Ok(None);
-            }
-            (held, report.access.filter(|held| *held == numbered.access))
+        if let Some(refusal) = refusal(state, &record, access).await? {
+            return Ok(Err(refusal));
         }
-    };
-    let (Some(former), Some(former_access)) = (former, former_access) else {
-        return Err(unknown(node));
-    };
-    let (snapshot, recorded) = queue.candidate(&numbered, access).await?;
-    let reserved = db::transaction(async |_| {
-        let now = db::get_node(node).await?;
-        if now.is_none_or(|now| now.firewall != numbered) || fdb::change_running(node).await? {
-            return Ok(None);
+        let settled = record.firewall.switch.is_none();
+        let begins = access == Access::Strict && record.firewall.access == Access::Legacy;
+        if begins && settled && !holds_wanted(state, &record) {
+            let why = format!("node {node} has yet to apply the firewall that the Hub wants now");
+            return Ok(Err(Refusal::conflict(OUT_OF_SYNC, why)));
         }
         let input = json!({"access": access});
-        let operation = operations::record(node, kinds::firewall::ACCESS, input).await?;
-        let switch = Switch {
-            operation: operation.id,
-            order: format!("firewall-switch-{}", operation.id),
-            access,
-            candidate: Given {
-                applied: snapshot.applied(),
-                exposures: snapshot.strict_digest(),
-                peer_addresses: queue
-                    .takes_addresses()
-                    .then(|| snapshot.peer_addresses.clone()),
-                sources: Some(wireguard_sources(&snapshot)),
-                recorded,
-            },
-            former,
-            former_access,
-            sent: false,
-            refused: None,
-        };
-        fdb::reserve_switch(node, &switch, replaces).await?;
-        Ok(Some((operation, switch)))
+        operations::record(node, kinds::firewall::ACCESS, input)
+            .await
+            .map(Ok)
     });
-    let Some((operation, switch)) = reserved.await.map_err(db_err)? else {
-        return Err(busy(node));
+    let operation = match recorded.await? {
+        Ok(operation) => operation,
+        Err(refusal) => return Ok(Err(refusal)),
     };
-    let Queue { _claim: claim, .. } = queue;
-    let node = node.to_owned();
+    let (id, node) = (operation.id, node.to_owned());
     operations::run(state, operation.clone(), move |state| async move {
-        let queue = Queue {
-            state: &state,
-            node: &node,
-            records: None,
-            _claim: claim,
-        };
-        let ended = queue.carry_out(switch, snapshot).await;
+        let ended = Box::pin(carry(&state, &node, id, access)).await;
         answer(&node, access, ended).await
     });
-    Ok(Some(operation))
+    Ok(Ok(operation))
+}
+
+/// Switches `node` to `access` for the recorded `operation`, in its turn of the node's firewall queue.
+///
+/// # Errors
+///
+/// - The code of the [`refusal`], [`OUT_OF_SYNC`] or `operation.target_busy`: nothing is reserved.
+/// - [`REVISION_CONFLICT`]: the node holds something this Hub never sent it.
+/// - [`UNSETTLED`], [`BUSY`]: another switch is open, and the node says too little for this one to take its place.
+/// - Why the node did not take what the Hub wants already.
+async fn carry(
+    state: &AppState,
+    node: &str,
+    operation: Uuid,
+    access: Access,
+) -> Result<Switched, JobError> {
+    let queue = Queue::enter(state, node).await?;
+    match Box::pin(queue.reserve(operation, access)).await? {
+        Reserved::Held(revision) => Ok(Switched::Confirmed(revision)),
+        Reserved::Candidate(switch, snapshot) => queue.carry_out(*switch, *snapshot).await,
+    }
+}
+
+/// What a switch begins with.
+enum Reserved {
+    /// The node has the access already, by this revision.
+    Held(u64),
+    /// The switch as it is on record, and its snapshot.
+    Candidate(Box<Switch>, Box<Snapshot>),
+}
+
+fn refused(refusal: Refusal) -> JobError {
+    let error = JobError::coded(refusal.code, refusal.message);
+    match refusal.details {
+        Some(details) => error.with_details(details),
+        None => error,
+    }
 }
 
 /// The job of a switch that a restart of the Hub cut off. It never sends the order again: what the node says became of it, now or
-/// with its next report, settles it.
+/// with its next report, settles it. One that had no number yet changed nothing, and ends as interrupted.
 ///
 /// # Errors
 ///
@@ -357,12 +495,16 @@ async fn answer(node: &str, access: Access, ended: Result<Switched, JobError>) -
     };
     let confirmed = db::get_node(node).await.map_err(db_err)?;
     let confirmed = confirmed.map(|record| record.firewall.access);
-    Err(error.with_details(json!({"access": confirmed, "requested": access})))
+    // A refusal says more, such as the listeners in doubt.
+    let mut details = error.details().cloned().unwrap_or_else(|| json!({}));
+    details["access"] = json!(confirmed);
+    details["requested"] = json!(access);
+    Err(error.with_details(details))
 }
 
 fn busy(node: &str) -> JobError {
     JobError::coded(
-        "operation.target_busy",
+        TARGET_BUSY,
         format_args!("another firewall Operation holds node {node}; retry after it ends"),
     )
 }
@@ -387,6 +529,111 @@ pub(super) fn unrendered(node: &str) -> JobError {
 }
 
 impl Queue<'_> {
+    /// Reserves a number for the switch of `operation` to `access`, once the node has everything else that the Hub wants.
+    ///
+    /// # Errors
+    ///
+    /// As [`carry`].
+    async fn reserve(&self, operation: Uuid, access: Access) -> Result<Reserved, JobError> {
+        let (state, node) = (self.state, self.node);
+        // The start of the Hub can still be waiting for the node.
+        require_online(state, node).await?;
+        let record = self.record().await?;
+        if let Some(refusal) = refusal(state, &record, access).await.map_err(db_err)? {
+            return Err(refused(refusal));
+        }
+        match self.deliver(None).await {
+            Ok(brought) if brought["skipped"] == REVISION_CONFLICT => return Err(conflict(node)),
+            Ok(_) => {}
+            // An open switch keeps everything else back. Whether this one can take its place is judged below.
+            Err(error) if error.code() == UNSETTLED => {}
+            Err(error) => return Err(error),
+        }
+        let report = self.ask().await?;
+        let numbered = self.record().await?.firewall;
+        if !report.is_stable() {
+            return Err(JobError::coded(
+                BUSY,
+                format_args!("another change of the firewall of node {node} is under way"),
+            ));
+        }
+        let replaces = numbered.switch.as_deref();
+        let (former, former_access) = match replaces {
+            Some(open) if gives_way(open, &report) => (report.applied, report.access),
+            Some(_) => {
+                return Err(unsettled(
+                    node,
+                    "the open one has to end before another begins",
+                ));
+            }
+            None => {
+                let held = report.applied;
+                // It got it since its last report.
+                if held.is_some_and(|held| held.conflicts_with(numbered.wanted)) {
+                    fdb::set_conflict(node).await.map_err(db_err)?;
+                    return Err(conflict(node));
+                }
+                if held != numbered.wanted {
+                    return Err(JobError::coded(
+                        REVISION_MISMATCH,
+                        format_args!(
+                            "node {node} does not hold the firewall revision the Hub sent it"
+                        ),
+                    ));
+                }
+                if let Some(held) = held
+                    && report.access == Some(numbered.access)
+                    && numbered.access == access
+                {
+                    return Ok(Reserved::Held(held.revision));
+                }
+                (held, report.access.filter(|held| *held == numbered.access))
+            }
+        };
+        let (Some(former), Some(former_access)) = (former, former_access) else {
+            return Err(unknown(node));
+        };
+        if access == Access::Strict && !report.in_sync {
+            return Err(JobError::coded(
+                OUT_OF_SYNC,
+                format_args!("the live table of node {node} is not the one it confirmed"),
+            ));
+        }
+        let (snapshot, recorded) = self.candidate(&numbered, access).await?;
+        let switch = Switch {
+            operation,
+            order: format!("firewall-switch-{operation}"),
+            access,
+            candidate: Given {
+                applied: snapshot.applied(),
+                exposures: snapshot.strict_digest(),
+                peer_addresses: self
+                    .takes_addresses()
+                    .then(|| snapshot.peer_addresses.clone()),
+                sources: Some(wireguard_sources(&snapshot)),
+                recorded,
+            },
+            former,
+            former_access,
+            sent: false,
+            refused: None,
+        };
+        let reserved = db::transaction(async |_| {
+            let now = db::get_node(node).await?;
+            let Some(now) = now.filter(|now| now.firewall == numbered) else {
+                return Ok(Err(busy(node)));
+            };
+            // A listener can have come into doubt since. From this number on only what the snapshot declares gets in.
+            if let Some(refusal) = refusal(state, &now, access).await? {
+                return Ok(Err(refused(refusal)));
+            }
+            fdb::reserve_switch(node, &switch, replaces).await?;
+            Ok(Ok(()))
+        });
+        reserved.await.map_err(db_err)??;
+        Ok(Reserved::Candidate(Box::new(switch), Box::new(snapshot)))
+    }
+
     /// The snapshot that differs from what the node holds in the access alone, with the next number that nobody ever got.
     async fn candidate(
         &self,

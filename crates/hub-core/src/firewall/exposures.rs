@@ -108,6 +108,25 @@ pub enum Reason {
     Unfinished(i64),
 }
 
+/// [`Records::may_listen`] by these `listeners`.
+fn may_listen(listeners: &[NodeRecord], node: &Node) -> bool {
+    listeners.iter().any(|l| l.node == node.name)
+        || node.roles.iter().any(|held| held.role == "websocket")
+}
+
+/// [`Derived::unresolved`] of `node`, by the records as they are in the present transaction.
+///
+/// # Errors
+///
+/// When the records do not read.
+pub(super) async fn unresolved_on(node: &Node) -> db::Result<Vec<UnresolvedListener>> {
+    if may_listen(&db::websockets::every_node_record().await?, node) {
+        db::websockets::unresolved_listeners().await
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 /// What one record opens.
 type Entry = (Opening, Reason);
 
@@ -577,6 +596,17 @@ impl Records {
         records.node(name).map(|node| records.derive(node))
     }
 
+    /// The same records with what the row of each node in `rows` says of its firewall.
+    pub(super) fn with_firewalls(mut self, rows: Vec<Node>) -> Self {
+        for row in rows {
+            let mut nodes = self.fleet.nodes.iter_mut();
+            if let Some(node) = nodes.find(|node| node.name == row.name) {
+                node.firewall = row.firewall;
+            }
+        }
+        self
+    }
+
     /// The same records with `access` for the node `name`, whatever it has.
     #[must_use]
     pub(super) fn with_access(&self, name: &str, access: Access) -> Self {
@@ -712,8 +742,7 @@ impl Records {
     /// Whether Reverb's listener may run on `node`: one is on record there, or the role in any state. When Instances do not come
     /// back from the target of a move that failed, it keeps a running Reverb in a role that never was active.
     fn may_listen(&self, node: &Node) -> bool {
-        self.listeners.iter().any(|l| l.node == node.name)
-            || node.roles.iter().any(|held| held.role == "websocket")
+        may_listen(&self.listeners, node)
     }
 
     /// The zone in which `node` answers at `address` now. None when it is no address of the node, or no longer: a record can

@@ -1915,14 +1915,17 @@ async fn hold_cluster<'a>(
 }
 
 /// Holds the Cluster of a private `route` for a change that its Router and DNS have nothing to follow in, such as another upstream or
-/// Instance. Visitors come through the Router all the same, so a node with strict access has to admit it. One with legacy access
-/// does, and holds nothing up.
+/// Instance. Visitors come through the Router all the same, so a node with strict access, or about to have it, has to admit it. One
+/// with legacy access does, and holds nothing up.
 async fn hold_member(
     state: &AppState,
     route: &Route,
 ) -> Result<Option<crate::locks::Claim>, JobError> {
+    // In this order: a switch that ended in between left its access on the node.
+    let becomes = db::firewall::becomes_strict(&route.node).await;
     let node = db::get_node(&route.node).await.map_err(db_err)?;
-    let strict = node.is_some_and(|node| node.firewall.access == Access::Strict);
+    let strict =
+        becomes.map_err(db_err)? || node.is_some_and(|node| node.firewall.access == Access::Strict);
     if route.publication != "private" || !strict {
         return Ok(None);
     }

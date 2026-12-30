@@ -2,6 +2,7 @@
 //! order.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
@@ -10,13 +11,14 @@ use orbit_hub_core::firewall::exposures::{Reason, Records, refresh};
 use orbit_hub_core::firewall::{fake, paths, snapshot};
 use orbit_proto::action;
 use orbit_proto::firewall::Snapshot;
-use orbit_proto::firewall::exposure::Source;
+use orbit_proto::firewall::exposure::{Access, Source};
 use serde_json::{Value, json};
 
 use crate::api::instances::tests::instance_on;
 use crate::api::tests::{TestState, call, finished, state};
 use crate::bus::{Bus, fake::Agent, fake::Run};
 use crate::db::{self, databases as ddb, held_paths, instances as idb, node_services as nsdb};
+use crate::locks::{Key, ResourceKind};
 use crate::operations;
 
 const COMMIT: &str = "2222222222222222222222222222222222222222";
@@ -1703,6 +1705,126 @@ async fn a_service_on_record_for_another_instance_is_still_confirmed(app: Applic
     let (status, res) = attach(live, 0).await;
     assert_eq!(status, StatusCode::OK, "{res}");
     assert_eq!(attached().await.len(), 2);
+}
+
+/// The access on record of `data` with its last revision, and the same of the table that it holds.
+async fn on_data(s: &TestState) -> [(Access, u64); 2] {
+    let row = db::get_node("data").await.unwrap().unwrap().firewall;
+    let table = held(s).unwrap();
+    [
+        (row.access, row.wanted.unwrap().revision),
+        (table.access.unwrap_or_default(), table.revision),
+    ]
+}
+
+/// Lets the held receipts go, except that of `order`. Answers whether that one is held.
+fn release_but(s: &TestState, order: &str) -> bool {
+    let agent = s.bus.agent().unwrap();
+    let (mine, others): (Vec<_>, Vec<_>) = agent
+        .drain_pending()
+        .into_iter()
+        .partition(|(_, receipt)| receipt.order == order);
+    for (node, receipt) in others {
+        assert!(s.bus.deliver_receipt(&node, receipt));
+    }
+    let is_held = !mine.is_empty();
+    for (node, receipt) in mine {
+        // It counts as delivered from here on, and the caller has looked before.
+        assert!(s.bus.deliver_receipt(&node, receipt));
+    }
+    is_held
+}
+
+/// Somebody asked for strict access while another sender had the node's firewall, so the switch has no number yet. A service of the
+/// node is attached to a running Instance meanwhile. Its environment stays as it is until the switch is over, and is then written by
+/// the table that came of it: the strict one, which admits both sides of the Instance, or the legacy one from before.
+#[laravel::test(app = attaching_app::<0>)]
+async fn a_service_attachment_waits_for_a_queued_strict_switch(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, false).await;
+    let agent = s.bus.agent().unwrap().clone();
+    agent.firewall("data", |f| f.tells_access = true);
+    fake::announce_access(&s, "data");
+    let id = instance_on("web", "shop", "laravel-app", "active").await;
+    idb::set_worker_node(id, Some("worker"), Utc::now())
+        .await
+        .unwrap();
+    for (round, confirms) in [false, true].into_iter().enumerate() {
+        snapshot::deliver(&s, "data").await.unwrap();
+        let report = fake::report(&s, "data");
+        crate::presence::test_report(&s, report, Utc::now())
+            .await
+            .unwrap();
+        let port = 8080 + round;
+        let process = service(&format!("10.44.0.10:{port}:80")).await;
+        agent.firewall("data", |f| {
+            f.reverts = (!confirms).then_some(("firewall.unconfirmed", "no answer"));
+        });
+        let turn = Key::new(ResourceKind::FirewallSend, "data");
+        let busy = s.locks.claim([turn], None).await.unwrap();
+        let before = written(&s).len();
+        let switch = snapshot::switch::request(&s, "data", Access::Strict).await;
+        let switch = switch.unwrap().unwrap();
+        let order = format!("firewall-switch-{}", switch.id);
+
+        let attaches = node_service(&s, id, process, port);
+        let watches = async {
+            while held_paths::list().await.unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let row = db::get_node("data").await.unwrap().unwrap().firewall;
+            assert_eq!((row.access, row.switch), (Access::Legacy, None));
+            assert_eq!(
+                written(&s).len(),
+                before,
+                "it wrote before the switch began"
+            );
+
+            // The queue opens. The node carries the switch out, and nobody has heard of it yet.
+            agent.hold_kind(action::FIREWALL_APPLY);
+            agent.hold_kind(action::INSTANCE_CONNECTION_ENVIRONMENT);
+            drop(busy);
+            loop {
+                agent.wait_for_held_receipt().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(written(&s).len(), before, "it wrote during the switch");
+                if release_but(&s, &order) {
+                    break;
+                }
+            }
+            // The first order that writes has run, and its receipt is held.
+            while written(&s).len() == before {
+                agent.wait_for_held_receipt().await;
+                release_but(&s, "firewall alone");
+            }
+            let at_the_write = on_data(&s).await;
+            let ended = db::get_operation(switch.id).await.unwrap().unwrap();
+            assert!(!ended.status.is_open(), "it wrote before the switch ended");
+            let admits = admitted(&s);
+            agent.hold(false);
+            release_but(&s, "none");
+            (at_the_write, admits, ended)
+        };
+        let ((status, res), (at_the_write, admits, ended)) = tokio::join!(attaches, watches);
+        assert_eq!(status, StatusCode::OK, "{res}");
+        assert_eq!(written(&s).len(), before + 2);
+        if confirms {
+            assert_eq!(ended.status, db::Status::Succeeded, "{ended:?}");
+            let revision = ended.result.unwrap()["revision"].as_u64().unwrap();
+            assert_eq!(at_the_write, [(Access::Strict, revision); 2]);
+            assert_eq!(admits, BOTH);
+        } else {
+            let code = ended.error_code.as_deref();
+            assert_eq!(code, Some("firewall.unconfirmed"), "{ended:?}");
+            // The snapshot from before the switch, which has the path already.
+            let [_, (_, revision)] = at_the_write;
+            assert_eq!(at_the_write, [(Access::Legacy, revision); 2]);
+            let row = db::get_node("data").await.unwrap().unwrap().firewall;
+            assert!(row.highest > revision, "the number of the switch is spent");
+        }
+    }
+    assert_eq!(nsdb::list(id).await.unwrap().len(), 2);
 }
 
 /// A Docker Process that runs on `data` and publishes `ports`.

@@ -158,7 +158,7 @@ At startup the Hub restores locks and queue order for open Operations (`queued` 
 | `instance.transfer` | The transfer plan in `input` and each recorded forward or rollback step. |
 | `node.converge` | Its nodes and roles in `input`, its recorded `plan` step and the nodes' live state. |
 | `firewall.allow`, `firewall.deny`, `firewall.remove` | The change saved on the node's record. Its order is not sent again: the revision and digest the node reports decide whether it took effect. While the node is away, the Operation waits for its first report. |
-| `firewall.access` | The switch saved on the node's record. Its order is not sent again: what the node reports about that order decides. Until the node can say so, the Operation waits. |
+| `firewall.access` | The switch saved on the node's record. Its order is not sent again: what the node reports about that order decides. Until the node can say so, the Operation waits. One that still waited for its turn saved no switch, and ends with `operation.interrupted`. |
 | `provider.rollout` | Its target versions in `input`, the recorded approved versions, what the machines report, and its recorded messages, release, stop reason and alerts. |
 | `database_server.transfer` | Continues the move or an existing rollback from recorded steps. After ownership switches, it only continues forward on the destination. |
 | `node.role_relocate` | Rebuilds the relocation from its saved input and progress. |

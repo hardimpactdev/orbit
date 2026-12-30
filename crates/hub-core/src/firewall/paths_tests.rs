@@ -15,6 +15,7 @@ use super::super::exposures::tests::{
 use super::*;
 use crate::db::clusters::State;
 use crate::db::{Operation, Status, databases as ddb};
+use crate::firewall::fake;
 use crate::operations::{JobResult, Resumed, kind};
 use crate::testing::{TestState, instance_on, record_serving};
 
@@ -274,6 +275,212 @@ async fn outside_an_operation_only_a_strict_node_refuses(app: Application) {
     keep(&state, fine()).await.unwrap();
     close("process").await.unwrap();
     assert_eq!((paths().await, orders(&state)), (vec![], sent));
+}
+
+/// The node `legacy` can be switched, and has said so.
+async fn switchable(app: &Application) -> TestState {
+    let state = fleet(app).await;
+    let agent = state.bus.agent().unwrap();
+    agent.firewall("legacy", |f| f.tells_access = true);
+    fake::announce_access(&state, "legacy");
+    refresh(&state).await;
+    snapshot::deliver(&state, "legacy").await.unwrap();
+    reports(&state, "legacy").await;
+    state
+}
+
+async fn asks(state: &AppState, access: Access) -> Operation {
+    let asked = snapshot::switch::request(state, "legacy", access).await;
+    asked.unwrap().unwrap()
+}
+
+/// What an Operation finds of `legacy` once it may use its path: the access and revision on record, and the same of the table that the
+/// node holds, with the ports that this opens to `dev`.
+#[derive(Debug, PartialEq)]
+struct Found {
+    record: (Access, u64),
+    table: (Option<Access>, u64),
+    ports: Vec<u16>,
+}
+
+async fn finds(state: &AppState) -> Found {
+    let row = db::get_node("legacy").await.unwrap().unwrap().firewall;
+    let agent = state.bus.agent().unwrap();
+    let held = agent.firewall("legacy", |f| f.held.clone()).unwrap();
+    Found {
+        record: (row.access, row.wanted.unwrap().revision),
+        table: (held.access, held.revision),
+        ports: admitted(state, "legacy", DEV),
+    }
+}
+
+async fn is_open(op: &Operation) -> bool {
+    let now = db::get_operation(op.id).await.unwrap().unwrap();
+    now.status.is_open()
+}
+
+async fn over(state: &AppState, op: &Operation) -> Operation {
+    let ended = operations::wait_settled(state, op.id, Duration::from_secs(10)).await;
+    let Ok(ended) = ended else {
+        panic!("{} is still open", op.kind);
+    };
+    ended
+}
+
+/// Another sender has the node's firewall, so the switch has reserved nothing yet. The path waits all the same, until the switch is
+/// over: refused in its turn, put back by the node, or confirmed.
+#[laravel::test(app = app)]
+async fn a_path_waits_for_a_recorded_switch_and_goes_by_what_became_of_it(app: Application) {
+    let state = switchable(&app).await;
+    let agent = state.bus.agent().unwrap();
+    for outcome in ["refused", "put back", "confirmed"] {
+        let key = crate::locks::Key::new(crate::locks::ResourceKind::FirewallSend, "legacy");
+        let busy = state.locks.try_claim([key]).unwrap();
+        let switch = asks(&state, Access::Strict).await;
+        let (found, mut finding) = tokio::sync::oneshot::channel();
+        let op = operations::record("dev", "proof.path", json!({})).await;
+        let op = op.unwrap();
+        operations::run(&state, op.clone(), |state| async move {
+            open(&state, vec![way("legacy", "dev", 3000)]).await?;
+            found.send(finds(&state).await).unwrap();
+            Ok(json!({}))
+        });
+        // The path is on record before it waits, so the strict snapshot has it.
+        while paths().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let row = db::get_node("legacy").await.unwrap().unwrap().firewall;
+        assert_eq!((row.access, row.switch), (Access::Legacy, None));
+        assert!(is_open(&op).await && is_open(&switch).await, "{outcome}");
+        assert!(finding.try_recv().is_err(), "{outcome}");
+
+        if outcome == "refused" {
+            let rule = rule("legacy", "allow", "9000", "10.44.0.13").await;
+            db::firewall::fail(rule, "firewall_rule.apply_failed")
+                .await
+                .unwrap();
+            drop(busy);
+        } else {
+            if outcome == "put back" {
+                agent.firewall("legacy", |f| {
+                    f.reverts = Some(("firewall.unconfirmed", "no answer"));
+                });
+            }
+            agent.hold_kind(action::FIREWALL_APPLY);
+            drop(busy);
+            // The node carries the switch out, and nobody has heard of it.
+            let order = format!("firewall-switch-{}", switch.id);
+            loop {
+                agent.wait_for_held_receipt().await;
+                let held = agent.drain_pending();
+                let is_switch = held.iter().any(|(_, receipt)| receipt.order == order);
+                if is_switch {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    assert!(finding.try_recv().is_err(), "{outcome}");
+                    agent.hold(false);
+                }
+                for (node, receipt) in held {
+                    assert!(state.bus.deliver_receipt(&node, receipt));
+                }
+                if is_switch {
+                    break;
+                }
+            }
+        }
+        let switch = over(&state, &switch).await;
+        let op = over(&state, &op).await;
+        assert_eq!(op.status, Status::Succeeded, "{outcome}: {op:?}");
+        let found = finding.try_recv().unwrap();
+        if outcome == "confirmed" {
+            assert_eq!(switch.status, Status::Succeeded, "{switch:?}");
+            // The very snapshot of the switch admits the path. No other one had to follow.
+            let revision = switch.result.unwrap()["revision"].as_u64().unwrap();
+            let expected = Found {
+                record: (Access::Strict, revision),
+                table: (Some(Access::Strict), revision),
+                ports: vec![3000],
+            };
+            assert_eq!(found, expected);
+        } else {
+            let code = match outcome {
+                "refused" => snapshot::switch::RULES_UNFINISHED,
+                _ => "firewall.unconfirmed",
+            };
+            assert_eq!(switch.error_code.as_deref(), Some(code), "{switch:?}");
+            let table = found.table.1;
+            assert_eq!(found.record, (Access::Legacy, table), "{outcome}");
+            assert_eq!(found.table.0, Some(Access::Legacy), "{outcome}");
+        }
+        statement("DELETE FROM firewall_rules").await;
+        agent.firewall("legacy", |f| f.reverts = None);
+        snapshot::deliver(&state, "legacy").await.unwrap();
+        reports(&state, "legacy").await;
+        assert_eq!(paths().await, []);
+    }
+}
+
+/// The Operation was let through by the legacy table, and still uses the path when somebody asks for strict access.
+#[laravel::test(app = app)]
+async fn a_switch_takes_along_the_path_of_an_operation_that_was_first(app: Application) {
+    let state = switchable(&app).await;
+    let op = run(&state, |state| async move {
+        open(&state, vec![way("legacy", "dev", 3000)]).await?;
+        assert_eq!(finds(&state).await.record.0, Access::Legacy);
+        let switch = asks(&state, Access::Strict).await;
+        let switch = over(&state, &switch).await;
+        assert_eq!(switch.status, Status::Succeeded, "{switch:?}");
+        let found = finds(&state).await;
+        let revision = switch.result.unwrap()["revision"].as_u64().unwrap();
+        assert_eq!(found.table, (Some(Access::Strict), revision));
+        assert_eq!(found.ports, [3000]);
+        Ok(json!({}))
+    })
+    .await;
+    assert_eq!(op.status, Status::Succeeded, "{op:?}");
+}
+
+/// Only a switch to strict access of the very node holds a path up, and only an Operation can wait for one.
+#[laravel::test(app = app)]
+async fn a_queued_switch_holds_up_no_other_path_and_a_wait_can_be_cancelled(app: Application) {
+    let state = switchable(&app).await;
+    let key = crate::locks::Key::new(crate::locks::ResourceKind::FirewallSend, "legacy");
+    let _busy = state.locks.try_claim([key]).unwrap();
+    let back = asks(&state, Access::Legacy).await;
+    let passes = async |node: &'static str| {
+        let op = run(&state, move |state| async move {
+            open(&state, vec![way(node, "dev", 3000)]).await?;
+            Ok(json!({}))
+        });
+        assert_eq!(op.await.status, Status::Succeeded, "{node}");
+    };
+    passes("legacy").await;
+    assert!(state.operation_runs.request(back.id));
+    over(&state, &back).await;
+
+    let switch = asks(&state, Access::Strict).await;
+    passes("strict").await;
+    let alone = open(&state, vec![way("legacy", "dev", 3000)]).await;
+    assert_eq!(alone.unwrap_err().code(), NO_OPERATION);
+    let op = operations::record("dev", "proof.path", json!({})).await;
+    let op = op.unwrap();
+    operations::run(&state, op.clone(), |state| async move {
+        open(&state, vec![way("legacy", "dev", 3000)]).await?;
+        Ok(json!({}))
+    });
+    while paths().await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(state.operation_runs.request(op.id));
+    assert_eq!(over(&state, &op).await.status, Status::Cancelled);
+    assert_eq!(paths().await, []);
+    // The cancel of a switch in the queue frees whoever waits for it.
+    let waits = run(&state, |state| async move {
+        assert!(state.operation_runs.request(switch.id));
+        open(&state, vec![way("legacy", "dev", 3000)]).await?;
+        Ok(json!({}))
+    });
+    assert_eq!(waits.await.status, Status::Succeeded);
 }
 
 /// Nor may it use a path that a record gives already: whether the node holds it is asked for an Operation alone.

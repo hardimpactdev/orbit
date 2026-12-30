@@ -841,6 +841,7 @@ async fn tools_list_advertises_http_arguments(app: Application) {
         ("firewall-rule-list", &[]),
         ("firewall-audit", &["node"]),
         ("node-firewall-access-show", &["node"]),
+        ("node-firewall-access-set", &["node", "access"]),
         ("node-add", &["name", "wireguard_ip"]),
         ("database-query", &["database", "sql"]),
         ("env-update", &["instance", "key", "value"]),
@@ -931,6 +932,7 @@ async fn tools_list_advertises_http_arguments(app: Application) {
         ("firewall-rule-list", "node", "string"),
         ("firewall-audit", "node", "string"),
         ("node-firewall-access-show", "node", "string"),
+        ("node-firewall-access-set", "access", "string"),
         ("firewall-rule-list", "managed", "boolean"),
         ("firewall-rule-list", "live", "boolean"),
         ("node-add", "wireguard_ip", "string"),
@@ -2422,7 +2424,7 @@ mod firewall_audit {
     }
 }
 
-/// `node-firewall-access-show` through every middleware of the Hub.
+/// `node-firewall-access-show` and `node-firewall-access-set` through every middleware of the Hub.
 mod firewall_access {
     use orbit_hub_core::firewall::{fake, snapshot};
 
@@ -2479,6 +2481,63 @@ mod firewall_access {
         agent.keep_firewall(name, fake::Node::default());
         fake::announce(state, name);
         snapshot::deliver(state, name).await.unwrap();
+    }
+
+    /// The tool starts the Operation that HTTP starts, names a refusal, and a repeat under one key starts nothing.
+    #[laravel::test(app = answering)]
+    async fn a_switch_starts_an_operation_over_mcp_and_http(app: Application) {
+        record_serving().await;
+        let state = api::tests::state(&app).await;
+        enforcing(&state, "over-mcp", "10.44.0.12").await;
+        let tool = async |access: &str| {
+            let arguments = json!({"node": "over-mcp", "access": access});
+            let call = tool_request("node-firewall-access-set", arguments);
+            app.post("/mcp").json(call).await.json()
+        };
+        // Its agent is one from before the switch.
+        let reply = tool("strict").await;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let refusal = tool_body(&reply);
+        assert_eq!(refusal["status"], 409, "{refusal}");
+        assert_eq!(refusal["error"]["code"], "firewall.access_unsupported");
+
+        let agent = state.bus.agent().unwrap();
+        agent.firewall("over-mcp", |f| f.tells_access = true);
+        db::set_nats_key("over-mcp", "synthetic-key").await.unwrap();
+        db::record_seal_key("over-mcp", &agent.seal_key("over-mcp"))
+            .await
+            .unwrap();
+        fake::announce_access(&state, "over-mcp");
+        snapshot::deliver(&state, "over-mcp").await.unwrap();
+        let report = fake::report(&state, "over-mcp");
+        crate::presence::test_report(&state, report, chrono::Utc::now())
+            .await
+            .unwrap();
+        let reply = tool("strict").await;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let started = tool_body(&reply);
+        assert_eq!(started["operation"]["kind"], "firewall.access");
+        assert_eq!(started["poll"]["tool"], "operation-show");
+        let id = started["operation"]["id"].as_str().unwrap();
+        let done = api::tests::finished(&state, id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["access"], "strict");
+
+        let http = async || {
+            let uri = "/api/v1/nodes/over-mcp/firewall-access";
+            let request = app.request(Method::PUT, uri);
+            let request = request.header("Idempotency-Key", "back-1");
+            let reply = request.json(json!({"access": "legacy"})).await;
+            assert_eq!(reply.status(), StatusCode::ACCEPTED);
+            reply.json()["data"]["id"].as_str().unwrap().to_owned()
+        };
+        let first = http().await;
+        let done = api::tests::finished(&state, &first).await;
+        assert_eq!(done["result"]["access"], "legacy", "{done}");
+        assert_eq!(http().await, first);
+        let input = "SELECT json_extract(properties, '$.input.access') FROM activities WHERE command = 'node:firewall-access:set' ORDER BY id DESC LIMIT 1";
+        let input: Option<String> = db::sql(input).unwrap().scalar().await.unwrap();
+        assert_eq!(input.as_deref(), Some("legacy"));
     }
 
     /// The first request of a caller for a path is the one that a sampled read records. This one writes nothing at all, over

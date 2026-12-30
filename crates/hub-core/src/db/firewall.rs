@@ -992,6 +992,21 @@ pub async fn change_running(node: &str) -> Result<bool> {
     .is_some())
 }
 
+/// Whether somebody asked for strict access for `node` and nobody knows yet what becomes of it: the Operation of that switch runs,
+/// also while it still waits for its turn, or the node has yet to settle the switch it left open.
+pub async fn becomes_strict(node: &str) -> Result<bool> {
+    let becomes = sql(
+        "SELECT json_extract(firewall_switch, '$.access') IS 'strict' OR EXISTS (
+             SELECT 1 FROM operations WHERE node = nodes.id AND status = 'running' AND kind = 'firewall.access'
+             AND json_extract(params, '$.access') = 'strict')
+         FROM nodes WHERE name = ?1",
+    )?
+    .bind(node)
+    .scalar::<bool>()
+    .await?;
+    Ok(becomes.unwrap_or(false))
+}
+
 /// The input of the node's newest `node.add` Operation, where node add recorded its SSH port.
 pub async fn node_add_input(node: &str) -> Result<serde_json::Value> {
     let params = sql(

@@ -17326,6 +17326,84 @@
             }
           }
         }
+      },
+      "put": {
+        "operationId": "node-firewall-access-set",
+        "summary": "Switch firewall access",
+        "tags": [
+          "Firewall rules"
+        ],
+        "description": "Requires Hub authority: a grant to the node is not enough. Starts `firewall.access`, which gives one Linux node strict access or takes it back to `legacy`. The Operation waits for its turn in the node's firewall queue, sends a snapshot that changes the access alone, and the node keeps it only when it reaches the Hub over a new connection within 20 seconds. Otherwise the node loads its former table again and the Operation fails. From the moment it is recorded, a switch to `strict` holds up every Operation that is about to open a path to the node, such as an attachment, until the switch is over. A node that is not ready for strict access is refused before anything changes, both here and when the Operation has its turn. Going back to `legacy` needs only an online node whose agent can switch: failed rules and unresolved listeners do not stop it. Operator rules stay in force either way. Legacy access opens SSH from anywhere, so do the safety checks in `/guides/switch-firewall-access` before either direction.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "access"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "access": {
+                    "type": "string",
+                    "enum": [
+                      "legacy",
+                      "strict"
+                    ],
+                    "description": "The access the node is to have."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `firewall.access` Operation. Its `result` has the `access` and the `revision` the node confirmed. A failed one has the `access` the node still has and the one `requested`. A node that has the access already succeeds without an order.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The node is offline (`node.offline`), its agent lacks what the switch needs (`firewall.access_unsupported`), or another firewall Operation holds the node (`operation.target_busy`). Only for `strict`: `ufw` decides on the node (`firewall.ufw_active`), the unit that loads its firewall at boot is missing, off, failed or unknown (`firewall.boot_unit_missing`, `firewall.boot_unit_disabled`, `firewall.boot_unit_failed`, `firewall.boot_unit_unknown`), its table or revision is not the one it should hold (`firewall.out_of_sync`, `firewall.revision_conflict`), an earlier change is not settled (`firewall.busy`), an operator rule failed or is not finished (`firewall.rules_unfinished`, with `details.rule_ids`), or nobody can tell whether a side of an Instance uses the node's websocket listener (`firewall.listener_unresolved`, with each Instance and side in `details.unresolved_listeners`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The body does not name an access (`validation.failed`), the node does not run Linux (`firewall_rule.platform_unsupported`), or it runs no agent (`node.agent_required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/firewall-rules": {

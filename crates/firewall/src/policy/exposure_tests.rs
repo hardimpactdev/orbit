@@ -318,6 +318,30 @@ fn strict_ssh_only_from_admin_on_wireguard() {
     }
 }
 
+/// What the rollout guide has an operator check from the outside, in both directions: a public address opens no new SSH connection to
+/// a strict node, also on a port of its own, and does to a legacy one. Only something beside this table keeps it closed there.
+#[test]
+fn public_ssh_closes_with_strict_access_and_opens_again_with_legacy_on_both_families() {
+    let mut host = strict(Vec::new());
+    host.ssh_ports = vec![22, 2222];
+    let closed = table(&host);
+    host.strict = None;
+    let open = table(&host);
+    for port in [22, 2222] {
+        for (ingress, source) in [("eth0", "203.0.113.7"), ("eth2", "2001:db8:ffff::7")] {
+            let ssh = packet(ingress, source, port);
+            assert_eq!(ssh.verdict(&closed, "input"), V::Drop, "{source} {port}");
+            assert_eq!(ssh.verdict(&open, "input"), V::Accept, "{source} {port}");
+        }
+        for admin in ADMIN {
+            let ssh = packet("wg0", admin, port);
+            for table in [&closed, &open] {
+                assert_eq!(ssh.verdict(table, "input"), V::Accept, "{admin} {port}");
+            }
+        }
+    }
+}
+
 /// The whole input chain, with an operator's allows and exposures that cover the SSH ports in every way they can.
 #[test]
 fn nothing_an_operator_or_exposure_allows_opens_strict_ssh_to_another_source() {

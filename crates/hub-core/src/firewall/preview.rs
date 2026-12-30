@@ -19,6 +19,7 @@ use super::admission::{Filter as _, matches, named};
 use super::exposures::{Declared, Derived, Reason};
 use super::{BUS_PORT, ordered, overlap};
 use crate::db::firewall::{Rule, status};
+use crate::db::websockets::UnresolvedListener;
 
 /// What a preview needs beside the records it is about.
 #[derive(Debug, Clone)]
@@ -74,15 +75,20 @@ pub fn of(derived: &Derived, rules: Vec<Rule>, context: &Context<'_>) -> Value {
             }))
             .collect::<Vec<_>>(),
         // From the records alone: neither an audit nor a flow is needed to know that nobody knows.
-        "unresolved_listeners": derived
-            .unresolved
-            .iter()
-            .map(|side| json!({
-                "instance_id": side.instance_id, "side": side.side, "node": side.consumer, "running": side.running,
-            }))
-            .collect::<Vec<_>>(),
+        "unresolved_listeners": unresolved(&derived.unresolved),
         "closed_flows": closed(derived, &held, context),
     })
+}
+
+/// The sides that nobody can tell the listener of, as an answer names them.
+#[must_use]
+pub fn unresolved(sides: &[UnresolvedListener]) -> Vec<Value> {
+    let side = |side: &UnresolvedListener| {
+        json!({
+            "instance_id": side.instance_id, "side": side.side, "node": side.consumer, "running": side.running,
+        })
+    };
+    sides.iter().map(side).collect()
 }
 
 fn nodes(consumers: &BTreeMap<String, IpAddr>) -> Vec<Value> {

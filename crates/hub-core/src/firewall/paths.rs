@@ -4,6 +4,10 @@
 //! that node said it applied the snapshot that opens it. The path ends with the Operation (`db::held_paths`); by then the Hub's records
 //! name what the Operation set up, or the attachment it left unfinished has the path. A `legacy` node admits the path anyway, so nothing waits for it, and it gets the
 //! exposure with the next derivation. A path that ended closes with the next derivation too.
+//!
+//! A node that somebody asked strict access for is neither until that switch is over, also while its Operation still waits for its
+//! turn. So the path is saved first, and then [`after_switches`] waits: what was saved before a switch is in its strict snapshot, and
+//! nobody uses a path by the word of a legacy table that is about to go.
 
 use std::collections::BTreeSet;
 
@@ -19,7 +23,7 @@ use super::snapshot;
 use crate::AppState;
 use crate::db::routes::Route;
 use crate::db::{self, held_paths};
-use crate::operations::{self, JobError, db_err};
+use crate::operations::{self, JobError, cancel, db_err};
 
 /// A strict node does not let a connection through that an Operation is about to use, or did not say so.
 pub const NOT_OPEN: &str = "firewall.path_not_open";
@@ -31,6 +35,9 @@ pub const HANDOFF: &str = "broker-handoff";
 
 /// Makes sure that the running Operation can use `openings`: each strict node they lead to lets the connection through, by its
 /// own word. An operator's deny comes before an exposure.
+///
+/// While a switch of one of these nodes to strict access is on its way, this waits until that is over ([`after_switches`]), and the
+/// node counts as what it is then.
 ///
 /// A path that no record gives is opened for the Operation and waits for its node to apply the snapshot with it. One that a
 /// record gives already opens nothing. A node that settled on the current records is judged by the table it holds and can be
@@ -53,10 +60,51 @@ pub(crate) async fn open_by(
     openings: Vec<Opening>,
     existing: Vec<Opening>,
 ) -> Result<(), JobError> {
-    let operation = operation_for(&records, openings.iter().chain(&existing))?;
-    let (recorded, new): (Vec<_>, Vec<_>) = openings
-        .into_iter()
-        .partition(|opening| records.opens(opening));
+    let ways = Ways {
+        opened: openings,
+        existing,
+        unknown: Vec::new(),
+    };
+    open_ways(state, records, ways).await
+}
+
+/// [`open_by`] for the `ways` of a proxy.
+///
+/// # Errors
+///
+/// As [`open`], and [`NOT_OPEN`] when no record says where one leads, and it can be a strict node.
+async fn open_ways(state: &AppState, records: Records, ways: Ways) -> Result<(), JobError> {
+    let Ways {
+        opened,
+        existing,
+        unknown,
+    } = ways;
+    let opens = |records: &Records| -> Vec<Opening> {
+        let new = opened.iter().filter(|opening| !records.opens(opening));
+        new.cloned().collect()
+    };
+    // Before anybody looks for a switch, so that the strict snapshot of one that is recorded after that has them.
+    let mut early = opens(&records);
+    early.retain(|opening| !is_strict(&records, opening));
+    hold(&records, operations::running_operation(), &early).await?;
+    let used = opened.iter().chain(&existing).filter(|o| o.leaves());
+    let led_to = used.map(|opening| &opening.node);
+    let nodes = led_to.chain(unknown.iter().flat_map(|(nodes, _)| nodes));
+    let nodes: BTreeSet<String> = nodes.cloned().collect();
+    let records = after_switches(state, records, &nodes).await?;
+
+    let operation = operation_for(&records, opened.iter().chain(&existing))?;
+    for (nodes, why) in &unknown {
+        let strict = |name: &&String| {
+            let node = records.node(name);
+            node.is_some_and(|node| node.firewall.access == Access::Strict)
+        };
+        if let Some(strict) = nodes.iter().find(strict) {
+            return Err(not_open(strict, why));
+        }
+    }
+    let new = opens(&records);
+    let recorded: Vec<Opening> = opened.into_iter().filter(|o| !new.contains(o)).collect();
     let (mut needed, mut unsettled) = (Vec::new(), Vec::new());
     for name in strict(&records, recorded.iter().chain(&existing)) {
         let node = records.node(&name).ok_or("a strict node is on record")?;
@@ -104,6 +152,47 @@ pub(crate) async fn open_by(
         judge_existing(&records, node, &table, &unsettled)?;
     }
     Ok(())
+}
+
+/// Waits until every switch of one of `nodes` to strict access that somebody asked for is over, however long its node is away, and
+/// answers `records` with the access that each of them has then. A failed or refused switch leaves its node legacy.
+///
+/// # Errors
+///
+/// [`NO_OPERATION`] outside an Operation, which has to wait for one, and a cancel meanwhile.
+async fn after_switches(
+    state: &AppState,
+    records: Records,
+    nodes: &BTreeSet<String>,
+) -> Result<Records, JobError> {
+    let switching = async || {
+        for node in nodes {
+            if db::firewall::becomes_strict(node).await.map_err(db_err)? {
+                return Ok::<_, JobError>(true);
+            }
+        }
+        Ok(false)
+    };
+    if switching().await? {
+        if operations::running_operation().is_none() {
+            return Err(no_operation());
+        }
+        cancel::wait(async {
+            // The end of an Operation releases what it holds, and so does whoever settles an open switch in the node's queue.
+            let mut releases = state.locks.releases(None);
+            while switching().await? {
+                releases.next().await;
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    // After the look at the switches: one that ended since the records were read counts too.
+    let mut rows = Vec::new();
+    for node in nodes {
+        rows.extend(db::get_node(node).await.map_err(db_err)?);
+    }
+    Ok(records.with_firewalls(rows))
 }
 
 /// Keeps `openings` that are in use until the running Operation ended, whatever the records say by then. Nothing new is used,
@@ -166,11 +255,11 @@ pub async fn keep_web_side(
 /// As [`open`], and [`NOT_OPEN`] when no record says how the proxy dials a strict node, or which.
 pub async fn open_route(state: &AppState, route: &Route) -> Result<(), JobError> {
     let records = Records::load(state, None).await?;
-    let mut ways = proxy(&records, &route.node, std::slice::from_ref(route))?;
+    let mut ways = proxy(&records, &route.node, std::slice::from_ref(route));
     if route.publication == "public" {
         ways.opened.extend(records.public_web(&route.node, false));
     }
-    open_by(state, records, ways.opened, ways.existing).await
+    open_ways(state, records, ways).await
 }
 
 /// Makes sure that the Router of its Cluster reaches `member`, before that gets a new private site: the Router proxies to it once
@@ -182,8 +271,8 @@ pub async fn open_route(state: &AppState, route: &Route) -> Result<(), JobError>
 /// As [`open_route`].
 pub async fn open_routed_member(state: &AppState, member: &str) -> Result<(), JobError> {
     let records = Records::load(state, None).await?;
-    let ways = ways(&records, records.router_dial(member))?;
-    open_by(state, records, ways.opened, ways.existing).await
+    let ways = ways(records.router_dial(member));
+    open_ways(state, records, ways).await
 }
 
 /// [`open_route`] on `to` for all the public `routes` that the `ingress` role takes there from `from`. The web ports of `to`
@@ -200,7 +289,7 @@ pub async fn open_moving_routes(
     routes: &[Route],
 ) -> Result<(), JobError> {
     let records = Records::load(state, None).await?;
-    let mut ways = proxy(&records, to, routes)?;
+    let mut ways = proxy(&records, to, routes);
     ways.opened.extend(records.public_web(to, true));
     let used = dials(&records, from, routes).filter_map(|dial| match dial {
         Dial::Recorded(way) => Some(way),
@@ -208,7 +297,7 @@ pub async fn open_moving_routes(
         Dial::Unknown { .. } => None,
     });
     keep(state, used.collect()).await?;
-    open_by(state, records, ways.opened, ways.existing).await
+    open_ways(state, records, ways).await
 }
 
 /// Opens the web ports of `to` from everywhere, before a public Route that `from` serves itself moves there with its Instance, and
@@ -256,9 +345,9 @@ pub async fn open_served_routes(state: &AppState, node: &str) -> Result<(), JobE
     let records = Records::load(state, None).await?.with_current_config(node);
     let served = served(node).await?;
     reached(&records, node, &served)?;
-    let ways = proxy(&records, node, &served)?;
+    let ways = proxy(&records, node, &served);
     // Callers nest this deep: its state stays off their stack.
-    Box::pin(open_by(state, records, ways.opened, ways.existing)).await
+    Box::pin(open_ways(state, records, ways)).await
 }
 
 /// [`open_served_routes`] for a `node` that may still have proxies which no record gives it. It keeps them too while the private
@@ -303,7 +392,7 @@ pub async fn open_planned_routes(
     {
         return Err(lost(name, node));
     }
-    let ways = proxy(&planned, node, &served)?;
+    let ways = proxy(&planned, node, &served);
     let (given, existing) = ways
         .existing
         .into_iter()
@@ -313,8 +402,12 @@ pub async fn open_planned_routes(
         Dial::Unknown { .. } => None,
     });
     keep(state, used.collect()).await?;
-    let opened = ways.opened.into_iter().chain(given).collect();
-    Box::pin(open_by(state, records, opened, existing)).await
+    let ways = Ways {
+        opened: ways.opened.into_iter().chain(given).collect(),
+        existing,
+        unknown: ways.unknown,
+    };
+    Box::pin(open_ways(state, records, ways)).await
 }
 
 /// Whether a site that `node` serves proxies to the private production name of another node. A Router that kept its configuration
@@ -374,6 +467,8 @@ struct Ways {
     opened: Vec<Opening>,
     /// Those that something else has to give.
     existing: Vec<Opening>,
+    /// Those that lead to one of these nodes, and why no record says which, or how.
+    unknown: Vec<(Vec<String>, String)>,
 }
 
 /// Everywhere that the Caddy of `node` may dial for the upstreams of `routes`.
@@ -392,33 +487,21 @@ fn dials<'a>(
 }
 
 /// The ways of the Caddy of `node` to the upstreams of `routes`.
-///
-/// # Errors
-///
-/// [`NOT_OPEN`] when no record says where one leads, and it can be a strict node.
-fn proxy(records: &Records, node: &str, routes: &[Route]) -> Result<Ways, JobError> {
-    ways(records, dials(records, node, routes))
+fn proxy(records: &Records, node: &str, routes: &[Route]) -> Ways {
+    ways(dials(records, node, routes))
 }
 
 /// [`proxy`] for these `dials`.
-fn ways(records: &Records, dials: impl IntoIterator<Item = Dial>) -> Result<Ways, JobError> {
+fn ways(dials: impl IntoIterator<Item = Dial>) -> Ways {
     let mut ways = Ways::default();
     for dial in dials {
         match dial {
             Dial::Recorded(opening) => ways.opened.push(opening),
             Dial::Existing(opening) => ways.existing.push(opening),
-            Dial::Unknown { nodes, why } => {
-                let strict = |name: &&String| {
-                    let node = records.node(name);
-                    node.is_some_and(|node| node.firewall.access == Access::Strict)
-                };
-                if let Some(strict) = nodes.iter().find(strict) {
-                    return Err(not_open(strict, &why));
-                }
-            }
+            Dial::Unknown { nodes, why } => ways.unknown.push((nodes, why)),
         }
     }
-    Ok(ways)
+    ways
 }
 
 /// Opens the ports that an extension is about to use. Those on record stay open until the running Operation ended as well: it can
@@ -548,12 +631,16 @@ fn operation_for<'a>(
 ) -> Result<Option<Uuid>, JobError> {
     let operation = operations::running_operation();
     if operation.is_none() && openings.into_iter().any(|o| is_strict(records, o)) {
-        return Err(JobError::coded(
-            NO_OPERATION,
-            "only an Operation opens a path to a strict node",
-        ));
+        return Err(no_operation());
     }
     Ok(operation)
+}
+
+fn no_operation() -> JobError {
+    JobError::coded(
+        NO_OPERATION,
+        "only an Operation opens a path to a strict node",
+    )
 }
 
 /// Records those of `openings` that let someone in for `operation`.
