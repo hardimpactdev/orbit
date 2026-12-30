@@ -1,13 +1,16 @@
-//! The Dashboard's question to the node that runs Metrics: what one resource counted in a period, and in as much of the period
-//! before it ([`crate::rpc::kind::METRICS_DASHBOARD`]).
+//! The Dashboard's question to the node that runs Metrics: what one resource, or all that a caller has access to, counted in a
+//! period and in as much of the period before it ([`crate::rpc::kind::METRICS_DASHBOARD`]), and how busy its machines are.
 //!
-//! A caller names a resource, a UTC end and a period, and nothing else: the node owns the queries. The node also does all the
-//! arithmetic, so the Hub and its callers show the answer as it is.
+//! A caller names a resource, a UTC end and a period, and nothing else: the Hub adds what that reaches ([`Reach`]), and the node
+//! owns the queries. The node also does all the arithmetic, so the Hub and its callers show the answer as it is.
+//!
+//! Some counters name no single Project or node. Only a question about the whole fleet gets them. Any other answer lists them
+//! as left out ([`Omission`]), and has no total that others are in.
 //!
 //! Every value is an estimate, as Prometheus extrapolates between scrapes, and keeps its fraction. What was not observed is a
 //! [`Coverage::Gap`] without a value, and never zero.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, net::Ipv4Addr, time::Duration};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
@@ -16,7 +19,10 @@ use uuid::Uuid;
 /// How long the node works on one question. The Hub waits longer, so a node that runs out of time still says so itself.
 pub const BUDGET: Duration = Duration::from_secs(10);
 
-/// The one resource a question is about. A question adds the epoch ([`Query::epoch`]) within which each names one resource only.
+/// The most models an answer has: every pair of provider and model with series of its own, and the one the others share.
+pub const MAX_MODELS: usize = 65;
+
+/// What a question is about. A question adds the epoch ([`Query::epoch`]) within which each names one resource only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Scope {
@@ -24,38 +30,91 @@ pub enum Scope {
     Project { id: i64 },
     /// The node with this identity, which no other node gets. Its name is no scope: another node can have it later.
     Node { id: Uuid },
+    /// All that the caller has access to, as the Hub finds it.
+    Granted,
 }
 
-impl Scope {
-    /// The counters that name the resource.
-    #[must_use]
-    pub const fn metrics(self) -> &'static [Metric] {
-        match self {
-            Self::Project { .. } => &[Metric::ProductionDeploys],
-            Self::Node { .. } => &[Metric::Operations],
-        }
-    }
+/// A machine as its exporter's series name it. They hold no identity, so its name and address have to match, and what they
+/// hold from before it was there is another machine's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Machine {
+    pub id: Uuid,
+    pub name: String,
+    /// Its WireGuard address. Without one no exporter is scraped.
+    pub address: Option<Ipv4Addr>,
+    /// When the Hub added it.
+    pub since: DateTime<Utc>,
 }
 
-/// A counter of the Hub that the Dashboard shows.
+/// What a question reaches. The Hub decides it from the caller's grants, and a caller names none of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reach {
+    /// Whether it is the whole fleet, with what names no single Project or node. [`Self::projects`] limits nothing then.
+    pub fleet: bool,
+    pub projects: Vec<i64>,
+    /// The nodes, whose Operations count and whose machines are shown.
+    pub machines: Vec<Machine>,
+}
+
+/// What the Hub grants for a question: the epoch it holds in, and what it reaches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Access {
+    pub epoch: Uuid,
+    pub reach: Reach,
+}
+
+/// What an answer shows over time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Metric {
     /// Finished production deploys, by result.
     ProductionDeploys,
-    /// Finished Operations, by status.
+    /// Ended top-level tasks, by result.
+    TaskResults,
+    /// Finished Operations, by status. Those on several nodes are only in the whole fleet's.
     Operations,
+    /// How long finished Operations took from their creation, in seconds: estimated quantiles.
+    OperationSeconds,
+    /// Final tokens of ended tasks whose usage names a model, by type.
+    Tokens,
+    /// Final tokens of the same tasks whose usage names no model, by type.
+    UnattributedTokens,
+    /// The share of a machine's CPU time in which it worked, from 0 to 1.
+    Cpu,
+    /// The share of a machine's memory that is in use, from 0 to 1, as its platform counts that.
+    Memory,
 }
 
 impl Metric {
-    /// Every group the counter has. An answer has a series for each, also for one that was never observed.
+    /// Every group the metric has. An answer has a series for each, also for one that was never observed.
     #[must_use]
     pub const fn groups(self) -> &'static [&'static str] {
         match self {
             Self::ProductionDeploys => &["succeeded", "failed"],
+            Self::TaskResults => &["completed", "cancelled"],
             Self::Operations => &["succeeded", "failed", "cancelled"],
+            Self::OperationSeconds => &["p50", "p95"],
+            Self::Tokens | Self::UnattributedTokens => {
+                &["input", "output", "other_input", "other_output"]
+            }
+            Self::Cpu => &["busy"],
+            Self::Memory => &["used"],
         }
     }
+}
+
+/// What an answer leaves out, because its series cannot be split to what the question reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Omission {
+    /// Operations on several nodes, which count for none of them.
+    MultiNodeOperations,
+    /// The times of Operations, which are counted by kind only.
+    OperationSeconds,
+    /// Tokens, which are counted by provider and model only.
+    Tokens,
 }
 
 /// How long a question looks back.
@@ -141,18 +200,59 @@ fn floor(at: DateTime<Utc>, step: TimeDelta) -> DateTime<Utc> {
 }
 
 /// What the Dashboard asks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Query {
     pub scope: Scope,
     /// The epoch of the Hub's counters in which [`Self::scope`] was found to be the resource. A Project's ID counts in no other.
     pub epoch: Uuid,
+    /// What [`Self::scope`] reaches for the caller.
+    pub reach: Reach,
     /// Where the period ends, to the millisecond.
     pub end: DateTime<Utc>,
     pub period: Period,
 }
 
 impl Query {
+    /// The metrics of an answer, in their order.
+    #[must_use]
+    pub fn metrics(&self) -> Vec<Metric> {
+        let Reach {
+            fleet,
+            projects,
+            machines,
+        } = &self.reach;
+        let mut metrics = Vec::new();
+        if *fleet || !projects.is_empty() {
+            metrics.extend([Metric::ProductionDeploys, Metric::TaskResults]);
+        }
+        if *fleet || !machines.is_empty() {
+            metrics.push(Metric::Operations);
+        }
+        if *fleet {
+            metrics.extend([
+                Metric::OperationSeconds,
+                Metric::Tokens,
+                Metric::UnattributedTokens,
+            ]);
+        }
+        metrics
+    }
+
+    /// What an answer leaves out.
+    #[must_use]
+    pub const fn omitted(&self) -> &'static [Omission] {
+        if self.reach.fleet {
+            &[]
+        } else {
+            &[
+                Omission::MultiNodeOperations,
+                Omission::OperationSeconds,
+                Omission::Tokens,
+            ]
+        }
+    }
+
     /// The current window. Its last bucket is the one [`Self::end`] is in, as far as it has come. An end on a boundary ends the
     /// bucket before it.
     #[must_use]
@@ -207,6 +307,8 @@ pub enum Reason {
     Restored,
     /// The span has only begun, and no scrape took place in it yet.
     Pending,
+    /// Nothing finished in the span, so there is no time that it took.
+    NoEvents,
     /// The answer took too long.
     TimedOut,
     /// There was more to read than one answer may take.
@@ -250,6 +352,26 @@ impl Count {
                 .filter_map(|part| part.value)
                 .reduce(|a, b| a + b),
             parts.iter().flat_map(|part| part.reasons.clone()).collect(),
+        )
+    }
+
+    /// The mean over the span that `parts` make up, each by its length. One that is a gap adds its reasons and no zero.
+    #[must_use]
+    pub fn mean(parts: &[(Window, Self)]) -> Self {
+        let (mut sum, mut length) = (0.0, 0.0);
+        for (window, part) in parts {
+            if let Some(value) = part.value {
+                let own = (window.end - window.start).num_milliseconds() as f64;
+                sum += value * own;
+                length += own;
+            }
+        }
+        Self::new(
+            (length > 0.0).then(|| sum / length),
+            parts
+                .iter()
+                .flat_map(|(_, part)| part.reasons.clone())
+                .collect(),
         )
     }
 
@@ -298,7 +420,7 @@ impl Change {
     }
 }
 
-/// One group of a counter.
+/// One group of a metric.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Series {
     pub metric: Metric,
@@ -315,19 +437,156 @@ pub struct Series {
 }
 
 impl Series {
-    /// Whether there is a change exactly when both windows are complete, with a share exactly when there is something to share.
-    /// What the numbers are is the node's to say: its decimals can come through JSON a little different.
-    fn compares_fairly(&self) -> bool {
-        match (
-            self.change,
-            self.previous.complete(),
-            self.current.complete(),
-        ) {
-            (Some(change), Some(previous), Some(_)) => change.ratio.is_some() == (previous > 0.0),
-            (change, previous, current) => {
-                change.is_none() && (previous.is_none() || current.is_none())
-            }
+    /// The series of `metric` and `group` for `query`, whose buckets and windows `count` finds.
+    #[must_use]
+    pub fn build(
+        query: &Query,
+        metric: Metric,
+        group: &str,
+        count: impl Fn(Window) -> Count,
+    ) -> Self {
+        let step = query.period.bucket();
+        let buckets = query.current().split(step).into_iter();
+        let buckets = buckets.map(|window| Bucket {
+            window,
+            partial: window.end - window.start < step,
+            count: count(window),
+        });
+        let (current, previous) = (count(query.current()), count(query.previous()));
+        Self {
+            metric,
+            group: group.to_owned(),
+            buckets: buckets.collect(),
+            change: Change::between(&previous, &current),
+            current,
+            previous,
         }
+    }
+
+    /// What it is about and the spans it has, without what was found in them.
+    fn shape(&self) -> (Metric, &str, Vec<(Window, bool)>) {
+        let buckets = self.buckets.iter().map(|b| (b.window, b.partial));
+        (self.metric, &self.group, buckets.collect())
+    }
+
+    fn sound(&self) -> bool {
+        self.buckets.iter().all(|bucket| bucket.count.sound())
+            && self.current.sound()
+            && self.previous.sound()
+            && compares_fairly(self.change, &self.previous, &self.current)
+    }
+}
+
+/// Whether there is a change exactly when both windows are complete, with a share exactly when there is something to share.
+/// What the numbers are is the node's to say: its decimals can come through JSON a little different.
+fn compares_fairly(change: Option<Change>, previous: &Count, current: &Count) -> bool {
+    match (change, previous.complete(), current.complete()) {
+        (Some(change), Some(previous), Some(_)) => change.ratio.is_some() == (previous > 0.0),
+        (change, previous, current) => {
+            change.is_none() && (previous.is_none() || current.is_none())
+        }
+    }
+}
+
+/// The final tokens of ended tasks that one model used, of every type.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelTokens {
+    pub provider: String,
+    pub model: String,
+    /// All of the current window.
+    pub current: Count,
+    /// All of the previous window.
+    pub previous: Count,
+    /// `None` unless both windows are complete.
+    pub change: Option<Change>,
+}
+
+/// Why nothing is said about when a volume is full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoForecast {
+    /// Its size changed within the week, so what was available before says nothing about now.
+    Resized,
+    /// An hour of the week before has no scrape of it.
+    MissingHistory,
+    /// It does not grow, or so slowly that it takes more than a year to fill.
+    NotGrowing,
+}
+
+/// When a volume is full if it goes on as in the week before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Forecast {
+    Full { at: DateTime<Utc> },
+    None { reason: NoForecast },
+}
+
+/// A file system that keeps its data over a restart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Volume {
+    pub mountpoint: String,
+    pub size_bytes: f64,
+    /// What is left for anyone but root.
+    pub available_bytes: f64,
+    /// The share in use of what is in use and available, from 0 to 1.
+    pub used: f64,
+    pub forecast: Forecast,
+}
+
+/// The fullest volume of a machine as the current window ends.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Disk {
+    pub fullest: Option<Volume>,
+    /// Why there is none. Empty exactly when there is one.
+    pub reasons: BTreeSet<Reason>,
+}
+
+impl Disk {
+    /// No volume, because of `reason`.
+    #[must_use]
+    pub fn gap(reason: Reason) -> Self {
+        Self {
+            fullest: None,
+            reasons: BTreeSet::from([reason]),
+        }
+    }
+}
+
+/// How busy one machine is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MachineUse {
+    pub id: Uuid,
+    /// The last scrape of its exporter before the current window ends. `None` when there was none in the five minutes before.
+    pub newest_scrape: Option<DateTime<Utc>>,
+    /// [`Metric::Cpu`]. A window has the mean of its buckets.
+    pub cpu: Series,
+    /// [`Metric::Memory`], likewise.
+    pub memory: Series,
+    pub disk: Disk,
+}
+
+impl MachineUse {
+    /// `machine` when nothing could be read about it.
+    #[must_use]
+    pub fn gap(query: &Query, machine: &Machine, reason: Reason) -> Self {
+        let gap = |metric: Metric| {
+            Series::build(query, metric, metric.groups()[0], |_| {
+                Count::new(None, BTreeSet::from([reason]))
+            })
+        };
+        Self {
+            id: machine.id,
+            newest_scrape: None,
+            cpu: gap(Metric::Cpu),
+            memory: gap(Metric::Memory),
+            disk: Disk::gap(reason),
+        }
+    }
+
+    fn sound(&self) -> bool {
+        self.cpu.sound()
+            && self.memory.sound()
+            && self.disk.fullest.is_some() == self.disk.reasons.is_empty()
     }
 }
 
@@ -340,68 +599,79 @@ pub struct Reply {
     pub previous: Window,
     /// The last scrape of the counters before the current window ends. `None` when there was none in the five minutes before.
     pub newest_scrape: Option<DateTime<Utc>>,
-    /// Every group of every counter of the scope, in the order of [`Scope::metrics`] and [`Metric::groups`].
+    /// Every group of every metric, in the order of [`Query::metrics`] and [`Metric::groups`].
     pub series: Vec<Series>,
+    /// What each model used, by provider and model. Empty without any, and when [`Metric::Tokens`] is a gap or omitted.
+    pub models: Vec<ModelTokens>,
+    /// The machines, in the order of [`Reach::machines`].
+    pub machines: Vec<MachineUse>,
+    /// What is left out, as [`Query::omitted`] says.
+    pub omitted: Vec<Omission>,
 }
 
 impl Reply {
-    /// The answer to `query` whose counts `count` finds, by metric, group and hour. Each window is asked for in whole hours and
-    /// what is left at its end, whatever the period's buckets are.
+    /// The answer to `query` whose spans `count` finds, by metric and group. It has no models, and its machines are gaps.
+    #[must_use]
+    pub fn assemble(
+        query: &Query,
+        newest_scrape: Option<DateTime<Utc>>,
+        count: impl Fn(Metric, &str, Window) -> Count,
+    ) -> Self {
+        let mut series = Vec::new();
+        for metric in query.metrics() {
+            for &group in metric.groups() {
+                let own = |window| count(metric, group, window);
+                series.push(Series::build(query, metric, group, own));
+            }
+        }
+        let machines = query.reach.machines.iter();
+        let machines = machines.map(|one| MachineUse::gap(query, one, Reason::Unavailable));
+        Self {
+            scope: query.scope,
+            period: query.period,
+            current: query.current(),
+            previous: query.previous(),
+            newest_scrape,
+            series,
+            models: Vec::new(),
+            machines: machines.collect(),
+            omitted: query.omitted().to_vec(),
+        }
+    }
+
+    /// As [`Self::assemble`], with each span added up from what `count` finds in its whole hours and what is left at its end,
+    /// whatever the period's buckets are.
     #[must_use]
     pub fn build(
         query: &Query,
         newest_scrape: Option<DateTime<Utc>>,
         count: impl Fn(Metric, &str, Window) -> Count,
     ) -> Self {
-        let (current, previous) = (query.current(), query.previous());
-        let step = query.period.bucket();
-        let mut series = Vec::new();
-        for &metric in query.scope.metrics() {
-            for &group in metric.groups() {
-                let total = |window: Window| {
-                    let hours = window.split(TimeDelta::hours(1));
-                    let counts: Vec<_> = hours
-                        .into_iter()
-                        .map(|hour| count(metric, group, hour))
-                        .collect();
-                    Count::total(&counts)
-                };
-                let buckets: Vec<_> = current
-                    .split(step)
-                    .into_iter()
-                    .map(|window| Bucket {
-                        window,
-                        partial: window.end - window.start < step,
-                        count: total(window),
-                    })
-                    .collect();
-                let (now, before) = (total(current), total(previous));
-                series.push(Series {
-                    metric,
-                    group: group.to_owned(),
-                    buckets,
-                    change: Change::between(&before, &now),
-                    current: now,
-                    previous: before,
-                });
-            }
-        }
-        Self {
-            scope: query.scope,
-            period: query.period,
-            current,
-            previous,
-            newest_scrape,
-            series,
-        }
+        Self::assemble(query, newest_scrape, |metric, group, window| {
+            let hours = window.split(TimeDelta::hours(1)).into_iter();
+            let counts: Vec<_> = hours.map(|hour| count(metric, group, hour)).collect();
+            Count::total(&counts)
+        })
     }
 
     /// The answer to `query` when nothing could be read: every bucket is there, as a gap.
     #[must_use]
     pub fn gap(query: &Query, reason: Reason) -> Self {
-        Self::build(query, None, |_, _, _| {
+        let mut reply = Self::assemble(query, None, |_, _, _| {
             Count::new(None, BTreeSet::from([reason]))
-        })
+        });
+        let machines = query.reach.machines.iter();
+        reply.machines = machines
+            .map(|one| MachineUse::gap(query, one, reason))
+            .collect();
+        reply
+    }
+
+    /// All of its series, with those of the machines.
+    fn every_series(&self) -> impl Iterator<Item = &Series> {
+        let machines = self.machines.iter();
+        let machines = machines.flat_map(|machine| [&machine.cpu, &machine.memory]);
+        self.series.iter().chain(machines)
     }
 
     /// Why this is no answer to `query`, if so: it has more than one may have, is about something else, or contradicts itself.
@@ -409,30 +679,40 @@ impl Reply {
     pub fn fault(&self, query: &Query) -> Option<Reason> {
         let expected = Self::gap(query, Reason::Unavailable);
         let size = |reply: &Self| {
-            let buckets = reply.series.iter().map(|one| one.buckets.len());
-            (reply.series.len(), buckets.sum::<usize>())
+            let buckets = reply.every_series().map(|one| one.buckets.len());
+            (reply.every_series().count(), buckets.sum::<usize>())
         };
         let ((series, buckets), (most_series, most_buckets)) = (size(self), size(&expected));
-        if series > most_series || buckets > most_buckets {
+        if series > most_series || buckets > most_buckets || self.models.len() > MAX_MODELS {
             return Some(Reason::TooLarge);
         }
-        let shape = |reply: &Self| {
-            let series = reply.series.iter().map(|one| {
-                let buckets = one.buckets.iter().map(|b| (b.window, b.partial));
-                (one.metric, one.group.clone(), buckets.collect::<Vec<_>>())
-            });
-            (
-                (reply.scope, reply.period, reply.current, reply.previous),
-                series.collect::<Vec<_>>(),
+        let same = (self.scope, self.period, self.current, self.previous)
+            == (
+                expected.scope,
+                expected.period,
+                expected.current,
+                expected.previous,
             )
-        };
-        let sound = self.series.iter().all(|one| {
-            one.buckets.iter().all(|bucket| bucket.count.sound())
-                && one.current.sound()
-                && one.previous.sound()
-                && one.compares_fairly()
-        });
-        (shape(self) != shape(&expected) || !sound).then_some(Reason::Unavailable)
+            && self.omitted == expected.omitted
+            && (self.models.is_empty() || query.reach.fleet)
+            && self.series.len() == expected.series.len()
+            && self
+                .machines
+                .iter()
+                .map(|machine| machine.id)
+                .eq(expected.machines.iter().map(|machine| machine.id))
+            && self
+                .every_series()
+                .map(Series::shape)
+                .eq(expected.every_series().map(Series::shape));
+        let sound = self.series.iter().all(Series::sound)
+            && self.machines.iter().all(MachineUse::sound)
+            && self.models.iter().all(|one| {
+                one.current.sound()
+                    && one.previous.sound()
+                    && compares_fairly(one.change, &one.previous, &one.current)
+            });
+        (!same || !sound).then_some(Reason::Unavailable)
     }
 }
 
@@ -446,14 +726,109 @@ mod tests {
         Query {
             scope: Scope::Project { id: 7 },
             epoch: Uuid::from_u128(1),
+            reach: Reach {
+                projects: vec![7],
+                ..Reach::default()
+            },
             end: end.parse().unwrap(),
             period,
         }
     }
 
+    /// All that a caller with access to the whole fleet, or to one Project and one machine of it, asks about.
+    fn granted(fleet: bool) -> Query {
+        Query {
+            scope: Scope::Granted,
+            reach: Reach {
+                fleet,
+                projects: vec![7],
+                machines: vec![Machine {
+                    id: Uuid::from_u128(9),
+                    name: "app-dev".into(),
+                    address: Some(Ipv4Addr::new(10, 44, 0, 9)),
+                    since: DateTime::UNIX_EPOCH,
+                }],
+            },
+            ..query(Period::Day, "2026-12-30T10:42:05Z")
+        }
+    }
+
+    #[test]
+    fn only_the_whole_fleet_gets_what_names_no_single_resource() {
+        let limited = granted(false);
+        assert_eq!(
+            limited.metrics(),
+            [
+                Metric::ProductionDeploys,
+                Metric::TaskResults,
+                Metric::Operations
+            ]
+        );
+        let complete = |_: Metric, _: &str, _| Count::new(Some(1.0), BTreeSet::new());
+        let mut reply = Reply::build(&limited, None, complete);
+        assert_eq!(reply.fault(&limited), None);
+        assert_eq!(
+            json!(reply.omitted),
+            json!(["multi_node_operations", "operation_seconds", "tokens"])
+        );
+        // An answer with more than its question reaches is none.
+        let fleet = granted(true);
+        let all = Reply::build(&fleet, None, complete);
+        assert_eq!((all.fault(&fleet), all.omitted.len()), (None, 0));
+        assert_eq!(all.fault(&limited), Some(Reason::TooLarge));
+        let one = Count::new(Some(5.0), BTreeSet::new());
+        reply.models.push(ModelTokens {
+            provider: "synthetic".into(),
+            model: "one".into(),
+            change: Change::between(&one, &one),
+            previous: one.clone(),
+            current: one,
+        });
+        assert_eq!(reply.fault(&limited), Some(Reason::Unavailable));
+        let models = std::mem::take(&mut reply.models);
+        let mut named = all.clone();
+        named.models = models;
+        assert_eq!(named.fault(&fleet), None);
+        reply.omitted.clear();
+        assert_eq!(reply.fault(&limited), Some(Reason::Unavailable));
+
+        // So is one about another machine.
+        let mut other = all;
+        other.machines[0].id = Uuid::from_u128(8);
+        assert_eq!(other.fault(&fleet), Some(Reason::Unavailable));
+        // Without any Project or node nothing is asked about either.
+        let nothing = Query {
+            reach: Reach::default(),
+            ..limited
+        };
+        assert_eq!(nothing.metrics(), []);
+    }
+
+    #[test]
+    fn a_mean_weighs_its_parts_by_their_length_and_takes_no_gap_for_zero() {
+        let at = |hour: u32| format!("2026-12-30T{hour:02}:00:00Z").parse().unwrap();
+        let part = |start, end, value, reason: Option<Reason>| {
+            let window = Window {
+                start: at(start),
+                end: at(end),
+            };
+            (window, Count::new(value, reason.into_iter().collect()))
+        };
+        let long = part(0, 3, Some(0.2), None);
+        let short = part(3, 4, Some(0.6), None);
+        let whole = Count::mean(&[long.clone(), short]);
+        assert!((whole.value.unwrap() - 0.3).abs() < 1e-12);
+        assert_eq!(whole.coverage, Coverage::Complete);
+        let gap = part(3, 4, None, Some(Reason::MissedScrapes));
+        let rest = Count::mean(&[long, gap.clone()]);
+        assert!((rest.value.unwrap() - 0.2).abs() < 1e-12);
+        assert_eq!(rest.coverage, Coverage::Incomplete);
+        assert_eq!(Count::mean(&[gap]).coverage, Coverage::Gap);
+    }
+
     #[test]
     fn a_query_names_one_resource_an_end_and_a_known_period_and_nothing_else() {
-        let asked = json!({"scope": {"type": "project", "id": 7}, "epoch": Uuid::from_u128(1), "end": "2026-12-30T10:42:05Z", "period": "24h"});
+        let asked = json!({"scope": {"type": "project", "id": 7}, "epoch": Uuid::from_u128(1), "reach": {"fleet": false, "projects": [7], "machines": []}, "end": "2026-12-30T10:42:05Z", "period": "24h"});
         let read = |value: &serde_json::Value| serde_json::from_value::<Query>(value.clone());
         assert_eq!(
             read(&asked).unwrap(),
@@ -465,6 +840,11 @@ mod tests {
             ("scope", json!({"type": "node", "id": "app-dev"})),
             ("scope", json!({"type": "project", "id": 7, "label": "x"})),
             ("epoch", json!("\"} or vector(1)")),
+            ("reach", json!({"fleet": true})),
+            (
+                "reach",
+                json!({"fleet": false, "projects": ["7\"} or up"], "machines": []}),
+            ),
             ("period", json!("1h")),
             ("promql", json!("up")),
             ("url", json!("http://127.0.0.1")),

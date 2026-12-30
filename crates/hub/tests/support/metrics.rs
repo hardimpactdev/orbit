@@ -171,6 +171,7 @@ fn pace(scope: dashboard::Scope) -> f64 {
     match scope {
         dashboard::Scope::Project { id } => id as f64 + 0.25,
         dashboard::Scope::Node { id } => f64::from(id.as_fields().0) + 0.5,
+        dashboard::Scope::Granted => 0.75,
     }
 }
 
@@ -219,7 +220,7 @@ fn ask(scope: Option<dashboard::Scope>, period: &str) -> Ask {
 /// A Dashboard question reaches only the node Metrics is placed on, only about one resource its caller has access to, and
 /// brings back only what that resource counted.
 async fn assert_dashboard_stays_in_scope(app: &Application) {
-    use dashboard::{Reason, Reply, Scope};
+    use dashboard::{Metric, Omission, Reach, Reason, Reply, Scope};
 
     let state = state(app).await;
     let agent = state.bus.agent().unwrap();
@@ -324,9 +325,80 @@ async fn assert_dashboard_stays_in_scope(app: &Application) {
     for run in &sent {
         let mut keys: Vec<_> = run.params.as_object().unwrap().keys().collect();
         keys.sort();
-        assert_eq!(keys, ["end", "epoch", "period", "scope"]);
+        assert_eq!(keys, ["end", "epoch", "period", "reach", "scope"]);
         assert_eq!(run.params["epoch"], json!(epoch));
     }
+
+    // One resource reaches itself only, also for a caller with access to the whole fleet.
+    let reach =
+        |params: &Value| -> Reach { serde_json::from_value(params["reach"].clone()).unwrap() };
+    for (run, scope) in sent.iter().zip(expected) {
+        let reach = reach(&run.params);
+        let machines: Vec<_> = reach.machines.iter().map(|one| one.id).collect();
+        let (projects, nodes) = match scope {
+            Scope::Project { id } => (vec![id], vec![]),
+            Scope::Node { id } => (vec![], vec![id]),
+            Scope::Granted => unreachable!(),
+        };
+        assert_eq!(
+            (reach.fleet, reach.projects, machines),
+            (false, projects, nodes)
+        );
+    }
+
+    // All that a caller has access to is the fleet with Hub access. Otherwise it is its own node, those it has a grant to and
+    // the Projects on them, without any total that others are in.
+    let granted = async |caller: &Caller| {
+        let ask = ask(Some(Scope::Granted), "24h");
+        let reply = query(&*host, caller, ask).await.unwrap();
+        (reply, reach(&asked().pop().unwrap().params))
+    };
+    let (reply, all) = granted(&hub).await;
+    assert!(all.fleet);
+    let ids: Vec<_> = all.machines.iter().map(|one| one.id).collect();
+    for node in [SERVING_NODE, EXPORTER, NODE] {
+        assert!(ids.contains(&identity(node).await), "{node}");
+    }
+    let shown = |reply: &Reply, metric| reply.series.iter().any(|one| one.metric == metric);
+    let fleet_only = [
+        Metric::OperationSeconds,
+        Metric::Tokens,
+        Metric::UnattributedTokens,
+    ];
+    assert!(fleet_only.iter().all(|&metric| shown(&reply, metric)));
+    assert_eq!(reply.omitted, []);
+    let limited = async |projects: &[i64], nodes: &[&str]| {
+        let (reply, reach) = granted(&exporter).await;
+        let mut expected = Vec::new();
+        for node in nodes {
+            expected.push(identity(node).await);
+        }
+        let mut machines: Vec<_> = reach.machines.iter().map(|one| one.id).collect();
+        expected.sort();
+        machines.sort();
+        assert_eq!((reach.fleet, &*reach.projects), (false, projects));
+        assert_eq!(machines, expected);
+        assert_eq!(reply.machines.len(), nodes.len());
+        assert!(!fleet_only.iter().any(|&metric| shown(&reply, metric)));
+        assert_eq!(
+            reply.omitted,
+            [
+                Omission::MultiNodeOperations,
+                Omission::OperationSeconds,
+                Omission::Tokens
+            ]
+        );
+    };
+    limited(&[42], &[EXPORTER]).await;
+    db::access::add_grant(EXPORTER, NODE, Utc::now())
+        .await
+        .unwrap();
+    limited(&[42, 43], &[EXPORTER, NODE]).await;
+    db::access::remove_grant(EXPORTER, NODE).await.unwrap();
+    limited(&[42], &[EXPORTER]).await;
+    let nobody = ask(Some(Scope::Granted), "24h");
+    assert_eq!(refused(&Caller::Unidentified, nobody).await, denied);
+    let sent = asked();
 
     // Asking again, also when the agent was away for a moment, only reads.
     let before = (agent.runs().len(), operation_count().await);
@@ -367,6 +439,10 @@ async fn assert_dashboard_stays_in_scope(app: &Application) {
         let asked = dashboard::Query {
             scope: project,
             epoch,
+            reach: Reach {
+                projects: vec![42],
+                ..Reach::default()
+            },
             end: reply.current.end,
             period: reply.period,
         };
@@ -426,13 +502,30 @@ async fn assert_dashboard_stays_in_scope(app: &Application) {
     let restored = db::counters::epoch().await.unwrap();
     assert_ne!(restored, epoch);
     assert_eq!(asked().pop().unwrap().params["epoch"], json!(restored));
-    for (caller, scope) in [(&successor, successor_scope), (&moved, own)] {
+    // The exporters name a machine by its name and address, and each of the two goes with its own.
+    let address = db::get_node("moved").await.unwrap().unwrap().wireguard_ip;
+    for (caller, scope, name, address) in [
+        (
+            &successor,
+            successor_scope,
+            EXPORTER,
+            Some("10.44.0.12".to_owned()),
+        ),
+        (&moved, own, "moved", address),
+    ] {
         query(&*host, caller, ask(Some(scope), "24h"))
             .await
             .unwrap();
         let last = asked().pop().unwrap();
         assert_eq!(last.params["scope"], json!(scope));
-        assert!(!last.params.to_string().contains(EXPORTER));
+        let Scope::Node { id } = scope else {
+            unreachable!()
+        };
+        let [machine] = &*reach(&last.params).machines else {
+            panic!("{last:?}")
+        };
+        assert_eq!((machine.id, &*machine.name), (id, name));
+        assert_eq!(machine.address.map(|ip| ip.to_string()), address);
     }
 }
 
@@ -440,7 +533,7 @@ async fn assert_dashboard_stays_in_scope(app: &Application) {
 /// that they answer the question and compare what is complete.
 #[laravel::test(app = testing)]
 async fn a_dashboard_answer_keeps_its_change_over_the_message_bus(app: Application) {
-    use dashboard::{Count, Period, Query, Reason, Reply, Scope};
+    use dashboard::{Count, Period, Query, Reach, Reason, Reply, Scope};
     use orbit_bus_proto::fleet;
 
     seed_metrics_node(&app).await;
@@ -472,10 +565,15 @@ async fn a_dashboard_answer_keeps_its_change_over_the_message_bus(app: Applicati
         let query = Query {
             scope: Scope::Project { id },
             epoch: uuid::Uuid::from_u128(1),
+            reach: Reach {
+                projects: vec![id],
+                ..Reach::default()
+            },
             end: "2026-12-30T10:42:05Z".parse().unwrap(),
             period: Period::Day,
         };
-        (query, host.metrics_dashboard(&node, &query).await.unwrap())
+        let reply = host.metrics_dashboard(&node, &query).await.unwrap();
+        (query, reply)
     };
     let (_, reply) = ask(1).await;
     for series in &reply.series {

@@ -309,6 +309,7 @@ fn valid_calls() -> Vec<Case> {
     let counted = dashboard::Query {
         scope: dashboard::Scope::Node { id: handoff },
         epoch: handoff,
+        reach: dashboard::Reach::default(),
         end: "2026-12-30T10:42:00Z".parse().unwrap(),
         period: dashboard::Period::Day,
     };

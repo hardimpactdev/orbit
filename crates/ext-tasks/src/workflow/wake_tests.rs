@@ -1566,7 +1566,7 @@ impl Host for Fake {
         &'a self,
         caller: &'a orbit_extension::Caller,
         scope: orbit_extension::dashboard::Scope,
-    ) -> BoxFuture<'a, HostResult<Option<Uuid>>> {
+    ) -> BoxFuture<'a, HostResult<Option<orbit_extension::dashboard::Access>>> {
         unreachable!("dashboard_access")
     }
 

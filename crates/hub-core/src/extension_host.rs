@@ -19,7 +19,7 @@ use orbit_extension::{
     live::PendingEvent,
     task_groups::TaskEnd,
 };
-use orbit_proto::dashboard::{Query, Reason, Reply, Scope};
+use orbit_proto::dashboard::{Access, Query, Reach, Reason, Reply, Scope};
 use orbit_proto::instance::AgentHomeFile;
 use orbit_proto::instance_check::{Check, Checked, Commit};
 use orbit_proto::rpc::{Answer, Call, CallError};
@@ -1689,7 +1689,7 @@ impl<S: Resources> Host for HubHost<S> {
         &'a self,
         caller: &'a orbit_extension::Caller,
         scope: Scope,
-    ) -> BoxFuture<'a, HostResult<Option<Uuid>>> {
+    ) -> BoxFuture<'a, HostResult<Option<Access>>> {
         Box::pin(async move {
             // The caller is its ID. The name it came with can be another node's by now.
             let Some(consumer) = caller.node_id().and_then(|id| id.parse::<NodeId>().ok()) else {
@@ -1698,24 +1698,44 @@ impl<S: Resources> Host for HubHost<S> {
             let Some(name) = db::node_ids::name(consumer).await.map_err(db_error)? else {
                 return Ok(None);
             };
-            let allowed = match scope {
+            let reach = match scope {
                 Scope::Project { id } => {
-                    self.project_by_id(id).await?.is_some()
+                    let allowed = self.project_by_id(id).await?.is_some()
                         && crate::access::allows_project(&self.state, &name, id)
                             .await
-                            .map_err(db_error)?
+                            .map_err(db_error)?;
+                    allowed.then(|| Reach {
+                        projects: vec![id],
+                        ..Reach::default()
+                    })
                 }
                 Scope::Node { id } => match id.to_string().parse::<NodeId>() {
-                    Ok(serving) => reaches_node(&self.state, consumer, &name, serving)
-                        .await
-                        .map_err(db_error)?,
-                    Err(_) => false,
+                    Ok(serving)
+                        if reaches_node(&self.state, consumer, &name, serving)
+                            .await
+                            .map_err(db_error)? =>
+                    {
+                        let machine = db::access::machine(serving).await.map_err(db_error)?;
+                        machine.map(|machine| Reach {
+                            machines: vec![machine],
+                            ..Reach::default()
+                        })
+                    }
+                    _ => None,
                 },
+                Scope::Granted => {
+                    let fleet = crate::access::has_hub_authority(&self.state, &name)
+                        .await
+                        .map_err(db_error)?;
+                    let reach = db::access::reach(consumer, fleet).await;
+                    Some(reach.map_err(db_error)?)
+                }
             };
-            if !allowed {
+            let Some(reach) = reach else {
                 return Ok(None);
-            }
-            db::counters::epoch().await.map(Some).map_err(db_error)
+            };
+            let epoch = db::counters::epoch().await.map_err(db_error)?;
+            Ok(Some(Access { epoch, reach }))
         })
     }
 
