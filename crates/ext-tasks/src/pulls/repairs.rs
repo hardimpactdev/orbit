@@ -62,6 +62,12 @@ pub(super) fn aggregate(name: &str) -> bool {
     AGGREGATES.contains(&job(name))
 }
 
+/// Whether a check summarizes other jobs (a verdict or gate, excluding the `Plan` job which runs
+/// on its own rather than waiting for downstream jobs).
+pub(super) fn summary_aggregate(name: &str) -> bool {
+    aggregate(name) && job(name) != "Plan"
+}
+
 /// Whether a check is a whole-workflow verdict, which finishes only once every other job of its run did.
 fn verdict(name: &str) -> bool {
     VERDICTS.contains(&name)

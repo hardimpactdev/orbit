@@ -104,6 +104,14 @@ pub(super) async fn github_event(project: i64, event: MergeEvent) -> HostResult<
         return Ok(0);
     }
     let (published, mut standalone) = concerned(&*host, &*reviews, project, &event).await?;
+    if matches!(event, MergeEvent::ChecksRunning { .. }) {
+        let mut acted = 0;
+        for &(task, number) in &published {
+            acted +=
+                usize::from(refresh_running_checks(&host, &reviews, project, task, number).await?);
+        }
+        return Ok(acted);
+    }
     if !auto_merge {
         standalone.clear();
     }
@@ -166,6 +174,157 @@ async fn dequeued(host: &dyn Host, project: i64, task: i64, number: u64) -> Host
     Ok(())
 }
 
+/// Refreshes live CI for `task` on a check-start or rerun delivery, only when SQLite shows hosted-CI
+/// `check_failed` attention or an unconfirmed `claimed` retry. Takes a per-task lock and re-checks
+/// before contacting GitHub so bursts of `check_run` `created` deliveries cost at most one read.
+async fn refresh_running_checks(
+    host: &Arc<dyn Host>,
+    reviews: &Arc<dyn TaskReviews>,
+    project: i64,
+    task: i64,
+    number: u64,
+) -> HostResult<bool> {
+    let Some(published) = publication(&**reviews, project, task)
+        .await?
+        .filter(|pr| pr.number == number)
+    else {
+        return Ok(false);
+    };
+    if !super::route::wants_running_refresh(project, task, number, &published.commit).await? {
+        return Ok(false);
+    }
+    let _lock = host
+        .lock(TASKS, &format!("pulls:checks-running:{task}"))
+        .await?;
+    let Some(published) = publication(&**reviews, project, task)
+        .await?
+        .filter(|pr| pr.number == number)
+    else {
+        return Ok(false);
+    };
+    if !super::route::wants_running_refresh(project, task, number, &published.commit).await? {
+        return Ok(false);
+    }
+    let repository = match connected_repository(&**host, project).await {
+        Err(refusal) if IDLE.contains(&refusal.code) => return Ok(false),
+        repository => repository?,
+    };
+    let pull = match repository.pull_any(number).await {
+        Err(refusal) if refusal.code == outside_task().code => return Ok(false),
+        pull => pull?,
+    };
+    if pull.merged || pull.state != "open" {
+        return Ok(false);
+    }
+    let head = commit(&pull.head.sha)?;
+    if head != published.commit {
+        return Ok(false);
+    }
+    let recorded = state::observe(project, number, &head).await?;
+    let evicted_group = recorded.evicted_group(&head).map(commit).transpose()?;
+    let target = super::route::Target {
+        task,
+        number,
+        head: &head,
+        repository: &repository,
+    };
+    let refreshed = match Box::pin(super::route::refresh(
+        &**host,
+        target,
+        &pull.base.name,
+        evicted_group.as_ref(),
+        super::route::RefreshTrigger::ChecksRunning,
+    ))
+    .await
+    {
+        Err(unread) if unread.code == orbit::UNREAD => {
+            return Box::pin(policy_unread(
+                host,
+                reviews,
+                &repository,
+                task,
+                &pull,
+                unread,
+            ))
+            .await;
+        }
+        refreshed => refreshed?,
+    };
+    orbit::policy_read(&**reviews, &repository, task).await?;
+    if refreshed || evicted_group.is_none() || pull.draft {
+        return Ok(refreshed);
+    }
+    // On an evicted merge group with a still-failing check and an unconfirmed `claimed` retry,
+    // let `red_ci` inspect workflow attempts so a confirmed newer attempt promotes `claimed` to
+    // `pending` and clears `check_failed` on the rerun webhook without waiting for a tick.
+    let retry_pull = super::retry::Pull { project, number };
+    let was_claimed = super::retry::read(retry_pull, &head)
+        .await?
+        .is_some_and(|row| row.state == super::retry::State::Claimed);
+    if !was_claimed {
+        return Ok(false);
+    }
+    let was_asked = super::route::asked(&crate::tasks::find(task).await?);
+    let ci = match Ci::read(&repository, &pull.base.name, head.clone()).await {
+        Err(unread) if unread.code == orbit::UNREAD => {
+            return Box::pin(policy_unread(
+                host,
+                reviews,
+                &repository,
+                task,
+                &pull,
+                unread,
+            ))
+            .await;
+        }
+        ci => ci?,
+    };
+    let _ = Box::pin(red_ci(
+        &repository,
+        &pull,
+        task,
+        &recorded,
+        &ci,
+        Veto::Later,
+    ))
+    .await?;
+    let still_claimed = super::retry::read(retry_pull, &head)
+        .await?
+        .is_some_and(|row| row.state == super::retry::State::Claimed);
+    let still_asked = super::route::asked(&crate::tasks::find(task).await?);
+    Ok(!still_claimed || (was_asked && !still_asked))
+}
+
+/// Published tasks in `project` whose published head or open evicted merge group matches `head`,
+/// filtered to `pulls` when the delivery names pull requests.
+async fn concerned_for_checks(
+    reviews: &dyn TaskReviews,
+    project: i64,
+    head: &Commit,
+    pulls: &[u64],
+) -> HostResult<Vec<(i64, u64)>> {
+    let mut published: Vec<(i64, u64)> = reviews
+        .published_tasks(project, TaskPublicationMatch::Commit(head.clone()))
+        .await?
+        .into_iter()
+        .filter(|(_, number)| pulls.is_empty() || pulls.contains(number))
+        .collect();
+    for number in state::pulls_for_evicted_group(project, head).await? {
+        if !pulls.is_empty() && !pulls.contains(&number) {
+            continue;
+        }
+        for pair in reviews
+            .published_tasks(project, TaskPublicationMatch::Number(number))
+            .await?
+        {
+            if !published.contains(&pair) {
+                published.push(pair);
+            }
+        }
+    }
+    Ok(published)
+}
+
 /// The task publications a delivery concerns, and the pull requests it names that no task published.
 async fn concerned(
     host: &dyn Host,
@@ -180,12 +339,7 @@ async fn concerned(
             failed,
             ..
         } => {
-            let published: Vec<_> = reviews
-                .published_tasks(project, TaskPublicationMatch::Commit(head.clone()))
-                .await?
-                .into_iter()
-                .filter(|(_, number)| pulls.is_empty() || pulls.contains(number))
-                .collect();
+            let published = concerned_for_checks(reviews, project, head, pulls).await?;
             let mut numbers = pulls.clone();
             // A commit status names no pull request: a red one concerns every open pull request at its head, so its
             // failure is kept however quickly a rerun turns it green.
@@ -202,6 +356,10 @@ async fn concerned(
             }
             (published, standalone)
         }
+        MergeEvent::ChecksRunning { head, pulls } => (
+            concerned_for_checks(reviews, project, head, pulls).await?,
+            Vec::new(),
+        ),
         MergeEvent::PullRequest { number, .. }
         | MergeEvent::Merged { number, .. }
         | MergeEvent::MergeGroup { number }
@@ -1101,6 +1259,7 @@ async fn reconcile_task(
             target,
             &pull.base.name,
             evicted_group.as_ref(),
+            super::route::RefreshTrigger::Reconcile,
         ))
         .await;
         match refreshed {
@@ -1110,7 +1269,9 @@ async fn reconcile_task(
                 ))
                 .await;
             }
-            refreshed => refreshed?,
+            refreshed => {
+                refreshed?;
+            }
         }
     }
 
@@ -1209,6 +1370,7 @@ async fn reconcile_task(
                     target,
                     &pull.base.name,
                     evicted_group.as_ref(),
+                    super::route::RefreshTrigger::Reconcile,
                 ))
                 .await?;
             }
