@@ -992,7 +992,11 @@ fn render_project_filter_menu(
         .flex()
         .flex_col()
         .gap(px(2.0))
-        .floating_surface();
+        .floating_surface()
+        .dismissed_by_press_on_sheet({
+            let app = cx.entity();
+            move |_, cx| app.update(cx, |app, cx| app.toggle_sidebar_filter_menu(cx))
+        });
 
     let all_active = active_workspace.is_none();
     menu = menu.child(

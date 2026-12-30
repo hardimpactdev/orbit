@@ -820,6 +820,35 @@ fn payload_value() -> Value {
 
 // ─── php-data-bridge v0.3.1 fixtures, with the Orbit Hub unavailable ─────
 
+/// The bar can be off screen when the button goes up, as after a switch of tabs, so it sees no
+/// release. The next move with no button ends the resize, and a later drag elsewhere is not its own.
+#[gpui_kit::test]
+fn a_resize_ends_when_its_release_was_not_seen(cx: &mut TestAppContext) {
+    let dock = Dock::mount(cx);
+    cx.update(|cx| {
+        dock.bar.update(cx, |bar, cx| {
+            bar.on_page_update(data(json!({ "request_id": "r1", "profiler": {} })), cx);
+            bar.toggle(PanelId::Orbit, cx);
+        });
+    });
+    let sheet = dock.bounds(cx, "laravel-toolbar-sheet").expect("a flyout");
+    let grip = sheet.origin + point(px(100.0), px(20.0));
+    let above = grip - point(px(0.0), px(40.0));
+    dock.draw(cx, |window, cx| {
+        window.pointer_move(grip, None, cx);
+        window.pointer_down(grip, MouseButton::Left, cx);
+    });
+    assert!(cx.read(|cx| dock.bar.read(cx).drag.is_some()), "it runs");
+    dock.draw(cx, |window, cx| window.pointer_move(above, None, cx));
+    assert!(cx.read(|cx| dock.bar.read(cx).drag.is_none()), "it ended");
+    dock.draw(cx, |window, cx| {
+        window.pointer_move(above, Some(MouseButton::Left), cx);
+    });
+    assert_eq!(dock.bounds(cx, "laravel-toolbar-sheet"), Some(sheet));
+    let path = cx.read(|cx| dock.bar.read(cx).height_path.clone());
+    let _ = std::fs::remove_file(path);
+}
+
 mod bridge {
     use super::*;
     use conn_web::ToolbarResponse;

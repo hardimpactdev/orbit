@@ -1222,7 +1222,7 @@ struct Callbacks {
     context_menu: Callback<dyn Fn(ContextMenuEvent) + Send + Sync>,
     open_tab: Callback<dyn Fn(NewTabRequest) + Send + Sync>,
     favicon: Callback<dyn Fn(&str, Vec<u8>) + Send + Sync>,
-    document_commit: Callback<dyn Fn(u64, &str) + Send + Sync>,
+    document_commit: Callback<dyn Fn(DocumentId, &str) + Send + Sync>,
     console_message: Callback<dyn Fn(&str) -> bool + Send + Sync>,
     dialog: Callback<dyn Fn(DialogRequest) + Send + Sync>,
     picker: Callback<dyn Fn(PickerRequest) + Send + Sync>,
@@ -1277,7 +1277,6 @@ struct PageSink {
     load_error: Mutex<Option<LoadError>>,
     load_count: AtomicU32,
     document: Mutex<Document>,
-    document_serial: AtomicU64,
     held_script: Mutex<Option<HeldScript>>,
     cdp: CdpHandle,
     cdp_events: CdpEventSink,
@@ -1346,7 +1345,6 @@ impl PageSink {
                         script.completed,
                     );
                 }
-                let serial = self.document_serial.fetch_add(1, Ordering::AcqRel) + 1;
                 *lock(&self.load_error) = None;
                 // A new document holds no dialogs or pickers of the old one.
                 {
@@ -1357,7 +1355,7 @@ impl PageSink {
                 self.page_state_generation.fetch_add(1, Ordering::AcqRel);
                 let callback = self.callbacks().document_commit.clone();
                 if let Some(callback) = callback {
-                    callback(serial, &commit.url);
+                    callback(commit.document, &commit.url);
                 }
                 self.wake();
             }
@@ -1941,7 +1939,6 @@ impl HostView {
             load_error: Mutex::new(None),
             load_count: AtomicU32::new(0),
             document: Mutex::new(Document::default()),
-            document_serial: AtomicU64::new(0),
             held_script: Mutex::new(None),
             cdp,
             cdp_events,
@@ -2114,13 +2111,13 @@ impl HostView {
     /// The committed document and its origin.
     #[must_use]
     pub fn document(&self) -> Option<(DocumentId, String)> {
-        let snapshot = self.snapshot();
-        let (id, origin) = match snapshot {
-            Some(snapshot) => (snapshot.document, snapshot.origin.clone()),
-            None => {
-                let document = lock(&self.sink.document);
-                (document.id, document.origin.clone())
+        let committed = lock(&self.sink.document).clone();
+        let (id, origin) = match self.snapshot() {
+            // A commit is pushed before the snapshot that shows it.
+            Some(snapshot) if snapshot.document >= committed.id => {
+                (snapshot.document, snapshot.origin.clone())
             }
+            _ => (committed.id, committed.origin),
         };
         Some((id?, origin?))
     }
@@ -2258,11 +2255,17 @@ impl HostView {
 
     /// Runs `code` in the committed document's main world, without waiting for it.
     pub fn execute_javascript(&self, code: &str) {
+        self.execute_in_document(|_| code.to_owned());
+    }
+
+    /// Runs the code `make` gives for the committed document in that document's main world,
+    /// without waiting for it.
+    pub fn execute_in_document(&self, make: impl FnOnce(DocumentId) -> String) {
         let Some((document, origin)) = self.document() else {
             return;
         };
         self.sink
-            .run_script(document, origin, code.to_owned(), Box::new(|| {}));
+            .run_script(document, origin, make(document), Box::new(|| {}));
     }
 
     /// Runs `code` once in the main world of the page's document at `origin`, and calls
@@ -2667,8 +2670,9 @@ impl HostView {
         self.sink.callbacks().favicon = Some(Arc::new(callback));
     }
 
-    /// Called when a new document commits, with a serial that rises per commit and its URL.
-    pub fn on_document_commit(&self, callback: impl Fn(u64, &str) + Send + Sync + 'static) {
+    /// Called when a new document commits, with its id (they rise in a session) and its URL. The
+    /// host reports a document's load on another path, so its load can start and end before this.
+    pub fn on_document_commit(&self, callback: impl Fn(DocumentId, &str) + Send + Sync + 'static) {
         self.sink.callbacks().document_commit = Some(Arc::new(callback));
     }
 

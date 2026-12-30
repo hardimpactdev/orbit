@@ -20,7 +20,7 @@ use super::footer::{
 };
 use super::{Composer, ComposerEvent};
 use crate::a11y::ConnA11yExt as _;
-use crate::panels::chrome::{self, ConnTooltipExt as _};
+use crate::panels::chrome::{self, ConnTooltipExt as _, FloatingSurfaceExt as _};
 
 /// The most room a machine's name takes in the chip.
 const CHIP_LABEL_MAX_PX: f32 = 120.0;
@@ -221,6 +221,7 @@ impl Composer {
                                 cx.notify();
                             }
                         }))
+                        .dismissed_by_press_on_sheet(|_, _| {})
                         .child(render_menu(picker, tokens, cx)),
                 )
                 .with_priority(3),

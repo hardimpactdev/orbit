@@ -23,6 +23,7 @@ use gpui_kit::{
 use super::selection::MessageMenuRequest;
 use super::{ChatEvent, ChatView};
 use crate::a11y::ConnA11yExt as _;
+use crate::panels::chrome::FloatingSurfaceExt as _;
 use crate::panels::file_path;
 use crate::pr_link::{now_epoch_ms, parse_change_request_url};
 use crate::sidebar::thread_menu::{
@@ -676,7 +677,8 @@ impl ChatView {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.link_menu_key(event, window, cx);
             }))
-            .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_link_menu(window, cx)));
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_link_menu(window, cx)))
+            .dismissed_by_press_on_sheet(|_, _| {});
         for (index, action) in menu.items.iter().copied().enumerate() {
             let highlighted = menu.cursor == Some(index);
             let row = div()

@@ -80,6 +80,8 @@ mod request_order;
 mod seams;
 #[cfg(target_os = "macos")]
 mod selection_perf;
+#[cfg(all(target_os = "macos", feature = "panel-web-toolbar"))]
+mod sheet_menus;
 mod shell_cards;
 mod sidebar;
 mod sidebar_keys;

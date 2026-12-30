@@ -33,7 +33,7 @@ use conn_contract::ChatAttachment;
 
 use super::{ChatEvent, ChatView, icons};
 use crate::a11y::ConnA11yExt as _;
-use crate::panels::chrome::ConnTooltipExt as _;
+use crate::panels::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
 use crate::sidebar::thread_menu::{
     MENU_DISABLED_OPACITY, MENU_FONT_PX, MENU_LINE_PX, MENU_ROW_HEIGHT_PX, MENU_ROW_RADIUS_PX,
     MenuHighlight, menu_surface,
@@ -982,9 +982,8 @@ impl ChatView {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.queue_menu_key(event, window, cx);
             }))
-            .on_mouse_down_out(
-                cx.listener(|this, _, window, cx| this.close_queue_menu(window, cx)),
-            );
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_queue_menu(window, cx)))
+            .dismissed_by_press_on_sheet(|_, _| {});
         for (row_index, (action, enabled)) in actions.into_iter().enumerate() {
             let highlighted = enabled && cursor == Some(row_index);
             let row = div()

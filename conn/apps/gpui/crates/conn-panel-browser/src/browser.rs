@@ -26,7 +26,7 @@ use conn_web::{
     ContextMenuEvent, CursorKind, LoadReport, LoadSignal, Modifiers as WebModifiers,
     MouseButton as WebMouseButton, NewTabRequest, Rect as WebRect, WebError, WebRuntimeState,
 };
-use conn_web_proto::{CloseReason, DialogRequest, PickerRequest};
+use conn_web_proto::{CloseReason, DialogRequest, DocumentId, PickerRequest};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{
     Escape, Input, InputEditsEvent, InputEvent, InputState, MoveDown, MoveUp,
@@ -67,6 +67,8 @@ use crate::toolbar_region::{PageFrames, ToolbarRegion};
 mod favicons;
 mod history;
 mod recent_page;
+#[cfg(all(test, feature = "panel-web-toolbar"))]
+mod toolbar_document_tests;
 mod visits;
 
 use self::history::{BrowserHistory, same_page};
@@ -92,6 +94,9 @@ enum OverlayBridgeMessage {
         data: serde_json::Value,
         #[serde(default)]
         url: String,
+        /// The document that reports, as the bridge was told when it went in.
+        #[serde(default)]
+        document: Option<DocumentId>,
     },
     #[serde(rename = "laravelToolbarDetails", alias = "webToolbarDetails")]
     WebToolbarDetails {
@@ -138,13 +143,16 @@ enum BrowserOverlayEvent {
         kind: String,
         data: serde_json::Value,
         url: String,
+        document: Option<DocumentId>,
     },
     WebToolbarDetails {
         id: String,
         raw: serde_json::Value,
     },
     ToolbarResponse(conn_web::ToolbarResponse),
-    /// The main frame committed a new document, at this address.
+    /// The document the page's scripts run in from now on, and its address.
+    Committed(DocumentId, String),
+    /// The main frame began a new document, at this address.
     LoadStart {
         url: String,
         report: LoadReport,
@@ -342,6 +350,8 @@ pub struct BrowserPanel {
     reported_title: String,
     /// The address last reported with [`BrowserTabEvent::AddressChanged`].
     reported_url: String,
+    /// Which document the page is on, for the scripts Conn runs in it.
+    page_document: PageDocument,
     /// A page loaded while hidden; its bridge goes in when it shows.
     load_injection_pending: bool,
     /// A page started loading while hidden; the debug bar's host script goes in when it shows.
@@ -561,6 +571,7 @@ impl BrowserPanel {
             host_handle: Arc::new(BrowserHandle::default()),
             reported_title: String::new(),
             reported_url: String::new(),
+            page_document: PageDocument::default(),
             load_injection_pending: false,
             host_script_pending: false,
             #[cfg(any(test, feature = "test-support"))]
@@ -1204,15 +1215,30 @@ impl BrowserPanel {
     /// A page finished loading. Its bridge goes in now only if it shows; a hidden tab
     /// takes it when it is shown, so a page in the background runs none of our scripts.
     fn on_load_end(&mut self, cx: &mut Context<'_, Self>) {
+        self.page_document.loaded = true;
         // The shim goes in at document start; this is the backstop, and does nothing when it ran.
         self.ensure_passkey_shim();
         self.vault_logins.open = false;
+        self.inject_when_shown();
+        cx.notify();
+    }
+
+    /// The page's scripts run in `document` from now on. A page that loads fast, such as one the
+    /// browser kept, has ended its load by now: the bridge that went in then met the document
+    /// before this one, so it goes in again.
+    fn on_document_commit(&mut self, document: DocumentId, url: String) {
+        self.page_document.committed(document, url);
+        if self.page_document.loaded {
+            self.inject_when_shown();
+        }
+    }
+
+    fn inject_when_shown(&mut self) {
         if self.visible.get() {
             self.inject_after_load();
         } else {
             self.load_injection_pending = true;
         }
-        cx.notify();
     }
 
     /// A page started loading. The debug bar's host script goes in now only if it shows, as
@@ -1445,7 +1471,7 @@ impl BrowserPanel {
         #[cfg(any(test, feature = "test-support"))]
         self.bridge_injections.set(self.bridge_injections.get() + 1);
         if let Some(view) = self.view.borrow().as_ref() {
-            view.execute_javascript(BROWSER_OVERLAY_BRIDGE_JS);
+            view.execute_in_document(bridge_script);
         }
     }
 
@@ -1904,6 +1930,7 @@ impl BrowserPanel {
             |id: &'static str, label: &'static str, accept: bool, cx: &mut Context<'_, Self>| {
                 div()
                     .id(id)
+                    .test_support()
                     .a11y_button(id, label)
                     .px(px(10.0))
                     .py(px(2.0))
@@ -1914,43 +1941,50 @@ impl BrowserPanel {
                     .child(label)
                     .on_click(cx.listener(move |panel, _, _, cx| panel.answer_prompt(accept, cx)))
             };
+        // In the Vault logins' layer and drawn after them: the page waits for this answer.
         Some(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    v_flex()
-                        .id("browser.prompt")
-                        .a11y_group("browser.prompt", "Page prompt")
-                        .w(px(360.0))
-                        .p(px(12.0))
-                        .gap(px(8.0))
-                        .rounded(px(10.0))
-                        .border_1()
-                        .border_color(border)
-                        .bg(bg)
-                        .text_size(px(13.0))
-                        .line_height(px(20.0))
-                        .text_color(fg)
-                        .child(
-                            div()
-                                .text_color(muted)
-                                .child(format!("{} says", prompt.origin)),
-                        )
-                        .child(prompt.message.clone())
-                        .child(Input::new(&prompt.input))
-                        .child(
-                            h_flex()
-                                .justify_end()
-                                .gap(px(8.0))
-                                .child(button("browser.prompt.cancel", "Cancel", false, cx))
-                                .child(button("browser.prompt.ok", "OK", true, cx)),
-                        ),
-                )
-                .into_any_element(),
+            conn_ui::overlay::deferred(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        v_flex()
+                            .id("browser.prompt")
+                            .test_support()
+                            .a11y_group("browser.prompt", "Page prompt")
+                            .w(px(360.0))
+                            .p(px(12.0))
+                            .gap(px(8.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(border)
+                            .bg(bg)
+                            .text_size(px(13.0))
+                            .line_height(px(20.0))
+                            .text_color(fg)
+                            .floating_surface()
+                            .child(
+                                div()
+                                    .text_color(muted)
+                                    .child(format!("{} says", prompt.origin)),
+                            )
+                            .child(prompt.message.clone())
+                            .child(Input::new(&prompt.input))
+                            .child(
+                                h_flex()
+                                    .justify_end()
+                                    .gap(px(8.0))
+                                    .child(button("browser.prompt.cancel", "Cancel", false, cx))
+                                    .child(button("browser.prompt.ok", "OK", true, cx)),
+                            )
+                            .child(conn_ui::overlay::sheet_guard()),
+                    ),
+            )
+            .with_priority(chrome::PANEL_POPOVER_LAYER_PRIORITY)
+            .into_any_element(),
         )
     }
 
@@ -2331,6 +2365,31 @@ impl BrowserPanel {
     }
 
     /// Shows the menu Chromium asks for on a right-click, as the view's callback does.
+    /// The page asks `prompt(message)`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_prompt_for_test(
+        &mut self,
+        message: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.prompt_dialog = Some(PromptDialog {
+            page: conn_web_proto::PageId(1),
+            id: conn_web_proto::DialogId(1),
+            origin: "http://bridged.test".to_owned(),
+            message: message.to_owned(),
+            input: cx.new(|cx| InputState::new(window, cx)),
+        });
+        cx.notify();
+    }
+
+    /// The text in the open prompt; `None` once it is answered.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn prompt_text_for_test(&self, cx: &gpui_kit::App) -> Option<String> {
+        let prompt = self.prompt_dialog.as_ref()?;
+        Some(prompt.input.read(cx).value().to_string())
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn open_context_menu_for_test(
         &mut self,
@@ -2520,7 +2579,8 @@ impl BrowserPanel {
             cx.notify();
             return;
         }
-        if runtime_warmup::disabled() {
+        let running = super::isolated_surface::runtime_running(cx);
+        if runtime_warmup::disabled() && !running {
             // Counted, so tests see that a load is a first use; it starts nothing here.
             runtime_warmup::begin(cx);
             self.phase = RuntimePhase::Failed("Chromium is turned off in this run".into());
@@ -2528,7 +2588,7 @@ impl BrowserPanel {
             return;
         }
 
-        if runtime_warmup::state() == WebRuntimeState::Running {
+        if running {
             self.phase = RuntimePhase::Running;
             self.maybe_create_view_deferred(cx);
         } else {
@@ -2647,6 +2707,10 @@ impl BrowserPanel {
             let began = std::time::Instant::now();
             // Every Browser tab shares the one Browser profile; no web panel uses it.
             let request = browser_view_request(rect, scale, &url);
+            #[cfg(any(test, feature = "test-support"))]
+            let test_opener = cx
+                .try_global::<super::isolated_surface::TestViewOpener>()
+                .map(|opener| opener.0.clone());
             let finish = move |result: Result<BrowserView, WebError>, cx: &mut gpui_kit::App| {
                 creating_flag.set(false);
                 trace_browser(&format!("view created in {:?}", began.elapsed()));
@@ -2680,9 +2744,17 @@ impl BrowserPanel {
                             };
                             if let Ok(parsed) = serde_json::from_str::<OverlayBridgeMessage>(json) {
                                 let ev = match parsed {
-                                    OverlayBridgeMessage::WebToolbar { kind, data, url } => {
-                                        BrowserOverlayEvent::WebToolbar { kind, data, url }
-                                    }
+                                    OverlayBridgeMessage::WebToolbar {
+                                        kind,
+                                        data,
+                                        url,
+                                        document,
+                                    } => BrowserOverlayEvent::WebToolbar {
+                                        kind,
+                                        data,
+                                        url,
+                                        document,
+                                    },
                                     OverlayBridgeMessage::WebToolbarDetails { id, raw } => {
                                         BrowserOverlayEvent::WebToolbarDetails { id, raw }
                                     }
@@ -2736,6 +2808,11 @@ impl BrowserPanel {
                         let response_tx = overlay_tx.clone();
                         let address = annotator.clone();
                         browser_view.on_address_change(move |url| address.address_changed(url));
+                        let commit_tx = overlay_tx.clone();
+                        browser_view.on_document_commit(move |document, url| {
+                            let _ = commit_tx
+                                .send(BrowserOverlayEvent::Committed(document, url.to_owned()));
+                        });
                         let start = annotator.clone();
                         let start_stamp = stamp.clone();
                         browser_view.on_load_start(move |url| {
@@ -2841,9 +2918,14 @@ impl BrowserPanel {
                                             BrowserOverlayEvent::Passkey(message) => {
                                                 panel.on_passkey(message, cx);
                                             }
-                                            BrowserOverlayEvent::WebToolbar { kind, data, url } => {
+                                            BrowserOverlayEvent::WebToolbar {
+                                                kind,
+                                                data,
+                                                url,
+                                                document,
+                                            } => {
                                                 #[cfg(feature = "panel-web-toolbar")]
-                                                {
+                                                if panel.page_document.is_current(document) {
                                                     let map = data.as_object().cloned();
                                                     panel.laravel_toolbar.update(cx, |bar, cx| {
                                                         match (kind.as_str(), map) {
@@ -2861,7 +2943,7 @@ impl BrowserPanel {
                                                     cx.notify();
                                                 }
                                                 #[cfg(not(feature = "panel-web-toolbar"))]
-                                                let _ = (kind, data, url);
+                                                let _ = (kind, data, url, document);
                                             }
                                             BrowserOverlayEvent::WebToolbarDetails { id, raw } => {
                                                 #[cfg(feature = "panel-web-toolbar")]
@@ -2881,7 +2963,11 @@ impl BrowserPanel {
                                                 #[cfg(not(feature = "panel-web-toolbar"))]
                                                 let _ = response;
                                             }
+                                            BrowserOverlayEvent::Committed(document, url) => {
+                                                panel.on_document_commit(document, url);
+                                            }
                                             BrowserOverlayEvent::LoadStart { url, report } => {
+                                                panel.page_document.started(&url);
                                                 panel.visits.document_started(&url, report);
                                                 panel.on_load_start(cx);
                                             }
@@ -2965,6 +3051,11 @@ impl BrowserPanel {
                     }
                 }
             };
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(open) = test_opener {
+                finish(open(&conn_web::BrowserProfile::Shared, &None), cx);
+                return;
+            }
             let pending = cx.background_executor().spawn(async move {
                 let url = request.url.clone();
                 let mut blank = request;
@@ -3402,6 +3493,7 @@ impl BrowserPanel {
 
         let mut list = v_flex()
             .id("browser-vault-popover")
+            .test_support()
             .a11y_group("browser.vault.popover", "Vault logins")
             .w(px(280.0))
             .max_h(px(320.0))
@@ -3413,6 +3505,15 @@ impl BrowserPanel {
             .border_color(border)
             .shadow_lg()
             .floating_surface()
+            .dismissed_by_press_on_sheet({
+                let panel = cx.entity();
+                move |_, cx| {
+                    panel.update(cx, |panel, cx| {
+                        panel.vault_logins.open = false;
+                        cx.notify();
+                    });
+                }
+            })
             .child(
                 h_flex()
                     .items_center()
@@ -3606,12 +3707,11 @@ impl BrowserPanel {
             chrome::BAR_INSET_PX + chrome::BAR_CONTROL_PX + 4.0
         };
         Some(
-            div()
-                .absolute()
-                .top(px(top_px))
-                .right(px(72.0))
-                .child(list)
-                .into_any_element(),
+            conn_ui::overlay::deferred(
+                div().absolute().top(px(top_px)).right(px(72.0)).child(list),
+            )
+            .with_priority(chrome::PANEL_POPOVER_LAYER_PRIORITY)
+            .into_any_element(),
         )
     }
 
@@ -4103,6 +4203,49 @@ fn browser_view_request(rect: WebRect, scale: f32, url: &str) -> ViewRequest {
         action: conn_web_proto::ConsoleAction::Forward,
     }];
     request
+}
+
+/// The page bridge, told which document it goes into. A document that has it keeps the first.
+fn bridge_script(document: DocumentId) -> String {
+    format!(
+        "window.__CONN_DOCUMENT__ = {};\n{BROWSER_OVERLAY_BRIDGE_JS}",
+        document.0
+    )
+}
+
+/// The document the page is on. The host reports a document's load and its commit on separate
+/// paths, so either can come first.
+#[derive(Debug, Default)]
+struct PageDocument {
+    /// The document committed last, and its address then.
+    committed: Option<(DocumentId, String)>,
+    /// It committed ahead of its load start.
+    ahead: bool,
+    /// Where a newer document started that has not committed. What the committed one still says
+    /// is late.
+    awaited: Option<String>,
+    /// The document that started last has ended its load.
+    loaded: bool,
+}
+
+impl PageDocument {
+    fn started(&mut self, url: &str) {
+        self.loaded = false;
+        let here = std::mem::take(&mut self.ahead)
+            && self.committed.as_ref().is_some_and(|(_, at)| at == url);
+        self.awaited = (!here).then(|| url.to_owned());
+    }
+
+    fn committed(&mut self, document: DocumentId, url: String) {
+        self.ahead = self.awaited.take().as_ref() != Some(&url);
+        self.committed = Some((document, url));
+    }
+
+    /// Whether a report of `document` is about the page shown now.
+    #[cfg(feature = "panel-web-toolbar")]
+    fn is_current(&self, document: Option<DocumentId>) -> bool {
+        self.awaited.is_none() && document == self.committed.as_ref().map(|(id, _)| *id)
+    }
 }
 
 /// The document an async Vault fill was asked for: the host session, the page and the document,
@@ -4892,13 +5035,20 @@ mod surface_tests {
                 "type": tag,
                 "kind": "page",
                 "data": { "requestId": "req-1" },
-                "url": "https://app.test/"
+                "url": "https://app.test/",
+                "document": 7
             })
             .to_string();
             let parsed: OverlayBridgeMessage =
                 serde_json::from_str(&raw).expect("toolbar bridge message must deserialize");
             match parsed {
-                OverlayBridgeMessage::WebToolbar { kind, data, url } => {
+                OverlayBridgeMessage::WebToolbar {
+                    kind,
+                    data,
+                    url,
+                    document,
+                } => {
+                    assert_eq!(document, Some(DocumentId(7)));
                     assert_eq!(kind, "page");
                     assert_eq!(data["requestId"], "req-1");
                     assert_eq!(url, "https://app.test/");

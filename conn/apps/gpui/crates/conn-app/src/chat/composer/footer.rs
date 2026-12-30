@@ -17,7 +17,7 @@ use super::super::color::{hsla, hsla_alpha};
 use super::super::icons;
 use super::Composer;
 use crate::a11y::ConnA11yExt as _;
-use crate::panels::chrome::{self, ConnTooltipExt as _};
+use crate::panels::chrome::{self, ConnTooltipExt as _, FloatingSurfaceExt as _};
 
 /// The height of everything in the composer's footer, its send button included, and its corners.
 pub(super) const FOOTER_CONTROL_HEIGHT_PX: f32 = chrome::BAR_CONTROL_PX;
@@ -232,15 +232,22 @@ pub(super) fn render_permissions_chip(
     if menu_open {
         let section =
             render_permissions_section(runtime_mode, options, preview, "footer", tokens, cx);
-        slot =
-            slot.child(
-                conn_ui::overlay::deferred(
-                    div().absolute().bottom_full().left_0().mb(px(4.0)).child(
-                        popover_surface("composer-permissions-popup", tokens).child(section),
-                    ),
-                )
-                .with_priority(3),
-            );
+        slot = slot.child(
+            conn_ui::overlay::deferred(
+                div().absolute().bottom_full().left_0().mb(px(4.0)).child(
+                    popover_surface("composer-permissions-popup", tokens)
+                        .test_support()
+                        .dismissed_by_press_on_sheet({
+                            let composer = cx.entity();
+                            move |_, cx| {
+                                composer.update(cx, |composer, cx| composer.close_overlays(cx))
+                            }
+                        })
+                        .child(section),
+                ),
+            )
+            .with_priority(3),
+        );
     }
     slot.into_any_element()
 }

@@ -549,7 +549,11 @@ pub(crate) fn render_thread_details_card(
                 app.copy_to_clipboard(text.clone(), cx);
                 app.close_details_copy_menu(cx);
             })),
-        );
+        )
+        .dismissed_by_press_on_sheet({
+            let app = cx.entity();
+            move |_, cx| app.update(cx, |app, cx| app.close_details_copy_menu(cx))
+        });
         card = card.child(
             conn_ui::overlay::deferred(anchored().position(*position).child(menu)).with_priority(7),
         );

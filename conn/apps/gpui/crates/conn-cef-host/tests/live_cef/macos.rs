@@ -18,12 +18,13 @@
 use conn_web::ipc::PeerRequirement;
 use conn_web::proxy::{HostProxy, PageHandle, PageRequest, ProxyError};
 use conn_web_proto::{
-    ClientToHost, ContextMenuEntry, ContextMenuReply, ContextMenuRequest, Cursor, DialogKind,
-    DialogRequest, DocumentId, EditCommand, ExecuteJs, Hello, HiddenMode, HostToClient,
-    INSPECT_COMMAND_ID, InputEvent, JsOutcome, KeyPhase, LoadEvent, MAX_DOCUMENT_BLOB_BYTES,
-    Modifiers, MouseButton, NetworkPolicy, OpaqueBlob, PageId, PagePolicy, PanelNetworkPolicy,
-    PickerMode, PickerRequest, PointerPhase, PopupPolicy, ProfileSelector, RejectReason, RequestId,
-    Role, ScriptOrigins, ScriptTokenTemplate, ScriptWorld,
+    ClientToHost, ConsoleAction, ConsoleRule, ContextMenuEntry, ContextMenuReply,
+    ContextMenuRequest, Cursor, DialogKind, DialogRequest, DocumentId, EditCommand, ExecuteJs,
+    Hello, HiddenMode, HostToClient, INSPECT_COMMAND_ID, InputEvent, JsOutcome, KeyPhase,
+    LoadEvent, MAX_DOCUMENT_BLOB_BYTES, Modifiers, MouseButton, NetworkPolicy, OpaqueBlob, PageId,
+    PagePolicy, PanelNetworkPolicy, PickerMode, PickerRequest, PointerPhase, PopupPolicy,
+    ProfileSelector, RejectReason, RequestId, Role, ScriptOrigins, ScriptTokenTemplate,
+    ScriptWorld,
 };
 use conn_web_proto::{
     CredentialField, CredentialSecret, CredentialTarget, FillCredential, FillCredentialOutcome,
@@ -144,6 +145,10 @@ const SCENARIOS: &[(&str, Scenario)] = &[
     (
         "history_goes_back_forward_and_reloads",
         history_goes_back_forward_and_reloads,
+    ),
+    (
+        "a_bridged_page_from_history_reports_once_it_committed",
+        a_bridged_page_from_history_reports_once_it_committed,
     ),
     (
         "a_document_blob_is_recovered_on_reattach_and_cleared_by_a_commit",
@@ -817,6 +822,18 @@ fn respond(mut stream: TcpStream) {
             stream,
             "HTTP/1.1 302 Found\r\nLocation: {to}\r\nCache-Control: no-store\r\n\
              Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return;
+    }
+    if path == "/toolbar-cached" {
+        // As Laravel answers: the browser keeps the page, and a history step takes it from there.
+        let body = "<!doctype html><title>toolbar</title><body>toolbar</body>";
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+             x-toolbar-summary: summary-{query}\r\nCache-Control: no-cache, private\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
         );
         return;
     }
@@ -3244,6 +3261,118 @@ fn history_goes_back_forward_and_reloads(session: &mut Session) {
     page.reload().expect("reload");
     let after = session.committed(id, &second);
     assert_ne!(before, after, "a reload commits a new document");
+    page.close().expect("close");
+}
+
+/// (23b) A step back or forward to a bridged page loads a new document from the browser's cache.
+/// Its toolbar headers are reported first, as for any load. Its commit comes from the renderer and
+/// its load from the browser process, so the load can end before the commit: the Browser panel's
+/// bridge then reaches no page in the document before it, and reports from the committed one.
+fn a_bridged_page_from_history_reports_once_it_committed(session: &mut Session) {
+    const BRIDGE: &str = include_str!("../../../conn-panel-browser/src/browser_overlay_bridge.js");
+    const PREFIX: &str = "__CONN_OVERLAY_RPC__:";
+    let origin = session.site_a.clone();
+    let bridged = format!("{origin}/toolbar-cached?history");
+    let plain = format!("{origin}/plain?toolbar-history");
+    let policy = PagePolicy {
+        console: vec![ConsoleRule {
+            levels: Vec::new(),
+            origin: None,
+            message_contains: Some(PREFIX.to_owned()),
+            action: ConsoleAction::Forward,
+        }],
+        ..PagePolicy::default()
+    };
+    let (page, first) = session.create_with(&plain, ProfileSelector::Shared, policy);
+    let id = page.id();
+    let mut before = first;
+    let mut late_commits = Vec::new();
+    let mut arrive = |url: &str| {
+        let mut seen = Vec::new();
+        let mut document = None;
+        let mut ended = None;
+        wait_event(&session.proxy, |event| {
+            match event {
+                HostToClient::ToolbarResponse(r) if r.page == id && r.url == url => {
+                    assert_eq!(r.summary.is_some(), url == bridged, "its own headers");
+                    seen.push("response");
+                }
+                HostToClient::DocumentCommitted(c) if c.page == id && c.url == url => {
+                    document = Some(c.document);
+                    seen.push("commit");
+                }
+                HostToClient::Load(LoadEvent::Start { page, url: at })
+                    if *page == id && at == url && seen.first() == Some(&"response") =>
+                {
+                    seen.push("start");
+                }
+                HostToClient::Load(LoadEvent::End { page, url: at, .. })
+                    if *page == id && at == url && seen.contains(&"start") =>
+                {
+                    ended = Some(Instant::now());
+                    seen.push("end");
+                }
+                _ => {}
+            }
+            (seen.len() == 4).then_some(())
+        });
+        assert_eq!(seen.first(), Some(&"response"), "the headers come first");
+        if seen.last() == Some(&"commit") {
+            late_commits.extend(ended.map(|at| at.elapsed()));
+        }
+        let document = document.expect("a commit");
+        let bridge = |document: DocumentId| {
+            let source = format!("window.__CONN_DOCUMENT__ = {};\n{BRIDGE}", document.0);
+            js(&page, document, &origin, &main_world(), &source)
+        };
+        assert!(
+            matches!(bridge(before), JsOutcome::DocumentChanged { .. }),
+            "the document before it is gone"
+        );
+        assert!(
+            matches!(bridge(document), JsOutcome::Value { .. }),
+            "the bridge runs in the committed document"
+        );
+        let report = wait_event(&session.proxy, |event| match event {
+            HostToClient::Console {
+                page,
+                message: Some(message),
+                ..
+            } if *page == id => message
+                .strip_prefix(PREFIX)
+                .and_then(|json| serde_json::from_str::<Value>(json).ok()),
+            _ => None,
+        });
+        assert_eq!(report["kind"], json!("ready"), "a new page reports");
+        assert_eq!(report["url"], json!(url), "of its own address");
+        assert_eq!(report["document"], json!(document.0), "naming itself");
+        before = document;
+    };
+    page.navigate(&bridged).expect("navigate");
+    arrive(&bridged);
+    page.navigate(&plain).expect("navigate");
+    arrive(&plain);
+    let served = || {
+        SERVED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|line| line.contains("/toolbar-cached?history"))
+            .count()
+    };
+    let loaded = served();
+    for _ in 0..10 {
+        page.go_back().expect("back");
+        arrive(&bridged);
+        page.go_forward().expect("forward");
+        arrive(&plain);
+    }
+    assert_eq!(served(), loaded, "history takes the page from the cache");
+    println!(
+        "  {} of 22 documents committed after their load ended, up to {:.1?} later",
+        late_commits.len(),
+        late_commits.iter().max().copied().unwrap_or_default()
+    );
     page.close().expect("close");
 }
 
