@@ -36,6 +36,7 @@ sequenceDiagram
     %%> Result:
     %%> - client calls `POST /api/v1/realtime/auth` for a 15-minute grant
     %%> - with `bus`: Conn connects to its `endpoints` with the grant's `ticket`, trusts only `root`, and subscribes to `bus.subject`. It tries a bus it cannot reach again, and does not go to NATS
+    %%> - Conn asks again when the Hub leaves the bus, since a former server may keep the app after a move. While it is still on that bus, a `null` `bus` counts only after 30 s: a Hub that restarts offers none until it is on the bus again
     %%> - without `bus`: the client connects to `url` over a NATS WebSocket with the grant's `token`, and subscribes to `subject`
   else refused
     G--xC: Error reply<br/>403 peer.identity_unknown · peer.origin_forbidden · node_access.required

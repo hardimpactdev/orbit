@@ -97,6 +97,9 @@ pub(super) enum Change {
     Notice(Notice),
     /// Some notices were missed.
     Missed,
+    /// The Hub left the bus. It may restart, or be on another one from now on: this bus tells of
+    /// nothing until it is back.
+    HubAway,
     /// The Hub is on the bus again. What it did while it was away was told to nobody.
     HubBack,
     /// It hears nothing: the connection or an attempt to connect ended, or the bus refused the
@@ -148,6 +151,11 @@ impl Link {
         (self.offer.clone(), self.client.clone())
     }
 
+    /// Whether the Hub is on this bus now.
+    pub(super) fn has_hub(&self) -> bool {
+        *self.hub.borrow() != HubPresence::Offline
+    }
+
     /// The next change. Dropping the future loses none.
     pub(super) async fn changed(&mut self) -> Change {
         loop {
@@ -161,9 +169,10 @@ impl Link {
                     }
                 }
                 Ok(()) = self.hub.changed() => {
-                    if *self.hub.borrow_and_update() != HubPresence::Offline {
-                        return Change::HubBack;
-                    }
+                    return match *self.hub.borrow_and_update() {
+                        HubPresence::Offline => Change::HubAway,
+                        HubPresence::Online { .. } => Change::HubBack,
+                    };
                 }
                 Some(change) = self.heard.recv() => {
                     // The connection it opened on may be gone already. The next one opens it again.

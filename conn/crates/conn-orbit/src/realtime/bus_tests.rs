@@ -1,12 +1,8 @@
 //! The follower on Orbit's message bus.
 //!
-//! `live_bus_*` run a real `orbit-bus` on loopback and need its binary in `ORBIT_TEST_BUS_SERVER`:
-//!
-//! ```sh
-//! dev/cargo.sh build --locked -p orbit-bus
-//! cd conn && ORBIT_TEST_BUS_SERVER=$PWD/../target/debug/orbit-bus \
-//!   ../dev/cargo.sh test --locked -p conn-orbit --lib realtime::bus_tests -- --include-ignored
-//! ```
+//! `live_bus_*` run a real `orbit-bus` on loopback and need its binary in `ORBIT_TEST_BUS_SERVER`.
+//! `conn/crates/conn-orbit/test-live-bus.sh` builds it from this tree and runs them with every other
+//! realtime test, as the task check does.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{SocketAddr, UdpSocket};
@@ -166,6 +162,7 @@ fn quick() -> Timing {
         retry: Duration::from_millis(50),
         longest_retry: Duration::from_millis(200),
         renew_early: Duration::from_secs(1),
+        unoffered: Duration::from_secs(3),
         poll: Duration::from_millis(300),
     }
 }
@@ -858,6 +855,114 @@ async fn live_bus_restart_hub_restart_and_move_each_read_everything() {
     let task = Heard::Tasks(TasksInvalidation::Task(5));
     assert_eq!(app.heard().await, task);
     assert!(!nats.visited(), "a bus that is offered led to NATS");
+}
+
+/// A node takes the bus role from a configured bus, which nobody stops: the Hub leaves it and goes to
+/// the next one. The former server keeps the app, so only the Hub's leave tells that the bus moved.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_BUS_SERVER"]
+async fn live_bus_move_is_followed_while_the_former_server_keeps_running() {
+    let fleet = Arc::new(Fleet::new());
+    let nats = Arc::new(Nats::new());
+    let mut former = fleet.serve(free_address());
+    let former_hub = fleet.hub(former.address).await;
+    // Where the Hub says the bus is; nowhere while it is on none.
+    let place = Arc::new(Mutex::new(Some(former.address)));
+    let (shows, grants) = (Arc::clone(&fleet), Arc::clone(&fleet));
+    let (at, url) = (Arc::clone(&place), nats.url());
+    let hub = Hub::new(
+        move || {
+            let place = *lock(&at);
+            let mut answer = shows.show("bus_show", place.unwrap_or_else(free_address));
+            answer.1["data"]["url"] = json!(url);
+            if place.is_none() {
+                answer.1["data"]["bus"] = Value::Null;
+            }
+            answer
+        },
+        // No ticket is due for renewal in this test.
+        move || grants.grant("ticket_grant", 1, 900),
+    );
+    let mut app = App::follow(&hub, quick());
+    app.is(TasksLiveStatus::Live).await;
+    app.reads_everything().await;
+    app.hears_nothing().await;
+
+    let next = fleet.serve(free_address());
+    let asked = hub.asked().0;
+    *lock(&place) = None;
+    drop(former_hub);
+    eventually("the Hub is asked where its bus is", async || {
+        hub.asked().0 > asked
+    })
+    .await;
+    let next_hub = fleet.hub(next.address).await;
+    *lock(&place) = Some(next.address);
+    app.reads_everything().await;
+    app.is(TasksLiveStatus::Live).await;
+    assert_eq!(apps(&next_hub).await.len(), 1);
+    app.hears_nothing().await;
+    tell(&next_hub, json!({"type": "task.updated", "id": 5})).await;
+    let task = Heard::Tasks(TasksInvalidation::Task(5));
+    assert_eq!(app.heard().await, task);
+    app.hears_nothing().await;
+
+    // The former server ran all along, and the app left it.
+    assert!(former.process.try_wait().unwrap().is_none());
+    let former_hub = fleet.hub(former.address).await;
+    assert_eq!(apps(&former_hub).await, [""; 0]);
+    assert!(!nats.visited(), "a bus that moves led to NATS");
+}
+
+/// A Hub that restarts offers no bus until it is on it again. That is no reason to leave the bus, unless
+/// it lasts.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_BUS_SERVER"]
+async fn live_bus_hub_restart_keeps_the_connection_until_the_bus_is_really_gone() {
+    let fleet = Arc::new(Fleet::new());
+    let nats = Arc::new(Nats::new());
+    let server = fleet.serve(free_address());
+    let hub_client = fleet.hub(server.address).await;
+    let address = server.address;
+    let offers = Arc::new(Mutex::new(true));
+    let (shows, grants) = (Arc::clone(&fleet), Arc::clone(&fleet));
+    let (offered, url) = (Arc::clone(&offers), nats.url());
+    let hub = Hub::new(
+        move || {
+            let mut answer = shows.show("bus_show", address);
+            answer.1["data"]["url"] = json!(url);
+            if !*lock(&offered) {
+                answer.1["data"]["bus"] = Value::Null;
+            }
+            answer
+        },
+        move || grants.grant("ticket_grant", 1, 900),
+    );
+    let mut app = App::follow(&hub, quick());
+    app.is(TasksLiveStatus::Live).await;
+    app.reads_everything().await;
+    let first = apps(&hub_client).await;
+    app.hears_nothing().await;
+
+    let asked = hub.asked().0;
+    *lock(&offers) = false;
+    drop(hub_client);
+    eventually("the Hub is asked", async || hub.asked().0 >= asked + 2).await;
+    let hub_client = fleet.hub(address).await;
+    *lock(&offers) = true;
+    app.reads_everything().await;
+    assert_eq!(apps(&hub_client).await, first, "it connected again");
+    assert_eq!(*app.status.borrow(), TasksLiveStatus::Live);
+    app.hears_nothing().await;
+    let settled = hub.asked();
+    app.hears_nothing().await;
+    assert_eq!(hub.asked(), settled, "it asks on although the Hub is back");
+    assert!(!nats.visited(), "a restart of the Hub led to NATS");
+
+    // The fleet gives its bus up, and nobody stops the server.
+    *lock(&offers) = false;
+    drop(hub_client);
+    eventually("NATS is used", async || nats.visited()).await;
 }
 
 /// The connection outlives its first ticket, and no ticket is logged or shown on the way.

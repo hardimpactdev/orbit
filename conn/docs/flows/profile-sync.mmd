@@ -32,7 +32,7 @@ sequenceDiagram
     Orbit->>NATS: Tell that a profile changed<br/>bus conn.events · NATS orbit.profiles.{id}.>
     %%> Invalidation-only contract:
     %%> - A notice only says that something changed, never secrets or full payloads. On the bus it does not name the profile, and every app reads its own
-    %%> - `conn-orbit::realtime` follows the bus whenever the Hub offers one, and NATS only when it offers none
+    %%> - `conn-orbit::realtime` follows the bus whenever the Hub offers one, and NATS only when it offers none. When the Hub leaves the bus, it asks where to go on
     NATS-->>ClientB: Deliver invalidation notice<br/>coalesced over 250 ms
     %%> Fallback safety:
     %%> - While disconnected, `conn-orbit::realtime` tries again and polls every 30s. After each connect, bus move or Hub restart it asks for a full read, and while it is on the bus it does not poll

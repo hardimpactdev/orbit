@@ -304,6 +304,9 @@ struct Timing {
     longest_retry: Duration,
     /// How long before its end a bus ticket is renewed: enough for a few attempts.
     renew_early: Duration,
+    /// How long a bus this client is on may be offered no more before it is gone. A Hub that restarts, or
+    /// moves to another bus, offers none until it is on it.
+    unoffered: Duration,
     poll: Duration,
 }
 
@@ -314,6 +317,7 @@ impl Default for Timing {
             retry: RETRY,
             longest_retry: Duration::from_secs(30),
             renew_early: Duration::from_secs(60),
+            unoffered: Duration::from_secs(30),
             poll: ORBIT_TASKS_REFRESH,
         }
     }
@@ -909,13 +913,15 @@ impl Follower {
     }
 
     /// Asks the Hub how to follow it, and follows the bus for as long as it offers one. A bus that
-    /// cannot be used is tried again.
+    /// cannot be used is tried again. Once the Hub leaves the bus it is asked where to go on.
     async fn follow_bus(&mut self) -> Next {
         let mut link: Option<bus::Link> = None;
         let mut live = false;
         let mut backoff = Backoff::new(self.timing);
         let mut ask_at = Instant::now();
         let mut renew_at = ask_at;
+        // Since when the Hub offers no bus, while this client is on one.
+        let mut unoffered: Option<Instant> = None;
         let mut asking: Option<Pin<Box<dyn Future<Output = Result<Asked, GrantError>> + Send>>> =
             None;
         loop {
@@ -938,20 +944,31 @@ impl Follower {
                 } => {
                     asking = None;
                     match answer {
-                        Ok(Asked::Nats(config)) => return Next::Nats(config),
+                        Ok(Asked::Nats(config)) => {
+                            let since = *unoffered.get_or_insert_with(Instant::now);
+                            if !live || since.elapsed() >= self.timing.unoffered {
+                                return Next::Nats(config);
+                            }
+                            ask_at = backoff.again();
+                        }
                         Err(GrantError::Refused(reason)) => return Next::Refused(reason),
                         Ok(Asked::Renewed { renew_at: at }) => {
+                            unoffered = None;
                             renew_at = at;
-                            if live {
+                            // Without the Hub the bus may still be about to move.
+                            if live && link.as_ref().is_some_and(bus::Link::has_hub) {
                                 backoff.reset();
+                                ask_at = at;
+                            } else {
+                                ask_at = backoff.again();
                             }
-                            ask_at = if live { at } else { backoff.again() };
                         }
                         Ok(Asked::Bus { offer, ticket, renew_at: at }) => {
                             if live {
                                 self.lost();
                             }
                             live = false;
+                            unoffered = None;
                             renew_at = at;
                             // The former one leaves its bus first.
                             drop(link.take());
@@ -974,16 +991,29 @@ impl Follower {
                 } => match change {
                     bus::Change::Open => {
                         live = true;
+                        unoffered = None;
                         backoff.reset();
-                        ask_at = renew_at;
+                        ask_at = if link.as_ref().is_some_and(bus::Link::has_hub) {
+                            renew_at
+                        } else {
+                            backoff.again()
+                        };
                         self.status.send_replace(TasksLiveStatus::Live);
                         self.outlet.pending.refresh_all();
                     }
                     bus::Change::Notice(notice) => notice.apply(&mut self.outlet.pending),
                     bus::Change::Missed => self.outlet.pending.refresh_all(),
+                    bus::Change::HubAway => {
+                        if live {
+                            ask_at = backoff.again();
+                        }
+                    }
                     bus::Change::HubBack => {
                         // One that hears nothing yet reads everything once it does.
                         if live {
+                            unoffered = None;
+                            backoff.reset();
+                            ask_at = renew_at;
                             self.outlet.pending.refresh_all();
                         }
                     }
@@ -991,6 +1021,8 @@ impl Follower {
                         if live {
                             live = false;
                             self.lost();
+                            // The Hub seemed to leave as well.
+                            backoff.reset();
                             // It connects again on its own, unless the bus moved or lets it in no more.
                             ask_at = backoff.again();
                         } else {
