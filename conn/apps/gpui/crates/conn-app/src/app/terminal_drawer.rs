@@ -37,12 +37,13 @@ pub(crate) fn render_terminal_drawer(
         .cursor(CursorStyle::ResizeUpDown)
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|app, event: &MouseDownEvent, _, cx| {
+            cx.listener(|app, event: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 if event.click_count >= 2 {
                     app.reset_terminal_drawer_height(cx);
                 } else {
-                    app.begin_terminal_drawer_drag(f32::from(event.position.y), cx);
+                    let height = f32::from(window.viewport_size().height);
+                    app.begin_terminal_drawer_drag(f32::from(event.position.y), height, cx);
                 }
             }),
         );

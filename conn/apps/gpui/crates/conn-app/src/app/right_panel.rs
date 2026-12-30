@@ -14,7 +14,8 @@ use crate::shell::{PANEL_GAP_PX, is_narrow, narrow_panel_width};
 
 use super::{
     ConnMacApp, FilesSubscription, PRIMARY_NOT_READY, PanelOrigin, SeamDrag,
-    TERMINAL_DRAWER_DEFAULT_PX, agent_panel_tab, clamp_terminal_drawer_height,
+    TERMINAL_DRAWER_DEFAULT_PX, TERMINAL_DRAWER_MIN_PX, agent_panel_tab,
+    clamp_terminal_drawer_height,
 };
 
 impl ConnMacApp {
@@ -364,12 +365,17 @@ impl ConnMacApp {
         cx.notify();
     }
 
-    /// Starts dragging the terminal drawer's top edge from pointer height `y`.
-    pub(crate) fn begin_terminal_drawer_drag(&mut self, y: f32, cx: &mut Context<'_, Self>) {
-        self.seam_drag = Some(SeamDrag::TerminalDrawer {
-            from_y: y,
-            start: self.terminal_drawer_height,
-        });
+    /// Starts dragging the terminal drawer's top edge from pointer height `y`, in a window
+    /// `viewport_h` high. It moves from where it stands, which a short window puts lower than the
+    /// height kept for it.
+    pub(crate) fn begin_terminal_drawer_drag(
+        &mut self,
+        y: f32,
+        viewport_h: f32,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let (_, start) = self.chat_and_drawer_heights(viewport_h, cx);
+        self.seam_drag = Some(SeamDrag::TerminalDrawer { from_y: y, start });
         cx.notify();
     }
 
@@ -1179,12 +1185,32 @@ impl ConnMacApp {
 
     /// Applies one pointer move of a seam drag: the width follows the pointer between its
     /// minimum and what the window leaves (`LayoutState::drag_sidebar_width`).
-    pub(super) fn apply_seam_drag(&mut self, drag: SeamDrag, x: f32, y: f32, viewport: (f32, f32)) {
+    pub(super) fn apply_seam_drag(
+        &mut self,
+        drag: SeamDrag,
+        x: f32,
+        y: f32,
+        viewport: (f32, f32),
+        cx: &mut Context<'_, Self>,
+    ) {
         let (viewport_w, viewport_h) = viewport;
         match drag {
             SeamDrag::TerminalDrawer { from_y, start } => {
-                self.terminal_drawer_height =
-                    clamp_terminal_drawer_height(start + (from_y - y), viewport_h);
+                let wanted = start + (from_y - y);
+                let (kept, (_, shown)) = (
+                    self.terminal_drawer_height,
+                    self.chat_and_drawer_heights(viewport_h, cx),
+                );
+                // As for the thread list: what is shown at the wanted height is where it stops.
+                self.terminal_drawer_height = wanted;
+                let (_, height) = self.chat_and_drawer_heights(viewport_h, cx);
+                if height != wanted {
+                    self.seam_drag = Some(SeamDrag::TerminalDrawer {
+                        from_y: y,
+                        start: height,
+                    });
+                }
+                self.terminal_drawer_height = if height == shown { kept } else { height };
             }
             SeamDrag::Sidebar {
                 from_x,
@@ -1244,7 +1270,13 @@ impl ConnMacApp {
 
     /// Moves the gap beside the sidebar or the right panel `by` points to the right, within the
     /// same limits as a drag, and keeps the width.
-    pub(super) fn move_seam_by(&mut self, right_panel: bool, by: f32, viewport: (f32, f32)) {
+    pub(super) fn move_seam_by(
+        &mut self,
+        right_panel: bool,
+        by: f32,
+        viewport: (f32, f32),
+        cx: &mut Context<'_, Self>,
+    ) {
         let drag = if right_panel {
             let width = self.right_panel_effective_width(viewport.0);
             SeamDrag::RightPanel {
@@ -1259,7 +1291,7 @@ impl ConnMacApp {
                 initial: self.layout.sidebar_width,
             }
         };
-        self.apply_seam_drag(drag, by, 0.0, viewport);
+        self.apply_seam_drag(drag, by, 0.0, viewport, cx);
         self.seam_drag = None;
         self.remember_seam_width(drag);
     }
@@ -1327,6 +1359,46 @@ impl ConnMacApp {
             width -= self.right_panel_effective_width(viewport_w) + PANEL_GAP_PX;
         }
         width.max(0.0)
+    }
+
+    /// The right panel's content width as drawn: a panel that fills the window has what the sidebar
+    /// leaves. A conversation it shows is laid out for it (`ChatWidth`).
+    pub(super) fn right_panel_drawn_width(&self, viewport_w: f32) -> f32 {
+        if self.right_panel_maximized {
+            (viewport_w - self.chat_column_left(viewport_w)).max(0.0)
+        } else {
+            self.right_panel_effective_width(viewport_w)
+        }
+    }
+
+    /// Whether the terminal stands under the thread. The right panel's Terminal tab shows the same
+    /// view, so the drawer yields to it.
+    pub(super) fn terminal_drawer_visible(&self) -> bool {
+        self.terminal_drawer_open
+            && !(self.layout.right_panel_open
+                && self.layout.right_panel_tab == RightPanelTab::Terminal)
+    }
+
+    /// The heights the thread and the terminal under it are drawn at in a window `viewport_h` high:
+    /// the thread's card's content, less the terminal at the height kept for it. In a short window
+    /// the terminal gives way to the thread's least height, down to its own. The kept height shows
+    /// again once there is room.
+    pub(super) fn chat_and_drawer_heights(
+        &self,
+        viewport_h: f32,
+        cx: &mut Context<'_, Self>,
+    ) -> (f32, f32) {
+        let card = viewport_h
+            - self.geometry.header_height_px
+            - self.geometry.shell_inset_px
+            - 2.0 * crate::shell::CARD_EDGE_PX;
+        if !self.terminal_drawer_visible() {
+            return (card, 0.0);
+        }
+        let least = self.chat.update(cx, |chat, cx| chat.least_height_px(cx));
+        let drawer = clamp_terminal_drawer_height(self.terminal_drawer_height, viewport_h)
+            .min((card - least).max(TERMINAL_DRAWER_MIN_PX));
+        (card - drawer, drawer)
     }
 
     /// Keeps the width a finished seam drag ended on, when it moved (`finish` in

@@ -134,24 +134,38 @@ pub(crate) use self::composer::{
 use self::composer::{Composer, ComposerEvent};
 use self::viewport::TimelineViewport;
 
-/// Centered chat content lane width matching Conn's `--chat-content-max-width` (`46rem`).
-const CHAT_CONTENT_MAX_WIDTH_PX: f32 = 736.0;
-/// Horizontal lane padding matching `.chat-composer-lane` / `.messages-timeline-scroll` (`3rem`).
-const CHAT_LANE_PADDING_X_PX: f32 = 48.0;
-/// The lane padding of a [`ChatWidth::Narrow`] thread.
-const CHAT_NARROW_LANE_PADDING_X_PX: f32 = 16.0;
+/// The thread's one column, as in the design lab: the composer's box at its widest. What is attached
+/// to the composer is as wide, and the messages' text starts and ends where the composer's does.
+const THREAD_COLUMN_PX: f32 = 736.0;
+/// From the composer's edge to its text, and so to that of the messages.
+const COMPOSER_TEXT_PX: f32 = 16.0;
+/// The least space between the composer and the thread's card on each side and under it. The card
+/// paints [`crate::shell::CARD_EDGE_PX`] of it itself.
+const COLUMN_INSET_PX: f32 = conn_ui::chrome::BAR_INSET_PX - crate::shell::CARD_EDGE_PX;
 /// The widest thread laid out [`ChatWidth::Narrow`].
 pub(crate) const CHAT_NARROW_MAX_WIDTH_PX: f32 = 360.0;
+/// The space beside the composer that the whole prompt minimap needs.
+const MINIMAP_GUTTER_PX: f32 = 48.0;
 
-/// How the thread is laid out for the width it is drawn at. A narrow thread (beside a wide
-/// right panel) has 16px side padding instead of 48px, and the header's project name and the
-/// composer's effort label hide. Every part of the thread reads the same value, so messages,
-/// the composer and the measured row heights never disagree while a seam is dragged.
+/// The width of the messages' text in a timeline `timeline_px` wide: what the composer's text has
+/// at that width. The rows are drawn at it and their heights are measured at it. The scrollbar
+/// lies over the timeline and takes nothing from it.
+#[must_use]
+fn text_column_px(timeline_px: f32) -> f32 {
+    let composer = (timeline_px - 2.0 * COLUMN_INSET_PX).min(THREAD_COLUMN_PX);
+    (composer - 2.0 * COMPOSER_TEXT_PX).max(0.0)
+}
+
+/// How the thread is laid out for the width it is drawn at. A narrow thread (beside a wide right
+/// panel) leaves out the header's project name and the composer's effort label. Only a wide one
+/// has room beside the composer for the whole prompt minimap; the others show its compact form in
+/// the space beside the messages' text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ChatWidth {
-    #[default]
-    Regular,
     Narrow,
+    Regular,
+    #[default]
+    Wide,
 }
 
 impl ChatWidth {
@@ -160,8 +174,10 @@ impl ChatWidth {
     pub(crate) fn of(width_px: f32) -> Self {
         if width_px <= CHAT_NARROW_MAX_WIDTH_PX {
             Self::Narrow
-        } else {
+        } else if width_px < THREAD_COLUMN_PX + 2.0 * MINIMAP_GUTTER_PX {
             Self::Regular
+        } else {
+            Self::Wide
         }
     }
 
@@ -170,13 +186,9 @@ impl ChatWidth {
         self == Self::Narrow
     }
 
-    /// Side padding of the message lane and the composer lane.
     #[must_use]
-    pub(crate) fn lane_padding_px(self) -> f32 {
-        match self {
-            Self::Regular => CHAT_LANE_PADDING_X_PX,
-            Self::Narrow => CHAT_NARROW_LANE_PADDING_X_PX,
-        }
+    pub(crate) fn is_wide(self) -> bool {
+        self == Self::Wide
     }
 }
 /// Left and right inset of timeline content from the divider lines. Zero: the header text,
@@ -191,8 +203,15 @@ const ASSISTANT_META_HEIGHT_PX: f32 = ASSISTANT_META_GAP_PX + card_face::CARD_AC
 /// The `pt-0.5` above the actions row under a user bubble, and that row's height.
 const USER_ACTIONS_PAD_TOP_PX: f32 = 2.0;
 const USER_ACTIONS_HEIGHT_PX: f32 = USER_ACTIONS_PAD_TOP_PX + card_face::CARD_ACTION_BOX_PX;
+/// A one-line banner over the composer, its line and the space under it included.
+const BANNER_ROOM_PX: f32 = 46.0;
 /// The composer card's top, under the timeline's bottom edge: the composer lane's own padding.
 const COMPOSER_CARD_INSET_PX: f32 = 8.0;
+/// The room the end of the timeline needs above the composer and what is attached to it: the end gap,
+/// and the last line of a message over its actions row. The lane's own padding is part of it.
+const LATEST_ROOM_PX: f32 =
+    timeline_spacing::END_GAP_PX + ASSISTANT_META_HEIGHT_PX + BODY_LINE_HEIGHT_PX
+        - COMPOSER_CARD_INSET_PX;
 /// Work-log row: minimum height, icon size and icon-to-label gap (`min-h-6`, `size-4`). The
 /// icon box is exactly the icon wide, so the icon sits on the row's left edge.
 const WORK_ROW_MIN_HEIGHT_PX: f32 = 24.0;
@@ -593,10 +612,16 @@ pub(crate) struct ChatView {
     next_thumb_request: std::cell::Cell<u64>,
     /// The window's scale factor while timeline rows render; thumbnails decode at it.
     thumb_scale: f32,
-    /// Content width shared by the composer and timeline rows, updated in `TimelineStack::prepaint`.
+    /// The width of the messages' text ([`text_column_px`]), measured in `TimelineStack::prepaint`
+    /// before any row is: rows are drawn at it and measured at it.
     sent_lane_px: f32,
     /// The layout for the width the app draws the thread at (`ConnMacApp::chat_column_width`).
     width: ChatWidth,
+    /// The height the app draws the thread at (`ConnMacApp::chat_height`).
+    height_px: f32,
+    /// Where the timeline shows: down to the composer and what is attached to it. Rows are painted
+    /// and take the pointer only there (`timeline_layout::ShownRow`).
+    timeline_shown: Rc<Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
     /// Whether a narrow window's side cards lie over the thread.
     under_side_cards: bool,
     /// The latest run when it was interrupted (`You stopped after ...`).
@@ -928,7 +953,9 @@ impl ChatView {
             next_thumb_request: std::cell::Cell::new(0),
             thumb_scale: 1.0,
             sent_lane_px: 0.0,
-            width: ChatWidth::Regular,
+            width: ChatWidth::default(),
+            height_px: f32::MAX,
+            timeline_shown: Rc::default(),
             under_side_cards: false,
             interrupted_run_id: None,
             copied_message_key: None,
@@ -1159,12 +1186,15 @@ impl ChatView {
     pub(crate) fn set_draft(&mut self, draft: Option<DraftViewInfo>, cx: &mut Context<'_, Self>) {
         let is_draft = draft.is_some();
         let launching = draft.as_ref().is_some_and(|d| d.launching);
+        // A draft stands in the middle until its first message shows above it.
+        let docked = draft.as_ref().is_none_or(|d| d.has_optimistic_timeline);
         if self.draft != draft {
             self.draft = draft;
             cx.notify();
         }
-        self.composer
-            .update(cx, |c, cx| c.set_draft_mode(is_draft, launching, cx));
+        self.composer.update(cx, |c, cx| {
+            c.set_draft_mode(is_draft, docked, launching, cx)
+        });
     }
 
     /// True if `entry_id` is currently rendered as an optimistic send bubble.
@@ -1336,10 +1366,57 @@ impl ChatView {
         if self.width == width {
             return;
         }
+        // The minimap moves to another place, where it hears of no pointer that leaves it.
+        if self.width.is_wide() != width.is_wide() {
+            self.toc_hovered_slot = None;
+        }
         self.width = width;
         self.composer
             .update(cx, |c, cx| c.set_chat_width(width, cx));
         cx.notify();
+    }
+
+    /// Lays the composer and what is attached to it out for the height the app draws the thread at.
+    pub(crate) fn set_height(&mut self, height_px: f32, cx: &mut Context<'_, Self>) {
+        if self.height_px != height_px {
+            self.height_px = height_px;
+            cx.notify();
+        }
+    }
+
+    /// The room the end of the timeline needs over the dock ([`LATEST_ROOM_PX`]). A waiting question's
+    /// own row draws nothing until it is answered, but keeps its gap under the last message.
+    fn latest_room_px(&self) -> f32 {
+        let question_gap = timeline_spacing::BLOCK_GAP_PX
+            - timeline_spacing::BODY_INK_BOTTOM_PX
+            - ASSISTANT_META_HEIGHT_PX
+            - timeline_spacing::WORK_ROW_INK_TOP_PX;
+        if self.request_stack.is_empty() {
+            LATEST_ROOM_PX
+        } else {
+            LATEST_ROOM_PX + question_gap
+        }
+    }
+
+    /// The least height the thread needs: the composer and all that is attached to it, whole, with
+    /// the prompt and a request at their least, under the end of the timeline. The terminal under
+    /// the thread gives way for it, and in a short thread the prompt and the request do.
+    pub(crate) fn least_height_px(&mut self, cx: &App) -> f32 {
+        // The requests the next frame shows.
+        self.refresh_request_stack(cx);
+        let banners = self.unstarted_prompts.len()
+            + usize::from(self.error_banner.is_some() || self.visible_notice().is_some());
+        let request = match self.request_stack.len() {
+            0 => 0.0,
+            total => request_stack::min_height_px(total),
+        };
+        self.latest_room_px()
+            + COMPOSER_CARD_INSET_PX
+            + banners as f32 * BANNER_ROOM_PX
+            + request
+            + self.queue_closed_px()
+            + self.goal.tray_px()
+            + self.composer.read(cx).least_height_px()
     }
 
     /// Whether a narrow window's side cards lie over the thread. What stays over the timeline is

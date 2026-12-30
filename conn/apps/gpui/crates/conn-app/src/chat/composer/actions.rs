@@ -17,13 +17,10 @@ use super::super::color::{hsla, hsla_alpha};
 use super::super::icons;
 use super::super::spinner::TurningArc;
 use super::Composer;
+use super::footer::{FOOTER_CONTROL_HEIGHT_PX, FOOTER_CONTROL_RADIUS_PX};
 use crate::a11y::ConnA11yExt as _;
 use crate::panels::chrome::ConnTooltipExt as _;
 
-/// Primary send/stop button size matching `sm:h-8 sm:w-8` (`32px`).
-pub(super) const PRIMARY_ACTION_SIZE_PX: f32 = 32.0;
-/// Plan follow-up pill height matching `sm:h-8` (`32px`).
-const PILL_HEIGHT_PX: f32 = 32.0;
 /// Superheroicons concept for Lucide `ListPlus` (queue a follow-up).
 const ICON_QUEUE: &str = "superhero/list-add.svg";
 /// Superheroicons concept for Lucide `PlayIcon` (resume thread).
@@ -286,7 +283,7 @@ pub(super) fn render_primary_action(
                 .a11y_button("composer.refine", *label)
                 .child(*label)
                 .px(px(16.0))
-                .rounded_full()
+                .rounded(px(FOOTER_CONTROL_RADIUS_PX))
                 .when(!*disabled, |el| {
                     el.on_click(cx.listener(|composer, _, window, cx| {
                         composer.submit_with_dispatch(None, window, cx);
@@ -313,8 +310,8 @@ fn render_stop_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(PRIMARY_ACTION_SIZE_PX))
-        .rounded_full()
+        .size(px(FOOTER_CONTROL_HEIGHT_PX))
+        .rounded(px(FOOTER_CONTROL_RADIUS_PX))
         .cursor_pointer()
         .bg(hsla_alpha(tokens.destructive, 0.90))
         .hover(|s| s.bg(hsla(tokens.destructive)))
@@ -338,7 +335,7 @@ fn render_stop_button(
         .into_any_element()
 }
 
-/// `messageActionPillClassName`: `rounded-full bg-message-action font-medium text-sm`.
+/// A labelled primary action: the send button's height and fill. The caller rounds it.
 fn message_action_pill(
     id: &'static str,
     disabled: bool,
@@ -356,7 +353,7 @@ fn message_action_pill(
         .flex_none()
         .items_center()
         .justify_center()
-        .h(px(PILL_HEIGHT_PX))
+        .h(px(FOOTER_CONTROL_HEIGHT_PX))
         .text_size(px(13.0))
         .line_height(px(20.0))
         .font_weight(FontWeight::MEDIUM)
@@ -384,7 +381,7 @@ fn render_implement_split(
         .a11y_button("composer.implement", label)
         .child(label)
         .px(px(16.0))
-        .rounded_l_full()
+        .rounded_l(px(FOOTER_CONTROL_RADIUS_PX))
         .when(!disabled, |el| {
             el.on_click(cx.listener(|composer, _, window, cx| {
                 composer.submit_with_dispatch(None, window, cx);
@@ -393,7 +390,7 @@ fn render_implement_split(
     let right = message_action_pill("chat-composer-implement-menu", disabled, tokens)
         .a11y_button("composer.implement-actions", "Implementation actions")
         .px(px(8.0))
-        .rounded_r_full()
+        .rounded_r(px(FOOTER_CONTROL_RADIUS_PX))
         .border_l_1()
         .border_color(hsla_alpha(tokens.primary_foreground, 0.20))
         .child(icons::icon(icons::CARET_DOWN, 14.0, primary_fg))
@@ -487,8 +484,8 @@ fn render_send_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(PRIMARY_ACTION_SIZE_PX))
-        .rounded_full()
+        .size(px(FOOTER_CONTROL_HEIGHT_PX))
+        .rounded(px(FOOTER_CONTROL_RADIUS_PX))
         .bg(bg)
         .when(!state.disabled, |el| {
             el.cursor_pointer()

@@ -16,6 +16,8 @@ pub(crate) struct RenderCounts {
     pub(crate) right_panel: u64,
     /// The chat view.
     pub(crate) chat: u64,
+    /// Times the open timeline measured every row again.
+    pub(crate) timeline_remeasure: u64,
 }
 
 impl std::ops::Sub for RenderCounts {
@@ -28,6 +30,7 @@ impl std::ops::Sub for RenderCounts {
             header: self.header - earlier.header,
             right_panel: self.right_panel - earlier.right_panel,
             chat: self.chat - earlier.chat,
+            timeline_remeasure: self.timeline_remeasure - earlier.timeline_remeasure,
         }
     }
 }

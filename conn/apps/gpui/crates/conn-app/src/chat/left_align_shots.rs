@@ -81,6 +81,21 @@ pub(super) fn render_pngs(
     thread: &dyn Fn() -> ThreadState,
     setup: &dyn Fn(&mut crate::chat::ChatView, &mut gpui_kit::Context<'_, crate::chat::ChatView>),
 ) {
+    render_pngs_at(dir, prefix, None, thread, setup, &|_| {});
+}
+
+/// [`render_pngs`] with the thread alone in the window at `chat_px` wide, or beside the thread
+/// list in the usual window, after `check` has seen the last frame.
+fn render_pngs_at(
+    dir: &Path,
+    prefix: &str,
+    chat_px: Option<f32>,
+    thread: &dyn Fn() -> ThreadState,
+    setup: &dyn Fn(&mut crate::chat::ChatView, &mut gpui_kit::Context<'_, crate::chat::ChatView>),
+    check: &dyn Fn(&gpui_kit::Window),
+) {
+    // The thread's card stands 4px from the window's sides.
+    let width_px = chat_px.map_or(WIDTH_PX, |chat| chat + 8.0);
     std::fs::create_dir_all(dir).expect("an output folder");
     // `current_platform(true)` needs the main thread, which libtest does not give a test.
     let mut ctx = gpui_kit::HeadlessAppContext::with_platform(
@@ -100,7 +115,7 @@ pub(super) fn render_pngs(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                         Point::default(),
-                        size(px(WIDTH_PX), px(HEIGHT_PX)),
+                        size(px(width_px), px(HEIGHT_PX)),
                     ))),
                     focus: false,
                     show: false,
@@ -120,6 +135,9 @@ pub(super) fn render_pngs(
                 app.set_thread_for_test("thread-selected".to_owned(), thread(), cx);
                 let chat = app.chat_for_test();
                 chat.update(cx, |chat, cx| setup(chat, cx));
+                if chat_px.is_some() && app.layout().sidebar_open {
+                    app.toggle_sidebar(cx);
+                }
             });
         });
         for _ in 0..4 {
@@ -127,6 +145,8 @@ pub(super) fn render_pngs(
                 .expect("a frame");
             ctx.run_until_parked();
         }
+        ctx.update_window(window, |_, w, _| check(w))
+            .expect("a window");
         let image = ctx.capture_screenshot(window).expect("a screenshot");
         image
             .save(dir.join(format!("{prefix}-{label}.png")))
@@ -211,7 +231,8 @@ fn warnings_thread() -> ThreadState {
     thread
 }
 
-/// Renders the thread timeline offscreen to PNG in Dark Ocean and Light.
+/// Renders the thread timeline offscreen to PNG in Dark Ocean and Light, beside the thread list
+/// and alone at the widths where its layout changes. Each has one column.
 ///
 /// `CONN_THREAD_SHOTS_DIR=<dir> CONN_THREAD_SHOTS_PREFIX=after cargo test -p conn-app
 /// render_thread_align_screenshots -- --ignored`
@@ -222,9 +243,40 @@ fn render_thread_align_screenshots() {
         return;
     };
     let prefix = std::env::var("CONN_THREAD_SHOTS_PREFIX").unwrap_or_else(|_| "shot".to_owned());
-    render_pngs(Path::new(&dir), &prefix, &thread, &|chat, cx| {
-        chat.toggle_expanded(GROUP, cx);
-    });
+    for chat_px in [
+        None,
+        Some(280.0),
+        Some(360.0),
+        Some(361.0),
+        Some(760.0),
+        Some(1000.0),
+    ] {
+        let name = chat_px.map_or_else(|| prefix.clone(), |chat| format!("{prefix}-{chat}"));
+        render_pngs_at(
+            Path::new(&dir),
+            &name,
+            chat_px,
+            &thread,
+            &|chat, cx| chat.toggle_expanded(GROUP, cx),
+            &|window| {
+                let chat = window.find("conn-chat-column").bounds();
+                // The chat column's bounds leave out the 4px beside a card with no neighbour.
+                let mut card = chat;
+                if chat_px.is_some() {
+                    card.origin.x += px(4.0);
+                    card.size.width -= px(8.0);
+                } else {
+                    card.size.width -= px(4.0);
+                }
+                crate::ui_tests::narrow_thread::assert_one_column(
+                    window,
+                    card,
+                    &["assistant-body-answer-1", "work-header-work-group-think-1"],
+                    "chat-user-u-1",
+                );
+            },
+        );
+    }
 }
 
 /// Renders a timeline with three warnings (the first one expanded), an info pill and a Conn tool

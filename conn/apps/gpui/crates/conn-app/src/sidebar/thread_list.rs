@@ -93,8 +93,6 @@ const LIST_SPACE_PX: f32 = 16.0;
 const ROW_RADIUS_PX: f32 = 8.0;
 /// `h-9` (`36px`) slim settled rows.
 const SLIM_ROW_HEIGHT_PX: f32 = 36.0;
-/// The composer card's bottom gap. It keeps its own value: the list's padding does not move it.
-pub(crate) const SIDEBAR_LAST_LINE_BOTTOM_INSET_PX: f32 = 16.0;
 /// `size-7` (`28px`) for `SidebarHeaderIconButton` and `SidebarTrigger`.
 const HEADER_ICON_BTN_PX: f32 = 28.0;
 /// `gap-1` (`4px`) between the refresh button and Settings at the right of the sidebar header.

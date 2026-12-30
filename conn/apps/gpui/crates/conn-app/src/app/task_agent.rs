@@ -488,6 +488,12 @@ impl ConnMacApp {
         self.task_agent_session_refused(environment_id, &error, cx)
     }
 
+    /// Test helper: the agent page's conversation.
+    #[cfg(test)]
+    pub(crate) fn task_agent_chat_for_test(&self) -> Option<Entity<ChatView>> {
+        self.task_agent.as_ref().map(|view| view.chat.clone())
+    }
+
     /// Test helper: the agent page's machine and thread.
     #[cfg(test)]
     pub(crate) fn task_agent_for_test(&self) -> Option<(String, String)> {

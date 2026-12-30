@@ -172,6 +172,94 @@ fn render_composer_shadow_screenshots() {
     }
 }
 
+/// Messages show only above the composer and what is attached to it. Around and between them is
+/// the thread's card: the same pixels whether a message with fills of its own is scrolled behind
+/// them or the thread is short, in the translucent dark theme as well.
+#[test]
+fn messages_stop_above_the_composer_and_its_tray() {
+    use conn_state::TimelineEntry;
+    let scene = |long: bool| {
+        let mut thread = queued_thread(3, 0);
+        if long {
+            let code = "let shown = false; ".repeat(12);
+            let block = format!("```rust\n{}```\n", format!("{code}\n").repeat(60));
+            thread.entries.insert(
+                1,
+                TimelineEntry::Assistant {
+                    id: "long".to_owned(),
+                    markdown: block,
+                    streaming: false,
+                    created_at: None,
+                    run_id: Some("run-1".to_owned()),
+                    status: conn_state::ItemStatus::Completed,
+                },
+            );
+        }
+        thread
+    };
+    let mut ctx = headless_context();
+    for (theme_id, theme) in THEMES {
+        let mut images = Vec::new();
+        for long in [false, true] {
+            let (window, _, app) = super::card_shots::open_thread_scene_app(
+                &mut ctx,
+                theme_id,
+                WIDTH_PX,
+                HEIGHT_PX,
+                scene(long),
+                |_| {},
+            );
+            let chat = ctx.update(|cx| app.read(cx).chat_for_test());
+            if long {
+                ctx.update(|cx| {
+                    chat.update(cx, |chat, cx| chat.scroll_timeline_by_for_test(-500.0, cx));
+                });
+                settle(&mut ctx, window);
+            }
+            let card = bounds_of(&mut ctx, window, "Message input card");
+            // Two cards of the pile peek out 6px each above the tray.
+            let mut pile = bounds_of(&mut ctx, window, "Queued messages");
+            pile.origin.y -= gpui_kit::px(12.0);
+            let image = ctx
+                .capture_screenshot(window)
+                .unwrap_or_else(|error| panic!("no screenshot: {error}"));
+            images.push((image, card, pile));
+        }
+        let (short, card, pile) = &images[0];
+        let (long, long_card, long_pile) = &images[1];
+        assert_eq!((card, pile), (long_card, long_pile), "{theme}");
+        let scale = short.width() as f32 / WIDTH_PX;
+        let device = |points: gpui_kit::Pixels| (f32::from(points) * scale).round() as u32;
+        let apart = |columns: std::ops::Range<u32>, rows: std::ops::Range<u32>| {
+            let mut most = 0;
+            for y in rows {
+                for x in columns.clone() {
+                    let (a, b) = (short.get_pixel(x, y), long.get_pixel(x, y));
+                    most = (0..3).map(|c| a[c].abs_diff(b[c])).fold(most, u8::max);
+                }
+            }
+            most
+        };
+        let (left, right) = (device(card.left()), device(card.right()));
+        // Beside the tray, and under the composer.
+        let beside = apart(
+            left..left + 30,
+            device(pile.top()) + 2..device(card.top()) - 2,
+        );
+        let under = apart(
+            left..right,
+            device(card.bottom()) + 2..device(card.bottom()) + 7,
+        );
+        assert!(beside <= 1 && under <= 1, "{theme}: {beside}, {under}");
+        // The message is really there, right above.
+        let above = apart(
+            left + 40..right - 40,
+            device(pile.top()) - 20..device(pile.top()) - 2,
+        );
+        assert!(above > 3, "{theme}: no message above the tray ({above})");
+    }
+}
+
 /// The shadow falloff has no solid bands: no run of flat columns is wide enough to read as a
 /// step, in dark or light.
 #[test]

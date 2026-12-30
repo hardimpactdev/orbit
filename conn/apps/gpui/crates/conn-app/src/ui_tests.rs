@@ -60,7 +60,7 @@ mod image_viewer;
 mod linked_environments;
 #[cfg(feature = "memory-bench")]
 mod memory_bench;
-mod narrow_thread;
+pub(crate) mod narrow_thread;
 mod open_thread;
 mod orchestrator_thread;
 mod panel_route;
@@ -74,6 +74,7 @@ mod queue_tray;
 mod railless_shell;
 #[cfg(target_os = "macos")]
 mod render_redraws;
+mod request_dock;
 mod request_order;
 mod seams;
 #[cfg(target_os = "macos")]

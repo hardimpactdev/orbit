@@ -83,19 +83,21 @@ pub(super) fn sample_tick_indices(total: usize, active: Option<usize>) -> Vec<us
     indices
 }
 
-/// Where the minimap starts from the thread's left edge: in the 48px gutter, or 6px in a narrow
-/// thread's 16px gutter. That gutter holds its idle 8px ticks and the chevrons above and below
-/// them, all clear of the 4px where the gap beside the thread is dragged
-/// (`shell::GAP_GRAB_PX`).
+/// Where the minimap starts from the thread's left edge: in the 48px beside a wide thread's
+/// composer, or 6px in the space beside the messages' text. That space holds its idle 8px ticks
+/// and the chevrons above and below them, all clear of the 4px where the gap beside the thread is
+/// dragged (`shell::GAP_GRAB_PX`).
 const RAIL_LEFT_PX: f32 = 12.0;
 const COMPACT_RAIL_LEFT_PX: f32 = 6.0;
+/// Where a compact minimap ends, short of the messages' text.
+const COMPACT_RAIL_END_PX: f32 = 16.0;
 /// The width a tick row takes pointer presses over.
 const RAIL_HIT_PX: f32 = 30.0;
-/// A compact chevron or load button: as wide as the gutter leaves it, centred on an idle tick.
+/// A compact chevron or load button: as wide as that space leaves it, centred on an idle tick.
 const COMPACT_NAV_BUTTON_PX: f32 = 12.0;
 
 /// Where the minimap's controls sit and how far they reach. A compact minimap keeps every
-/// control a pointer can press inside the narrow thread's gutter, clear of the messages.
+/// control a pointer can press beside the messages' text.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RailGeometry {
     left: f32,
@@ -111,7 +113,7 @@ impl RailGeometry {
             let nav_left = IDLE_TICK_WIDTH_PX / 2.0 - COMPACT_NAV_BUTTON_PX / 2.0;
             Self {
                 left: COMPACT_RAIL_LEFT_PX,
-                hit: super::CHAT_NARROW_LANE_PADDING_X_PX - COMPACT_RAIL_LEFT_PX,
+                hit: COMPACT_RAIL_END_PX - COMPACT_RAIL_LEFT_PX,
                 nav: COMPACT_NAV_BUTTON_PX,
                 nav_left,
                 load_left: nav_left,
@@ -156,15 +158,16 @@ fn float_over_timeline(control: gpui_kit::Div, under_side_cards: bool) -> AnyEle
 /// Where the minimap is drawn.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct TocPlace {
-    /// In the 16px gutter of a narrow thread.
+    /// Beside the messages' text, in a thread without room for it beside the composer.
     pub(super) compact: bool,
     /// Under a narrow window's side cards (`ChatView::set_under_side_cards`).
     pub(super) under_side_cards: bool,
 }
 
 /// Renders Conn's subtle left-edge `TimelineMinimap` with fisheye tick wave and floating preview card.
-/// A `compact` minimap (a narrow thread) sits in the 16px gutter and magnifies its ticks only
-/// while hovered, so at rest it never covers the messages.
+/// A `compact` minimap sits beside the messages' text and magnifies its ticks only while hovered,
+/// so at rest it never covers the messages. With less height than its ticks need, they move closer
+/// together.
 pub(super) fn render_toc_overlay(
     toc: &[TocEntry],
     partial: bool,
@@ -253,6 +256,7 @@ pub(super) fn render_toc_overlay(
             // Centre the chevron over an idle tick (`x = 0..8`), not over the 30px rail (#312).
             .ml(px(rail.nav_left))
             .flex()
+            .flex_none()
             .items_center()
             .justify_center()
             .size(px(rail.nav))
@@ -293,6 +297,7 @@ pub(super) fn render_toc_overlay(
         .items_start()
         .w(px(rail.hit))
         .h(px(rail_height))
+        .min_h_0()
         .child(
             // Subtle 1px vertical guide behind the ticks (matching `left-3 w-px bg-border/15`).
             div()
@@ -339,6 +344,7 @@ pub(super) fn render_toc_overlay(
                 .justify_start()
                 .w(px(rail.hit))
                 .h(px(TICK_ROW_HEIGHT_PX))
+                .min_h_0()
                 .cursor_pointer()
                 .on_hover(cx.listener(move |view, hovered, _, cx| {
                     view.set_toc_hovered_slot(slot, *hovered, cx);
@@ -367,14 +373,16 @@ pub(super) fn render_toc_overlay(
     {
         let popover_bg = hsla(tokens.popover);
         let border = hsla(tokens.shell_inner_border);
-        let card_top =
-            ((slot as f32) * TICK_ROW_HEIGHT_PX - 14.0).clamp(0.0, (rail_height - 36.0).max(0.0));
+        let tick_top = slot as f32 * TICK_ROW_HEIGHT_PX;
+        let card_top = (tick_top - 14.0).clamp(0.0, (rail_height - 36.0).max(0.0));
 
         let mut card = div()
             .id("chat-toc-preview")
             .absolute()
             .left(px(34.0))
-            .top(px(card_top))
+            // Placed from its tick, which a rail short of height moves.
+            .top(gpui_kit::relative(tick_top / rail_height))
+            .mt(px(card_top - tick_top))
             .w(px(300.0))
             .rounded(px(12.0))
             .bg(popover_bg)
@@ -422,6 +430,7 @@ pub(super) fn render_toc_overlay(
         .id("chat-toc-column")
         .flex()
         .flex_col()
+        .min_h_0()
         .items_start()
         .gap(px(6.0))
         .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
@@ -555,12 +564,16 @@ mod tests {
         assert_eq!(chevron_centre, tick_width_for_distance(None) / 2.0);
     }
 
-    /// A compact minimap's ticks, chevrons and load button end inside the 16px gutter, the
+    /// A compact minimap's ticks, chevrons and load button end before the messages' text, the
     /// chevrons still centred on an idle tick; the regular one keeps its 30px rows.
     #[test]
-    fn a_compact_minimap_keeps_its_controls_in_the_narrow_gutter() {
+    fn a_compact_minimap_keeps_its_controls_beside_the_text() {
         let compact = RailGeometry::new(true);
-        assert_eq!(compact.reach(), super::super::CHAT_NARROW_LANE_PADDING_X_PX);
+        assert_eq!(compact.reach(), COMPACT_RAIL_END_PX);
+        let text = super::super::COLUMN_INSET_PX + super::super::COMPOSER_TEXT_PX;
+        assert!(compact.reach() < text);
+        // The whole one ends before the composer of the narrowest thread that shows it.
+        assert!(RailGeometry::new(false).reach() < super::super::MINIMAP_GUTTER_PX);
         // The thread's content starts inside its card's edge; the gap is dragged from outside it.
         let grab = crate::shell::GAP_GRAB_PX - crate::shell::CARD_EDGE_PX;
         for rail in [compact, RailGeometry::new(false)] {
