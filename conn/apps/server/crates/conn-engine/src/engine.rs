@@ -329,6 +329,8 @@ pub(crate) struct Inner {
     /// Sessions a fresh run moved aside while they still ran background work; the idle
     /// reaper closes each once its work ends or its hold runs out.
     pub(crate) detached: Mutex<Vec<(String, Arc<LiveThread>)>>,
+    /// Threads held by a voice call; shared with the store, whose commands check it.
+    pub(crate) voice: Arc<crate::runner::voice::VoiceCalls>,
     /// Agent tools of closed sessions whose shared process still runs, by thread, for the
     /// thread's next session on that instance (upstream reuses the credential). Bounded by
     /// [`crate::runner::MAX_KEPT_TOOLS`].
@@ -647,6 +649,7 @@ impl SqliteEngine {
         let shell_notify = store.shell_published.clone();
         let thread_wakes = store.thread_wakes.clone();
         let limit_recovery_wake = store.limit_recovery_wake.clone();
+        let voice = store.voice.clone();
         let shutdown_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let steer_commit_gate = Arc::new(crate::runner::SteerFallbackCommitGate::new(
             Arc::clone(&shutdown_entered),
@@ -663,6 +666,7 @@ impl SqliteEngine {
                 providers,
                 live: Mutex::new(HashMap::new()),
                 detached: Mutex::new(Vec::new()),
+                voice,
                 kept_tools: Mutex::new(HashMap::new()),
                 thread_gates: Default::default(),
                 command_output: crate::output::CommandOutputHub::default(),
@@ -1049,6 +1053,8 @@ pub(crate) enum DispatchError {
     Rejected(String),
     /// [`CommandError::ThreadArchived`]: the public dispatch names upstream's error as the cause.
     ThreadArchived(String),
+    /// [`CommandError::Busy`]: nothing was recorded; the public dispatch says it is retryable.
+    Busy(String),
     /// [`CommandError::SelectionRefused`]: the public dispatch names its kind in the cause.
     SelectionRefused(commands::SelectionRefusal),
     /// Transient SQLite `BUSY`/`LOCKED` contention; retryable by callers such as steer fallback.
@@ -1060,6 +1066,7 @@ impl std::fmt::Display for DispatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (Self::Rejected(message)
         | Self::ThreadArchived(message)
+        | Self::Busy(message)
         | Self::SelectionRefused(commands::SelectionRefusal { message, .. })
         | Self::StoreBusy(message)
         | Self::Internal(message)) = self;
@@ -1836,6 +1843,10 @@ impl Inner {
                         tx.rollback();
                         return Err(error);
                     }
+                    if let Err(error) = crate::runner::voice::admit_command(&tx, &command) {
+                        tx.rollback();
+                        return Err(error);
+                    }
                     if let Some(host) = &host
                         && let Some((project, instance)) =
                             dispatch_target(&tx, &command).map_err(CommandError::Store)?
@@ -1918,6 +1929,7 @@ impl Inner {
         outcome.map_err(|e| match e {
             CommandError::Rejected(message) => DispatchError::Rejected(message),
             CommandError::ThreadArchived(message) => DispatchError::ThreadArchived(message),
+            CommandError::Busy(message) => DispatchError::Busy(message),
             CommandError::SelectionRefused(refusal) => DispatchError::SelectionRefused(refusal),
             CommandError::Store(message) if locked => DispatchError::StoreBusy(message),
             CommandError::Store(message) => DispatchError::Internal(message),
@@ -2324,6 +2336,7 @@ impl Inner {
             Some(receipt) => replay(&key, receipt, false).map(drop).map_err(|e| match e {
                 CommandError::Rejected(message)
                 | CommandError::ThreadArchived(message)
+                | CommandError::Busy(message)
                 | CommandError::SelectionRefused(commands::SelectionRefusal { message, .. }) => {
                     (message, false)
                 }
@@ -2586,7 +2599,9 @@ impl Inner {
         let created_by = input["createdBy"].as_str().unwrap_or("user").to_owned();
         let to_err = |e: DispatchError| -> LaunchFailure {
             match e {
-                DispatchError::Rejected(message) | DispatchError::ThreadArchived(message) => {
+                DispatchError::Rejected(message)
+                | DispatchError::ThreadArchived(message)
+                | DispatchError::Busy(message) => {
                     let text = crate::families::MODE_REFUSALS
                         .iter()
                         .find_map(|code| message.strip_prefix(code)?.strip_prefix(": "));
@@ -3041,6 +3056,16 @@ fn dispatch_refusal(command: &Value, error: DispatchError) -> EngineError<Dispat
             });
             rejected(contract_error(body))
         }
+        DispatchError::Busy(message) => {
+            let mut body = body(&message);
+            body["cause"] = json!({
+                "_tag": crate::THREAD_BUSY_ERROR,
+                "threadId": command["threadId"],
+                "reason": "voice_call",
+                "retryable": true,
+            });
+            rejected(contract_error(body))
+        }
         DispatchError::SelectionRefused(refusal) => {
             let mut body = body(&refusal.message);
             body["cause"] = selection_refused_cause(refusal.kind);
@@ -3302,6 +3327,7 @@ impl Engine for SqliteEngine {
                 .map_err(|e| match e {
                     DispatchError::Rejected(message)
                     | DispatchError::ThreadArchived(message)
+                    | DispatchError::Busy(message)
                     | DispatchError::SelectionRefused(commands::SelectionRefusal {
                         message, ..
                     }) => {
@@ -3333,6 +3359,7 @@ impl Engine for SqliteEngine {
                 .map_err(|e| match e {
                     DispatchError::Rejected(message)
                     | DispatchError::ThreadArchived(message)
+                    | DispatchError::Busy(message)
                     | DispatchError::SelectionRefused(commands::SelectionRefusal {
                         message, ..
                     }) => {
@@ -3466,6 +3493,7 @@ impl Engine for SqliteEngine {
                 Err(
                     DispatchError::Rejected(message)
                     | DispatchError::ThreadArchived(message)
+                    | DispatchError::Busy(message)
                     | DispatchError::SelectionRefused(commands::SelectionRefusal { message, .. }),
                 ) => {
                     let refusal = crate::families::MODE_REFUSALS.iter().find_map(|code| {
@@ -3769,6 +3797,28 @@ impl Engine for SqliteEngine {
         )
     }
 
+    fn start_voice_call(
+        &self,
+        owner: u64,
+        thread_id: String,
+        offer: String,
+    ) -> BoxFuture<'_, Result<Subscription<Value, Value>, EngineError<Value>>> {
+        Box::pin(self.inner.start_voice_call(owner, thread_id, offer))
+    }
+
+    fn stop_voice_call(
+        &self,
+        owner: u64,
+        thread_id: &str,
+        call_id: &str,
+    ) -> Result<Value, EngineError<Value>> {
+        self.inner.stop_voice_call(owner, thread_id, call_id)
+    }
+
+    fn end_voice_calls(&self, owner: u64) {
+        self.inner.voice.hang_up_owner(owner);
+    }
+
     fn methods(&self) -> &'static [&'static str] {
         crate::calls::METHODS
     }
@@ -4043,7 +4093,7 @@ fn dispatch_target(
 }
 
 /// Whether a `runtime-request.respond` answers with a user message, which starts a turn.
-fn answers_with_message(
+pub(crate) fn answers_with_message(
     tx: &crate::store::Tx<'_>,
     command: &Value,
 ) -> crate::store::StoreResult<bool> {

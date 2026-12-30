@@ -46,6 +46,9 @@
     "off": "the engine accepts both; no client in the monorepo reads the flag"
   },
   "threadForceStop": { "methods": ["orchestration.forceStopThread"] },
+  "threadVoiceCalls": {
+    "methods": ["orchestration.startVoiceCall", "orchestration.stopVoiceCall"]
+  },
   "environmentThemes": {
     "behaviour": "environmentThemesUpdated on subscribeServerConfig, the theme assets and the theme tools (conn_files::themes)"
   },

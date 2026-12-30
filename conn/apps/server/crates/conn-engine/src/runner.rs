@@ -6,6 +6,7 @@
 //! at a Markdown boundary or after it was idle. What is stored stays in the log.
 
 mod native_history;
+pub(crate) mod voice;
 
 use std::{
     sync::{Arc, Mutex, atomic::Ordering},
@@ -113,6 +114,8 @@ struct LiveState {
     /// `responseStreamingMode` of the run's project, read at each turn start, as upstream's
     /// `RunExecutionService` reads it per run.
     streaming_mode: crate::ResponseStreamingMode,
+    /// A voice call runs on the session, for as long as it takes.
+    voice: bool,
 }
 
 /// At most this many provider turns are tracked as having background work; a provider that
@@ -230,7 +233,7 @@ impl LiveThread {
         let elapsed = |since: u64| Duration::from_millis(now.saturating_sub(since));
         let state = lock(&self.state);
         let has_sign_in = state.mcp_sign_ins.values().any(|(_, until)| *until > now);
-        let active = state.active.is_some();
+        let active = state.active.is_some() || state.voice;
         drop(state);
         if active || has_sign_in || elapsed(*lock(&self.last_used)) < idle {
             return false;
@@ -261,6 +264,7 @@ impl LiveThread {
     pub(crate) fn is_busy(&self) -> bool {
         let state = lock(&self.state);
         state.active.is_some()
+            || state.voice
             || !state.background_turns.is_empty()
             || !state.mcp_sign_ins.is_empty()
             || self.session.has_pending_background_work()
@@ -1649,7 +1653,10 @@ impl Inner {
                         })
                         .await;
                 }
-                if lock(&live.loaded_key).as_deref() == Some(key.as_str()) {
+                // A voice call has its native thread loaded, and may run a turn on it.
+                if lock(&live.loaded_key).as_deref() == Some(key.as_str())
+                    || lock(&live.state).voice
+                {
                     stored
                 } else {
                     let resume_input = ResumeThreadInput {
@@ -2907,7 +2914,11 @@ impl Inner {
                 let mut kept = std::collections::VecDeque::with_capacity(ahead.len());
                 for next in ahead.drain(..) {
                     match next {
-                        ProviderEvent::ContinuationRequested(request) => {
+                        // A voice turn keeps its place behind the words that started it.
+                        ProviderEvent::ContinuationRequested(request)
+                            if request.delivery.as_deref()
+                                != Some(conn_provider::voice::VOICE_DELIVERY) =>
+                        {
                             if !pending_drafts.is_empty() {
                                 self.commit(std::mem::take(&mut pending_drafts)).await;
                             }
@@ -3599,9 +3610,11 @@ impl Inner {
         notification: Option<Value>,
         delivery: Option<String>,
     ) {
+        // The turn already runs, for the person who is speaking.
+        let voice = delivery.as_deref() == Some(conn_provider::voice::VOICE_DELIVERY);
         let id = thread_id.to_owned();
         match self.read(move |store| store.thread(&id)).await {
-            Ok(Some(thread)) if crate::is_settled(&thread) => return,
+            Ok(Some(thread)) if crate::is_settled(&thread) && !voice => return,
             // The dispatch below decides, and reports what is wrong.
             _ => {}
         }
@@ -3632,9 +3645,19 @@ impl Inner {
             "dispatchMode": {"type": "queue_after_active"},
             "createdBy": "agent",
             "creationSource": creation_source,
+            "voiceTurn": voice,
         });
         if let Err(e) = self.dispatch_value(command).await {
             eprintln!("conn-engine: could not start a continuation turn: {e}");
+            // No run will show the voice turn, so the provider stops it.
+            if voice && let Some(live) = self.live_thread(thread_id) {
+                live.session
+                    .abandon_turn_start(conn_provider::AbandonTurnStartInput {
+                        thread_id: thread_id.into(),
+                        run_id: "".into(),
+                    })
+                    .await;
+            }
         }
     }
 

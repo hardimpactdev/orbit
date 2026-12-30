@@ -234,10 +234,28 @@ pub(super) fn start_next_queued_as(
         return Ok(None);
     }
     let mut only = only;
+    // A turn a voice call started already runs in the provider, so its run starts first,
+    // whatever holds the queue. Everything else waits for the end of the call.
+    let queued = queued_runs_in_delivery_order(tx, thread_id)?;
+    let mut voice = None;
+    for run in &queued {
+        if crate::runner::voice::is_voice_run(tx, thread_id, run)? {
+            voice = run["id"].as_str().map(str::to_owned);
+            break;
+        }
+    }
+    let voice = match voice {
+        Some(id) => {
+            only = None;
+            Some(id)
+        }
+        None if tx.voice_call(thread_id) => return Ok(None),
+        None => None,
+    };
     let mut run = loop {
         let next = queued_runs_in_delivery_order(tx, thread_id)?
             .into_iter()
-            .find(|run| match only {
+            .find(|run| match voice.as_deref().or(only) {
                 Some(id) => run["id"] == id,
                 None => run["queueHeld"] != true,
             });
@@ -293,14 +311,14 @@ pub(super) fn start_next_queued_as(
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    if usage_limit_holds(tx, thread_id, &instance, now.as_deref())? {
+    if voice.is_none() && usage_limit_holds(tx, thread_id, &instance, now.as_deref())? {
         return Ok(None);
     }
     run["modelSelection"] = selection;
     run["providerInstanceId"] = json!(instance);
     // A provider turned off for the project holds the queue for the user instead of starting
     // it (`startNextQueuedRun`).
-    if !tx.queue_enabled(thread["projectId"].as_str(), &instance) {
+    if voice.is_none() && !tx.queue_enabled(thread["projectId"].as_str(), &instance) {
         hold_queue(tx, thread_id)?;
         return Ok(None);
     }

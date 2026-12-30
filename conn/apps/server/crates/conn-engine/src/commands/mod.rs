@@ -20,7 +20,7 @@ mod settings;
 mod stop;
 mod thread;
 
-pub(crate) use message::{admit_launch, is_native_maintenance};
+pub(crate) use message::{admit_launch, is_native_maintenance, is_non_human};
 pub(crate) use organize::is_delegated_completion;
 pub(crate) use pull_requests::{pull_request_watch_checks_reopen, pull_request_watch_sync};
 pub(crate) use queue::{
@@ -31,6 +31,7 @@ pub(crate) use request::can_steer_delegated_wake;
 pub(crate) use run::{
     IdleWrite, RunEnd, failure, finish_run, finish_run_as, latest_executed_run,
     next_runs_on_failed_provider, settle_provider_thread, start_next_queued,
+    worktree_setup_pending,
 };
 pub(crate) use stop::{
     FORCE_STOP_REASON, interrupt_request, mark_stop_unresponsive, stop_thread_work,
@@ -179,6 +180,8 @@ pub(crate) enum CommandError {
     Rejected(String),
     /// A send to an archived thread: upstream `ThreadManagementThreadArchivedError`, with its message.
     ThreadArchived(String),
+    /// A voice call holds the thread (`runner::voice`). Never recorded, so a retry can succeed.
+    Busy(String),
     /// The provider admission hook refused a selection ([`admit_selection`]). Never recorded.
     SelectionRefused(SelectionRefusal),
     /// The store failed. A defect.

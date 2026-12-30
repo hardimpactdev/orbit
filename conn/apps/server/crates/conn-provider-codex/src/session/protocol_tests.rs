@@ -894,3 +894,559 @@ async fn a_turn_after_an_app_server_restart_names_the_reloaded_model() {
     assert_eq!((count("thread/start"), count("thread/resume")), (1, 1));
     f.finish().await;
 }
+
+// ---- realtime voice ---------------------------------------------------------------------------
+
+use conn_provider::voice::{
+    MAX_SEED_ITEMS, MAX_SEED_TOKENS, Sdp, SeedItem, Speaker, StartVoiceInput, VoiceCall, VoiceEnd,
+    VoiceEvent, VoiceRefusal, estimated_tokens,
+};
+
+const OFFER: &str = "v=0\r\na=ice-pwd:synthetic-offer-secret\r\n";
+const ANSWER: &str = "v=0\r\na=ice-pwd:synthetic-answer-secret\r\n";
+
+/// A scripted realtime API. A test decides with files beside the fake what it sends: `before`
+/// and `after` the start's reply, `refuse` instead of it, `stopped` after a stop, and `emit` on
+/// `test/emit`.
+const REALTIME: &str = r#"    *'"method":"thread/settings/update"'*) emit "{\"id\":$id,\"result\":{}}" ;;
+    *'"method":"thread/resume"'*) emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"th1\"}}}" ;;
+    *'"method":"thread/realtime/start"'*)
+      if test -e "$0.refuse"; then emit "{\"id\":$id,\"error\":$(cat "$0.refuse")}"; continue; fi
+      cat "$0.before" 2>/dev/null
+      emit "{\"id\":$id,\"result\":{}}"
+      cat "$0.after" 2>/dev/null ;;
+    *'"method":"thread/realtime/stop"'*)
+      emit "{\"id\":$id,\"result\":{}}"
+      cat "$0.stopped" 2>/dev/null ;;
+    *'"method":"test/emit"'*) cat "$0.emit"; emit "{\"id\":$id,\"result\":{}}" ;;
+    *'"method":"test/exit"'*) exit 3 ;;"#;
+
+fn realtime(method: &str, thread: &str, mut fields: Value) -> Value {
+    fields["threadId"] = json!(thread);
+    json!({"method": format!("thread/realtime/{method}"), "params": fields})
+}
+
+fn sdp(thread: &str) -> Value {
+    realtime("sdp", thread, json!({"sdp": ANSWER}))
+}
+
+fn started(session: &str) -> Value {
+    realtime(
+        "started",
+        "th1",
+        json!({"realtimeSessionId": session, "version": "v3"}),
+    )
+}
+
+fn closed() -> Value {
+    realtime("closed", "th1", json!({"reason": "requested"}))
+}
+
+fn segment(session: &str, id: &str, role: &str, text: &str) -> Value {
+    realtime(
+        "item/completed",
+        "th1",
+        json!({"item": {"type": "transcriptSegment", "id": id, "realtimeSessionId": session,
+            "observedAtMs": 1_800_000_000_000_u64, "role": role, "text": text}}),
+    )
+}
+
+impl Fixture {
+    async fn realtime(name: &str) -> Self {
+        let f = Self::open(
+            name,
+            &script_with("null", &[], REALTIME),
+            Duration::from_secs(1),
+        )
+        .await;
+        f.sends("after", &[started("rt1"), sdp("th1")]);
+        f.sends("stopped", &[closed()]);
+        f
+    }
+
+    fn sends(&self, moment: &str, frames: &[Value]) {
+        let text: String = frames.iter().map(|f| format!("{f}\n")).collect();
+        std::fs::write(self.dir.join(format!("codex.{moment}")), text).unwrap();
+    }
+
+    async fn emit(&self, frames: &[Value]) {
+        self.sends("emit", frames);
+        self.provider
+            .server
+            .request("test/emit", json!({}))
+            .await
+            .unwrap();
+    }
+
+    fn voice(&self, seed: Vec<SeedItem>) -> StartVoiceInput {
+        StartVoiceInput {
+            thread_id: "t1".into(),
+            provider_thread: self.thread.clone(),
+            offer: Sdp::new(OFFER.into()).unwrap(),
+            seed,
+            model_selection: selection(),
+            runtime_policy: policy(),
+        }
+    }
+
+    async fn call(&self) -> VoiceCall {
+        self.session
+            .start_voice_call(self.voice(vec![]))
+            .await
+            .unwrap()
+    }
+
+    /// A call that got its answer.
+    async fn answered(&self) -> VoiceCall {
+        let mut call = self.call().await;
+        assert_eq!(next(&mut call).await, answer());
+        call
+    }
+
+    fn count(&self, method: &str) -> usize {
+        all_frames(self)
+            .iter()
+            .filter(|v| v["method"] == method)
+            .count()
+    }
+}
+
+fn answer() -> VoiceEvent {
+    VoiceEvent::Answer(Sdp::new(ANSWER.into()).unwrap())
+}
+
+async fn next(call: &mut VoiceCall) -> VoiceEvent {
+    tokio::time::timeout(Duration::from_secs(10), call.events.recv())
+        .await
+        .expect("a call event within 10 s")
+        .expect("the call reports its end")
+}
+
+async fn until_count(f: &Fixture, method: &str, count: usize) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.count(method) < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{count} {method} within 10 s"));
+}
+
+/// One call has the native thread from its request to its teardown, however it ends, and what
+/// is late or repeated never reaches the next call.
+#[tokio::test]
+async fn realtime_owner_lifetime() {
+    let mut f = Fixture::realtime("realtime-lifetime").await;
+
+    // The answer may come before the start's reply.
+    f.sends("before", &[sdp("th1"), started("rt1")]);
+    f.sends("after", &[]);
+    let mut call = f.answered().await;
+    let frames = all_frames(&f);
+    let at = |method: &str| frames.iter().position(|v| v["method"] == method).unwrap();
+    assert_eq!(
+        frames[at("thread/realtime/start")]["params"],
+        json!({"threadId": "th1", "version": "v3", "outputModality": "audio",
+            "transport": {"type": "webrtc", "sdp": OFFER}})
+    );
+    // Turns Codex starts by itself take the thread's permissions, so those are set first.
+    let settings = &frames[at("thread/settings/update")]["params"];
+    assert!(at("thread/settings/update") < at("thread/realtime/start"));
+    assert_eq!(settings["threadId"], "th1");
+    assert_eq!(settings["approvalPolicy"], "untrusted");
+    assert_eq!(settings["sandboxPolicy"]["type"], "readOnly");
+    assert!(settings.get("input").is_none());
+    assert!(!format!("{call:?} {:?} {:?}", f.voice(vec![]), answer()).contains("synthetic"));
+
+    // Nothing else gets the thread meanwhile, and nothing reaches Codex for it.
+    assert_eq!(
+        f.session
+            .start_voice_call(f.voice(vec![]))
+            .await
+            .unwrap_err(),
+        VoiceRefusal::Busy
+    );
+    assert!(
+        f.session
+            .start_turn(turn(&f.thread, 1, "hi"))
+            .await
+            .is_err()
+    );
+    assert_eq!(f.count("turn/start"), 0);
+    // Another thread's end, and a repeated answer.
+    f.emit(&[realtime("closed", "th2", json!({})), sdp("th1")])
+        .await;
+    assert!(call.events.try_recv().is_err());
+
+    // Hang-up, twice.
+    call.hang_up.notify_one();
+    assert_eq!(next(&mut call).await, VoiceEvent::Ended(VoiceEnd::HungUp));
+    call.hang_up.notify_one();
+    assert!(call.events.recv().await.is_none());
+    assert_eq!(f.count("thread/realtime/stop"), 1);
+
+    // The caller goes away before anything was sent: Codex never hears of the call.
+    f.sends("before", &[]);
+    drop(f.call().await);
+    // And during set-up, with the start sent but no answer yet: the call is stopped.
+    let call = retry(&f).await;
+    until_count(&f, "thread/realtime/start", 2).await;
+    drop(call);
+    until_count(&f, "thread/realtime/stop", 2).await;
+    f.sends("after", &[started("rt2"), sdp("th1")]);
+
+    // Codex reports an error. Its text can quote the signaling, so only the reason leaves.
+    let mut call = retry(&f).await;
+    assert_eq!(next(&mut call).await, answer());
+    let stops = f.count("thread/realtime/stop");
+    f.emit(&[realtime(
+        "error",
+        "th1",
+        json!({"message": format!("bad {OFFER}")}),
+    )])
+    .await;
+    assert_eq!(next(&mut call).await, VoiceEvent::Ended(VoiceEnd::Failed));
+    assert_eq!(f.count("thread/realtime/stop"), stops + 1);
+
+    // Codex closes the call: there is nothing to stop.
+    let mut call = f.answered().await;
+    f.emit(&[closed()]).await;
+    assert_eq!(next(&mut call).await, VoiceEvent::Ended(VoiceEnd::Closed));
+    assert_eq!(f.count("thread/realtime/stop"), stops + 1);
+
+    // A stop Codex never confirms frees the thread too. The late end of that call, and what
+    // else it still says, leaves the next call alone.
+    f.sends("stopped", &[]);
+    let mut call = f.answered().await;
+    call.hang_up.notify_one();
+    assert_eq!(next(&mut call).await, VoiceEvent::Ended(VoiceEnd::HungUp));
+    f.sends(
+        "before",
+        &[
+            realtime("error", "th1", json!({"message": "late"})),
+            closed(),
+        ],
+    );
+    f.sends("stopped", &[closed()]);
+    let mut call = f.answered().await;
+    call.hang_up.notify_one();
+    assert_eq!(next(&mut call).await, VoiceEvent::Ended(VoiceEnd::HungUp));
+
+    // Without an answer the call times out and is stopped.
+    f.sends("before", &[]);
+    f.sends("after", &[started("rt3")]);
+    let stops = f.count("thread/realtime/stop");
+    let mut call = f.call().await;
+    assert_eq!(next(&mut call).await, VoiceEvent::Ended(VoiceEnd::TimedOut));
+    assert_eq!(f.count("thread/realtime/stop"), stops + 1);
+
+    // A Codex without the API refuses: visible, and nothing to stop.
+    for (refusal, end) in [
+        (
+            json!({"code": -32601, "message": "synthetic"}),
+            VoiceEnd::Unsupported,
+        ),
+        (
+            json!({"code": -32600, "message": "Invalid request: unknown variant"}),
+            VoiceEnd::Unsupported,
+        ),
+        (json!({"code": -32603, "message": OFFER}), VoiceEnd::Failed),
+    ] {
+        f.sends("refuse", &[refusal]);
+        let mut call = f.call().await;
+        assert_eq!(next(&mut call).await, VoiceEvent::Ended(end));
+    }
+    std::fs::remove_file(f.dir.join("codex.refuse")).unwrap();
+    assert_eq!(f.count("thread/realtime/stop"), stops + 1);
+    f.sends("after", &[started("rt4"), sdp("th1")]);
+
+    // The app-server dies. The next call loads the same native thread on a new one.
+    let mut call = f.answered().await;
+    let server = f.provider.server.clone();
+    let _ = server.request("test/exit", json!({})).await;
+    assert_eq!(
+        next(&mut call).await,
+        VoiceEvent::Ended(VoiceEnd::ProviderLost)
+    );
+    let call = f.answered().await;
+    assert_eq!(f.count("thread/resume"), 1);
+    drop(call);
+
+    // After the call a text turn runs, once, on the same thread.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f
+            .session
+            .start_turn(turn(&f.thread, 1, "hi"))
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the retried send starts");
+    f.until_terminal().await;
+    assert_eq!(f.count("turn/start"), 1);
+
+    // A closing session stops its call before it leaves a shared app-server.
+    let other = f.second_session().await;
+    let stops = f.count("thread/realtime/stop");
+    let mut call = f.answered().await;
+    f.session.close().await;
+    assert_eq!(
+        next(&mut call).await,
+        VoiceEvent::Ended(VoiceEnd::ProviderLost)
+    );
+    assert_eq!(f.count("thread/realtime/stop"), stops + 1);
+    assert_eq!(
+        f.session
+            .start_voice_call(f.voice(vec![]))
+            .await
+            .unwrap_err(),
+        VoiceRefusal::Unavailable
+    );
+    other.close().await;
+    f.finish().await;
+}
+
+/// A call, once the one before freed the thread.
+async fn retry(f: &Fixture) -> VoiceCall {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match f.session.start_voice_call(f.voice(vec![])).await {
+                Ok(call) => return call,
+                Err(refusal) => assert_eq!(refusal, VoiceRefusal::Busy),
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the ended call freed the thread")
+}
+
+/// A running text turn keeps the thread: a call is refused before Codex hears of it.
+#[tokio::test]
+async fn realtime_owner_lifetime_leaves_a_running_turn_alone() {
+    let cases = format!(
+        "{REALTIME}\n{}",
+        r#"    *'"method":"turn/start"'*)
+      emit "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"busy\",\"startedAt\":null}}}" ;;"#
+    );
+    let mut f = Fixture::open(
+        "realtime-busy",
+        &script_with("null", &[], &cases),
+        Duration::from_secs(1),
+    )
+    .await;
+    f.session
+        .start_turn(turn(&f.thread, 1, "work"))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.session
+            .start_voice_call(f.voice(vec![]))
+            .await
+            .unwrap_err(),
+        VoiceRefusal::Busy
+    );
+    f.emit(&[serde_json::from_str(&turn_frame("turn/completed", "busy", "completed")).unwrap()])
+        .await;
+    assert_eq!(terminals(&f.until_terminal().await).len(), 1);
+    assert_eq!(f.count("thread/realtime/start"), 0);
+    f.finish().await;
+}
+
+/// `initialItems` are the seed in order, within both of Codex's limits whatever they hold.
+#[tokio::test]
+async fn realtime_initial_items() {
+    let f = Fixture::realtime("realtime-seed").await;
+    let item = |role, text: String| SeedItem { role, text };
+    let mut sent = Vec::new();
+    for seed in [
+        vec![
+            item(Speaker::User, "synthetic question".into()),
+            item(Speaker::Assistant, "synthetic answer".into()),
+        ],
+        vec![],
+        (0..200)
+            .map(|n| item(Speaker::User, format!("message {n}")))
+            .collect(),
+        (0..9)
+            .map(|n| {
+                item(
+                    Speaker::Assistant,
+                    format!("{n}{}", "\u{1f600}".repeat(1100)),
+                )
+            })
+            .collect(),
+    ] {
+        let mut call = f.session.start_voice_call(f.voice(seed)).await.unwrap();
+        assert_eq!(next(&mut call).await, answer());
+        call.hang_up.notify_one();
+        assert_eq!(next(&mut call).await, VoiceEvent::Ended(VoiceEnd::HungUp));
+        let start = all_frames(&f)
+            .into_iter()
+            .rfind(|v| v["method"] == "thread/realtime/start")
+            .unwrap();
+        sent.push(start["params"]["initialItems"].clone());
+    }
+    assert_eq!(
+        sent[0],
+        json!([{"role": "user", "text": "synthetic question"},
+            {"role": "assistant", "text": "synthetic answer"}])
+    );
+    assert!(sent[1].is_null(), "an empty history sends no items");
+    assert_eq!(sent[2].as_array().unwrap().len(), MAX_SEED_ITEMS);
+    assert_eq!(sent[2][127]["text"], "message 199");
+    let tokens: usize = sent[3]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| estimated_tokens(i["text"].as_str().unwrap()))
+        .sum();
+    assert!(tokens <= MAX_SEED_TOKENS && tokens > MAX_SEED_TOKENS / 2);
+    assert!(
+        sent[3].as_array().unwrap().last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .starts_with('8')
+    );
+    f.finish().await;
+}
+
+/// Speech that starts no turn: shown once, also when its last words come after the call closed,
+/// with no model call at the hang-up. The next text goes to the same native thread, which
+/// holds the exchange Codex saved.
+#[tokio::test]
+async fn realtime_direct_tail_once() {
+    let mut f = Fixture::realtime("realtime-tail").await;
+    let mut call = f.answered().await;
+    let first = segment("rt1", "i1", "user", "same words");
+    f.emit(&[
+        first.clone(),
+        first,
+        realtime(
+            "transcript/done",
+            "th1",
+            json!({"role": "user", "text": "same words"}),
+        ),
+        segment("rt1", "i2", "assistant", "a synthetic reply"),
+        segment("rt1", "i3", "user", "same words"),
+    ])
+    .await;
+    // Codex commits the last words, and saves the exchange, around the close.
+    f.sends(
+        "stopped",
+        &[
+            segment("rt1", "i4", "assistant", "before the close"),
+            closed(),
+            segment("rt1", "i5", "assistant", "after the close"),
+            realtime(
+                "item/completed",
+                "th1",
+                json!({"item": {"type": "sessionInputSaved", "id": "s1",
+                    "realtimeSessionId": "rt1", "input": "<realtime_wrapper>synthetic",
+                    "input_item_id": "in1", "reason": "sessionEnd",
+                    "source_event_ids": ["i1", "i2", "i3", "i4", "i5"]}}),
+            ),
+        ],
+    );
+    call.hang_up.notify_one();
+    assert_eq!(next(&mut call).await, VoiceEvent::Ended(VoiceEnd::HungUp));
+    assert_eq!(f.count("turn/start"), 0, "a hang-up calls no model");
+    f.session
+        .start_turn(turn(&f.thread, 1, "and in text?"))
+        .await
+        .unwrap();
+    let events = f.until_terminal().await;
+    let said: Vec<(Value, Value, Value)> = events
+        .iter()
+        .filter(|e| e["type"] == "message.updated")
+        .map(|e| {
+            let m = &e["message"];
+            (m["role"].clone(), m["text"].clone(), m["threadId"].clone())
+        })
+        .collect();
+    let expected: Vec<(Value, Value, Value)> = [
+        ("user", "same words"),
+        ("assistant", "a synthetic reply"),
+        ("user", "same words"),
+        ("assistant", "before the close"),
+        ("assistant", "after the close"),
+    ]
+    .map(|(role, text)| (json!(role), json!(text), json!("t1")))
+    .to_vec();
+    assert_eq!(said, expected);
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.to_string().contains("realtime_wrapper"))
+    );
+    assert!(!events.iter().any(|e| e["type"] == "continuation.requested"));
+    let frames = all_frames(&f);
+    let turns: Vec<_> = frames
+        .iter()
+        .filter(|v| v["method"] == "turn/start")
+        .collect();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["params"]["threadId"], "th1");
+    assert_eq!(turns[0]["params"]["input"][0]["text"], "and in text?");
+    assert!(!frames.iter().any(|v| v["method"] == "thread/inject_items"));
+    f.finish().await;
+}
+
+/// The whole handoff on the wire: Codex starts the turn, the run shows it, and Conn sends no
+/// `turn/start` for it. Text goes on afterwards on the same native thread.
+#[tokio::test]
+async fn realtime_handoff_once_on_the_wire() {
+    let mut f = Fixture::realtime("realtime-handoff").await;
+    let mut call = f.answered().await;
+    let turn_row = |id: &str, status: &str| json!({"id": id, "status": status, "startedAt": 1, "completedAt": 3});
+    f.emit(&[
+        json!({"method": "turn/started", "params": {"threadId": "th1", "turn": turn_row("v1", "inProgress")}}),
+        json!({"method": "item/completed", "params": {"threadId": "th1", "turnId": "v1",
+            "item": {"type": "mcpToolCall", "id": "tool1", "server": "orbit", "tool": "project-show",
+                "arguments": {"project": "synthetic"}, "status": "completed",
+                "result": {"content": [{"type": "text", "text": "synthetic project"}]}}}}),
+        json!({"method": "turn/completed", "params": {"threadId": "th1", "turn": turn_row("v1", "completed")}}),
+    ])
+    .await;
+    let asked = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::session::tests::until(&mut f.events, "continuation.requested"),
+    )
+    .await
+    .expect("the voice turn asks for its run");
+    assert_eq!(asked.last().unwrap()["delivery"], "voice");
+    call.hang_up.notify_one();
+    assert_eq!(next(&mut call).await, VoiceEvent::Ended(VoiceEnd::HungUp));
+    let mut input = turn(&f.thread, 1, "Voice request");
+    input.message.created_by = conn_contract::OrchestrationV2Actor::Agent;
+    input.message.creation_source = conn_contract::OrchestrationV2CreationSource::Provider;
+    f.session.start_turn(input.clone()).await.unwrap();
+    let events = f.until_terminal().await;
+    assert_eq!(
+        terminals(&events),
+        [(ids::provider_turn_id(DRIVER, "v1"), "completed".to_owned())]
+    );
+    let tools = events
+        .iter()
+        .filter(|e| e["turnItem"]["type"] == "dynamic_tool")
+        .count();
+    assert_eq!(tools, 1);
+    assert_eq!(f.count("turn/start"), 0);
+    // Its run again finds no turn, and still prompts nothing.
+    assert!(f.session.start_turn(input).await.is_err());
+    assert_eq!(f.count("turn/start"), 0);
+    f.session
+        .start_turn(turn(&f.thread, 2, "text"))
+        .await
+        .unwrap();
+    f.until_terminal().await;
+    let start = all_frames(&f)
+        .into_iter()
+        .find(|v| v["method"] == "turn/start")
+        .unwrap();
+    assert_eq!(start["params"]["threadId"], "th1");
+    f.finish().await;
+}

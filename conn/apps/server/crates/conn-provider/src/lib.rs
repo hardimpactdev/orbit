@@ -26,6 +26,7 @@ pub mod mcp_results;
 mod retention;
 mod set;
 pub mod tool_output;
+pub mod voice;
 
 use std::{future::Future, pin::Pin};
 
@@ -521,6 +522,17 @@ pub trait Session: Send + Sync {
         unsupported("await_background_tasks")
     }
 
+    /// Starts a realtime voice call on the native thread. Returns once the session holds the
+    /// thread for the call; the answer and the end arrive as [`voice::VoiceEvent`]s. A turn the
+    /// call starts is asked for with [`ProviderEvent::ContinuationRequested`]
+    /// ([`voice::VOICE_DELIVERY`]), and [`Session::start_turn`] then shows it.
+    fn start_voice_call(
+        &self,
+        _input: voice::StartVoiceInput,
+    ) -> BoxFuture<'_, Result<voice::VoiceCall, voice::VoiceRefusal>> {
+        Box::pin(async { Err(voice::VoiceRefusal::Unsupported) })
+    }
+
     /// `uploadFeedback`: sends this provider thread and the provider's logs to the vendor
     /// through the official binary, and answers the vendor's feedback id. Only Codex has it in
     /// Upstream; `Unsupported` means "does not support feedback uploads".
@@ -655,7 +667,8 @@ pub struct ContinuationRequest {
     pub notification: Option<serde_json::Value>,
     /// `delivery`: `Some("message_text")` when the detail is the whole wake and the provider
     /// buffered nothing for it (Codex). The continuation message is then created by the
-    /// server (`creationSource: "server"`), else by the provider.
+    /// server (`creationSource: "server"`), else by the provider. [`voice::VOICE_DELIVERY`]
+    /// asks for the run of a turn a voice call already started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<String>,
 }

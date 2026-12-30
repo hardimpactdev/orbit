@@ -509,6 +509,10 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// send was admitted: upstream's `ThreadManagementThreadArchivedError`.
 pub const THREAD_ARCHIVED_ERROR: &str = "ThreadManagementThreadArchivedError";
 
+/// The `_tag` of a refused dispatch's `cause` while a voice call holds the thread. Nothing was
+/// recorded: the same command goes through once the call ended (`retryable: true`).
+pub const THREAD_BUSY_ERROR: &str = "OrchestrationThreadBusyError";
+
 /// The `_tag` a refused dispatch's or launch's `cause` carries when the provider admission hook
 /// refused its model selection. `cause.refusal` names the refused part
 /// ([`SelectionRefusalKind::tag`]): `model`, `effort` or `option`.
@@ -926,6 +930,37 @@ pub trait Engine: Send + Sync {
                 .unwrap_or_default())
         })
     }
+
+    /// Starts a realtime voice call on the thread for the connection `owner`, with its SDP
+    /// `offer`. The stream is the call (`OrchestrationVoiceCallItem`s): dropping it hangs up.
+    /// `Rejected` holds an `OrchestrationVoiceCallError`.
+    fn start_voice_call(
+        &self,
+        _owner: u64,
+        _thread_id: String,
+        _offer: String,
+    ) -> BoxFuture<'_, Result<Subscription<Value, Value>, EngineError<Value>>> {
+        Box::pin(async {
+            Err(EngineError::Internal(
+                "this engine has no voice calls".into(),
+            ))
+        })
+    }
+
+    /// Hangs up `owner`'s call; its stream reports the end.
+    fn stop_voice_call(
+        &self,
+        _owner: u64,
+        _thread_id: &str,
+        _call_id: &str,
+    ) -> Result<Value, EngineError<Value>> {
+        Err(EngineError::Internal(
+            "this engine has no voice calls".into(),
+        ))
+    }
+
+    /// The connection `owner` is gone: its calls end.
+    fn end_voice_calls(&self, _owner: u64) {}
 
     /// The unary and stream RPC methods [`Engine::call`] and [`Engine::open_stream`] serve, by
     /// tag. The server registers each one; the rest answer "not supported".

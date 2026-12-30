@@ -325,6 +325,8 @@ table.coverage()      // "15 of 235 methods (9 of 32 streams)", plus the missing
   `EnvironmentAuthorizationError`. Handlers do not check scopes.
 - A payload that does not decode into `I` ends the call with a defect, as Effect does.
 - `Failure::Fail(value)` is a typed contract error; `Failure::Die(value)` is a defect.
+- `orchestration.startVoiceCall` is a stream whose lifetime is the call, owned by its connection
+  ([docs/voice-calls.md](docs/voice-calls.md)).
 - An unsupported method answers at once with
   `{"_tag":"Failure","cause":[{"_tag":"Die","defect":{"name":"ConnServerNotSupported","message":"conn-server does not support `<tag>` yet"}}]}`.
   The Effect client decodes that defect into an `Error` (checked with the real client).

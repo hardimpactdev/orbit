@@ -105,6 +105,10 @@ pub mod lit {
     literal!(Decline = "decline");
     literal!(DeferStart = "defer_start");
     literal!(DelegatedTask = "delegated_task");
+    literal!(OrchestrationVoiceCallError = "OrchestrationVoiceCallError");
+    literal!(VoiceCallAccepted = "accepted");
+    literal!(VoiceCallAnswer = "answer");
+    literal!(VoiceCallEnded = "ended");
     literal!(
         DelegatedTaskCompletionDeliveryAcknowledge =
             "delegated_task.completion-delivery.acknowledge"
@@ -13197,6 +13201,132 @@ tagged_union! {
     fallback []
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationStartVoiceCallInput {
+    pub thread_id: String,
+    pub offer_sdp: String,
+}
+
+impl ::std::fmt::Debug for OrchestrationStartVoiceCallInput {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        f.debug_struct("OrchestrationStartVoiceCallInput")
+            .field("thread_id", &self.thread_id)
+            .field("offer_sdp", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationVoiceCallItemAccepted {
+    pub r#type: lit::VoiceCallAccepted,
+    pub call_id: String,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationVoiceCallItemAnswer {
+    pub r#type: lit::VoiceCallAnswer,
+    pub call_id: String,
+    pub answer_sdp: String,
+}
+
+impl ::std::fmt::Debug for OrchestrationVoiceCallItemAnswer {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        f.debug_struct("OrchestrationVoiceCallItemAnswer")
+            .field("r#type", &self.r#type)
+            .field("call_id", &self.call_id)
+            .field("answer_sdp", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OrchestrationVoiceCallEndReason {
+    #[serde(rename = "hung_up")]
+    HungUp,
+    #[serde(rename = "closed")]
+    Closed,
+    #[serde(rename = "timed_out")]
+    TimedOut,
+    #[serde(rename = "unsupported")]
+    Unsupported,
+    #[serde(rename = "provider_lost")]
+    ProviderLost,
+    #[serde(rename = "failed")]
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationVoiceCallItemEnded {
+    pub r#type: lit::VoiceCallEnded,
+    pub call_id: String,
+    pub reason: OrchestrationVoiceCallEndReason,
+}
+
+tagged_union! {
+    OrchestrationVoiceCallItem, "type",
+    variants { Accepted(OrchestrationVoiceCallItemAccepted), Answer(OrchestrationVoiceCallItemAnswer), Ended(OrchestrationVoiceCallItemEnded) },
+    dispatch {
+        "accepted" => [Accepted(OrchestrationVoiceCallItemAccepted)],
+        "answer" => [Answer(OrchestrationVoiceCallItemAnswer)],
+        "ended" => [Ended(OrchestrationVoiceCallItemEnded)],
+    },
+    fallback []
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationStopVoiceCallInput {
+    pub thread_id: String,
+    pub call_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationStopVoiceCallResult {
+    pub stopping: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OrchestrationVoiceCallErrorReason {
+    #[serde(rename = "busy")]
+    Busy,
+    #[serde(rename = "not_found")]
+    NotFound,
+    #[serde(rename = "not_owner")]
+    NotOwner,
+    #[serde(rename = "unsupported")]
+    Unsupported,
+    #[serde(rename = "invalid_offer")]
+    InvalidOffer,
+    #[serde(rename = "unavailable")]
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationVoiceCallError {
+    #[serde(rename = "_tag")]
+    pub tag: lit::OrchestrationVoiceCallError,
+    pub thread_id: String,
+    pub reason: OrchestrationVoiceCallErrorReason,
+    pub retryable: bool,
+    pub message: String,
+}
+
+tagged_union! {
+    OrchestrationStartVoiceCallError, "_tag",
+    variants { OrchestrationVoiceCallError(OrchestrationVoiceCallError), EnvironmentAuthorizationError(EnvironmentAuthorizationError) },
+    dispatch {
+        "OrchestrationVoiceCallError" => [OrchestrationVoiceCallError(OrchestrationVoiceCallError)],
+        "EnvironmentAuthorizationError" => [EnvironmentAuthorizationError(EnvironmentAuthorizationError)],
+    },
+    fallback []
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrchestrationGetFullThreadDiffInput {
@@ -18388,6 +18518,8 @@ pub struct ExecutionEnvironmentCapabilities {
     pub thread_snooze: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_force_stop: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_voice_calls: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment_themes: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -24800,6 +24932,20 @@ pub mod rpc {
             pub type Payload = OrchestrationV2SearchThreadsInput;
             pub type Success = OrchestrationV2SearchThreadsResult;
             pub type Error = OrchestrationSearchThreadsError;
+        }
+        /// `orchestration.startVoiceCall`
+        pub mod start_voice_call {
+            use crate::{support::*, *};
+            pub type Payload = OrchestrationStartVoiceCallInput;
+            pub type Item = OrchestrationVoiceCallItem;
+            pub type Error = OrchestrationStartVoiceCallError;
+        }
+        /// `orchestration.stopVoiceCall`
+        pub mod stop_voice_call {
+            use crate::{support::*, *};
+            pub type Payload = OrchestrationStopVoiceCallInput;
+            pub type Success = OrchestrationStopVoiceCallResult;
+            pub type Error = OrchestrationStartVoiceCallError;
         }
         /// `orchestration.stopWorkflow`
         pub mod stop_workflow {

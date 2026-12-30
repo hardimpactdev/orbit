@@ -194,10 +194,19 @@ pub(super) fn queue_resume(tx: &mut Tx<'_>, command: Value) -> Outcome {
 
 pub(super) fn queued_run_cancel(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let c: QueuedRun = decode(command)?;
-    queued_run(tx, &c)?;
+    let run = queued_run(tx, &c)?;
+    let voice = crate::runner::voice::is_voice_run(tx, &c.thread_id, &run)?;
     finish_run(tx, &c.thread_id, &c.run_id, "cancelled", None)?;
     // A follow-up whose queued run is cancelled before it starts ends cancelled.
-    Ok(crate::families::finalize_tasks(tx, &c.thread_id)?)
+    let mut effects = crate::families::finalize_tasks(tx, &c.thread_id)?;
+    if voice {
+        // The provider already runs its turn.
+        effects.push(Effect::AbandonStart {
+            thread_id: c.thread_id,
+            run_id: c.run_id,
+        });
+    }
+    Ok(effects)
 }
 
 #[derive(Deserialize)]
@@ -501,6 +510,7 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
         steer_follow_up_of_run_id: None,
         restart_continuation_of_run_id: None,
         usage_limit_continuation_of_run_id: None,
+        voice_turn: false,
         sender_thread_id: message["senderThreadId"].as_str().map(str::to_owned),
         linked_sender: message
             .get("linkedSender")

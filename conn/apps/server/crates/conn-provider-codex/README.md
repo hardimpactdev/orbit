@@ -15,6 +15,8 @@ protocol and event mapping.
 | `mapper`   | Pure state machine: frames → `ProviderEvent`s and replies; replay-tested            |
 | `client`   | The app-server process shared by the instance's sessions; request ids, routing      |
 | `mapper::subagents` | Subagents: `collabAgentToolCall`, `subAgentActivity`, child threads and turns |
+| `mapper::voice` | Realtime calls: committed speech, and the turns Codex starts by itself, parked until their run |
+| `session::voice` | One realtime call: set-up, answer, teardown (`thread/realtime/*`) |
 | `session`  | `Session`: one native thread per session, a driver task, the 50/400 ms text flushes |
 | `text_generation` | `Provider::generate_text`: `codex mcp list`, then `codex exec` (`CodexTextGeneration.ts`) |
 | `status` | The status probe and the `ServerProvider` entry: the models `codex app-server` lists; `conn_provider::LiveManifest` adds the Hub's. |

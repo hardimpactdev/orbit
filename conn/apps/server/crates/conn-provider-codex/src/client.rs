@@ -86,6 +86,12 @@ pub enum SessionMsg {
     Overloaded,
     AccountLimits,
     AccountChanged,
+    /// The run of a parked voice turn starts: show the turn, in order with Codex's frames.
+    /// Answers whether one waited.
+    AdoptVoiceTurn {
+        input: Box<conn_provider::TurnInput>,
+        done: oneshot::Sender<bool>,
+    },
     ListedTerminals {
         turn: String,
         live: std::collections::HashSet<String>,
@@ -645,7 +651,8 @@ impl AppServer {
         (id, rx)
     }
 
-    async fn request_on(
+    /// A request on the process of `generation` only: it never starts another one.
+    pub(crate) async fn request_on(
         &self,
         generation: u64,
         method: &str,
@@ -862,6 +869,9 @@ impl AppServer {
                             },
                         );
                     }
+                    return;
+                }
+                if is_realtime_noise(method) {
                     return;
                 }
                 let Some(thread) = params["threadId"]
@@ -1106,6 +1116,21 @@ fn is_delta(frame: &Inbound) -> bool {
                 | "item/plan/delta"
                 | "item/commandExecution/outputDelta"
         )
+    )
+}
+
+/// Realtime frames no session reads: raw audio, and transcript text that the committed
+/// `thread/realtime/item/completed` repeats. They come many times a second during a call and
+/// must not crowd out a session's other frames.
+fn is_realtime_noise(method: &str) -> bool {
+    matches!(
+        method,
+        "thread/realtime/outputAudio/delta"
+            | "thread/realtime/transcript/delta"
+            | "thread/realtime/transcript/done"
+            | "thread/realtime/item/transcript/delta"
+            | "thread/realtime/item/started"
+            | "thread/realtime/itemAdded"
     )
 }
 

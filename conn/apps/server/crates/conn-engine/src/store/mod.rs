@@ -147,6 +147,8 @@ pub(crate) struct Store {
     /// Which runs' provider starts were accepted or abandoned. In memory: a restart starts
     /// every active run again, so nothing here outlives the process.
     starts: StartLedger,
+    /// Threads held by a voice call; set by the engine.
+    pub(crate) voice: std::sync::Arc<crate::runner::voice::VoiceCalls>,
     /// Raised after a commit that wrote outbox rows (`outbox.rs`): the effect worker wakes.
     pub(crate) effects_wake: std::sync::Arc<tokio::sync::Notify>,
     /// The latest committed sequence, sent by the commit itself (upstream's `EventSink` publishes
@@ -255,6 +257,7 @@ pub(crate) struct Tx<'a> {
     pub(crate) generates_titles: bool,
     providers: &'a conn_provider::ProviderSet,
     starts: &'a mut StartLedger,
+    voice: std::sync::Arc<crate::runner::voice::VoiceCalls>,
     /// The ledger as this write changed it; it replaces the store's on commit only.
     starts_changed: Option<StartLedger>,
     effects_wake: std::sync::Arc<tokio::sync::Notify>,
@@ -326,6 +329,7 @@ impl Store {
             published: std::sync::Arc::new(tokio::sync::watch::Sender::new(high)),
             shell_published: std::sync::Arc::new(tokio::sync::watch::Sender::new(high)),
             thread_wakes: std::sync::Arc::default(),
+            voice: std::sync::Arc::default(),
             limit_recovery_wake: Default::default(),
             owner: None,
             #[cfg(test)]
@@ -401,6 +405,7 @@ impl Store {
             generates_titles,
             providers: &self.providers,
             starts: &mut self.starts,
+            voice: self.voice.clone(),
             starts_changed: None,
             // The write lock comes first, so SQLite's busy wait applies: a transaction that has
             // read cannot wait for it, and fails at once when another connection is writing.

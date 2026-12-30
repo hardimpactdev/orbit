@@ -174,6 +174,18 @@ pub(crate) fn round_trip(
         "OrchestrationGetWorkflowScriptError" => {
             go::<conn_contract::OrchestrationGetWorkflowScriptError>(value)
         }
+        "OrchestrationStartVoiceCallError" => {
+            go::<conn_contract::OrchestrationStartVoiceCallError>(value)
+        }
+        "OrchestrationStartVoiceCallInput" => {
+            go::<conn_contract::OrchestrationStartVoiceCallInput>(value)
+        }
+        "OrchestrationStopVoiceCallInput" => {
+            go::<conn_contract::OrchestrationStopVoiceCallInput>(value)
+        }
+        "OrchestrationStopVoiceCallResult" => {
+            go::<conn_contract::OrchestrationStopVoiceCallResult>(value)
+        }
         "OrchestrationV2Actor" => go::<conn_contract::OrchestrationV2Actor>(value),
         "OrchestrationV2AppThread" => go::<conn_contract::OrchestrationV2AppThread>(value),
         "OrchestrationV2AppThreadJson" => go::<conn_contract::OrchestrationV2AppThreadJson>(value),
@@ -638,6 +650,8 @@ pub(crate) fn round_trip(
         "OrchestrationV2WorktreeThreadIds" => {
             go::<conn_contract::OrchestrationV2WorktreeThreadIds>(value)
         }
+        "OrchestrationVoiceCallError" => go::<conn_contract::OrchestrationVoiceCallError>(value),
+        "OrchestrationVoiceCallItem" => go::<conn_contract::OrchestrationVoiceCallItem>(value),
         "OrchestrationWorkflowFileError" => {
             go::<conn_contract::OrchestrationWorkflowFileError>(value)
         }
@@ -1230,6 +1244,24 @@ pub(crate) fn round_trip(
         }
         "rpc::orchestration::search_threads::Success" => {
             go::<conn_contract::rpc::orchestration::search_threads::Success>(value)
+        }
+        "rpc::orchestration::start_voice_call::Error" => {
+            go::<conn_contract::rpc::orchestration::start_voice_call::Error>(value)
+        }
+        "rpc::orchestration::start_voice_call::Item" => {
+            go::<conn_contract::rpc::orchestration::start_voice_call::Item>(value)
+        }
+        "rpc::orchestration::start_voice_call::Payload" => {
+            go::<conn_contract::rpc::orchestration::start_voice_call::Payload>(value)
+        }
+        "rpc::orchestration::stop_voice_call::Error" => {
+            go::<conn_contract::rpc::orchestration::stop_voice_call::Error>(value)
+        }
+        "rpc::orchestration::stop_voice_call::Payload" => {
+            go::<conn_contract::rpc::orchestration::stop_voice_call::Payload>(value)
+        }
+        "rpc::orchestration::stop_voice_call::Success" => {
+            go::<conn_contract::rpc::orchestration::stop_voice_call::Success>(value)
         }
         "rpc::orchestration::stop_workflow::Error" => {
             go::<conn_contract::rpc::orchestration::stop_workflow::Error>(value)

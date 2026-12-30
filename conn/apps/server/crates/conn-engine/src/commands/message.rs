@@ -51,6 +51,9 @@ pub(super) struct MessageDispatch {
     pub(super) title_seed: Option<String>,
     /// A wake the server queued (`{ source, outcome, summary }`): shown as a notice.
     pub(super) notification: Option<Value>,
+    /// The run shows a turn a voice call already started (`continuation.requested`).
+    #[serde(default)]
+    pub(super) voice_turn: bool,
     /// The scheduled task whose run sent this message.
     pub(super) scheduled_task_id: Option<String>,
     /// Start a new provider conversation without the thread's earlier context. Never steers.
@@ -77,8 +80,24 @@ fn delivery(
     goal: Option<&GoalCommand>,
 ) -> Result<(Delivery, Option<Value>), CommandError> {
     let active = active_run(tx, &c.thread_id)?;
+    // The provider already works on it: ahead of everything that only waits.
+    if c.voice_turn {
+        let delivery = match active {
+            Some(_) => Delivery::Queue { first: true },
+            None => Delivery::Start,
+        };
+        return Ok((delivery, None));
+    }
     let Some(active) = active else {
-        return Ok((Delivery::Start, None));
+        // What nobody typed waits for the end of a voice call; what a person typed was refused.
+        let delivery = if tx.voice_call(&c.thread_id) {
+            Delivery::Queue {
+                first: c.steer_follow_up_of_run_id.is_some(),
+            }
+        } else {
+            Delivery::Start
+        };
+        return Ok((delivery, None));
     };
     // A steer the provider declined waits first in line: it was meant for this turn.
     if c.steer_follow_up_of_run_id.is_some() {
@@ -312,7 +331,7 @@ pub(super) fn goal_stops_run(
 /// Whether nobody typed `command`'s message: a schedule, a wake, a continuation or an agent
 /// sent it. A scheduled task's message says `createdBy: user` and `creationSource: web` like a
 /// person's own, so the markers decide before the actor does.
-fn is_non_human(command: &Value) -> bool {
+pub(crate) fn is_non_human(command: &Value) -> bool {
     [
         "scheduledTaskId",
         "notification",
@@ -329,7 +348,8 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let thread = live_thread(tx, command["threadId"].as_str().unwrap_or_default())?;
     // Only a person's message starts work in a settled thread, and it stays settled. Checked
     // in the write that admits the message, so a settle after the caller read the thread counts.
-    if crate::is_settled(&thread) && is_non_human(&command) {
+    // The words of a voice call are its user's.
+    if crate::is_settled(&thread) && is_non_human(&command) && command["voiceTurn"] != true {
         if let Some(refusal) = crate::send_refusal(&thread) {
             return Err(CommandError::ThreadArchived(refusal));
         }
@@ -623,6 +643,17 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
                     }
                 }
                 count
+            } else if c.voice_turn {
+                // Voice turns stay in the order they were spoken.
+                let mut count = 0;
+                for run in &existing {
+                    if crate::runner::voice::is_voice_run(tx, &c.thread_id, run)? {
+                        count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                count
             } else {
                 0
             };
@@ -668,6 +699,7 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let held = worktree_missing
         || hold_follow_up
         || (queued
+            && !c.voice_turn
             && !wake_skips_hold
             && queued_runs(tx, &c.thread_id)?
                 .iter()

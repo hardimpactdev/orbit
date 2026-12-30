@@ -389,6 +389,11 @@ impl<E: Env> Mapper<E> {
             || self.goals.activations.get(native) == Some(&false)
     }
 
+    /// Whether a run waits on this thread for Codex's next goal turn.
+    pub(super) fn goal_run_held(&self, native: &str) -> bool {
+        self.goals.holds.contains_key(native)
+    }
+
     /// Holds the run of a completed goal turn; the session starts the grace timer.
     pub(super) fn hold_goal(
         &mut self,

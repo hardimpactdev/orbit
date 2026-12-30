@@ -25,6 +25,7 @@ pub mod preview;
 pub mod quic;
 pub mod screen;
 pub mod uploads;
+pub mod voice;
 mod wire;
 mod wire_v3;
 
@@ -1436,6 +1437,24 @@ impl Connection {
         let stream_id = StreamId(self.next_stream_id.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
         let _ = self.cmd_tx.send(Command::StartStream {
+            stream_id,
+            tag: tag.to_owned(),
+            payload,
+            tx,
+        });
+        (stream_id, rx)
+    }
+
+    /// A stream for this session only: it fails at once while offline, is never sent again, and
+    /// reports its failure. Its receiver closes when the server ends it or the session is lost.
+    pub(crate) fn live_stream(
+        &self,
+        tag: &str,
+        payload: Value,
+    ) -> (StreamId, mpsc::Receiver<Result<Value, ClientError>>) {
+        let stream_id = StreamId(self.next_stream_id.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let _ = self.cmd_tx.send(Command::StartLiveStream {
             stream_id,
             tag: tag.to_owned(),
             payload,

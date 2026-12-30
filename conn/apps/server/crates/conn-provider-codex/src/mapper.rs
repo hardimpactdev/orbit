@@ -40,6 +40,7 @@ mod subagents;
 
 mod rate_limits;
 mod retries;
+mod voice;
 #[cfg(test)]
 pub(crate) use goals::WAITS_FOR_WAKE;
 pub use goals::{
@@ -357,6 +358,7 @@ pub struct Mapper<E: Env> {
     /// `runningCommandItemsByTurn` when it settles the lineage).
     stop_processes: VecDeque<(String, Vec<String>)>,
     goals: goals::Goals,
+    voice: voice::Voice,
     // Timed from the first unanswered retry. Repeated notices only update its failure evidence.
     retries: HashMap<String, retries::Retry>,
     pub(crate) account_limit: AccountLimit,
@@ -511,6 +513,7 @@ impl<E: Env> Mapper<E> {
             closing: false,
             stop_processes: VecDeque::new(),
             goals: goals::Goals::default(),
+            voice: Default::default(),
             retries: Default::default(),
             account_limit: AccountLimit::default(),
             limited_item: None,
@@ -549,6 +552,7 @@ impl<E: Env> Mapper<E> {
             ("deferred_terminals", self.deferred_terminals.len()),
             ("stop_processes", self.stop_processes.len()),
             ("goals", self.goals.sizes().iter().sum()),
+            ("voice", self.voice.sizes()),
         ]
     }
 
@@ -969,6 +973,7 @@ impl<E: Env> Mapper<E> {
         self.pending_turns.clear();
         self.abandoned = None;
         self.settled.clear();
+        self.lose_voice_turns(true, "The session closed.");
         let mut out = Vec::new();
         // A run held between goal turns settles: its last turn did complete.
         self.settle_goal_holds(&mut out);
@@ -1031,6 +1036,7 @@ impl<E: Env> Mapper<E> {
         self.turns
             .values()
             .map(|turn| (turn.native_thread_id.clone(), turn.native_turn_id.clone()))
+            .chain(self.waiting_voice_turns())
             .collect()
     }
 
@@ -1040,6 +1046,30 @@ impl<E: Env> Mapper<E> {
             .filter(|turn| turn.subagent.is_some())
             .map(|turn| (turn.native_thread_id.clone(), turn.native_turn_id.clone()))
             .collect()
+    }
+
+    /// An open turn ends because its process or session did.
+    fn end_with_process(&mut self, native: &str, expected: bool, detail: &str, out: &mut Vec<Out>) {
+        let now = self.env.now();
+        if expected {
+            self.finalize(native, "interrupted", now, None, None, out);
+            return;
+        }
+        if let Some(turn) = self.turns.get_mut(native) {
+            let mut failure = failure_json(
+                "transport_error",
+                detail,
+                Some("codex_process_exited"),
+                None,
+            );
+            failure["reason"] = json!(TurnFailureReason::ProcessExited);
+            turn.latest_failure = Some((
+                detail.to_owned(),
+                Some("codex_process_exited".into()),
+                failure,
+            ));
+        }
+        self.finalize(native, "failed", now, Some(detail), None, out);
     }
 
     pub fn on_exit(&mut self, expected: bool, detail: &str) -> Vec<Out> {
@@ -1052,27 +1082,9 @@ impl<E: Env> Mapper<E> {
         self.settled.clear();
         self.settle_goal_holds(&mut out);
         let open: Vec<String> = self.turns.keys().cloned().collect();
+        self.lose_voice_turns(expected, detail);
         for native in open {
-            let now = self.env.now();
-            if expected {
-                self.finalize(&native, "interrupted", now, None, None, &mut out);
-            } else {
-                if let Some(turn) = self.turns.get_mut(&native) {
-                    let mut failure = failure_json(
-                        "transport_error",
-                        detail,
-                        Some("codex_process_exited"),
-                        None,
-                    );
-                    failure["reason"] = json!(TurnFailureReason::ProcessExited);
-                    turn.latest_failure = Some((
-                        detail.to_owned(),
-                        Some("codex_process_exited".into()),
-                        failure,
-                    ));
-                }
-                self.finalize(&native, "failed", now, Some(detail), None, &mut out);
-            }
+            self.end_with_process(&native, expected, detail, &mut out);
         }
         // No subagent outlives the process: an announced child whose first turn never came
         // ends too, then the roots that waited for them.
@@ -1092,7 +1104,7 @@ impl<E: Env> Mapper<E> {
 
     pub fn handle(&mut self, inbound: Inbound) -> Vec<Out> {
         let mut out = Vec::new();
-        if self.abandoned_frame(&inbound, &mut out) {
+        if self.abandoned_frame(&inbound, &mut out) || self.voice_frame(&inbound, &mut out) {
             return out;
         }
         match inbound {

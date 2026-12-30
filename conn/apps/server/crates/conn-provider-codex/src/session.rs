@@ -29,6 +29,7 @@ use crate::launch;
 
 mod capacity;
 mod oauth;
+mod voice;
 use crate::mapper::{self, DRIVER, GoalCommand, Mapper, Out};
 pub(crate) use oauth::Logins;
 
@@ -103,6 +104,9 @@ struct Inner {
     child_check_interval: Duration,
     /// `CodexConfig::goal_continuation_grace`.
     goal_continuation_grace: Duration,
+    /// `CodexConfig::voice_setup_timeout` and `voice_close_timeout`.
+    voice_setup_timeout: Duration,
+    voice_close_timeout: Duration,
     server: Arc<AppServer>,
     /// What the CLI reported, before the Hub's catalog ([`Inner::listing`]).
     catalog: Arc<Mutex<Value>>,
@@ -179,6 +183,7 @@ struct State {
     orphan_turns: HashMap<String, OrphanTurn>,
     /// Whether delegated work will wake the thread (`set_goal_stop_check`).
     goal_stop_check: Option<conn_provider::GoalStopCheck>,
+    voice: voice::Voice,
 }
 
 impl CodexSession {
@@ -299,6 +304,14 @@ impl CodexSession {
                 "Stop ended the turn before Codex started it.",
             ));
         }
+        if input.message.is_provider_continuation() {
+            return self.show_voice_turn(input).await;
+        }
+        if inner.lock().voice.active() {
+            return Err(failed("start_turn", "A voice call is using this thread."));
+        }
+        let outs = inner.lock().mapper.drop_voice_turns();
+        inner.deliver(outs).await;
         // A `/goal` runs Codex's native goal operations, never as chat (`startTurn`).
         let goal = input
             .restart_continuation_of_run_id
@@ -395,6 +408,27 @@ impl CodexSession {
             inner.lock().restart_loads.remove(&native);
         }
         result
+    }
+
+    /// The run of a turn a voice call started: the turn already runs in Codex, so this only
+    /// shows it. Without one (its process or session is gone) nothing is sent in its place.
+    async fn show_voice_turn(&self, input: TurnInput) -> ProviderResult<()> {
+        let (done, shown) = tokio::sync::oneshot::channel();
+        let sent = self
+            .inner
+            .inbox
+            .send(SessionMsg::AdoptVoiceTurn {
+                input: Box::new(input),
+                done,
+            })
+            .await;
+        if sent.is_ok() && shown.await.unwrap_or(false) {
+            return Ok(());
+        }
+        Err(failed(
+            "start_turn",
+            "The voice request ended before Conn could show it.",
+        ))
     }
 
     /// `startNativeTurn`: `turn/start` with this input on the loaded thread.
@@ -1075,6 +1109,8 @@ impl CodexSession {
             abandoned_start_timeout: config.abandoned_start_timeout,
             child_check_interval: config.child_check_interval,
             goal_continuation_grace: config.goal_continuation_grace,
+            voice_setup_timeout: config.voice_setup_timeout,
+            voice_close_timeout: config.voice_close_timeout,
             server,
             catalog,
             model_manifest: config.model_manifest.clone(),
@@ -1110,6 +1146,7 @@ impl CodexSession {
                 restart_loads: HashMap::new(),
                 orphan_turns: HashMap::new(),
                 goal_stop_check: None,
+                voice: voice::Voice::default(),
             }),
             progressed: Notify::new(),
             abandon: Notify::new(),
@@ -2041,6 +2078,11 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
         let Some(msg) = msg else { return };
         let Some(inner) = inner.upgrade() else { return };
         if let SessionMsg::Frame(crate::protocol::Inbound::Notification { method, params }) = &msg
+            && method.starts_with("thread/realtime/")
+        {
+            voice::frame(&inner, method, params);
+        }
+        if let SessionMsg::Frame(crate::protocol::Inbound::Notification { method, params }) = &msg
             && let Some(thread) = params["threadId"].as_str()
         {
             if method == "turn/completed" {
@@ -2122,10 +2164,16 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
             SessionMsg::GoalGrace { thread, seq } => inner.goal_waits(thread, *seq).await,
             _ => false,
         };
+        let mut adopted = None;
         let mut outs = {
             let mut state = inner.lock();
             match msg {
                 SessionMsg::Frame(frame) => state.mapper.handle(frame),
+                SessionMsg::AdoptVoiceTurn { input, done } => {
+                    let outs = adopt_voice_turn(&mut state, &input);
+                    adopted = Some((done, outs.is_some()));
+                    outs.unwrap_or_default()
+                }
                 SessionMsg::ChildMetadata { thread, response } => {
                     state.mapper.child_metadata(&thread, &response)
                 }
@@ -2161,6 +2209,7 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
                     vec![]
                 }
                 SessionMsg::Overloaded => {
+                    voice::abandon(&state);
                     state.capacity = None;
                     if let Some((native, generation)) = &mut state.thread {
                         inner.server.forget_loaded(native);
@@ -2173,6 +2222,7 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
                     state.mapper.on_exit(false, "The Codex session could not keep up with provider events. Resume the conversation.")
                 }
                 SessionMsg::Exited(detail) => {
+                    voice::lost(&mut state);
                     state.capacity = None;
                     if let Some(thread) = &mut state.thread {
                         thread.1 = None;
@@ -2209,8 +2259,21 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
             outs.extend(inner.lock().mapper.pause_goal_for_wake(&thread, seq));
         }
         inner.deliver(outs).await;
+        if let Some((done, shown)) = adopted {
+            let _ = done.send(shown);
+        }
         inner.settle_closed();
     }
+}
+
+/// Shows the parked voice turn as `input`'s run. A run Stop already ended shows nothing: its
+/// turn is stopped instead.
+fn adopt_voice_turn(state: &mut State, input: &TurnInput) -> Option<Vec<Out>> {
+    let native = state.thread.as_ref().map(|(native, _)| native.clone())?;
+    if state.closed || state.abandoned_run.as_deref() == Some(input.run_id.as_str()) {
+        return None;
+    }
+    state.mapper.adopt_voice_turn(&native, input)
 }
 
 /// After a close on a shared app-server, the closed session's subagents may go silent. Every
@@ -3030,14 +3093,25 @@ impl Session for CodexSession {
             let outs = {
                 let mut state = self.inner.lock();
                 state.abandoned_run = Some(input.run_id.as_str().to_owned());
-                match state.thread.as_ref().map(|(native, _)| native.clone()) {
+                let mut outs = match state.thread.as_ref().map(|(native, _)| native.clone()) {
                     Some(native) => state.mapper.cancel_goal_wait(&native),
                     None => Vec::new(),
-                }
+                };
+                // Its run waited for a turn that already runs in Codex.
+                outs.extend(state.mapper.drop_voice_turns());
+                outs
             };
             self.inner.abandon.notify_waiters();
             self.inner.deliver(outs).await;
         })
+    }
+
+    fn start_voice_call(
+        &self,
+        input: conn_provider::voice::StartVoiceInput,
+    ) -> BoxFuture<'_, Result<conn_provider::voice::VoiceCall, conn_provider::voice::VoiceRefusal>>
+    {
+        Box::pin(std::future::ready(self.start_voice(input)))
     }
 
     fn set_goal_stop_check(&self, check: conn_provider::GoalStopCheck) {
@@ -3601,6 +3675,7 @@ impl Session for CodexSession {
                 }
                 state.thread.clone()
             };
+            voice::close(inner).await;
             // Whether the process outlives this session decides whether its subagents ended,
             // so it is known before the mapper ends anything. Their threads keep their routes.
             let kept = inner.lock().mapper.open_child_threads();

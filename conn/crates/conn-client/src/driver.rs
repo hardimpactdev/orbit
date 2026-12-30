@@ -115,6 +115,13 @@ pub(crate) enum Command {
         payload: Value,
         tx: mpsc::Sender<Value>,
     },
+    /// A stream of the live session only ([`crate::Connection::live_stream`]).
+    StartLiveStream {
+        stream_id: StreamId,
+        tag: String,
+        payload: Value,
+        tx: mpsc::Sender<Result<Value, ClientError>>,
+    },
     CancelStream(StreamId),
     /// Bounded liveness probe (wake, iOS foreground, network path change).
     /// When online: optionally rebinds QUIC onto a fresh ephemeral UDP socket, sends one
@@ -214,6 +221,10 @@ enum ActiveStream {
     Generic {
         stream_id: StreamId,
         tx: mpsc::Sender<Value>,
+    },
+    Live {
+        stream_id: StreamId,
+        tx: mpsc::Sender<Result<Value, ClientError>>,
     },
 }
 
@@ -644,6 +655,9 @@ impl DriverState {
                     payload,
                     tx,
                 });
+            }
+            Command::StartLiveStream { tx, .. } => {
+                let _ = tx.try_send(Err(ClientError::Connection("not connected".to_owned())));
             }
             Command::CancelStream(stream_id) => {
                 self.pending_streams.retain(|s| s.stream_id != stream_id);
@@ -2233,6 +2247,21 @@ where
         } => {
             send_generic_stream(state, stream_id, tag, payload, tx, ws_write).await?;
         }
+        Command::StartLiveStream {
+            stream_id,
+            tag,
+            payload,
+            tx,
+        } => {
+            let request_id = state.alloc_request_id();
+            state
+                .generic_stream_ids
+                .insert(stream_id, request_id.clone());
+            state
+                .in_flight_streams
+                .insert(request_id.clone(), ActiveStream::Live { stream_id, tx });
+            send_request(ws_write, request_id, &tag, payload).await?;
+        }
         Command::CancelStream(stream_id) => {
             if let Some(request_id) = state.generic_stream_ids.remove(&stream_id) {
                 state.in_flight_streams.remove(&request_id);
@@ -2900,6 +2929,17 @@ where
                 }
             }
         }
+        Some(ActiveStream::Live { stream_id, tx }) => {
+            let stream_id = *stream_id;
+            let tx = tx.clone();
+            for raw in values {
+                let item = serde_json::from_str::<Value>(raw.get()).map_err(ClientError::from);
+                if tx.send(item).await.is_err() {
+                    drop_generic_stream = Some(stream_id);
+                    break;
+                }
+            }
+        }
         None => {}
     }
 
@@ -2959,6 +2999,14 @@ async fn handle_exit(
     }
 
     if let Some(stream) = state.in_flight_streams.remove(&request_id) {
+        if let ActiveStream::Live { stream_id, tx } = stream {
+            state.generic_stream_ids.remove(&stream_id);
+            if let Exit::Failure { cause } = exit {
+                let cause = serde_json::to_value(&cause).unwrap_or(Value::Null);
+                let _ = tx.send(Err(ClientError::Rpc(cause))).await;
+            }
+            return Ok(());
+        }
         let error = match exit {
             Exit::Success { .. } => None,
             Exit::Failure { cause } => Some(
@@ -3062,7 +3110,7 @@ async fn handle_exit(
                     return Err(SessionOutcome::Closed);
                 }
             }
-            ActiveStream::Generic { stream_id, .. } => {
+            ActiveStream::Generic { stream_id, .. } | ActiveStream::Live { stream_id, .. } => {
                 state.generic_stream_ids.remove(&stream_id);
             }
         }

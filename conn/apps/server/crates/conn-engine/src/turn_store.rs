@@ -1901,9 +1901,9 @@ fn parse_iso_ms(s: &str) -> Option<i64> {
         .map(|t| t.as_millisecond())
 }
 
-type ExtractedColdItems = Vec<(String, Vec<ColdFieldPayload>)>;
+pub(crate) type ExtractedColdItems = Vec<(String, Vec<ColdFieldPayload>)>;
 
-fn extract_v2_thread_turns(
+pub(crate) fn extract_v2_thread_turns(
     src: &Connection,
     thread_id: &str,
     tier_large_tools: bool,
@@ -1997,7 +1997,10 @@ fn extract_v2_thread_turns(
     }
 
     // Group turnItems into logical turns keyed by run order (or fallback ordinal order).
-    let mut grouped: BTreeMap<(i64, String), Vec<TurnItem>> = BTreeMap::new();
+    // A row without a run (words spoken in a voice call, a fork's marker) is a turn of its own.
+    // It sorts by its place among the items: after the run whose items precede it.
+    let mut grouped: BTreeMap<(i64, i64, String), Vec<TurnItem>> = BTreeMap::new();
+    let mut last_rank = i64::MIN;
     let mut used_message_ids: HashMap<String, ()> = HashMap::new();
     let mut extracted_cold: Vec<(String, Vec<ColdFieldPayload>)> = Vec::new();
 
@@ -2042,12 +2045,17 @@ fn extract_v2_thread_turns(
         let group_key = match &run_id {
             Some(rid) => {
                 let rank = run_order.get(rid).map_or(first_seq, |(rank, _)| *rank);
-                (rank, rid.clone())
+                last_rank = last_rank.max(rank);
+                (rank, 0, rid.clone())
             }
-            None => (ordinal.unwrap_or(first_seq), format!("orphan-{id}")),
+            None => (
+                last_rank,
+                ordinal.unwrap_or(first_seq).max(0).saturating_add(1),
+                format!("orphan-{id}"),
+            ),
         };
 
-        let turn_id = run_id.clone().unwrap_or_else(|| group_key.1.clone());
+        let turn_id = run_id.clone().unwrap_or_else(|| group_key.2.clone());
         grouped.entry(group_key).or_default().push(TurnItem {
             id,
             turn_id: Some(turn_id),
@@ -2092,11 +2100,11 @@ fn extract_v2_thread_turns(
         let group_key = match &run_id {
             Some(rid) => {
                 let rank = run_order.get(rid).map_or(first_seq, |(rank, _)| *rank);
-                (rank, rid.clone())
+                (rank, 0, rid.clone())
             }
-            None => (first_seq, format!("msg-{id}")),
+            None => (first_seq, 0, format!("msg-{id}")),
         };
-        let turn_id = run_id.clone().unwrap_or_else(|| group_key.1.clone());
+        let turn_id = run_id.clone().unwrap_or_else(|| group_key.2.clone());
         grouped.entry(group_key).or_default().push(TurnItem {
             id,
             turn_id: Some(turn_id),
@@ -2113,7 +2121,7 @@ fn extract_v2_thread_turns(
 
     // Materialize contiguous turn_idx = 0, 1, 2, ...
     let mut turns = Vec::with_capacity(grouped.len());
-    for (idx, ((_rank, key_id), items)) in grouped.into_iter().enumerate() {
+    for (idx, ((_rank, _place, key_id), items)) in grouped.into_iter().enumerate() {
         let run_val = run_order.get(&key_id).map(|(_, v)| v);
         let status = run_val
             .and_then(|r| r["status"].as_str())

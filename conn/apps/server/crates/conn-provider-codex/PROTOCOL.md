@@ -158,6 +158,28 @@ The process ends with the probe: stdin closed, SIGTERM to the group, SIGKILL aft
 | `auto`              | `on-request`     | `auto_review`       | `{"type": "workspaceWrite"}`   |
 | `full-access`       | `never`          | `user`              | `{"type": "dangerFullAccess"}` |
 
+## Realtime voice (`thread/realtime/*`)
+
+Conn's own, not upstream's. Checked against the schema Codex 0.180.0 prints
+(`codex app-server generate-json-schema --experimental`).
+
+- **Set-up:** `thread/settings/update` with the settings a `turn/start` would carry, since Codex
+  starts the call's turns itself. Then `thread/realtime/start` with `threadId`, `version: "v3"`,
+  `outputModality: "audio"`, `transport: {type: "webrtc", sdp}` and, with history,
+  `initialItems: [{role, text}]` (at most 128 items and 8,192 estimated tokens). Its reply is empty.
+  Handoffs stay automatic, and Codex's start-up context stays on.
+- **Signals:** `sdp` brings the answer, before or after the reply. `started`, `error` and `closed`
+  name the thread but no call, so a teardown (`thread/realtime/stop`) waits for `closed` before the
+  next call may start. An `error` text is never logged or passed on.
+- **Speech:** `item/completed` with a `transcriptSegment` is the one committed copy of an
+  utterance, keyed by thread, `realtimeSessionId` and item id. The audio and transcript deltas,
+  `transcript/done`, `itemAdded` and `frame` items repeat it and are dropped.
+- **Handoffs:** `turn/started` comes with no `turn/start` of ours. `turnInputAccepted`
+  (`turn_id`, `source_event_ids`; its `input` wraps the words in instructions) links the segments to
+  the turn.
+- **Hang-up:** Codex saves the words no turn took (`sessionInputSaved`, `reason: "sessionEnd"`) for
+  the thread's next turn by itself. Conn sends nothing for it.
+
 ## Server requests (approvals and questions)
 
 Each one becomes a `node.updated` (`approval_request` or `user_input_request`, `waiting`), a
@@ -272,7 +294,6 @@ the prompt on stdin and writes the last message, a JSON object, to `--output-las
 
 ## Not used by upstream here
 
-`review/start`, `command/exec`, the `fs/*`, `plugin/*` and `skills/*` families, and the
-realtime methods. Rollback (`thread/read`, `thread/turns/list`, `thread/revert`) and fork (`thread/fork`)
+`review/start`, `command/exec`, and the `fs/*`, `plugin/*` and `skills/*` families. Rollback (`thread/read`, `thread/turns/list`, `thread/revert`) and fork (`thread/fork`)
 use the native RPCs. The adapter also supports goals (`thread/goal/*`), compaction
 (`thread/compact/start`) and history injection (`thread/inject_items`).

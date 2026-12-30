@@ -254,3 +254,290 @@ async fn conn_client_falls_back_to_json_ws_v2_when_server_returns_426_for_v3() {
     assert_eq!(reply["fallback"], "v2", "fallback response must match");
     conn.close();
 }
+
+/// What the mock server saw of voice calls: the connection, the request id and the tag.
+type Seen = std::sync::Arc<std::sync::Mutex<Vec<(usize, String, String)>>>;
+
+const OFFER: &str = "v=0\r\na=ice-pwd:synthetic-offer-secret\r\n";
+
+#[expect(clippy::expect_used, reason = "a frame the mock builds always encodes")]
+async fn send_v3<S>(ws: &mut S, frame: &ServerFrame)
+where
+    S: SinkExt<Message> + Unpin,
+{
+    let bytes = encode_frame(frame).expect("encode");
+    assert!(ws.send(Message::Binary(bytes.into())).await.is_ok(), "send");
+}
+
+fn voice_item(request_id: &conn_proto::WireRequestId, item: &Value) -> ServerFrame {
+    ServerFrame::Chunk {
+        request_id: request_id.clone(),
+        items: vec![conn_proto::StreamChunkItem::JsonBytes(
+            item.to_string().into_bytes(),
+        )],
+    }
+}
+
+fn rpc_failure(cause: conn_proto::RpcCause) -> RpcExit {
+    RpcExit::Failure { cause: vec![cause] }
+}
+
+/// A server with voice calls (`thread` picks its answer), counting connections. `drop-me`
+/// loses the connection after the answer.
+#[expect(
+    clippy::expect_used,
+    clippy::missing_assert_message,
+    reason = "a mock server fails the test where it stands"
+)]
+async fn voice_server(seen: Seen) -> Url {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = Url::parse(&format!("http://{}", listener.local_addr().expect("addr"))).expect("url");
+    tokio::spawn(async move {
+        let mut connections = 0usize;
+        while let Ok((tcp, _)) = listener.accept().await {
+            connections += 1;
+            let (connection, seen) = (connections, seen.clone());
+            tokio::spawn(async move {
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.expect("accept");
+                let mut call = None;
+                while let Some(Ok(message)) = ws.next().await {
+                    let Message::Binary(bytes) = message else {
+                        continue;
+                    };
+                    let frame: ClientFrame =
+                        decode_frame_with_limit(&bytes, MAX_WIRE_FRAME_BYTES).expect("decode");
+                    let note = |id: &conn_proto::WireRequestId, what: &str| {
+                        seen.lock().expect("seen").push((
+                            connection,
+                            format!("{id:?}"),
+                            what.to_owned(),
+                        ));
+                    };
+                    let request = match frame {
+                        ClientFrame::Request(request) => request,
+                        ClientFrame::Interrupt { request_id } => {
+                            note(&request_id, "interrupt");
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    note(&request.id, &request.tag);
+                    let payload: Value =
+                        serde_json::from_slice(&request.payload_json).expect("payload");
+                    let call_id = format!("voice-call:{connection}");
+                    if request.tag == "orchestration.stopVoiceCall" {
+                        assert_eq!(payload["callId"], call_id.as_str());
+                        send_v3(
+                            &mut ws,
+                            &ServerFrame::Exit {
+                                request_id: request.id,
+                                exit: RpcExit::success(br#"{"stopping":true}"#.to_vec()),
+                            },
+                        )
+                        .await;
+                        let id: conn_proto::WireRequestId = call.take().expect("a call runs");
+                        send_v3(
+                            &mut ws,
+                            &voice_item(
+                                &id,
+                                &json!({"type": "ended", "callId": call_id, "reason": "hung_up"}),
+                            ),
+                        )
+                        .await;
+                        send_v3(
+                            &mut ws,
+                            &ServerFrame::Exit {
+                                request_id: id,
+                                exit: RpcExit::success(b"null".to_vec()),
+                            },
+                        )
+                        .await;
+                        continue;
+                    }
+                    assert_eq!(request.tag, "orchestration.startVoiceCall");
+                    assert_eq!(payload["offerSdp"], OFFER);
+                    let thread = payload["threadId"].as_str().expect("thread").to_owned();
+                    let refused = |error: Value| {
+                        rpc_failure(conn_proto::RpcCause::Fail {
+                            error_json: error.to_string().into_bytes(),
+                        })
+                    };
+                    let exit = match thread.as_str() {
+                        "old-server" => Some(rpc_failure(conn_proto::RpcCause::Die {
+                            defect_json: json!({"name": "ConnServerNotSupported", "message": "conn-server does not support it yet"}).to_string().into_bytes(),
+                        })),
+                        "read-only" => Some(refused(json!({"_tag": "EnvironmentAuthorizationError", "message": "x", "requiredScope": "orchestration:operate"}))),
+                        "busy" => Some(refused(json!({"_tag": "OrchestrationVoiceCallError", "threadId": thread, "reason": "busy", "retryable": true, "message": "The agent is working."}))),
+                        "claude" => Some(refused(json!({"_tag": "OrchestrationVoiceCallError", "threadId": thread, "reason": "unsupported", "retryable": false, "message": "Voice calls need a Codex thread."}))),
+                        _ => None,
+                    };
+                    if let Some(exit) = exit {
+                        send_v3(
+                            &mut ws,
+                            &ServerFrame::Exit {
+                                request_id: request.id,
+                                exit,
+                            },
+                        )
+                        .await;
+                        continue;
+                    }
+                    send_v3(
+                        &mut ws,
+                        &voice_item(&request.id, &json!({"type": "accepted", "callId": call_id})),
+                    )
+                    .await;
+                    send_v3(&mut ws, &voice_item(&request.id, &json!({"type": "answer", "callId": call_id, "answerSdp": format!("v=0\r\ns=answer {connection}\r\n")}))).await;
+                    if thread == "drop-me" {
+                        // A reset must not overtake the answer.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        return;
+                    }
+                    call = Some(request.id);
+                }
+            });
+        }
+    });
+    url
+}
+
+/// Two clients with the same local request ids: each gets its own answer and end, and stops
+/// its own call. Refusals are typed, an older server is told apart, and a lost connection ends
+/// the call without the offer ever being sent again.
+#[tokio::test]
+async fn voice_owner_round_trip() {
+    use conn_client::voice::{VoiceCallEnd, VoiceCallError, VoiceCallUpdate};
+    use conn_contract::{OrchestrationVoiceCallEndReason, OrchestrationVoiceCallErrorReason};
+
+    let seen = Seen::default();
+    let url = voice_server(seen.clone()).await;
+    let connect = || {
+        Connection::start_with_options(
+            ServerConfig {
+                http_base_url: url.clone(),
+                credential: Credential::Bearer("tok".to_owned()),
+            },
+            &tokio::runtime::Handle::current(),
+            StartOptions {
+                protocol: ProtocolPreference::BinaryWsV3,
+                ..StartOptions::default()
+            },
+        )
+    };
+    let (a, mut a_events) = connect();
+    next_connected(&mut a_events).await;
+    let (b, mut b_events) = connect();
+    next_connected(&mut b_events).await;
+
+    let mut calls = Vec::new();
+    for (client, n) in [(&a, 1), (&b, 2)] {
+        let mut call = client
+            .start_voice_call("shared", OFFER.to_owned())
+            .await
+            .expect("starts");
+        assert_eq!(call.call_id(), format!("voice-call:{n}"));
+        let Some(VoiceCallUpdate::Answer(answer)) = call.next().await else {
+            panic!("the answer comes first");
+        };
+        assert!(!format!("{answer:?} {call:?}").contains("s=answer"));
+        assert_eq!(answer.into_inner(), format!("v=0\r\ns=answer {n}\r\n"));
+        calls.push(call);
+    }
+    let starts: Vec<_> = seen.lock().expect("seen").clone();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(
+        starts[0].1, starts[1].1,
+        "both clients use the same request id"
+    );
+
+    // B hangs up: only B hears of it.
+    let hung_up = VoiceCallUpdate::Ended(VoiceCallEnd::Server(
+        OrchestrationVoiceCallEndReason::HungUp,
+    ));
+    calls[1].stop().await.expect("stops");
+    assert_eq!(calls[1].next().await, Some(hung_up.clone()));
+    assert_eq!(calls[1].next().await, None);
+    let quiet = tokio::time::timeout(Duration::from_millis(100), calls[0].next()).await;
+    assert!(quiet.is_err(), "A's call goes on");
+    calls[0].stop().await.expect("stops");
+    assert_eq!(calls[0].next().await, Some(hung_up));
+    drop(calls);
+
+    let refused = |thread: &'static str| a.start_voice_call(thread, OFFER.to_owned());
+    assert!(matches!(
+        refused("old-server").await,
+        Err(VoiceCallError::UnsupportedServer)
+    ));
+    assert!(matches!(
+        refused("read-only").await,
+        Err(VoiceCallError::Forbidden)
+    ));
+    assert!(refused("busy").await.is_err_and(|e| e.is_busy()));
+    let claude = refused("claude").await;
+    assert!(
+        matches!(&claude, Err(VoiceCallError::Refused(e)) if !e.retryable
+            && e.reason == OrchestrationVoiceCallErrorReason::Unsupported)
+    );
+    // An offer over the limit never leaves the device.
+    let before = seen.lock().expect("seen").len();
+    let oversized = "v".repeat(conn_client::voice::MAX_OFFER_BYTES + 1);
+    assert!(matches!(
+        a.start_voice_call("shared", oversized).await,
+        Err(VoiceCallError::InvalidOffer)
+    ));
+    assert_eq!(seen.lock().expect("seen").len(), before);
+
+    // A dropped call hangs up on the wire.
+    drop(
+        a.start_voice_call("shared", OFFER.to_owned())
+            .await
+            .expect("starts"),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !seen
+            .lock()
+            .expect("seen")
+            .iter()
+            .any(|(_, _, what)| what == "interrupt")
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("dropping a call interrupts its stream");
+
+    // The connection is lost mid-call. The client reconnects, and starts nothing again.
+    let mut call = b
+        .start_voice_call("drop-me", OFFER.to_owned())
+        .await
+        .expect("starts");
+    assert!(matches!(
+        call.next().await,
+        Some(VoiceCallUpdate::Answer(_))
+    ));
+    assert_eq!(
+        call.next().await,
+        Some(VoiceCallUpdate::Ended(VoiceCallEnd::ConnectionLost))
+    );
+    next_connected(&mut b_events).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !seen
+            .lock()
+            .expect("seen")
+            .iter()
+            .any(|(connection, _, _)| *connection > 2)
+    );
+
+    // Offline, a start fails at once instead of waiting for a connection.
+    let _ = b.pause().await;
+    let offline = tokio::time::timeout(
+        Duration::from_secs(1),
+        b.start_voice_call("shared", OFFER.to_owned()),
+    )
+    .await
+    .expect("fails at once");
+    assert!(matches!(offline, Err(VoiceCallError::Client(_))));
+    a.close();
+    b.close();
+}

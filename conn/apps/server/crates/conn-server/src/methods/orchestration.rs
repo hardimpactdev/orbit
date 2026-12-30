@@ -150,10 +150,70 @@ macro_rules! stream {
     }};
 }
 
+/// `orchestration.startVoiceCall` and `stopVoiceCall` (`docs/voice-calls.md`). The stream is
+/// the call, and the connection it came on owns it: no other connection stops it, and it ends
+/// with that connection. The signaling is in the request and the `answer` item only.
+fn register_voice(table: &mut MethodTable, engine: &Arc<dyn Engine>) {
+    use conn_contract::rpc::orchestration::{start_voice_call as start, stop_voice_call as stop};
+    fn refused(error: EngineError<Value>) -> Failure {
+        match error {
+            EngineError::Rejected(error) => match conn_contract::from_json::<start::Error>(error) {
+                Ok(error) => Failure::fail(&error),
+                Err(_) => Failure::die("a voice call built an invalid error"),
+            },
+            EngineError::Internal(message) => Failure::die(message),
+        }
+    }
+    let e = engine.clone();
+    table.on_disconnect(move |connection| e.end_voice_calls(connection));
+    let e = engine.clone();
+    table.stream(
+        "orchestration.startVoiceCall",
+        move |ctx, input: start::Payload| {
+            let e = e.clone();
+            async move {
+                let mut items = e
+                    .start_voice_call(ctx.connection_id, input.thread_id, input.offer_sdp)
+                    .await
+                    .map_err(refused)?;
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    loop {
+                        let item = tokio::select! {
+                            // Dropping `items` hangs up.
+                            () = tx.closed() => return,
+                            item = items.recv() => item,
+                        };
+                        let Some(Ok(item)) = item else { return };
+                        let item = conn_contract::from_json::<start::Item>(item)
+                            .map(|item| to_json(&item))
+                            .map_err(|_| Failure::die("a voice call built an invalid item"));
+                        if tx.send(item).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+                Ok(rx)
+            }
+        },
+    );
+    let e = engine.clone();
+    table.unary(
+        "orchestration.stopVoiceCall",
+        move |ctx, input: stop::Payload| {
+            let stopped = e
+                .stop_voice_call(ctx.connection_id, &input.thread_id, &input.call_id)
+                .map_err(refused);
+            async move { stopped }
+        },
+    );
+}
+
 pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
     let Some(engine) = deps.engine.clone() else {
         return;
     };
+    register_voice(table, &engine);
     unary!(
         table,
         &engine,

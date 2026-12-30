@@ -1018,3 +1018,727 @@ async fn delayed_claude_command_rule_leaves_other_providers_alone() {
     let tasks = family.roster(json!([task])).await;
     assert_eq!(tasks, json!([with_run(&task, RUN_B)]));
 }
+
+// ---- realtime voice ---------------------------------------------------------------------------
+//
+// The engine with the real Codex session on a scripted app-server. No model, no network.
+
+const OFFER: &str = "v=0\r\na=ice-pwd:synthetic-offer-secret\r\n";
+const ANSWER: &str = "v=0\r\na=ice-pwd:synthetic-answer-secret\r\n";
+
+/// Answers calls at once and text turns with `pong` (a text with `hang` waits). The frames a
+/// test writes to `emit` go out as if Codex sent them.
+const APP_SERVER: &str = r#"#!/bin/sh
+emit() { printf '%s\n' "$1"; }
+(while test -e "$0"; do
+  if test -e "$0.emit"; then cat "$0.emit"; rm "$0.emit"; fi
+  sleep 0.02
+done) &
+trap "kill $!" EXIT
+turns=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$0.stdin"
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) emit "{\"id\":$id,\"result\":{\"userAgent\":\"Conn/0.180.0 (x)\"}}" ;;
+    *'"method":"initialized"'*) ;;
+    *'"method":"config/read"'*) emit "{\"id\":$id,\"result\":{\"config\":{}}}" ;;
+    *'"method":"thread/goal/get"'*) emit "{\"id\":$id,\"result\":{\"goal\":null}}" ;;
+    *'"method":"thread/start"'*|*'"method":"thread/resume"'*)
+      emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"th1\",\"createdAt\":1,\"updatedAt\":2}}}" ;;
+    *'"method":"turn/start"'*)
+      turns=$((turns + 1))
+      emit "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"text$turns\",\"startedAt\":null}}}"
+      case "$line" in *hang*) continue ;; esac
+      emit "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"th1\",\"turnId\":\"text$turns\",\"item\":{\"type\":\"agentMessage\",\"id\":\"pong$turns\",\"text\":\"pong $turns\",\"phase\":\"final_answer\"}}}"
+      emit "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"th1\",\"turn\":{\"id\":\"text$turns\",\"status\":\"completed\",\"completedAt\":3}}}" ;;
+    *'"method":"thread/realtime/start"'*)
+      emit "{\"id\":$id,\"result\":{}}"
+      emit '{"method":"thread/realtime/started","params":{"threadId":"th1","realtimeSessionId":"rt1","version":"v3"}}'
+      emit '{"method":"thread/realtime/sdp","params":{"threadId":"th1","sdp":"v=0\r\na=ice-pwd:synthetic-answer-secret\r\n"}}' ;;
+    *'"method":"thread/realtime/stop"'*)
+      emit "{\"id\":$id,\"result\":{}}"
+      emit '{"method":"thread/realtime/closed","params":{"threadId":"th1","reason":"requested"}}' ;;
+    *'"id":'*) emit "{\"id\":$id,\"result\":{}}" ;;
+  esac
+done
+"#;
+
+struct Voice {
+    db: TempDb,
+    engine: SqliteEngine,
+    clock: Arc<crate::ManualClock>,
+}
+
+type CallStream = tokio::sync::mpsc::Receiver<Result<Value, Value>>;
+
+impl Voice {
+    async fn open(name: &str) -> Self {
+        let db = TempDb::new(&format!("voice-{name}"));
+        let binary = db.0.join("codex");
+        conn_support::test_util::executable(&binary, APP_SERVER).unwrap();
+        let provider = conn_provider_codex::CodexProvider::new(
+            "codex".into(),
+            conn_provider_codex::CodexConfig {
+                binary,
+                home_path: Some(db.0.clone()),
+                status_probe: false,
+                voice_close_timeout: Duration::from_millis(500),
+                model_manifest: conn_provider::testing::hub_catalog("codex", "gpt-6-luna"),
+                ..Default::default()
+            },
+        );
+        let clock = Arc::new(crate::ManualClock::at(1_800_000_000_000));
+        let mut config = EngineConfig::new(db.path());
+        config.projects = vec![ProjectConfig {
+            title: "Project".into(),
+            workspace_root: ROOT.into(),
+        }];
+        config.providers = vec![Arc::new(provider)];
+        config.clock = clock.clone();
+        config.idle_session = crate::IdleTimeout::After(Duration::from_secs(60));
+        config.idle_max_hold = Duration::from_secs(60);
+        let engine = SqliteEngine::open(config).unwrap();
+        std::fs::create_dir_all(ROOT).unwrap();
+        let mut thread = create("t1", "create");
+        thread["modelSelection"] = json!({"instanceId": "codex", "model": "gpt-6-luna"});
+        dispatch(&engine, thread).await;
+        Self { db, engine, clock }
+    }
+
+    async fn text(&self, command: &str, text: &str, run: &str) -> Value {
+        dispatch(&self.engine, message("t1", command, text)).await;
+        run_to_end(&self.engine, "t1", run).await
+    }
+
+    async fn start(&self, owner: u64) -> Result<CallStream, Value> {
+        match self
+            .engine
+            .start_voice_call(owner, "t1".into(), OFFER.into())
+            .await
+        {
+            Ok(items) => Ok(items),
+            Err(EngineError::Rejected(error)) => Err(error),
+            Err(EngineError::Internal(error)) => panic!("internal: {error}"),
+        }
+    }
+
+    /// An answered call of `owner` and its id.
+    async fn call(&self, owner: u64) -> (CallStream, String) {
+        let mut items = self.start(owner).await.expect("the thread is free");
+        let accepted = item(&mut items).await;
+        assert_eq!(accepted["type"], "accepted");
+        let id = accepted["callId"].as_str().unwrap().to_owned();
+        assert_eq!(
+            item(&mut items).await,
+            json!({"type": "answer", "callId": id, "answerSdp": ANSWER})
+        );
+        (items, id)
+    }
+
+    async fn refused(&self, command: Value) -> Value {
+        match self.engine.dispatch(from_json(command).unwrap()).await {
+            Err(EngineError::Rejected(error)) => to_json(&error),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    fn emit(&self, frames: &[Value]) {
+        let text: String = frames.iter().map(|f| format!("{f}\n")).collect();
+        let part = self.db.0.join("codex.part");
+        std::fs::write(&part, text).unwrap();
+        std::fs::rename(part, self.db.0.join("codex.emit")).unwrap();
+    }
+
+    fn wire(&self, method: &str) -> Vec<Value> {
+        std::fs::read_to_string(self.db.0.join("codex.stdin"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|frame| frame["method"] == method)
+            .collect()
+    }
+
+    async fn until(&self, what: &str, done: impl Fn(&Value) -> bool) -> Value {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let view = projection(&self.engine, "t1").await;
+                if done(&view) {
+                    return view;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("not within 10 s: {what}"))
+    }
+
+    async fn finish(self) {
+        self.engine.shutdown().await;
+    }
+}
+
+async fn item(items: &mut CallStream) -> Value {
+    timeout(Duration::from_secs(10), items.recv())
+        .await
+        .expect("a call item within 10 s")
+        .expect("the stream is open")
+        .expect("call items do not fail")
+}
+
+fn ended(call: &str, reason: &str) -> Value {
+    json!({"type": "ended", "callId": call, "reason": reason})
+}
+
+fn frame(method: &str, params: Value) -> Value {
+    let mut params = params;
+    params["threadId"] = json!("th1");
+    json!({"method": method, "params": params})
+}
+
+fn speech(id: &str, role: &str, text: &str) -> Value {
+    frame(
+        "thread/realtime/item/completed",
+        json!({"item": {"type": "transcriptSegment", "id": id, "realtimeSessionId": "rt1",
+            "role": role, "text": text}}),
+    )
+}
+
+fn voice_turn(id: &str, status: Option<&str>) -> Value {
+    match status {
+        None => frame(
+            "turn/started",
+            json!({"turn": {"id": id, "status": "inProgress", "startedAt": 1}}),
+        ),
+        Some(status) => frame(
+            "turn/completed",
+            json!({"turn": {"id": id, "status": status, "completedAt": 3}}),
+        ),
+    }
+}
+
+fn project_show(turn: &str, status: &str) -> Value {
+    let done = status == "completed";
+    frame(
+        if done {
+            "item/completed"
+        } else {
+            "item/started"
+        },
+        json!({"turnId": turn, "item": {"type": "mcpToolCall", "id": format!("tool-{turn}"),
+            "server": "orbit", "tool": "project-show", "arguments": {"project": "synthetic"},
+            "status": status, "result": done.then(||
+                json!({"content": [{"type": "text", "text": "synthetic project"}]}))}}),
+    )
+}
+
+fn texts(view: &Value, role: &str) -> Vec<String> {
+    view["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == role && m["notification"].is_null())
+        .map(|m| m["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn items_of<'a>(view: &'a Value, kind: &str) -> Vec<&'a Value> {
+    view["turnItems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["type"] == kind)
+        .collect()
+}
+
+/// One connection's call has an idle thread until its teardown. People's sends are refused
+/// meanwhile and go through once afterwards; other work waits; nothing of the signaling stays.
+#[tokio::test]
+async fn realtime_owner_lifetime() {
+    let v = Voice::open("lifetime").await;
+    v.text("first", "hello", "run:t1:1").await;
+    let (mut items, id) = v.call(1).await;
+    assert_eq!(v.wire("thread/start").len(), 1);
+    assert_eq!(
+        v.wire("thread/realtime/start")[0]["params"]["threadId"],
+        "th1"
+    );
+
+    // The call holds its session past every idle limit.
+    v.clock.advance(Duration::from_secs(3600));
+    v.engine.release_idle_sessions().await;
+    assert_eq!(v.engine.inner().live_count(), 1);
+
+    // One call per thread, and only its own connection ends it.
+    let busy = v.start(2).await.unwrap_err();
+    assert_eq!(
+        (&busy["reason"], &busy["retryable"]),
+        (&json!("busy"), &json!(true))
+    );
+    let foreign = v.engine.stop_voice_call(2, "t1", &id);
+    assert!(
+        matches!(foreign, Err(EngineError::Rejected(e)) if e["reason"] == "not_owner"),
+        "a foreign stop is refused"
+    );
+    let unknown = v
+        .engine
+        .stop_voice_call(1, "t1", "voice-call:other")
+        .unwrap();
+    assert_eq!(unknown, json!({"stopping": false}));
+    v.engine.end_voice_calls(2);
+
+    // What a person sends is refused before it is recorded.
+    let send = message("t1", "typed", "typed during the call");
+    let refusal = v.refused(send.clone()).await;
+    assert_eq!(
+        refusal["cause"],
+        json!({"_tag": crate::THREAD_BUSY_ERROR, "threadId": "t1", "reason": "voice_call",
+            "retryable": true})
+    );
+    for command in [
+        json!({"type": "queue.resume", "commandId": "resume", "threadId": "t1"}),
+        json!({"type": "thread.runtime-mode.set", "commandId": "mode", "threadId": "t1",
+            "runtimeMode": "approval-required"}),
+    ] {
+        assert_eq!(v.refused(command).await["cause"]["retryable"], true);
+    }
+    // What an agent sends waits for the end of the call.
+    let mut wake = message("t1", "agent", "from another agent");
+    wake["createdBy"] = json!("agent");
+    wake["creationSource"] = json!("mcp");
+    dispatch(&v.engine, wake).await;
+    let view = projection(&v.engine, "t1").await;
+    assert_eq!(view["runs"].as_array().unwrap().len(), 2);
+    assert_eq!(view["runs"][1]["status"], "queued");
+    assert_eq!(texts(&view, "user"), ["hello", "from another agent"]);
+    assert_eq!(v.wire("turn/start").len(), 1);
+    assert!(items.try_recv().is_err(), "the call goes on");
+
+    // Its own hang-up, twice. The waiting run starts, then the retried send, once.
+    for _ in 0..2 {
+        v.engine.stop_voice_call(1, "t1", &id).unwrap();
+    }
+    assert_eq!(item(&mut items).await, ended(&id, "hung_up"));
+    assert!(items.recv().await.is_none());
+    assert_eq!(v.wire("thread/realtime/stop").len(), 1);
+    run_to_end(&v.engine, "t1", "run:t1:2").await;
+    dispatch(&v.engine, send.clone()).await;
+    let view = run_to_end(&v.engine, "t1", "run:t1:3").await;
+    dispatch(&v.engine, send).await;
+    assert_eq!(view["runs"].as_array().unwrap().len(), 3);
+    assert_eq!(v.wire("turn/start").len(), 3);
+
+    // The connection goes away: by its id, or with its stream.
+    let (mut items, id) = v.call(1).await;
+    v.engine.end_voice_calls(1);
+    assert_eq!(item(&mut items).await, ended(&id, "hung_up"));
+    let (items, _) = v.call(1).await;
+    drop(items);
+    timeout(Duration::from_secs(5), async {
+        while v.wire("thread/realtime/stop").len() < 3 || v.engine.inner().voice.holds("t1") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a dropped stream hangs up");
+
+    // The session ends under the call. The next call resumes the same native thread.
+    let (mut items, id) = v.call(1).await;
+    v.engine.inner().close_session("t1").await;
+    assert_eq!(item(&mut items).await, ended(&id, "provider_lost"));
+    let (mut items, id) = v.call(1).await;
+    assert_eq!(v.wire("thread/resume").len(), 1);
+    v.engine.stop_voice_call(1, "t1", &id).unwrap();
+    assert_eq!(item(&mut items).await, ended(&id, "hung_up"));
+
+    // An idle session is let go again after the call.
+    v.clock.advance(Duration::from_secs(3600));
+    v.engine.release_idle_sessions().await;
+    assert_eq!(v.engine.inner().live_count(), 0);
+
+    // No signaling in what is stored or streamed to clients.
+    let stored = format!(
+        "{:?}{}",
+        v.engine.test_events("t1").await,
+        projection(&v.engine, "t1").await
+    );
+    assert!(!stored.contains("ice-pwd"));
+    let bytes = std::fs::read(v.db.path()).unwrap();
+    assert!(!bytes.windows(7).any(|w| w == b"ice-pwd"));
+    v.finish().await;
+}
+
+/// A running turn, an active goal and threads that take no calls refuse, and stay as they are.
+#[tokio::test]
+async fn realtime_owner_lifetime_refuses_a_busy_or_unsupported_thread() {
+    let v = Voice::open("busy").await;
+    dispatch(&v.engine, message("t1", "long", "hang")).await;
+    v.until("the turn runs", |view| {
+        view["providerTurns"][0]["status"] == "running"
+    })
+    .await;
+    assert_eq!(v.start(1).await.unwrap_err()["reason"], "busy");
+    v.emit(&[voice_turn("text1", Some("completed"))]);
+    let view = run_to_end(&v.engine, "t1", "run:t1:1").await;
+    assert_eq!(view["runs"][0]["status"], "completed");
+
+    let mut row = view["providerThreads"][0].clone();
+    row["goal"] = json!({"objective": "Ship", "status": "active"});
+    let goal = move |status: &'static str| {
+        let mut row = row.clone();
+        row["goal"]["status"] = json!(status);
+        move |tx: &mut crate::store::Tx<'_>| {
+            tx.append(crate::store::Draft::new(
+                "t1",
+                "provider-thread.updated",
+                row,
+            ))
+        }
+    };
+    v.engine.inner().write(goal("active")).await.unwrap();
+    assert_eq!(v.start(1).await.unwrap_err()["reason"], "busy");
+    v.engine.inner().write(goal("paused")).await.unwrap();
+    assert!(v.wire("thread/realtime/start").is_empty());
+
+    for (thread, offer, reason) in [
+        ("missing", OFFER.to_owned(), "not_found"),
+        ("t1", " ".to_owned(), "invalid_offer"),
+        (
+            "t1",
+            "v".repeat(conn_provider::voice::MAX_SDP_BYTES + 1),
+            "invalid_offer",
+        ),
+    ] {
+        let refused = v.engine.start_voice_call(1, thread.into(), offer).await;
+        assert!(
+            matches!(&refused, Err(EngineError::Rejected(e))
+                if e["reason"] == reason && e["retryable"] == false),
+            "{thread}: {reason}"
+        );
+    }
+    let db = TempDb::new("voice-claude");
+    let (engine, _) = open(&db);
+    dispatch(&engine, create("t1", "create")).await;
+    let refused = engine.start_voice_call(1, "t1".into(), OFFER.into()).await;
+    assert!(matches!(refused, Err(EngineError::Rejected(e)) if e["reason"] == "unsupported"));
+    dispatch(&engine, message("t1", "still", "works")).await;
+    run_to_end(&engine, "t1", "run:t1:1").await;
+    v.finish().await;
+}
+
+/// The seed a call sends: the thread's own recent visible words, bounded, and never stored.
+#[tokio::test]
+async fn realtime_initial_items() {
+    let v = Voice::open("seed").await;
+    let sent = |v: &Voice| v.wire("thread/realtime/start").last().unwrap()["params"].clone();
+    // A thread that never ran: no items, and the call makes its native thread.
+    let (items, _) = v.call(1).await;
+    assert!(sent(&v).get("initialItems").is_none());
+    assert_eq!(v.wire("thread/start").len(), 1);
+    drop(items);
+    v.until("the thread is free", |_| {
+        !v.engine.inner().voice.holds("t1")
+    })
+    .await;
+
+    v.text("first", "what is \u{e9}\u{1f600}?", "run:t1:1")
+        .await;
+    let mut agent = message("t1", "agent", "words of another thread");
+    agent["createdBy"] = json!("agent");
+    agent["creationSource"] = json!("mcp");
+    dispatch(&v.engine, agent).await;
+    run_to_end(&v.engine, "t1", "run:t1:2").await;
+    v.text(
+        "secret",
+        "use api_key=sk-synthetic0123456789abcdef now",
+        "run:t1:3",
+    )
+    .await;
+    // Hidden or non-text rows of the same thread.
+    v.engine
+        .inner()
+        .write(|tx| {
+            let base = json!({"threadId": "t1", "runId": "run:t1:3", "nodeId": null,
+                "providerThreadId": null, "providerTurnId": null, "nativeItemRef": null,
+                "parentItemId": null, "ordinal": 0, "status": "completed", "title": null,
+                "startedAt": null, "completedAt": null, "updatedAt": "x"});
+            for (id, extra) in [
+                (
+                    "r",
+                    json!({"type": "reasoning", "text": "hidden thought", "streaming": false}),
+                ),
+                (
+                    "n",
+                    json!({"type": "notification", "summary": "hidden notice",
+                    "source": {"kind": "command"}, "outcome": "completed"}),
+                ),
+                (
+                    "d",
+                    json!({"type": "dynamic_tool", "toolName": "x", "input": "hidden input",
+                    "output": "hidden output"}),
+                ),
+            ] {
+                let mut item = base.clone();
+                item["id"] = json!(format!("item-{id}"));
+                for (key, value) in extra.as_object().unwrap() {
+                    item[key] = value.clone();
+                }
+                tx.append(crate::store::Draft::new("t1", "turn-item.updated", item))?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let before = v.engine.test_events("t1").await.len();
+    let (items, _) = v.call(1).await;
+    let seed = sent(&v)["initialItems"].clone();
+    let said: Vec<(&str, &str)> = seed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["role"].as_str().unwrap(), i["text"].as_str().unwrap()))
+        .collect();
+    assert_eq!(said[0], ("user", "what is \u{e9}\u{1f600}?"));
+    assert_eq!(said[1], ("assistant", "pong 1"));
+    assert_eq!(said[2], ("assistant", "pong 2"));
+    assert_eq!(said[3].0, "user");
+    assert!(said[3].1.starts_with("use api_key=") && !said[3].1.contains("synthetic0123"));
+    assert_eq!(said[4], ("assistant", "pong 3"));
+    assert_eq!(said.len(), 5, "{said:?}");
+    drop(items);
+    v.until("the thread is free", |_| {
+        !v.engine.inner().voice.holds("t1")
+    })
+    .await;
+    // Another call reads the same history and adds nothing to it.
+    let (items, _) = v.call(1).await;
+    assert_eq!(sent(&v)["initialItems"], seed);
+    drop(items);
+    v.until("the thread is free", |_| {
+        !v.engine.inner().voice.holds("t1")
+    })
+    .await;
+    let new = v.engine.test_events("t1").await.split_off(before);
+    assert!(
+        new.iter()
+            .all(|(kind, _)| kind == "provider-thread.updated"),
+        "{new:?}"
+    );
+
+    // Long messages of wide characters, then many: both ceilings hold, the last exchange stays.
+    v.text(
+        "long",
+        &format!("long {}", "\u{1f600}".repeat(20_000)),
+        "run:t1:4",
+    )
+    .await;
+    for (count, name) in [(3, "few"), (140, "many")] {
+        v.engine
+            .inner()
+            .write(move |tx| {
+                for n in 0..count {
+                    let text = if name == "few" {
+                        "\u{e9}".repeat(9_000)
+                    } else {
+                        format!("m{n}")
+                    };
+                    tx.append(crate::store::Draft::new(
+                        "t1",
+                        "turn-item.updated",
+                        json!({
+                        "id": format!("item-{name}-{n}"), "threadId": "t1", "runId": null,
+                        "nodeId": null, "providerThreadId": null, "providerTurnId": null,
+                        "nativeItemRef": null, "parentItemId": null, "ordinal": 0,
+                        "status": "completed", "title": null, "startedAt": null,
+                        "completedAt": null, "updatedAt": "x", "type": "assistant_message",
+                        "messageId": format!("m-{name}-{n}"), "text": text, "streaming": false}),
+                    ))?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (items, _) = v.call(1).await;
+        let seed = sent(&v)["initialItems"].as_array().unwrap().clone();
+        let tokens: usize = seed
+            .iter()
+            .map(|i| conn_provider::voice::estimated_tokens(i["text"].as_str().unwrap()))
+            .sum();
+        assert!(tokens <= conn_provider::voice::MAX_SEED_TOKENS, "{tokens}");
+        assert!(seed.len() <= conn_provider::voice::MAX_SEED_ITEMS);
+        if name == "few" {
+            assert!(
+                tokens > conn_provider::voice::MAX_SEED_TOKENS - 100,
+                "{tokens}"
+            );
+        } else {
+            assert_eq!(seed.len(), 128);
+            assert_eq!(seed[127]["text"], "m139");
+        }
+        drop(items);
+        v.until("the thread is free", |_| {
+            !v.engine.inner().voice.holds("t1")
+        })
+        .await;
+    }
+    v.finish().await;
+}
+
+/// A turn the call starts is one ordinary run with one tool result. It outlives the hang-up,
+/// and text goes on afterwards on the same native thread.
+#[tokio::test]
+async fn realtime_handoff_once() {
+    let v = Voice::open("handoff").await;
+    v.text("first", "hello", "run:t1:1").await;
+    let (mut items, id) = v.call(1).await;
+    v.emit(&[
+        speech("e1", "user", "show the project"),
+        voice_turn("v1", None),
+        frame(
+            "thread/realtime/item/completed",
+            json!({"item": {"type": "turnInputAccepted", "id": "a1", "realtimeSessionId": "rt1",
+                "handoff_id": "h1", "mode": "start", "input": "<wrapped>hidden instructions",
+                "input_item_id": "in1", "source_event_ids": ["e1"], "turn_id": "v1"}}),
+        ),
+        project_show("v1", "inProgress"),
+    ]);
+    let view = v
+        .until("the voice run shows its tool", |view| {
+            items_of(view, "dynamic_tool").len() == 1
+        })
+        .await;
+    assert_eq!(view["runs"].as_array().unwrap().len(), 2);
+    assert_eq!(view["runs"][1]["status"], "running");
+
+    // An agent's message and a second spoken request wait behind it; the spoken one is first.
+    let mut wake = message("t1", "agent", "from another agent");
+    wake["createdBy"] = json!("agent");
+    wake["creationSource"] = json!("mcp");
+    wake["dispatchMode"] = json!({"type": "queue_after_active"});
+    dispatch(&v.engine, wake).await;
+    v.emit(&[
+        project_show("v1", "completed"),
+        project_show("v1", "completed"),
+        voice_turn("v1", Some("completed")),
+        voice_turn("v1", Some("completed")),
+        voice_turn("v2", None),
+        speech("e2", "assistant", "It is a synthetic project."),
+    ]);
+    v.until("the second voice run", |view| {
+        view["runs"][3]["status"] == "running"
+    })
+    .await;
+    // The hang-up leaves the accepted turn running.
+    v.engine.stop_voice_call(1, "t1", &id).unwrap();
+    assert_eq!(item(&mut items).await, ended(&id, "hung_up"));
+    assert!(v.wire("turn/interrupt").is_empty());
+    let view = projection(&v.engine, "t1").await;
+    assert_eq!(view["runs"][3]["status"], "running");
+    assert_eq!(view["runs"][2]["status"], "queued");
+    v.emit(&[voice_turn("v2", Some("interrupted"))]);
+    run_to_end(&v.engine, "t1", "run:t1:3").await;
+    let view = v.text("after", "and in text?", "run:t1:5").await;
+
+    let statuses: Vec<&Value> = view["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["status"])
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            "completed",
+            "completed",
+            "completed",
+            "interrupted",
+            "completed"
+        ]
+    );
+    let tools = items_of(&view, "dynamic_tool");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["runId"], "run:t1:2");
+    assert_eq!(tools[0]["status"], "completed");
+    let spoken = items_of(&view, "user_message")
+        .into_iter()
+        .filter(|i| i["text"] == "show the project")
+        .collect::<Vec<_>>();
+    assert_eq!(spoken.len(), 1);
+    assert_eq!(spoken[0]["runId"], "run:t1:2");
+    let notice = items_of(&view, "notification");
+    assert_eq!(notice.len(), 2);
+    assert!(spoken[0]["ordinal"].as_i64() < notice[0]["ordinal"].as_i64());
+    assert_eq!(
+        texts(&view, "assistant")
+            .iter()
+            .filter(|t| *t == "It is a synthetic project.")
+            .count(),
+        1
+    );
+    assert!(!view.to_string().contains("hidden instructions"));
+    // Only text went out as turns, all on the one native thread.
+    let sent: Vec<String> = v
+        .wire("turn/start")
+        .iter()
+        .map(|t| {
+            assert_eq!(t["params"]["threadId"], "th1");
+            t["params"]["input"][0]["text"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(sent, ["hello", "from another agent", "and in text?"]);
+    assert_eq!(
+        v.wire("thread/start").len() + v.wire("thread/resume").len(),
+        1
+    );
+    v.finish().await;
+}
+
+/// Speech without a turn is stored once, needs no run, and keeps its place in both stores.
+#[tokio::test]
+async fn realtime_direct_tail_once() {
+    let v = Voice::open("tail").await;
+    v.text("first", "hello", "run:t1:1").await;
+    let (mut items, id) = v.call(1).await;
+    v.emit(&[
+        speech("e1", "user", "same words"),
+        speech("e1", "user", "same words"),
+        speech("e2", "user", "same words"),
+        speech("e3", "assistant", "a synthetic reply"),
+    ]);
+    v.until("the speech", |view| texts(view, "assistant").len() == 2)
+        .await;
+    v.engine.stop_voice_call(1, "t1", &id).unwrap();
+    assert_eq!(item(&mut items).await, ended(&id, "hung_up"));
+    assert_eq!(v.wire("turn/start").len(), 1, "a hang-up calls no model");
+    let view = v.text("after", "and in text?", "run:t1:2").await;
+    assert_eq!(view["runs"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        texts(&view, "user"),
+        ["hello", "same words", "same words", "and in text?"]
+    );
+    assert_eq!(
+        texts(&view, "assistant"),
+        ["pong 1", "a synthetic reply", "pong 2"]
+    );
+    let source = rusqlite::Connection::open(v.db.path()).unwrap();
+    let (turns, _) = crate::turn_store::extract_v2_thread_turns(&source, "t1", false).unwrap();
+    let said: Vec<String> = turns
+        .iter()
+        .flat_map(|t| &t.items)
+        .map(|i| i.text.clone())
+        .filter(|t| !t.is_empty())
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "hello",
+            "pong 1",
+            "same words",
+            "same words",
+            "a synthetic reply",
+            "and in text?",
+            "pong 2"
+        ]
+    );
+    v.finish().await;
+}

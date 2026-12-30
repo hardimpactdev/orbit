@@ -2565,3 +2565,381 @@ fn a_running_turn_shows_what_it_used_so_far() {
         expected("complete", [130, 100, 35, 6])
     );
 }
+
+// ---- realtime voice ---------------------------------------------------------------------------
+
+/// A mapper with a call on root thread `th`, and the run input its voice turns get.
+fn calling() -> (Mapper<FixedEnv>, TurnInput) {
+    let ts: Value = turn_fixture("simple");
+    let input = turn_input(&ts["startTurn"][0]);
+    let mut mapper = Mapper::new(FixedEnv::default());
+    let _ =
+        mapper.remember_root_thread("th", conn_contract::to_json(&input.provider_thread), false);
+    mapper.begin_voice("th");
+    (mapper, input)
+}
+
+fn on(turn: &str, method: &str, mut params: Value) -> Value {
+    params["threadId"] = json!("th");
+    if method.starts_with("turn/") {
+        params["turn"]["id"] = json!(turn);
+    } else {
+        params["turnId"] = json!(turn);
+    }
+    json!({"method": method, "params": params})
+}
+
+fn realtime_item(session: &str, id: &str, mut item: Value) -> Value {
+    item["id"] = json!(id);
+    item["realtimeSessionId"] = json!(session);
+    json!({"method": "thread/realtime/item/completed", "params": {"threadId": "th", "item": item}})
+}
+
+fn said(session: &str, id: &str, role: &str, text: &str) -> Value {
+    realtime_item(
+        session,
+        id,
+        json!({"type": "transcriptSegment", "role": role, "text": text}),
+    )
+}
+
+fn accepted(turn: &str, sources: Value) -> Value {
+    realtime_item(
+        "rt1",
+        &format!("accept-{turn}"),
+        json!({"type": "turnInputAccepted", "handoff_id": "h1", "mode": "start",
+            "input": "<realtime_delegation>hidden instructions</realtime_delegation>",
+            "input_item_id": "in1", "source_event_ids": sources, "turn_id": turn}),
+    )
+}
+
+/// An Orbit `project-show` call of a voice turn, from start to end, and the turn's answer.
+fn project_show(turn: &str) -> Vec<Value> {
+    let tool = |status: &str, result: Value| {
+        json!({"item": {"type": "mcpToolCall", "id": format!("tool-{turn}"), "server": "orbit",
+            "tool": "project-show", "arguments": {"project": "synthetic"}, "status": status,
+            "result": result}})
+    };
+    vec![
+        on(
+            turn,
+            "item/completed",
+            json!({"item": {"type": "userMessage", "id": format!("um-{turn}"),
+            "content": [{"type": "text", "text": "<realtime_delegation>hidden instructions"}]}}),
+        ),
+        on(turn, "item/started", tool("inProgress", Value::Null)),
+        on(
+            turn,
+            "item/completed",
+            tool(
+                "completed",
+                json!({"content": [{"type": "text", "text": "synthetic project"}]}),
+            ),
+        ),
+        on(
+            turn,
+            "item/agentMessage/delta",
+            json!({"itemId": format!("m-{turn}"), "delta": "It is"}),
+        ),
+        on(
+            turn,
+            "item/completed",
+            json!({"item": {"type": "agentMessage", "id": format!("m-{turn}"),
+            "text": "It is synthetic.", "phase": "final_answer"}}),
+        ),
+    ]
+}
+
+fn turn_end(turn: &str, status: &str) -> Value {
+    on(
+        turn,
+        "turn/completed",
+        json!({"turn": {"status": status, "completedAt": 5}}),
+    )
+}
+
+fn turn_begin(turn: &str) -> Value {
+    on(
+        turn,
+        "turn/started",
+        json!({"turn": {"status": "inProgress", "startedAt": 1}}),
+    )
+}
+
+fn of_type<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    events.iter().filter(|e| e["type"] == kind).collect()
+}
+
+/// The final state of each turn item of `kind` by id, in first-seen order.
+fn rows<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    let mut rows: Vec<&Value> = Vec::new();
+    for item in events
+        .iter()
+        .filter(|e| e["type"] == "turn_item.updated" && e["turnItem"]["type"] == kind)
+        .map(|e| &e["turnItem"])
+    {
+        match rows.iter_mut().find(|row| row["id"] == item["id"]) {
+            Some(row) => *row = item,
+            None => rows.push(item),
+        }
+    }
+    rows
+}
+
+/// A turn a call starts asks for one run and shows in it once, with its tool result, however
+/// its frames repeat, overtake the run or outlive the call.
+#[test]
+fn realtime_handoff_once() {
+    let (mut mapper, input) = calling();
+    let run = input.run_id.as_str();
+    // The words, the turn they start, its first frames: no run exists yet.
+    let mut waiting = vec![
+        said("rt1", "e1", "user", "show the project"),
+        turn_begin("v1"),
+    ];
+    waiting.extend(project_show("v1"));
+    waiting.push(turn_begin("v1"));
+    waiting.push(accepted("v1", json!(["e1"])));
+    let before = events(&feed(&mut mapper, &waiting));
+    let asked = of_type(&before, "continuation.requested");
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["delivery"], "voice");
+    assert_eq!(asked[0]["notification"]["source"], json!({"kind": "voice"}));
+    assert_eq!(of_type(&before, "message.updated").len(), 1);
+    assert!(rows(&before, "user_message")[0]["runId"].is_null());
+    assert!(of_type(&before, "provider_turn.updated").is_empty());
+
+    // The call is hung up; the accepted work goes on and its run takes it.
+    mapper.end_voice();
+    let mut shown = events(&mapper.adopt_voice_turn("th", &input).expect("one waits"));
+    assert!(mapper.adopt_voice_turn("th", &input).is_none());
+    shown.extend(events(&feed(
+        &mut mapper,
+        &[turn_begin("v1"), turn_end("v1", "completed")],
+    )));
+    // Late and repeated frames change nothing.
+    let late = feed(
+        &mut mapper,
+        &[
+            turn_end("v1", "completed"),
+            turn_begin("v1"),
+            accepted("v1", json!(["e1"])),
+        ],
+    );
+    assert!(events(&late).is_empty(), "{late:?}");
+
+    let ends = of_type(&shown, "turn.terminal");
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0]["status"], "completed");
+    let tools = rows(&shown, "dynamic_tool");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(
+        (&tools[0]["status"], &tools[0]["runId"]),
+        (&json!("completed"), &json!(run))
+    );
+    assert_eq!(rows(&shown, "assistant_message").len(), 1);
+    // The speech joins the run it started, in the row it already had.
+    let speech = rows(&shown, "user_message");
+    assert_eq!(speech.len(), 1);
+    assert_eq!(speech[0]["id"], rows(&before, "user_message")[0]["id"]);
+    assert_eq!(speech[0]["runId"], json!(run));
+    let all = json!([before, shown]).to_string();
+    assert!(!all.contains("hidden instructions"), "{all}");
+    assert!(!mapper.thread_busy("th") && !mapper.voice_turn_waits());
+
+    // The next text turn is an ordinary one on the same thread.
+    mapper.begin_turn("th", &input);
+    let _ = mapper.turn_start_result("th", &json!({"turn": {"id": "text", "startedAt": null}}));
+    let text = events(&feed(&mut mapper, &[turn_end("text", "completed")]));
+    assert_eq!(of_type(&text, "turn.terminal").len(), 1);
+}
+
+/// Voice turns beside other work, interrupted ones, and ones whose process or run goes away.
+#[test]
+fn realtime_handoff_once_among_other_turns() {
+    // Two turns in a row: each gets its own run, and frames stay with their own turn.
+    let (mut mapper, input) = calling();
+    let mut frames = vec![
+        turn_begin("v1"),
+        turn_end("v1", "interrupted"),
+        turn_begin("v2"),
+    ];
+    frames.extend(project_show("v2"));
+    frames.push(turn_end("v2", "completed"));
+    let asked = events(&feed(&mut mapper, &frames));
+    assert_eq!(of_type(&asked, "continuation.requested").len(), 2);
+    let first = events(&mapper.adopt_voice_turn("th", &input).unwrap());
+    assert_eq!(of_type(&first, "turn.terminal")[0]["status"], "interrupted");
+    assert!(rows(&first, "dynamic_tool").is_empty());
+    let second = events(&mapper.adopt_voice_turn("th", &input).unwrap());
+    assert_eq!(of_type(&second, "turn.terminal")[0]["status"], "completed");
+    assert_eq!(rows(&second, "dynamic_tool").len(), 1);
+
+    // A subagent's turn is no voice turn, and a text turn's own start is not taken.
+    let (mut mapper, input) = calling();
+    let child =
+        json!({"method": "turn/started", "params": {"threadId": "child", "turn": {"id": "c1"}}});
+    assert!(events(&feed(&mut mapper, &[child])).is_empty());
+    mapper.end_voice();
+    mapper.begin_turn("th", &input);
+    let text = events(&feed(&mut mapper, &[turn_begin("t1")]));
+    assert!(of_type(&text, "continuation.requested").is_empty());
+    assert_eq!(of_type(&text, "provider_turn.updated").len(), 1);
+
+    // A turn the call accepted may start only after the hang-up. It is still a voice turn,
+    // also while a text turn starts.
+    let (mut mapper, input) = calling();
+    let _ = feed(&mut mapper, &[accepted("v1", json!([]))]);
+    mapper.end_voice();
+    mapper.begin_turn("th", &input);
+    let outs = events(&feed(&mut mapper, &[turn_begin("v1")]));
+    assert_eq!(of_type(&outs, "continuation.requested").len(), 1);
+    assert!(of_type(&outs, "provider_turn.updated").is_empty());
+
+    // The app-server dies before the run starts: the run ends failed instead of hanging.
+    let (mut mapper, input) = calling();
+    let _ = feed(&mut mapper, &[turn_begin("v1")]);
+    let _ = mapper.on_exit(false, "The app-server exited.");
+    let outs = events(&mapper.adopt_voice_turn("th", &input).unwrap());
+    assert_eq!(of_type(&outs, "turn.terminal")[0]["status"], "failed");
+    assert!(!mapper.thread_busy("th"));
+
+    // No run takes it (Stop came first): it is stopped, shows nothing, and the next start waits
+    // for its end.
+    let (mut mapper, _) = calling();
+    let _ = feed(&mut mapper, &[turn_begin("v1")]);
+    let outs = mapper.drop_voice_turns();
+    assert_eq!(
+        outs,
+        [Out::InterruptAbandoned {
+            thread: "th".into(),
+            turn: "v1".into()
+        }]
+    );
+    assert!(mapper.abandoned_start_open());
+    let mut rest = project_show("v1");
+    rest.push(turn_end("v1", "interrupted"));
+    assert!(events(&feed(&mut mapper, &rest)).is_empty());
+    assert!(!mapper.abandoned_start_open());
+
+    // More than Conn holds: the turn is stopped and its run says so.
+    let (mut mapper, input) = calling();
+    let _ = feed(&mut mapper, &[turn_begin("v1")]);
+    let flood: Vec<Value> = (0..1100)
+        .map(|n| {
+            on(
+                "v1",
+                "item/completed",
+                json!({"item": {"type": "agentMessage", "id": format!("m{n}"), "text": "x"}}),
+            )
+        })
+        .collect();
+    let stops = feed(&mut mapper, &flood)
+        .into_iter()
+        .filter(|o| matches!(o, Out::InterruptAbandoned { .. }))
+        .count();
+    assert_eq!(stops, 1);
+    let _ = feed(&mut mapper, &[turn_end("v1", "interrupted")]);
+    let outs = events(&mapper.adopt_voice_turn("th", &input).unwrap());
+    assert_eq!(of_type(&outs, "turn.terminal")[0]["status"], "failed");
+}
+
+/// Speech without a turn: one message per committed segment. Equal words count by their ids,
+/// and segments two handoffs name stay one message each.
+#[test]
+fn realtime_direct_tail_once() {
+    let (mut mapper, input) = calling();
+    let mut frames = vec![
+        said("rt1", "e1", "user", "again"),
+        said("rt1", "e1", "user", "again"),
+        said("rt1", "e2", "user", "again"),
+        said("rt1", "e3", "assistant", "a synthetic reply"),
+        said("rt1", "e4", "assistant", "  "),
+        realtime_item(
+            "rt1",
+            "f1",
+            json!({"type": "frame",
+            "channels": {"voice_transcript": {"role": "assistant", "text": "a synthetic reply"}}}),
+        ),
+        realtime_item(
+            "rt1",
+            "s1",
+            json!({"type": "sessionInputSaved", "reason": "sessionEnd",
+            "input": "<realtime_delegation>hidden", "input_item_id": "in", "source_event_ids": ["e1"]}),
+        ),
+        json!({"method": "thread/realtime/transcript/done",
+            "params": {"threadId": "th", "role": "user", "text": "again"}}),
+    ];
+    // The same item id in a later call is other speech.
+    frames.push(said("rt2", "e1", "user", "again"));
+    let shown = events(&feed(&mut mapper, &frames));
+    let texts = |events: &[Value]| -> Vec<String> {
+        of_type(events, "message.updated")
+            .iter()
+            .map(|e| {
+                format!(
+                    "{}:{}",
+                    e["message"]["role"].as_str().unwrap(),
+                    e["message"]["text"].as_str().unwrap()
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        texts(&shown),
+        [
+            "user:again",
+            "user:again",
+            "assistant:a synthetic reply",
+            "user:again"
+        ]
+    );
+    let ids: std::collections::HashSet<String> = of_type(&shown, "message.updated")
+        .iter()
+        .map(|e| e["message"]["id"].to_string())
+        .collect();
+    assert_eq!(ids.len(), 4);
+    assert!(of_type(&shown, "continuation.requested").is_empty());
+    assert!(!json!(shown).to_string().contains("hidden"));
+
+    // Two handoffs that name the same words: the message joins one run and stays one row.
+    let _ = feed(
+        &mut mapper,
+        &[
+            turn_begin("v1"),
+            accepted("v1", json!(["e2", "e3"])),
+            turn_end("v1", "completed"),
+            turn_begin("v2"),
+            accepted("v2", json!(["e2"])),
+            turn_end("v2", "completed"),
+        ],
+    );
+    let mut linked = events(&mapper.adopt_voice_turn("th", &input).unwrap());
+    linked.extend(events(&mapper.adopt_voice_turn("th", &input).unwrap()));
+    assert_eq!(
+        texts(&linked),
+        ["user:again", "assistant:a synthetic reply"]
+    );
+
+    // The last words come after the call closed, and state stays bounded over a long call.
+    mapper.end_voice();
+    assert_eq!(
+        texts(&events(&feed(
+            &mut mapper,
+            &[said("rt1", "e9", "user", "bye")]
+        ))),
+        ["user:bye"]
+    );
+    for n in 0..500 {
+        let _ = feed(
+            &mut mapper,
+            &[said("rt3", &format!("n{n}"), "user", "word")],
+        );
+    }
+    let (_, size) = mapper
+        .state_sizes()
+        .into_iter()
+        .find(|(name, _)| *name == "voice")
+        .unwrap();
+    assert!(size <= 65 + 4, "voice state holds {size} entries");
+}

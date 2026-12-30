@@ -68,6 +68,11 @@ pub struct CodexConfig {
     /// How long a completed goal turn's run waits for Codex to continue the goal before it
     /// pauses the goal and settles (upstream's `CODEX_GOAL_CONTINUATION_GRACE`, 5 s). Tests shorten it.
     pub goal_continuation_grace: std::time::Duration,
+    /// How long a voice call may take from its request to Codex's answer. Tests shorten it.
+    pub voice_setup_timeout: std::time::Duration,
+    /// How long a voice call's teardown waits for Codex to accept the stop, and then to close
+    /// the call. Tests shorten it.
+    pub voice_close_timeout: std::time::Duration,
     /// Whether the status probe runs (`checkCodexProviderStatus`). Checks turn it off, so no
     /// check runs this machine's `codex`; the entry then stays upstream's pending one.
     pub status_probe: bool,
@@ -91,6 +96,8 @@ impl Default for CodexConfig {
             abandoned_start_timeout: crate::client::REQUEST_TIMEOUT,
             child_check_interval: CHILD_CHECK_INTERVAL,
             goal_continuation_grace: GOAL_CONTINUATION_GRACE,
+            voice_setup_timeout: std::time::Duration::from_secs(45),
+            voice_close_timeout: std::time::Duration::from_secs(5),
             status_probe: true,
             status_cwd: None,
             model_manifest: conn_provider::LiveManifest::default(),

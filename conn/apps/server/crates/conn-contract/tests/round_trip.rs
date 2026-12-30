@@ -389,3 +389,49 @@ fn devices_panel_target_and_status_are_exact() {
     }
     assert!(answer("failed").is_err(), "a failure is not ok");
 }
+
+/// The voice call contract: both methods and every item, end and refusal keep their JSON, a
+/// session description never prints, and a server without calls decodes as one.
+#[test]
+fn voice_owner_round_trip() {
+    use conn_contract::rpc::orchestration::{start_voice_call as start, stop_voice_call as stop};
+
+    assert!(conn_contract::method("orchestration.startVoiceCall").is_some_and(|m| m.stream));
+    assert!(conn_contract::method("orchestration.stopVoiceCall").is_some_and(|m| !m.stream));
+    let fixtures: Vec<Fixture> = sampled()
+        .into_iter()
+        .filter(|f| f.key.contains("VoiceCall") || f.key.contains("_voice_call"))
+        .collect();
+    let values = |key: &str, field: &str| -> std::collections::BTreeSet<String> {
+        fixtures
+            .iter()
+            .filter(|f| f.key == key)
+            .filter_map(|f| f.value[field].as_str().map(str::to_owned))
+            .collect()
+    };
+    let item = "rpc::orchestration::start_voice_call::Item";
+    assert_eq!(values(item, "type").len(), 3);
+    assert_eq!(values(item, "reason").len(), 6);
+    let error = "rpc::orchestration::start_voice_call::Error";
+    assert_eq!(values(error, "reason").len(), 6);
+    assert!(values(error, "_tag").contains("EnvironmentAuthorizationError"));
+    assert!(!values("rpc::orchestration::stop_voice_call::Payload", "callId").is_empty());
+    report("voice", check(fixtures));
+
+    let sdp = "v=0\r\na=ice-pwd:synthetic\r\n";
+    let input: start::Payload =
+        conn_contract::from_json(serde_json::json!({"threadId": "t", "offerSdp": sdp})).unwrap();
+    let answer: start::Item = conn_contract::from_json(
+        serde_json::json!({"type": "answer", "callId": "c", "answerSdp": sdp}),
+    )
+    .unwrap();
+    assert_eq!(conn_contract::to_json(&answer)["answerSdp"], sdp);
+    assert!(!format!("{input:?}{answer:?}").contains("synthetic"));
+    assert!(
+        conn_contract::from_json::<stop::Payload>(serde_json::json!({"threadId": "t"})).is_err()
+    );
+
+    let older: conn_contract::ExecutionEnvironmentCapabilities =
+        conn_contract::from_json(serde_json::json!({"threadForceStop": true})).unwrap();
+    assert_eq!(older.thread_voice_calls, None);
+}

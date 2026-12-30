@@ -405,6 +405,8 @@ pub fn capabilities(server_restart: bool) -> ExecutionEnvironmentCapabilities {
     capabilities.pull_request_checks = Some(true);
     capabilities.linked_thread_refreshes = Some(true);
     capabilities.thread_force_stop = Some(true);
+    // Codex threads only; the call says so for any other (`methods/orchestration.rs`).
+    capabilities.thread_voice_calls = Some(true);
     // `thread.auto-settle.set`: the sweep leaves an opted-out thread alone
     // (`settlement::tests::an_opted_out_thread_stays_until_it_follows_the_settings_again`).
     capabilities.thread_auto_settle_opt_out = Some(true);
@@ -529,7 +531,8 @@ mod tests {
                 "shellThreadFamilies",
                 "threadAutoSettleOptOut",
                 "threadForceStop",
-                "threadPullRequestWatch"
+                "threadPullRequestWatch",
+                "threadVoiceCalls"
             ]
         );
     }

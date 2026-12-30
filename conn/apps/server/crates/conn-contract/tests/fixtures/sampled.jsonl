@@ -688,6 +688,25 @@
 {"key":"OrchestrationV2FileSearchResult","value":{"fileName":"K"}}
 {"key":"OrchestrationV2FileSearchResult","value":{"fileName":":","line":4}}
 {"key":"OrchestrationV2FileSearchResult","value":{"fileName":"\\2_J"}}
+{"key":"OrchestrationStartVoiceCallInput","value":{"threadId":"thread-1","offerSdp":"v=0\r\ns=synthetic offer\r\n"}}
+{"key":"OrchestrationStopVoiceCallInput","value":{"threadId":"thread-1","callId":"voice-call:1"}}
+{"key":"OrchestrationStopVoiceCallResult","value":{"stopping":true}}
+{"key":"OrchestrationStopVoiceCallResult","value":{"stopping":false}}
+{"key":"OrchestrationVoiceCallItem","value":{"type":"accepted","callId":"voice-call:1"}}
+{"key":"OrchestrationVoiceCallItem","value":{"type":"answer","callId":"voice-call:1","answerSdp":"v=0\r\ns=synthetic answer\r\n"}}
+{"key":"OrchestrationVoiceCallItem","value":{"type":"ended","callId":"voice-call:1","reason":"hung_up"}}
+{"key":"OrchestrationVoiceCallItem","value":{"type":"ended","callId":"voice-call:1","reason":"closed"}}
+{"key":"OrchestrationVoiceCallItem","value":{"type":"ended","callId":"voice-call:1","reason":"timed_out"}}
+{"key":"OrchestrationVoiceCallItem","value":{"type":"ended","callId":"voice-call:1","reason":"unsupported"}}
+{"key":"OrchestrationVoiceCallItem","value":{"type":"ended","callId":"voice-call:1","reason":"provider_lost"}}
+{"key":"OrchestrationVoiceCallItem","value":{"type":"ended","callId":"voice-call:1","reason":"failed"}}
+{"key":"OrchestrationVoiceCallError","value":{"_tag":"OrchestrationVoiceCallError","threadId":"thread-1","reason":"busy","retryable":true,"message":"synthetic"}}
+{"key":"OrchestrationVoiceCallError","value":{"_tag":"OrchestrationVoiceCallError","threadId":"thread-1","reason":"not_found","retryable":false,"message":"synthetic"}}
+{"key":"OrchestrationVoiceCallError","value":{"_tag":"OrchestrationVoiceCallError","threadId":"thread-1","reason":"not_owner","retryable":false,"message":"synthetic"}}
+{"key":"OrchestrationVoiceCallError","value":{"_tag":"OrchestrationVoiceCallError","threadId":"thread-1","reason":"unsupported","retryable":false,"message":"synthetic"}}
+{"key":"OrchestrationVoiceCallError","value":{"_tag":"OrchestrationVoiceCallError","threadId":"thread-1","reason":"invalid_offer","retryable":false,"message":"synthetic"}}
+{"key":"OrchestrationVoiceCallError","value":{"_tag":"OrchestrationVoiceCallError","threadId":"thread-1","reason":"unavailable","retryable":false,"message":"synthetic"}}
+{"key":"OrchestrationStartVoiceCallError","value":{"_tag":"EnvironmentAuthorizationError","message":"synthetic","requiredScope":"orchestration:operate"}}
 {"key":"OrchestrationV2ForceStopThreadError","value":{"_tag":"OrchestrationV2ForceStopThreadError","threadId":"h'@"}}
 {"key":"OrchestrationV2ForceStopThreadError","value":{"_tag":"OrchestrationV2ForceStopThreadError","threadId":"0","reason":"superseded"}}
 {"key":"OrchestrationV2ForceStopThreadError","value":{"_tag":"OrchestrationV2ForceStopThreadError","threadId":"bm","reason":"superseded"}}
@@ -2265,6 +2284,32 @@
 {"key":"rpc::orchestration::search_threads::Error","value":{"_tag":"EnvironmentAuthorizationError","message":"B{)","requiredScope":"terminal:read","requiredPermission":"�"}}
 {"key":"rpc::orchestration::search_threads::Error","value":{"_tag":"EnvironmentAuthorizationError","message":"]\\/4","requiredScope":"filesystem:write"}}
 {"key":"rpc::orchestration::search_threads::Error","value":{"_tag":"EnvironmentAuthorizationError","message":"0","requiredScope":"preview:operate","requiredPermission":"qm^m"}}
+{"key":"rpc::orchestration::start_voice_call::Payload","value":{"threadId":"thread-1","offerSdp":"v=0\r\ns=synthetic offer\r\n"}}
+{"key":"rpc::orchestration::start_voice_call::Item","value":{"type":"accepted","callId":"voice-call:1"}}
+{"key":"rpc::orchestration::start_voice_call::Item","value":{"type":"answer","callId":"voice-call:1","answerSdp":"v=0\r\ns=synthetic answer\r\n"}}
+{"key":"rpc::orchestration::start_voice_call::Item","value":{"type":"ended","callId":"voice-call:1","reason":"hung_up"}}
+{"key":"rpc::orchestration::start_voice_call::Item","value":{"type":"ended","callId":"voice-call:1","reason":"closed"}}
+{"key":"rpc::orchestration::start_voice_call::Item","value":{"type":"ended","callId":"voice-call:1","reason":"timed_out"}}
+{"key":"rpc::orchestration::start_voice_call::Item","value":{"type":"ended","callId":"voice-call:1","reason":"unsupported"}}
+{"key":"rpc::orchestration::start_voice_call::Item","value":{"type":"ended","callId":"voice-call:1","reason":"provider_lost"}}
+{"key":"rpc::orchestration::start_voice_call::Item","value":{"type":"ended","callId":"voice-call:1","reason":"failed"}}
+{"key":"rpc::orchestration::start_voice_call::Error","value":{"_tag":"OrchestrationVoiceCallError","threadId":"thread-1","reason":"busy","retryable":true,"message":"synthetic"}}
+{"key":"rpc::orchestration::start_voice_call::Error","value":{"_tag":"OrchestrationVoiceCallError","threadId":"thread-1","reason":"not_found","retryable":false,"message":"synthetic"}}
+{"key":"rpc::orchestration::start_voice_call::Error","value":{"_tag":"OrchestrationVoiceCallError","threadId":"thread-1","reason":"not_owner","retryable":false,"message":"synthetic"}}
+{"key":"rpc::orchestration::start_voice_call::Error","value":{"_tag":"OrchestrationVoiceCallError","threadId":"thread-1","reason":"unsupported","retryable":false,"message":"synthetic"}}
+{"key":"rpc::orchestration::start_voice_call::Error","value":{"_tag":"OrchestrationVoiceCallError","threadId":"thread-1","reason":"invalid_offer","retryable":false,"message":"synthetic"}}
+{"key":"rpc::orchestration::start_voice_call::Error","value":{"_tag":"OrchestrationVoiceCallError","threadId":"thread-1","reason":"unavailable","retryable":false,"message":"synthetic"}}
+{"key":"rpc::orchestration::start_voice_call::Error","value":{"_tag":"EnvironmentAuthorizationError","message":"synthetic","requiredScope":"orchestration:operate"}}
+{"key":"rpc::orchestration::stop_voice_call::Payload","value":{"threadId":"thread-1","callId":"voice-call:1"}}
+{"key":"rpc::orchestration::stop_voice_call::Success","value":{"stopping":true}}
+{"key":"rpc::orchestration::stop_voice_call::Success","value":{"stopping":false}}
+{"key":"rpc::orchestration::stop_voice_call::Error","value":{"_tag":"OrchestrationVoiceCallError","threadId":"thread-1","reason":"busy","retryable":true,"message":"synthetic"}}
+{"key":"rpc::orchestration::stop_voice_call::Error","value":{"_tag":"OrchestrationVoiceCallError","threadId":"thread-1","reason":"not_found","retryable":false,"message":"synthetic"}}
+{"key":"rpc::orchestration::stop_voice_call::Error","value":{"_tag":"OrchestrationVoiceCallError","threadId":"thread-1","reason":"not_owner","retryable":false,"message":"synthetic"}}
+{"key":"rpc::orchestration::stop_voice_call::Error","value":{"_tag":"OrchestrationVoiceCallError","threadId":"thread-1","reason":"unsupported","retryable":false,"message":"synthetic"}}
+{"key":"rpc::orchestration::stop_voice_call::Error","value":{"_tag":"OrchestrationVoiceCallError","threadId":"thread-1","reason":"invalid_offer","retryable":false,"message":"synthetic"}}
+{"key":"rpc::orchestration::stop_voice_call::Error","value":{"_tag":"OrchestrationVoiceCallError","threadId":"thread-1","reason":"unavailable","retryable":false,"message":"synthetic"}}
+{"key":"rpc::orchestration::stop_voice_call::Error","value":{"_tag":"EnvironmentAuthorizationError","message":"synthetic","requiredScope":"orchestration:operate"}}
 {"key":"rpc::orchestration::stop_workflow::Payload","value":{"threadId":")la'","subagentId":"0"}}
 {"key":"rpc::orchestration::stop_workflow::Payload","value":{"threadId":"g>xn","subagentId":"�"}}
 {"key":"rpc::orchestration::stop_workflow::Payload","value":{"threadId":"q","subagentId":"0"}}

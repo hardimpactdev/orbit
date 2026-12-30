@@ -197,6 +197,11 @@ impl Tx<'_> {
         crate::time::date_input_millis(text, &self.zone)
     }
 
+    /// Whether a voice call holds the thread.
+    pub(crate) fn voice_call(&self, thread_id: &str) -> bool {
+        self.voice.holds(thread_id)
+    }
+
     /// The driver of a provider instance, found as a turn start finds the instance.
     pub(crate) fn driver(&self, instance: &str) -> Option<String> {
         self.providers

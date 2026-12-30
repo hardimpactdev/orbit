@@ -993,6 +993,8 @@ C is the container verdict, H the host verdict. "Size if built": S under 300 lin
 | `orchestration.searchThread` | yes | U | N |  | thread search |
 | `orchestration.searchThreadStream` | yes | U | N |  | thread search |
 | `orchestration.searchThreads` | yes | U | N |  | thread search |
+| `orchestration.startVoiceCall` | yes | N | N |  | [voice calls](voice-calls.md) |
+| `orchestration.stopVoiceCall` | yes | N | N |  | [voice calls](voice-calls.md) |
 | `orchestration.stopWorkflow` | yes | U | U |  | Claude workflow runs |
 | `orchestration.subscribeCommandOutput` | yes | N | N |  | thread view, composer, diffs |
 | `orchestration.subscribePromptSuggestion` | yes | N | N |  | thread view, composer, diffs |
