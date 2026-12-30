@@ -427,7 +427,7 @@
   overflow: hidden;
   padding: 4px 0;
   border: 1px solid var(--list-line);
-  border-radius: calc(var(--control-corner) + 6px);
+  border-radius: var(--control-corner);
   background: var(--mcx-card);
 }
 /* Rows in a card have its line, not the page's. */

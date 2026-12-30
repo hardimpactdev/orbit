@@ -1,4 +1,4 @@
-// Groups of cards, as in the Devices list: 16px corners, 4px from the page's edges, 12px apart.
+// Groups of cards: 10px corners like the search over them, 4px from the page's edges, 12px apart.
 import type { ReactNode } from "react";
 import { PropertyList } from "../../MissionControlProperties";
 import "./shared.css";

@@ -263,7 +263,7 @@ The lab's, not the real panel's.
 - **Tables:** rows 35px, from edge to edge of the page or card, with a 1px line under the headings and
   between the rows, none under the last. Hover, focus and selection tint the whole row. A side list with a
   chosen row (a file tree, documents) keeps the lab's rounded rows without lines.
-- **Cards:** 16px corners, 4px from the edges, 12px between groups. Each is as high as what is in it.
+- **Cards:** 10px corners like the search, 4px from the edges, 12px between groups. Each is as high as what is in it.
 - **Buttons:** never fully rounded. Only switches are.
 - **Colour:** a normal state is grey words; only a problem has a colour.
 - **Narrow:** the page is as narrow as 360px. Drop columns, stack cards, never scroll sideways.
