@@ -16,6 +16,7 @@ curl -s -X POST "$HUB/api/v1/clusters/dev/deactivate"
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).
 - **Sync or async**: Returns `200 OK` if already inactive or no node convergence is required, or `202 Accepted` with an Operation ID when withdrawing Router routes.
 - **Router withdrawal**: A Router that is offline, or whose own sites still need its proxies, does not block the change. `withdrawn.error` in the result says why, and Orbit [finishes the withdrawal later](/concepts/clusters#a-router-that-missed-its-configuration).
+- **Private production sites**: A member that holds `ingress` or serves a public Route keeps its private `.prod` sites to the [WireGuard network](/concepts/clusters#private-production-sites).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `cluster-deactivate`.
 
 ## Error codes

@@ -392,6 +392,29 @@ pub async fn router_settled(id: i64, node: &str) -> Result<()> {
     Ok(())
 }
 
+/// Records that `node` has yet to confirm the access rule that the records of Cluster `id` give its private Routes, as a member or
+/// after it left. That is another record than [`router_pending`]: such a node has no proxies and never was a Router, so
+/// nobody may admit it as one. It is stored under the negated id, which no Cluster has.
+pub async fn rule_owed(id: i64, node: &str, now: DateTime<Utc>) -> Result<()> {
+    router_pending(-id, node, now).await
+}
+
+/// Ends [`rule_owed`]: `node` confirmed its final rule.
+pub async fn rule_confirmed(id: i64, node: &str) -> Result<()> {
+    router_settled(-id, node).await
+}
+
+/// The nodes that owe a rule ([`rule_owed`]), each with the Cluster.
+pub async fn owed_rules() -> Result<Vec<(String, i64)>> {
+    sql("SELECT n.name, -d.cluster_id FROM cluster_departures d JOIN nodes n ON n.id = d.node WHERE d.cluster_id < 0
+         ORDER BY n.name, d.cluster_id")?
+        .select()
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+        .collect()
+}
+
 pub async fn finish_departure(id: i64, node: &str) -> Result<()> {
     lan_changed(Lan::Node(node)).await?;
     sql("DELETE FROM cluster_departures WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND cluster_id = ?2")?
@@ -402,9 +425,9 @@ pub async fn finish_departure(id: i64, node: &str) -> Result<()> {
     Ok(())
 }
 
-/// The Clusters whose configuration `node` has yet to drop or, as their Router, to take.
+/// The Clusters whose configuration `node` has yet to drop or, as their Router, to take. A rule it owes is none ([`rule_owed`]).
 pub async fn departures(node: &str) -> Result<Vec<i64>> {
-    sql("SELECT cluster_id FROM cluster_departures WHERE node = (SELECT id FROM nodes WHERE name = ?1) ORDER BY cluster_id")?
+    sql("SELECT cluster_id FROM cluster_departures WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND cluster_id > 0 ORDER BY cluster_id")?
         .bind(node)
         .select()
         .await?
@@ -426,7 +449,7 @@ pub async fn departing_mail_holders() -> Result<Vec<(String, i64)>> {
 
 async fn departing(mail_holders: bool) -> Result<Vec<(String, i64)>> {
     sql("SELECT n.name, d.cluster_id FROM cluster_departures d JOIN nodes n ON n.id = d.node
-         WHERE NOT ?1 OR (EXISTS (SELECT 1 FROM routes r WHERE r.node = d.node AND r.fleet_mailpit = 1)
+         WHERE d.cluster_id > 0 AND (NOT ?1 OR EXISTS (SELECT 1 FROM routes r WHERE r.node = d.node AND r.fleet_mailpit = 1)
              AND NOT EXISTS (SELECT 1 FROM cluster_nodes m WHERE m.node = d.node AND m.cluster_id = d.cluster_id))
          ORDER BY n.name, d.cluster_id")?
         .bind(i64::from(mail_holders))

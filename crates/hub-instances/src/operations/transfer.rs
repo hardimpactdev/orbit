@@ -325,15 +325,16 @@ async fn cut_over() -> Result<bool, String> {
     Ok(load_step(STEP_CUTOVER).await?.is_some() || load_step(STEP_MOVE_INSTANCE).await?.is_some())
 }
 
+/// Each stage has a future of its own on the heap: a relocation awaits this one deep in others, and each of them would
+/// hold the largest stage on the stack.
 pub async fn transfer(state: AppState, plan: Plan) -> JobResult {
     if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
         let rollback = serde_json::from_value(rollback)
             .map_err(|e| format!("read the recorded transfer failure: {e}"))?;
-        return Box::pin(finish_rollback(&state, &plan, rollback)).await;
+        return finish_rollback(&state, &plan, rollback).await;
     }
     let mut cluster = None;
     if !cut_over().await? {
-        // A relocation nests this in its own steps: the state of each part stays off their stack.
         match Box::pin(before_cutover(&state, &plan)).await {
             Ok(held) => cluster = Some(held),
             // Before cutover no visit reached the destination: the source comes back as it was.
@@ -345,7 +346,7 @@ pub async fn transfer(state: AppState, plan: Plan) -> JobResult {
                     moved: false,
                 };
                 record_step(STEP_ROLLBACK_START, &json!(rollback)).await?;
-                return Box::pin(finish_rollback(&state, &plan, rollback)).await;
+                return finish_rollback(&state, &plan, rollback).await;
             }
             Err(e) => {
                 tracing::warn!(error = %e, "transfer: the cutover committed; the move goes on")
@@ -363,7 +364,7 @@ async fn finish_rollback(state: &AppState, plan: &Plan, rollback: Rollback) -> J
         imported,
         moved,
     } = rollback;
-    match super::cancel::settling(roll_back(state, plan, imported, moved)).await {
+    match super::cancel::settling(Box::pin(roll_back(state, plan, imported, moved))).await {
         Ok(()) => Err(error),
         Err(r) => {
             let code = if error.code() == orbit_proto::rpc::CANCELLED {

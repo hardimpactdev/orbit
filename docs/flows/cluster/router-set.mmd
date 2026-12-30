@@ -63,7 +63,7 @@ sequenceDiagram
         Note over GW: Restore members and candidate<br/>prior Router and DNS kept · failed
         %%> Failure:
         %%> - fails the Operation with `route.probe_failed`, removes the candidate's Cluster sites, restores member access to the prior Router alone, and keeps the prior Router selection and DNS answers
-        %%> - without a prior Router the members are open to direct visitors again; private production sites of the candidate, and of members that hold `ingress` or serve a public Route, admit only the WireGuard network
+        %%> - without a prior Router the members are open to direct visitors again, except for private production sites: those admit only the WireGuard network, during the staging the candidate too
         %%> - Orbit never switches the Cluster to another mode or Router on its own
         %%> Retry:
         %%> - fix the candidate's port 443 listener, address or certificate, then run `cluster:router:set` again

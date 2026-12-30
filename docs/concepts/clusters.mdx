@@ -39,11 +39,25 @@ Orbit replaces the old configuration when all of these hold:
 - The `dns` node has confirmed the current private DNS answers, and the previous answers have expired.
 - The router confirms its new configuration.
 
-Until then, a former router whose own sites proxy to a member's private name stays admitted by the members that serve private Routes. A member that does not confirm its new access rule stays pending on its own and keeps the rule it had, so it does not hold up the rest of the Cluster.
+Until then, members that serve private Routes keep admitting a former router whose own sites proxy to their private names. No other node gets that access.
 
-Orbit tries again when the Hub starts, at the router's next [`node:converge`](/api/node/converge) and at its next Route change. A former router stays pending without blocking the Cluster's other members. While the active router is pending, a change of a member's private Route first brings it up to date. If that fails, the Route change fails before it reaches a node: with `firewall.path_not_open` when a strict node drops the new connection, or with the error of the `dns` node or the router. The same check covers a member's address change and [`cluster:node:remove`](/api/cluster/node-remove).
+A member can also miss the last access rule of a change. It keeps the rule it had, and Orbit records that it owes the new one. This does not hold up the rest of the Cluster.
 
-A former router's private production sites admit only the WireGuard network, or the current router if it is still a member. That rule stays until the site is gone, also when a later activation fails. A member that holds `ingress` or serves a public Route keeps its private production sites to the WireGuard network in the same way when its Cluster is deactivated or it leaves.
+Orbit tries again when the Hub starts, at the node's next [`node:converge`](/api/node/converge) and before the next change that involves it:
+
+- **Private Routes and addresses.** A change of a member's private Route or address first brings the active router and that member up to date. If that fails, the change fails before it reaches a node: with `firewall.path_not_open` when a strict node drops the new connection, or with the error of the `dns` node, the router or the member.
+- **Membership.** [`cluster:node:remove`](/api/cluster/node-remove) does the same for the router. [`cluster:node:add`](/api/cluster/node-add) does too, and goes ahead with a router that still needs its old configuration when the joining node is what it needs.
+- **Former routers.** They stay pending without blocking the Cluster's other members.
+
+### Private production sites
+
+Some nodes keep their private `.prod` sites to the WireGuard network when no router fronts them:
+
+- A former router, until the site is gone.
+- Every member of an inactive Cluster whose activation started and failed.
+- A member that holds `ingress` or serves a public Route, when its Cluster is deactivated or it leaves.
+
+A router that has yet to drop its proxies still gets in over the LAN. Orbit removes that exception once the router has confirmed its new configuration.
 
 ## Endpoints
 

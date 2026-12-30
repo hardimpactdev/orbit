@@ -4,6 +4,7 @@ use crate::{
     AppState,
     db::{Node, clusters},
     locks::{Claim, Key, ResourceKind},
+    state::ClusterRoutesStep,
 };
 use orbit_proto::role_settings::DEFAULT_CADDY_HTTPS_PORT;
 use std::collections::BTreeMap;
@@ -29,8 +30,8 @@ pub fn member_upstream(router: &Node, member: &Node) -> Option<String> {
 
 /// Serializes private Route publication with other Route changes and Router cutovers.
 ///
-/// The change that holds it can count on the Cluster's Router: one that missed an earlier configuration took it before
-/// [`Self::lock`] answers, or the lock is refused. Nothing of the change is published or committed by then.
+/// The change that holds it can count on the Cluster's Router and the changed members: one that missed an earlier configuration or
+/// rule took it before [`Self::lock`] answers, or the lock is refused. Nothing of the change is published or committed by then.
 pub struct RouteChanges<'a> {
     state: &'a AppState,
     members: BTreeMap<i64, Vec<&'a str>>,
@@ -86,8 +87,8 @@ impl<'a> RouteChanges<'a> {
             let router = cluster.as_ref().and_then(clusters::Cluster::active_router);
             routers.extend(router.map(|router| (id, router.to_owned())));
         }
-        if let Some(settle) = state.hooks.settle_cluster_routers {
-            settle(state, &members).await?;
+        if let Some(follow) = state.hooks.cluster_routes {
+            follow(state, ClusterRoutesStep::Settle, &members).await?;
         }
         Ok(Self {
             state,
@@ -97,11 +98,16 @@ impl<'a> RouteChanges<'a> {
         })
     }
 
-    /// Records that the Routers have yet to follow the Routes, in the transaction that commits those: after a restart
-    /// before [`Self::refresh`] ended, they still do.
+    /// Records that the Routers, and the rules of the changed members, have yet to follow the Routes, in the transaction that commits
+    /// those: after a restart before [`Self::refresh`] ended, they still do.
     pub async fn record_pending(&self) -> crate::db::Result<()> {
+        let now = chrono::Utc::now();
         for (id, router) in &self.routers {
-            clusters::router_pending(*id, router, chrono::Utc::now()).await?;
+            clusters::router_pending(*id, router, now).await?;
+            let changed = self.members.get(id).into_iter().flatten();
+            for member in changed.filter(|member| **member != router) {
+                clusters::rule_owed(*id, member, now).await?;
+            }
         }
         Ok(())
     }
@@ -115,8 +121,8 @@ impl<'a> RouteChanges<'a> {
 
     /// Reads the committed Routes after the member Caddies are ready, then publishes the Router and DNS.
     pub async fn refresh(&self) -> Result<(), JobError> {
-        if let Some(refresh) = self.state.hooks.refresh_cluster_routes {
-            refresh(self.state, &self.members).await?;
+        if let Some(follow) = self.state.hooks.cluster_routes {
+            follow(self.state, ClusterRoutesStep::Refresh, &self.members).await?;
         }
         Ok(())
     }

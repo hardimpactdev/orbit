@@ -496,6 +496,14 @@ impl Caddies {
             .collect()
     }
 
+    /// Whose forwarded headers `node` believes now.
+    fn trusted(&self, node: &str) -> Vec<String> {
+        let nodes = self.0.lock().unwrap();
+        let config = nodes[node].1.last().unwrap();
+        let trusted = &config["apps"]["http"]["servers"]["orbit"]["trusted_proxies"]["ranges"];
+        serde_json::from_value(trusted.clone()).unwrap_or_default()
+    }
+
     /// Whom [`Self::site`] admits. No address at all is everyone.
     fn admits(&self, node: &str, id: i64) -> Vec<Option<Vec<String>>> {
         let ranges = |site: Value| -> Vec<String> {
@@ -5682,10 +5690,12 @@ async fn admit(s: &TestState, rule: i64) {
     orbit_hub_core::firewall::exposures::refresh(s).await;
 }
 
-/// The nodes that may still hold an earlier configuration of the Cluster.
+/// The nodes that still owe the Cluster a confirmation, whatever for.
 async fn pending() -> Vec<String> {
-    let nodes = clusters::departing_nodes().await.unwrap();
-    nodes.into_iter().map(|(node, _)| node).collect()
+    let owed =
+        "SELECT DISTINCT n.name FROM cluster_departures d JOIN nodes n ON n.id = d.node ORDER BY 1";
+    let rows = db::sql(owed).unwrap().select().await.unwrap();
+    rows.iter().map(|row| row.try_get(0).unwrap()).collect()
 }
 
 /// The start of a new Hub.
@@ -5842,7 +5852,7 @@ async fn detached_behind_the_router(s: &TestState, refuses: &Refuses) {
     let cluster = clusters::get(1).await.unwrap().unwrap();
     assert_eq!(cluster.active_router(), Some("router"));
     assert!(!cluster.nodes.contains(&"existing".to_owned()));
-    assert_eq!(pending().await, ["router"]);
+    assert!(pending().await.contains(&"router".to_owned()));
 }
 
 /// The Router's site works by the proxy it kept, and the member denies the address it would use without. No change of the
@@ -6533,7 +6543,7 @@ async fn a_failed_detach_owes_the_routers_answer_and_the_members_rule(app: Appli
             assert_eq!(admits, [""; 0], "{fault}");
             let proxy = caddies.proxy("router", "existing.prod");
             assert_eq!(proxy.as_deref(), Some(OVER_LAN));
-            assert_eq!(pending().await, ["router"], "{fault}");
+            assert_eq!(pending().await, ["existing", "router"], "{fault}");
         };
         open().await;
         refuses.set(Some("dns"));
@@ -6635,4 +6645,440 @@ async fn a_rolled_back_cutover_keeps_both_ways_until_dns_is_confirmed(app: Appli
     assert_eq!(answer(), "10.44.0.11");
     assert_eq!(admits().await, ["10.44.0.0/24"]);
     assert_eq!(proxy("router"), None);
+}
+
+const NETWORK: &str = "10.44.0.0/24";
+
+/// Nothing is owed, and a new Hub finds nothing to do.
+async fn assert_idle(s: &TestState) {
+    assert!(pending().await.is_empty(), "{:?}", pending().await);
+    let before = s.bus.agent().unwrap().runs().len();
+    restart(s).await;
+    assert_eq!(s.bus.agent().unwrap().runs().len(), before);
+}
+
+async fn join(s: &TestState, node: &str) -> Value {
+    let path = format!("/api/v1/clusters/1/nodes/{node}");
+    router_operation(s, Method::PUT, &path, None, "cluster.node_add").await
+}
+
+/// F4: another node joins before anything recovered the refused rule of a committed join. That change settles what the Router owes
+/// and must not take the member's rule for confirmed.
+#[laravel::test(app = router_agent)]
+async fn a_later_join_leaves_a_refused_member_rule_owed(app: Application) {
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    live_cluster(&s).await;
+    let caddies = app.resolve::<Caddies>().await;
+    let refuses = app.resolve::<Refuses>().await;
+    private_route(&s, "joining", "joins.orbit").await;
+    refuses.set(Some("joining"));
+    let op = join(&s, "joining").await;
+    assert_eq!(op["error_code"], "test.refused", "{op}");
+    let op = join(&s, "fresh").await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let owed = async || {
+        assert_eq!(pending().await, ["joining"]);
+        let admits = admitted(&caddies, "joining", "joins.orbit").await;
+        assert_eq!(admits, [""; 0]);
+    };
+    owed().await;
+    restart(&s).await;
+    owed().await;
+    refuses.set(None);
+    restart(&s).await;
+    let admits = admitted(&caddies, "joining", "joins.orbit").await;
+    assert_eq!(admits, [WIREGUARD, LAN]);
+    assert_idle(&s).await;
+}
+
+/// F6: another node joins before anything recovered a detach that the `dns` holder did not confirm. While it still refuses, the
+/// join is refused too. Then the holder confirms the Router's answer, and only after that the member admits the Router alone.
+#[laravel::test(app = router_agent)]
+async fn a_later_join_settles_a_failed_detach_first(app: Application) {
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    two_owner_cluster(&s).await;
+    let caddies = app.resolve::<Caddies>().await;
+    let zone = app.resolve::<HeldZone>().await;
+    let refuses = app.resolve::<Refuses>().await;
+    let agent = s.bus.agent().unwrap();
+    for (fault, served) in [("dns", WIREGUARD), ("dns lost", "10.44.0.11")] {
+        refuses.set(Some(fault));
+        let op = detach_existing(&s).await;
+        assert_eq!(op["error_code"], "test.refused", "{op}");
+        assert_eq!(zone.answer("existing.prod").as_deref(), Some(served));
+        refuses.set(Some("dns"));
+        let op = join(&s, "fresh").await;
+        assert_eq!(op["error_code"], "test.refused", "{op}");
+        assert!(clusters::for_member("fresh").await.unwrap().is_none());
+        assert!(pending().await.contains(&"router".to_owned()), "{fault}");
+        let admits = admitted(&caddies, "existing", "existing.prod").await;
+        assert_eq!(admits, [""; 0], "{fault}");
+        let proxy = || caddies.proxy("router", "existing.prod");
+        assert_eq!(proxy().as_deref(), Some(OVER_LAN));
+
+        refuses.set(None);
+        let before = agent.runs().len();
+        let op = join(&s, "fresh").await;
+        assert_eq!(op["status"], "succeeded", "{op}");
+        let runs = agent.runs().split_off(before);
+        let confirmed = runs.iter().position(carries_zone).expect(fault);
+        assert!(confirmed < configurations(&runs, "existing").remove(0).0);
+        assert_eq!(zone.answer("existing.prod").as_deref(), Some(WIREGUARD));
+        let admits = admitted(&caddies, "existing", "existing.prod").await;
+        assert_eq!(admits, [WIREGUARD, LAN], "{fault}");
+        assert_eq!(proxy().as_deref(), Some(OVER_LAN));
+        assert_idle(&s).await;
+        let body = Some(json!({"force": true}));
+        let op = router_operation(
+            &s,
+            Method::DELETE,
+            FRESH_MEMBER,
+            body,
+            "cluster.node_remove",
+        )
+        .await;
+        assert_eq!(op["status"], "succeeded", "{op}");
+    }
+}
+
+/// F8: an ordinary member owes its rule and has a site that proxies to another owner's name. It never was a Router, so that owner
+/// neither admits it nor believes its headers.
+#[laravel::test(app = router_agent)]
+async fn a_member_that_owes_its_rule_is_no_router_to_the_others(app: Application) {
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    live_cluster(&s).await;
+    let caddies = app.resolve::<Caddies>().await;
+    let refuses = app.resolve::<Refuses>().await;
+    private_route(&s, "joining", "joins.orbit").await;
+    front(&s, "joining", "live.example.test").await;
+    refuses.set(Some("joining"));
+    let op = join(&s, "joining").await;
+    assert_eq!(op["error_code"], "test.refused", "{op}");
+    restart(&s).await;
+    assert_eq!(pending().await, ["joining"]);
+    for name in ["extra.prod", "more.prod"] {
+        private_route(&s, "existing", name).await;
+        let admits = admitted(&caddies, "existing", "existing.prod").await;
+        assert_eq!(admits, [WIREGUARD, LAN]);
+        assert_eq!(caddies.trusted("existing"), [WIREGUARD, LAN]);
+        restart(&s).await;
+        assert_eq!(pending().await, ["joining"]);
+    }
+    refuses.set(None);
+    restart(&s).await;
+    assert_eq!(caddies.trusted("existing"), [WIREGUARD, LAN]);
+    assert_idle(&s).await;
+}
+
+/// F3: the node that was the Router is an ordinary app node, without `ingress` or a public Route. Another node is to be the Router,
+/// and that fails or is cancelled: the private production site stays as closed as the deactivation left it.
+#[laravel::test(app = router_agent)]
+async fn a_failed_activation_of_another_router_keeps_the_former_ones_site_closed(app: Application) {
+    let _serial = LAN_TESTS.lock().await;
+    let listeners = app.resolve::<Listeners>().await;
+    let s = state(&app).await;
+    two_owner_cluster(&s).await;
+    let caddies = app.resolve::<Caddies>().await;
+    let set = async |router: &str| {
+        let path = format!("/api/v1/clusters/1/router/{router}");
+        let op = router_operation(&s, Method::PUT, &path, None, "cluster.router_set").await;
+        assert_eq!(op["status"], "succeeded", "{op}");
+    };
+    set("joining").await;
+    private_route(&s, "joining", "own.prod").await;
+    let own = route_id("own.prod").await;
+    let path = "/api/v1/clusters/1/deactivate";
+    let op = router_operation(&s, Method::POST, path, None, "cluster.deactivate").await;
+    assert!(op["result"]["withdrawn"]["error"].is_null(), "{op}");
+    assert_eq!(admitted(&caddies, "joining", "own.prod").await, [NETWORK]);
+    set("router").await;
+    let since = caddies.admits("joining", own).len();
+    let restricted = async || {
+        let admits = caddies.admits("joining", own).split_off(since);
+        assert!(!admits.is_empty(), "the activation was staged");
+        for sources in &admits {
+            let sources = sources.as_ref().unwrap();
+            assert!(!sources.is_empty(), "{admits:?}");
+            let known = [NETWORK, WIREGUARD, LAN];
+            assert!(sources.iter().all(|at| known.contains(&at.as_str())));
+        }
+        assert_eq!(admits.last().unwrap().as_ref().unwrap(), &[NETWORK]);
+    };
+
+    let activate = "/api/v1/clusters/1/activate";
+    *listeners.lock().unwrap() = vec![("router", "10.44.0.10:443", Listener::Closed)];
+    let op = router_operation(&s, Method::POST, activate, None, "cluster.activate").await;
+    listeners.lock().unwrap().clear();
+    assert_eq!(op["error_code"], "route.probe_failed", "{op}");
+    restricted().await;
+    restart(&s).await;
+    restricted().await;
+
+    let agent = s.bus.agent().unwrap();
+    agent.hold_kind(orbit_proto::action::CLUSTER_ROUTER_PROBE);
+    let (status, reply) = call(&s, Method::POST, activate, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    agent.wait_for_held_receipt().await;
+    let id = reply["data"]["id"].as_str().unwrap();
+    assert!(s.operation_runs.request(id.parse().unwrap()));
+    s.bus.release_held();
+    let op = crate::api::tests::finished(&s, id).await;
+    assert_eq!(op["status"], "cancelled", "{op}");
+    restricted().await;
+    assert_idle(&s).await;
+    restricted().await;
+}
+
+/// A Cluster without a TLD whose last private Route got a public name, which the Router missed.
+async fn last_name_gone(app: &Application, s: &TestState) {
+    live_cluster(s).await;
+    without_tld().await;
+    let refuses = app.resolve::<Refuses>().await;
+    private_route(s, "existing", "other.orbit").await;
+    let destroy = format!("/api/v1/routes/{}", route_id("other.orbit").await);
+    let op = router_operation(s, Method::DELETE, &destroy, None, "route.destroy").await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    refuses.set(Some("router"));
+    let path = format!("/api/v1/routes/{}", route_id("existing.prod").await);
+    let body = Some(json!({"domain": "shop.example.test", "publication": "public"}));
+    let op = router_operation(s, Method::PATCH, &path, body, "route.update").await;
+    assert_eq!(op["error_code"], "test.refused", "{op}");
+}
+
+/// F5: the next change comes before any recovery: a deactivation, or a join. The old name leaves the zone, confirmed and expired,
+/// before the Router loses its proxy.
+async fn takes_the_name_out(
+    app: &Application,
+    s: &TestState,
+    (method, path, kind): (Method, &str, &str),
+) {
+    let zone = app.resolve::<HeldZone>().await;
+    let caddies = app.resolve::<Caddies>().await;
+    let refuses = app.resolve::<Refuses>().await;
+    last_name_gone(app, s).await;
+    let proxy = || caddies.proxy("router", "existing.prod");
+    refuses.set(Some("dns"));
+    let op = router_operation(s, method.clone(), path, None, kind).await;
+    assert_eq!(op["error_code"], "test.refused", "{op}");
+    assert_eq!(zone.answer("existing.prod").as_deref(), Some(WIREGUARD));
+    assert_eq!(proxy().as_deref(), Some(OVER_LAN));
+
+    refuses.set(None);
+    let agent = s.bus.agent().unwrap();
+    let before = agent.runs().len();
+    let op = router_operation(s, method, path, None, kind).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert_eq!(zone.answer("existing.prod"), None);
+    let stored = db::vpn::cluster_answers().await.unwrap();
+    assert!(
+        stored.iter().all(|answer| answer.names.is_empty()),
+        "{stored:?}"
+    );
+    let runs = agent.runs().split_off(before);
+    let gone = runs.iter().position(|run| {
+        carries_zone(run) && run.params["dns"]["records"]["existing.prod"].is_null()
+    });
+    assert!(gone.unwrap() < configurations(&runs, "router").remove(0).0);
+    assert_eq!(proxy(), None);
+    assert_idle(s).await;
+}
+
+#[laravel::test(app = router_agent)]
+async fn a_deactivation_takes_a_missed_last_name_out_of_dns(app: Application) {
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    let change = (
+        Method::POST,
+        "/api/v1/clusters/1/deactivate",
+        "cluster.deactivate",
+    );
+    takes_the_name_out(&app, &s, change).await;
+}
+
+#[laravel::test(app = router_agent)]
+async fn a_later_join_takes_a_missed_last_name_out_of_dns(app: Application) {
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    let change = (Method::PUT, FRESH_MEMBER, "cluster.node_add");
+    takes_the_name_out(&app, &s, change).await;
+}
+
+async fn make_ingress(node: &str) {
+    db::set_role(node, "ingress", "active", Utc::now())
+        .await
+        .unwrap();
+}
+
+/// F7: the owner behind the Router's site is an ingress node. A deactivation keeps strangers away from its private site, and lets
+/// the Router in over the LAN for as long as that one keeps the proxy.
+#[laravel::test(app = router_agent)]
+async fn a_deactivated_routers_site_reaches_an_ingress_owner_until_it_let_go(app: Application) {
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    two_owner_cluster(&s).await;
+    let caddies = app.resolve::<Caddies>().await;
+    let refuses = app.resolve::<Refuses>().await;
+    make_ingress("existing").await;
+    let id = front(&s, "router", "live.example.test").await;
+    let existing = route_id("existing.prod").await;
+    let since = caddies.admits("existing", existing).len();
+    refuses.set(Some("router"));
+    let path = "/api/v1/clusters/1/deactivate";
+    let op = router_operation(&s, Method::POST, path, None, "cluster.deactivate").await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert!(op["result"]["withdrawn"]["error"].is_string(), "{op}");
+    for _ in 0..2 {
+        assert_eq!(dialled(&caddies, "router", id), OVER_LAN);
+        let admits = caddies.admits("existing", existing).split_off(since);
+        assert!(!admits.is_empty());
+        for sources in admits.iter().flatten() {
+            assert!(sources.contains(&LAN.to_owned()), "{admits:?}");
+            let known = [NETWORK, WIREGUARD, LAN];
+            assert!(
+                sources.iter().all(|at| known.contains(&at.as_str())),
+                "{admits:?}"
+            );
+        }
+        // The Router has its proxies to drop, and the owner the exception for it.
+        assert_eq!(pending().await, ["existing", "router"]);
+        restart(&s).await;
+    }
+    refuses.set(None);
+    let before = s.bus.agent().unwrap().runs().len();
+    restart(&s).await;
+    let runs = s.bus.agent().unwrap().runs().split_off(before);
+    assert!(configurations(&runs, "router")[0].0 < configurations(&runs, "existing")[0].0);
+    assert_eq!(dialled(&caddies, "router", id), BY_NAME);
+    assert_eq!(
+        admitted(&caddies, "existing", "existing.prod").await,
+        [NETWORK]
+    );
+    assert_idle(&s).await;
+}
+
+/// F9: an ingress member leaves. It admits the Router over the LAN while that one has the proxy, and WireGuard alone afterwards. If
+/// it misses that last step it is asked again, and no Router gets in through the firewall for it.
+#[laravel::test(app = router_agent)]
+async fn a_detached_ingress_member_ends_with_wireguard_alone(app: Application) {
+    let _serial = LAN_TESTS.lock().await;
+    let s = state(&app).await;
+    two_owner_cluster(&s).await;
+    let caddies = app.resolve::<Caddies>().await;
+    let refuses = app.resolve::<Refuses>().await;
+    make_ingress("existing").await;
+    let id = front(&s, "router", "live.example.test").await;
+    let agent = s.bus.agent().unwrap();
+    let before = agent.runs().len();
+    let op = detach_existing(&s).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let runs = agent.runs().split_off(before);
+    let rules = configurations(&runs, "existing");
+    let withdrawn = configurations(&runs, "router").remove(0).0;
+    let [(opened, both), (closed, alone)] = &rules[..] else {
+        panic!("{rules:?}");
+    };
+    assert!(*opened < withdrawn && withdrawn < *closed);
+    assert!(sources(both).contains(&LAN) && sources(both).contains(&NETWORK));
+    assert_eq!(sources(alone), [NETWORK]);
+    assert_eq!(dialled(&caddies, "router", id), BY_NAME);
+    assert_eq!(
+        admitted(&caddies, "existing", "existing.prod").await,
+        [NETWORK]
+    );
+    assert_idle(&s).await;
+
+    let op = join(&s, "existing").await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert_eq!(dialled(&caddies, "router", id), OVER_LAN);
+    agent.hold_kind(orbit_proto::action::VPN_CONVERGE);
+    let path = "/api/v1/clusters/1/nodes/existing";
+    let (status, reply) = call(&s, Method::DELETE, path, Some(json!({"force": true}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    agent.wait_for_held_receipt().await;
+    refuses.set(Some("existing"));
+    s.bus.release_held();
+    let op = crate::api::tests::finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["error_code"], "test.refused", "{op}");
+    for _ in 0..2 {
+        assert_eq!(dialled(&caddies, "router", id), BY_NAME);
+        assert_eq!(pending().await, ["existing"]);
+        assert!(clusters::departing_mail_holders().await.unwrap().is_empty());
+        let admits = admitted(&caddies, "existing", "existing.prod").await;
+        assert!(admits.contains(&LAN.to_owned()), "{admits:?}");
+        restart(&s).await;
+    }
+    refuses.set(None);
+    restart(&s).await;
+    assert_eq!(
+        admitted(&caddies, "existing", "existing.prod").await,
+        [NETWORK]
+    );
+    assert_idle(&s).await;
+
+    // It is the Router that misses the end: its site still comes over the LAN, and so may it.
+    let op = join(&s, "existing").await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    detached_behind_the_router(&s, &refuses).await;
+    refuses.set(Some("router"));
+    for _ in 0..2 {
+        assert_eq!(dialled(&caddies, "router", id), OVER_LAN);
+        let admits = admitted(&caddies, "existing", "existing.prod").await;
+        assert_eq!(admits, [NETWORK, WIREGUARD, LAN]);
+        assert_eq!(pending().await, ["existing", "router"]);
+        restart(&s).await;
+    }
+    refuses.set(None);
+    restart(&s).await;
+    assert_eq!(dialled(&caddies, "router", id), BY_NAME);
+    assert_eq!(
+        admitted(&caddies, "existing", "existing.prod").await,
+        [NETWORK]
+    );
+    assert_idle(&s).await;
+}
+
+/// The deactivated Router keeps its proxies for its site, and the activation of another one fails. The owner lets the kept dial in all
+/// along and nobody else from outside, and closes that way too once the old Router let go.
+#[laravel::test(app = router_agent)]
+async fn a_failed_activation_keeps_the_way_of_a_former_routers_site(app: Application) {
+    let _serial = LAN_TESTS.lock().await;
+    let listeners = app.resolve::<Listeners>().await;
+    let s = state(&app).await;
+    two_owner_cluster(&s).await;
+    let caddies = app.resolve::<Caddies>().await;
+    let refuses = app.resolve::<Refuses>().await;
+    let id = front(&s, "router", "live.example.test").await;
+    let existing = route_id("existing.prod").await;
+    refuses.set(Some("router"));
+    let path = "/api/v1/clusters/1/deactivate";
+    let op = router_operation(&s, Method::POST, path, None, "cluster.deactivate").await;
+    assert!(op["result"]["withdrawn"]["error"].is_string(), "{op}");
+    let path = "/api/v1/clusters/1/router/joining";
+    let op = router_operation(&s, Method::PUT, path, None, "cluster.router_set").await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let since = caddies.admits("existing", existing).len();
+    *listeners.lock().unwrap() = vec![("joining", "10.44.0.12:443", Listener::Closed)];
+    let path = "/api/v1/clusters/1/activate";
+    let op = router_operation(&s, Method::POST, path, None, "cluster.activate").await;
+    listeners.lock().unwrap().clear();
+    assert_eq!(op["error_code"], "route.probe_failed", "{op}");
+    restart(&s).await;
+    assert_eq!(dialled(&caddies, "router", id), OVER_LAN);
+    let admits = caddies.admits("existing", existing).split_off(since);
+    assert!(!admits.is_empty());
+    for sources in admits.iter().flatten() {
+        assert!(sources.contains(&LAN.to_owned()), "{admits:?}");
+        assert!(sources.contains(&NETWORK.to_owned()), "{admits:?}");
+    }
+    refuses.set(None);
+    restart(&s).await;
+    assert_eq!(dialled(&caddies, "router", id), BY_NAME);
+    assert_eq!(
+        admitted(&caddies, "existing", "existing.prod").await,
+        [NETWORK]
+    );
+    assert_idle(&s).await;
 }

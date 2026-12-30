@@ -21,6 +21,8 @@ An active Cluster with a Router returns `202 Accepted` with a `cluster.node_remo
 
 Before anything changes, Orbit checks that the sites the Router serves still reach the departing Node by its own address. Private DNS also has to lead clients to the departing Node for each private name it serves, so a Node that is only on the LAN needs a WireGuard address first. If a name would lead nowhere, or back to the Router, or if a strict Node would drop the connection, the Operation fails with `firewall.path_not_open` and the Node stays a member. If the Hub stops or the Router fails after the Node is removed, the Router [keeps its proxies](/concepts/clusters#a-router-that-missed-its-configuration) until private DNS answers with the Node's own address. If the `dns` node does not confirm the new answers, the Operation fails and the Node stays a member. It accepts direct visitors and the Router until Orbit has restored the Router's answers, and then only the Router.
 
+A Node that holds `ingress` or serves a public Route ends with its private `.prod` sites limited to the [WireGuard network](/concepts/clusters#private-production-sites). If it does not take that last rule, the Operation fails with the Node already removed, and Orbit asks it again.
+
 A matching `Idempotency-Key` replays the original response or Operation.
 
 - **Authentication**: Authenticated by WireGuard peer identity with Hub access (see [Authentication](/api/overview#authentication)).

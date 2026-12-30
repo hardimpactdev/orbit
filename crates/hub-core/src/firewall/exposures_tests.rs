@@ -2714,6 +2714,25 @@ async fn a_kept_router_configuration_opens_only_the_way_of_its_own_sites(app: Ap
         .unwrap();
     assert_eq!(over_lan().await, [""; 0]);
 
+    // A node that owes its access rule is no Router, whatever its sites proxy to: nothing opens for it, nobody doubts where it
+    // dials, and no other record of it begins or ends with that one.
+    for node in ["router", "former"] {
+        db::clusters::rule_owed(cluster, node, now).await.unwrap();
+    }
+    assert_eq!(over_lan().await, [""; 0]);
+    let records = Records::load(&state, None).await.unwrap();
+    assert!(!records.is_pending("router"));
+    assert!(db::clusters::departures("router").await.unwrap().is_empty());
+    let routers = db::clusters::departing_nodes().await.unwrap();
+    assert_eq!(routers, [("former".to_owned(), cluster)]);
+    let owed = db::clusters::owed_rules().await.unwrap();
+    let both = ["former", "router"].map(|node| (node.to_owned(), cluster));
+    assert_eq!(owed, both);
+    db::clusters::rule_confirmed(cluster, "former")
+        .await
+        .unwrap();
+    assert_eq!(db::clusters::departing_nodes().await.unwrap(), routers);
+
     // The holder of the fleet Mailpit is the one that a Router still brings visitors, and only while it is no member.
     db::sql("UPDATE routes SET fleet_mailpit = 1 WHERE domain = 'shop.prod'")
         .unwrap()
