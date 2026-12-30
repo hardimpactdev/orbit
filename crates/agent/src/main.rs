@@ -80,6 +80,11 @@ mod mac_policy_config;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/scaleset/mod.rs"]
 mod mac_scaleset;
+// The Hub's end of the bulk lane, for the tests of what a Mac downloads.
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "macos/test_hub.rs"]
+#[allow(dead_code)]
+mod mac_test_hub;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/vmpal/mod.rs"]
 mod vmpal;
