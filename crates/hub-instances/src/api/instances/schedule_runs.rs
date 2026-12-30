@@ -185,7 +185,7 @@ pub(super) async fn create(
         preview: false,
         elsewhere: None,
     };
-    match clone_restricted(state, clone).await {
+    match clone_restricted(state, idb::RestrictedGuestOwner::ScheduleRun, clone).await {
         Ok((instance, operation)) => {
             wdb::bind_instance(id, instance).await?;
             Ok((instance, operation))

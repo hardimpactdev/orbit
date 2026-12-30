@@ -781,7 +781,9 @@ async fn instance_exec_replays_without_running_the_command_again(app: Applicatio
         .statement()
         .await
         .unwrap();
-    crate::db::instances::restrict_guest(task).await.unwrap();
+    crate::db::instances::restrict_guest(task, crate::db::instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
 
     let uri = format!("/api/v1/instances/{task}/exec");
     let secret = "synthetic-command-secret";

@@ -640,7 +640,9 @@ impl Resources for HubResources {
             outside_transaction()?;
             #[cfg(test)]
             clone_calls::count(&clone.name);
-            let (id, operation) = api::instances::clone_restricted(&self.state, clone).await?;
+            let owner = crate::db::instances::RestrictedGuestOwner::Task;
+            let (id, operation) =
+                api::instances::clone_restricted(&self.state, owner, clone).await?;
             Ok((id, operation_facts(operation)))
         })
     }

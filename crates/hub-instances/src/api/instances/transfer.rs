@@ -126,11 +126,13 @@ async fn start(
     Ok(accepted(op))
 }
 
-/// Whether `i` is a restricted Linux task copy: awake, it takes its Project's
-/// [weight](db::nested_fleets::slot_weight) in `task_slots` wherever it runs.
+/// Whether `i` is a Linux task Instance, the restricted copy of a task or a schedule run: awake, it takes its Project's
+/// [weight](db::nested_fleets::slot_weight) in `task_slots` wherever it runs. One that a caller created takes none.
 pub async fn is_task_copy(i: &idb::Instance) -> ApiResult<bool> {
     Ok(!i.has_own_seed()
-        && idb::restricted_guest(i.id).await?
+        && idb::guest_owner(i.id)
+            .await?
+            .is_some_and(idb::RestrictedGuestOwner::is_task)
         && idb::vm_template(i.id).await?.is_none())
 }
 

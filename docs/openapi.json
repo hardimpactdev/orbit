@@ -4992,7 +4992,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.create` Operation. Orbit prepares the container and checkout, writes `.env`, configures development mail using the Project's `mail` setting, then runs setup steps. It starts FrankenPHP and Processes and takes a seed snapshot for a `default` Instance. The result includes a `mail` receipt and `phases.mail`. With `restricted: true` it makes a disposable Linux copy of the default without guest credentials, for a caller with access to the Hub itself: the Hub picks the node, and the branch has the name of the Instance. With `schedule_run_id` it claims that queued run of a `workflow` and names the Instance after it.",
+        "description": "Starts an `instance.create` Operation. Orbit prepares the container and checkout, writes `.env`, configures development mail using the Project's `mail` setting, then runs setup steps. It starts FrankenPHP and Processes and takes a seed snapshot for a `default` Instance. The result includes a `mail` receipt and `phases.mail`. With `restricted: true` it makes a disposable Linux copy of the default without guest credentials, for a caller with access to the Hub itself: the Hub picks the node, and the branch has the name of the Instance. Such an Instance is a feature Instance: it takes no task slot and sleeps when idle as any other. With `schedule_run_id` it claims that queued run of a `workflow` and names the Instance after it. That one is a task Instance and takes task slots.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -5169,7 +5169,7 @@
             }
           },
           "429": {
-            "description": "Every node that could take a restricted Instance is full (`instance.task_capacity_reached`). A run stays `queued` and can be claimed again.",
+            "description": "With `schedule_run_id`: every node that could take the Instance is full (`instance.task_capacity_reached`). The run stays `queued` and can be claimed again. A restricted Instance with a `name` takes no task slot and never waits for one.",
             "content": {
               "application/json": {
                 "schema": {
@@ -23535,11 +23535,11 @@
     "/api/v1/instances/{instance}/exec": {
       "post": {
         "operationId": "instance-exec",
-        "summary": "Run a bounded command in a restricted task Instance",
+        "summary": "Run a bounded command in a restricted Instance",
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.exec` Operation: runs one Bash script (with `-e`) as `agent` inside the container of an active, awake, restricted Linux task Instance, and kills it when its time is up. Needs access to the Hub itself; a grant to the Instance's node is not enough. A command that ends by itself succeeds whatever its `exit_code`. When the node cannot confirm that everything it started has stopped, the Operation fails with `instance.exec_failed` and keeps the `result`. One that runs out of time fails with `instance.exec_timeout` and keeps its `result`. The command runs at most once: after `instance.exec_interrupted`, `instance.exec_failed` or `operation.interrupted` it may have run. Follow the Operation with `operation-show`; its `result` is an `InstanceExecResult`. HTTP only: MCP has no tool for it.",
+        "description": "Starts an `instance.exec` Operation: runs one Bash script (with `-e`) as `agent` inside the container of an active, awake, restricted Linux Instance, whether a task, a schedule run or a caller owns it, and kills it when its time is up. Needs access to the Hub itself; a grant to the Instance's node is not enough. A command that ends by itself succeeds whatever its `exit_code`. When the node cannot confirm that everything it started has stopped, the Operation fails with `instance.exec_failed` and keeps the `result`. One that runs out of time fails with `instance.exec_timeout` and keeps its `result`. The command runs at most once: after `instance.exec_interrupted`, `instance.exec_failed` or `operation.interrupted` it may have run. Follow the Operation with `operation-show`; its `result` is an `InstanceExecResult`. HTTP only: MCP has no tool for it.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -23608,7 +23608,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Instance is not a restricted Linux task Instance (`instance.restricted_required`), it is not active and awake (`instance.exec_unavailable`), another Operation holds it (`operation.target_busy`), its node is offline (`node.offline`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
+            "description": "The Instance is not a restricted Linux Instance (`instance.restricted_required`), it is not active and awake (`instance.exec_unavailable`), another Operation holds it (`operation.target_busy`), its node is offline (`node.offline`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -34188,7 +34188,7 @@
           "task_slots_used": {
             "type": "integer",
             "minimum": 0,
-            "description": "The `task_slots` that awake Linux task Instances take on this node: `2` for each one whose Project has a `nested_fleet`, `1` for each other one. Creating, active and destroying restricted Linux task copies count; defaults, feature Instances, sleeping task copies and macOS VMs never do. Slots that admission holds for a pending wake or an incoming transfer are not part of it."
+            "description": "The `task_slots` that awake Linux task Instances take on this node: `2` for each one whose Project has a `nested_fleet`, `1` for each other one. Creating, active and destroying restricted Linux copies of tasks and schedule runs count; defaults, feature Instances (also the restricted ones that a caller created), sleeping task copies and macOS VMs never do. Slots that admission holds for a pending wake or an incoming transfer are not part of it."
           },
           "conn": {
             "oneOf": [
@@ -36145,7 +36145,7 @@
           },
           "is_task": {
             "type": "boolean",
-            "description": "Whether the Instance is a restricted task copy (shown by `instance:list`, `instance:show`, and `instance:promote`)."
+            "description": "Whether the Instance is the restricted copy of a task or a schedule run (shown by `instance:list`, `instance:show`, and `instance:promote`). False for a restricted Instance that a caller created, whose `purpose` is `feature`."
           },
           "purpose": {
             "type": "string",

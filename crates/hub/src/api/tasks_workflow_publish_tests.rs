@@ -531,8 +531,8 @@ async fn a_publication_needs_a_claimed_run_with_a_new_commit() {
                 (
                     "DELETE FROM instance_restricted_guests
                      WHERE instance_id = (SELECT instance_id FROM project_schedule_runs WHERE id = ?1)",
-                    "INSERT INTO instance_restricted_guests (instance_id)
-                     SELECT instance_id FROM project_schedule_runs WHERE id = ?1",
+                    "INSERT INTO instance_restricted_guests (instance_id, owner)
+                     SELECT instance_id, 'schedule_run' FROM project_schedule_runs WHERE id = ?1",
                     "workflow.instance_unavailable",
                 ),
                 (

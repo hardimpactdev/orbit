@@ -242,6 +242,37 @@ fn extensions_reopen_existing_sqlite() {
 
     let populated = dir.path().join("populated.db");
     written_by_0_4_0(&populated);
+    let guests = [
+        ("task-7-0123456789abcdef0123456789abcdef", "task"),
+        (
+            "sched-00000000-0000-4000-8000-000000000001-0123abcd",
+            "schedule_run",
+        ),
+        ("task-demo", "caller"),
+        ("run-demo", "caller"),
+        ("probe", "caller"),
+    ];
+    let file = rusqlite::Connection::open(&populated).unwrap();
+    file.execute(
+        "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+         VALUES (900, 'Upgrade', 'upgrade', 'UPG', 'laravel-app', 'github_app', 't', 't')",
+        [],
+    )
+    .unwrap();
+    for (name, _) in guests {
+        file.execute(
+            "INSERT INTO instances (project_id, node, name, status, created_at, updated_at)
+             VALUES (900, 'services', ?1, 'active', 't', 't')",
+            [name],
+        )
+        .unwrap();
+        file.execute(
+            "INSERT INTO instance_restricted_guests (instance_id) VALUES (last_insert_rowid())",
+            [],
+        )
+        .unwrap();
+    }
+    drop(file);
     let (migrations, secrets) = stored(&populated);
     let started = start_twice(&populated);
     assert!(
@@ -291,6 +322,14 @@ fn extensions_reopen_existing_sqlite() {
          WHERE m.type = 'table' AND p.\"table\" = 'nodes' AND p.\"to\" <> 'id'",
     );
     assert!(named.is_empty(), "{named:?}");
+    // Each restricted Instance from before names who it is for.
+    assert_eq!(
+        read(
+            "SELECT i.name || ' ' || g.owner FROM instance_restricted_guests g
+             JOIN instances i ON i.id = g.instance_id ORDER BY i.id"
+        ),
+        guests.map(|(name, owner)| format!("{name} {owner}"))
+    );
     drop(file);
 
     let fresh = dir.path().join("fresh.db");

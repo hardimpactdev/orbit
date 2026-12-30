@@ -13,7 +13,7 @@ use orbit_proto::{
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use super::{find, task_copy};
+use super::{find, is_copy};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, accepted, decode_unique_json, seed_archives::hex},
@@ -66,22 +66,22 @@ fn request(instance_id: i64, body: &[u8]) -> ApiResult<Exec> {
     Ok(exec)
 }
 
-/// Refuses an Instance that is no restricted Linux task copy, is not active and awake, or is held by another Operation.
+/// Refuses an Instance that is no restricted Linux copy, whoever it is for, one that is not active and awake, and one that
+/// another Operation holds.
 async fn admit(state: &AppState, i: &Instance) -> ApiResult<()> {
-    let task = task_copy(
+    let restricted = is_copy(
         i,
         db::nested_fleets::instance(i.id).await?,
         db::nested_fleets::previous_default(i.project_id).await? == Some(i.id),
-        idb::restricted_guest(i.id).await?,
-    );
+    ) && idb::restricted_guest(i.id).await?;
     let linux = idb::vm_template(i.id).await?.is_none()
         && db::get_node(&i.node)
             .await?
             .is_some_and(|node| node.platform == "linux");
-    if !task || !linux {
+    if !restricted || !linux {
         return Err(ApiError::conflict(
             error_code::RESTRICTED_REQUIRED,
-            format!("instance {} is not a restricted Linux task Instance", i.id),
+            format!("instance {} is not a restricted Linux Instance", i.id),
         ));
     }
     if i.status != status::ACTIVE || i.power != power::AWAKE {
@@ -241,7 +241,9 @@ mod tests {
             super::super::tests::instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
         let project = idb::get(default).await.unwrap().unwrap().project_id;
         let task = insert(project, "task-1-fix", Some(default)).await;
-        idb::restrict_guest(task).await.unwrap();
+        idb::restrict_guest(task, idb::RestrictedGuestOwner::Task)
+            .await
+            .unwrap();
         (default, task)
     }
 
@@ -355,7 +357,9 @@ mod tests {
         db::nested_fleets::mark(staged, true).await.unwrap();
         // Even marked restricted, none of these is a task's own copy.
         for id in [default, mac, production, staged] {
-            idb::restrict_guest(id).await.unwrap();
+            idb::restrict_guest(id, idb::RestrictedGuestOwner::Task)
+                .await
+                .unwrap();
         }
         for id in [default, feature, mac, production, staged] {
             refused(&s, id, error_code::RESTRICTED_REQUIRED).await;

@@ -228,7 +228,9 @@ async fn seed_task_instance(host: &str, project: i64, task_id: i64, name: &str) 
     db::instances::set_status(instance.id, "active", now)
         .await
         .unwrap();
-    db::instances::restrict_guest(instance.id).await.unwrap();
+    db::instances::restrict_guest(instance.id, db::instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     db::instances::set_vm_template(instance.id, TEMPLATE)
         .await
         .unwrap();
@@ -2106,7 +2108,9 @@ async fn seed_web_copy(project: i64, default: i64, task_id: i64, name: &str) -> 
     db::instances::set_status(instance.id, "active", now)
         .await
         .unwrap();
-    db::instances::restrict_guest(instance.id).await.unwrap();
+    db::instances::restrict_guest(instance.id, db::instances::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     db::conn::reserve(instance.id, DEV, "10.44.0.5", (3800, 3899), now)
         .await
         .unwrap()

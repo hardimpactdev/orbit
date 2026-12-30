@@ -218,7 +218,9 @@ async fn a_command_that_ends_badly_on_the_bus_keeps_its_output_and_the_warning(a
     };
     let task = idb::insert(&task, now).await.unwrap().id;
     idb::set_status(task, "active", now).await.unwrap();
-    idb::restrict_guest(task).await.unwrap();
+    idb::restrict_guest(task, idb::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
     let _node = on_bus(&s, "dev", ends_badly).await;
 
     for (timeout, code, exit_code, says) in [

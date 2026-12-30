@@ -3274,9 +3274,13 @@ async fn restricted_clone_replays_after_default_promotion(app: Application) {
     let s = state(&app).await;
     let (project, old, staged) = default_and_staged(&s, "shop-base", "dev").await;
 
-    let (id, created) = super::clone_restricted(&s, restricted(project, TASK_COPY))
-        .await
-        .unwrap();
+    let (id, created) = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(project, TASK_COPY),
+    )
+    .await
+    .unwrap();
     settle(&s, &json!({"id": created.id.to_string()})).await;
     let created = db::get_operation(created.id).await.unwrap().unwrap();
     assert_eq!(created.status, db::Status::Succeeded, "{created:?}");
@@ -3298,9 +3302,13 @@ async fn restricted_clone_replays_after_default_promotion(app: Application) {
         "the promotion changed the default's root"
     );
 
-    let (again, replayed) = super::clone_restricted(&s, restricted(project, TASK_COPY))
-        .await
-        .unwrap_or_else(|e| panic!("the retry was refused: {}: {}", e.code, e.message));
+    let (again, replayed) = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(project, TASK_COPY),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the retry was refused: {}: {}", e.code, e.message));
     assert_eq!(again, id);
     assert_eq!(replayed.id, created.id, "the succeeded create replays");
     assert_eq!(replayed.status, db::Status::Succeeded);
@@ -3389,9 +3397,10 @@ async fn a_restricted_retry_after_promotion_matches_only_its_own_record(app: App
                 op_id(&body),
             )
         } else {
-            let (id, op) = super::clone_restricted(&s, restricted(pid, name))
-                .await
-                .unwrap();
+            let (id, op) =
+                super::clone_restricted(&s, idb::RestrictedGuestOwner::Task, restricted(pid, name))
+                    .await
+                    .unwrap();
             (id, op.id)
         };
         settle(&s, &json!({"id": op.to_string()})).await;
@@ -3427,9 +3436,13 @@ async fn a_restricted_retry_after_promotion_matches_only_its_own_record(app: App
     assert!(st.is_success(), "{body}");
     assert_eq!(body["data"]["input"]["instance_id"], public);
     // A restricted clone never takes an unrestricted Instance over, and never moves to the new default.
-    let refused = super::clone_restricted(&s, restricted(pid, "task-1-public"))
-        .await
-        .unwrap_err();
+    let refused = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(pid, "task-1-public"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refused.code, "instance.placement_conflict");
 
     // A copy whose recorded branch is not its name keeps its refusal.
@@ -3439,17 +3452,25 @@ async fn a_restricted_retry_after_promotion_matches_only_its_own_record(app: App
         .statement()
         .await
         .unwrap();
-    let refused = super::clone_restricted(&s, restricted(pid, "task-2-branch"))
-        .await
-        .unwrap_err();
+    let refused = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(pid, "task-2-branch"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refused.code, "instance.placement_conflict");
 
     idb::set_status(gone, status::DESTROYING, Utc::now())
         .await
         .unwrap();
-    let refused = super::clone_restricted(&s, restricted(pid, "task-3-gone"))
-        .await
-        .unwrap_err();
+    let refused = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(pid, "task-3-gone"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refused.code, "instance.removal_conflict");
 
     // Another Project's start under the same name finds nothing of this Project.
@@ -3458,9 +3479,13 @@ async fn a_restricted_retry_after_promotion_matches_only_its_own_record(app: App
         .await
         .unwrap()
         .unwrap();
-    let refused = super::clone_restricted(&s, restricted(other.id, "task-4-running"))
-        .await
-        .unwrap_err();
+    let refused = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(other.id, "task-4-running"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refused.code, "instance.default_missing");
     assert!(
         !refused.message.contains("task-4-running"),
@@ -3474,17 +3499,25 @@ async fn a_restricted_retry_after_promotion_matches_only_its_own_record(app: App
         .await
         .unwrap();
     let in_flight = running_copy(old, running).await;
-    let (id, op) = super::clone_restricted(&s, restricted(pid, "task-4-running"))
-        .await
-        .unwrap();
+    let (id, op) = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(pid, "task-4-running"),
+    )
+    .await
+    .unwrap();
     assert_eq!((id, op.id), (running, in_flight.id));
     finish(&in_flight).await;
     idb::set_status(failed, status::FAILED, Utc::now())
         .await
         .unwrap();
-    let (id, op) = super::clone_restricted(&s, restricted(pid, "task-5-failed"))
-        .await
-        .unwrap();
+    let (id, op) = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(pid, "task-5-failed"),
+    )
+    .await
+    .unwrap();
     assert_eq!(id, failed);
     assert_eq!(
         (op.node.as_str(), &op.input["seed_instance_id"]),
@@ -3496,9 +3529,13 @@ async fn a_restricted_retry_after_promotion_matches_only_its_own_record(app: App
     assert_eq!(instances().await, before);
 
     // A start first requested after the promotion copies the new default.
-    let (id, op) = super::clone_restricted(&s, restricted(pid, "task-6-fresh"))
-        .await
-        .unwrap();
+    let (id, op) = super::clone_restricted(
+        &s,
+        idb::RestrictedGuestOwner::Task,
+        restricted(pid, "task-6-fresh"),
+    )
+    .await
+    .unwrap();
     let fresh = idb::get(id).await.unwrap().unwrap();
     assert_eq!(
         (
@@ -3557,7 +3594,18 @@ async fn instance_list_and_show_expose_is_task_and_purpose(app: Application) {
     db::nested_fleets::mark(staged_id, true).await.unwrap();
     let feature_id = make("feat-ui", Some(default_id)).await;
     let task_id = make("task-42-fix", Some(default_id)).await;
-    idb::restrict_guest(task_id).await.unwrap();
+    idb::restrict_guest(task_id, idb::RestrictedGuestOwner::Task)
+        .await
+        .unwrap();
+    let run_id = make("sched-42", Some(default_id)).await;
+    idb::restrict_guest(run_id, idb::RestrictedGuestOwner::ScheduleRun)
+        .await
+        .unwrap();
+    // The name says nothing: a caller's restricted Instance is a feature Instance.
+    let caller_id = make("task-demo", Some(default_id)).await;
+    idb::restrict_guest(caller_id, idb::RestrictedGuestOwner::Caller)
+        .await
+        .unwrap();
     let prod_id = make("production", None).await;
     idb::set_production(prod_id, default_id, "main", &"a".repeat(40), now)
         .await
@@ -3571,11 +3619,13 @@ async fn instance_list_and_show_expose_is_task_and_purpose(app: Application) {
     // Clean up unused prev_id to keep exact expected set.
     idb::delete(prev_id).await.unwrap();
 
-    let expected: [(i64, bool, &str); 5] = [
+    let expected: [(i64, bool, &str); 7] = [
         (staged_id, false, "default"),
         (default_id, false, "default"),
         (feature_id, false, "feature"),
         (task_id, true, "task"),
+        (run_id, true, "task"),
+        (caller_id, false, "feature"),
         (prod_id, false, "production"),
     ];
 
