@@ -218,7 +218,7 @@ function IssueList({ critical, rows, open }: { critical: boolean; rows: readonly
     <Detail list="Dashboard" current={critical ? "Critical" : "Warnings"} onBack={() => open({})} title={critical ? "Critical issues" : "Warnings"}>
       {rows.length ? (
         <div className="mcx-dashboard-issues">
-          <Table label={critical ? "Critical issues" : "Warnings"} columns={issueColumns} rows={rows} rowId={(row) => row.id} detail={issueDetail} onOpen={(row) => open(row.to)} />
+          <Table roomy label={critical ? "Critical issues" : "Warnings"} columns={issueColumns} rows={rows} rowId={(row) => row.id} detail={issueDetail} onOpen={(row) => open(row.to)} />
         </div>
       ) : (
         <EmptyState icon="check-circle" title="All clear">
