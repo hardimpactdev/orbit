@@ -194,11 +194,22 @@ pub(crate) async fn admit_fleet(
         if admitted.operation.status == db::Status::Running {
             let now = chrono::Utc::now();
             for tool in repin {
+                let Some(node) = db::get_node(&tool.node).await? else {
+                    continue;
+                };
+                let Some(platform) = orbit_hub_core::release_assets::Platform::for_node(&node)
+                    .filter(|p| p.is_linux())
+                else {
+                    continue;
+                };
+                let Some(release) = pin.release_for(platform) else {
+                    continue;
+                };
                 db::tools::set_intent(
                     tool.id,
                     Some(&pin.sha),
                     tool.apt_repository_id,
-                    Some(&pin.release),
+                    Some(release),
                     &tool.status,
                     now,
                 )

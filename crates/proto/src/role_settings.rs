@@ -72,6 +72,26 @@ pub fn is_varnish_cookie_pattern(pattern: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+/// CPU type of a managed Linux node. Enrollment checks it before installing the agent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinuxArchitecture {
+    #[default]
+    #[serde(rename = "x86_64")]
+    X86_64,
+    Aarch64,
+}
+
+impl LinuxArchitecture {
+    #[must_use]
+    pub const fn machine(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+        }
+    }
+}
+
 /// Per-node role settings stored by the Hub and delivered to the agent on `role.add` and
 /// `node.converge`. Every field is optional; omitted fields keep the node's defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,9 +189,17 @@ pub struct RoleSettings {
     /// admission, so it takes effect without `node:converge` and is not part of [`RoleSettings::digest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_slots: Option<u16>,
+    /// Set only at enrollment. Older Linux nodes all run x86_64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_architecture: Option<LinuxArchitecture>,
 }
 
 impl RoleSettings {
+    #[must_use]
+    pub fn linux_arch(&self) -> LinuxArchitecture {
+        self.linux_architecture.unwrap_or_default()
+    }
+
     /// The cap on concurrent task VMs in force: the stored value, else [`MAX_CONCURRENT_VMS_LIMIT`].
     #[must_use]
     pub fn concurrent_vms(&self) -> u8 {
@@ -548,6 +576,22 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.field, "max_concurrent_vms");
         }
+    }
+
+    #[test]
+    fn architecture_is_explicit_for_arm_and_omitted_on_existing_nodes() {
+        let existing = RoleSettings::default();
+        assert_eq!(existing.linux_arch(), LinuxArchitecture::X86_64);
+        assert_eq!(serde_json::to_string(&existing).unwrap(), "{}");
+        for cpu in [LinuxArchitecture::X86_64, LinuxArchitecture::Aarch64] {
+            let input = serde_json::json!({"linux_architecture":cpu.machine()});
+            let settings: RoleSettings = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(settings.linux_arch(), cpu);
+            assert_eq!(serde_json::to_value(settings).unwrap(), input);
+        }
+        assert!(
+            serde_json::from_str::<RoleSettings>(r#"{"linux_architecture":"unknown"}"#).is_err()
+        );
     }
 
     #[test]

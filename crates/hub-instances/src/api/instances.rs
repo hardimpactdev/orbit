@@ -49,7 +49,7 @@ use crate::{
     AppState,
     db::{
         self, conn as cdb, databases as ddb,
-        instances::{self as idb, DEFAULT, Instance, NewInstance, status},
+        instances::{self as idb, ARM_DEFAULT, DEFAULT, Instance, NewInstance, status},
         projects::{self as pdb, Project},
         routes::{self as rdb, NewRoute},
     },
@@ -530,7 +530,8 @@ fn validate_restricted(b: &CreateBody) -> ApiResult<Option<CreateRestricted<'_>>
                 "must be 1 to 63 lowercase letters, digits or inner hyphens",
             );
         } else if name.is_some_and(|name| {
-            matches!(name, DEFAULT | "production") || name.starts_with(schedule_runs::NAME_PREFIX)
+            matches!(name, DEFAULT | ARM_DEFAULT | "production")
+                || name.starts_with(schedule_runs::NAME_PREFIX)
         }) {
             e.add("name", "is reserved");
         }
@@ -628,7 +629,7 @@ fn assert_retry(existing: &Instance, p: &Project, node: &str, c: &Create) -> Api
         ));
     }
     // A default and a staged default follow the Project's default branch.
-    let branch_matches = match (&c.branch, existing.name == DEFAULT || c.stage_default) {
+    let branch_matches = match (&c.branch, existing.has_own_seed() || c.stage_default) {
         (Some(b), _) => existing.branch.as_deref() == Some(b.as_str()),
         (None, true) => {
             p.default_branch.is_none() || existing.branch.as_deref() == p.default_branch.as_deref()
@@ -771,6 +772,7 @@ struct TaskNodes {
     needed: usize,
     seed_node: Option<db::Node>,
     replica_nodes: Vec<db::Node>,
+    arm: Option<Instance>,
 }
 
 impl TaskNodes {
@@ -783,7 +785,26 @@ impl TaskNodes {
         })?;
         let mut seen = std::collections::BTreeSet::from([seed.node.clone()]);
         let mut replica_nodes = Vec::new();
-        for row in db::replicas::list(seed.id, None).await? {
+        let nested = db::nested_fleets::instance(seed.id).await?.is_some();
+        let arm = if !nested && p.kind == "laravel-app" {
+            idb::by_name(p.id, ARM_DEFAULT)
+                .await?
+                .filter(Instance::is_arm_default)
+        } else {
+            None
+        };
+        if let Some(build) = &arm
+            && let Some(node) = db::get_node(&build.node).await?
+            && node.is_linux_arm64()
+            && seen.insert(node.name.clone())
+        {
+            replica_nodes.push(node);
+        }
+        let mut rows = db::replicas::list(seed.id, None).await?;
+        if let Some(build) = &arm {
+            rows.extend(db::replicas::list(build.id, None).await?);
+        }
+        for row in rows {
             if row.enabled
                 && seen.insert(row.destination.clone())
                 && let Some(node) = db::get_node(&row.destination).await?
@@ -792,12 +813,22 @@ impl TaskNodes {
             }
         }
         Ok(Self {
-            nested: db::nested_fleets::instance(seed.id).await?.is_some(),
+            nested,
+            arm,
             needed: db::nested_fleets::slot_weight(p.id).await?,
             seed_node: db::get_node(&seed.node).await?,
             seed,
             replica_nodes,
         })
+    }
+
+    fn seed_for(&self, node: &db::Node) -> &Instance {
+        if node.is_linux_arm64()
+            && let Some(arm) = &self.arm
+        {
+            return arm;
+        }
+        &self.seed
     }
 
     /// Whether a node's settings say which nodes take tasks. Otherwise the default's node alone does.
@@ -824,6 +855,7 @@ impl TaskNodes {
             .iter()
             .chain(replicas)
             .filter(|n| is_linux_app_dev(n) && Some(n.name.as_str()) != excluded)
+            .filter(|n| !self.nested || !n.is_linux_arm64())
             .filter(|n| !explicit || n.settings.task_instances == Some(true))
             .filter_map(|n| {
                 let slots = n.settings.task_slots.or((!explicit).then_some(u16::MAX));
@@ -844,18 +876,20 @@ impl TaskNodes {
         {
             return Ok(Fitness::Unfit);
         }
-        if node.name == self.seed.node
-            || replicas::ready(state, &self.seed, &node.name).await.is_ok()
+        let seed = self.seed_for(node);
+        if seed.is_arm_default()
+            && (!same_revision(&self.seed, seed) || settled_seed(seed).await.is_err())
         {
+            return Ok(Fitness::Unfit);
+        }
+        if node.name == seed.node || replicas::ready(state, seed, &node.name).await.is_ok() {
             return Ok(Fitness::Ready);
         }
-        Ok(
-            if replicas::refreshing(state, &self.seed, &node.name).await? {
-                Fitness::Refreshing
-            } else {
-                Fitness::Unfit
-            },
-        )
+        Ok(if replicas::refreshing(state, seed, &node.name).await? {
+            Fitness::Refreshing
+        } else {
+            Fitness::Unfit
+        })
     }
 }
 
@@ -972,7 +1006,7 @@ async fn linux_task_node(
                 continue;
             }
             ready.push(ReadyTaskCandidate {
-                is_default: node.name == nodes.seed.node,
+                is_default: node.name == nodes.seed_for(node).node,
                 node: node.clone(),
                 occupied: slots.used,
                 cap,
@@ -993,7 +1027,10 @@ async fn linux_task_node(
             let rhs = (b.occupied as u64) * u64::from(a.cap);
             let a_free = usize::from(a.cap).saturating_sub(a.occupied);
             let b_free = usize::from(b.cap).saturating_sub(b.occupied);
-            lhs.cmp(&rhs)
+            b.node
+                .is_linux_arm64()
+                .cmp(&a.node.is_linux_arm64())
+                .then_with(|| lhs.cmp(&rhs))
                 .then_with(|| b_free.cmp(&a_free))
                 .then_with(|| b.cap.cmp(&a.cap))
                 .then_with(|| b.is_default.cmp(&a.is_default))
@@ -1002,7 +1039,8 @@ async fn linux_task_node(
         ready.into_iter().next().expect("non-empty").node
     };
 
-    Ok((selected, nodes.seed, nodes.nested))
+    let selected_seed = nodes.seed_for(&selected).clone();
+    Ok((selected, selected_seed, nodes.nested))
 }
 
 /// What a copy that needs `needed` of Linux node `node`'s `task_slots` finds there.
@@ -1181,6 +1219,22 @@ fn nested_ready(state: &AppState, node: &db::Node) -> ApiResult<()> {
     }
 }
 
+/// A native seed is interchangeable only at the same checked-out revision.
+fn same_revision(primary: &Instance, build: &Instance) -> bool {
+    primary.seed_commit == build.seed_commit
+        && primary.seed_snapshot == build.seed_snapshot
+        && same_configuration(primary, build)
+}
+
+fn same_configuration(primary: &Instance, build: &Instance) -> bool {
+    primary.branch.is_some()
+        && primary.branch == build.branch
+        && primary.seed_commit.is_some()
+        && primary.root == build.root
+        && primary.php_version == build.php_version
+        && primary.bun_version == build.bun_version
+}
+
 async fn ready_default(
     state: &AppState,
     p: &Project,
@@ -1199,6 +1253,17 @@ async fn ready_default(
             ),
         )
     })?;
+    if p.kind == "laravel-app"
+        && d.node != node
+        && db::get_node(node)
+            .await?
+            .is_some_and(|n| n.is_linux_arm64())
+        && let Some(arm) = idb::by_name(p.id, ARM_DEFAULT)
+            .await?
+            .filter(Instance::is_arm_default)
+    {
+        return seed_ready(state, arm, node).await.map(Some);
+    }
     seed_ready(state, d, node).await.map(Some)
 }
 
@@ -1264,6 +1329,21 @@ async fn settled_seed(d: &Instance) -> ApiResult<()> {
 }
 
 async fn seed_ready(state: &AppState, d: Instance, node: &str) -> ApiResult<Instance> {
+    if d.is_arm_default() {
+        let primary = idb::by_name(d.project_id, DEFAULT).await?.ok_or_else(|| {
+            ApiError::conflict(
+                "instance.default_missing",
+                "The primary default is missing.",
+            )
+        })?;
+        settled_seed(&primary).await?;
+        if !same_revision(&primary, &d) {
+            return Err(ApiError::conflict(
+                "instance.default_seed_in_flight",
+                "The ARM64 build has not reached the current default commit.",
+            ));
+        }
+    }
     settled_seed(&d).await?;
     if d.node != node {
         replicas::ready(state, &d, node).await?;
@@ -1525,7 +1605,7 @@ async fn create_instance(
             ));
         }
         let name = resolve_name(&p, &c.name);
-        if files.is_some() && name == DEFAULT {
+        if files.is_some() && matches!(name.as_str(), DEFAULT | ARM_DEFAULT) {
             return Err(ApiError::validation(
                 "name",
                 "a restricted clone needs its own Instance name",
@@ -1616,6 +1696,35 @@ async fn create_instance(
         if c.runner.is_none() && existing.is_none() && !task_placed {
             crate::api::refuse_app_dev_relocation(&node.name).await?;
         }
+        let arm_build = name == ARM_DEFAULT;
+        let mut inherited;
+        let c = if arm_build {
+            if !node.is_linux_arm64() || p.kind != "laravel-app" || c.stage_default || c.runner.is_some()
+                || c.branch.is_some() || c.domain.is_some() || c.root.is_some() || c.php_version.is_some()
+                || c.bun_version.is_some() || db::nested_fleets::get(p.id).await?.is_some()
+                || existing.as_ref().is_some_and(|i| !i.is_arm_default())
+            {
+                return Err(ApiError::validation("name","default-aarch64 requires a plain Laravel app on Linux ARM64 and inherits the default branch and runtime."));
+            }
+            let primary = idb::by_name(p.id,DEFAULT).await?.ok_or_else(|| ApiError::conflict("instance.default_missing","Create the project's x86_64 default first."))?;
+            if !db::get_node(&primary.node).await?.is_some_and(|n| is_linux_app_dev(&n) && !n.is_linux_arm64())
+                || primary.branch.is_none() || primary.branch != p.default_branch
+                || primary.seed_commit.as_deref().is_none_or(|sha| !valid_commit(sha))
+            {
+                return Err(ApiError::conflict("instance.placement_conflict","The x86_64 default must follow the project branch and runtime and have a seed commit."));
+            }
+            settled_seed(&primary).await?;
+            inherited = c.clone();
+            inherited.root = primary.root;
+            inherited.php_version = primary.php_version;
+            inherited.bun_version = primary.bun_version;
+            &inherited
+        } else {
+            if node.is_linux_arm64() && (name == DEFAULT || c.stage_default || p.kind != "laravel-app") {
+                return Err(ApiError::conflict("instance.placement_conflict","ARM64 app-dev nodes require a native web default or its copies."));
+            }
+            c
+        };
         if c.seed_archive.is_some() && name != DEFAULT {
             return Err(ApiError::validation(
                 "seed_archive",
@@ -1817,7 +1926,10 @@ async fn create_instance(
             }
         }
         // A macOS Instance clones its template, so there is no default to copy and no systemd Process to check.
-        let default = if c.runner.is_some() {
+        let default = if arm_build {
+            check_development_processes(p.id).await?;
+            None
+        } else if c.runner.is_some() {
             None
         } else if let Some(default) = preselected_default {
             check_development_processes(p.id).await?;
@@ -1834,7 +1946,7 @@ async fn create_instance(
             worker_node: None,
             // The default follows the Project's default branch (the origin's, when the Project names none); a copy
             // its own branch, named after it unless the create names one, as in Orbit.
-            branch: match (&c.branch, name == DEFAULT || c.stage_default) {
+            branch: match (&c.branch, name == DEFAULT || arm_build || c.stage_default) {
                 (Some(b), _) => Some(b.clone()),
                 (None, true) => p.default_branch.clone(),
                 (None, false) => Some(name.clone()),
@@ -2022,7 +2134,7 @@ async fn full_view(i: Instance, p: &Project) -> ApiResult<Value> {
     let is_task = task_copy(&i, nested, previous, idb::restricted_guest(i.id).await?);
     let purpose = if i.is_production() {
         "production"
-    } else if i.is_default() || nested == Some(true) || previous {
+    } else if i.has_own_seed() || nested == Some(true) || previous {
         "default"
     } else if is_task {
         "task"
@@ -2162,14 +2274,26 @@ async fn deploy(
     };
     wait_for_processes(&state, find(&id).await?.id).await?;
     // The busy check and the record share one transaction, so two deploys cannot both pass the check.
-    let (id, op) = crate::api::transaction(async || {
+    let (id, op, commit) = crate::api::transaction(async || {
         let i = find(&id).await?;
-        if !i.supports_deploy() {
+        let commit = if i.is_arm_default() && db::get_node(&i.node).await?.is_some_and(|n| n.is_linux_arm64()) {
+            let primary = idb::by_name(i.project_id, DEFAULT).await?.ok_or_else(|| ApiError::conflict("instance.default_missing", "The primary default is missing."))?;
+            settled_seed(&primary).await?;
+            if !same_configuration(&primary,&i)
+                || primary.seed_commit.as_deref().is_none_or(|sha| !valid_commit(sha))
+                || (commit.is_some() && commit != primary.seed_commit)
+            {
+                return Err(ApiError::conflict("instance.placement_conflict","Deploy the primary default first. The ARM64 build follows its branch, runtime and commit."));
+            }
+            primary.seed_commit
+        } else if i.supports_deploy() {
+            commit
+        } else {
             return Err(ApiError::conflict(
                 "instance.deploy_unsupported",
                 "only a Project's default and production Instances deploy; other Instances copy the default's seed",
             ));
-        }
+        };
         if i.status != status::ACTIVE || crate::operations::instances::busy(i.id, &ops::busy_kinds()).await {
             return Err(ApiError::conflict(
                 "operation.target_busy",
@@ -2186,12 +2310,12 @@ async fn deploy(
         let manual = crate::db::deployments::origin::MANUAL;
         // Copies are cloning the default's seed: the deploy queues and holds the default, so no later copy starts,
         // and the default's automatic deployment worker starts it when the last copy ends.
-        let op = if i.is_default() && ops::seed_held(&state, i.id) {
+        let op = if i.has_own_seed() && ops::seed_held(&state, i.id) {
             ops::record_seed_waiting_deploy(&i, commit.as_deref(), manual).await?
         } else {
             ops::record_deploy(&i, commit.as_deref(), manual).await?
         };
-        Ok((i.id, op))
+        Ok((i.id, op,commit))
     })
     .await?;
     if !ops::waits_for_seed(&op) {

@@ -16,11 +16,14 @@ HEAD, PARENT, OLD = CHAIN = ["bd01a9e4", "6c4f1016", "91abb4f2"]
 HUB, AGENT = gate.BINARIES
 
 
-def pair(binary, sha):
-    name = f"{binary}-{sha}-linux-x86_64"
-    if binary == AGENT:
-        name += ".tar.gz"
-    return [{"name": name + ext, "state": "uploaded", "size": 42} for ext in ("", ".sha256")]
+def pair(binary, sha, platforms=None):
+    rows = []
+    for platform in platforms or gate.PLATFORMS.get(binary, ("linux-x86_64",)):
+        name = f"{binary}-{sha}-{platform}"
+        if binary == AGENT:
+            name += ".tar.gz"
+        rows.extend({"name": name + ext, "state": "uploaded", "size": 42} for ext in ("", ".sha256"))
+    return rows
 
 
 def servers(sha):
@@ -180,9 +183,18 @@ class PlannerTests(unittest.TestCase):
                 with fake_git({OLD: output}), self.assertRaises(error):
                     gate.releases(OLD, self.deadline)
 
+    def test_agent_requires_both_linux_x86_64_and_linux_aarch64_pairs(self):
+        hub = pair(HUB, HEAD)
+        x86_only = pair(AGENT, HEAD, platforms=("linux-x86_64",))
+        arm64_only = pair(AGENT, HEAD, platforms=("linux-aarch64",))
+        both = pair(AGENT, HEAD)
+        self.assertEqual(gate.missing_pairs(CHAIN, hub + x86_only, self.deadline), {AGENT: 3})
+        self.assertEqual(gate.missing_pairs(CHAIN, hub + arm64_only, self.deadline), {AGENT: 3})
+        self.assertEqual(gate.missing_pairs(CHAIN, hub + both, self.deadline), {})
+
     def test_required_release_job_names_match_ci_workflow(self):
         ci_yml = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml").read_text()
-        for job_name in (*gate.REQUIRED_RELEASE_JOBS, gate.DARWIN_AGENT_JOB):
+        for job_name in (*gate.REQUIRED_RELEASE_JOBS, gate.LINUX_ARM64_AGENT_JOB, gate.DARWIN_AGENT_JOB):
             with self.subTest(job_name=job_name):
                 self.assertIn(f"name: {job_name}\n", ci_yml)
 
@@ -542,11 +554,17 @@ class DeploymentTests(unittest.TestCase):
             (HUB, [{"name": "Build Linux release binaries", "conclusion": "skipped"}], True),
             (HUB, [{"name": "Publish main builds", "conclusion": "failure"}], True),
             (HUB, [{"name": "Publish main builds", "conclusion": "skipped"}], True),
-            # `publish` requires release-agent-darwin to succeed or skip, so a failed Darwin build blocks Hub too.
+            # `publish` requires release-agent-linux-aarch64 and release-agent-darwin to succeed or skip,
+            # so a failure in either agent build blocks Hub too.
+            (HUB, [{"name": "Build orbit-agent for Linux ARM64", "conclusion": "failure"}], True),
+            (HUB, [{"name": "Build orbit-agent for Linux ARM64", "conclusion": "cancelled"}], True),
             (HUB, [{"name": "Build orbit-agent for macOS", "conclusion": "failure"}], True),
             (HUB, [{"name": "Build orbit-agent for macOS", "conclusion": "cancelled"}], True),
-            # Skipped Darwin agent is normal for Hub-only pushes, but means Agent was not planned.
+            # Skipped agent-only builds are normal for Hub-only pushes, but mean Agent was not planned.
+            (HUB, [{"name": "Build orbit-agent for Linux ARM64", "conclusion": "skipped"}], False),
             (HUB, [{"name": "Build orbit-agent for macOS", "conclusion": "skipped"}], False),
+            (AGENT, [{"name": "Build orbit-agent for Linux ARM64", "conclusion": "skipped"}], True),
+            (AGENT, [{"name": "Build orbit-agent for Linux ARM64", "conclusion": "failure"}], True),
             (AGENT, [{"name": "Build orbit-agent for macOS", "conclusion": "skipped"}], True),
             (AGENT, [{"name": "Build orbit-agent for macOS", "conclusion": "failure"}], True),
         ]

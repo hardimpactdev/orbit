@@ -92,8 +92,14 @@ async fn start(
         let i = settled(&id, "instance.lifecycle_conflict").await?;
         distinct(&i, &body.node)?;
         guard_private_routes(&i, &body.node).await?;
-        app_dev(&state, &i.node, "source").await?;
+        let source = app_dev(&state, &i.node, "source").await?;
         let destination = app_dev(&state, &body.node, "destination").await?;
+        if source.settings.linux_arch() != destination.settings.linux_arch() {
+            return Err(ApiError::conflict(
+                "instance.placement_conflict",
+                "A development container needs a destination with the same CPU architecture.",
+            ));
+        }
         crate::api::refuse_app_dev_relocation(&destination.name).await?;
         // Also a default a promotion replaced: its copies still start from its seed.
         if !i.is_production() && idb::copies(i.id).await? > 0 {

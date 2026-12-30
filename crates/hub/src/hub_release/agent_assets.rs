@@ -49,12 +49,22 @@ const MAX_AGENT_SIZE: u64 = 256 * 1024 * 1024;
 /// Resolves enrollment's agent from GitHub and caches the verified Linux binary on the Hub.
 pub(crate) async fn ensure_bootstrap_agent(
     state: &AppState,
+    architecture: orbit_proto::role_settings::LinuxArchitecture,
 ) -> Result<Option<ResolvedAgent>, String> {
+    use orbit_proto::role_settings::LinuxArchitecture;
+    let platform = match architecture {
+        LinuxArchitecture::X86_64 => Platform::LinuxX86_64,
+        LinuxArchitecture::Aarch64 => Platform::LinuxAarch64,
+    };
     let Ok(service) = super::service().await else {
         return Ok(None);
     };
-    let Some(commit) =
-        release_or_local(service.source.latest_green_agent(&state.github_api).await)?
+    let Some(commit) = release_or_local(
+        service
+            .source
+            .latest_green_agent_for(&state.github_api, platform)
+            .await,
+    )?
     else {
         return Ok(None);
     };
@@ -68,6 +78,7 @@ pub(crate) async fn ensure_bootstrap_agent(
         .layout
         .root
         .join("artifacts/agent")
+        .join(platform.as_str())
         .join(&commit);
     let cached = tokio::task::spawn_blocking({
         let (dir, commit) = (dir.clone(), commit.clone());
@@ -84,12 +95,7 @@ pub(crate) async fn ensure_bootstrap_agent(
             let Some(download) = release_or_local(
                 service
                     .source
-                    .download(
-                        &state.github_api,
-                        Binary::Agent(Platform::LinuxX86_64),
-                        &commit,
-                        &dir,
-                    )
+                    .download(&state.github_api, Binary::Agent(platform), &commit, &dir)
                     .await,
             )?
             else {
@@ -102,11 +108,8 @@ pub(crate) async fn ensure_bootstrap_agent(
                 .map_err(|error| format!("cache agent release {commit}: {error:#}"))?
         }
     };
-    let release_url = AssetOrigin::configured().map(|origin| {
-        origin
-            .pin(&commit, Platform::LinuxX86_64, tarball_sha256.clone())
-            .url
-    });
+    let release_url = AssetOrigin::configured()
+        .map(|origin| origin.pin(&commit, platform, tarball_sha256.clone()).url);
     Ok(Some(ResolvedAgent {
         agent,
         commit: Some(commit),
@@ -520,12 +523,12 @@ pub(crate) struct PlatformQuery {
     platform: Option<String>,
 }
 
-/// Reads the optional `platform` query parameter. Linux is the default.
+/// Reads the optional `platform` query parameter. Linux `x86_64` is the default.
 fn platform(query: &Result<Query<PlatformQuery>, QueryRejection>) -> ApiResult<Platform> {
     let invalid = || {
         ApiError::validation(
             "platform",
-            "The platform must be linux-x86_64 or darwin-arm64.",
+            "The platform must be linux-x86_64, linux-aarch64 or darwin-arm64.",
         )
     };
     match query {
@@ -550,7 +553,7 @@ pub(crate) async fn pin(
     let origin = release_origin()?;
     let service = super::service().await?;
     let release = match platform {
-        Platform::LinuxX86_64 => {
+        Platform::LinuxX86_64 | Platform::LinuxAarch64 => {
             let digest = service
                 .source
                 .checksum(&state.github_api, Binary::Agent(platform), &commit)
@@ -582,7 +585,7 @@ fn release_origin() -> ApiResult<AssetOrigin> {
 }
 
 /// Verifies the published tarball before an automated rollout writes any Tool pins.
-/// `hub.agent_asset_missing` means the commit has no Linux build;
+/// `hub.agent_asset_missing` means the commit has no Linux build for `platform`;
 /// `hub.agent_asset_not_ready` means no verified retained signed Darwin build is ready.
 pub(super) async fn rollout_pin(
     source: &crate::github::release::Settings,
@@ -592,13 +595,13 @@ pub(super) async fn rollout_pin(
 ) -> ApiResult<crate::db::tools::Release> {
     let origin = release_origin()?;
     match platform {
-        Platform::LinuxX86_64 => {
+        Platform::LinuxX86_64 | Platform::LinuxAarch64 => {
             let asset = source
                 .download(api, Binary::Agent(platform), commit, &std::env::temp_dir())
                 .await
                 .map_err(|_| unavailable())?
                 .ok_or_else(missing)?;
-            Ok(origin.pin(commit, Platform::LinuxX86_64, asset.sha256))
+            Ok(origin.pin(commit, platform, asset.sha256))
         }
         Platform::DarwinArm64 => {
             if !super::is_hex(commit, 40) {
@@ -637,7 +640,11 @@ pub(crate) async fn download(
     }
     let service = super::service().await?;
     match grant.platform {
-        Platform::LinuxX86_64 => {
+        Platform::LinuxX86_64 | Platform::LinuxAarch64 => {
+            let node = db::get_node(&caller.node).await?.ok_or_else(forbidden)?;
+            if Platform::for_node(&node) != Some(grant.platform) {
+                return Err(forbidden());
+            }
             let download = service
                 .source
                 .download(
@@ -2246,5 +2253,284 @@ mod tests {
                 .await
                 .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
         }
+    }
+
+    #[laravel::test(app = testing_with_retained_store)]
+    async fn linux_aarch64_pin_rollout_and_download_enforce_node_architecture(app: Application) {
+        use axum::{
+            Json, Router,
+            response::IntoResponse as _,
+            routing::{get, post},
+        };
+        use orbit_hub_test_support::github::{TEST_KEY, store_app};
+        use orbit_proto::role_settings::{LinuxArchitecture, RoleSettings};
+        use serde_json::json;
+        use std::sync::Arc;
+
+        record_serving().await;
+        let arm_ip: [u8; 4] = [10, 44, 0, 41];
+        let x86_ip: [u8; 4] = [10, 44, 0, 42];
+        let now = chrono::Utc::now();
+        db::insert_node_with_settings(
+            "arm-web",
+            "10.44.0.41",
+            &[],
+            &RoleSettings {
+                linux_architecture: Some(LinuxArchitecture::Aarch64),
+                ..RoleSettings::default()
+            },
+            Some("10.44.0.41"),
+            now,
+        )
+        .await
+        .unwrap();
+        db::insert_node_with_settings(
+            "x86-web",
+            "10.44.0.42",
+            &[],
+            &RoleSettings::default(),
+            Some("10.44.0.42"),
+            now,
+        )
+        .await
+        .unwrap();
+
+        let x86_tar = gzip_tar("orbit-agent", b"linux-x86_64-agent-binary");
+        let arm_tar = gzip_tar("orbit-agent", b"linux-aarch64-agent-binary");
+        let x86_sha = format!("{:x}", Sha256::digest(&x86_tar));
+        let arm_sha = format!("{:x}", Sha256::digest(&arm_tar));
+        assert_ne!(x86_sha, arm_sha);
+
+        store_app(TEST_KEY).await;
+        let x86_len = x86_tar.len();
+        let arm_len = arm_tar.len();
+        let routes = Router::new()
+            .route(
+                "/repos/hardimpactdev/orbit/installation",
+                get(async || Json(json!({"id": 5}))),
+            )
+            .route(
+                "/app/installations/5/access_tokens",
+                post(async || {
+                    Json(json!({
+                        "token": "fixture",
+                        "permissions": {"contents": "read"},
+                        "expires_at": (chrono::Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339()
+                    }))
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/releases/tags/builds-main",
+                get(async || Json(json!({"id": 1}))),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/releases/1/assets",
+                get(move || async move {
+                    let x86_name = format!("orbit-agent-{COMMIT_SIGNED}-linux-x86_64.tar.gz");
+                    let arm_name = format!("orbit-agent-{COMMIT_SIGNED}-linux-aarch64.tar.gz");
+                    Json(vec![
+                        json!({"id": 1, "name": x86_name, "size": x86_len, "state": "uploaded"}),
+                        json!({"id": 2, "name": format!("{x86_name}.sha256"), "size": 140, "state": "uploaded"}),
+                        json!({"id": 3, "name": arm_name, "size": arm_len, "state": "uploaded"}),
+                        json!({"id": 4, "name": format!("{arm_name}.sha256"), "size": 140, "state": "uploaded"}),
+                    ])
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/releases/assets/1",
+                get({
+                    let x86_tar = x86_tar.clone();
+                    move || {
+                        let bytes = x86_tar.clone();
+                        async move { bytes }
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/releases/assets/2",
+                get({
+                    let x86_sha = x86_sha.clone();
+                    move || {
+                        let line = format!(
+                            "{x86_sha}  orbit-agent-{COMMIT_SIGNED}-linux-x86_64.tar.gz\n"
+                        );
+                        async move { line }
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/releases/assets/3",
+                get({
+                    let arm_tar = arm_tar.clone();
+                    move || {
+                        let bytes = arm_tar.clone();
+                        async move { bytes }
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/releases/assets/4",
+                get({
+                    let arm_sha = arm_sha.clone();
+                    move || {
+                        let line = format!(
+                            "{arm_sha}  orbit-agent-{COMMIT_SIGNED}-linux-aarch64.tar.gz\n"
+                        );
+                        async move { line }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let github_api = format!("http://{addr}");
+
+        // Point app state's github_api at the fake server via a fresh test router sharing the DB.
+        let service = crate::hub_release::service().await.unwrap();
+        let origin = AssetOrigin::configured().unwrap();
+
+        let arm_pin = rollout_pin(
+            &service.source,
+            &github_api,
+            COMMIT_SIGNED,
+            Platform::LinuxAarch64,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            arm_pin,
+            origin.pin(COMMIT_SIGNED, Platform::LinuxAarch64, arm_sha.clone())
+        );
+        let x86_pin = rollout_pin(
+            &service.source,
+            &github_api,
+            COMMIT_SIGNED,
+            Platform::LinuxX86_64,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            x86_pin,
+            origin.pin(COMMIT_SIGNED, Platform::LinuxX86_64, x86_sha.clone())
+        );
+
+        let arm_signed = orbit_hub_core::release_assets::for_order(&arm_pin, "arm-web").unwrap();
+        assert!(arm_signed.url.contains("platform=linux-aarch64&"));
+        assert!(!arm_signed.url.contains("node="));
+        let x86_signed = orbit_hub_core::release_assets::for_order(&x86_pin, "x86-web").unwrap();
+        assert!(!x86_signed.url.contains("platform="));
+
+        // Cross-architecture downloads fail closed with 403 before ever reaching GitHub.
+        let path = |url: &str| url.strip_prefix("https://hub.orbit").unwrap().to_owned();
+        app.get(path(&arm_signed.url))
+            .with_ip(x86_ip)
+            .await
+            .assert_status(StatusCode::FORBIDDEN)
+            .assert_json_path("error.code", "hub.agent_asset_forbidden");
+        app.get(path(&x86_signed.url))
+            .with_ip(arm_ip)
+            .await
+            .assert_status(StatusCode::FORBIDDEN)
+            .assert_json_path("error.code", "hub.agent_asset_forbidden");
+
+        // Tampering platform query between x86_64 and aarch64 fails grant verification.
+        for forged in [
+            arm_signed.url.replace("platform=linux-aarch64&", ""),
+            arm_signed
+                .url
+                .replace("platform=linux-aarch64", "platform=linux-x86_64"),
+            x86_signed.url.replace("?", "?platform=linux-aarch64&"),
+        ] {
+            app.get(path(&forged))
+                .with_ip(arm_ip)
+                .await
+                .assert_status(StatusCode::FORBIDDEN)
+                .assert_json_path("error.code", "hub.agent_asset_forbidden");
+        }
+
+        // Verify live pin and download handlers directly against our fake GitHub API.
+        let mut live_state = (*crate::api::tests::state(&app).await).clone();
+        live_state.github_api = github_api;
+        let live_state = Arc::new(live_state);
+
+        // Pin handler returns the linux-aarch64 pin URL and digest.
+        let pin_resp = pin(
+            Inject(Arc::clone(&live_state)),
+            Path(COMMIT_SIGNED.into()),
+            Ok(Query(PlatformQuery {
+                platform: Some("linux-aarch64".into()),
+            })),
+        )
+        .await
+        .unwrap()
+        .into_response();
+        assert_eq!(pin_resp.status(), StatusCode::OK);
+        let pin_body = axum::body::to_bytes(pin_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let pin_json: serde_json::Value = serde_json::from_slice(&pin_body).unwrap();
+        assert_eq!(
+            pin_json["data"]["release"]["url"],
+            format!(
+                "https://hub.orbit/api/v1/hub/agent-assets/{COMMIT_SIGNED}/download?platform=linux-aarch64"
+            )
+        );
+        assert_eq!(pin_json["data"]["release"]["sha256"], arm_sha);
+
+        let call_download = |signed_url: &str, platform_param: Option<&str>, node_name: &str| {
+            let live_state = Arc::clone(&live_state);
+            let parsed_grant = grant(signed_url);
+            let platform_param = platform_param.map(str::to_owned);
+            let node_name = node_name.to_owned();
+            async move {
+                let node_record = db::get_node(&node_name).await.unwrap().unwrap();
+                let mut req = Request::builder().body(Body::empty()).unwrap();
+                req.extensions_mut().insert(Caller {
+                    node_id: node_record.id.clone(),
+                    node: node_name,
+                    idempotency_scope: node_record.id.to_string(),
+                    generation: 1,
+                });
+                download(
+                    Inject(live_state),
+                    Path(COMMIT_SIGNED.into()),
+                    Ok(Query(PlatformQuery {
+                        platform: platform_param,
+                    })),
+                    Ok(Query(parsed_grant)),
+                    req,
+                )
+                .await
+            }
+        };
+
+        // ARM64 node downloads the ARM64 tarball; x86_64 node downloads the x86_64 tarball.
+        let arm_resp = call_download(&arm_signed.url, Some("linux-aarch64"), "arm-web")
+            .await
+            .unwrap();
+        assert_eq!(arm_resp.status(), StatusCode::OK);
+        let arm_body = axum::body::to_bytes(arm_resp.into_body(), 16 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(arm_body.as_ref(), arm_tar.as_slice());
+
+        let x86_resp = call_download(&x86_signed.url, None, "x86-web")
+            .await
+            .unwrap();
+        assert_eq!(x86_resp.status(), StatusCode::OK);
+        let x86_body = axum::body::to_bytes(x86_resp.into_body(), 16 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(x86_body.as_ref(), x86_tar.as_slice());
+
+        // Cross-architecture calls to the handler fail closed with 403 even with a valid grant.
+        let cross_arm_to_x86 = call_download(&arm_signed.url, Some("linux-aarch64"), "x86-web")
+            .await
+            .unwrap_err();
+        assert_eq!(cross_arm_to_x86.code, "hub.agent_asset_forbidden");
+        let cross_x86_to_arm = call_download(&x86_signed.url, None, "arm-web")
+            .await
+            .unwrap_err();
+        assert_eq!(cross_x86_to_arm.code, "hub.agent_asset_forbidden");
     }
 }

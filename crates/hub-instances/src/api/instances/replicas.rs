@@ -51,7 +51,7 @@ struct Body {
 pub(crate) fn ineligible() -> ApiError {
     ApiError::conflict(
         "instance.replica_ineligible",
-        "Replication requires an active development default with a private LAN address and a different managed app-dev Node in its Cluster.",
+        "Replication requires an active development default with a private LAN address and a different managed app-dev Node of the same architecture in its Cluster.",
     )
 }
 
@@ -63,7 +63,8 @@ async fn eligible(
 ) -> ApiResult<(i64, Plan)> {
     let source = db::get_node(&i.node).await?.ok_or_else(ineligible)?;
     let target = db::get_node(destination).await?.ok_or_else(ineligible)?;
-    if !i.is_default()
+    if !i.has_own_seed()
+        || source.settings.linux_arch() != target.settings.linux_arch()
         || i.status != status::ACTIVE
         || i.node == destination
         || [&source, &target].iter().any(|n| {
@@ -362,14 +363,90 @@ pub fn refresh(state: AppState, id: i64) {
     });
 }
 
+/// Follow the deployed seed, never a moving branch head. The completion of this
+/// deployment rechecks the primary in case another commit arrived meanwhile.
+async fn refresh_native(state: &AppState, id: i64) -> db::Result<()> {
+    use db::instances as idb;
+    use operations::instances as ops;
+    let pending = db::transaction(async |_| {
+        let Some(source) = idb::get(id).await?.filter(Instance::has_own_seed) else {
+            return Ok(None);
+        };
+        let (primary, build) = if source.is_default() {
+            let Some(build) = idb::by_name(source.project_id, idb::ARM_DEFAULT)
+                .await?
+                .filter(Instance::is_arm_default)
+            else {
+                return Ok(None);
+            };
+            (source, build)
+        } else {
+            let Some(primary) = idb::by_name(source.project_id, idb::DEFAULT).await? else {
+                return Ok(None);
+            };
+            (primary, source)
+        };
+        let Some(commit) = primary
+            .seed_commit
+            .as_deref()
+            .filter(|c| super::valid_commit(c))
+        else {
+            return Ok(None);
+        };
+        if primary.status != status::ACTIVE
+            || primary.seed_snapshot.as_deref() != Some(&format!("seed-{commit}"))
+            || !super::same_configuration(&primary, &build)
+            || super::same_revision(&primary, &build)
+            || build.status != status::ACTIVE
+            || !state.presence.is_online(&build.node)
+            || !db::get_node(&build.node)
+                .await?
+                .is_some_and(|n| n.is_linux_arm64() && super::is_linux_app_dev(&n))
+            || ops::busy(primary.id, &[ops::DEPLOY]).await
+            || ops::busy(build.id, &ops::busy_kinds()).await
+            || db::has_running_node_operation(&build.node).await?
+            || db::has_running_hub_release().await?
+        {
+            return Ok(None);
+        }
+        // A failed native deploy needs a manual retry or a new primary commit.
+        if db::deployments::for_instance(build.id)
+            .await?
+            .iter()
+            .max_by_key(|d| d.id)
+            .is_some_and(|d| {
+                d.status == db::deployments::status::FAILED && d.commit.as_deref() == Some(commit)
+            })
+        {
+            return Ok(None);
+        }
+        if ops::seed_held(state, build.id) {
+            ops::record_seed_waiting_deploy(&build, Some(commit), "auto").await?;
+            return Ok(None);
+        }
+        let op = ops::record_deploy(&build, Some(commit), "auto").await?;
+        Ok(Some((op, build.id, commit.to_owned())))
+    })
+    .await?;
+    if let Some((op, build, commit)) = pending {
+        operations::run(state, op, move |s| {
+            ops::deploy(s, build, Some(commit), "auto".into())
+        });
+    }
+    Ok(())
+}
+
 pub(super) async fn refresh_enabled(state: &AppState, id: i64) -> db::Result<()> {
+    if let Err(e) = refresh_native(state, id).await {
+        tracing::error!(%e,id,"refresh native default");
+    }
     for row in records::list(id, None)
         .await?
         .into_iter()
         .filter(|r| r.enabled)
     {
         let result = db::transaction(async |_| {
-            let Some(i) = db::instances::get(id).await?.filter(Instance::is_default) else {
+            let Some(i) = db::instances::get(id).await?.filter(Instance::has_own_seed) else {
                 return Ok(None);
             };
             let Some(latest) = records::list(id, Some(&row.destination)).await?.pop() else {
@@ -467,9 +544,14 @@ pub(crate) async fn retry_deferred(state: &AppState) -> db::Result<()> {
 }
 
 async fn retry_with(state: &AppState, node: Option<&str>, startup: bool) -> db::Result<()> {
+    for id in db::instances::arm_builds(node).await? {
+        if let Err(e) = refresh_native(state, id).await {
+            tracing::error!(%e,id,"resume native default refresh");
+        }
+    }
     for (id, destination) in records::enabled(node).await? {
         let result = db::transaction(async |_| {
-            let Some(i) = db::instances::get(id).await?.filter(Instance::is_default) else {
+            let Some(i) = db::instances::get(id).await?.filter(Instance::has_own_seed) else {
                 return Ok(None);
             };
             let Some(row) = records::list(id, Some(&destination)).await?.pop() else {

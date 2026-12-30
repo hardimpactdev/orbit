@@ -246,12 +246,17 @@ fn cache_dir(s: &Settings) -> String {
 
 /// Caddy's pinned Debian package, in the cache folder [`prune`] empties.
 fn package(s: &Settings) -> Download {
-    let pin = pins::CADDY_DEB;
+    let arch = s.effective().linux_arch();
+    let pin = pins::caddy_deb(arch);
+    let deb_arch = match arch {
+        orbit_proto::role_settings::LinuxArchitecture::X86_64 => "amd64",
+        orbit_proto::role_settings::LinuxArchitecture::Aarch64 => "arm64",
+    };
     Download::at(
         pin.url,
         pin.sha256,
         format!(
-            "{}/caddy_{}_linux_amd64.deb",
+            "{}/caddy_{}_linux_{deb_arch}.deb",
             cache_dir(s),
             pins::CADDY_VERSION
         ),
@@ -787,6 +792,28 @@ mod tests {
         assert_eq!(Target::of(&s).state, format!("{}/caddy.json", s.state));
         assert!(steps.contains(&Step::Remove {
             path: "/var/lib/orbit/caddy/hibernation".into()
+        }));
+    }
+
+    #[test]
+    fn arm64_install_selects_verified_arm64_caddy_deb() {
+        let s = settings("orbit").with_role_settings(&orbit_proto::RoleSettings {
+            linux_architecture: Some(orbit_proto::role_settings::LinuxArchitecture::Aarch64),
+            ..Default::default()
+        });
+        let steps = install(&s);
+        let pin = pins::CADDY_DEB_LINUX_ARM64;
+        assert!(steps.contains(&Step::CaddyBinary {
+            package: Download::at(
+                pin.url,
+                pin.sha256,
+                format!(
+                    "/var/cache/orbit/caddy/caddy_{}_linux_arm64.deb",
+                    pins::CADDY_VERSION
+                ),
+            ),
+            binary: super::binary(&s),
+            version: pins::CADDY_VERSION.into(),
         }));
     }
 

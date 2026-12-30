@@ -42,6 +42,7 @@ use std::path::Path;
 use orbit_broker_inspect::{callout_users, has_token, store_dir, value_of};
 use orbit_proto::ActionError;
 use orbit_proto::nats::{BrokerConfig, NATS_SERVER_VERSION, STORE_DIR, Secret, ServerBinary};
+use orbit_proto::role_settings::LinuxArchitecture;
 use orbit_proto::rpc::{BrokerInspect, BrokerInspection};
 
 use super::{Owned, Settings, Step, prerequisites::conflict, render};
@@ -68,6 +69,8 @@ pub use orbit_agent::broker_handoff::{
 pub struct Broker {
     /// The Hub's config, `None` when it sent none (the node has no WireGuard address yet).
     pub config: Option<BrokerConfig>,
+    /// The Linux architecture of this node, which selects the verified `nats-server` pin and archive layout.
+    pub arch: LinuxArchitecture,
     /// The pinned binary, `/opt/<prefix>/nats-server/<version>/nats-server`.
     pub binary: String,
     /// The release archive in the node's download cache.
@@ -103,6 +106,7 @@ impl fmt::Debug for Broker {
         });
         f.debug_struct("Broker")
             .field("config", &config)
+            .field("arch", &self.arch)
             .field("binary", &self.binary)
             .field("archive", &self.archive)
             .field("source", &self.source)
@@ -114,18 +118,21 @@ impl fmt::Debug for Broker {
 
 impl Broker {
     pub fn of(s: &Settings) -> Self {
+        let arch = s.effective().linux_arch();
         let version = NATS_SERVER_VERSION;
+        let folder = release_folder(version, arch);
         let binary = format!("{}/nats-server/{version}/nats-server", s.opt());
         let paths = Paths::default();
         Self {
             config: s.broker.clone(),
+            arch,
             unit: render(
                 UNIT_TEMPLATE,
                 &[("binary", &binary), ("config", &paths.config)],
             ),
             binary,
-            archive: format!("{}/{}.tar.gz", s.cache(), release_folder(version)),
-            source: format!("{}/nats-server", release_folder(version)),
+            archive: format!("{}/{folder}.tar.gz", s.cache()),
+            source: format!("{folder}/nats-server"),
             paths,
         }
     }
@@ -139,10 +146,14 @@ impl Broker {
     }
 }
 
-/// The one top folder of the `nats-server` release archive for Linux x86_64 ([`ServerBinary::pinned`]), which holds
+/// The one top folder of the `nats-server` release archive for `arch` ([`ServerBinary::pinned_for`]), which holds
 /// `nats-server` beside its license and readme.
-pub(in crate::executor::roles) fn release_folder(version: &str) -> String {
-    format!("nats-server-v{version}-linux-amd64")
+pub(in crate::executor::roles) fn release_folder(version: &str, arch: LinuxArchitecture) -> String {
+    let target = match arch {
+        LinuxArchitecture::X86_64 => "linux-amd64",
+        LinuxArchitecture::Aarch64 => "linux-arm64",
+    };
+    format!("nats-server-v{version}-{target}")
 }
 
 pub fn install(s: &Settings) -> Vec<Step> {
@@ -171,8 +182,8 @@ fn listeners(config: &BrokerConfig) -> BTreeSet<SocketAddr> {
 }
 
 /// Refuses a config this agent does not run before the host is read.
-fn check_config(config: &BrokerConfig) -> Result<(), ActionError> {
-    let pinned = ServerBinary::pinned();
+fn check_config(config: &BrokerConfig, arch: LinuxArchitecture) -> Result<(), ActionError> {
+    let pinned = ServerBinary::pinned_for(arch);
     if config.server != pinned {
         return Err(conflict(format_args!(
             "the Hub pins nats-server {} ({}), but this agent installs only {} ({})",
@@ -363,7 +374,7 @@ pub(crate) fn apply(b: &Broker, host: &impl Host) -> Result<bool, ActionError> {
     let config = b.config.as_ref().ok_or_else(|| {
         conflict("the Hub sent no broker config: the node needs a WireGuard address first")
     })?;
-    check_config(config)?;
+    check_config(config, b.arch)?;
     let observed = host
         .observe(config, &b.paths)
         .map_err(|e| format!("read the broker: {e}"))?;
@@ -712,7 +723,7 @@ pub(crate) fn passive_install(
         .config
         .as_ref()
         .ok_or_else(|| conflict("the passive install names no broker config"))?;
-    check_config(config)?;
+    check_config(config, b.arch)?;
     let observed = host
         .observe(config, &b.paths)
         .map_err(|e| format!("read the broker: {e}"))?;
@@ -896,6 +907,28 @@ pub(crate) mod tests {
             format!("/var/cache/orbit/nats-server-v{NATS_SERVER_VERSION}-linux-amd64.tar.gz")
         );
         assert_eq!(b.paths.store, STORE_DIR);
+    }
+
+    #[test]
+    fn arm64_broker_selects_linux_arm64_release_and_checks_arm64_pin() {
+        let s = settings(None).with_role_settings(&orbit_proto::RoleSettings {
+            linux_architecture: Some(LinuxArchitecture::Aarch64),
+            ..Default::default()
+        });
+        let b = Broker::of(&s);
+        assert_eq!(b.arch, LinuxArchitecture::Aarch64);
+        assert_eq!(
+            b.archive,
+            format!("/var/cache/orbit/nats-server-v{NATS_SERVER_VERSION}-linux-arm64.tar.gz")
+        );
+        assert_eq!(
+            b.source,
+            format!("nats-server-v{NATS_SERVER_VERSION}-linux-arm64/nats-server")
+        );
+        let mut arm64_cfg = config(false);
+        arm64_cfg.server = ServerBinary::pinned_for(LinuxArchitecture::Aarch64);
+        assert!(check_config(&arm64_cfg, LinuxArchitecture::Aarch64).is_ok());
+        assert!(check_config(&config(false), LinuxArchitecture::Aarch64).is_err());
     }
 
     #[test]

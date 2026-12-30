@@ -621,6 +621,7 @@ put() {{
 
 # Verify supported Ubuntu release and host clock before any host mutation.
 check_ubuntu /etc/os-release
+if [ "$(uname -m)" != "{machine}" ]; then echo 'Linux CPU architecture differs from enrollment' >&2; exit 1; fi
 check_clock {hub_epoch} {max_skew}
 
 # An agent stores who its node is once and for good. A host that still has another node's agent keeps it as it is, with its
@@ -706,6 +707,7 @@ systemctl is-active -q "$p-agent.service"
 echo {done}
 "#,
         guards = BOOTSTRAP_GUARDS,
+        machine = s.target.settings.linux_arch().machine(),
         user = s.target.login_user,
         key = quote(s.login_key),
         ver = quote(&s.agent.version),
@@ -925,6 +927,21 @@ mod tests {
     fn root_runs_the_script_and_others_use_sudo() {
         assert_eq!(command("root", "echo hi"), "sh -c 'echo hi'");
         assert_eq!(command("ubuntu", "echo hi"), "sudo -n sh -c 'echo hi'");
+    }
+
+    #[test]
+    fn checks_machine_before_creating_the_account_or_writing_files() {
+        use orbit_proto::role_settings::LinuxArchitecture;
+        let mut t = target();
+        for arch in [LinuxArchitecture::X86_64, LinuxArchitecture::Aarch64] {
+            t.settings.linux_architecture = Some(arch);
+            let script = render_for(&t);
+            let check = script
+                .find(&format!(r#""$(uname -m)" != "{}""#, arch.machine()))
+                .unwrap();
+            assert!(check < script.find("useradd --create-home").unwrap());
+            assert!(check < script.find("check_identity \"/var/lib/").unwrap());
+        }
     }
 
     #[test]
@@ -1353,6 +1370,7 @@ mod tests {
             let _ = std::fs::remove_file(&reached);
             let script = render()
                 .replace("check_ubuntu /etc/os-release", ":")
+                .replace("$(uname -m)", "x86_64")
                 .replace("check_clock 1765800000 15", ":")
                 .replace("u=orbit\n", "u=orbit-test-nobody\n")
                 .replace("/var/lib/", &format!("{root}/var/lib/"))

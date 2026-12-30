@@ -479,6 +479,12 @@ async fn add(
             ));
         }
     }
+    if !body.agent && body.settings.linux_architecture.is_some() {
+        return Err(ApiError::validation(
+            "settings.linux_architecture",
+            "Only managed Linux enrollment selects a CPU architecture.",
+        ));
+    }
     if !body.agent {
         return add_without_agent(&state, body, wireguard_ip, lan_ip).await;
     }

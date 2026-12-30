@@ -971,13 +971,14 @@ async fn restart_recovery_preserves_rowid_fifo_order_and_deferred_fleet_pin(app:
     let w2_id = uuid::Uuid::new_v4();
     let deferred_pin = crate::operations::converge::DeferredAgentPin {
         sha: COMMIT_B.into(),
-        release: tdb::Release {
+        release: Some(tdb::Release {
             url: "https://releases.example.com/orbit-agent.tar.gz".into(),
             sha256: SHA_NEW.into(),
             source: "orbit-agent".into(),
             unit: None,
             manifest: None,
-        },
+        }),
+        linux_aarch64: None,
     };
     db::sql(
         "INSERT INTO operations (id, node, kind, params, status, created_at)
@@ -1072,13 +1073,14 @@ async fn a_deferred_fleet_pin_keeps_the_identities_of_its_nodes(app: Application
     assert_eq!(earlier.status, db::Status::Running);
     let pin = crate::operations::converge::DeferredAgentPin {
         sha: COMMIT_B.into(),
-        release: tdb::Release {
+        release: Some(tdb::Release {
             url: "https://releases.example.com/orbit-agent.tar.gz".into(),
             sha256: SHA_NEW.into(),
             source: "orbit-agent".into(),
             unit: None,
             manifest: None,
-        },
+        }),
+        linux_aarch64: None,
     };
     let admitted = db::transaction(async |_| {
         Ok(crate::api::converge::admit_fleet(&s, &names, &tools, Some(pin.clone())).await)

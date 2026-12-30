@@ -24,6 +24,13 @@ SUPPLEMENT_BINARIES = (*BINARIES, "orbit-dns", "orbit-bus")
 # The archive suffixes each binary's asset may carry, preferred first. A bare name is the binary itself.
 SUFFIXES = {"orbit-hub": (".tar.gz", ""), "orbit-agent": (".tar.gz",), "orbit-dns": ("",),
             "orbit-bus": ("",)}
+# Public Linux target platforms required on builds-main before a binary's commit counts as complete.
+PLATFORMS = {
+    "orbit-hub": ("linux-x86_64",),
+    "orbit-agent": ("linux-x86_64", "linux-aarch64"),
+    "orbit-dns": ("linux-x86_64",),
+    "orbit-bus": ("linux-x86_64",),
+}
 # GitHub workflow run statuses that mean a run has not finished yet.
 ACTIVE_RUN_STATUSES = frozenset({"queued", "in_progress", "waiting", "requested", "pending"})
 # Jobs in ci.yml that gate `Publish main builds` for Linux release binaries.
@@ -33,6 +40,7 @@ REQUIRED_RELEASE_JOBS = (
     "Build Linux release binaries",
     "Publish main builds",
 )
+LINUX_ARM64_AGENT_JOB = "Build orbit-agent for Linux ARM64"
 DARWIN_AGENT_JOB = "Build orbit-agent for macOS"
 
 
@@ -197,11 +205,17 @@ def missing_pairs(chain, assets, deadline, binaries=BINARIES):
     sizes = {a["name"]: a["size"] for a in assets if a["state"] == "uploaded"}
     missing = {}
     for binary in binaries:
+        platforms = PLATFORMS[binary]
         for index, sha in enumerate(chain):
-            names = [f"{binary}-{sha}-linux-x86_64{suffix}" for suffix in SUFFIXES[binary]]
-            if any(0 < sizes.get(name, 0) <= 256 * 1024 * 1024
-                   and 0 < sizes.get(name + ".sha256", 0) <= 512 for name in names):
-                # The runtime stops at the newest complete pair, even on a revert.
+            if all(
+                any(
+                    0 < sizes.get(name, 0) <= 256 * 1024 * 1024
+                    and 0 < sizes.get(name + ".sha256", 0) <= 512
+                    for name in (f"{binary}-{sha}-{platform}{suffix}" for suffix in SUFFIXES[binary])
+                )
+                for platform in platforms
+            ):
+                # The runtime stops at the newest complete pair set, even on a revert.
                 if index:
                     changed = releases(sha, deadline) if binary in BINARIES else all_releases(sha, deadline)
                     if binary in changed:
@@ -217,8 +231,11 @@ def run_will_publish(jobs, binary):
     for name in REQUIRED_RELEASE_JOBS:
         if any(conclusion not in (None, "success") for conclusion in jobs.get(name, ())):
             return False
-    darwin_allowed = (None, "success") if binary == "orbit-agent" else (None, "success", "skipped")
-    return not any(conclusion not in darwin_allowed for conclusion in jobs.get(DARWIN_AGENT_JOB, ()))
+    agent_allowed = (None, "success") if binary == "orbit-agent" else (None, "success", "skipped")
+    return all(
+        not any(conclusion not in agent_allowed for conclusion in jobs.get(job_name, ()))
+        for job_name in (LINUX_ARM64_AGENT_JOB, DARWIN_AGENT_JOB)
+    )
 
 
 def active_ancestor_builds(chain, candidates, deadline):

@@ -4,11 +4,11 @@
 //   gate            --event E --ref-type T --ref-name N --sha S --cargo-toml F --on-main true|false
 //                   prints mode=, version=, tag= lines for $GITHUB_OUTPUT; exits 1 when refused
 //   names           --version V                     prints the release file names
-//   check-archive   FILE --kind linux|macos-unsigned|macos-signed --version V
+//   check-archive   FILE --kind linux|linux-arm64|macos-unsigned|macos-signed --version V
 //                   [--sha256-file F] [--commit C]  (--commit checks the bundle's Info.plist too)
-//   check-conn-server   DIR --sha S --version V [--sha256 H]
-//                   DIR holds exactly conn-server-<S>-linux-x86_64.tar.gz and its .sha256: the
-//                   strict sidecar, the digest, the linux layout, a static x86-64 conn-server
+//   check-conn-server   DIR --sha S --version V [--platform linux-x86_64|linux-aarch64] [--sha256 H]
+//                   DIR holds exactly conn-server-<S>-<platform>.tar.gz and its .sha256: the
+//                   strict sidecar, the digest, the matching linux layout, a matching static ELF conn-server
 //   manifest        --zip F --version V --tag T --commit C --repository R --run-id I --run-attempt A --out F
 //   check-manifest  --manifest F --zip F --version V --tag T --commit C --repository R
 //   check-tree      DIR --manifest F               an extracted bundle equals the manifest exactly
@@ -108,20 +108,22 @@ try {
         const expected = Release.checksumLine(NodeFS.readFileSync(options["sha256-file"], "utf8"), NodePath.basename(file));
         if (expected !== Release.sha256(NodeFS.readFileSync(file))) problems.push(`${NodePath.basename(file)}: sha256 does not match ${options["sha256-file"]}`);
       }
-      if (kind !== "linux" && options.commit !== undefined) problems.push(...Release.bundleProblems(members, { version, commit: options.commit }));
-      if (kind !== "linux" && options.commit === undefined) problems.push("--commit is required for a macOS archive");
+      const isLinux = kind === "linux" || kind === "linux-arm64";
+      if (!isLinux && options.commit !== undefined) problems.push(...Release.bundleProblems(members, { version, commit: options.commit }));
+      if (!isLinux && options.commit === undefined) problems.push("--commit is required for a macOS archive");
       report(problems, `ok ${NodePath.basename(file)}: ${members.length} members`);
       break;
     }
     case "check-conn-server": {
       const dir = positional[0] ?? fail("check-conn-server needs a folder");
+      const platform = options.platform ?? Release.CONN_SERVER_PLATFORM;
       const files = new Map();
       for (const entry of NodeFS.readdirSync(dir, { withFileTypes: true })) {
         if (!entry.isFile()) fail(`${entry.name}: not a regular file in ${dir}`);
         files.set(entry.name, NodeFS.readFileSync(NodePath.join(dir, entry.name)));
       }
-      const problems = Release.connServerProblems(files, { sha: need("sha"), version: need("version"), expectSha256: options.sha256 });
-      const { archive } = Release.connServerNames(need("sha"));
+      const problems = Release.connServerProblems(files, { sha: need("sha"), version: need("version"), expectSha256: options.sha256, platform });
+      const { archive } = Release.connServerNames(need("sha"), platform);
       report(problems, problems.length ? "" : `ok ${archive}: sha256 ${Release.sha256(files.get(archive))}`);
       break;
     }

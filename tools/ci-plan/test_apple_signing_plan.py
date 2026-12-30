@@ -954,8 +954,8 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(set(json.loads(out["selected"])), expected)
                 rs_out = rs.select(ROOT, [path], base="HEAD")
                 self.assertEqual(rs_out["uncertainties"], [])
-                self.assertEqual(set(rs_out["artifacts"]), {rs.AGENT_LINUX, rs.AGENT_DARWIN})
-                self.assertEqual(rs_out["current_releases"], [rs.AGENT_LINUX, rs.AGENT_DARWIN])
+                self.assertEqual(set(rs_out["artifacts"]), {rs.AGENT_LINUX, rs.AGENT_LINUX_AARCH64, rs.AGENT_DARWIN})
+                self.assertEqual(rs_out["current_releases"], [rs.AGENT_LINUX, rs.AGENT_LINUX_AARCH64, rs.AGENT_DARWIN])
 
 
 if __name__ == "__main__":

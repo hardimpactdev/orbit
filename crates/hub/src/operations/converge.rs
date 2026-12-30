@@ -204,11 +204,27 @@ fn changes_agent(p: &Prepared) -> bool {
 
 /// Agent Tool rollout pin deferred while a fleet `node.converge` waits in Hub FIFO behind
 /// earlier shared work. Persisted in the Operation's input (non-secret URL + SHA-256 + source) so
-/// a Hub restart preserves both the FIFO queue position and the pending pin.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// a Hub restart preserves both the FIFO queue position and the pending pin per Linux architecture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeferredAgentPin {
     pub sha: String,
-    pub release: db::tools::Release,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<db::tools::Release>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_aarch64: Option<db::tools::Release>,
+}
+
+impl DeferredAgentPin {
+    pub fn release_for(
+        &self,
+        platform: orbit_hub_core::release_assets::Platform,
+    ) -> Option<&db::tools::Release> {
+        match platform {
+            orbit_hub_core::release_assets::Platform::LinuxX86_64 => self.release.as_ref(),
+            orbit_hub_core::release_assets::Platform::LinuxAarch64 => self.linux_aarch64.as_ref(),
+            orbit_hub_core::release_assets::Platform::DarwinArm64 => None,
+        }
+    }
 }
 
 /// Converges `targets`. The calling Operation holds their nodes until its outcome is stored,
@@ -873,7 +889,11 @@ async fn apply(
         }
         if work.host_conn_server {
             if !work.roles.iter().any(|role| role == "app-dev") {
-                attach_conn_server(&mut params, &target.node, &state.github_api).await?;
+                let node = db::get_node(&target.node)
+                    .await
+                    .map_err(db_err)?
+                    .ok_or("node was removed")?;
+                attach_conn_server(&mut params, &node, &state.github_api).await?;
             }
             if params.get("conn_server").is_none() {
                 return Err(JobError::coded(
@@ -1235,7 +1255,7 @@ pub(crate) async fn role_params(
         // the agent keeps running existing Instances on their installed Conn Server and refuses to
         // create new ones.
         if node.agent && node.platform == "linux" {
-            attach_conn_server(&mut params, &target.node, github_api).await?;
+            attach_conn_server(&mut params, &node, github_api).await?;
         }
     }
     Ok(params)
@@ -1252,14 +1272,16 @@ async fn attach_provider_clis(params: &mut Value, node: &str) -> Result<(), Stri
 
 async fn attach_conn_server(
     params: &mut Value,
-    node: &str,
+    node: &db::Node,
     github_api: &str,
 ) -> Result<(), String> {
-    match crate::hub_release::conn_server::mint_active_conn_server_pin(github_api).await {
+    match crate::hub_release::conn_server::mint_active_conn_server_pin_for_node(node, github_api)
+        .await
+    {
         Ok(pin) => params["conn_server"] = json!(pin),
         Err(err) if err.is_unavailable() => {
             tracing::warn!(
-                %node,
+                node = %node.name,
                 code = err.code(),
                 "node converge carries no Linux Conn Server pin: {err}"
             );
@@ -1469,7 +1491,8 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
 }
 
 /// Applies a deferred fleet agent rollout pin once exclusive Hub FIFO ownership of every target
-/// node is held. Only outdated Linux agent Tools on target nodes are updated.
+/// node is held. Only outdated Linux agent Tools on target nodes matching a carried architecture
+/// pin are updated.
 async fn apply_deferred_agent_pin(
     targets: &[Target],
     pin: &DeferredAgentPin,
@@ -1477,6 +1500,17 @@ async fn apply_deferred_agent_pin(
     db::transaction(async |_| {
         let now = Utc::now();
         for target in targets {
+            let Some(node) = db::get_node(&target.node).await? else {
+                continue;
+            };
+            let Some(platform) =
+                orbit_hub_core::release_assets::Platform::for_node(&node).filter(|p| p.is_linux())
+            else {
+                continue;
+            };
+            let Some(release) = pin.release_for(platform) else {
+                continue;
+            };
             let Some(tool) = db::tools::find(
                 &target.node,
                 db::tools::ORBIT_MANAGER,
@@ -1486,12 +1520,23 @@ async fn apply_deferred_agent_pin(
             else {
                 continue;
             };
-            if tool.desired_version.as_deref() != Some(pin.sha.as_str()) || tool.release.is_none() {
+            let platform_mismatch = tool.release.as_ref().is_some_and(|stored| {
+                orbit_hub_core::release_assets::own_pin_target(&stored.url)
+                    .is_some_and(|(_, stored_platform)| stored_platform != platform)
+                    || stored
+                        .manifest
+                        .as_deref()
+                        .is_some_and(|manifest| manifest.platform != platform.as_str())
+            });
+            if tool.desired_version.as_deref() != Some(pin.sha.as_str())
+                || tool.release.is_none()
+                || platform_mismatch
+            {
                 db::tools::set_intent(
                     tool.id,
                     Some(&pin.sha),
                     tool.apt_repository_id,
-                    Some(&pin.release),
+                    Some(release),
                     &tool.status,
                     now,
                 )

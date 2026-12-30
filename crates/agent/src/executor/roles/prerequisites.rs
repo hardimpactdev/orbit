@@ -88,9 +88,24 @@ pub(super) fn check_paths(steps: &[Step]) -> Result<(), ActionError> {
                 check_path(dest, Kind::File, &owner)?;
             }
             Step::RuntimeTool(tool) => tool.input().1.check_destination().map_err(conflict)?,
-            Step::RuntimeAgentCli { archive, .. } | Step::RuntimeRelease { archive, .. } => {
+            Step::RuntimeAgentCli { archive, .. } => {
                 archive.check_destination().map_err(conflict)?;
             }
+            Step::RuntimeRelease {
+                language,
+                minor,
+                version,
+                arch,
+                archive,
+                ..
+            } => match archive {
+                Some(archive) => archive.check_destination().map_err(conflict)?,
+                None => {
+                    return Err(conflict(super::runtime::missing_pin_error(
+                        *language, minor, version, *arch,
+                    )));
+                }
+            },
             Step::CaddyBinary { package, .. } => package.check_destination().map_err(conflict)?,
             Step::IncusInstall { packages, .. } => {
                 for package in [&packages.vm, &packages.base, &packages.client] {

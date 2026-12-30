@@ -3844,3 +3844,154 @@ async fn discovery_rejects_bad_managers_and_never_echoes_credentials(app: Applic
         assert!(!body.to_string().contains("synthetic-value"));
     }
 }
+
+#[laravel::test(app = testing_with_darwin_verifier_and_agent)]
+async fn linux_agent_pins_enforce_node_architecture_at_admission_and_dispatch(app: Application) {
+    use orbit_hub_core::release_assets::{AssetOrigin, Platform};
+    use orbit_proto::role_settings::{LinuxArchitecture, RoleSettings};
+
+    let state = state(&app).await;
+    let now = Utc::now();
+    db::insert_node_with_settings(
+        "arm-web",
+        "10.44.0.61",
+        &[],
+        &RoleSettings {
+            linux_architecture: Some(LinuxArchitecture::Aarch64),
+            ..RoleSettings::default()
+        },
+        Some("10.44.0.61"),
+        now,
+    )
+    .await
+    .unwrap();
+    db::insert_node_with_settings(
+        "x86-web",
+        "10.44.0.62",
+        &[],
+        &RoleSettings::default(),
+        Some("10.44.0.62"),
+        now,
+    )
+    .await
+    .unwrap();
+    let agent = state.bus.agent().unwrap();
+    for name in ["arm-web", "x86-web"] {
+        let mut beat = crate::presence::test_beat(name);
+        beat.seal_key = agent.seal_key(name);
+        db::record_seal_key(name, &beat.seal_key).await.unwrap();
+        state.presence.test_put(beat, now);
+    }
+
+    let origin = AssetOrigin::configured().unwrap();
+    let x86_pin = origin.pin(DARWIN_COMMIT, Platform::LinuxX86_64, SHA.into());
+    let arm_pin = origin.pin(DARWIN_COMMIT, Platform::LinuxAarch64, SHA.into());
+    let darwin_pin = origin.pin(DARWIN_COMMIT, Platform::DarwinArm64, SHA.into());
+    let arm_id = agent_tool("arm-web").await.id;
+    let x86_id = agent_tool("x86-web").await.id;
+
+    // Cross-architecture Hub pins and manifest platforms fail admission with 422 tool.release_invalid.
+    let mut wrong_manifest_for_arm = arm_pin.clone();
+    wrong_manifest_for_arm.manifest = Some(Box::new(tdb::ReleaseManifest {
+        component: "agent".into(),
+        platform: "linux-x86_64".into(),
+        binary_sha256: None,
+    }));
+    for bad in [&x86_pin, &darwin_pin, &wrong_manifest_for_arm] {
+        let (status, answer) = post(
+            &state,
+            &format!("/api/v1/tools/{arm_id}/update"),
+            json!({"desired_version": DARWIN_COMMIT, "release": bad}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad:?}: {answer}"
+        );
+        assert_eq!(answer["error"]["code"], "tool.release_invalid");
+        let (status, answer) = post(
+            &state,
+            "/api/v1/tools",
+            json!({
+                "node": "arm-web",
+                "manager": "agent",
+                "package": "orbit-agent",
+                "desired_version": DARWIN_COMMIT,
+                "release": bad,
+            }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad:?}: {answer}"
+        );
+        assert_eq!(answer["error"]["code"], "tool.release_invalid");
+    }
+    for bad in [&arm_pin, &darwin_pin] {
+        let (status, answer) = post(
+            &state,
+            &format!("/api/v1/tools/{x86_id}/update"),
+            json!({"desired_version": DARWIN_COMMIT, "release": bad}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad:?}: {answer}"
+        );
+        assert_eq!(answer["error"]["code"], "tool.release_invalid");
+    }
+
+    // Stored cross-architecture pins are also blocked at converge and direct dispatch.
+    tdb::set_intent(
+        arm_id,
+        Some(DARWIN_COMMIT),
+        None,
+        Some(&x86_pin),
+        "installed",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let (status, answer) = post(
+        &state,
+        "/api/v1/nodes/arm-web/tools/converge",
+        json!({"tool_ids": [arm_id]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.release_invalid");
+    let bad_tool = tdb::get(arm_id).await.unwrap().unwrap();
+    let held = vec![orbit_hub_core::testing::node_lock("arm-web").await];
+    let err = crate::operations::tools::write_held(&state, &bad_tool, "update", &held)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "tool.release_invalid");
+    let err = crate::operations::tools::converge_tools(
+        &state,
+        "arm-web",
+        std::slice::from_ref(&bad_tool),
+        "arm-wrong-pin".into(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), "tool.release_invalid");
+    assert!(agent.runs().is_empty());
+
+    // Valid linux-aarch64 pin is admitted on ARM64 and dispatches a signed linux-aarch64 grant.
+    let (status, answer) = post(
+        &state,
+        &format!("/api/v1/tools/{arm_id}/update"),
+        json!({"desired_version": DARWIN_COMMIT, "release": arm_pin}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+    let runs = agent.runs();
+    assert_eq!(runs.len(), 1);
+    let url = runs[0].params["release"]["url"].as_str().unwrap();
+    assert!(url.contains("platform=linux-aarch64&"), "{url}");
+    assert!(url.contains("signature="), "{url}");
+}

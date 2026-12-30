@@ -579,6 +579,7 @@ pub(crate) struct Host<'a> {
     pending: PathBuf,
     host: &'a dyn HostSystem,
     manager: &'a dyn Manager,
+    target: Target,
     /// This platform's releases of the Hub's approved set. `None` until a Hub sends one: the host then keeps the CLIs
     /// it has.
     pins: Option<[Pin; 4]>,
@@ -587,6 +588,8 @@ pub(crate) struct Host<'a> {
 
 impl Host<'_> {
     pub fn live(s: &roles::Settings) -> Host<'static> {
+        let effective = s.effective();
+        let target = Target::from_linux_arch(effective.linux_arch());
         Host {
             root: runtime::root(s),
             opt: "/opt".into(),
@@ -605,15 +608,16 @@ impl Host<'_> {
             host: &tests::Absent,
             inspect: runtime::Inspect::system(),
             manager: &Systemd,
+            target,
             pins: provider_cli::load_approved(Path::new(&s.state))
-                .map(|set| Target::LinuxX64.pins(&set)),
+                .and_then(|set| target.try_pins(&set).ok()),
         }
     }
 
     /// This host activating the approved `set` an order carries, in place of the one it held.
     pub(super) fn approving(&self, set: &orbit_proto::provider_cli::ApprovedSet) -> Self {
         let mut host = self.clone();
-        host.pins = Some(Target::LinuxX64.pins(set));
+        host.pins = self.target.try_pins(set).ok();
         host
     }
 
@@ -794,7 +798,7 @@ impl Host<'_> {
     /// adopts, whether or not the Hub can replace its Conn Server. Publishing the CLIs is not enough. A busy service keeps
     /// its earlier environment, and the pending marker stays until it was refreshed.
     fn conn_use(&self) -> Option<HostUse> {
-        if Target::native() != Some(Target::LinuxX64) {
+        if !Target::native().is_some_and(Target::is_linux) {
             return None;
         }
         let managed = match discover(self.host) {
@@ -921,7 +925,7 @@ impl Host<'_> {
 
     /// Without an approved set there is none: published releases wait for the Hub's order.
     pub fn needs_work(&self) -> bool {
-        if Target::native() != Some(Target::LinuxX64) || self.pins.is_none() {
+        if !Target::native().is_some_and(Target::is_linux) || self.pins.is_none() {
             return false;
         }
         if self.pending.exists() {
@@ -965,7 +969,7 @@ impl Host<'_> {
         changed: bool,
         app_attempted: bool,
     ) -> Result<Option<PreparedRefresh>, &'static str> {
-        if Target::native() != Some(Target::LinuxX64) {
+        if !Target::native().is_some_and(Target::is_linux) {
             return Ok(None);
         }
         let mark_pending = || {

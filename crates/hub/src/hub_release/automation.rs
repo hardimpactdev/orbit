@@ -1218,7 +1218,9 @@ async fn resolve_rollout_pin(
     let pin =
         agent_assets::rollout_pin(&release.source, &app_state.github_api, commit, platform).await?;
     match platform {
-        github::release::Platform::LinuxX86_64 => Ok(fleet::ResolvedPin::linux(pin)),
+        github::release::Platform::LinuxX86_64 | github::release::Platform::LinuxAarch64 => {
+            Ok(fleet::ResolvedPin::linux(pin))
+        }
         github::release::Platform::DarwinArm64 => {
             let not_ready = |reason: &'static str, retryable: bool, message: &'static str| {
                 crate::api::ApiError::conflict(DARWIN_ASSET_NOT_READY, message).with_details(

@@ -151,7 +151,15 @@ fn php_is_checked_in_its_staging_folder_published_once_and_checked_again() {
     write_exec(&root.join("php/.8.5.13.stage/bin/php"), "partial");
 
     assert_eq!(
-        install(Language::Php, &root, MINOR, "8.5.13", &archive, &php),
+        install(
+            Language::Php,
+            &root,
+            MINOR,
+            "8.5.13",
+            LinuxArchitecture::X86_64,
+            Some(&archive),
+            &php
+        ),
         Ok(true)
     );
     let release = root.join("php/8.5.13");
@@ -173,7 +181,15 @@ fn php_is_checked_in_its_staging_folder_published_once_and_checked_again() {
     // A repeat checks the published build again without its archive.
     fs::remove_file(&archive.dest).unwrap();
     assert_eq!(
-        install(Language::Php, &root, MINOR, "8.5.13", &archive, &php),
+        install(
+            Language::Php,
+            &root,
+            MINOR,
+            "8.5.13",
+            LinuxArchitecture::X86_64,
+            Some(&archive),
+            &php
+        ),
         Ok(false)
     );
     assert_eq!(
@@ -194,7 +210,8 @@ fn php_refusals_leave_the_live_release_and_no_staging_folder() {
         &root,
         MINOR,
         "8.5.13",
-        &fixture_download(&good),
+        LinuxArchitecture::X86_64,
+        Some(&fixture_download(&good)),
         &FakePhp::new("8.5.13"),
     )
     .unwrap();
@@ -233,7 +250,8 @@ fn php_refusals_leave_the_live_release_and_no_staging_folder() {
             &root,
             MINOR,
             "8.5.14",
-            &fixture_download(archive),
+            LinuxArchitecture::X86_64,
+            Some(&fixture_download(archive)),
             &FakePhp::new(reports),
         )
         .expect_err(why);
@@ -246,7 +264,8 @@ fn php_refusals_leave_the_live_release_and_no_staging_folder() {
             &root,
             "7.0",
             "7.0.1",
-            &fixture_download(&good),
+            LinuxArchitecture::X86_64,
+            Some(&fixture_download(&good)),
             &FakePhp::new("7.0.1")
         )
         .is_err(),
@@ -258,7 +277,8 @@ fn php_refusals_leave_the_live_release_and_no_staging_folder() {
             &root,
             MINOR,
             "../8.5.14",
-            &fixture_download(&good),
+            LinuxArchitecture::X86_64,
+            Some(&fixture_download(&good)),
             &FakePhp::new("8.5.14")
         )
         .is_err()
@@ -269,7 +289,8 @@ fn php_refusals_leave_the_live_release_and_no_staging_folder() {
             &root,
             MINOR,
             ".8.5.14",
-            &fixture_download(&good),
+            LinuxArchitecture::X86_64,
+            Some(&fixture_download(&good)),
             &FakePhp::new("8.5.14")
         )
         .is_err()
@@ -281,7 +302,8 @@ fn php_refusals_leave_the_live_release_and_no_staging_folder() {
             &root,
             MINOR,
             "8.5.15",
-            &fixture_download(&good),
+            LinuxArchitecture::X86_64,
+            Some(&fixture_download(&good)),
             &FakePhp::new("8.5.15")
         )
         .is_err()
@@ -296,7 +318,8 @@ fn php_refusals_leave_the_live_release_and_no_staging_folder() {
             &root,
             MINOR,
             "8.5.14",
-            &fixture_download(&good),
+            LinuxArchitecture::X86_64,
+            Some(&fixture_download(&good)),
             &FakePhp::new("8.5.14")
         ),
         Ok(true)
@@ -318,7 +341,8 @@ fn php_refusals_leave_the_live_release_and_no_staging_folder() {
             &root,
             MINOR,
             "8.5.14",
-            &fixture_download(&good),
+            LinuxArchitecture::X86_64,
+            Some(&fixture_download(&good)),
             &FakePhp::new("8.5.14")
         )
         .is_err()
@@ -389,19 +413,20 @@ fn bun_stub(version: &str) -> String {
     )
 }
 
-fn bun_step(root: &Path, version: &str, archive: &Path) -> Step {
+fn bun_step(root: &Path, version: &str, arch: LinuxArchitecture, archive: &Path) -> Step {
     Step::RuntimeRelease {
         language: Language::Bun,
         root: root.to_str().unwrap().to_owned(),
         minor: "1.4".to_owned(),
         version: version.to_owned(),
-        archive: fixture_download(archive),
+        arch,
+        archive: Some(fixture_download(archive)),
     }
 }
 
 /// Runs one Bun step through the role runner, as a converge does, and returns whether it changed anything.
 fn run_bun(root: &Path, version: &str, archive: &Path) -> Result<bool, String> {
-    let report = runner::run(&[bun_step(root, version, archive)])?;
+    let report = runner::run(&[bun_step(root, version, LinuxArchitecture::X86_64, archive)])?;
     Ok(report[0]["changed"].as_bool().unwrap())
 }
 
@@ -509,6 +534,54 @@ fn bun_takes_only_its_binary_links_bunx_and_proves_the_version() {
     );
 }
 
+#[test]
+fn bun_arm64_unpacks_aarch64_zip_and_rejects_x64_zip() {
+    let _serial = super::super::stub_runs();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let root = dir.join("opt/orbit-runtime");
+    let stub = bun_stub("1.4.5");
+    let arm64 = dir.join("bun-arm64.zip");
+    zip(
+        &arm64,
+        &[
+            ("bun-linux-aarch64/", b"", 0o040_755),
+            ("bun-linux-aarch64/bun", stub.as_bytes(), 0o100_755),
+        ],
+    );
+    let report =
+        runner::run(&[bun_step(&root, "1.4.5", LinuxArchitecture::Aarch64, &arm64)]).unwrap();
+    assert_eq!(report[0]["changed"].as_bool(), Some(true));
+
+    let x64 = dir.join("bun-x64.zip");
+    zip(
+        &x64,
+        &[("bun-linux-x64/bun", bun_stub("1.4.6").as_bytes(), 0o100_755)],
+    );
+    let err =
+        runner::run(&[bun_step(&root, "1.4.6", LinuxArchitecture::Aarch64, &x64)]).unwrap_err();
+    assert!(err.contains("1.4.6"), "{err}");
+    assert!(!root.join("bun/1.4.6").exists());
+}
+
+#[test]
+fn missing_arch_pin_fails_cleanly_without_creating_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("opt/orbit-runtime");
+    let err = install(
+        Language::Php,
+        &root,
+        MINOR,
+        "8.5.13",
+        LinuxArchitecture::Aarch64,
+        None,
+        &FakePhp::new("8.5.13"),
+    )
+    .unwrap_err();
+    assert!(err.contains("linux-aarch64"), "{err}");
+    assert!(!root.exists());
+}
+
 fn sha256(path: &Path) -> String {
     use sha2::{Digest as _, Sha256};
     crate::executor::roles::check::hex(&Sha256::digest(fs::read(path).unwrap()))
@@ -568,7 +641,8 @@ fn real_pinned_php_and_bun_install_as_root_through_the_runner() {
                 root: r.to_owned(),
                 minor: pin.minor.to_owned(),
                 version: pin.version.to_owned(),
-                archive: fixture_download(&archive),
+                arch: LinuxArchitecture::X86_64,
+                archive: Some(fixture_download(&archive)),
             },
             Step::Link {
                 path: format!("{r}/{}/{}", language.folder(), pin.minor),

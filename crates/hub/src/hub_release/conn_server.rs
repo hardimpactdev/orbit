@@ -4,13 +4,15 @@
 //! Architecture & invariants:
 //! - Runs strictly error-isolated, non-blocking, and single-flight coalesced so Conn Server sync
 //!   errors never delay or pause Hub, Agent, macOS Signing, or Polar automation.
-//! - Discovers newer green Linux Conn Server builds (`conn-server-<sha>-linux-x86_64.tar.gz` + `.sha256`)
-//!   on `builds-main` independently of Hub/Agent commits, so a Conn Server-only
-//!   merge on `main` rolls out automatically without rebuilding `orbit-agent` or restarting Hub.
-//! - Verifies exact byte count, streaming SHA-256 against the `.sha256` sidecar, and archive
-//!   structure (`gzip` + `tar`, single top-level directory containing executable `conn-server`,
-//!   `chrome.json`, `sdk-host/index.mjs`, with zero symlinks, hard links, or path traversal)
-//!   before streaming to UpCloud S3 (`ArtifactKey::linux_conn_server()`) and pruning to max-5 revisions
+//! - Discovers newer green Linux Conn Server builds (`conn-server-<sha>-linux-x86_64.tar.gz` and
+//!   `conn-server-<sha>-linux-aarch64.tar.gz`, each with `.sha256`) on `builds-main` independently
+//!   of Hub/Agent commits, so a Conn Server-only merge on `main` rolls out automatically without
+//!   rebuilding `orbit-agent` or restarting Hub.
+//! - Verifies exact byte count, streaming SHA-256 against the `.sha256` sidecar, static matching-arch
+//!   ELF executable (`x86_64` or `aarch64`, no `PT_INTERP`), and archive structure (`gzip` + `tar`,
+//!   single top-level directory containing executable `conn-server`, `chrome.json`,
+//!   `sdk-host/index.mjs`, with zero symlinks, hard links, or path traversal) before streaming to
+//!   UpCloud S3 (`ArtifactKey::linux_conn_server_for_arch(arch)`) and pruning to max-5 revisions
 //!   while protecting active and node-reported pins.
 //! - Mints ephemeral 35-minute (`2100`s) SigV4 presigned GET URLs strictly at `node.converge`
 //!   dispatch time; raw SigV4 query signatures are NEVER persisted to SQLite (`operations`,
@@ -36,6 +38,7 @@ use orbit_hub_core::release_storage::{
     run_prune_with_config,
 };
 use orbit_proto::conn_server::{ConnServerIdentity, ConnServerPin, MAX_CONN_SERVER_BYTES};
+use orbit_proto::role_settings::LinuxArchitecture;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::time;
@@ -62,6 +65,16 @@ const AUDIT_PATH: &str = "/api/v1/hub/release-automation";
 const MAX_ARCHIVE_INSPECT_ENTRIES: usize = 100_000;
 /// Upper bound on decompressed tar bytes scanned during Hub sanity verification (`2 * MAX_CONN_SERVER_BYTES`).
 const MAX_DECOMPRESSED_ARCHIVE_BYTES: u64 = MAX_CONN_SERVER_BYTES.saturating_mul(2);
+/// Upper bound on ELF program header table bytes read during static binary verification.
+const MAX_ELF_PHDR_BYTES: u64 = 1024 * 1024;
+const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
+const ELF_CLASS_64: u8 = 2;
+const ELF_DATA_LSB: u8 = 1;
+const ELF_TYPE_EXEC: u16 = 2;
+const ELF_TYPE_DYN: u16 = 3;
+const ELF_MACHINE_X86_64: u16 = 62;
+const ELF_MACHINE_AARCH64: u16 = 183;
+const ELF_PT_INTERP: u32 = 3;
 
 /// Initial backoff after a failed or non-advancing Conn Server converge attempt on a node.
 const BACKOFF_INITIAL: Duration = Duration::from_secs(60);
@@ -434,29 +447,52 @@ impl std::fmt::Display for ConnServerPinError {
 
 impl std::error::Error for ConnServerPinError {}
 
-/// Compare with the latest active Linux Conn Server publication dispatch will sign.
+/// Returns the Linux architecture for a Linux agent node, or `None` for non-Linux / non-agent nodes.
+pub(crate) fn linux_arch_for_node(node: &db::Node) -> Option<LinuxArchitecture> {
+    (node.agent && node.platform == "linux").then(|| {
+        if node.is_linux_arm64() {
+            LinuxArchitecture::Aarch64
+        } else {
+            LinuxArchitecture::X86_64
+        }
+    })
+}
+
+pub(crate) const fn platform_for_linux_arch(arch: LinuxArchitecture) -> Platform {
+    match arch {
+        LinuxArchitecture::X86_64 => Platform::LinuxX86_64,
+        LinuxArchitecture::Aarch64 => Platform::LinuxAarch64,
+    }
+}
+
+/// Compare with the latest active Linux Conn Server publication dispatch will sign for `node`'s
+/// architecture. Never falls back across architectures.
 pub(crate) async fn conn_server_target(
     node: &db::Node,
 ) -> Result<Option<ConnServerIdentity>, String> {
-    if !node.agent
-        || node.platform != "linux"
-        || !config::is_configured().await.map_err(|e| e.to_string())?
-    {
+    let Some(arch) = linux_arch_for_node(node) else {
+        return Ok(None);
+    };
+    if !config::is_configured().await.map_err(|e| e.to_string())? {
         return Ok(None);
     }
-    match selected_publication().await {
+    match selected_publication_for_arch(arch).await {
         Ok((_, identity)) => Ok(Some(identity)),
         Err(error) if error.is_unavailable() => Ok(None),
         Err(error) => Err(error.to_string()),
     }
 }
 
-async fn selected_publication()
--> Result<(PublicationRecord, ConnServerIdentity), ConnServerPinError> {
-    let record = config::latest_active_linux_conn_server()
+async fn selected_publication_for_arch(
+    arch: LinuxArchitecture,
+) -> Result<(PublicationRecord, ConnServerIdentity), ConnServerPinError> {
+    let record = config::latest_active_linux_conn_server_for_arch(arch)
         .await
         .map_err(|err| {
-            ConnServerPinError::Failed(format!("load active Linux Conn Server publication: {err}"))
+            ConnServerPinError::Failed(format!(
+                "load active Linux {} Conn Server publication: {err}",
+                arch.machine()
+            ))
         })?
         .ok_or(ConnServerPinError::NotPublished)?;
     let identity = record
@@ -466,7 +502,7 @@ async fn selected_publication()
 }
 
 /// Mints a fresh ephemeral 35-minute SigV4 presigned GET [`ConnServerPin`] for the latest active
-/// S3-published Linux Conn Server release.
+/// S3-published Linux x86_64 Conn Server release.
 ///
 /// Returns [`ConnServerPinError::StorageUnconfigured`] when UpCloud S3 storage is not configured and
 /// [`ConnServerPinError::NotPublished`] when no active release is retained in S3 yet. The active
@@ -476,10 +512,30 @@ async fn selected_publication()
 ///
 /// Called strictly at `node.converge` dispatch time so raw SigV4 query signatures are NEVER stored
 /// in SQLite (`operations`, `operation_steps`, `activities`) or emitted in logs.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn mint_active_conn_server_pin(
     github_api: &str,
 ) -> Result<ConnServerPin, ConnServerPinError> {
-    mint_active_conn_server_pin_at(Utc::now(), async |commit| {
+    mint_active_conn_server_pin_for_arch(LinuxArchitecture::X86_64, github_api).await
+}
+
+/// Mints a fresh ephemeral 35-minute SigV4 presigned GET [`ConnServerPin`] for `node`'s Linux
+/// architecture, never falling back across architectures.
+pub(crate) async fn mint_active_conn_server_pin_for_node(
+    node: &db::Node,
+    github_api: &str,
+) -> Result<ConnServerPin, ConnServerPinError> {
+    let arch = linux_arch_for_node(node).ok_or(ConnServerPinError::NotPublished)?;
+    mint_active_conn_server_pin_for_arch(arch, github_api).await
+}
+
+/// Mints a fresh ephemeral 35-minute SigV4 presigned GET [`ConnServerPin`] for `arch`.
+pub(crate) async fn mint_active_conn_server_pin_for_arch(
+    arch: LinuxArchitecture,
+    github_api: &str,
+) -> Result<ConnServerPin, ConnServerPinError> {
+    mint_active_conn_server_pin_for_arch_at(arch, Utc::now(), async |commit| {
         let release = super::service()
             .await
             .map_err(|err| format!("load Hub release service: {err}"))?;
@@ -488,7 +544,20 @@ pub(crate) async fn mint_active_conn_server_pin(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn mint_active_conn_server_pin_at<F, Fut>(
+    now: DateTime<Utc>,
+    meets_floor: F,
+) -> Result<ConnServerPin, ConnServerPinError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<bool, String>>,
+{
+    mint_active_conn_server_pin_for_arch_at(LinuxArchitecture::X86_64, now, meets_floor).await
+}
+
+pub(crate) async fn mint_active_conn_server_pin_for_arch_at<F, Fut>(
+    arch: LinuxArchitecture,
     now: DateTime<Utc>,
     mut meets_floor: F,
 ) -> Result<ConnServerPin, ConnServerPinError>
@@ -500,12 +569,17 @@ where
         .await
         .map_err(|err| ConnServerPinError::Failed(format!("load release artifact storage: {err}")))?
         .ok_or(ConnServerPinError::StorageUnconfigured)?;
-    let (record, identity) = selected_publication().await?;
+    let (record, identity) = selected_publication_for_arch(arch).await?;
     match check_floor(&identity.commit, &mut meets_floor).await {
         Ok(true) => {}
         Ok(false) => return Err(ConnServerPinError::BelowFloor(identity.commit)),
         Err(err) => {
-            tracing::warn!(commit = %identity.commit, %err, "could not verify Linux Conn Server against its floor");
+            tracing::warn!(
+                arch = arch.machine(),
+                commit = %identity.commit,
+                %err,
+                "could not verify Linux Conn Server against its floor"
+            );
             return Err(ConnServerPinError::FloorUnverified(identity.commit));
         }
     }
@@ -579,14 +653,119 @@ async fn verify_conn_server_retained(
 ///   stream `<= MAX_DECOMPRESSED_ARCHIVE_BYTES`,
 /// - zero symlinks, hard links, device/FIFO entries, absolute paths, or `..` traversal,
 /// - single safe top-level directory containing all required Conn Server files matching the agent's
-///   `runtime::conn_server::REQUIRED_FILES` contract: executable regular `conn-server`, regular
-///   `chrome.json`, `sdk-host/index.mjs`, `sdk-host/drivers/claude.mjs`, and
+///   `runtime::conn_server::REQUIRED_FILES` contract: static matching-architecture ELF executable
+///   regular `conn-server`, regular `chrome.json`, `sdk-host/index.mjs`,
+///   `sdk-host/drivers/claude.mjs`, and
 ///   `sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json`.
+#[cfg(test)]
 pub(crate) fn verify_conn_server_archive(path: &Path) -> Result<(), String> {
-    verify_conn_server_archive_with_limit(path, MAX_DECOMPRESSED_ARCHIVE_BYTES)
+    verify_conn_server_archive_for_arch(path, LinuxArchitecture::X86_64)
 }
 
-fn verify_conn_server_archive_with_limit(path: &Path, max_decompressed: u64) -> Result<(), String> {
+pub(crate) fn verify_conn_server_archive_for_arch(
+    path: &Path,
+    arch: LinuxArchitecture,
+) -> Result<(), String> {
+    verify_conn_server_archive_with_limit(path, arch, MAX_DECOMPRESSED_ARCHIVE_BYTES)
+}
+
+fn expected_elf_machine(arch: LinuxArchitecture) -> (u16, &'static str) {
+    match arch {
+        LinuxArchitecture::X86_64 => (ELF_MACHINE_X86_64, "x86_64"),
+        LinuxArchitecture::Aarch64 => (ELF_MACHINE_AARCH64, "aarch64"),
+    }
+}
+
+/// Validates from a streaming reader that `conn-server` is a static 64-bit little-endian ELF
+/// matching `arch` with no `PT_INTERP` program header.
+fn verify_static_elf_reader<R: io::Read>(
+    reader: &mut R,
+    entry_size: u64,
+    arch: LinuxArchitecture,
+) -> Result<(), String> {
+    let (expected_machine, expected_label) = expected_elf_machine(arch);
+    if entry_size < 64 {
+        return Err("Conn Server archive conn-server is not an ELF executable".into());
+    }
+    let mut header = [0u8; 64];
+    reader
+        .read_exact(&mut header)
+        .map_err(|e| format!("read conn-server ELF header: {e}"))?;
+    if header[0..4] != ELF_MAGIC {
+        return Err("Conn Server archive conn-server is not an ELF executable".into());
+    }
+    if header[4] != ELF_CLASS_64 || header[5] != ELF_DATA_LSB {
+        return Err("Conn Server archive conn-server is not a 64-bit little-endian ELF".into());
+    }
+    let e_type = u16::from_le_bytes([header[16], header[17]]);
+    if e_type != ELF_TYPE_EXEC && e_type != ELF_TYPE_DYN {
+        return Err(format!(
+            "Conn Server archive conn-server ELF type {e_type} is not an executable"
+        ));
+    }
+    let e_machine = u16::from_le_bytes([header[18], header[19]]);
+    if e_machine != expected_machine {
+        return Err(format!(
+            "Conn Server archive conn-server ELF machine {e_machine} is not {expected_label}"
+        ));
+    }
+    let e_phoff = u64::from_le_bytes([
+        header[32], header[33], header[34], header[35], header[36], header[37], header[38],
+        header[39],
+    ]);
+    let e_phentsize = u16::from_le_bytes([header[54], header[55]]);
+    let e_phnum = u16::from_le_bytes([header[56], header[57]]);
+    let Some(table_len_u64) = u64::from(e_phentsize).checked_mul(u64::from(e_phnum)) else {
+        return Err(
+            "Conn Server archive conn-server ELF program headers are missing or invalid".into(),
+        );
+    };
+    let table_end = e_phoff.checked_add(table_len_u64);
+    if e_phnum == 0
+        || e_phentsize < 56
+        || e_phoff < 64
+        || table_len_u64 > MAX_ELF_PHDR_BYTES
+        || table_end.is_none_or(|end| end > entry_size)
+    {
+        return Err(
+            "Conn Server archive conn-server ELF program headers are missing or invalid".into(),
+        );
+    }
+    let skip = e_phoff - 64;
+    if skip > 0 {
+        let skipped = io::copy(&mut reader.by_ref().take(skip), &mut io::sink())
+            .map_err(|e| format!("skip to conn-server ELF program headers: {e}"))?;
+        if skipped != skip {
+            return Err("Conn Server archive conn-server ELF program headers are truncated".into());
+        }
+    }
+    let table_len = usize::try_from(table_len_u64).map_err(|_| {
+        "Conn Server archive conn-server ELF program headers are too large".to_owned()
+    })?;
+    let mut phdrs = vec![0u8; table_len];
+    reader
+        .read_exact(&mut phdrs)
+        .map_err(|e| format!("read conn-server ELF program headers: {e}"))?;
+    let stride = usize::from(e_phentsize);
+    for i in 0..usize::from(e_phnum) {
+        let off = i * stride;
+        let p_type =
+            u32::from_le_bytes([phdrs[off], phdrs[off + 1], phdrs[off + 2], phdrs[off + 3]]);
+        if p_type == ELF_PT_INTERP {
+            return Err(
+                "Conn Server archive conn-server is dynamically linked (names a program interpreter)"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn verify_conn_server_archive_with_limit(
+    path: &Path,
+    arch: LinuxArchitecture,
+    max_decompressed: u64,
+) -> Result<(), String> {
     let meta = fs::metadata(path).map_err(|e| format!("stat Conn Server archive: {e}"))?;
     if meta.len() == 0 || meta.len() > MAX_CONN_SERVER_BYTES {
         return Err(format!(
@@ -619,7 +798,7 @@ fn verify_conn_server_archive_with_limit(path: &Path, max_decompressed: u64) -> 
                 "Conn Server archive exceeds {MAX_ARCHIVE_INSPECT_ENTRIES} entries"
             ));
         }
-        let entry = entry.map_err(|e| format!("read Conn Server tar entry: {e}"))?;
+        let mut entry = entry.map_err(|e| format!("read Conn Server tar entry: {e}"))?;
         let kind = entry.header().entry_type();
         if kind == tar::EntryType::XGlobalHeader {
             continue;
@@ -645,7 +824,8 @@ fn verify_conn_server_archive_with_limit(path: &Path, max_decompressed: u64) -> 
 
         let entry_path = entry
             .path()
-            .map_err(|e| format!("invalid Conn Server tar entry path: {e}"))?;
+            .map_err(|e| format!("invalid Conn Server tar entry path: {e}"))?
+            .into_owned();
         let mut parts: Vec<&str> = Vec::new();
         for component in entry_path.components() {
             match component {
@@ -710,6 +890,7 @@ fn verify_conn_server_archive_with_limit(path: &Path, max_decompressed: u64) -> 
                         "Conn Server archive conn-server must be a non-empty executable".into(),
                     );
                 }
+                verify_static_elf_reader(&mut entry, size, arch)?;
                 has_conn_server = true;
             } else if rel == ["chrome.json"] {
                 if size == 0 {
@@ -880,87 +1061,113 @@ async fn reconcile_once(
         }
     };
 
-    let report = reconcile_with(
-        app_state,
-        backoff,
-        None,
-        async |previous| {
-            time::timeout(
-                CHECK_TIMEOUT,
-                release
-                    .source
-                    .newer_green_conn_server(&app_state.github_api, previous.as_deref()),
-            )
-            .await
-            .unwrap_or(Err(crate::github::GitHubError::Unavailable))
-            .map_err(|err| err.to_string())
-        },
-        async |commit, staging_dir| {
-            release
-                .source
-                .download(
-                    &app_state.github_api,
-                    Binary::ConnServer(Platform::LinuxX86_64),
-                    &commit,
-                    &staging_dir,
+    let mut retry_after = None;
+    for arch in [LinuxArchitecture::X86_64, LinuxArchitecture::Aarch64] {
+        let platform = platform_for_linux_arch(arch);
+        let report = reconcile_for_arch_with(
+            app_state,
+            arch,
+            backoff,
+            None,
+            async |previous| {
+                time::timeout(
+                    CHECK_TIMEOUT,
+                    release.source.newer_green_conn_server_for(
+                        &app_state.github_api,
+                        platform,
+                        previous.as_deref(),
+                    ),
                 )
                 .await
+                .unwrap_or(Err(crate::github::GitHubError::Unavailable))
                 .map_err(|err| err.to_string())
-        },
-        |verified| {
-            publish_and_prune_linux_conn_server(app_state, &storage_cfg, &http, verified, None)
-        },
-        |record| verify_conn_server_retained_owned(&storage_cfg, &http, record),
-        async |commit| conn_server_meets_floor(&app_state.github_api, release, &commit).await,
-    )
-    .await;
+            },
+            async |commit, staging_dir| {
+                release
+                    .source
+                    .download(
+                        &app_state.github_api,
+                        Binary::ConnServer(platform),
+                        &commit,
+                        &staging_dir,
+                    )
+                    .await
+                    .map_err(|err| err.to_string())
+            },
+            |verified| {
+                publish_and_prune_linux_conn_server(
+                    app_state,
+                    arch,
+                    &storage_cfg,
+                    &http,
+                    verified,
+                    None,
+                )
+            },
+            |record| verify_conn_server_retained_owned(&storage_cfg, &http, record),
+            async |commit| conn_server_meets_floor(&app_state.github_api, release, &commit).await,
+        )
+        .await;
 
-    if !report.errors.is_empty() {
-        tracing::warn!(
-            active_commit = ?report.active_commit,
-            mirrored_commit = ?report.mirrored_commit,
-            admitted = report.admitted_operations.len(),
-            errors = ?report.errors,
-            "linux Conn Server sync completed with non-fatal warnings"
-        );
-    } else if report.mirrored_commit.is_some()
-        || !report.admitted_operations.is_empty()
-        || !report.deferred.is_empty()
-        || !report.skipped_unknown.is_empty()
-    {
-        tracing::info!(
-            active_commit = ?report.active_commit,
-            mirrored_commit = ?report.mirrored_commit,
-            admitted = report.admitted_operations.len(),
-            skipped_converged = report.skipped_converged.len(),
-            skipped_busy = report.skipped_busy.len(),
-            skipped_offline = report.skipped_offline.len(),
-            current = report.count(ConnServerRollout::Current),
-            deferred = report.count(ConnServerRollout::Deferred),
-            missing = report.count(ConnServerRollout::Missing),
-            outdated = report.count(ConnServerRollout::Outdated),
-            failed = report.count(ConnServerRollout::Failed),
-            unknown = report.count(ConnServerRollout::Unknown),
-            rollout_complete = report.complete(),
-            "linux Conn Server sync completed"
-        );
+        if !report.errors.is_empty() {
+            tracing::warn!(
+                arch = arch.machine(),
+                active_commit = ?report.active_commit,
+                mirrored_commit = ?report.mirrored_commit,
+                admitted = report.admitted_operations.len(),
+                errors = ?report.errors,
+                "linux Conn Server sync completed with non-fatal warnings"
+            );
+        } else if report.mirrored_commit.is_some()
+            || !report.admitted_operations.is_empty()
+            || !report.deferred.is_empty()
+            || !report.skipped_unknown.is_empty()
+        {
+            tracing::info!(
+                arch = arch.machine(),
+                active_commit = ?report.active_commit,
+                mirrored_commit = ?report.mirrored_commit,
+                admitted = report.admitted_operations.len(),
+                skipped_converged = report.skipped_converged.len(),
+                skipped_busy = report.skipped_busy.len(),
+                skipped_offline = report.skipped_offline.len(),
+                current = report.count(ConnServerRollout::Current),
+                deferred = report.count(ConnServerRollout::Deferred),
+                missing = report.count(ConnServerRollout::Missing),
+                outdated = report.count(ConnServerRollout::Outdated),
+                failed = report.count(ConnServerRollout::Failed),
+                unknown = report.count(ConnServerRollout::Unknown),
+                rollout_complete = report.complete(),
+                "linux Conn Server sync completed"
+            );
+        }
+
+        if let ReconcileOutcome::RetryAfter(delay) = report.outcome() {
+            merge_retry(&mut retry_after, delay);
+        }
     }
 
-    report.outcome()
+    match retry_after {
+        Some(delay) => ReconcileOutcome::RetryAfter(delay),
+        None => ReconcileOutcome::Idle,
+    }
 }
 
 async fn publish_and_prune_linux_conn_server(
     app_state: &AppState,
+    arch: LinuxArchitecture,
     storage_cfg: &ReleaseStorageConfig,
     http: &reqwest::Client,
     verified: VerifiedConnServerArchive,
     fixed_now: Option<DateTime<Utc>>,
 ) -> Result<PublicationRecord, String> {
+    let artifact_key = ArtifactKey::linux_conn_server_for_arch(arch);
+    let platform = platform_for_linux_arch(arch);
     let s3 = storage_cfg.s3(http);
     let outcome = publish_artifact_with_options(
         &s3,
         &PublishRequest {
-            artifact_key: ArtifactKey::linux_conn_server(),
+            artifact_key: artifact_key.clone(),
             revision: &verified.commit,
             archive_filename: &verified.filename,
             archive_path: &verified.path,
@@ -969,7 +1176,7 @@ async fn publish_and_prune_linux_conn_server(
             signing_operation_id: None,
             metadata: json!({
                 "source": "builds-main",
-                "platform": Platform::LinuxX86_64.as_str(),
+                "platform": platform.as_str(),
                 "commit": &verified.commit,
             }),
         },
@@ -977,7 +1184,7 @@ async fn publish_and_prune_linux_conn_server(
         current_time(fixed_now),
     )
     .await
-    .map_err(|err| format!("publish linux/conn-server to S3: {err}"))?;
+    .map_err(|err| format!("publish {} to S3: {err}", artifact_key.as_str()))?;
 
     let (outcome_label, archive_key, record) = match outcome {
         PublishOutcome::Published { paths, record, .. } => ("published", paths.archive_key, record),
@@ -990,8 +1197,8 @@ async fn publish_and_prune_linux_conn_server(
         Some(storage_cfg),
         Some(http),
         &PruneOptions {
-            artifact_keys: Some(vec![ArtifactKey::linux_conn_server()]),
-            newly_published: Some((ArtifactKey::linux_conn_server(), verified.commit.clone())),
+            artifact_keys: Some(vec![artifact_key.clone()]),
+            newly_published: Some((artifact_key.clone(), verified.commit.clone())),
             now: current_time(fixed_now),
             node_states: Some(&app_state.node_states),
             ..PruneOptions::default()
@@ -1006,6 +1213,7 @@ async fn publish_and_prune_linux_conn_server(
         .sum();
     if !prune_report.errors.is_empty() {
         tracing::warn!(
+            arch = arch.machine(),
             commit = %verified.commit,
             pruned_s3_revisions,
             errors = ?prune_report.errors,
@@ -1020,6 +1228,7 @@ async fn publish_and_prune_linux_conn_server(
         None,
         json!({
             "outcome": outcome_label,
+            "platform": platform.as_str(),
             "archive_key": archive_key,
             "sha256": &verified.sha256,
             "bytes": verified.bytes,
@@ -1031,22 +1240,64 @@ async fn publish_and_prune_linux_conn_server(
     Ok(record)
 }
 
-/// Core injectable discovery + verification + S3 mirror + scoped `app-dev` rollout pass.
+/// Core injectable discovery + verification + S3 mirror + scoped `app-dev` rollout pass for
+/// Linux `x86_64`.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reconcile_with<F1, F2, F3, F4, F5, Fut1, Fut2, Fut3, Fut4, Fut5>(
+    app_state: &AppState,
+    backoff: &Mutex<RolloutBackoff>,
+    fixed_now: Option<DateTime<Utc>>,
+    newer_conn_server: F1,
+    download_conn_server: F2,
+    publish_conn_server: F3,
+    verify_retained: F4,
+    meets_floor: F5,
+) -> ReconcileReport
+where
+    F5: FnMut(String) -> Fut5,
+    Fut5: Future<Output = Result<bool, String>>,
+    F1: FnOnce(Option<String>) -> Fut1,
+    Fut1: Future<Output = Result<Option<String>, String>>,
+    F2: FnOnce(String, PathBuf) -> Fut2,
+    Fut2: Future<Output = Result<Option<Download>, String>>,
+    F3: FnMut(VerifiedConnServerArchive) -> Fut3,
+    Fut3: Future<Output = Result<PublicationRecord, String>>,
+    F4: FnMut(PublicationRecord) -> Fut4,
+    Fut4: Future<Output = Result<(), String>>,
+{
+    reconcile_for_arch_with(
+        app_state,
+        LinuxArchitecture::X86_64,
+        backoff,
+        fixed_now,
+        newer_conn_server,
+        download_conn_server,
+        publish_conn_server,
+        verify_retained,
+        meets_floor,
+    )
+    .await
+}
+
+/// Core injectable discovery + verification + S3 mirror + scoped `app-dev` rollout pass for `arch`.
 ///
 /// Pass `fixed_now: None` in production so each stage (publish, prune, node freshness, backoff)
 /// samples a fresh `Utc::now()`, or `Some(ts)` in deterministic tests.
 ///
-/// Before promoting the active Linux Conn Server to any node, `verify_retained` must confirm that the
-/// selected release and every carried-forward retained release are fetchable from S3. Any
-/// unfetchable artifact refuses the promotion for this pass with a visible error.
+/// Before promoting the active Linux Conn Server to any node of `arch`, `verify_retained` must
+/// confirm that the selected release and every carried-forward retained release for `arch` are
+/// fetchable from S3. Any unfetchable artifact refuses the promotion for this pass with a visible
+/// error.
 ///
 /// `meets_floor` answers whether a commit is [`CONN_SERVER_FLOOR_COMMIT`] or descends from it on
 /// `main`. A discovered candidate below the floor is never mirrored, and an active publication
 /// below the floor (a rollback past it) is never promoted: both are refused with
 /// `conn_server.below_floor`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn reconcile_with<F1, F2, F3, F4, F5, Fut1, Fut2, Fut3, Fut4, Fut5>(
+pub(crate) async fn reconcile_for_arch_with<F1, F2, F3, F4, F5, Fut1, Fut2, Fut3, Fut4, Fut5>(
     app_state: &AppState,
+    arch: LinuxArchitecture,
     backoff: &Mutex<RolloutBackoff>,
     fixed_now: Option<DateTime<Utc>>,
     newer_conn_server: F1,
@@ -1069,12 +1320,13 @@ where
 {
     let mut report = ReconcileReport::default();
 
-    let mut active = match config::latest_active_linux_conn_server().await {
+    let mut active = match config::latest_active_linux_conn_server_for_arch(arch).await {
         Ok(record) => record,
         Err(err) => {
-            report
-                .errors
-                .push(format!("load active Linux Conn Server publication: {err}"));
+            report.errors.push(format!(
+                "load active Linux {} Conn Server publication: {err}",
+                arch.machine()
+            ));
             merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
             return report;
         }
@@ -1120,7 +1372,14 @@ where
         }
     };
     if let Some(commit) = candidate {
-        match mirror_candidate(&commit, download_conn_server, &mut publish_conn_server).await {
+        match mirror_candidate(
+            arch,
+            &commit,
+            download_conn_server,
+            &mut publish_conn_server,
+        )
+        .await
+        {
             Ok(Some(record)) => {
                 report.mirrored_commit = Some(commit);
                 active = Some(record);
@@ -1189,8 +1448,9 @@ where
     }
 
     // 3. Refuse promotion unless the selected release and every carried-forward retained release
-    //    are still fetchable from S3, so no node is pointed at, or falls back to, a missing archive.
-    let retained = match config::list_active_linux_conn_server().await {
+    //    for `arch` are still fetchable from S3, so no node is pointed at, or falls back to, a
+    //    missing archive.
+    let retained = match config::list_active_linux_conn_server_for_arch(arch).await {
         Ok(records) => records,
         Err(err) => {
             report.errors.push(format!(
@@ -1241,7 +1501,7 @@ where
     };
 
     for node in nodes {
-        if !node.agent || node.platform != "linux" {
+        if linux_arch_for_node(&node) != Some(arch) {
             continue;
         }
         let app = node
@@ -1461,6 +1721,7 @@ where
 }
 
 async fn mirror_candidate<F2, F3, Fut2, Fut3>(
+    arch: LinuxArchitecture,
     commit: &str,
     download_conn_server: F2,
     publish_conn_server: &mut F3,
@@ -1497,11 +1758,11 @@ where
         .map_err(|err| format!("downloaded Conn Server identity invalid: {err}"))?;
 
     let archive_path = download.file.path().to_path_buf();
-    tokio::task::spawn_blocking(move || verify_conn_server_archive(&archive_path))
+    tokio::task::spawn_blocking(move || verify_conn_server_archive_for_arch(&archive_path, arch))
         .await
         .map_err(|err| format!("Conn Server archive verify task panicked: {err}"))??;
 
-    let filename = Binary::ConnServer(Platform::LinuxX86_64).asset(commit);
+    let filename = Binary::ConnServer(platform_for_linux_arch(arch)).asset(commit);
     let record = publish_conn_server(VerifiedConnServerArchive {
         commit: commit.to_owned(),
         filename,
@@ -1613,15 +1874,38 @@ pub(super) mod tests {
         builder.append_data(&mut header, path, body).unwrap();
     }
 
+    fn minimal_static_elf(machine: u16, dynamic: bool) -> Vec<u8> {
+        let phnum: u16 = if dynamic { 2 } else { 1 };
+        let mut buf = vec![0u8; 64 + usize::from(phnum) * 56];
+        buf[0..4].copy_from_slice(&ELF_MAGIC);
+        buf[4] = ELF_CLASS_64;
+        buf[5] = ELF_DATA_LSB;
+        buf[6] = 1;
+        buf[16..18].copy_from_slice(&ELF_TYPE_DYN.to_le_bytes());
+        buf[18..20].copy_from_slice(&machine.to_le_bytes());
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&phnum.to_le_bytes());
+        buf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        if dynamic {
+            buf[120..124].copy_from_slice(&ELF_PT_INTERP.to_le_bytes());
+        }
+        buf
+    }
+
     fn valid_conn_server_download(dir: &Path) -> Download {
-        let top = "conn-server-0.8.0-linux-x64";
+        valid_conn_server_download_for_arch(dir, LinuxArchitecture::X86_64)
+    }
+
+    fn valid_conn_server_download_for_arch(dir: &Path, arch: LinuxArchitecture) -> Download {
+        let (top, machine) = match arch {
+            LinuxArchitecture::X86_64 => ("conn-server-0.8.0-linux-x64", ELF_MACHINE_X86_64),
+            LinuxArchitecture::Aarch64 => ("conn-server-0.8.0-linux-arm64", ELF_MACHINE_AARCH64),
+        };
+        let elf = minimal_static_elf(machine, false);
         build_tarball(dir, |b| {
-            append_file(
-                b,
-                &format!("{top}/conn-server"),
-                0o755,
-                b"#!/bin/sh\necho conn-server 0.8.0\n",
-            );
+            append_file(b, &format!("{top}/conn-server"), 0o755, &elf);
             append_file(b, &format!("{top}/chrome.json"), 0o644, b"{}");
             append_file(
                 b,
@@ -1783,9 +2067,11 @@ pub(super) mod tests {
         let good = valid_conn_server_download(dir.path());
         assert_eq!(verify_conn_server_archive(good.file.path()), Ok(()));
 
+        let valid_x64 = minimal_static_elf(ELF_MACHINE_X86_64, false);
+
         // Symlink inside archive is rejected.
         let symlink_dl = build_tarball(dir.path(), |b| {
-            append_file(b, "top/conn-server", 0o755, b"bin");
+            append_file(b, "top/conn-server", 0o755, &valid_x64);
             append_file(b, "top/chrome.json", 0o644, b"{}");
             append_file(b, "top/sdk-host/index.mjs", 0o644, b"ok");
             let mut h = tar::Header::new_gnu();
@@ -1802,7 +2088,7 @@ pub(super) mod tests {
 
         // Hard link is rejected.
         let hardlink_dl = build_tarball(dir.path(), |b| {
-            append_file(b, "top/conn-server", 0o755, b"bin");
+            append_file(b, "top/conn-server", 0o755, &valid_x64);
             append_file(b, "top/chrome.json", 0o644, b"{}");
             append_file(b, "top/sdk-host/index.mjs", 0o644, b"ok");
             let mut h = tar::Header::new_gnu();
@@ -1835,7 +2121,7 @@ pub(super) mod tests {
 
         // Multiple top-level dirs rejected.
         let multi_dl = build_tarball(dir.path(), |b| {
-            append_file(b, "dir-a/conn-server", 0o755, b"bin");
+            append_file(b, "dir-a/conn-server", 0o755, &valid_x64);
             append_file(b, "dir-b/chrome.json", 0o644, b"{}");
             append_file(b, "dir-a/sdk-host/index.mjs", 0o644, b"ok");
         });
@@ -1847,7 +2133,7 @@ pub(super) mod tests {
 
         // Non-executable conn-server rejected.
         let non_exec_dl = build_tarball(dir.path(), |b| {
-            append_file(b, "top/conn-server", 0o644, b"bin");
+            append_file(b, "top/conn-server", 0o644, &valid_x64);
             append_file(b, "top/chrome.json", 0o644, b"{}");
             append_file(b, "top/sdk-host/index.mjs", 0o644, b"ok");
         });
@@ -1859,7 +2145,7 @@ pub(super) mod tests {
 
         // Missing sdk-host/index.mjs rejected.
         let missing_sdk = build_tarball(dir.path(), |b| {
-            append_file(b, "top/conn-server", 0o755, b"bin");
+            append_file(b, "top/conn-server", 0o755, &valid_x64);
             append_file(b, "top/chrome.json", 0o644, b"{}");
         });
         assert!(
@@ -1870,7 +2156,7 @@ pub(super) mod tests {
 
         // Missing sdk-host/drivers/claude.mjs rejected (parity with agent REQUIRED_FILES).
         let missing_claude = build_tarball(dir.path(), |b| {
-            append_file(b, "top/conn-server", 0o755, b"bin");
+            append_file(b, "top/conn-server", 0o755, &valid_x64);
             append_file(b, "top/chrome.json", 0o644, b"{}");
             append_file(b, "top/sdk-host/index.mjs", 0o644, b"ok");
             append_file(
@@ -1888,7 +2174,7 @@ pub(super) mod tests {
 
         // Missing claude-agent-sdk package.json rejected.
         let missing_pkg = build_tarball(dir.path(), |b| {
-            append_file(b, "top/conn-server", 0o755, b"bin");
+            append_file(b, "top/conn-server", 0o755, &valid_x64);
             append_file(b, "top/chrome.json", 0o644, b"{}");
             append_file(b, "top/sdk-host/index.mjs", 0o644, b"ok");
             append_file(b, "top/sdk-host/drivers/claude.mjs", 0o644, b"ok");
@@ -1900,8 +2186,10 @@ pub(super) mod tests {
         );
 
         // Decompression bomb exceeding bounded decompressed limit is rejected.
+        let mut oversized_elf = valid_x64.clone();
+        oversized_elf.resize(4096, 0);
         let bomb_dl = build_tarball(dir.path(), |b| {
-            append_file(b, "top/conn-server", 0o755, &vec![b'A'; 4096]);
+            append_file(b, "top/conn-server", 0o755, &oversized_elf);
             append_file(b, "top/chrome.json", 0o644, b"{}");
             append_file(b, "top/sdk-host/index.mjs", 0o644, b"ok");
             append_file(b, "top/sdk-host/drivers/claude.mjs", 0o644, b"ok");
@@ -1913,15 +2201,81 @@ pub(super) mod tests {
             );
         });
         assert!(
-            verify_conn_server_archive_with_limit(bomb_dl.file.path(), 2048)
-                .unwrap_err()
-                .contains("exceeds")
+            verify_conn_server_archive_with_limit(
+                bomb_dl.file.path(),
+                LinuxArchitecture::X86_64,
+                2048
+            )
+            .unwrap_err()
+            .contains("exceeds")
         );
 
         // Corrupt non-gzip bytes rejected.
         let mut bad_gz = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         bad_gz.write_all(b"not-a-gzip-archive").unwrap();
         assert!(verify_conn_server_archive(bad_gz.path()).is_err());
+
+        // ARM64 archive verification accepts static aarch64 and refuses cross-arch / dynamic / non-ELF.
+        let good_arm = valid_conn_server_download_for_arch(dir.path(), LinuxArchitecture::Aarch64);
+        assert_eq!(
+            verify_conn_server_archive_for_arch(good_arm.file.path(), LinuxArchitecture::Aarch64),
+            Ok(())
+        );
+        // x86_64 archive rejected when verifying for ARM64, and vice versa.
+        assert!(
+            verify_conn_server_archive_for_arch(good.file.path(), LinuxArchitecture::Aarch64)
+                .unwrap_err()
+                .contains("not aarch64")
+        );
+        assert!(
+            verify_conn_server_archive_for_arch(good_arm.file.path(), LinuxArchitecture::X86_64)
+                .unwrap_err()
+                .contains("not x86_64")
+        );
+        // Dynamically linked (PT_INTERP) binary is rejected.
+        let dynamic_arm = build_tarball(dir.path(), |b| {
+            append_file(
+                b,
+                "top/conn-server",
+                0o755,
+                &minimal_static_elf(ELF_MACHINE_AARCH64, true),
+            );
+            append_file(b, "top/chrome.json", 0o644, b"{}");
+            append_file(b, "top/sdk-host/index.mjs", 0o644, b"ok");
+            append_file(b, "top/sdk-host/drivers/claude.mjs", 0o644, b"ok");
+            append_file(
+                b,
+                "top/sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json",
+                0o644,
+                b"{}",
+            );
+        });
+        assert!(
+            verify_conn_server_archive_for_arch(
+                dynamic_arm.file.path(),
+                LinuxArchitecture::Aarch64
+            )
+            .unwrap_err()
+            .contains("dynamically linked")
+        );
+        // Non-ELF script is rejected.
+        let script_arm = build_tarball(dir.path(), |b| {
+            append_file(b, "top/conn-server", 0o755, b"#!/bin/sh\necho ok\n");
+            append_file(b, "top/chrome.json", 0o644, b"{}");
+            append_file(b, "top/sdk-host/index.mjs", 0o644, b"ok");
+            append_file(b, "top/sdk-host/drivers/claude.mjs", 0o644, b"ok");
+            append_file(
+                b,
+                "top/sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json",
+                0o644,
+                b"{}",
+            );
+        });
+        assert!(
+            verify_conn_server_archive_for_arch(script_arm.file.path(), LinuxArchitecture::Aarch64)
+                .unwrap_err()
+                .contains("not an ELF")
+        );
     }
 
     fn with_conn_server_agent() -> Application {
@@ -3477,5 +3831,178 @@ pub(super) mod tests {
             "subsequent try_enter must succeed after panic cleanup"
         );
         assert!(!coord.should_continue_or_release());
+    }
+
+    async fn insert_arm64_node_with_roles(name: &str, roles: &[(&str, &str)]) {
+        insert_node_with_roles(name, "linux", roles).await;
+        let settings = orbit_proto::role_settings::RoleSettings {
+            linux_architecture: Some(LinuxArchitecture::Aarch64),
+            ..orbit_proto::role_settings::RoleSettings::default()
+        };
+        let encoded = serde_json::to_string(&settings).expect("encode settings");
+        db::sql("UPDATE nodes SET settings = ?1 WHERE name = ?2")
+            .expect("sql")
+            .bind(encoded)
+            .bind(name)
+            .update()
+            .await
+            .expect("update settings");
+    }
+
+    async fn seed_conn_server_publication_for_arch(
+        arch: LinuxArchitecture,
+        commit: &str,
+        sha_fill: char,
+        bytes: u64,
+        published_at: DateTime<Utc>,
+    ) -> PublicationRecord {
+        let key = ArtifactKey::linux_conn_server_for_arch(arch);
+        let filename = Binary::ConnServer(platform_for_linux_arch(arch)).asset(commit);
+        let paths = key.object_paths(commit, &filename).expect("paths");
+        let sha = sha_fill.to_string().repeat(64);
+        config::record_publication(&NewPublication {
+            artifact_key: &key.as_str(),
+            revision: commit,
+            s3_prefix: &paths.prefix,
+            archive_filename: &filename,
+            archive_sha256: &sha,
+            archive_bytes: bytes,
+            signing_operation_id: None,
+            published_at,
+        })
+        .await
+        .expect("record publication")
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn arm64_conn_server_never_falls_back_to_x86_and_rolls_out_per_architecture(
+        app: Application,
+    ) {
+        let state = test_state(&app).await;
+        let now = Utc::now();
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+
+        insert_node_with_roles("dev-x64", "linux", &[("app-dev", "pending")]).await;
+        insert_arm64_node_with_roles("dev-arm64", &[("app-dev", "pending")]).await;
+        let x64_node = db::get_node("dev-x64").await.unwrap().unwrap();
+        let arm_node = db::get_node("dev-arm64").await.unwrap().unwrap();
+        assert!(!x64_node.is_linux_arm64());
+        assert!(arm_node.is_linux_arm64());
+
+        // Publish ONLY x86_64: ARM64 must see no target and refuse pin minting (no x86 fallback).
+        let x64_commit = commit_sha(0x91);
+        seed_conn_server_publication_for_arch(
+            LinuxArchitecture::X86_64,
+            &x64_commit,
+            'a',
+            2048,
+            now,
+        )
+        .await;
+
+        let x64_target = conn_server_target(&x64_node).await.unwrap().unwrap();
+        assert_eq!(x64_target.commit, x64_commit);
+        assert_eq!(conn_server_target(&arm_node).await.unwrap(), None);
+        assert_eq!(
+            mint_active_conn_server_pin_for_arch_at(LinuxArchitecture::Aarch64, now, async |_| Ok(
+                true
+            ))
+            .await,
+            Err(ConnServerPinError::NotPublished)
+        );
+
+        // Publish ARM64: each architecture gets its own commit and S3 key prefix.
+        let arm_commit = commit_sha(0x92);
+        seed_conn_server_publication_for_arch(
+            LinuxArchitecture::Aarch64,
+            &arm_commit,
+            'b',
+            4096,
+            now + TimeDelta::seconds(1),
+        )
+        .await;
+
+        let arm_target = conn_server_target(&arm_node).await.unwrap().unwrap();
+        assert_eq!(arm_target.commit, arm_commit);
+        let x64_pin =
+            mint_active_conn_server_pin_for_arch_at(LinuxArchitecture::X86_64, now, async |_| {
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        let arm_pin =
+            mint_active_conn_server_pin_for_arch_at(LinuxArchitecture::Aarch64, now, async |_| {
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        assert!(
+            x64_pin.url.as_str().contains("/linux/conn-server/"),
+            "{}",
+            x64_pin.url.as_str()
+        );
+        assert!(
+            arm_pin.url.as_str().contains("/linux/conn-server-aarch64/"),
+            "{}",
+            arm_pin.url.as_str()
+        );
+        assert_ne!(x64_pin.identity.commit, arm_pin.identity.commit);
+
+        // Reconciling ARM64 only targets ARM64 nodes and never touches x86_64 nodes (and vice versa).
+        crate::presence::test_seen("dev-x64", "0.1.0", now)
+            .await
+            .unwrap();
+        crate::presence::test_seen("dev-arm64", "0.1.0", now)
+            .await
+            .unwrap();
+        record_node_state(&state, "dev-x64", None, now);
+        record_node_state(&state, "dev-arm64", None, now);
+        let backoff = Mutex::new(RolloutBackoff::default());
+
+        let arm_report = reconcile_for_arch_with(
+            &state,
+            LinuxArchitecture::Aarch64,
+            &backoff,
+            Some(now),
+            async |_| Ok(None),
+            async |_, _| unreachable!(),
+            |_| async { unreachable!() },
+            async |_| Ok(()),
+            async |_| Ok(true),
+        )
+        .await;
+        assert!(arm_report.errors.is_empty(), "{:?}", arm_report.errors);
+        assert!(arm_report.admitted_operations.is_empty());
+        assert_eq!(
+            arm_report.active_commit.as_deref(),
+            Some(arm_commit.as_str())
+        );
+        assert_eq!(
+            arm_report.states,
+            BTreeMap::from([("dev-arm64".to_owned(), ConnServerRollout::Missing)])
+        );
+
+        let x64_report = reconcile_for_arch_with(
+            &state,
+            LinuxArchitecture::X86_64,
+            &backoff,
+            Some(now),
+            async |_| Ok(None),
+            async |_, _| unreachable!(),
+            |_| async { unreachable!() },
+            async |_| Ok(()),
+            async |_| Ok(true),
+        )
+        .await;
+        assert!(x64_report.errors.is_empty(), "{:?}", x64_report.errors);
+        assert!(x64_report.admitted_operations.is_empty());
+        assert_eq!(
+            x64_report.active_commit.as_deref(),
+            Some(x64_commit.as_str())
+        );
+        assert_eq!(
+            x64_report.states,
+            BTreeMap::from([("dev-x64".to_owned(), ConnServerRollout::Missing)])
+        );
     }
 }

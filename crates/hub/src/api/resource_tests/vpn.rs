@@ -78,7 +78,7 @@ fn vpn_bootstrap() -> Application {
     crate::app::testing_with(|state| {
         state.node_add_timeout = chrono::TimeDelta::zero();
         state.bootstrap = SSH.clone();
-        state.hooks.resolve_bootstrap_agent = Some(|_| {
+        state.hooks.resolve_bootstrap_agent = Some(|_, _| {
             Box::pin(async {
                 Ok(Some(bootstrap::ResolvedAgent {
                     agent: bootstrap::Agent {

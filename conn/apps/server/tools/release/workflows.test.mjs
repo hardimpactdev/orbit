@@ -539,27 +539,40 @@ test("conn-server: the shared build reuses the release Linux job's pins and lock
   NodeAssert.equal(envValue(build, "NODE_VERSION"), envValue(release, "NODE_VERSION"));
   const buildJobs = jobBlocks(build);
   const archive = buildJobs.archive;
+  const archiveArm = buildJobs["archive-aarch64"];
   const linux = jobBlocks(release).linux;
+  NodeAssert.ok(archiveArm, "conn-server-linux-build.yml defines archive-aarch64");
   for (const line of ["targets: x86_64-unknown-linux-musl", "sudo apt-get update -q && sudo apt-get install -y -q musl-tools"]) {
     NodeAssert.ok(archive.includes(line), line);
     NodeAssert.ok(linux.includes(line), line);
   }
+  for (const line of ["targets: aarch64-unknown-linux-musl", "sudo apt-get update -q && sudo apt-get install -y -q musl-tools"]) {
+    NodeAssert.ok(archiveArm.includes(line), line);
+  }
   // Each job checks out the whole tree: a sparse checkout is blob-less, and its promisor fetch has no retry.
-  for (const block of [archive, linux]) {
+  for (const block of [archive, archiveArm, linux]) {
     NodeAssert.doesNotMatch(block, /sparse-checkout|blob:none/);
   }
   for (const action of ["actions/checkout@", "dtolnay/rust-toolchain@", "actions/setup-node@"]) {
     const pin = (text) => new RegExp(`uses: (${action.replace(/[/@]/g, "\\$&")}[0-9a-f]{40})`).exec(text)?.[1];
     NodeAssert.equal(pin(archive), pin(linux), action);
+    NodeAssert.equal(pin(archiveArm), pin(linux), `${action} (aarch64)`);
   }
   NodeAssert.match(archive, /cargo metadata --locked --no-deps/);
+  NodeAssert.match(archiveArm, /cargo metadata --locked --no-deps/);
   NodeAssert.equal(build.match(/CARGO_TARGET_DIR="\$RUNNER_TEMP\/target" node tools\/release-tarball\.mjs --platform linux-x64/g)?.length, 1);
+  NodeAssert.equal(build.match(/CARGO_TARGET_DIR="\$RUNNER_TEMP\/target" node tools\/release-tarball\.mjs --platform linux-arm64/g)?.length, 1);
   NodeAssert.doesNotMatch(build, /target-[ab]/);
   NodeAssert.doesNotMatch(archive, /--binary/);
+  NodeAssert.doesNotMatch(archiveArm, /--binary/);
   NodeAssert.match(archive, /git log -1 --format=%ct HEAD/);
+  NodeAssert.match(archiveArm, /git log -1 --format=%ct HEAD/);
   NodeAssert.match(build, /CARGO_INCREMENTAL: 0/);
   NodeAssert.match(archive, /printf '%s {2}%s\\n' "\$digest" "\$archive"/);
   NodeAssert.match(archive, /archive="conn-server-\$GITHUB_SHA-linux-x86_64\.tar\.gz"/);
+  NodeAssert.match(archiveArm, /printf '%s {2}%s\\n' "\$digest" "\$archive"/);
+  NodeAssert.match(archiveArm, /archive="conn-server-\$GITHUB_SHA-linux-aarch64\.tar\.gz"/);
+  NodeAssert.match(archiveArm, /tools\/release\/conn-server-verify\.sh --platform linux-aarch64 "\$RUNNER_TEMP\/conn-server" "\$GITHUB_SHA" "\$VERSION" "\$digest"/);
   // The packager's sdk-host install is npm ci from the lockfile with a fresh cache per build.
   const tarball = NodeFS.readFileSync(NodePath.join(here, "../release-tarball.mjs"), "utf8");
   NodeAssert.match(tarball, /run\("npm", \["ci", "--omit=dev", "--omit=optional", "--ignore-scripts"/);
@@ -568,10 +581,13 @@ test("conn-server: the shared build reuses the release Linux job's pins and lock
 });
 
 test("conn-server: hosted runners, pinned actions, no persisted credentials, writes only to publish and prune", { skip: !NodeFS.existsSync(ROOT_WORKFLOWS) && "not in the Orbit monorepo" }, () => {
+  const allowedRunners = new Set(["ubuntu-24.04", "ubuntu-24.04-arm"]);
   for (const name of ["conn-server-linux.yml", "conn-server-linux-build.yml"]) {
     const text = connServerFile(name);
     NodeAssert.doesNotMatch(text, /self-hosted|orbit-nick|orbit-mini|secrets\./, name);
-    for (const runsOn of text.matchAll(/runs-on: (.+)/g)) NodeAssert.equal(runsOn[1].trim(), "ubuntu-24.04", name);
+    for (const runsOn of text.matchAll(/runs-on: (.+)/g)) {
+      NodeAssert.ok(allowedRunners.has(runsOn[1].trim()), `${name}: unexpected runner ${runsOn[1].trim()}`);
+    }
     for (const uses of text.matchAll(/uses: (\S+)/g)) {
       if (uses[1].startsWith("./")) NodeAssert.equal(uses[1], "./.github/workflows/conn-server-linux-build.yml");
       else NodeAssert.match(uses[1], /^[\w.-]+\/[\w.-]+(?:\/[\w.-]+)?@[0-9a-f]{40}$/, `${name}: ${uses[1]}`);
@@ -582,7 +598,7 @@ test("conn-server: hosted runners, pinned actions, no persisted credentials, wri
   }
   const connServer = connServerFile("conn-server-linux.yml");
   const jobs = jobBlocks(connServer);
-  NodeAssert.deepEqual(Object.keys(jobs), ["plan", "checks", "build", "publish", "verify", "prune"]);
+  NodeAssert.deepEqual(Object.keys(jobs), ["plan", "checks", "build", "publish", "verify", "verify-aarch64", "prune"]);
   NodeAssert.match(jobs.checks, /github\.py conn-server-checks "\$GITHUB_SHA"/);
   NodeAssert.doesNotMatch(jobs.checks, /contents: write/);
   NodeAssert.match(connServer, /^permissions: \{\}$/m);
@@ -591,11 +607,21 @@ test("conn-server: hosted runners, pinned actions, no persisted credentials, wri
   }
   NodeAssert.doesNotMatch(connServerFile("conn-server-linux-build.yml"), /contents: write/);
   NodeAssert.match(jobs.verify, /^ {4}name: Verify Linux Conn Server archive$/m);
+  NodeAssert.match(jobs.verify, /^ {4}runs-on: ubuntu-24\.04$/m);
   NodeAssert.doesNotMatch(jobs.verify, /GH_TOKEN|github\.token/);
   NodeAssert.match(jobs.verify, /releases\/download\/builds-main\/\$name/);
   NodeAssert.match(jobs.verify, /tools\/release\/conn-server-verify\.sh "\$RUNNER_TEMP\/download" "\$GITHUB_SHA" "\$VERSION" "\$SHA256"/);
   NodeAssert.match(jobs.verify, /archive="conn-server-\$GITHUB_SHA-linux-x86_64\.tar\.gz"/);
   NodeAssert.equal([...jobs.verify.matchAll(/\bcurl\b/g)].length, 1, "one pair is downloaded");
+  const verifyArm = jobs["verify-aarch64"];
+  NodeAssert.match(verifyArm, /^ {4}name: Verify Linux ARM64 Conn Server archive$/m);
+  NodeAssert.match(verifyArm, /^ {4}runs-on: ubuntu-24\.04-arm$/m);
+  NodeAssert.doesNotMatch(verifyArm, /GH_TOKEN|github\.token/);
+  NodeAssert.match(verifyArm, /releases\/download\/builds-main\/\$name/);
+  NodeAssert.match(verifyArm, /tools\/release\/conn-server-verify\.sh --platform linux-aarch64 "\$RUNNER_TEMP\/download" "\$GITHUB_SHA" "\$VERSION" "\$SHA256"/);
+  NodeAssert.match(verifyArm, /archive="conn-server-\$GITHUB_SHA-linux-aarch64\.tar\.gz"/);
+  NodeAssert.equal([...verifyArm.matchAll(/\bcurl\b/g)].length, 1, "one aarch64 pair is downloaded");
+  NodeAssert.match(jobs.prune, /needs: \[plan, publish, verify, verify-aarch64\]/);
   NodeAssert.match(connServer, /^on:\n {2}push:\n {4}branches: \[main\]\n/m);
   NodeAssert.doesNotMatch(connServer, /^concurrency:/m);
 });

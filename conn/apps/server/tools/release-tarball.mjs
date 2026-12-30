@@ -11,10 +11,11 @@
 // The server finds `sdk-host/index.mjs` beside its own binary (after it follows Orbit's link in
 // `bin/`) and runs it with `node` from PATH; Orbit's runtime folder gives Node 24.22.1.
 //
-// Usage: node tools/release-tarball.mjs [--platform linux-x64|macos-arm64] [--out <dir>]
+// Usage: node tools/release-tarball.mjs [--platform linux-x64|linux-arm64|macos-arm64] [--out <dir>]
 //          [--binary <prebuilt conn-server>]
-// linux-x64 (the default) builds on Linux x86_64 only (musl-gcc and GNU tar). It prints the
-// tarball's path and sha256, and writes `<tarball>.sha256` in `sha256sum` format.
+// linux-x64 (the default) builds on Linux x86_64 only (musl-gcc and GNU tar). linux-arm64 builds on
+// Linux aarch64 only (musl-gcc and GNU tar). Each prints the tarball's path and sha256, and writes
+// `<tarball>.sha256` in `sha256sum` format.
 // macos-arm64 builds on an arm64 Mac (target aarch64-apple-darwin) and writes the same layout
 // as the folder `<out>/conn-server-<version>-macos-arm64/`, without a tarball: the input of
 // tools/macos-app.sh, which signs it into Conn Server.app. The version is the workspace version
@@ -34,7 +35,24 @@ import { cargoBuildEnv, sealedNodeEnv } from "./sealed-env.mjs";
 
 /** Per platform: the Rust target and the host that builds it (`process.platform`, `arch`). */
 const PLATFORMS = {
-  "linux-x64": { target: "x86_64-unknown-linux-musl", os: "linux", arch: "x64", tarball: true },
+  "linux-x64": {
+    target: "x86_64-unknown-linux-musl",
+    os: "linux",
+    arch: "x64",
+    tarball: true,
+    cargoAlias: "build-musl-release",
+    ccEnv: "CC_x86_64_unknown_linux_musl",
+    elfLabel: "x86-64",
+  },
+  "linux-arm64": {
+    target: "aarch64-unknown-linux-musl",
+    os: "linux",
+    arch: "arm64",
+    tarball: true,
+    cargoAlias: "build-musl-aarch64-release",
+    ccEnv: "CC_aarch64_unknown_linux_musl",
+    elfLabel: "aarch64",
+  },
   "macos-arm64": { target: "aarch64-apple-darwin", os: "darwin", arch: "arm64", tarball: false },
 };
 /** What the tarball takes from helpers/sdk-host; nothing else (no build tools, no docs). */
@@ -97,19 +115,19 @@ const outDir = NodePath.resolve(option("--out") ?? NodePath.join(repo, "target/r
 let binary = option("--binary");
 if (binary === undefined) {
   const env = cargoBuildEnv(NodePath.join(work, "cargo"));
-  if (TARGET.endsWith("-musl")) env.CC_x86_64_unknown_linux_musl ??= "musl-gcc";
-  const args = TARGET === "x86_64-unknown-linux-musl"
-    ? ["build-musl-release"]
+  if (platform.ccEnv) env[platform.ccEnv] ??= "musl-gcc";
+  const args = platform.cargoAlias
+    ? [platform.cargoAlias]
     : ["build", "--locked", "--release", "--target", TARGET, "-p", "conn-server"];
   run("cargo", args, { cwd: repo, env });
   const targetDir = process.env.CARGO_TARGET_DIR ? NodePath.resolve(repo, process.env.CARGO_TARGET_DIR) : NodePath.join(repo, "target");
   binary = NodePath.join(targetDir, TARGET, "release", "conn-server");
 }
 binary = NodePath.resolve(binary);
-// Checked from the bytes before the binary runs: a dynamically linked (glibc) linux-x64 build
-// never reaches `--version`, let alone the tarball.
+// Checked from the bytes before the binary runs: a dynamically linked (glibc) or wrong-architecture
+// Linux build never reaches `--version`, let alone the tarball.
 const binaryProblems = releaseBinaryProblems(PLATFORM, binary);
-if (binaryProblems.length > 0) fail(`not a static x86-64 Linux executable:\n  ${binaryProblems.join("\n  ")}`);
+if (binaryProblems.length > 0) fail(`not a static ${platform.elfLabel ?? "Linux"} Linux executable:\n  ${binaryProblems.join("\n  ")}`);
 const reported = NodeChildProcess.spawnSync(binary, ["--version"], { encoding: "utf8", env: plainEnv });
 if (reported.status !== 0 || !reported.stdout.includes(version)) {
   fail(`${binary} --version printed ${JSON.stringify(reported.stdout ?? "")}, not version ${version}`);

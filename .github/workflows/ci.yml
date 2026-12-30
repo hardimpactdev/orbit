@@ -1262,6 +1262,63 @@ jobs:
             rm -rf -- assets
           fi
 
+  release-agent-linux-aarch64:
+    name: Build orbit-agent for Linux ARM64
+    needs: [plan]
+    if: >-
+      always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && needs.plan.result == 'success'
+      && needs.plan.outputs.agent_changed == 'true'
+      && needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    outputs:
+      run_attempt: ${{ steps.build.outputs.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          persist-credentials: false
+      - name: Verify pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          if [[ -x "$HOME/.cargo/bin/rustup" ]]; then
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rustup show active-toolchain
+          expected="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"
+          [[ -n "$expected" ]] || { echo "::error::Could not read toolchain channel from rust-toolchain.toml"; exit 1; }
+          actual="$(rustc --version)"
+          echo "$actual"
+          [[ "$actual" == "rustc ${expected} "* ]] || { echo "::error::Expected rustc ${expected}, got: ${actual}"; exit 1; }
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: needs.plan.outputs.clean != 'true'
+        with:
+          shared-key: release-orbit-agent-linux-aarch64-v1
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build and verify the release asset
+        id: build
+        run: |
+          set -euo pipefail
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          [[ "$(uname -m)" == "aarch64" ]] || { echo "::error::release-agent-linux-aarch64 requires an aarch64 runner, got $(uname -m)"; exit 1; }
+          cargo build --locked --release -p orbit-agent --bin orbit-agent
+          target_dir="${CARGO_TARGET_DIR:-target}"
+          rm -rf assets
+          mkdir assets
+          asset="orbit-agent-$GITHUB_SHA-linux-aarch64.tar.gz"
+          tar -czf "assets/$asset" -C "$target_dir/release" orbit-agent
+          tar -tzf "assets/$asset" | grep -Fx orbit-agent
+          (cd assets && sha256sum "$asset" > "$asset.sha256")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-orbit-agent-linux-aarch64-attempt-${{ github.run_attempt }}
+          path: assets/
+          if-no-files-found: error
+          retention-days: 7
+
   release-agent-darwin:
     name: Build orbit-agent for macOS
     needs: [plan]
@@ -1555,13 +1612,14 @@ jobs:
 
   publish:
     name: Publish main builds
-    needs: [plan, verdict, release-binaries, release-agent-darwin]
+    needs: [plan, verdict, release-binaries, release-agent-linux-aarch64, release-agent-darwin]
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
       && needs.plan.result == 'success' && needs.verdict.result == 'success'
       && (needs.plan.outputs.hub_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true' || needs.plan.outputs.bus_changed == 'true')
       && needs.plan.outputs.publish == 'true'
       && needs.release-binaries.result == 'success'
+      && (needs.release-agent-linux-aarch64.result == 'success' || needs.release-agent-linux-aarch64.result == 'skipped')
       && (needs.release-agent-darwin.result == 'success' || needs.release-agent-darwin.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -1571,12 +1629,14 @@ jobs:
       - name: Require same run attempt for release artifacts
         env:
           BINARIES_ATTEMPT: ${{ needs.release-binaries.outputs.run_attempt }}
+          LINUX_ARM64_ATTEMPT: ${{ needs.release-agent-linux-aarch64.outputs.run_attempt }}
           DARWIN_ATTEMPT: ${{ needs.release-agent-darwin.outputs.run_attempt }}
           AGENT_CHANGED: ${{ needs.plan.outputs.agent_changed }}
         run: |
           set -euo pipefail
-          if [[ "$BINARIES_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]] || [[ "$AGENT_CHANGED" == "true" && "$DARWIN_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
-            msg="Partial workflow rerun refused in Publish main builds (release-binaries attempt '${BINARIES_ATTEMPT:-missing}', release-agent-darwin attempt '${DARWIN_ATTEMPT:-skipped}', current attempt '$GITHUB_RUN_ATTEMPT'). Immutable per-attempt release artifacts cannot be promoted across attempts. Run a full workflow rerun ('Re-run all jobs') to rebuild and publish in one attempt."
+          if [[ "$BINARIES_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]] \
+            || [[ "$AGENT_CHANGED" == "true" && ( "$LINUX_ARM64_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$DARWIN_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ) ]]; then
+            msg="Partial workflow rerun refused in Publish main builds (release-binaries attempt '${BINARIES_ATTEMPT:-missing}', release-agent-linux-aarch64 attempt '${LINUX_ARM64_ATTEMPT:-skipped}', release-agent-darwin attempt '${DARWIN_ATTEMPT:-skipped}', current attempt '$GITHUB_RUN_ATTEMPT'). Immutable per-attempt release artifacts cannot be promoted across attempts. Run a full workflow rerun ('Re-run all jobs') to rebuild and publish in one attempt."
             echo "::error::$msg"
             {
               echo "### Partial Workflow Rerun Refused"
@@ -1634,7 +1694,7 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, remote-control, screen-helpers, docs, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, verdict, release-binaries, release-agent-darwin, publish, apple-signing-inputs]
+    needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, remote-control, screen-helpers, docs, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, verdict, release-binaries, release-agent-linux-aarch64, release-agent-darwin, publish, apple-signing-inputs]
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:

@@ -14,6 +14,9 @@ use serde_json::{Map, Value};
 
 /// The name of a Project's default Instance, its seed.
 pub const DEFAULT: &str = "default";
+/// An opt-in native build of a web project's default. It has its own Linux container
+/// and seed, but follows the primary's deployment decision.
+pub const ARM_DEFAULT: &str = "default-aarch64";
 
 /// What an Instance is for: a development container (`development`, the default), or a production Instance served by
 /// release containers.
@@ -139,6 +142,14 @@ impl Instance {
                 .as_deref()
                 .or(self.starting_commit.as_deref())
         }
+    }
+
+    pub fn is_arm_default(&self) -> bool {
+        self.name == ARM_DEFAULT && !self.is_production() && self.source_instance_id.is_none()
+    }
+
+    pub fn has_own_seed(&self) -> bool {
+        self.is_default() || self.is_arm_default()
     }
 
     pub fn is_default(&self) -> bool {
@@ -427,7 +438,7 @@ pub async fn default_auto_sleep_policy(
            AND node = (SELECT id FROM nodes WHERE name = ?2)
            AND status = 'active'
            AND kind = 'development'
-           AND name = 'default'
+           AND (name = 'default' OR (name = 'default-aarch64' AND source_instance_id IS NULL))
            AND NOT EXISTS (SELECT 1 FROM instance_vm_templates WHERE instance_id = instances.id)"
     ))?
     .bind(id)
@@ -646,6 +657,22 @@ pub async fn default_branch(project: &super::projects::Project) -> Result<Option
         return Ok(Some(branch.clone()));
     }
     Ok(by_name(project.id, DEFAULT).await?.and_then(|i| i.branch))
+}
+
+/// Native development builds that may have missed a deployment during a restart or outage.
+pub async fn arm_builds(node: Option<&str>) -> Result<Vec<i64>> {
+    sql(
+        "SELECT id FROM instances WHERE name = ?1 AND status = 'active'
+         AND kind = 'development' AND source_instance_id IS NULL
+         AND (?2 IS NULL OR node = (SELECT id FROM nodes WHERE name = ?2))",
+    )?
+    .bind(ARM_DEFAULT)
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(|row| row.try_get(0))
+    .collect()
 }
 
 pub async fn by_name(project_id: i64, name: &str) -> Result<Option<Instance>> {

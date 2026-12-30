@@ -205,7 +205,9 @@ async fn check(
         async |_| Ok(agent_candidate.map(str::to_owned)),
         async |sha, platform| {
             Ok(match platform {
-                Platform::LinuxX86_64 => ResolvedPin::linux(pin(&sha, DIGEST)),
+                Platform::LinuxX86_64 | Platform::LinuxAarch64 => {
+                    ResolvedPin::linux(pin(&sha, DIGEST))
+                }
                 Platform::DarwinArm64 => {
                     ResolvedPin::darwin(pin(&sha, DIGEST), DARWIN_BINARY_DIGEST.into())
                 }
@@ -767,7 +769,7 @@ fn platform_pin(sha: &str, platform: Platform) -> Release {
 fn platform_resolved_pin(sha: &str, platform: Platform) -> ResolvedPin {
     let release = platform_pin(sha, platform);
     match platform {
-        Platform::LinuxX86_64 => ResolvedPin::linux(release),
+        Platform::LinuxX86_64 | Platform::LinuxAarch64 => ResolvedPin::linux(release),
         Platform::DarwinArm64 => ResolvedPin::darwin(release, DARWIN_BINARY_DIGEST.into()),
     }
 }
@@ -1240,7 +1242,9 @@ async fn darwin_not_ready_blocks_every_platform_without_pausing_then_rechecks_af
         async |_| Ok(Some(AGENT.into())),
         async |sha, platform| match platform {
             Platform::DarwinArm64 => Err(darwin_not_ready_err("missing", true)),
-            Platform::LinuxX86_64 => Ok(platform_resolved_pin(&sha, platform)),
+            Platform::LinuxX86_64 | Platform::LinuxAarch64 => {
+                Ok(platform_resolved_pin(&sha, platform))
+            }
         },
         async |_| Ok(MigrationEligibility::Eligible),
         async |target, _| {
@@ -1510,7 +1514,9 @@ async fn initial_two_pass_migration_sequences_nick_before_mini_and_subsequent_up
                         };
                         let release = test_origin().pin(&sha, platform, tarball.into());
                         Ok(match platform {
-                            Platform::LinuxX86_64 => ResolvedPin::linux(release),
+                            Platform::LinuxX86_64 | Platform::LinuxAarch64 => {
+                                ResolvedPin::linux(release)
+                            }
                             Platform::DarwinArm64 => ResolvedPin::darwin(release, binary.into()),
                         })
                     },
@@ -4591,5 +4597,182 @@ async fn a_busy_mac_defers_without_spending_the_retry_budget_or_pausing(app: App
         count_tool_updates(CANARY_MAC_HOST, AGENT).await,
         MAX_INTERRUPTED_MACOS_RETRIES + 2,
         "the busy node retries"
+    );
+}
+
+async fn arm_linux_node(app_state: &AppState, name: &str, roles: &[&str], online: bool) {
+    use orbit_proto::role_settings::{LinuxArchitecture, RoleSettings};
+
+    let now = Utc::now();
+    db::insert_node_with_settings(
+        name,
+        "host",
+        &[],
+        &RoleSettings {
+            linux_architecture: Some(LinuxArchitecture::Aarch64),
+            ..RoleSettings::default()
+        },
+        None,
+        now,
+    )
+    .await
+    .unwrap();
+    for role in roles {
+        db::set_role(name, role, "active", now).await.unwrap();
+    }
+    if online {
+        let mut heartbeat = crate::presence::test_beat(name);
+        heartbeat.seal_key = app_state.bus.agent().unwrap().seal_key(name);
+        db::record_seal_key(name, &heartbeat.seal_key)
+            .await
+            .unwrap();
+        app_state.presence.test_put(heartbeat, now);
+    }
+}
+
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn mixed_linux_x86_arm64_and_macos_fleet_rollout_pins_each_architecture_distinctly(
+    app: Application,
+) {
+    record_serving().await;
+    let app_state = hub_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    node(&app_state, "x86-web", &[], true).await;
+    arm_linux_node(&app_state, "arm-web", &[], true).await;
+    mac(&app_state, "mac1", true).await;
+    // Seed a wrong-architecture x86_64 Hub pin at AGENT on arm-web to prove outdated() repins it.
+    let arm_tool = tool("arm-web").await;
+    tools::set_intent(
+        arm_tool.id,
+        Some(AGENT),
+        None,
+        Some(&platform_pin(AGENT, Platform::LinuxX86_64)),
+        "installed",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+
+    let agent = app_state.bus.agent().unwrap();
+    agent.hold_kind(action::TOOL_UPDATE);
+    let resolved = Mutex::new(Vec::new());
+    let Work::Fleet(rollout) = agent_pass(&app_state, true, &resolved).await else {
+        panic!("mixed Linux x86_64 + aarch64 fleet needs a converge rollout");
+    };
+    let mut resolved = resolved.into_inner().unwrap();
+    resolved.sort_by_key(|platform| platform.as_str());
+    assert_eq!(
+        resolved,
+        [
+            Platform::DarwinArm64,
+            Platform::LinuxAarch64,
+            Platform::LinuxX86_64,
+        ]
+    );
+    assert_eq!(
+        rollout.operation.input["nodes"],
+        json!(["arm-web", "x86-web"])
+    );
+    for (name, platform) in [
+        ("x86-web", Platform::LinuxX86_64),
+        ("arm-web", Platform::LinuxAarch64),
+        ("mac1", Platform::DarwinArm64),
+    ] {
+        let recorded = tool(name).await;
+        assert_eq!(recorded.desired_version.as_deref(), Some(AGENT), "{name}");
+        assert_eq!(
+            recorded.release,
+            Some(platform_pin(AGENT, platform)),
+            "{name}"
+        );
+    }
+    let id = rollout.operation.id;
+    rollout.start(&app_state);
+    finish(&app_state, id, db::Status::Succeeded).await;
+}
+
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn arm64_only_fleet_resolves_only_linux_aarch64_and_never_falls_back_to_x86(
+    app: Application,
+) {
+    record_serving().await;
+    let app_state = hub_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    arm_linux_node(&app_state, "arm-web", &[], true).await;
+
+    let resolved = Mutex::new(Vec::new());
+    let work = tick(
+        &app_state,
+        || Some(HUB.to_owned()),
+        async |_, _| {
+            Ok(Inspection {
+                head: AGENT.into(),
+                green: None,
+            })
+        },
+        async |_| Ok(Some(AGENT.into())),
+        async |_sha, platform| {
+            resolved.lock().unwrap().push(platform);
+            Err(crate::api::ApiError::new(
+                StatusCode::NOT_FOUND,
+                "hub.agent_asset_missing",
+                "No linux-aarch64 agent build exists for this commit.",
+            ))
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(work, Work::Idle), "{work:?}");
+    assert_eq!(resolved.into_inner().unwrap(), [Platform::LinuxAarch64]);
+    let failed = state().await.unwrap().latest.unwrap();
+    assert_eq!(failed.status, Status::Failed);
+    assert_eq!(
+        failed.error_code.as_deref(),
+        Some("hub.agent_asset_missing")
+    );
+    assert!(tool("arm-web").await.release.is_none());
+}
+
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn deferred_fifo_mixed_linux_fleet_rollout_applies_per_architecture_pins(app: Application) {
+    record_serving().await;
+    let app_state = hub_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    node(&app_state, "x86-web", &[], true).await;
+    arm_linux_node(&app_state, "arm-web", &[], true).await;
+
+    // Hold shared work on x86-web so fleet admission queues in Hub FIFO and persists deferred_agent_pin.
+    let shared = operations::record(
+        "x86-web",
+        operations::kinds::instances::DEPLOY,
+        json!({"instance_id": 106, "commit": AGENT}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(shared.status, db::Status::Running);
+
+    let resolved = Mutex::new(Vec::new());
+    let Work::Fleet(rollout) = agent_pass(&app_state, true, &resolved).await else {
+        panic!("expected queued fleet rollout");
+    };
+    assert_eq!(rollout.operation.status, db::Status::Queued);
+    assert!(tool("x86-web").await.release.is_none());
+    assert!(tool("arm-web").await.release.is_none());
+
+    // Finish the earlier shared operation so the queued fleet converge runs and applies both pins.
+    let id = rollout.operation.id;
+    rollout.start(&app_state);
+    operations::finish(shared.id, Ok(json!({"ok": true})))
+        .await
+        .unwrap();
+    finish(&app_state, id, db::Status::Succeeded).await;
+
+    assert_eq!(
+        tool("x86-web").await.release,
+        Some(platform_pin(AGENT, Platform::LinuxX86_64))
+    );
+    assert_eq!(
+        tool("arm-web").await.release,
+        Some(platform_pin(AGENT, Platform::LinuxAarch64))
     );
 }

@@ -23,6 +23,7 @@ sequenceDiagram
   participant D as Destination node<br/>orbit-agent
   participant W as Worker node<br/>orbit-agent
   C->>GW: instance:transfer<br/>POST /api/v1/instances/{instance}/transfer {node}
+    %%> - A development container cannot transfer between CPU architectures. Build the project's native default and make a new copy there.
   %%> Request:
   %%> - `POST /api/v1/instances/{instance}/transfer` with `{node}`, and optional `Idempotency-Key` header
   %%> Not built yet:

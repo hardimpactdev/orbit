@@ -43,12 +43,14 @@ impl VerifiedDarwinPin {
 
 /// A build target for a published Orbit binary.
 ///
-/// Linux is the default: its URLs, grants and stored pins carry no platform.
+/// Linux `x86_64` is the default: its URLs, grants and stored pins carry no platform.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
 pub enum Platform {
     #[default]
     #[serde(rename = "linux-x86_64")]
     LinuxX86_64,
+    #[serde(rename = "linux-aarch64")]
+    LinuxAarch64,
     #[serde(rename = "darwin-arm64")]
     DarwinArm64,
 }
@@ -57,6 +59,7 @@ impl Platform {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::LinuxX86_64 => "linux-x86_64",
+            Self::LinuxAarch64 => "linux-aarch64",
             Self::DarwinArm64 => "darwin-arm64",
         }
     }
@@ -64,14 +67,21 @@ impl Platform {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "linux-x86_64" => Some(Self::LinuxX86_64),
+            "linux-aarch64" => Some(Self::LinuxAarch64),
             "darwin-arm64" => Some(Self::DarwinArm64),
             _ => None,
         }
     }
 
-    /// The agent build a Node runs, by its recorded `platform`.
-    pub fn for_node(platform: &str) -> Option<Self> {
-        match platform {
+    /// Whether this target is a Linux Orbit Agent build.
+    pub const fn is_linux(self) -> bool {
+        matches!(self, Self::LinuxX86_64 | Self::LinuxAarch64)
+    }
+
+    /// The agent build a Node runs, by its recorded `platform` and Linux architecture.
+    pub fn for_node(node: &crate::db::Node) -> Option<Self> {
+        match node.platform.as_str() {
+            "linux" if node.is_linux_arm64() => Some(Self::LinuxAarch64),
             "linux" => Some(Self::LinuxX86_64),
             "macos" => Some(Self::DarwinArm64),
             _ => None,
@@ -283,8 +293,8 @@ impl AssetOrigin {
 
     /// Mints a short-lived signed download URL for `pin`.
     ///
-    /// Linux grants keep their original wire format; Darwin grants bind `platform` and the target
-    /// `node` into both the query string and HMAC signature.
+    /// Linux `x86_64` grants keep their original wire format; Linux `aarch64` grants bind `platform`;
+    /// Darwin grants bind `platform` and the target `node` into both the query string and HMAC signature.
     pub fn sign(&self, pin: &Release, node: &str) -> anyhow::Result<Release> {
         let mut release = pin.clone();
         let url = Url::parse(&pin.url)?;
@@ -292,7 +302,7 @@ impl AssetOrigin {
             .asset(&url)
             .ok_or_else(|| anyhow::anyhow!("invalid agent asset URL"))?;
         let bound_node = match platform {
-            Platform::LinuxX86_64 => None,
+            Platform::LinuxX86_64 | Platform::LinuxAarch64 => None,
             Platform::DarwinArm64 => {
                 anyhow::ensure!(
                     crate::api::valid_node_name(node),
@@ -451,11 +461,11 @@ impl Grant {
                     && crate::api::constant_time_eq(node.as_bytes(), caller_node.as_bytes())
             }
             (Platform::DarwinArm64, None) => false,
-            (Platform::LinuxX86_64, Some(node)) => {
+            (Platform::LinuxX86_64 | Platform::LinuxAarch64, Some(node)) => {
                 crate::api::valid_node_name(node)
                     && crate::api::constant_time_eq(node.as_bytes(), caller_node.as_bytes())
             }
-            (Platform::LinuxX86_64, None) => true,
+            (Platform::LinuxX86_64 | Platform::LinuxAarch64, None) => true,
         };
         binary_ok
             && node_ok
@@ -612,6 +622,7 @@ mod tests {
             let issue =
                 |platform, node| Grant::issue(KEY, &commit, binary, platform, node, &digest, 100);
             assert!(issue(Platform::LinuxX86_64, None).is_err());
+            assert!(issue(Platform::LinuxAarch64, Some("hub")).is_err());
             assert!(issue(Platform::DarwinArm64, Some("hub")).is_err());
             let mut grant = issue(Platform::LinuxX86_64, Some("hub")).unwrap();
             assert!(grant.verify(KEY, &commit, "hub", 100));
@@ -667,6 +678,9 @@ mod tests {
         let linux = parse(None, None).unwrap();
         assert_eq!(linux.platform, Platform::LinuxX86_64);
         assert_eq!(linux.node, None);
+        let linux_arm = parse(Some("linux-aarch64"), None).unwrap();
+        assert_eq!(linux_arm.platform, Platform::LinuxAarch64);
+        assert_eq!(linux_arm.node, None);
         let darwin = parse(Some("darwin-arm64"), Some("nick")).unwrap();
         assert_eq!(darwin.platform, Platform::DarwinArm64);
         assert_eq!(darwin.node.as_deref(), Some("nick"));
@@ -697,6 +711,16 @@ mod tests {
             linux.url,
             format!("https://gateway.orbit/api/v1/hub/agent-assets/{commit}/download")
         );
+        let linux_arm = origin.pin(&commit, Platform::LinuxAarch64, "b".repeat(64));
+        assert_eq!(
+            linux_arm.url,
+            format!("{}?platform=linux-aarch64", linux.url)
+        );
+        let parsed_arm = Url::parse(&linux_arm.url).unwrap();
+        assert_eq!(
+            origin.asset(&parsed_arm),
+            Some((commit.as_str(), Platform::LinuxAarch64))
+        );
         let darwin = origin.pin(&commit, Platform::DarwinArm64, "b".repeat(64));
         assert_eq!(
             darwin.url,
@@ -726,7 +750,11 @@ mod tests {
             commit()
         );
         assert!(origin.owns_pin(&base));
-        for good in ["?platform=darwin-arm64", "?platform=linux-x86_64"] {
+        for good in [
+            "?platform=darwin-arm64",
+            "?platform=linux-x86_64",
+            "?platform=linux-aarch64",
+        ] {
             assert!(origin.owns_pin(&format!("{base}{good}")), "{good}");
         }
         for bad in [
@@ -802,9 +830,69 @@ mod tests {
     }
 
     #[test]
+    fn download_grants_bind_the_platform_for_linux_aarch64() {
+        let commit = commit();
+        let digest = "b".repeat(64);
+        let mut arm = Grant::new(KEY, &commit, Platform::LinuxAarch64, None, &digest, 100).unwrap();
+        assert!(arm.verify(KEY, &commit, "arm-web", 100));
+        // Mutating platform to x86_64 or darwin fails HMAC verification.
+        for wrong in [Platform::LinuxX86_64, Platform::DarwinArm64] {
+            arm.platform = wrong;
+            assert!(!arm.verify(KEY, &commit, "arm-web", 100));
+        }
+        // An x86_64 grant cannot be replayed as linux-aarch64.
+        let mut x86 = Grant::new(KEY, &commit, Platform::LinuxX86_64, None, &digest, 100).unwrap();
+        x86.platform = Platform::LinuxAarch64;
+        assert!(!x86.verify(KEY, &commit, "arm-web", 100));
+    }
+
+    #[test]
     fn nodes_map_to_their_agent_build() {
-        assert_eq!(Platform::for_node("linux"), Some(Platform::LinuxX86_64));
-        assert_eq!(Platform::for_node("macos"), Some(Platform::DarwinArm64));
-        assert_eq!(Platform::for_node("windows"), None);
+        use orbit_proto::role_settings::{LinuxArchitecture, RoleSettings};
+
+        let make_node = |platform: &str, arch: Option<LinuxArchitecture>| crate::db::Node {
+            id: crate::node_id::NodeId::new(),
+            name: "n1".into(),
+            host: "10.0.0.2".into(),
+            version: None,
+            created_at: chrono::Utc::now(),
+            roles: Vec::new(),
+            nats_key: None,
+            seal_key: None,
+            platform: platform.into(),
+            wireguard_public_key: None,
+            wireguard_ip: None,
+            lan_ip: None,
+            dns_server_override: None,
+            agent: true,
+            settings: RoleSettings {
+                linux_architecture: arch,
+                ..RoleSettings::default()
+            },
+            offline_since: None,
+            tags: Vec::new(),
+            firewall: Default::default(),
+        };
+
+        assert_eq!(
+            Platform::for_node(&make_node("linux", None)),
+            Some(Platform::LinuxX86_64)
+        );
+        assert_eq!(
+            Platform::for_node(&make_node("linux", Some(LinuxArchitecture::X86_64))),
+            Some(Platform::LinuxX86_64)
+        );
+        assert_eq!(
+            Platform::for_node(&make_node("linux", Some(LinuxArchitecture::Aarch64))),
+            Some(Platform::LinuxAarch64)
+        );
+        assert_eq!(
+            Platform::for_node(&make_node("macos", None)),
+            Some(Platform::DarwinArm64)
+        );
+        assert_eq!(Platform::for_node(&make_node("windows", None)), None);
+        assert!(Platform::LinuxX86_64.is_linux());
+        assert!(Platform::LinuxAarch64.is_linux());
+        assert!(!Platform::DarwinArm64.is_linux());
     }
 }

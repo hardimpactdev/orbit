@@ -89,16 +89,17 @@ TRUSTED_EXCLUDED = _trusted_excluded()
 TRUSTED_EXCLUDED_TEST_PREFIXES = _trusted_excluded_test_prefixes()
 # Bumped whenever a proof's meaning changes, so proofs from older CI never match.
 PROOF_VERSION = "v3"
-# Only Linux publishes a Hub, orbit-dns or orbit-bus.
-# The agent also builds for Apple silicon Macs, whose pre-signing
-# `Orbit Agent.app` ZIP is validated as a release input and consumed by apple-signing-inputs.yml
-# rather than uploaded publicly to builds-main (historical Darwin assets on builds-main stay within retention).
+# Only Linux x86_64 publishes a Hub, orbit-dns or orbit-bus.
+# The agent builds for Linux x86_64, Linux ARM64 (both uploaded publicly to builds-main) and Apple
+# silicon Macs, whose pre-signing `Orbit Agent.app` ZIP is validated as a release input and consumed
+# by apple-signing-inputs.yml rather than uploaded publicly to builds-main (historical Darwin assets
+# on builds-main stay within retention).
 ASSET = re.compile(
-    r"(?!orbit-(?:hub|dns|bus)-[0-9a-f]{40}-darwin)"
+    r"(?!orbit-(?:hub|dns|bus)-[0-9a-f]{40}-(?:linux-aarch64|darwin))"
     r"(?P<binary>orbit-hub|orbit-agent|orbit-dns|orbit-bus)-(?P<commit>[0-9a-f]{40})"
-    r"-(?P<platform>linux-x86_64|darwin-arm64)(?:\.tar\.gz|\.zip)?(?:\.sha256)?"
+    r"-(?P<platform>linux-x86_64|linux-aarch64|darwin-arm64)(?:\.tar\.gz|\.zip)?(?:\.sha256)?"
 )
-PUBLIC_PLATFORMS = frozenset({"linux-x86_64"})
+PUBLIC_PLATFORMS = frozenset({"linux-x86_64", "linux-aarch64"})
 KEEP_BUILDS = 20
 ORPHAN_STARTER_SECONDS = 60 * 60
 _UTC_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
@@ -778,6 +779,7 @@ def publish(directory, sha, packages, *, channel=MAIN):
         if package == "orbit-agent":
             expected |= {
                 f"{package}-{sha}-linux-x86_64.tar.gz",
+                f"{package}-{sha}-linux-aarch64.tar.gz",
                 f"{package}-{sha}-darwin-arm64.zip",
             }
         elif package == "orbit-hub":
@@ -807,6 +809,23 @@ def publish(directory, sha, packages, *, channel=MAIN):
     release_id = rolling_release(repo, sha, channel=channel)
     existing = {asset["name"]: asset for asset in assets(release_id)}
 
+    # Validate every already-published asset/checksum digest before starting any upload,
+    # so a missing or mismatched digest on one platform fails closed before writing another.
+    for binary in public_binaries:
+        checksum = next(file for file in files if file.name == f"{binary}.sha256")
+        old = existing.get(binary)
+        checksum_bytes = checksum.read_bytes()
+        if old is not None and old["state"] == "uploaded":
+            digest = old.get("digest") or ""
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                raise ValueError(f"GitHub has no SHA-256 for the published asset: {binary}")
+            checksum_bytes = f"{digest.removeprefix('sha256:')}  {binary}\n".encode()
+        old_checksum = existing.get(checksum.name)
+        if old_checksum is not None and old_checksum["state"] == "uploaded":
+            expected = hashlib.sha256(checksum_bytes).hexdigest()
+            if old_checksum.get("digest") != f"sha256:{expected}":
+                raise ValueError(f"published checksum does not match the binary: {binary}")
+
     def publish_pair(binary):
         # The checksum goes last: with it, the pair looks deployable.
         file = next(file for file in files if file.name == binary)
@@ -816,17 +835,11 @@ def publish(directory, sha, packages, *, channel=MAIN):
             # A retry may produce different bytes. Finish the pair with the digest
             # of the published binary, which keeps the commit key immutable.
             digest = old.get("digest") or ""
-            if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-                raise ValueError(f"GitHub has no SHA-256 for the published asset: {binary}")
             checksum.write_text(f"{digest.removeprefix('sha256:')}  {binary}\n")
         else:
             upload(repo, file, old, channel=channel)
         old_checksum = existing.get(checksum.name)
-        if old_checksum is not None and old_checksum["state"] == "uploaded":
-            expected = hashlib.sha256(checksum.read_bytes()).hexdigest()
-            if old_checksum.get("digest") != f"sha256:{expected}":
-                raise ValueError(f"published checksum does not match the binary: {binary}")
-        else:
+        if old_checksum is None or old_checksum["state"] != "uploaded":
             upload(repo, checksum, old_checksum, channel=channel)
 
     with ThreadPoolExecutor(max_workers=PUBLISH_WORKERS) as pool:
@@ -854,8 +867,9 @@ def prune_builds(sha, *, channel=MAIN):
 CONN_SERVER_REPOSITORY = "hardimpactdev/orbit"
 CONN_SERVER_WORKFLOW = CONN_SERVER.path
 CONN_SERVER_PLATFORM = "linux-x86_64"
+CONN_SERVER_PLATFORMS = (CONN_SERVER_PLATFORM, "linux-aarch64")
 CONN_SERVER_ASSET = re.compile(
-    rf"conn-server-(?P<commit>[0-9a-f]{{40}})-{CONN_SERVER_PLATFORM}\.tar\.gz(?P<sidecar>\.sha256)?")
+    r"conn-server-(?P<commit>[0-9a-f]{40})-(?P<platform>linux-x86_64|linux-aarch64)\.tar\.gz(?P<sidecar>\.sha256)?")
 # GitHub enforces uniqueness per filename. Check the lock before and after creating it, then
 # bind the mutation and cleanup to the uploaded asset ID.
 CONN_SERVER_LOCK = "conn-server-publish.lock"
@@ -875,9 +889,11 @@ class ConnServerError(ValueError):
     """The Conn Server publication refused, before any write or leaving every existing file unchanged."""
 
 
-def conn_server_names(sha):
+def conn_server_names(sha, platform=CONN_SERVER_PLATFORM):
     """The published (archive, sidecar) pair of a commit."""
-    archive = f"conn-server-{sha}-{CONN_SERVER_PLATFORM}.tar.gz"
+    if platform not in CONN_SERVER_PLATFORMS:
+        raise ConnServerError(f"unsupported Linux Conn Server platform: {platform!r}")
+    archive = f"conn-server-{sha}-{platform}.tar.gz"
     return archive, f"{archive}.sha256"
 
 
@@ -983,7 +999,7 @@ def conn_server_protected_checks(sha, *, environ=None, wait=CHECKS_WAIT_SECONDS,
     return {"main": main_run}
 
 
-def conn_server_files(directory, sha):
+def conn_server_files(directory, sha, platform=CONN_SERVER_PLATFORM):
     """The archive, sidecar and digest in a staging folder that holds exactly this commit's pair.
 
     Any other name (another commit, platform or product, a duplicate, a nested or hidden file), a
@@ -993,7 +1009,7 @@ def conn_server_files(directory, sha):
     directory = Path(directory)
     if directory.is_symlink() or not directory.is_dir():
         raise ConnServerError(f"{directory}: not a folder")
-    archive, sidecar = conn_server_names(sha)
+    archive, sidecar = conn_server_names(sha, platform)
     found = sorted(path.relative_to(directory).as_posix() for path in directory.rglob("*"))
     if found != sorted([archive, sidecar]):
         raise ConnServerError(f"the staging folder must hold exactly {archive} and {sidecar}, not {found}")
@@ -1014,7 +1030,7 @@ def published_digest(asset):
     return digest.removeprefix("sha256:")
 
 
-def conn_server_actions(rows, sha, digests, channel=MAIN):
+def conn_server_actions(rows, sha, digests, channel=MAIN, platform=CONN_SERVER_PLATFORM):
     """What to write for this commit's pair, given the release's assets: [("delete", asset) |
     ("upload", name)], archive before sidecar. `digests` maps each name to its verified SHA-256.
 
@@ -1022,7 +1038,7 @@ def conn_server_actions(rows, sha, digests, channel=MAIN):
     stay immutable: a mismatch refuses everything before any write. A member GitHub never finished
     (`starter`) is deleted and uploaded again; a missing one is uploaded. A complete matching pair
     needs nothing."""
-    names = conn_server_names(sha)
+    names = conn_server_names(sha, platform)
     existing = {}
     for asset in rows:
         if asset.get("name") in names:
@@ -1152,13 +1168,13 @@ def lock_holder(job, environ=None):
     return f"{environ.get('GITHUB_RUN_ID', '')}-{environ.get('GITHUB_RUN_ATTEMPT', '')}-{job}"
 
 
-def conn_server_publish(directory, sha, *, expected=None, environ=None, channel=MAIN):
+def conn_server_publish(directory, sha, *, platform=CONN_SERVER_PLATFORM, expected=None, environ=None, channel=MAIN):
     """Upload this commit's verified Conn Server bytes to the channel's release (builds-main by
     default) in one locked pass; return the accepted SHA-256."""
     # Reviewed opt-in before any write (publishing.py): refuses while the channel's switch is off.
     require_channel(channel)
     conn_server_trusted_run(sha, environ)
-    archive, sidecar, digest = conn_server_files(directory, sha)
+    archive, sidecar, digest = conn_server_files(directory, sha, platform)
     if expected is not None and expected != digest:
         raise ConnServerError(f"{archive.name}: the staged archive is not the one the build verified "
                            f"({digest} against {expected})")
@@ -1170,13 +1186,13 @@ def conn_server_publish(directory, sha, *, expected=None, environ=None, channel=
     lock_id = acquire_conn_server_lock(repo, release_id, holder)
     try:
         rows = conn_server_locked_assets(release_id, holder, lock_id)
-        for action, target in conn_server_actions(rows, sha, digests, channel):
+        for action, target in conn_server_actions(rows, sha, digests, channel, platform):
             if action == "delete":
                 gh_delete_asset(repo, target)
             else:
                 gh("release", "upload", channel.tag, "--repo", repo, str(files[target]))
         # Read back: every member uploaded with exactly the verified digests.
-        if conn_server_actions(conn_server_locked_assets(release_id, holder, lock_id), sha, digests, channel):
+        if conn_server_actions(conn_server_locked_assets(release_id, holder, lock_id), sha, digests, channel, platform):
             raise ConnServerError(f"{archive.name}: the pair is still incomplete on {channel.tag} after the upload")
     finally:
         release_conn_server_lock(repo, release_id, holder, lock_id)
@@ -1192,23 +1208,24 @@ def conn_server_prunable(rows, history, protected, *, now=None):
     cannot see) and every `protected` commit is never pruned as a complete pair."""
     if now is None:
         now = time.time()
-    published = defaultdict(dict)
+    published = {p: defaultdict(dict) for p in CONN_SERVER_PLATFORMS}
     stale_starters = []
     for asset in rows:
         match = CONN_SERVER_ASSET.fullmatch(text(asset, "name"))
         if not match:
             continue
         if asset.get("state") == "uploaded":
-            published[match["commit"]][asset["name"]] = asset
+            published[match["platform"]][match["commit"]][asset["name"]] = asset
         elif match["commit"] not in protected and stale_starter(asset, now):
             stale_starters.append(asset)
     rank = {commit: index for index, commit in enumerate(history)}
-    complete = sorted((commit for commit, found in published.items() if commit in rank and len(found) == 2),
-                      key=rank.get)
-    for commit in complete[KEEP_BUILDS:]:
-        if commit not in protected:
-            archive, sidecar = conn_server_names(commit)
-            yield [published[commit][sidecar], published[commit][archive]]
+    for platform, pairs in published.items():
+        complete = sorted((commit for commit, found in pairs.items() if commit in rank and len(found) == 2),
+                          key=rank.get)
+        for commit in complete[KEEP_BUILDS:]:
+            if commit not in protected:
+                archive, sidecar = conn_server_names(commit, platform)
+                yield [pairs[commit][sidecar], pairs[commit][archive]]
     for asset in stale_starters:
         yield [asset]
 
@@ -1262,6 +1279,7 @@ def main():
     conn_server.add_argument("directory", type=Path)
     conn_server.add_argument("sha")
     conn_server.add_argument("--sha256")
+    conn_server.add_argument("--platform", choices=CONN_SERVER_PLATFORMS, default=CONN_SERVER_PLATFORM)
     retention = commands.add_parser("conn-server-prune")
     retention.add_argument("sha")
     for writer in (delivery, builds, conn_server, retention):
@@ -1278,7 +1296,7 @@ def main():
                 print(f"main_run={found['main']['run_id']}")
                 print(f"main_attempt={found['main']['run_attempt']}")
             elif args.command == "conn-server-publish":
-                digest = conn_server_publish(args.directory.resolve(), args.sha, expected=args.sha256,
+                digest = conn_server_publish(args.directory.resolve(), args.sha, platform=args.platform, expected=args.sha256,
                                          channel=channel_for(args.rehearsal))
                 print(f"sha256={digest}")
             else:

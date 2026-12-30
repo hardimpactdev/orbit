@@ -38,7 +38,7 @@ sequenceDiagram
       G->>V: Read the newest release of claude-code, codex, agy, grok,<br/>claude-agent-sdk and the AI Router
       V-->>G: Version and digests
       %%> - compared with `core.yaml`, and for the SDK with the version Conn Server locks, both as built into this Hub
-      %%> - new is a stable version above the approved one with the vendor's exact download and a valid digest, for Linux and macOS
+      %%> - new is a stable version above the approved one with the vendor's exact download and a valid digest, for Linux x86_64, Linux aarch64 and macOS
     and models
       G->>V: Read the AI Router's current model snapshot
       V-->>G: Offered models

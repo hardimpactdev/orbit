@@ -43,6 +43,7 @@ import surfaces
 
 HUB = "hub-linux-x86_64"
 AGENT_LINUX = "agent-linux-x86_64"
+AGENT_LINUX_AARCH64 = "agent-linux-aarch64"
 AGENT_DARWIN = "agent-darwin-arm64"
 DNS_LINUX = "dns-linux-x86_64"
 BUS_LINUX = "bus-linux-x86_64"
@@ -61,6 +62,7 @@ ORBIT_MACOS = "orbit-darwin-arm64"
 COMPONENTS = {
     HUB: {"component": "hub", "platform": "linux-x86_64"},
     AGENT_LINUX: {"component": "agent", "platform": "linux-x86_64"},
+    AGENT_LINUX_AARCH64: {"component": "agent", "platform": "linux-aarch64"},
     AGENT_DARWIN: {"component": "agent", "platform": "darwin-arm64"},
     DNS_LINUX: {"component": "dns", "platform": "linux-x86_64"},
     BUS_LINUX: {"component": "bus", "platform": "linux-x86_64"},
@@ -78,12 +80,13 @@ CONN_SERVERS = (CONN_SERVER_LINUX, CONN_SERVER_DARWIN)
 LINUX_SERVER_WORKFLOW = ".github/workflows/conn-server-linux.yml"
 LINUX_SERVER_BUILD = ".github/workflows/conn-server-linux-build.yml"
 
-# plan.BINARIES -> artifacts. ci.yml builds orbit-agent for Linux (release-binaries) and macOS
-# (release-agent-darwin) from the same `agent_changed`, so both follow the agent. orbit-dns and
-# orbit-bus build for Linux only (release-binaries, `dns_changed` and `bus_changed`).
+# plan.BINARIES -> artifacts. ci.yml builds orbit-agent for Linux x86_64 (release-binaries),
+# Linux ARM64 (release-agent-linux-aarch64) and macOS (release-agent-darwin) from the same
+# `agent_changed`, so all three follow the agent. orbit-dns and orbit-bus build for Linux x86_64
+# only (release-binaries, `dns_changed` and `bus_changed`).
 BINARY_ARTIFACTS = {
     "orbit-hub": (HUB,),
-    "orbit-agent": (AGENT_LINUX, AGENT_DARWIN),
+    "orbit-agent": (AGENT_LINUX, AGENT_LINUX_AARCH64, AGENT_DARWIN),
     "orbit-dns": (DNS_LINUX,),
     "orbit-bus": (BUS_LINUX,),
 }
@@ -136,7 +139,10 @@ PACKAGING_TREES = {
 # The release workflows' build jobs (and everything above `jobs:`, such as `env:`).
 RELEASE_WORKFLOWS = {
     ".github/workflows/ci.yml": {
-        "release-binaries": (HUB, AGENT_LINUX, DNS_LINUX, BUS_LINUX), "release-agent-darwin": (AGENT_DARWIN,)},
+        "release-binaries": (HUB, AGENT_LINUX, DNS_LINUX, BUS_LINUX),
+        "release-agent-linux-aarch64": (AGENT_LINUX_AARCH64,),
+        "release-agent-darwin": (AGENT_DARWIN,),
+    },
     ".github/workflows/conn-server-release.yml": {"linux": (CONN_SERVER_LINUX,), "macos": (CONN_SERVER_DARWIN,)},
     ".github/workflows/apple-signing-inputs.yml": {
         "build-conn-server": (CONN_SERVER_DARWIN,),

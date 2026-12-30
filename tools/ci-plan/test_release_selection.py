@@ -25,11 +25,13 @@ from unittest import mock
 import plan
 import release_selection as rs
 from release_selection import (BUS_LINUX, CONN_IOS, CONN_MACOS, COMPONENTS, DNS_LINUX, HUB, ORBIT_MACOS,
-                               CONN_SERVER_DARWIN, CONN_SERVER_LINUX, AGENT_DARWIN, AGENT_LINUX)
+                               CONN_SERVER_DARWIN, CONN_SERVER_LINUX, AGENT_DARWIN, AGENT_LINUX,
+                               AGENT_LINUX_AARCH64)
 import surfaces
 
 ROOT = Path(__file__).resolve().parents[2]
-HUB_AND_AGENTS = {HUB, AGENT_LINUX, AGENT_DARWIN}
+AGENTS = {AGENT_LINUX, AGENT_LINUX_AARCH64, AGENT_DARWIN}
+HUB_AND_AGENTS = {HUB, *AGENTS}
 CONN_SERVERS = {CONN_SERVER_LINUX, CONN_SERVER_DARWIN}
 _CACHE: dict = {}
 # The real graph and lockfile regression suite: opt-in, so the always-run plan job stays offline and fast.
@@ -66,6 +68,7 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(COMPONENTS, {
             "hub-linux-x86_64": {"component": "hub", "platform": "linux-x86_64"},
             "agent-linux-x86_64": {"component": "agent", "platform": "linux-x86_64"},
+            "agent-linux-aarch64": {"component": "agent", "platform": "linux-aarch64"},
             "agent-darwin-arm64": {"component": "agent", "platform": "darwin-arm64"},
             "dns-linux-x86_64": {"component": "dns", "platform": "linux-x86_64"},
             "bus-linux-x86_64": {"component": "bus", "platform": "linux-x86_64"},
@@ -87,6 +90,7 @@ class InterfaceTests(unittest.TestCase):
             with self.subTest(component):
                 self.assertEqual(rs.BINARY_ARTIFACTS[f"orbit-{component}"], (artifact,))
                 self.assertIn(artifact, jobs["release-binaries"])
+                self.assertNotIn(artifact, jobs["release-agent-linux-aarch64"])
                 self.assertNotIn(artifact, jobs["release-agent-darwin"])
                 self.assertEqual([a for a in COMPONENTS if COMPONENTS[a]["component"] == component], [artifact])
 
@@ -197,6 +201,7 @@ class RealSourceTests(unittest.TestCase):
     def test_release_workflow_jobs_exist_and_build_the_mapped_artifacts(self):
         expected = {
             ("ci.yml", "release-binaries"): 'cargo build --locked --release "${cargo_args[@]}"',
+            ("ci.yml", "release-agent-linux-aarch64"): "cargo build --locked --release -p orbit-agent --bin orbit-agent",
             ("ci.yml", "release-agent-darwin"): "cargo build --locked --release -p orbit-agent",
             ("conn-server-release.yml", "linux"): "node tools/release-tarball.mjs --out dist",
             ("conn-server-release.yml", "macos"): "release-tarball.mjs --platform macos-arm64",
@@ -612,8 +617,7 @@ class ScenarioTests(unittest.TestCase):
         self.assertSelects(select("crates/vpn-zone/src/lib.rs"), {*HUB_AND_AGENTS, DNS_LINUX},
                            {*HUB_AND_AGENTS, DNS_LINUX})
         # The agent's own DNS server and orbit-dns's tests reach no DNS release.
-        self.assertSelects(select("crates/agent-vpn/src/dns.rs"), {AGENT_LINUX, AGENT_DARWIN},
-                           {AGENT_LINUX, AGENT_DARWIN})
+        self.assertSelects(select("crates/agent-vpn/src/dns.rs"), AGENTS, AGENTS)
         self.assertSelects(select("crates/dns/tests/standalone.rs"), set())
 
     def test_bus_only_selects_the_bus_server_and_its_wire_reaches_the_hub(self):
@@ -725,13 +729,13 @@ class ScenarioTests(unittest.TestCase):
         self.assertSelects(select("apps/macos/Tests/OrbitCoreTests/ModelsTests.swift"), set())
         self.assertSelects(
             select("apps/macos/Resources/Orbit.icns"),
-            {ORBIT_MACOS, AGENT_LINUX, AGENT_DARWIN},
-            current={AGENT_LINUX, AGENT_DARWIN},
+            {ORBIT_MACOS, *AGENTS},
+            current=AGENTS,
         )
         self.assertSelects(
             select("scripts/package-orbit-agent-app.sh"),
-            {AGENT_LINUX, AGENT_DARWIN},
-            current={AGENT_LINUX, AGENT_DARWIN},
+            AGENTS,
+            current=AGENTS,
         )
 
     def test_manifests_lockfiles_and_release_workflows_need_a_base(self):

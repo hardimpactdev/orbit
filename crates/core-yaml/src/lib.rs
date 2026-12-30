@@ -50,16 +50,23 @@ pub struct Artifact {
     pub sha256: String,
 }
 
-/// One pinned minor of a versioned runtime (`php`, `bun`): its patch release and download.
+/// One pinned minor of a versioned runtime (`php`, `bun`): its patch release and downloads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Minor {
     /// The patch release, such as `8.5.13`. Its `major.minor` is the key it is pinned under.
     pub version: String,
-    /// Upstream artifact URL.
+    /// Upstream Linux x86_64 artifact URL.
     pub url: String,
-    /// Expected SHA-256 in hexadecimal.
+    /// Expected Linux x86_64 SHA-256 in hexadecimal.
     pub sha256: String,
+    /// Optional Linux ARM64 download for this patch release. Omitted until a verified ARM64 release exists.
+    #[serde(
+        default,
+        rename = "linux-arm64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub linux_arm64: Option<Artifact>,
 }
 
 /// A package or group with its machine pins and associated proofs.
@@ -225,6 +232,16 @@ impl Recipe {
                     pinned(&pin.url, &pin.sha256),
                     "{name}.minors.{minor} requires an HTTPS URL and SHA-256 digest"
                 );
+                if let Some(arm64) = &pin.linux_arm64 {
+                    ensure!(
+                        pinned(&arm64.url, &arm64.sha256),
+                        "{name}.minors.{minor}.linux-arm64 requires an HTTPS URL and SHA-256 digest"
+                    );
+                    ensure!(
+                        arm64.url != pin.url && arm64.sha256 != pin.sha256,
+                        "{name}.minors.{minor}.linux-arm64 must not reuse the x86_64 download"
+                    );
+                }
             }
             if let Some(default) = &package.default {
                 ensure!(
@@ -358,6 +375,7 @@ mod tests {
         assert_eq!(php.default, "8.5");
         assert_eq!(php.minors["8.5"].version, "8.5.13");
         assert!(php.supports("8.5") && !php.supports("8.4"));
+        assert!(php.minors["8.5"].linux_arm64.is_none());
         let bun = super::bun();
         assert!(bun.supports(bun.default));
         assert!(
@@ -365,6 +383,12 @@ mod tests {
                 .url
                 .ends_with("/bun-linux-x64-baseline.zip")
         );
+        let bun_arm64 = bun.minors[bun.default]
+            .linux_arm64
+            .as_ref()
+            .expect("default Bun minor pins linux-arm64");
+        assert!(bun_arm64.url.ends_with("/bun-linux-aarch64.zip"));
+        assert_ne!(bun_arm64.sha256, bun.minors[bun.default].sha256);
         assert!(
             bun.minors
                 .iter()

@@ -65,6 +65,9 @@ struct CreateParams {
     /// The GitHub App's read token for the host's source fetch. A secret.
     #[serde(default)]
     source_token: Option<String>,
+    /// Initial native build of a default, at its deployed first-parent commit.
+    #[serde(default)]
+    build_commit: Option<String>,
     /// The branch to check out; none means the repository's default branch.
     #[serde(default)]
     branch: Option<String>,
@@ -271,6 +274,16 @@ fn check_web(web: Option<&Web>) -> Result<(), ActionError> {
 /// Params [`CreateParams`]. Answers `{container, address, branch, commit, from, seed, units, processes, phases}`.
 pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let mut p: CreateParams = parse(params)?;
+    if let Some(commit) = &p.build_commit
+        && (!is_commit(commit)
+            || !p.seed
+            || p.source.is_some()
+            || p.seed_archive.is_some()
+            || p.branch.is_none()
+            || p.nested.is_some())
+    {
+        return Err("a native build requires a full commit and a fresh non-nested seed".into());
+    }
     if p.branch.as_deref().is_some_and(|b| !valid_branch(b)) {
         return Err("params.branch is not a branch name".into());
     }
@@ -343,6 +356,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let mut m = Container::new(ctx, p.instance_id, p.instance_name, p.repository_url)?;
     m.token = p.source_token;
     m.conn = Some(p.conn);
+    m.build_commit = p.build_commit;
     m.branch = p.branch;
     m.base_branch = p.base_branch;
     m.source = p.source;
@@ -584,6 +598,7 @@ struct Container<'a> {
     deploy_origin: DeployOrigin,
     /// Only a deploy fetch can establish the trusted main revision for root tooling.
     tool_commit: Option<String>,
+    build_commit: Option<String>,
     source: Option<Source>,
     /// Minted only by an exclusive Incus copy in this create, never recovered from the container.
     fresh_task: Option<nested::FreshTask>,
@@ -683,6 +698,7 @@ impl<'a> Container<'a> {
             base_branch: None,
             deploy_origin: DeployOrigin::Manual,
             tool_commit: None,
+            build_commit: None,
             source: None,
             fresh_task: None,
             agent_home_files: None,
@@ -1618,6 +1634,14 @@ impl Machine for Container<'_> {
                 self.token.as_deref(),
             )?,
         };
+        if let Some(wanted) = &self.build_commit
+            && !mirror_has_first_parent(&self.mirror, &branch, wanted)?
+        {
+            return Err(ActionError::coded(
+                "deployment.commit_not_on_branch",
+                "The native build commit is not on the default branch's first-parent chain.",
+            ));
+        }
         let checkout = || {
             checkout(
                 &self.project,
@@ -1626,6 +1650,7 @@ impl Machine for Container<'_> {
                 &branch,
                 start.as_ref(),
                 fresh,
+                self.build_commit.as_deref(),
             )
         };
         // The NIC write is done. GitHub changes devices again after checkout.

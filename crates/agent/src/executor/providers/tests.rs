@@ -303,6 +303,7 @@ exec /bin/sh -c "$2"
             vpn: orbit_agent_vpn::Host::system("fixture", "fixture"),
             root: dir.join("runtime").display().to_string(),
             cache: dir.join("cache").display().to_string(),
+            target: Target::LinuxX64,
             conn_server: None,
             pending: dir.join("pending"),
             systemd: dir.into(),

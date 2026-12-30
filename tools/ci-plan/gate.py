@@ -24,7 +24,7 @@ import sys
 
 from surfaces import CHECK_JOBS
 
-RELEASE_JOBS = ("release-binaries", "release-agent-darwin", "publish")
+RELEASE_JOBS = ("release-binaries", "release-agent-linux-aarch64", "release-agent-darwin", "publish")
 APPLE_SIGNING_JOBS = ("apple-signing-inputs",)
 VERDICT_JOB = "verdict"
 CANONICAL_REPOSITORY = "hardimpactdev/orbit"
@@ -85,7 +85,7 @@ def verdict(needs, selected, *, proved, event, hub_changed=False, agent_changed=
         if state is None:
             problems.append(f"{job}: absent from the Required checks needs")
             continue
-        wanted = publishing and (job != "release-agent-darwin" or agent_changed)
+        wanted = publishing and (job not in ("release-agent-linux-aarch64", "release-agent-darwin") or agent_changed)
         if wanted and state != "success":
             problems.append(f"{job}: a main push that changed a binary needs it, but it is {state}")
         elif not wanted and state != "skipped":

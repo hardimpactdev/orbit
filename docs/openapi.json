@@ -41049,6 +41049,11 @@
         "additionalProperties": false,
         "description": "Per-node role settings. On node update, node settings, and role add, omitted fields keep their stored values. Pass null to clear a stored override back to its default.",
         "properties": {
+          "linux_architecture": {
+            "type": "string",
+            "enum": ["x86_64", "aarch64"],
+            "description": "CPU architecture for managed Linux enrollment only. Omitted on existing x86_64 nodes. Bootstrap checks the host before installation."
+          },
           "caddy_http_port": {
             "type": [
               "integer",
