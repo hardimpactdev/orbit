@@ -157,7 +157,7 @@
       "dev/fanout/orbit-base.sh": {"gateway": 4},
       "dev/fanout/orbit-clone.sh": {"gateway": 2, "gateway-github": 2},
       "dev/fanout/orbit-host-copy.sh": {"gateway": 4},
-      "dev/fanout/orbit-runtime-refresh": {"gateway": 6, "gateway_sha256": 1},
+      "dev/fanout/orbit-runtime-refresh": {"gateway": 7, "gateway_sha256": 1},
       "dev/fanout/slice6/src/github.rs": {"gateway": 4},
       "dev/fanout/slice6/src/main.rs": {"gateway": 2},
       "dev/fanout/slice6/src/production.rs": {"gateway_power": 1},

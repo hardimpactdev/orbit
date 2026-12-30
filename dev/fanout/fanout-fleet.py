@@ -21,9 +21,9 @@ holds the inner fleet), where `incus` reaches the inner guests. API requests run
   fanout-fleet.py journals
                           only converge's journal cap, which needs no healthy Hub: wait_fleet (fanout-common.sh) runs it to
                           free the inner volume when the Hub does not come up. A settled guest changes nothing.
-  fanout-fleet.py check   one line per node: online, agent, roles, then the message bus of a runtime that has one, then the
-                          running-binary attestation. Exits 1 when a node is offline, a role is not active, the Hub cannot use
-                          the bus, or the attestation fails.
+  fanout-fleet.py check   one line per node: online, agent, roles, then the Hub's database and what the runtime runs on (its
+                          message bus, or NATS in a runtime without one), then the running-binary attestation. Exits 1 when a
+                          node is offline, a role is not active, the Hub is not ready within a minute, or the attestation fails.
   fanout-fleet.py attest [--json] [node...]
                           running-binary attestation: the SHA-256 of /proc/<MainPID>/exe of orbit-hub.service in the
                           gateway guest against its staged /opt/orbit-runtime/current/bin/orbit-hub, of its orbit-bus.service
@@ -416,13 +416,25 @@ def hub_ready(bus):
                for data in map(hub_data, ("/hub/status", "/gateway/status")))
 
 
-def wait_hub():
-    """Waits until the Hub is ready after one of its units restarted."""
-    started, bus = time.monotonic(), has_bus()
+def becomes_ready(bus):
+    """Whether the Hub is ready within the bound. A busy one can miss a single read."""
+    started = time.monotonic()
     while not hub_ready(bus):
         if time.monotonic() - started >= HUB_WAIT:
-            sys.exit(f"{HUB_GUEST}: the Hub has no database or {'usable message bus' if bus else 'NATS'} {HUB_WAIT}s after a restart")
+            return False
         time.sleep(1)
+    return True
+
+
+def needs(bus):
+    return f"database or {'usable message bus' if bus else 'NATS'}"
+
+
+def wait_hub():
+    """Waits until the Hub is ready after one of its units restarted."""
+    bus = has_bus()
+    if not becomes_ready(bus):
+        sys.exit(f"{HUB_GUEST}: the Hub has no {needs(bus)} {HUB_WAIT}s after a restart")
 
 
 def agents():
@@ -579,10 +591,12 @@ def check(healthy=None):
         roles = " ".join(f"{role}={state}" for role, state in wanted.items())
         online = "online" if n and n.get("online") else ("offline" if n else "unknown to the Hub")
         print(f"{'ok  ' if ok else 'FAIL'}  {name:<9} {online}, agent {agent}, roles {roles}")
-    if observations[HUB_GUEST].get("bus"):
-        usable = bus_usable()
-        failed |= not usable
-        print(f"{'ok  ' if usable else 'FAIL'}  {HUB_GUEST:<9} message bus {'usable' if usable else 'not usable by the Hub'}")
+    # The nodes and the binaries can look right beside a Hub that has lost its database or what the fleet runs on.
+    bus = bool(observations[HUB_GUEST].get("bus"))
+    ready = becomes_ready(bus)
+    failed |= not ready
+    print(f"ok    {HUB_GUEST:<9} database up, {'message bus usable' if bus else 'on NATS'}" if ready
+          else f"FAIL  {HUB_GUEST:<9} no {needs(bus)}")
     code, evidence = attest(observations=observations)
     for line in attest_lines(evidence):
         print(line)

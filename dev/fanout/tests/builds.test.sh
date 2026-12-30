@@ -106,6 +106,11 @@ start() {
     *) exe=orbit-runtime/current/bin/${1%.service} ;;
   esac
   exe=$(readlink -f "$home/opt/$exe") && [ -x "$exe" ] || exit 1
+  # `only` names a unit and the one build it still starts from.
+  if [ -e "$BOX/only" ]; then
+    read -r unit build <"$BOX/only"
+    if [ "$1" = "$unit" ] && [ "$(basename "${exe%/bin/*}")" != "$build" ]; then exit 1; fi
+  fi
   if [ "$1" = orbit-bus.service ]; then
     # As systemd: its folder in memory, then what the unit runs before the server. A new start makes both again.
     [ "$(<"$exe")" != "bus $(cat "$BOX/bus-fails" 2>/dev/null)" ] || exit 1
@@ -179,7 +184,10 @@ case "${*: -1}" in
       echo '{"data": {"database_ok": false}}'; echo migrated >>"$data"; exit 0
     fi
     # A Hub on the bus needs no NATS, so it says nothing of it.
-    echo '{"data": {"database_ok": true}}' ;;
+    if grep -q bus-config "$hub"; then echo '{"data": {"database_ok": true}}'; exit 0; fi
+    nats=false
+    if [ -e "$BOX/$GUEST/pids/nats-server.service" ] && [ ! -e "$BOX/no-nats" ]; then nats=true; fi
+    echo "{\"data\": {\"database_ok\": true, \"nats_connected\": $nats}}" ;;
   */realtime)
     if [ -e "$BOX/$GUEST/pids/orbit-bus.service" ] && [ ! -e "$BOX/no-bus" ]; then
       echo '{"data": {"bus": {"endpoints": ["quic://10.232.2.11:4470"], "root": "token=synthetic-secret"}}}'
@@ -1090,6 +1098,62 @@ class BuildsTest(unittest.TestCase):
             self.assertEqual(self.runs(HUB, "orbit-hub"), f"srv/orbit-runtime/{rt}/bin/orbit-hub")
         self.assertEqual(self.prove(), "")
 
+    # A Hub without the bus after one that has it. Whatever fails on the way, the bus fleet is back as it was.
+    def test_a_downgrade_whose_hub_does_not_start_brings_the_bus_back(self):
+        self.failed_downgrade("orbit-hub.service")
+
+    def test_a_downgrade_whose_nats_does_not_start_brings_the_bus_back(self):
+        self.failed_downgrade("nats-server.service")
+
+    def test_a_downgrade_without_its_database_or_nats_brings_the_bus_back(self):
+        for marker, words in (("no-database", "does not answer with its database up"), ("no-nats", "is not connected to NATS")):
+            self.failed_downgrade(marker, words) if marker == "no-database" else self.failed_downgrade(marker, words, prepared=True)
+
+    def failed_downgrade(self, failure, words="", prepared=False):
+        if not prepared:
+            rt, ag = self.with_bus()
+            self.record(rt, ag)
+        state = self.state()
+        rt = state["current"][0]
+        self.executable(self.box / "release/orbit-hub", "hub without it")
+        self.executable(self.box / "release/orbit-agent", "agent without it")
+        unit = failure.endswith(".service")
+        for split in (False, True):
+            with self.subTest(failure=failure, split=split):
+                marker = self.box / ("only" if unit else failure)
+                marker.write_text(f"{failure} {rt}\n" if unit else "")
+                if split and not unit:
+                    self.refresh("candidate", *NODES)
+                    error = self.refresh("commit", *NODES, code=1)
+                else:
+                    error = self.refresh(*(("candidate", *NODES) if split else ()), code=1)
+                self.assertIn(words, error)
+                self.assertEqual(self.state(), state)
+                self.assert_bus(rt)
+                marker.unlink()
+
+    def test_a_downgrade_cut_off_at_any_step_finishes_on_the_retry(self):
+        step = 0
+        while True:
+            step += 1
+            with self.subTest(step=step), tempfile.TemporaryDirectory() as box:
+                self.make(Path(box))
+                rt, ag = self.with_bus()
+                self.record(rt, ag)
+                self.executable(self.box / "release/orbit-hub", "hub without it")
+                self.refresh(code=None, CUT=f"after{step}")
+                done = len((self.box / "calls").read_text().splitlines()) < step
+                self.assertIn(rt, self.held(self.rt))
+                self.refresh()
+                now = os.readlink(self.rt / "current")
+                for unit in ("nats-server", "orbit-hub"):
+                    self.assertEqual(self.runs(HUB, unit), f"srv/orbit-runtime/{now}/bin/{unit}")
+                self.assertFalse((self.box / "orbit-bus.service").exists() or (self.box / "candidate").exists()
+                                 or (self.box / "before").exists() or (self.box / HUB / "pids/orbit-bus.service").exists())
+            if done:
+                break
+        self.assertGreater(step, 8)
+
     def test_an_unproved_bus_gives_way_to_the_proved_runtime_on_nats(self):
         rt, ag = self.proved_pair()
         self.stage_bus("a")
@@ -1129,6 +1193,39 @@ class BuildsTest(unittest.TestCase):
 
     # ---- a clone's `runtime`
 
+    def test_a_clones_retry_builds_the_bus_that_an_earlier_record_does_not_name(self):
+        # The tooling before the bus recorded two digests of a Hub that has `bus-config`, and was cut off.
+        self.converted()
+        self.stage_bus("next")
+        for file in ("orbit-bus", "orbit-bus.service"):
+            (self.box / "release" / file).unlink()
+        sha = lambda file: self.digest(self.box / "release" / file)
+        record = {"commit": "head", HUB_SHA: sha("orbit-hub"), "agent_sha256": sha("orbit-agent"),
+                  "proved": {"runtime_id": self.NOW, "agent_id": self.NOW}}
+        (self.box / "pending").write_text(json.dumps(record))
+        # VERSION names HEAD, so only that record asks for a build.
+        (self.rt / "current/VERSION").write_text("commit=head\n")
+        self.refresh("resume", HEAD="head", code=3)
+        out = self.clone_runtime(BUILD="1")
+        self.assertIn("the last publish was not finished", out)
+        self.assertIn("BUILD -p orbit-hub -p orbit-agent -p orbit-bus", out)
+        self.assert_bus(os.readlink(self.rt / "current"))
+        self.assertFalse((self.box / "pending").exists())
+        self.assertIn("fits HEAD; no build", self.clone_runtime())
+
+    def test_a_clones_retry_of_a_hub_without_the_bus_needs_no_build(self):
+        self.converted()
+        self.executable(self.box / "release/orbit-hub", "next")
+        self.executable(self.box / "release/orbit-agent", "next")
+        sha = lambda file: self.digest(self.box / "release" / file)
+        (self.box / "pending").write_text(json.dumps({"commit": "head", HUB_SHA: sha("orbit-hub"), "agent_sha256": sha("orbit-agent"),
+                                                      "proved": {"runtime_id": self.NOW, "agent_id": self.NOW}}))
+        self.assertEqual(self.refresh("resume", HEAD="head"), "")
+        out = self.clone_runtime()
+        self.assertIn("finishing the publish", out)
+        self.assertNotIn("BUILD", out)
+        self.assertFalse((self.box / "orbit-bus.service").exists())
+
     def clone_runtime(self, code=0, **env):
         """orbit-clone.sh runtime, with the container's commands run here and a build that fails when it is asked for."""
         script = r"""
@@ -1138,10 +1235,21 @@ for fn in running_clone guard_or_refuse wait_fleet hub_ca_trust hub_env_ensure h
   eval "$fn() { :; }"
 done
 RUNTIME_DIR=$BOX/srv/orbit-runtime
-rust_toolchain_ensure() { echo BUILD; exit 9; }
+# BUILD=1 makes what the build of a checkout with the bus leaves in target/release.
+rust_toolchain_ensure() { if [ -z "${BUILD:-}" ]; then echo BUILD; exit 9; fi; }
+mkdir -p "$BOX/fanout"; echo 'mig_slot_acquire_guarded() { :; }; mig_slot_release() { :; }' >"$BOX/fanout/fanout-slots.sh"; FANOUT_HERE=$BOX/fanout
 runtime_commit() { sed -n 's/^commit=//p' "$BOX/srv/orbit-runtime/current/VERSION"; }
 runtime_id() { readlink "$BOX/srv/orbit-runtime/current"; }
-as_agent() { shift 2; case "$*" in "git rev-parse HEAD") echo "$HEAD" ;; *) return 1 ;; esac; }
+as_agent() {
+  shift 2
+  case "$*" in
+    "git rev-parse HEAD") echo "$HEAD" ;;
+    "test -f "*) [ -n "${BUILD:-}" ] ;;
+    *"dev/cargo.sh build"*) all="$*"; echo "BUILD${all##*--release}"; echo "bus next" >"$BOX/release/orbit-bus" ;;
+    "install -m 0644 "*) cp "$REPO/$4" "$BOX/release/" ;;
+    *) return 1 ;;
+  esac
+}
 cx() {
   shift
   case "$1" in
@@ -1154,7 +1262,8 @@ cx() {
 cmd_runtime c
 """
         done = subprocess.run(["bash", "-euc", script, "t", HERE], capture_output=True, text=True,
-                              env=self.env(FANOUT_HOST="beast", PROG="t", NO_BUILD="0", DRY_RUN="0", HEAD="head", **env))
+                              env=self.env(FANOUT_HOST="beast", PROG="t", NO_BUILD="0", DRY_RUN="0", HEAD="head",
+                                           REPO=str(HERE / "../.."), **env))
         self.assertEqual(done.returncode, code, done.stdout + done.stderr)
         return done.stdout + done.stderr
 

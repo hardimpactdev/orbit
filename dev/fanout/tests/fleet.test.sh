@@ -36,8 +36,8 @@ spec.loader.exec_module(fleet)
 
 
 class MockHub:
-    """A fake inner Hub. Lists of running Operations come from `running` ({node: [operation, ...]}, empty by default);
-    every other request goes to `handler`."""
+    """A fake inner Hub, ready on NATS. Lists of running Operations come from `running` ({node: [operation, ...]}, empty by
+    default); every other request goes to `handler`."""
 
     def __init__(self, handler, running=None):
         self.handler = handler
@@ -58,10 +58,14 @@ class MockHub:
                     "body": body,
                     "raw": raw,
                 }
-                gateway.requests.append(rec)
                 url = urllib.parse.urlsplit(self.path)
+                status_read = url.path == "/api/v1/hub/status"
+                if not status_read:
+                    gateway.requests.append(rec)
                 query = urllib.parse.parse_qs(url.query)
-                if url.path == "/api/v1/operations" and query.get("status") == ["running"]:
+                if status_read:
+                    status, payload = 200, {"data": {"database_ok": True, "nats_connected": True}}
+                elif url.path == "/api/v1/operations" and query.get("status") == ["running"]:
                     status, payload = 200, {"data": gateway.running.get(query["node"][0], []), "meta": {"next_cursor": None}}
                 else:
                     status, payload = gateway.handler(rec)
@@ -518,13 +522,15 @@ class FakeGuests:
 
     def __init__(self, pids, files):
         self.pids, self.files, self.calls, self.bus = pids, files, [], None
+        self.status = {"database_ok": True, "nats_connected": True}
 
     def __call__(self, name, *argv, check=True, input_text=None):
         self.calls.append((name, argv))
         if argv == ("test", "-x", fleet.BUS):
             return subprocess.CompletedProcess(argv, 0 if (name, fleet.BUS) in self.files else 1, "", "")
         if argv[0] == "curl":
-            return subprocess.CompletedProcess(argv, 0, json.dumps({"data": {"bus": self.bus}}), "")
+            data = {"bus": self.bus} if argv[-1].endswith("/realtime") else self.status
+            return subprocess.CompletedProcess(argv, 22 if data is None else 0, json.dumps({"data": data}) if data else "", "")
         if argv[:3] == ("sh", "-c", fleet.INSPECT):
             unit, staged, agent, _ = argv[-4:]
             pid = self.pids.get((name, unit), "")
@@ -653,15 +659,33 @@ class AttestTest(unittest.TestCase):
             fleet.guest = FakeGuests(*self.with_bus())
             fleet.guest.bus = bus
             out = io.StringIO()
-            with patch.object(fleet, "wait_online", side_effect=states), contextlib.redirect_stdout(out):
+            with (patch.object(fleet, "wait_online", side_effect=states), patch.object(fleet, "HUB_WAIT", 0),
+                  contextlib.redirect_stdout(out)):
                 self.assertEqual(fleet.check(), want, bus)
-            self.assertIn("message bus usable" if want == 0 else "message bus not usable by the Hub", out.getvalue())
+            self.assertIn("database up, message bus usable" if want == 0 else "no database or usable message bus", out.getvalue())
             self.assertNotIn("synthetic-secret", out.getvalue())
         # A runtime from before the bus is not asked for one.
         fleet.guest = FakeGuests(*healthy_guests())
         with patch.object(fleet, "wait_online", side_effect=states), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(fleet.check(), 0)
-        self.assertFalse([argv for _, argv in fleet.guest.calls if argv[0] == "curl"])
+        self.assertFalse([argv for _, argv in fleet.guest.calls if argv[-1].endswith("/realtime")])
+
+    def test_check_needs_the_database_and_what_the_runtime_runs_on(self):
+        states = lambda name, _: {"online": True, "roles": [{"role": r, "status": "active"} for r in fleet.NODES[name]["roles"]]}
+        usable = {"endpoints": ["quic://10.232.2.11:4470"], "root": "synthetic root"}
+        nats = {"database_ok": True, "nats_connected": True}
+        # With the bus the status needs to say nothing of NATS. Without it NATS counts.
+        for guests, bus, status, want in ((self.with_bus(), usable, {"database_ok": True}, 0), (self.with_bus(), usable, None, 1),
+                                          (self.with_bus(), usable, {"database_ok": False}, 1), (self.with_bus(), None, nats, 1),
+                                          (healthy_guests(), None, nats, 0), (healthy_guests(), None, None, 1),
+                                          (healthy_guests(), None, {**nats, "database_ok": False}, 1),
+                                          (healthy_guests(), None, {**nats, "nats_connected": False}, 1)):
+            with self.subTest(bus=bus, status=status):
+                fleet.guest = FakeGuests(*guests)
+                fleet.guest.bus, fleet.guest.status = bus, status
+                with (patch.object(fleet, "wait_online", side_effect=states), patch.object(fleet, "HUB_WAIT", 0),
+                      contextlib.redirect_stdout(io.StringIO())):
+                    self.assertEqual(fleet.check(), want)
 
     def test_stale_agent_despite_matching_symlink_fails(self):
         pids, files = healthy_guests()
@@ -900,7 +924,9 @@ class ShareTest(unittest.TestCase):
                   {"role": r, "status": "active"} for r in fleet.NODES[n]["roles"]]})):
             self.assertEqual(fleet.check(), 0)
             self.assertEqual(fleet.attest()[0], 0)
-        self.assertTrue(all(argv[:3] == ("sh", "-c", fleet.INSPECT) or argv == ("test", "-x", fleet.BUS) for _, argv in guests.calls))
+        reads = lambda argv: argv[0] == "curl" and "--request" not in argv and "--data-binary" not in argv
+        self.assertTrue(all(argv[:3] == ("sh", "-c", fleet.INSPECT) or argv == ("test", "-x", fleet.BUS) or reads(argv)
+                            for _, argv in guests.calls))
 
 
 class GuestDiskTest(unittest.TestCase):

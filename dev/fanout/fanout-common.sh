@@ -485,7 +485,7 @@ runtime_install() { # runtime_install <ct> [force]
     return 0
   fi
   reason=$(runtime_stale_reason "$ct")
-  [ "$unproved" != 3 ] || reason=${reason:-the last publish was not finished, and its binaries are gone}
+  [ "$unproved" != 3 ] || reason=${reason:-the last publish was not finished, and its binaries are gone or lack the message bus}
   if [ -z "$reason" ] && [ "$force" != 1 ]; then
     say "$ct: runtime $(runtime_id "$ct") fits HEAD; no build"
     return 0
