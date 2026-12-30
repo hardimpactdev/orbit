@@ -654,6 +654,11 @@ impl Panel {
 
     /// Hands over a registry with `mini` online or not.
     fn registry(&self, cx: &mut TestAppContext, online: bool) {
+        self.hand_over(cx, online, false);
+    }
+
+    /// [`Self::registry`], of a Hub that `refused` this device since or not.
+    fn hand_over(&self, cx: &mut TestAppContext, online: bool, refused: bool) {
         let status = if online { "ready" } else { "offline" };
         let node = serde_json::from_value(json!({
             "name": "mini", "host": "mini", "platform": "macos", "online": online,
@@ -665,6 +670,7 @@ impl Panel {
             read: next_read(),
             nodes: Some(vec![node]),
             hub: Some(self.source.hub.clone()),
+            refused,
             ..DeviceFleet::default()
         };
         cx.update(|cx| {
@@ -697,6 +703,12 @@ impl Panel {
         });
     }
 
+    /// How often the Hub was asked: for a token, and for anything else.
+    fn asked(&self) -> (usize, usize) {
+        let state = self.mac.state.lock().unwrap();
+        (state.issued, state.other_calls.len())
+    }
+
     fn click(&self, cx: &mut TestAppContext, id: &'static str) {
         cx.update_window(self.window, |_, window, cx| {
             window.render_frame(cx);
@@ -715,6 +727,54 @@ impl Panel {
             open.confirmed.then(|| open.device.id.clone())
         })
     }
+}
+
+/// The Hub refused this device while a simulator is open. Its stream goes on. Covered and shown again it asks for no new
+/// token, and neither does the list. Both come back by themselves once access was refreshed.
+#[gpui_kit::test]
+fn devices_a_refused_panel_shown_again_asks_for_nothing(cx: &mut TestAppContext) {
+    let on = Panel::open(cx);
+    on.registry(cx, true);
+    show(cx, &on.panel, true);
+    on.listed(cx);
+    on.click(cx, "device-open-mini-UDID-1");
+    on.wait(cx, "input", |p| p.input_connected);
+    let settle = |cx: &mut TestAppContext| {
+        for _ in 0..30 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    settle(cx);
+
+    on.hand_over(cx, true, true);
+    settle(cx);
+    let asked = on.asked();
+    assert!(
+        cx.read(|cx| on.panel.read(cx).input_connected),
+        "the open stream goes on"
+    );
+    for _ in 0..2 {
+        show(cx, &on.panel, false);
+        settle(cx);
+        show(cx, &on.panel, true);
+        // What the shell says again on every change around the panel.
+        show(cx, &on.panel, true);
+        settle(cx);
+        assert_eq!(on.asked(), asked, "shown again");
+        assert_eq!(on.open_id(cx).as_deref(), Some("UDID-1"));
+    }
+    let status = cx.read(|cx| on.panel.read(cx).stream_status.clone());
+    assert!(matches!(status, StreamStatus::Error(_)), "it says why");
+
+    on.hand_over(cx, true, false);
+    on.wait(cx, "input again", |p| p.input_connected);
+    settle(cx);
+    assert!(on.asked().0 > asked.0, "the list and the stream");
+    show(cx, &on.panel, false);
+    show(cx, &on.panel, true);
+    settle(cx);
+    assert!(on.asked().1 > asked.1, "the registry, as it appears");
 }
 
 /// The thread follows its emulator to another port while the panel is hidden, and leaves once it cannot tell which is it.

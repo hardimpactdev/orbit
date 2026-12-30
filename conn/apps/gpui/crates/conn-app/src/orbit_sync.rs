@@ -491,6 +491,8 @@ pub(crate) enum ProfileTrigger {
     Renewal,
     /// A panel's place retried its Hub registration.
     PanelRetry,
+    /// Devices was refreshed after the Hub refused this device.
+    DevicesRefresh,
     /// An Orbit Instance woke.
     InstanceWoken,
     /// Settings asked for it (Sync now, a sync switch turned on).
@@ -523,6 +525,7 @@ impl ProfileTrigger {
             Self::Realtime => "realtime",
             Self::Renewal => "renewal",
             Self::PanelRetry => "panel_retry",
+            Self::DevicesRefresh => "devices_refresh",
             Self::InstanceWoken => "instance_woken",
             Self::Settings => "settings",
             Self::Pull => "pull",
@@ -894,7 +897,16 @@ impl OrbitSyncState {
         Some((effects, app_backup, desktop_backup))
     }
 
-    /// The Hub client for one profile read ([`profile_read_hub`]).
+    /// Whether Conn reads from the Hub: with Orbit sync, or from a test's Hub.
+    pub(crate) fn reads_hub(&self) -> bool {
+        #[cfg(test)]
+        if self.profile_hub_for_test.is_some() {
+            return true;
+        }
+        orbit_sync_enabled_by_env()
+    }
+
+    /// The Hub client for one read of the profile or a Project ([`profile_read_hub`]).
     pub(crate) fn profile_hub(&self) -> Result<Arc<dyn HubTransport>, ProfileError> {
         #[cfg(test)]
         if let Some(hub) = &self.profile_hub_for_test {
@@ -1860,11 +1872,12 @@ pub(crate) async fn push_panel_preview_url(
 
 /// Fetches active routed Orbit Instances belonging to `project_slug` (`GET /api/v1/instances`).
 pub(crate) async fn fetch_orbit_project_instances(
+    hub: Result<Arc<dyn HubTransport>, ProfileError>,
     project_slug: String,
 ) -> Result<Vec<OrbitInstanceRoute>, ProfileError> {
-    let client =
-        OrbitProjectsClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
-    client.list_project_instances(&project_slug).await
+    OrbitProjectsClient::new(hub?)
+        .list_project_instances(&project_slug)
+        .await
 }
 
 #[cfg(test)]

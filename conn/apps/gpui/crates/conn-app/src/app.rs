@@ -1097,7 +1097,7 @@ impl ConnMacApp {
                     app.start_orchestrator_thread(prompt.clone(), Some(window), cx);
                 }
                 crate::panels::RightPanelEvent::RefreshVirtualMachines => {
-                    app.refresh_orbit_fleet(cx)
+                    app.refresh_devices(cx);
                 }
                 crate::panels::RightPanelEvent::Annotation { browser, action } => {
                     // The pin belongs to the thread that owns the tab it was made in, named now:

@@ -452,6 +452,16 @@ impl DevicePanel {
             self.vm.searched = false;
         }
         self.screen_visible = shown;
+        if shown
+            && self.hub.fleet.refused
+            && let Some(key) = self.vm.selected_key().cloned()
+            && let Some(session) = self.vm.sessions.get_mut(&key)
+            && session.stream.is_none()
+            && !session.ended()
+        {
+            // Its park ended. Coming into view is no request of the user: Reconnect is.
+            session.end("Orbit refused this device".to_owned());
+        }
         self.vm_follow_selection(cx);
     }
 
@@ -595,7 +605,7 @@ impl DevicePanel {
     }
 
     /// Reconnect: starts an ended session over, or skips the rest of a reconnect wait.
-    fn vm_reconnect(&mut self, cx: &mut Context<'_, Self>) {
+    pub(super) fn vm_reconnect(&mut self, cx: &mut Context<'_, Self>) {
         if let Some(session) = self.vm.shown_session_mut() {
             if session.ended() {
                 session.status = VmStatus::Connecting(None);

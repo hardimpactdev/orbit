@@ -105,6 +105,7 @@ impl ConnMacApp {
             self.withdraw_project_identity(cx);
         }
         self.orbit.fleet_pending &= self.orbit.is_used_here();
+        self.sync_device_fleet(cx);
         self.advance_draft_machine(cx);
         self.refresh_settings_orbit_info(cx);
         cx.notify();
@@ -321,6 +322,15 @@ impl ConnMacApp {
         .detach();
     }
 
+    /// The user refreshed Devices: the fleet, or access first when the Hub refused this device.
+    pub(super) fn refresh_devices(&mut self, cx: &mut Context<'_, Self>) {
+        if self.orbit.refused.is_some() {
+            self.sync_orbit_profile(false, ProfileTrigger::DevicesRefresh, cx);
+        } else {
+            self.refresh_orbit_fleet(cx);
+        }
+    }
+
     /// Applies the answer to the fleet read of `generation`. Returns whether to read again.
     fn finish_fleet_read(
         &mut self,
@@ -448,21 +458,24 @@ impl ConnMacApp {
         })
     }
 
-    /// Refreshes the cached list of active routed Orbit Instances for `project_slug`.
+    /// Refreshes the cached list of active routed Orbit Instances for `project_slug`. After the
+    /// Hub refused this device the list stays as it was.
     pub(super) fn refresh_orbit_project_instances(
         &mut self,
         project_slug: &str,
         cx: &mut Context<'_, Self>,
     ) {
-        if !crate::orbit_sync::orbit_sync_enabled_by_env() {
+        if self.orbit.refused.is_some() || !self.orbit.reads_hub() {
             return;
         }
         let slug = project_slug.trim().to_owned();
         if slug.is_empty() {
             return;
         }
+        let hub = self.orbit.profile_hub();
         cx.spawn(async move |this, cx| {
             let task = crate::live::RT.spawn(crate::orbit_sync::fetch_orbit_project_instances(
+                hub,
                 slug.clone(),
             ));
             if let Ok(Ok(instances)) = task.await {

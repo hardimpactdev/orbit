@@ -5,6 +5,9 @@
 //! panel reads it itself when it opens, on Refresh and after a switch. A switch moves only once the Hub answered with
 //! the new record, never before.
 //!
+//! After the Hub refused this device ([`DeviceFleet::refused`]) the panel starts nothing by itself: no read, no poll and
+//! no connection. What the user opens is still asked for. The reads go on once the app says that access is back.
+//!
 //! A Mac's devices come from its relay, once a platform there is ready. When the Mac goes away its list and stream go at
 //! once. The device a thread has open stays remembered, and streams again when the Mac is back and still runs it.
 
@@ -26,6 +29,9 @@ use super::vm_stream::ScreenTarget;
 
 /// How often the Hub's Tool records are read while a Mac on screen sets itself up. They have no event of their own.
 const SETUP_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Why something is not read or connected after the Hub refused this device.
+pub(super) const REFUSED: &str = "The Orbit Hub refused this device. Refresh to ask again.";
 
 /// The page of the panel while no device or screen is open.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -222,6 +228,7 @@ impl DevicePanel {
     pub fn set_fleet(&mut self, mut fleet: DeviceFleet, cx: &mut Context<'_, Self>) {
         let nodes = fleet.nodes.take();
         let read = fleet.read;
+        let resumes = self.hub.fleet.refused && !fleet.refused && self.visible;
         self.hub.fleet = fleet;
         if let Some(nodes) = nodes.filter(|_| self.hub.applied != Some(read)) {
             self.hub.applied = Some(read);
@@ -231,9 +238,17 @@ impl DevicePanel {
             self.apply_nodes(nodes, cx);
         } else {
             self.sync_screens(cx);
-            if self.visible && self.hub.macs.is_none() && !self.hub.reading {
+            if resumes || (self.visible && self.hub.macs.is_none() && !self.hub.reading) {
                 self.read_macs(cx);
             }
+            if resumes {
+                self.load_tools(cx);
+                self.sync_stream_session(cx);
+                self.sync_event_log_stream(cx);
+            }
+        }
+        if resumes {
+            self.load_inventories(true, cx);
         }
         cx.notify();
     }
@@ -322,6 +337,12 @@ impl DevicePanel {
 
     /// Reads the node registry, which needs neither a connected server nor a VM.
     pub(super) fn read_macs(&mut self, cx: &mut Context<'_, Self>) {
+        if self.hub.fleet.refused {
+            if self.hub.macs.is_none() {
+                self.hub.read_error = Some(REFUSED.to_owned());
+            }
+            return;
+        }
         let Some(client) = self.hub.fleet.hub.clone() else {
             return;
         };
@@ -359,7 +380,7 @@ impl DevicePanel {
 
     /// Reads the devices of each Mac that serves some, while the panel shows. `again` also reads those already known.
     pub(super) fn load_inventories(&mut self, again: bool, cx: &mut Context<'_, Self>) {
-        if !self.visible {
+        if !self.visible || self.hub.fleet.refused {
             return;
         }
         let wanted: Vec<(String, [bool; 2])> = self
@@ -463,14 +484,15 @@ impl DevicePanel {
 
     /// Reads `node`'s devices again now. An older read on its way is not waited for: it may know less.
     fn reload_inventory(&mut self, node: &str, cx: &mut Context<'_, Self>) {
-        if let Some(platforms) = self.hub.mac(node).map(served).filter(|_| self.visible) {
+        let reads = self.visible && !self.hub.fleet.refused;
+        if let Some(platforms) = self.hub.mac(node).map(served).filter(|_| reads) {
             self.load_inventory(node.to_owned(), platforms, cx);
         }
     }
 
     /// Reads the Hub's Tool records of the Macs whose setup or versions show.
     pub(super) fn load_tools(&mut self, cx: &mut Context<'_, Self>) {
-        if !self.visible {
+        if !self.visible || self.hub.fleet.refused {
             return;
         }
         let Some(client) = self.hub.fleet.hub.clone() else {

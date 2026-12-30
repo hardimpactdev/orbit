@@ -322,8 +322,17 @@ impl DevicePanel {
             self.load_inventories(true, cx);
             self.load_tools(cx);
         }
-        self.sync_stream_session(cx);
-        self.sync_event_log_stream(cx);
+        let wanted = self.desired_stream_target();
+        let runs = self.stream_session.as_ref().map(|session| &session.key) == wanted.as_ref();
+        if self.hub.fleet.refused && wanted.is_some() && !runs {
+            // Coming into view is no request of the user: Reconnect is.
+            self.stop_stream_session(cx);
+            self.stop_event_log_stream();
+            self.stream_status = StreamStatus::Error(fleet::REFUSED.to_owned());
+        } else {
+            self.sync_stream_session(cx);
+            self.sync_event_log_stream(cx);
+        }
         cx.notify();
     }
 

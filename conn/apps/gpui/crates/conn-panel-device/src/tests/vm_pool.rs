@@ -201,6 +201,28 @@ fn vm_pool_switching_parks_each_target_on_its_own_timer(cx: &mut TestAppContext)
     assert_eq!(pool(cx, &panel), [running("1", true), running("2", false)]);
 }
 
+/// A screen whose park ended connects again when it shows, but not by itself after the Hub refused this device. The
+/// user's own Reconnect still does.
+#[gpui_kit::test]
+fn an_expired_screen_waits_for_the_user_once_the_hub_refused(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = pool_panel(cx, &rt, 1);
+    open(cx, window, &panel, &rt, 1);
+    show(cx, &panel, false);
+    wait(cx, PARK + Duration::from_secs(1));
+    assert_eq!(pool(cx, &panel), []);
+    let before = generation(cx, &panel, "1");
+    cx.update(|cx| panel.update(cx, |p, _| p.hub.fleet.refused = true));
+    show(cx, &panel, true);
+    show(cx, &panel, true);
+    assert_eq!(pool(cx, &panel), [], "no new connection");
+    assert_eq!(generation(cx, &panel, "1"), before);
+    assert!(cx.read(|cx| panel.read(cx).vm_session().ended()));
+
+    cx.update(|cx| panel.update(cx, |p, cx| p.vm_reconnect(cx)));
+    assert_eq!(pool(cx, &panel), [running("1", false)]);
+}
+
 /// The panel at the width the shell gives it, as the right panel's saved widths do.
 struct Shell {
     panel: Entity<DevicePanel>,

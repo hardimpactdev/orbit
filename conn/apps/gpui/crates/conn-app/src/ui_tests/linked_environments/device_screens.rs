@@ -410,6 +410,8 @@ fn devices_native_rows_follow_node_updates_without_a_server_or_vm(cx: &mut TestA
 enum Answers {
     /// It lists one Mac of this name.
     Lists(&'static str),
+    /// It lists one Mac that sets its simulators up, so Devices reads its Tools every 5 seconds.
+    SetsUp(&'static str),
     /// It cannot be reached.
     Nothing,
     /// It refuses this device with this code.
@@ -419,6 +421,8 @@ enum Answers {
 /// A Hub that goes away, comes back and refuses, and keeps every path it was asked for. It offers no realtime.
 struct Outage {
     answers: std::sync::Mutex<Answers>,
+    /// The panels of the profile this device is bound to, if it is.
+    panels: std::sync::Mutex<Option<serde_json::Value>>,
     asked: std::sync::Mutex<Vec<String>>,
 }
 
@@ -439,7 +443,11 @@ impl Outage {
 
 impl HubTransport for Outage {
     fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
-        self.asked.lock().unwrap().push(request.path.clone());
+        let project = request.query.get("project");
+        self.asked.lock().unwrap().push(match project {
+            Some(project) => format!("{}?project={project}", request.path),
+            None => request.path.clone(),
+        });
         let answer = |status, body: serde_json::Value| {
             Ok(HubResponse {
                 status,
@@ -451,18 +459,40 @@ impl HubTransport for Outage {
             Answers::Refuses(code) => {
                 answer(403, json!({"error": {"code": code, "message": "refused"}}))
             }
-            Answers::Lists(mac) => match request.path.as_str() {
-                "/nodes" => answer(
+            listed @ (Answers::Lists(mac) | Answers::SetsUp(mac)) => match request.path.as_str() {
+                "/nodes" => {
+                    let mut node = json!({"name": mac, "platform": "macos", "host": mac, "online": true,
+                        "settings": {"remote_control": true}, "remote_control": "ready"});
+                    if matches!(listed, Answers::SetsUp(_)) {
+                        node["settings"]["devices"] = json!(true);
+                        node["devices"] = json!({"ios": "starting", "android": "starting"});
+                    }
+                    answer(200, json!({"data": [node]}))
+                }
+                "/instances" if project.is_some() => answer(
                     200,
-                    json!({"data": [{"name": mac, "platform": "macos", "host": mac, "online": true,
-                        "settings": {"remote_control": true}, "remote_control": "ready"}]}),
+                    json!({"data": [{"id": 1, "name": mac, "project": project, "status": "active",
+                        "url": format!("https://{mac}.site.test")}]}),
                 ),
+                "/profiles/1/settings" => {
+                    let panels = json!({"schema": 2, "items": *self.panels.lock().unwrap()});
+                    answer(
+                        200,
+                        json!({"data": {"profile_id": 1, "version": 2, "updated_at": "now",
+                            "settings": {"workspaces": [], "panels": panels},
+                            "sections": {"panels": {"version": 2}}}}),
+                    )
+                }
                 "/me" => {
                     let contract: serde_json::Value = serde_json::from_str(include_str!(
                         "../../../../../../../../contracts/conn-me.json"
                     ))
                     .unwrap();
-                    answer(200, contract["unbound"].clone())
+                    let bound = self.panels.lock().unwrap().is_some();
+                    answer(
+                        200,
+                        contract[if bound { "bound" } else { "unbound" }].clone(),
+                    )
                 }
                 "/realtime" => answer(503, json!({"error": {"code": "unavailable"}})),
                 _ => answer(200, json!({"data": []})),
@@ -486,6 +516,7 @@ impl Away {
         let (window, app) = mount_app(cx);
         let hub = Arc::new(Outage {
             answers: std::sync::Mutex::new(Answers::Lists("mini")),
+            panels: std::sync::Mutex::default(),
             asked: std::sync::Mutex::default(),
         });
         let (events, rx) = tokio::sync::broadcast::channel(16);
@@ -540,6 +571,58 @@ impl Away {
         cx.executor().advance_clock(Duration::from_millis(1));
         self.settle(cx);
         assert_eq!(self.reads(), before + 1, "one read after {pause} s");
+    }
+
+    /// Reads the profile from the Hub too. No follower runs, so only Conn itself asks.
+    fn reads_the_profile(&self, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            self.app.update(cx, |app, cx| {
+                let tasks = conn_desktop::orbit::OrbitTasksClient::new(self.hub.clone());
+                let runtime = crate::orbit_tasks::OrbitTasksRuntime::for_test_client(tasks);
+                app.follow_orbit_for_test(self.hub.clone(), runtime, cx);
+            })
+        });
+    }
+
+    /// The Hub refuses this device, and Conn's next read finds out.
+    fn is_refused(&self, cx: &mut TestAppContext) {
+        use conn_desktop::orbit::TasksErrorReason::AccessRequired;
+        self.hub.answer(Answers::Refuses("node_access.required"));
+        self.reconnects();
+        wait_until(cx, |cx| {
+            self.says(cx) == crate::orbit_sync::OrbitSyncStatus::Refused(AccessRequired)
+        });
+        self.settle(cx);
+    }
+
+    /// The user has Conn ask again.
+    fn sync_now(&self, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            self.app.update(cx, |app, cx| {
+                let trigger = crate::orbit_sync::ProfileTrigger::Settings;
+                app.sync_orbit_profile(false, trigger, cx);
+            })
+        });
+        self.settle(cx);
+    }
+
+    fn select(&self, cx: &mut TestAppContext, tab: RightPanelTab) {
+        cx.update(|cx| {
+            self.app
+                .update(cx, |app, cx| app.select_right_panel_tab(tab, cx))
+        });
+        render_frames(cx, self.window);
+        self.settle(cx);
+    }
+
+    /// Opens Settings over the panel, or closes it.
+    fn toggle_settings(&self, cx: &mut TestAppContext) {
+        cx.update_window(self.window, |_, window, cx| {
+            self.app.update(cx, |app, cx| app.open_settings(window, cx));
+        })
+        .expect("window");
+        render_frames(cx, self.window);
+        self.settle(cx);
     }
 
     /// Nothing is asked for in two minutes, eight times the longest pause.
@@ -765,6 +848,124 @@ fn a_refused_fleet_or_profile_read_stops_conn_as_well(cx: &mut TestAppContext) {
         assert_eq!(away.says(cx), refused);
         assert!(labelled(cx, away.window, "Open mini screen"));
     }
+}
+
+/// Devices reads the Hub by itself when it appears and while a Mac sets itself up. A refusal ends both until the user has
+/// Conn ask again.
+#[gpui_kit::test]
+fn a_refused_devices_panel_asks_nothing_when_it_shows_again(cx: &mut TestAppContext) {
+    let away = Away::open(cx);
+    away.reads_the_profile(cx);
+    away.hub.answer(Answers::SetsUp("mini"));
+    away.reconnects();
+    away.settle(cx);
+    let polled = |cx: &mut TestAppContext| {
+        let before = away.hub.asked_for("/tools");
+        cx.executor().advance_clock(Duration::from_secs(5));
+        away.settle(cx);
+        away.hub.asked_for("/tools") > before
+    };
+    assert!(polled(cx) && polled(cx), "the setup is followed");
+    let read = away.hub.asked_for("/nodes");
+    away.toggle_settings(cx);
+    away.toggle_settings(cx);
+    assert!(away.hub.asked_for("/nodes") > read, "read as it appears");
+
+    away.is_refused(cx);
+    let asked = away.hub.asked();
+    assert!(!polled(cx), "the setup poll ends");
+    for _ in 0..2 {
+        away.toggle_settings(cx);
+        away.toggle_settings(cx);
+        assert_eq!(away.hub.asked(), asked, "uncovered");
+        away.select(cx, RightPanelTab::Files);
+        away.select(cx, RightPanelTab::Device);
+        assert_eq!(away.hub.asked(), asked, "shown again");
+        away.is_quiet(cx);
+        assert!(
+            labelled(cx, away.window, "Open mini screen"),
+            "the last rows stay"
+        );
+    }
+
+    away.hub.answer(Answers::SetsUp("nick"));
+    away.sync_now(cx);
+    assert!(labelled(cx, away.window, "Open nick screen"));
+    assert!(polled(cx), "the setup is followed again");
+    let read = away.hub.asked_for("/nodes");
+    away.toggle_settings(cx);
+    away.toggle_settings(cx);
+    assert!(away.hub.asked_for("/nodes") > read, "read as it appears");
+}
+
+/// Refresh in Devices is the user asking the Hub again.
+#[gpui_kit::test]
+fn refreshing_devices_asks_a_hub_that_refused_again(cx: &mut TestAppContext) {
+    let away = Away::open(cx);
+    away.reads_the_profile(cx);
+    away.is_refused(cx);
+    away.hub.answer(Answers::Lists("nick"));
+    click_row(cx, away.window, "Refresh devices", MouseButton::Left);
+    away.settle(cx);
+    assert!(labelled(cx, away.window, "Open nick screen"));
+    assert_eq!(away.hub.asked_for("/me"), 1, "access was asked for once");
+}
+
+/// The route menu of a hosted panel lists the Instances of its Project, read at each opening. After a refusal it shows
+/// the ones it had.
+#[gpui_kit::test]
+fn a_refused_route_menu_keeps_its_choices_and_asks_nothing(cx: &mut TestAppContext) {
+    const LIST: &str = "/instances?project=site";
+    let away = Away::open(cx);
+    away.reads_the_profile(cx);
+    let id = crate::panels::addons::API_CLIENT_ADDON_ID;
+    let mut row = crate::panels::addons::hosted_panel_row_for_test(id);
+    row["orbitProject"] = json!("site");
+    *away.hub.panels.lock().unwrap() = Some(json!([row]));
+    away.sync_now(cx);
+    away.select(cx, RightPanelTab::Addon(id.to_owned()));
+    let menu_is_open = |cx: &mut TestAppContext| {
+        cx.update_window(away.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("right-panel-route-menu").is_some()
+        })
+        .expect("window")
+    };
+    let lists = |cx: &mut TestAppContext| {
+        cx.update_window(away.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("right-panel-route-inst-1").is_some()
+        })
+        .expect("window")
+    };
+    let toggle = |cx: &mut TestAppContext, opens: bool| {
+        cx.update_window(away.window, |_, window, cx| {
+            window.render_frame(cx);
+            let button = format!("right-panel-route-btn-{id}");
+            window.click(gpui_kit::SharedString::from(button), cx);
+        })
+        .expect("window");
+        away.settle(cx);
+        assert_eq!(menu_is_open(cx), opens);
+    };
+    toggle(cx, true);
+    assert_eq!(away.hub.asked_for(LIST), 1);
+    assert!(lists(cx));
+    toggle(cx, false);
+
+    away.is_refused(cx);
+    let asked = away.hub.asked();
+    for _ in 0..3 {
+        toggle(cx, true);
+        assert!(lists(cx), "the choices it had");
+        toggle(cx, false);
+    }
+    assert_eq!(away.hub.asked(), asked);
+
+    away.hub.answer(Answers::Lists("nick"));
+    away.sync_now(cx);
+    toggle(cx, true);
+    assert_eq!(away.hub.asked_for(LIST), 2, "read again");
 }
 
 /// The environment of Mini's Conn Server. Neither its name nor its label says which Mac it is on.
