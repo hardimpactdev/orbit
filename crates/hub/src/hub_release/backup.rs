@@ -270,7 +270,9 @@ fn copy_nats_user(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 /// (`firewall::snapshot::take_up_restored`).
 ///
 /// The policy of a number leaves out the paths of websocket listeners in doubt. A doubt that came up since the backup is one that the
-/// restored Hub knows nothing of: it would close a path that a container may use. So such a node gets no note, and an operator decides.
+/// restored Hub knows nothing of: it would close a path that a container may use. And a path that the backup keeps opens again to the
+/// address that its consumer had then. When that one is gone or has another address since, the node may have let go of the former for
+/// somebody else to take. So neither node gets a note, and an operator decides.
 fn copy_firewall_numbers(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     let has = |schema: &str, table: &str, column: &str| {
         tx.query_row(
@@ -300,6 +302,17 @@ fn copy_firewall_numbers(tx: &Transaction<'_>) -> rusqlite::Result<()> {
            AND l.firewall_change IS NULL AND l.firewall_conflict = 0
            AND l.firewall_recorded GLOB l.firewall_revision || ' *';",
     )?;
+    let kept = doubts("main")?;
+    if kept {
+        tx.execute_batch(
+            "UPDATE main.nodes SET firewall_ahead = NULL WHERE id IN (
+                 SELECT p.node FROM main.firewall_held_paths p
+                 JOIN main.instance_unfinished_environments u ON u.id = p.unfinished_id AND u.side IS NOT NULL
+                 JOIN main.nodes b ON b.id = p.consumer_node LEFT JOIN live.nodes l ON l.id = b.id
+                 WHERE CASE p.zone WHEN 'cluster_lan' THEN l.lan_ip IS NOT b.lan_ip
+                       ELSE l.wireguard_ip IS NOT b.wireguard_ip END);",
+        )?;
+    }
     if doubts("live")? {
         let ways = |schema: &str| {
             format!(
@@ -308,7 +321,7 @@ fn copy_firewall_numbers(tx: &Transaction<'_>) -> rusqlite::Result<()> {
                  JOIN {schema}.instance_unfinished_environments u ON u.id = p.unfinished_id AND u.side IS NOT NULL"
             )
         };
-        let known = match doubts("main")? {
+        let known = match kept {
             true => format!(" EXCEPT {}", ways("main")),
             false => String::new(),
         };
@@ -931,6 +944,10 @@ mod tests {
         Revoked,
         /// It is certain in the backup, and in doubt since.
         Doubted,
+        /// It is settled since, and the worker was taken off and removed. Once both nodes confirmed that, another node got its address.
+        Removed,
+        /// The same, but the worker stays and has another address.
+        Readdressed,
     }
 
     /// A move of Reverb left the worker with a listener that nobody knows, before the backup. That was settled since, and the target
@@ -947,6 +964,13 @@ mod tests {
     async fn a_restore_leaves_a_listener_with_another_policy_or_a_later_doubt_as_it_is() {
         listener_restored(Listener::Revoked).await;
         listener_restored(Listener::Doubted).await;
+    }
+
+    /// The path in the backup is the worker's, and its address is another node's by now. That one never gets in with it.
+    #[tokio::test]
+    async fn a_restore_opens_no_listener_to_the_next_owner_of_an_address() {
+        listener_restored(Listener::Removed).await;
+        listener_restored(Listener::Readdressed).await;
     }
 
     async fn listener_restored(since: Listener) {
@@ -966,7 +990,7 @@ mod tests {
         let agent = crate::bus::fake::Agent::new(|_, _| Ok(serde_json::json!({})));
         let hub = || app::testing_on(&path, &key, std::sync::Arc::clone(&agent));
         let held = || NODES.map(|node| agent.firewall(node, |f| f.held.clone()).unwrap());
-        // Whether each node lets the worker in to Reverb, by the snapshot that it applied.
+        // Whether each node lets in whoever has the worker's first address to Reverb, by the snapshot that it applied.
         let admits = || {
             held().map(|held| {
                 let mut exposures = held.exposures.iter();
@@ -986,7 +1010,7 @@ mod tests {
                 let taken = crate::presence::test_report(state, report, now).await;
                 taken.unwrap();
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
         };
         let settles = async |state: &crate::AppState| {
             reports(state).await;
@@ -1072,9 +1096,31 @@ mod tests {
                 if since == Listener::Revoked {
                     db::access::remove_grant("web", serving).await?;
                 }
+                let reused = [Listener::Removed, Listener::Readdressed].contains(&since);
+                if since == Listener::Removed {
+                    db::instances::set_worker_node(instance, None, now).await?;
+                    assert!(db::node_removal::delete("worker", false).await?);
+                } else if since == Listener::Readdressed {
+                    db::access::set_address("worker", Some("10.44.0.15")).await?;
+                }
                 // The nodes applied that before the restore.
                 Box::pin(settles(&state)).await;
-                assert_eq!(admits(), [true, since == Listener::Doubted]);
+                if reused {
+                    let address = "10.44.0.13";
+                    // A node confirms with a report of its own that it let go of the address.
+                    let waiting = async || db::address_waits::waiting(address, "peer").await;
+                    for _ in 0..20 {
+                        if waiting().await?.is_empty() {
+                            break;
+                        }
+                        Box::pin(settles(&state)).await;
+                    }
+                    assert!(waiting().await?.is_empty(), "{since:?}");
+                    let at = Some(address);
+                    db::insert_node_with_settings("peer", address, &[], &settings, at, now).await?;
+                    Box::pin(settles(&state)).await;
+                }
+                assert_eq!(admits(), [!reused, since == Listener::Doubted]);
                 assert!(held()[1].revision > backup);
                 let admission = Admission {
                     commit: FIRST,
@@ -1110,6 +1156,8 @@ mod tests {
                 } else {
                     assert!(node.firewall.conflict, "{since:?} {start}");
                     assert_eq!(held()[1], before[1], "{since:?} {start}");
+                    let still = [Listener::Revoked, Listener::Doubted].contains(&since);
+                    assert_eq!(admits(), [still, since == Listener::Doubted], "{since:?}");
                 }
                 if since == Listener::Settled && start == 2 {
                     bind(instance, side, &old).await?;
