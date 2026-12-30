@@ -36,7 +36,7 @@ A topology with many proofs runs on several worlds at once. `control` and `app` 
 
 Slots number from `--slot`, 0 unless given, up to 9. Each slot has its own subnet, template, Btrfs pool and guests, so nothing is shared between worlds but the host. The bridge claims the slot: a second run that wants the same one stops before it touches anything. So a run beside another needs a base above the other's last slot, for example `--slot 5`.
 
-A `control` world uses 2 to 3 GiB of memory and may use 9. An `app` world uses up to 2 GiB beside the page cache, up to 5 with it, and may use 19. On 16 cores a warm run of `app` takes about ten minutes on its four slots: 40 seconds to bring them up, then 1,990 seconds of proofs, of which `ai-router/provider-rollout` alone takes 350. That one follows the Hub's own clock, which looks at a rollout once a minute. The first run on a host also bakes the four golden worlds and takes 20 minutes.
+A `control` world uses 2 to 3 GiB of memory and may use 9. An `app` world uses up to 2 GiB beside the page cache, up to 5 with it, and may use 19. A warm run of `app` takes at least 13 minutes on its four slots: 40 seconds to bring them up, then about 2,600 seconds of proofs, of which `metrics/lifecycle` alone takes 730 and `ai-router/provider-rollout` 350. The first waits for Prometheus, which scrapes once a minute, and the second follows the Hub's own clock, which looks at a rollout once a minute. The first run on a host also bakes the four golden worlds and takes 20 minutes.
 
 The world takes its `nats-server` from `ORBIT_TEST_NATS_SERVER`, else from `/opt/orbit-runtime/bin`, else from `PATH`, and refuses any other release than the one Orbit pins. The message bus, `orbit-bus`, is one of the candidates and runs beside it in every world. A world is ready once its Hub can use the bus.
 
@@ -140,7 +140,7 @@ Its Nodes enroll by their bridge address, so none has a WireGuard interface. The
 | [firewall/confirm](firewall/confirm.test.ts) | a changed firewall the Node keeps only when it reaches the Hub with it, one it puts back by itself or after a restart, and an emergency opening the kernel closes | not measured |
 | [firewall/audit](firewall/audit.test.ts) | the peers that reached a Node over WireGuard, by the port they used, through a replaced firewall table; a temporary grant until its time is over; and what strict access would close | not measured |
 | [websocket/lifecycle](websocket/lifecycle.test.ts) | Reverb, its applications in the broker, and what a visitor and an application say through it | 64 s |
-| [metrics/lifecycle](metrics/lifecycle.test.ts) | Prometheus, Grafana, the exporters, and an earlier release's cAdvisor replaced in place | 136 s |
+| [metrics/lifecycle](metrics/lifecycle.test.ts) | Prometheus, Grafana, the exporters, and an earlier release's cAdvisor and scrape configuration replaced in place: what stays running, who gets in, the series that go, and an unbroken line for every Instance that stays | 728 s, mostly waiting for scrapes |
 | [conn/session-events](conn/session-events.test.ts) | sessions, thread filings and annotations by grant, and every request of a turn, once and in order | 115 s |
 | [task/lifecycle](task/lifecycle.test.ts) | a task from the queue to its review: copy, preview, turns, check, wake, a turn sent again and a handoff corrected once | 109 s |
 | [ai-router/provider-rollout](ai-router/provider-rollout.test.ts) | the agents' CLIs through the forwarder, a rollout that goes back and one that goes through | 351 s |

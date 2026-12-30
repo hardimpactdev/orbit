@@ -20,3 +20,34 @@ export function cadvisorGaps(kept: Labels[], instance: number, container: string
   const other = new Set(kept.flatMap(({ id }) => (id === undefined || whole.test(id) ? [] : [`unexpected ${id}`])));
   return [...missing, ...other];
 }
+
+/// The CPU and memory of whole Instances by the ID in the container's name, as docs/concepts/metrics.mdx reads them. `by` names more
+/// labels to keep apart. An Instance that moves is one line without `node`.
+export function byInstance(kind: "cpu" | "memory", ids: number[], by: string[] = []) {
+  const payload = `id=~"/lxc[.]payload[.].+"`;
+  const value = kind === "cpu" ? `rate(${metrics[0]}{${payload}}[5m])` : `${metrics[1]}{${payload}}`;
+  const name = String.raw`"orbit_instance", "$1", "id", "/lxc\\.payload\\.[^/_]+_instance-([0-9]+)(?:-[0-9a-f]+)?"`;
+  return `sum by (${[...by, "orbit_instance"].join(", ")}) (label_replace(${value}, ${name})) and on (orbit_instance) (${ids
+    .map((id) => `label_replace(vector(1), "orbit_instance", "${id}", "", "")`)
+    .join(" or ")})`;
+}
+
+export type Series = { metric: Labels; values: [number, string][] };
+
+/// What keeps the samples in `found` from being one line from before `from` to after `to`, the seconds in which the exporter was
+/// replaced. Nowhere may two samples be further apart than `every` seconds, or over the replacement `every` seconds more than it
+/// took. A `counter` never goes back.
+export function lineGaps(found: Series[], { from, to, every, counter = false }: { from: number; to: number; every: number; counter?: boolean }): string[] {
+  if (found.length !== 1) return [`${found.length} lines`];
+  const samples = found[0]!.values.map(([at, value]) => [at, Number(value)] as const);
+  const gaps: string[] = [];
+  if (samples.filter(([at]) => at < from).length < 2) gaps.push("no line before the replacement");
+  if (samples.filter(([at]) => at > to).length < 2) gaps.push("no line after the replacement");
+  samples.slice(1).forEach(([at, value], i) => {
+    const [before, last] = samples[i]!;
+    const allowed = before <= to && at >= from ? every + (to - from) : every;
+    if (at - before > allowed) gaps.push(`${Math.round(at - before)} s without a sample, ${Math.round(allowed)} s allowed`);
+    if (counter && value < last) gaps.push(`the counter went back from ${last} to ${value}`);
+  });
+  return gaps;
+}

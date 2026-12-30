@@ -1,7 +1,7 @@
 import "./env";
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { cadvisorGaps } from "../lib/cadvisor";
+import { byInstance, cadvisorGaps, lineGaps } from "../lib/cadvisor";
 import { allVolumes } from "../lib/apps";
 import { inputs, templateName } from "../lib/golden";
 import { gate, members, nested, running, volumePool, type World } from "../lib/incus";
@@ -101,6 +101,32 @@ test("a Node's cAdvisor counts only with CPU and memory of the Node, its Instanc
   const nested = `${groups[1]}/system.slice/docker-${container}.scope`;
   expect(gaps(series([cpu, memory], [...groups, nested]))).toEqual([`unexpected ${nested}`]);
   expect(gaps(series([cpu, memory], ["/", `${groups[1]}0`, groups[2]!]))).toEqual([`${cpu} of the Instance`, `${memory} of the Instance`]);
+});
+
+test("an Instance's line may break only while its exporter is replaced", () => {
+  const during = { from: 130, to: 170, every: 90 };
+  const line = (times: number[], value = (at: number) => at) => [{ metric: {}, values: times.map((at) => [at, String(value(at))] as [number, string]) }];
+  expect(lineGaps(line([0, 60, 120, 220, 280]), { ...during, counter: true })).toEqual([]);
+  // The replacement took 40 seconds, which only the gap around it may add.
+  expect(lineGaps(line([0, 60, 120, 260, 320]), during)).toEqual(["140 s without a sample, 130 s allowed"]);
+  expect(lineGaps(line([0, 60, 120, 180, 290]), during)).toEqual(["110 s without a sample, 90 s allowed"]);
+  expect(lineGaps(line([0, 100, 125, 180, 240]), during)).toEqual(["100 s without a sample, 90 s allowed"]);
+  // Two series are two lines, also when one starts where the other ends.
+  expect(lineGaps([...line([0, 60, 120]), ...line([180, 240])], during)).toEqual(["2 lines"]);
+  expect(lineGaps([], during)).toEqual(["0 lines"]);
+  expect(lineGaps(line([0, 60, 120]), during)).toEqual(["no line after the replacement"]);
+  expect(lineGaps(line([180, 240]), during)).toEqual(["no line before the replacement"]);
+  // Only a counter has to grow.
+  const restarted = line([0, 60, 120, 180, 240], (at) => at % 180);
+  expect(lineGaps(restarted, during)).toEqual([]);
+  expect(lineGaps(restarted, { ...during, counter: true })).toEqual(["the counter went back from 120 to 0"]);
+});
+
+test("the query of an Instance is the one the documentation gives", () => {
+  const documented = readFileSync("docs/concepts/metrics.mdx", "utf8").replaceAll(/\s+/g, "");
+  const asked = byInstance("cpu", [7], ["node"]).replaceAll(/\s+/g, "");
+  expect(documented).toContain(asked.slice(0, asked.indexOf("andon(")));
+  expect(byInstance("memory", [7, 8])).toContain("container_memory_working_set_bytes");
 });
 
 test("no proof Hub can ask the real GitHub", () => {
