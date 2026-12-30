@@ -5007,6 +5007,118 @@ describe("a call belongs to its session", () => {
     expect(tools.status === "ready" && tools.value.map((tool) => tool.name)).toEqual(["deploy"]);
   });
 
+  describe.each([
+    ["without a server", {}],
+    ["by its name", { server: "B" }],
+    ["by its id", { serverId: "b" }],
+  ])("an agent call from before the person connected, %s", (_name, target) => {
+    /** Its answer is held back; the person connects, and has a result on that newer session. */
+    async function overtaken(ranFirst = true) {
+      const live = liveHost(["agentCall"], { generations: true });
+      const fetching = withFetch(live.fake.impl);
+      const store = await openPanel(live, "/one");
+      const answered = handleToolCall(
+        "call_tool",
+        { tool: "deploy", arguments: { port: 1 }, ...target },
+        store,
+      );
+      const request = await live.fake.next("agentCall");
+      const early = ranFirst && live.handlers.agentCall!(request.body);
+      await store.getState().connect();
+      const answer = early || live.handlers.agentCall!(request.body);
+      store.getState().selectTool("deploy");
+      store.getState().setFormValue("port", "2");
+      await store.getState().invoke();
+      const before = store.getState();
+      expect(contents(before)).toEqual({ port: 2, limit: 3 });
+      return {
+        live,
+        store,
+        request,
+        answer,
+        answered,
+        /** The newer session is still the one in use, with its result and the draft. */
+        async stays() {
+          await store.getState().loadServers();
+          const after = store.getState();
+          expect(after.connection).toMatchObject({
+            status: "connected",
+            serverId: "b",
+            generation: live.gens.get("b"),
+          });
+          expect(after.invocation).toBe(before.invocation);
+          expect(after.formValues).toEqual(before.formValues);
+          expect([after.agentError, after.connectionNote]).toEqual([null, null]);
+          await store.getState().invoke();
+          expect(contents(store.getState())).toEqual({ port: 2, limit: 3 });
+        },
+        [Symbol.dispose]: () => fetching[Symbol.dispose](),
+      };
+    }
+
+    test("does not touch the newer session when its answer comes late", async () => {
+      using call = await overtaken();
+      expect((call.answer.body as { generation: number }).generation).toBe(1);
+      call.request.reply(call.answer);
+      await call.answered;
+      await call.stays();
+    });
+
+    test("does not touch it when it fails late, which has no number", async () => {
+      using call = await overtaken();
+      const error = "A newer connect or a disconnect replaced this B connection before it finished.";
+      call.request.reply({ body: { error, result: null, durationMs: 0 } });
+      await expect(call.answered).rejects.toThrow("A newer connect");
+      await call.stays();
+    });
+
+    test("is noticed when it fails late and did replace the newer session", async () => {
+      using call = await overtaken();
+      call.live.replace("b");
+      call.request.reply({ body: { error: "The connection was lost.", result: null, durationMs: 0 } });
+      await expect(call.answered).rejects.toThrow("lost");
+      await call.store.getState().loadServers();
+      const { connection, connectionNote } = call.store.getState();
+      expect(connection.status).toBe("disconnected");
+      expect(connectionNote).toContain("replaced this server's session");
+    });
+
+    test("does not touch it when it ran on that same session", async () => {
+      using call = await overtaken(false);
+      call.request.reply(call.answer);
+      await call.answered;
+      await call.stays();
+    });
+  });
+
+  test("the newer of two overlapping numbered sessions is used, whichever was asked for first", async () => {
+    const live = liveHost(["agentConnect"], { generations: true });
+    using _fetch = withFetch(live.fake.impl);
+    const store = await openPanel(live, "/one");
+    const connecting = handleToolCall("connect_server", { serverId: "b" }, store);
+    const request = await live.fake.next("agentConnect");
+    await store.getState().connect();
+    request.reply(live.handlers.agentConnect!(request.body));
+    await connecting;
+    expect(store.getState().connection).toMatchObject({ status: "connected", generation: 2 });
+  });
+
+  test("a late refusal does not end a newer session of a server that is not in view", async () => {
+    const live = liveHost(["tools"], { generations: true });
+    using _fetch = withFetch(live.fake.impl);
+    const store = await openPanel(live, "/one");
+    await store.getState().connect();
+    const reload = store.getState().loadTools();
+    const request = await live.fake.next("tools");
+    await handleToolCall("connect_server", { serverId: "b" }, store);
+    store.getState().selectServer("a");
+    request.reply(live.handlers.tools!(request.body));
+    await reload;
+    expect(store.getState().tools.status).toBe("idle");
+    store.getState().selectServer("b");
+    expect(store.getState().connection).toMatchObject({ status: "connected", generation: 2 });
+  });
+
   test("a new session of one server leaves another server's call alone", async () => {
     using slow = await slowAgentCall();
     const { store } = slow;

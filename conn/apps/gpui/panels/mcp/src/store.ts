@@ -361,6 +361,20 @@ export const createMcpPanelStore = () =>
       return state?.kind === "valid" ? state.generation : undefined;
     }
 
+    /**
+     * A numbered session that opened while an attempt was under way is newer than it: a failure of the
+     * attempt, which has no number, says nothing of it. Were it replaced after all, the host refuses the
+     * next request on it.
+     */
+    function outlives(serverId: string, tag: number): boolean {
+      const generation = generationOf(serverId);
+      const before = activeAttempts.get(tag)?.priorSessions.get(serverId);
+      return (
+        generation !== undefined &&
+        !(before?.kind === "valid" && before.generation === generation)
+      );
+    }
+
     function uncertainReasonFor(serverId: string, root: string | undefined): string | null {
       const state = sessions.get(serverId);
       if (state?.kind === "uncertain") {
@@ -587,10 +601,14 @@ export const createMcpPanelStore = () =>
             ...(info ? info.priorSessions.keys() : []),
           ]);
           for (const id of allIds) {
-            markUncertain(id, attemptRoot, true, reason, info?.priorSessions.get(id));
+            const state = sessions.get(id);
+            if (state?.kind === "valid" && outlives(id, tag))
+              sessions.set(id, { ...state, validatedAt: ++stateClock });
+            else markUncertain(id, attemptRoot, true, reason, info?.priorSessions.get(id));
           }
         } else {
           for (const id of serverIds) {
+            if (outlives(id, tag)) continue;
             markUncertain(
               id,
               attemptRoot,
@@ -632,8 +650,9 @@ export const createMcpPanelStore = () =>
     }
 
     /**
-     * Records where a session now runs, if this reply comes from the server's latest attempt. It ends the
-     * calls of the session before it; a call that opened its own passes the one before it.
+     * Records where a session now runs, if it is newer than the one known here: by its number, or on a host
+     * without numbers if this reply comes from the server's latest attempt. It ends the calls of the session
+     * before it; a call that opened its own passes the one before it.
      */
     function sessionOpened(
       serverId: string,
@@ -642,8 +661,11 @@ export const createMcpPanelStore = () =>
       generation: number | undefined,
       lastCall = callCount,
     ) {
+      const known = generationOf(serverId);
+      const numbered = generation !== undefined && known !== undefined;
+      if (numbered && generation <= known) return;
       endCalls(serverId, lastCall);
-      if (latestAttempt(serverId) > attempt) {
+      if (!numbered && latestAttempt(serverId) > attempt) {
         markUncertain(
           serverId,
           root,
@@ -653,7 +675,7 @@ export const createMcpPanelStore = () =>
         dropUnusable();
         return;
       }
-      targetedAttempts.set(serverId, attempt);
+      targetedAttempts.set(serverId, Math.max(attempt, targetedAttempts.get(serverId) ?? 0));
       sessionEpoch += 1;
       if (generation !== undefined) modernHost = true;
       sessions.set(serverId, {
@@ -818,8 +840,12 @@ export const createMcpPanelStore = () =>
       });
     }
 
-    /** A request bound to a replaced session was refused: mark it uncertain without erasing prior roots. */
-    function sessionReplaced(serverId: string) {
+    /**
+     * A request bound to a replaced session was refused: mark it uncertain without erasing prior roots. A
+     * refusal of an older session's request says nothing of the one that is here now.
+     */
+    function sessionReplaced(serverId: string, generation = generationOf(serverId)) {
+      if (generationOf(serverId) !== generation) return;
       endCalls(serverId);
       markUncertain(
         serverId,
@@ -1441,8 +1467,8 @@ export const createMcpPanelStore = () =>
           if (shownNow) rebaseEditor(shownNow);
           if (selected !== null && !shownNow) clearDraft();
         } catch (error) {
-          if (!inScope(r.scope) || (current() && ended())) return;
-          if (isReplacedSession(error)) sessionReplaced(serverId);
+          if (!inScope(r.scope) || ended()) return;
+          if (isReplacedSession(error)) sessionReplaced(serverId, generation);
           if (owner !== ownerEpoch) {
             // An earlier thread's failure: the current thread lists the tools itself.
             if (get().tools.status !== "ready") set({ tools: { status: "idle" } });
@@ -1706,8 +1732,7 @@ export const createMcpPanelStore = () =>
         } catch (error) {
           // A refused stale generation ran nothing; it is never retried on the replacement.
           const shown = current();
-          if (inScope(r.scope) && isReplacedSession(error) && generationOf(serverId) === generation)
-            sessionReplaced(serverId);
+          if (inScope(r.scope) && isReplacedSession(error)) sessionReplaced(serverId, generation);
           if (shown) {
             set({
               invocation: {
@@ -1853,8 +1878,7 @@ export const createMcpPanelStore = () =>
             const late = isLate(known ?? get().selectedServerId, id);
             const before = connected();
             if (tag !== null) failAttempt(tag, candidates, error);
-            else if (known !== undefined && isReplacedSession(error) && generationOf(known) === generation)
-              sessionReplaced(known);
+            else if (known !== undefined && isReplacedSession(error)) sessionReplaced(known, generation);
             const agentError = `An agent's call_tool ${tool} failed: ${message(error)}`;
             if (owner === ownerEpoch && !late) {
               shownCall = id;
