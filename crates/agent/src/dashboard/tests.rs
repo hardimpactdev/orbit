@@ -117,19 +117,26 @@ impl World {
     /// The labels and samples of the series that `selector` finds, as Prometheus matches labels: all of a value.
     fn select(&self, selector: &str) -> Vec<&(String, Vec<(i64, f64)>)> {
         let (name, labels) = selector.split_once('{').unwrap();
-        let labels: Vec<_> = labels.trim_end_matches('}').split(',').collect();
+        let labels = labels.trim_end_matches('}').split(',');
+        let labels: Vec<_> = labels
+            .map(|label| match label.split_once("=~") {
+                None => (label, None),
+                Some((name, pattern)) => (name, Some(whole_value(pattern))),
+            })
+            .collect();
         let matches = |series: &str| {
             let (own, rest) = series.split_once('{').unwrap();
+            if own != name {
+                return false;
+            }
             let own_labels: Vec<_> = rest.trim_end_matches('}').split(',').collect();
-            let found = |label: &&str| match label.split_once("=~") {
+            labels.iter().all(|(label, pattern)| match pattern {
                 None => own_labels.contains(label),
-                Some((name, pattern)) => own_labels.iter().any(|own| {
-                    let value = own.strip_prefix(name).and_then(|v| v.strip_prefix('='));
-                    let pattern = format!("^\"(?:{})\"$", pattern.trim_matches('"'));
-                    value.is_some_and(|value| Regex::new(&pattern).unwrap().is_match(value))
+                Some(pattern) => own_labels.iter().any(|own| {
+                    let value = own.strip_prefix(label).and_then(|v| v.strip_prefix('='));
+                    value.is_some_and(|value| pattern.is_match(value))
                 }),
-            };
-            own == name && labels.iter().all(found)
+            })
         };
         self.series
             .iter()
@@ -168,6 +175,18 @@ impl World {
         }
         text + "# EOF\n"
     }
+}
+
+/// Finds a quoted value that is all of `pattern`. Each is read once: a query has many hours.
+fn whole_value(pattern: &str) -> Regex {
+    static READ: Mutex<Option<HashMap<String, Regex>>> = Mutex::new(None);
+    let mut read = READ.lock().unwrap();
+    let read = read.get_or_insert_default().entry(pattern.to_owned());
+    let found = read.or_insert_with(|| {
+        let pattern = pattern.trim_matches('"');
+        Regex::new(&format!("^\"(?:{pattern})\"$")).unwrap()
+    });
+    found.clone()
 }
 
 /// The samples in the `range` milliseconds up to `t`, without the one at its start. Prometheus has taken them on whole seconds.

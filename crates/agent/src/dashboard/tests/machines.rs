@@ -78,6 +78,30 @@ pub(super) fn evaluate(
             increase(within(s, t, range), t, range)
         }));
     }
+    // The scrapes that whole minutes see in the range before `t`, each up to `age` seconds after it took place.
+    let minutes = |s: &[(i64, f64)], range: i64, age: i64| {
+        let first = (t - range).div_euclid(60_000) + 1;
+        let minutes = (first..=t.div_euclid(60_000)).map(|minute| minute * 60_000);
+        let seen =
+            minutes.filter_map(|minute| Some(within(s, minute, age * 1000).last()?.0 as f64));
+        seen.collect::<Vec<_>>()
+    };
+    if let Some(p) =
+        form("min by (LABEL) (min_over_time((timestamp(SERIES) > time() - 60)[Nms:60s]))")
+    {
+        return Some(grouped(&p[0], &p[1], &|s| {
+            minutes(s, number(&p[2]), 60).into_iter().reduce(f64::min)
+        }));
+    }
+    if let Some(p) =
+        form("max by (LABEL) (timestamp(SERIES) or max_over_time(timestamp(SERIES)[Nms:60s]))")
+    {
+        assert_eq!(p[1], p[2]);
+        return Some(grouped(&p[0], &p[1], &|s| {
+            let now = within(s, t, 300_000).last().map(|(at, _)| *at as f64);
+            now.or_else(|| minutes(s, number(&p[3]), 300).into_iter().reduce(f64::max))
+        }));
+    }
     if let Some(p) = form("max by (LABEL) (timestamp(SERIES))") {
         return Some(grouped(&p[0], &p[1], &|s| {
             Some(within(s, t, 300_000).last()?.0 as f64)
@@ -176,11 +200,18 @@ impl World {
         busy: impl Fn(i64) -> f64,
     ) -> Self {
         let own = format!("node=\"{name}\",instance=\"10.44.0.{host}:9100\"");
-        self.exporter(&own, up, busy)
+        self.exporter(&own, up, busy, false)
     }
 
-    /// The exporter with the labels `own`, as [`Self::machine`].
-    fn exporter(self, own: &str, up: impl Fn(i64) -> bool, busy: impl Fn(i64) -> f64) -> Self {
+    /// The exporter with the labels `own`, as [`Self::machine`]. The machine is `on` all along when only its exporter is
+    /// elsewhere: then CPU time goes on, and it is seen again where it has come to.
+    fn exporter(
+        self,
+        own: &str,
+        up: impl Fn(i64) -> bool,
+        busy: impl Fn(i64) -> f64,
+        on: bool,
+    ) -> Self {
         let mut world = self.exports(
             "node_exporter_build_info",
             &format!("{own},version=\"1\""),
@@ -190,7 +221,7 @@ impl World {
         let mut spent = HashMap::new();
         let (mut worked, mut rested) = (0.0, 0.0);
         for t in (at(START)..at(NOW) + 180).step_by(60).map(|t| t + 17) {
-            if up(t) {
+            if on || up(t) {
                 worked += 60.0 * busy(t);
                 rested += 60.0 * (1.0 - busy(t));
             } else {
@@ -528,8 +559,9 @@ async fn moves(backend: Backend) {
         let own = format!("node=\"moved\",instance=\"10.44.0.1:{port}\"");
         let up = move |t: i64| (t < moved) == before;
         let share = if before { 0.2 } else { 0.8 };
+        let busy = move |t: i64| if t < moved { 0.2 } else { 0.8 };
         world = world
-            .exporter(&own, up, move |_| share)
+            .exporter(&own, up, busy, true)
             .exports("node_memory_MemTotal_bytes", &own, move |t| {
                 up(t).then_some(10.0 * GIB)
             })
@@ -699,4 +731,160 @@ async fn dashboard_takes_a_full_boot_partition_for_the_fullest_volume() {
 #[ignore = "runs a real Prometheus"]
 async fn dashboard_takes_the_same_volume_with_a_real_prometheus() {
     boot(Backend::Prometheus).await;
+}
+
+/// Machines whose exporters go from port to port and back while they run. Each is at the port of the last change before, and
+/// works the share that goes with it. Its CPU time goes on whatever port shows it.
+async fn returns(backend: Backend) {
+    /// From when on an exporter is at a port, and how busy its machine is then.
+    type Place = (&'static str, u16, f64);
+    const PLACES: [(&str, &[Place]); 5] = [
+        (
+            "back",
+            &[
+                (START, 9100, 0.2),
+                ("2026-12-28T08:00:00Z", 9200, 0.8),
+                ("2026-12-28T16:00:00Z", 9100, 0.2),
+            ],
+        ),
+        (
+            "swapped",
+            &[
+                (START, 9100, 0.2),
+                ("2026-12-29T15:10:00Z", 9200, 0.8),
+                ("2026-12-29T15:20:00Z", 9100, 0.2),
+                ("2026-12-29T15:40:00Z", 9200, 0.8),
+            ],
+        ),
+        (
+            "onward",
+            &[
+                (START, 9100, 0.2),
+                ("2026-12-29T15:20:00Z", 9200, 0.8),
+                ("2026-12-29T15:40:00Z", 9100, 0.2),
+                ("2026-12-29T15:50:00Z", 9300, 0.8),
+            ],
+        ),
+        (
+            "across",
+            &[
+                (START, 9100, 0.2),
+                ("2026-12-29T14:57:00Z", 9200, 0.8),
+                ("2026-12-29T15:20:00Z", 9100, 0.2),
+            ],
+        ),
+        (
+            "late",
+            &[
+                (START, 9100, 0.2),
+                ("2026-12-30T10:10:00Z", 9200, 0.8),
+                ("2026-12-30T10:41:00Z", 9100, 0.2),
+            ],
+        ),
+    ];
+    let mut world = World::new(START, |_| false);
+    for ((name, places), host) in PLACES.into_iter().zip(1_u8..) {
+        let places: Vec<_> = places
+            .iter()
+            .map(|&(from, port, busy)| (at(from), port, busy))
+            .collect();
+        let place = |t: i64| *places.iter().rfind(|(from, ..)| t >= *from).unwrap();
+        let ports: BTreeSet<_> = places.iter().map(|(_, port, _)| *port).collect();
+        for port in ports {
+            let own = format!("node=\"{name}\",instance=\"10.44.0.{host}:{port}\"");
+            let up = |t: i64| place(t).1 == port;
+            let left = |t: i64| up(t).then(|| 10.0 * GIB * (1.0 - place(t).2));
+            world = world
+                .exporter(&own, up, |t| place(t).2, true)
+                .exports("node_memory_MemAvailable_bytes", &own, left)
+                .exports("node_memory_MemTotal_bytes", &own, |t| {
+                    up(t).then_some(10.0 * GIB)
+                });
+        }
+    }
+    let source = backend.store(world).await;
+    let day = about(&PLACES.map(|(name, _)| name));
+    let month = Query {
+        period: Period::Month,
+        ..day.clone()
+    };
+    // Just after a scrape that no whole minute follows any more.
+    let late = Query {
+        end: "2026-12-30T10:41:50Z".parse().unwrap(),
+        ..day.clone()
+    };
+    let (days, months, lates) =
+        futures::join!(source.ask(&day), source.ask(&month), source.ask(&late));
+    let near = |value: Option<f64>, expected: f64, about: &str| {
+        let found = value.is_some_and(|value| (value - expected).abs() < 0.01);
+        assert!(found, "{about}: {value:?} is not {expected}");
+    };
+    let moved = vec![Reason::Moved];
+    for (reply, name, start, cpu, memory) in [
+        // Eight hours at each: what the first port shows at the end has the time at the second in it already.
+        (&months, "back", "2026-12-28T00:00:00Z", Some(0.4), 0.4),
+        (&days, "onward", "2026-12-29T15:00:00Z", Some(0.5), 0.5),
+        // Each port shows a part of the time at the other, and neither all of it.
+        (&days, "swapped", "2026-12-29T15:00:00Z", None, 0.5),
+        // The port that the hour ends at was left just before the hour began.
+        (&days, "across", "2026-12-29T14:00:00Z", Some(0.23), 0.23),
+        (&days, "across", "2026-12-29T15:00:00Z", Some(0.4), 0.4),
+        (&lates, "late", "2026-12-30T10:00:00Z", Some(0.65), 0.65),
+    ] {
+        let place = PLACES.iter().position(|(one, _)| *one == name).unwrap();
+        let machine = &reply.machines[place];
+        let (value, coverage, reasons) = bucket(&machine.memory, start);
+        near(value, memory, &format!("memory of {name}"));
+        assert_eq!(
+            (coverage, &reasons),
+            (Coverage::Incomplete, &moved),
+            "{name}"
+        );
+        let (value, coverage, reasons) = bucket(&machine.cpu, start);
+        assert_eq!(&reasons, &moved, "{name}: {value:?}");
+        if let Some(cpu) = cpu {
+            near(value, cpu, &format!("CPU of {name}"));
+            assert_eq!(coverage, Coverage::Incomplete);
+        } else {
+            assert_eq!((value, coverage), (None, Coverage::Gap), "{name}");
+        }
+        assert_eq!(machine.cpu.change, None);
+    }
+    // One day of eight and a half has twice the share of the others.
+    let back = &months.machines[0].cpu.current;
+    near(back.value, 0.2 + 0.2 / 8.446, "the month");
+    assert!(back.value.unwrap() < 0.227, "{back:?}");
+    for (query, reply) in [(&day, &days), (&month, &months), (&late, &lates)] {
+        assert_eq!(reply.fault(query), None);
+    }
+}
+
+#[tokio::test]
+async fn dashboard_counts_no_time_twice_when_an_exporter_returns_to_its_port() {
+    returns(Backend::StandIn).await;
+}
+
+#[tokio::test]
+#[ignore = "runs a real Prometheus"]
+async fn dashboard_counts_no_time_twice_with_a_real_prometheus() {
+    returns(Backend::Prometheus).await;
+}
+
+#[test]
+fn time_that_two_ports_show_counts_once_or_not_at_all() {
+    let of = |spans: &[(f64, f64)]| {
+        let shares = spans.iter().zip(1_u8..);
+        let shares = shares.map(|(span, i)| (*span, (f64::from(i), 0.0)));
+        let kept = super::super::machines::apart(shares.collect())?;
+        Some(kept.into_iter().map(|(i, _)| i).collect::<Vec<_>>())
+    };
+    assert_eq!(of(&[]), Some(vec![]));
+    assert_eq!(of(&[(5.0, 9.0), (0.0, 4.0)]), Some(vec![2.0, 1.0]));
+    assert_eq!(of(&[(2.0, 3.0), (0.0, 9.0), (4.0, 9.0)]), Some(vec![2.0]));
+    assert_eq!(of(&[(0.0, 3.0), (0.0, 9.0)]), Some(vec![2.0]));
+    assert_eq!(
+        of(&[(0.0, 6.0), (2.0, 3.0), (7.0, 9.0)]),
+        Some(vec![1.0, 3.0])
+    );
+    assert_eq!(of(&[(0.0, 6.0), (4.0, 9.0)]), None);
 }

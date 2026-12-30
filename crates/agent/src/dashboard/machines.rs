@@ -135,15 +135,25 @@ struct Samples {
     last: Found<f64>,
 }
 
+/// The scrapes of each exporter.
+struct Scrapes {
+    samples: Samples,
+    /// When the first and the last one of each bucket took place, with the one before it, in seconds.
+    first: Found<f64>,
+    last: Found<f64>,
+}
+
 /// A share of something in each bucket, and how often that was sampled.
 struct Measured {
     /// How much of it, and of how much. At each port these are of what was sampled there, so they add up.
     shares: Found<(f64, f64)>,
+    /// Whether each of these is of all the time from the first sample to the last one, whatever was sampled in between.
+    spans: bool,
     samples: Samples,
 }
 
 /// The share that `machine` has in `window`, and what it lacks.
-fn count(machine: &Machine, scrapes: &Samples, measured: &Measured, window: Window) -> Count {
+fn count(machine: &Machine, scrapes: &Scrapes, measured: &Measured, window: Window) -> Count {
     // The bucket in which the machine was added can have another one's samples too.
     if window.start < machine.since {
         return gap(Reason::MissedScrapes);
@@ -151,7 +161,7 @@ fn count(machine: &Machine, scrapes: &Samples, measured: &Measured, window: Wind
     let at = window.end.timestamp_millis();
     let sum = |found: &Found<f64>| own(machine, found, at).map(|(_, n)| n).sum::<f64>();
     let due = ((window.end - window.start).num_milliseconds() / SCRAPE + 1) as f64;
-    let (scraped, scraped_last) = (sum(&scrapes.whole), sum(&scrapes.last));
+    let (scraped, scraped_last) = (sum(&scrapes.samples.whole), sum(&scrapes.samples.last));
     let samples = &measured.samples;
     let (sampled, sampled_last) = (sum(&samples.whole), sum(&samples.last));
     let ports = own(machine, &samples.whole, at).chain(own(machine, &samples.last, at));
@@ -168,8 +178,24 @@ fn count(machine: &Machine, scrapes: &Samples, measured: &Measured, window: Wind
     let mut reasons: BTreeSet<_> = reasons
         .filter_map(|(found, reason)| found.then_some(reason))
         .collect();
-    let shares = own(machine, &measured.shares, at);
-    let (some, all) = shares.fold((0.0, 0.0), |sum, (_, one)| (sum.0 + one.0, sum.1 + one.1));
+    let shares: Vec<_> = own(machine, &measured.shares, at).collect();
+    let shares = if measured.spans && ports.len() > 1 {
+        let seen =
+            |found, port| own(machine, found, at).find_map(|(one, at)| (one == port).then_some(at));
+        let spans = shares.iter().map(|(port, share)| {
+            let span = (seen(&scrapes.first, *port)?, seen(&scrapes.last, *port)?);
+            Some((span, *share))
+        });
+        spans
+            .collect::<Option<_>>()
+            .and_then(apart)
+            .unwrap_or_default()
+    } else {
+        shares.into_iter().map(|(_, share)| share).collect()
+    };
+    let (some, all) = shares
+        .into_iter()
+        .fold((0.0, 0.0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
     let value = (all > 0.0 && sampled * 2.0 >= due).then(|| (some / all).clamp(0.0, 1.0));
     if value.is_none() && reasons.is_empty() {
         let begun = due > 1.0;
@@ -180,6 +206,26 @@ fn count(machine: &Machine, scrapes: &Samples, measured: &Measured, window: Wind
         });
     }
     Count::new(value, reasons)
+}
+
+/// Those of `shares` that count each moment once, by the time from the first to the last scrape that each is of. One within the
+/// time of another is in that one already. There are none when two are of a part of the same time each.
+pub(super) fn apart(mut shares: Vec<((f64, f64), (f64, f64))>) -> Option<Vec<(f64, f64)>> {
+    // The longest one of those that begin together goes first.
+    shares.sort_by(|((a, a_end), _), ((b, b_end), _)| a.total_cmp(b).then(b_end.total_cmp(a_end)));
+    let mut kept = Vec::new();
+    let mut until = f64::NEG_INFINITY;
+    for ((first, last), share) in shares {
+        if last <= until {
+            continue;
+        }
+        if first < until {
+            return None;
+        }
+        kept.push(share);
+        until = last;
+    }
+    Some(kept)
 }
 
 /// What `found` has of `machine` in the bucket that ends at `at`, for each port of its exporter.
@@ -352,7 +398,11 @@ async fn memory(prometheus: &Prometheus<'_>, query: &Query) -> Result<Measured, 
         });
         shares.insert(at, used.collect());
     }
-    Ok(Measured { shares, samples })
+    Ok(Measured {
+        shares,
+        spans: false,
+        samples,
+    })
 }
 
 /// The share of CPU time in which a machine worked. It is of the time that was counted: a machine that is off counts none.
@@ -372,6 +422,7 @@ async fn cpu(prometheus: &Prometheus<'_>, query: &Query) -> Result<Measured, Rea
     )?;
     Ok(Measured {
         shares: busy(modes)?,
+        spans: true,
         samples,
     })
 }
@@ -409,16 +460,34 @@ fn busy(lines: Vec<Line>) -> Result<Found<(f64, f64)>, Reason> {
 type Newest = HashMap<uuid::Uuid, DateTime<Utc>>;
 
 /// The scrapes of every bucket, and the newest one of each machine.
-async fn scrapes(prometheus: &Prometheus<'_>, query: &Query) -> Result<(Samples, Newest), Reason> {
-    let newest = format!(
-        "max by ({}) (timestamp({}))",
-        MACHINE.join(", "),
+async fn scrapes(prometheus: &Prometheus<'_>, query: &Query) -> Result<(Scrapes, Newest), Reason> {
+    let by = MACHINE.join(", ");
+    let taken = format!(
+        "timestamp({})",
         selector("node_exporter_build_info", query, "")
     );
-    let (samples, lines) = try_join!(
+    // Each minute has the scrape that it took itself, and none from before the range.
+    let first = |length: i64| {
+        let range = length + SCRAPE;
+        format!("min by ({by}) (min_over_time(({taken} > time() - 60)[{range}ms:60s]))")
+    };
+    // The minutes are whole ones, so what is seen at the very end goes before them.
+    let last = |length: i64| {
+        let range = length + SCRAPE;
+        format!("max by ({by}) ({taken} or max_over_time({taken}[{range}ms:60s]))")
+    };
+    let newest = format!("max by ({by}) ({taken})");
+    let (samples, first, last, lines) = try_join!(
         Source::Exporter.sampled(prometheus, query),
+        buckets(prometheus, query, Load::Light, first),
+        buckets(prometheus, query, Load::Light, last),
         prometheus.range(newest, Run::moment(query.current().end), Load::Light),
     )?;
+    let scrapes = Scrapes {
+        samples,
+        first: values(first)?,
+        last: values(last)?,
+    };
     let mut newest = Newest::new();
     for line in &lines {
         let exporter = exporter(line)?;
@@ -433,7 +502,7 @@ async fn scrapes(prometheus: &Prometheus<'_>, query: &Query) -> Result<(Samples,
             }
         }
     }
-    Ok((samples, newest))
+    Ok((scrapes, newest))
 }
 
 /// One file system of an exporter, by its device and mount point.

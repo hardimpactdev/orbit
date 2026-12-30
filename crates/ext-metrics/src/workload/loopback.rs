@@ -29,7 +29,7 @@ const HISTORY: &str = "2026-12-20T00:00:00Z";
 const OWN: Uuid = Uuid::from_u128(1);
 
 /// The machines, and what is special about the volume of each.
-const MACHINES: [&str; 9] = [
+const MACHINES: [&str; 10] = [
     "linux",
     "mac",
     "resized",
@@ -39,6 +39,7 @@ const MACHINES: [&str; 9] = [
     "uefi",
     "moved",
     "sparse",
+    "returned",
 ];
 
 fn at(text: &str) -> f64 {
@@ -127,12 +128,13 @@ fn machines(query: &str, minutes: f64) -> Vec<(Value, f64)> {
     for (i, name) in MACHINES.into_iter().enumerate() {
         let host = i + 1;
         // One exporter was at the port of Docker for half of every bucket, and at that of the host for the other.
-        let (ports, half): (&[u16], f64) = if name == "moved" {
-            (&[19100, 9100], 0.5)
-        } else {
-            (&[9100], 1.0)
+        // Another one was at that of the host for the second third only, and then back.
+        let ports: &[(u16, f64)] = match name {
+            "moved" => &[(19100, 0.5), (9100, 0.5)],
+            "returned" => &[(19100, 2.0 / 3.0), (9100, 1.0 / 3.0)],
+            _ => &[(9100, 1.0)],
         };
-        for &port in ports {
+        for &(port, part) in ports {
             let own = json!({"node": name, "instance": format!("10.44.0.{host}:{port}")});
             let with = |more: Value| {
                 let mut labels = own.clone();
@@ -142,23 +144,39 @@ fn machines(query: &str, minutes: f64) -> Vec<(Value, f64)> {
                     .extend(more.as_object().unwrap().clone());
                 labels
             };
-            if has("node_exporter_build_info") {
+            if has("_over_time((timestamp(") || has("_over_time(timestamp(") {
+                // When each port was first and last seen, which only has to be in order.
+                let (first, last) = match (name, port) {
+                    ("moved", 19100) => (0.0, 1.0),
+                    ("moved", _) => (2.0, 3.0),
+                    ("returned", 9100) => (1.0, 2.0),
+                    _ => (0.0, 3.0),
+                };
+                found.push((own, if has("min_over_time(") { first } else { last }));
+            } else if has("node_exporter_build_info") {
                 let scrapes = if has("timestamp(") {
                     at(END) - 30.0
                 } else {
-                    minutes * half
+                    minutes * part
                 };
                 found.push((own, scrapes));
             } else if has("node_cpu_seconds_total") && has("count_over_time(") {
                 assert!(has("mode=\"idle\""), "{query}");
-                found.push((own, minutes * half));
+                found.push((own, minutes * part));
             } else if has("node_cpu_seconds_total") {
                 // In use for a quarter of the time on the first machine, and for a tenth on the others.
                 let busy = match (name, port) {
                     ("linux", _) => 0.25,
                     ("moved", 19100) => 0.2,
-                    ("moved", _) => 0.8,
+                    ("moved" | "returned", 9100) => 0.8,
+                    // The CPU time that this port shows at the end has that at the other one in it.
+                    ("returned", _) => 0.4,
                     _ => 0.1,
+                };
+                let time = if (name, port) == ("returned", 19100) {
+                    1.0
+                } else {
+                    part
                 };
                 for (mode, share) in [
                     ("user", busy * 0.8),
@@ -168,7 +186,7 @@ fn machines(query: &str, minutes: f64) -> Vec<(Value, f64)> {
                 ] {
                     found.push((
                         with(json!({"mode": mode})),
-                        share * minutes * half * 60.0 * 8.0,
+                        share * minutes * time * 60.0 * 8.0,
                     ));
                 }
             } else if has("node_memory_") && has("count_over_time(") {
@@ -176,7 +194,7 @@ fn machines(query: &str, minutes: f64) -> Vec<(Value, f64)> {
                 let samples = if name == "sparse" {
                     1.0
                 } else {
-                    minutes * half
+                    minutes * part
                 };
                 let memory: &[&str] = if name == "mac" {
                     &["internal", "purgeable", "wired", "compressed", "total"]
@@ -191,8 +209,8 @@ fn machines(query: &str, minutes: f64) -> Vec<(Value, f64)> {
                 assert!(has("node_memory_MemAvailable_bytes") && has("node_memory_wired_bytes"));
                 let used = match (name, port) {
                     ("mac", _) => 0.6,
-                    ("moved", 19100) => 0.2,
-                    ("moved", _) => 0.8,
+                    ("moved" | "returned", 19100) => 0.2,
+                    ("moved" | "returned", _) => 0.8,
                     _ => 0.5,
                 };
                 found.push((own, used));
@@ -425,6 +443,13 @@ pub(super) async fn assert_answers_the_dashboard() {
     let moved = machine("moved");
     for series in [&moved.cpu, &moved.memory] {
         assert!(near(series.current.value, 0.5), "{series:?}");
+        assert_eq!(series.current.reasons, BTreeSet::from([Reason::Moved]));
+        assert_eq!(series.change, None);
+    }
+    // Back at its first port, whose CPU time went on, the time at the second one is in it already.
+    let returned = machine("returned");
+    for series in [&returned.cpu, &returned.memory] {
+        assert!(near(series.current.value, 0.4), "{series:?}");
         assert_eq!(series.current.reasons, BTreeSet::from([Reason::Moved]));
         assert_eq!(series.change, None);
     }
