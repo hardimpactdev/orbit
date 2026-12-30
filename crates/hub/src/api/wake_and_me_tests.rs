@@ -299,7 +299,7 @@ async fn wake_and_me_registrations_keep_their_routes_tools_and_switch(_app: Appl
         assert!(registered.tool, "{} stays an MCP tool", defined.name);
         assert!(!defined.auth.http_only, "{}", defined.name);
         assert_eq!(registered.extension, extension, "{}", defined.name);
-        assert!(registered.audit, "{} records Activity", defined.name);
+        assert!(registered.audit(), "{} records Activity", defined.name);
     }
     let sleep = find("instance:sleep");
     assert_eq!(

@@ -3,8 +3,9 @@ name: CI
 # One workflow for both products. The plan job (tools/ci-plan) decides from the full diff which
 # check jobs run; `selected` is the only list of them, every check job's condition reads it, and
 # Checks verdict (tools/ci-plan/gate.py --checks) requires exactly those jobs to succeed and every
-# other check job to be skipped. The release jobs build only after that verdict passes; Required
-# checks then judges the checks and the release jobs together. Conn's checks are callable
+# other check job to be skipped. The release jobs build beside the checks and publish only after that
+# verdict passes; Required checks then judges the checks and the release jobs together. Admit main
+# build lets one main push build at a time, and only the newest that waits. Conn's checks are callable
 # workflows beside this file. Every job runs without secrets on a GitHub-hosted runner, except
 # the reviewed macOS self-hosted opt-ins on `orbit-studio` (fast physical Macs: Studio + Nick,
 # behind `ORBIT_NICK_CI_ENABLED`: `ci.yml`'s `macos-agent`, `conn-gpui-checks.yml`'s `macos`,
@@ -91,18 +92,16 @@ jobs:
       core_yaml_nightly: ${{ steps.plan.outputs.core_yaml_nightly }}
       docs: ${{ steps.plan.outputs.docs }}
       proof: ${{ steps.plan.outputs.proof }}
-      # What each commit of this push changed itself, before the release outputs below add what earlier pushes left
-      # unpublished.
+      # What each commit of this push changed itself. What the push builds is decided later, by the admission job, which
+      # adds what earlier pushes left unpublished.
       push_commits: ${{ steps.push_commits.outputs.push_commits }}
-      # Release outputs: supplemented against builds-main on canonical main pushes (steps.release_plan).
-      releases: ${{ steps.release_plan.outputs.releases }}
-      release_packages: ${{ steps.release_plan.outputs.release_packages }}
-      hub_changed: ${{ steps.release_plan.outputs.hub_changed }}
-      agent_changed: ${{ steps.release_plan.outputs.agent_changed }}
-      dns_changed: ${{ steps.release_plan.outputs.dns_changed }}
-      bus_changed: ${{ steps.release_plan.outputs.bus_changed }}
+      releases: ${{ steps.plan.outputs.releases }}
+      release_packages: ${{ steps.plan.outputs.release_packages }}
+      hub_changed: ${{ steps.plan.outputs.hub_changed }}
+      agent_changed: ${{ steps.plan.outputs.agent_changed }}
+      dns_changed: ${{ steps.plan.outputs.dns_changed }}
+      bus_changed: ${{ steps.plan.outputs.bus_changed }}
       apple_sign_conn_server: ${{ steps.apple_signing_plan.outputs.apple_sign_conn_server }}
-      apple_sign_agent: ${{ steps.apple_signing_plan.outputs.apple_sign_agent }}
       apple_sign_conn: ${{ steps.apple_signing_plan.outputs.apple_sign_conn }}
       apple_sign_orbit: ${{ steps.apple_signing_plan.outputs.apple_sign_orbit }}
       apple_sign_remote_control: ${{ steps.apple_signing_plan.outputs.apple_sign_remote_control }}
@@ -234,43 +233,32 @@ jobs:
           path: ${{ runner.temp }}/ci-scope/scope.json
           if-no-files-found: error
           retention-days: 3
-      - name: Plan releases
-        id: release_plan
+      # The checkout above has two commits, and the base may have come on its own. A merge queue batch has up to eight,
+      # and each one's entry below compares it with its first parent, also on a push that verifies clean.
+      - name: Fetch the history of the push
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           PUSH_BEFORE: ${{ github.event.before }}
-          PLAN_RELEASES: ${{ steps.plan.outputs.releases }}
-          PLAN_RELEASE_PACKAGES: ${{ steps.plan.outputs.release_packages }}
-          PLAN_HUB_CHANGED: ${{ steps.plan.outputs.hub_changed }}
-          PLAN_AGENT_CHANGED: ${{ steps.plan.outputs.agent_changed }}
-          PLAN_DNS_CHANGED: ${{ steps.plan.outputs.dns_changed }}
-          PLAN_BUS_CHANGED: ${{ steps.plan.outputs.bus_changed }}
         run: |
           set -euo pipefail
-          # On canonical main pushes, supplement the push plan with any builds-main binary that is
-          # missing or incompatible (e.g. dropped by an earlier red push).
-          if [[ "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/main && "${GITHUB_REPOSITORY:-}" == hardimpactdev/orbit && -n "$PUSH_BEFORE" && ! "$PUSH_BEFORE" =~ ^0+$ ]]; then
+          if [[ -n "$PUSH_BEFORE" && ! "$PUSH_BEFORE" =~ ^0+$ ]]; then
             auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
             echo "::add-mask::$auth"
             GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
               GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git fetch --no-tags --depth=200 origin "$GITHUB_SHA"
-            tools/ci-plan/image-cargo.sh python3 tools/main_deploy_ready.py --supplement-plan | tee -a "$GITHUB_OUTPUT"
-            exit
           fi
-          printf 'releases=%s\nrelease_packages=%s\nhub_changed=%s\nagent_changed=%s\ndns_changed=%s\nbus_changed=%s\nsupplement_agent_base=\n' \
-            "$PLAN_RELEASES" "$PLAN_RELEASE_PACKAGES" "$PLAN_HUB_CHANGED" "$PLAN_AGENT_CHANGED" "$PLAN_DNS_CHANGED" "$PLAN_BUS_CHANGED" | tee -a "$GITHUB_OUTPUT"
       - name: Plan Apple signing inputs
         id: apple_signing_plan
         env:
           PUSH_BEFORE: ${{ github.event.before }}
-          SUPPLEMENT_AGENT_BASE: ${{ steps.release_plan.outputs.supplement_agent_base }}
         run: |
           set -euo pipefail
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == hardimpactdev/orbit && -n "$PUSH_BEFORE" && ! "$PUSH_BEFORE" =~ ^0+$ ]]; then
-            tools/ci-plan/image-cargo.sh python3 tools/ci-plan/apple_signing_plan.py "$PUSH_BEFORE" --supplement-agent-base "$SUPPLEMENT_AGENT_BASE" | tee -a "$GITHUB_OUTPUT"
+            tools/ci-plan/image-cargo.sh python3 tools/ci-plan/apple_signing_plan.py "$PUSH_BEFORE" | tee -a "$GITHUB_OUTPUT"
           else
-            printf 'apple_sign_conn_server=false\napple_sign_agent=false\napple_sign_conn=false\napple_sign_orbit=false\napple_sign_remote_control=false\napple_deliver_polar=false\napple_deliver_chromium=false\n' >> "$GITHUB_OUTPUT"
+            printf 'apple_sign_conn_server=false\napple_sign_conn=false\napple_sign_orbit=false\napple_sign_remote_control=false\napple_deliver_polar=false\napple_deliver_chromium=false\n' >> "$GITHUB_OUTPUT"
           fi
       # This push alone, one entry per pull request of a merge queue batch. Not knowing is an answer of its own.
       - name: Plan each commit of the push
@@ -1031,13 +1019,137 @@ jobs:
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           python3 tools/ci-plan/gate.py --checks
 
-  release-binaries:
-    name: Build Linux release binaries
+  # One release build at a time, and never one that a newer push covers. It starts beside the checks. While an admitted
+  # build runs, later pushes wait here. Then the newest one whose checks passed builds everything builds-main still
+  # lacks, and the older ones end without a build once Linux deploy ready passed for it (tools/main_deploy_ready.py).
+  # Until then they stay, to build themselves when it is cancelled or fails. A concurrency group cannot do this: it
+  # would cancel whichever push came first, not whichever is older on main, and a cancelled job turns its whole run red.
+  # Nothing here is ever cancelled.
+  admission:
+    name: Admit main build
     needs: [plan]
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-      && needs.plan.result == 'success'
-      && (needs.plan.outputs.hub_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true' || needs.plan.outputs.bus_changed == 'true')
+      && needs.plan.result == 'success' && needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    # More than ADMISSION_WAIT_SECONDS in tools/main_deploy_ready.py, and less than GitHub's own six hours.
+    timeout-minutes: 355
+    # Write only for the lock asset on builds-main that keeps two builds apart.
+    permissions:
+      contents: write
+      actions: read
+      checks: read
+    outputs:
+      decision: ${{ steps.admit.outputs.decision }}
+      superseded_by: ${{ steps.admit.outputs.superseded_by }}
+      # What this push builds. Empty unless it was admitted.
+      releases: ${{ steps.release_plan.outputs.releases }}
+      release_packages: ${{ steps.release_plan.outputs.release_packages }}
+      hub_changed: ${{ steps.release_plan.outputs.hub_changed }}
+      agent_changed: ${{ steps.release_plan.outputs.agent_changed }}
+      dns_changed: ${{ steps.release_plan.outputs.dns_changed }}
+      bus_changed: ${{ steps.release_plan.outputs.bus_changed }}
+      clean: ${{ steps.release_plan.outputs.clean }}
+      apple_sign_agent: ${{ steps.agent_signing_plan.outputs.apple_sign_agent }}
+    steps:
+      # GitHub HTTPS hangs can stall git-remote-https for 5+ minutes without exiting,
+      # so bound each checkout attempt to 1 minute and retry on both failure and timeout/cancel.
+      - name: Checkout (attempt 1)
+        id: admission_checkout_1
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Wait before checkout attempt 2
+        if: steps.admission_checkout_1.outcome == 'failure' || steps.admission_checkout_1.outcome == 'cancelled'
+        run: sleep 15
+      - name: Checkout (attempt 2)
+        id: admission_checkout_2
+        if: steps.admission_checkout_1.outcome == 'failure' || steps.admission_checkout_1.outcome == 'cancelled'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Wait before checkout attempt 3
+        if: steps.admission_checkout_2.outcome == 'failure' || steps.admission_checkout_2.outcome == 'cancelled'
+        run: sleep 30
+      - name: Checkout (attempt 3)
+        id: admission_checkout_3
+        if: steps.admission_checkout_2.outcome == 'failure' || steps.admission_checkout_2.outcome == 'cancelled'
+        timeout-minutes: 1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Restore Cargo registry for planner metadata
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: plan-cargo-registry-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'conn/Cargo.lock', 'conn/apps/gpui/Cargo.lock', 'conn/apps/server/Cargo.lock', 'conn/apps/server/crates/conn-hub-api/Cargo.lock', 'conn/apps/server/fixtures/decode-check/Cargo.lock', 'contracts/Cargo.lock') }}
+          restore-keys: plan-cargo-registry-v1-${{ runner.os }}-
+      - name: Wait for earlier builds or give way to a newer push
+        id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 tools/main_deploy_ready.py --admit | tee -a "$GITHUB_OUTPUT"
+      - name: Plan releases
+        id: release_plan
+        if: steps.admit.outputs.decision == 'admitted'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PLAN_RELEASES: ${{ needs.plan.outputs.releases }}
+          PLAN_RELEASE_PACKAGES: ${{ needs.plan.outputs.release_packages }}
+          PLAN_HUB_CHANGED: ${{ needs.plan.outputs.hub_changed }}
+          PLAN_AGENT_CHANGED: ${{ needs.plan.outputs.agent_changed }}
+          PLAN_DNS_CHANGED: ${{ needs.plan.outputs.dns_changed }}
+          PLAN_BUS_CHANGED: ${{ needs.plan.outputs.bus_changed }}
+          PLAN_CLEAN: ${{ needs.plan.outputs.clean }}
+        run: |
+          set -euo pipefail
+          # On canonical main pushes, supplement the push plan with any builds-main binary that is
+          # missing or incompatible: a superseded push never built it, or an earlier red one dropped it.
+          if [[ "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/main && "${GITHUB_REPOSITORY:-}" == hardimpactdev/orbit && -n "$PUSH_BEFORE" && ! "$PUSH_BEFORE" =~ ^0+$ ]]; then
+            auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+            echo "::add-mask::$auth"
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git fetch --no-tags --depth=200 origin "$GITHUB_SHA"
+            tools/ci-plan/image-cargo.sh python3 tools/main_deploy_ready.py --supplement-plan | tee -a "$GITHUB_OUTPUT"
+            exit
+          fi
+          printf 'releases=%s\nrelease_packages=%s\nhub_changed=%s\nagent_changed=%s\ndns_changed=%s\nbus_changed=%s\nsupplement_agent_base=\nclean=%s\n' \
+            "$PLAN_RELEASES" "$PLAN_RELEASE_PACKAGES" "$PLAN_HUB_CHANGED" "$PLAN_AGENT_CHANGED" "$PLAN_DNS_CHANGED" "$PLAN_BUS_CHANGED" "$PLAN_CLEAN" | tee -a "$GITHUB_OUTPUT"
+      # The macOS agent is signed from the build of this run, so only an admitted push selects it. The other Apple
+      # inputs are built per push and stay in the plan.
+      - name: Plan the Orbit Agent signing input
+        id: agent_signing_plan
+        if: steps.admit.outputs.decision == 'admitted'
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+          SUPPLEMENT_AGENT_BASE: ${{ steps.release_plan.outputs.supplement_agent_base }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REPOSITORY" == hardimpactdev/orbit && -n "$PUSH_BEFORE" && ! "$PUSH_BEFORE" =~ ^0+$ ]]; then
+            tools/ci-plan/image-cargo.sh python3 tools/ci-plan/apple_signing_plan.py "$PUSH_BEFORE" --supplement-agent-base "$SUPPLEMENT_AGENT_BASE" \
+              | { grep '^apple_sign_agent=' || true; } | tee -a "$GITHUB_OUTPUT"
+          fi
+
+  release-binaries:
+    name: Build Linux release binaries
+    needs: [plan, admission]
+    if: >-
+      always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && needs.plan.result == 'success' && needs.admission.result == 'success'
+      && (needs.admission.outputs.hub_changed == 'true' || needs.admission.outputs.agent_changed == 'true' || needs.admission.outputs.dns_changed == 'true' || needs.admission.outputs.bus_changed == 'true')
       && needs.plan.outputs.publish == 'true'
     # Dedicated isolated main-only release builder on Beast (`orbit-linux-release`, Ubuntu 24.04 /
     # GLIBC 2.39, never shared with PR jobs); falls back to hosted `ubuntu-24.04` otherwise.
@@ -1116,7 +1228,7 @@ jobs:
       - name: Reuse warm self-hosted release target
         if: runner.environment != 'github-hosted'
         env:
-          CLEAN_BUILD: ${{ needs.plan.outputs.clean }}
+          CLEAN_BUILD: ${{ needs.admission.outputs.clean }}
         run: |
           set -euo pipefail
           export LC_ALL=C
@@ -1165,7 +1277,7 @@ jobs:
           echo "$actual"
           [[ "$actual" == "rustc ${expected} "* ]] || { echo "::error::Expected rustc ${expected}, got: ${actual}"; exit 1; }
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        if: needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'
+        if: needs.admission.outputs.clean != 'true' && runner.environment == 'github-hosted'
         with:
           shared-key: release-linux-binaries
           cache-workspace-crates: true
@@ -1180,8 +1292,8 @@ jobs:
       - name: Build and verify the release assets
         id: build
         env:
-          RELEASES: ${{ needs.plan.outputs.releases }}
-          RELEASE_PACKAGES: ${{ needs.plan.outputs.release_packages }}
+          RELEASES: ${{ needs.admission.outputs.releases }}
+          RELEASE_PACKAGES: ${{ needs.admission.outputs.release_packages }}
           ORBIT_HUB_BUILD_COMMIT: ${{ github.sha }}
           ORBIT_DNS_BUILD_COMMIT: ${{ github.sha }}
           ORBIT_BUS_BUILD_COMMIT: ${{ github.sha }}
@@ -1263,11 +1375,11 @@ jobs:
 
   release-agent-linux-aarch64:
     name: Build orbit-agent for Linux ARM64
-    needs: [plan]
+    needs: [plan, admission]
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-      && needs.plan.result == 'success'
-      && needs.plan.outputs.agent_changed == 'true'
+      && needs.plan.result == 'success' && needs.admission.result == 'success'
+      && needs.admission.outputs.agent_changed == 'true'
       && needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
@@ -1292,7 +1404,7 @@ jobs:
           echo "$actual"
           [[ "$actual" == "rustc ${expected} "* ]] || { echo "::error::Expected rustc ${expected}, got: ${actual}"; exit 1; }
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        if: needs.plan.outputs.clean != 'true'
+        if: needs.admission.outputs.clean != 'true'
         with:
           shared-key: release-orbit-agent-linux-aarch64-v1
           cache-workspace-crates: true
@@ -1320,11 +1432,11 @@ jobs:
 
   release-agent-darwin:
     name: Build orbit-agent for macOS
-    needs: [plan]
+    needs: [plan, admission]
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-      && needs.plan.result == 'success'
-      && needs.plan.outputs.agent_changed == 'true'
+      && needs.plan.result == 'success' && needs.admission.result == 'success'
+      && needs.admission.outputs.agent_changed == 'true'
       && needs.plan.outputs.publish == 'true'
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-studio` when
     # `ORBIT_NICK_CI_ENABLED == 'true'` on hardimpactdev/orbit for trusted runs (reusing the
@@ -1473,7 +1585,7 @@ jobs:
       - name: Reuse warm self-hosted release target
         if: runner.environment != 'github-hosted'
         env:
-          CLEAN_BUILD: ${{ needs.plan.outputs.clean }}
+          CLEAN_BUILD: ${{ needs.admission.outputs.clean }}
         run: |
           set -euo pipefail
           export LC_ALL=C
@@ -1554,7 +1666,7 @@ jobs:
           echo "$actual"
           [[ "$actual" == "rustc ${expected} "* ]] || { echo "::error::Expected rustc ${expected} from rust-toolchain.toml, got: ${actual}"; exit 1; }
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        if: needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'
+        if: needs.admission.outputs.clean != 'true' && runner.environment == 'github-hosted'
         with:
           # macOS 27 targets only: no cache from an older macOS or its SDK.
           prefix-key: v0-rust-macos27
@@ -1611,11 +1723,11 @@ jobs:
 
   publish:
     name: Publish main builds
-    needs: [plan, verdict, release-binaries, release-agent-linux-aarch64, release-agent-darwin]
+    needs: [plan, verdict, admission, release-binaries, release-agent-linux-aarch64, release-agent-darwin]
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-      && needs.plan.result == 'success' && needs.verdict.result == 'success'
-      && (needs.plan.outputs.hub_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true' || needs.plan.outputs.bus_changed == 'true')
+      && needs.plan.result == 'success' && needs.verdict.result == 'success' && needs.admission.result == 'success'
+      && (needs.admission.outputs.hub_changed == 'true' || needs.admission.outputs.agent_changed == 'true' || needs.admission.outputs.dns_changed == 'true' || needs.admission.outputs.bus_changed == 'true')
       && needs.plan.outputs.publish == 'true'
       && needs.release-binaries.result == 'success'
       && (needs.release-agent-linux-aarch64.result == 'success' || needs.release-agent-linux-aarch64.result == 'skipped')
@@ -1624,13 +1736,15 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+    outputs:
+      built: ${{ steps.upload.outputs.built }}
     steps:
       - name: Require same run attempt for release artifacts
         env:
           BINARIES_ATTEMPT: ${{ needs.release-binaries.outputs.run_attempt }}
           LINUX_ARM64_ATTEMPT: ${{ needs.release-agent-linux-aarch64.outputs.run_attempt }}
           DARWIN_ATTEMPT: ${{ needs.release-agent-darwin.outputs.run_attempt }}
-          AGENT_CHANGED: ${{ needs.plan.outputs.agent_changed }}
+          AGENT_CHANGED: ${{ needs.admission.outputs.agent_changed }}
         run: |
           set -euo pipefail
           if [[ "$BINARIES_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]] \
@@ -1651,29 +1765,32 @@ jobs:
           pattern: release-*-attempt-${{ github.run_attempt }}
           path: assets/
       # Old builds are pruned after this run, by prune-main-builds.yml.
+      # It starts with a notice of the exact bytes this attempt built, which built_bytes() in
+      # tools/main_deploy_ready.py reads back: a name or a digest on the release does not say who put it there.
       - name: Upload the commit assets to builds-main
+        id: upload
         env:
           GH_TOKEN: ${{ github.token }}
-          BINARIES: ${{ needs.plan.outputs.releases }}
+          BINARIES: ${{ needs.admission.outputs.releases }}
         run: |
           set -euo pipefail
           python3 tools/ci-plan/github.py publish assets "$GITHUB_SHA" "$BINARIES"
 
   apple-signing-inputs:
     name: Apple signing inputs
-    needs: [plan, verdict, release-agent-darwin]
+    needs: [plan, verdict, admission, release-agent-darwin]
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
       && github.repository == 'hardimpactdev/orbit'
       && needs.plan.result == 'success' && needs.verdict.result == 'success'
       && (needs.plan.outputs.apple_sign_conn_server == 'true'
-      || (needs.plan.outputs.apple_sign_agent == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true')
+      || (needs.admission.outputs.apple_sign_agent == 'true' && needs.admission.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true')
       || needs.plan.outputs.apple_sign_conn == 'true'
       || needs.plan.outputs.apple_sign_orbit == 'true'
       || needs.plan.outputs.apple_sign_remote_control == 'true'
       || needs.plan.outputs.apple_deliver_polar == 'true')
-      && ((needs.plan.outputs.apple_sign_agent == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true' && needs.release-agent-darwin.result == 'success')
-      || ((needs.plan.outputs.apple_sign_agent != 'true' || needs.plan.outputs.agent_changed != 'true' || needs.plan.outputs.publish != 'true') && (needs.release-agent-darwin.result == 'success' || needs.release-agent-darwin.result == 'skipped')))
+      && ((needs.admission.outputs.apple_sign_agent == 'true' && needs.admission.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true' && needs.release-agent-darwin.result == 'success')
+      || ((needs.admission.outputs.apple_sign_agent != 'true' || needs.admission.outputs.agent_changed != 'true' || needs.plan.outputs.publish != 'true') && (needs.release-agent-darwin.result == 'success' || needs.release-agent-darwin.result == 'skipped')))
     permissions:
       contents: read
       actions: read
@@ -1682,7 +1799,7 @@ jobs:
     uses: ./.github/workflows/apple-signing-inputs.yml
     with:
       conn_server: ${{ needs.plan.outputs.apple_sign_conn_server == 'true' }}
-      agent: ${{ needs.plan.outputs.apple_sign_agent == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true' && needs.release-agent-darwin.result == 'success' }}
+      agent: ${{ needs.admission.outputs.apple_sign_agent == 'true' && needs.admission.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true' && needs.release-agent-darwin.result == 'success' }}
       conn: ${{ needs.plan.outputs.apple_sign_conn == 'true' }}
       orbit: ${{ needs.plan.outputs.apple_sign_orbit == 'true' }}
       remote_control: ${{ needs.plan.outputs.apple_sign_remote_control == 'true' }}
@@ -1693,7 +1810,7 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, remote-control, screen-helpers, docs, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, verdict, release-binaries, release-agent-linux-aarch64, release-agent-darwin, publish, apple-signing-inputs]
+    needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, remote-control, screen-helpers, docs, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, verdict, admission, release-binaries, release-agent-linux-aarch64, release-agent-darwin, publish, apple-signing-inputs]
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
@@ -1742,13 +1859,15 @@ jobs:
           RUN_ATTEMPT: ${{ github.run_attempt }}
           PLAN_ATTEMPT: ${{ needs.plan.outputs.run_attempt }}
           VERDICT_ATTEMPT: ${{ needs.verdict.outputs.run_attempt }}
-          HUB_CHANGED: ${{ needs.plan.outputs.hub_changed }}
-          AGENT_CHANGED: ${{ needs.plan.outputs.agent_changed }}
-          DNS_CHANGED: ${{ needs.plan.outputs.dns_changed }}
-          BUS_CHANGED: ${{ needs.plan.outputs.bus_changed }}
+          HUB_CHANGED: ${{ needs.admission.outputs.hub_changed }}
+          AGENT_CHANGED: ${{ needs.admission.outputs.agent_changed }}
+          DNS_CHANGED: ${{ needs.admission.outputs.dns_changed }}
+          BUS_CHANGED: ${{ needs.admission.outputs.bus_changed }}
           PUBLISH: ${{ needs.plan.outputs.publish }}
+          ADMISSION: ${{ needs.admission.outputs.decision }}
+          SUPERSEDED_BY: ${{ needs.admission.outputs.superseded_by }}
           APPLE_SIGN_CONN_SERVER: ${{ needs.plan.outputs.apple_sign_conn_server }}
-          APPLE_SIGN_AGENT: ${{ needs.plan.outputs.apple_sign_agent }}
+          APPLE_SIGN_AGENT: ${{ needs.admission.outputs.apple_sign_agent }}
           APPLE_SIGN_CONN: ${{ needs.plan.outputs.apple_sign_conn }}
           APPLE_SIGN_ORBIT: ${{ needs.plan.outputs.apple_sign_orbit }}
           APPLE_SIGN_REMOTE_CONTROL: ${{ needs.plan.outputs.apple_sign_remote_control }}
@@ -1799,7 +1918,7 @@ jobs:
   # pairs on builds-main, and never waits for the Apple signing inputs: those keep Required checks for macOS.
   linux-deploy-ready:
     name: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'Linux deploy ready' || 'Linux deployment gate inactive' }}
-    needs: [plan, verdict, publish]
+    needs: [plan, verdict, admission, publish]
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
@@ -1807,6 +1926,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read
     steps:
       # The Hub reads what this push needs deployed from this annotation, also when the checks below fail, and never
       # from builds-main, which drops old builds (crates/hub-projects/src/github/release/plan.rs). A push without it
@@ -1835,40 +1955,62 @@ jobs:
         env:
           PLAN_RESULT: ${{ needs.plan.result }}
           VERDICT_RESULT: ${{ needs.verdict.result }}
+          ADMISSION_RESULT: ${{ needs.admission.result }}
+          ADMISSION_WANTED: ${{ needs.plan.outputs.publish == 'true' }}
           PUBLISH_RESULT: ${{ needs.publish.result }}
-          PUBLISH_WANTED: ${{ needs.plan.outputs.publish == 'true' && (needs.plan.outputs.hub_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true' || needs.plan.outputs.bus_changed == 'true') }}
+          PUBLISH_WANTED: ${{ needs.plan.outputs.publish == 'true' && (needs.admission.outputs.hub_changed == 'true' || needs.admission.outputs.agent_changed == 'true' || needs.admission.outputs.dns_changed == 'true' || needs.admission.outputs.bus_changed == 'true') }}
         run: |
           set -euo pipefail
-          echo "plan=$PLAN_RESULT verdict=$VERDICT_RESULT publish=$PUBLISH_RESULT wanted=$PUBLISH_WANTED"
+          echo "plan=$PLAN_RESULT verdict=$VERDICT_RESULT admission=$ADMISSION_RESULT publish=$PUBLISH_RESULT wanted=$PUBLISH_WANTED"
           [[ "$PLAN_RESULT" == "success" ]]
           [[ "$VERDICT_RESULT" == "success" ]]
+          if [[ "$ADMISSION_WANTED" == "true" ]]; then
+            [[ "$ADMISSION_RESULT" == "success" ]]
+          else
+            [[ "$ADMISSION_RESULT" == "skipped" ]]
+          fi
           if [[ "$PUBLISH_WANTED" == "true" ]]; then
             [[ "$PUBLISH_RESULT" == "success" ]]
           else
             [[ "$PUBLISH_RESULT" == "skipped" ]]
           fi
+      # A superseded push passed its checks and never gets a pair of its own, so there is nothing here to wait for. The
+      # Hub releases only a commit that has a build, which is the newer one that covers it.
+      - name: Report the commit whose build covers this one
+        if: needs.admission.outputs.superseded_by != ''
+        env:
+          SUPERSEDED_BY: ${{ needs.admission.outputs.superseded_by }}
+        run: echo "Not built. $SUPERSEDED_BY is newer on main and its verified build covers $GITHUB_SHA." | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.admission.outputs.superseded_by == ''
         with:
           fetch-depth: 200
           persist-credentials: false
-      - name: Require compatible builds-main runtime pairs
+      - name: Require verified builds-main coverage
+        if: needs.admission.outputs.superseded_by == ''
         env:
           GH_TOKEN: ${{ github.token }}
           RUSTUP_AUTO_INSTALL: "1"
-        run: python3 tools/main_deploy_ready.py
+          PUBLISHED: ${{ needs.publish.result == 'success' && needs.admission.outputs.releases || '[]' }}
+          BUILT: ${{ needs.publish.outputs.built || '{}' }}
+        run: python3 tools/main_deploy_ready.py --covered
 
   # Orbit requires every matching check on a SHA to pass. Give skipped runs on other events
-  # a different name so a merge group sharing the main commit cannot block deployment.
+  # a different name so a merge group sharing the main commit cannot block deployment. A superseded main push takes
+  # that name too: it has no pair a deployment of this very commit could use, so its check stays missing, which holds
+  # nothing back, and the newer commit that covers it deploys instead.
   main-deploy-ready:
-    name: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'Main deploy ready' || 'Deployment gate inactive' }}
-    needs: [required, verdict, publish]
+    name: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.admission.outputs.superseded_by == '' && 'Main deploy ready' || 'Deployment gate inactive' }}
+    needs: [required, verdict, admission, publish]
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && needs.admission.outputs.superseded_by == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
       contents: read
       actions: read
+      checks: read
     steps:
       - name: Require successful main checks and publication
         env:
@@ -1889,4 +2031,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUSTUP_AUTO_INSTALL: "1"
+          PUBLISHED: ${{ needs.publish.result == 'success' && needs.admission.outputs.releases || '[]' }}
+          BUILT: ${{ needs.publish.outputs.built || '{}' }}
         run: python3 tools/main_deploy_ready.py

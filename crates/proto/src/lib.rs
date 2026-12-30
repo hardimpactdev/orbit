@@ -213,7 +213,7 @@ pub use macos_signing::MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY;
 
 /// The agent carries out `macos.ios_delivery` (advertised dynamically when a valid root-owned
 /// `ios-delivery.toml` is present on a macOS node).
-pub use ios_delivery::MACOS_IOS_DELIVERY_CAPABILITY;
+pub use ios_delivery::{IOS_DELIVERY_BULK_INPUT_CAPABILITY, MACOS_IOS_DELIVERY_CAPABILITY};
 
 /// Policy-gated macOS node capabilities advertised dynamically in [`state::NodeState`] only by
 /// nodes whose local root-owned policy files enable them.
@@ -223,6 +223,7 @@ pub const NODE_CAPABILITIES: &[&str] = &[
     MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY,
     MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY,
     MACOS_IOS_DELIVERY_CAPABILITY,
+    IOS_DELIVERY_BULK_INPUT_CAPABILITY,
 ];
 
 /// The macOS agent carries out `devices.converge` ([`action::DEVICES_CONVERGE`]). An agent that implements it adds this to

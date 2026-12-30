@@ -1825,6 +1825,27 @@ impl Host for Fake {
         self.task_ends.lock().unwrap().push((task, end));
         Box::pin(async { Ok(()) })
     }
+
+    fn count_ended_task<'a>(
+        &'a self,
+        ended: &'a orbit_extension::counters::EndedTask,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        // The counters are the Hub's, and its own tests prove them.
+        Box::pin(async { Ok(()) })
+    }
+
+    fn expect_task_models<'a>(
+        &'a self,
+        models: &'a [orbit_extension::counters::ModelLabel],
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn event_counters(
+        &self,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::counters::EventCounters>> {
+        unreachable!("event_counters")
+    }
 }
 
 /// The merge queue as Tasks runs it for a published task.

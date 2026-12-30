@@ -444,8 +444,8 @@ def proof_runs(tree, base_tree, plan_digest, *, merge_group_only=False, pending=
         yield run_id, attempt
 
 
-def attempt_jobs(run_id, attempt):
-    """{job name: [conclusions]} of one run attempt."""
+def attempt_job_rows(run_id, attempt):
+    """{job name: [job objects]} of one run attempt, each with a valid name and conclusion."""
     jobs = {}
     for page in listed(pages(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")):
         for job in listed(field(page, "jobs")):
@@ -459,8 +459,13 @@ def attempt_jobs(run_id, attempt):
             conclusion = job["conclusion"]
             if conclusion is not None and (not isinstance(conclusion, str) or not conclusion.strip()):
                 raise Malformed(f"job {name!r} has invalid conclusion")
-            jobs.setdefault(name, []).append(conclusion)
+            jobs.setdefault(name, []).append(job)
     return jobs
+
+
+def attempt_jobs(run_id, attempt):
+    """{job name: [conclusions]} of one run attempt."""
+    return {name: [row["conclusion"] for row in rows] for name, rows in attempt_job_rows(run_id, attempt).items()}
 
 
 def proved(tree, base_tree, plan_digest, *, merge_group_only=False):
@@ -766,6 +771,45 @@ def prune(repo, groups):
         print(f"::warning::{len(left)} old build assets were not pruned: {', '.join(left)}", file=sys.stderr)
 
 
+# The title of the notice publish() leaves on its job: the exact bytes this attempt built for the commit.
+BUILD_RECORD = "Main build"
+
+
+def record_build(sha, files):
+    """State which public files this attempt built, before any of them is written. Returns {asset name: digest}.
+
+    Only what it built itself: a file that is already on the release stays there, whoever put it there, and this job
+    says nothing about it. GITHUB_OUTPUT hands the same to the readiness checks of this run."""
+    built = {file.name: f"sha256:{file_sha256(file)}" for file in files}
+    record = json.dumps({"commit": sha, "assets": built}, separators=(",", ":"), sort_keys=True)
+    print(f"::notice title={BUILD_RECORD}::{record}", flush=True)
+    if output := os.environ.get("GITHUB_OUTPUT"):
+        with open(output, "a", encoding="utf-8") as handle:
+            handle.write(f"built={json.dumps(built, separators=(',', ':'), sort_keys=True)}\n")
+    return built
+
+
+def build_record(run_job, sha):
+    """{asset name: "sha256:<hex>"} that the publish job `run_job` recorded for `sha`, or {}.
+
+    GitHub keeps the notice with the job of that one run attempt, and only the job itself can write it. So unlike a
+    name or a digest on the release, it says which run built exactly these bytes."""
+    if type(field(run_job, "id")) is not int:
+        return {}
+    notices = [note for note in listed(api(f"check-runs/{run_job['id']}/annotations?per_page=100"))
+               if text(note, "title") == BUILD_RECORD]
+    try:
+        [note] = notices
+        record = json.loads(text(note, "message"))
+    except ValueError:
+        return {}  # None, several, or one that is no record: nothing is vouched for.
+    built = field(record, "assets")
+    if text(record, "commit") != sha or not isinstance(built, dict) or not all(
+            isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) for digest in built.values()):
+        return {}
+    return built
+
+
 def publish(directory, sha, packages, *, channel=MAIN):
     # Reviewed opt-in before any write (publishing.py): refuses while this channel's own switch is
     # off (builds-main for production, builds-rehearsal for a rehearsal).
@@ -805,6 +849,8 @@ def publish(directory, sha, packages, *, channel=MAIN):
     )
     if not public_binaries:
         raise ValueError("the release needs at least one public Linux asset")
+    if channel == MAIN:
+        record_build(sha, [file for file in files if file.name.removesuffix(".sha256") in public_binaries])
 
     release_id = rolling_release(repo, sha, channel=channel)
     existing = {asset["name"]: asset for asset in assets(release_id)}
@@ -833,7 +879,8 @@ def publish(directory, sha, packages, *, channel=MAIN):
         old = existing.get(binary)
         if old is not None and old["state"] == "uploaded":
             # A retry may produce different bytes. Finish the pair with the digest
-            # of the published binary, which keeps the commit key immutable.
+            # of the published binary, which keeps the commit key immutable. Linux deploy
+            # ready then passes only when an accepted attempt for this commit built it.
             digest = old.get("digest") or ""
             checksum.write_text(f"{digest.removeprefix('sha256:')}  {binary}\n")
         else:
@@ -1117,6 +1164,58 @@ def conn_server_locked_assets(release_id, holder, asset_id=None):
     return rows
 
 
+def upload_lock(release_id, name, holder, body):
+    """Create the lock asset `name`. GitHub's answer, or None when it already exists: only one job can create it."""
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = Path(tmp) / name
+            payload.write_bytes(body)
+            # uploads.github.com rejects chunked stdin (--input -) with HTTP 400 Bad Content-Length;
+            # passing a real file path makes `gh api` send an exact Content-Length header.
+            return json.loads(gh("api", "--method", "POST", "-H", "Content-Type: text/plain",
+                                 upload_url(release_id, name, holder), "--input", str(payload)))
+    except subprocess.CalledProcessError as error:
+        if "(HTTP 422)" not in (error.stderr or ""):
+            raise
+        return None
+
+
+# The one main build that ci.yml's Admit main build let in (tools/main_deploy_ready.py). It stays until that run's
+# build is over, and the next push to build removes it.
+MAIN_BUILD_LOCK = "main-build.lock"
+MAIN_BUILD_HOLDER = re.compile(r"([1-9][0-9]*)-([1-9][0-9]*)-build")
+# An upload that broke off names no holder. No job takes this long to finish one.
+BROKEN_LOCK_SECONDS = 10 * 60
+
+
+def main_build_holder(lock):
+    """The (run id, attempt) that holds `lock`, or None when it was never written whole."""
+    label = text(lock, "label")
+    match = MAIN_BUILD_HOLDER.fullmatch(label)
+    digest = hashlib.sha256(f"{label}\n".encode()).hexdigest()
+    if not match or lock.get("state") != "uploaded" or lock.get("digest") != f"sha256:{digest}":
+        return None
+    return int(match[1]), int(match[2])
+
+
+def main_build_lock(rows):
+    locks = [asset for asset in rows if asset.get("name") == MAIN_BUILD_LOCK]
+    if len(locks) > 1:
+        raise Malformed("more than one main build lock")
+    return locks[0] if locks else None
+
+
+def claim_main_build(sha, run_id, attempt):
+    """Take the lock for this run attempt of `sha`: the lock asset, or None when another one holds it."""
+    require_channel(MAIN)
+    release_id = rolling_release(os.environ["GITHUB_REPOSITORY"], sha)
+    holder = f"{run_id}-{attempt}-build"
+    lock = upload_lock(release_id, MAIN_BUILD_LOCK, holder, f"{holder}\n".encode())
+    if lock is not None and (type(field(lock, "id")) is not int or lock["id"] <= 0):
+        raise Malformed("GitHub gave the main build lock no valid ID")
+    return lock
+
+
 def acquire_conn_server_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS, sleep=None, now=None):
     """Acquire the Conn Server mutation lock and return its verified GitHub asset ID."""
     sleep, now = sleep or time.sleep, now or time.time
@@ -1125,20 +1224,10 @@ def acquire_conn_server_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS
     while True:
         current = conn_server_lock(assets(release_id))
         if current is None:
-            try:
-                with tempfile.TemporaryDirectory() as tmp:
-                    payload = Path(tmp) / CONN_SERVER_LOCK
-                    payload.write_bytes(body)
-                    # uploads.github.com rejects chunked stdin (--input -) with HTTP 400 Bad Content-Length;
-                    # passing a real file path makes `gh api` send an exact Content-Length header.
-                    response = gh("api", "--method", "POST", "-H", "Content-Type: text/plain",
-                                  upload_url(release_id, CONN_SERVER_LOCK, holder), "--input", str(payload))
-            except subprocess.CalledProcessError as error:
-                if "(HTTP 422)" not in error.stderr:
-                    raise
+            uploaded = upload_lock(release_id, CONN_SERVER_LOCK, holder, body)
+            if uploaded is None:
                 continue  # another job created it first
             # Bind cleanup to this POST's asset ID even if the listing fails or lags.
-            uploaded = json.loads(response)
             asset_id = field(uploaded, "id")
             if type(asset_id) is not int or asset_id <= 0:
                 raise ConnServerError("invalid Conn Server lock upload ID")

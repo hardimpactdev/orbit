@@ -22,6 +22,18 @@ pub struct ToolInput {
     pub schema: fn() -> Value,
 }
 
+/// Which calls of an operation leave an Activity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Recorded {
+    /// Each one. Of the successful reads only a sample.
+    Every,
+    /// The refused and the failed ones.
+    Failures,
+    /// None.
+    Nothing,
+}
+
 /// One API operation: its name (`node:list`), method and full path. The MCP tools are these, one each.
 #[derive(Debug)]
 pub struct Operation {
@@ -37,8 +49,8 @@ pub struct Operation {
     pub extension: Option<&'static str>,
     /// Whether an extension route admits any authenticated peer to its handler's own access check.
     pub peer: bool,
-    /// Whether this route records API Activity.
-    pub audit: bool,
+    /// Which of its calls are recorded as API Activity.
+    pub activity: Recorded,
     /// Input supplied by the extension until the route is documented in `OpenAPI`.
     pub tool_input: Option<ToolInput>,
 }
@@ -58,6 +70,14 @@ impl fmt::Debug for Api<'_> {
             .field("prefix", &self.prefix)
             .field("extension", &self.extension)
             .finish_non_exhaustive()
+    }
+}
+
+impl Operation {
+    /// Whether this route records API Activity at all.
+    #[must_use]
+    pub fn audit(&self) -> bool {
+        self.activity != Recorded::Nothing
     }
 }
 
@@ -194,6 +214,21 @@ impl<'a> Api<'a> {
         operation.tool = false;
     }
 
+    /// Leaves successful calls of the read `name` out of the Activity, for one that may write nothing or that reads the Activity
+    /// itself. Refusals and failures are recorded as those of any other route.
+    ///
+    /// # Panics
+    ///
+    /// When no GET operation of that name is registered yet.
+    pub fn quiet_read(&mut self, name: &str) {
+        let operation = self
+            .operations
+            .iter_mut()
+            .find(|op| op.name == name && op.method == Method::GET)
+            .unwrap_or_else(|| panic!("no read {name} to keep out of the Activity"));
+        operation.activity = Recorded::Failures;
+    }
+
     /// Registers an HTTP-only extension read whose handler checks the authenticated peer's access.
     ///
     /// # Panics
@@ -237,7 +272,7 @@ impl<'a> Api<'a> {
         self.record(name, Method::GET, uri);
         let operation = self.operations.last_mut().expect("just registered");
         operation.peer = true;
-        operation.audit = false;
+        operation.activity = Recorded::Nothing;
         self.route.get(uri, handler);
     }
 
@@ -264,7 +299,7 @@ impl<'a> Api<'a> {
             tool: true,
             extension: self.extension,
             peer: false,
-            audit: true,
+            activity: Recorded::Every,
             tool_input: None,
         });
     }

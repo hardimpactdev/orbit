@@ -10,6 +10,7 @@
 //! the switch, and turning an extension off keeps its data.
 
 pub mod ci;
+pub mod counters;
 mod host;
 /// What the Hub tells a node about over the message bus ([`Host::notify`]).
 pub use orbit_bus_proto::fleet::Notice;
@@ -103,7 +104,7 @@ pub struct AnnotationRootThread {
     pub attempt_id: i64,
 }
 
-pub use api::{Api, Operation, ToolInput};
+pub use api::{Api, Operation, Recorded, ToolInput};
 pub mod ci_places;
 pub mod deployment;
 pub mod task_groups;

@@ -34,6 +34,8 @@ pub(super) const TARGET_KINDS: &[&str] = &[
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("activity:list", "/activities", list);
     route.get("activity:show", "/activities/{activity}", show);
+    route.quiet_read("activity:list");
+    route.quiet_read("activity:show");
 }
 
 #[derive(Deserialize)]

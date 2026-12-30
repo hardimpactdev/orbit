@@ -1,5 +1,6 @@
 import hashlib
 import inspect
+import contextlib
 import io
 import json
 import os
@@ -1092,6 +1093,168 @@ class GitHubTests(unittest.TestCase):
         self.assertEqual([(action, name) for _, action, name in fake.writes],
                          [("delete", f"orbit-hub-{'e' * 40}-linux-x86_64.sha256"),
                           ("delete", f"orbit-hub-{'e' * 40}-linux-x86_64")])
+
+    def test_a_burst_costs_no_retained_build_and_no_upload_in_flight(self):
+        """The run of a superseded push ends without a build of its own and still starts a retention pass, while the
+        push that covers it is publishing."""
+        repo, superseded, publishing = "hardimpactdev/orbit", "e" * 40, "f" * 40
+        fake = TwoReleases(repo)
+        for i in range(github.KEEP_BUILDS):
+            for ext in ("", ".sha256"):
+                fake.add(github.TAG, f"orbit-hub-{i:040x}-linux-x86_64.tar.gz{ext}", b"x", created_at=f"2026-11-{i + 1:02}T00:00:00Z")
+        name = f"orbit-hub-{publishing}-linux-x86_64.tar.gz"
+        fake.add(github.TAG, name, b"x", created_at="2026-12-01T00:00:00Z")
+        fake.add(github.TAG, f"{name}.sha256", b"", "starter", created_at="2026-12-01T00:00:00Z")
+        with (patch.dict(os.environ, {"GITHUB_REPOSITORY": repo}), patch.object(github, "gh", fake.gh),
+              patch.object(github.time, "time", return_value=github.asset_created_at({"created_at": "2026-12-01T00:10:00Z"}))):
+            github.prune_builds(superseded)
+        self.assertEqual(fake.writes, [])
+
+    def test_a_publication_that_breaks_off_leaves_no_pair_and_the_next_build_its_own(self):
+        """The checksum goes last, so a commit whose upload failed never looks published, and nothing takes its bytes."""
+        repo, broken, covering = "hardimpactdev/orbit", "a" * 40, "b" * 40
+        fake = TwoReleases(repo)
+        fake.release(github.TAG)
+        denied = subprocess.CalledProcessError(1, "gh", stderr="Forbidden (HTTP 403)")
+
+        def gh(*args, **kwargs):
+            if args[:2] == ("release", "upload") and args[-1].endswith(f"{broken}-linux-x86_64.tar.gz.sha256"):
+                raise denied
+            return fake.gh(*args, **kwargs)
+        names = lambda: [row["name"] for row in fake.snapshot(github.TAG)]
+        with (patch.dict(os.environ, {"GITHUB_REPOSITORY": repo}), patch.object(github, "gh", gh),
+              patch("sys.stderr", new_callable=io.StringIO)):
+            for sha in (broken, covering):
+                with tempfile.TemporaryDirectory() as directory:
+                    self.hub_directory(Path(directory), sha)
+                    if sha == broken:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            github.publish(Path(directory), sha, ["orbit-hub"])
+                        self.assertEqual(names(), [f"orbit-hub-{broken}-linux-x86_64.tar.gz"])
+                    else:
+                        # A build of the broken commit is never accepted as the covering commit's.
+                        with self.assertRaisesRegex(ValueError, "one asset and checksum"):
+                            github.publish(Path(directory), broken, ["orbit-hub"])
+                        github.publish(Path(directory), sha, ["orbit-hub"])
+        self.assertCountEqual(names(), [f"orbit-hub-{broken}-linux-x86_64.tar.gz",
+                                        f"orbit-hub-{covering}-linux-x86_64.tar.gz",
+                                        f"orbit-hub-{covering}-linux-x86_64.tar.gz.sha256"])
+
+    def test_a_publication_vouches_for_what_it_built_and_never_for_what_it_found(self):
+        repo, sha = "hardimpactdev/orbit", "a" * 40
+        hub = f"orbit-hub-{sha}-linux-x86_64.tar.gz"
+        prefix = f"::notice title={github.BUILD_RECORD}::"
+        digest = lambda data: f"sha256:{github.hashlib.sha256(data).hexdigest()}"
+        pair = lambda data: {hub: digest(data), f"{hub}.sha256": digest(f"{digest(data)[7:]}  {hub}\n".encode())}
+
+        def publish(fake, data, gh=None):
+            """What it recorded in its notice and in its output, which are the same."""
+            out = io.StringIO()
+            with tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "output"
+                built = Path(directory) / "assets"
+                built.mkdir()
+                (built / hub).write_bytes(data)
+                (built / f"{hub}.sha256").write_text(f"{digest(data)[7:]}  {hub}\n")
+                with (patch.dict(os.environ, {"GITHUB_REPOSITORY": repo, "GITHUB_OUTPUT": str(output)}),
+                      patch.object(github, "gh", gh or fake.gh), contextlib.redirect_stdout(out),
+                      patch("sys.stderr", new_callable=io.StringIO)):
+                    try:
+                        github.publish(built, sha, ["orbit-hub"])
+                    except subprocess.CalledProcessError:
+                        pass
+                [line] = [line for line in out.getvalue().splitlines() if line.startswith(prefix)]
+                self.assertNotRegex(line.removeprefix(prefix), r"[%\r\n]")  # GitHub would decode them.
+                record = json.loads(line.removeprefix(prefix))
+                self.assertEqual(record["commit"], sha)
+                self.assertEqual(json.loads(output.read_text().removeprefix("built=")), record["assets"])
+            return record["assets"]
+
+        def there(fake):
+            return {row["name"]: row["digest"] for row in fake.snapshot(github.TAG)}
+
+        def release():
+            fake = TwoReleases(repo)
+            fake.release(github.TAG)
+            return fake
+        fake = release()
+        self.assertEqual(publish(fake, b"built"), pair(b"built"))
+        self.assertEqual(there(fake), pair(b"built"))
+        # A full rerun builds other bytes. The published ones stay, and it vouches only for its own.
+        self.assertEqual(publish(fake, b"rebuilt"), pair(b"rebuilt"))
+        self.assertEqual(there(fake), pair(b"built"))
+        # The same for a file nobody can account for, whole or without its checksum. It finishes the pair and still
+        # says nothing about it.
+        for whole in (True, False):
+            fake = release()
+            fake.add(github.TAG, hub, b"unaccounted")
+            if whole:
+                fake.add(github.TAG, f"{hub}.sha256", f"{digest(b'unaccounted')[7:]}  {hub}\n".encode())
+            self.assertEqual(publish(fake, b"built"), pair(b"built"))
+            self.assertEqual(there(fake), pair(b"unaccounted"))
+        # The record comes before any write, so what a publication that breaks off leaves behind is accounted for.
+        fake = release()
+
+        def gh(*args, **kwargs):
+            if args[:2] == ("release", "upload") and args[-1].endswith(".sha256"):
+                raise subprocess.CalledProcessError(1, "gh", stderr="Forbidden (HTTP 403)")
+            return fake.gh(*args, **kwargs)
+        self.assertEqual(publish(fake, b"built", gh), pair(b"built"))
+        self.assertEqual(there(fake), {hub: digest(b"built")})
+
+        def read(notices, job=None, commit=sha):
+            with patch.object(github, "api", return_value=notices) as api:
+                found = github.build_record({"id": 7} if job is None else job, commit)
+            if api.called:
+                api.assert_called_once_with("check-runs/7/annotations?per_page=100")
+            return found
+        note = {"title": github.BUILD_RECORD, "message": json.dumps({"commit": sha, "assets": pair(b"built")})}
+        self.assertEqual(read([{"title": "", "message": "a runner notice"}, note]), pair(b"built"))
+        # Anything but one whole record for this commit is none.
+        for notices in ([], [note, note], [note | {"title": "x"}], [note | {"message": None}], [note | {"message": "{"}],
+                        [note | {"message": "[]"}], [note | {"message": '{"commit":"%s","assets":{"a":"b"}}' % sha}], [None]):
+            self.assertEqual(read(notices), {}, notices)
+        self.assertEqual(read([note], commit="b" * 40), {})
+        self.assertEqual(read([note], job={"id": None}), {})
+        with self.assertRaises(github.Malformed):
+            read(None)
+
+    def test_only_one_run_takes_the_main_build_lock_and_no_publisher_touches_it(self):
+        repo, sha = "hardimpactdev/orbit", "a" * 40
+        fake = TwoReleases(repo)
+        fake.release(github.TAG)
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": repo}), patch.object(github, "gh", fake.gh):
+            lock = github.claim_main_build(sha, 7, 1)
+            self.assertIsNone(github.claim_main_build(sha, 8, 1))
+            self.assertIsNone(github.claim_main_build(sha, 7, 2))
+            rows = fake.snapshot(github.TAG)
+            self.assertEqual(github.main_build_holder(github.main_build_lock(rows)), (7, 1))
+            self.assertEqual(lock["id"], rows[0]["id"])
+            # Publication and retention of every product go on beside it.
+            with tempfile.TemporaryDirectory() as directory:
+                self.hub_directory(Path(directory), sha)
+                github.publish(Path(directory), sha, ["orbit-hub"])
+            github.prune_builds(sha)
+            self.assertIn(github.MAIN_BUILD_LOCK, fake.names(github.TAG))
+            self.assertIsNone(github.conn_server_lock(rows))
+            github.delete_asset(repo, lock)
+            github.delete_asset(repo, lock)  # Gone already, by its ID: a newer lock would stay.
+            self.assertEqual(github.main_build_holder(github.claim_main_build(sha, 8, 1) | {
+                "state": "uploaded", "label": "8-1-build",
+                "digest": "sha256:" + github.hashlib.sha256(b"8-1-build\n").hexdigest()}), (8, 1))
+        # Whoever did not write it whole holds nothing.
+        whole = rows[0]
+        for change in ({"state": "starter"}, {"label": "7-1-publish"}, {"label": None}, {"digest": None},
+                       {"label": "8-1-build"}, {"label": "7-1-build\n"}):
+            self.assertIsNone(github.main_build_holder(whole | change), change)
+        with self.assertRaises(github.Malformed):
+            github.main_build_lock([whole, whole])
+        # Any other refusal is no answer about the lock.
+        denied = subprocess.CalledProcessError(1, "gh", stderr="Forbidden (HTTP 403)")
+        with (patch.dict(os.environ, {"GITHUB_REPOSITORY": repo}), patch.object(github, "rolling_release", return_value=1),
+              patch.object(github, "upload_url", return_value="u"), patch.object(github, "gh", side_effect=denied)):
+            with self.assertRaises(subprocess.CalledProcessError):
+                github.claim_main_build(sha, 9, 1)
 
     def test_retention_refuses_a_commit_it_cannot_protect(self):
         for sha in ("", None, "main", "a" * 39, "A" * 40, "a" * 40 + "\n"):

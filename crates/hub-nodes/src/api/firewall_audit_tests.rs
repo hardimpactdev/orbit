@@ -109,6 +109,46 @@ async fn an_audit_is_read_live_and_passed_on_whole(app: Application) {
     }
 }
 
+/// What the Hub passes on of the ports and grants is what the agent said: nothing from one that does not know them, null for ports it
+/// could not read, and a list that can be empty.
+static SAID: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+
+fn saying() -> Application {
+    crate::app::testing_with(|state| {
+        answered_by(state, |_, _| {
+            let mut answer = audit();
+            let said = SAID.lock().unwrap().clone();
+            let members = answer.as_object_mut().unwrap();
+            members.extend(said.unwrap().as_object().unwrap().clone());
+            Ok(answer)
+        });
+    })
+}
+
+#[laravel::test(app = saying)]
+async fn unread_ports_unknown_ports_and_no_ports_stay_apart(app: Application) {
+    let state = state(&app).await;
+    online(&state, "n1").await;
+    let failed = json!({
+        "status": "error", "error_code": "firewall_audit.timed_out", "truncated": false, "items": null
+    });
+    let none = json!({"status": "ok", "error_code": null, "truncated": false, "items": []});
+    for said in [
+        json!({}),
+        json!({"grants": failed, "wireguard_ports": null}),
+        json!({"grants": none, "wireguard_ports": []}),
+        json!({"grants": none, "wireguard_ports": [51820]}),
+    ] {
+        *SAID.lock().unwrap() = Some(said.clone());
+        let (status, body) = read(&state, "n1").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for member in ["grants", "wireguard_ports"] {
+            let served = body["data"]["audit"].get(member);
+            assert_eq!(served, said.get(member), "{member} of {said}");
+        }
+    }
+}
+
 #[laravel::test(app = reading)]
 async fn unsupported_and_offline_nodes_are_unverifiable(app: Application) {
     let state = state(&app).await;

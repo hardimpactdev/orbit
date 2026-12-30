@@ -520,3 +520,20 @@ pub async fn import_managed_pipelines(pipelines: &[crate::release_pipelines::Rel
     let _ = std::fs::remove_file(&path);
     imported.expect("import file");
 }
+
+/// How often the event counters counted an Operation of `kind` on `node`, as `operations.node` holds it, per status
+/// (succeeded, failed, cancelled), and how many durations of the kind they observed.
+pub async fn counted_operations(kind: &str, node: &str) -> ([u64; 3], u64) {
+    let all = crate::db::counters::read().await.expect("read counters");
+    let of = |status: &str| {
+        let labels = [kind, node, status];
+        let mut found = all.operations.iter().filter(|one| one.labels == labels);
+        found.next().map_or(0, |one| one.value)
+    };
+    let observed = all
+        .durations
+        .iter()
+        .find(|one| one.kind == kind)
+        .map_or(0, |one| *one.cumulative.last().expect("a last bucket"));
+    (["succeeded", "failed", "cancelled"].map(of), observed)
+}

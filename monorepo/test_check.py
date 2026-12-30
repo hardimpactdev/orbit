@@ -2619,6 +2619,56 @@ esac
                     if reason:
                         self.assertEqual(deferred, f"{check.DEFERRED_REASON}: {reason}")
 
+    def bus_proof(self, *paths, **kwargs):
+        """The suites of the agent bus proof that run, with their arguments, and the reasons of the `test` steps."""
+        steps, _ = self.cli_steps(*paths, **kwargs)
+        label = check.AGENT_BUS_PROOF_LABEL
+        self.assertFalse([s for s in steps if s.label.startswith(label) and (s.deferred or s.needs)])
+        return ({s.label.removeprefix(label).strip(): s.argv for s in steps if s.label.startswith(label)},
+                {s.group: s.deferred for s in steps if s.group in check.DIRECT_TEST_WORKSPACES and s.label == "test"})
+
+    def test_a_changed_agent_bus_module_runs_its_five_suites_also_in_a_wide_change(self):
+        cargo = ["dev/cargo.sh", "test", "--locked", "-p", "orbit-agent", "--lib"]
+        expected = {suite: [*cargo, f"{suite}::tests::", "--", "--test-threads=4"]
+                    for suite in ("bus", "bus_orders", "journal", "orders", "lane")}
+        # `orders::tests::` alone would also match the tests of bus_orders.
+        expected["orders"] += ["--skip", "bus_orders::tests::"]
+        wide = f"{check.DEFERRED_REASON}: the change is cross-cutting"
+        bus = "crates/agent/src/bus.rs"
+        for paths, reason in (([bus], check.DEFERRED_REASON), (["Cargo.lock", bus], wide),
+                              (["Cargo.lock", "crates/agent/Cargo.toml", "contracts/bus-client/src/client.rs",
+                                "monorepo/check.py", bus], None)):
+            with self.subTest(paths=paths):
+                suites, reasons = self.bus_proof(*paths)
+                self.assertEqual(suites, expected)
+                self.assertEqual(list(suites), list(expected))
+                # Beside the rule for every other test, which stays as it was.
+                self.assertTrue(reasons["orbit"].startswith(check.DEFERRED_REASON))
+                if reason:
+                    self.assertEqual(reasons["orbit"], reason)
+        for path in check.AGENT_BUS_PROOF_INPUTS:
+            self.assertTrue((check.ROOT / path).is_file(), path)
+            self.assertEqual(self.bus_proof(path)[0], expected)
+
+    def test_other_changes_and_profiles_run_no_agent_bus_proof(self):
+        for paths in (["crates/agent/src/lib.rs"], ["crates/agent/src/executor/bus.rs"], ["crates/orbit-bus/src/lib.rs"],
+                      ["contracts/bus-client/src/client.rs"], ["Cargo.lock", "crates/redact/src/lib.rs"],
+                      ["monorepo/check.py"], ["docs/flows/node/bus-certificate.mmd"]):
+            with self.subTest(paths=paths):
+                self.assertEqual(self.bus_proof(*paths)[0], {})
+        bus = "crates/agent/src/bus.rs"
+        self.assertEqual(self.bus_proof(bus, task_check=False)[0], {})
+        with patch.object(check, "IS_LINUX", False), patch.object(check, "IS_MAC", True):
+            self.assertEqual(self.bus_proof(bus)[0], {})
+
+    def test_the_agent_bus_proof_names_tests_that_exist(self):
+        for suite, required in check.AGENT_BUS_PROOF_SUITES.items():
+            tests = check.ROOT / f"crates/agent/src/{suite}_tests.rs"
+            source = tests if required else check.ROOT / f"crates/agent/src/{suite}.rs"
+            for name in required:
+                self.assertIn(f"fn {name}(", source.read_text())
+            self.assertIn("mod tests", (check.ROOT / f"crates/agent/src/{suite}.rs").read_text())
+
     HUB = "crates/hub/src"
 
     def hub_filters(self, *paths):
@@ -3196,7 +3246,7 @@ esac
             with self.subTest(extra=extra):
                 steps, _ = self.cli_steps(workflow, *extra)
                 local = [s for s in steps if not s.deferred]
-                groups = {"tooling", "conn-server-release-tools"}
+                groups = {"tooling", "conn-server-release-tools", "release-selection"}
                 if extra:
                     groups.add("hub-inventory")
                 self.assertEqual({s.group for s in local}, groups)
@@ -3207,6 +3257,32 @@ esac
         fast, = [s for s in steps if s.group == "conn-server" and not s.deferred]
         self.assertEqual(fast.argv, ["tools/check.sh", "--group", "fast-lint"])
         self.assertTrue(any(s.group == "conn-server-release-tools" and not s.deferred for s in steps))
+
+    def test_the_main_build_and_release_selection_tests_run_in_a_task_check(self):
+        """No other local step runs them, and what the publisher and the Hub's release code agree on is their subject."""
+        for path in (".github/workflows/ci.yml", "tools/main_deploy_ready.py", "tools/test_main_deploy_ready.py",
+                     "tools/ci-plan/github.py", "crates/hub-projects/src/github/release.rs",
+                     "crates/hub-projects/src/github/release/plan.rs"):
+            with self.subTest(path=path):
+                steps, _ = self.cli_steps(path)
+                python, *deployment, rust = [s for s in steps if s.group == "release-selection"]
+                self.assertEqual(len(deployment), path == "tools/main_deploy_ready.py")
+                self.assertEqual((python.deferred, rust.deferred), ("", ""))
+                self.assertEqual(python.argv[-5:], ["-s", "tools", "-p", "test_main_deploy_ready.py", "-v"])
+                self.assertEqual(rust.argv, [*check.orbit_cargo(), "test", "--locked", "-p", "orbit-hub-projects",
+                                             "--lib", "github::release::"])
+        fleet = "crates/agent/src/executor/instance/fleet"
+        source = (check.ROOT / fleet / "runtime.rs").read_text()
+        self.assertIn(f"fn {check.DEPLOYMENT_SELECTION_TEST}()", source)
+        for path in (f"{fleet}/runtime.rs", f"{fleet}/published.rs", f"{fleet}/published_selection.json"):
+            with self.subTest(path=path):
+                self.assertTrue((check.ROOT / path).is_file())
+                steps, _ = self.cli_steps(path)
+                python, deployment = [s for s in steps if s.group == "release-selection"]
+                self.assertEqual((python.deferred, deployment.deferred), ("", ""))
+                self.assertEqual(deployment.argv[-1], check.DEPLOYMENT_SELECTION_TEST)
+        steps, _ = self.cli_steps("tools/ci-plan/surfaces.py", "crates/agent/src/lib.rs")
+        self.assertFalse([s for s in steps if s.group == "release-selection"])
 
     def test_mixed_selector_and_agent_keep_exact_direct_commands_and_inventory(self):
         agent = "crates/agent/src/lib.rs"

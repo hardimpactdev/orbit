@@ -20,6 +20,7 @@ const MAX_RULES: (usize, usize) = (1200, 80 * 1024);
 const MAX_LISTENERS: (usize, usize) = (512, 48 * 1024);
 const MAX_DOCKER_PORTS: (usize, usize) = (512, 40 * 1024);
 const MAX_UFW_RULES: (usize, usize) = (512, 40 * 1024);
+const MAX_GRANTS: (usize, usize) = (128, 16 * 1024);
 const MAX_FLOWS: usize = 2048;
 
 /// Whether a section was read.
@@ -123,6 +124,56 @@ pub struct Audit {
     pub docker_ports: Section<PublishedPort>,
     /// The lines of `ufw status numbered`.
     pub ufw_rules: Section<String>,
+    /// The temporary grants the kernel holds open now. None from an agent from before this section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<Section<Grant>>,
+    /// The WireGuard UDP ports the node's policy admits from everywhere.
+    #[serde(default, skip_serializing_if = "WireguardPorts::is_unsupported")]
+    pub wireguard_ports: WireguardPorts,
+}
+
+/// What a node says of the WireGuard UDP ports its policy admits from everywhere: the hub's, or the one of a hub switch under way.
+/// On the wire it is a list, null for [`Self::Unread`], and no member at all for [`Self::Unsupported`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Option<Vec<u16>>", into = "Option<Vec<u16>>")]
+pub enum WireguardPorts {
+    /// These. Any other node than a hub admits none.
+    Admitted(Vec<u16>),
+    /// The policy could not be read.
+    Unread,
+    /// The agent is from before this member.
+    #[default]
+    Unsupported,
+}
+
+impl WireguardPorts {
+    /// The ports, when the node told them.
+    #[must_use]
+    pub fn told(&self) -> Option<&[u16]> {
+        match self {
+            Self::Admitted(ports) => Some(ports),
+            Self::Unread | Self::Unsupported => None,
+        }
+    }
+
+    fn is_unsupported(&self) -> bool {
+        *self == Self::Unsupported
+    }
+}
+
+impl From<Option<Vec<u16>>> for WireguardPorts {
+    fn from(ports: Option<Vec<u16>>) -> Self {
+        ports.map_or(Self::Unread, Self::Admitted)
+    }
+}
+
+impl From<WireguardPorts> for Option<Vec<u16>> {
+    fn from(ports: WireguardPorts) -> Self {
+        match ports {
+            WireguardPorts::Admitted(ports) => Some(ports),
+            WireguardPorts::Unread | WireguardPorts::Unsupported => None,
+        }
+    }
 }
 
 impl Audit {
@@ -131,7 +182,11 @@ impl Audit {
         let others = self.rules.fit(MAX_RULES)
             + self.listeners.fit(MAX_LISTENERS)
             + self.docker_ports.fit(MAX_DOCKER_PORTS)
-            + self.ufw_rules.fit(MAX_UFW_RULES);
+            + self.ufw_rules.fit(MAX_UFW_RULES)
+            + self
+                .grants
+                .as_mut()
+                .map_or(0, |grants| grants.fit(MAX_GRANTS));
         let left = MAX_ENTRY_BYTES.saturating_sub(others);
         self.flows.section.fit((MAX_FLOWS, left));
     }
@@ -193,6 +248,17 @@ pub struct Flow {
     pub new_state_packets: u64,
     /// When the last of those packets came.
     pub last_seen: DateTime<Utc>,
+}
+
+/// One temporary grant: TCP from one peer to one of the node's addresses and ports, on the interface that holds it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Grant {
+    pub interface: String,
+    pub source: Ipv4Addr,
+    pub destination: Ipv4Addr,
+    pub port: u16,
+    /// When the kernel ends it. None for one that stays until its owner releases it.
+    pub until: Option<DateTime<Utc>>,
 }
 
 /// One TCP listener or unconnected UDP socket on an address other machines can reach.
@@ -260,5 +326,64 @@ mod tests {
         let mut unread = Section::<u8>::error("firewall_audit.read_failed");
         assert_eq!(unread.fit((1, 1)), 0);
         assert_eq!(unread, Section::error("firewall_audit.read_failed"));
+    }
+
+    fn quiet() -> Audit {
+        Audit {
+            mode: Some(PolicyMode::Enforce),
+            rules: Section::ok(Vec::new(), false),
+            flows: Flows {
+                section: Section::ok(Vec::new(), false),
+                observed_since: None,
+                full: false,
+            },
+            listeners: Section::ok(Vec::new(), false),
+            docker_ports: Section::without(Status::Absent),
+            ufw_rules: Section::without(Status::Absent),
+            grants: None,
+            wireguard_ports: WireguardPorts::Unsupported,
+        }
+    }
+
+    #[test]
+    fn an_answer_of_an_older_agent_without_grants_still_reads() {
+        let older = serde_json::to_value(quiet()).unwrap();
+        for member in ["grants", "wireguard_ports"] {
+            assert_eq!(older.get(member), None);
+        }
+        let read: Audit = serde_json::from_value(older).unwrap();
+        assert_eq!(read, quiet());
+        // A read that found none, and one that failed, both say so.
+        let mut none = quiet();
+        none.grants = Some(Section::ok(Vec::new(), false));
+        none.wireguard_ports = WireguardPorts::Admitted(Vec::new());
+        let mut failed = quiet();
+        failed.grants = Some(Section::error("firewall_audit.read_failed"));
+        failed.wireguard_ports = WireguardPorts::Unread;
+        for (audit, ports) in [(none, "[]"), (failed, "null")] {
+            let wire = serde_json::to_value(&audit).unwrap();
+            assert_eq!(wire["wireguard_ports"].to_string(), ports);
+            assert!(wire.get("wireguard_ports").is_some());
+            assert_eq!(serde_json::from_value::<Audit>(wire).unwrap(), audit);
+        }
+    }
+
+    #[test]
+    fn a_long_list_of_grants_is_cut_and_says_so() {
+        let grant = |n: u16| Grant {
+            interface: "orbit".into(),
+            source: [10, 44, 0, 6].into(),
+            destination: [10, 44, 0, 5].into(),
+            port: n,
+            until: None,
+        };
+        for (count, kept) in [(128, 128), (129, 128)] {
+            let mut audit = quiet();
+            audit.grants = Some(Section::ok((1..=count).map(grant).collect(), false));
+            audit.fit();
+            let grants = audit.grants.unwrap();
+            assert_eq!(grants.items.unwrap().len(), kept);
+            assert_eq!(grants.truncated, count > 128);
+        }
     }
 }

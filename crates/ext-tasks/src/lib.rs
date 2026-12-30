@@ -56,6 +56,7 @@ mod correction;
 )]
 #[path = "../database/migrations/2026_12_20_990000_nullable_task_correction_approval.rs"]
 mod correction_approval_migration;
+mod counts;
 mod defects;
 mod dependencies;
 mod evidence;

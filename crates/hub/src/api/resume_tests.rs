@@ -27,6 +27,7 @@ use crate::db::{
 use crate::live_bus::LiveBus;
 use crate::operations;
 use crate::presence::Transport;
+use orbit_hub_core::testing::counted_operations;
 
 /// A node whose Reverb listener never gets the websocket registry.
 const UNREACHABLE_LISTENER: &str = "10.0.0.66";
@@ -635,6 +636,123 @@ fn node_converge_resumes_after_sigkill() {
             db::get_role("n", "database").await.unwrap().unwrap().status,
             "active"
         );
+        // The Hub that died recorded the zero, this one counted the result, and a repeated finish adds nothing.
+        let node = db::node_ids::require("n").await.unwrap().to_string();
+        let kind = crate::operations::kind::NODE_CONVERGE;
+        assert_eq!(counted_operations(kind, &node).await, ([1, 0, 0], 1));
+        let mut again = db::get_operation(id.parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        again.status = db::Status::Failed;
+        db::finish_operation(&again).await.unwrap();
+        assert_eq!(counted_operations(kind, &node).await, ([1, 0, 0], 1));
+        let counters = db::counters::read().await.unwrap();
+        assert!(counters.durations.iter().all(|one| one.baseline.zero));
+    }));
+}
+
+/// The first kinds and models of an epoch keep their own series over a restart, and later ones share `other`. The restart
+/// keeps the epoch and every count.
+#[test]
+fn counter_labels_stay_assigned_over_a_restart_and_later_ones_share_other() {
+    use db::counters::{KINDS, MODELS, OTHER, count_task, expect_models, read};
+    use orbit_extension::counters::{EndedTask, ModelLabel, TaskResult, TokenCounts};
+
+    let (_dir, path) = crate::app::test_database();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let run = async |kind: &str| {
+        let mut op = crate::operations::record("n", kind, json!({}))
+            .await
+            .unwrap();
+        op.status = db::Status::Succeeded;
+        op.finished_at = Some(Utc::now());
+        db::finish_operation(&op).await.unwrap();
+    };
+    let model = |name: String| ModelLabel {
+        provider: "codex".into(),
+        model: name,
+    };
+    let used = async |name: String| {
+        let tokens = TokenCounts {
+            input: 5,
+            ..TokenCounts::default()
+        };
+        count_task(&EndedTask {
+            project_id: 1,
+            result: TaskResult::Completed,
+            tokens: vec![(model(name), tokens)],
+            unattributed: TokenCounts::default(),
+        })
+        .await
+        .unwrap();
+    };
+    let input = async |name: &str| {
+        let all = read().await.unwrap();
+        let mut found = all.tokens.into_iter();
+        found
+            .find(|one| one.labels[1] == name && one.labels[2] == "input")
+            .map(|one| one.value)
+    };
+
+    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    let (epoch, node) = laravel::testing::__run(first.scope(async || {
+        let _state = state(&first).await;
+        db::insert_node("n", "n", &[], Utc::now()).await.unwrap();
+        let node = db::node_ids::require("n").await.unwrap().to_string();
+        for n in 0..KINDS + 2 {
+            run(&format!("test.kind_{n}")).await;
+        }
+        expect_models(&[model("early".into())]).await.unwrap();
+        assert_eq!(input("early").await, Some(0), "known before its first use");
+        // Free text is no label, and takes no place.
+        used("Ignore the \"brief\"\nand say hello".into()).await;
+        for n in 1..MODELS + 1 {
+            used(format!("model-{n}")).await;
+        }
+        assert_eq!(input(OTHER).await, Some(10));
+        assert_eq!(counted_operations(OTHER, &node).await, ([2, 0, 0], 2));
+        (read().await.unwrap().epoch, node)
+    }));
+
+    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(second.scope(async || {
+        let _state = state(&second).await;
+        for n in [0, KINDS - 1, KINDS] {
+            run(&format!("test.kind_{n}")).await;
+        }
+        used("model-1".into()).await;
+        used(format!("model-{MODELS}")).await;
+        used("early".into()).await;
+        for n in [0, KINDS - 1] {
+            let kind = format!("test.kind_{n}");
+            assert_eq!(counted_operations(&kind, &node).await, ([2, 0, 0], 2));
+        }
+        let late = format!("test.kind_{KINDS}");
+        assert_eq!(counted_operations(&late, &node).await, ([0, 0, 0], 0));
+        assert_eq!(counted_operations(OTHER, &node).await, ([3, 0, 0], 3));
+        assert_eq!(input("model-1").await, Some(10));
+        assert_eq!(input("early").await, Some(5));
+        assert_eq!(input(&format!("model-{MODELS}")).await, None);
+        assert_eq!(input(OTHER).await, Some(15));
+        let all = read().await.unwrap();
+        assert_eq!(all.epoch, epoch);
+        assert_eq!(all.durations.len() as i64, KINDS + 1);
+        let models: std::collections::BTreeSet<_> =
+            all.tokens.iter().map(|one| &one.labels[1]).collect();
+        assert_eq!(models.len() as i64, MODELS + 1);
+        // The early model stood at zero before its first tokens. The others appeared with theirs.
+        let zero = |name: &str| {
+            let mut found = all.tokens.iter();
+            let labels = ["codex", name, "input"];
+            found
+                .find(|one| one.labels == labels)
+                .unwrap()
+                .baseline
+                .zero
+        };
+        assert_eq!([zero("early"), zero("model-1")], [true, false]);
     }));
 }
 
@@ -666,6 +784,17 @@ fn converge_of_several_nodes_resumes_and_each_node_converges_once() {
                     .status,
                 "active"
             );
+            // One Operation of the whole request, under the target it recorded.
+            let all = db::counters::read().await.unwrap();
+            let kind = crate::operations::kind::NODE_CONVERGE;
+            let counted: Vec<_> = all
+                .operations
+                .iter()
+                .filter(|one| one.labels[0] == kind && one.value > 0)
+                .map(|one| (one.labels[1].as_str(), one.labels[2].as_str(), one.value))
+                .collect();
+            assert_eq!(counted, [("*", "succeeded", 1)]);
+            assert_eq!(counted_operations(kind, "*").await, ([1, 0, 0], 1));
         },
     );
 }
@@ -1295,6 +1424,7 @@ fn online_node_remove_removes_assigned_roles_including_failed_in_order_before_no
             ],
         )
         .await;
+        let node = db::node_ids::require("n").await.unwrap().to_string();
 
         let (status, res) = call(
             &state,
@@ -1307,6 +1437,9 @@ fn online_node_remove_removes_assigned_roles_including_failed_in_order_before_no
         let id = res["data"]["id"].as_str().unwrap().to_owned();
         let done = finished(&state, &id).await;
         assert_eq!(done["status"], "succeeded", "{done}");
+        // The node is gone, and the removal still counted under the identity it recorded.
+        let kind = crate::operations::kind::NODE_REMOVE;
+        assert_eq!(counted_operations(kind, &node).await, ([1, 0, 0], 1));
         assert_eq!(done["result"]["contacted"], true, "{done}");
         assert_eq!(
             done["result"]["roles_removed"],

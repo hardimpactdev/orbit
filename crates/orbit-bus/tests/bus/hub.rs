@@ -192,6 +192,49 @@ async fn a_client_goes_on_after_the_bus_restarts() {
     assert!(matches!(messages.next().await.unwrap(), Event::Item(_)));
 }
 
+/// A client that is told of another address of the bus goes there with all that it had open. One that is told of nothing new
+/// about where it is stays connected.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_goes_on_with_another_certificate_and_at_another_address() {
+    let fleet = Fleet::new();
+    let (one, two) = (fleet.bus(limits()), fleet.bus(limits()));
+    let mut hubs = Vec::new();
+    for bus in [&one, &two] {
+        let hub = fleet.connect(&Principal::Hub, all(bus)).await;
+        sync(&hub, &fleet.directory(1, &[node("a")])).await;
+        hubs.push(hub);
+    }
+    let a = fleet.connect(&node("a"), all(&one)).await;
+    let _echo = a
+        .serve_calls("echo", async |request| Ok(request.payload))
+        .await
+        .unwrap();
+    let before = connected(&a).await;
+    let config = |endpoints| orbit_bus_client::Config {
+        endpoints,
+        root: fleet.root.clone(),
+        credentials: credentials(fleet.leaf(&node("a"))),
+        tuning: tuning(),
+    };
+    assert!(a.renew(config(Vec::new())).is_err());
+    a.renew(config([all(&two), all(&one)].concat())).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(connected(&a).await, before);
+
+    a.renew(config(all(&two))).unwrap();
+    eventually("the client serves at the other address", async || {
+        let limit = Duration::from_secs(1);
+        hubs[1].call("echo", bytes("x"), limit).await.is_ok()
+    })
+    .await;
+    assert_ne!(connected(&a).await.connection_id, before.connection_id);
+    assert_eq!(a.status().borrow().reconnect_count, 1);
+    eventually("the client left the first one", async || {
+        hubs[0].inspect().await.unwrap().connections.len() == 1
+    })
+    .await;
+}
+
 /// A Hub that another one replaced is out for good. It asks, tells and answers nothing any more, and its client does not
 /// come back, not even while no other Hub is there.
 #[tokio::test(flavor = "multi_thread")]
