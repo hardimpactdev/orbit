@@ -1,6 +1,6 @@
 // Mission Control's section navigation, measured on the running app: a sidebar from 720px of panel
 // width, one bar with a section menu below that.
-import { Fragment, useId, useRef, useState } from "react";
+import { Fragment, useId, useRef, useState, useSyncExternalStore } from "react";
 import { IconButton } from "./Button";
 import { Icon } from "./Icon";
 import "./Menu.css";
@@ -8,6 +8,7 @@ import { BreadcrumbTrail, type Trail } from "./MissionControlBreadcrumb";
 import { INSTANCES } from "./mission-control/shared/fleet";
 import { ConnectionStatus } from "./MissionControlConnection";
 import { PULL_REQUESTS } from "./pullRequestFixture";
+import { readChoice, subscribe } from "./labState";
 import { BOARD_TASKS } from "./tasksFixture";
 import "./MissionControlNav.css";
 
@@ -70,7 +71,12 @@ const sections = groups.flatMap((group) => group.sections);
 /** The section a `view` opens: Tasks unless it names another one. */
 export const openSection = (view: string) => sections.find((entry) => entry.id === view)?.id ?? "tasks";
 
+/** The Dashboard's states in which it says "All is well." While it does, no section has a dot. */
+const WELL = ["all clear", "new"];
+
 function Row({ section, current, onOpen }: { section: Section; current: string; onOpen: (id: string) => void }) {
+  const well = useSyncExternalStore(subscribe, () => WELL.includes(readChoice("Mission Control", "dashboardState", ""))) && current === "dashboard";
+  const problem = well ? undefined : section.problem;
   return (
     <button
       type="button"
@@ -79,10 +85,10 @@ function Row({ section, current, onOpen }: { section: Section; current: string; 
     >
       <Icon name={section.icon} />
       <span className="mc-nav-label">{section.label}</span>
-      {(section.count !== undefined || section.problem) && (
+      {(section.count !== undefined || problem) && (
         <span className="mc-nav-count">
-          {section.problem && (
-            <i data-tone={section.problem} role="img" aria-label="Needs attention" data-tip="Needs attention" />
+          {problem && (
+            <i data-tone={problem} role="img" aria-label="Needs attention" data-tip="Needs attention" />
           )}
           {section.count}
         </span>

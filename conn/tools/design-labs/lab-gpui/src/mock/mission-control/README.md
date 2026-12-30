@@ -215,7 +215,8 @@ it looks.
 - Never colour a normal word. Say what is wrong instead ("Active, wanted stopped"), or keep the word
   grey and put the reason beside the name ("replay-deliveries · failed").
 - A process's words come from `processState` in `processes/fixture.ts`, on every page that lists them.
-- The sidebar's dot (`MissionControlNav.tsx`) is the worst state on the section's page: red before amber.
+- The sidebar's dot (`MissionControlNav.tsx`) is the worst state on the section's page: red before amber. While the
+  Dashboard shows a state in which all is well there are none.
 - A load that failed says "The Hub did not answer in time."
 
 ## Style

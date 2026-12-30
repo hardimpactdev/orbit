@@ -189,6 +189,13 @@ const dashboard = async () => {
     for (const chart of all(".mcx-dashboard-chart"))
       if ((chart.getAttribute("aria-label") ?? "").length < 30) fail("recording", "a chart without a summary in words", chart.closest("section").getAttribute("aria-label"));
   }
+  // The picture as a whole says that all is well, and the next page has its dots again.
+  const dots = () => document.querySelectorAll(".mc-nav .mc-nav-count i").length;
+  for (const [state, view, want] of [["all clear", "dashboard", false], ["new", "dashboard", false], ["ready", "dashboard", true], ["all clear", "nodes", true]]) {
+    await go(`panel=mission-control&view=${view}&state.mission-control.dashboardState=${encodeURIComponent(state)}`);
+    await settle();
+    if (!!dots() !== want) fail("sidebar", `${dots()} dots while the Dashboard is "${state}"`, view);
+  }
   return problems;
 };
 
