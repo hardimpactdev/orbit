@@ -268,6 +268,7 @@ pub(in crate::executor) fn phpactor(s: &Settings) -> String {
 }
 
 /// The Vite+ home's folder name under `<root>/vite-plus/` for Linux x86_64.
+#[cfg(test)]
 pub fn vite_plus_home_id() -> String {
     vite_plus_home_id_for(LinuxArchitecture::X86_64)
 }
@@ -379,6 +380,7 @@ pub struct Layout {
 
 impl Layout {
     /// The layout serving `runtimes` on Linux x86_64. A minor without a pin is left out: the converge that sent it was refused.
+    #[cfg(test)]
     pub fn of(runtimes: &NodeRuntimes) -> Self {
         Self::of_for(runtimes, LinuxArchitecture::X86_64)
     }
@@ -415,6 +417,7 @@ impl Layout {
 
     /// The `app-dev` layout serving `runtimes` on Linux x86_64 plus the development test tools and
     /// the Conn Server `conn_server` pins (its archive digest folder).
+    #[cfg(test)]
     pub fn of_dev(
         runtimes: &NodeRuntimes,
         conn_server: Option<&orbit_proto::conn_server::ConnServerIdentity>,

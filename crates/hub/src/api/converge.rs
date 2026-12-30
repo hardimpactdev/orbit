@@ -410,12 +410,15 @@ async fn admit_provider_template(
     let record = db::get_node(node)
         .await?
         .ok_or_else(|| ApiError::not_found("Node not found."))?;
-    let approved = db::provider_approval::load().await?.clis.ok_or_else(|| {
-        ApiError::conflict(
-            "node.busy",
-            "The Hub is still reading which provider CLIs the fleet runs. Ask again shortly.",
-        )
-    })?;
+    let approved = db::provider_approval::load()
+        .await?
+        .mac_clis()
+        .ok_or_else(|| {
+            ApiError::conflict(
+                "node.busy",
+                "The Hub is still reading which provider CLIs the fleet runs. Ask again shortly.",
+            )
+        })?;
     if let Some(open) = db::sql(
         "SELECT id FROM operations
          WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND kind = 'node.converge' AND status IN ('queued', 'running')
@@ -2030,7 +2033,7 @@ mod tests {
         assert!(orders[3].params.get("host_identity").is_none());
         assert_eq!(
             orders[3].params["provider_clis"],
-            json!(orbit_proto::provider_cli::ApprovedSet::core())
+            json!(orbit_proto::provider_cli::ApprovedSet::core().without_linux_arm64())
         );
     }
 

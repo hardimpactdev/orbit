@@ -92,7 +92,12 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
     let dns_resolution = converge::dns_resolution_health(&n, liveness, reported.as_ref());
     let private_route =
         converge::private_route_health(&n, liveness, reported.as_ref(), ctx.hub_destination);
-    let mut desired = converge::desired(&n, ctx.tools, ctx.fleet_root_ca, ctx.approval.of(&n.name));
+    let mut desired = converge::desired(
+        &n,
+        ctx.tools,
+        ctx.fleet_root_ca,
+        ctx.approval.of(&n).as_ref(),
+    );
     desired.runtimes = ctx.runtimes;
     let items = converge::items(&desired, newest.as_ref().map(|(s, _)| s), agent.as_ref());
     let mut out = json!({

@@ -1265,7 +1265,7 @@ async fn node_show_reports_each_machines_active_provider_clis_and_marks_old_repo
         apt_repositories: Default::default(),
         firewall: None,
     };
-    let approved = orbit_proto::provider_cli::ApprovedSet::core();
+    let approved = orbit_proto::provider_cli::ApprovedSet::core().without_linux_arm64();
     let app_state = app.resolve::<crate::AppState>().await;
     let mut report = observed;
     let mut active = approved.versions();

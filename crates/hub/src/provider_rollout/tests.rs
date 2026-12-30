@@ -177,7 +177,7 @@ fn act(world: &Mutex<World>, node: &str, kind: &str, params: &Value) -> Result<V
 const EARLIER: &str = "0.0.1";
 
 fn earlier() -> ApprovedSet {
-    let mut set = ApprovedSet::core();
+    let mut set = ApprovedSet::core().without_linux_arm64();
     set.claude.version = EARLIER.into();
     set
 }
@@ -406,6 +406,39 @@ fn whole() -> Vec<String> {
         format!("clis {SERVICES} {claude}"),
         "release gpt-9-sol".into(),
     ]
+}
+
+#[test]
+fn adding_arm_downloads_keeps_existing_orders_and_template_digests_stable() {
+    let fleet = Fleet::new();
+    fleet.hub(async |s| {
+        fleet.enroll(s).await;
+        // An older version must go through the ordinary rollout.
+        assert!(baseline(s).await.unwrap());
+        assert_eq!(approval::load().await.unwrap().clis, Some(earlier()));
+
+        let full = ApprovedSet::core();
+        let pair = full.clone().without_linux_arm64();
+        approval::store(&Approval {
+            clis: Some(pair.clone()),
+            rolled_out: true,
+            ..Approval::default()
+        })
+        .await
+        .unwrap();
+        assert!(baseline(s).await.unwrap());
+        let approved = approval::load().await.unwrap();
+        assert_eq!(approved.clis.as_ref(), Some(&full));
+        assert_eq!(approved.template_digest(), Some(pair.digest()));
+        let mut node = db::get_node(FIRST).await.unwrap().unwrap();
+        assert_eq!(approved.of(&node).as_ref(), Some(&pair));
+        node.settings.linux_architecture =
+            Some(orbit_proto::role_settings::LinuxArchitecture::Aarch64);
+        assert_eq!(approved.of(&node).as_ref(), Some(&full));
+        node.platform = "macos".into();
+        assert_eq!(approved.of(&node).as_ref(), Some(&pair));
+        assert!(fleet.log().is_empty());
+    });
 }
 
 #[test]
@@ -1111,7 +1144,7 @@ mod keeping_machines_on_their_set {
         app: Application,
     ) {
         let state = state(&app).await;
-        let mut earlier = ApprovedSet::core();
+        let mut earlier = ApprovedSet::core().without_linux_arm64();
         earlier.claude.version = "0.0.1".into();
         let earlier = Report {
             approved: Some(earlier.digest()),

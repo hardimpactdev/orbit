@@ -987,10 +987,7 @@ async fn vm_create_params(
         .await?
         .is_some_and(|node| node.settings.task_instances == Some(true));
     let approval = crate::db::provider_approval::load().await.map_err(db_err)?;
-    let verified_clis = approval
-        .templates()
-        .filter(|_| pooled)
-        .map(orbit_proto::provider_cli::ApprovedSet::digest);
+    let verified_clis = approval.template_digest().filter(|_| pooled);
     Ok(json!({
         "instance_id": i.id,
         "instance_name": i.name,

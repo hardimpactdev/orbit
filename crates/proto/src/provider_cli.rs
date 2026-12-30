@@ -36,8 +36,7 @@ pub struct Artifact {
 pub struct Release {
     pub version: String,
     pub linux_x64: Artifact,
-    /// Linux ARM64 download. Optional only when deserializing records persisted before Linux ARM64
-    /// support; every release built from Core YAML populates it.
+    /// Present in the full catalog and Linux ARM64 orders. Other machines keep their existing wire format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux_arm64: Option<Artifact>,
     pub darwin_arm64: Artifact,
@@ -130,6 +129,17 @@ impl ApprovedSet {
             .into_iter()
             .map(|(cli, release)| (cli.to_owned(), release.version.clone()))
             .collect()
+    }
+
+    /// The wire format shared by Linux x86-64, macOS and Mac templates. Older
+    /// Agents reject extra fields, and the digest also covers the serialized field order.
+    #[must_use]
+    pub fn without_linux_arm64(mut self) -> Self {
+        self.claude.linux_arm64 = None;
+        self.codex.linux_arm64 = None;
+        self.agy.linux_arm64 = None;
+        self.grok.linux_arm64 = None;
+        self
     }
 
     /// The set `recipe` pins.
@@ -387,6 +397,33 @@ mod tests {
         // Neither does a build that changed other packages only.
         audited.packages.get_mut("caddy").unwrap().version = Some("99.0.0".into());
         assert_eq!(ApprovedSet::from_recipe(&audited), Ok(set));
+    }
+
+    #[test]
+    fn existing_agents_keep_the_same_strict_release_shape_and_digest() {
+        #[derive(Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ExistingRelease {
+            version: String,
+            linux_x64: Artifact,
+            darwin_arm64: Artifact,
+        }
+        #[derive(Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ExistingSet {
+            claude: ExistingRelease,
+            codex: ExistingRelease,
+            agy: ExistingRelease,
+            grok: ExistingRelease,
+        }
+        let full = ApprovedSet::core();
+        let wire = full.clone().without_linux_arm64();
+        let old: ExistingSet =
+            serde_json::from_value(serde_json::to_value(&wire).unwrap()).unwrap();
+        let bytes = serde_json::to_vec(&old).unwrap();
+        assert_eq!(wire.digest(), format!("{:x}", Sha256::digest(bytes)));
+        assert_ne!(wire.digest(), full.digest());
+        assert_eq!(wire.versions(), full.versions());
     }
 
     #[test]

@@ -34,8 +34,9 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 LINUX = 'linux-x64'
+LINUX_ARM64 = 'linux-arm64'
 DARWIN = 'darwin-arm64'
-CODEX_TARGET = {LINUX: 'x86_64-unknown-linux-musl', DARWIN: 'aarch64-apple-darwin'}
+CODEX_TARGET = {LINUX: 'x86_64-unknown-linux-musl', LINUX_ARM64: 'aarch64-unknown-linux-musl', DARWIN: 'aarch64-apple-darwin'}
 PROVIDERS = ('claude-code', 'codex', 'agy', 'grok')
 VERSION_RE = re.compile(r'(?:0|[1-9][0-9]*)(?:[.](?:0|[1-9][0-9]*)){2}')
 SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
@@ -129,7 +130,7 @@ def _conn_path(runtime_root: Path) -> str:
 def _artifact_urls(name: str, version: str, linux_url: str) -> dict[str, str]:
     if name == 'claude-code':
         return {target: f'https://registry.npmjs.org/@anthropic-ai/claude-code-{target}/-/claude-code-{target}-{version}.tgz'
-                for target in (LINUX, DARWIN)}
+                for target in (LINUX, LINUX_ARM64, DARWIN)}
     if name == 'codex':
         return {target: f'https://github.com/openai/codex/releases/download/rust-v{version}/codex-package-{triple}.tar.gz'
                 for target, triple in CODEX_TARGET.items()}
@@ -139,9 +140,10 @@ def _artifact_urls(name: str, version: str, linux_url: str) -> dict[str, str]:
         if not re.fullmatch('[0-9]{1,20}', build):
             raise CheckError('invalid Antigravity build')
         return {LINUX: f'{base}{build}/linux-x64/cli_linux_x64.tar.gz',
+                LINUX_ARM64: f'{base}{build}/linux-arm/cli_linux_arm64.tar.gz',
                 DARWIN: f'{base}{build}/darwin-arm/cli_mac_arm64.tar.gz'}
     base = f'https://x.ai/cli/unified/agent-host-{version}'
-    return {LINUX: f'{base}-linux-x86_64', DARWIN: f'{base}-macos-aarch64'}
+    return {LINUX: f'{base}-linux-x86_64', LINUX_ARM64: f'{base}-linux-aarch64', DARWIN: f'{base}-macos-aarch64'}
 
 
 def load_pins(core_yaml_path: Path, platform: str = LINUX) -> dict[str, Pin]:
@@ -155,10 +157,10 @@ def load_pins(core_yaml_path: Path, platform: str = LINUX) -> dict[str, Pin]:
             raise CheckError(f'missing or invalid {name} version')
         version = pkg['version']
         key = name.upper().replace('-', '_')
-        keys = {LINUX: key, DARWIN: key + '_DARWIN_ARM64'}
+        keys = {LINUX: key, LINUX_ARM64: key + '_LINUX_ARM64', DARWIN: key + '_DARWIN_ARM64'}
         artifacts = pkg.get('artifacts')
         if not isinstance(artifacts, dict) or set(artifacts) != set(keys.values()):
-            raise CheckError(f'{name}: expected Linux x64 and Darwin arm64 pair')
+            raise CheckError(f'{name}: expected Linux x64, Linux arm64 and Darwin arm64 artifacts')
         if not all(isinstance(a, dict) for a in artifacts.values()):
             raise CheckError(f'{name}: invalid artifact')
         urls = _artifact_urls(name, version, str(artifacts[key].get('url')))
@@ -168,7 +170,7 @@ def load_pins(core_yaml_path: Path, platform: str = LINUX) -> dict[str, Pin]:
                 raise CheckError(f'{name}: unexpected {target} URL')
             if not isinstance(art.get('sha256'), str) or not SHA256_RE.fullmatch(art['sha256']):
                 raise CheckError(f'{name}: invalid {target} sha256')
-        if artifacts[key]['sha256'] == artifacts[keys[DARWIN]]['sha256']:
+        if len({a['sha256'] for a in artifacts.values()}) != len(keys):
             raise CheckError(f'{name}: identical platform digests')
         pins[name] = Pin(name, version, urls[platform], artifacts[keys[platform]]['sha256'], platform)
     return pins
@@ -325,7 +327,7 @@ def _executables(pin: Pin) -> list[str]:
         return [pin.entry]
     paths = [pin.entry, 'bin/codex-code-mode-host', 'bin/codex-exec-server',
              'codex-path/rg', 'codex-resources/voice/bin/codex-voice-host']
-    if pin.platform == LINUX:
+    if pin.platform in (LINUX, LINUX_ARM64):
         paths.append('codex-resources/bwrap')
     return paths
 
@@ -337,10 +339,11 @@ def validate_binary_platforms(root: Path, pins: dict[str, Pin]) -> list[str]:
         for rel in _executables(pin):
             with (root / pin.cli / pin.version / rel).open('rb') as binary:
                 header = binary.read(64)
-            if pin.platform == LINUX:
-                # ELF64, little-endian, ET_EXEC or ET_DYN, EM_X86_64.
+            if pin.platform in (LINUX, LINUX_ARM64):
+                # ELF64, little-endian, ET_EXEC or ET_DYN, EM_X86_64 or EM_AARCH64.
+                machine = 62 if pin.platform == LINUX else 183
                 valid = (len(header) == 64 and header.startswith(b'\x7fELF\x02\x01\x01')
-                         and header[16:18] in (b'\x02\x00', b'\x03\x00') and header[18:20] == b'\x3e\x00')
+                         and header[16:18] in (b'\x02\x00', b'\x03\x00') and int.from_bytes(header[18:20], 'little') == machine)
             else:
                 # MH_MAGIC_64, CPU_TYPE_ARM64, MH_EXECUTE.
                 valid = (len(header) >= 32 and header.startswith(b'\xcf\xfa\xed\xfe\x0c\x00\x00\x01')
@@ -1247,7 +1250,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Isolated check of the managed CLI packages core.yaml pins.')
     parser.add_argument('--print-pins', metavar='CORE_YAML', help='Print local package identities as TSV.')
     parser.add_argument('--self-test', action='store_true', help='Run isolation and offline fixture checks.')
-    parser.add_argument('--platform', choices=(LINUX, DARWIN), default=LINUX)
+    parser.add_argument('--platform', choices=(LINUX, LINUX_ARM64, DARWIN), default=LINUX)
     args = parser.parse_args(argv)
 
     ctx: dict[str, str] = {'stage': 'init'}

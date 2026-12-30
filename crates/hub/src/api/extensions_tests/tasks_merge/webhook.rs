@@ -1028,7 +1028,7 @@ async fn a_new_agent_waits_until_a_returning_node_holds_the_approved_clis() {
         let agent = s.bus.agent().unwrap();
         let before = agent.runs().len();
 
-        let mut withdrawn = ApprovedSet::core();
+        let mut withdrawn = ApprovedSet::core().without_linux_arm64();
         withdrawn.claude.version = "0.0.1".into();
         holds(&withdrawn);
         for target in [new(), configure()] {
@@ -1038,7 +1038,7 @@ async fn a_new_agent_waits_until_a_returning_node_holds_the_approved_clis() {
         assert_eq!(agent.runs().len(), before, "nothing reached the node");
         turn(rpc::TaskTurnTarget::Existing { thread_id: "implementer".into() }).await.unwrap();
 
-        holds(&ApprovedSet::core());
+        holds(&ApprovedSet::core().without_linux_arm64());
         for target in [new(), configure()] {
             turn(target).await.unwrap();
         }

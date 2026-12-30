@@ -74,18 +74,33 @@ impl Approval {
 
     /// The set `node` should hold and run now.
     #[must_use]
-    pub fn of(&self, node: &str) -> Option<&ApprovedSet> {
-        self.first
+    pub fn of(&self, node: &super::Node) -> Option<ApprovedSet> {
+        let set = self
+            .first
             .as_ref()
-            .filter(|first| first.node == node)
+            .filter(|first| first.node == node.name)
             .map(|first| &first.clis)
-            .or(self.clis.as_ref())
+            .or(self.clis.as_ref())?
+            .clone();
+        Some(if node.is_linux_arm64() {
+            set
+        } else {
+            set.without_linux_arm64()
+        })
+    }
+
+    /// Mac templates always follow the fleet, even during a canary.
+    #[must_use]
+    pub fn mac_clis(&self) -> Option<ApprovedSet> {
+        self.clis.clone().map(ApprovedSet::without_linux_arm64)
     }
 
     /// The set a new task VM's template must be verified for, once a rollout has reached the templates.
     #[must_use]
-    pub fn templates(&self) -> Option<&ApprovedSet> {
-        self.clis.as_ref().filter(|_| self.rolled_out)
+    pub fn template_digest(&self) -> Option<String> {
+        self.mac_clis()
+            .filter(|_| self.rolled_out)
+            .map(|set| set.digest())
     }
 }
 
@@ -111,7 +126,10 @@ pub async fn store(approval: &Approval) -> Result<()> {
 
 /// The set `node` should hold and run now ([`Approval::of`]).
 pub async fn of(node: &str) -> Result<Option<ApprovedSet>> {
-    Ok(load().await?.of(node).cloned())
+    let Some(record) = super::get_node(node).await? else {
+        return Ok(None);
+    };
+    Ok(load().await?.of(&record))
 }
 
 /// The step an Operation records before it sends `node` provider CLIs outside a `node.converge`, with the node's name.
