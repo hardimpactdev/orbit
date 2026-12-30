@@ -1007,6 +1007,17 @@ pub async fn becomes_strict(node: &str) -> Result<bool> {
     Ok(becomes.unwrap_or(false))
 }
 
+/// The last Operation that asked for strict access for `node`, whatever became of it.
+pub async fn last_strict_switch(node: &str) -> Result<Option<String>> {
+    sql(
+        "SELECT id FROM operations WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND kind = 'firewall.access'
+         AND json_extract(params, '$.access') = 'strict' ORDER BY rowid DESC LIMIT 1",
+    )?
+    .bind(node)
+    .scalar::<String>()
+    .await
+}
+
 /// The input of the node's newest `node.add` Operation, where node add recorded its SSH port.
 pub async fn node_add_input(node: &str) -> Result<serde_json::Value> {
     let params = sql(

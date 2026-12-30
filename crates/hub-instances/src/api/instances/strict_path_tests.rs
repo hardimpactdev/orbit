@@ -1954,6 +1954,100 @@ async fn a_switch_recorded_after_the_admission_still_comes_before_the_first_writ
     assert_eq!(admitted(&s), BOTH);
 }
 
+/// A busy worker answers only after the service's node has ended a whole switch. No switch is on its way any more by then, and the
+/// attachment was let through before it, so it goes by the table that is there now: strict or kept, with a deny for the worker or not.
+#[laravel::test(app = attaching_app::<0>)]
+async fn a_switch_that_ends_before_the_worker_answers_is_judged_before_the_first_write(
+    app: Application,
+) {
+    let s = state(&app).await;
+    switchable(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let id = instance_on("web", "shop", "laravel-app", "active").await;
+    idb::set_worker_node(id, Some("worker"), Utc::now())
+        .await
+        .unwrap();
+    let release = idb::Release {
+        container: Some("instance-1-222222222222"),
+        address: Some("10.253.0.30"),
+        live: Some(COMMIT),
+        old: None,
+        artifact: None,
+    };
+    idb::set_release(id, &release, Utc::now()).await.unwrap();
+    for (round, (confirms, denied)) in [(true, true), (false, true), (false, false), (true, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let why = format!("confirms: {confirms}, denied: {denied}");
+        let port = 8080 + round;
+        let process = service(&format!("10.44.0.10:{port}:80")).await;
+        let rule = if denied {
+            Some(deny(&s, &port.to_string(), "10.44.0.12").await)
+        } else {
+            None
+        };
+        settled(&s).await;
+        agent.firewall("data", |f| {
+            f.reverts = (!confirms).then_some(("firewall.unconfirmed", "no answer"));
+        });
+        let environment = async || idb::get(id).await.unwrap().unwrap().environment;
+        let (writes, stored) = (written(&s).len(), environment().await);
+        let targets = nsdb::list(id).await.unwrap();
+        agent.hold_kind(action::INSTANCE_RELEASE_READ);
+        let watches = async {
+            agent.wait_for_held_receipt().await;
+            assert!(!db::firewall::becomes_strict("data").await.unwrap());
+            let switch = switch_ends(&s, Access::Strict).await;
+            assert_eq!(
+                switch.status == db::Status::Succeeded,
+                confirms,
+                "{switch:?}"
+            );
+            assert!(!db::firewall::becomes_strict("data").await.unwrap());
+            assert_eq!(written(&s).len(), writes, "{why}");
+            agent.hold(false);
+            release_but(&s, "none");
+        };
+        let ((status, res), ()) = tokio::join!(node_service(&s, id, process, port), watches);
+        if denied {
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{why}: {res}");
+            assert_eq!(
+                last_attachment().await.as_deref(),
+                Some(paths::NOT_OPEN),
+                "{why}"
+            );
+            assert_eq!((written(&s).len(), environment().await), (writes, stored));
+            assert_eq!(nsdb::list(id).await.unwrap(), targets, "{why}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{why}: {res}");
+            assert_eq!(written(&s).len(), writes + 2, "{why}");
+            assert_eq!(nsdb::list(id).await.unwrap().len(), targets.len() + 1);
+        }
+        assert_eq!(held_paths::list().await.unwrap(), [], "{why}");
+        let access = if confirms {
+            Access::Strict
+        } else {
+            Access::Legacy
+        };
+        assert_eq!(on_data(&s).await.map(|(now, _)| now), [access; 2], "{why}");
+        if let Some(rule) = rule {
+            allow(&s, rule).await;
+        }
+        if confirms {
+            settled(&s).await;
+            let back = switch_ends(&s, Access::Legacy).await;
+            assert_eq!(back.status, db::Status::Succeeded, "{back:?}");
+        }
+    }
+}
+
+/// How the last attachment of a service failed.
+async fn last_attachment() -> Option<String> {
+    let query = "SELECT error_code FROM operations WHERE kind = 'instance.node_service_attach' ORDER BY rowid DESC LIMIT 1";
+    db::sql(query).unwrap().scalar().await.unwrap()
+}
+
 /// Another worker node before the first release makes a new consumer of every service that the Instance attaches already, and the
 /// record alone declares its paths. No Operation can wait here, so the change is refused until the switch is over.
 #[laravel::test(app = attaching_app::<0>)]

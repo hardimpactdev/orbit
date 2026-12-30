@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use orbit_proto::cluster::UpstreamUrl;
+use orbit_proto::firewall::ClusterLanProtocol;
 use orbit_proto::firewall::exposure::{
     ADMIN_SET, Access, Destination, Exposure, Path, Protocol, Source, Zone,
 };
@@ -43,6 +44,9 @@ const INTERVAL: Duration = Duration::from_secs(5);
 
 /// The roles whose node serves web pages with its own Caddy (the agent's `serves_web`).
 const WEB_ROLES: [&str; 5] = ["ingress", "app-dev", "app-prod", "websocket", "mail-dev"];
+
+/// Those of them that give a legacy node its web ports (the agent's `WEB_ROLES`). The inbox of `mail-dev` is reached over WireGuard.
+const LEGACY_WEB_ROLES: [&str; 4] = ["ingress", "app-dev", "app-prod", "websocket"];
 
 /// The port of a Conn Server on its host.
 const CONN_PORT: u16 = 3773;
@@ -1474,10 +1478,35 @@ impl Records {
         address(self.node(&opening.node)?, opening.zone)
     }
 
-    /// Whether the table of a legacy node opens `opening` to `source`, or to everyone, by itself, as the node renders it
-    /// (`orbit_firewall::policy`): WireGuard whole, the broker's and the Caddy's ports from anywhere, and a managed database to the /24
-    /// of its LAN address. Everything else needs an operator's allow, also a container's port on the LAN.
-    pub(super) fn legacy_opens(&self, opening: &Opening, source: Option<IpAddr>) -> bool {
+    /// The ports that the agent of a legacy `node` opens to everyone for its roles, on every interface (the agent's `role_ports`): those of
+    /// its Caddy, when it has a role whose sites that serves or `serves_soon`, and those of the broker. `mail-dev` brings none.
+    fn legacy_role_ports(&self, node: &Node, serves_soon: bool) -> BTreeSet<(u16, Protocol)> {
+        let mut ports = BTreeSet::new();
+        if serves_soon || LEGACY_WEB_ROLES.iter().any(|role| self.holds(node, role)) {
+            ports.extend(caddy_ports(node, false));
+        }
+        let (hub, nats) = (self.holds(node, HUB_ROLE), self.holds(node, "nats"));
+        if hub || nats {
+            let transport = self.ports.transport();
+            let broker = nats || !self.ports.broker_external();
+            let own = [Some(transport.agent_nats), transport.realtime];
+            let own = own.into_iter().flatten().filter(|_| broker);
+            let tcp = std::iter::once(transport.nats).chain(own);
+            ports.extend(tcp.map(|port| (port.get(), Protocol::Tcp)));
+        }
+        ports
+    }
+
+    /// Whether the table of a legacy node opens `opening` to `source`, or to everyone, by itself, as its agent renders it
+    /// (`orbit_firewall::policy`): WireGuard whole; the ports of its roles; the Router of its Cluster to its Caddy, whatever its roles; and
+    /// from the /24 of its LAN address a managed database and private DNS. Everything else needs an operator's allow, also a container's
+    /// port on the LAN.
+    pub(super) fn legacy_opens(
+        &self,
+        opening: &Opening,
+        source: Option<IpAddr>,
+        serves_soon: bool,
+    ) -> bool {
         if matches!(opening.zone, Zone::Wireguard | Zone::Incus) {
             return true;
         }
@@ -1485,25 +1514,36 @@ impl Records {
             return false;
         };
         let port = (opening.port, opening.protocol);
-        if opening.path == Path::Host {
-            let serves_web = || WEB_ROLES.iter().any(|role| self.holds(node, role));
-            let broker_port = || {
-                let mut entries = broker(self, node).into_iter();
-                port.1 == Protocol::Tcp
-                    && entries.any(|(open, _)| (open.port, open.protocol) == port)
-            };
-            // A role that is about to come brings its web ports.
-            return opening.service == WEB
-                || serves_web() && web_ports(self, node).contains(&port)
-                || broker_port();
+        if self.legacy_role_ports(node, serves_soon).contains(&port) {
+            return true;
         }
+        let (Zone::ClusterLan, Some(IpAddr::V4(source))) = (opening.zone, source) else {
+            return false;
+        };
         let own = opening.at.or_else(|| self.own_address(opening));
-        opening.zone == Zone::ClusterLan
-            && opening.service == DATABASE
-            && matches!(
-                (source, own),
-                (Some(IpAddr::V4(source)), Some(IpAddr::V4(own))) if source.octets()[..3] == own.octets()[..3]
-            )
+        let is_near =
+            matches!(own, Some(IpAddr::V4(own)) if source.octets()[..3] == own.octets()[..3]);
+        if opening.path == Path::Docker {
+            return is_near && opening.service == DATABASE;
+        }
+        is_near && opening.port == 53 && self.holds(node, "dns")
+            || self.admits_member(node, source, port)
+    }
+
+    /// Whether `node` admits `source` to `port` as the Router of its Cluster (`snapshot::cluster_lan_allows`).
+    fn admits_member(&self, node: &Node, source: Ipv4Addr, port: (u16, Protocol)) -> bool {
+        let Fleet {
+            nodes,
+            clusters,
+            departing,
+            ..
+        } = &self.fleet;
+        let listen_port = super::DEFAULT_WIREGUARD_PORT;
+        let allows = super::snapshot::cluster_lan_allows(nodes, clusters, departing, listen_port);
+        allows.get(&node.name).into_iter().flatten().any(|allow| {
+            let is_tcp = allow.protocol == ClusterLanProtocol::Tcp;
+            is_tcp && allow.source == source && (allow.port.get(), Protocol::Tcp) == port
+        })
     }
 
     /// The way of `sender` to the fleet's Mailpit at `mail`.

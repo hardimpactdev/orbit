@@ -2695,3 +2695,68 @@ fn a_restart_during_the_wait_leaves_the_site_and_its_way() {
 fn a_restart_after_caddy_took_the_change_restores_the_site() {
     restart_during_a_change(true);
 }
+
+/// A Route proxies to the inbox of a node that has `mail-dev` alone. A switch of that node waits behind another sender and is put back.
+/// The legacy table that stays opens the web ports of `mail-dev` over WireGuard and not to its LAN, so Caddy gets no site that would
+/// lead nowhere.
+#[test]
+fn a_proxy_to_a_mail_node_goes_by_the_table_that_a_failed_switch_leaves() {
+    use crate::locks::{Key, ResourceKind};
+    use orbit_hub_core::firewall::{fake, snapshot};
+    use orbit_proto::firewall::exposure::Access;
+
+    with_hub(async |s, agent| {
+        enrolled(&agent, "edge", Some("10.44.0.11")).await;
+        enrolled(&agent, "mail", Some("10.44.0.10")).await;
+        for (name, role, last) in [("edge", "ingress", 11), ("mail", "mail-dev", 10)] {
+            db::set_role(name, role, "active", Utc::now())
+                .await
+                .unwrap();
+            let lan = Some([192, 168, 6, last].into());
+            db::node_settings::set_lan_ip(name, lan).await.unwrap();
+        }
+        let node = fake::Node {
+            tells_access: true,
+            reverts: Some(("firewall.unconfirmed", "no answer")),
+            ..fake::Node::default()
+        };
+        agent.keep_firewall("mail", node);
+        fake::announce_access(&s, "mail");
+        crate::presence::test_come_online(&s, "mail", Utc::now())
+            .await
+            .unwrap();
+        let publishes = async |domain: &str, upstream: &str| {
+            snapshot::deliver(&s, "mail").await.unwrap();
+            let report = fake::report(&s, "mail");
+            crate::presence::test_report(&s, report, Utc::now())
+                .await
+                .unwrap();
+            let key = Key::new(ResourceKind::FirewallSend, "mail");
+            let busy = s.locks.claim([key], None).await.unwrap();
+            let switch = snapshot::switch::request(&s, "mail", Access::Strict).await;
+            let switch = switch.unwrap().unwrap();
+            let before = caddy_orders(&agent);
+            let body = json!({"domain": domain, "node": "edge", "upstream": upstream});
+            let (status, res) = call(&s, Method::POST, "/api/v1/routes", Some(body)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert_eq!(caddy_orders(&agent), before, "the switch is still queued");
+            drop(busy);
+            let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+            let switch = db::get_operation(switch.id).await.unwrap().unwrap();
+            assert_eq!(switch.error_code.as_deref(), Some("firewall.unconfirmed"));
+            (done, caddy_orders(&agent) - before)
+        };
+        let lan = "http://192.168.6.10:80";
+        let (done, sites) = publishes("inbox.orbit", lan).await;
+        refused(&done, "nothing opens 80/tcp");
+        assert_eq!(sites, 0, "Caddy got the site");
+
+        let (done, sites) = publishes("tunnel.orbit", "http://10.44.0.10:80").await;
+        succeeded(&done);
+        assert!(sites > 0);
+        rule("mail", "allow", "80", "192.168.6.11").await;
+        let (done, _) = publishes("allowed.orbit", lan).await;
+        succeeded(&done);
+    });
+}

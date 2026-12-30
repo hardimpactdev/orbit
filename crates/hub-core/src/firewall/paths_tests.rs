@@ -564,6 +564,62 @@ async fn a_path_that_waited_needs_the_legacy_table_to_open_it(app: Application) 
     assert_eq!(op.error_code.as_deref(), Some(NOT_OPEN), "{op:?}");
 }
 
+/// The agent gives `mail-dev` no web ports of its own: its inbox is reached over WireGuard. On the LAN only the Router of the node's Cluster
+/// gets to that Caddy, by its address, and nobody from the internet.
+#[laravel::test(app = app)]
+async fn a_legacy_mail_node_has_no_web_ports_on_its_lan(app: Application) {
+    let state = switchable(&app).await;
+    for (name, last) in [("legacy", 11), ("dev", 12), ("other", 13)] {
+        lan(name, last).await;
+    }
+    let cluster = cluster_of("office", &["legacy", "dev", "other"]).await;
+    db::set_role("legacy", "mail-dev", "active", chrono::Utc::now())
+        .await
+        .unwrap();
+    refresh(&state).await;
+    let web = |consumer: Option<&str>, zone, port| Opening {
+        consumer: consumer.map(str::to_owned),
+        zone,
+        path: Path::Host,
+        ..way("legacy", "dev", port)
+    };
+    let closed = async |what: &str, opening: Opening| {
+        let op = rolls_back_under(&state, vec![vec![opening]]).await;
+        assert_eq!(op.error_code.as_deref(), Some(NOT_OPEN), "{what}: {op:?}");
+        assert!(op.error.unwrap().contains("nothing opens"), "{what}");
+    };
+    let opens = async |what: &str, opening: Opening| {
+        let op = rolls_back_under(&state, vec![vec![opening]]).await;
+        assert_eq!(op.status, Status::Succeeded, "{what}: {op:?}");
+    };
+    for port in [80, 443] {
+        closed("a neighbour", web(Some("dev"), Zone::ClusterLan, port)).await;
+        opens("over WireGuard", web(Some("dev"), Zone::Wireguard, port)).await;
+    }
+    let site = Opening {
+        service: "web".into(),
+        ..web(None, Zone::Wan, 443)
+    };
+    closed("a public site", site).await;
+
+    let now = chrono::Utc::now();
+    let active = (Some("dev"), Some("active"), State::Active);
+    db::clusters::set_router(cluster, active.0, active.1, None, active.2, now)
+        .await
+        .unwrap();
+    refresh(&state).await;
+    opens("the Router", web(Some("dev"), Zone::ClusterLan, 443)).await;
+    closed("another member", web(Some("other"), Zone::ClusterLan, 443)).await;
+    closed("another port", web(Some("dev"), Zone::ClusterLan, 8080)).await;
+
+    // With a role whose sites the agent serves, everyone gets to the same ports.
+    db::set_role("legacy", "app-dev", "active", now)
+        .await
+        .unwrap();
+    refresh(&state).await;
+    opens("another member", web(Some("other"), Zone::ClusterLan, 443)).await;
+}
+
 /// An Operation can open its paths one by one. The switch that held up the first is over by the second.
 #[laravel::test(app = app)]
 async fn every_later_path_of_an_operation_that_waited_goes_by_that_table_too(app: Application) {
@@ -574,6 +630,58 @@ async fn every_later_path_of_an_operation_that_waited_goes_by_that_table_too(app
     assert_eq!(op.error_code.as_deref(), Some(NOT_OPEN), "{op:?}");
     assert!(op.error.unwrap().contains("denies 3001/tcp"));
     assert_eq!(paths().await, []);
+}
+
+/// The Operation was let through on a legacy node, and a whole switch ended before it writes. No switch is on its way any more, but what
+/// let it through is no longer what it was. An attachment before the first release looks in the very transaction that records it.
+#[laravel::test(app = app)]
+async fn an_admission_is_judged_again_after_a_switch_that_ended_since(app: Application) {
+    let state = switchable(&app).await;
+    for (confirms, denied) in [(false, false), (false, true), (true, false), (true, true)] {
+        let why = format!("confirms: {confirms}, denied: {denied}");
+        let agent = state.bus.agent().unwrap();
+        agent.firewall("legacy", |f| {
+            f.reverts = (!confirms).then_some(("firewall.unconfirmed", "no answer"));
+        });
+        let op = run(&state, move |state| async move {
+            let records = Records::load(&state, None).await?;
+            let openings = vec![way("legacy", "dev", 3000), way("strict", "dev", 3000)];
+            let mut admission = open_by(&state, records, openings, Vec::new()).await?;
+            if denied {
+                rule("legacy", "deny", "3000", "10.44.0.12").await;
+            }
+            // Neither a rule nor another revision is a switch.
+            snapshot::deliver(&state, "legacy").await?;
+            let report = fake::report(&state, "legacy");
+            let reported = crate::presence::test_report(&state, report, chrono::Utc::now());
+            reported.await.unwrap();
+            assert!(!admission.is_overtaken().await.unwrap());
+
+            let switch = over(&state, &asks(&state, Access::Strict).await).await;
+            assert_eq!(switch.status == Status::Succeeded, confirms, "{switch:?}");
+            assert!(!db::firewall::becomes_strict("legacy").await.unwrap());
+            let overtaken = db::transaction(async |_| admission.is_overtaken().await);
+            assert!(overtaken.await.unwrap());
+            admission.renew(&state).await?;
+            assert!(!admission.is_overtaken().await.unwrap());
+            Ok(json!({}))
+        })
+        .await;
+        if denied {
+            assert_eq!(op.error_code.as_deref(), Some(NOT_OPEN), "{why}: {op:?}");
+            assert!(op.error.unwrap().contains("denies 3000/tcp"), "{why}");
+        } else {
+            assert_eq!(op.status, Status::Succeeded, "{why}: {op:?}");
+        }
+        assert_eq!(paths().await, [], "{why}");
+        statement("DELETE FROM firewall_rules").await;
+        if confirms {
+            let back = over(&state, &asks(&state, Access::Legacy).await).await;
+            assert_eq!(back.status, Status::Succeeded, "{back:?}");
+        }
+        snapshot::deliver(&state, "legacy").await.unwrap();
+        reports(&state, "legacy").await;
+    }
 }
 
 /// Lets the resumed Operation of the test below look for its path.

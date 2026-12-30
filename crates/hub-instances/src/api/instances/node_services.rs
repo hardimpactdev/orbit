@@ -311,11 +311,12 @@ async fn add(
             })
             .await?;
         } else {
+            let mut admission = attach::open_added(&state, &change).await?;
             loop {
-                attach::open_added(&state, &change).await?;
-                // Another switch can have been recorded since. The look and the write are one transaction.
+                admission.renew(&state).await?;
+                // Another switch can have been recorded, or even ended, since. The look and the write are one transaction.
                 let recorded = db::transaction(async |_| {
-                    if db::firewall::becomes_strict(&selected.node).await? {
+                    if admission.is_overtaken().await? {
                         return Ok(None);
                     }
                     targets::insert(&selected).await.map(Some)
