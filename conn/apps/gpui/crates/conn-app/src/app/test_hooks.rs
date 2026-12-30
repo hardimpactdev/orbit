@@ -496,6 +496,15 @@ impl ConnMacApp {
         &self.tokens
     }
 
+    /// Turns Reduce Transparency on or off, as its switch in Settings does.
+    pub(crate) fn set_reduce_transparency_for_test(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.set_reduce_transparency(enabled, cx);
+    }
+
     pub(crate) fn theme_changes_for_test(&self) -> u64 {
         self.theme_changes
     }

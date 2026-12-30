@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
 pub use orbit_hub_operations::{
@@ -288,6 +290,32 @@ impl Serialize for NodeState {
 impl<'de> Deserialize<'de> for NodeState {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         NodeState::deserialize(deserializer)
+    }
+}
+
+/// Numbers the reports of one run of an agent, by which the Hub tells a newer one from an older one. Clones share the numbers:
+/// a node that reports over another transport, or over a new connection, goes on where it was, and never begins anew.
+#[derive(Debug, Clone)]
+pub struct Sequence {
+    boot_id: Uuid,
+    last: Arc<AtomicU64>,
+}
+
+impl Default for Sequence {
+    fn default() -> Self {
+        Self {
+            boot_id: Uuid::new_v4(),
+            last: Arc::default(),
+        }
+    }
+}
+
+impl Sequence {
+    /// Makes `state` the newest report of this run. Each send takes a number of its own, also one that fails: the Hub may have
+    /// taken a report whose answer was lost.
+    pub fn stamp(&self, state: &mut NodeState) {
+        state.boot_id = Some(self.boot_id);
+        state.seq = self.last.fetch_add(1, Ordering::SeqCst) + 1;
     }
 }
 

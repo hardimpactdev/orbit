@@ -26,7 +26,11 @@ mod test_bus;
 #[cfg(test)]
 mod test_nats;
 
+/// The node's way to the Hub, and what the Hub gives notice of there.
+pub use orbit_ai_forwarder::{Notice, Uplink};
+
 pub mod dependencies;
+pub mod hub_calls;
 #[cfg(unix)]
 pub mod identity;
 #[cfg(unix)]

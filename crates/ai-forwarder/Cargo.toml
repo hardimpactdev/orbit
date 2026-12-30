@@ -15,6 +15,8 @@ hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 libc.workspace = true
 nkeys = "0.4"
+# A node's way to the Hub over the message bus.
+orbit-bus-client.workspace = true
 orbit-hub-operations.workspace = true
 orbit-hub-shared-operations.workspace = true
 serde.workspace = true
@@ -32,6 +34,9 @@ orbit-proto = { path = "../proto" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 
 [dev-dependencies]
+# A real message bus in the tests' own process.
+orbit-bus = { path = "../orbit-bus" }
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 tracing-subscriber.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

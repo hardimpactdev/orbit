@@ -422,8 +422,11 @@ pub fn theme_payload(tokens: &Tokens) -> Value {
 
     let mut vars = Map::new();
     let entries: [(&str, String); 30] = [
-        // The right-panel surface sits on Conn's shell card fill.
-        ("--background", rgba_to_css(tokens.shell_card)),
+        // The page is opaque, so it gets the card's fill as native panels make it opaque.
+        (
+            "--background",
+            rgba_to_css(conn_ui::chrome::card_solid_fill(tokens)),
+        ),
         ("--foreground", rgba_to_css(tokens.foreground)),
         ("--muted", rgba_to_css(tokens.muted)),
         ("--muted-foreground", rgba_to_css(tokens.muted_foreground)),
@@ -3189,6 +3192,12 @@ impl WebPanelHost {
         std::mem::take(&mut *self.deliveries_for_test.borrow_mut())
     }
 
+    /// The theme the page gets now, or on its next load.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn theme_payload_for_test(&self) -> Value {
+        theme_payload(&self.tokens)
+    }
+
     fn note_delivery(&self, _what: &'static str) {
         #[cfg(any(test, feature = "test-support"))]
         self.deliveries_for_test.borrow_mut().push(_what);
@@ -4461,8 +4470,8 @@ mod tests {
         }
         assert_eq!(
             vars.get("--background").and_then(Value::as_str),
-            Some("#161a1e"),
-            "dark-ocean panel background matches shell_card"
+            Some("#1a1e21"),
+            "dark-ocean panel background matches the native card"
         );
         assert_eq!(
             vars.get("--radius").and_then(Value::as_str),
@@ -4479,6 +4488,96 @@ mod tests {
             Some("light"),
             "light theme maps to light appearance"
         );
+
+        for (id, reduced, tokens) in every_theme() {
+            let at = format!("{id}, Reduce Transparency {reduced}");
+            let payload = theme_payload(&tokens);
+            let background = payload["vars"]["--background"].as_str();
+            let card = rgba_to_css(conn_ui::chrome::card_solid_fill(&tokens));
+            assert_eq!(background, Some(card.as_str()), "{at}");
+            if reduced {
+                let shell_card = rgba_to_css(tokens.shell_card);
+                assert_eq!(background, Some(shell_card.as_str()), "{at}");
+            }
+            let known = match (id.as_str(), reduced) {
+                ("dark-ocean", false) => "#1a1e21",
+                ("dark-ocean", true) => "#161a1e",
+                ("grove", false) => "#eaf2ed",
+                ("grove", true) => "#ecf3ef",
+                ("conn-light", _) => "#fbfbfb",
+                _ => continue,
+            };
+            assert_eq!(background, Some(known), "{at}");
+        }
+    }
+
+    /// Every bundled theme's tokens, as they are and with Reduce Transparency on (what
+    /// `conn-app`'s `theme::reduce_transparency` makes of them).
+    fn every_theme() -> Vec<(String, bool, Tokens)> {
+        let themes = conn_theme::builtin_themes();
+        assert_eq!(themes.len(), 14, "every bundled theme parses");
+        themes
+            .iter()
+            .flat_map(|theme| {
+                let tokens = Tokens::derive(theme);
+                let mut reduced = tokens.clone();
+                reduced.shell_fill = reduced.shell_fill.with_alpha(1.0);
+                reduced.shell_inner_fill = reduced.shell_card;
+                [
+                    (theme.id.clone(), false, tokens),
+                    (theme.id.clone(), true, reduced),
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn theme_payload_sends_every_other_variable_straight_from_its_token() {
+        for (id, reduced, t) in every_theme() {
+            let at = format!("{id}, Reduce Transparency {reduced}");
+            let colors = [
+                ("--foreground", t.foreground),
+                ("--muted", t.muted),
+                ("--muted-foreground", t.muted_foreground),
+                ("--card", t.card),
+                ("--card-foreground", t.card_foreground),
+                ("--popover", t.popover),
+                ("--popover-foreground", t.popover_foreground),
+                ("--secondary", t.secondary),
+                ("--secondary-foreground", t.secondary_foreground),
+                ("--border", t.border),
+                ("--ring", t.ring),
+                ("--primary", t.primary),
+                ("--primary-foreground", t.primary_foreground),
+                ("--accent", t.accent),
+                ("--accent-foreground", t.accent_foreground),
+                ("--destructive", t.destructive),
+                ("--destructive-foreground", t.destructive_foreground),
+                ("--success", t.success),
+                ("--success-foreground", t.success_foreground),
+                ("--warning", t.warning),
+                ("--warning-foreground", t.warning_foreground),
+                ("--info", t.info),
+                ("--info-foreground", t.info_foreground),
+                ("--code-background", t.code_background),
+                ("--shell-field", t.shell_field),
+                ("--shell-control", t.shell_control),
+                ("--shell-divider", t.shell_divider),
+            ];
+            let mut expected: Map<String, Value> = colors
+                .into_iter()
+                .map(|(key, color)| (key.to_owned(), json!(rgba_to_css(color))))
+                .collect();
+            for key in ["--radius", "--control-radius"] {
+                expected.insert(key.to_owned(), json!("0.5rem"));
+            }
+
+            let payload = theme_payload(&t);
+            let mut vars = payload["vars"].as_object().expect("a vars object").clone();
+            assert_eq!(vars.len(), 30, "{at}");
+            assert!(vars.remove("--background").is_some(), "{at}");
+            assert_eq!(vars, expected, "{at}");
+        }
     }
 
     /// `openPullRequestCode` must name the sending panel's environment, so the page gets it

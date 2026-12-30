@@ -151,8 +151,7 @@ pub fn resolve_peer_ip(socket_ip: IpAddr, headers: &axum::http::HeaderMap) -> (I
 
 /// The DNS names the Hub answers to: `localhost`, `hub.<ORBIT_DOMAIN_SUFFIX>`, the older
 /// `gateway.<ORBIT_DOMAIN_SUFFIX>` until every client has moved off it, the private names the zone gives the Hub
-/// whatever the suffix ([`crate::vpn_zone::HUB_NAMES`]), the release origin's host and the names in `ORBIT_HUB_HOSTS`
-/// (or `ORBIT_GATEWAY_HOSTS`).
+/// whatever the suffix ([`crate::vpn_zone::HUB_NAMES`]), the release origin's host and the names in `ORBIT_HUB_HOSTS`.
 ///
 /// A browser sends the name in its address bar as `Host`. A page on another name that DNS rebinding points at the
 /// Hub's address is same-origin to the browser, so its requests carry that foreign name. An IP literal cannot be
@@ -181,13 +180,13 @@ impl HubHosts {
             .fold(hosts, |hosts, name| hosts.with(name))
     }
 
-    /// The names for `domain_suffix` and those `ORBIT_HUB_HOSTS` (or `ORBIT_GATEWAY_HOSTS`) adds.
+    /// The names for `domain_suffix` and those `ORBIT_HUB_HOSTS` adds.
     pub fn from_env(domain_suffix: &str) -> anyhow::Result<Self> {
         let hosts = Self::for_suffix(domain_suffix);
-        match crate::state::hub_var("ORBIT_HUB_HOSTS") {
+        match std::env::var("ORBIT_HUB_HOSTS") {
             Ok(value) => hosts.with_names(&value),
             Err(std::env::VarError::NotPresent) => Ok(hosts),
-            Err(_) => anyhow::bail!("ORBIT_HUB_HOSTS (or ORBIT_GATEWAY_HOSTS) must be UTF-8"),
+            Err(_) => anyhow::bail!("ORBIT_HUB_HOSTS must be UTF-8"),
         }
     }
 
@@ -196,7 +195,7 @@ impl HubHosts {
         for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
             anyhow::ensure!(
                 is_dns_name(name),
-                "ORBIT_HUB_HOSTS (or ORBIT_GATEWAY_HOSTS) contains {name}, which is not a DNS name such as gateway.example.com"
+                "ORBIT_HUB_HOSTS contains {name}, which is not a DNS name such as hub.example.com"
             );
             self = self.with(name);
         }

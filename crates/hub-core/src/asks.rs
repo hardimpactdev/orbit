@@ -20,7 +20,6 @@ use orbit_bus_client::{Client, Error};
 pub use orbit_bus_proto::Refusal;
 use orbit_bus_proto::directory::Generation;
 use orbit_bus_proto::{Principal, fleet};
-pub use orbit_proto::ask::INVALID;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -29,12 +28,14 @@ use crate::node_id::NodeId;
 
 /// The Hub does not answer this yet. The node asks again.
 pub const NOT_READY: &str = "hub.not_ready";
+/// The request is not what its name says.
+pub const INVALID: &str = orbit_proto::ask::INVALID;
 /// The Hub could not answer. Its log says why.
 pub const FAILED: &str = "hub.failed";
 /// The node is not one the Hub records, or asked with credentials that ended.
 pub const UNKNOWN_NODE: &str = "hub.node_unknown";
 /// What the node asks for is not for it.
-pub const DENIED: &str = "hub.request_denied";
+pub const DENIED: &str = orbit_proto::ask::DENIED;
 
 type Handler = dyn Fn(String, Bytes) -> BoxFuture<'static, Result<Bytes, Refusal>> + Send + Sync;
 

@@ -133,16 +133,19 @@ class AgentBusProofTests(unittest.TestCase):
     """The agent bus proof's verdict on what a real process prints and answers, with one program for each suite."""
 
     def output(self, suite, *names, ignored=(), failed=(), counts=None):
-        lines = [f"test {suite}::tests::{name} ... ok" for name in names]
-        lines += [f"test {suite}::tests::{name} ... ignored, needs a server" for name in ignored]
-        lines += [f"test {suite}::tests::{name} ... FAILED" for name in failed]
+        module = check.AGENT_BUS_PROOF_SUITES[suite].modules[-1]
+        names, ignored, failed = ([name if "::" in name else module + name for name in group]
+                                  for group in (names, ignored, failed))
+        lines = [f"test {name} ... ok" for name in names]
+        lines += [f"test {name} ... ignored, needs a server" for name in ignored]
+        lines += [f"test {name} ... FAILED" for name in failed]
         passed = len(names) if counts is None else counts
         verdict = "FAILED" if failed else "ok"
         return "\n".join(["running tests", *lines, "", f"test result: {verdict}. {passed} passed; {len(failed)} failed; "
                           f"{len(ignored)} ignored; 0 measured; 9 filtered out; finished in 0.01s", ""])
 
     def good(self, suite):
-        return self.output(suite, *(check.AGENT_BUS_PROOF_SUITES[suite] or ("one", "two")))
+        return self.output(suite, *(check.AGENT_BUS_PROOF_SUITES[suite].required or ("one", "two")))
 
     def run_suites(self, **outcomes):
         """The exit code, the report and the log, where each suite prints and exits as `outcomes` says, or well."""
@@ -165,8 +168,8 @@ class AgentBusProofTests(unittest.TestCase):
         code, report, log = self.run_suites(orders=(self.output("orders", "one", ignored=["live"]), 0))
         self.assertEqual((code, report["status"]), (0, "passed"))
         steps = [s["step"] for s in report["steps"]]
-        counts = {suite: f"{len(required) or 2} passed, 0 failed, 0 ignored"
-                  for suite, required in check.AGENT_BUS_PROOF_SUITES.items()} | {"orders": "1 passed, 0 failed, 1 ignored"}
+        counts = {suite: f"{len(kind.required) or 2} passed, 0 failed, 0 ignored"
+                  for suite, kind in check.AGENT_BUS_PROOF_SUITES.items()} | {"orders": "1 passed, 0 failed, 1 ignored"}
         self.assertEqual(steps, [f"agent bus proof {suite} at {'a' * 12}: {text}" for suite, text in counts.items()])
         for step in report["steps"]:
             self.assertEqual((step["result"], step["failure"], step["exit_code"]), ("passed", None, 0))
@@ -176,7 +179,8 @@ class AgentBusProofTests(unittest.TestCase):
             self.assertIn(step["step"], log[log.index("5 passed"):])
 
     def test_a_missing_empty_or_failing_suite_fails_the_check(self):
-        for suite, required in check.AGENT_BUS_PROOF_SUITES.items():
+        for suite, kind in check.AGENT_BUS_PROOF_SUITES.items():
+            required = kind.required
             other = "bus" if suite != "bus" else "lane"
             cases = {
                 "no test matched": (self.output(suite), 0),
@@ -206,12 +210,12 @@ class AgentBusProofTests(unittest.TestCase):
     def test_a_missing_environment_is_a_setup_failure_and_local_changes_are_named(self):
         code, report, _ = self.run_suites(bus=("no disk", 124))
         self.assertEqual((code, report["steps"][-1]["failure"]), (2, "setup"))
-        step = check.Step("orbit", f"{check.AGENT_BUS_PROOF_LABEL} lane", ".",
-                          [sys.executable, "-c", f"print({self.good('lane')!r})"])
+        step = check.Step("orbit", f"{check.AGENT_BUS_PROOF_LABEL} journal", ".",
+                          [sys.executable, "-c", f"print({self.good('journal')!r})"])
         with contextlib.redirect_stdout(io.StringIO()), patch.object(check, "git", return_value=" M a.rs\n"), \
                 patch.object(check, "report_head", return_value="b" * 40):
             rc, (entry,) = check.run_agent_bus_suite(step, step.argv, [])
-        self.assertEqual((rc, entry["step"]), (0, f"agent bus proof lane at {'b' * 12}+changes: 2 passed, 0 failed, 0 ignored"))
+        self.assertEqual((rc, entry["step"]), (0, f"agent bus proof journal at {'b' * 12}+changes: 2 passed, 0 failed, 0 ignored"))
 
 
 def conn_server_steps(packages):

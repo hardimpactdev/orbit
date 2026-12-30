@@ -1026,20 +1026,16 @@ pub(super) trait CredentialSource {
     fn fetch(&self, instance_id: i64) -> orbit_ai_forwarder::CredentialDecision;
 }
 
-/// The Hub over the agent's own NATS connection.
+/// The Hub over the agent's own connection.
 struct Hub<'a>(&'a Context);
 
 impl CredentialSource for Hub<'_> {
     fn fetch(&self, instance_id: i64) -> orbit_ai_forwarder::CredentialDecision {
-        let Some(nats) = self.0.nats.as_ref() else {
+        let Some(link) = self.0.link.as_ref() else {
             return orbit_ai_forwarder::CredentialDecision::Unavailable;
         };
-        let hub = orbit_ai_forwarder::CredentialClient::new(
-            nats.client.clone(),
-            &self.0.subject_prefix,
-            &self.0.node,
-        );
-        nats.runtime.block_on(async {
+        let hub = orbit_ai_forwarder::CredentialClient::over(link.uplink.clone());
+        link.runtime.block_on(async {
             tokio::time::timeout(CREDENTIAL_LIMIT, hub.fetch(instance_id))
                 .await
                 .unwrap_or(orbit_ai_forwarder::CredentialDecision::Unavailable)
@@ -2607,7 +2603,7 @@ mod tests {
         assert_eq!(provision(&hub, "instance-3"), Provision::Withdrawn);
         assert_eq!(hub.issued.get(), 2, "a rotation issues nothing");
         // Without a Hub connection the node derives nothing from its seed.
-        assert!(ctx.nats.is_none());
+        assert!(ctx.link.is_none());
         assert_eq!(provision(&Hub(&ctx), "instance-2"), Provision::Unknown);
         let source = include_str!("rebind.rs");
         let linux = &source[..source.find("#[cfg(test)]").unwrap()];

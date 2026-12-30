@@ -90,6 +90,7 @@ mod terminal_environment;
 mod theme_boot;
 mod thread_tabs;
 mod timeline;
+mod web_panel_background;
 
 const TEST_WINDOW_WIDTH: f32 = 1440.0;
 const TEST_WINDOW_HEIGHT: f32 = 900.0;

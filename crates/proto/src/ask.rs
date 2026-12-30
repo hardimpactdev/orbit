@@ -46,9 +46,6 @@ pub const MODEL_ACCESS: &str = "model-access";
 /// The credential of one Instance for the AI router.
 pub const MODEL_CREDENTIAL: &str = "model-credential";
 
-/// The refusal of a request that is not what its name says. The same request never counts, so a node does not send it again.
-pub const INVALID: &str = "hub.request_invalid";
-
 /// One [`crate::conn::Observation`] as a node tells it over the bus: only its status, without what Conn Server is free to write
 /// ([`crate::conn::Event::status`]).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -125,6 +122,22 @@ pub fn for_endpoint(endpoint: &str) -> Option<&'static [&'static str]> {
         .find(|(name, _)| *name == endpoint)
         .map(|(_, asks)| *asks)
 }
+
+/// The NATS endpoint on which a node tells or asks `what`; none for one that has no subject of its kind there, as [`STATE`].
+#[must_use]
+pub fn endpoint(what: &str) -> Option<&'static str> {
+    NODE_ENDPOINTS
+        .iter()
+        .find(|(_, asks)| asks.contains(&what))
+        .map(|(name, _)| *name)
+}
+
+/// The code of a Hub that refuses what a node asks because it is not for that node.
+pub const DENIED: &str = "hub.request_denied";
+
+/// The code of a Hub that refuses a request because it is not what its name says. The same request never counts, so a node does
+/// not send it again.
+pub const INVALID: &str = "hub.request_invalid";
 
 /// Everything a node tells or asks the Hub.
 pub fn all() -> impl Iterator<Item = &'static str> {
@@ -204,5 +217,9 @@ mod tests {
         let relay = for_endpoint("object").unwrap();
         assert_eq!(relay, [OBJECT, BULK, GITHUB_CREDENTIAL]);
         assert_eq!(for_endpoint("orders"), None);
+        for (name, asks) in NODE_ENDPOINTS {
+            assert!(asks.iter().all(|what| endpoint(what) == Some(name)));
+        }
+        assert_eq!(endpoint(STATE), None);
     }
 }
