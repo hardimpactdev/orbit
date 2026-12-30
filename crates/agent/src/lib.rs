@@ -25,6 +25,7 @@ pub mod lan_controller;
 pub mod lane;
 pub mod pins;
 pub mod provider_cli;
+pub mod remote_control_terminal;
 #[cfg(target_os = "linux")]
 pub mod scaleset_runner;
 pub mod stage;
