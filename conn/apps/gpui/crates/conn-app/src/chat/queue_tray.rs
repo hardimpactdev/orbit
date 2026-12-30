@@ -1735,7 +1735,7 @@ mod tests {
 
     /// The page the timeline, and so the tray's surroundings, is drawn on (`chat_page`).
     fn page(tokens: &Tokens) -> Rgba {
-        tokens.shell_card.with_alpha(1.0)
+        super::super::color::chat_page(tokens)
     }
 
     #[test]

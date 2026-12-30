@@ -80,6 +80,91 @@ pub struct Proxy {
     pub upstream: String,
 }
 
+/// Whether a site that proxies to `host` goes to a private production name. Its Caddy then sends that name as Host and TLS
+/// server name, and on the Router of the Cluster that serves the name it dials [`Proxy::upstream`] in place of the name's address.
+#[must_use]
+pub fn is_production_host(tls: bool, host: &str) -> bool {
+    tls && host.ends_with(".prod")
+}
+
+/// The `http://` or `https://` URL of a proxy site as the node's Caddy takes it: a host and an optional port, no path. The
+/// agent dials it, and the Hub judges by it where that leads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamUrl {
+    pub tls: bool,
+    /// A name as it is written, an IPv4 address, or an IPv6 address in brackets.
+    pub host: String,
+    /// 80 or 443 by default.
+    pub port: u16,
+}
+
+impl UpstreamUrl {
+    /// # Errors
+    ///
+    /// What Caddy does not take, for the caller's error text.
+    pub fn parse(url: &str) -> Result<Self, String> {
+        let (tls, rest) = match (url.strip_prefix("http://"), url.strip_prefix("https://")) {
+            (Some(rest), _) => (false, rest),
+            (_, Some(rest)) => (true, rest),
+            _ => return Err(format!("{url:?} is not an http or https URL")),
+        };
+        let (host, port) = match rest.strip_prefix('[') {
+            Some(v6) => {
+                let (addr, after) = v6
+                    .split_once(']')
+                    .ok_or_else(|| format!("{url:?} has an open IPv6 bracket"))?;
+                let port = match after {
+                    "" => None,
+                    a => Some(
+                        a.strip_prefix(':')
+                            .ok_or_else(|| format!("{url:?} has a path"))?,
+                    ),
+                };
+                if addr.is_empty() || !addr.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
+                    return Err(format!("{url:?} has an invalid IPv6 address"));
+                }
+                (format!("[{addr}]"), port)
+            }
+            None => {
+                let (host, port) = match rest.split_once(':') {
+                    Some((h, p)) => (h, Some(p)),
+                    None => (rest, None),
+                };
+                let ok = !host.is_empty()
+                    && host.len() <= 253
+                    && host
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+                if !ok {
+                    return Err(format!("{url:?} has an invalid host"));
+                }
+                (host.to_owned(), port)
+            }
+        };
+        let port = match port {
+            None => {
+                if tls {
+                    443
+                } else {
+                    80
+                }
+            }
+            Some(p) => p
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p > 0)
+                .ok_or_else(|| format!("{url:?} has an invalid port"))?,
+        };
+        Ok(Self { tls, host, port })
+    }
+
+    /// The private production name that is the Host and TLS server name ([`is_production_host`]).
+    #[must_use]
+    pub fn production_host(&self) -> Option<&str> {
+        is_production_host(self.tls, &self.host).then_some(&self.host)
+    }
+}
+
 impl Proxy {
     /// The Host and TLS server name the Router sends the member.
     pub fn upstream_name(&self) -> String {
@@ -139,6 +224,27 @@ mod tests {
         };
         assert_eq!(proxy("shop.prod").upstream_name(), "shop.prod");
         assert_eq!(proxy("*.prod").upstream_name(), "{http.request.host}");
+    }
+
+    #[test]
+    fn only_a_tls_upstream_as_written_has_a_production_host() {
+        let host = |url: &str| {
+            let url = UpstreamUrl::parse(url).unwrap();
+            url.production_host().map(str::to_owned)
+        };
+        for url in ["https://shop.prod", "https://shop.prod:9443"] {
+            assert_eq!(host(url).as_deref(), Some("shop.prod"), "{url}");
+        }
+        for url in [
+            "http://shop.prod",
+            "https://shop.prod.",
+            "https://shop.PROD",
+            "https://shop.prod.example.test",
+            "https://192.0.2.7",
+            "https://[2001:db8::7]",
+        ] {
+            assert_eq!(host(url), None, "{url}");
+        }
     }
 
     #[test]

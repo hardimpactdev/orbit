@@ -7,7 +7,7 @@
 use super::*;
 use conn_annotations::{
     AnnotationAction, CreateReply, MoveTargets, PendingPinDraft, PinComposerCallbacks,
-    QueuePopoverAnchor, QueuePopoverCallbacks, is_annotation_toggle_shortcut, render_pin_composer,
+    QueuePopoverCallbacks, is_annotation_toggle_shortcut, render_pin_composer,
     render_queue_popover, toggle_annotation_dictation,
 };
 use conn_state::{AnnotationPinPoint, AnnotationRecord, DetectedDomElement};
@@ -15,6 +15,9 @@ use gpui_kit::{FontWeight, KeyDownEvent};
 use serde_json::Value;
 
 impl gpui_kit::EventEmitter<AnnotationAction> for FilesPanel {}
+
+/// From the chart's top to the banner of annotation mode.
+const BANNER_TOP_PX: f32 = 12.0;
 
 /// The drawn chart's pin state beside the shared [`conn_annotations::AnnotationUiState`].
 #[derive(Debug, Default)]
@@ -312,57 +315,9 @@ impl FilesPanel {
         }
     }
 
-    /// The Annotations button in a drawn chart's action group: it opens the queue, and shows
-    /// the primary tint while annotation mode is on.
-    pub(super) fn render_diagram_annotations_button(
-        &self,
-        cx: &mut Context<'_, Self>,
-    ) -> gpui_kit::AnyElement {
-        let waiting = self.annotations.counts().waiting;
-        let label = if waiting > 0 {
-            format!("Annotations ({waiting} waiting)")
-        } else {
-            "Annotations".to_owned()
-        };
-        let annotating = self.annotations.annotating;
-        let hover_bg = to_hsla(self.tokens.shell_highlight);
-        let color = if annotating {
-            to_hsla(self.tokens.primary)
-        } else if self.annotations.queue_open {
-            to_hsla(self.tokens.foreground)
-        } else {
-            to_hsla(self.tokens.muted_foreground)
-        };
-        div()
-            .id("files-mermaid-annotations")
-            .test_support()
-            .a11y_button("panel.files.mermaid-annotations", label.clone())
-            .size(px(TOOLBAR_BTN_SIZE_PX))
-            .rounded(px(9999.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .when(self.annotations.queue_open, |el| el.bg(hover_bg))
-            .when(annotating, |el| {
-                el.bg(conn_ui::chrome::alpha(self.tokens.primary, 0.22))
-            })
-            .hover(move |s| s.bg(hover_bg))
-            .conn_tooltip(format!("{label} (⌘⇧A to annotate)"), &self.tokens)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.annotations.toggle_queue();
-                    cx.notify();
-                }),
-            )
-            .child(superhero_icon("superhero/comment-text.svg", 14.0, color))
-            .into_any_element()
-    }
-
-    /// The project's annotation queue, below the action group, as the browser shows it.
-    pub(super) fn render_diagram_annotations_popover(
+    /// The project's annotation queue, under the bar at its end, as the browser shows it. It
+    /// belongs to the chart, not to the button, which may be a line of a closed menu.
+    fn render_diagram_annotations_popover(
         &self,
         cx: &mut Context<'_, Self>,
     ) -> Option<gpui_kit::AnyElement> {
@@ -435,7 +390,6 @@ impl FilesPanel {
         Some(render_queue_popover(
             &self.annotations,
             &self.tokens,
-            QueuePopoverAnchor::BelowRight,
             callbacks,
         ))
     }
@@ -463,7 +417,7 @@ impl FilesPanel {
                     .test_support()
                     .a11y_group("panel.files.mermaid-annotating", "Annotating diagram")
                     .absolute()
-                    .top(px(TOOLBAR_PAD_PX * 2.0 + TOOLBAR_HEIGHT_PX + 4.0))
+                    .top(px(BANNER_TOP_PX))
                     .left_0()
                     .right_0()
                     .flex()
@@ -516,6 +470,7 @@ impl FilesPanel {
             },
         );
         overlays.extend(composer);
+        overlays.extend(self.render_diagram_annotations_popover(cx));
         overlays
     }
 }

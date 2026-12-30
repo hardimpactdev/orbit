@@ -20,6 +20,7 @@ import {
   usePrompt,
   nodeById,
   type PageProps,
+  stateOf,
 } from "../shared";
 import { Dependencies } from "./Dependencies";
 import { Documents } from "./Documents";
@@ -175,13 +176,25 @@ function Overview({
           empty="None."
           detail={(schedule) => schedule.calendar}
           columns={[
-            { key: "name", label: "Name", cell: (s) => s.name, sort: (s) => s.name, flex: true },
+            {
+              key: "name",
+              label: "Name",
+              flex: true,
+              sort: (s) => s.name,
+              cell: (s) => (
+                <>
+                  {s.name}
+                  {!s.enabled && <span className="mc-quiet"> · disabled</span>}
+                  {s.status === "failed" && <span className="mc-alarm"> · failed</span>}
+                </>
+              ),
+            },
             { key: "instance", label: "Instance", cell: (s) => s.instance, sort: (s) => s.instance, width: "26%", muted: true },
             { key: "calendar", label: "Calendar", cell: (s) => s.calendar, sort: (s) => s.calendar, from: 640, flex: true, muted: true },
             {
               key: "last",
               label: "Last run",
-              cell: (s) => <LastRun schedule={s} />,
+              cell: (s) => <Status state={stateOf(lastRun(s))}>{lastRun(s)}</Status>,
               sort: lastRun,
               width: "14%",
             },
@@ -194,19 +207,6 @@ function Overview({
 
 const lastRun = (schedule: ProjectSchedule) =>
   schedule.lastResult === "failed" ? "Failed" : schedule.lastResult ? "Succeeded" : "Never";
-/** How it ended, with a sign before it when the schedule itself does not run. */
-function LastRun({ schedule }: { schedule: ProjectSchedule }) {
-  const off = !schedule.enabled ? "This schedule is off" : schedule.status === "failed" ? "This schedule could not be set up" : "";
-  const words = lastRun(schedule);
-  if (words === "Failed") return <Status state="failed">{words}</Status>;
-  return (
-    <span className="mcx-projects-last">
-      {off && <StateIcon state="attention" label={off} />}
-      <Status>{words}</Status>
-    </span>
-  );
-}
-
 /** Three capitals, changed where they stand. Save shows once there is something to save. */
 function Code({
   project,

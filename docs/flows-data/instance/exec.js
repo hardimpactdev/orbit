@@ -39,7 +39,7 @@
       "    %%> - the working folder is in the workspace once its links are resolved (`instance.exec_failed`)",
       "    A->>I: Incus exec as agent<br/>command on standard input",
       "    %%> What it does:",
-      "    %%> - runs the command with `agent`'s non-secret environment under an in-guest time limit",
+      "    %%> - runs the command with `agent`'s non-secret environment (`CARGO_BUILD_JOBS` from the container's memory and CPU limits, as its Conn Server has; unreadable limits run nothing) under an in-guest time limit",
       "    %%> - runs it in a systemd scope of its own, and reports from inside whether the limit or the command ended it",
       "    I-->>A: Exit status and output",
       "    A->>I: Stop the command's scope<br/>until nothing of it is left",

@@ -271,6 +271,59 @@ async fn admission_refuses_what_cannot_move_before_anything_changes(app: Applica
     refused("instance.nested_fleet_transfer_unsupported").await;
 }
 
+/// The target must hold every sleeping task copy at its Project's weight, beside a wake that is pending there.
+#[laravel::test(app = app::<0>)]
+async fn admission_sums_the_slot_weights_of_the_task_copies(app: Application) {
+    let s = state(&app).await;
+    fleet(&s, &["app-dev"]).await;
+    let shop = instance_on("src", "shop", "laravel-app", idb::status::ACTIVE).await;
+    let orbit = instance_on("src", "orbit", "laravel-app", idb::status::ACTIVE).await;
+    let fleet =
+        serde_json::from_value(json!({"api": "http://10.0.0.1:8080", "nodes": ["n"]})).unwrap();
+    let project = idb::get(orbit).await.unwrap().unwrap().project_id;
+    db::nested_fleets::set(project, Some(&fleet)).await.unwrap();
+    let mut copies = Vec::new();
+    for (of, name, node) in [
+        (shop, "task-1", "src"),
+        (orbit, "task-2", "src"),
+        (shop, "task-3", "dst"),
+    ] {
+        let id = copy(of, name, node).await;
+        idb::restrict_guest(id).await.unwrap();
+        idb::set_power(id, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        copies.push(id);
+    }
+    // The wake pending on the target holds 1 slot, and the source's copies need 1 + 2.
+    crate::operations::record(
+        "dst",
+        crate::operations::kinds::INSTANCE_WAKE,
+        json!({"instance_id": copies[2]}),
+    )
+    .await
+    .unwrap();
+    let mut settings = db::get_node("dst").await.unwrap().unwrap().settings;
+    settings.task_instances = Some(true);
+    for (slots, admitted) in [(3, false), (4, true)] {
+        settings.task_slots = Some(slots);
+        db::node_settings::set_settings("dst", &settings)
+            .await
+            .unwrap();
+        let (status, reply) = relocate(&s).await;
+        if admitted {
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        } else {
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{reply}");
+            assert_eq!(
+                reply["error"]["code"],
+                orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED
+            );
+            assert_eq!(role("dst").await, None);
+        }
+    }
+}
+
 #[laravel::test(app = app::<2>)]
 async fn a_failed_instance_stops_the_move_and_a_continuation_finishes_it(app: Application) {
     let s = state(&app).await;

@@ -211,7 +211,8 @@ pub trait Machine {
     fn nested(&self) -> bool {
         false
     }
-    /// Brings the nested fleet onto `commit` and proves it ([`super::fleet`]); only called when [`Self::nested`].
+    /// Brings the nested fleet onto `commit`, the workspace's, and proves it ([`super::fleet`]). A new task copy's fleet
+    /// is proved for its seed's commit instead, and never changed to another. Only called when [`Self::nested`].
     fn check_fleet(&mut self, _commit: &str) -> Result<Value, ActionError> {
         Ok(Value::Null)
     }
@@ -955,6 +956,8 @@ mod tests {
         nested: bool,
         /// Its inner fleet, when a test runs the real phase on it.
         fleet: Option<InnerFleet>,
+        /// A new task copy: its fleet is proved for its seed's commit, not the workspace's.
+        seed_fleet: bool,
         /// What a nested take's compaction answers.
         compaction: Value,
         /// What a nested take's trim answers.
@@ -1220,7 +1223,11 @@ mod tests {
             self.call("check_fleet")
                 .map_err(|e| e.with_code("instance.nested_fleet_unhealthy"))?;
             if let Some(InnerFleet(fleet)) = &mut self.fleet {
-                return super::super::fleet::tests::converge_unchanged(fleet);
+                return if self.seed_fleet {
+                    super::super::fleet::tests::prove_seed_c1(fleet)
+                } else {
+                    super::super::fleet::tests::converge_unchanged(fleet)
+                };
             }
             Ok(json!({"guests": ["hub"]}))
         }

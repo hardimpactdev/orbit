@@ -383,6 +383,66 @@ fn open_browser_tabs(
     })
 }
 
+/// `Cmd+L` in a page selects that tab's address: what is typed next completes there, and the page
+/// gets none of it. Where no Browser tab has the keyboard the key does nothing.
+#[gpui_kit::test]
+fn cmd_l_moves_from_the_page_to_its_address(cx: &mut TestAppContext) {
+    const PAGE: &str = "https://focus.cmd-l.test/page";
+    for declarative in [true, false] {
+        let _mode = crate::panels::set_test_declarative_browser_enabled(Some(declarative));
+        let (window, app) = super::browser_history::mount_cloned_app(cx, "history-test/cmd-l");
+        let (_, page) = open_thread_browser(cx, window, &app, "thread-selected");
+        let page = page.upgrade().expect("the page is alive");
+        cx.update(|cx| {
+            page.update(cx, |page, cx| {
+                page.navigate(PAGE, cx);
+                page.load_for_test(PAGE, 200);
+            });
+        });
+        render_frames(cx, window);
+        let tabs = open_browser_tabs(cx, &app);
+        let input = super::browser_history::address_input(cx, &app, &page.downgrade());
+        for from_address in [false, true] {
+            let case = format!("declarative {declarative}, address {from_address}");
+            cx.update_window(window, |_, window, cx| {
+                if !from_address {
+                    page.update(cx, |page, cx| page.focus_for_test(window, cx));
+                    window.render_frame(cx);
+                    window.key_down("x", false, cx);
+                    assert_eq!(page.read(cx).sent_keys_for_test(), ["x"], "{case}");
+                    assert!(!input.focus_handle(cx).is_focused(window), "{case}");
+                }
+                // The next keys come with no frame drawn in between.
+                window.key_down("cmd-l", false, cx);
+                assert!(input.focus_handle(cx).is_focused(window), "{case}");
+                window.input("focus.cmd", cx);
+            })
+            .expect("window");
+            render_frames(cx, window);
+            cx.update_window(window, |_, window, cx| {
+                assert_eq!(
+                    input.read(cx).value().as_ref(),
+                    "focus.cmd-l.test/page",
+                    "{case}: typed over the address, and completed"
+                );
+                assert!(window.try_find("browser-completions").is_some(), "{case}");
+                assert_eq!(page.read(cx).sent_keys_for_test(), ["x"], "{case}");
+            })
+            .expect("window");
+            assert_eq!(open_browser_tabs(cx, &app), tabs, "{case}: the same tabs");
+        }
+
+        // From elsewhere the keyboard stays where it is.
+        cx.update_window(window, |_, window, cx| {
+            window.blur(cx);
+            window.render_frame(cx);
+            window.key_down("cmd-l", false, cx);
+            assert!(!input.focus_handle(cx).is_focused(window));
+        })
+        .expect("window");
+    }
+}
+
 /// `Cmd+T` in a page or its address field adds one Browser tab on Recently used, with its address
 /// field ready for typing. The tab it was pressed in keeps its page.
 #[gpui_kit::test]

@@ -1,0 +1,135 @@
+---
+title: "Node firewall"
+description: "How a node applies, confirms, restores and previews the firewall table that the Hub numbers for it."
+---
+
+The agent owns the node's host firewall in one `inet` nftables table (`inet orbit_firewall`, or `inet <prefix>_firewall` when using a custom `ORBIT_NAME_PREFIX`). It talks directly to the kernel over netlink and runs no `nft` CLI. It never reads or changes another table. Callers manage operator rules through the Hub's [firewall-rule API](/api/firewall-rule/list); the Hub records each rule, its label and its drift, and sends the agent the snapshot below.
+
+What the Hub decides about a node's firewall travels as one complete, numbered snapshot: `revision`, the operator rules, the transport ports, the Cluster LAN peers and the node's [access](/architecture/firewall-access). It leaves out the message bus's port: that one is fixed at `4470/udp`, and an agent from before the bus would refuse the member. Roles, SSH ports and bridges are no part of it; the agent reads those facts on the node. The agent stores the last snapshot it applied and reports its revision and digest, and the ports it keeps for SSH.
+
+- **One number, one content.** The revision rises only when the content changes. The agent refuses a lower revision, and the applied one with other content. A repeat of the applied snapshot succeeds and does not touch the table. A member the agent does not know refuses the whole snapshot, so a newer Hub sends one only to an agent that announces the matching capability.
+- **In sync.** The Hub shows a node's firewall in sync only when the node reports the revision and digest the Hub wants and its kernel table matches. Until then its drift says `firewall.revision_mismatch`. A change of the Cluster LAN peers (a member that joins or leaves, a Router, a `lan_ip`, a Caddy port, the WireGuard port) marks the affected nodes in the same transaction, so their former snapshot stops counting at once. The Hub sends each of them the new one after the commit, or with its next report, whether or not it manages a VPN.
+- **One queue per node.** Rule changes, the catch-up, Cluster LAN changes and the orders that configure the node (`node.converge`, `role.add`, `role.remove`, `vpn.converge`, which carry the snapshot as `firewall_snapshot`) build, number, send and settle one after the other. Only a rule change adds or removes its own rule. A refused addition stays out, and a failed removal stays in.
+- **A lost answer.** The Hub saves a rule change with its revision before it sends it. When the answer is lost or the Hub restarts, the revision and digest the node reports decide whether the change took effect. While the node cannot be asked, the change's Operation keeps running and waits for the next report. It never sends the change again.
+- **Catching up.** A state report with another revision than the wanted one makes the Hub send the snapshot, once per agent connection and revision. That covers a missed change, a Hub restart and an updated agent. After a failure it waits for the next change or converge.
+- **A Hub restored from a backup.** When a node reports a higher revision than the Hub ever gave out, or the same one with another digest, the Hub sends nothing and shows `firewall.revision_conflict`. It gives out a new revision only right after the node itself said what it holds, because the last report it has can be older than a revocation. The conflict stays on record, whatever the node reports before or after, until that converge. The same holds for a node that reports no revision and holds other rules than the Hub has on record. Only [`node:converge`](/api/node/converge) replaces that firewall with the Hub's own records. One case is no conflict: since the backup, only Operations [opened or closed paths](/architecture/firewall-access#what-the-hub-declares) on the node, or [a Reverb listener in doubt](/architecture/firewall-access#a-listener-in-doubt) was settled, and the node that uses it still has its address. A Hub rollback notes the revisions that nodes got after the backup it restores. When the restored Hub starts, it takes over a node's revision if its records give exactly the policy that the node got, without those paths: the operator rules, the ports, the Cluster LAN, the source sets and exposures, and the addresses its peers dial. It then sends the next revision with the paths that its own records give. Until it has decided, it sends the node nothing.
+- **An agent without `firewall.strict`.** It never gets `access`, `lan_address`, `source_sets` or `exposures`, because it would refuse the whole snapshot. The digest covers these members only when `access` is `strict`, since a legacy table uses none of them. So an earlier agent that finds a legacy snapshot stored, after an update that rolled back, reports the digest the Hub knows.
+- **An agent without `firewall.grants`.** It never gets `peer_addresses`, the node's own addresses that its peers dial. The digest leaves them out for the same reason. When they change, the Hub gives out a new revision with the same digest.
+- **An agent without `firewall.snapshot`.** It keeps the table it has, converges and updates itself. Rule changes for it are refused with `firewall_rule.snapshot_unsupported`. A change that still waits for its answer when a node is switched to such an agent is settled from the rules that agent says it holds, never from the missing capability.
+
+A rule allows or denies one port or port range (`8000:8100`) for `tcp`, `udp`, or `any` (both), from `any` source or one address or CIDR. Its identity is the port, protocol, and source. The table checks narrower sources first (one address, then a CIDR, then any), allow or deny alike, and otherwise keeps creation order. Each rule applies to traffic for the node itself (`input`) and to a container's published port (`forward`), matched by the port the client used before Docker's `PREROUTING` DNAT. The forwarded copy excludes traffic from Docker bridges so operator rules preserve Docker hairpin traffic.
+
+On a dedicated Orbit node (where no external active `ufw` owns host policy), both `input` and `forward` base chains enforce default-drop (`policy drop`), and the table stays loaded even when no operator rules exist. Before operator rules, the lockout floor accepts loopback, established and related connections, required ICMP/ICMPv6 and DHCP traffic, and SSH while dropping invalid packets. Two more rules there admit SSH and WireGuard during an [emergency opening](#open-ssh-and-wireguard-from-the-console) and match nothing otherwise.
+
+In `Enforce` mode, only the WireGuard hub (the `vpn` node) admits WireGuard UDP from every source before operator rules. During [hub relocation](/api/node/role-relocate), the destination can accept handshakes on its authorized local port before role installation finishes. Other Cluster members admit new WireGuard traffic from their peers' LAN addresses after operator rules. The established connection rule admits replies from the hub on sessions the members initiate.
+
+After operator rules, the host floor of a node with [legacy access](/architecture/firewall-access) accepts traffic on the WireGuard interface, host bridge services on the Instance bridge (egress proxy on port 3128 and Caddy on port 8443), public role ports (NATS on `hub`, HTTP/HTTPS on web and websocket roles, including pre-DNAT `ct status dnat`), Instance-to-Docker and Instance-to-WireGuard forwarding (guarded by Incus NIC ACLs), and WireGuard-to-Docker DNAT forwarding. Only the WireGuard hub forwards between peers (`floor:wireguard-forward`): the `vpn` node, and the destination of a hub relocation while the switch authorizes its own listener. Docker bridges can initiate connections to other Docker bridges and the public internet. The floor blocks new Docker connections onto WireGuard and the Instance bridge. On other interfaces it blocks IPv4 and IPv6 link-local destinations, and allows only TCP or UDP DNS on port 53 to RFC1918 and IPv6 ULA destinations. The SSH and public role port floors exclude Docker bridge input. Managed database ports are never opened to WAN. On a shared host where an external active `ufw` already owns host policy, the table runs in coexistence mode (`policy accept`) and a small coexistence shim adds only two static bridge rules (`allow in on <bridge>` and `route allow in on <bridge> out on docker0`) so the host firewall does not block the Instance bridge.
+
+Each change replaces the whole table in one kernel transaction, so the node never holds half a change. Before reporting success, the agent verifies the table comment, base chain hooks, priorities and policies, the named sets with their fixed elements, and the ordered rule expressions and verdicts in each chain. Packet and byte counts can change without triggering a reload. It stores the last confirmed table in `/var/lib/orbit/agent/firewall/rules.json` (root only): the snapshot, the firewall mode and the host policy as it was rendered. The kernel forgets its tables at reboot, so a node in `Enforce` mode loads that table [before its network starts](#load-the-table-before-the-network-starts), and the agent loads it again at startup before connecting to NATS. The first start of an agent with snapshots converts the earlier `rules.json`, `cluster-lan-allows.json` and `firewall.json` once and renders the same table. An agent without snapshots reads the rules from the same `rules.json`, and the peers, ports and mode from the other two files, which the newer agent keeps current. So one that an operator pins, or that comes back when an update rolls back, neither reopens a revoked allow nor drops a newer deny. If it changes any of them, the next newer agent goes on with what it enforced and reports no revision until the Hub sends the next snapshot. Role additions, removals, and node converges re-sync the table automatically when roles or settings change.
+
+A second table, `inet orbit_firewall_observe`, records which peer reached which address and port over WireGuard, in both modes. Its `input` and `forward` chains run after the filter priority, accept by default, and hold no verdict and no log, so it never decides about a packet. The agent installs it at startup and on every firewall reconcile, but replaces it only when its layout or the WireGuard interface changed. A failure there is logged and never stops the policy table or the agent. [`firewall:audit`](/api/firewall/audit) reads it together with the policy table's counters, the node's listeners, published Docker ports and `ufw` rules, and changes nothing.
+
+## Load the table before the network starts
+
+The agent starts after the network. So on a node in `Enforce` mode, with legacy and strict access alike, a small systemd unit, `orbit-agent-firewall.service`, runs `orbit-agent firewall restore` before `network-pre.target`. The command loads the last confirmed table from `/var/lib/orbit/agent/firewall`, the same one the agent loads when it starts, and needs no Hub, network or Docker. It never loads a changed table that still waits for the Hub's confirmation, and makes nothing up: when no confirmed table can be read, it fails with the reason and leaves the kernel as it is.
+
+- **Who installs it.** The agent does, when it starts and whenever a converge, a role change or its own repair settles the firewall. It also finishes an install that was cut off, and never starts the unit itself. On a shared host with an active `ufw` there is no unit, because `ufw` decides there, and the command changes nothing. [`node:remove`](/api/node/remove) deletes the unit, also when the firewall tables stay.
+- **When it fails.** Nothing depends on the unit. The boot goes on, the network starts after at most 30 seconds, and the agent loads the table when it starts. Until then the node's listeners are open. The node reports the failure until it boots again.
+- **What comes later.** A [temporary grant](#temporary-grants) for an address that no interface holds yet, the permission of the Docker process-port classifier, the observation table and rules that `ufw` still has to delete all wait for the agent.
+
+[`node:show`](/api/node/show) reports the unit in the drift of `firewall/host`. An agent that does not report it counts as without the unit. None of these starts a converge or changes whether the table itself is in sync.
+
+| Drift | Meaning |
+| --- | --- |
+| `firewall.boot_unit_missing` | The unit is not installed as the agent writes it, or the agent does not report it. |
+| `firewall.boot_unit_disabled` | The unit is installed, but the next boot does not run it. |
+| `firewall.boot_unit_failed` | The unit failed at the last boot. `systemctl status orbit-agent-firewall.service` on the node shows why. |
+| `firewall.boot_unit_unknown` | The agent could not read the unit's state from systemd. |
+
+## Temporary grants
+
+Some peers need one port of a node for a while. A grant names the interface, the source address, the destination address and the TCP port, and all four must match. The interface is the one that holds the destination address. Grants work with legacy and strict access, and an operator's deny still comes first. On a shared host with an active `ufw` there are none: `ufw` decides there.
+
+Each grant is one element of the nftables set `grants`, with a timeout. So the kernel ends it on time even with the agent stopped, and adding or ending one changes no other part of the table. A new table, and a former one that comes back, take the grants along with the time they have left.
+
+| Who asks | What it opens | Until |
+| --- | --- | --- |
+| A transfer between two nodes | Port 4460 of the source, to the destination | Its ticket ends, 3 hours |
+| A replica refresh | The relay's port on the source, to the destination | The transfer limit, 2 hours |
+| A split production deploy | The web node's Incus API, to the worker | 12 hours, longer than the whole deploy can take |
+| The services of a split worker (SSR and Nightwatch) | Their ports on the worker, to the web node | The Hub settles them |
+
+- **Owners.** Two transfers can need the same grant. `/var/lib/orbit/agent/firewall/grants.json` keeps the owners of each one with their end times. The element lives until the latest of them, and goes early only when the last owner releases it. When the node's own addresses change, an offered artifact moves to the new ones: its peer opens no new connection to the former address, and a transfer that runs there goes on until its owner releases it.
+- **Split services.** The web node switches to a new release before the worker is activated, and that activation can fail alone. So from the moment the worker prepares another release, all grants of the Instance are unsettled and stay open, over restarts too. That includes a release without any such service. At the end of every split deploy, rollback and web transfer the Hub reads which release the web node really serves. The grants of that release become permanent, and the others end. When the Hub cannot do that, because it was interrupted or a node is away, the node keeps reporting the Instance, and the Hub settles it from there, with at most one try a minute.
+- **An address that is not up, or cannot be read.** A grant for an address that no interface holds waits until one does. When the agent cannot find out which interface holds an address, a grant the kernel already has stays where it is, also in a new table, and a new one is refused. The agent checks for missing grants each time it observes the node, and adds only their elements.
+- **A restart.** The agent restores the grants that have time left, except those of a replica relay, whose socket ended with the agent.
+- **The bulk port.** The agent listens on port 4460 only on `peer_addresses`, one socket for each, and never on every address. It starts with the first snapshot that names one, follows changes, and tries an address that is not up again every 5 seconds. A running transfer finishes on its connection.
+- **After an update.** The first start converts the earlier `lan_peers.json`. It keeps the split services that the release records name, and stored offers are admitted again. Everyone else asks again.
+
+## End connections that lost their access
+
+The table lets every established connection go on. So after a confirmed change, and after a grant that ends early, the agent has the kernel forget the connections that nothing admits any more: no exposure, operator rule or other grant. A connection to a container counts by the address and port its client named. A grant that ends by itself ends no connection.
+
+- **What stays.** Connections that the node opened itself, those it only forwards, and the agent's own connection to the Hub.
+- **How it holds.** The kernel would take the rest of a forgotten TCP connection for a new one as soon as either side sends. Before the first deletion, the agent therefore sets `net.netfilter.nf_conntrack_tcp_loose` to 0, and leaves it there. UDP has no connections to end: a UDP server that keeps sending can keep its client's answers coming in.
+- **When it fails.** The new table stays. The node shows the drift `firewall.revoking`, the order's `diagnostics` name the reason, and the agent tries again with its next change, repair or start. `/var/lib/orbit/agent/firewall/revoking.json` keeps what the change revoked, so a retry ends exactly those connections, without the ones that were let in again meanwhile.
+
+## Keep a changed table only when the Hub confirms it
+
+A table that cuts the node off from the Hub undoes itself. The agent loads the changed table and opens a new connection to the broker it uses now. There it asks the Hub to confirm the snapshot's revision and digest, with a nonce for that one question. The connection it already has proves nothing, because an open connection survives a table change. The Hub answers only for a revision it gave out to that node. The 20 seconds for all of it start when the table is loaded. Without the answer in time, the agent loads the last confirmed table again and the order fails with `firewall.unconfirmed`.
+
+- **What needs it.** Every table that differs from the confirmed one, whether a snapshot, a role or a fact on the node, such as a changed SSH port, asks for it. An equal table needs no confirmation, and neither do [temporary grants](#temporary-grants) and the listeners of managed databases. A node that has not received a snapshot yet keeps the table of its first start until the Hub sends one.
+- **Each order confirms its own part.** A snapshot is rendered on the roles, SSH ports and addresses of the confirmed policy, not on those the node has by then. A role order or a `node:converge` takes in what changed on the node, and a private DNS order takes in only its own LAN address.
+- **What comes back.** Role marks and SSH ports change on the node before its firewall does, so the agent does not build the former table from them. It loads the saved policy. Only whether the Docker process-port classifier is loaded is checked live. The kernel's table comes back first. On a shared host nothing in `ufw` has to come back, because the agent does not touch it before the Hub answers: the way to the Hub needs none of Orbit's rules there. So a slow `ufw` holds up neither the check nor the way back.
+- **Cluster LAN rules in `ufw`.** On a shared host the agent keeps these rules in `ufw` too, and touches no other rule there. Once the Hub answered, it adds the new ones beside the former ones. When `ufw` refuses one or does not take them within 8 seconds after the 20, the confirmed table comes back and the order fails with `firewall.apply_failed`. Otherwise it saves the new policy and then deletes the former rules. Until all of them are gone, the node reports the former snapshot as the applied one and the drift `firewall.unconfirmed`, `firewall.apply` fails with `firewall.apply_failed`, and each start and repair of the agent goes on with it, with up to 60 seconds for each rule. A rule that `ufw` refuses holds nothing else up: the agent starts and connects, and an order about something else, such as a role, does not fail.
+- **A restart or reboot while it waits.** The agent records the changed table before the kernel gets it, so the next start loads the confirmed one. Neither that start nor the repair of a table someone changed by hand needs the Hub.
+- **One change at a time.** Other changes wait up to 60 seconds for their turn, then fail with `firewall.busy`. The node keeps reporting its state meanwhile, and the extra connection never counts as the agent's own.
+- **A changed fact without an order.** The agent tries the new table once by itself. When the Hub does not confirm it, the firewall shows the drift `firewall.unconfirmed` until another fact changes or an operator's [`node:converge`](/api/node/converge) tries it again. A converge that Orbit starts by itself, for example for the PHP version of a new Instance, leaves it alone. The same holds after a failed or interrupted role order, whose roles the agent never brings in by itself. Another fact that changes meanwhile gets its own try without them.
+- **When the path itself moves.** A hub switch and `vpn.converge` load the WireGuard listener they need at once, on top of the confirmed policy, and save it when the step succeeds. The new listener then stays, even when the rest of the snapshot is not confirmed and the node still reports the earlier revision. Everything else in the same order is confirmed afterwards.
+
+The check proves that the node reaches the Hub, not that each of its services can be reached.
+
+## Open SSH and WireGuard from the console
+
+When the Hub cannot be reached, an operator with root on the node's console can let themselves in:
+
+```sh
+/opt/orbit-agent/current/bin/orbit-agent firewall emergency-open --minutes 30
+/opt/orbit-agent/current/bin/orbit-agent firewall emergency-close
+```
+
+`emergency-open` accepts SSH from anywhere, on the ports `sshd` listens on by its configuration (`Port`, `ListenAddress` and the files it includes, or 22 when they name none; a loopback address does not count), and everything that arrives on WireGuard, published Docker ports included. It comes before the operator rules and opens no other public port. `--minutes` takes 1 to 240 and defaults to 60. The kernel ends the opening on time even with the agent stopped, and a restart, a reboot or a changed table keeps the time that is left. `emergency-close` ends it early. While it is open, the node's firewall shows the drift `firewall.emergency_open`.
+
+On a shared host with an active `ufw` the command refuses with `firewall.emergency_unavailable`, because an accept in Orbit's table cannot override a `ufw` drop. It prints the `ufw` commands to run instead.
+
+## Preview the table
+
+Run `orbit-agent firewall render` on a node to preview the `inet orbit_firewall` table that the node's current facts give, without modifying the kernel, files, or services and without needing NATS or a running agent service. The output prints a header listing the selected mode, why it was chosen, the role marks, policy interfaces and ports (with sshd sources), whether the node forwards between WireGuard peers, its access (with the zones, source sets and exposures of a strict one), and operator rule count, followed by the nftables table (or pass `--json` for structured output). Pass `--mode enforce` or `--mode coexist` to override the external `ufw` probe and preview the default-drop table before disabling `ufw` on a host.
+
+| Action | Params | Result |
+| --- | --- | --- |
+| `firewall.apply` | `snapshot` (`revision`, `rules`, `transport_ports`, `cluster_lan`, `access`, `lan_address`, `source_sets`, `exposures`, `peer_addresses`), `adds` (the id of a rule an operator adds, checked against the node's own policy) | `table`, `changed` (false when the table already matched), `rules`, `revision`, `protected` when the node's floor already opens what `adds` asks for |
+| `firewall.list` | none | `table`, `present`, `in_sync`, `rules` in table order, `live` (the rules read back from the table), `applied` (`revision` and `digest`) |
+| `firewall.audit` | none | `mode`, `rules`, `flows`, `listeners`, `docker_ports`, `ufw_rules`, each section with its own status |
+
+| Error code | Meaning |
+| --- | --- |
+| `firewall.input_invalid` | A field is missing, unknown or malformed, or an `id` or `revision` is 0. |
+| `firewall.revision_stale` | The revision is lower than the applied one. |
+| `firewall.revision_conflict` | The applied revision came with other content. |
+| `firewall.order_retired` | An order for one part of the firewall, from a Hub before snapshots, reached an updated agent. The Hub settles its rule from the node's report. |
+| `firewall.port_invalid` | The port is not 1 to 65535, or the range is not `first:last` with first below last. |
+| `firewall.source_invalid` | The source is not `any` or a canonical address or CIDR, such as `10.0.0.0/8` or `2001:db8::1`, or a Cluster LAN peer has no private address. |
+| `firewall.admin_set_empty` | A strict snapshot has no address in its `admin` set, so nobody could reach SSH. |
+| `firewall.source_set_unknown` | A strict snapshot's exposure names a source set the snapshot does not carry. |
+| `firewall.zone_unresolved` | A strict snapshot needs a zone that no interface of the node is in, or the node's interfaces and routes could not be read. |
+| `firewall.rule_conflict` | Two rules have the same identity. |
+| `firewall.rule_overlap` | A rule for both protocols would sit beside a `tcp` or `udp` rule on the same port and source. |
+| `firewall.rule_id_taken` | Two rules have the same `id`. |
+| `firewall.rule_limit` | The snapshot holds more than 512 rules. |
+| `firewall.allow_unavailable` | An external active firewall owns inbound access on this shared host, so operator `allow` rules are refused. |
+| `firewall.protected_port` | An added `deny` overlaps a WireGuard listen port the node protects. |
+| `firewall.unconfirmed` | The Hub did not confirm the changed table over a new connection, so the last confirmed one is loaded again. |
+| `firewall.busy` | Another firewall change on the node did not end within 60 seconds. |
+| `firewall.apply_failed`, `firewall.verify_failed` | The kernel refused the table, or the table read back differs. Nothing changed on refusal. |
+| `firewall.read_failed`, `firewall.store_failed` | The table or the stored snapshot could not be read or written. |

@@ -409,6 +409,9 @@ fn laravel_error(err: laravel::Error) -> anyhow::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::LazyLock;
+
     use laravel::config::Env;
 
     use rusqlite::Connection;
@@ -489,39 +492,58 @@ mod tests {
         )
     }
 
-    /// [`schema`] after a switch back, without what the upgrade only added on top of the identities: the previous Hub ignores
-    /// the transports of the orders and what strict access needs, and the next upgrade still finds them.
+    /// What a line of [`schema`] is about: a column with its table, or an index, trigger or view.
+    fn subject(line: &str) -> String {
+        let column = line.split(' ').next().unwrap().contains('.');
+        let words = if column { 1 } else { 2 };
+        line.split(' ').take(words).collect::<Vec<_>>().join(" ")
+    }
+
+    /// The subjects that the upgrade only adds on top of the identities, read from the schemas with and without the
+    /// migrations that do.
+    fn added() -> &'static BTreeSet<String> {
+        static ADDED: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
+            let subjects = |left_out: Vec<&'static str>| {
+                // The tests are inside a runtime already.
+                let made = std::thread::spawn(move || {
+                    let dir = tempfile::tempdir().unwrap();
+                    let database = dir.path().join(backup::DATABASE);
+                    laravel::testing::__run(hub(&database).scope(async || {
+                        app::leave_out(&left_out).await.unwrap();
+                        app::migrate().await.unwrap();
+                        laravel::db::default_connection().unwrap().close().await;
+                    }));
+                    schema(&database)
+                });
+                let made = made.join().unwrap();
+                made.iter()
+                    .map(|line| subject(line))
+                    .collect::<BTreeSet<_>>()
+            };
+            let without = subjects(app::built_on_identities());
+            &subjects(Vec::new()) - &without
+        });
+        &ADDED
+    }
+
+    /// [`schema`] after a switch back, without what the upgrade only [`added`] on top of the identities: the previous Hub
+    /// ignores that, such as the transports of the orders and what strict access needs, and the next upgrade still finds it.
     fn returned(database: &Path) -> Vec<String> {
-        const ACCESS: [&str; 18] = [
-            "nodes.firewall_ahead ",
-            "nodes.firewall_recorded ",
-            "firewall_held_paths.",
-            "index firewall_held_paths_operation ",
-            "node_roles_served.",
-            "index sqlite_autoindex_node_roles_served_1 ",
-            "nodes.firewall_access ",
-            "nodes.firewall_exposures ",
-            "nodes.firewall_sources ",
-            "wireguard_address_waits.",
-            "index sqlite_autoindex_wireguard_address_waits_1 ",
-            "websocket_app_targets.listener_node ",
-            "websocket_app_targets.worker_listener_node ",
-            "websocket_unresolved_listeners.",
-            "index sqlite_autoindex_websocket_unresolved_listeners_1 ",
-            "websocket_unattached_listeners.",
-            "operations.listeners_kept ",
-            "index sqlite_autoindex_websocket_unattached_listeners_1 ",
-        ];
-        let (transports, known): (Vec<_>, Vec<_>) =
-            schema(database).into_iter().partition(|line| {
-                line.contains("order_transports") || line.starts_with("operations.orders_pinned ")
-            });
-        assert_eq!(transports.len(), 10, "{transports:?}");
-        for added in ACCESS {
-            assert!(known.iter().any(|line| line.starts_with(added)), "{added}");
+        let (kept, known): (Vec<_>, Vec<_>) = schema(database)
+            .into_iter()
+            .partition(|line| added().contains(&subject(line)));
+        let kept: BTreeSet<_> = kept.iter().map(|line| subject(line)).collect();
+        assert_eq!(&kept, added(), "the way back leaves all of it");
+        for subject in [
+            "order_transports.order_id",
+            "operations.orders_pinned",
+            "firewall_held_paths.node",
+            "nodes.firewall_access",
+            "websocket_app_targets.listener_node",
+        ] {
+            assert!(kept.contains(subject), "{subject}");
         }
-        let access = |line: &String| ACCESS.iter().any(|added| line.starts_with(added));
-        known.into_iter().filter(|line| !access(line)).collect()
+        known
     }
 
     /// A database as the previous Hub left it when its updater started this one for `operation`, with a finished rollout

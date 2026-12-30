@@ -111,7 +111,7 @@ export default function AiRouterPage({ item, open }: PageProps) {
       {state === "loading" ? (
         <Loading />
       ) : state === "error" && !retried ? (
-        <Failed title="Quotas not loaded" message="Hub did not answer in time." retry={() => setRetried(true)} />
+        <Failed title="Quotas not loaded" message="The Hub did not answer in time." retry={() => setRetried(true)} />
       ) : state === "empty" ? (
         <EmptyState icon="ai" title="No providers">
           There are no provider pools in the snapshot.

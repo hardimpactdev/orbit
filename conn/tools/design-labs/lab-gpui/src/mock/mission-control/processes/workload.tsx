@@ -126,7 +126,7 @@ export const Unread = ({
     {loading ? (
       <Loading label={`Loading ${what[0]!.toLowerCase()}${what.slice(1)}…`} />
     ) : (
-      <Failed title={`${what} not loaded`} message="The Orbit Hub did not answer." retry={retry} />
+      <Failed title={`${what} not loaded`} message="The Hub did not answer in time." retry={retry} />
     )}
   </Detail>
 );

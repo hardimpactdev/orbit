@@ -131,6 +131,11 @@ impl History {
         self.rounds.is_empty()
     }
 
+    /// The blocking reviews since the last approval, also of loops an explicit correction ended.
+    pub(super) fn blocked(&self) -> usize {
+        self.rounds.len()
+    }
+
     /// The completed reviews of the current loop.
     pub(super) fn completed(&self) -> usize {
         self.rounds.len().saturating_sub(self.ended)

@@ -578,6 +578,11 @@ async fn create_phases(
         }
         None => {
             let mut seed_source = None;
+            let membership = crate::db::nested_fleets::instance(i.id)
+                .await
+                .map_err(db_err)?;
+            // Only a restricted clone carries files. The agent tells a nested task copy by the same two facts.
+            let nested_task = membership == Some(false) && files.is_some();
             let (source, base_branch) = match i.source_instance_id {
                 None => (Value::Null, linux_base_branch(&p)),
                 Some(src) => {
@@ -586,7 +591,7 @@ async fn create_phases(
                         .map_err(db_err)?
                         .ok_or("the default Instance was removed")?;
                     seed_source = Some(SeedSource::read(&d).await.map_err(db_err)?);
-                    let base_branch = linux_copy_base_branch(&p, &d);
+                    let base_branch = linux_copy_base_branch(&p, &d, nested_task);
                     let mut source = json!({"instance_id": d.id});
                     if d.node != i.node {
                         source["replica"] = json!(
@@ -631,9 +636,6 @@ async fn create_phases(
             let runtime = runtime_selection(&i).await?;
             let order = crate::operations::next_order_id(action::INSTANCE_CREATE);
             crate::operations::ensure_runtimes(state, &[&i.node], (&i.node, &order)).await?;
-            let membership = crate::db::nested_fleets::instance(i.id)
-                .await
-                .map_err(db_err)?;
             let candidate = membership == Some(true);
             let plan = jobs::plan_instance_processes(&process_plan_target(&i, &p, true, candidate))
                 .await?;
@@ -893,12 +895,15 @@ fn linux_base_branch(p: &Project) -> Option<&str> {
         .filter(|b| orbit_proto::is_valid_branch(b))
 }
 
-/// The base branch a copy of default `d` sends. None, so a new branch starts at the seed's commit, when `d` deploys the
-/// Project's default branch automatically behind a merge check: a new task or feature branch never jumps past that
-/// check, even on a replica. The seed's commit passed it, and a nested fleet's seed already holds the proved runtime
-/// for it, while the branch's newer head may still wait for its published builds.
-fn linux_copy_base_branch<'a>(p: &'a Project, d: &Instance) -> Option<&'a str> {
+/// The base branch a copy of default `d` sends. A nested task copy (`nested_task`) always starts at the Project's default
+/// branch, so it holds a blocker's merge at once: its inner fleet stays the seed's, whatever it checks out, and needs no
+/// published build of the newer head. Any other copy sends none, so a new branch starts at the seed's commit, when `d`
+/// deploys the default branch automatically behind a merge check: it never jumps past that check, even on a replica.
+fn linux_copy_base_branch<'a>(p: &'a Project, d: &Instance, nested_task: bool) -> Option<&'a str> {
     let mut base_branch = linux_base_branch(p);
+    if nested_task {
+        return base_branch;
+    }
     let gate = d.auto_deploy.merge_check.as_deref();
     if d.project_id == p.id
         && d.is_default()
@@ -1948,12 +1953,17 @@ mod tests {
         d
     }
 
-    /// Task and feature copies alike: a new branch starts at the seed, never past the default's merge check.
+    /// A new branch of a feature copy, or of a task copy without a nested fleet, starts at the seed, never past the
+    /// default's merge check. A nested task copy starts at the default branch.
     #[test]
-    fn copies_of_the_gated_default_start_at_its_seed() {
-        let p = project(None, "monorepo");
+    fn copies_of_the_gated_default_start_at_its_seed_except_nested_tasks() {
+        let mut p = project(None, "monorepo");
         let d = gated_default(&"ab12".repeat(10));
-        let base = |d: &Instance| linux_copy_base_branch(&p, d);
+        assert_eq!(linux_copy_base_branch(&p, &d, true), Some("main"));
+        p.default_branch = None;
+        assert_eq!(linux_copy_base_branch(&p, &d, true), None);
+        p.default_branch = Some("main".into());
+        let base = |d: &Instance| linux_copy_base_branch(&p, d, false);
         assert_eq!(base(&d), None);
 
         for gate in [None, Some(""), Some(" ")] {
@@ -1978,7 +1988,7 @@ mod tests {
     #[test]
     fn a_task_needs_a_full_lowercase_commit_and_its_matching_seed() {
         let p = project(None, "monorepo");
-        let base = |d: &Instance| linux_copy_base_branch(&p, d);
+        let base = |d: &Instance| linux_copy_base_branch(&p, d, false);
         assert_eq!(base(&gated_default(&"a".repeat(64))), None);
         for bad in [
             "a".repeat(39),

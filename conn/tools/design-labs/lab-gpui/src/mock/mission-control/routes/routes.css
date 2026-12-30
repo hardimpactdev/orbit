@@ -12,7 +12,8 @@
   align-items: center;
   gap: 16px;
   margin: 0;
-  padding: 0 12px;
+  /* Under the table's words. */
+  padding: 0 calc(var(--control-inset) + var(--field-pad) + 2px);
   color: var(--muted);
 }
 /* A route has no tabs: its parts stand as far under the properties as those would. */

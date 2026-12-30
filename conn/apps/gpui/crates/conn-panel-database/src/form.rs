@@ -15,9 +15,9 @@ use gpui_kit::{
     Subscription, Window, deferred, div, point, px,
 };
 
+use super::DatabasePanel;
 use super::store::{default_port_placeholder, name_placeholder, parse_port_input};
-use super::views::{hover_fill, line, raised, raised_rgba};
-use super::{DISABLED_OPACITY, DatabasePanel};
+use super::views::{line, raised, raised_rgba};
 use conn_ui::chrome::{
     self, FloatingSurfaceExt as _, PILL_RADIUS_PX, UI_LINE_HEIGHT_PX, UI_TEXT_PX,
 };
@@ -25,6 +25,8 @@ use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
 use conn_ui::text::sanitize_single_line;
 
+/// A disabled button (`button:disabled` in the lab's `desktop.css`).
+const DISABLED_OPACITY: f32 = 0.35;
 /// `.lab-db-form-actions button`: at least 30px tall, 12px either side, the panel's 13px text.
 const ACTION_BUTTON_HEIGHT_PX: f32 = 30.0;
 const ACTION_BUTTON_PAD_X_PX: f32 = 12.0;
@@ -640,7 +642,7 @@ pub(crate) fn action_button(
     let id: ElementId = id.into();
     let label: SharedString = label.into();
     let ax_id = ax_id_for(&id);
-    let hover = hover_fill(tokens);
+    let hover = chrome::hover_fill(tokens);
     let button = h_flex()
         .id(id)
         .a11y_button(ax_id, label.clone())

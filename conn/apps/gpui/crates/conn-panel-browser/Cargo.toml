@@ -47,7 +47,10 @@ objc2 = "0.6"
 # plain `cargo test -p conn-panel-browser`.
 conn-panel-browser = { path = ".", features = ["panel-api"] }
 conn-assets.workspace = true
+# The child's own reducer, for what a restart brings back.
+conn-browser-panel.workspace = true
 conn-desktop = { workspace = true, features = ["test-support"] }
+conn-panel-web-toolbar = { workspace = true, features = ["test-support"] }
 conn-ws.workspace = true
 conn-mcp-client = { workspace = true, features = ["test-support"] }
 conn-ui = { workspace = true, features = ["test-support"] }

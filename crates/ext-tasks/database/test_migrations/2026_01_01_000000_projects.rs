@@ -67,7 +67,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query("CREATE TABLE operations (id TEXT PRIMARY KEY, node TEXT, kind TEXT, status TEXT, params TEXT, created_at TEXT, finished_at TEXT, error_code TEXT)")
         .statement().await?;
     tx.query("CREATE TABLE capacity_reservations (operation_id TEXT, node TEXT)").statement().await?;
-    tx.query("CREATE TABLE pr_sources (project_id INTEGER PRIMARY KEY, repository_id INTEGER NOT NULL, repository TEXT NOT NULL)").statement().await?;
+    tx.query("CREATE TABLE pr_sources (project_id INTEGER PRIMARY KEY, repository_id INTEGER NOT NULL, repository TEXT NOT NULL, merge_queue_error TEXT, merge_queue_refused_at TEXT)").statement().await?;
     tx.query(
         "CREATE TABLE pull_requests (
         project_id    INTEGER NOT NULL,
@@ -75,10 +75,14 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         number        INTEGER NOT NULL,
         url           TEXT NOT NULL,
         state         TEXT NOT NULL,
+        is_draft      INTEGER NOT NULL DEFAULT 0,
         checks_state  TEXT,
         additions     INTEGER NOT NULL DEFAULT 0,
         deletions     INTEGER NOT NULL DEFAULT 0,
         created_at    TEXT NOT NULL DEFAULT '',
+        synced_at     TEXT NOT NULL DEFAULT '',
+        in_merge_queue    INTEGER,
+        merge_queue_error TEXT,
         PRIMARY KEY (project_id, repository_id, number)
     )",
     )

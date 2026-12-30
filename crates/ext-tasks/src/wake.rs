@@ -40,14 +40,13 @@ use crate::{
 /// The internal Operation that wakes a task's task instance for its waiting steps.
 pub(crate) const KIND: &str = "tasks.wake";
 
-/// Per-application wake coordination state: pending background admission count, per-node slot
-/// locks, and in-flight wake instance reservations. Scoped per `Application` so parallel tests
+/// Per-application wake coordination state: pending background admission count and in-flight wake
+/// instance reservations. Scoped per `Application` so parallel tests
 /// never share wake counters or reservations across isolated Hub instances.
 pub(crate) struct WakeState {
     pending: tokio::sync::watch::Sender<u64>,
     /// Detached hook work ([`detach`]) that has not ended yet.
     detached: tokio::sync::watch::Sender<u64>,
-    node_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     in_flight: Mutex<HashMap<String, Vec<i64>>>,
 }
 
@@ -56,7 +55,6 @@ impl Default for WakeState {
         Self {
             pending: tokio::sync::watch::Sender::new(0),
             detached: tokio::sync::watch::Sender::new(0),
-            node_locks: Mutex::default(),
             in_flight: Mutex::default(),
         }
     }
@@ -167,24 +165,8 @@ pub(crate) async fn detach(work: impl std::future::Future<Output = ()> + Send + 
     });
 }
 
-/// Counts in-flight wake reservations on `node` whose instances are still `asleep` and not yet
-/// marked `busy` (i.e. claimed by `wake` before `instance.wake` is recorded in SQLite `operations`,
-/// avoiding both under-counting races and double-counting once `operations` records `instance.wake`).
-pub(crate) async fn unrecorded_in_flight_on(host: &dyn Host, node: &str) -> HostResult<usize> {
-    let mut unrecorded = 0;
-    for id in claimed_on(node).await {
-        if host
-            .instance(id)
-            .await?
-            .is_some_and(|facts| facts.power == "asleep" && !facts.busy)
-        {
-            unrecorded += 1;
-        }
-    }
-    Ok(unrecorded)
-}
-
-/// The task instances on `node` whose wake holds a slot until it settles, recorded in core or not.
+/// The task instances on `node` whose wake holds its slots until it settles, recorded in core or not. Core counts each
+/// once beside its own records ([`orbit_extension::Extension::claimed_linux_wakes`]).
 pub(crate) async fn claimed_on(node: &str) -> Vec<i64> {
     state()
         .await
@@ -302,20 +284,9 @@ pub(crate) fn start(task: i64) -> futures::future::BoxFuture<'static, ()> {
     })
 }
 
-fn node_wake_lock(state: &WakeState, node: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let mut locks = state
-        .node_locks
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Arc::clone(
-        locks
-            .entry(node.to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-    )
-}
-
-/// Enforces `awake_task_copy_count + in_flight < task_slots` before waking a sleeping Linux task
-/// instance, so waking parked tasks cannot oversubscribe a full node.
+/// Claims the `task_slots` a sleeping Linux task instance needs on its node before its wake, so waking parked tasks
+/// cannot oversubscribe a node. It counts and claims in one transaction, as every other admission does, so no start,
+/// transfer or other wake takes the same slots in between.
 async fn claim_linux_slot(
     state: &Arc<WakeState>,
     host: &dyn Host,
@@ -337,7 +308,7 @@ async fn claim_linux_slot(
         // Mac slots are durable and claimed with the Operation in begin.
         return Ok(SlotAdmission::Ready(None));
     }
-    // Only a sleeping Linux restricted task instance consumes a new slot when waking.
+    // Only a sleeping Linux restricted task instance takes new slots when waking.
     if !facts.restricted || facts.production || facts.power == "awake" {
         return Ok(SlotAdmission::Ready(None));
     }
@@ -347,33 +318,33 @@ async fn claim_linux_slot(
     let Some(cap) = node.task_slots else {
         return Ok(SlotAdmission::Ready(None));
     };
-    let node_lock = node_wake_lock(state, &facts.node);
-    let _guard = node_lock.lock().await;
-    let occupied = host.awake_task_copy_count(&facts.node).await?;
-    let unrecorded = unrecorded_in_flight_on(host, &facts.node).await?;
-    if occupied.saturating_add(unrecorded) >= usize::from(cap) {
-        tracing::info!(
-            task,
-            node = %facts.node,
-            occupied,
-            unrecorded,
-            cap,
-            "Deferring task instance wake: node is at task_slots capacity"
-        );
-        return Ok(SlotAdmission::Deferred);
-    }
-    state
-        .in_flight
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(facts.node.clone())
-        .or_default()
-        .push(instance);
-    Ok(SlotAdmission::Ready(Some(WakeSlotGuard {
-        state: Arc::clone(state),
-        node: facts.node,
-        instance_id: instance,
-    })))
+    tasks::transaction(async {
+        let slots = host.wake_task_slots(instance).await?;
+        if !slots.fit(cap) {
+            tracing::info!(
+                task,
+                node = %facts.node,
+                used = slots.used,
+                needed = slots.needed,
+                cap,
+                "Deferring task instance wake: node lacks free task_slots"
+            );
+            return Ok(SlotAdmission::Deferred);
+        }
+        state
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(facts.node.clone())
+            .or_default()
+            .push(instance);
+        Ok(SlotAdmission::Ready(Some(WakeSlotGuard {
+            state: Arc::clone(state),
+            node: facts.node.clone(),
+            instance_id: instance,
+        })))
+    })
+    .await
 }
 
 /// Admits task `task`'s requested wake, counted in `pending` until its fast admission ends. A wake that already runs
@@ -1127,7 +1098,7 @@ impl Input {
 fn capacity_reached() -> Refusal {
     Refusal::conflict(
         orbit_extension::INSTANCE_TASK_CAPACITY_REACHED,
-        "The task instance's node has no available slot. Repeat the request when the node has capacity.",
+        "The task instance's node has too few free slots. Repeat the request when the node has capacity.",
     )
 }
 

@@ -270,6 +270,16 @@ async fn update(
                 ));
             }
             let normalized = requested_worker.filter(|w| w != &i.node);
+            // A move of Reverb gives the worker another listener, and the answer is about the node that got the order.
+            if normalized != i.worker_node
+                && crate::db::websockets::target(i.id).await?.is_some()
+                && crate::db::role_relocation_running("websocket", None).await?
+            {
+                return Err(ApiError::conflict(
+                    "operation.target_busy",
+                    "The websocket role is being relocated.",
+                ));
+            }
             if let Some(worker) = normalized.as_deref() {
                 crate::api::require_access(&state, &caller, &Scope::Nodes(&[worker])).await?;
                 validate_production_node("worker_node", worker).await?;

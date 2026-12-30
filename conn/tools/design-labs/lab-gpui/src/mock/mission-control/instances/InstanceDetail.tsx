@@ -24,7 +24,7 @@ import {
 import { shortName } from "../../generatedName";
 import { formatAge } from "../../pullRequestFixture";
 import { Dependencies } from "../projects/Dependencies";
-import { healthOf, isProblem, PROCESSES, type Process } from "../processes/fixture";
+import { PROCESSES, processState, type Process } from "../processes/fixture";
 import { AnalyticsCards } from "./AnalyticsCards";
 import { ApplicationLog } from "./ApplicationLog";
 import { DeploymentStatus } from "./DeploymentDetail";
@@ -47,19 +47,17 @@ export const nameOf = (record: InstanceRecord) => `${record.projectId}/${shortNa
 export const InstanceStatus = ({ status }: Pick<InstanceRecord, "status">) =>
   status === "Active" ? <Status>{status}</Status> : <Status state={status === "Failed" ? "failed" : "running"}>{status}</Status>;
 
-const placement = { development: "Development", production: "Production" } as const;
-export const placementOf = (record: InstanceRecord) => placement[record.kind];
+/** As the real panel writes it, and as every page here does. */
+export const placementOf = (record: InstanceRecord) => record.kind;
 
 const OPERATION_STATES = { Running: "running", Succeeded: undefined, Failed: "failed" } as const;
 const MOST = 25;
 /** Without an answer from the instance: it sleeps, or its node is away. */
 const unread = (process: Process): Process => ({ ...process, status: undefined, cpu: undefined, memory: undefined });
 
-const processState = (process: Process) => {
-  const word = process.status ?? "not observed";
-  const words = word[0]!.toUpperCase() + word.slice(1);
-  const health = healthOf(process);
-  return <Status {...(health === "failed" ? { state: "failed" } : isProblem(process) && { state: "attention" })}>{words}</Status>;
+const processStatus = (process: Process) => {
+  const { words, state } = processState(process);
+  return <Status state={state}>{words}</Status>;
 };
 const Processes = ({ rows, onOpen }: { rows: readonly Process[]; onOpen: (row: Process) => void }) => (
   <Table
@@ -70,7 +68,7 @@ const Processes = ({ rows, onOpen }: { rows: readonly Process[]; onOpen: (row: P
     empty="None."
     columns={[
       { key: "name", label: "Name", cell: (row) => row.name, sort: (row) => row.name },
-      { key: "status", label: "Status", cell: processState, sort: (row) => row.status ?? "not observed" },
+      { key: "status", label: "Status", cell: processStatus, sort: (row) => row.status ?? "not observed" },
       {
         key: "cpu",
         label: "CPU",
@@ -81,7 +79,7 @@ const Processes = ({ rows, onOpen }: { rows: readonly Process[]; onOpen: (row: P
       },
       {
         key: "memory",
-        label: "MEM",
+        label: "Mem",
         align: "end",
         muted: true,
         cell: (row) => (row.memory === undefined ? "—" : `${(row.memory / 1024 ** 3).toFixed(1)}G`),
@@ -182,7 +180,7 @@ function Setup({ record, wide }: { record: InstanceRecord; wide: boolean }) {
             {analytics.hosts.map((host) => (
               <Property key={host.domain} icon="chart" label="Analytics">
                 {host.error ? (
-                  <span className="mc-cut mc-warn" data-tip={host.error}>
+                  <span className={`mc-cut ${host.status === "failed" ? "mc-alarm" : "mc-warn"}`} data-tip={host.error}>
                     {host.domain} · {host.status}
                   </span>
                 ) : (

@@ -3,16 +3,252 @@
 use conn_contract::from_json;
 use conn_state::ShellState;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{AppContext as _, Entity, MouseButton, TestAppContext};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Bounds, Entity, MouseButton, Pixels, Quad, ScrollDelta,
+    TestAppContext, point, px, size,
+};
 use serde_json::json;
 
 use crate::app::ConnMacApp;
 
 use super::{
-    TEST_WINDOW_HEIGHT, ThreadSeedSpec, center_by_label, fixture_server_config, has_label,
-    kitchen_sink_shell, kitchen_sink_thread, labelled, make_thread_shell, mount_app,
-    orbit_filed_thread,
+    TEST_WINDOW_HEIGHT, TEST_WINDOW_WIDTH, ThreadSeedSpec, center_by_label, drag_row,
+    fixture_server_config, has_label, kitchen_sink_shell, kitchen_sink_thread, labelled,
+    make_thread_shell, mount_app, open_thread, orbit_filed_thread, release, render_frames,
+    row_center,
 };
+
+/// The fill painted for the element at `bounds`, and its line, which GPUI may paint in pieces.
+fn painted_card(window: &gpui_kit::Window, bounds: Bounds<Pixels>) -> (Quad, Vec<Quad>) {
+    let scale = window.scale_factor();
+    let close = |a: Pixels, b: Pixels| f32::from(a - b).abs() <= 0.5;
+    let boxes: Vec<Quad> = window
+        .painted_quads()
+        .into_iter()
+        .filter(|quad| {
+            let b = super::shell_cards::unscaled(quad, scale);
+            close(b.left(), bounds.left())
+                && close(b.top(), bounds.top())
+                && close(b.right(), bounds.right())
+                && close(b.bottom(), bounds.bottom())
+        })
+        .collect();
+    match boxes.as_slice() {
+        [fill, line @ ..] if !line.is_empty() => (*fill, line.to_vec()),
+        other => panic!("a fill and a line at {bounds:?}, not {other:?}"),
+    }
+}
+
+/// Both cards paint the lab's raised surface: the control fill, opaque, a 1px line and 10px
+/// corners, in each theme.
+#[gpui_kit::test]
+fn hover_card_radius_matches_thread_details_card(cx: &mut TestAppContext) {
+    use crate::panels::chrome::{bar_control_border, bar_fill};
+
+    let (window, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.set_thread_for_test("thread-selected".to_owned(), kitchen_sink_thread(), cx);
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.toggle_thread_details(window, cx));
+    })
+    .expect("mounted window");
+    for (theme_id, line) in [
+        ("dark-ocean", gpui_kit::hsla(0.0, 0.0, 1.0, 0.08)),
+        ("conn-light", gpui_kit::hsla(0.0, 0.0, 0.0, 0.13)),
+    ] {
+        let theme = conn_theme::theme_by_id(theme_id).expect("a built-in theme");
+        let tokens = conn_theme::Tokens::derive(&theme);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_tokens(tokens.clone(), cx);
+                app.open_thread_hover_for_test("thread-pinned", cx);
+            });
+        });
+        render_frames(cx, window);
+        cx.update_window(window, |_, window, _| {
+            let details = painted_card(window, window.find("thread-details-card").bounds());
+            let hover = painted_card(window, window.find("sidebar-thread-hover-card").bounds());
+            assert_eq!(bar_control_border(&tokens), line, "{theme_id}");
+            assert_eq!(bar_fill(&tokens).a, 1.0, "{theme_id}: opaque");
+            let scale = window.scale_factor();
+            let corners = gpui_kit::Corners::all(px(10.0)).scale(scale);
+            for (fill, outline) in [&details, &hover] {
+                assert_eq!(fill.background, bar_fill(&tokens).into(), "{theme_id}");
+                assert_eq!(fill.corner_radii, corners, "{theme_id}");
+                for piece in outline {
+                    assert_eq!(piece.border_color, line, "{theme_id}");
+                    assert_eq!(
+                        piece.border_widths,
+                        gpui_kit::Edges::all(px(1.0)).scale(scale),
+                        "{theme_id}"
+                    );
+                    assert_eq!(piece.corner_radii, corners, "{theme_id}");
+                }
+            }
+        })
+        .expect("mounted window");
+    }
+}
+
+/// Rests the pointer on the row labelled `title` until its card shows.
+fn rest_on_row(cx: &mut TestAppContext, window: AnyWindowHandle, title: &str) {
+    let at = row_center(cx, window, title);
+    let _ = cx.update_window(window, |_, window, cx| window.pointer_move(at, None, cx));
+    cx.executor()
+        .advance_clock(crate::sidebar::hover_card_state::OPEN_DELAY * 2);
+    cx.run_until_parked();
+    render_frames(cx, window);
+}
+
+/// The last row of a long list in a short window: its card stays inside the window at its widest,
+/// lets the pointer through, and goes at once on a scroll, a menu, a press and a drag.
+#[gpui_kit::test]
+fn thread_hover_card_of_the_last_row_stays_in_bounds_and_out_of_the_way(cx: &mut TestAppContext) {
+    const LAST: &str = "Last row";
+    const SHORT_PX: f32 = 480.0;
+    let title = format!(
+        "{LAST} {}",
+        "with a title far wider than the card ".repeat(4)
+    );
+    let card_label = format!("Thread preview: {title}");
+
+    let (window, app) = mount_app(cx);
+    let mut shell = kitchen_sink_shell();
+    shell
+        .threads
+        .retain(|thread| thread.id == "thread-selected");
+    for n in 0..20 {
+        let id = format!("thread-row-{n}");
+        let title = if n == 19 {
+            title.clone()
+        } else {
+            format!("Row {n}")
+        };
+        let mut thread = make_thread_shell(ThreadSeedSpec {
+            id: &id,
+            project_id: "proj-parity",
+            title: &title,
+            status: "completed",
+            activity_run_status: None,
+            pinned_at: None,
+            settled_at: None,
+            pending_kind: None,
+        });
+        // The oldest is the last of the list.
+        thread.created_at = format!("2026-11-21T{:02}:00:00.000Z", 23 - n);
+        shell.threads.push(thread);
+    }
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.allow_gestures_offline_for_test();
+            app.set_shell(shell, cx);
+            app.set_thread_for_test("thread-selected".to_owned(), kitchen_sink_thread(), cx);
+        });
+    });
+    cx.simulate_window_resize(window, size(px(TEST_WINDOW_WIDTH), px(SHORT_PX)));
+    render_frames(cx, window);
+    let scroll = |cx: &mut TestAppContext, by: f32| {
+        cx.update_window(window, |_, window, cx| {
+            window.scroll(
+                "sidebar-thread-scroll",
+                ScrollDelta::Pixels(point(px(0.0), px(by))),
+                cx,
+            );
+        })
+        .expect("mounted window");
+        render_frames(cx, window);
+    };
+    scroll(cx, -5_000.0);
+    rest_on_row(cx, window, &title);
+    let (row, card, composer) = cx
+        .update_window(window, |_, window, _| {
+            (
+                window.find_by_label(&title).bounds(),
+                window.find_by_label(&card_label).bounds(),
+                window.find("chat-composer-card").bounds(),
+            )
+        })
+        .expect("mounted window");
+    assert_eq!(card.left(), row.right() + px(4.0), "4px beside its row");
+    assert_eq!(card.size.width, px(320.0), "as wide as it may be");
+    assert_eq!(
+        card.bottom(),
+        px(SHORT_PX - 5.0),
+        "it moves up only to stay 5px inside the window"
+    );
+    assert!(card.top() < row.top(), "{card:?} beside {row:?}");
+
+    // A scroll takes it down at once.
+    scroll(cx, 40.0);
+    assert!(!labelled(cx, window, &card_label), "a scroll closes it");
+
+    // The row's menu too.
+    scroll(cx, -5_000.0);
+    let away = point(px(TEST_WINDOW_WIDTH - 200.0), px(200.0));
+    let leave = |cx: &mut TestAppContext| {
+        let _ = cx.update_window(window, |_, window, cx| window.pointer_move(away, None, cx));
+        render_frames(cx, window);
+    };
+    leave(cx);
+    rest_on_row(cx, window, &title);
+    assert!(labelled(cx, window, &card_label), "it opens again");
+    super::click_row(cx, window, &title, MouseButton::Right);
+    assert!(!labelled(cx, window, &card_label), "the menu closes it");
+    let _ = cx.update_window(window, |_, window, cx| window.press("escape", cx));
+    leave(cx);
+
+    // What lies under the card takes the press.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.open_thread_hover_for_test("thread-row-19", cx)
+        });
+    });
+    render_frames(cx, window);
+    let shared = card.intersect(&composer);
+    assert!(
+        shared.size.width > px(20.0) && shared.size.height > px(20.0),
+        "the card lies over the composer: {card:?}, {composer:?}"
+    );
+    let root = cx.read(|cx| app.read(cx).root_focus_for_test());
+    cx.update_window(window, |_, window, cx| {
+        assert!(has_label(window, cx, &card_label));
+        window.focus(&root, cx);
+        let at = point(composer.left() + px(30.0), composer.top() + px(24.0));
+        assert!(card.contains(&at), "{at:?} in {card:?}");
+        window.pointer_move(at, None, cx);
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+        window.render_frame(cx);
+        assert!(!root.is_focused(window), "the composer took the press");
+    })
+    .expect("mounted window");
+    cx.update(|cx| app.update(cx, |app, cx| app.dismiss_thread_hover(cx)));
+
+    // A row under its open card still drags and opens.
+    leave(cx);
+    rest_on_row(cx, window, &title);
+    let from = row_center(cx, window, &title);
+    let to = point(from.x, from.y - px(60.0));
+    drag_row(cx, window, from, to);
+    assert!(!labelled(cx, window, &card_label), "a drag closes it");
+    assert_eq!(
+        cx.read(|cx| app.read(cx).held_row_for_test())
+            .map(|(id, _)| id)
+            .as_deref(),
+        Some("thread-row-19")
+    );
+    let _ = cx.update_window(window, |_, window, cx| window.press("escape", cx));
+    release(cx, window, from);
+    leave(cx);
+    rest_on_row(cx, window, &title);
+    super::click_row(cx, window, &title, MouseButton::Left);
+    assert!(!labelled(cx, window, &card_label), "a press closes it");
+    assert_eq!(open_thread(cx, &app).as_deref(), Some("thread-row-19"));
+}
 
 #[gpui_kit::test]
 fn sidebar_badges_have_a_10px_glyph_and_a_surface_ring(cx: &mut TestAppContext) {
@@ -407,15 +643,17 @@ fn thread_hover_card_top_is_level_with_the_hovered_row(cx: &mut TestAppContext) 
             )
         })
         .expect("window");
-    assert!(
-        (f32::from(card.top()) - f32::from(row.top())).abs() <= 1.0,
+    assert_eq!(
+        card.top(),
+        row.top(),
         "card top {:?} must sit level with the row top {:?}, not slide up the window",
         card.top(),
         row.top()
     );
-    assert!(
-        f32::from(card.left()) >= f32::from(row.right()),
-        "card must open to the right of the row"
+    assert_eq!(
+        card.left(),
+        row.right() + px(4.0),
+        "card must open 4px to the right of the row"
     );
     assert!(
         f32::from(card.bottom()) <= TEST_WINDOW_HEIGHT - 4.0,

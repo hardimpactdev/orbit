@@ -3,6 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The member of a failure's details that says whether `instance.connection_environment` wrote anything into `.env`. Only
+/// `false` is sent: any other failure can come after the file changed.
+pub const ENVIRONMENT_WRITTEN: &str = "environment_written";
+
 /// Retryable refusal code of `instance.create` when the macOS host is at its own VM limit.
 ///
 /// The host answers it before any VM exists, so there is nothing to destroy. The Hub gives the task's slot

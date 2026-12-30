@@ -12,61 +12,61 @@ thread to update the link, or pass its fixture ID in `?thread=`.
 
 ## Approved for building
 
-The designs of six panels are approved for the Mac app: [Browser](#browser), [Database](#database), [Files](#files), [Devices](#devices), [MCP](#mcp) and [API](#api).
+These designs are approved for the Mac app:
 
-- **What they share** is under [Shared design](#shared-design): the colours, the bar and the parts with their values. What is particular to one panel is under [The approved panels](#the-approved-panels), with a link to every state.
-- **How they work stays as it is in the app** unless a panel's part says otherwise: what a control does, its shortcuts, its words for screen readers, what is saved. What the app has and the lab does not draw stays too, in the shared parts.
+- **Conn's own window:** [Window](#window), [Thread list](#thread-list), [Composer](#composer), [Thread details](#thread-details), [Thread hover card](#thread-hover-card) and [Settings](#settings).
+- **Panels:** [Browser](#browser), [Database](#database), [Files](#files), [Devices](#devices), [MCP](#mcp), [API](#api), [Terminal](#terminal) and [Diff](#diff).
+
+Still being designed, so not to be built from the lab yet: Mission Control's pages, Tasks and Pull requests.
+
+- **What they share** is under [Shared design](#shared-design): the measures, the colours, the bar and the parts. What is particular to one of them is in its own section, with a link to its states.
+- **How they work stays as it is in the app** unless a section says otherwise: what a control does, its shortcuts, its words for screen readers, what is saved. What the app has and the lab does not draw stays too, in the shared measures and parts.
+- **"Open"** in a section is what is not decided yet. Until it is, that part stays as it is in the app.
 - **Where this file and the lab differ,** the lab is right.
-
-Still being designed, so not to be built from the lab yet: Mission Control's pages, Tasks, Pull requests, Terminal, Diff, the thread list, the composer and the window's shell.
 
 ## Panel references
 
-Browser, Database, Files, Devices, MCP and API are under [The approved panels](#the-approved-panels). The others:
+What is approved has its links in its own section. The others:
 
 - [Files walkthrough](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Http/Controllers/OrderController.php&start=16&end=20). ⌘click a PHP symbol or Laravel view, or focus it and press Enter. Select text in the editor, then choose Add selection. Right-click a tree row for its menu. The source link in chat reveals the Blade template.
 - [Mission Control](http://127.0.0.1:5800/?panel=mission-control), still being designed: [Mission Control pages](#mission-control-pages). In the URL `view` is the section (`tasks`, `pull-requests`), `item` what is open in it, `section` that item's tab and `file` the file of the Code tab. The State inspector's Mission Control section opens every state of a task, of its review and of a pull request; their fixtures are in `missionControlTasks.ts`, `tasksFixture.ts` and `pullRequestFixture.ts`. It opens maximized (`state.shell.panel=normal|maximized`). `state.mission-control.pages=current` shows the detail pages that ship today and `state.mission-control.propertyIcons=original|none` other property icons, to compare; nothing below describes those.
+- [Task ORB-287 objectives](http://127.0.0.1:5800/?thread=stalled-threads&panel=tasks&item=476&section=objectives).
 - [Pull requests](http://127.0.0.1:5800/?panel=pull-requests), its [Closed view](http://127.0.0.1:5800/?panel=pull-requests&section=closed) ([design](#overview)) and [PR #1931 changed files](http://127.0.0.1:5800/?panel=pull-requests&item=example-org%2Forbit%231931&section=code).
-- [Thread details](http://127.0.0.1:5800/?thread=stalled-threads&details=1) and [task ORB-287 objectives](http://127.0.0.1:5800/?thread=stalled-threads&panel=tasks&item=476&section=objectives).
 
 - [Tasks overview](http://127.0.0.1:5800/?panel=tasks). Open a statistic for its history or change the period in the bar. Fixtures live in `tasksFixture.ts`: cards show the per-project ID (`ORB-287`), `?item=` takes the database ID (`476`), and search finds either. ORB-287 waits for its checks; `state.tasks.instance=awake|asleep|waking` (default `asleep`) switches its instance, which its card badge and the detail page's Instance row show. Hover ORB-294, ORB-295 or ORB-281 for the error callout; the rules are in [Board](#board).
-- Slimmer thread: beside an open right panel the thread keeps at least 280px (`--thread-min` in `desktop.css`). The panel gives way first, also below its own 360px in a small window, and the resize handle stops at that limit and responds at once when dragged back.
-- [Diff](http://127.0.0.1:5800/?panel=diff). An invented change (`diffFixture.ts`) by branch, commit or turn, unified or split. `state.diff.content` holds the states without files.
-- [Terminal](http://127.0.0.1:5800/?panel=terminal). Invented output (`terminalFixture.ts`); nothing can be typed. `state.terminal.machine=this+Mac` is a local shell, `state.terminal.session` the connection's states.
 
 ## Shared design
 
-The colours, the bar and the parts of every page and panel. All values are CSS pixels, sizes include the border, text is written size/line height. "Page width" is the width of the page beside Mission Control's sidebar, "panel width" that of the whole panel. Dark values come before light ones.
+The measures, the colours, the bar and the parts of the window and of every page and panel. All values are CSS pixels, sizes include the border, text is written size/line height. "Page width" is the width of the page beside Mission Control's sidebar, "panel width" that of the whole panel. Dark values come before light ones.
 
-The [approved panels](#approved-for-building) use [Colours](#colours), [Panel bars](#panel-bars) and [Parts](#parts). [Shell](#shell) and what is only in Mission Control are still being designed.
+What is only in Mission Control is still being designed.
 
-### Shell
+### Measures
 
-Still being designed. The thread list, the thread and the right panel are separate cards on the outer shell (`desktop.css`, top of `.desktop`).
+The values are at the top of `desktop.css`; everything that lines up is calculated from them.
 
-| | |
-| --- | --- |
-| Window corner | 18px, the native macOS corner (`ShellGeometry` in `crates/conn-theme/src/lib.rs`) |
-| Card corners | 14px on all four, concentric with the window (18px less the 4px gap) |
-| Thread list's tools | the search and a container with the filter and new thread, in a [bar](#panel-bars) on top of the list's card |
-| Gap | 4px between cards and 4px to the window's edge, without a line |
-| Divider in the 44px top bar | 1×16px between the headers of two panels, in the middle of the gap under it and of the bar: `#393c40` / `#d4d4d5` (`shell_divider_header`) |
-| Outer shell | `#27292b` / `#eeeeee` (light: the sidebar colour with 5% of the text colour) |
-| Cards | `#1a1e21` / `#fbfbfb` (`--side`), without a line around them: the thread list, the thread, the right panel and every bar |
-| Lanes and cards of the board | `#202327` / `#f0f0f0` and `#292c30` / `#ffffff` (`--board-lane`, `--board-card`): in dark a lane is lighter than the page, in light darker, about as far from it; its title is as dark as muted text on the shell |
-| Muted text and icons on the shell | `#8e9092` / `#64646d` (light: 8% darker than on a card), at least 4.5:1 |
-
-- **Divider** (`ShellDivider`): between the thread list and the thread, and between the thread and the right panel. None while the list is hidden, the right panel is closed or fills the window, and below 760px of window width. It is decoration: the window is dragged and the panels are resized through it.
-- **Resizing:** drag the gap or up to 4px of the card on either side. Keyboard focus shows a 2px line in the gap.
-- **Thread list** (`ThreadTools.css`): the bar stays, the list scrolls under it. Rows are 36px with 10px corners, 4px from the card's edges. The first one starts 16px under the containers, as far as a row stands from the line between pinned and active threads; that space scrolls with the list. A mark has its centre under that of the search's icon, and a title starts under the search's text (`--row-pad`, `--row-gap`, from `--field-pad`, `--field-icon` and `--field-gap`). What stands at a row's end, such as the pin, is centred under the last button of the bar.
-- **Narrow window** (below 760px): the thread list and the right panel lie over the thread on their own piece of the outer shell, at a fixed width.
-- **To compare:** `state.shell.panels=current` is what the Mac app draws today, `state.shell.panelGap=2px` a closer gap, `state.shell.panelCorners=24px` rounder cards, `state.shell.threadTools=inside` the list's tools in the top of its card, as in the Mac app.
+| Name | Value | What it is |
+| --- | --- | --- |
+| `--shell-inset`, `--panel-gap` | 4px | from the window's edge to a card, and from one card to the next |
+| `--shell-radius` | 14px | a card's four corners: the window's 18px less the 4px. A card is the thread list, the thread or the right panel, and has no line around it |
+| `--control-inset` | 4px | from a card's edge to what stands in it: a container, a row, the composer, the thread details; and from one container to the next |
+| `--bar-control`, `--control-corner` | 28px, 10px | a container's height and corners. The corners, parallel to the card's, are also those of a row, a loose button, the composer and the two thread cards |
+| `--control-inner`, `--control-inner-corner` | 24px, 8px | what reacts inside a container; the 8px also for buttons in the composer and rows in the thread details |
+| `--field-pad`, `--field-icon`, `--field-gap`, `--field-text` | 10, 15, 6, 13px | a search: from its edge to the icon, the icon, from there to the text, the text |
+| `--row-mark`, `--row-pad`, `--row-title` | 16, 9.5, 31px | a row with a mark under a search: the mark has its centre under that of the search's icon, the title starts under the search's text |
+| `--list-space` | 16px | in the thread list: from the containers to the first row, and from a row to the line between two groups |
+| `--side-list-space`, `--side-list-gap` | 8px, 2px | in a panel's side list: from the search to the first row, and from one row to the next |
+| `--thread-column`, `--composer-text` | 736px, 16px | the composer at its widest, and from its edge to its text and that of the messages |
+| `--file-head` | 34px | a file's head over its diff, its line included |
 
 ### Colours
 
 | Role | Dark | Light |
 | --- | --- | --- |
-| Page | `#1a1e21` | `#fbfbfb` |
+| Card, page, bar (`--side`) | `#1a1e21` | `#fbfbfb` |
+| Outer shell: behind the cards and in the top bar (`--chrome`) | `#27292b` | `#eeeeee` |
+| Muted text and icons on the shell, at least 4.5:1 | `#8e9092` | `#64646d` |
+| Short divider on the shell | `#393c40` | `#d4d4d5` |
 | Text, muted text | `#fbfcfd`, `#8e9092` | `#27272a`, `#71717b` |
 | Border of a container, a card or a field (`--line`) | `#ffffff` 8% | `#000000` 13% |
 | Line between the parts of a panel (`--list-line`) | `#272b2e` | `#e9e9eb` |
@@ -78,17 +78,18 @@ Still being designed. The thread list, the thread and the right panel are separa
 | Destructive fill and its text | `#a4161a`, `#ffffff` | `#c10007`, `#ffffff` |
 | Focus line, 1px | `#a0b3c8` | `#1b4ed8` |
 
-The light values of lines, hover and selected are set so that they stand out about as much as the dark ones.
+The light values of lines, hover and selected are set so that they stand out about as much as the dark ones. In light the shell is the sidebar's colour with 5% of the text colour, opaque. In dark the app keeps its translucent shell and cards over the window's own material: `#27292b` and `#1a1e21` are what they come to on a neutral grey, and only the difference between the two is the design.
 
 ### Panel bars
 
-Every panel's controls stand in the same bar (`PanelBar`): 28px containers with 10px corners, 4px from the card's edges and from each other, so their corners run parallel to the card's 14px. Rows, tabs and buttons without a container have those corners too, in every state that draws a shape. Only what reacts inside a container is 2px further in: 24px with 8px corners (`--control-inner`, `--control-inner-corner`). The values are at the top of `desktop.css` (`--control-inset`, `--bar-control`, `--control-corner`, `--list-space`, `--side-list-space`).
+Every panel's controls stand in the same bar (`PanelBar`): 28px containers with 10px corners, 4px from the card's edges and from each other, so their corners run parallel to the card's 14px. Rows, tabs and buttons without a container have those corners too, in every state that draws a shape. Only what reacts inside a container is 2px further in: 24px with 8px corners (`--control-inner`, `--control-inner-corner`). The values are under [Measures](#measures).
 
 - **In a container:** a group of icon buttons, a selector, a search, an address, a path. Between a selector and the text it shares one with stands a line (`PanelBarDivider`): 14px high, 8px from the chevron and from the text. **Loose on the bar,** 28px high: tabs, and the main action as its own filled button. Titles, breadcrumbs, counts and states are plain text.
 - **Line:** none where a bar and its content are one part (thread list, file tree, opened file). A panel of several parts has 1px `--list-line` lines between them (`<PanelBar line>`), each running through to an edge or another line. Browser has it between its bars and its content, and Devices under the bar of a screen, a device and the manage page; the content runs from edge to edge and, without a bar below, to the panel's own corners. The Devices list has none: its bar is a search over a list.
 - **An opened file's actions** (rendered or source, word wrap, copy, and what its type adds) are a container in the bar as long as the path keeps enough room beside it: all of its text, or 200px if that is less, enough for the file's name and its folder. Below that they are the first items of ⋯, with their names and a check at what is on, and they come back 12px later. The width is the bar's own. The path is counted with all the actions the file type has, so another view does not move them; "Add selection" takes its 26px from the path. Nothing moves while the menu is open.
 - **Actions on content** stand at the end of the row of tabs over it (API, MCP). Only where there is none they float (`PanelBarFloat`), 4px from the content's edges, opaque, and stay while it scrolls: the order of a pull request's timeline, a diagram's zoom, and Terminal's buttons over the first row.
-- **Side lists:** a search in a bar of its own, then the rows, with exactly the search's shape: 28px, 10px corners, 4px from the edges, the first 8px under the search, or under the bar's line (`--side-list-space`), and 2px from one to the next (`--side-list-gap`), so a row every 30px. The gap has no fill but reacts as the row it is nearer to (class `side-list`). Names without an icon start under the search's icon; the file tree's icons and names stand as the thread list's do. In the thread list the space is 16px, as around its divider, and pages under a bar start there too (`--list-space`). A chosen row has the selected fill, a hovered one the hover fill, in every list.
+- **Side lists:** a search in a bar of its own, then the rows, with exactly the search's shape: 28px, 10px corners, 4px from the edges, the first 8px under the search, or under the bar's line (`--side-list-space`), but 4px under it in a list of changed files, which has no search, and 2px from one to the next (`--side-list-gap`), so a row every 30px. The gap has no fill but reacts as the row it is nearer to (class `side-list`). Names without an icon start under the search's icon; the file tree's icons and names stand as the thread list's do. In the thread list the space is 16px, as around its divider, and pages under a bar start there too (`--list-space`). A chosen row has the selected fill, a hovered one the hover fill, in every list.
+- **A file's head** over its diff (Diff, and a pull request's Code tab): 34px with its line (`--file-head`), 18px from its top to the middle of its words, so they are level with the first row of the list beside it, also while it sticks. In Diff the checkbox at its end is centred under the last button of the bar and reacts in the 28px around it.
 - **Page bars:** in Mission Control, Tasks and Pull requests every page has the same bar on top, as any panel's: 37px with its line (`--page-bar-height`), its containers 4px from the edges and from each other, so its line stays in place from one page to the next. The board has its search and three filters; the page's name is on the tab and in the sidebar, and a heading for screen readers. A breadcrumb starts 12px from the edge, as a tab's word does.
 
 | Panel | Bar, from left to right |
@@ -96,7 +97,7 @@ Every panel's controls stand in the same bar (`PanelBar`): 28px containers with 
 | Browser | back, forward, reload; address; appearance, DevTools, open in the system browser. Below the page the Orbit toolbar |
 | Files | tree: search; refresh, expand. Opened file: path; what its type offers; more, file tree |
 | Database | connection; refresh, disconnect; play (Run query). Then the tables' search, and the results' tabs |
-| Diff | scope and base; files and lines as text; refresh, whitespace, split, wrap, file list |
+| Diff | scope and base; files and lines as text; refresh, whitespace, split, wrap, file list. Then the list of files and a head over each file |
 | Terminal | no bar: clear and restart float over the first row, which is centred on them |
 | MCP | servers; transport and address; reload, connect. Then the sections, the item's tabs and the result's |
 | API | saved requests; method and address; play (Send request). Then the request's tabs and the response's |
@@ -128,7 +129,7 @@ Every page is built from this list and nothing else, empty and error states incl
 | **Search** (`PanelBarSearch`) | a container with a 15px icon, 13/20; Escape empties it and leaves it. In a menu it is a 32px pill (`SearchField`) |
 | **Names with values** (`NameValueRows`) | every row is a container, 4px from the sides and from the next: checkbox, name (40%), value, with a line between them, and a button that removes the row while it is hovered or has the focus. The button that adds one is on the bar over it. Only in MCP's Server tab, which has no bar over them, it stands under the rows, with its words |
 | **Text box** (`TextBox`), **text line** (`TextLine`) | text of more than one line in a container, 12/18 monospace, 10px from its sides and 6px from its top: 3 to 12 rows high with its text (66 to 228px), then it scrolls; its first line stands as the text in a 28px field. JSON, XML and SQL are coloured with every key, over 8,000 characters when the typing pauses, API's body not at all over 250,000: API's body, MCP's JSON, Database's query. Or one line of 28px in the same text, under its label |
-| **Checkbox** (`Checkbox`) | 14px, 5px corners: a 1px muted line, or filled with the text colour and a 12px check. In a list or a form; a setting has a switch, and a task in written text shows its state icon |
+| **Checkbox** (`Checkbox`) | 14px, 5px corners: a 1px line halfway between muted text and a container's (`--checkbox-line`), in the text colour while hovered, or filled with the text colour and a 12px check. In a list or a form; a setting has a switch, and a task in written text shows its state icon |
 | **Text area** (`TextArea`) | 12px corners, 1px line, control fill, 8px and 12px padding, 14/20 |
 | **Task box** (`StateToggle`) | the icon of passed or waiting, 24px to click |
 | **Prompt** (`usePrompt`) | under the title: 12px corners, 1px line, 12px padding and gap, at most 560px wide; the question 14/20, then what it does (primary or destructive) and "Not now". Its result replaces it on one line, with a passed icon |
@@ -180,9 +181,169 @@ Every page is built from this list and nothing else, empty and error states incl
 - **Status pill** of a pull request: 20px high, 12/20 medium, 8px at the sides, near-black text (`#0d0f12` / `#27272a`) on Open `#00bc7d`, Draft `#8e9092` / `#9999a1`, In merge queue `#ffb900`, Merged `#bb97e9`, Closed `#fb414a` / `#ff6761`. All are at least 4.5:1.
 - **`merge-queue` is a draft.** The icon library has no such glyph, so the lab draws one, `src/mock/icons/merge-queue.svg`: a branch whose nodes wait in line at the target, on the grid of `pull-request` and `merge`. It still has to go into the library; until then it is not final.
 
+## Conn's own window
+
+The links open in the dark; add `&theme=light` for the light one. The State inspector at the right of the lab has the same states; close it for a wider window. Its other choices under Shell (`panels`, `panelGap`, `panelCorners`, `threadTools`, `rail`) show earlier variants and are not the design.
+
+### Window
+
+[Three cards](http://127.0.0.1:5800/?thread=orbit-task-receipt&panel=diff): the thread list, the thread and the right panel, on the outer shell.
+
+- **Cards:** 14px corners on all four, 4px from the window's edge and from each other, no line around them, all three with the same background. The gap is bare shell.
+- **Top bar:** 44px of bare shell over the cards, without a line. Everything in it is centred on its height. Its buttons are 28px with 10px corners and a 16px muted icon; hovered they have the hover fill, pressed the selected one, with the icon in the text colour.
+  - **Over the list:** the window's three buttons, then hide list at x 90px, and Settings, which ends 10px before the card's end.
+  - **Over the thread:** 20px from the card's start a 14px folder, the project, a slash, and the thread's title (14/20, the title medium, the rest muted); a subagent has its parent's title before its own. At the end thread details, terminal and right panel, 8px apart, the last one 10px before the card's end.
+  - **Over the panel:** its tabs, then add; at the end maximize and close, 4px apart, 11px before the card's end. A tab is 28px, 10px corners, 8px at the sides, 4px apart, at most 160px wide, 14/20, its icon in a 20px slot that shows a cross while the tab is hovered. The open one has the selected fill and the text colour.
+- **Short divider:** 1 by 16px, in the middle of the gap and of the top bar, between two cards that stand side by side. It is decoration: the window is dragged through it.
+- **Widths:** the right panel 600px, at least 360px, at most 1000px and 70% of the window; the thread keeps at least 280px beside it. The panel gives way first, in a small window also below its 360px. The list's limits are the app's.
+- **Resizing:** drag the gap or up to 4px of the card on either side; only the pointer's shape says so. The handle stops at the limits and responds at once when it is dragged back.
+
+| State | |
+| --- | --- |
+| Only the thread and the list | [without a panel](http://127.0.0.1:5800/?thread=orbit-task-receipt), the thread's card runs to the window's edge less 4px |
+| List hidden | [without it](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.threadList=hidden), and [beside a panel](http://127.0.0.1:5800/?thread=orbit-task-receipt&panel=diff&state.shell.threadList=hidden): show list and Settings stand at x 90px in the thread's part of the top bar, 4px apart, and there is no divider before it |
+| Panel fills the window | [maximized](http://127.0.0.1:5800/?thread=orbit-task-receipt&panel=diff&state.shell.panel=maximized), 4px from every edge under the top bar; its tabs start after the window's buttons, and there is no divider |
+| Subagent open | [its breadcrumb](http://127.0.0.1:5800/?thread=server-cache-schema) |
+
+**Narrow:** below 760px the thread takes the whole width. The list (233px) and the panel (310px, at most 82%) lie over it, each on its own opaque piece of the shell with 18px corners on its open side and a shadow of 16px, 20% black, thrown 6px that way; the list from the window's top, the panel from under the top bar. Neither can be resized, and there are no dividers. Make the browser narrower than 760px and open [the list](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.threadList=shown) or [a panel](http://127.0.0.1:5800/?thread=orbit-task-receipt&panel=diff). A thread of 360px or less leaves out the folder and the project's name.
+
+**Keyboard:** ⌘B list, ⌘J terminal, ⌘⌥B panel, ⌘, Settings. The gap takes the focus and moves 8px with ← and →; focus shows a 2px line in it.
+
+**Unlike the app:** the cards, their gaps and the short dividers are the app's too. Still different: the app's buttons and tabs in the top bar have 8px corners, "add" is 24px, and the buttons over the thread stand 4px apart.
+
+**Open:** the terminal that opens under the thread (⌘J, [as the lab has it](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.terminalDrawer=open)) is not designed yet. It keeps its look, inside the thread's new corners.
+
+### Thread list
+
+[The list](http://127.0.0.1:5800/?thread=storage) with one thread open.
+
+- **Tools:** a [bar](#panel-bars) on top of the card, without a line, which stays while the list scrolls under it: the search, as wide as fits, and one container with the filter and new thread.
+- **Rows:** 36px high, 10px corners, 4px from the card's edges. The mark is 16px, its centre under that of the search's icon; the title (14/20) starts under the word "Search". The first row stands 16px under the containers, and that space scrolls with the list. At rest a title has 68% of the text colour; hovered the row has the hover fill; the open one has the selected fill and a medium title in the text colour.
+- **Pin:** 12px, at the row's end, its centre under that of the new thread button, 65% of muted. Hovered it is the unpin icon in the text colour. The title ends 6px before it. The list's scrollbar lies over the rows and takes no width, so the pin stays there when it shows.
+- **Between groups:** the line between pinned and active threads has 16px above and below it and is as wide as what is in the rows. Threads stand 6px apart.
+- **Subagents** that work or wait stand under their thread, 2px apart: the same row, its 16px mark at the x of the thread's title, its title 8px after it, muted. A 1px line leads from the middle of the thread's mark to each, with 6px corners, 35% muted.
+- **Badge** on the mark's top right corner: a 10px glyph in a 1.5px ring of the row's own colour, also while it is hovered or open. The states, glyphs and colours are the app's.
+
+| State | |
+| --- | --- |
+| Badges | [the list](http://127.0.0.1:5800/?thread=storage) has working, waiting, question, failed, disconnected and goal. For the open thread's goal add `&state.goal.strip-storage=` with `active`, `checking`, `paused`, `met`, `blocked`, `usage+limit` or `error`, [for example](http://127.0.0.1:5800/?thread=storage&state.goal.strip-storage=met) |
+| Server lost | [every row](http://127.0.0.1:5800/?thread=storage&state.sidebar.server=disconnected) has the red bolt |
+| Subagent open | [its own row is chosen](http://127.0.0.1:5800/?thread=server-cache-schema), not its thread's |
+| Filter | press it: the menu hangs 4px under the container, from the right edge of its button |
+| Nothing found | type in the search: "No matching threads", muted |
+
+**Narrow:** titles end in an ellipsis; the tools, the marks and the pin keep their place. See [Window](#window) for a narrow window.
+
+**Light and dark:** the values are under [Colours](#colours); nothing else differs.
+
+**Keyboard:** as in the app, its focus ring in the row's new shape.
+
+**Unlike the app:** its search is a 32px pill beside a 32px round group, 8px from the edges; its rows are fully round and 8px from the edges, with the mark 10px inside. What the lab does not draw stays: drafts, the Settled shelf, "show more", a match's excerpt, renaming, the settle button on hover, the jump numbers, picking and dragging rows, the update button, the thread's menu. As far as they are rows they get this shape, these edges and these columns; what stands at a row's end is centred where the pin is.
+
+### Composer
+
+[The composer](http://127.0.0.1:5800/?thread=orbit-task-receipt) and the messages above it.
+
+- **Column:** one for both, centred in the card. The box is at most 736px wide, and always 4px from the card's sides and bottom. Its text starts 16px from its edge, and the messages' text at the same x; a message of your own ends as far from the other edge.
+- **Box:** 10px corners, 1px line, control fill, a shadow of 64px, 4px upwards, 22% black (8% in light). 93px high with its two lines: 10px above the text (14/22), 4px between the text and the tools, 5px under them. It grows as in the app.
+- **Tools:** 28px high with 8px corners, 4px apart: attach, its icon at the x of the text; then at the end the model (13/20 medium, its effort regular and muted), dictation and send. The last one ends 6px from the box's edge.
+- **Send:** a 28px square with 8px corners, accent fill, 14px arrow. With nothing to send the fill is at 40% (35% in light) and the arrow at 60%. While a turn runs, there is nothing to send (no text and no attachment) and no queued message is being edited, it is Stop: the destructive colour at 90%. Its icon says what it does: send, queue, steer, or update a queued message.
+- **Around the box** is the card's own surface, so messages show only above it.
+- **What is attached to it** has its 10px corners: queued messages above, and the goal below, both 20px in from its sides and 16px behind it, in the app's rows and piles; and a request that waits for an answer, as wide as the box and 8px above it.
+
+| State | |
+| --- | --- |
+| Queued messages | [two](http://127.0.0.1:5800/?thread=queued-follow-ups), [one of them hovered](http://127.0.0.1:5800/?thread=queued-follow-ups&queue-hover=2), [its menu](http://127.0.0.1:5800/?thread=queued-follow-ups&queue-hover=1:menu), [six](http://127.0.0.1:5800/?thread=queued-follow-ups&queue=6), [not sent yet](http://127.0.0.1:5800/?thread=orbit-task-receipt&pending=sending), [offline](http://127.0.0.1:5800/?thread=orbit-task-receipt&pending=offline). Hover the pile to unfold it |
+| Annotations | [in the same pile](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.annotations.count=2) |
+| Goal | [checking](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.goal.strip-orbit-task-receipt=checking), [paused](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.goal.strip-orbit-task-receipt=paused&state.goal.provider=codex), [met](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.goal.strip-orbit-task-receipt=met), [blocked](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.goal.strip-orbit-task-receipt=blocked) |
+| A request | [an approval](http://127.0.0.1:5800/?thread=stalled-threads) |
+| Attached images | [staged](http://127.0.0.1:5800/?thread=twelve-images&stage=composer), [uploading and failed](http://127.0.0.1:5800/?thread=twelve-images&stage=composer&uploads=demo): 64px, 8px corners, 6px apart |
+| New thread | [the question over the box](http://127.0.0.1:5800/?thread=agent-smoke&stage=general): 30/36, 16px above it, the pair in the middle of the card |
+| Model picker | press the model: 4px above the box, at its right edge, as in the app |
+
+**Narrow:** [beside a panel](http://127.0.0.1:5800/?thread=orbit-task-receipt&panel=diff) the box keeps its 4px. A thread of 360px or less leaves out the effort.
+
+**Light and dark:** in light the box is white on the card's `#fbfbfb`; the rest is under [Colours](#colours).
+
+**Keyboard:** as in the app.
+
+**Unlike the app:** its box has 16px corners and stands 48px from the sides (16px in a narrow thread) and 16px from the bottom; its messages keep those 48px too. Its buttons are round, send and stop 32px; the queue, the goal and the requests have the box's 16px. What the lab does not draw stays: the context meter, the chips for permissions, plan mode and machine, the strip with branch and worktree under the box, the stash, the menus for files, skills and commands, dictation's states, what is said about the provider. A chip or button of these in the tools is 28px with 8px corners.
+
+**Open:** the messages themselves, their cards, and the space between them are not part of this. The lab spaces them differently from the app; only their column is approved.
+
+### Thread details
+
+[The card](http://127.0.0.1:5800/?thread=stalled-threads&details=1), over the thread.
+
+- **Place:** 4px from the top and the right edge of the thread's card, [also beside a panel](http://127.0.0.1:5800/?thread=stalled-threads&details=1&panel=diff). 280px wide, in a narrow thread the thread's width less 24px. It ends 16px before the card's bottom at the latest, then it scrolls.
+- **Look,** shared with the [hover card](#thread-hover-card): 10px corners, 1px line, control fill. Its shadow is 24px, 8px down, 20% black.
+- **Sections:** 8px at the top and the sides, 10px at the bottom, a line between two of them. A heading is a row in muted text, 4px above the first row.
+- **Rows:** 32px with 8px corners, 10px at the sides, a 16px muted icon, 10px, then 13/20 medium at 80% of the text colour. What stands at the end is muted. A row that does something has the hover fill. Automations and wakeups have two lines (14/20 over 11/16) and are 48px, subagents two (13/20 over 12/16) and 44px.
+- **Switch:** 34 by 20px, fully round.
+
+| State | |
+| --- | --- |
+| Everything | [automations, wakeups and subagents](http://127.0.0.1:5800/?thread=background-commands&details=1), with [eight running](http://127.0.0.1:5800/?thread=background-commands&details=1&state.thread-details.running=8) |
+| No project | [the machine, and the folder with "No project"; the folder keeps the app's actions](http://127.0.0.1:5800/?thread=delegation-smoke&details=1) |
+| Branch | hover it: a copy icon at its end |
+
+**Light and dark:** white on the card in light, with the darker line; the shadow is the same.
+
+**Keyboard:** the card takes the focus when it opens. Escape closes it and gives the focus back to its button. A click outside closes it too.
+
+**Unlike the app:** in the app Escape gives the focus back to what had it before the card, and a click outside leaves the card open. What the lab does not draw stays, as rows: the project's scripts, copying a path, initializing Git, changes, more pull requests, older messages.
+
+### Thread hover card
+
+[The card](http://127.0.0.1:5800/?thread=server-cache&state.shell.pinHoverCard=on), kept open. Without `state.shell.pinHoverCard` it opens on hover.
+
+- **Place:** 4px right of the row's shape, level with its top; it moves up only as far as it must to stay 5px inside the window. As wide as its text, at most 320px.
+- **Look:** that of the [thread details](#thread-details), with a larger shadow (25px, 20px down, and 10px, 8px down, both 25% black), as in the app.
+- **Inside:** 13px from its edges the title, 14/17.5 medium on one line. 8px under it the rows, 15px from the edge: 13/20, 6px apart, a 12px icon, 8px, the text at 75% of the text colour: project, machine, branch (shortened in the middle), issues, model, subagents, where it came from, and an error in amber or red. Then a line and the pull requests with their state's icon and number; those without room under the row are left out.
+- **Timing:** it opens after 150ms, at once when another one was open less than 400ms ago, and closes as soon as the pointer leaves.
+
+| State | |
+| --- | --- |
+| Pull requests, an issue | [server-cache](http://127.0.0.1:5800/?thread=server-cache&state.shell.pinHoverCard=on) |
+| Failed, out of usage | [red](http://127.0.0.1:5800/?thread=free-space&state.shell.pinHoverCard=on), [amber](http://127.0.0.1:5800/?thread=performance&state.shell.pinHoverCard=on) |
+| Handed over from another provider | [node](http://127.0.0.1:5800/?thread=node&state.shell.pinHoverCard=on) |
+
+**Narrow:** it never leaves the window; what is too long ends in an ellipsis.
+
+**Keyboard:** Escape closes it. It never takes the focus, and does not open while a menu, a dialog or the thread details are open, or while something is dragged.
+
+**Unlike the app:** in the app it also opens while the thread details are open, and Escape does not close it.
+
+### Settings
+
+[The window](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.settings=Appearance), over a scrim of 50% `#0a0c10`.
+
+- **Frame:** at most 1040 by 720px, 24px from the window's edges, 18px corners, the outer shell's fill, a 1px line, a shadow of 48px, 16px down, 33% black.
+- **Top bar:** 44px, without a line. "Settings / Appearance" 14/20 medium, 20px from the edge, what follows the first word muted and regular. Close is a 28px button with 10px corners, 12px from the edge.
+- **Two parts,** 4px from the frame's sides and bottom, 14px corners outside, joined by one 1px line, which also runs around them: the pages at the left (208px, at most 34%), the page at the right.
+- **Pages:** the search in a container, 8px from the part's edges; 8px under it the rows, 32px with 10px corners, 13/20, a 16px icon 10px from the edge and 10px before the word. The open one has the selected fill, a hovered one the hover fill. While something is searched none is chosen.
+- **A page:** a column of at most 720px, 28px at the sides, 20px above, 32px below. Groups stand 20px apart, each with its name over it (13/20 medium, 8px above it) in a container with 12px corners, a 1px line and the control fill, a line between two rows. A row has 12px above and below and 14px at the sides: its name over an explanation in muted text, and its control or value at the end. A switch is 28 by 16px.
+- **Themes:** a row each, its colours in a pill, its name, and "Active" with a check at the chosen one, which has the selected fill.
+
+| Page | |
+| --- | --- |
+| Drawn | [Appearance](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.settings=Appearance), in the [light](http://127.0.0.1:5800/?thread=orbit-task-receipt&theme=light&state.shell.settings=Appearance) |
+| Only as rows with a value | [General](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.settings=General), [Terminal](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.settings=Terminal), [Connections](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.settings=Connections), [Providers](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.settings=Providers), [Scheduled tasks](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.settings=Scheduled+tasks), [Keyboard](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.settings=Keyboard) |
+| Search | type in it: the rows of all pages that match, under their page's name. The app's search finds every setting and stays so; the lab's leaves out the Window settings, such as transparency |
+
+**Narrow:** it keeps 24px around it; the pages get at most 34% of the width, and explanations wrap.
+
+**Light and dark:** the pages have the card's colour. The page is `#161a1e` in dark, a little darker, and `#fbfbfb` in light, the same.
+
+**Keyboard:** ⌘, opens it, Escape and a click beside it close it, and the focus stays inside.
+
+**Unlike the app:** its search is 30px with 7px corners, its rows have 8px corners and 2px between them, and close is round. The list of pages stays the app's, with Editor and Passwords; the lab's "Projects" is only a sample.
+
+**Open:** the controls on the pages (fields, choices, forms, tables) are not designed: they stay as they are in the app, in the groups and rows described here.
+
 ## The approved panels
 
-All six stand on the panel's own surface, with its 14px corners, and have a [bar](#panel-bars) on top. The links open in the dark; add `&theme=light` for the light one, and `&state.shell.panel=maximized` for a wide panel. The State inspector at the right of the lab has the same states.
+All of them stand on the panel's own surface, with its 14px corners. All but Terminal have a [bar](#panel-bars) on top. The links open in the dark; add `&theme=light` for the light one, and `&state.shell.panel=maximized` for a wide panel. The State inspector at the right of the lab has the same states.
 
 ### Browser
 
@@ -201,7 +362,7 @@ All six stand on the panel's own surface, with its 14px corners, and have a [bar
 
 **Narrow:** the address gives way. In the toolbar the versions go below 672px and the route is shortened to 12 characters below 400px; measurements without room go whole, the last one first.
 
-**Unlike the app:** its two 48px bars with round, 32px groups are the shared 37px bar, and the flyout stands 4px from the sides, not 6px. In the app a hovered flyout stays when the pointer leaves it while another is kept open; here that one comes back. The app's Vault login button and "Waiting for Vault…" are not in the lab: they stay at the end of the address, the button 24px as in any container.
+**Unlike the app:** the app's Vault login button and "Waiting for Vault…" are not in the lab: they stay at the end of the address, the button 24px as in any container.
 
 ### Database
 
@@ -224,7 +385,7 @@ All six stand on the panel's own surface, with its 14px corners, and have a [bar
 
 **Narrow:** the address is shortened before the name. The tables keep at least 100px, tabs and results scroll sideways.
 
-**Unlike the app:** the connection fills the bar instead of being as wide as its words; the round buttons are containers; "Run" with its word is the play button, at the end; tables are 28px instead of 32px; the query is a box that grows from 3 to 12 rows instead of a 96px strip with a line below; duration and cut-off stand in the tabs' row, not in the query's corner.
+**Unlike the app:** the app keeps the last rows until a running query answers, and colours the query with its editor's theme.
 
 ### Files
 
@@ -253,8 +414,6 @@ All six stand on the panel's own surface, with its 14px corners, and have a [bar
 
 **Narrow:** what the type offers moves into ⋯ and comes back, as described under [Panel bars](#panel-bars). Below 540px "Read-only" is its lock alone.
 
-**Unlike the app:** the path has a container; the round group that floats over the content (rendered or source, wrap, copy, more) stands in the bar, so the content starts at the top; a diagram's title is in the path; the tree's rows have 10px corners and 2px between them.
-
 ### Devices
 
 [The list](http://127.0.0.1:5800/?panel=devices), with invented Macs, simulators and virtual machines (`devicesFixture.ts`). A Mac has two switches: **Screen**, its desktop, and **Simulators**, its iOS simulators, connected iPhones and Android emulators. Orbit's Mac VMs always have both.
@@ -281,7 +440,7 @@ All six stand on the panel's own surface, with its 14px corners, and have a [bar
 
 **Narrow:** at 480px and less Manage is its icon alone. Below 540px the tools lie over the screen, under the controls.
 
-**Unlike the app:** the title makes room for the search; the content is no longer a centred column of at most 576px; rows are 44px instead of 56px, and Open, Start and the type of a device are no longer words in them; Macs that are off have no row; a device's controls are a bar above the screen instead of an upright strip beside it. The app's Dynamic switch on a Mac's screen goes, with the status dot beside it: a Mac's screen is always Dynamic.
+**Unlike the app:** the app names what a platform needs on a page with a bar and its line, back to Devices, as Manage has; every normal state is grey words, "Ready" in a Mac's heading too; a refused switch and an error stay in sight, whatever is searched. A Mac whose display cannot be resized is fitted, and a notice under the bar says so.
 
 ### MCP
 
@@ -328,6 +487,53 @@ All six stand on the panel's own surface, with its 14px corners, and have a [bar
 **Narrow:** the address gives way, tabs scroll sideways, and of time and size the size goes first.
 
 **Unlike the app:** the round paper plane is the play button; what adds a row is in the tabs' row instead of under the list; a row is a container instead of a line; the body has a box; a form has fields instead of one text; the status follows the word Response; formatted or raw and copy are always there, not only on hover.
+
+### Terminal
+
+[The panel](http://127.0.0.1:5800/?panel=terminal), with invented output; nothing can be typed. It is the exception among the panels: it has no bar, and its actions float over its content.
+
+- **Actions:** clear and restart in one container, 4px from the card's top and right edge. They stay while the output scrolls under them.
+- **Text:** 13/18 JetBrains Mono on the card's own surface, 16px from the left, 12px from the right. The first row is centred on the two buttons, so it starts 9px under the card's top. Only whole rows show, at least 12px stay free under the last, and there is no scrollbar. The 16 colours are the app's.
+- **Cursor:** an outline of one character, filled while the terminal has the focus.
+- **Message:** under the output, 13/20 muted, 16px from the sides and 8px above and below, with a line over it. None while the shell simply runs.
+- **The machine** is not named; a screen reader hears "Terminal on node-2".
+
+| State | |
+| --- | --- |
+| On another machine | [connecting](http://127.0.0.1:5800/?panel=terminal&state.terminal.session=connecting), [reconnecting](http://127.0.0.1:5800/?panel=terminal&state.terminal.session=reconnecting), [keys may be lost](http://127.0.0.1:5800/?panel=terminal&state.terminal.session=input+lost), [exited](http://127.0.0.1:5800/?panel=terminal&state.terminal.session=exited), [failed](http://127.0.0.1:5800/?panel=terminal&state.terminal.session=failed), [not running](http://127.0.0.1:5800/?panel=terminal&state.terminal.session=not+running) |
+| On this Mac | [running](http://127.0.0.1:5800/?panel=terminal&state.terminal.machine=this+Mac), [checking the folder](http://127.0.0.1:5800/?panel=terminal&state.terminal.machine=this+Mac&state.terminal.session=checking+folder), [exited](http://127.0.0.1:5800/?panel=terminal&state.terminal.machine=this+Mac&state.terminal.session=exited), [failed](http://127.0.0.1:5800/?panel=terminal&state.terminal.machine=this+Mac&state.terminal.session=failed) |
+
+**Narrow:** lines wrap as in any terminal, and the actions keep their corner, over the first rows.
+
+**Light and dark:** the background is the card's in both, [light](http://127.0.0.1:5800/?panel=terminal&theme=light).
+
+**Keyboard:** as in the app, unchanged: copy, paste, select all and scrolling back are the panel's own, the other keys go to the shell while the terminal has the focus.
+
+**Unlike the app:** its actions are a 32px round group 8px from the edges, with the machine's name in it, and its first row is centred on those 32px.
+
+### Diff
+
+[The panel](http://127.0.0.1:5800/?panel=diff), with an invented change.
+
+- **Bar,** with its line: in one container what is compared (scope, and with a branch its base and head, a divider between the two); files and lines as text; at the end refresh, ignore whitespace, split or unified, wrap lines and the file list. What is on is pressed.
+- **List,** at the left, 216px, dragged from 140 to 420px at the 1px line beside it, a double click sets it back: a [side list](#panel-bars) without a search, so its first row stands 4px under the bar's line. A 14px icon of the file's type, 6px, the path, and its lines in green and red. It follows the file at the top of the diff.
+- **A file's head:** 34px with its line. Icon, path (medium), lines and checkbox are centred 18px under its top: level with the first row of the list, 4 and half of 28px under the same line. It stays at the top while its file scrolls, and the next one pushes it out; nothing in it moves then.
+- **Viewed:** the [checkbox](#parts) at the head's end, its centre exactly under that of the file list's button in the bar. It reacts in the 28px around it. The scrollbar lies over the diff and takes no width, so the checkbox stays there when it shows.
+- **Lines:** 20px, 13px JetBrains Mono. A hunk's header is 27px with its line, muted, on a slightly lighter ground. Unified: two columns of numbers (36 and 37px), the sign in 18px, the code. Split: one column of numbers (38px) on each side, a line between the two. Added and removed lines are tinted, their numbers more strongly. 12px stay free under every file, and another 24px under the last, so 36px in all.
+
+| State | |
+| --- | --- |
+| Split, wrapped, whitespace ignored, list closed | press their buttons |
+| Without files | [no changes](http://127.0.0.1:5800/?panel=diff&state.diff.content=no+changes), [loading](http://127.0.0.1:5800/?panel=diff&state.diff.content=loading), [error](http://127.0.0.1:5800/?panel=diff&state.diff.content=error), [no thread](http://127.0.0.1:5800/?panel=diff&state.diff.content=no+thread): one muted line in the middle, the bar stays |
+| What can be compared | [Git and turns](http://127.0.0.1:5800/?panel=diff), [Git only](http://127.0.0.1:5800/?panel=diff&state.diff.scopes=git), [turns only](http://127.0.0.1:5800/?panel=diff&state.diff.scopes=turns), [nothing](http://127.0.0.1:5800/?panel=diff&state.diff.scopes=none) |
+
+**Narrow:** the base and head are shortened first. Below 560px the number of files goes, below 440px the number of lines, and the list gets at most 45% of the width.
+
+**Light and dark:** the tints of changed lines are the app's in both; the rest is under [Colours](#colours).
+
+**Keyboard:** as in the app.
+
+**Unlike the app:** in a narrow bar the app shortens the head first and then the base, where the lab cuts a long base off; its scrollbar starts under the pinned head, so it takes no press from the checkbox. What the lab does not draw stays: the review of a pull request's file (threads, drafts, the verdict), and opening a definition from the code.
 
 ## Mission Control pages
 
@@ -466,6 +672,7 @@ The overview's own steps are in [Overview](#overview). The title keeps 140px bes
 - **Bar:** the search, then three filters: Lanes and Insights with how many are shown, and the insights' period. Each has its own menu; those of lanes and insights stay open while several are ticked, and one lane always stays. Only Lanes is tinted, when tasks are missing because of it. All of it is remembered. Below 540px of page width the words go (`4`, `8`, `30d`); where the search would be less than 160px wide, the filters stand under it.
 - **Names** on the board, an insight's, a lane's and a task's, are as large as the words in its search (`--field-text`, 13px).
 - **Insights:** cells with a line between them. One left line per column: the words of a cell, a lane's title, its cards' marks and words. In the first column it is the drawn edge of the magnifier in the bar, 16px from the board's edge. Letters stand on it by their drawn edge (`--letter-start`). A column is as wide as a lane with its gap, so with as many cells in a row as there are lanes, and room for all of those, each divider stands in the middle of the gap under it; otherwise only the first column lines up. The chart runs from 4px after the cell's left line to 4px before its right one, and ends 4px over the line below. A cell opens its history, a larger chart with a scale and dates.
+- **Colours:** a lane is `#202327` / `#f0f0f0` (`--board-lane`), a card `#292c30` / `#ffffff` (`--board-card`): in dark a lane is lighter than the page, in light darker, about as far from it; its title is as dark as muted text on the shell.
 - **Lanes:** Backlog, To do, In progress, Done. Review, checks and the wait to merge stay in In progress. Each lane is at least 220px wide, lanes share extra width equally, 4px between them and around them, as the bar's containers, so the outer ones line up with those. A lane fills the height under the statistics: 10px radius, parallel to the panel's corners, no space beside or under its cards, which run from edge to edge and end at its corners, a fixed header with its name and count, as far from the lane's top to a capital as from a descender to the first card, and only its cards scroll. Cards fade out over 24px at an edge with more to show (a mask, never at an edge with nothing more). No scrollbars; the board scrolls sideways when lanes do not fit, and as a whole only when the panel is shorter than a 256px lane area.
 - **Card:** 8px 12px padding, 6px gap, the lane's 10px radius, 4px between cards. Top line (12px, muted): project mark with its badge, project ID, and the lane time on the right, replaced by the machine name while the card is hovered or focused. Title (13/19). Bottom line (12px, muted): objectives, tokens, line diff, pull request (icon and number, opens the pull request). A value without data is left out with its separator.
 - **Badge** (a [state icon](#states) in a 13px cut-out on the mark's top-right corner; first match wins): a question or approval (amber, "Needs you · …"); a real error (red, "Needs attention" while running, "Failed" once ended); waiting for checks (pending or failing) or for the merge (checks passed), by the instance: asleep (muted moon, "Asleep · waiting for checks" or "Asleep · waiting to merge"), awake (muted clock, "Waiting for checks" or "Waiting to merge"), waking (muted clock, "Waking"); an agent working or reviewing (blue turning circle, "Working"). Backlog, To do and completed tasks have none. Repairs Orbit handles itself (merge conflicts, a merge not ready, checks being repaired) only show Working or the moon.
@@ -486,7 +693,9 @@ It follows its own page width.
 
 ### The check
 
-`npm run check:mission-control` proves this section and the [parts](#parts) it is built from. It starts the lab, opens every page, tab, menu, prompt and state, wide and narrow, dark and light, edits with real clicks and keys, reads what the browser drew, and fails on anything else. Its few exceptions stand on top of `scripts/check-mission-control.mjs` with their reasons. It takes about a minute. Add a word such as `board` or `318` to check only what has it in its name (one that matches nothing fails and lists the names), or the address of a lab that already runs. It needs Chrome (`CHROME_PATH`).
+`npm run check:mission-control` proves this section and the [parts](#parts) it is built from. It builds the lab and serves that build, so nothing reloads under it, opens every page, tab, menu, prompt and state, wide and narrow, dark and light, edits with real clicks and keys, reads what the browser drew, and fails on anything else. Its few exceptions stand on top of `scripts/check-mission-control.mjs` with their reasons. It takes about a minute. Add a word such as `board` or `318` to check only what has it in its name (one that matches nothing fails and lists the names), or the address of a lab that already runs. It needs Chrome (`CHROME_PATH`).
+
+The other pages' views are in `scripts/check-mission-control-pages.mjs` (`page nodes` and so on). They are held to what those pages share: no errors, nothing sideways, the bar's measures, one left line, one colour for a state's word, a sidebar dot that matches its page, and one spelling for a column or property.
 
 ## Live GPUI states
 

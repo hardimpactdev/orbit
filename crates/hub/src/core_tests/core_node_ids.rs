@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use laravel::config::Env;
-use orbit_hub_core::db::{hub_names, node_ids::upgrade, node_wire, replicas};
+use orbit_hub_core::db::{hub_names, node_ids::upgrade, node_wire};
 use orbit_hub_core::node_id::NodeId;
 use rusqlite::{Connection, types::Value};
 
@@ -191,9 +191,7 @@ fn former(path: &Path) {
         // These tests are about the identities alone. What builds on them has its own
         // (`what_builds_on_the_identities_survives_the_way_back`).
         let done = "INSERT INTO migrations (migration, batch) VALUES (?1, 0)";
-        // The labels go with the identities on the way back, so that release has none.
-        let kept = |migration: &&str| *migration != replicas::LABELS_MIGRATION;
-        for migration in app::ON_IDENTITIES.into_iter().filter(kept) {
+        for migration in built_later() {
             db.execute(done, [migration]).unwrap();
         }
         db.execute_batch(&format!(
@@ -298,9 +296,15 @@ pub(super) fn undo(path: &Path) {
     }));
 }
 
-/// The next start of the [`former`] Hub also makes what strict access needs.
+/// What builds on the identities, other than the transports of the orders: strict access and everything since.
+fn built_later() -> impl Iterator<Item = &'static str> {
+    let later = |migration: &&str| *migration > node_wire::MIGRATION;
+    app::built_on_identities().into_iter().filter(later)
+}
+
+/// The next start of the [`former`] Hub also makes what builds on the identities.
 fn with_access(db: &Connection) {
-    for migration in app::ON_IDENTITIES {
+    for migration in built_later() {
         let forget = "DELETE FROM migrations WHERE migration = ?1";
         db.execute(forget, [migration]).unwrap();
     }
@@ -322,6 +326,11 @@ fn what_builds_on_the_identities_survives_the_way_back() {
          INSERT INTO firewall_held_paths (operation_id, node, consumer_node, service, zone, port, protocol, path)
              SELECT 'o', a.id, b.id, 's', 'wireguard', 1, 'tcp', 'host' FROM nodes a, nodes b
              WHERE a.name = 'n1' AND b.name = 'n2';
+         INSERT INTO instance_unfinished_environments (id, operation_id, instance_id, written, created_at, side)
+             SELECT 9001, 'u', MIN(id), 'sealed', 't', 'web' FROM instances;
+         INSERT INTO firewall_held_paths (operation_id, node, consumer_node, service, zone, port, protocol, path, unfinished_id)
+             SELECT 'u', a.id, b.id, 's', 'wireguard', 2, 'tcp', 'host', 9001 FROM nodes a, nodes b
+             WHERE a.name = 'n1' AND b.name = 'n2';
          INSERT INTO websocket_apps (id, name, app_id, key, secret, credential_generation, created_at, revision)
              SELECT 7001, 'chat', '1', 'k', 's', 1, 't', 1;
          INSERT INTO websocket_app_targets (instance_id, websocket_app_id, created_at, updated_at)
@@ -339,7 +348,8 @@ fn what_builds_on_the_identities_survives_the_way_back() {
     let rows = |db: &Connection| {
         texts(
             db,
-            "SELECT node || ' ' || consumer_node FROM firewall_held_paths
+            "SELECT node || ' ' || consumer_node || ifnull(' ' || unfinished_id, '') FROM firewall_held_paths
+             UNION ALL SELECT id || ' ' || written || ' ' || side FROM instance_unfinished_environments
              UNION ALL SELECT node || ' ' || role FROM node_roles_served WHERE role = 'proof'
              UNION ALL SELECT listener_node || ' ' || worker_listener_node FROM websocket_app_targets
              UNION ALL SELECT side FROM websocket_unresolved_listeners
@@ -356,6 +366,8 @@ fn what_builds_on_the_identities_survives_the_way_back() {
     let db = open(&path);
     let named = [
         "n1 n2",
+        "n1 n2 9001",
+        "9001 sealed web",
         "n1 proof",
         "n1 n2",
         "web",
@@ -369,6 +381,21 @@ fn what_builds_on_the_identities_survives_the_way_back() {
     let db = open(&path);
     let ids = |names: &[String]| names.iter().map(|row| row.len()).collect::<Vec<_>>();
     assert_eq!(ids(&rows(&db)), ids(&identified));
+    sound(&db);
+
+    // The upgraded database still finds the paths of an unfinished environment by their index, and they go with it alone.
+    let plan: String = db
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT id FROM firewall_held_paths WHERE unfinished_id = 9001",
+            [],
+            |row| row.get(3),
+        )
+        .unwrap();
+    assert!(plan.contains("firewall_held_paths_unfinished"), "{plan}");
+    db.execute_batch("PRAGMA foreign_keys = ON; DELETE FROM instance_unfinished_environments;")
+        .unwrap();
+    let left = "SELECT port || ifnull(unfinished_id, '') FROM firewall_held_paths";
+    assert_eq!(texts(&db, left), ["1"]);
     sound(&db);
 }
 

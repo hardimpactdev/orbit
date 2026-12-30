@@ -10,7 +10,7 @@ use orbit_extension::{
     Host,
     ci::{
         CiScope, FailedAttempt, FailedCheckRun, FailedJob, FailureHistory, FailureHistoryQuery,
-        FailurePeer, FailureSignature, JobFailure,
+        FailurePeer, FailureSignature, HistoryGap, JobFailure,
     },
 };
 
@@ -68,8 +68,6 @@ pub(super) struct Finding {
     pub excerpt: Option<String>,
     /// The jobs of the base branch's recent pushes that failed the same way.
     pub base: BTreeSet<u64>,
-    /// Whether every recent run of the base branch and other work was listed and read.
-    pub compared: bool,
 }
 
 impl Finding {
@@ -84,7 +82,6 @@ impl Finding {
             history: "not compared".to_owned(),
             excerpt: None,
             base: BTreeSet::new(),
-            compared: false,
         }
     }
 
@@ -117,8 +114,6 @@ pub(super) struct Attribution {
     pub findings: Vec<Finding>,
     /// The checks a required context reports or is known to sum up, by name and job.
     pub required: BTreeSet<(String, Option<u64>)>,
-    /// The failed jobs of the base branch that every identified failure was compared with in full.
-    pub base_jobs: BTreeSet<u64>,
     /// The jobs that also have a failure which was taken out of `findings`, so their log is not the task's alone.
     pub mixed: BTreeSet<Option<u64>>,
 }
@@ -149,25 +144,18 @@ impl Attribution {
             .collect()
     }
 
-    /// Whether it cannot be told if check `name` fails the same way in `jobs`, the jobs that fail it on the base branch
-    /// now. Those jobs alone decide: a scan of older or other work that stopped early leaves nothing open here.
-    pub(super) fn uncompared(&self, name: &str, jobs: &BTreeSet<u64>) -> bool {
-        let read = !jobs.is_empty() && jobs.is_subset(&self.base_jobs);
-        self.of(name)
-            .any(|finding| !finding.compared && (!read || finding.signature.is_none()))
-    }
-
-    /// The jobs whose every failure is known not to be the task's.
-    pub(super) fn elsewhere(&self) -> BTreeSet<u64> {
+    /// A retry must cover only verified outages, including when a job has multiple findings.
+    pub(super) fn outage_jobs(&self) -> Option<BTreeSet<u64>> {
+        if self.findings.is_empty() || !self.mixed.is_empty() {
+            return None;
+        }
         self.findings
             .iter()
-            .filter(|finding| {
-                matches!(
-                    finding.whose,
-                    Whose::Unrelated | Whose::Shared | Whose::Infrastructure
-                )
+            .map(|finding| {
+                finding
+                    .job
+                    .filter(|_| finding.whose == Whose::Infrastructure)
             })
-            .filter_map(|finding| finding.job)
             .collect()
     }
 
@@ -425,9 +413,6 @@ async fn compare(
             }
         )
     };
-    if let Some(history) = &history {
-        result.base_jobs.extend(&history.base_jobs);
-    }
     let listed = if history.as_ref().is_some_and(|history| history.complete) {
         Compared::InFull
     } else {
@@ -439,12 +424,21 @@ async fn compare(
                 Ok(change) => relate(change, &job.name, failure),
                 Err(missing) => Relation::Unknown(missing.why()),
             };
-            let (shared, peers) =
-                shared(red.repository, history.as_ref(), &failure.signature).await;
-            let compared = if listed == Compared::InFull {
-                peers
-            } else {
+            let mut gaps = history.as_ref().map_or_else(
+                || BTreeSet::from([HistoryGap::GitHub]),
+                |history| history.gaps.clone(),
+            );
+            let shared = shared(
+                red.repository,
+                history.as_ref(),
+                &failure.signature,
+                &mut gaps,
+            )
+            .await;
+            let compared = if gaps.is_empty() {
                 listed
+            } else {
+                Compared::InPart
             };
             let (whose, note) = decide(&relation, shared.as_ref(), compared);
             let (history, base) = match shared {
@@ -453,10 +447,7 @@ async fn compare(
                     "no unrelated run of the last 24 hours fails this way".to_owned(),
                     BTreeSet::new(),
                 ),
-                None => (
-                    "no match, but the last 24 hours could not be read in full".to_owned(),
-                    BTreeSet::new(),
-                ),
+                None => (incomplete(&gaps), BTreeSet::new()),
             };
             result.findings.push(Finding {
                 check: job.name.clone(),
@@ -468,10 +459,31 @@ async fn compare(
                 history,
                 excerpt: None,
                 base,
-                compared: listed == Compared::InFull,
             });
         }
     }
+}
+
+/// Keep the reason in the finding, without including response bodies or log text.
+fn incomplete(gaps: &BTreeSet<HistoryGap>) -> String {
+    let mut why = "no match, but the last 24 hours could not be read in full".to_owned();
+    for gap in gaps {
+        let detail = match gap {
+            HistoryGap::BaseMatched => "all failures matched the base branch".to_owned(),
+            HistoryGap::RunLimit => "run listing limit reached".to_owned(),
+            HistoryGap::AttemptLimit(n) => format!("limit of {n} attempt reads reached"),
+            HistoryGap::LogLimit(n) => format!("limit of {n} log reads reached"),
+            HistoryGap::ScopeLimit(n) => format!("limit of {n} scope reads reached"),
+            HistoryGap::PeerLimit(n) => {
+                format!("more matches remain after {n} inconclusive pull requests")
+            }
+            HistoryGap::GitHub => "GitHub API read failed or returned incomplete data".to_owned(),
+            HistoryGap::ShortLog => "a log did not identify every failure".to_owned(),
+            HistoryGap::Cache => "the Hub could not access its failure history cache".to_owned(),
+        };
+        let _ = write!(why, " ({detail})");
+    }
+    why
 }
 
 /// Why a job whose log does not name every failure is not judged, with what the log shows.
@@ -700,7 +712,8 @@ async fn shared(
     repository: &Repository,
     history: Option<&FailureHistory>,
     signature: &FailureSignature,
-) -> (Option<Match>, Compared) {
+    gaps: &mut BTreeSet<HistoryGap>,
+) -> Option<Match> {
     let peers = || {
         history
             .into_iter()
@@ -721,9 +734,8 @@ async fn shared(
             what: seen(newest, "the base branch"),
             base: base().map(|peer| peer.job).collect(),
         };
-        return (Some(found), Compared::InFull);
+        return Some(found);
     }
-    let mut compared = Compared::InFull;
     let mut judged = 0;
     for peer in peers() {
         // Without a scope a run can prove nothing about its own change.
@@ -731,19 +743,20 @@ async fn shared(
             continue;
         };
         if judged == MAX_PEERS {
-            return (None, Compared::InPart);
+            gaps.insert(HistoryGap::PeerLimit(MAX_PEERS));
+            return None;
         }
         judged += 1;
         let change = match change(repository, number, &peer.head, peer.scope.as_ref()).await {
             Ok(change) => change,
             Err(Missing::Unfit(_)) => continue,
             Err(Missing::Unread(_)) => {
-                compared = Compared::InPart;
+                gaps.insert(HistoryGap::GitHub);
                 continue;
             }
         };
         if matches!(change.scope, Err(Missing::Unread(_))) {
-            compared = Compared::InPart;
+            gaps.insert(HistoryGap::GitHub);
             continue;
         }
         let failure = JobFailure {
@@ -758,15 +771,40 @@ async fn shared(
                 what: seen(peer, &format!("unrelated pull request #{number}")),
                 base: BTreeSet::new(),
             };
-            return (Some(found), Compared::InFull);
+            return Some(found);
         }
     }
-    (None, compared)
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_nonempty_set_of_verified_outages_can_rerun() {
+        let mut attribution = Attribution::default();
+        assert_eq!(attribution.outage_jobs(), None);
+        let mut outage = Finding::unknown("lint", Some(7), Some(10), "checkout failed");
+        outage.whose = Whose::Infrastructure;
+        attribution.findings.push(outage.clone());
+        assert_eq!(attribution.outage_jobs(), Some(BTreeSet::from([10])));
+        for whose in [
+            Whose::Unrelated,
+            Whose::Shared,
+            Whose::Uncertain,
+            Whose::Related,
+        ] {
+            attribution.findings.push(Finding {
+                whose,
+                ..outage.clone()
+            });
+            assert_eq!(attribution.outage_jobs(), None);
+            attribution.findings.pop();
+        }
+        attribution.findings[0].job = None;
+        assert_eq!(attribution.outage_jobs(), None);
+    }
 
     #[test]
     fn excerpt_renders_only_for_unidentified_findings_and_never_affects_attribution() {
@@ -787,7 +825,6 @@ mod tests {
             history: "the base branch failed the same way".into(),
             excerpt: None,
             base: BTreeSet::from([99]),
-            compared: true,
         };
         let identified_b = Finding {
             excerpt: Some("diagnostic tail should be ignored".into()),
@@ -795,12 +832,10 @@ mod tests {
         };
         let attr_a = Attribution {
             findings: vec![identified_a],
-            base_jobs: BTreeSet::from([99]),
             ..Attribution::default()
         };
         let attr_b = Attribution {
             findings: vec![identified_b],
-            base_jobs: BTreeSet::from([99]),
             ..Attribution::default()
         };
         let base_jobs = BTreeSet::from([99]);
@@ -809,7 +844,8 @@ mod tests {
             attr_a.fails_in("lint", &base_jobs),
             attr_b.fails_in("lint", &base_jobs)
         );
-        assert_eq!(attr_a.elsewhere(), attr_b.elsewhere());
+        assert_eq!(attr_a.outage_jobs(), attr_b.outage_jobs());
+        assert_eq!(attr_a.outage_jobs(), None);
         // Identified findings never render a diagnostic tail even if an excerpt were attached.
         assert_eq!(attr_b.diagnostic_tails(&Whose::ALL), "");
         assert_eq!(

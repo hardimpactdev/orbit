@@ -29,6 +29,9 @@ struct Observed {
     checks: Option<String>,
     additions: i64,
     deletions: i64,
+    is_draft: bool,
+    /// `None` while unknown: never read, or the last read could not tell.
+    in_merge_queue: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -43,8 +46,12 @@ pub(super) async fn load(ids: &str) -> Result<HashMap<i64, Card>> {
 
     // The link names its repository only in its URL, so the observed row must have the same URL. The observed source
     // must also still be the Project's repository: after a switch it names the old one until the next observation.
+    // A failed queue read keeps the stored membership, and the card has no notice for it. So it is unknown here under the
+    // same rule as the Hub's `queue_error`: the row's own error, or a later list that GitHub refused as a whole.
     let rows = sql(
-        "SELECT l.task_id, l.pull_request, p.state, p.checks_state, p.additions, p.deletions
+        "SELECT l.task_id, l.pull_request, p.state, p.checks_state, p.additions, p.deletions, p.is_draft,
+                CASE WHEN COALESCE(p.merge_queue_error, CASE WHEN s.merge_queue_refused_at > p.synced_at
+                          THEN s.merge_queue_error END) IS NULL THEN p.in_merge_queue END
          FROM task_publications l
          JOIN tasks t ON t.id = l.task_id
          JOIN projects j ON j.id = t.project_id
@@ -70,6 +77,8 @@ pub(super) async fn load(ids: &str) -> Result<HashMap<i64, Card>> {
                 checks: row.try_get(3)?,
                 additions: row.try_get(4)?,
                 deletions: row.try_get(5)?,
+                is_draft: row.try_get(6)?,
+                in_merge_queue: row.try_get(7)?,
             });
         }
     }
@@ -189,11 +198,23 @@ impl Card {
         view["pull_request"] = json!(self.pull);
         if self.pull.is_some() {
             // The recorded merge can be ahead of the last observation.
-            view["pull_request"]["state"] = if task.merged_at.is_some() {
-                json!("merged")
+            let state = if task.merged_at.is_some() {
+                Some("merged")
             } else {
-                json!(observed.map(|o| &o.state))
+                observed.map(|o| o.state.as_str())
             };
+            // An ended pull request is no draft and waits in no queue, whatever its row still says.
+            let (is_draft, in_merge_queue) = match state {
+                None => (None, None),
+                Some("open") => (
+                    observed.map(|o| o.is_draft),
+                    observed.and_then(|o| o.in_merge_queue),
+                ),
+                Some(_) => (Some(false), Some(false)),
+            };
+            view["pull_request"]["state"] = json!(state);
+            view["pull_request"]["is_draft"] = json!(is_draft);
+            view["pull_request"]["in_merge_queue"] = json!(in_merge_queue);
             view["pull_request"]["checks"] = json!(observed.and_then(|o| o.checks.as_ref()));
         }
     }

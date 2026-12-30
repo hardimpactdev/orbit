@@ -29,6 +29,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+orbit-host = { path = "../host" }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
 orbit-hub-databases = { path = "../hub-databases" }
