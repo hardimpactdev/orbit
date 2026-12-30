@@ -1835,6 +1835,45 @@ async fn initial_items() {
     assert_eq!(count(&f, "turn/start"), 0);
     assert!(waiting(&mut f).is_empty(), "a seed is no message");
 
+    // Every form of the shared matrix, in the first frame and in a retry's.
+    let (matrix, hidden) = crate::replay_tests::matrix();
+    let rows: Vec<Value> = matrix
+        .iter()
+        .enumerate()
+        .map(|(at, (text, _))| {
+            let kind = ["user_message", "assistant_message"][at % 2];
+            item(kind, text, json!({}))
+        })
+        .collect();
+    for (id, kind) in [(3, "broken"), (4, "after")] {
+        let mut seed = call(&f, id, kind);
+        // The newest 128, which is what Codex takes, and then the ones before.
+        for rows in rows.rchunks(100) {
+            seed.history = history(rows).into();
+            let started = f.session.start_call(seed.clone()).await;
+            assert_eq!(started.is_ok(), kind == "after");
+            f.session.stop_call(id).await;
+        }
+    }
+    let mut sent: Vec<Value> = all_frames(&f)
+        .iter()
+        .filter(|frame| frame["method"] == "thread/realtime/start")
+        .skip(2)
+        .map(|frame| frame["params"]["initialItems"].clone())
+        .collect();
+    let retried = sent.split_off(sent.len() / 2);
+    assert_eq!(sent, retried);
+    sent.reverse();
+    let sent = sent.iter().flat_map(|items| items.as_array().unwrap());
+    let texts: Vec<&str> = sent.map(|item| item["text"].as_str().unwrap()).collect();
+    let shown: Vec<&str> = matrix.iter().map(|(_, shown)| shown.as_str()).collect();
+    assert_eq!(texts, shown);
+    // The offers hold a synthetic password of their own.
+    let written = json!([texts, retried]).to_string();
+    for hidden in &hidden {
+        assert!(!written.contains(hidden), "Codex gets a credential");
+    }
+
     let long = "é😀x".repeat(20_000);
     let turns = |n: usize, text: &str| -> Vec<Value> {
         (0..n)

@@ -2566,6 +2566,17 @@ fn a_running_turn_shows_what_it_used_so_far() {
     );
 }
 
+/// The shared cases of `redact::conversation`: each text with what may be shown of it, and
+/// what must never show.
+pub(crate) fn matrix() -> (Vec<(String, String)>, Vec<String>) {
+    let matrix: Value = serde_json::from_str(include_str!(
+        "../../conn-provider-support/testdata/conversation.json"
+    ))
+    .unwrap();
+    let cases = from_json(matrix["cases"].clone()).unwrap();
+    (cases, from_json(matrix["hidden"].clone()).unwrap())
+}
+
 /// The frames of a voice call that Codex 0.180.0 sent for direct speech, synthetic words and
 /// ids: only `transcriptSegment` items are messages, each once by its thread, realtime session
 /// and item id.
@@ -2739,6 +2750,29 @@ fn realtime_direct_tail_once() {
     let shown = format!("{events:?}{outs:?}{next:?}");
     for hidden in ["wrapper", "synthetic", "ZGVtbzpwdw", "eHh4"] {
         assert!(!shown.contains(hidden), "{hidden}");
+    }
+
+    // Every form of the shared matrix, in both rows of a message.
+    let (matrix, hidden) = matrix();
+    for (at, (text, shown)) in matrix.iter().enumerate() {
+        let role = ["user", "assistant"][at % 2];
+        let outs = feed(
+            &mut mapper,
+            &[segment("rt4", &format!("m{at}"), role, text)],
+        );
+        let rows: Vec<Value> = outs
+            .iter()
+            .map(|out| match out {
+                Out::Event(event) => serde_json::to_value(event).unwrap(),
+                _ => panic!("speech is two events"),
+            })
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["message"]["text"], *shown);
+        assert_eq!(rows[1]["turnItem"]["text"], *shown);
+        assert_eq!(rows[1]["turnItem"]["messageId"], rows[0]["message"]["id"]);
+        let printed = format!("{outs:?}");
+        assert!(!hidden.iter().any(|hidden| printed.contains(hidden)));
     }
 
     // A long call keeps a bounded memory of what it heard.

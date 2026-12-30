@@ -718,6 +718,29 @@ mod tests {
         }
     }
 
+    /// The matrix that the seed of a call, emitted speech and stored speech are tested with too.
+    #[test]
+    fn conversation_matrix() {
+        let matrix: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/conversation.json")).unwrap();
+        let cases = matrix["cases"].as_array().unwrap();
+        let mut wrong = Vec::new();
+        for case in cases {
+            let shown = conversation(case[0].as_str().unwrap());
+            if shown != case[1] {
+                wrong.push(format!("{shown:?}\n  not {}", case[1]));
+            }
+            assert_eq!(conversation(&shown), shown, "read again");
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of {} (all values are synthetic):\n{}",
+            wrong.len(),
+            cases.len(),
+            wrong.join("\n")
+        );
+    }
+
     /// What is stored without its credentials is read again for the next call.
     #[test]
     fn conversation_leaves_its_own_marks() {

@@ -1,0 +1,513 @@
+{
+ "about": "What `redact::conversation` makes of a text: [text, shown]. Read by the tests of the rule and of each place that uses it. All values are synthetic.",
+ "hidden": [
+  "synthetic",
+  "eHh4",
+  "alpha",
+  "beta",
+  "gamma",
+  "delta"
+ ],
+ "cases": [
+  [
+   "# LF\nTOKEN_TYPE=Bearer\nTIMEOUT=-1\nREGION=west",
+   "# LF\nTOKEN_TYPE=Bearer\nTIMEOUT=-1\nREGION=west"
+  ],
+  [
+   "# LF\nTOKEN_TYPE=Bearer\nTIMEOUT=\nFILE=.env\nHOME_DIR=~/x\nGLOB=*\nNOTE=\"two words\"\nEMPTY=\"\"",
+   "# LF\nTOKEN_TYPE=Bearer\nTIMEOUT=\nFILE=.env\nHOME_DIR=~/x\nGLOB=*\nNOTE=\"two words\"\nEMPTY=\"\""
+  ],
+  [
+   "# LF\nTOKEN_TYPE=Bearer\nPLACE=<none>\nLIST=(a b)\n_PRIVATE=_x",
+   "# LF\nTOKEN_TYPE=Bearer\nPLACE=<none>\nLIST=(a b)\n_PRIVATE=_x"
+  ],
+  [
+   "# LF\nTOKEN_TYPE=Bearer\nexport TIMEOUT=-1\nexport SECRET=\" alpha beta gamma\"\nAUTH=Bearer\neHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=",
+   "# LF\nTOKEN_TYPE=Bearer\nexport TIMEOUT=-1\nexport SECRET=\"[REDACTED]\"\nAUTH=Bearer\n[REDACTED]"
+  ],
+  [
+   "# LF\ntokenType: Bearer\ntimeout: -1\n\"region\": west\n'zone': \"a b\"",
+   "# LF\ntokenType: Bearer\ntimeout: -1\n\"region\": west\n'zone': \"a b\""
+  ],
+  [
+   "# LF\nauth:\n  type: Basic\n  realm: the web",
+   "# LF\nauth:\n  type: Basic\n  realm: the web"
+  ],
+  [
+   "# LF\nTOKEN_TYPE=Bearer\nACCESS_TOKEN=-synthetic-secret\nTIMEOUT=-1",
+   "# LF\nTOKEN_TYPE=Bearer\nACCESS_TOKEN=[REDACTED]\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\nTOKEN_TYPE=Bearer\nTIMEOUT=-1\nAPI_KEY=\"syntheticopaquevalue\"",
+   "# LF\nTOKEN_TYPE=Bearer\nTIMEOUT=-1\nAPI_KEY=\"[REDACTED]\""
+  ],
+  [
+   "# LF\ntokenType: Bearer\n  accessToken: syntheticopaquevalue\nregion: west",
+   "# LF\ntokenType: Bearer\n  accessToken: [REDACTED]\nregion: west"
+  ],
+  [
+   "# LF\nsecret:\n  token: synthetic-secret-1\n  name: x",
+   "# LF\nsecret:\n  token: [REDACTED]\n  name: x"
+  ],
+  [
+   "# LF\naccessToken:\n  \"eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\"\nregion: west",
+   "# LF\naccessToken:\n  \"[REDACTED]\"\nregion: west"
+  ],
+  [
+   "# LF\ntype: Bearer\n  \"eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\"\nregion: west",
+   "# LF\ntype: Bearer\n  \"[REDACTED]\"\nregion: west"
+  ],
+  [
+   "# LF\naccessToken:\n  'eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg='\nregion: west",
+   "# LF\naccessToken:\n  '[REDACTED]'\nregion: west"
+  ],
+  [
+   "# LF\ntype: Bearer\n  'eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg='\nregion: west",
+   "# LF\ntype: Bearer\n  '[REDACTED]'\nregion: west"
+  ],
+  [
+   "# LF\naccessToken:\n  `eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=`\nregion: west",
+   "# LF\naccessToken:\n  `[REDACTED]`\nregion: west"
+  ],
+  [
+   "# LF\ntype: Bearer\n  `eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=`\nregion: west",
+   "# LF\ntype: Bearer\n  `[REDACTED]`\nregion: west"
+  ],
+  [
+   "# LF\naccessToken:\n  eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\nregion: west",
+   "# LF\naccessToken:\n  [REDACTED]\nregion: west"
+  ],
+  [
+   "# LF\ntype: Bearer\n  eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\nregion: west",
+   "# LF\ntype: Bearer\n  [REDACTED]\nregion: west"
+  ],
+  [
+   "# LF\n- \"accessToken\":\n    - \"eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\" # note\nregion: west",
+   "# LF\n- \"accessToken\":\n    - \"[REDACTED]\" # note\nregion: west"
+  ],
+  [
+   "# LF\nACCESS_TOKEN=eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\nTIMEOUT=-1",
+   "# LF\nACCESS_TOKEN=[REDACTED]\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\naccessToken: |\n  syntheticopaquevalue\nregion: west",
+   "# LF\naccessToken: |\n  [REDACTED]\nregion: west"
+  ],
+  [
+   "# LF\naccessToken: | \n  syntheticopaquevalue\nregion: west",
+   "# LF\naccessToken: | \n  [REDACTED]\nregion: west"
+  ],
+  [
+   "# LF\naccessToken: >- \n  syntheticopaquevalue\nregion: west",
+   "# LF\naccessToken: >- \n  [REDACTED]\nregion: west"
+  ],
+  [
+   "# LF\naccessToken: |\t \n  syntheticopaquevalue\nregion: west",
+   "# LF\naccessToken: |\t \n  [REDACTED]\nregion: west"
+  ],
+  [
+   "# LF\naccessToken: >+  \n  syntheticopaquevalue\nregion: west",
+   "# LF\naccessToken: >+  \n  [REDACTED]\nregion: west"
+  ],
+  [
+   "# LF\naccessToken: |2 \n  syntheticopaquevalue\nregion: west",
+   "# LF\naccessToken: |2 \n  [REDACTED]\nregion: west"
+  ],
+  [
+   "# LF\naccessToken: | # as is\n  syntheticopaquevalue\nregion: west",
+   "# LF\naccessToken: | # as is\n  [REDACTED]\nregion: west"
+  ],
+  [
+   "# LF\npassword: | \n  alpha beta\n  gamma\n\n  delta\nregion: west",
+   "# LF\npassword: | \n  [REDACTED]\nregion: west"
+  ],
+  [
+   "# LF\nPASSWORD=\" alpha beta gamma\" # note\nTIMEOUT=-1",
+   "# LF\nPASSWORD=\"[REDACTED]\" # note\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\nPASSWORD = \" alpha beta gamma\" # note\nTIMEOUT=-1",
+   "# LF\nPASSWORD = \"[REDACTED]\" # note\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\npassword: \" alpha beta gamma\" # note\nTIMEOUT=-1",
+   "# LF\npassword: \"[REDACTED]\" # note\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\n\"password\": \" alpha beta gamma\" # note\nTIMEOUT=-1",
+   "# LF\n\"password\": \"[REDACTED]\" # note\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\n**Password**: \" alpha beta gamma\" # note\nTIMEOUT=-1",
+   "# LF\n**Password**: \"[REDACTED]\" # note\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\nexport PASSWORD=\" alpha beta gamma\" # note\nTIMEOUT=-1",
+   "# LF\nexport PASSWORD=\"[REDACTED]\" # note\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\nPASSWORD=' alpha beta gamma' # note\nTIMEOUT=-1",
+   "# LF\nPASSWORD='[REDACTED]' # note\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\nPASSWORD = ' alpha beta gamma' # note\nTIMEOUT=-1",
+   "# LF\nPASSWORD = '[REDACTED]' # note\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\npassword: ' alpha beta gamma' # note\nTIMEOUT=-1",
+   "# LF\npassword: '[REDACTED]' # note\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\n\"password\": ' alpha beta gamma' # note\nTIMEOUT=-1",
+   "# LF\n\"password\": '[REDACTED]' # note\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\n**Password**: ' alpha beta gamma' # note\nTIMEOUT=-1",
+   "# LF\n**Password**: '[REDACTED]' # note\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\nexport PASSWORD=' alpha beta gamma' # note\nTIMEOUT=-1",
+   "# LF\nexport PASSWORD='[REDACTED]' # note\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\nPASSWORD=` alpha beta gamma` # note\nTIMEOUT=-1",
+   "# LF\nPASSWORD=`[REDACTED]` # note\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\nPASSWORD = ` alpha beta gamma` # note\nTIMEOUT=-1",
+   "# LF\nPASSWORD = `[REDACTED]` # note\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\npassword: ` alpha beta gamma` # note\nTIMEOUT=-1",
+   "# LF\npassword: `[REDACTED]` # note\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\n\"password\": ` alpha beta gamma` # note\nTIMEOUT=-1",
+   "# LF\n\"password\": `[REDACTED]` # note\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\n**Password**: ` alpha beta gamma` # note\nTIMEOUT=-1",
+   "# LF\n**Password**: `[REDACTED]` # note\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\nexport PASSWORD=` alpha beta gamma` # note\nTIMEOUT=-1",
+   "# LF\nexport PASSWORD=`[REDACTED]` # note\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\npassword:\n  \" alpha beta gamma \"\nregion: west",
+   "# LF\npassword:\n  \"[REDACTED]\"\nregion: west"
+  ],
+  [
+   "# LF\nPASSWORD=\"alpha \\\"beta\\\" gamma\"\nTIMEOUT=-1",
+   "# LF\nPASSWORD=\"[REDACTED]\"\nTIMEOUT=-1"
+  ],
+  [
+   "# LF\npassword: 'alpha''s beta'\nregion: west",
+   "# LF\npassword: '[REDACTED]'\nregion: west"
+  ],
+  [
+   "# LF\ndon't use PASSWORD=' alpha beta gamma' here",
+   "# LF\ndon't use PASSWORD='[REDACTED]' here"
+  ],
+  [
+   "# CRLF\r\nTOKEN_TYPE=Bearer\r\nTIMEOUT=-1\r\nREGION=west",
+   "# CRLF\r\nTOKEN_TYPE=Bearer\r\nTIMEOUT=-1\r\nREGION=west"
+  ],
+  [
+   "# CRLF\r\nTOKEN_TYPE=Bearer\r\nTIMEOUT=\r\nFILE=.env\r\nHOME_DIR=~/x\r\nGLOB=*\r\nNOTE=\"two words\"\r\nEMPTY=\"\"",
+   "# CRLF\r\nTOKEN_TYPE=Bearer\r\nTIMEOUT=\r\nFILE=.env\r\nHOME_DIR=~/x\r\nGLOB=*\r\nNOTE=\"two words\"\r\nEMPTY=\"\""
+  ],
+  [
+   "# CRLF\r\nTOKEN_TYPE=Bearer\r\nPLACE=<none>\r\nLIST=(a b)\r\n_PRIVATE=_x",
+   "# CRLF\r\nTOKEN_TYPE=Bearer\r\nPLACE=<none>\r\nLIST=(a b)\r\n_PRIVATE=_x"
+  ],
+  [
+   "# CRLF\r\nTOKEN_TYPE=Bearer\r\nexport TIMEOUT=-1\r\nexport SECRET=\" alpha beta gamma\"\r\nAUTH=Bearer\r\neHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=",
+   "# CRLF\r\nTOKEN_TYPE=Bearer\r\nexport TIMEOUT=-1\r\nexport SECRET=\"[REDACTED]\"\r\nAUTH=Bearer\r\n[REDACTED]"
+  ],
+  [
+   "# CRLF\r\ntokenType: Bearer\r\ntimeout: -1\r\n\"region\": west\r\n'zone': \"a b\"",
+   "# CRLF\r\ntokenType: Bearer\r\ntimeout: -1\r\n\"region\": west\r\n'zone': \"a b\""
+  ],
+  [
+   "# CRLF\r\nauth:\r\n  type: Basic\r\n  realm: the web",
+   "# CRLF\r\nauth:\r\n  type: Basic\r\n  realm: the web"
+  ],
+  [
+   "# CRLF\r\nTOKEN_TYPE=Bearer\r\nACCESS_TOKEN=-synthetic-secret\r\nTIMEOUT=-1",
+   "# CRLF\r\nTOKEN_TYPE=Bearer\r\nACCESS_TOKEN=[REDACTED]\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\nTOKEN_TYPE=Bearer\r\nTIMEOUT=-1\r\nAPI_KEY=\"syntheticopaquevalue\"",
+   "# CRLF\r\nTOKEN_TYPE=Bearer\r\nTIMEOUT=-1\r\nAPI_KEY=\"[REDACTED]\""
+  ],
+  [
+   "# CRLF\r\ntokenType: Bearer\r\n  accessToken: syntheticopaquevalue\r\nregion: west",
+   "# CRLF\r\ntokenType: Bearer\r\n  accessToken: [REDACTED]\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\nsecret:\r\n  token: synthetic-secret-1\r\n  name: x",
+   "# CRLF\r\nsecret:\r\n  token: [REDACTED]\r\n  name: x"
+  ],
+  [
+   "# CRLF\r\naccessToken:\r\n  \"eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\"\r\nregion: west",
+   "# CRLF\r\naccessToken:\r\n  \"[REDACTED]\"\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\ntype: Bearer\r\n  \"eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\"\r\nregion: west",
+   "# CRLF\r\ntype: Bearer\r\n  \"[REDACTED]\"\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\naccessToken:\r\n  'eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg='\r\nregion: west",
+   "# CRLF\r\naccessToken:\r\n  '[REDACTED]'\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\ntype: Bearer\r\n  'eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg='\r\nregion: west",
+   "# CRLF\r\ntype: Bearer\r\n  '[REDACTED]'\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\naccessToken:\r\n  `eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=`\r\nregion: west",
+   "# CRLF\r\naccessToken:\r\n  `[REDACTED]`\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\ntype: Bearer\r\n  `eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=`\r\nregion: west",
+   "# CRLF\r\ntype: Bearer\r\n  `[REDACTED]`\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\naccessToken:\r\n  eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\r\nregion: west",
+   "# CRLF\r\naccessToken:\r\n  [REDACTED]\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\ntype: Bearer\r\n  eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\r\nregion: west",
+   "# CRLF\r\ntype: Bearer\r\n  [REDACTED]\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\n- \"accessToken\":\r\n    - \"eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\" # note\r\nregion: west",
+   "# CRLF\r\n- \"accessToken\":\r\n    - \"[REDACTED]\" # note\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\nACCESS_TOKEN=eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\r\nTIMEOUT=-1",
+   "# CRLF\r\nACCESS_TOKEN=[REDACTED]\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\naccessToken: |\r\n  syntheticopaquevalue\r\nregion: west",
+   "# CRLF\r\naccessToken: |\r\n  [REDACTED]\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\naccessToken: | \r\n  syntheticopaquevalue\r\nregion: west",
+   "# CRLF\r\naccessToken: | \r\n  [REDACTED]\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\naccessToken: >- \r\n  syntheticopaquevalue\r\nregion: west",
+   "# CRLF\r\naccessToken: >- \r\n  [REDACTED]\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\naccessToken: |\t \r\n  syntheticopaquevalue\r\nregion: west",
+   "# CRLF\r\naccessToken: |\t \r\n  [REDACTED]\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\naccessToken: >+  \r\n  syntheticopaquevalue\r\nregion: west",
+   "# CRLF\r\naccessToken: >+  \r\n  [REDACTED]\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\naccessToken: |2 \r\n  syntheticopaquevalue\r\nregion: west",
+   "# CRLF\r\naccessToken: |2 \r\n  [REDACTED]\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\naccessToken: | # as is\r\n  syntheticopaquevalue\r\nregion: west",
+   "# CRLF\r\naccessToken: | # as is\r\n  [REDACTED]\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\npassword: | \r\n  alpha beta\r\n  gamma\r\n\r\n  delta\r\nregion: west",
+   "# CRLF\r\npassword: | \r\n  [REDACTED]\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\nPASSWORD=\" alpha beta gamma\" # note\r\nTIMEOUT=-1",
+   "# CRLF\r\nPASSWORD=\"[REDACTED]\" # note\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\nPASSWORD = \" alpha beta gamma\" # note\r\nTIMEOUT=-1",
+   "# CRLF\r\nPASSWORD = \"[REDACTED]\" # note\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\npassword: \" alpha beta gamma\" # note\r\nTIMEOUT=-1",
+   "# CRLF\r\npassword: \"[REDACTED]\" # note\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\n\"password\": \" alpha beta gamma\" # note\r\nTIMEOUT=-1",
+   "# CRLF\r\n\"password\": \"[REDACTED]\" # note\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\n**Password**: \" alpha beta gamma\" # note\r\nTIMEOUT=-1",
+   "# CRLF\r\n**Password**: \"[REDACTED]\" # note\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\nexport PASSWORD=\" alpha beta gamma\" # note\r\nTIMEOUT=-1",
+   "# CRLF\r\nexport PASSWORD=\"[REDACTED]\" # note\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\nPASSWORD=' alpha beta gamma' # note\r\nTIMEOUT=-1",
+   "# CRLF\r\nPASSWORD='[REDACTED]' # note\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\nPASSWORD = ' alpha beta gamma' # note\r\nTIMEOUT=-1",
+   "# CRLF\r\nPASSWORD = '[REDACTED]' # note\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\npassword: ' alpha beta gamma' # note\r\nTIMEOUT=-1",
+   "# CRLF\r\npassword: '[REDACTED]' # note\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\n\"password\": ' alpha beta gamma' # note\r\nTIMEOUT=-1",
+   "# CRLF\r\n\"password\": '[REDACTED]' # note\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\n**Password**: ' alpha beta gamma' # note\r\nTIMEOUT=-1",
+   "# CRLF\r\n**Password**: '[REDACTED]' # note\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\nexport PASSWORD=' alpha beta gamma' # note\r\nTIMEOUT=-1",
+   "# CRLF\r\nexport PASSWORD='[REDACTED]' # note\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\nPASSWORD=` alpha beta gamma` # note\r\nTIMEOUT=-1",
+   "# CRLF\r\nPASSWORD=`[REDACTED]` # note\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\nPASSWORD = ` alpha beta gamma` # note\r\nTIMEOUT=-1",
+   "# CRLF\r\nPASSWORD = `[REDACTED]` # note\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\npassword: ` alpha beta gamma` # note\r\nTIMEOUT=-1",
+   "# CRLF\r\npassword: `[REDACTED]` # note\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\n\"password\": ` alpha beta gamma` # note\r\nTIMEOUT=-1",
+   "# CRLF\r\n\"password\": `[REDACTED]` # note\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\n**Password**: ` alpha beta gamma` # note\r\nTIMEOUT=-1",
+   "# CRLF\r\n**Password**: `[REDACTED]` # note\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\nexport PASSWORD=` alpha beta gamma` # note\r\nTIMEOUT=-1",
+   "# CRLF\r\nexport PASSWORD=`[REDACTED]` # note\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\npassword:\r\n  \" alpha beta gamma \"\r\nregion: west",
+   "# CRLF\r\npassword:\r\n  \"[REDACTED]\"\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\nPASSWORD=\"alpha \\\"beta\\\" gamma\"\r\nTIMEOUT=-1",
+   "# CRLF\r\nPASSWORD=\"[REDACTED]\"\r\nTIMEOUT=-1"
+  ],
+  [
+   "# CRLF\r\npassword: 'alpha''s beta'\r\nregion: west",
+   "# CRLF\r\npassword: '[REDACTED]'\r\nregion: west"
+  ],
+  [
+   "# CRLF\r\ndon't use PASSWORD=' alpha beta gamma' here",
+   "# CRLF\r\ndon't use PASSWORD='[REDACTED]' here"
+  ],
+  [
+   "**Token**: synthetic-secret (staging)",
+   "**Token**: [REDACTED] (staging)"
+  ],
+  [
+   "**Token**: \" alpha beta gamma\" (staging)",
+   "**Token**: \"[REDACTED]\" (staging)"
+  ],
+  [
+   "**Token:** synthetic-secret (staging)",
+   "**Token:** [REDACTED] (staging)"
+  ],
+  [
+   "**Token:** \" alpha beta gamma\" (staging)",
+   "**Token:** \"[REDACTED]\" (staging)"
+  ],
+  [
+   "__Token__: synthetic-secret (staging)",
+   "__Token__: [REDACTED] (staging)"
+  ],
+  [
+   "__Token__: \" alpha beta gamma\" (staging)",
+   "__Token__: \"[REDACTED]\" (staging)"
+  ],
+  [
+   "`token`: synthetic-secret (staging)",
+   "`token`: [REDACTED] (staging)"
+  ],
+  [
+   "`token`: \" alpha beta gamma\" (staging)",
+   "`token`: \"[REDACTED]\" (staging)"
+  ],
+  [
+   "`token:` synthetic-secret (staging)",
+   "`token:` [REDACTED] (staging)"
+  ],
+  [
+   "`token:` \" alpha beta gamma\" (staging)",
+   "`token:` \"[REDACTED]\" (staging)"
+  ],
+  [
+   "\"token:\" synthetic-secret (staging)",
+   "\"token:\" [REDACTED] (staging)"
+  ],
+  [
+   "\"token:\" \" alpha beta gamma\" (staging)",
+   "\"token:\" \"[REDACTED]\" (staging)"
+  ],
+  [
+   "**The token:** synthetic-secret (staging)",
+   "**The token:** [REDACTED] (staging)"
+  ],
+  [
+   "**The token:** \" alpha beta gamma\" (staging)",
+   "**The token:** \"[REDACTED]\" (staging)"
+  ],
+  [
+   "Token (old): synthetic-secret (staging)",
+   "Token (old): [REDACTED] (staging)"
+  ],
+  [
+   "Token (old): \" alpha beta gamma\" (staging)",
+   "Token (old): \"[REDACTED]\" (staging)"
+  ],
+  [
+   "{\\\"token\\\": \\\" alpha beta gamma\\\", \\\"x\\\": 1}",
+   "{\\\"token\\\": \\\"[REDACTED]\\\", \\\"x\\\": 1}"
+  ],
+  [
+   "\"\"token\"\": \"\"alpha beta\"\", ok",
+   "\"\"token\"\": \"\"[REDACTED]\"\", ok"
+  ],
+  [
+   "token: \"\"\"alpha \"beta\" gamma\"\"\" ok",
+   "token: \"\"\"[REDACTED]\"\"\" ok"
+  ],
+  [
+   "Authorization: Bearer \"syntheticopaquevalue\" (staging)",
+   "Authorization: [REDACTED] \"[REDACTED]\" (staging)"
+  ],
+  [
+   "read -p \"Enter password: \" value && echo \"done\"",
+   "read -p \"Enter password: \" value && echo \"done\""
+  ],
+  [
+   "headers = \"Bearer \" + value + \"\\n\"",
+   "headers = \"Bearer \" + value + \"\\n\""
+  ],
+  [
+   "print('Basic ' + encoded)",
+   "print('Basic ' + encoded)"
+  ],
+  [
+   "**Token**: a short name for it, and `Secret`: 32 random bytes",
+   "**Token**: a short name for it, and `Secret`: 32 random bytes"
+  ],
+  [
+   "token: \"\", password: ''",
+   "token: \"\", password: ''"
+  ]
+ ]
+}

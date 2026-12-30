@@ -57,7 +57,8 @@ while IFS= read -r line; do
         heard s7 user 'accessToken:\n  \"eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\"\nok'
         heard s8 user 'type: Bearer\r\n  \"eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=\"\r\nok'
         heard s9 assistant '**Token**: synthetic-secret (staging)' ;;
-      esac ;;
+      esac
+      case "$line" in *'s=matrix'*) cat "$0.speech" ;; esac ;;
     *'"method":"thread/realtime/stop"'*)
       emit "{\"id\":$id,\"result\":{}}"
       if [ "$slow" = 1 ]; then
@@ -347,6 +348,47 @@ async fn a_spoken_credential_is_not_stored() {
         "**Token**: [REDACTED] (staging)",
     ] {
         assert_eq!(shown(&view, said), (1, 1), "{said}: {}", view["messages"]);
+    }
+    world.close().await;
+}
+
+/// Every form of the shared matrix of `redact::conversation`, as both stored rows.
+#[tokio::test]
+async fn no_spoken_form_of_a_credential_is_stored() {
+    let matrix: Value = serde_json::from_str(include_str!(
+        "../../conn-provider-support/testdata/conversation.json"
+    ))
+    .expect("the matrix");
+    let cases = matrix["cases"].as_array().expect("cases");
+    let world = World::open("matrix", &["t1"]).await;
+    let frames: Vec<String> = cases
+        .iter()
+        .enumerate()
+        .map(|(at, case)| {
+            let role = ["user", "assistant"][at % 2];
+            let item = json!({"type": "transcriptSegment", "realtimeSessionId": "rtm",
+                "id": format!("m{at}"), "role": role, "text": case[0]});
+            let params = json!({"threadId": "th1", "item": item});
+            format!(
+                "{}\n",
+                json!({"method": "thread/realtime/item/completed", "params": params})
+            )
+        })
+        .collect();
+    std::fs::write(world.dir.join("codex.speech"), frames.concat()).expect("speech");
+    let mut call = world.call("t1", "c", "matrix");
+    answered(&mut call).await;
+    world.hang_up("t1", "c", &mut call).await;
+    let view = world.view("t1").await;
+    for case in cases {
+        let text = case[1].as_str().expect("a text");
+        assert_eq!(shown(&view, text), (1, 1), "{text:?}");
+    }
+    let events = world.engine.stored_events(0, 10_000).await.expect("events");
+    let stored = format!("{view}{}", serde_json::to_string(&events).expect("json"));
+    for hidden in matrix["hidden"].as_array().expect("hidden") {
+        let hidden = hidden.as_str().expect("a text");
+        assert!(!stored.contains(hidden), "a credential is stored");
     }
     world.close().await;
 }
