@@ -187,6 +187,7 @@ export function ApiRequestEditor({
               rows: formRows(request),
               noun: "field",
               empty: "The form has no fields.",
+              multiline: true,
               onChange: (form) => onChange({ form, body: formBody(form) }),
             }
           : null;

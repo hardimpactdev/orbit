@@ -21,7 +21,7 @@ export function BarGroup({ className, ...props }: ComponentProps<"div">) {
     <div
       className={cn(
         CONTAINER,
-        "flex shrink-0 items-center gap-0.5 px-px outline-ring has-[input:not([type=checkbox]):focus]:outline-1",
+        "flex shrink-0 items-center gap-0.5 px-px outline-ring has-[input:not([type=checkbox]):focus]:outline-1 has-[textarea:focus]:outline-1",
         className,
       )}
       {...props}
@@ -30,8 +30,8 @@ export function BarGroup({ className, ...props }: ComponentProps<"div">) {
 }
 
 /** A short line in a container, between two of its parts. */
-export function BarDivider() {
-  return <i aria-hidden className="h-3.5 w-px shrink-0 bg-line" />;
+export function BarDivider({ className }: { className?: string }) {
+  return <i aria-hidden className={cn("h-3.5 w-px shrink-0 bg-line", className)} />;
 }
 
 /** A control in a container. With only an icon it is square; `caret` is for one that opens a menu. */

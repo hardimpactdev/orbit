@@ -10,12 +10,20 @@ export interface NameValueRowsHandle {
   add: () => void;
 }
 
+/** `text` from a textarea, which has "\n" for every line break, with those that `before` had. */
+function withLineBreaks(text: string, before: string): string {
+  const breaks = before.match(/\r\n?|\n/g) ?? [];
+  let index = 0;
+  return text.replace(/\n/g, () => breaks[index++] ?? breaks.at(-1) ?? "\n");
+}
+
 /** Names with values, each in a container: whether it counts, the name, the value, and a button that
  * removes it. The button that adds one stands on the bar over the list and calls `add`. */
 export function NameValueRows({
   rows,
   noun,
   empty,
+  multiline = false,
   onChange,
   ref,
 }: {
@@ -24,6 +32,8 @@ export function NameValueRows({
   noun: string;
   /** What stands there without any row. */
   empty: string;
+  /** A value can have more than one line. */
+  multiline?: boolean;
   onChange: (rows: readonly KeyValueRow[]) => void;
   ref?: Ref<NameValueRowsHandle>;
 }) {
@@ -52,44 +62,81 @@ export function NameValueRows({
   return (
     <div ref={list} className="flex shrink-0 flex-col gap-1">
       {rows.map((row, index) => {
-        const field = (key: "name" | "value") => (
-          <input
-            value={row[key]}
-            onChange={(event) => update(row.id, { [key]: event.target.value })}
-            placeholder={key === "name" ? Noun : "Value"}
-            aria-label={`${Noun} ${key}`}
-            spellCheck={false}
-            autoComplete="off"
-            className={cn(
-              "h-full min-w-0 bg-transparent font-mono text-xs leading-5 text-ellipsis outline-none placeholder:text-muted-foreground/70",
-              key === "name" ? "w-0 shrink-0 basis-2/5" : "w-0 flex-1",
-              row.enabled ? "text-foreground" : "text-muted-foreground/75",
-            )}
-          />
+        const fieldClass = cn(
+          "w-0 min-w-0 bg-transparent font-mono text-xs outline-none placeholder:text-muted-foreground/70",
+          row.enabled ? "text-foreground" : "text-muted-foreground/75",
         );
+        const lineClass = "h-6.5 leading-5 text-ellipsis";
         return (
           <BarGroup
             key={row.id}
             role="group"
             aria-label={row.name || `New ${noun}`}
-            className="group gap-2 ps-[9px]"
+            className="group h-auto min-h-7 items-start gap-2 ps-[9px]"
           >
             <Checkbox
+              className="mt-1.5"
               checked={row.enabled}
               onChange={(event) => update(row.id, { enabled: event.target.checked })}
               aria-label={row.enabled ? `Disable ${noun}` : `Enable ${noun}`}
             />
-            <BarDivider />
-            {field("name")}
-            <BarDivider />
-            {field("value")}
+            <BarDivider className="mt-1.5" />
+            <input
+              value={row.name}
+              onChange={(event) => update(row.id, { name: event.target.value })}
+              placeholder={Noun}
+              aria-label={`${Noun} name`}
+              spellCheck={false}
+              autoComplete="off"
+              className={cn(fieldClass, lineClass, "shrink-0 basis-2/5")}
+            />
+            <BarDivider className="mt-1.5" />
+            {multiline ? (
+              // One line high, and higher with the line breaks its text has. A long line scrolls.
+              <textarea
+                rows={1}
+                value={row.value.replace(/\r\n?/g, "\n")}
+                onChange={(event) =>
+                  update(row.id, { value: withLineBreaks(event.target.value, row.value) })
+                }
+                onKeyDown={(event) => {
+                  // Enter alone does as little as in a field of one line.
+                  if (
+                    event.key === "Enter" &&
+                    !event.shiftKey &&
+                    !event.altKey &&
+                    !event.nativeEvent.isComposing
+                  ) {
+                    event.preventDefault();
+                  }
+                }}
+                placeholder="Value"
+                aria-label={`${Noun} value`}
+                spellCheck={false}
+                autoComplete="off"
+                className={cn(
+                  fieldClass,
+                  "field-sizing-content max-h-56 flex-1 resize-none overflow-x-hidden overflow-y-auto py-1 leading-[18px] whitespace-pre not-focus:text-ellipsis",
+                )}
+              />
+            ) : (
+              <input
+                value={row.value}
+                onChange={(event) => update(row.id, { value: event.target.value })}
+                placeholder="Value"
+                aria-label={`${Noun} value`}
+                spellCheck={false}
+                autoComplete="off"
+                className={cn(fieldClass, lineClass, "flex-1")}
+              />
+            )}
             <Tooltip
               label={`Remove ${noun}`}
               render={
                 <BarButton
                   icon="close"
                   aria-label={`Remove ${noun}`}
-                  className="opacity-0 group-focus-within:opacity-100 group-hover:opacity-100"
+                  className="mt-px opacity-0 group-focus-within:opacity-100 group-hover:opacity-100"
                   onClick={(event) => {
                     // From the keyboard the cursor goes on to the next row.
                     if (event.detail === 0 && rows.length > 1) next.current = index;
