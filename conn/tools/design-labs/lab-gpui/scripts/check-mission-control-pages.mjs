@@ -116,10 +116,10 @@ const look = () => {
   // A table's words, and what is said under it, stand under the search's drawn icon instead, and so do the
   // Dashboard's, as the Tasks page's statistics.
   const line = root.querySelector(".mcx-table") ? 16 : 12;
-  // A list's cards have their words on that line too, and so have their titles.
-  starts(".mcx-card, .mcx-group-head", "own", (element) => (element.closest(".mcx-body") ? 12 : 8));
+  // A list's groups have their words on that line too, and so have their titles; an item's page has its title's.
+  starts(".mcx-card, .mcx-group-head", "own", (element) => (element.closest(".mc-detail") ? 12 : 16));
   starts(".mcx-recording-what, .mcx-dashboard-verdict", "page", (element) => (element.closest(".mc-detail") ? 12 : 16));
-  starts(".mcx-table:not(.mcx-card .mcx-table)", "page", 16);
+  starts(".mcx-table:not(.mcx-card .mcx-table)", "page", (element) => (element.closest(".mc-detail") ? 12 : 16));
   starts(".mc-properties:not(.mcx-card .mc-properties, dialog .mc-properties)", "page", 12);
   starts(".mc-detail-head h2, .mc-detail-notice, .mcx-cards > p, .mc-detail-content > p, .mc-rows:not(.mcx-card .mc-rows)", "page", 12);
   starts(".mcx-body > p", "page", line);
@@ -148,7 +148,7 @@ const look = () => {
     }
   }
 
-  // Every table has one style, in a card or not.
+  // Every table has one style, in a group or not, and touches both sides of its page or column.
   for (const cell of root.querySelectorAll(".mcx-table :is(th, tbody tr:first-child td)")) {
     const [style, box] = [getComputedStyle(cell), cell.getBoundingClientRect()];
     if (!visible(cell) || style.visibility === "collapse" || box.height < 2) continue;

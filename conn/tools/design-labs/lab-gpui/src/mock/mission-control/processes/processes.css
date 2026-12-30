@@ -16,6 +16,9 @@
 .mcx-processes-list .mcx-group + .mcx-group thead {
   visibility: collapse;
 }
+.mcx .mcx-processes-list .mcx-group + .mcx-group tbody tr:first-child td {
+  border-top: 1px solid var(--row-line);
+}
 .mcx-processes-list td[data-align="end"],
 .mcx-processes-figure {
   font-variant-numeric: tabular-nums;

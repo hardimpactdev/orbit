@@ -21,7 +21,7 @@
 }
 /* Input and result: the names are the order's own, so they are written as code and have no icons. */
 .panel .mcx-operations-data .mc-properties {
-  padding-inline-start: 8px;
+  padding-inline-start: var(--mcx-text);
 }
 .panel .mcx-operations-data dt {
   font: 12px/20px "JetBrains Mono", ui-monospace, monospace;

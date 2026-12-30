@@ -115,7 +115,7 @@ export function NodeFirewall({ node, say, open }: { node: NodeRecord; say: (resu
           key: "actions",
           label: "",
           align: "end",
-          width: "40px",
+          width: "44px",
           cell: ({ rule, name }) => rule && <InlineIconButton icon="delete" label={`Remove ${name}`} onClick={() => remove(rule)} />,
         },
       ]}

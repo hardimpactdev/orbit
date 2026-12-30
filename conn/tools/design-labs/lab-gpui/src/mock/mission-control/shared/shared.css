@@ -91,12 +91,11 @@
   border-radius: var(--control-inner-corner);
 }
 
-/* The table: from edge to edge of its page or card, a line between the rows. */
-/* The headings stand on a slightly lighter ground than the rows; in light, where nothing is lighter, a slightly darker. */
+/* The table: from edge to edge of its page or column, a line between the rows and on both sides of the headings. Its rows
+   have the page's ground, its headings a slightly lighter one; in light, where nothing is lighter, a slightly darker. */
 .mcx-table {
   --row-line: var(--list-line);
-  --mcx-ground: var(--side);
-  --mcx-head-fill: color-mix(in oklab, var(--mcx-ground) 96%, var(--ink));
+  --mcx-head-fill: color-mix(in oklab, var(--side) 96%, var(--ink));
   min-width: 0;
 }
 .mcx .mcx-table table {
@@ -125,16 +124,12 @@
   font-size: 13px;
   line-height: 20px;
 }
-/* In a card they stand on the card's line. Under a list's bar that is the search's too, for the cards' titles and all
-   else in them; on an item's page it is that of the title and the tabs. */
-.mcx-card .mcx-table {
+/* In a group they stand on its line, with its title; on an item's page on that of the page's title. */
+.mc-detail .mcx-table {
+  --mcx-edge: 12px;
+}
+.mcx-group .mcx-table {
   --mcx-edge: var(--mcx-text);
-}
-.mcx-body .mcx-card {
-  --mcx-text: calc(var(--field-pad) + 1px);
-}
-.mcx-body .mcx-group-head {
-  padding-inline-start: calc(var(--field-pad) + 2px);
 }
 /* With a second line, the same room over the first and under the second. */
 .mcx .mcx-table td:has(> .mcx-row-detail) {
@@ -219,7 +214,7 @@
 }
 .mcx .mcx-table th {
   height: var(--mcx-head);
-  border-bottom: 0;
+  border-top: 1px solid var(--row-line);
   background: var(--mcx-head-fill);
   /* As readable on this ground as muted text is on the page: 4.5:1 or more. */
   color: color-mix(in srgb, var(--muted) 90%, var(--ink));
@@ -227,29 +222,6 @@
   font-weight: 500;
   letter-spacing: 0.03em;
   text-transform: uppercase;
-}
-/* Together the headings are one shape with the inputs' corners at its foot. A corner is cut out in the rows' ground, so
-   that no row shows in it while it scrolls under them. */
-.mcx .mcx-table th:is(:first-child, :last-child) {
-  --cut: #0000 calc(var(--control-corner) - 0.5px), var(--mcx-ground) calc(var(--control-corner) + 0.5px);
-  --foot: var(--control-corner) var(--control-corner);
-  --top: var(--mcx-head-top, 0) var(--mcx-head-top, 0);
-}
-.mcx .mcx-table th:first-child {
-  background:
-    radial-gradient(circle at 100% 0, var(--cut)) 0 100% / var(--foot) no-repeat,
-    radial-gradient(circle at 100% 100%, var(--cut)) 0 0 / var(--top) no-repeat,
-    var(--mcx-head-fill);
-}
-.mcx .mcx-table th:last-child {
-  background:
-    radial-gradient(circle at 0 0, var(--cut)) 100% 100% / var(--foot) no-repeat,
-    radial-gradient(circle at 0 100%, var(--cut)) 100% 0 / var(--top) no-repeat,
-    var(--mcx-head-fill);
-}
-/* Under something else in its card it has them at its top too. */
-.mcx-card > .mcx-table:not(:first-child) {
-  --mcx-head-top: var(--control-corner);
 }
 .mcx .mcx-table td {
   height: var(--mcx-head);
@@ -394,23 +366,37 @@
   color: var(--ink);
 }
 
-/* Cards, as in the Devices list. */
+/* Groups under each other, from edge to edge of the page. Their words stand on its line: under a list's bar that is the
+   search's icon, on an item's page that of the title and the tabs. */
 .mcx-cards {
+  --mcx-text: 12px;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   align-items: start;
-  gap: 12px;
-  padding: 0 var(--control-inset);
+}
+.mcx-body .mcx-cards {
+  --mcx-text: calc(var(--control-inset) + var(--field-pad) + 2px);
 }
 .mc-detail .mcx-cards {
   padding-top: var(--control-inset);
 }
+/* A table that nothing stands over shares the line of the bar above it. */
+.mc-detail .mcx-cards:has(> .mcx-group:first-child > .mcx-card:first-child .mcx-table) {
+  margin-top: -1px;
+  padding-top: 0;
+}
 @container mc-page (min-width: 720px) {
+  /* A line between the two, which a group that takes both covers. */
   .mcx-cards[data-columns] {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    background: linear-gradient(var(--list-line) 0 0) 50% 0 / 1px 100% no-repeat;
+  }
+  .mcx-cards[data-columns]:has(> [data-wide]:first-child) {
+    background-clip: content-box;
   }
   .mcx-cards[data-columns] > [data-wide] {
     grid-column: 1 / -1;
+    background: var(--side);
   }
 }
 .mcx-group {
@@ -418,13 +404,14 @@
   flex-direction: column;
   gap: 4px;
   min-width: 0;
+  padding-bottom: 12px;
 }
 .mcx-group-head {
   display: flex;
   align-items: center;
   gap: 6px;
   min-height: var(--bar-control);
-  padding-left: var(--mcx-text);
+  padding: 0 var(--control-inset) 0 var(--mcx-text);
 }
 .mcx .mcx-group-head h3 {
   min-width: 0;
@@ -447,37 +434,17 @@
   gap: var(--control-inset);
   margin-left: auto;
 }
-/* A table in a card reaches its edges, and its corners clip the rows. Words start on the page's line: 4px of
-   page, the card's line, 7px. */
+/* What is in a group, without a shape of its own. */
 .mcx-card {
-  --mcx-text: 7px;
-  --mcx-card: light-dark(var(--native-surface, #fff), color-mix(in oklab, var(--side) 96%, var(--ink)));
   min-width: 0;
   overflow: hidden;
-  padding: 4px 0;
-  border: 1px solid var(--list-line);
-  border-radius: var(--control-corner);
-  background: var(--mcx-card);
 }
-/* Rows in a card have its line, not the page's. */
 .mcx-card .mc-rows {
   --page-pad: var(--mcx-text);
 }
-/* A table has its own room over its headings and under its last row. */
-.mcx-card > :first-child:is(.mcx-table, :has(> .mcx-table:first-child)) {
-  margin-top: -4px;
-}
-.mcx-card > :last-child:is(.mcx-table, :has(.mcx-table)) {
-  margin-bottom: -4px;
-}
-/* A line on a card is the same step from it as `--list-line` is from the page. */
-.mcx-card .mcx-table {
-  --mcx-ground: var(--mcx-card);
-  --row-line: light-dark(color-mix(in srgb, var(--mcx-card) 91.5%, var(--ink)), color-mix(in srgb, var(--mcx-card) 94%, var(--ink)));
-}
 /* A property's icon is drawn 2px into its box. */
 .mcx .mcx-card .mc-properties {
-  padding: 4px 7px 4px 5px;
+  padding: 0 var(--mcx-text) 0 calc(var(--mcx-text) - 2px);
 }
 
 /* Status: grey words; a problem's in its colour. */

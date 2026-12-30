@@ -1,9 +1,9 @@
-// Groups of cards: 10px corners like the search over them, 4px from the page's edges, 12px apart.
+// Groups of a page: from edge to edge, each under its title, 12px apart. Two columns have a line between them.
 import type { ReactNode } from "react";
 import { PropertyList } from "../../MissionControlProperties";
 import "./shared.css";
 
-/** Stacks cards. `columns` puts them side by side from 720px of page width. */
+/** Stacks groups. `columns` puts them side by side from 720px of page width. */
 export const Cards = ({ columns, children }: { columns?: boolean; children: ReactNode }) => (
   <div className="mcx-cards" data-columns={columns || undefined}>
     {children}
@@ -24,7 +24,7 @@ export function Card({
   count?: number | string;
   /** `InlineIconButton`s or a `PanelBarGroup` at the heading's end. */
   actions?: ReactNode;
-  /** Takes both columns. */
+  /** Takes both columns, and covers the line between them. */
   wide?: boolean;
   children: ReactNode;
 }) {
@@ -42,7 +42,7 @@ export function Card({
   );
 }
 
-/** What an item is and has, in the first card of its page. */
+/** What an item is and has, in the first group of its page. */
 export const Properties = ({ wide, children }: { wide?: boolean; children: ReactNode }) => (
   <Card title="Properties" {...(wide && { wide })}>
     <PropertyList>{children}</PropertyList>

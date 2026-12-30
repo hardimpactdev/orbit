@@ -32,14 +32,14 @@
 /* Quiet words under a table or a dialog's title. */
 .panel .mcx-instances-note {
   margin: 0;
-  padding: 4px 8px;
+  padding: 4px var(--mcx-text);
   color: var(--muted);
   font-size: 12px;
   line-height: 20px;
   text-wrap: pretty;
 }
 .panel .mcx-instances-warning > p {
-  padding: 4px 8px;
+  padding: 4px var(--mcx-text);
   color: var(--state-warning);
 }
 /* The profile: what it says and shows starts where the dialog's title does. */

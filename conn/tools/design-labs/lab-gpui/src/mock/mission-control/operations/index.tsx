@@ -325,7 +325,9 @@ function OperationPage({
               </Property>
               <Property icon="target" label="Target">
                 {view ? (
-                  <PropertyLink onClick={() => open({ view, item: target.id })}>{targetName(target)}</PropertyLink>
+                  <PropertyLink onClick={() => open({ view, item: target.id })}>
+                    <span className="mc-cut">{targetName(target)}</span>
+                  </PropertyLink>
                 ) : (
                   targetName(target)
                 )}

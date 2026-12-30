@@ -76,16 +76,16 @@ Below 560px of page width a filter in the bar shows its icon alone.
 `Filter` takes `find="Find a command"` for a long list and `counts={{ failed: 3 }}` for how many each
 option has. Several tables that sort as one take `order` and `onOrder`. A page without search, filters or actions has
 its name in the bar from 720px; one with filters but no search can put it there with `title`.
-`selected` marks a row, `align: "end"` is for figures. Every table has one style, on a page and in a card: a row has
-9px (`--mcx-space`) over and under its words, so it is 28px high like an input, and headings are in capitals on a slightly lighter ground (`--mcx-head-fill`) with rounded corners at its foot. On a page its words start under the
+`selected` marks a row, `align: "end"` is for figures. Every table has one style and touches both sides of its page or column: a row has
+9px (`--mcx-space`) over and under its words, so it is 28px high like an input, and headings are in capitals on a slightly lighter ground (`--mcx-head-fill`) with a line over and under it. The rows have the page's ground. On a page its words start under the
 search's drawn icon, its headings follow the bar without a line between them (`<Page line={false}>`) and stick there.
-In a card under a list's bar they start on the same line, in a card of an item's page on that of the title and the
+In a group under a list's bar they start on the same line, on an item's page on that of the title and the
 tabs. A main action is a `PanelBarPlay` or a `PanelBarButton primary` in `actions`.
 
 **Detail page.** Every item's page has one order: breadcrumb, title with its actions, the facts one needs at first
 sight in a line, notices, tabs; then in the first tab, *Overview*, the rows of the recording that are about it, its
-`Properties` in a card, and the rest. A page without tabs has the same order. What stands in the line, a state or an
-address, is not said again in the card. A log has a tab of its own. A
+`Properties`, and the rest. A page without tabs has the same order. What stands in the line, a state or an
+address, is not said again there. A log has a tab of its own. A
 process is mostly opened for it, so there it comes first, fills the page (`fill`) and stands at its newest line.
 
 ```tsx
@@ -107,8 +107,8 @@ A subpage adds a level to the breadcrumb: `via={{ label: node.name, onOpen: () =
 An item that is not there: `<Missing list="Nodes" current={item} onBack={() => open({})}>This node is
 gone.</Missing>`.
 
-**Groups.** For what a page or a tab has several of. A `Table` or a `PropertyList` stands in a card
-as it is.
+**Groups.** For what a page or a tab has several of. A `Table` or a `PropertyList` stands in a `Card`
+as it is: a group with a title and no shape of its own.
 
 ```tsx
 <Cards columns>
@@ -260,13 +260,13 @@ The lab's, not the real panel's.
 - **Text:** words start and end 12px from the page's edges; 13/20 in lists, muted 12px for column
   headers and hints. A detail page's text is the task page's.
 - **Surface:** the panel's (`--side`). Do not give a page a background.
-- **Tables:** rows 28px, from edge to edge of the page or card, with a 1px line between
-  the rows, none under the headings or the last. Hover, focus and selection tint the whole row. A side list with a
+- **Tables:** rows 28px, from edge to edge of the page or column, with a 1px line between
+  the rows and on both sides of the headings, none under the last. Hover, focus and selection tint the whole row. A side list with a
   chosen row (a file tree, documents) keeps the lab's rounded rows without lines.
-- **Cards:** 10px corners like the search, 4px from the edges, 12px between groups. Each is as high as what is in it.
+- **Groups:** no container: the page's ground, a title, 12px between them, and a 1px line between two columns.
 - **Buttons:** never fully rounded. Only switches are.
 - **Colour:** a normal state is grey words; only a problem has a colour.
-- **Narrow:** the page is as narrow as 360px. Drop columns, stack cards, never scroll sideways.
+- **Narrow:** the page is as narrow as 360px. Drop columns, stack groups, never scroll sideways.
   `@container mc-page (min-width: …)` asks for the page's width.
 
 ## Before you hand over
