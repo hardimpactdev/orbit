@@ -2960,7 +2960,8 @@ pub(super) mod tests {
     async fn an_order_moves_its_artifacts_over_the_carrier_it_names() {
         use orbit_bulk::staging::Stored;
         use orbit_proto::instance_publish::{Export, TaskCheckout};
-        use orbit_proto::macos_signing::{InputArchive, ObjectKey, Sha256Hex};
+        use orbit_proto::ios_delivery::{IosDeliveryOrder, IosObjectInput, release_id_for_target};
+        use orbit_proto::macos_signing::{InputArchive, ObjectKey, Sha256Hex, TargetId};
 
         let dir = tempfile::tempdir().unwrap();
         let hub = super::super::test_hub::TestHub::serve(dir.path());
@@ -3033,6 +3034,36 @@ pub(super) mod tests {
         let path = dir.path().join("bulk.zip");
         assert_eq!(std::fs::read(&path).unwrap(), b"unsigned");
         assert_eq!(pinned.lane.received().names().unwrap(), [""; 0]);
+        // An iOS order names its carrier in the same place.
+        let ios = |carrier| {
+            let target_id = TargetId::parse("acme-ios").unwrap();
+            let commit = "a".repeat(40);
+            json!(IosDeliveryOrder::Prepare {
+                release_id: release_id_for_target(&target_id, &commit).unwrap(),
+                target_id,
+                device_alias: "primary-phone".into(),
+                repository: "acme/mobile-app".into(),
+                source_commit: commit,
+                ci_run_id: 1,
+                ci_run_attempt: 1,
+                ci_artifact_id: 1,
+                input: IosObjectInput {
+                    object_key: ObjectKey::parse("sign-in-0000001").unwrap(),
+                    sha256: Sha256Hex::parse(&stored.sha256).unwrap(),
+                    bytes: stored.bytes,
+                    carrier,
+                },
+            })
+        };
+        assert_eq!(carrier_of(&ios(Carrier::Nats)["input"]), Carrier::Nats);
+        let objects = pinned.signing_objects(&ios(Carrier::Bulk));
+        let (to, expected) = (dir.path().join("ios.zip"), stored.clone());
+        let read = move || objects.download("sign-in-0000001", &to, &expected);
+        assert_eq!(
+            tokio::task::spawn_blocking(read).await.unwrap(),
+            Ok((stored.bytes, stored.sha256.clone()))
+        );
+
         let objects = pinned.signing_objects(&sign(Carrier::Bulk));
         let sink = pinned.bundle_sink(&export(Carrier::Bulk));
         let sent = tokio::task::spawn_blocking(move || {

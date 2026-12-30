@@ -28,6 +28,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use orbit_bulk::code;
 use orbit_bulk::staging::Stored;
 use orbit_proto::ActionError;
 use orbit_proto::ios_delivery::{
@@ -2551,6 +2552,14 @@ fn run_with_controls_inner(
     }
 }
 
+/// Whether the bulk lane refused the archive for what it holds. It checks that itself, so the digest check after the download
+/// never sees such an archive. Another try brings the same one.
+fn holds_other_content(download_error: &str) -> bool {
+    [code::DIGEST_MISMATCH, code::WRONG_ARTIFACT]
+        .iter()
+        .any(|code| download_error.contains(code))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_prepare(
     tools: ToolContext<'_>,
@@ -2658,7 +2667,7 @@ fn run_prepare(
         });
     }
 
-    // Download unsigned ZIP from JetStream object store and verify exact (bytes, sha256).
+    // Download the unsigned ZIP over the order's carrier and verify exact (bytes, sha256).
     check_not_fenced(tools.controls)?;
     let in_zip_path = scratch.in_file_path("input.zip");
     let (downloaded_bytes, downloaded_sha) = objects
@@ -2671,8 +2680,13 @@ fn run_prepare(
             },
         )
         .map_err(|err| {
+            let code = if holds_other_content(&err) {
+                error_code::EVIDENCE_INVALID
+            } else {
+                error_code::UNAVAILABLE
+            };
             ActionError::coded(
-                error_code::UNAVAILABLE,
+                code,
                 format!("failed to download CI unsigned iOS archive: {err}"),
             )
         })?;
@@ -3400,12 +3414,18 @@ mod tests {
     use std::collections::HashMap;
     use std::io::Cursor;
 
+    use orbit_agent::lane::HubKey;
+    use orbit_proto::bulk::Carrier;
     use orbit_proto::ios_delivery::release_id_for_target;
     use orbit_proto::macos_signing::ObjectKey;
     use zip::ZipWriter;
     use zip::write::SimpleFileOptions;
 
     use super::*;
+    #[cfg(not(target_os = "macos"))]
+    use crate::mac_test_hub::TestHub;
+    #[cfg(target_os = "macos")]
+    use crate::macos::test_hub::TestHub;
 
     const SAMPLE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     const SAMPLE_ARTIFACT_ID: u64 = 555_111;
@@ -4103,6 +4123,7 @@ mod tests {
                 object_key: ObjectKey::parse("ios-in-acme-0123456789abcdef").unwrap(),
                 sha256: Sha256Hex::parse(&hex_digest(&Sha256::digest(zip_bytes))).unwrap(),
                 bytes: zip_bytes.len() as u64,
+                carrier: Carrier::Nats,
             },
         };
         serde_json::to_value(order).unwrap()
@@ -4166,6 +4187,51 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+    }
+
+    /// The Mac's own order decode and lane bring the archive into the prepare phase. What the Hub holds must be what the order
+    /// names, and a transfer that did not happen can be tried again.
+    #[test]
+    fn prepares_from_the_bulk_lane_and_refuses_other_content() {
+        let _serial = serial_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let hub = TestHub::serve(dir.path());
+        let pinned = HubKey::new(Some(hub.key()));
+        let objects = app_sign::LaneObjectChannel {
+            lane: hub.lane(TEST_HOST, pinned, &dir.path().join("lane")),
+            prefix: "orbit".into(),
+            node: TEST_HOST.into(),
+        };
+        let home = tempfile::tempdir().unwrap();
+        let host = host_with_policy(home.path().to_path_buf(), Some(acme_policy(false)));
+        let zip = build_acme_zip(ZipFixtureOpts::default());
+        let mut params = prepare_params("acme-ios", "primary-phone", "acme/mobile-app", &zip);
+        params["input"]["carrier"] = json!("bulk");
+        let key = params["input"]["object_key"].as_str().unwrap().to_owned();
+        let prepare = || {
+            let state_dir = tempfile::tempdir().unwrap();
+            run_with_controls(
+                &host,
+                state_dir.path(),
+                Some(&objects),
+                &FakeDeliveryTools::new(Some("105")),
+                &params,
+                &RunControls::default(),
+            )
+        };
+
+        let missing = prepare().unwrap_err();
+        assert_eq!(missing.code(), error_code::UNAVAILABLE, "{missing}");
+        let mut other = zip.clone();
+        *other.last_mut().unwrap() ^= 1;
+        hub.keep(&key, &other);
+        let refused = prepare().unwrap_err();
+        assert_eq!(refused.code(), error_code::EVIDENCE_INVALID, "{refused}");
+        hub.keep(&key, &zip);
+        let receipt: IosDeliveryReceipt = serde_json::from_value(prepare().unwrap()).unwrap();
+        let order: IosDeliveryOrder = serde_json::from_value(params.clone()).unwrap();
+        receipt.validate_against(&order).unwrap();
+        assert_eq!(objects.lane.received().names().unwrap(), [""; 0]);
     }
 
     #[test]

@@ -695,6 +695,7 @@ instance.wake_failed
 instance.wake_task
 instance.web_unready
 instance.workspace_unavailable
+ios_delivery.bulk_input
 ios_delivery.busy
 ios_delivery.deliver_failed
 ios_delivery.evidence_invalid

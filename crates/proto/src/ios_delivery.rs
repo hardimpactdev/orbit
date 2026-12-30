@@ -12,7 +12,7 @@
 //! 1. `phase = "prepare"` ([`IosDeliveryOrder::Prepare`] -> [`IosDeliveryReceipt::Prepared`]):
 //!    verifies the physical macOS host and active Aqua GUI session, looks up `(target_id,
 //!    device_alias)` and `repository` strictly in root-owned local `ios-delivery.toml`, streams
-//!    the Hub-staged unsigned iOS `.app` ZIP from JetStream object storage, validates ZIP
+//!    the Hub-staged unsigned iOS `.app` ZIP over the carrier the order names, validates ZIP
 //!    containment, `Info.plist` (outer + every declared `.appex`), and thin arm64 iOS Mach-O
 //!    executables, allocates a strictly monotonic decimal build number, stamps `CFBundleVersion`
 //!    on the outer app and all extensions, retains the stamped unsigned archive and immutable
@@ -29,10 +29,16 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::bulk::Carrier;
 use crate::macos_signing::{ObjectKey, Sha256Hex, TargetId, is_valid_source_commit};
 
 /// Node capability advertised by a macOS agent with a valid root-owned `ios-delivery.toml`.
 pub const MACOS_IOS_DELIVERY_CAPABILITY: &str = "macos.ios_delivery";
+
+/// The macOS agent reads [`IosObjectInput::carrier`], so it takes an unsigned iOS archive over the bulk lane. It announces this
+/// beside [`MACOS_IOS_DELIVERY_CAPABILITY`]. An agent without it refuses an order that names a carrier, whatever else it can do
+/// over the lane ([`crate::BULK_LANE_CAPABILITY`]), so the Hub names none to it.
+pub const IOS_DELIVERY_BULK_INPUT_CAPABILITY: &str = "ios_delivery.bulk_input";
 
 /// Maximum unsigned iOS `.app` ZIP size accepted or retained (256 MiB).
 pub const MAX_UNSIGNED_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
@@ -181,16 +187,20 @@ pub fn is_valid_marketing_version(version: &str) -> bool {
     }
 }
 
-/// Hub-staged CI-verified unsigned iOS archive in the delivery node's JetStream in-bucket.
+/// Hub-staged CI-verified unsigned iOS archive that only the delivery node may read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IosObjectInput {
-    /// Validated JetStream object key in `<prefix>-in-<node>`.
+    /// Validated object key, in `<prefix>-in-<node>` or in the Hub's artifact store.
     pub object_key: ObjectKey,
     /// Exact 64-character lowercase SHA-256 of the CI-verified unsigned iOS ZIP.
     pub sha256: Sha256Hex,
     /// Exact byte size of the CI-verified unsigned iOS ZIP (`1..=MAX_UNSIGNED_ARCHIVE_BYTES`).
     pub bytes: u64,
+    /// What the archive comes over. Only named for the bulk lane, to an agent that announced
+    /// [`IOS_DELIVERY_BULK_INPUT_CAPABILITY`].
+    #[serde(default, skip_serializing_if = "Carrier::is_nats")]
+    pub carrier: Carrier,
 }
 
 impl IosObjectInput {
@@ -218,7 +228,7 @@ impl IosObjectInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
 pub enum IosDeliveryOrder {
-    /// Stream CI-attested unsigned iOS `.app` ZIP from JetStream, validate outer + extension
+    /// Stream the CI-attested unsigned iOS `.app` ZIP that the Hub staged, validate outer + extension
     /// bundles, allocate monotonic build number, stamp `CFBundleVersion`, assemble immutable
     /// evidence on the delivery Mac, and retain privately.
     Prepare {
@@ -238,7 +248,7 @@ pub enum IosDeliveryOrder {
         ci_run_attempt: u32,
         /// Positive GitHub Actions artifact ID of the verified unsigned iOS input.
         ci_artifact_id: u64,
-        /// Staged CI-verified unsigned iOS archive in the delivery node's JetStream in-bucket.
+        /// Staged CI-verified unsigned iOS archive for the delivery node.
         input: IosObjectInput,
     },
     /// Revalidate the exact retained prepared release and run embedded generic `ios_release.py`
@@ -628,6 +638,7 @@ mod tests {
             object_key: ObjectKey::parse("ios-in-0123456789ab-aaaaaaaaaaaaaaaa-a0").expect("key"),
             sha256: Sha256Hex::parse(SAMPLE_SHA_A).expect("sha"),
             bytes: 12_345_678,
+            carrier: Carrier::Nats,
         }
     }
 
@@ -687,6 +698,59 @@ mod tests {
         assert_eq!(deliv_wire["build_number"], json!("101"));
         let deliv_back: IosDeliveryOrder = serde_json::from_value(deliv_wire).expect("deserialize");
         assert_eq!(deliv_back, deliv);
+    }
+
+    /// An agent from before the field refuses any member it does not know, so an order for the broker must look to it as it
+    /// always did. This agent reads both.
+    #[test]
+    fn an_input_names_its_carrier_only_for_the_bulk_lane() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[expect(dead_code, reason = "only whether it decodes counts")]
+        struct FormerInput {
+            object_key: ObjectKey,
+            sha256: Sha256Hex,
+            bytes: u64,
+        }
+        let former = |order: &serde_json::Value| {
+            serde_json::from_value::<FormerInput>(order["input"].clone()).is_ok()
+        };
+        let named = |carrier| {
+            let mut order = sample_prepare();
+            if let IosDeliveryOrder::Prepare { input, .. } = &mut order {
+                input.carrier = carrier;
+            }
+            order.validate().expect("valid order");
+            order
+        };
+
+        let nats = serde_json::to_value(named(Carrier::Nats)).expect("serialize");
+        assert_eq!(
+            nats["input"],
+            json!({
+                "object_key": "ios-in-0123456789ab-aaaaaaaaaaaaaaaa-a0",
+                "sha256": SAMPLE_SHA_A,
+                "bytes": 12_345_678,
+            })
+        );
+        assert!(former(&nats));
+        let bulk = serde_json::to_value(named(Carrier::Bulk)).expect("serialize");
+        assert_eq!(bulk["input"]["carrier"], json!("bulk"));
+        assert!(!former(&bulk));
+        for (wire, carrier) in [(nats, Carrier::Nats), (bulk.clone(), Carrier::Bulk)] {
+            let order: IosDeliveryOrder = serde_json::from_value(wire).expect("deserialize");
+            assert_eq!(order, named(carrier));
+        }
+
+        for (member, value) in [("carrier", json!("pigeon")), ("ticket", json!("synthetic"))] {
+            let mut wire = bulk.clone();
+            wire["input"][member] = value;
+            assert!(
+                serde_json::from_value::<IosDeliveryOrder>(wire).is_err(),
+                "{member}"
+            );
+        }
+        assert!(!crate::CAPABILITIES.contains(&IOS_DELIVERY_BULK_INPUT_CAPABILITY));
     }
 
     #[test]
