@@ -12,8 +12,8 @@
     "--secondary": "#252a30",
     "--secondary-foreground": "#fbfcfd",
     "--border": "#272a2e",
-    "--ring": "#a7b9cc",
-    "--primary": "#aabed3",
+    "--ring": "#a8b9cd",
+    "--primary": "#b4c6d8",
     "--primary-foreground": "#191b1e",
     "--accent": "#32383f",
     "--accent-foreground": "#fbfcfd",
@@ -28,7 +28,7 @@
     "--code-background": "#191b1e",
     "--shell-field": "#25292d",
     "--shell-control": "#2b2f32",
-    "--shell-divider": "#2e3135",
+    "--shell-divider": "#2f3236",
     "--radius": "0.5rem",
     "--control-radius": "0.5rem"
   }

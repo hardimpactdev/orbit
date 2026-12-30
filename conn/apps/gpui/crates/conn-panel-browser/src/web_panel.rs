@@ -4521,34 +4521,112 @@ mod tests {
         }
     }
 
-    /// A card that is the theme's own opaque colour is sent as it is. So is every other colour, but
-    /// where a dark theme's red is too faint for text: the red that is sent instead lightens its
-    /// tint, and `panel_colours` has what stands on that follow.
+    /// A card that is the theme's own opaque colour is sent as it is, and so is every other colour,
+    /// but where a theme's red is too faint for text. The red that is sent there changes its tint,
+    /// so what stands on that may follow, in light only the ring: each still has on the page what it
+    /// had, or more.
     #[test]
     fn theme_payload_of_an_opaque_card_is_the_themes_own_colours() {
+        use conn_ui::color::{TEXT_CONTRAST, contrast};
         let light = conn_theme::theme_by_id("conn-light").expect("a built-in theme");
         let themes = conn_theme::builtin_themes();
-        let reduced = themes.iter().map(|theme| opaque(Tokens::derive(theme)));
-        for tokens in reduced.chain([Tokens::derive(&light)]) {
+        let reduced = themes
+            .iter()
+            .map(|theme| (theme.id.as_str(), opaque(Tokens::derive(theme))));
+        let mut follow = Vec::new();
+        for (id, tokens) in reduced.chain([("conn-light", Tokens::derive(&light))]) {
             let payload = theme_payload(&tokens);
-            let page = json!(rgba_to_css(tokens.shell_card));
-            assert_eq!(payload["vars"]["--background"], page);
-            let red = conn_ui::color::contrast(tokens.destructive, tokens.shell_card);
-            if tokens.appearance == Appearance::Dark && red < conn_ui::color::TEXT_CONTRAST {
-                continue;
+            println!("reduced {id} {payload}");
+            let page = tokens.shell_card;
+            assert_eq!(payload["vars"]["--background"], json!(rgba_to_css(page)));
+            let faint_red = contrast(tokens.destructive, page) < TEXT_CONTRAST;
+            let dark = tokens.appearance == Appearance::Dark;
+            if faint_red && dark {
+                follow.push(id);
             }
-            for (name, own) in [
-                ("--foreground", tokens.foreground),
-                ("--muted", tokens.muted),
-                ("--muted-foreground", tokens.muted_foreground),
-                ("--border", tokens.border),
-                ("--ring", tokens.ring),
-                ("--shell-control", tokens.shell_control),
-                ("--shell-divider", tokens.shell_divider),
+            for (name, own, floor) in [
+                ("--foreground", tokens.foreground, TEXT_CONTRAST),
+                ("--muted-foreground", tokens.muted_foreground, TEXT_CONTRAST),
+                ("--muted", tokens.muted, 1.0),
+                ("--border", tokens.border, 1.0),
+                ("--ring", tokens.ring, 1.0),
+                ("--shell-control", tokens.shell_control, 1.0),
+                ("--shell-divider", tokens.shell_divider, 1.0),
             ] {
-                assert_eq!(payload["vars"][name], json!(rgba_to_css(own)), "{name}");
+                let same = payload["vars"][name] == json!(rgba_to_css(own));
+                if !faint_red || !(dark || name == "--ring") {
+                    assert!(same, "{id} {name}: {}", payload["vars"][name]);
+                }
+                let was = contrast(own, page);
+                let is = contrast(sent(&payload, name), page);
+                assert!(
+                    same || is >= was.max(floor),
+                    "{id} {name}: {was:.3} -> {is:.3}"
+                );
+            }
+            // What was not checked for equality before is held to its contrast in every theme.
+            for (name, own) in [
+                ("--destructive", tokens.destructive),
+                ("--destructive-foreground", tokens.destructive_foreground),
+                ("--success-foreground", tokens.success_foreground),
+                ("--warning-foreground", tokens.warning_foreground),
+                ("--info-foreground", tokens.info_foreground),
+            ] {
+                let was = contrast(own, page).max(TEXT_CONTRAST);
+                let is = contrast(sent(&payload, name), page);
+                assert!(is >= was, "{id} {name}: {was:.3} -> {is:.3}");
             }
         }
+        assert_eq!(
+            follow,
+            [
+                "chat-dark",
+                "grove-dark",
+                "ocean-dark",
+                "ember-dark",
+                "iris-dark"
+            ]
+        );
+    }
+
+    /// The box of a change breakdown in Linked items: its line against its own fill, and against
+    /// the row around it, at rest and under the pointer. The line of a toolbar button is mixed from
+    /// the same one, on the same fill.
+    #[test]
+    fn theme_payload_borders_keep_their_contrast_on_both_sides() {
+        use conn_ui::{chrome::composite_over, color::contrast};
+        let mut lost = Vec::new();
+        for theme in conn_theme::builtin_themes() {
+            let tokens = Tokens::derive(&theme);
+            for (mode, tokens) in [("", tokens.clone()), (" reduced", opaque(tokens))] {
+                let (before, now) = before_and_now(&tokens);
+                let (row, share) = match tokens.appearance {
+                    Appearance::Dark => (0.05, 0.921_35),
+                    Appearance::Light => (0.03, 0.933_33),
+                };
+                let sides = |payload: &Value| {
+                    let get = |name| sent(payload, name);
+                    let (line, fill) = (get("--shell-divider"), get("--shell-control"));
+                    let (page, text) = (get("--background"), get("--foreground"));
+                    let hovered = composite_over(text.with_alpha(row), page);
+                    let button = conn_theme::color_mix_oklab(line, share, text);
+                    [
+                        ("box line on its fill", contrast(line, fill)),
+                        ("box line on a hovered row", contrast(line, hovered)),
+                        ("box line on the page", contrast(line, page)),
+                        ("button line on its fill", contrast(button, fill)),
+                        ("button line on the page", contrast(button, page)),
+                    ]
+                };
+                for ((what, was), (_, is)) in sides(&before).into_iter().zip(sides(&now)) {
+                    println!("{}{mode} {what} {was:.4} -> {is:.4}", theme.id);
+                    if is < was {
+                        lost.push(format!("{}{mode} {what}: {was:.4} -> {is:.4}", theme.id));
+                    }
+                }
+            }
+        }
+        assert!(lost.is_empty(), "{lost:#?}");
     }
 
     /// Text that panels write on the page, `--destructive` too: it is the count of deleted lines in
@@ -4720,7 +4798,7 @@ mod tests {
     fn theme_payload_pills_keep_their_contrast_on_a_hovered_row() {
         let mut lost = Vec::new();
         for theme in conn_theme::builtin_themes() {
-            let (before, now) = before_and_now(&theme);
+            let (before, now) = before_and_now(&Tokens::derive(&theme));
             let row = match theme.appearance {
                 Appearance::Dark => 0.05,
                 Appearance::Light => 0.03,
@@ -4757,7 +4835,7 @@ mod tests {
     fn theme_payload_a_chosen_reaction_keeps_the_contrast_of_its_count() {
         let mut at_the_limit = Vec::new();
         for theme in conn_theme::builtin_themes() {
-            let (before, now) = before_and_now(&theme);
+            let (before, now) = before_and_now(&Tokens::derive(&theme));
             let raised = match theme.appearance {
                 Appearance::Dark => "--shell-field",
                 Appearance::Light => "--card",
@@ -4782,8 +4860,7 @@ mod tests {
     }
 
     /// What a page got before it had the card's colour, and what it gets now.
-    fn before_and_now(theme: &conn_theme::ThemeDefinition) -> (Value, Value) {
-        let tokens = Tokens::derive(theme);
+    fn before_and_now(tokens: &Tokens) -> (Value, Value) {
         let mut before = Map::new();
         for (name, own) in [
             ("--background", tokens.shell_card),
@@ -4800,10 +4877,12 @@ mod tests {
             ("--card", tokens.card),
             ("--popover", tokens.popover),
             ("--shell-field", tokens.shell_field),
+            ("--shell-control", tokens.shell_control),
+            ("--shell-divider", tokens.shell_divider),
         ] {
             before.insert(name.to_owned(), json!(rgba_to_css(own)));
         }
-        (json!({ "vars": before }), theme_payload(&tokens))
+        (json!({ "vars": before }), theme_payload(tokens))
     }
 
     /// The contrast of `ink` on `layers`, each a share of a colour, over `ground`: all of them
