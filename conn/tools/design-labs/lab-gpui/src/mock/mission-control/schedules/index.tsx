@@ -273,6 +273,7 @@ export default function SchedulesPage({ item, section, open }: PageProps) {
   return (
     <Page
       label="Schedules"
+      line={false}
       search={search}
       onSearch={setSearch}
       filters={
@@ -302,6 +303,7 @@ export default function SchedulesPage({ item, section, open }: PageProps) {
               <Card key={node.id} title={node.name} count={rows.length}>
                 <Table
                   label={`Schedules on ${node.name}`}
+                  roomy
                   rows={rows}
                   rowId={(schedule) => schedule.id}
                   onOpen={(schedule) => open({ item: schedule.id })}
