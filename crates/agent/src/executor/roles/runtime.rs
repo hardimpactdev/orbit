@@ -13,10 +13,12 @@
 //!   `actionlint/<version>/actionlint` with `current`, the [`ACTIONLINT`] release CI lints its workflows with, and
 //!   `chrome-headless-shell/<version>/chrome-headless-shell` with `current`, the [`CHROME_HEADLESS_SHELL`] release
 //!   development Instances' annotation overlay browser tests run (`CONN_OVERLAY_TEST_CHROME`); it runs from its own
-//!   folder beside its libraries and resources, so `bin` has no link to it
+//!   folder beside its libraries and resources, so `bin` has no link to it. `sccache/<version>/sccache` with `current`,
+//!   the [`SCCACHE`] release, wraps `rustc` in development Instances and keeps what it compiles on the node
 //! - `vite-plus/<vp-home-id>`, the read-only Vite+ home, and `vite-plus-home -> vite-plus/<vp-home-id>`
 //! - `bin/{agy,claude,codex,composer,grok,node,npm,npx,vp}` and, when the node serves the default Bun minor,
-//!   `bin/{bun,bunx}`, and on `app-dev` `bin/{actionlint,nats-server,mold,ld.mold,cargo-nextest}`
+//!   `bin/{bun,bunx}`, and on `app-dev` `bin/{actionlint,nats-server,mold,ld.mold,cargo-nextest,
+//!   sccache}`
 //! - `<view>/` (12 hex characters) holding the links the folder's earlier layout offered: `php/<minor>` for every served
 //!   PHP minor, `bin`, `composer`, `phpactor`, `node/node-v<node>-linux-x64`, `vite-plus/vp` and `vite-plus-home`; and
 //!   `current -> <view>`, so a unit or script that still names `/opt/<prefix>-runtime/current/...` keeps working.
@@ -91,6 +93,12 @@ const CARGO_NEXTEST: pins::Artifact = pins::Artifact {
     sha256: "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31",
 };
 
+const SCCACHE_VERSION: &str = "0.23.0";
+const SCCACHE: pins::Artifact = pins::Artifact {
+    url: "https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-x86_64-unknown-linux-musl.tar.gz",
+    sha256: "14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb",
+};
+
 /// The Chrome for Testing `chrome-headless-shell` release Conn Server's preview browser pins
 /// (`conn/apps/server/crates/conn-preview/chrome.json`), installed on `app-dev` so a development Instance's task check
 /// runs the annotation overlay browser tests. A test holds the pin to that file's.
@@ -127,6 +135,11 @@ pub(in crate::executor) fn root_for(prefix: &str) -> String {
 /// The pinned `chrome-headless-shell` under the runtime folder `root`, through its `current` link (`app-dev` only).
 pub(in crate::executor) fn chrome_headless_shell(root: &str) -> String {
     format!("{root}/chrome-headless-shell/current/chrome-headless-shell")
+}
+
+/// The pinned `sccache` under the runtime folder `root` (`app-dev` only).
+pub(in crate::executor) fn sccache(root: &str) -> String {
+    format!("{}/sccache", shared_bin(root))
 }
 
 /// `<root>/php/<minor>/bin`: PHP and FrankenPHP of one minor.
@@ -292,9 +305,10 @@ pub struct Layout {
     /// The [`ACTIONLINT`] release development Instances' task checks lint workflows with, on `app-dev` nodes (`None` on
     /// `app-prod`).
     pub actionlint: Option<String>,
-    /// Development-only Rust linker and test runner.
+    /// Development-only Rust linker, test runner and compiler cache client.
     pub mold: Option<String>,
     pub cargo_nextest: Option<String>,
+    pub sccache: Option<String>,
     /// The [`CHROME_HEADLESS_SHELL`] release development Instances' overlay browser tests run, on `app-dev` nodes
     /// (`None` on `app-prod`).
     pub chrome_headless_shell: Option<String>,
@@ -326,6 +340,7 @@ impl Layout {
             actionlint: None,
             mold: None,
             cargo_nextest: None,
+            sccache: None,
             chrome_headless_shell: None,
             vp_home_id: vite_plus_home_id(),
             view: view(php.iter().map(|m| m.minor), pins::NODE_VERSION),
@@ -347,6 +362,7 @@ impl Layout {
         layout.actionlint = Some(ACTIONLINT_VERSION.to_owned());
         layout.mold = Some(MOLD_VERSION.to_owned());
         layout.cargo_nextest = Some(CARGO_NEXTEST_VERSION.to_owned());
+        layout.sccache = Some(SCCACHE_VERSION.to_owned());
         layout.chrome_headless_shell = Some(CHROME_HEADLESS_SHELL_VERSION.to_owned());
         layout.conn_server = conn_server.map(|identity| identity.sha256.clone());
         layout
@@ -584,6 +600,13 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
                 bin("cargo-nextest"),
                 "../cargo-nextest/current/cargo-nextest",
             ),
+            Step::RuntimeTool(Tool::Sccache {
+                root: root.clone(),
+                version: SCCACHE_VERSION.into(),
+                archive: Download::pinned(&cache_dir, &SCCACHE),
+            }),
+            link(format!("{root}/sccache/current"), SCCACHE_VERSION),
+            link(sccache(&root), "../sccache/current/sccache"),
         ]);
         steps.extend([
             Step::RuntimeTool(Tool::ChromeHeadlessShell {
@@ -736,7 +759,7 @@ pub fn uninstall_cache(s: &Settings) -> Vec<Step> {
 }
 
 /// The tool folders whose entries are named by version.
-const TOOL_DIRS: [&str; 16] = [
+const TOOL_DIRS: [&str; 17] = [
     "php",
     "bun",
     "node",
@@ -751,6 +774,7 @@ const TOOL_DIRS: [&str; 16] = [
     "actionlint",
     "mold",
     "cargo-nextest",
+    "sccache",
     "chrome-headless-shell",
     "conn-server",
 ];
@@ -1198,6 +1222,7 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
         .as_deref()
         .map(single)
         .unwrap_or_default();
+    let sccache_desired = keep.sccache.as_deref().map(single).unwrap_or_default();
     let chrome_desired = keep
         .chrome_headless_shell
         .as_deref()
@@ -1218,6 +1243,7 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
         ("actionlint", actionlint_desired, &none),
         ("mold", mold_desired, &none),
         ("cargo-nextest", nextest_desired, &none),
+        ("sccache", sccache_desired, &none),
         ("chrome-headless-shell", chrome_desired, &none),
         (
             conn_server::DIR_NAME,

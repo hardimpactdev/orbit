@@ -343,7 +343,7 @@ pub(super) fn note_base(github: &mut GitHub) {
 pub(super) fn base_job(github: &GitHub, sha: &str, name: &str) -> Option<(u64, u64)> {
     let index = github.ci.base.iter().position(|run| *run == (sha, name))?;
     let run = PEER + u64::try_from(github.ci.peers.len() + index).unwrap();
-    Some((run, run * 10))
+    Some((run, run * 10 + u64::from(github.ci.base_earlier.is_some())))
 }
 
 /// Runs 7 and 8 as the review evidence tests need them while no test set the head's own runs.
@@ -405,11 +405,11 @@ async fn jobs(State(github): State<MockGitHub>, Path((id, read)): Path<(u64, u32
         return StatusCode::BAD_GATEWAY.into_response();
     }
     let jobs: Vec<Value> = if let Some(peer) = peer(&github, id) {
-        let earlier = peer.earlier.is_some() && read == 1;
+        // A rerun gets a new job ID. Attempt one keeps the ID GitHub already reported.
         let mut job = job_json(
             id,
             read,
-            id * 10 + u64::from(earlier),
+            id * 10 + u64::from(read - 1),
             peer.job,
             peer.head,
             "completed",
@@ -536,7 +536,7 @@ async fn log(
     assert_eq!(headers[AUTHORIZATION], format!("Bearer {ACTIONS_TOKEN}"));
     let github = github.lock().unwrap();
     if let Some(peer) = peer(&github, job / 10) {
-        let earlier = peer.earlier.filter(|_| job % 10 == 1);
+        let earlier = peer.earlier.filter(|_| job.is_multiple_of(10));
         return earlier.unwrap_or(peer.log).into_response();
     }
     let named = github

@@ -297,6 +297,105 @@ async fn turn_failure_reconciles_real_state_never_competes_with_a_later_run(_app
     assert_eq!(prompts(&fake).len(), 1);
 }
 
+/// A prompt that never went out names its cause too: a review whose earlier findings are lost, and a follow-up edit whose
+/// send a restart cut off.
+#[laravel::test(app = app)]
+async fn turn_failure_causes_name_a_prompt_that_never_went_out(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let mut review = queue(&group, Role::Reviewer, Some(commit(HEAD)), "Review.")
+        .await
+        .unwrap();
+    review.review.history.lose(1, None);
+    store::save(group.id, &review).await.unwrap();
+    let refused = dispatch_inner(&*host, Some(&host), group.id, None)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.code, "tasks.review_history_incomplete");
+    turn_failures::assert_causes(
+        group.id,
+        &[("dispatch_failed", Some("review_history_incomplete"))],
+    )
+    .await;
+
+    let mut workflow = first_turn(group.id).await.unwrap();
+    let Step::Agent(active) = &mut workflow.step else {
+        panic!("expected the first turn")
+    };
+    let Turn::Pending { prompt, .. } = &mut active.turn else {
+        panic!("expected a pending turn")
+    };
+    *prompt = None;
+    store::save(group.id, &workflow).await.unwrap();
+    tasks_store::clear(group.id, Utc::now()).await.unwrap();
+    reconcile(&host).await.unwrap();
+    turn_failures::assert_causes(
+        group.id,
+        &[
+            ("dispatch_failed", Some("review_history_incomplete")),
+            ("dispatch_failed", None),
+        ],
+    )
+    .await;
+    assert_eq!(prompts(&fake), Vec::<String>::new());
+}
+
+/// A run that ended in Conn without a failure, a thread that is gone and a missing Instance each name their own cause. None
+/// of them is tried again.
+#[laravel::test(app = app)]
+async fn turn_failure_causes_name_a_run_orbit_gave_up(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let task = task_with_instance().await.id;
+    start_claimed(&host, task).await.unwrap();
+    let mut expected = Vec::new();
+    for (case, reason) in [
+        ("interrupted", "stopped"),
+        ("cancelled", "stopped"),
+        ("gone", "instance_unavailable"),
+        ("unbound", "instance_unavailable"),
+    ] {
+        if !expected.is_empty() {
+            start_claimed(&host, task).await.unwrap();
+        }
+        let (run, _) = active_run(task).await;
+        match case {
+            "gone" => {
+                *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Failed {
+                    message: "The agent's Conn thread no longer exists.".into(),
+                });
+            }
+            "unbound" => {
+                tasks_store::sql("UPDATE task_instances SET instance_id = NULL WHERE task_id = ?1")
+                    .unwrap()
+                    .bind(task)
+                    .statement()
+                    .await
+                    .unwrap();
+            }
+            status => conn_answers(&fake, Some(run_answer(&run, status, None))),
+        }
+        assert!(
+            reconcile_active_turn(&host, task, Utc::now())
+                .await
+                .unwrap(),
+            "{case}"
+        );
+        expected.push((reason, None));
+        turn_failures::assert_causes(task, &expected).await;
+        let shown = tasks::show(task).await.unwrap();
+        assert_eq!(shown["attention"]["failure"]["run_id"], run, "{case}");
+        assert_eq!(shown["attention"]["failure"]["reason"], reason, "{case}");
+        assert_eq!(streak(task).await, None, "{case}");
+        assert!(
+            !crate::retries::pending_stalled_turn(task).await.unwrap(),
+            "{case}"
+        );
+    }
+}
+
 /// A Conn Server or agent that cannot say what became of the run is asked again for a bounded time, then a person looks.
 #[laravel::test(app = app)]
 async fn turn_failure_reconciles_real_state_stops_when_nothing_confirms_it(_app: Application) {
@@ -476,7 +575,9 @@ async fn turn_failure_reconciles_real_state_stops_a_cut_off_run_without_a_receip
         .await
         .unwrap();
     assert_eq!(prompts(&fake).len(), 1);
-    assert_eq!(history(task, "run-1").await, None, "no run failed");
+    let (reason, outcome, retries, _, recovered) = history(task, "run-1").await.unwrap();
+    assert_eq!((reason.as_str(), outcome.as_str()), ("stopped", "stopped"));
+    assert_eq!((retries, recovered), (0, false));
 }
 
 /// The agent handed in its result and then its next call hit a cause that does not pass: the result counts, whether the
@@ -959,6 +1060,7 @@ async fn hub_turn_starting_commit_delivery_starts_no_check(_app: Application) {
     assert!(!crate::retries::pending_stalled_turn(task).await.unwrap());
     let flag = tasks::find(task).await.unwrap().attention.unwrap();
     assert_eq!(flag.reason, AttentionReason::TurnFailed);
+    turn_failures::assert_causes(task, &[("no_changes", None)]).await;
     let message = flag.message.unwrap();
     let summary = message
         .strip_prefix("The delivery names the task's starting commit, so nothing changed. ")

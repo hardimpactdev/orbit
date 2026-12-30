@@ -9,6 +9,8 @@
 //! - `actionlint/<version>/{actionlint,LICENSE.txt,README.md,docs,man}`, the pinned `actionlint` release
 //!   ([`super::ACTIONLINT`]), which development Instances' task checks lint workflows with, as CI does
 //! - `mold/<version>/bin/{mold,ld.mold}` and `cargo-nextest/<version>/cargo-nextest` for Linux task checks
+//! - `sccache/<version>/sccache`, the pinned `sccache` release without its top folder, which development Instances' Rust
+//!   builds run `rustc` through
 //! - `chrome-headless-shell/<version>/{chrome-headless-shell,*.so,*.pak,locales,...}`, the pinned Chrome for Testing
 //!   `chrome-headless-shell` release ([`super::CHROME_HEADLESS_SHELL`]) without its top folder, which development
 //!   Instances' annotation overlay browser tests run (`CONN_OVERLAY_TEST_CHROME`). It is never run on the node: it
@@ -110,6 +112,11 @@ pub enum Tool {
         version: String,
         archive: Download,
     },
+    Sccache {
+        root: String,
+        version: String,
+        archive: Download,
+    },
     /// The `chrome-headless-shell` release `.zip` ([`super::CHROME_HEADLESS_SHELL`]) unpacked at
     /// `<root>/chrome-headless-shell/<version>` without its top folder, with an executable ELF `chrome-headless-shell`.
     ChromeHeadlessShell {
@@ -131,6 +138,7 @@ impl Tool {
             Self::Actionlint { version, .. } => format!("runtime actionlint {version}"),
             Self::Mold { version, .. } => format!("runtime mold {version}"),
             Self::CargoNextest { version, .. } => format!("runtime cargo-nextest {version}"),
+            Self::Sccache { version, .. } => format!("runtime sccache {version}"),
             Self::ChromeHeadlessShell { version, .. } => {
                 format!("runtime chrome-headless-shell {version}")
             }
@@ -147,6 +155,7 @@ impl Tool {
             | Self::Actionlint { root, archive, .. }
             | Self::Mold { root, archive, .. }
             | Self::CargoNextest { root, archive, .. }
+            | Self::Sccache { root, archive, .. }
             | Self::ChromeHeadlessShell { root, archive, .. } => (root, archive),
             Self::ViteHome {
                 root, node_archive, ..
@@ -236,6 +245,11 @@ fn install_from(tool: &Tool, inspect: &Inspect, fresh_node: Option<&Tool>) -> Re
             version,
             archive,
         } => cargo_nextest(Path::new(root), version, archive),
+        Tool::Sccache {
+            root,
+            version,
+            archive,
+        } => sccache(Path::new(root), version, archive),
         Tool::ChromeHeadlessShell {
             root,
             version,
@@ -456,7 +470,25 @@ fn cargo_nextest(root: &Path, version: &str, archive: &Download) -> Result<bool,
     publish(stage, LABEL, version)
 }
 
-// Both tools print the name and version followed by build or compatibility details.
+fn sccache(root: &Path, version: &str, archive: &Download) -> Result<bool, String> {
+    const LABEL: &str = "sccache";
+    let Some(dir) = version_dir(root, LABEL, LABEL, version)? else {
+        return Ok(false);
+    };
+    let stage = Staged::new(&dir).map_err(io_error(LABEL, version, "stage"))?;
+    tarball::unpack_tree_under(
+        archive.obtain()?,
+        Compression::Gzip,
+        &format!("sccache-v{version}-x86_64-unknown-linux-musl"),
+        stage.path(),
+        Symlinks::Reject,
+    )
+    .map_err(|e| format!("the sccache {version} archive does not unpack: {e}"))?;
+    verify_rust_tool(stage.path(), LABEL, version)?;
+    publish(stage, LABEL, version)
+}
+
+// These tools print the name and version followed by build or compatibility details.
 fn verify_rust_tool(bin: &Path, label: &str, version: &str) -> Result<(), String> {
     let output = staged_version(bin, label, version)?;
     let mut fields = output.lines().next().unwrap_or_default().split_whitespace();

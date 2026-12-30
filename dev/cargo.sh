@@ -15,7 +15,8 @@
 # Disk & build speed hygiene:
 #   - Refuses CARGO_TARGET_DIR inside a tmpfs /tmp (prevents RAM/swap exhaustion).
 #   - Maps builds inside ~/orbit-builds/<task> to ~/cargo-target/<task> when CARGO_TARGET_DIR is unset.
-#   - Enables sccache (if installed), CARGO_INCREMENTAL=0, and line-tables-only debuginfo for faster dev/test links.
+#   - Enables sccache (if installed; in an Orbit Instance only with the node's cache, SCCACHE_WEBDAV_ENDPOINT),
+#     CARGO_INCREMENTAL=0, and line-tables-only debuginfo for faster dev/test links.
 #   - Runs dev/fanout/fanout-prune.sh --quiet before starting and refuses (exit 11) if free disk < 20 GiB. Below that
 #     floor it first reclaims disposable, git-ignored build caches inside the repository (MIG_CARGO_WORKSPACE_ROOT,
 #     default this checkout): target/hub-negative, target/conn-hub-api, target/conn-root, the release folders
@@ -192,14 +193,20 @@ fi
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-line-tables-only}"
 export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-line-tables-only}"
-if [ -z "${RUSTC_WRAPPER:-}" ]; then
+# An Orbit Instance holds /etc/orbit/instance and finds the runtime folder's sccache on its PATH. Without the node's cache
+# (a node that serves none yet) a cache of its own would only fill the container's disk, so there it builds without one.
+if [ -z "${RUSTC_WRAPPER:-}" ] &&
+  { [ -n "${SCCACHE_WEBDAV_ENDPOINT:-}" ] || [ ! -e "${MIG_INSTANCE_FILE:-/etc/orbit/instance}" ]; }; then
   sccache_bin=$(command -v sccache 2>/dev/null || true)
   [ -n "$sccache_bin" ] || { [ -x "${HOME:-}/.local/bin/sccache" ] && sccache_bin="$HOME/.local/bin/sccache"; }
   [ -n "$sccache_bin" ] || { [ -x "${real_home:-}/.local/bin/sccache" ] && sccache_bin="$real_home/.local/bin/sccache"; }
   if [ -n "$sccache_bin" ]; then
     export RUSTC_WRAPPER="$sccache_bin"
-    export SCCACHE_DIR="${SCCACHE_DIR:-$real_home/.cache/sccache}"
-    export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-30G}"
+    # The node's cache has its own folder and limit.
+    if [ -z "${SCCACHE_WEBDAV_ENDPOINT:-}" ]; then
+      export SCCACHE_DIR="${SCCACHE_DIR:-$real_home/.cache/sccache}"
+      export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-30G}"
+    fi
   fi
 fi
 

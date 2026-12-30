@@ -59,13 +59,18 @@ Read `needs_attention` alongside `status`. When the flag is set, `attention.reas
 
 ### When an agent run fails
 
-Conn Server gives each failed run one reason, taken from the provider's structured error and never from its text.
+Conn Server gives each failed run one reason, taken from the provider's structured error and never from its text. Orbit adds a reason when it ends a turn itself.
 
 | Reason | What Orbit does |
 | --- | --- |
 | `rate_limited`, `server_error`, `transport_lost` | Continues the same conversation after 15, 60 and 180 seconds, at most three times in a row. |
 | `quota_exhausted`, `auth_failed`, `context_exhausted`, `fatal` | Flags `turn_failed`. |
 | `process_exited`, `instance_unavailable`, `unknown` | Flags `turn_failed`, because the cause is not known to pass. |
+| `stopped` | The run was interrupted or cancelled in Conn. Flags `turn_failed`. |
+| `stalled` | The run or its work stopped moving. Flags `turn_failed` and sends the turn again once. |
+| `unconfirmed` | Conn cannot say how the work ended. Flags `turn_failed`. |
+| `no_changes` | The delivery names the task's starting commit. Flags `turn_failed`. |
+| `dispatch_failed` | The prompt could not be prepared, or Conn refused or did not acknowledge it. Flags `turn_failed`. Orbit sends a saved prompt again when the refusal can pass. |
 
 Orbit decides once the thread's work has settled. If the agent already handed in a valid receipt, the task advances, whatever the reason. For an automated delivery this takes a complete [handoff](#one-correction-per-handoff): a receipt beside uncommitted work counts as none. A receipt or checkout the node cannot read is read again for 15 minutes, and is never taken as missing. Before Orbit schedules a retry and again before it sends one, it asks Conn about that exact run and reads the receipts. It retries only when the run failed for the same reason, no later run followed and there is no receipt. An interactive edit flags its failure at once, even with a receipt, and is never retried for its caller.
 
@@ -83,7 +88,7 @@ A task that builds on another task's work waits for it with `blocked_by`: a list
 - **Its blockers' end starts it.** Once a blocker's final status is committed, whether `task:complete` or the merge of its pull request ended it, Orbit looks at the tasks that wait for it, oldest ready first, and starts each one whose blockers have all completed through the normal start path, once. A recorded merge alone, a held merge or a cleanup that did not finish releases nothing. Nothing polls: a release a Hub restart cut off happens at the next Hub start.
 - **An ended blocker keeps it waiting.** A blocker that ends `cancelled` or `failed`, or that is already in that state when it is added, flags the task `needs_attention` with reason `blocker_ended`. Archiving a blocker changes nothing. A blocker deleted individually or with its Project keeps its ID in the list with a `null` status, and the dependency stays unresolved, also when a later task is given the same ID. Orbit never releases such a task by itself.
 - **Change the list while it waits.** When a reserved task waits on blockers, update only `blocked_by`. Orbit clears a resolved `blocker_ended` flag and starts the task when nothing blocks it.
-- **The starting commit holds the blockers' work.** For a blocker in the same Project, Orbit checks on GitHub before the first turn that the blocker's merge commit is the task copy's starting commit or one of its ancestors. A copy made from an older seed of the Project's default is removed, and the start waits with the code `tasks.base_behind_blockers` until copy admission may have reopened, for example after the default's next deploy. When the blocker has no recorded merge commit, or GitHub cannot tell, the start runs no turn and is refused with `409 tasks.blocker_unverified`; an automatic start is flagged `start_failed`. Retry with `task:start`, or remove the blocker. For a blocker in another Project, only the order of completion counts.
+- **The starting commit holds the blockers' work.** For a blocker in the same Project, Orbit checks on GitHub before the first turn that the blocker's merge commit is the task copy's starting commit or one of its ancestors. In a Project with a nested fleet, a new task copy starts at the Project's default branch, so it holds a merged blocker at once. A copy that started before the merge, such as one from an older seed of the Project's default, is removed, and the start waits with the code `tasks.base_behind_blockers` until copy admission may have reopened, for example after the default's next deploy. When the blocker has no recorded merge commit, or GitHub cannot tell, the start runs no turn and is refused with `409 tasks.blocker_unverified`; an automatic start is flagged `start_failed`. Retry with `task:start`, or remove the blocker. For a blocker in another Project, only the order of completion counts.
 
 ### Review rounds have a limit
 

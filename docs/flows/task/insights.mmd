@@ -36,7 +36,7 @@ sequenceDiagram
       G-->>C: 200 OK · summaries and trends<br/>weekly · model · Projects · open work · attention causes · turn failures
       %%> Result:
       %%> - `unblocked_queue_wait_ms` and `blocked_by_wait_ms` are medians in `current`, `previous` and every bucket. Each Project has the same split as `unblocked_queue_wait_seconds` and `blocked_by_wait_seconds` with samples, p50, p90 and p95. A task that never waited for a blocker is a blocked sample of 0; no sample gives null. `pr_queue_wait_ms` still measures the merge queue
-      %%> - `turn_failures` splits the unchanged `turn_failed` count by typed reason, one per flag: `active`, `cleared` and `total` add up to it. A flag no typed run raised is `unknown`
+      %%> - `turn_failures` splits the unchanged `turn_failed` count by typed reason, one per flag: `active`, `cleared` and `total` add up to it. A flag no Conn run raised, such as a refused dispatch, has its own reason and is in no list of runs. `unknown` is a run without evidence, or a flag from before Orbit recorded its cause
       %%> - `retried` and `recovered` count failed runs instead. A run counts as retried once its retry was claimed, never while it waits. Orbit raised no flag for it, so it is no attention cause
       %%> - `runs` names the newest 100 failed runs with their reason, retries spent, outcome and times. A later message on the same flag never changes them
     end

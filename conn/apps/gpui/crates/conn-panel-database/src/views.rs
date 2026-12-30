@@ -15,9 +15,9 @@ use gpui_kit::component::input::{Enter, Input, InputState, MoveDown, MoveUp};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, App, BoxShadow, Context, Entity, FontFeatures, FontWeight, Hsla,
-    IntoElement, MouseButton, ParentElement, Role, ScrollHandle, SharedString, Styled, Window,
-    anchored, deferred, div, point, px,
+    Anchor, AnyElement, App, BoxShadow, Context, Entity, FontWeight, Hsla, IntoElement,
+    MouseButton, ParentElement, Role, ScrollHandle, SharedString, Styled, Window, anchored,
+    deferred, div, point, px,
 };
 
 use super::DatabasePanel;
@@ -527,29 +527,9 @@ pub(crate) fn raised_rgba(tokens: &Tokens) -> conn_theme::Rgba {
     }
 }
 
-/// The lab's neutral overlays (`desktop.css`): white at `dark` in a dark theme, black at `light`
-/// in a light one, whatever the theme's tint.
-fn overlay(tokens: &Tokens, dark: f32, light: f32) -> Hsla {
-    match tokens.appearance {
-        Appearance::Dark => gpui_kit::hsla(0.0, 0.0, 1.0, dark),
-        Appearance::Light => gpui_kit::hsla(0.0, 0.0, 0.0, light),
-    }
-}
-
 /// The lab's `--line`: a raised control's 1px border.
 pub(crate) fn line(tokens: &Tokens) -> Hsla {
-    overlay(tokens, 0.08, 0.13)
-}
-
-/// The lab's `--hover`. Like `background: var(--hover)`, it replaces a raised control's fill
-/// rather than tinting it.
-pub(crate) fn hover_fill(tokens: &Tokens) -> Hsla {
-    overlay(tokens, 0.05, 0.06)
-}
-
-/// The lab's `--selected`.
-pub(crate) fn selected_fill(tokens: &Tokens) -> Hsla {
-    overlay(tokens, 0.075, 0.09)
+    chrome::neutral_overlay(tokens, 0.08, 0.13)
 }
 
 /// `.lab-db-notice`: a query or table error, 8px under the tabs and 4px from the sides with 6px
@@ -637,7 +617,7 @@ pub(crate) fn render_result_tabs(
                     .test_support()
                     .font_weight(FontWeight::NORMAL)
                     .text_color(muted)
-                    .font_features(tabular_numbers())
+                    .font_features(chrome::tabular_numbers())
                     .child(count.to_string()),
             );
         }
@@ -706,7 +686,7 @@ pub(crate) fn render_result_figures(tokens: &Tokens, result: &DatabaseQueryResul
         .text_size(px(UI_TEXT_PX))
         .line_height(px(UI_LINE_HEIGHT_PX))
         .whitespace_nowrap()
-        .font_features(tabular_numbers())
+        .font_features(chrome::tabular_numbers())
         .text_color(to_hsla(tokens.muted_foreground));
     let figures = if result.truncated {
         figures.child(
@@ -730,8 +710,4 @@ pub(crate) fn render_result_figures(tokens: &Tokens, result: &DatabaseQueryResul
                 .child(format_duration(result)),
         )
         .into_any_element()
-}
-
-fn tabular_numbers() -> FontFeatures {
-    FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
 }

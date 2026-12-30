@@ -26,13 +26,14 @@ pub(crate) const SIDE_OFFSET_PX: f32 = 4.0;
 /// Tooltip positioner `collisionPadding`.
 pub(crate) const COLLISION_PADDING_PX: f32 = 5.0;
 
-/// Window-space bounds of the hovered row and the window height, measured while painting.
+/// Window-space bounds of the hovered row and the window's size, measured while painting.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RowRect {
     pub(crate) x: f32,
     pub(crate) y: f32,
     pub(crate) width: f32,
     pub(crate) height: f32,
+    pub(crate) viewport_width: f32,
     pub(crate) viewport_height: f32,
 }
 
@@ -468,6 +469,7 @@ mod tests {
             y,
             width: 200.0,
             height: 57.0,
+            viewport_width: 1440.0,
             viewport_height: 900.0,
         }
     }

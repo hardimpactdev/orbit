@@ -299,6 +299,11 @@ pub(super) async fn start(task: i64) -> bool {
 
 pub(super) async fn group_task() -> Row {
     project().await;
+    another_task().await
+}
+
+/// [`group_task`] in the Project that is there already.
+async fn another_task() -> Row {
     let mut group = insert_task(None).await;
     group.objectives = Some(vec![crate::objective::review("test", "Check checkout")]);
     tasks_store::save(&group, Utc::now()).await.unwrap();
@@ -1141,6 +1146,51 @@ async fn a_repair_prompt_asks_for_evidence_on_every_open_finding(_app: Applicati
         assert!(prompt.contains(expected), "{expected}\n{prompt}");
     }
     assert!(!prompt.contains("F1 [regression]"), "{prompt}");
+}
+
+/// The first of a long list of blockers asks for their shared causes. Every repair after one that did not pass asks for the
+/// criteria and the neighboring cases instead, however many blockers are left. A short first list gets neither.
+#[laravel::test(app = app)]
+async fn a_repair_prompt_steers_by_how_the_reviews_went(_app: Application) {
+    const GROUP: &str = "group these findings by the root invariant they share";
+    const AGAIN: &str = "Check the whole change against the acceptance criteria again, and test each finding's original case together with its neighboring cases.";
+    const ASK: &str = "ask a question instead of guessing";
+    project().await;
+    for (counts, first) in [([4, 3], false), ([5, 4], true), ([8, 6], true)] {
+        let task = another_task().await.id;
+        for (n, count) in (1..).zip(counts) {
+            checked(task, &n.to_string(), &sha(n)).await;
+            let verdict = leaving(task, &sha(n), count).await;
+            review(task, &format!("review-{n}"), &verdict).await;
+            assert!(flagged(task).await.is_none(), "{counts:?}");
+            let prompt = implementer_prompt(task).await;
+            assert_eq!(prompt.contains(GROUP), first && n == 1, "{n}\n{prompt}");
+            for text in [AGAIN, ASK] {
+                assert_eq!(prompt.contains(text), n == 2, "{n}: {text}\n{prompt}");
+            }
+        }
+    }
+}
+
+/// The steering goes by every review since the last approval: a correction that begins the next loop resets the budget, not
+/// the fact that a repair failed.
+#[test]
+fn a_repair_prompt_steers_by_the_reviews_of_earlier_loops_too() {
+    let finding: Finding = serde_json::from_value(blocker("F1", "Totals are wrong.")).unwrap();
+    let findings = vec![finding; MANY_BLOCKERS];
+    let mut history = History::default();
+    assert_eq!(repair_steer(&[], &history), None);
+    let first = repair_steer(&findings, &history);
+    assert!(first.is_some());
+    assert_eq!(repair_steer(&findings[1..], &history), None);
+    history.spend(1);
+    assert_eq!(repair_steer(&findings, &history), first);
+    history.spend(1);
+    let later = repair_steer(&findings, &history);
+    assert!(later.is_some() && later != first);
+    history.begin_loop();
+    assert_eq!(history.completed(), 0);
+    assert_eq!(repair_steer(&findings[..1], &history), later);
 }
 
 /// A workflow saved before the history was kept: its rounds stay spent, its last findings are numbered from the stored

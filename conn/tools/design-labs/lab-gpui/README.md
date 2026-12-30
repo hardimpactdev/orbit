@@ -209,7 +209,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Keyboard:** ⌘B list, ⌘J terminal, ⌘⌥B panel, ⌘, Settings. The gap takes the focus and moves 8px with ← and →; focus shows a 2px line in it.
 
-**Unlike the app:** the app has the separate cards and their gaps. Still different: its cards have 24px corners at the top and a half-pixel line around them, and the thread and the panel are darker than the list, whose fill (`thread_list_fill`) all three get. There are no dividers in its top bar. Its buttons and tabs there have 8px corners, "add" is 24px, and the buttons over the thread stand 4px apart.
+**Unlike the app:** the cards, their gaps and the short dividers are the app's too. Still different: the app's buttons and tabs in the top bar have 8px corners, "add" is 24px, and the buttons over the thread stand 4px apart.
 
 **Open:** the terminal that opens under the thread (⌘J, [as the lab has it](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.terminalDrawer=open)) is not designed yet. It keeps its look, inside the thread's new corners.
 
@@ -291,7 +291,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Keyboard:** the card takes the focus when it opens. Escape closes it and gives the focus back to its button. A click outside closes it too.
 
-**Unlike the app:** 14px corners and 12px from the edges there, and its own fill and line. What the lab does not draw stays, as rows: the project's scripts, copying a path, initializing Git, changes, more pull requests, older messages.
+**Unlike the app:** in the app Escape gives the focus back to what had it before the card, and a click outside leaves the card open. What the lab does not draw stays, as rows: the project's scripts, copying a path, initializing Git, changes, more pull requests, older messages.
 
 ### Thread hover card
 
@@ -312,7 +312,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Keyboard:** Escape closes it. It never takes the focus, and does not open while a menu, a dialog or the thread details are open, or while something is dragged.
 
-**Unlike the app:** 14px corners there, and its own fill and line. Nothing else changes.
+**Unlike the app:** in the app it also opens while the thread details are open, and Escape does not close it.
 
 ### Settings
 
@@ -533,7 +533,7 @@ All of them stand on the panel's own surface, with its 14px corners. All but Ter
 
 **Keyboard:** as in the app.
 
-**Unlike the app:** its bar is 48px with the scope, the base and the actions in pills of their own; its rows have 5px corners, no gap, 6px from the sides; its head is 32px with everything in its middle, and its checkbox is 16px, 12px from the edge. What the lab does not draw stays: the review of a pull request's file (threads, drafts, the verdict), and opening a definition from the code.
+**Unlike the app:** in a narrow bar the app shortens the head first and then the base, where the lab cuts a long base off; its scrollbar starts under the pinned head, so it takes no press from the checkbox. What the lab does not draw stays: the review of a pull request's file (threads, drafts, the verdict), and opening a definition from the code.
 
 ## Mission Control pages
 

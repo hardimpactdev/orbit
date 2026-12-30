@@ -192,6 +192,8 @@ pub(crate) struct Fake {
     pub(super) home_files: Mutex<Vec<Vec<orbit_proto::instance::AgentHomeFile>>>,
     /// How the Conn Server refuses the next agent turns, while set.
     pub(super) turn_refusal: Mutex<Option<Refusal>>,
+    /// How the task Instance refuses to fetch a conflict round's base, while set.
+    pub(super) merge_refusal: Mutex<Option<Refusal>>,
     /// The target of each agent turn sent, in order.
     pub(super) targets: Mutex<Vec<orbit_proto::rpc::TaskTurnTarget>>,
     /// The `(commit, base, round, repair)` scopes of each restricted review RPC sent, in order.
@@ -1010,7 +1012,11 @@ impl Host for Fake {
         Box::pin(async move {
             self.awake("tasks.instance_unavailable")?;
             self.called("prepare_task_merge");
-            Ok(())
+            self.merge_refusal
+                .lock()
+                .unwrap()
+                .clone()
+                .map_or(Ok(()), Err)
         })
     }
 
@@ -2822,6 +2828,10 @@ async fn an_interactive_first_turn_the_conn_server_refuses_shows_the_refusal_and
         task.attention.as_ref().unwrap().message.as_deref(),
         Some(format!("model_refused {TEXT}").as_str())
     );
+    turn_failures::assert_causes(group.id, &[("dispatch_failed", Some("model_refused"))]).await;
+    // No Conn run failed, so the task names none.
+    let shown = tasks::show(group.id).await.unwrap();
+    assert_eq!(shown["attention"]["failure"], Value::Null);
     assert_eq!(tasks::status_of(&task).unwrap(), TaskStatus::Running);
     assert_eq!(
         interactive_view(&task).await.unwrap()["phase"],
@@ -4298,6 +4308,7 @@ async fn stalled_turn_retries_once_waking_asleep_instance_then_parks_on_second_s
         .unwrap()
         .expect("first stall must record a stalled_turn retry");
     assert_eq!(waiting.attempts, 0);
+    turn_failures::assert_causes(group.id, &[("stalled", None)]).await;
     assert!(!crate::park::consider(&host, group.id).await.unwrap());
     assert_eq!(fake.power(), "awake");
     assert!(!fake.calls().contains(&"instance_sleep_frozen"));
@@ -4366,6 +4377,11 @@ async fn stalled_turn_retries_once_waking_asleep_instance_then_parks_on_second_s
     );
     assert_eq!(fake.power(), "asleep");
     assert_eq!(fake.calls(), ["task_history", "instance_sleep_frozen"]);
+    // Clearing the calls above made the fake give the retried turn the first one's run ID, so only the last flag counts.
+    assert_eq!(
+        turn_failures::causes(group.id).await.pop(),
+        Some(Some(("stalled".to_owned(), None)))
+    );
 }
 
 /// If a claimed `stalled_turn` resend fails before the turn is sent, the next tick takes the

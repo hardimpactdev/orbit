@@ -1281,6 +1281,14 @@ impl DevicePanel {
         }
     }
 
+    /// Whether the viewport shows at `position`: the card's corners cut it off.
+    fn vm_shows(&self, position: Point<Pixels>) -> bool {
+        self.vm.viewport.get().is_none_or(|viewport| {
+            let corners = self.card_clip.frame_corners(viewport);
+            chrome::rounded_contains(viewport, corners, position)
+        })
+    }
+
     pub(super) fn vm_point(&self, position: Point<Pixels>, clamp: bool) -> Option<(f32, f32)> {
         let viewport = self.vm.viewport.get()?;
         let aspect = self.vm.shown_session()?.config?.aspect();
@@ -1338,6 +1346,13 @@ impl DevicePanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        // A press beyond the card's curve is on the outer shell: it leaves the VM as any press
+        // outside the viewport does, and `track_focus` must not take the keyboard for it.
+        if !self.vm_shows(event.position) {
+            window.prevent_default();
+            self.vm_capture_click_outside(window, cx);
+            return;
+        }
         // The click that closes the switcher does only that.
         if self.vm_dismiss_switcher(cx) {
             cx.stop_propagation();
@@ -1414,6 +1429,9 @@ impl DevicePanel {
                 .vm
                 .shown_session()
                 .is_some_and(|session| !session.held_buttons.is_empty());
+        if !dragging && !self.vm_shows(event.position) {
+            return;
+        }
         let Some(point) = self.vm_point(event.position, dragging) else {
             return;
         };
@@ -1440,6 +1458,9 @@ impl DevicePanel {
         let Some(epoch) = self.vm_epoch() else {
             return;
         };
+        if !self.vm_shows(event.position) {
+            return;
+        }
         let Some(point) = self.vm_point(event.position, false) else {
             return;
         };
@@ -1672,6 +1693,7 @@ impl DevicePanel {
         let painted = Rc::clone(&session.painted);
         let painted_id = session.id();
         let paint_entity = entity;
+        let card_clip = self.card_clip.clone();
         let bounds_tracker = canvas(
             move |bounds, window, cx| {
                 // A closing panel may still lay out: its size is not the next viewport's.
@@ -1696,7 +1718,8 @@ impl DevicePanel {
                 // The decoder's own buffer, fitted: Metal samples its planes directly.
                 if let Some(surface) = surface {
                     let shown = (surface.epoch, surface.generation);
-                    if surface.paint(bounds, window, &stats)
+                    let corners = card_clip.frame_corners(bounds);
+                    if surface.paint(bounds, corners, window, &stats)
                         && painted.replace(Some(shown)) != Some(shown)
                     {
                         // Input may follow what is on screen once it is.
@@ -1757,7 +1780,7 @@ impl DevicePanel {
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
-            .bg(to_hsla(tokens.background))
+            .child(self.card_clip.background(to_hsla(tokens.background)))
             .track_focus(&self.vm.focus)
             .when(self.vm_keyboard_epoch().is_some(), |el| {
                 el.key_context("VmScreen")
@@ -2068,10 +2091,11 @@ impl PaintableFrame {
     }
 
     /// Paints the frame fitted into `bounds` (`object-fit: contain`), the same rectangle
-    /// pointer input maps to. True once it is on screen.
+    /// pointer input maps to, within the `corners` of `bounds`. True once it is on screen.
     fn paint(
         self,
         bounds: Bounds<Pixels>,
+        corners: gpui_kit::Corners<Pixels>,
         window: &mut Window,
         stats: &RefCell<VmStreamStats>,
     ) -> bool {
@@ -2085,7 +2109,9 @@ impl PaintableFrame {
         };
         #[cfg(target_os = "macos")]
         {
-            window.paint_surface(fitted, self.buffer);
+            chrome::paint_rounded(bounds, corners, window, |window| {
+                window.paint_surface(fitted, self.buffer.clone());
+            });
             // Metal submits later in this draw. A next-frame callback would add a refresh.
             stats.borrow_mut().present(self.stamp, Instant::now());
             self.presented.mark();
@@ -2093,7 +2119,7 @@ impl PaintableFrame {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (fitted, window, stats, self.stamp, self.presented);
+            let _ = (fitted, corners, window, stats, self.stamp, self.presented);
             false
         }
     }

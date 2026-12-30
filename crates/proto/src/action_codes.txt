@@ -1122,6 +1122,7 @@ user.orbit.replica
 user.orbit.replica_bridge
 user.orbit.replica_incomplete
 user.orbit.replica_stage
+user.orbit.restricted
 user.orbit.restricted_guest
 user.orbit.runtime.bun
 user.orbit.seed-archive

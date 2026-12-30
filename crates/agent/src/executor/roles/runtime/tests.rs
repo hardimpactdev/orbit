@@ -1025,6 +1025,7 @@ fn layout(php: &[(&str, &str)], bun: &[(&str, &str)]) -> Layout {
         actionlint: Some("1.7.12".into()),
         mold: Some("3.0.0".into()),
         cargo_nextest: Some("0.9.154".into()),
+        sccache: Some("0.23.0".into()),
         chrome_headless_shell: Some("157.0.8103.78".into()),
         vp_home_id: "11111111111a".into(),
         view: "aaaaaaaaaaa1".into(),
@@ -1086,6 +1087,9 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
             "cargo-nextest/0.9.154",
             "cargo-nextest/0.9.153",
             "cargo-nextest/0.9.152",
+            "sccache/0.23.0",
+            "sccache/0.22.0",
+            "sccache/0.21.0",
             "chrome-headless-shell/157.0.8103.78",
             "chrome-headless-shell/156.0.7999.10",
             "vite-plus/11111111111a",
@@ -1117,6 +1121,7 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         ("actionlint/current", "1.7.12"),
         ("mold/current", "3.0.0"),
         ("cargo-nextest/current", "0.9.154"),
+        ("sccache/current", "0.23.0"),
         ("chrome-headless-shell/current", "157.0.8103.78"),
         ("vite-plus-home", "vite-plus/11111111111a"),
         ("current", "aaaaaaaaaaa1"),
@@ -1155,6 +1160,8 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
     refs.record_path(&root, &at("nats-server/2.15.1/nats-server"));
     refs.record_path(&root, &at("mold/2.1.0/bin/mold"));
     refs.record_path(&root, &at("cargo-nextest/0.9.152/cargo-nextest"));
+    // Its server outlives the build that started it.
+    refs.record_path(&root, &at("sccache/0.22.0/sccache"));
 
     let keep = layout(&[("8.5", "8.5.13")], &[("1.4", "1.4.5")]);
     assert!(prune_runtime_tree(&root, &keep, &refs));
@@ -1202,6 +1209,9 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         "mold/2.1.0",
         "cargo-nextest/0.9.154",
         "cargo-nextest/current",
+        "sccache/0.23.0",
+        "sccache/current",
+        "sccache/0.22.0",
         "cargo-nextest/0.9.152",
         "chrome-headless-shell/157.0.8103.78",
         "chrome-headless-shell/current",
@@ -1236,6 +1246,7 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         "actionlint/1.7.11",
         "mold/2.0.0",
         "cargo-nextest/0.9.153",
+        "sccache/0.21.0",
         "chrome-headless-shell/156.0.7999.10",
         "vite-plus/33333333333c",
         "ccccccccccc3",
@@ -3142,18 +3153,22 @@ fn actionlint_unpacks_once_and_refuses_another_version() {
 
 fn rust_task_tool(name: &str, version: &str, root: String, archive: Download) -> Tool {
     let version = version.to_owned();
-    if name == "mold" {
-        Tool::Mold {
+    match name {
+        "mold" => Tool::Mold {
             root,
             version,
             archive,
-        }
-    } else {
-        Tool::CargoNextest {
+        },
+        "sccache" => Tool::Sccache {
             root,
             version,
             archive,
-        }
+        },
+        _ => Tool::CargoNextest {
+            root,
+            version,
+            archive,
+        },
     }
 }
 
@@ -3168,6 +3183,8 @@ fn rust_task_tools_are_pinned_and_linked_only_on_app_dev() {
     let production = Layout::of(&NodeRuntimes::default());
     assert_eq!(production.mold, None);
     assert_eq!(production.cargo_nextest, None);
+    assert_eq!(production.sccache, None);
+    assert_eq!(keep.sccache.as_deref(), Some(SCCACHE_VERSION));
     assert_eq!(keep.mold.as_deref(), Some(MOLD_VERSION));
     assert_eq!(keep.cargo_nextest.as_deref(), Some(CARGO_NEXTEST_VERSION));
     assert_eq!(
@@ -3182,10 +3199,17 @@ fn rust_task_tools_are_pinned_and_linked_only_on_app_dev() {
             "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-{CARGO_NEXTEST_VERSION}/cargo-nextest-{CARGO_NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
         )
     );
+    assert_eq!(
+        SCCACHE.url,
+        format!(
+            "https://github.com/mozilla/sccache/releases/download/v{SCCACHE_VERSION}/sccache-v{SCCACHE_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+        )
+    );
     let links = links(&dev);
     for (name, version, pin) in [
         ("mold", MOLD_VERSION, MOLD),
         ("cargo-nextest", CARGO_NEXTEST_VERSION, CARGO_NEXTEST),
+        ("sccache", SCCACHE_VERSION, SCCACHE),
     ] {
         let root = "/opt/orbit-runtime".to_owned();
         let archive = Download::pinned("/var/cache/orbit/runtime-parts", &pin);
@@ -3215,6 +3239,11 @@ fn rust_task_tools_are_pinned_and_linked_only_on_app_dev() {
         links["/opt/orbit-runtime/bin/cargo-nextest"],
         "../cargo-nextest/current/cargo-nextest"
     );
+    assert_eq!(links["/opt/orbit-runtime/sccache/current"], SCCACHE_VERSION);
+    assert_eq!(
+        links["/opt/orbit-runtime/bin/sccache"],
+        "../sccache/current/sccache"
+    );
 }
 
 #[test]
@@ -3225,6 +3254,7 @@ fn rust_task_archives_verify_versions_before_publishing_once() {
     for (name, version) in [
         ("mold", MOLD_VERSION),
         ("cargo-nextest", CARGO_NEXTEST_VERSION),
+        ("sccache", SCCACHE_VERSION),
     ] {
         let release = root.join(name).join(version);
         for reported in ["0.0.0", version] {
@@ -3237,6 +3267,11 @@ fn rust_task_archives_verify_versions_before_publishing_once() {
                 symlink("../../bin/mold", folder.join("libexec/mold/ld")).unwrap();
                 fs::write(folder.join("lib/mold/mold-wrapper.so"), "wrapper").unwrap();
                 (top, folder.join("bin/mold"))
+            } else if name == "sccache" {
+                let top = format!("sccache-v{version}-x86_64-unknown-linux-musl");
+                dirs(&src, &[&top]);
+                let binary = src.join(&top).join(name);
+                (top, binary)
             } else {
                 (name.to_owned(), src.join(name))
             };

@@ -179,12 +179,41 @@ pub struct FailurePeer {
     pub scope: Option<CiScope>,
 }
 
+/// Why a search stopped or left evidence unread. A base match is decisive even if the scan stopped early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "Tasks explains every search outcome"
+)]
+pub enum HistoryGap {
+    /// Every requested signature was found on the base branch.
+    BaseMatched,
+    /// The run listing reached its page limit.
+    RunLimit,
+    /// The limit on uncached attempt reads was reached.
+    AttemptLimit(usize),
+    /// The limit on uncached log reads was reached.
+    LogLimit(usize),
+    /// The limit on scope artifact reads was reached.
+    ScopeLimit(usize),
+    /// Tasks could not check a further match within the peer limit.
+    PeerLimit(usize),
+    /// GitHub refused a request or returned inconsistent data.
+    GitHub,
+    /// A log did not identify every failure.
+    ShortLog,
+    /// The Hub could not read or write its history cache.
+    Cache,
+}
+
 /// What the recent runs of other work showed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FailureHistory {
     /// Whether every run that could hold a match was read.
     pub complete: bool,
-    /// The matches, newest first.
+    /// What prevented a full scan.
+    pub gaps: std::collections::BTreeSet<HistoryGap>,
+    /// Base branch matches, then pull request matches, newest runs first in each group.
     pub peers: Vec<FailurePeer>,
     /// The failed jobs of the base branch whose logs were compared in full, whatever else was left unread. A failure
     /// that has no match in one of these is not that job's.

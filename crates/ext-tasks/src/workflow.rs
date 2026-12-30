@@ -803,8 +803,10 @@ enum Transition {
     Ended,
     /// Conn says the accepted run failed. The thread's settled work and its receipts decide what that means.
     Unconfirmed(TurnFailure),
-    /// A terminal failure with the operator's `turn_failed` message, and Conn's reason when its run failed.
-    Failed(String, Option<TurnFailure>),
+    /// The run failed for good: the operator's `turn_failed` message and Conn's reason.
+    Failed(String, TurnFailure),
+    /// The run did not fail, but Orbit cannot go on from it: the operator's `turn_failed` message and Orbit's reason.
+    Unusable(String, TurnFailureReason),
     /// No usable receipt after the turn's work settled: why, for the one nudge.
     Nudge(String),
     /// The implementer's settled handoff left work uncommitted: the one nudge names it with any receipt defect.
@@ -1032,7 +1034,7 @@ impl ActiveAgent {
                     return Transition::Unconfirmed(failure);
                 }
                 *terminal = true;
-                Transition::Failed(conn_failure(&failure), Some(failure))
+                Transition::Failed(conn_failure(&failure), failure)
             }
             Event::TurnFinished { run_id: observed } if observed == run_id => {
                 if *ended {
@@ -1110,7 +1112,7 @@ impl ActiveAgent {
                 message,
             } if !*terminal && *ended && (refused == run_id || later.contains(refused)) => {
                 *terminal = true;
-                Transition::Failed(message.clone(), None)
+                Transition::Unusable(message.clone(), TurnFailureReason::Unconfirmed)
             }
             _ => Transition::Ignore,
         }
@@ -1925,14 +1927,11 @@ fn with_merge_round(prompt: String, round: Option<&MergeRound>) -> String {
 /// The implementer prompt after the unchanged candidate refusal: the refusal and the reviewer's last findings.
 async fn refusal_prompt(task: i64, rejected: &Commit) -> HostResult<String> {
     let workflow = store::workflow(task).await?;
-    let unresolved = workflow
-        .as_ref()
-        .and_then(|workflow| workflow.review.history.unresolved())
-        .unwrap_or_default();
+    let history = workflow.map_or_else(History::default, |workflow| workflow.review.history);
     Ok(format!(
         "{NOTHING_CHANGED} The reviewer requested changes on {}.\n\n{}",
         rejected.as_str(),
-        findings_prompt(rejected, unresolved)
+        findings_prompt(rejected, history.unresolved().unwrap_or_default(), &history)
     ))
 }
 
@@ -2031,7 +2030,11 @@ pub(crate) async fn begin_merge_round(
         if !verdict.findings().is_empty() {
             draft_rejected = true;
             instruction.push_str("\n\n");
-            instruction.push_str(&findings_prompt(&round.head, history.open(&verdict)));
+            instruction.push_str(&findings_prompt(
+                &round.head,
+                history.open(&verdict),
+                &history,
+            ));
         } else if !draft.rejected() && matches!(verdict, Review::Approved { .. }) {
             draft_approved = true;
         }
@@ -2179,6 +2182,8 @@ pub(crate) async fn start_merge_round(
                     Utc::now(),
                 )
                 .await?;
+                turn_failures::flagged(task, None, &TurnFailure::dispatch(&error), Utc::now())
+                    .await?;
                 changed(task).await
             })
             .await?;
@@ -2605,22 +2610,14 @@ fn dispatch_inner<'a>(
             }
             // A review without its whole inventory would decide only part of the repair.
             if active.candidate.is_some() && workflow.review.history.unresolved().is_none() {
+                let refusal =
+                    Refusal::conflict("tasks.review_history_incomplete", HISTORY_INCOMPLETE);
                 tasks::transaction(async {
-                    flag_agent(
-                        task,
-                        agent_id,
-                        AgentState::Failed,
-                        AttentionReason::TurnFailed,
-                        HISTORY_INCOMPLETE,
-                    )
-                    .await?;
+                    fail_dispatch(task, agent_id, HISTORY_INCOMPLETE, &refusal).await?;
                     changed(task).await
                 })
                 .await?;
-                return Ok(Err(Refusal::conflict(
-                    "tasks.review_history_incomplete",
-                    HISTORY_INCOMPLETE,
-                )));
+                return Ok(Err(refusal));
             }
             // The turn stays pending while its task instance wakes; the end of the wake sends it.
             if !wake::ready(host, task).await? {
@@ -2779,14 +2776,7 @@ fn dispatch_inner<'a>(
                             crate::retries::done(task, crate::retries::RetryKind::TurnDispatch)
                                 .await?;
                         }
-                        flag_agent(
-                            task,
-                            agent_id,
-                            AgentState::Failed,
-                            AttentionReason::TurnFailed,
-                            message,
-                        )
-                        .await?;
+                        fail_dispatch(task, agent_id, message, &error).await?;
                         changed(task).await
                     })
                     .await?;
@@ -3319,11 +3309,11 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
                 }) =>
         {
             let summary = receipt::bounded(receipt.verification_summary().trim());
-            Transition::Failed(
+            Transition::Unusable(
                 format!(
                     "The delivery names the task's starting commit, so nothing changed. {summary}"
                 ),
-                None,
+                TurnFailureReason::NoChanges,
             )
         }
         other => other,
@@ -3368,7 +3358,7 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
             }
             crate::retries::probe_at(task, observed_now).await?;
         }
-        Transition::Failed(message, Some(failure)) => {
+        Transition::Failed(message, failure) => {
             if let Turn::Accepted {
                 terminal, run_id, ..
             } = &mut active.turn
@@ -3382,19 +3372,24 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
                 failed_turn::stop_run(of, &failure, &message, observation.occurred_at).await?;
             }
         }
-        Transition::Failed(message, None) => {
-            if let Turn::Accepted { terminal, .. } = &mut active.turn {
+        Transition::Unusable(message, reason) => {
+            if let Turn::Accepted {
+                terminal, run_id, ..
+            } = &mut active.turn
+            {
                 *terminal = true;
+                // A failure Conn already told explains more than its later silence about the same run.
+                let (failure, failed_at) = match turn_failures::undecided(task, run_id).await? {
+                    Some(told) if reason == TurnFailureReason::Unconfirmed => told,
+                    _ => (TurnFailure::only(reason), observation.occurred_at),
+                };
+                let of = FailedRun {
+                    task,
+                    agent: active.id,
+                    run: run_id,
+                };
+                failed_turn::stop_run(of, &failure, &message, failed_at).await?;
             }
-            crate::retries::done(task, crate::retries::RetryKind::StalledTurn).await?;
-            flag_agent(
-                task,
-                active.id,
-                AgentState::Failed,
-                AttentionReason::TurnFailed,
-                &message,
-            )
-            .await?;
         }
         Transition::Nudge(diagnosis) => {
             let request = active.candidate.as_ref().map_or_else(
@@ -3728,12 +3723,29 @@ async fn flag_agent(
     Ok(())
 }
 
+/// Flags `turn_failed` for a turn of `agent` whose prompt `error` kept from going out, in the caller's transaction. No run
+/// failed, so the flag itself keeps the reason.
+async fn fail_dispatch(task: i64, agent: i64, message: &str, error: &Refusal) -> HostResult<()> {
+    flag_agent(
+        task,
+        agent,
+        AgentState::Failed,
+        AttentionReason::TurnFailed,
+        message,
+    )
+    .await?;
+    turn_failures::flagged(task, Some(agent), &TurnFailure::dispatch(error), Utc::now()).await
+}
+
 /// The task's attention after one of its agents moved on: the reason another agent still holds, else none. An agent's
 /// finished or resumed turn never hides a sibling's question, approval or failure.
 async fn recompute_attention(task: i64) -> HostResult<()> {
     match store::agent_attention(task).await? {
-        Some((reason, message)) => {
+        Some((agent, reason, message)) => {
             tasks_store::flag(task, reason, message.as_deref(), Utc::now()).await?;
+            if reason == AttentionReason::TurnFailed {
+                turn_failures::flagged_again(task, agent).await?;
+            }
         }
         None => {
             tasks_store::clear(task, Utc::now()).await?;
@@ -3783,13 +3795,38 @@ fn findings_list(findings: &[Finding]) -> String {
     list
 }
 
-/// The implementer's request to repair `findings`. A new reviewer decides each of them on its own evidence.
-fn findings_prompt(commit: &Commit, findings: &[Finding]) -> String {
+/// The first review with this many blockers asks for their shared causes before any patch.
+const MANY_BLOCKERS: usize = 5;
+
+/// How to go about a repair that is likely to fail its next review: the first one of many blockers, which often share a
+/// cause, and any one after a repair that did not pass.
+fn repair_steer(findings: &[Finding], history: &History) -> Option<&'static str> {
+    if findings.is_empty() {
+        None
+    } else if history.blocked() > 1 {
+        Some(
+            "An earlier repair did not pass review. Check the whole change against the acceptance criteria again, and test each finding's original case together with its neighboring cases. If the brief is truly ambiguous, ask a question instead of guessing.",
+        )
+    } else if findings.len() >= MANY_BLOCKERS {
+        Some(
+            "Before you patch anything, group these findings by the root invariant they share. Then repair each invariant once, where it belongs, instead of one symptom at a time.",
+        )
+    } else {
+        None
+    }
+}
+
+/// The implementer's request to repair `findings`, which the reviews of `history` left open. A new reviewer decides each
+/// of them on its own evidence.
+fn findings_prompt(commit: &Commit, findings: &[Finding], history: &History) -> String {
     let mut prompt = format!(
         "Address the reviewer agent's blocking findings for {}:\n{}",
         commit.as_str(),
         findings_list(findings)
     );
+    if let Some(steer) = repair_steer(findings, history) {
+        let _ = writeln!(prompt, "{steer}");
+    }
     let ids: Vec<_> = findings
         .iter()
         .filter_map(|finding| finding.id)
@@ -3836,7 +3873,9 @@ async fn hold_stopped(task: i64, review: &mut ReviewRounds) -> HostResult<bool> 
 async fn hold_spent(group: &Row, workflow: &mut Workflow) -> HostResult<()> {
     let endpoint = workflow.review.history.endpoint().cloned();
     let prompt = match (&endpoint, workflow.review.history.unresolved()) {
-        (Some(commit), Some(findings)) => findings_prompt(commit, findings),
+        (Some(commit), Some(findings)) => {
+            findings_prompt(commit, findings, &workflow.review.history)
+        }
         _ => HISTORY_INCOMPLETE.to_owned(),
     };
     workflow.review.draft = None;
@@ -3879,8 +3918,9 @@ async fn apply_review(
             blocking_findings,
             ..
         } => {
-            let open = workflow.review.history.unresolved();
-            let mut prompt = findings_prompt(&commit, open.unwrap_or(&blocking_findings));
+            let history = &workflow.review.history;
+            let open = history.unresolved().unwrap_or(&blocking_findings);
+            let mut prompt = findings_prompt(&commit, open, history);
             if let Some(ci) = extra_ci.filter(|text| !text.trim().is_empty()) {
                 prompt.push_str("\n\n");
                 prompt.push_str(ci);
@@ -4365,6 +4405,7 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
             brief.push_str(&orbit_redact::redact_credentials(&findings_prompt(
                 head,
                 workflow.review.history.open(&verdict),
+                &workflow.review.history,
             )));
         }
         // Each budget stops the repair on its own: neither spends or extends the other. The recorded source only keeps this
@@ -4745,6 +4786,7 @@ async fn assign_ci(
                 brief.push_str(&orbit_redact::redact_credentials(&findings_prompt(
                     &head,
                     workflow.review.history.open(&verdict),
+                    &workflow.review.history,
                 )));
             }
             workflow.conflict_prior_approved = false;
@@ -4787,7 +4829,7 @@ pub(crate) async fn handoff_holds_work(task: i64) -> HostResult<bool> {
     let held = store::agent_attention(task).await?;
     let shown = tasks_store::get(task).await?.and_then(|row| row.attention);
     Ok(
-        matches!((held, shown), (Some((reason, message)), Some(shown))
+        matches!((held, shown), (Some((_, reason, message)), Some(shown))
         if reason == AttentionReason::UnsavedWork && shown.reason == reason && shown.message == message),
     )
 }
@@ -5260,19 +5302,30 @@ pub(crate) async fn retry_stalled_turn(host: &Arc<dyn Host>, task: i64) -> HostR
     dispatch_with_host(host, task).await
 }
 
+/// Why [`fail_active_turn`] ends a turn.
+#[derive(Debug, Clone, Copy)]
+enum Found {
+    /// The run cannot have gone on, whatever an event reported.
+    Failure(TurnFailureReason),
+    /// Orbit gave the run up. A failure an event reported explains it better, and only that one keeps a stall from its
+    /// retry.
+    Ended(TurnFailureReason),
+}
+
 /// Marks an active accepted turn terminal + failed with a diagnostic `TurnFailed` attention flag.
 /// For [`StallRecovery::RetryOnce`], records one automatic [`crate::retries::RetryKind::StalledTurn`]
 /// retry on the first stall; once that retry has already been spent, clears the row and appends
 /// [`crate::retries::EXHAUSTED`] so the task parks for human attention.
 ///
-/// A failure of the run itself is kept with its typed reason: the missing Instance or thread Orbit found, else the one an
-/// event reported before the turn stalled. Neither a stall after one nor a spent streak of failed turns starts a turn.
+/// A failure of the run itself is kept with its typed reason: the missing Instance Orbit found, else the one an event
+/// reported before the turn stalled. Neither a stall after one nor a spent streak of failed turns starts a turn. Without
+/// one the run keeps what Orbit saw, which changes no retry.
 async fn fail_active_turn(
     task: i64,
     agent_id: i64,
     message: &str,
     recovery: StallRecovery,
-    found: Option<TurnFailure>,
+    found: Found,
 ) -> HostResult<()> {
     tasks::transaction(async {
         let Some(mut workflow) = store::workflow(task).await? else {
@@ -5291,9 +5344,12 @@ async fn fail_active_turn(
             Some(run) => turn_failures::undecided(task, run).await?,
             None => None,
         };
-        let failure = match (found, observed) {
-            (Some(found), observed) => Some((found, observed.map_or_else(Utc::now, |(_, at)| at))),
-            (None, observed) => observed,
+        let (failure, seen) = match (found, observed) {
+            (Found::Failure(reason), observed) => {
+                let at = observed.map_or_else(Utc::now, |(_, at)| at);
+                (Some((TurnFailure::only(reason), at)), reason)
+            }
+            (Found::Ended(reason), observed) => (observed, reason),
         };
         let kind = crate::retries::RetryKind::StalledTurn;
         let retryable = recovery == StallRecovery::RetryOnce
@@ -5327,14 +5383,15 @@ async fn fail_active_turn(
             &final_message,
         )
         .await?;
-        if let (Some(run), Some((failure, at))) = (&run, &failure) {
+        if let Some(run) = &run {
+            let (failure, at) = failure.unwrap_or_else(|| (TurnFailure::only(seen), Utc::now()));
             let of = FailedRun {
                 task,
                 agent: agent_id,
                 run,
             };
             let retries = crate::retries::failed_turns(task).await?;
-            turn_failures::stopped(of, failure, retries, *at).await?;
+            turn_failures::stopped(of, &failure, retries, at).await?;
         }
         store::save(task, &workflow).await?;
         changed(task).await
@@ -5824,7 +5881,7 @@ pub(crate) async fn reconcile_active_turn(
                 agent_id,
                 failed_turn::STOPPED,
                 StallRecovery::None,
-                None,
+                Found::Ended(TurnFailureReason::Stopped),
             )
             .await?;
             return Ok(true);
@@ -5846,7 +5903,7 @@ pub(crate) async fn reconcile_active_turn(
                 agent_id,
                 "The task has no active Instance while an agent turn was running. Use task:start to retry.",
                 StallRecovery::None,
-                Some(TurnFailure::only(TurnFailureReason::InstanceUnavailable)),
+                Found::Failure(TurnFailureReason::InstanceUnavailable),
             )
             .await?;
             Ok(true)
@@ -5861,7 +5918,7 @@ pub(crate) async fn reconcile_active_turn(
                 agent_id,
                 "The active agent turn is missing its Conn thread reference. Use task:start to retry.",
                 StallRecovery::None,
-                None,
+                Found::Ended(TurnFailureReason::InstanceUnavailable),
             )
             .await?;
             Ok(true)
@@ -5884,7 +5941,7 @@ pub(crate) async fn reconcile_active_turn(
                 agent_id,
                 &diagnostic,
                 StallRecovery::None,
-                Some(TurnFailure::only(TurnFailureReason::InstanceUnavailable)),
+                Found::Failure(TurnFailureReason::InstanceUnavailable),
             )
             .await?;
             Ok(true)
@@ -6037,7 +6094,14 @@ async fn evaluate_turn_progress(
                 minutes = settle_elapsed.num_minutes(),
                 "Flagging turn whose WorkSettled never arrived"
             );
-            fail_active_turn(ctx.task, ctx.agent_id, &message, ctx.recovery, None).await?;
+            fail_active_turn(
+                ctx.task,
+                ctx.agent_id,
+                &message,
+                ctx.recovery,
+                Found::Ended(TurnFailureReason::Stalled),
+            )
+            .await?;
             return Ok(true);
         }
         save_progress(ctx, fresh, None).await?;
@@ -6066,7 +6130,14 @@ async fn evaluate_turn_progress(
             output_tokens = out,
             "Flagging zero-progress stalled agent turn"
         );
-        fail_active_turn(ctx.task, ctx.agent_id, &message, ctx.recovery, None).await?;
+        fail_active_turn(
+            ctx.task,
+            ctx.agent_id,
+            &message,
+            ctx.recovery,
+            Found::Ended(TurnFailureReason::Stalled),
+        )
+        .await?;
         return Ok(true);
     }
     if !zero_progress && elapsed >= INACTIVITY_STALL {
@@ -6098,7 +6169,14 @@ async fn flag_inactive(
         output_tokens = out,
         "Flagging inactive stalled agent turn"
     );
-    fail_active_turn(ctx.task, ctx.agent_id, &message, ctx.recovery, None).await?;
+    fail_active_turn(
+        ctx.task,
+        ctx.agent_id,
+        &message,
+        ctx.recovery,
+        Found::Ended(TurnFailureReason::Stalled),
+    )
+    .await?;
     Ok(true)
 }
 
@@ -6329,7 +6407,13 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
                     publish::schedule(Arc::clone(host), task);
                     continue;
                 }
-                crate::flag_attention(task, reason, Some(message)).await?;
+                if reason == AttentionReason::TurnFailed {
+                    // Only a prompt Conn never acknowledged gets here.
+                    let failure = TurnFailure::only(TurnFailureReason::DispatchFailed);
+                    crate::flag_turn_failed(task, message, &failure).await?;
+                } else {
+                    crate::flag_attention(task, reason, Some(message)).await?;
+                }
                 settled.push(task);
             }
         }

@@ -1881,7 +1881,7 @@ async fn the_paths_of_an_unresolved_side_go_with_its_doubt(app: Application) {
         let state = AppState::clone(&state);
         let ran = operations::run_and_wait(&state, op.unwrap(), move |state| async move {
             let records = Records::load(&state, None).await?;
-            let way = |node| records.listener_opening("dev", records.node(node).unwrap());
+            let way = |node| records.listener_way("dev", records.node(node).unwrap());
             let ways: Vec<_> = ["old", "next"].into_iter().filter_map(way).collect();
             assert_eq!(ways.len(), 2);
             let there = doubt_keeping(id, side, &next, &ways).await.unwrap();

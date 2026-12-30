@@ -3,30 +3,9 @@
 use std::collections::HashSet;
 
 use gpui_kit::{
-    App, Bounds, Context, Corners, CursorStyle, Hitbox, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, WeakEntity, Window,
+    App, Context, Corners, CursorStyle, Hitbox, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, ScrollEvent, WeakEntity, Window,
 };
-
-pub(super) fn contains(
-    bounds: Bounds<Pixels>,
-    corners: Corners<Pixels>,
-    at: Point<Pixels>,
-) -> bool {
-    if !bounds.contains(&at) {
-        return false;
-    }
-    let corners = corners.clamp_radii_for_quad_size(bounds.size);
-    let center = bounds.center();
-    let radius = match (at.x < center.x, at.y < center.y) {
-        (true, true) => corners.top_left,
-        (false, true) => corners.top_right,
-        (true, false) => corners.bottom_left,
-        (false, false) => corners.bottom_right,
-    };
-    let dx = (radius - (at.x - bounds.left()).min(bounds.right() - at.x)).max(Pixels::ZERO);
-    let dy = (radius - (at.y - bounds.top()).min(bounds.bottom() - at.y)).max(Pixels::ZERO);
-    f32::from(dx).hypot(f32::from(dy)) <= f32::from(radius)
-}
 
 pub(crate) trait WebPointer: Sized + 'static {
     fn handle_mouse_down(
@@ -56,7 +35,7 @@ pub(crate) fn listen(
 ) {
     let bounds = hitbox.bounds;
     let id = hitbox.id;
-    let inside = move |at| contains(bounds, corners, at);
+    let inside = move |at| conn_ui::chrome::rounded_contains(bounds, corners, at);
     if inside(window.mouse_position()) {
         window.set_cursor_style(cursor, &hitbox);
     }

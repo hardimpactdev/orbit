@@ -351,7 +351,7 @@ struct SlotState {
 pub(super) struct VmFrameSlot(Mutex<SlotState>);
 
 impl VmFrameSlot {
-    fn store(
+    pub(super) fn store(
         &self,
         (epoch, generation): (u64, u64),
         surface: SurfaceFrame,

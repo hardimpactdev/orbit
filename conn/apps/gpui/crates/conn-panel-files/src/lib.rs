@@ -274,6 +274,8 @@ pub struct FilesPanel {
     /// True while this entity draws a file tab (the preview), false for the Files tree.
     showing_preview: bool,
     tokens: Tokens,
+    /// The clip of the shell card the panel stands in: a drawn diagram runs to its corners.
+    card_clip: chrome::CardClip,
     /// Renders Markdown previews; without one a Markdown file shows its source.
     markdown: Option<MarkdownRenderer>,
     /// Drawn Mermaid blocks of a Markdown preview: source toggles, heights, failures, places and
@@ -375,6 +377,7 @@ impl FilesPanel {
     pub fn new(
         tokens: Tokens,
         connection: Option<Connection>,
+        card_clip: chrome::CardClip,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
@@ -399,6 +402,7 @@ impl FilesPanel {
         .detach();
         Self {
             showing_preview: false,
+            card_clip,
             prefs: view_prefs::ViewPrefs::load(prefs_path.as_deref()),
             prefs_path,
             tokens,
@@ -744,6 +748,12 @@ impl FilesPanel {
         );
         self.render_preview = true;
         cx.notify();
+    }
+
+    /// Test helper: the page that draws the open Mermaid file.
+    #[doc(hidden)]
+    pub fn diagram_surface_for_test(&self) -> Option<Entity<IsolatedSurface>> {
+        self.mermaid.as_ref().map(|view| view.surface.clone())
     }
 
     /// Test helper: shows the open file rendered, or its source.
@@ -1646,7 +1656,7 @@ impl FilesPanel {
             .overflow_y_scroll()
             .gap(px(TREE_ROW_GAP_PX))
             .px(px(chrome::BAR_INSET_PX))
-            .pb(px(chrome::BAR_INSET_PX))
+            .mb(px(chrome::CARD_LIST_CLEAR_PX))
             .pt(px(TREE_TOP_PAD_PX));
 
         // Status lines sit where a top-level row's name sits.
@@ -1948,7 +1958,9 @@ impl FilesPanel {
                                 IsolatedSurface::new(
                                     |prefix| mermaid::page(&chart, raw_contents, &self.tokens, prefix),
                                     "panel.files.mermaid", "Mermaid diagram", self.tokens.clone(), window, cx,
-                                ).with_pinch_zoom()
+                                )
+                                .with_pinch_zoom()
+                                .with_card_clip(self.card_clip.clone())
                             });
                             let events = cx.subscribe_in(&surface, window, |this, _, event: &SurfaceEvent, window, cx| {
                                 this.on_mermaid_event(event, window, cx);
@@ -2085,6 +2097,7 @@ impl FilesPanel {
                 let gutter_pad = px(6.0) + space * 3u32.saturating_sub(digits) as f32;
                 let editor_wrap = div()
                     .id("files-php-editor-wrap")
+                    .test_support()
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -2474,7 +2487,12 @@ impl FilesPanel {
                     file_kind::MAX_TABLE_ROWS
                 ))
         });
-        container.overflow_x_scroll().child(grid).children(note)
+        container
+            // The rows' lines reach the card's sides.
+            .mb(px(chrome::CARD_BOTTOM_CLEAR_PX))
+            .overflow_x_scroll()
+            .child(grid.id("files-table").test_support())
+            .children(note)
     }
 }
 
@@ -2751,7 +2769,7 @@ mod tests {
             let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
             gpui_kit::open_window(Default::default(), cx, |window, cx| {
                 cx.new(|cx| {
-                    let mut files = FilesPanel::new(tokens, None, window, cx);
+                    let mut files = FilesPanel::new(tokens, None, Default::default(), window, cx);
                     files.showing_preview = true;
                     files.preview = PreviewState::Loaded {
                         path: "routes/web.php".into(),
@@ -2789,7 +2807,7 @@ mod tests {
             let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
             let (window, files) = gpui_kit::open_window(Default::default(), cx, |window, cx| {
                 cx.new(|cx| {
-                    let mut files = FilesPanel::new(tokens, None, window, cx);
+                    let mut files = FilesPanel::new(tokens, None, Default::default(), window, cx);
                     files.workspace_root = Some("/project".into());
                     files.tree.set_directory_entries(
                         "",
@@ -2870,7 +2888,7 @@ mod tests {
             let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
             gpui_kit::open_window(Default::default(), cx, |window, cx| {
                 cx.new(|cx| {
-                    let mut files = FilesPanel::new(tokens, None, window, cx);
+                    let mut files = FilesPanel::new(tokens, None, Default::default(), window, cx);
                     files.workspace_root = Some("/project".into());
                     setup(&mut files);
                     if beside_file {
@@ -2976,7 +2994,8 @@ mod tests {
                 let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
                 let (_, files) = gpui_kit::open_window(Default::default(), cx, |window, cx| {
                     cx.new(|cx| {
-                        let mut files = FilesPanel::new(tokens, None, window, cx);
+                        let mut files =
+                            FilesPanel::new(tokens, None, Default::default(), window, cx);
                         setup(&mut files);
                         files
                     })
@@ -3039,7 +3058,7 @@ mod tests {
             gpui_kit::init(cx);
             let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
             let (_, files) = gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| FilesPanel::new(tokens, None, window, cx))
+                cx.new(|cx| FilesPanel::new(tokens, None, Default::default(), window, cx))
             })
             .unwrap();
             files
@@ -3386,8 +3405,13 @@ mod tests {
                                 .iter()
                                 .map(|shot| {
                                     cx.new(|cx| {
-                                        let mut files =
-                                            FilesPanel::new(tokens.clone(), None, window, cx);
+                                        let mut files = FilesPanel::new(
+                                            tokens.clone(),
+                                            None,
+                                            Default::default(),
+                                            window,
+                                            cx,
+                                        );
                                         shot.set_up(&mut files);
                                         files
                                     })
@@ -3432,7 +3456,7 @@ mod tests {
             let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| {
-                    let mut files = FilesPanel::new(tokens, None, window, cx);
+                    let mut files = FilesPanel::new(tokens, None, Default::default(), window, cx);
                     files.showing_preview = true;
                     files.preview = PreviewState::Loaded {
                         path,
@@ -4194,7 +4218,7 @@ mod tests {
             let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
             gpui_kit::open_window(Default::default(), cx, |window, cx| {
                 cx.new(|cx| {
-                    let mut files = FilesPanel::new(tokens, None, window, cx);
+                    let mut files = FilesPanel::new(tokens, None, Default::default(), window, cx);
                     files.showing_preview = true;
                     files.preview = PreviewState::Loaded {
                         path: "docs/first.txt".into(),
@@ -4461,7 +4485,7 @@ mod php_navigation_tests {
             let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
             let (window, files) = gpui_kit::open_window(Default::default(), cx, |window, cx| {
                 cx.new(|cx| {
-                    let mut files = FilesPanel::new(tokens, None, window, cx);
+                    let mut files = FilesPanel::new(tokens, None, Default::default(), window, cx);
                     files.connection = Some(conn);
                     files.thread = Some("thread-1".into());
                     files.workspace_root = Some("/workspace".into());

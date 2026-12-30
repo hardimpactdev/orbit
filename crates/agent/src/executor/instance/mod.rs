@@ -851,8 +851,10 @@ fn copy_order(
     from: &CopyFrom<'_>,
     inner: Option<nested::Own<'_>>,
 ) -> InstanceRequest {
-    let mut devices =
-        std::collections::BTreeMap::from([("eth0".into(), access::instance_nic(s, instance_id))]);
+    let mut devices = std::collections::BTreeMap::from([(
+        "eth0".into(),
+        access::instance_nic(s, FLAVOR, instance_id),
+    )]);
     let mut config = settings();
     if let Some(nested::Own { pool, memory, cpus }) = inner {
         config.insert("limits.memory".into(), memory);
@@ -1398,7 +1400,7 @@ fn publish_selection(
         &instances::Runtime::Selected(selection.clone()),
         &super::roles::egress::origin(&gateway),
         pkg_cache,
-        flavor,
+        instances::Toolset::of(&super::roles::runtime::root(s), flavor),
     ) {
         if incus::push_file_changed(project, name, &path, 0, 0, "0644", content.as_bytes())? {
             changed = true;
@@ -2249,7 +2251,7 @@ mod tests {
         let nic = &devices["eth0"];
         assert_eq!(
             nic["security.acls"],
-            format!("{},{}", access::guard_acl(s), access::instance_acl(s, 9))
+            format!("{}-instances,{}", s.prefix, access::instance_acl(s, 9))
         );
         assert_eq!(nic["security.acls.default.egress.action"], "reject");
         assert_eq!(nic["network"], instances::bridge(s));

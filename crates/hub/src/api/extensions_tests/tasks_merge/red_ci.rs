@@ -1954,6 +1954,12 @@ async fn green_ci_rerun_recovers_approved_draft_from_check_failed_and_enqueues()
 /// Puts `task` back where its approved published head only waits for CI, as before its last red read.
 async fn waiting_again(task: i64, github: &MockGitHub) {
     crate::extensions::settle_background().await;
+    // Each independent scenario reuses the same synthetic run and job IDs.
+    db::sql("DELETE FROM github_failure_history")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
     for statement in [
         "DELETE FROM task_ci_retries WHERE task_id = ?1",
         "DELETE FROM task_feedback_fixups WHERE task_id = ?1",
@@ -2337,6 +2343,19 @@ async fn attribution_uses_consumers_and_recent_peers() {
                     "{case}: {asked}"
                 );
                 assert!(asked.contains(JOB_NAME), "{case}: {asked}");
+            }
+            match case {
+                "more matches than are checked" => {
+                    assert!(asked.contains("5 inconclusive pull requests"), "{asked}")
+                }
+                "an independent match could not be checked" => {
+                    assert!(asked.contains("GitHub API read failed"), "{asked}")
+                }
+                "a peer's log does not say what failed" => assert!(
+                    asked.contains("a log did not identify every failure"),
+                    "{asked}"
+                ),
+                _ => {}
             }
             waiting_again(task, &github).await;
         }
