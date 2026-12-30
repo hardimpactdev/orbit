@@ -1166,6 +1166,123 @@ fn artifacts_move_over_the_lane_that_the_bus_opens() {
     });
 }
 
+/// The bulk lane of a Mac on the bus, whose certificate and tickets `hub` gives there.
+async fn bulk_handler(mac: &mut World, hub: &test_hub::TestHub) -> MacOrderHandler {
+    let desk = hub.desk(NODE);
+    let answer = move |request: &[u8]| {
+        Ok(serde_json::to_vec(&desk(serde_json::from_slice(request).unwrap())).unwrap())
+    };
+    mac.line.answer(ask::BULK, answer).await;
+    let (key, state) = (HubKey::new(Some(hub.key())), mac.dir.path().join("lane"));
+    MacOrderHandler {
+        lane: Lane::new(NODE, over(mac.line.uplink()), key, &state),
+        ..mac.handler.clone()
+    }
+}
+
+/// Whole signings, from an unsigned archive that the bulk lane brings to a signed one that it takes back, on a simulated host with
+/// simulated tools. The Hub gets what the receipt says, and no value of the order is in a log, whoever wrote it.
+#[test]
+fn a_signing_over_the_bus_lane_logs_no_value_of_its_order() {
+    use app_sign::{logged_value, policy_signables};
+
+    on_a_mac(async |mac| {
+        let hub = test_hub::TestHub::serve(mac.dir.path());
+        let handler = bulk_handler(mac, &hub).await;
+        for (at, mut signable) in policy_signables().into_iter().enumerate() {
+            let (from, to) = (
+                format!("sign-in-9000000{at}"),
+                format!("sign-out-900000{at}"),
+            );
+            hub.keep(&from, &signable.input);
+            signable.order["input"]["object"] = json!(from);
+            signable.order["input"]["carrier"] = json!(Carrier::Bulk);
+            signable.order["output_object"] = json!(to);
+            let order = signable.order.clone();
+            let objects = handler.signing_objects(&order);
+            let receipt = tokio::task::spawn_blocking(move || signable.sign(&*objects));
+            let receipt = receipt.await.unwrap().unwrap();
+            let kept = hub.kept(&to).unwrap();
+            assert_eq!(receipt["output"]["object"], json!(to), "{receipt}");
+            assert_eq!(receipt["bytes"], json!(kept.len()), "{receipt}");
+
+            mac.assert_nothing_secret_is_logged().await;
+            let logged = String::from_utf8_lossy(&mac.log.lock().unwrap()).into_owned();
+            // What is on by default. The rest is the wire's own, whose numbers say nothing.
+            let shown = logged.lines().filter(|line| {
+                [" INFO ", " WARN ", "ERROR "]
+                    .iter()
+                    .any(|level| line.contains(level))
+            });
+            let shown = shown.collect::<Vec<_>>().join("\n");
+            for event in [
+                "bulk download done",
+                "resolved Developer ID signing identity",
+            ] {
+                assert!(shown.contains(event), "{shown}");
+            }
+            assert_eq!(logged_value(&shown, &order), None, "{shown}");
+            assert!(!logged.contains(&from) && !logged.contains(&to));
+        }
+    });
+}
+
+/// A disk that fails at the end of a download, with an error that names the file, which has the order's name.
+struct FullDisk {
+    name: &'static str,
+    /// All that comes, in one block.
+    whole: u64,
+    held: u64,
+}
+
+impl orbit_bulk::session::Sink for FullDisk {
+    fn offset(&self) -> u64 {
+        self.held
+    }
+
+    fn accept(&mut self, _: orbit_bulk::session::Block) -> Result<(), orbit_bulk::Error> {
+        self.held = self.whole;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), orbit_bulk::Error> {
+        let why = format!("write /transfers/in/{}/data: no space left", self.name);
+        Err(orbit_bulk::Error::Local(why))
+    }
+}
+
+/// The order's own answer says what failed. The log says only that this Mac's file did, without the name or the size of the archive.
+#[test]
+fn a_failed_signing_transfer_logs_no_value_of_its_order() {
+    on_a_mac(async |mac| {
+        let hub = test_hub::TestHub::serve(mac.dir.path());
+        let name = "sign-in-90000009";
+        let stored = hub.keep(name, &[b'x'; 54_321]);
+        let handler = bulk_handler(mac, &hub).await;
+        let expected = stored.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            let (whole, held) = (expected.bytes, 0);
+            let sink = FullDisk { name, whole, held };
+            handler.lane.stream(name, &expected, SOON, sink)
+        });
+        let error = read.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains(name), "{error}");
+        let logged = String::from_utf8_lossy(&mac.log.lock().unwrap()).into_owned();
+        let failed: Vec<_> = logged
+            .lines()
+            .filter(|line| line.contains("bulk download interrupted"))
+            .collect();
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].contains("bulk.local_file"), "{failed:?}");
+        let order = json!({"object": name, "sha256": stored.sha256, "bytes": stored.bytes});
+        assert_eq!(
+            app_sign::logged_value(failed[0], &order),
+            None,
+            "{failed:?}"
+        );
+    });
+}
+
 /// The relay of the Mac's clones follows the Instances that the Hub names over the bus, on each connection.
 #[test]
 fn the_mac_relay_asks_for_its_instances_on_each_connection() {

@@ -2540,17 +2540,11 @@ mod tests {
         assert_eq!(refused.unwrap_err().code(), error_code::INPUT_UNAVAILABLE);
         let logged = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
         assert!(logged.contains("resolved Developer ID signing identity"));
-        for name in [
-            "chromium",
-            "cef_version",
-            "platform",
-            "expected_identifier",
-            "source_commit",
-        ] {
-            let value = order[name].as_str().unwrap();
-            assert!(!logged.contains(value), "{name} is logged: {logged}");
+        let value = super::super::tests::logged_value(&logged, &order);
+        assert_eq!(value, None, "{logged}");
+        for other in ["CefFrameworkArm64", TEST_TEAM_ID] {
+            assert!(!logged.contains(other), "{logged}");
         }
-        assert!(!logged.contains("CefFrameworkArm64") && !logged.contains("sign-"));
     }
 
     #[test]

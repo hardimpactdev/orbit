@@ -5281,8 +5281,8 @@ fn run_with_controls_inner(
         "security find-identity",
     )?;
     let identity = resolve_signing_identity(&id_out.stdout, team_id)?;
-    // The team is the policy's own. What the order names stays out of the log.
-    tracing::info!(%team_id, "resolved Developer ID signing identity");
+    // Nothing of the order, not even what it signs: the receipt says that, and the log names the order.
+    tracing::info!("resolved Developer ID signing identity");
 
     match order {
         SignOrder::App(app_order) => {
@@ -6288,6 +6288,9 @@ pub(crate) fn u64_le(buf: &[u8], offset: usize) -> Option<u64> {
     ]))
 }
 
+/// For the tests of what brings a signing order.
+#[cfg(all(test, target_os = "macos"))]
+pub(super) use tests::{logged_value, policy_signables};
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -12153,41 +12156,64 @@ identifiers = ["com.example.acme.cli"]
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);
     }
 
-    /// Runs `order` on `host` and gives its result, once no string and no number of the order is in any log. That the signing got as
-    /// far as its identity is there.
-    fn signs_quietly(host: &HostState, order: &Value, input: Vec<u8>) -> Value {
-        fn values(value: &Value, found: &mut Vec<String>) {
-            match value {
-                Value::String(text) => found.push(text.clone()),
-                Value::Number(number) => found.push(number.to_string()),
-                Value::Array(items) => items.iter().for_each(|item| values(item, found)),
-                Value::Object(members) => members.values().for_each(|item| values(item, found)),
-                Value::Null | Value::Bool(_) => {}
+    /// A value of `order` that `log` holds: any of its strings, or one of its numbers as a word of its own. How the archive travels is
+    /// a word of the protocol.
+    pub(in super::super) fn logged_value(log: &str, order: &Value) -> Option<String> {
+        let words = |text: &str| -> BTreeSet<String> {
+            let words = text.split(|c: char| !c.is_ascii_alphanumeric());
+            words.map(str::to_owned).collect()
+        };
+        match order {
+            Value::String(text) => log.contains(text.as_str()).then(|| text.clone()),
+            Value::Number(number) => {
+                let number = number.to_string();
+                words(log).contains(&number).then_some(number)
             }
+            Value::Array(items) => items.iter().find_map(|item| logged_value(log, item)),
+            Value::Object(members) => members
+                .iter()
+                .filter(|(name, _)| *name != Carrier::PARAM)
+                .find_map(|(_, item)| logged_value(log, item)),
+            Value::Null | Value::Bool(_) => None,
         }
+    }
+
+    /// An order that a simulated host signs, and what the Hub keeps for it.
+    pub(in super::super) struct Signable {
+        host: HostState,
+        pub(in super::super) order: Value,
+        pub(in super::super) input: Vec<u8>,
+    }
+
+    impl Signable {
+        /// Signs it with the simulated tools.
+        pub(in super::super) fn sign(
+            &self,
+            objects: &dyn ObjectChannel,
+        ) -> Result<Value, ActionError> {
+            run(&self.host, objects, &FakeRunner::new(), &self.order)
+        }
+    }
+
+    /// Runs the order and gives its result, once none of its values is in any log. That the signing got as far as its identity is
+    /// there, and which team's that is stays with the policy.
+    fn signs_quietly(signable: &Signable) -> Value {
+        let objects = FakeObjects::with_input("sign-in-00000001", signable.input.clone());
         let (log, logging) = crate::test_bus::logs();
-        let result = run(
-            host,
-            &FakeObjects::with_input("sign-in-00000001", input),
-            &FakeRunner::new(),
-            order,
-        );
+        let result = signable.sign(&objects);
         drop(logging);
         let logged = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
         assert!(
             logged.contains("resolved Developer ID signing identity"),
             "{logged}"
         );
-        let mut held = Vec::new();
-        values(order, &mut held);
-        for value in held {
-            assert!(!logged.contains(&value), "{value} is logged: {logged}");
-        }
+        assert_eq!(logged_value(&logged, &signable.order), None, "{logged}");
+        assert!(!logged.contains(TEST_TEAM_ID), "{logged}");
         result.expect("the artifact is signed")
     }
 
-    #[test]
-    fn no_value_of_a_signing_order_is_logged() {
+    /// An app and a program that only the Mac's policy names.
+    pub(in super::super) fn policy_signables() -> [Signable; 2] {
         let policy = parse_signing_policy_fixture(&format!(
             r#"
 schema = 1
@@ -12258,25 +12284,42 @@ identifiers = ["com.example.acme.cli"]
             "release_version": SAMPLE_VERSION, "source_commit": SAMPLE_COMMIT, "input": input(&app),
             "output_object": "sign-out-0000001",
         });
-        let signed: AppSignReceipt =
-            serde_json::from_value(signs_quietly(&host, &order, app)).unwrap();
-        assert_eq!(signed.bundle.as_str(), "acme-app");
-        assert_eq!(signed.team_id, TEST_TEAM_ID);
+        let app = Signable {
+            host: host.clone(),
+            order,
+            input: app,
+        };
 
         let cli = build_ustar_gz("acme-cli", &fake_macho(b"acme-cli-bin"), 0o755);
         let order = serde_json::json!({
             "binary": "acme-cli", "expected_identifier": "com.example.acme.cli", "source_commit": SAMPLE_COMMIT,
             "input": input(&cli), "output_object": "sign-out-0000001",
         });
-        let signed: BinarySignReceipt =
-            serde_json::from_value(signs_quietly(&host, &order, cli)).unwrap();
+        let cli = Signable {
+            host,
+            order,
+            input: cli,
+        };
+        [app, cli]
+    }
+
+    #[test]
+    fn no_value_of_a_signing_order_is_logged() {
+        let [app, cli] = policy_signables();
+        let signed: AppSignReceipt = serde_json::from_value(signs_quietly(&app)).unwrap();
+        assert_eq!(signed.bundle.as_str(), "acme-app");
+        assert_eq!(signed.team_id, TEST_TEAM_ID);
+        let signed: BinarySignReceipt = serde_json::from_value(signs_quietly(&cli)).unwrap();
         assert_eq!(signed.identifier, "com.example.acme.cli");
 
         // A bundle that no policy names, known to the agent itself.
-        let server = conn_server_zip();
-        let order = order_json(ApprovedBundle::ConnServer, vec![], &server);
-        let signed: AppSignReceipt =
-            serde_json::from_value(signs_quietly(&mini_root_host(), &order, server)).unwrap();
+        let input = conn_server_zip();
+        let server = Signable {
+            host: mini_root_host(),
+            order: order_json(ApprovedBundle::ConnServer, vec![], &input),
+            input,
+        };
+        let signed: AppSignReceipt = serde_json::from_value(signs_quietly(&server)).unwrap();
         assert_eq!(signed.bundle, ApprovedBundle::ConnServer);
     }
 

@@ -132,6 +132,17 @@ fn named(ticket: &Verified) -> Option<&str> {
     named.then_some(&*ticket.artifact_id)
 }
 
+/// What a log says of `error`. The path of a local file holds the artifact's name, and a refusal is in the other end's words, so of
+/// an artifact without a name in logs there is only the code. The caller gets the whole error.
+fn told(ticket: &Verified, error: &Error) -> String {
+    match error {
+        Error::Transport(_) => error.to_string(),
+        _ if ticket.kind.is_named_in_logs() => error.to_string(),
+        Error::Refused { code, .. } => code.clone(),
+        Error::Local(_) => "bulk.local_file".into(),
+    }
+}
+
 /// Reads the artifact of `ticket` into `sink`, resuming at its last checkpoint over as many connections as it takes. The
 /// sink comes back whole. `me` is this node.
 ///
@@ -153,7 +164,8 @@ pub async fn pull<S: Sink>(
     }
     ticket.admits(&expected.sha256, expected.bytes)?;
     let (artifact, transfer) = (named(ticket), &*ticket.ticket_id);
-    let bytes = artifact.map(|_| expected.bytes);
+    // How far it got tells the size too, once all of it came.
+    let size = |bytes: u64| artifact.map(|_| bytes);
     let (mut sink, mut offsets, mut patience) = (sink, Vec::new(), Patience::new());
     let started = Instant::now();
     loop {
@@ -161,7 +173,7 @@ pub async fn pull<S: Sink>(
         let error = match reach(ticket, &ticket.source, identity).await {
             Err(error) => error,
             Ok((mut io, endpoint)) => {
-                tracing::info!(ticket = transfer, artifact, %endpoint, offset, bytes, "bulk download");
+                tracing::info!(ticket = transfer, artifact, %endpoint, offset = size(offset), bytes = size(expected.bytes), "bulk download");
                 offsets.push(offset);
                 let (back, result) = session::pull(&mut *io, ticket, expected, sink).await;
                 sink = match (back, result) {
@@ -175,8 +187,8 @@ pub async fn pull<S: Sink>(
                     }
                     (Some(sink), Err(error)) => {
                         tracing::warn!(
-                            ticket = transfer, artifact, %endpoint, %error,
-                            offset = sink.offset(), "bulk download interrupted"
+                            ticket = transfer, artifact, %endpoint, error = told(ticket, &error),
+                            offset = size(sink.offset()), "bulk download interrupted"
                         );
                         let progressed = sink.offset() > offset;
                         patience.after(error, progressed).await?;
@@ -227,7 +239,10 @@ pub async fn push(
         match attempt.await {
             Ok(report) => return Ok(report),
             Err(error) => {
-                tracing::warn!(ticket = %ticket.ticket_id, artifact = named(ticket), %error, "bulk upload interrupted");
+                tracing::warn!(
+                    ticket = %ticket.ticket_id, artifact = named(ticket), error = told(ticket, &error),
+                    "bulk upload interrupted"
+                );
                 patience.after(error, false).await?;
             }
         }
@@ -307,6 +322,48 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    /// Both what this end's files and what the other end say may hold a signing order's words. Why a connection failed does not.
+    #[test]
+    fn a_log_tells_of_an_unnamed_artifact_only_what_kind_of_failure_it_was() {
+        use crate::ticket::{Kind, Ticket};
+
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let ticket = |kind| {
+            let ticket = Ticket {
+                v: Ticket::version(),
+                ticket_id: "t-1".into(),
+                artifact_id: "sign-in-1".into(),
+                kind,
+                mode: Mode::HubDownload,
+                write_once: false,
+                source: Principal::Hub,
+                dest: Principal::Node("mini".into()),
+                sha256: None,
+                max_bytes: 9,
+                issued_at: 0,
+                expires_at: 600,
+                peer_endpoints: vec!["127.0.0.1:1".parse().unwrap()],
+            };
+            let hub = key.verifying_key().to_bytes();
+            Verified::check(&ticket.sign(&key), Some(&hub), 1).unwrap()
+        };
+        let local = Error::Local("write /in/sign-in-1/data: no space".into());
+        let refused = Error::refused(code::BUSY, "no room for sign-in-1");
+        let lost = Error::Transport("read: timed out".into());
+        for kind in [Kind::MacosSigning, Kind::IosDelivery] {
+            let ticket = ticket(kind);
+            assert_eq!(named(&ticket), None);
+            assert_eq!(told(&ticket, &local), "bulk.local_file");
+            assert_eq!(told(&ticket, &refused), code::BUSY);
+            assert_eq!(told(&ticket, &lost), lost.to_string());
+        }
+        let export = ticket(Kind::InstanceExport);
+        assert_eq!(named(&export), Some("sign-in-1"));
+        for error in [local, refused, lost] {
+            assert_eq!(told(&export, &error), error.to_string());
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn an_idle_process_sweeps_every_hour() {
