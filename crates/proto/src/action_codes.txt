@@ -391,6 +391,7 @@ docker.engine_failed
 docker.exec_detached
 docker.exec_failed
 docker.extract_failed
+docker.file_invalid
 docker.identity_missing
 docker.init_failed
 docker.input_invalid
@@ -401,6 +402,7 @@ docker.readback_mismatch
 docker.restart_failed
 docker.rollback_failed
 docker.runtime_failed
+docker.signal_failed
 docker.start_failed
 docker.stdin_failed
 docker.timeout
@@ -769,6 +771,10 @@ metrics.exporter_action_failed
 metrics.exporter_converge
 metrics.exporter_remove
 metrics.input_invalid
+metrics.prometheus_config_invalid
+metrics.prometheus_configure
+metrics.prometheus_not_running
+metrics.prometheus_reload_failed
 mini_sign_chromium_runtime.py
 model_catalog.deliver
 names.present

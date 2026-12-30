@@ -19,10 +19,10 @@ use bollard::models::{
 };
 use bollard::query_parameters::{
     AttachContainerOptionsBuilder, CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
-    DownloadFromContainerOptionsBuilder, InspectImageOptions, ListContainersOptionsBuilder,
-    ListVolumesOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
-    RemoveVolumeOptions, RenameContainerOptionsBuilder, UploadToContainerOptionsBuilder,
-    WaitContainerOptionsBuilder,
+    DownloadFromContainerOptionsBuilder, InspectImageOptions, KillContainerOptionsBuilder,
+    ListContainersOptionsBuilder, ListVolumesOptionsBuilder, LogsOptionsBuilder,
+    RemoveContainerOptionsBuilder, RemoveVolumeOptions, RenameContainerOptionsBuilder,
+    UploadToContainerOptionsBuilder, WaitContainerOptionsBuilder,
 };
 use bytes::Bytes;
 use futures::{Stream, TryFutureExt as _, TryStreamExt as _};
@@ -547,6 +547,24 @@ impl Client {
             .map_err(|e| container_error(e, "docker.restart_failed"))
     }
 
+    /// Sends `signal`, such as `SIGHUP`, to the first process of a running container.
+    ///
+    /// # Errors
+    /// Returns an error when the container does not run or the daemon refuses the signal.
+    pub async fn signal(&self, container: &str, signal: &str) -> Result<()> {
+        self.0
+            .kill_container(
+                container,
+                Some(
+                    KillContainerOptionsBuilder::default()
+                        .signal(signal)
+                        .build(),
+                ),
+            )
+            .await
+            .map_err(|e| container_error(e, "docker.signal_failed"))
+    }
+
     /// Moves a container to a different name.
     ///
     /// # Errors
@@ -728,6 +746,49 @@ impl Client {
                 ),
             )
             .map_err(|e| container_error(e, "docker.archive_failed"))
+    }
+
+    /// Reads one configuration file of at most `limit` bytes from a container, running or stopped. `None` when the container has
+    /// no such file.
+    ///
+    /// # Errors
+    /// Returns an error for a file that is larger or not UTF-8 text, or when the daemon cannot read it.
+    pub async fn read_file(
+        &self,
+        container: &str,
+        path: &str,
+        limit: usize,
+    ) -> Result<Option<String>> {
+        let invalid = || Failure::new("docker.file_invalid");
+        let mut stream = std::pin::pin!(self.archive(container, path));
+        let mut archive = Vec::new();
+        loop {
+            match stream.try_next().await {
+                Ok(Some(chunk)) => archive.extend_from_slice(&chunk),
+                Ok(None) => break,
+                Err(error) if error.status == Some(404) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+            // A tar archive adds its header, padding and end marker to the file.
+            if archive.len() > limit + 64 * 1024 {
+                return Err(invalid());
+            }
+        }
+        archived_file(&archive, limit).map(Some).ok_or_else(invalid)
+    }
+
+    /// Writes configuration files at their absolute paths in a container, running or stopped.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon refuses them.
+    pub async fn write_files(
+        &self,
+        container: &str,
+        files: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let archive = config_archive(files).map_err(|_| Failure::new("docker.input_invalid"))?;
+        self.extract(container, "/", futures::stream::iter([Ok(archive)]))
+            .await
     }
 
     /// Extracts a tar archive under the directory `path` of a created container, keeping each entry's owner and mode
@@ -923,6 +984,19 @@ fn config_archive(files: &BTreeMap<String, String>) -> std::io::Result<Vec<u8>> 
         )?;
     }
     archive.into_inner()
+}
+
+/// The text of the one regular file in `archive`.
+fn archived_file(archive: &[u8], limit: usize) -> Option<String> {
+    use std::io::Read as _;
+    let mut archive = tar::Archive::new(archive);
+    let mut entry = archive.entries().ok()?.next()?.ok()?;
+    if !entry.header().entry_type().is_file() || entry.size() > u64::try_from(limit).ok()? {
+        return None;
+    }
+    let mut text = String::new();
+    entry.read_to_string(&mut text).ok()?;
+    Some(text)
 }
 
 fn create_body(spec: Spec) -> Result<ContainerCreateBody> {

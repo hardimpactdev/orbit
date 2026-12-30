@@ -1588,6 +1588,22 @@ impl<S: Resources> Host for HubHost<S> {
         })
     }
 
+    fn metrics_prometheus_configure<'a>(
+        &'a self,
+        node: &'a str,
+        input: orbit_extension::PrometheusConfigure,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            self.metrics_order(
+                node,
+                orbit_proto::action::METRICS_PROMETHEUS_CONFIGURE,
+                serde_json::json!(input),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
     fn metrics_caddy_targets<'a>(
         &'a self,
         node: &'a str,

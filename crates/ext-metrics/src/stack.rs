@@ -2,8 +2,8 @@ use std::{net::SocketAddr, time::Duration};
 
 use laravel::db::Connection;
 use orbit_extension::{
-    Host, HostResult, OperationFacts, OperationStatus, Refusal, RouteCreate, RouteFacts,
-    RoutePublication, RouteTarget,
+    Host, HostResult, OperationFacts, OperationStatus, ProcessFacts, Refusal, RouteCreate,
+    RouteFacts, RoutePublication, RouteTarget,
 };
 
 use crate::{
@@ -63,6 +63,15 @@ pub(super) async fn enable(
     if published {
         host.refresh_routes(&placement.node).await?;
     }
+    // First, so a refusal leaves the stack ready as it was.
+    if let Some(process) = prometheus(host, &placement)
+        .await?
+        .filter(Workload::running)
+    {
+        let config = Workload::prometheus_configure(&process, hub)?;
+        host.metrics_prometheus_configure(&placement.node, config)
+            .await?;
+    }
     for workload in Workload::ALL {
         // An exporter is recorded either before Prometheus asks for its way, or after its Process is on record: no one that
         // Prometheus finds keeps it out.
@@ -117,6 +126,31 @@ pub(super) async fn enable(
     }
     grafana::initialize(host, db, &placement).await?;
     exporters::refresh_listeners(host, db, exporters::scraper(host, db).await?).await
+}
+
+async fn prometheus(host: &dyn Host, placement: &Stack) -> HostResult<Option<ProcessFacts>> {
+    host.process(&placement.node, &Workload::Prometheus.name(placement))
+        .await
+}
+
+/// Gets a Prometheus that was made to run with the current configuration. One that is still to come is made with it.
+pub(super) async fn configure_prometheus(host: &dyn Host, db: &Connection) -> HostResult<()> {
+    let Some(placement) = store::stack(db).await? else {
+        return Ok(());
+    };
+    let made = prometheus(host, &placement).await?;
+    let Some(process) = made.filter(|process| process.runtime_status.is_some()) else {
+        return Ok(());
+    };
+    let hub = host.node_http_address().ok_or_else(|| {
+        Refusal::conflict(
+            "metrics.discovery_unavailable",
+            "Configure the Hub's WireGuard HTTP address.",
+        )
+    })?;
+    let config = Workload::prometheus_configure(&process, hub)?;
+    host.metrics_prometheus_configure(&placement.node, config)
+        .await
 }
 
 pub(super) async fn disable(host: &dyn Host, db: &Connection) -> HostResult<()> {

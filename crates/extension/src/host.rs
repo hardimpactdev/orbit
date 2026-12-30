@@ -9,8 +9,8 @@ use orbit_proto::{HealthCheck, docker::DockerStartup, instance::AgentHomeFile};
 use uuid::Uuid;
 
 use crate::{
-    CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge, ExporterConverged, Refusal,
-    live::PendingEvent, task_groups::TaskEnd,
+    CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge, ExporterConverged,
+    PrometheusConfigure, Refusal, live::PendingEvent, task_groups::TaskEnd,
 };
 
 /// The result of a Host call, including the core family's refusal.
@@ -1269,6 +1269,13 @@ pub trait Host: Transactions {
         node: &'a str,
         listener: Option<CaddyMetricsListener>,
     ) -> BoxFuture<'a, HostResult<bool>>;
+    /// Gets the running Prometheus of a node to load a changed configuration, which it checks first, without a restart. When that
+    /// fails it keeps the earlier one.
+    fn metrics_prometheus_configure<'a>(
+        &'a self,
+        node: &'a str,
+        input: PrometheusConfigure,
+    ) -> BoxFuture<'a, HostResult<()>>;
     /// Reads the listener and paths that the node's Caddy currently serves.
     fn metrics_caddy_targets<'a>(
         &'a self,

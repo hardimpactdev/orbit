@@ -21,7 +21,7 @@ use crate::{
     SLUG,
     stack::{self, settled},
     store::{self, ExporterMode, Exporters, Readiness},
-    workload::Workload,
+    workload::{INSTANCE_CGROUPS, Workload},
 };
 
 const DOCKER_PORT: u16 = 19100;
@@ -92,8 +92,10 @@ impl Exporter {
                     format!("--port={}", address.port()),
                     "--enable_metrics=cpu,memory".into(),
                     "--store_container_labels=false".into(),
-                    // Host cgroups include every nested Incus container and its systemd units.
+                    // The node's own systemd units stay out, and Incus containers come in. The second is a prefix, so it
+                    // also brings what runs inside them: Prometheus drops that (`workload::SCRAPE_RULE`).
                     "--docker_only=true".into(),
+                    format!("--raw_cgroup_prefix_whitelist={INSTANCE_CGROUPS}"),
                 ],
                 HostInspection::Cgroups,
                 // A Docker that keeps its images in containerd, as a new installation does, names a container's
@@ -1028,16 +1030,25 @@ async fn ensure_process(
     running: RunningProcess,
 ) -> HostResult<()> {
     let desired = exporter.spec(placement);
-    if let Some(process) = host
+    let process = host
         .process(&placement.node, &exporter.name(placement))
-        .await?
-    {
-        if process.status == "active"
-            && host.docker_process_state(&process).await?.as_deref() == Some("running")
-        {
-            if running == RunningProcess::ReconcileSpec
-                && let Some(operation) = host.process_reconcile_docker(process.id, desired).await?
-            {
+        .await?;
+    let runs = match &process {
+        Some(process) if process.status == "active" => {
+            host.docker_process_state(process).await?.as_deref() == Some("running")
+        }
+        Some(_) | None => false,
+    };
+    if runs && running == RunningProcess::Keep {
+        return Ok(());
+    }
+    if matches!(exporter, Exporter::Cadvisor) {
+        // Before cAdvisor reports the insides of Instances, and before anything of the earlier one changes.
+        stack::configure_prometheus(host, db).await?;
+    }
+    if let Some(process) = process {
+        if runs {
+            if let Some(operation) = host.process_reconcile_docker(process.id, desired).await? {
                 settled(host, operation).await?;
             }
             return Ok(());
@@ -1431,6 +1442,7 @@ mod tests {
                     "--enable_metrics=cpu,memory".to_owned(),
                     "--store_container_labels=false".to_owned(),
                     "--docker_only=true".to_owned(),
+                    "--raw_cgroup_prefix_whitelist=/lxc.payload.".to_owned(),
                 ]
                 .as_slice()
             )

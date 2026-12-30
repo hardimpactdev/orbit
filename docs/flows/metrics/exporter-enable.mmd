@@ -6,6 +6,7 @@ sequenceDiagram
   participant G as Hub · Metrics
   participant N as Target node
   participant D as Docker Engine
+  participant P as Metrics node · Prometheus
   C->>G: Enable exporters for node
   G-->>C: 202 Accepted · Operation ID
   alt host (default)
@@ -45,11 +46,24 @@ sequenceDiagram
       N->>D: Remove Docker node_exporter container if present
       Note over G: Open the cAdvisor port<br/>to Prometheus and the Hub
       %%> The port stays open until the Operation ends, also while cAdvisor is replaced, and after that once a cAdvisor container was made. When none is made, for example because its image does not come, the Operation fails and port 19102 closes. A native exporter that is already recorded stays enrolled.
+      opt Prometheus is deployed, and cAdvisor is asked for or has to be made
+        G->>P: Sealed metrics.prometheus_configure order with the scrape rule for cAdvisor
+        %%> The rule comes before the exporter that needs it, so Prometheus never stores the insides of an Instance. It keeps cAdvisor's series for the node (`id="/"`), for the Docker containers of the node, and for each Incus container as a whole (`id="/lxc.payload.<name>"`). Of a whole container it keeps `container_cpu_usage_seconds_total`, `container_memory_usage_bytes` and `container_memory_working_set_bytes`, with their names and labels. It drops every other control group. Series without a control group, such as `machine_*`, stay.
+        alt Prometheus already runs with this configuration
+          P-->>G: unchanged
+        else Its configuration differs
+          Note over P: Check the new file with promtool, then reload with SIGHUP<br/>The container and its history stay
+          P-->>G: applied
+        else The check or the reload fails, or Prometheus does not run
+          P--xG: metrics.prometheus_config_invalid, metrics.prometheus_reload_failed or metrics.prometheus_not_running
+          %%> The earlier configuration is loaded again and cAdvisor is not touched: the earlier one serves on. The Operation fails with `metrics.exporter_action_failed`. An agent that does not know the order fails it with `metrics.agent_upgrade_required`. When Prometheus does not run, `metrics:enable` makes it again, with the rule.
+        end
+      end
       alt Active running cAdvisor matches desired spec
         Note over G: Skip cAdvisor update · desired spec and WireGuard /healthz probe already match
       else Active running cAdvisor spec differs
         G->>N: In-place sealed process.update order for existing cAdvisor Process
-        %%> Triggered only by explicit `metrics:exporter:enable` calls when the stored active cAdvisor spec differs from the desired spec, such as a missing `--docker_only=true` argument or private WireGuard `http://<wireguard_ip>:19102/healthz` Docker `HEALTHCHECK`. Automatic post-converge hooks (`node:add`, `node:converge`) leave an already active running cAdvisor Process and its stored spec unchanged.
+        %%> Triggered only by explicit `metrics:exporter:enable` calls when the stored active cAdvisor spec differs from the desired spec, such as a missing `--docker_only=true` or `--raw_cgroup_prefix_whitelist=/lxc.payload.` argument or private WireGuard `http://<wireguard_ip>:19102/healthz` Docker `HEALTHCHECK`. Automatic post-converge hooks (`node:add`, `node:converge`) leave an already active running cAdvisor Process and its stored spec unchanged.
         %%> When Docker cannot be read or the image does not come, the agent reports `process.invalid` before it changes anything. The Process stays `active` with its previous spec. After any other failed update, cAdvisor keeps its port and its scrape target when its container was running before.
         N->>D: Park current container, start replacement with WireGuard /healthz HEALTHCHECK, verify stability and Docker health
         %%> After the 5-second stability check, the replacement candidate uses a bounded 75-second Docker health window because it carries Orbit's `startup.healthcheck_command` with no explicit Process `health_check`, allowing inherited 30-second Docker probe intervals (t35/t65) to finish while succeeding immediately once `healthy`. Rollback verification keeps the standard 30-second Docker health deadline.
@@ -66,7 +80,7 @@ sequenceDiagram
       else Missing, stopped, or failed cAdvisor
         G->>N: Destroy non-running cAdvisor Process if present, then sealed process.create order
         N->>D: Create and start cAdvisor on port 19102 with WireGuard /healthz HEALTHCHECK
-        %%> cAdvisor runs with `--docker_only=true`: it reports the node's Docker containers and the root totals, and skips Incus containers and systemd units.
+        %%> cAdvisor runs with `--docker_only=true` and `--raw_cgroup_prefix_whitelist=/lxc.payload.`: it reports the node's Docker containers, the root totals and the Incus containers, and skips the node's systemd units. The argument is a prefix, so cAdvisor also reports the control groups inside each container, and Prometheus drops those. A node without Incus containers reports what it would with `--docker_only=true` alone. cAdvisor follows containers that come, go or are renamed by itself.
       end
     end
   else external
@@ -90,7 +104,7 @@ sequenceDiagram
     G->>N: Converge node_exporter (port 19100) and cAdvisor (port 19102) Processes on Linux
     N->>D: Keep active running node_exporter or recreate if missing, stopped, or failed
     N->>D: Reconcile cAdvisor using the same spec check, in-place process.update, rollback, or create flow
-    %%> Explicit `metrics:exporter:enable` in Docker mode preserves active running `node_exporter` and reconciles `cAdvisor` with the same rules as explicit host mode: skip when the active spec matches, run in-place `process.update` with rollback or `process.rollback_failed` when the spec differs (such as a missing `--docker_only=true` argument or private WireGuard `/healthz` probe), or recreate via `process.create` when missing, stopped, or failed.
+    %%> Explicit `metrics:exporter:enable` in Docker mode preserves active running `node_exporter` and reconciles `cAdvisor` with the same rules as explicit host mode, after the same metrics.prometheus_configure order: skip when the active spec matches, run in-place `process.update` with rollback or `process.rollback_failed` when the spec differs (such as a missing `--docker_only=true` or `--raw_cgroup_prefix_whitelist=/lxc.payload.` argument or private WireGuard `/healthz` probe), or recreate via `process.create` when missing, stopped, or failed.
     Note over G: Record the Docker exporter selection once both Processes run
     opt Native exporter was enrolled
       G->>N: Clear its Caddy metrics listener and remove it

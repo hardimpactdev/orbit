@@ -1,6 +1,6 @@
 //! Exporter configuration and Caddy scrape targets.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +33,19 @@ const fn node_exporter_port() -> u16 {
 pub struct ExporterConverged {
     pub docker_available: bool,
     pub caddy_metrics_configured: bool,
+}
+
+/// The configuration that the Metrics node's Prometheus runs with: params of `metrics.prometheus_configure`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrometheusConfigure {
+    /// The Process of Prometheus.
+    pub process_id: u64,
+    pub name: String,
+    /// The loopback address it listens on.
+    pub address: SocketAddrV4,
+    /// The configuration file in its container.
+    pub path: String,
+    pub content: String,
 }
 
 /// The listener and routed Instances Caddy currently serves.

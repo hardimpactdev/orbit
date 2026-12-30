@@ -1,0 +1,217 @@
+cadvisor_version_info{cadvisorRevision="44b8e30",cadvisorVersion="v0.60.5",dockerVersion="",kernelVersion="synthetic",osVersion="synthetic"} 1
+container_cpu_system_seconds_total{id="/",image="",name=""} 156.950733 1798642856320
+container_cpu_system_seconds_total{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 11.270491 1798642855454
+container_cpu_system_seconds_total{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 5.116374 1798642855559
+container_cpu_system_seconds_total{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 0.142251 1798642855589
+container_cpu_usage_seconds_total{cpu="total",id="/",image="",name=""} 528.098854 1798642856320
+container_cpu_usage_seconds_total{cpu="total",id="/init.scope",image="",name=""} 1.159328 1798642852766
+container_cpu_usage_seconds_total{cpu="total",id="/lxc.monitor.orbit-instances_instance-101",image="",name=""} 0.019748 1798642852638
+container_cpu_usage_seconds_total{cpu="total",id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 22.234347 1798642855454
+container_cpu_usage_seconds_total{cpu="total",id="/lxc.payload.orbit-instances_instance-101/lxc.payload.orbit-instances_instance-102",image="",name=""} 0.26885 1798642853620
+container_cpu_usage_seconds_total{cpu="total",id="/lxc.payload.orbit-instances_instance-101/init.scope",image="",name=""} 1.87614 1798642855503
+container_cpu_usage_seconds_total{cpu="total",id="/lxc.payload.orbit-instances_instance-101/system.slice",image="",name=""} 20.024921 1798642855277
+container_cpu_usage_seconds_total{cpu="total",id="/lxc.payload.orbit-instances_instance-101/system.slice/cron.service",image="",name=""} 0.008666 1798642854855
+container_cpu_usage_seconds_total{cpu="total",id="/lxc.payload.orbit-instances_instance-101/system.slice/docker-b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2.scope",image="",name=""} 11.172399 1798642854845
+container_cpu_usage_seconds_total{cpu="total",id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 9.425064 1798642855559
+container_cpu_usage_seconds_total{cpu="total",id="/lxc.payload.team.a_b_x--9-Z/init.scope",image="",name=""} 1.78165 1798642850532
+container_cpu_usage_seconds_total{cpu="total",id="/lxc.payload.team.a_b_x--9-Z/system.slice/ssh.service",image="",name=""} 0.027892 1798642855975
+container_cpu_usage_seconds_total{cpu="total",id="/system.slice",image="",name=""} 33.747392 1798642854859
+container_cpu_usage_seconds_total{cpu="total",id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 0.273561 1798642855589
+container_cpu_usage_seconds_total{cpu="total",id="/system.slice/polkit.service",image="",name=""} 0.08614 1798642856153
+container_cpu_usage_seconds_total{cpu="total",id="/user.slice",image="",name=""} 442.44754 1798642856045
+container_cpu_user_seconds_total{id="/",image="",name=""} 371.14812 1798642856320
+container_cpu_user_seconds_total{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 10.963856 1798642855454
+container_cpu_user_seconds_total{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 4.308689 1798642855559
+container_cpu_user_seconds_total{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 0.131309 1798642855589
+container_creation_time_seconds{id="/",image="",name=""} 1.798642646e+09
+container_creation_time_seconds{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 1.798642123e+09
+container_creation_time_seconds{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 1.798642123e+09
+container_creation_time_seconds{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 1.798642844e+09
+container_health_state{id="/",image="",name=""} -1 1798642856320
+container_health_state{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} -1 1798642855454
+container_health_state{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} -1 1798642855559
+container_health_state{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} -1 1798642855589
+container_last_seen{id="/",image="",name=""} 1.798642856e+09 1798642856460
+container_last_seen{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 1.798642856e+09 1798642856458
+container_last_seen{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 1.798642856e+09 1798642856458
+container_last_seen{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 1.798642856e+09 1798642856458
+container_memory_cache{id="/",image="",name=""} 2.059599872e+09 1798642856320
+container_memory_cache{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 4.02296832e+08 1798642855454
+container_memory_cache{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 2.03608064e+08 1798642855559
+container_memory_cache{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 2.4788992e+07 1798642855589
+container_memory_events_high_total{id="/",image="",name=""} 0 1798642856320
+container_memory_events_high_total{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 0 1798642855454
+container_memory_events_high_total{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 0 1798642855559
+container_memory_events_high_total{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 0 1798642855589
+container_memory_events_max_total{id="/",image="",name=""} 0 1798642856320
+container_memory_events_max_total{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 0 1798642855454
+container_memory_events_max_total{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 0 1798642855559
+container_memory_events_max_total{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 0 1798642855589
+container_memory_failcnt{id="/",image="",name=""} 0 1798642856320
+container_memory_failcnt{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 0 1798642855454
+container_memory_failcnt{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 0 1798642855559
+container_memory_failcnt{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 0 1798642855589
+container_memory_failures_total{failure_type="pgfault",id="/",image="",name="",scope="container"} 1.9868428e+07 1798642856320
+container_memory_failures_total{failure_type="pgfault",id="/",image="",name="",scope="hierarchy"} 1.9868428e+07 1798642856320
+container_memory_failures_total{failure_type="pgfault",id="/lxc.payload.orbit-instances_instance-101",image="",name="",scope="container"} 416228 1798642855454
+container_memory_failures_total{failure_type="pgfault",id="/lxc.payload.orbit-instances_instance-101",image="",name="",scope="hierarchy"} 416228 1798642855454
+container_memory_failures_total{failure_type="pgfault",id="/lxc.payload.team.a_b_x--9-Z",image="",name="",scope="container"} 349402 1798642855559
+container_memory_failures_total{failure_type="pgfault",id="/lxc.payload.team.a_b_x--9-Z",image="",name="",scope="hierarchy"} 349402 1798642855559
+container_memory_failures_total{failure_type="pgfault",id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker",scope="container"} 16333 1798642855589
+container_memory_failures_total{failure_type="pgfault",id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker",scope="hierarchy"} 16333 1798642855589
+container_memory_failures_total{failure_type="pgmajfault",id="/",image="",name="",scope="container"} 279430 1798642856320
+container_memory_failures_total{failure_type="pgmajfault",id="/",image="",name="",scope="hierarchy"} 279430 1798642856320
+container_memory_failures_total{failure_type="pgmajfault",id="/lxc.payload.orbit-instances_instance-101",image="",name="",scope="container"} 1462 1798642855454
+container_memory_failures_total{failure_type="pgmajfault",id="/lxc.payload.orbit-instances_instance-101",image="",name="",scope="hierarchy"} 1462 1798642855454
+container_memory_failures_total{failure_type="pgmajfault",id="/lxc.payload.team.a_b_x--9-Z",image="",name="",scope="container"} 2652 1798642855559
+container_memory_failures_total{failure_type="pgmajfault",id="/lxc.payload.team.a_b_x--9-Z",image="",name="",scope="hierarchy"} 2652 1798642855559
+container_memory_failures_total{failure_type="pgmajfault",id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker",scope="container"} 6055 1798642855589
+container_memory_failures_total{failure_type="pgmajfault",id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker",scope="hierarchy"} 6055 1798642855589
+container_memory_file_dirty_bytes{id="/",image="",name=""} 131072 1798642856320
+container_memory_file_dirty_bytes{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 0 1798642855454
+container_memory_file_dirty_bytes{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 0 1798642855559
+container_memory_file_dirty_bytes{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 4096 1798642855589
+container_memory_file_writeback_bytes{id="/",image="",name=""} 0 1798642856320
+container_memory_file_writeback_bytes{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 0 1798642855454
+container_memory_file_writeback_bytes{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 0 1798642855559
+container_memory_file_writeback_bytes{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 0 1798642855589
+container_memory_kernel_usage{id="/",image="",name=""} 0 1798642856320
+container_memory_kernel_usage{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 0 1798642855454
+container_memory_kernel_usage{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 0 1798642855559
+container_memory_kernel_usage{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 0 1798642855589
+container_memory_mapped_file{id="/",image="",name=""} 6.76253696e+08 1798642856320
+container_memory_mapped_file{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 2.41164288e+08 1798642855454
+container_memory_mapped_file{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 1.19189504e+08 1798642855559
+container_memory_mapped_file{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 2.4522752e+07 1798642855589
+container_memory_max_usage_bytes{id="/",image="",name=""} 8.754864128e+09 1798642856320
+container_memory_max_usage_bytes{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 1.048031232e+09 1798642855454
+container_memory_max_usage_bytes{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 7.09095424e+08 1798642855559
+container_memory_max_usage_bytes{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 6.1509632e+07 1798642855589
+container_memory_pgscan_total{id="/",image="",name=""} 190396 1798642856320
+container_memory_pgscan_total{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 78390 1798642855454
+container_memory_pgscan_total{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 69040 1798642855559
+container_memory_pgscan_total{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 0 1798642855589
+container_memory_pgsteal_total{id="/",image="",name=""} 187137 1798642856320
+container_memory_pgsteal_total{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 77642 1798642855454
+container_memory_pgsteal_total{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 68462 1798642855559
+container_memory_pgsteal_total{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 0 1798642855589
+container_memory_rss{id="/",image="",name=""} 1.146728448e+09 1798642856320
+container_memory_rss{id="/init.scope",image="",name=""} 2.383872e+06 1798642852766
+container_memory_rss{id="/lxc.monitor.orbit-instances_instance-101",image="",name=""} 98304 1798642852638
+container_memory_rss{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 2.47640064e+08 1798642855454
+container_memory_rss{id="/lxc.payload.orbit-instances_instance-101/lxc.payload.orbit-instances_instance-102",image="",name=""} 0 1798642853620
+container_memory_rss{id="/lxc.payload.orbit-instances_instance-101/init.scope",image="",name=""} 1.449984e+06 1798642855503
+container_memory_rss{id="/lxc.payload.orbit-instances_instance-101/system.slice",image="",name=""} 2.43437568e+08 1798642855277
+container_memory_rss{id="/lxc.payload.orbit-instances_instance-101/system.slice/cron.service",image="",name=""} 245760 1798642854855
+container_memory_rss{id="/lxc.payload.orbit-instances_instance-101/system.slice/docker-b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2.scope",image="",name=""} 3.0777344e+07 1798642854845
+container_memory_rss{id="/lxc.payload.orbit-instances_instance-101/user.slice",image="",name=""} 0 1798642855952
+container_memory_rss{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 1.59207424e+08 1798642855559
+container_memory_rss{id="/lxc.payload.team.a_b_x--9-Z/init.scope",image="",name=""} 1.4336e+06 1798642850532
+container_memory_rss{id="/lxc.payload.team.a_b_x--9-Z/system.slice/ssh.service",image="",name=""} 1.204224e+06 1798642855975
+container_memory_rss{id="/system.slice",image="",name=""} 5.0853888e+08 1798642854859
+container_memory_rss{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 3.5045376e+07 1798642855589
+container_memory_rss{id="/system.slice/polkit.service",image="",name=""} 1.26976e+06 1798642856153
+container_memory_rss{id="/user.slice",image="",name=""} 1.4245888e+08 1798642856045
+container_memory_swap{id="/",image="",name=""} 155648 1798642856320
+container_memory_swap{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 45056 1798642855454
+container_memory_swap{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 45056 1798642855559
+container_memory_swap{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 0 1798642855589
+container_memory_total_active_file_bytes{id="/",image="",name=""} 6.97913344e+08 1798642856320
+container_memory_total_active_file_bytes{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 7.5812864e+07 1798642855454
+container_memory_total_active_file_bytes{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 5.6745984e+07 1798642855559
+container_memory_total_active_file_bytes{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 2.4793088e+07 1798642855589
+container_memory_total_inactive_file_bytes{id="/",image="",name=""} 1.357463552e+09 1798642856320
+container_memory_total_inactive_file_bytes{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 3.26230016e+08 1798642855454
+container_memory_total_inactive_file_bytes{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 1.46722816e+08 1798642855559
+container_memory_total_inactive_file_bytes{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 0 1798642855589
+container_memory_usage_bytes{id="/",image="",name=""} 3.37125376e+09 1798642856320
+container_memory_usage_bytes{id="/init.scope",image="",name=""} 4.390912e+06 1798642852766
+container_memory_usage_bytes{id="/lxc.monitor.orbit-instances_instance-101",image="",name=""} 221184 1798642852638
+container_memory_usage_bytes{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 6.7772416e+08 1798642855454
+container_memory_usage_bytes{id="/lxc.payload.orbit-instances_instance-101/lxc.payload.orbit-instances_instance-102",image="",name=""} 614400 1798642853620
+container_memory_usage_bytes{id="/lxc.payload.orbit-instances_instance-101/init.scope",image="",name=""} 2.977792e+06 1798642855503
+container_memory_usage_bytes{id="/lxc.payload.orbit-instances_instance-101/system.slice",image="",name=""} 6.26323456e+08 1798642855277
+container_memory_usage_bytes{id="/lxc.payload.orbit-instances_instance-101/system.slice/cron.service",image="",name=""} 491520 1798642854855
+container_memory_usage_bytes{id="/lxc.payload.orbit-instances_instance-101/system.slice/docker-b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2.scope",image="",name=""} 6.6748416e+07 1798642854845
+container_memory_usage_bytes{id="/lxc.payload.orbit-instances_instance-101/user.slice",image="",name=""} 0 1798642855952
+container_memory_usage_bytes{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 3.83926272e+08 1798642855559
+container_memory_usage_bytes{id="/lxc.payload.team.a_b_x--9-Z/init.scope",image="",name=""} 2.650112e+06 1798642850532
+container_memory_usage_bytes{id="/lxc.payload.team.a_b_x--9-Z/system.slice/ssh.service",image="",name=""} 1.744896e+06 1798642855975
+container_memory_usage_bytes{id="/system.slice",image="",name=""} 7.13293824e+08 1798642854859
+container_memory_usage_bytes{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 6.1149184e+07 1798642855589
+container_memory_usage_bytes{id="/system.slice/polkit.service",image="",name=""} 3.588096e+06 1798642856153
+container_memory_usage_bytes{id="/user.slice",image="",name=""} 1.139146752e+09 1798642856045
+container_memory_working_set_bytes{id="/",image="",name=""} 2.013790208e+09 1798642856320
+container_memory_working_set_bytes{id="/init.scope",image="",name=""} 4.071424e+06 1798642852766
+container_memory_working_set_bytes{id="/lxc.monitor.orbit-instances_instance-101",image="",name=""} 221184 1798642852638
+container_memory_working_set_bytes{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 3.51494144e+08 1798642855454
+container_memory_working_set_bytes{id="/lxc.payload.orbit-instances_instance-101/lxc.payload.orbit-instances_instance-102",image="",name=""} 77824 1798642853620
+container_memory_working_set_bytes{id="/lxc.payload.orbit-instances_instance-101/init.scope",image="",name=""} 2.932736e+06 1798642855503
+container_memory_working_set_bytes{id="/lxc.payload.orbit-instances_instance-101/system.slice",image="",name=""} 3.342336e+08 1798642855277
+container_memory_working_set_bytes{id="/lxc.payload.orbit-instances_instance-101/system.slice/cron.service",image="",name=""} 397312 1798642854855
+container_memory_working_set_bytes{id="/lxc.payload.orbit-instances_instance-101/system.slice/docker-b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2.scope",image="",name=""} 3.4811904e+07 1798642854845
+container_memory_working_set_bytes{id="/lxc.payload.orbit-instances_instance-101/user.slice",image="",name=""} 0 1798642855952
+container_memory_working_set_bytes{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 2.37203456e+08 1798642855559
+container_memory_working_set_bytes{id="/lxc.payload.team.a_b_x--9-Z/init.scope",image="",name=""} 2.605056e+06 1798642850532
+container_memory_working_set_bytes{id="/lxc.payload.team.a_b_x--9-Z/system.slice/ssh.service",image="",name=""} 1.363968e+06 1798642855975
+container_memory_working_set_bytes{id="/system.slice",image="",name=""} 6.0614656e+08 1798642854859
+container_memory_working_set_bytes{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 6.1149184e+07 1798642855589
+container_memory_working_set_bytes{id="/system.slice/polkit.service",image="",name=""} 2.322432e+06 1798642856153
+container_memory_working_set_bytes{id="/user.slice",image="",name=""} 6.05134848e+08 1798642856045
+container_memory_workingset_refault_anon_total{id="/",image="",name=""} 0 1798642856320
+container_memory_workingset_refault_anon_total{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 0 1798642855454
+container_memory_workingset_refault_anon_total{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 0 1798642855559
+container_memory_workingset_refault_anon_total{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 0 1798642855589
+container_memory_workingset_refault_file_total{id="/",image="",name=""} 2598 1798642856320
+container_memory_workingset_refault_file_total{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 800 1798642855454
+container_memory_workingset_refault_file_total{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 1529 1798642855559
+container_memory_workingset_refault_file_total{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 0 1798642855589
+container_scrape_error 0
+container_spec_cpu_period{id="/",image="",name=""} 100000
+container_spec_cpu_period{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 100000
+container_spec_cpu_period{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 100000
+container_spec_cpu_period{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 100000
+container_spec_cpu_shares{id="/",image="",name=""} 2597
+container_spec_cpu_shares{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 2597
+container_spec_cpu_shares{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 2597
+container_spec_cpu_shares{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 2597
+container_spec_memory_limit_bytes{id="/",image="",name=""} 3.2466284544e+10
+container_spec_memory_limit_bytes{id="/init.scope",image="",name=""} 0
+container_spec_memory_limit_bytes{id="/lxc.monitor.orbit-instances_instance-101",image="",name=""} 0
+container_spec_memory_limit_bytes{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 5.36870912e+09
+container_spec_memory_limit_bytes{id="/lxc.payload.orbit-instances_instance-101/lxc.payload.orbit-instances_instance-102",image="",name=""} 0
+container_spec_memory_limit_bytes{id="/lxc.payload.orbit-instances_instance-101/init.scope",image="",name=""} 0
+container_spec_memory_limit_bytes{id="/lxc.payload.orbit-instances_instance-101/system.slice",image="",name=""} 0
+container_spec_memory_limit_bytes{id="/lxc.payload.orbit-instances_instance-101/system.slice/cron.service",image="",name=""} 0
+container_spec_memory_limit_bytes{id="/lxc.payload.orbit-instances_instance-101/system.slice/docker-b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2.scope",image="",name=""} 0
+container_spec_memory_limit_bytes{id="/lxc.payload.orbit-instances_instance-101/user.slice",image="",name=""} 0
+container_spec_memory_limit_bytes{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 3.0064771072e+10
+container_spec_memory_limit_bytes{id="/lxc.payload.team.a_b_x--9-Z/init.scope",image="",name=""} 0
+container_spec_memory_limit_bytes{id="/lxc.payload.team.a_b_x--9-Z/system.slice/ssh.service",image="",name=""} 0
+container_spec_memory_limit_bytes{id="/system.slice",image="",name=""} 0
+container_spec_memory_limit_bytes{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 0
+container_spec_memory_limit_bytes{id="/system.slice/polkit.service",image="",name=""} 3.3554432e+07
+container_spec_memory_limit_bytes{id="/user.slice",image="",name=""} 0
+container_spec_memory_reservation_limit_bytes{id="/",image="",name=""} 0
+container_spec_memory_reservation_limit_bytes{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 0
+container_spec_memory_reservation_limit_bytes{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 0
+container_spec_memory_reservation_limit_bytes{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 0
+container_spec_memory_swap_limit_bytes{id="/",image="",name=""} 1.07374174208e+11
+container_spec_memory_swap_limit_bytes{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 5.36870912e+09
+container_spec_memory_swap_limit_bytes{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 5.36870912e+09
+container_spec_memory_swap_limit_bytes{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 0
+container_start_time_seconds{id="/",image="",name=""} 1.798642646e+09
+container_start_time_seconds{id="/lxc.payload.orbit-instances_instance-101",image="",name=""} 1.798642123e+09
+container_start_time_seconds{id="/lxc.payload.team.a_b_x--9-Z",image="",name=""} 1.798642123e+09
+container_start_time_seconds{id="/system.slice/docker-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.scope",image="prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b",name="orbit-process-7-worker"} 1.798642844e+09
+machine_cpu_books{boot_id="synthetic",machine_id="synthetic",system_uuid="synthetic"} 0 1798642844184
+machine_cpu_cores{boot_id="synthetic",machine_id="synthetic",system_uuid="synthetic"} 8 1798642844184
+machine_cpu_drawers{boot_id="synthetic",machine_id="synthetic",system_uuid="synthetic"} 0 1798642844184
+machine_cpu_physical_cores{boot_id="synthetic",machine_id="synthetic",system_uuid="synthetic"} 6 1798642844184
+machine_cpu_sockets{boot_id="synthetic",machine_id="synthetic",system_uuid="synthetic"} 1 1798642844184
+machine_memory_bytes{boot_id="synthetic",machine_id="synthetic",system_uuid="synthetic"} 3.2466284544e+10 1798642844184
+machine_nvm_avg_power_budget_watts{boot_id="synthetic",machine_id="synthetic",system_uuid="synthetic"} 0 1798642844184
+machine_nvm_capacity{boot_id="synthetic",machine_id="synthetic",mode="app_direct_mode",system_uuid="synthetic"} 0 1798642844184
+machine_nvm_capacity{boot_id="synthetic",machine_id="synthetic",mode="memory_mode",system_uuid="synthetic"} 0 1798642844184
+machine_scrape_error 0
+machine_swap_bytes{boot_id="synthetic",machine_id="synthetic",system_uuid="synthetic"} 1.07374174208e+11 1798642844184

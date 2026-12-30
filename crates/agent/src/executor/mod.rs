@@ -25,6 +25,7 @@ mod ping;
 mod pki;
 pub mod processes;
 pub mod progress;
+mod prometheus;
 pub(crate) mod providers;
 pub(crate) mod role;
 pub mod roles;
@@ -159,6 +160,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::METRICS_EXPORTER_CONVERGE => metrics::converge(ctx, &req.params),
         action::METRICS_EXPORTER_REMOVE => metrics::remove(ctx, &req.params),
         action::METRICS_CADDY_CONFIGURE => metrics::configure_caddy(ctx, &req.params),
+        action::METRICS_PROMETHEUS_CONFIGURE => prometheus::configure(ctx, &req.params),
         action::ROUTE_CADDY_CONVERGE => {
             route::converge(ctx, &req.params).map_err(ActionError::from)
         }

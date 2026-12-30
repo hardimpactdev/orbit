@@ -137,8 +137,8 @@ class LegacyCadvisorTest(unittest.TestCase):
         self.assertEqual((len(sealed), sealed[:16].hex()), (32, 'f58c4c04d6e5f1ba779eabfb5f7bfbd6'))
         self.assertEqual(cadvisor.aes(key, bytes(range(16)), sealed, False).hex(), '6bc1bee22e409f96e93d7e117393172a')
 
-    def test_a_record_loses_the_two_settings_and_nothing_else(self):
-        spec = {'image': 'x', 'startup': {'command': ['--port=1', cadvisor.FLAG], 'healthcheck_command': ['wget'], 'host_network': True}}
+    def test_a_record_loses_the_later_settings_and_nothing_else(self):
+        spec = {'image': 'x', 'startup': {'command': ['--port=1', *cadvisor.FLAGS], 'healthcheck_command': ['wget'], 'host_network': True}}
         with tempfile.TemporaryDirectory() as folder:
             database, env = f'{folder}/hub.db', Path(folder, 'hub.env')
             env.write_text('ORBIT_DB=x\nAPP_KEY=base64:' + base64.b64encode(self.KEY).decode() + '\n')

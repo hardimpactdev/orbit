@@ -554,6 +554,9 @@ pub mod action {
     pub const METRICS_EXPORTER_REMOVE: &str = "metrics.exporter_remove";
     /// Applies just the metrics-only Caddy listener when the scraper changes.
     pub const METRICS_CADDY_CONFIGURE: &str = "metrics.caddy_configure";
+    /// Params [`crate::metrics::PrometheusConfigure`]. Has Prometheus check a changed configuration, then load it without a
+    /// restart. Answers `{"outcome": "applied" | "unchanged"}`.
+    pub const METRICS_PROMETHEUS_CONFIGURE: &str = "metrics.prometheus_configure";
     pub const ROUTE_CADDY_CHANGE: &str = "route.caddy_change";
     pub const ROUTE_CADDY_SWITCH: &str = "route.caddy_switch";
     pub const ROUTE_INGRESS_WATCH: &str = "route.ingress_watch";
@@ -965,6 +968,7 @@ pub mod action {
         METRICS_EXPORTER_CONVERGE,
         METRICS_EXPORTER_REMOVE,
         METRICS_CADDY_CONFIGURE,
+        METRICS_PROMETHEUS_CONFIGURE,
         ROUTE_CADDY_CHANGE,
         ROUTE_CADDY_SWITCH,
         ROUTE_INGRESS_WATCH,

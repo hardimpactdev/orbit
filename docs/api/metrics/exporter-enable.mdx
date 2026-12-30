@@ -32,6 +32,8 @@ Orbit saves a Docker selection once both Processes run. When a first enrollment 
 
 Switching a Docker selection to host mode removes the Docker `node_exporter` after the native service converges. In `host` and `docker` modes, `metrics:exporter:enable` creates or repairs a missing, stopped, or failed cAdvisor Process with a private WireGuard `/healthz` Docker health check, keeps an already active running cAdvisor whose spec matches, and updates a running cAdvisor in place when its stored spec differs. Automatic node convergence leaves an already active running cAdvisor Process unchanged. An older agent reports `metrics.agent_upgrade_required` and the existing selection stays active.
 
+Before Orbit creates or updates cAdvisor, it gets a deployed Prometheus to load the rule for [what it keeps of an Instance](/concepts/metrics#container-measurements). Prometheus checks the configuration and reloads it without a restart. If that fails, or Prometheus is stopped, the Operation fails with `metrics.exporter_action_failed`, the earlier configuration stays loaded and the running cAdvisor is left alone.
+
 <div className="flow-at" data-chart="metrics/exporter-enable"></div>
 
 ## Behavior

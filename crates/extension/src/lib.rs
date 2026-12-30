@@ -21,7 +21,7 @@ pub use orbit_proto::instance::{
 };
 pub use orbit_proto::metrics::{
     CADDY_METRICS_PORT, CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge,
-    ExporterConverged, NODE_EXPORTER_PORT, page_key,
+    ExporterConverged, NODE_EXPORTER_PORT, PrometheusConfigure, page_key,
 };
 pub mod live;
 mod rotation;

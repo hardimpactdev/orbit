@@ -273,7 +273,7 @@ export const catalog: Record<Topology, Proof[]> = {
       test: "metrics/lifecycle",
       chart: "metrics/enable",
       covers: ["metrics/exporter-enable", "metrics/discovery", "analytics/manage", "instance/analytics-enable"],
-      seconds: 135,
+      seconds: 420,
     },
     {
       test: "conn/session-events",

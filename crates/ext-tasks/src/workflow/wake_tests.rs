@@ -1528,6 +1528,14 @@ impl Host for Fake {
         unreachable!("metrics_caddy_configure")
     }
 
+    fn metrics_prometheus_configure<'a>(
+        &'a self,
+        node: &'a str,
+        input: orbit_extension::PrometheusConfigure,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        unreachable!("metrics_prometheus_configure")
+    }
+
     fn metrics_caddy_targets<'a>(
         &'a self,
         node: &'a str,

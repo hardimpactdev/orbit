@@ -399,12 +399,14 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         upgrade_kinds,
         [
             action::ROUTE_CADDY_CONVERGE,
+            // The running Prometheus loads its configuration and stays.
+            action::METRICS_PROMETHEUS_CONFIGURE,
             action::PROCESS_DESTROY,
             action::PROCESS_CREATE
         ]
     );
     assert!(
-        runs[before + 2].params["environment"]
+        runs[before + 3].params["environment"]
             .get("GF_SECURITY_ADMIN_PASSWORD")
             .is_none()
     );
@@ -1444,6 +1446,125 @@ async fn a_failed_cadvisor_update_keeps_the_running_one(app: Application) {
         );
         serves(&app, &host).await;
     }
+    server.abort();
+}
+
+fn failing_reloads() -> Application {
+    exporters_failing(&[
+        (
+            action::METRICS_PROMETHEUS_CONFIGURE,
+            2,
+            "metrics.prometheus_reload_failed",
+        ),
+        (
+            action::METRICS_PROMETHEUS_CONFIGURE,
+            5,
+            "metrics.prometheus_config_invalid",
+        ),
+    ])
+}
+
+/// Prometheus drops what runs inside Instances before a cAdvisor reports it. When it does not take the rule, the earlier
+/// cAdvisor serves on.
+#[laravel::test(app = failing_reloads)]
+async fn prometheus_takes_the_rule_before_cadvisor_changes(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    // A Prometheus that is made has the rule from the start.
+    assert_eq!(orders(&app, action::METRICS_PROMETHEUS_CONFIGURE).await, 0);
+    let made = agent.runs()[0].params.clone();
+
+    let (port, server) = start_exporter("text/plain").await;
+    let host = [("cadvisor", 19102), ("node-exporter", port)];
+    // The orders since `from` that change Prometheus or a container.
+    let changes = |from: usize| -> Vec<String> {
+        let runs = agent.runs();
+        let kinds = runs[from..].iter().map(|run| run.kind.clone());
+        kinds
+            .filter(|kind| {
+                [
+                    action::METRICS_PROMETHEUS_CONFIGURE,
+                    action::PROCESS_CREATE,
+                    action::PROCESS_UPDATE,
+                    action::PROCESS_DESTROY,
+                ]
+                .contains(&kind.as_str())
+            })
+            .collect()
+    };
+    let from = agent.runs().len();
+    enrolled_exporter(&app, json!({"port": port})).await;
+    assert_eq!(
+        changes(from),
+        [action::METRICS_PROMETHEUS_CONFIGURE, action::PROCESS_CREATE]
+    );
+    let runs = agent.runs();
+    let order = runs
+        .iter()
+        .find(|run| run.kind == action::METRICS_PROMETHEUS_CONFIGURE)
+        .unwrap();
+    let path = "/etc/prometheus/prometheus.yml";
+    assert_eq!(order.node, NODE);
+    assert_eq!(
+        order.params,
+        json!({
+            "process_id": made["process_id"], "name": made["name"], "address": "127.0.0.1:19090",
+            "path": path, "content": made["startup"]["files"][path],
+        })
+    );
+
+    // A cAdvisor of an earlier release. A converge that comes by itself leaves it and Prometheus alone.
+    let owner = db::processes::Owner::Node(EXPORTER.into());
+    let processes = db::processes::list_processes(&owner, None, 10).await;
+    let cadvisor = processes.unwrap().pop().unwrap();
+    let mut older = cadvisor.spec.clone();
+    older["startup"]["command"].as_array_mut().unwrap().pop();
+    db::processes::set_spec(cadvisor.id, &older, Utc::now())
+        .await
+        .unwrap();
+    let from = agent.runs().len();
+    orbit_hub_core::extensions::node_converged(EXPORTER).await;
+    assert_eq!(changes(from), Vec::<String>::new());
+
+    let refused = refused_exporter(&app, json!({"port": port})).await;
+    assert_eq!(
+        refused.error_code.as_deref(),
+        Some("metrics.exporter_action_failed")
+    );
+    assert_eq!(changes(from), [action::METRICS_PROMETHEUS_CONFIGURE]);
+    let kept = db::processes::get_process(cadvisor.id).await.unwrap();
+    let kept = kept.unwrap();
+    assert_eq!((kept.status.as_str(), &kept.spec), ("active", &older));
+    serves(&app, &host).await;
+
+    let from = agent.runs().len();
+    enrolled_exporter(&app, json!({"port": port})).await;
+    enrolled_exporter(&app, json!({"port": port})).await;
+    // The second changes nothing: the agent finds the same configuration loaded.
+    assert_eq!(
+        changes(from),
+        [
+            action::METRICS_PROMETHEUS_CONFIGURE,
+            action::PROCESS_UPDATE,
+            action::METRICS_PROMETHEUS_CONFIGURE,
+        ]
+    );
+    let now = db::processes::get_process(cadvisor.id).await.unwrap();
+    assert_eq!(now.unwrap().spec, cadvisor.spec);
+    serves(&app, &host).await;
+
+    // A stack whose Prometheus refuses stays ready as it was.
+    let from = agent.runs().len();
+    for status in [OperationStatus::Failed, OperationStatus::Succeeded] {
+        let enabled = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+        let ended = outcome(&app, &enabled["operation"], "metrics.enable").await;
+        assert_eq!(ended, status);
+        let row = db::sql("SELECT readiness FROM metrics_stack").unwrap();
+        let row = row.select_one().await.unwrap().unwrap();
+        assert_eq!(row.try_get::<String>(0).unwrap(), "ready");
+    }
+    assert_eq!(changes(from), [action::METRICS_PROMETHEUS_CONFIGURE; 2]);
     server.abort();
 }
 
@@ -3491,7 +3612,7 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
     let initial = put().await;
     settled(&app, &accepted(&initial), "metrics.exporter_enable").await;
 
-    // Rewrite the stored cAdvisor process spec to the pre-fix shape (no --docker_only=true or healthcheck_command).
+    // Rewrite the stored cAdvisor process spec to the pre-fix shape (every control group, no healthcheck_command).
     let owner = db::processes::Owner::Node(EXPORTER.into());
     let cadvisor = db::processes::list_processes(&owner, None, 10)
         .await
@@ -3505,13 +3626,17 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
         "--enable_metrics=cpu,memory",
         "--store_container_labels=false",
         "--docker_only=true",
+        "--raw_cgroup_prefix_whitelist=/lxc.payload.",
     ]);
     assert_eq!(cadvisor.spec["startup"]["command"], expected_command);
     let mut all_cgroups_spec = cadvisor.spec.clone();
     all_cgroups_spec["startup"]["command"]
         .as_array_mut()
         .unwrap()
-        .retain(|arg| arg != "--docker_only=true");
+        .retain(|arg| {
+            let arg = arg.as_str().unwrap();
+            !arg.starts_with("--docker_only") && !arg.starts_with("--raw_cgroup")
+        });
     let mut legacy_spec = all_cgroups_spec.clone();
     legacy_spec["startup"]
         .as_object_mut()

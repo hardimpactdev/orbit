@@ -1,9 +1,9 @@
 """Turn a cAdvisor that Orbit runs into the one an earlier release left behind. Standard library only.
 
-That release ran it without `--docker_only=true` and with the image's own health check, and recorded that. No API brings a
+That release ran it for every control group and with the image's own health check, and recorded that. No API brings a
 managed Process back to such a state, so a proof edits its own world's record and container:
 
-- `record DATABASE ENV PROCESS`, on the gateway, takes both settings out of the Process's stored spec. The spec is
+- `record DATABASE ENV PROCESS`, on the gateway, takes these settings out of the Process's stored spec. The spec is
   encrypted with the Hub's APP_KEY, which is read from ENV and never printed;
 - `container NAME`, on the Node, replaces the container by one without them and prints the new container's ID.
 
@@ -22,14 +22,14 @@ import sqlite3
 import sys
 import urllib.parse
 
-FLAG = '--docker_only=true'
+FLAGS = ('--docker_only=true', '--raw_cgroup_prefix_whitelist=/lxc.payload.')
 
 
 def earlier(spec):
     """The stored spec as the earlier release wrote it."""
     startup = spec['startup']
     del startup['healthcheck_command']
-    startup['command'].remove(FLAG)
+    startup['command'] = [arg for arg in startup['command'] if arg not in FLAGS]
     return spec
 
 
@@ -106,7 +106,7 @@ def container(name):
     host = now['HostConfig']
     labels = {**now['Config']['Labels'], 'orbit.process.spec': hashlib.sha256(b'an earlier release').hexdigest()}
     made = docker('POST', f'/containers/create?name={quoted}', [201], {
-        'Image': now['Config']['Image'], 'Cmd': [arg for arg in now['Config']['Cmd'] if arg != FLAG], 'Labels': labels,
+        'Image': now['Config']['Image'], 'Cmd': [arg for arg in now['Config']['Cmd'] if arg not in FLAGS], 'Labels': labels,
         'HostConfig': {key: host.get(key) for key in ('Mounts', 'NetworkMode', 'CgroupnsMode', 'RestartPolicy')},
     })
     docker('POST', f"/containers/{made['Id']}/start", [204])

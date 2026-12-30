@@ -39,6 +39,7 @@
       "  P->>N: GET /metrics over WireGuard",
       "  opt Registered cAdvisor Process",
       "    P->>D: GET /metrics over WireGuard",
+      "    Note over P: Keep the node, its Docker containers and each Instance as a whole<br/>Drop the control groups inside Instances before storing",
       "  end",
       "  opt Online host node with a configured Caddy metrics listener",
       "    P->>C: GET /metrics over WireGuard",
