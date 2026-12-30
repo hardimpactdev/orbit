@@ -981,7 +981,8 @@ RUST_ATTRIBUTE = r"\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*"
 RUST_INNER_ATTRIBUTES = re.compile(rf"\s*(?:#!{RUST_ATTRIBUTE})*")
 RUST_ITEM = re.compile(rf"(?P<attributes>(?:#{RUST_ATTRIBUTE})+)"
                        r"|\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?(?P<module>\w+)\s*(?P<end>[;{])"
-                       r"|\bmacro_rules\s*!\s*(?:r#)?(?P<macro>\w+)\s*(?=[({\[])|[{}]")
+                       r"|\bmacro_rules\s*!\s*(?:r#)?(?P<macro>\w+)\s*(?=[({\[])"
+                       r"|\bpub\b\s*(?:\([^)]*\)\s*)?\buse\b(?P<reexport>[^;]*);|[{}]")
 RUST_BRACKET = re.compile(r"[(\[{]|[)\]}]")
 RUST_TEST = re.compile(r"#\[(?:[\w:]+::)?test(?:\b|\s*\()")
 RUST_CFG = re.compile(r"\[\s*cfg\s*\(([^\]]*)\)\s*\]")
@@ -1054,14 +1055,20 @@ def rust_group_end(code: str, at: int) -> int:
     return len(code)
 
 
+def rust_inside(module: str, parent: str) -> bool:
+    """Whether `module` is `parent` or one of its descendants. The crate root is ""."""
+    return not parent or f"{module}::".startswith(f"{parent}::")
+
+
 def rust_tests(root: str, features: set[str]) -> tuple[dict[str, list[str]], Counter]:
     """The module tree of the crate root `root`, read without a build: each file's module paths, and how many tests
-    each module (inline ones included) runs itself on Linux with `features` and without `--ignored`. A module that
-    defines or calls a macro which writes tests has no known count: math.inf."""
+    each module (inline ones included) runs itself on Linux with `features` and without `--ignored`. A macro
+    that writes tests leaves every module that can see it without a known count: math.inf. Those are its own module
+    and the descendants, or the whole crate once it is exported, re-exported or under #[macro_use]."""
     files: dict[str, list[str]] = {}
     tests: Counter = Counter()
-    sources: dict[str, str] = {}
-    macros: set[str] = set()  # those that write tests
+    macros: list[tuple[str, str, bool]] = []  # (module, name, exported) of those that write tests
+    reexports: list[tuple[str, str]] = []  # (module, what its `pub use` names)
 
     def runs(attributes: str) -> bool:
         return bool(RUST_TEST.search(attributes)) and "#[ignore" not in attributes and rust_built(attributes, features)
@@ -1077,7 +1084,6 @@ def rust_tests(root: str, features: set[str]) -> tuple[dict[str, list[str]], Cou
         if not scope_built(code, 0):
             return
         files.setdefault(file, []).append("::".join(module))
-        sources[file] = code
         folder = posixpath.dirname(file)
         # The crate root, a mod.rs and a #[path] file look for their modules beside them, any other file in its folder.
         children = folder if owns_folder else file.removesuffix(".rs")
@@ -1100,18 +1106,23 @@ def rust_tests(root: str, features: set[str]) -> tuple[dict[str, list[str]], Cou
                 scopes.append(("", True))
                 continue
             own = attributes if attributes_end == item.start() else ""
+            built = built and rust_built(own, features)
             if item["macro"]:
                 body, at = at, rust_group_end(code, at)
-                if built and rust_built(own, features) and any(
-                        runs(found["attributes"] or "") for found in RUST_ITEM.finditer(code, body, at)):
-                    macros.add(item["macro"])
-                    tests["::".join((*module, *inline))] = math.inf
+                if built and any(runs(found["attributes"] or "") for found in RUST_ITEM.finditer(code, body, at)):
+                    macros.append(("::".join((*module, *inline)), item["macro"], "macro_export" in own))
+                continue
+            if item["reexport"]:
+                if built:
+                    reexports.append(("::".join((*module, *inline)), item["reexport"]))
                 continue
             name = item["module"]
+            child = (*module, *inline, name)
+            if built and "macro_use" in own:  # Its macros reach the parent module.
+                reexports.append(("::".join(child), "*"))
             if item["end"] == "{":
-                scopes.append((name, rust_built(own, features) and scope_built(code, at)))
-            elif built and rust_built(own, features):
-                child = (*module, *inline, name)
+                scopes.append((name, built and scope_built(code, at)))
+            elif built:
                 base = "/".join((children, *inline))
                 if path := RUST_PATH.search(own):
                     target = posixpath.normpath(posixpath.join(base if inline else folder, path[1]))
@@ -1122,27 +1133,23 @@ def rust_tests(root: str, features: set[str]) -> tuple[dict[str, list[str]], Cou
                     walk(f"{base}/{name}/mod.rs", child, True, (*parents, file))
 
     walk(root, (), True, ())
-    if macros:
-        # A macro's tests belong to the module that calls it, often another file than the one that defines it.
-        call = re.compile(rf"\b(?:{'|'.join(sorted(macros))})\s*!\s*[(\[{{]")
-        for file, code in sources.items():
-            if call.search(code):
-                tests.update(dict.fromkeys(files[file], math.inf))
+    for module, name, exported in macros:
+        # An importer can rename an escaped macro, so its calls cannot be found by name.
+        escaped = exported or any(rust_inside(user, module) and re.search(rf"\*|\b{name}\b", names)
+                                  for user, names in reexports)
+        seen = {module, *tests, *(m for modules in files.values() for m in modules)}
+        tests.update({m: math.inf for m in seen if escaped or rust_inside(m, module)})
     return files, tests
 
 
 def hub_test_filters(paths: list[str]) -> list[str]:
     """The changed orbit-hub modules whose tests are few enough to run locally, without those inside another one."""
     files, tests = rust_tests(HUB_ROOT, default_features(ci_plan.read_toml(ROOT / HUB_FOLDER / "Cargo.toml")))
-
-    def inside(module: str, parent: str) -> bool:
-        return f"{module}::".startswith(f"{parent}::")
-
     selected = set()
     for module in {m for path in paths for m in files.get(path, ()) if m}:
-        if 0 < sum(n for name, n in tests.items() if inside(name, module)) <= HUB_TARGETED_TEST_LIMIT:
+        if 0 < sum(n for name, n in tests.items() if rust_inside(name, module)) <= HUB_TARGETED_TEST_LIMIT:
             selected.add(module)
-    filters = sorted(m for m in selected if not any(m != other and inside(m, other) for other in selected))
+    filters = sorted(m for m in selected if not any(m != other and rust_inside(m, other) for other in selected))
     # libtest matches a filter anywhere in a test's name, so count what these filters really run.
     total = sum(n for name, n in tests.items() if any(f"{m}::" in f"{name}::" for m in filters))
     return filters if total <= HUB_TARGETED_TEST_LIMIT else []

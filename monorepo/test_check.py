@@ -2883,21 +2883,58 @@ esac
             with self.subTest(body=body), self.rust_tree({
                 "crates/hub/Cargo.toml": self.PACKAGE, "c/Cargo.toml": self.PACKAGE,
                 check.HUB_ROOT: "mod outer; mod beside;", f"{self.HUB}/beside.rs": test,
-                f"{self.HUB}/outer.rs": f"mod writer; mod caller; mod plain; {test}",
-                f"{self.HUB}/outer/writer.rs": f"macro_rules! cases {body} {test}",
-                f"{self.HUB}/outer/caller.rs": f"cases! {{ a }} {test}", f"{self.HUB}/outer/plain.rs": test,
+                f"{self.HUB}/outer.rs": f"mod writer; mod plain; {test}",
+                f"{self.HUB}/outer/writer.rs": f"macro_rules! cases {body} mod caller; {test}",
+                f"{self.HUB}/outer/writer/caller.rs": "cases! { a } " + test, f"{self.HUB}/outer/plain.rs": test,
                 "c/tests/written.rs": f"macro_rules! cases {body} cases!(a);",
             }):
                 def filters(*names):
                     return check.hub_test_filters([f"{self.HUB}/{name}.rs" for name in names])
                 self.assertEqual(filters("outer", "beside"), ["beside"] if unbounded else ["beside", "outer"])
                 self.assertEqual(filters("outer/writer"), [] if unbounded else ["outer::writer"])
-                self.assertEqual(filters("outer/caller"), [] if unbounded else ["outer::caller"])
+                self.assertEqual(filters("outer/writer/caller"), [] if unbounded else ["outer::writer::caller"])
                 self.assertEqual(filters("outer/plain"), ["outer::plain"])
                 self.assertEqual(check.integration_targets(["c/tests/written.rs"], "c"), ["written"] if unbounded else [])
         # The one macro of orbit-hub writes no test.
         _, tests = check.rust_tests(check.HUB_ROOT, set())
         self.assertNotIn(check.math.inf, tests.values())
+
+    def test_only_a_macro_that_writes_tests_and_escapes_its_module_defers_the_whole_crate(self):
+        test = "#[test] fn a() {}"
+        cases = "macro_rules! cases { ($n:ident) => { #[test] fn $n() {} }; }"
+        mac = '#![cfg(target_os = "macos")]'
+        everything, others = ["caller", "plain", "writer"], ["caller", "plain"]
+        for writer, expected in (
+            (cases, others),
+            (f"{cases} use cases as local; pub(crate) use other::thing;", others),
+            (f"#[macro_export] {cases}", []),
+            (f"{cases} pub(crate) use cases;", []),
+            (f"{cases} pub(super) use {{other, cases as renamed}};", []),
+            (f"{cases} mod inner {{ pub use super::*; }}", []),
+            (f"#[macro_use] mod inner {{ {cases} }} pub(crate) use cases;", []),
+            (f'{cases} #[cfg(target_os = "macos")] pub(crate) use cases;', others),
+            # Nothing a disabled module defines, calls or re-exports counts.
+            (f"mod mac {{ {mac} {cases} pub(crate) use cases; cases!(b); }}", everything),
+            # An ordinary macro of the same name, with or without a disabled one that writes tests.
+            ("macro_rules! cases { ($n:ident) => { fn $n() {} }; } pub(crate) use cases;", everything),
+            (f"mod mac {{ {mac} {cases} }} macro_rules! cases {{ () => {{}}; }} cases!();", everything),
+        ):
+            with self.subTest(writer=writer), self.rust_tree({
+                "crates/hub/Cargo.toml": self.PACKAGE, check.HUB_ROOT: "mod caller; mod plain; mod writer;",
+                f"{self.HUB}/writer.rs": f"{writer} {test}", f"{self.HUB}/plain.rs": test,
+                f"{self.HUB}/caller.rs": f"use crate::cases as generate; generate!(b); {test}",
+            }):
+                self.assertEqual(check.hub_test_filters([f"{self.HUB}/{name}.rs" for name in everything]), expected)
+        # The crate root's macros are visible everywhere. #[macro_use] hands a module's macros to its parent.
+        # A module that shadows a private macro of another one keeps its count.
+        shadow = "macro_rules! cases { () => {}; } cases!(); " + test
+        for root, expected in ((f"{cases} mod writer; mod plain;", []), ("#[macro_use] mod writer; mod plain;", []),
+                               ("mod writer; mod plain;", ["plain"])):
+            with self.subTest(root=root), self.rust_tree({
+                "crates/hub/Cargo.toml": self.PACKAGE, check.HUB_ROOT: root,
+                f"{self.HUB}/writer.rs": cases, f"{self.HUB}/plain.rs": shadow,
+            }):
+                self.assertEqual(check.hub_test_filters([f"{self.HUB}/plain.rs"]), expected)
 
     def test_inner_cfgs_decide_for_their_file_or_inline_module(self):
         mac = '#![cfg(target_os = "macos")]'
