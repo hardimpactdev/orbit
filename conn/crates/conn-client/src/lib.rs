@@ -1470,6 +1470,26 @@ impl Connection {
         (stream_id, rx, exited)
     }
 
+    /// A unary call that belongs to `stream`: it goes out only on the session that carries the
+    /// stream, and is `null` at once when none does.
+    async fn call_on_stream(
+        &self,
+        stream_id: StreamId,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value, ClientError> {
+        let (reply, answer) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::CallOnStream {
+                stream_id,
+                tag: tag.to_owned(),
+                payload,
+                reply,
+            })
+            .map_err(|_| ClientError::Closed)?;
+        answer.await.map_err(|_| ClientError::Closed)?
+    }
+
     /// Cancels an active stream started by [`Self::stream_json`].
     pub fn cancel_stream(&self, stream_id: StreamId) {
         let _ = self.cmd_tx.send(Command::CancelStream(stream_id));

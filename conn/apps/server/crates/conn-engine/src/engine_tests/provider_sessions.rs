@@ -1191,6 +1191,7 @@ mod realtime_owner_lifetime {
         let mut early = call(&engine, 1, "d", "t1", "silent");
         engine.stop_voice_call(1, "t1", "d").unwrap();
         assert_eq!(ended(&mut early).await, CallEnd::Stopped);
+        assert_eq!(said(&codex, "call native-1"), 1, "Codex never hears it");
 
         // Archiving closes the session under a running call.
         let mut last = call(&engine, 1, "e", "t1", "again");
@@ -1312,5 +1313,97 @@ mod realtime_owner_lifetime {
         assert_eq!(view["providerThreads"][0]["goal"]["status"], "active");
         assert_eq!(refusal("t1").await, VoiceCallRefusal::Busy);
         assert_eq!(said(&codex, "call native-1"), 0);
+    }
+
+    async fn free(engine: &SqliteEngine) {
+        timeout(Duration::from_secs(5), async {
+            while engine.inner().voice_calls.holds("t1") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the thread is free");
+    }
+
+    /// Once the owner gave up, before the admission or while the thread still loads, its offer
+    /// goes nowhere and the thread is free for the next call.
+    #[tokio::test]
+    async fn an_owner_that_gave_up_starts_nothing() {
+        let db = TempDb::new("voice-gave-up");
+        let (engine, codex, clock) = codex(&db).await;
+        drop(call(&engine, 1, "left", "t1", "one"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        free(&engine).await;
+        assert_eq!(said(&codex, "call native-1"), 0, "left before admission");
+
+        for (n, leaves) in [false, true].into_iter().enumerate() {
+            clock.advance(Duration::from_secs(3600));
+            engine.release_idle_sessions().await;
+            assert_eq!(engine.inner().live_count(), 0);
+            let (entered, loading) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel();
+            *crate::lock(&codex.resume_gate) = Some((entered, held));
+            let mut starting = call(&engine, 1, "c", "t1", "one");
+            timeout(Duration::from_secs(5), loading)
+                .await
+                .expect("the thread loads")
+                .unwrap();
+            if leaves {
+                drop(starting);
+                tokio::task::yield_now().await;
+                release.send(()).unwrap();
+            } else {
+                engine.stop_voice_call(1, "t1", "c").unwrap();
+                release.send(()).unwrap();
+                assert_eq!(ended(&mut starting).await, CallEnd::Stopped);
+            }
+            free(&engine).await;
+            assert_eq!(said(&codex, "call native-1"), n, "leaves: {leaves}");
+
+            let mut next = call(&engine, 2, "c", "t1", "two");
+            answered(&mut next).await;
+            engine.stop_voice_call(2, "t1", "c").unwrap();
+            assert_eq!(ended(&mut next).await, CallEnd::Stopped);
+        }
+    }
+
+    /// An answer to an async question is a message from the user, so a call keeps it out like
+    /// a typed one. Dismissing the question sends nothing and goes through.
+    #[tokio::test]
+    async fn an_async_answer_waits_for_the_call_like_a_typed_message() {
+        let db = TempDb::new("voice-async-answer");
+        let (engine, codex, _) = codex(&db).await;
+        seed_async_question(&engine).await;
+        let mut held = call(&engine, 1, "c", "t1", "one");
+        answered(&mut held).await;
+        let before = projection(&engine, "t1").await;
+
+        in_call(&engine, async_answer("answer")).await;
+        assert_eq!(projection(&engine, "t1").await, before);
+        assert_eq!(before["runtimeRequests"][0]["status"], "pending");
+        assert!(!engine.has_receipt("answer").await.unwrap());
+
+        engine.stop_voice_call(1, "t1", "c").unwrap();
+        assert_eq!(ended(&mut held).await, CallEnd::Stopped);
+        dispatch(&engine, async_answer("answer")).await;
+        let after = run_to_end(&engine, "t1", "run:t1:2").await;
+        assert_eq!(after["runtimeRequests"][0]["status"], "resolved");
+        // The same command again is the same answer, also in the next call.
+        let mut next = call(&engine, 1, "d", "t1", "two");
+        answered(&mut next).await;
+        dispatch(&engine, async_answer("answer")).await;
+        let after = projection(&engine, "t1").await;
+        assert_eq!(after["runs"].as_array().unwrap().len(), 2);
+        assert_eq!(crate::lock(&codex.prompts).len(), 2);
+
+        seed_async_question(&engine).await;
+        let mut dismiss = async_answer("dismiss");
+        dismiss["decision"] = json!("cancel");
+        dispatch(&engine, dismiss).await;
+        let dismissed = projection(&engine, "t1").await;
+        assert_eq!(dismissed["runtimeRequests"][0]["status"], "resolved");
+        assert_eq!(dismissed["runs"].as_array().unwrap().len(), 2);
+        engine.stop_voice_call(1, "t1", "d").unwrap();
+        assert_eq!(ended(&mut next).await, CallEnd::Stopped);
     }
 }

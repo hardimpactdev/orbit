@@ -525,6 +525,8 @@ pub trait Session: Send + Sync {
     /// Starts a voice call on the native thread and waits for its answer. One call at a time.
     /// When it fails, the provider holds nothing of the call any more. To give up, call
     /// [`Session::stop_call`] and keep polling this future: dropping it leaves the call behind.
+    /// The stop finds the call from this future's first poll on, also while the thread loads,
+    /// and a call stopped before its offer went out is never sent.
     fn start_call(
         &self,
         _input: realtime::StartCallInput,

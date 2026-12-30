@@ -164,6 +164,9 @@ pub struct FakeProvider {
     pub(crate) start_turn_gate: TestGate,
     #[cfg(test)]
     pub(crate) decline_injection_gate: TestGate,
+    /// Holds the next `resume_thread`, as a slow cold load.
+    #[cfg(test)]
+    pub(crate) resume_gate: TestGate,
     #[cfg(test)]
     pub(crate) late_start_entered: Arc<tokio::sync::Notify>,
     #[cfg(test)]
@@ -261,6 +264,8 @@ impl FakeProvider {
             start_turn_gate: Arc::default(),
             #[cfg(test)]
             decline_injection_gate: Arc::default(),
+            #[cfg(test)]
+            resume_gate: Arc::default(),
             #[cfg(test)]
             late_start_entered: Arc::default(),
             #[cfg(test)]
@@ -454,6 +459,8 @@ struct FakeSession {
     start_turn_gate: TestGate,
     #[cfg(test)]
     decline_injection_gate: TestGate,
+    #[cfg(test)]
+    resume_gate: TestGate,
     #[cfg(test)]
     closed_notify: Arc<tokio::sync::Notify>,
     #[cfg(test)]
@@ -649,6 +656,8 @@ impl Provider for FakeProvider {
                     start_turn_gate: self.start_turn_gate.clone(),
                     #[cfg(test)]
                     decline_injection_gate: self.decline_injection_gate.clone(),
+                    #[cfg(test)]
+                    resume_gate: self.resume_gate.clone(),
                     #[cfg(test)]
                     closed_notify: Arc::default(),
                     #[cfg(test)]
@@ -1047,6 +1056,13 @@ impl Session for FakeSession {
                 })
                 .unwrap_or_else(|| "-".into());
             crate::lock(&self.resumes).push(format!("{native} {model}"));
+            #[cfg(test)]
+            let held = crate::lock(&self.resume_gate).take();
+            #[cfg(test)]
+            if let Some((entered, release)) = held {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
             #[cfg(test)]
             if self
                 .fail_resume_session_load_once

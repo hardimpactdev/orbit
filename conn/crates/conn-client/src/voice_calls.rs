@@ -156,17 +156,24 @@ impl VoiceCall {
     }
 
     /// Asks the server to hang up, also while the call starts. [`Self::next`] then reports the
-    /// end as [`conn_contract::OrchestrationVoiceCallEndReason::Stopped`]. Repeats change nothing.
+    /// end as [`conn_contract::OrchestrationVoiceCallEndReason::Stopped`].
+    ///
+    /// The hang-up goes out on the call's own connection only. Once the call ended, or that
+    /// connection is gone, which ends the call as well, this does nothing and returns at once.
     ///
     /// # Errors
     ///
-    /// Returns [`VoiceCallError`] when the server refused the stop or could not be asked. A lost
-    /// connection has ended the call by itself.
+    /// Returns [`VoiceCallError`] when the server refused the stop.
     pub async fn stop(&self) -> Result<(), VoiceCallError> {
-        self.connection
-            .call::<_, ()>(TAG_STOP, &self.input)
-            .await
-            .map_err(Into::into)
+        let payload = serde_json::to_value(&self.input).map_err(|_| VoiceCallError::Failed)?;
+        let stopped = self
+            .connection
+            .call_on_stream(self.stream, TAG_STOP, payload)
+            .await;
+        match stopped.map_err(VoiceCallError::from) {
+            Ok(_) | Err(VoiceCallError::Disconnected) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     fn finish(&mut self) {

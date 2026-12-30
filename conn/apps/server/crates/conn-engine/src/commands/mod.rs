@@ -198,11 +198,12 @@ pub(crate) fn reject<T>(message: impl Into<String>) -> Result<T, CommandError> {
 }
 
 /// Refuses what a person starts, or takes back, on a thread in a voice call: a new message, a
-/// queued one sent now, a rollback. The queue and every other setting stay as they are.
+/// queued one sent now, an answer that goes out as a message, a rollback. The queue and every other setting stay as they are.
 pub(crate) fn admit_beside_call(tx: &Tx<'_>, command: &Value) -> Result<(), CommandError> {
     let manual = match command["type"].as_str() {
         Some("message.dispatch") => !message::is_non_human(command),
         Some("queued-run.start" | "queue.resume" | "checkpoint.rollback") => true,
+        Some("runtime-request.respond") => request::sends_message(tx, command)?,
         _ => false,
     };
     if manual && tx.in_voice_call(command["threadId"].as_str().unwrap_or_default()) {

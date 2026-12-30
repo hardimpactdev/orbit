@@ -49,6 +49,9 @@ Scope: `orchestration:operate`. It answers `null` once the stop is under way; th
 reports `ended`. It works while the call starts, and repeats or a stop for a call that has ended
 change nothing.
 
+Send the stop only on the call's own connection. When that connection is gone, the call is over:
+do not keep the stop for the next one.
+
 The call also stops when the client interrupts the stream or its connection closes. Nothing is
 resumed or sent again after a reconnect. To go on, start a new call with a new offer.
 
@@ -67,7 +70,7 @@ A start that fails ends the stream with this error in place of an item:
 | `thread-not-found` | no | The thread does not exist or is archived. |
 | `busy` | yes | A turn, an active goal or another call runs on the thread. It is left alone. |
 | `not-owner` | no | Only for a stop: another connection owns the call. |
-| `timed-out` | yes | Codex sent no answer within 30 seconds. |
+| `timed-out` | yes | Codex sent no answer within 30 seconds, or has not confirmed the end of the thread's last call. |
 | `failed` | yes | Codex or its session refused the call. |
 
 `message` is safe to show. Treat an unknown `reason` as `failed`.
@@ -81,14 +84,16 @@ Two more answers are possible:
 ## Messages during a call
 
 While the call runs, `orchestration.dispatchCommand` refuses what a person sends on that thread: a
-new message, a queued message sent now, `queue.resume` and a rollback. The error is the usual
+new message, a queued message sent now, `queue.resume`, an answer to an asynchronous question
+(`runtime-request.respond` on a request whose `responseCapability.type` is `message`) and a
+rollback. The error is the usual
 `OrchestrationV2DispatchCommandError` with this `cause`:
 
 ```json
 {"_tag": "OrchestrationThreadInVoiceCallError", "threadId": "thread:…", "retryable": true}
 ```
 
-Keep the draft. The refusal is not recorded, so the same `commandId` goes through after the call.
+Keep the draft or the answer; the question stays open. The refusal is not recorded, so the same `commandId` goes through after the call.
 Messages that were queued before stay queued as they were. What agents, schedules and wakes send
 queues behind the call.
 
@@ -101,4 +106,5 @@ Clients must not log SDP: `conn-client` and the contract types leave it out of `
 ## From Rust and Swift
 
 `conn-client` has `Connection::start_voice_call(thread_id, sdp) -> VoiceCall` with `next` and
-`stop`. Dropping the `VoiceCall` hangs up. `conn-ffi` does not expose it yet.
+`stop`. `stop` returns at once when the call or its connection is gone. Dropping the `VoiceCall`
+hangs up. `conn-ffi` does not expose it yet.

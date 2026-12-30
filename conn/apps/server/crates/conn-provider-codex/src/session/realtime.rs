@@ -8,10 +8,14 @@
 //! - Every `thread/realtime/stop` gets one `thread/realtime/closed` with the reason
 //!   `requested`, also when no call runs.
 //!
-//! Those notifications name only the thread. So a call gets exactly one stop, and the session
-//! keeps it until that stop's own `closed` came: a late frame then finds no later call.
+//! Those notifications name the thread, not the call. The stop's own `closed` is therefore the
+//! only border between two calls. A call gets exactly one stop, and from then on its thread
+//! owes one `closed`: until that comes, every realtime frame on the thread is the old call's
+//! and is dropped, and the next call's offer is not sent. This holds however late Codex is,
+//! and for any session on the process, so [`Lines`] is part of the router's state
+//! ([`AppServer::update_realtime`]) and reads frames in the order they arrive.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use conn_provider::realtime::{
     CallEnd, CallFailure, MAX_SDP_BYTES, Sdp, StartCallInput, StartedCall,
@@ -20,39 +24,41 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use super::{Inner, State, native_thread_id};
-use crate::client::CallError;
+use crate::client::{AppServer, CallError};
 use crate::launch;
 
 const START: &str = "thread/realtime/start";
 const STOP: &str = "thread/realtime/stop";
-const STARTED: &str = "thread/realtime/started";
 const SDP: &str = "thread/realtime/sdp";
 const ERROR: &str = "thread/realtime/error";
 const CLOSED: &str = "thread/realtime/closed";
 
-/// The realtime notifications a session reads. The rest are transcripts, audio and items of
-/// the call, which nothing here keeps, logs or counts against the session's inbox.
-pub(crate) const READ: [&str; 4] = [STARTED, SDP, ERROR, CLOSED];
-
-/// The session's call, if any.
+/// The calls on one app-server, by native thread. A thread with no call that owes nothing has
+/// no entry.
 #[derive(Default)]
-pub(super) struct Calls {
-    current: Option<Call>,
-    /// The last call's stop got no `closed` in time. Until Codex says that the next call
-    /// started, or that late `closed` comes, a realtime frame may still be the old call's.
-    unconfirmed_stop: bool,
+pub(crate) struct Lines(HashMap<String, Line>);
+
+#[derive(Default)]
+struct Line {
+    call: Option<Call>,
+    /// The call whose stop still owes its `closed`.
+    owes: Option<u64>,
+    /// A start is on its way to the process; a stop goes out after it.
+    writing: bool,
 }
 
 struct Call {
     id: u64,
-    native: String,
-    /// `thread/realtime/start` is written, so a stop reaches Codex after it.
-    sent: bool,
-    /// Set once the one stop is under way: how the call ends when Codex confirms it.
+    /// The session that holds it.
+    session: String,
+    /// The start went out, or is about to. Before that Codex knows nothing of the call.
+    offered: bool,
+    /// How the call ends, once its stop is under way.
     stopping: Option<CallEnd>,
     /// Taken by the first answer, or by what ends the call before one.
     answer: Option<oneshot::Sender<Result<Sdp, CallFailure>>>,
     ended: oneshot::Sender<CallEnd>,
+    stop_timeout: Duration,
 }
 
 impl Call {
@@ -72,23 +78,178 @@ fn failure_of(end: CallEnd) -> CallFailure {
     }
 }
 
-impl Calls {
-    pub(super) fn active(&self) -> bool {
-        self.current.is_some()
+/// What a stop has to do.
+enum Stop {
+    /// Nothing is left of the call.
+    Done,
+    /// Write the one stop.
+    First(String, Duration),
+    /// Another stop of the call is under way.
+    Joined(Duration),
+}
+
+impl Lines {
+    pub(crate) fn busy(&self, native: &str) -> bool {
+        self.0.get(native).is_some_and(|line| line.call.is_some())
     }
 
-    fn get(&mut self, id: u64) -> Option<&mut Call> {
-        self.current.as_mut().filter(|call| call.id == id)
+    /// Takes the thread for `call`. `false` when another call holds it.
+    fn hold(&mut self, native: &str, call: Call) -> bool {
+        let line = self.0.entry(native.to_owned()).or_default();
+        if line.call.is_some() {
+            return false;
+        }
+        line.call = Some(call);
+        true
     }
 
-    fn take(&mut self, id: u64) -> Option<Call> {
-        self.current.take_if(|call| call.id == id)
+    fn line(&mut self, id: u64) -> Option<(&String, &mut Line)> {
+        self.0
+            .iter_mut()
+            .find(|(_, line)| line.call.as_ref().is_some_and(|call| call.id == id))
     }
 
-    /// The process, or the thread it held, is gone, and the call with it.
-    pub(super) fn lost(&mut self) {
-        self.unconfirmed_stop = false;
-        if let Some(call) = self.current.take() {
+    fn holds(&self, id: u64) -> bool {
+        let mut calls = self.0.values().filter_map(|line| line.call.as_ref());
+        calls.any(|call| call.id == id)
+    }
+
+    fn of_session(&self, session: &str) -> Option<u64> {
+        let mut calls = self.0.values().filter_map(|line| line.call.as_ref());
+        calls.find(|call| call.session == session).map(|c| c.id)
+    }
+
+    fn end(&mut self, id: u64, end: CallEnd) {
+        if let Some((_, line)) = self.line(id)
+            && let Some(call) = line.call.take()
+        {
+            call.finish(end);
+        }
+        self.tidy();
+    }
+
+    fn tidy(&mut self) {
+        self.0
+            .retain(|_, line| line.call.is_some() || line.owes.is_some() || line.writing);
+    }
+
+    /// Whether the thread owes the `closed` of an earlier call.
+    fn owes(&self, native: &str) -> bool {
+        self.0
+            .get(native)
+            .is_some_and(|line| line.owes.is_some() || line.writing)
+    }
+
+    /// The call `id` may send its offer now. `false`: it was given up.
+    fn offer(&mut self, id: u64) -> bool {
+        let Some((_, line)) = self.line(id) else {
+            return false;
+        };
+        line.writing = true;
+        if let Some(call) = &mut line.call {
+            call.offered = true;
+        }
+        true
+    }
+
+    fn written(&mut self, native: &str) {
+        if let Some(line) = self.0.get_mut(native) {
+            line.writing = false;
+        }
+        self.tidy();
+    }
+
+    fn stop(&mut self, id: u64, end: CallEnd) -> Stop {
+        let Some((native, line)) = self.line(id) else {
+            return Stop::Done;
+        };
+        let native = native.clone();
+        let Some(call) = &mut line.call else {
+            return Stop::Done;
+        };
+        if !call.offered {
+            self.end(id, end);
+            return Stop::Done;
+        }
+        if call.stopping.is_some() {
+            return Stop::Joined(call.stop_timeout);
+        }
+        call.stopping = Some(end);
+        if let Some(answer) = call.answer.take() {
+            let _ = answer.send(Err(failure_of(end)));
+        }
+        line.owes = Some(id);
+        Stop::First(native, call.stop_timeout)
+    }
+
+    /// The stop of call `id` got its `closed`, or Codex refused it and sends none.
+    fn settle(&mut self, native: &str, id: u64) {
+        let Some(line) = self.0.get_mut(native) else {
+            return;
+        };
+        if line.owes == Some(id) {
+            line.owes = None;
+        }
+        self.end(id, CallEnd::Closed);
+    }
+
+    /// Reads one realtime notification. Returns the running call that an error broke: only a
+    /// stop ends it. Transcripts, audio and items are not read, kept or logged.
+    fn on_notification(&mut self, method: &str, params: &Value) -> Option<u64> {
+        let native = params["threadId"].as_str()?;
+        let line = self.0.get_mut(native)?;
+        if let Some(owed) = line.owes {
+            if method == CLOSED && params["reason"] == "requested" {
+                self.settle(native, owed);
+            }
+            return None;
+        }
+        let call = line.call.as_mut().filter(|call| call.offered)?;
+        let id = call.id;
+        match method {
+            SDP => {
+                let sdp = params["sdp"]
+                    .as_str()
+                    .filter(|sdp| !sdp.trim().is_empty() && sdp.len() <= MAX_SDP_BYTES)
+                    .map(|sdp| Sdp::new(sdp.to_owned()));
+                if let Some(answer) = call.answer.take() {
+                    let _ = answer.send(sdp.ok_or(CallFailure::Failed));
+                }
+            }
+            ERROR => match call.answer.take() {
+                // The start waits for this, and stops the call.
+                Some(answer) => drop(answer.send(Err(CallFailure::Failed))),
+                None => return Some(id),
+            },
+            CLOSED => self.end(id, CallEnd::Closed),
+            _ => {}
+        }
+        None
+    }
+
+    /// Codex unloaded the thread, after every frame it had for it.
+    pub(crate) fn thread_closed(&mut self, native: &str) {
+        if let Some(line) = self.0.get_mut(native) {
+            line.owes = None;
+            line.lose();
+        }
+        self.tidy();
+    }
+
+    /// The process is gone with its calls. One that has not sent its offer goes on.
+    pub(crate) fn process_ended(&mut self) {
+        for line in self.0.values_mut() {
+            line.owes = None;
+            line.writing = false;
+            line.lose();
+        }
+        self.tidy();
+    }
+}
+
+impl Line {
+    fn lose(&mut self) {
+        if let Some(call) = self.call.take_if(|call| call.offered) {
             call.finish(CallEnd::Lost);
         }
     }
@@ -107,6 +268,15 @@ fn refusal(error: &CallError) -> CallFailure {
         CallError::Timeout => CallFailure::TimedOut,
         _ => CallFailure::Failed,
     }
+}
+
+type Answer = oneshot::Receiver<Result<Sdp, CallFailure>>;
+
+/// What the call's first answer, or its end before one, says.
+fn heard(
+    answer: Result<Result<Sdp, CallFailure>, oneshot::error::RecvError>,
+) -> Result<Sdp, CallFailure> {
+    answer.unwrap_or(Err(CallFailure::Failed))
 }
 
 pub(super) async fn start(
@@ -130,48 +300,64 @@ pub(super) async fn start(
             }
         }
     }
-    let model = launch::ThreadModel::of(&inner.listing(), &input.model_selection);
-    inner
-        .loaded_thread(Some(&input.runtime_policy), &model)
-        .await
-        .map_err(|_| CallFailure::Failed)?;
-    let (answer_tx, answer) = oneshot::channel();
+    let (answer_tx, mut answer) = oneshot::channel();
     let (ended_tx, ended) = oneshot::channel();
+    // Before anything waits, so a stop finds the call from here on.
+    let call = Call {
+        id: input.call,
+        session: inner.id.clone(),
+        offered: false,
+        stopping: None,
+        answer: Some(answer_tx),
+        ended: ended_tx,
+        stop_timeout: inner.call_stop_timeout,
+    };
+    if !inner
+        .server
+        .update_realtime(|lines| lines.hold(&native, call))
     {
-        let mut state = inner.lock();
-        if state.closed {
-            return Err(CallFailure::Failed);
-        }
-        if state.calls.active() || runs_text(&state, &native) {
-            return Err(CallFailure::Busy);
-        }
-        state.calls.current = Some(Call {
-            id: input.call,
-            native: native.clone(),
-            sent: false,
-            stopping: None,
-            answer: Some(answer_tx),
-            ended: ended_tx,
-        });
+        return Err(CallFailure::Busy);
     }
-    let params = json!({
-        "threadId": native,
-        "version": "v3",
-        "outputModality": "audio",
-        "transport": {"type": "webrtc", "sdp": input.offer.expose()},
-    });
-    let setup = tokio::time::timeout(
-        inner.call_setup_timeout,
-        negotiate(inner, input.call, params, answer),
-    );
-    match setup.await.unwrap_or(Err(CallFailure::TimedOut)) {
+    let loaded = tokio::select! {
+        biased;
+        // Nothing answers a call that sent no offer: it was given up.
+        given_up = &mut answer => heard(given_up).map(drop),
+        loaded = load(inner, &input) => loaded,
+    };
+    let negotiated = match loaded {
+        Ok(()) => tokio::time::timeout(
+            inner.call_setup_timeout,
+            negotiate(inner, &native, &input, answer),
+        )
+        .await
+        .unwrap_or(Err(CallFailure::TimedOut)),
+        Err(failure) => Err(failure),
+    };
+    match negotiated {
         Ok(answer) => Ok(StartedCall { answer, ended }),
         Err(failure) => {
             // Codex may hold the call all the same, after an error or without an answer.
-            stop(inner, input.call, CallEnd::Failed).await;
+            stop(&inner.server, input.call, CallEnd::Failed).await;
             Err(failure)
         }
     }
+}
+
+/// Loads the call's thread and checks that no text runs there.
+async fn load(inner: &Arc<Inner>, input: &StartCallInput) -> Result<(), CallFailure> {
+    let model = launch::ThreadModel::of(&inner.listing(), &input.model_selection);
+    let native = inner
+        .loaded_thread(Some(&input.runtime_policy), &model)
+        .await
+        .map_err(|_| CallFailure::Failed)?;
+    let state = inner.lock();
+    if state.closed {
+        return Err(CallFailure::Failed);
+    }
+    if runs_text(&state, &native) {
+        return Err(CallFailure::Busy);
+    }
+    Ok(())
 }
 
 /// A turn, a goal that Codex may continue, or a turn start still settling.
@@ -182,153 +368,140 @@ fn runs_text(state: &State, native: &str) -> bool {
         || state.orphan_turns.contains_key(native)
 }
 
+/// Sends the offer, once the thread owes nothing for an earlier call, and waits for the answer.
 async fn negotiate(
     inner: &Arc<Inner>,
-    id: u64,
-    params: Value,
-    mut answer: oneshot::Receiver<Result<Sdp, CallFailure>>,
+    native: &str,
+    input: &StartCallInput,
+    mut answer: Answer,
 ) -> Result<Sdp, CallFailure> {
-    let sent = inner.server.send(START, params).await;
-    if let Some(call) = inner.lock().calls.get(id) {
-        call.sent = true;
+    let server = &inner.server;
+    tokio::select! {
+        biased;
+        given_up = &mut answer => return heard(given_up),
+        () = until(server, |lines| !lines.owes(native)) => {}
     }
-    inner.progressed.notify_waiters();
+    if !server.update_realtime(|lines| lines.offer(input.call)) {
+        return heard(answer.await);
+    }
+    let params = json!({
+        "threadId": native,
+        "version": "v3",
+        "outputModality": "audio",
+        "transport": {"type": "webrtc", "sdp": input.offer.expose()},
+    });
+    let sent = {
+        let _writing = Writing { server, native };
+        server.send(START, params).await
+    };
     let refused = |error: CallError| {
         // Codex answered no, or is gone: it holds no call that a stop could end.
         if !matches!(error, CallError::Timeout) {
-            drop(inner.lock().calls.take(id));
-            inner.progressed.notify_waiters();
+            server.update_realtime(|lines| {
+                if lines
+                    .line(input.call)
+                    .is_some_and(|(_, l)| l.owes.is_none())
+                {
+                    lines.end(input.call, CallEnd::Failed);
+                }
+            });
         }
         refusal(&error)
     };
     let reply = sent.map_err(refused)?;
-    let answered = tokio::select! {
-        answered = &mut answer => answered,
+    tokio::select! {
+        answered = &mut answer => heard(answered),
         reply = reply.wait() => {
             reply.map_err(refused)?;
-            answer.await
+            heard(answer.await)
         }
-    };
-    answered.unwrap_or(Err(CallFailure::Failed))
-}
-
-/// Ends the call `id` as `end` and returns once the session let go of it. Repeats join the
-/// stop under way; an id that is not the current call changes nothing.
-pub(super) async fn stop(inner: &Arc<Inner>, id: u64, end: CallEnd) {
-    let (native, first) = {
-        let mut state = inner.lock();
-        let Some(call) = state.calls.get(id) else {
-            return;
-        };
-        let first = call.stopping.is_none();
-        if first {
-            call.stopping = Some(end);
-            if let Some(answer) = call.answer.take() {
-                let _ = answer.send(Err(failure_of(end)));
-            }
-        }
-        (call.native.clone(), first)
-    };
-    let confirmed = tokio::time::timeout(inner.call_stop_timeout, async {
-        if first {
-            until(inner, id, |call| call.sent).await;
-            let stopped = match inner.server.send(STOP, json!({"threadId": native})).await {
-                Ok(reply) => reply.wait().await,
-                Err(error) => Err(error),
-            };
-            if stopped.is_err() {
-                return;
-            }
-        }
-        until(inner, id, |_| false).await;
-    })
-    .await
-    .is_ok();
-    if first {
-        let mut state = inner.lock();
-        if let Some(call) = state.calls.take(id) {
-            state.calls.unconfirmed_stop = !confirmed;
-            call.finish(end);
-        }
-        drop(state);
-        inner.progressed.notify_waiters();
     }
 }
 
-/// Waits until the call `id` is gone, or `ready` holds for it.
-async fn until(inner: &Inner, id: u64, ready: impl Fn(&Call) -> bool) {
+/// A start on its way to the process. Also one that is dropped, unsent, lets the stop go out.
+struct Writing<'a> {
+    server: &'a AppServer,
+    native: &'a str,
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        self.server
+            .update_realtime(|lines| lines.written(self.native));
+    }
+}
+
+/// Ends the call `id` as `end` and returns once its owner is free of it. A call that sent no
+/// offer ends without a word to Codex. Repeats join the stop under way; an id that holds no
+/// call changes nothing.
+pub(super) async fn stop(server: &Arc<AppServer>, id: u64, end: CallEnd) {
+    let timeout = match server.update_realtime(|lines| lines.stop(id, end)) {
+        Stop::Done => return,
+        Stop::Joined(timeout) => timeout,
+        Stop::First(native, timeout) => {
+            // On its own, as the answer may come after the owner stopped waiting for it.
+            tokio::spawn(write_stop(Arc::clone(server), native, id));
+            timeout
+        }
+    };
+    let gone = until(server, |lines| !lines.holds(id));
+    if tokio::time::timeout(timeout, gone).await.is_err() {
+        // The thread still owes the `closed`, which the next call waits for.
+        server.update_realtime(|lines| lines.end(id, end));
+    }
+}
+
+async fn write_stop(server: Arc<AppServer>, native: String, id: u64) {
+    until(&server, |lines| {
+        !lines.0.get(&native).is_some_and(|line| line.writing)
+    })
+    .await;
+    let stopped = match server.send(STOP, json!({"threadId": native})).await {
+        Ok(reply) => reply.wait().await.map(drop),
+        Err(error) => Err(error),
+    };
+    // Without an answer the stop may still be on its way, and so may its `closed`.
+    if matches!(stopped, Err(CallError::Rpc(_) | CallError::Stopped)) {
+        server.update_realtime(|lines| lines.settle(&native, id));
+    }
+}
+
+/// Waits until `ready` holds for the calls.
+async fn until(server: &AppServer, ready: impl Fn(&Lines) -> bool) {
     loop {
-        let progress = inner.progressed.notified();
-        tokio::pin!(progress);
-        progress.as_mut().enable();
-        if inner.lock().calls.get(id).is_none_or(|call| ready(call)) {
+        let changed = server.realtime_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if server.read_realtime(&ready) {
             return;
         }
-        progress.await;
+        changed.await;
+    }
+}
+
+/// Reads one realtime notification, in the router.
+pub(crate) fn on_notification(server: &Arc<AppServer>, method: &str, params: &Value) {
+    let broken = server.update_realtime(|lines| lines.on_notification(method, params));
+    if let Some(id) = broken {
+        let server = Arc::clone(server);
+        tokio::spawn(async move { stop(&server, id, CallEnd::Failed).await });
     }
 }
 
 /// The session closes: its call ends before the thread is let go.
-pub(super) async fn close(inner: &Arc<Inner>) {
-    let current = inner.lock().calls.current.as_ref().map(|call| call.id);
-    if let Some(id) = current {
-        stop(inner, id, CallEnd::Lost).await;
+pub(super) async fn close(server: &Arc<AppServer>, session: &str) {
+    if let Some(id) = server.read_realtime(|lines| lines.of_session(session)) {
+        stop(server, id, CallEnd::Lost).await;
     }
 }
 
-/// Ends the current call as lost, without waiting for it: the session dropped frames.
-pub(super) fn interrupt(inner: &Arc<Inner>) {
-    let inner = Arc::clone(inner);
-    tokio::spawn(async move { close(&inner).await });
-}
-
-/// Reads one realtime notification. The driver calls this for every one of [`READ`].
-pub(super) fn on_notification(inner: &Arc<Inner>, method: &str, params: &Value) {
-    let mut state = inner.lock();
-    let calls = &mut state.calls;
-    if calls.unconfirmed_stop && matches!(method, STARTED | CLOSED) {
-        calls.unconfirmed_stop = false;
-        if method == CLOSED {
-            return;
-        }
-    }
-    if calls.unconfirmed_stop {
-        return;
-    }
-    let Some(call) = calls
-        .current
-        .as_mut()
-        .filter(|call| params["threadId"] == call.native.as_str())
-    else {
-        return;
-    };
-    let id = call.id;
-    match method {
-        SDP => {
-            let sdp = params["sdp"]
-                .as_str()
-                .filter(|sdp| !sdp.trim().is_empty() && sdp.len() <= MAX_SDP_BYTES)
-                .map(|sdp| Sdp::new(sdp.to_owned()));
-            if let Some(answer) = call.answer.take() {
-                let _ = answer.send(sdp.ok_or(CallFailure::Failed));
-            }
-        }
-        ERROR if call.stopping.is_none() => match call.answer.take() {
-            // The start waits for this, and stops the call.
-            Some(answer) => drop(answer.send(Err(CallFailure::Failed))),
-            None => {
-                let inner = Arc::clone(inner);
-                tokio::spawn(async move { stop(&inner, id, CallEnd::Failed).await });
-            }
-        },
-        // While the stop is under way, only its own `closed` ends the call: another one, from
-        // the far side, would leave the stop's to reach the next call.
-        CLOSED if call.stopping.is_none() || params["reason"] == "requested" => {
-            if let Some(call) = calls.take(id) {
-                call.finish(CallEnd::Closed);
-            }
-        }
-        _ => {}
+/// [`close`] without waiting for it.
+pub(super) fn interrupt(server: &Arc<AppServer>, session: &str) {
+    if let Some(id) = server.read_realtime(|lines| lines.of_session(session))
+        && let Ok(runtime) = tokio::runtime::Handle::try_current()
+    {
+        let server = Arc::clone(server);
+        runtime.spawn(async move { stop(&server, id, CallEnd::Lost).await });
     }
 }
 

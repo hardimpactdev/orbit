@@ -80,6 +80,7 @@ impl std::fmt::Debug for CodexSession {
 /// nothing to do.
 impl Drop for CodexSession {
     fn drop(&mut self) {
+        realtime::interrupt(&self.inner.server, &self.inner.id);
         let Some(process) = self.inner.server.detach_session(&self.inner.id) else {
             return;
         };
@@ -184,8 +185,6 @@ struct State {
     orphan_turns: HashMap<String, OrphanTurn>,
     /// Whether delegated work will wake the thread (`set_goal_stop_check`).
     goal_stop_check: Option<conn_provider::GoalStopCheck>,
-    /// The voice call on the thread.
-    calls: realtime::Calls,
 }
 
 impl CodexSession {
@@ -347,7 +346,7 @@ impl CodexSession {
         if inner.lock().mapper.thread_busy(&native) {
             return Err(failed("start_turn", "the previous turn is still running"));
         }
-        if inner.lock().calls.active() {
+        if inner.server.read_realtime(|lines| lines.busy(&native)) {
             return Err(failed("start_turn", "a voice call is active on the thread"));
         }
         if input.restart_continuation_of_run_id.is_none()
@@ -1122,7 +1121,6 @@ impl CodexSession {
                 restart_loads: HashMap::new(),
                 orphan_turns: HashMap::new(),
                 goal_stop_check: None,
-                calls: Default::default(),
             }),
             progressed: Notify::new(),
             abandon: Notify::new(),
@@ -2053,17 +2051,8 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
         };
         let Some(msg) = msg else { return };
         let Some(inner) = inner.upgrade() else { return };
-        match &msg {
-            SessionMsg::Frame(crate::protocol::Inbound::Notification { method, params })
-                if realtime::READ.contains(&method.as_str()) =>
-            {
-                realtime::on_notification(&inner, method, params);
-                inner.progressed.notify_waiters();
-                continue;
-            }
-            SessionMsg::Overloaded => realtime::interrupt(&inner),
-            SessionMsg::Exited(_) => inner.lock().calls.lost(),
-            _ => {}
+        if matches!(msg, SessionMsg::Overloaded) {
+            realtime::interrupt(&inner.server, &inner.id);
         }
         if let SessionMsg::Frame(crate::protocol::Inbound::Notification { method, params }) = &msg
             && let Some(thread) = params["threadId"].as_str()
@@ -2072,10 +2061,6 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
                 inner.end_orphan_turn(thread, params["turn"]["id"].as_str());
             } else if method == "thread/closed" {
                 inner.end_orphan_turn(thread, None);
-                let mut state = inner.lock();
-                if state.thread.as_ref().is_some_and(|(t, _)| t == thread) {
-                    state.calls.lost();
-                }
             }
             let context = {
                 let mut state = inner.lock();
@@ -3206,7 +3191,7 @@ impl Session for CodexSession {
 
     fn stop_call(&self, call: u64) -> BoxFuture<'_, ()> {
         Box::pin(realtime::stop(
-            &self.inner,
+            &self.inner.server,
             call,
             conn_provider::realtime::CallEnd::Stopped,
         ))
@@ -3648,7 +3633,7 @@ impl Session for CodexSession {
                 }
                 state.thread.clone()
             };
-            realtime::close(inner).await;
+            realtime::close(&inner.server, &inner.id).await;
             // Whether the process outlives this session decides whether its subagents ended,
             // so it is known before the mapper ends anything. Their threads keep their routes.
             let kept = inner.lock().mapper.open_child_threads();

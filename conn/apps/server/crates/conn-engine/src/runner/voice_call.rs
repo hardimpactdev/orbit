@@ -205,6 +205,14 @@ fn admit(tx: &Tx<'_>, calls: &VoiceCalls, input: &StartVoiceCall) -> Result<Admi
     }))
 }
 
+/// Whether the owner stopped the call or left.
+fn given_up(
+    stopped: &watch::Receiver<bool>,
+    events: &mpsc::Sender<Result<VoiceCallEvent, VoiceCallRefusal>>,
+) -> bool {
+    *stopped.borrow() || events.is_closed()
+}
+
 impl Inner {
     pub(crate) fn start_voice_call(
         self: &Arc<Self>,
@@ -241,24 +249,27 @@ impl Inner {
         events: mpsc::Sender<Result<VoiceCallEvent, VoiceCallRefusal>>,
     ) {
         let (calls, request) = (self.voice_calls.clone(), input.clone());
-        let admitted = self
-            .db(move |store| {
+        let admitted = if given_up(&stopped, &events) {
+            None
+        } else {
+            let admitted = self.db(move |store| {
                 let tx = store.tx()?;
                 let admitted = admit(&tx, &calls, &request);
                 tx.rollback();
                 admitted
-            })
-            .await
-            .unwrap_or(Err(VoiceCallRefusal::Failed));
+            });
+            Some(admitted.await.unwrap_or(Err(VoiceCallRefusal::Failed)))
+        };
         let end = match admitted {
-            Ok(context) => {
+            None => Ok(CallEnd::Stopped),
+            Some(Ok(context)) => {
                 let end = self
                     .hold_voice_call(&input, context, &mut stopped, &events)
                     .await;
                 self.release_voice_call(&input.thread_id).await;
                 end
             }
-            Err(refusal) => Err(refusal),
+            Some(Err(refusal)) => Err(refusal),
         };
         self.voice_calls.forget(&input);
         let _ = events.try_send(end.map(VoiceCallEvent::Ended));
@@ -274,11 +285,19 @@ impl Inner {
     ) -> Result<CallEnd, VoiceCallRefusal> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let call = NEXT.fetch_add(1, Ordering::Relaxed);
+        if given_up(stopped, events) {
+            return Ok(CallEnd::Stopped);
+        }
         // Runs to its end even when the owner left: a session opened halfway would leak.
-        let (live, start) = self
+        let prepared = self
             .voice_session(input, context, call)
             .await
-            .map_err(|_| VoiceCallRefusal::Failed)?;
+            .map_err(|_| VoiceCallRefusal::Failed);
+        // The owner may have left while the thread loaded: then the provider hears nothing.
+        if given_up(stopped, events) {
+            return Ok(CallEnd::Stopped);
+        }
+        let (live, start) = prepared?;
         let given_up = async {
             tokio::select! {
                 _ = stopped.wait_for(|stopped| *stopped) => {}
@@ -290,13 +309,13 @@ impl Inner {
             let mut starting = live.session.start_call(start);
             tokio::select! {
                 biased;
+                // First, so the provider holds the call by the time a stop names it. It holds
+                // it from the first poll on ([`Session::start_call`]).
+                started = &mut starting => started?,
                 () = &mut given_up => {
-                    // The start may get past the first stop before it holds a call.
-                    let _ = tokio::join!(&mut starting, live.session.stop_call(call));
-                    live.session.stop_call(call).await;
+                    let _ = tokio::join!(live.session.stop_call(call), &mut starting);
                     return Ok(CallEnd::Stopped);
                 }
-                started = &mut starting => started?,
             }
         };
         let _ = events.try_send(Ok(VoiceCallEvent::Answer(started.answer)));

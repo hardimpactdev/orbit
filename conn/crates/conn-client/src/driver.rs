@@ -125,6 +125,14 @@ pub(crate) enum Command {
         tx: mpsc::Sender<Value>,
         exit: oneshot::Sender<Result<(), ClientError>>,
     },
+    /// A call about the stream `stream_id`, for the session that carries it. Without that
+    /// stream there is nothing to do: it answers `null` at once and sends nothing.
+    CallOnStream {
+        stream_id: StreamId,
+        tag: String,
+        payload: Value,
+        reply: oneshot::Sender<Result<Value, ClientError>>,
+    },
     /// Bounded liveness probe (wake, iOS foreground, network path change).
     /// When online: optionally rebinds QUIC onto a fresh ephemeral UDP socket, sends one
     /// coalesced Ping, and forces an immediate 0-backoff reconnect only if no server frame
@@ -660,6 +668,9 @@ impl DriverState {
             }
             Command::StartSessionStream { exit, .. } => {
                 let _ = exit.send(Err(ClientError::Connection("not connected".to_owned())));
+            }
+            Command::CallOnStream { reply, .. } => {
+                let _ = reply.send(Ok(Value::Null));
             }
             Command::Pause(done) => {
                 self.paused = true;
@@ -2260,6 +2271,24 @@ where
             if let Some(request_id) = state.generic_stream_ids.remove(&stream_id) {
                 state.in_flight_streams.remove(&request_id);
                 send_client_frame(ws_write, &FromClient::Interrupt { request_id }).await?;
+            }
+        }
+        Command::CallOnStream {
+            stream_id,
+            tag,
+            payload,
+            reply,
+        } => {
+            if state.generic_stream_ids.contains_key(&stream_id) {
+                let call = PendingCall {
+                    tag,
+                    payload,
+                    reply,
+                    attempts: 0,
+                };
+                send_unary_call(state, call, ws_write).await?;
+            } else {
+                let _ = reply.send(Ok(Value::Null));
             }
         }
         Command::Probe { .. } | Command::Reconnect | Command::Resume => {}

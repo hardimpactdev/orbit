@@ -272,8 +272,9 @@ holds the WebRTC media; Conn passes the SDP on and holds the call.
   Conn sends one. The message can hold a private URL: it is never shown or logged.
 - **Stop:** `thread/realtime/stop` `{"threadId"}`. Each stop gets one `thread/realtime/closed`
   `{"threadId", "reason": "requested"}`, also when no call runs. These frames name no call, so
-  Conn sends one stop per call and keeps the thread until its `closed` came, at most 5 s. After
-  that it reads nothing of the next call before its `thread/realtime/started`.
+  Conn sends one stop per call. From then on the thread owes one `closed`: until it comes, or
+  `thread/closed`, every realtime frame on the thread is dropped and the next call, on any
+  session, waits before its offer. The owner is free after 5 s all the same.
 - **Closed:** any other reason is Codex ending the call.
 
 ## Exit and errors

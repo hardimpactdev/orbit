@@ -284,6 +284,14 @@ mod voice {
                 .collect()
         }
 
+        pub(super) fn stops(&self) -> usize {
+            let heard = self.heard.lock().expect("heard");
+            heard
+                .iter()
+                .filter(|(_, _, tag, _)| tag == "orchestration.stopVoiceCall")
+                .count()
+        }
+
         /// The frames that answer one request, and whether the connection then drops.
         fn answer(
             &self,
@@ -560,6 +568,32 @@ async fn voice_owner_round_trip() {
     one.resume();
     next_connected(&mut one_events).await;
     assert_eq!(sent("t-offline"), 0);
+
+    // A hang-up belongs to the connection of its call. Without that connection the call is
+    // over, so the hang-up is done at once, and no later connection carries it.
+    let mut paused = one.start_voice_call("t-paused", OFFER.to_owned());
+    answered(&mut paused, "t-paused").await;
+    let stops = voice.stops();
+    one.pause().await.expect("paused");
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(1), paused.stop())
+            .await
+            .expect("a hang-up without a connection does not wait for one")
+            .expect("the call is over");
+    }
+    assert_eq!(refusal(&mut paused).await, VoiceCallError::Disconnected);
+    one.resume();
+    next_connected(&mut one_events).await;
+    paused.stop().await.expect("a late repeat is no error");
+    drop(paused);
+    one.call_json("server.probe", json!({}))
+        .await
+        .expect("the new connection works");
+    assert_eq!(
+        voice.stops(),
+        stops,
+        "no stop on a connection without the call"
+    );
 
     let older = serve_voice(None).await;
     let (old, _old_events) = voice_client(&older).await;
