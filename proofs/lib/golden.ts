@@ -11,6 +11,7 @@ import {
   running,
   scoped,
   settle,
+  poolFolder,
   sharedPool,
   volumePool,
   type World,
@@ -30,6 +31,7 @@ export const MAX_AGE = 7 * DAY;
 export function checkHost(on = enabled, name = project, pool = sharedPool, requirePool = true) {
   if (!on) return;
   if (name === "default") throw Error("golden worlds need their own Incus project, set ORBIT_PROOF_PROJECT");
+  if (poolFolder) throw Error("golden worlds shift their volumes, which a host with ORBIT_PROOF_POOL_FOLDER cannot");
   if (requirePool && !pool) throw Error("golden worlds need ORBIT_PROOF_POOL");
 }
 

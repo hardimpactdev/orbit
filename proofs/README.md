@@ -48,6 +48,7 @@ The world takes its `nats-server` from `ORBIT_TEST_NATS_SERVER`, else from `/opt
 | `ORBIT_PROOF_POOL` | An existing ZFS pool for the guests. Unset, each world makes a disposable `dir` or loop-file Btrfs pool. |
 | `ORBIT_PROOF_GOLDEN=1` | Clone enrolled worlds instead of enrolling each time. Needs `ORBIT_PROOF_POOL` and a project other than `default`. |
 | `ORBIT_PROOF_INCREMENTAL=1` | Incremental candidate builds. |
+| `ORBIT_PROOF_POOL_FOLDER` | A folder on Btrfs for the worlds' pools, on a host without loop devices, such as an Incus container. Its guests get 1 million IDs instead of 10 and volumes keep their guest's owners, so it cannot serve golden worlds. |
 | `ORBIT_TEST_NATS_SERVER` | The `nats-server` binary of every world. |
 | `WORLD_RUNNER_FORWARDING` | `1` or `0` forces the bridge's iptables rules on or off. Unset, they are added when the `FORWARD` policy is `DROP`. |
 

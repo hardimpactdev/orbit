@@ -1,5 +1,5 @@
 import { existsSync, writeFileSync } from "node:fs";
-import { command, incus, incusAsync, script, volumePool, type World } from "./incus";
+import { command, incus, incusAsync, poolFolder, script, volumePool, type World } from "./incus";
 
 import { appNodes, spec, type Node } from "./topology";
 export const volumes = (w: Pick<World, "id" | "topology">, node: Node) =>
@@ -129,16 +129,17 @@ export function createPool(w: World, run = incus, host = command) {
   }
   // Incus owns the sparse loop file, mount and loop device for this tagged pool.
   // Check backing space too, since df on the loop cannot see host exhaustion.
-  const available = host(["df", "-B1", "--output=avail", "/var/lib/incus"]).split("\n").at(-1);
+  const available = host(["df", "-B1", "--output=avail", poolFolder ?? "/var/lib/incus"]).split("\n").at(-1);
   // A kept pool also holds the template and the one that replaces it.
   const size = spec(w).poolGiB! * (kept ? 2 : 1);
   const required = size + 2;
   if (!(Number(available) >= required * 2 ** 30)) throw Error(`need ${required} GiB free for nested world`);
-  run("storage", "create", name, "btrfs", `size=${size}GiB`, mountOptions, kept ? "user.proof-golden=pool" : "user.proof=" + w.id);
+  const place = poolFolder ? `source=${poolFolder}/${name}` : `size=${size}GiB`;
+  run("storage", "create", name, "btrfs", place, mountOptions, kept ? "user.proof-golden=pool" : "user.proof=" + w.id);
 }
 
 // Shifted volumes keep plain owners on disk, so a clone fits any guest.
-export const volumeConfig = (w: Pick<World, "id">) => ({ "security.shifted": "true", "user.proof": w.id });
+export const volumeConfig = (w: Pick<World, "id">) => ({ ...(!poolFolder && { "security.shifted": "true" }), "user.proof": w.id });
 
 export function appDevices(w: World, node: Node) {
   const devices: Record<string, Record<string, string>> = {};
@@ -189,7 +190,7 @@ for pool in ${volumes(w, node)
   test "$(findmnt -no FSTYPE --mountpoint /var/lib/orbit/$pool)" = btrfs
 done
 for kind in uid gid; do
-  awk '$1 == 0 && $3 >= 10000000 { ok=1 } END { exit !ok }' /proc/self/\${kind}_map
+  awk '$1 == 0 && $3 >= ${poolFolder ? 1000000 : 10000000} { ok=1 } END { exit !ok }' /proc/self/\${kind}_map
   echo root:1000000:9000000 >>/etc/sub$kind
 done
 # Guests restart between the enrolled snapshot and the test, so keep this on disk.

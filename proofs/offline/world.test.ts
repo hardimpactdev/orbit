@@ -909,6 +909,19 @@ test("a slot's Btrfs pool is made once, kept without write barriers and never ta
   expect(() => made([], 49)).toThrow("need 50 GiB");
 });
 
+test("a host without loop devices keeps the pools in a folder and shifts nothing", () => {
+  const source = `
+    import { createPool, volumeConfig } from "./proofs/lib/apps";
+    const calls = [];
+    createPool({ id: "op0123456789ab", topology: "app" }, (...args) => (calls.push(args), "[]"), (args) => (calls.push(args), "Avail\\n" + 99 * 2 ** 30));
+    console.log(JSON.stringify([calls, volumeConfig({ id: "op0123456789ab" })]));`;
+  const run = Bun.spawnSync([process.execPath, "-e", source], { env: { ...process.env, ORBIT_PROOF_POOL_FOLDER: "/srv/proofs" } });
+  const [calls, config] = JSON.parse(run.stdout.toString());
+  expect(calls[0]).toEqual(["df", "-B1", "--output=avail", "/srv/proofs"]);
+  expect(calls[1]).toEqual(["storage", "create", "op0123456789ab", "btrfs", "source=/srv/proofs/op0123456789ab", expect.any(String), "user.proof=op0123456789ab"]);
+  expect(config).toEqual({ "user.proof": "op0123456789ab" });
+});
+
 test("golden worlds never land in the host's default project", () => {
   expect(() => checkHost(true, "default", "pool")).toThrow("ORBIT_PROOF_PROJECT");
   expect(() => checkHost(true, "orbit-proofs", undefined)).toThrow("ORBIT_PROOF_POOL");

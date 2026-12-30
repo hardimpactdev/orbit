@@ -36,6 +36,9 @@ export type World = {
 
 export const project = process.env.ORBIT_PROOF_PROJECT || "default";
 export const sharedPool = process.env.ORBIT_PROOF_POOL || undefined;
+// A host that is itself an Incus container has no loop devices, cannot shift a volume's owners and has fewer IDs to give.
+// It names a folder of its Btrfs filesystem for the pools instead.
+export const poolFolder = process.env.ORBIT_PROOF_POOL_FOLDER || undefined;
 export const poolOf = (w: World) => w.pool ?? w.id;
 // App volumes always live on Btrfs, as subvolumes. A golden topology keeps one
 // such pool per slot, which only one world at a time can use. Block volumes on the
