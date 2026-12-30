@@ -77,7 +77,7 @@ Below 560px of page width a filter in the bar shows its icon alone.
 option has. Several tables that sort as one take `order` and `onOrder`. A page without search, filters or actions has
 its name in the bar from 720px; one with filters but no search can put it there with `title`.
 `selected` marks a row, `align: "end"` is for figures. Every table has one style, on a page and in a card: a row has
-12px (`--mcx-space`) over and under its words, and headings are in capitals on a slightly lighter ground (`--mcx-head-fill`) with rounded corners at its foot. On a page its words start under the
+9px (`--mcx-space`) over and under its words, so it is 28px high like an input, and headings are in capitals on a slightly lighter ground (`--mcx-head-fill`) with rounded corners at its foot. On a page its words start under the
 search's drawn icon, its headings follow the bar without a line between them (`<Page line={false}>`) and stick there.
 In a card under a list's bar they start on the same line, in a card of an item's page on that of the title and the
 tabs. A main action is a `PanelBarPlay` or a `PanelBarButton primary` in `actions`.
@@ -260,7 +260,7 @@ The lab's, not the real panel's.
 - **Text:** words start and end 12px from the page's edges; 13/20 in lists, muted 12px for column
   headers and hints. A detail page's text is the task page's.
 - **Surface:** the panel's (`--side`). Do not give a page a background.
-- **Tables:** rows 35px, from edge to edge of the page or card, with a 1px line between
+- **Tables:** rows 28px, from edge to edge of the page or card, with a 1px line between
   the rows, none under the headings or the last. Hover, focus and selection tint the whole row. A side list with a
   chosen row (a file tree, documents) keeps the lab's rounded rows without lines.
 - **Cards:** 10px corners like the search, 4px from the edges, 12px between groups. Each is as high as what is in it.

@@ -2,8 +2,9 @@
    stand `--control-inset` from the page's edges, and words start 12px from them. */
 .mcx {
   --mcx-text: calc(12px - var(--control-inset));
-  /* A table's space over and under its words, and the height of its headings' row, line included. */
-  --mcx-space: 12px;
+  /* A table's space over and under its words, and with it the height of a row, its headings' too, line included:
+     28px, an input's. */
+  --mcx-space: 9px;
   --mcx-head: calc(2 * var(--mcx-space) + 10px);
   display: flex;
   flex-direction: column;
@@ -137,14 +138,14 @@
 }
 /* With a second line, the same room over the first and under the second. */
 .mcx .mcx-table td:has(> .mcx-row-detail) {
-  padding-block: calc(var(--mcx-space) - 5px) calc(var(--mcx-space) - 4px);
+  padding-block: calc(var(--mcx-space) - 5px) calc(var(--mcx-space) - 6px);
 }
 /* That line runs on under all of the columns, whose own words stand beside the first line. */
 .mcx .mcx-table[data-across] {
   container-type: inline-size;
 }
 .mcx .mcx-table[data-across] tr:has(.mcx-row-detail) > td {
-  padding-block: calc(var(--mcx-space) - 5px) calc(var(--mcx-space) - 4px);
+  padding-block: calc(var(--mcx-space) - 5px) calc(var(--mcx-space) - 6px);
   vertical-align: top;
 }
 .mcx .mcx-table[data-across] td:has(> .mcx-row-detail) {
@@ -251,7 +252,7 @@
   --mcx-head-top: var(--control-corner);
 }
 .mcx .mcx-table td {
-  height: calc(var(--mcx-head) + 1px);
+  height: var(--mcx-head);
 }
 .mcx .mcx-table [data-align="end"] {
   text-align: right;

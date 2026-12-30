@@ -155,7 +155,8 @@ const look = () => {
     const head = cell.tagName === "TH";
     if (style.fontSize !== (head ? "12px" : "13px") && !cell.dataset.mono) fail("table", `${head ? "a heading" : "a cell"} of ${style.fontSize}`, cell.closest("table"));
     if (head && style.textTransform !== "uppercase") fail("table", "a heading not in capitals", cell.closest("table"));
-    if (box.height < 33.5) fail("table", `${head ? "headings" : "a row"} ${box.height}px high`, cell.closest("table"));
+    // An input's 28px; a row with a second line is higher.
+    if (box.height < 27.5 || (head && box.height > 28.5)) fail("table", `${head ? "headings" : "a row"} ${box.height}px high`, cell.closest("table"));
   }
 
   // What says a state, and with which colour.
