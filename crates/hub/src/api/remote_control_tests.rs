@@ -665,6 +665,64 @@ async fn devices_switch_waits_for_a_reserved_relay_port(app: Application) {
     assert_eq!(enable().await.status(), StatusCode::OK);
 }
 
+/// An enrolled Linux node at `ip` with Terminal stored as `terminal`, the way a release that has the switch stores it.
+/// It has the fake agent's seal key, and has not connected yet.
+pub(super) async fn linux_node(name: &str, ip: &str, terminal: bool) {
+    db::insert_node(name, ip, &[], Utc::now()).await.unwrap();
+    db::access::set_address(name, Some(ip)).await.unwrap();
+    store_terminal(name, terminal).await;
+    let app_state = laravel::container::resolve::<crate::AppState>()
+        .await
+        .unwrap();
+    let agent = app_state.bus.agent().unwrap();
+    db::record_seal_key(name, &agent.seal_key(name))
+        .await
+        .unwrap();
+}
+
+async fn store_terminal(name: &str, on: bool) {
+    db::sql(
+        "UPDATE nodes SET agent = 1,
+            settings = json_set(settings, '$.remote_control_terminal', json(?2)) WHERE name = ?1",
+    )
+    .unwrap()
+    .bind(name)
+    .bind(if on { "true" } else { "false" })
+    .update()
+    .await
+    .unwrap();
+}
+
+/// `name` is online, and its agent reported that it can run Terminal.
+pub(super) async fn terminal_agent_online(name: &str) {
+    let app_state = laravel::container::resolve::<crate::AppState>()
+        .await
+        .unwrap();
+    app_state
+        .presence
+        .test_put(crate::presence::test_beat(name), Utc::now());
+    app_state.node_states.record_known_roles(
+        name,
+        orbit_proto::state::KnownRoles {
+            capabilities: vec![orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY.into()],
+            ..Default::default()
+        },
+    );
+}
+
+/// The drops `agent` was ordered to carry out after its first `before` orders, by host.
+pub(super) fn drops_since(agent: &crate::bus::fake::Agent, before: usize) -> Vec<(String, Value)> {
+    let mut drops: Vec<_> = agent
+        .runs()
+        .into_iter()
+        .skip(before)
+        .filter(|run| run.kind == orbit_proto::action::REMOTE_CONTROL_DROP_PEER)
+        .map(|run| (run.node, run.params))
+        .collect();
+    drops.sort_by(|a, b| a.0.cmp(&b.0));
+    drops
+}
+
 /// A Hub whose Macs answer every order.
 fn with_mac_agent() -> Application {
     crate::app::testing_mcp_with(|state| {
@@ -791,24 +849,24 @@ async fn devices_on_an_agentless_mac_never_block_unrelated_revocations(app: Appl
     crate::presence::test_go_offline(&app_state, "mini", Utc::now()).await;
     let agent = app_state.bus.agent().unwrap();
 
-    for (method, path, body, address) in [
+    for (method, path, body, params) in [
         (
             Method::DELETE,
             format!("/api/v1/nodes/{SERVING_NODE}/access/{VIEWER}"),
             None,
-            "10.44.0.42",
+            json!({"peer_ip": "10.44.0.42", "scope": "host"}),
         ),
         (
             Method::PATCH,
             format!("/api/v1/nodes/{VIEWER}"),
             Some(json!({"wireguard_ip": "10.44.0.52"})),
-            "10.44.0.42",
+            json!({"peer_ip": "10.44.0.42"}),
         ),
         (
             Method::DELETE,
             format!("/api/v1/nodes/{VIEWER}"),
             Some(json!({"offline": true, "force": true})),
-            "10.44.0.52",
+            json!({"peer_ip": "10.44.0.52"}),
         ),
     ] {
         let before = agent.runs().len();
@@ -830,11 +888,7 @@ async fn devices_on_an_agentless_mac_never_block_unrelated_revocations(app: Appl
             .filter(|run| run.kind == orbit_proto::action::REMOTE_CONTROL_DROP_PEER)
             .map(|run| (run.node, run.params))
             .collect();
-        assert_eq!(
-            told,
-            [("mini".to_owned(), json!({"peer_ip": address}))],
-            "{method} {path}"
-        );
+        assert_eq!(told, [("mini".to_owned(), params)], "{method} {path}");
     }
 }
 
@@ -869,4 +923,108 @@ async fn devices_settings_route_refuses_a_node_only_grant_for_any_setting(app: A
     assert_eq!(reply.status(), StatusCode::OK, "{}", reply.text());
     assert_eq!(settings().await.task_instances, Some(false));
     assert_eq!(settings().await.devices, None);
+}
+
+/// Each change reaches exactly the hosts that may hold the peer's connections, with the scope that ends no other, through
+/// the real routes, hooks and sender.
+#[laravel::test(app = with_mac_agent)]
+async fn terminal_revocations_reach_the_right_hosts_with_the_right_scope(app: Application) {
+    super::tests::record_serving().await;
+    peer(ADMIN, "10.44.0.41", &[SERVING_NODE]).await;
+    managed_mac("mini", "10.44.0.9", orbit_proto::RoleSettings::default()).await;
+    for (name, ip, terminal) in [
+        ("beast", "10.44.0.2", true),
+        ("quiet", "10.44.0.3", false),
+        ("shark", "10.44.0.4", true),
+    ] {
+        linux_node(name, ip, terminal).await;
+        terminal_agent_online(name).await;
+    }
+    peer(
+        VIEWER,
+        "10.44.0.42",
+        &["mini", "beast", "quiet", SERVING_NODE],
+    )
+    .await;
+    let app_state = state(&app).await;
+    let agent = app_state.bus.agent().unwrap();
+    let send = async |method: Method, path: String, body: Option<Value>| {
+        let before = agent.runs().len();
+        let mut request = app.request(method.clone(), &path).with_ip(ADMIN_IP);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let reply = request.await;
+        assert!(
+            reply.status().is_success(),
+            "{method} {path}: {} {}",
+            reply.status(),
+            reply.text()
+        );
+        drops_since(agent, before)
+    };
+    let revoke = |serving: &str| {
+        send(
+            Method::DELETE,
+            format!("/api/v1/nodes/{serving}/access/{VIEWER}"),
+            None,
+        )
+    };
+    let all = |host: &str, ip: &str| (host.to_owned(), json!({"peer_ip": ip}));
+    let scoped = |host: &str, scope: &str| {
+        (
+            host.to_owned(),
+            json!({"peer_ip": "10.44.0.42", "scope": scope}),
+        )
+    };
+
+    // The viewer keeps its own grant to beast, so its Terminal session there stays.
+    assert_eq!(revoke(SERVING_NODE).await, [scoped("mini", "host")]);
+    assert!(db::access::has_grant(VIEWER, "beast").await.unwrap());
+
+    store_terminal(SERVING_NODE, true).await;
+    db::record_seal_key(SERVING_NODE, &agent.seal_key(SERVING_NODE))
+        .await
+        .unwrap();
+    terminal_agent_online(SERVING_NODE).await;
+    assert_eq!(
+        revoke(SERVING_NODE).await,
+        [scoped(SERVING_NODE, "terminal"), scoped("mini", "host")]
+    );
+
+    assert_eq!(revoke("beast").await, [scoped("beast", "terminal")]);
+    assert_eq!(revoke("quiet").await, []);
+    assert_eq!(revoke("mini").await, [all("mini", "10.44.0.42")]);
+
+    let readdress = |node: &str, ip: &str| {
+        send(
+            Method::PATCH,
+            format!("/api/v1/nodes/{node}"),
+            Some(json!({"wireguard_ip": ip})),
+        )
+    };
+    let remove = |node: &str| {
+        send(
+            Method::DELETE,
+            format!("/api/v1/nodes/{node}"),
+            Some(json!({"offline": true, "force": true})),
+        )
+    };
+    assert_eq!(
+        readdress(VIEWER, "10.44.0.52").await,
+        ["beast", SERVING_NODE, "mini", "shark"].map(|host| all(host, "10.44.0.42"))
+    );
+    assert_eq!(
+        remove(VIEWER).await,
+        ["beast", SERVING_NODE, "mini", "shark"].map(|host| all(host, "10.44.0.52"))
+    );
+    // A host is not told about itself.
+    assert_eq!(
+        readdress("mini", "10.44.0.19").await,
+        ["beast", SERVING_NODE, "shark"].map(|host| all(host, "10.44.0.9"))
+    );
+    assert_eq!(
+        remove("shark").await,
+        ["beast", SERVING_NODE, "mini"].map(|host| all(host, "10.44.0.4"))
+    );
 }

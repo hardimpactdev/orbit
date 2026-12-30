@@ -225,6 +225,17 @@ impl NodeStates {
             .unwrap_or_default()
     }
 
+    /// Whether `node`'s agent reported, and its last report did not advertise `capability`. False for a node that has not
+    /// reported since the Hub started: nobody knows what that one can do.
+    #[must_use]
+    pub fn reported_without(&self, node: &str, capability: &str) -> bool {
+        self.known_roles
+            .read()
+            .expect("node state read lock is not poisoned")
+            .get(node)
+            .is_some_and(|known| !known.supports(capability))
+    }
+
     /// Returns all nodes whose latest state report advertised `capability`, sorted by node name.
     #[must_use]
     pub fn nodes_supporting(&self, capability: &str) -> Vec<String> {

@@ -302,7 +302,7 @@ pub enum DropPeerScope {
     /// Every connection of the peer.
     #[default]
     All,
-    /// Its connections to the host's screen and devices alone.
+    /// Its connections to the host's screen, devices and VMs, so all but Terminal.
     Host,
     /// Its Terminal connections alone.
     Terminal,

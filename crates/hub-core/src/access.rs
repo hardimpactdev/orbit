@@ -951,7 +951,7 @@ pub type RevokeFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(), Vec<RevokeFailure>>> + Send + 'a>>;
 
 /// Where a revocation failed: a host Conn Server, an Instance's Conn Server, the NATS server, the message
-/// bus, or a Mac host's Remote Control routes.
+/// bus, or a host's Remote Control: a Mac, or a node with Terminal on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RevokeTargetKind {
@@ -1010,14 +1010,12 @@ impl RevokeFailure {
             (K::Bus, C::Unreachable) => "The message bus could not be reached.",
             (K::Bus, C::Rejected) => "The message bus refused to end the connections.",
             (K::Bus, C::Timeout) => "The message bus did not end the connections in time.",
-            (K::RemoteControl, C::Unreachable) => {
-                "The Mac host's Remote Control could not be reached."
-            }
+            (K::RemoteControl, C::Unreachable) => "The host's Remote Control could not be reached.",
             (K::RemoteControl, C::Rejected) => {
-                "The Mac host refused to end the Remote Control connections."
+                "The host refused to end the Remote Control connections."
             }
             (K::RemoteControl, C::Timeout) => {
-                "The Mac host did not end the Remote Control connections in time."
+                "The host did not end the Remote Control connections in time."
             }
             (_, C::Internal) => "The Hub failed while revoking. See its log.",
         };
