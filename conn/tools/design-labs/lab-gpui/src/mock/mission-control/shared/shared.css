@@ -92,10 +92,11 @@
 }
 
 /* The table: from edge to edge of its page or column, a line between the rows and on both sides of the headings. Its rows
-   have the page's ground, its headings a slightly lighter one; in light, where nothing is lighter, a slightly darker. */
+   have the page's ground, and so have its headings, with stripes on it. */
 .mcx-table {
   --row-line: var(--list-line);
-  --mcx-head-fill: color-mix(in oklab, var(--side) 96%, var(--ink));
+  /* 1px at 45 degrees, 3px apart. */
+  --mcx-head-fill: repeating-linear-gradient(135deg, var(--row-line) 0 1px, #0000 1px 4px);
   min-width: 0;
 }
 .mcx .mcx-table table {
@@ -168,7 +169,7 @@
 .mcx .mcx-body:has(> .mcx-table, > .mcx-list) > :first-child:not(.mcx-table, .mcx-list) {
   margin-top: var(--control-inset);
 }
-.mcx :is(.mcx-body, .mcx-body > .mcx-list) > .mcx-table th {
+.mcx :is(.mcx-body, .mcx-body > .mcx-list) > .mcx-table thead {
   position: sticky;
   z-index: 1;
   top: 0;
@@ -186,7 +187,7 @@
   top: 0;
   background: var(--side);
 }
-.mcx :is(.mcx-body-rows, .mcx-body-rows > .mcx-list) > .mcx-table th {
+.mcx :is(.mcx-body-rows, .mcx-body-rows > .mcx-list) > .mcx-table thead {
   top: var(--mcx-list-bar);
   z-index: 3;
 }
@@ -212,11 +213,15 @@
 .mcx .mcx-table tbody tr:last-child td {
   border-bottom: 0;
 }
+/* The stripes are the row's, not a heading's, so that they run on from one to the next; the page's ground is under them for
+   the rows that scroll by. */
+.mcx .mcx-table thead tr {
+  background: var(--mcx-head-fill), var(--side);
+}
 .mcx .mcx-table th {
   height: var(--mcx-head);
   border-top: 1px solid var(--row-line);
-  background: var(--mcx-head-fill);
-  /* As readable on this ground as muted text is on the page: 4.5:1 or more. */
+  /* A little stronger than muted text, to stand on the stripes. */
   color: color-mix(in srgb, var(--muted) 90%, var(--ink));
   font-size: 12px;
   font-weight: 500;
