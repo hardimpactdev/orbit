@@ -44,13 +44,13 @@ pub async fn query(host: &dyn Host, caller: &Caller, ask: Ask) -> HostResult<Rep
     if !(DateTime::UNIX_EPOCH..=Utc::now()).contains(&ask.end) {
         return Err(invalid("The end is a time in the past."));
     }
-    if !host.dashboard_access(caller, scope).await? {
-        return Err(Refusal::new(
+    let epoch = host.dashboard_access(caller, scope).await?.ok_or_else(|| {
+        Refusal::new(
             403,
             "metrics.scope_required",
             "Access to this Project or node is required.",
-        ));
-    }
+        )
+    })?;
     let placement = store::stack(&host.database()?).await?.ok_or_else(|| {
         Refusal::conflict("metrics.assignment_missing", "Deploy Metrics to use it.")
     })?;
@@ -66,6 +66,7 @@ pub async fn query(host: &dyn Host, caller: &Caller, ask: Ask) -> HostResult<Rep
     })?;
     let query = Query {
         scope,
+        epoch,
         end: ask.end,
         period,
     };

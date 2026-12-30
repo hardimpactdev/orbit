@@ -1594,15 +1594,25 @@ mod tests {
                 "2026-12-31T00:00:00Z",
                 "2027-01-01T00:00:00Z",
             ),
+            // Time that has passed since the boundary is in the next bucket.
+            (
+                dashboard::Period::Month,
+                30,
+                "2026-12-30T00:00:59Z",
+                "2026-11-01T00:00:00Z",
+                "2026-12-01T00:00:00Z",
+                "2026-12-31T00:00:00Z",
+            ),
         ] {
             let query = dashboard::Query {
                 scope: dashboard::Scope::Project { id: 1 },
+                epoch: uuid::Uuid::from_u128(1),
                 end: at(now),
                 period,
             };
             let (previous, current) = (query.previous(), query.current());
             assert_eq!((previous.start, current.start), (at(before), at(from)));
-            assert_eq!(current.end, truncate(at(now), TimeDelta::minutes(1)));
+            assert_eq!(current.end, at(now));
             assert_eq!(
                 current.end - current.start,
                 previous.end - previous.start,

@@ -1,7 +1,7 @@
 //! Answers the Dashboard's question ([`orbit_proto::dashboard`]) from the Prometheus that Metrics runs on this node.
 //!
 //! The queries are fixed. A caller fills in one resource's identity, which every selector filters on before anything is
-//! grouped. Each query reads whole hours, and the answer adds those up to its buckets and windows, so an hour that was not
+//! grouped, and for a Project on the epoch that its ID belongs to. Each query reads whole hours, and the answer adds those up to its buckets and windows, so an hour that was not
 //! observed costs its bucket no more than that hour.
 //!
 //! Only reads go to Prometheus. Whatever keeps it from answering makes the answer a gap that says why.
@@ -17,6 +17,8 @@ use orbit_proto::{
 };
 use serde::{Deserialize, de::DeserializeOwned, de::IgnoredAny};
 
+/// The milliseconds between two scrapes.
+const SCRAPE: i64 = SCRAPE_SECONDS * 1000;
 /// The most series one counter may have for a resource. With the fixed hours and ranges it bounds the samples a query reads.
 const MAX_SERIES: usize = 1000;
 /// The most bytes of one answer of Prometheus. Three groups over 30 days in hours take a tenth of it.
@@ -46,7 +48,7 @@ async fn read(url: &str, query: &Query, budget: Duration) -> Result<Reply, Reaso
     let (current, previous) = (query.current(), query.previous());
     for &metric in query.scope.metrics() {
         prometheus
-            .check_size(&selector(metric, query.scope), previous.start, current.end)
+            .check_size(&selector(metric, query), previous.start, current.end)
             .await?;
     }
     let probes = query
@@ -54,7 +56,13 @@ async fn read(url: &str, query: &Query, budget: Duration) -> Result<Reply, Reaso
         .metrics()
         .iter()
         .flat_map(|&metric| {
-            [Probe::Increase, Probe::Resets, Probe::UnknownStart].map(|p| p(metric))
+            [
+                Probe::Increase,
+                Probe::Observed,
+                Probe::Resets,
+                Probe::UnknownStart,
+            ]
+            .map(|p| p(metric))
         })
         .chain([Probe::Scrapes, Probe::Sources, Probe::Minutes]);
     let asks: Vec<_> = [current, previous]
@@ -63,7 +71,7 @@ async fn read(url: &str, query: &Query, budget: Duration) -> Result<Reply, Reaso
         .flat_map(|run| probes.clone().map(move |probe| (probe, run)))
         .collect();
     let found: Vec<_> = stream::iter(asks)
-        .map(|(probe, run)| prometheus.probe(probe, query.scope, run))
+        .map(|(probe, run)| prometheus.probe(probe, query, run))
         .buffer_unordered(CONCURRENCY)
         .try_collect()
         .await?;
@@ -82,12 +90,15 @@ const fn names(metric: Metric) -> (&'static str, &'static str) {
     }
 }
 
-/// The series of `metric` that belong to `scope`. The label holds the resource's identity: for a node its ID, not its name.
-/// The values are a number and a UUID, so there is nothing to escape.
-fn selector(metric: Metric, scope: Scope) -> String {
+/// The series of `metric` that belong to the resource of `query`. The labels hold its identity: for a node its ID, not its name,
+/// and for a Project its number within the epoch, as an earlier epoch can have another one's under it. The values are numbers
+/// and UUIDs, so there is nothing to escape.
+fn selector(metric: Metric, query: &Query) -> String {
     let (name, _) = names(metric);
-    let resource = match scope {
-        Scope::Project { id } => format!("project_id=\"{id}\""),
+    let resource = match query.scope {
+        Scope::Project { id } => {
+            format!("epoch=\"{}\",project_id=\"{id}\"", query.epoch.simple())
+        }
         Scope::Node { id } => format!("node=\"{}\"", id.hyphenated()),
     };
     format!("{name}{{job=\"{EVENT_COUNTERS_JOB}\",{resource}}}")
@@ -98,20 +109,21 @@ fn selector(metric: Metric, scope: Scope) -> String {
 struct Run {
     first: DateTime<Utc>,
     last: DateTime<Utc>,
-    seconds: i64,
+    /// How long each is, in milliseconds.
+    length: i64,
 }
 
 /// The hours of `window`: the whole ones, and the one it ends in.
 fn runs(window: Window) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
     for hour in window.split(TimeDelta::hours(1)) {
-        let seconds = (hour.end - hour.start).num_seconds();
+        let length = (hour.end - hour.start).num_milliseconds();
         match runs.last_mut() {
-            Some(run) if run.seconds == seconds => run.last = hour.end,
+            Some(run) if run.length == length => run.last = hour.end,
             _ => runs.push(Run {
                 first: hour.end,
                 last: hour.end,
-                seconds,
+                length,
             }),
         }
     }
@@ -123,6 +135,8 @@ fn runs(window: Window) -> Vec<Run> {
 enum Probe {
     /// How much the counters of each group went up.
     Increase(Metric),
+    /// How many scrapes had a counter of each group, by the one that most had.
+    Observed(Metric),
     /// How many counters of each group went back.
     Resets(Metric),
     /// How many counters of each group were above zero when they were first seen.
@@ -138,79 +152,112 @@ enum Probe {
 impl Probe {
     const fn group(self) -> Option<&'static str> {
         match self {
-            Self::Increase(metric) | Self::Resets(metric) | Self::UnknownStart(metric) => {
-                Some(names(metric).1)
-            }
+            Self::Increase(metric)
+            | Self::Observed(metric)
+            | Self::Resets(metric)
+            | Self::UnknownStart(metric) => Some(names(metric).1),
             Self::Scrapes | Self::Sources | Self::Minutes => None,
         }
     }
 
-    /// The query, for hours that are `seconds` long.
+    /// The query, for hours that are `length` milliseconds long.
     ///
     /// Each range starts one scrape before its hour. Without that, no hour would have what happened between the last scrape of
     /// one and the first of the next. `increase` estimates for its whole range, so the estimate is cut back to the hour.
-    fn expression(self, scope: Scope, seconds: i64) -> String {
-        let range = seconds + SCRAPE_SECONDS;
+    fn expression(self, query: &Query, length: i64) -> String {
+        let range = length + SCRAPE;
+        let steady = Steady::of(length);
+        let (counted, late) = (steady.scrapes * SCRAPE, steady.late);
         let epoch =
             format!("orbit_counter_epoch_start_timestamp_seconds{{job=\"{EVENT_COUNTERS_JOB}\"}}");
+        let of = |metric| (selector(metric, query), names(metric).1);
         match self {
             // After a reset `increase` takes all that a counter stands at for new.
             Self::Increase(metric) => {
-                let (series, group) = (selector(metric, scope), names(metric).1);
+                let (series, group) = of(metric);
                 format!(
-                    "sum by ({group}) (increase({series}[{range}s]) unless resets({series}[{range}s]) > 0) * {seconds} / {range}"
+                    "sum by ({group}) (increase({series}[{range}ms]) unless resets({series}[{range}ms]) > 0) * {length} / {range}"
                 )
+            }
+            Self::Observed(metric) => {
+                let (series, group) = of(metric);
+                format!("max by ({group}) (count_over_time({series}[{counted}ms] offset {late}ms))")
             }
             Self::Resets(metric) => {
-                let (series, group) = (selector(metric, scope), names(metric).1);
-                format!("count by ({group}) (resets({series}[{range}s]) > 0)")
+                let (series, group) = of(metric);
+                format!("count by ({group}) (resets({series}[{range}ms]) > 0)")
             }
             Self::UnknownStart(metric) => {
-                let (series, group) = (selector(metric, scope), names(metric).1);
+                let (series, group) = of(metric);
                 format!(
-                    "count by ({group}) (min_over_time({series}[{range}s]) > 0 unless last_over_time({series}[{SCRAPE_SECONDS}s] offset {seconds}s))"
+                    "count by ({group}) (min_over_time({series}[{range}ms]) > 0 unless last_over_time({series}[{SCRAPE}ms] offset {length}ms))"
                 )
             }
-            Self::Scrapes => format!("sum(count_over_time({epoch}[{range}s]))"),
-            Self::Sources => format!("count(count_over_time({epoch}[{range}s]))"),
+            Self::Scrapes => {
+                format!("sum(count_over_time({epoch}[{counted}ms] offset {late}ms))")
+            }
+            Self::Sources => format!("count(count_over_time({epoch}[{range}ms]))"),
             Self::Minutes => {
-                format!("count_over_time(count(last_over_time({epoch}[5m]))[{seconds}s:60s])")
+                format!("count_over_time(count(last_over_time({epoch}[5m]))[{length}ms:60s])")
             }
         }
     }
 }
 
-/// The answers, by probe, group and the end of the hour.
+/// The scrapes that a span must have whatever second of the minute they take place at: the one before it, and one for each of
+/// its whole minutes. Whether there is another in what is left at its end depends on that second.
+struct Steady {
+    scrapes: i64,
+    /// What is left, in milliseconds.
+    late: i64,
+}
+
+impl Steady {
+    const fn of(length: i64) -> Self {
+        Self {
+            scrapes: length / SCRAPE + 1,
+            late: length % SCRAPE,
+        }
+    }
+}
+
+/// The answers, by probe, group and the end of the hour in milliseconds.
 struct Found(HashMap<(Probe, String, i64), f64>);
 
 impl Found {
     fn count(&self, metric: Metric, group: &str, hour: Window) -> Count {
-        let seconds = (hour.end - hour.start).num_seconds();
         let get = |probe: Probe| {
             let group = if probe.group().is_some() { group } else { "" };
-            let key = (probe, group.to_owned(), hour.end.timestamp());
+            let key = (probe, group.to_owned(), hour.end.timestamp_millis());
             self.0.get(&key).copied()
         };
-        let some = |probe, least: f64| get(probe).is_some_and(|value| value >= least);
-        let expected = |seconds: i64| (seconds / SCRAPE_SECONDS) as f64;
+        let number = |probe| get(probe).unwrap_or(0.0);
+        let expected = Steady::of((hour.end - hour.start).num_milliseconds()).scrapes as f64;
+        let scrapes = number(Probe::Scrapes);
+        let restored = number(Probe::Sources) > 1.0;
         let reasons = [
+            (scrapes < expected, Reason::MissedScrapes),
+            (restored, Reason::Restored),
+            // Each epoch has only its part of the hour in which another one starts.
             (
-                !some(Probe::Scrapes, expected(seconds + SCRAPE_SECONDS)),
-                Reason::MissedScrapes,
+                !restored && number(Probe::Observed(metric)) < scrapes.min(expected),
+                Reason::Absent,
             ),
-            (some(Probe::Sources, 2.0), Reason::Restored),
-            (some(Probe::Resets(metric), 1.0), Reason::Reset),
-            (some(Probe::UnknownStart(metric), 1.0), Reason::UnknownStart),
+            (number(Probe::Resets(metric)) > 0.0, Reason::Reset),
+            (
+                number(Probe::UnknownStart(metric)) > 0.0,
+                Reason::UnknownStart,
+            ),
         ];
         let mut reasons: BTreeSet<_> = reasons
             .into_iter()
             .filter_map(|(found, reason)| found.then_some(reason))
             .collect();
-        // Over a longer hole than that the increase would only bridge what nobody saw.
-        let value =
-            get(Probe::Increase(metric)).filter(|_| some(Probe::Minutes, expected(seconds)));
+        // Over a hole of more than five minutes the increase would only bridge what nobody saw.
+        let whole = number(Probe::Minutes) >= expected - 1.0;
+        let value = get(Probe::Increase(metric)).filter(|_| whole);
         if value.is_none() && reasons.is_empty() {
-            reasons.insert(Reason::Absent);
+            reasons.insert(Reason::Pending);
         }
         Count::new(value, reasons)
     }
@@ -281,8 +328,8 @@ impl Prometheus<'_> {
     ) -> Result<(), Reason> {
         let parameters = [
             ("match[]", selector.to_owned()),
-            ("start", start.timestamp().to_string()),
-            ("end", end.timestamp().to_string()),
+            ("start", seconds(start)),
+            ("end", seconds(end)),
             ("limit", (MAX_SERIES + 1).to_string()),
         ];
         let series: Vec<IgnoredAny> = self.read("series", &parameters).await?;
@@ -295,8 +342,8 @@ impl Prometheus<'_> {
     async fn range(&self, expression: String, run: Run) -> Result<Vec<Line>, Reason> {
         let parameters = [
             ("query", expression),
-            ("start", run.first.timestamp().to_string()),
-            ("end", run.last.timestamp().to_string()),
+            ("start", seconds(run.first)),
+            ("end", seconds(run.last)),
             ("step", "3600".to_owned()),
             ("timeout", self.budget.clone()),
         ];
@@ -307,12 +354,10 @@ impl Prometheus<'_> {
     async fn probe(
         &self,
         probe: Probe,
-        scope: Scope,
+        query: &Query,
         run: Run,
     ) -> Result<Vec<((Probe, String, i64), f64)>, Reason> {
-        let lines = self
-            .range(probe.expression(scope, run.seconds), run)
-            .await?;
+        let lines = self.range(probe.expression(query, run.length), run).await?;
         let mut found = Vec::new();
         for mut line in lines {
             let group = match probe.group() {
@@ -326,7 +371,8 @@ impl Prometheus<'_> {
                 return Err(Reason::Unavailable);
             }
             for (at, value) in line.values {
-                found.push(((probe, group.clone(), at as i64), number(&value)?));
+                let at = (at * 1000.0).round() as i64;
+                found.push(((probe, group.clone(), at), number(&value)?));
             }
         }
         Ok(found)
@@ -340,7 +386,7 @@ impl Prometheus<'_> {
         let run = Run {
             first: end,
             last: end,
-            seconds: 0,
+            length: 0,
         };
         let lines = self.range(expression, run).await?;
         let Some((_, at)) = lines.first().and_then(|line| line.values.first()) else {
@@ -350,6 +396,12 @@ impl Prometheus<'_> {
             (number(at)? * 1000.0) as i64,
         ))
     }
+}
+
+/// A time as Prometheus reads it, in seconds with their fraction.
+fn seconds(at: DateTime<Utc>) -> String {
+    let at = at.timestamp_millis();
+    format!("{}.{:03}", at.div_euclid(1000), at.rem_euclid(1000))
 }
 
 /// A sample's value. An infinite one or none is no count.

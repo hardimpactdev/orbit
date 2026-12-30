@@ -26,12 +26,20 @@ fn at(text: &str) -> i64 {
 fn query(scope: Scope, period: Period) -> Query {
     Query {
         scope,
+        epoch: LATER,
         end: NOW.parse().unwrap(),
         period,
     }
 }
 
 const PROJECT: Scope = Scope::Project { id: 7 };
+const NODE: Scope = Scope::Node {
+    id: Uuid::from_u128(9),
+};
+
+/// The epochs of the Hub's counters before and after a restore.
+const EARLIER: Uuid = Uuid::from_u128(0xe1);
+const LATER: Uuid = Uuid::from_u128(0xe2);
 
 /// What Prometheus stored: the samples of each series, by time.
 #[derive(Clone, Default)]
@@ -53,6 +61,10 @@ impl World {
     /// Adds a series whose samples `value` gives, none where it was not there.
     fn with(mut self, name: &str, labels: &str, value: impl Fn(i64) -> Option<f64>) -> Self {
         let samples = self.scrapes.iter().filter_map(|&t| Some((t, value(t)?)));
+        // The scenarios call the epochs `e1` and `e2`.
+        let labels = labels
+            .replace("\"e1\"", &format!("\"{}\"", EARLIER.simple()))
+            .replace("\"e2\"", &format!("\"{}\"", LATER.simple()));
         let name = format!("{name}{{job=\"event-counters\",instance=\"hub\",{labels}}}");
         self.series.push((name, samples.collect()));
         self
@@ -60,7 +72,7 @@ impl World {
 
     /// The counters of one epoch that lasts through all scrapes.
     fn one_epoch(self) -> Self {
-        self.with(EPOCH, "epoch=\"e1\"", |_| Some(1.0))
+        self.with(EPOCH, "epoch=\"e2\"", |_| Some(1.0))
     }
 
     /// The labels and samples of the series that `selector` finds, as Prometheus matches equal labels.
@@ -96,10 +108,10 @@ impl World {
     }
 }
 
-/// The samples in the `range` seconds up to `t`, without the one at its start.
+/// The samples in the `range` milliseconds up to `t`, without the one at its start. Prometheus has taken them on whole seconds.
 fn within(samples: &[(i64, f64)], t: i64, range: i64) -> &[(i64, f64)] {
-    let from = samples.partition_point(|(at, _)| *at <= t - range);
-    &samples[from..samples.partition_point(|(at, _)| *at <= t)]
+    let from = samples.partition_point(|(at, _)| at * 1000 <= t - range);
+    &samples[from..samples.partition_point(|(at, _)| at * 1000 <= t).max(from)]
 }
 
 fn resets(samples: &[(i64, f64)]) -> usize {
@@ -117,7 +129,7 @@ fn increase(samples: &[(i64, f64)], t: i64, range: i64) -> Option<f64> {
         .map(|w| w[0].1)
         .sum();
     let delta = last.1 - first.1 + lost;
-    let sampled = (last.0 - first.0) as f64;
+    let sampled = ((last.0 - first.0) * 1000) as f64;
     let between = sampled / (samples.len() - 1) as f64;
     let edge = |gap: i64| {
         let gap = gap as f64;
@@ -127,11 +139,11 @@ fn increase(samples: &[(i64, f64)], t: i64, range: i64) -> Option<f64> {
             gap
         }
     };
-    let mut start = edge(first.0 - (t - range));
+    let mut start = edge(first.0 * 1000 - (t - range));
     if delta > 0.0 {
         start = start.min(sampled * first.1 / delta);
     }
-    Some(delta * (sampled + start + edge(t - last.0)) / sampled)
+    Some(delta * (sampled + start + edge(t - last.0 * 1000)) / sampled)
 }
 
 /// What a function makes of the samples of one series.
@@ -184,7 +196,7 @@ fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64
         sums
     };
     if let Some(p) =
-        form("sum by (LABEL) (increase(SERIES[Ns]) unless resets(SERIES[Ns]) > 0) * N / N")
+        form("sum by (LABEL) (increase(SERIES[Nms]) unless resets(SERIES[Nms]) > 0) * N / N")
     {
         assert_eq!((&p[1], &p[2], &p[2]), (&p[3], &p[4], &p[6]));
         let range = number(&p[2]);
@@ -197,13 +209,13 @@ fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64
         }
         return sums;
     }
-    if let Some(p) = form("count by (LABEL) (resets(SERIES[Ns]) > 0)") {
+    if let Some(p) = form("count by (LABEL) (resets(SERIES[Nms]) > 0)") {
         return grouped(&p[0], &p[1], &|samples| {
             (resets(within(samples, t, number(&p[2]))) > 0).then_some(1.0)
         });
     }
     if let Some(p) = form(
-        "count by (LABEL) (min_over_time(SERIES[Ns]) > 0 unless last_over_time(SERIES[Ns] offset Ns))",
+        "count by (LABEL) (min_over_time(SERIES[Nms]) > 0 unless last_over_time(SERIES[Nms] offset Nms))",
     ) {
         return grouped(&p[0], &p[1], &|samples| {
             let own = within(samples, t, number(&p[2]));
@@ -212,32 +224,46 @@ fn evaluate(world: &World, expression: &str, t: i64) -> Vec<(String, String, f64
             (least > 0.0 && before.is_empty()).then_some(1.0)
         });
     }
-    if let Some(p) = form("sum(count_over_time(SERIES[Ns]))") {
+    if let Some(p) = form("sum(count_over_time(SERIES[Nms] offset Nms))") {
         return grouped("", &p[0], &|samples| {
-            let count = within(samples, t, number(&p[1])).len();
+            let count = within(samples, t - number(&p[2]), number(&p[1])).len();
             (count > 0).then_some(count as f64)
         });
     }
-    if let Some(p) = form("count(count_over_time(SERIES[Ns]))") {
+    if let Some(p) = form("max by (LABEL) (count_over_time(SERIES[Nms] offset Nms))") {
+        let mut most: Vec<(String, String, f64)> = Vec::new();
+        for (series, samples) in world.select(&p[1]) {
+            let count = within(samples, t - number(&p[3]), number(&p[2])).len() as f64;
+            let own = label(series, &p[0]);
+            match most.iter_mut().find(|(_, seen, _)| *seen == own) {
+                Some((_, _, most)) => *most = most.max(count),
+                None if count > 0.0 => most.push((p[0].clone(), own, count)),
+                None => {}
+            }
+        }
+        return most;
+    }
+    if let Some(p) = form("count(count_over_time(SERIES[Nms]))") {
         return grouped("", &p[0], &|samples| {
             (!within(samples, t, number(&p[1])).is_empty()).then_some(1.0)
         });
     }
-    if let Some(p) = form("count_over_time(count(last_over_time(SERIES[5m]))[Ns:60s])") {
+    if let Some(p) = form("count_over_time(count(last_over_time(SERIES[5m]))[Nms:60s])") {
         let series = world.select(&p[0]);
         let seen = |minute: i64| {
             series
                 .iter()
-                .any(|(_, s)| !within(s, minute, 300).is_empty())
+                .any(|(_, s)| !within(s, minute, 300_000).is_empty())
         };
-        let minutes = (t - number(&p[1]) + 1..=t).filter(|m| m % 60 == 0);
+        let start = (t - number(&p[1])).div_euclid(60_000) + 1;
+        let minutes = (start..=t.div_euclid(60_000)).map(|minute| minute * 60_000);
         let count = minutes.filter(|m| seen(*m)).count();
         return Vec::from_iter((count > 0).then(|| (String::new(), String::new(), count as f64)));
     }
     if let Some(p) = form("max(timestamp(SERIES))") {
         let newest = world.select(&p[0]).into_iter();
         let newest = newest
-            .filter_map(|(_, s)| Some(within(s, t, 300).last()?.0))
+            .filter_map(|(_, s)| Some(within(s, t, 300_000).last()?.0))
             .max();
         return Vec::from_iter(newest.map(|at| (String::new(), String::new(), at as f64)));
     }
@@ -273,12 +299,12 @@ async fn stand_in(world: World) -> (String, Asked) {
         Params(p): Parameters,
     ) -> Json<Value> {
         asked.lock().unwrap().push(p["query"].clone());
-        let time = |name: &str| p[name].parse::<i64>().unwrap();
+        let time = |name: &str| (p[name].parse::<f64>().unwrap() * 1000.0).round() as i64;
         let mut lines: HashMap<(String, String), Vec<Value>> = HashMap::new();
-        for t in (time("start")..=time("end")).step_by(time("step") as usize) {
+        for t in (time("start")..=time("end")).step_by(usize::try_from(time("step")).unwrap()) {
             for (label, group, value) in evaluate(&world, &p["query"], t) {
                 let line = lines.entry((label, group)).or_default();
-                line.push(json!([t, value.to_string()]));
+                line.push(json!([t as f64 / 1000.0, value.to_string()]));
             }
         }
         let result = lines.into_iter().map(|((label, group), values)| {
@@ -416,12 +442,12 @@ async fn windows(backend: Backend) {
         .one_epoch()
         .with(
             DEPLOYS,
-            "epoch=\"e1\",project_id=\"7\",result=\"succeeded\"",
+            "epoch=\"e2\",project_id=\"7\",result=\"succeeded\"",
             deploys,
         )
         .with(
             DEPLOYS,
-            "epoch=\"e1\",project_id=\"7\",result=\"failed\"",
+            "epoch=\"e2\",project_id=\"7\",result=\"failed\"",
             |_| Some(0.0),
         );
     let source = backend.store(world).await;
@@ -452,8 +478,8 @@ async fn windows(backend: Backend) {
         let reply = source.ask(&query).await;
         assert_eq!(reply.fault(&query), None);
         let time = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
-        // The answer ends at the whole minute that `end` is in, a period apart in both windows.
-        let end = time("2026-12-30T10:42:00Z");
+        // Both windows end at the same point of their last bucket, a period apart.
+        let end = time(NOW);
         assert_eq!(
             reply.current,
             Window {
@@ -519,21 +545,10 @@ async fn windows(backend: Backend) {
         assert_eq!(failed.current.value, Some(0.0));
         assert_eq!(failed.change.unwrap().ratio, None);
     }
-    // On a boundary the bucket that ends there is the last one, and is whole.
-    let query = Query {
-        end: "2026-12-30T00:00:59Z".parse().unwrap(),
-        ..query(PROJECT, Period::Month)
-    };
-    let buckets = Window::split(query.current(), Period::Month.bucket());
-    assert_eq!(buckets.len(), 30);
-    assert_eq!(
-        buckets[29].end,
-        "2026-12-30T00:00:00Z".parse::<DateTime<Utc>>().unwrap()
-    );
-    assert_eq!(buckets[29].end - buckets[29].start, TimeDelta::days(1));
 }
 
-/// One day with everything that keeps a bucket from being complete, after a complete one.
+/// One day with everything that keeps a bucket from being complete, after a complete one. A node keeps its identity over a
+/// restore, so what it counted in both epochs is its own.
 async fn gaps(backend: Backend) {
     let steps = |changes: &[(&str, f64)], t: i64| {
         let past = changes.iter().rfind(|(from, _)| t >= at(from));
@@ -546,8 +561,8 @@ async fn gaps(backend: Backend) {
         .with(EPOCH, "epoch=\"e1\"", |t| (t < restore).then_some(1.0))
         .with(EPOCH, "epoch=\"e2\"", |t| (t >= restore).then_some(2.0))
         .with(
-            DEPLOYS,
-            "epoch=\"e1\",project_id=\"7\",result=\"succeeded\"",
+            OPERATIONS,
+            "epoch=\"e1\",kind=\"node.converge\",node=\"00000000-0000-0000-0000-000000000009\",status=\"succeeded\"",
             |t| {
                 let changes = [
                     ("2026-12-28T00:00:00Z", 50.0),
@@ -562,8 +577,8 @@ async fn gaps(backend: Backend) {
         )
         // The restored counter starts at zero, and one that does not start there brings a balance.
         .with(
-            DEPLOYS,
-            "epoch=\"e2\",project_id=\"7\",result=\"succeeded\"",
+            OPERATIONS,
+            "epoch=\"e2\",kind=\"node.converge\",node=\"00000000-0000-0000-0000-000000000009\",status=\"succeeded\"",
             |t| {
                 steps(
                     &[("2026-12-29T20:30:00Z", 0.0), ("2026-12-29T20:40:00Z", 2.0)],
@@ -572,8 +587,8 @@ async fn gaps(backend: Backend) {
             },
         )
         .with(
-            DEPLOYS,
-            "epoch=\"e2\",project_id=\"7\",result=\"failed\"",
+            OPERATIONS,
+            "epoch=\"e2\",kind=\"node.converge\",node=\"00000000-0000-0000-0000-000000000009\",status=\"failed\"",
             |t| {
                 steps(
                     &[
@@ -585,8 +600,8 @@ async fn gaps(backend: Backend) {
             },
         )
         .with(
-            DEPLOYS,
-            "epoch=\"e1\",project_id=\"7\",result=\"failed\"",
+            OPERATIONS,
+            "epoch=\"e1\",kind=\"node.converge\",node=\"00000000-0000-0000-0000-000000000009\",status=\"failed\"",
             |t| {
                 let changes = [
                     // First seen above zero.
@@ -599,7 +614,7 @@ async fn gaps(backend: Backend) {
                 steps(&changes, t).filter(|_| t < restore)
             },
         );
-    let query = query(PROJECT, Period::Day);
+    let query = query(NODE, Period::Day);
     let source = backend.store(world).await;
     let reply = source.ask(&query).await;
     assert_eq!(reply.fault(&query), None);
@@ -636,7 +651,10 @@ async fn gaps(backend: Backend) {
     assert_eq!(bucket(failed, "2026-12-29T11:00:00Z"), absent);
     // Neither the balance of 40 nor that of 500 is new.
     for (start, reasons) in [
-        ("2026-12-29T12:00:00Z", vec![Reason::UnknownStart]),
+        (
+            "2026-12-29T12:00:00Z",
+            vec![Reason::Absent, Reason::UnknownStart],
+        ),
         (
             "2026-12-29T20:00:00Z",
             vec![Reason::UnknownStart, Reason::Restored],
@@ -688,8 +706,8 @@ async fn gaps(backend: Backend) {
 
     // The other way round, a complete day after an incomplete one is not compared either.
     let quiet = World::new("2026-12-29T09:00:00Z", |_| false).one_epoch();
-    let labels = "epoch=\"e1\",project_id=\"7\",result=\"succeeded\"";
-    let quiet = quiet.with(DEPLOYS, labels, |_| Some(3.0));
+    let labels = "epoch=\"e1\",kind=\"node.converge\",node=\"00000000-0000-0000-0000-000000000009\",status=\"succeeded\"";
+    let quiet = quiet.with(OPERATIONS, labels, |_| Some(3.0));
     let query = Query {
         period: Period::Day,
         ..query
@@ -732,18 +750,18 @@ async fn dashboard_filters_on_the_identity_before_it_groups() {
     let steady =
         |pace: i64| move |t: i64| Some((10 + (t - at("2026-12-28T00:00:00Z")) / pace) as f64);
     let operations = |id: &str| {
-        format!("epoch=\"e1\",kind=\"node.converge\",node=\"{id}\",status=\"succeeded\"")
+        format!("epoch=\"e2\",kind=\"node.converge\",node=\"{id}\",status=\"succeeded\"")
     };
     let world = World::new("2026-12-28T00:00:00Z", |_| false)
         .one_epoch()
         .with(
             DEPLOYS,
-            "epoch=\"e1\",project_id=\"7\",result=\"succeeded\"",
+            "epoch=\"e2\",project_id=\"7\",result=\"succeeded\"",
             steady(600),
         )
         .with(
             DEPLOYS,
-            "epoch=\"e1\",project_id=\"77\",result=\"succeeded\"",
+            "epoch=\"e2\",project_id=\"77\",result=\"succeeded\"",
             steady(60),
         )
         .with(OPERATIONS, &operations(&node.to_string()), steady(1200))
@@ -770,6 +788,14 @@ async fn dashboard_filters_on_the_identity_before_it_groups() {
         let filters =
             expression.matches("project_id=\"").count() + expression.matches(",node=\"").count();
         assert_eq!(selectors, filters, "{expression}");
+        if expression.contains("project_id") {
+            let epoch = format!("epoch=\"{}\",project_id=\"", LATER.simple());
+            assert_eq!(
+                expression.matches(&epoch).count(),
+                selectors,
+                "{expression}"
+            );
+        }
         increases += usize::from(expression.contains("(increase("));
     }
     assert!(increases > 0);
@@ -813,4 +839,171 @@ async fn dashboard_answers_a_failing_prometheus_with_gaps() {
         assert_eq!(reply, Reply::gap(&query, reason));
         assert!(!serde_json::to_string(&reply).unwrap().contains("hunter"));
     }
+}
+
+/// A restore turns the Project numbers back, so a later Project can get the number that an earlier one had. It gets none of what
+/// that one counted, also not for a time that only the earlier one was there.
+async fn reuse(backend: Backend) {
+    let restore = at("2026-12-29T20:30:00Z");
+    let created = at("2026-12-29T21:10:00Z");
+    let labels = |epoch: &str, result: &str| {
+        format!("epoch=\"{epoch}\",project_id=\"7\",result=\"{result}\"")
+    };
+    let world = World::new("2026-10-31T00:00:00Z", |_| false)
+        .with(EPOCH, "epoch=\"e1\"", |t| (t < restore).then_some(1.0))
+        .with(EPOCH, "epoch=\"e2\"", |t| (t >= restore).then_some(2.0))
+        .with(DEPLOYS, &labels("e1", "succeeded"), |t| {
+            (t < restore).then_some(((t - at("2026-10-31T00:00:00Z")) / 600) as f64)
+        })
+        .with(DEPLOYS, &labels("e2", "succeeded"), |t| {
+            let count = if t < at("2026-12-29T22:20:00Z") {
+                0.0
+            } else {
+                2.0
+            };
+            (t >= created).then_some(count)
+        });
+    let source = backend.store(world).await;
+    let restored: DateTime<Utc> = DateTime::from_timestamp(restore, 0).unwrap();
+    for (end, period) in [
+        // Before the later Project was there at all.
+        ("2026-12-29T18:00:00Z", Period::Day),
+        ("2026-12-29T18:00:00Z", Period::Month),
+        (NOW, Period::Day),
+        (NOW, Period::Month),
+    ] {
+        let query = Query {
+            end: end.parse().unwrap(),
+            ..query(PROJECT, period)
+        };
+        let reply = source.ask(&query).await;
+        let series = group(&reply, "succeeded");
+        assert_eq!(series.previous.value, None, "{end} {period:?}");
+        assert_eq!(series.change, None);
+        for bucket in series.buckets.iter().filter(|b| b.window.end <= restored) {
+            assert_eq!(bucket.count.value, None, "{end} {period:?}: {bucket:?}");
+        }
+        let own = (end == NOW).then_some(2.0);
+        let total = series.current.value;
+        assert!(
+            total.map(f64::round) == own,
+            "{end} {period:?}: {total:?} is not {own:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dashboard_keeps_a_project_apart_from_an_earlier_one_with_its_number() {
+    reuse(Backend::StandIn).await;
+}
+
+/// That the Hub was scraped says nothing about a counter that came later: a window it began in is not complete, though it
+/// started at zero. One that stood at zero all along is.
+async fn beginnings(backend: Backend) {
+    let created = at("2026-12-28T11:30:00Z");
+    let world = World::new("2026-12-28T09:00:00Z", |_| false)
+        .one_epoch()
+        .with(
+            DEPLOYS,
+            "epoch=\"e2\",project_id=\"7\",result=\"succeeded\"",
+            |t| {
+                let deploys = [created + 600, at("2026-12-29T15:00:00Z")];
+                let count = deploys.iter().filter(|at| t >= **at).count();
+                (t >= created).then_some(count as f64)
+            },
+        )
+        .with(
+            DEPLOYS,
+            "epoch=\"e2\",project_id=\"8\",result=\"succeeded\"",
+            |_| Some(0.0),
+        );
+    let source = backend.store(world).await;
+    let ask = async |scope| source.ask(&query(scope, Period::Day)).await;
+    let reply = ask(PROJECT).await;
+    let series = group(&reply, "succeeded");
+    assert!(
+        series.previous.value.is_some_and(|v| v > 0.9 && v < 1.1),
+        "{series:?}"
+    );
+    assert_eq!(series.previous.coverage, Coverage::Incomplete);
+    assert_eq!(series.previous.reasons, BTreeSet::from([Reason::Absent]));
+    assert_eq!(series.current.coverage, Coverage::Complete);
+    assert_eq!(series.change, None);
+
+    let reply = ask(Scope::Project { id: 8 }).await;
+    let series = group(&reply, "succeeded");
+    let zero = Count::new(Some(0.0), BTreeSet::new());
+    assert_eq!((&series.current, &series.previous), (&zero, &zero));
+    assert_eq!(series.change.map(|change| change.difference), Some(0.0));
+}
+
+#[tokio::test]
+async fn dashboard_compares_no_window_that_a_counter_began_in() {
+    beginnings(Backend::StandIn).await;
+}
+
+/// Just past a boundary the new bucket is there: with what its first scrape saw, or as a gap before that scrape.
+async fn first_moments(backend: Backend) {
+    let midnight = "2026-12-30T00:00:00Z";
+    let world = World::new("2026-10-30T00:00:00Z", |_| false)
+        .one_epoch()
+        .with(
+            DEPLOYS,
+            "epoch=\"e2\",project_id=\"7\",result=\"succeeded\"",
+            |t| Some(if t >= at(midnight) { 4.0 } else { 3.0 }),
+        );
+    let source = backend.store(world).await;
+    for (end, partial, seen) in [
+        (midnight, false, true),
+        ("2026-12-30T00:00:00.250Z", true, false),
+        ("2026-12-30T00:00:05Z", true, false),
+        ("2026-12-30T00:00:59Z", true, true),
+        ("2026-12-30T00:01:30Z", true, true),
+    ] {
+        for (period, buckets) in [(Period::Day, 24), (Period::Week, 56), (Period::Month, 30)] {
+            let query = Query {
+                end: end.parse().unwrap(),
+                ..query(PROJECT, period)
+            };
+            let reply = source.ask(&query).await;
+            assert_eq!(reply.fault(&query), None);
+            assert_eq!(reply.current.end, query.end);
+            let step = period.bucket();
+            assert_eq!(query.end - reply.previous.end, step * buckets);
+            let series = group(&reply, "succeeded");
+            assert_eq!(series.buckets.len(), usize::try_from(buckets).unwrap());
+            let last = series.buckets.last().unwrap();
+            assert_eq!(
+                (last.partial, last.count.value.is_some()),
+                (partial, seen),
+                "{end} {last:?}"
+            );
+            if partial {
+                assert_eq!(
+                    last.window.start,
+                    midnight.parse::<DateTime<Utc>>().unwrap()
+                );
+                assert_eq!(last.count.value.is_some_and(|value| value > 0.0), seen);
+                let pending = (!seen).then_some(Reason::Pending);
+                assert_eq!(last.count.reasons, pending.into_iter().collect());
+            }
+            assert_eq!(series.change.is_some(), seen, "{end} {series:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn dashboard_shows_a_bucket_from_its_first_moment() {
+    first_moments(Backend::StandIn).await;
+}
+
+/// As [`dashboard_windows_are_the_same_from_a_real_prometheus`].
+#[tokio::test]
+#[ignore = "runs a real Prometheus"]
+async fn dashboard_tells_resources_and_moments_apart_with_a_real_prometheus() {
+    futures::join!(
+        reuse(Backend::Prometheus),
+        beginnings(Backend::Prometheus),
+        first_moments(Backend::Prometheus)
+    );
 }

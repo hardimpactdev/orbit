@@ -295,6 +295,7 @@ async fn assert_dashboard_stays_in_scope(app: &Application) {
     role("active").await;
     assert_eq!(asked().len(), 0);
 
+    let epoch = db::counters::epoch().await.unwrap();
     // Each resource gets its own numbers, as the agent computed them, and the question names nothing else.
     let mut replies = Vec::new();
     for (caller, scope) in [
@@ -323,7 +324,8 @@ async fn assert_dashboard_stays_in_scope(app: &Application) {
     for run in &sent {
         let mut keys: Vec<_> = run.params.as_object().unwrap().keys().collect();
         keys.sort();
-        assert_eq!(keys, ["end", "period", "scope"]);
+        assert_eq!(keys, ["end", "epoch", "period", "scope"]);
+        assert_eq!(run.params["epoch"], json!(epoch));
     }
 
     // Asking again, also when the agent was away for a moment, only reads.
@@ -364,6 +366,7 @@ async fn assert_dashboard_stays_in_scope(app: &Application) {
         let reply = query(host, &hub, ask(Some(project), period)).await.unwrap();
         let asked = dashboard::Query {
             scope: project,
+            epoch,
             end: reply.current.end,
             period: reply.period,
         };
@@ -385,6 +388,44 @@ async fn assert_dashboard_stays_in_scope(app: &Application) {
     let successor_scope = Scope::Node {
         id: identity(EXPORTER).await,
     };
+    // Who asked before the rename is still the node that moved, whatever its name says by now.
+    db::sql("UPDATE projects SET node = ?1 WHERE id = 43")
+        .unwrap()
+        .bind(identity(EXPORTER).await.to_string())
+        .statement()
+        .await
+        .unwrap();
+    let count = asked().len();
+    for scope in [successor_scope, foreign] {
+        assert_eq!(refused(&exporter, ask(Some(scope), "24h")).await, denied);
+        query(&*host, &successor, ask(Some(scope), "24h"))
+            .await
+            .unwrap();
+    }
+    for scope in [own, project] {
+        query(&*host, &exporter, ask(Some(scope), "24h"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(asked().len(), count + 4);
+    // A caller whose node is gone is nobody.
+    let gone = Caller::Node {
+        id: uuid::Uuid::from_u128(4).to_string(),
+        name: SERVING_NODE.into(),
+    };
+    assert_eq!(refused(&gone, ask(Some(project), "24h")).await, denied);
+
+    // A restore starts another epoch and turns the Project numbers back. The agent hears of the new one only, and finds nothing
+    // that an earlier Project with the number counted.
+    let (rotate, _) = db::counters::ROTATE.split_once(';').unwrap();
+    let rotated = db::sql(rotate).unwrap().update().await.unwrap();
+    assert_eq!(rotated, 1);
+    query(&*host, &hub, ask(Some(project), "24h"))
+        .await
+        .unwrap();
+    let restored = db::counters::epoch().await.unwrap();
+    assert_ne!(restored, epoch);
+    assert_eq!(asked().pop().unwrap().params["epoch"], json!(restored));
     for (caller, scope) in [(&successor, successor_scope), (&moved, own)] {
         query(&*host, caller, ask(Some(scope), "24h"))
             .await
@@ -393,6 +434,62 @@ async fn assert_dashboard_stays_in_scope(app: &Application) {
         assert_eq!(last.params["scope"], json!(scope));
         assert!(!last.params.to_string().contains(EXPORTER));
     }
+}
+
+/// The node's answer as it really travels: as JSON over the message bus. The Hub shows its numbers as they are, and checks only
+/// that they answer the question and compare what is complete.
+#[laravel::test(app = testing)]
+async fn a_dashboard_answer_keeps_its_change_over_the_message_bus(app: Application) {
+    use dashboard::{Count, Period, Query, Reason, Reply, Scope};
+    use orbit_bus_proto::fleet;
+
+    seed_metrics_node(&app).await;
+    let state = (*state(&app).await).clone();
+    let bus = crate::live_bus::LiveBus::serving(&state).await;
+    let agent = bus.join(&state, NODE).await;
+    let node = crate::live_bus::identity(NODE).await;
+    // The previous window counted 11 and the current one 1. A question about Project 2 gets that change without the history.
+    let subject = fleet::to_node(&node, fleet::RPC);
+    let serving = agent.serve_calls(&subject, |request| async move {
+        let request: rpc::Request = serde_json::from_slice(&request.payload).unwrap();
+        let asked: Query = serde_json::from_value(request.params.clone()).unwrap();
+        let (now, before) = (asked.current().start, asked.previous().start);
+        let mut reply = Reply::build(&asked, None, |_, _, hour| {
+            let count = [(now, 1.0), (before, 11.0)];
+            let count = count.iter().find(|(start, _)| *start == hour.start);
+            Count::new(Some(count.map_or(0.0, |(_, n)| *n)), BTreeSet::new())
+        });
+        if asked.scope == (Scope::Project { id: 2 }) {
+            let short = BTreeSet::from([Reason::MissedScrapes]);
+            reply.series[0].previous = Count::new(Some(11.0), short);
+        }
+        Ok(serde_json::to_vec(&rpc::Answer::Ok(reply)).unwrap().into())
+    });
+    let _serving = serving.await.unwrap();
+
+    let host = app.resolve::<dyn Host>().await;
+    let ask = async |id| {
+        let query = Query {
+            scope: Scope::Project { id },
+            epoch: uuid::Uuid::from_u128(1),
+            end: "2026-12-30T10:42:05Z".parse().unwrap(),
+            period: Period::Day,
+        };
+        (query, host.metrics_dashboard(&node, &query).await.unwrap())
+    };
+    let (_, reply) = ask(1).await;
+    for series in &reply.series {
+        assert_eq!(
+            (series.previous.value, series.current.value),
+            (Some(11.0), Some(1.0))
+        );
+        let change = series.change.unwrap();
+        assert_eq!(change.difference, -10.0);
+        assert!((change.ratio.unwrap() + 10.0 / 11.0).abs() < 1e-12);
+    }
+    let (query, reply) = ask(2).await;
+    assert_eq!(reply, Reply::gap(&query, Reason::Unavailable));
+    agent.close().await;
 }
 
 async fn operation_count() -> i64 {

@@ -294,6 +294,7 @@ fn valid_calls() -> Vec<Case> {
     let handoff = uuid::Uuid::from_u128(9);
     let counted = dashboard::Query {
         scope: dashboard::Scope::Node { id: handoff },
+        epoch: handoff,
         end: "2026-12-30T10:42:00Z".parse().unwrap(),
         period: dashboard::Period::Day,
     };

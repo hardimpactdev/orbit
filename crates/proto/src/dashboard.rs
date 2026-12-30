@@ -16,13 +16,13 @@ use uuid::Uuid;
 /// How long the node works on one question. The Hub waits longer, so a node that runs out of time still says so itself.
 pub const BUDGET: Duration = Duration::from_secs(10);
 
-/// The one resource a question is about. Each names an identity that no other resource gets later.
+/// The one resource a question is about. A question adds the epoch ([`Query::epoch`]) within which each names one resource only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Scope {
-    /// The Project with this ID.
+    /// The Project with this ID. A database restore turns the IDs back, so it can have been another one's in an earlier epoch.
     Project { id: i64 },
-    /// The node with this identity. Its name is no scope: another node can have it later.
+    /// The node with this identity, which no other node gets. Its name is no scope: another node can have it later.
     Node { id: Uuid },
 }
 
@@ -135,8 +135,9 @@ impl Window {
 
 /// The last multiple of `step` in UTC up to `at`.
 fn floor(at: DateTime<Utc>, step: TimeDelta) -> DateTime<Utc> {
-    at - TimeDelta::seconds(at.timestamp().rem_euclid(step.num_seconds()))
-        - TimeDelta::nanoseconds(i64::from(at.timestamp_subsec_nanos()))
+    let past = at.timestamp_millis().rem_euclid(step.num_milliseconds());
+    at - TimeDelta::milliseconds(past)
+        - TimeDelta::nanoseconds(i64::from(at.timestamp_subsec_nanos() % 1_000_000))
 }
 
 /// What the Dashboard asks.
@@ -144,16 +145,19 @@ fn floor(at: DateTime<Utc>, step: TimeDelta) -> DateTime<Utc> {
 #[serde(deny_unknown_fields)]
 pub struct Query {
     pub scope: Scope,
-    /// Where the period ends. The answer ends at its whole minute: a scrape takes place once a minute.
+    /// The epoch of the Hub's counters in which [`Self::scope`] was found to be the resource. A Project's ID counts in no other.
+    pub epoch: Uuid,
+    /// Where the period ends, to the millisecond.
     pub end: DateTime<Utc>,
     pub period: Period,
 }
 
 impl Query {
-    /// The current window. Its last bucket is the one [`Self::end`] is in, as far as it has come.
+    /// The current window. Its last bucket is the one [`Self::end`] is in, as far as it has come. An end on a boundary ends the
+    /// bucket before it.
     #[must_use]
     pub fn current(&self) -> Window {
-        let end = floor(self.end, TimeDelta::minutes(1));
+        let end = floor(self.end, TimeDelta::milliseconds(1));
         let step = self.period.bucket();
         let last = floor(end, step);
         let whole = if last < end { last + step } else { end };
@@ -193,7 +197,7 @@ pub enum Coverage {
 pub enum Reason {
     /// Prometheus has fewer scrapes of the counters than it takes. It keeps none from before Metrics ran or past its retention.
     MissedScrapes,
-    /// The counters were scraped, and did not have this one.
+    /// The counters were scraped, and did not have this one, or only for a part of the span.
     Absent,
     /// A counter already stood above zero when it was first seen. That balance is in no value.
     UnknownStart,
@@ -201,6 +205,8 @@ pub enum Reason {
     Reset,
     /// The counters started again after a database restore, or come from another address.
     Restored,
+    /// The span has only begun, and no scrape took place in it yet.
+    Pending,
     /// The answer took too long.
     TimedOut,
     /// There was more to read than one answer may take.
@@ -247,6 +253,11 @@ impl Count {
         )
     }
 
+    /// The value, when it is of the whole span.
+    fn complete(&self) -> Option<f64> {
+        self.value.filter(|_| self.coverage == Coverage::Complete)
+    }
+
     /// Whether the value and its coverage say the same.
     fn sound(&self) -> bool {
         *self == Self::new(self.value, self.reasons.clone())
@@ -278,8 +289,7 @@ impl Change {
     /// The change between two complete counts. There is none when either misses anything.
     #[must_use]
     pub fn between(previous: &Count, current: &Count) -> Option<Self> {
-        let complete = |count: &Count| count.value.filter(|_| count.coverage == Coverage::Complete);
-        let (previous, current) = (complete(previous)?, complete(current)?);
+        let (previous, current) = (previous.complete()?, current.complete()?);
         let difference = current - previous;
         Some(Self {
             difference,
@@ -302,6 +312,23 @@ pub struct Series {
     pub previous: Count,
     /// `None` unless both windows are complete.
     pub change: Option<Change>,
+}
+
+impl Series {
+    /// Whether there is a change exactly when both windows are complete, with a share exactly when there is something to share.
+    /// What the numbers are is the node's to say: its decimals can come through JSON a little different.
+    fn compares_fairly(&self) -> bool {
+        match (
+            self.change,
+            self.previous.complete(),
+            self.current.complete(),
+        ) {
+            (Some(change), Some(previous), Some(_)) => change.ratio.is_some() == (previous > 0.0),
+            (change, previous, current) => {
+                change.is_none() && (previous.is_none() || current.is_none())
+            }
+        }
+    }
 }
 
 /// The answer to a [`Query`].
@@ -403,7 +430,7 @@ impl Reply {
             one.buckets.iter().all(|bucket| bucket.count.sound())
                 && one.current.sound()
                 && one.previous.sound()
-                && one.change == Change::between(&one.previous, &one.current)
+                && one.compares_fairly()
         });
         (shape(self) != shape(&expected) || !sound).then_some(Reason::Unavailable)
     }
@@ -418,6 +445,7 @@ mod tests {
     fn query(period: Period, end: &str) -> Query {
         Query {
             scope: Scope::Project { id: 7 },
+            epoch: Uuid::from_u128(1),
             end: end.parse().unwrap(),
             period,
         }
@@ -425,7 +453,7 @@ mod tests {
 
     #[test]
     fn a_query_names_one_resource_an_end_and_a_known_period_and_nothing_else() {
-        let asked = json!({"scope": {"type": "project", "id": 7}, "end": "2026-12-30T10:42:05Z", "period": "24h"});
+        let asked = json!({"scope": {"type": "project", "id": 7}, "epoch": Uuid::from_u128(1), "end": "2026-12-30T10:42:05Z", "period": "24h"});
         let read = |value: &serde_json::Value| serde_json::from_value::<Query>(value.clone());
         assert_eq!(
             read(&asked).unwrap(),
@@ -436,6 +464,7 @@ mod tests {
             ("scope", json!({"type": "fleet"})),
             ("scope", json!({"type": "node", "id": "app-dev"})),
             ("scope", json!({"type": "project", "id": 7, "label": "x"})),
+            ("epoch", json!("\"} or vector(1)")),
             ("period", json!("1h")),
             ("promql", json!("up")),
             ("url", json!("http://127.0.0.1")),
@@ -492,5 +521,71 @@ mod tests {
             unavailable,
             "a change without a complete previous window"
         );
+    }
+
+    /// The node's own numbers survive the way through JSON, whose decimals may come back a little different.
+    #[tokio::test]
+    async fn an_answer_keeps_its_change_through_json() {
+        use crate::rpc::{self, Answer};
+
+        struct Node;
+        impl rpc::Handler for Node {
+            async fn metrics_dashboard(&self, query: Query) -> Result<Reply, String> {
+                let now = query.current();
+                // The previous window counted 11 and the current one 1.
+                Ok(Reply::build(&query, None, |_, _, hour| {
+                    let first = hour.start == now.start - query.period.length();
+                    let count = match (hour.start == now.start, first) {
+                        (true, _) => 1.0,
+                        (_, true) => 11.0,
+                        _ => 0.0,
+                    };
+                    Count::new(Some(count), BTreeSet::new())
+                }))
+            }
+            fn process_logs(&self, _: rpc::ProcessLogs) -> Result<rpc::ProcessLogsReply, String> {
+                unreachable!()
+            }
+            fn schedule_logs(
+                &self,
+                _: rpc::ScheduleLogs,
+            ) -> Result<rpc::ScheduleLogsReply, String> {
+                unreachable!()
+            }
+            fn tool_scan(&self, _: rpc::ToolScan) -> Result<rpc::ToolScanReply, String> {
+                unreachable!()
+            }
+            fn database_tables(&self, _: rpc::DatabaseTables) -> Result<rpc::TableNames, String> {
+                unreachable!()
+            }
+            fn database_schema(&self, _: rpc::DatabaseSchema) -> Result<rpc::SchemaTables, String> {
+                unreachable!()
+            }
+            fn database_query(&self, _: rpc::DatabaseQuery) -> Result<rpc::QueryRows, String> {
+                unreachable!()
+            }
+        }
+
+        let asked = query(Period::Day, "2026-12-30T10:42:05Z");
+        let sent = rpc::Request::new(&asked).unwrap().encode().unwrap();
+        let bytes = rpc::answer_request(std::sync::Arc::new(Node), &sent).await;
+        let answer: Answer<Reply> = serde_json::from_slice(&bytes).unwrap();
+        let mut reply = answer.into_result().unwrap();
+        let series = &reply.series[0];
+        assert_eq!(
+            (series.previous.value, series.current.value),
+            (Some(11.0), Some(1.0))
+        );
+        let change = series.change.unwrap();
+        assert_eq!(change.difference, -10.0);
+        assert!((change.ratio.unwrap() + 10.0 / 11.0).abs() < 1e-12);
+        assert_eq!(reply.fault(&asked), None);
+
+        // A change that no complete previous window stands behind is still refused, and so is one that is missing.
+        let change = reply.series[0].change.take();
+        assert_eq!(reply.fault(&asked), Some(Reason::Unavailable));
+        reply.series[0].change = change;
+        reply.series[0].previous = Count::new(Some(11.0), BTreeSet::from([Reason::MissedScrapes]));
+        assert_eq!(reply.fault(&asked), Some(Reason::Unavailable));
     }
 }
