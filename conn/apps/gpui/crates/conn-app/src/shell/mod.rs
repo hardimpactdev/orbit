@@ -23,6 +23,8 @@ use gpui_kit::{
 
 use crate::theme::hsla;
 
+/// The app's own font. What is not set in another stands in this one.
+pub(crate) const UI_FONT: &str = ".SystemUIFont";
 /// Left inset reserving space for macOS traffic lights (`x = 90px`).
 pub(crate) const MACOS_TRAFFIC_LIGHTS_INSET_PX: f32 = 90.0;
 /// The space of a card's fill around its content, on every side.

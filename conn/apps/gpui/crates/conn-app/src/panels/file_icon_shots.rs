@@ -134,6 +134,7 @@ fn header(tokens: &Tokens) -> gpui_kit::AnyElement {
             browser_titles: &[],
             active_tab: Some(&tabs[1].0),
             tab_bar: &crate::panels::header::TabBarScroll::default(),
+            room: None,
             maximized: false,
             owns_window_leading_edge: false,
             panel_open: true,

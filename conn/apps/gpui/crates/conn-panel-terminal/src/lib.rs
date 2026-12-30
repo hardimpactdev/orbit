@@ -14,14 +14,16 @@
 use conn_ui::a11y::ConnA11yExt as _;
 use conn_ui::chrome::{self, BarButtonState, ConnTooltipExt as _};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::fs::File;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
+use alacritty_terminal::event::{Event as TermEvent, EventListener, OnResize, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
 use alacritty_terminal::index::{Column, Line as GridLine, Point as GridPoint, Side};
@@ -49,6 +51,7 @@ use gpui_kit::{
     TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, font, outline, point,
     px, relative, size,
 };
+use polling::{Event as PollEvent, PollMode, Poller};
 use tokio::sync::{mpsc, watch};
 
 use self::palette::{KeyInput, TerminalKeyAction, TerminalPalette, dim_rgb8, encode_terminal_key};
@@ -151,9 +154,10 @@ struct SharedState {
     dirty: AtomicBool,
     sender: OnceLock<EventLoopSender>,
     notes: mpsc::UnboundedSender<TermNote>,
-    /// The start of the row Clear kept, until the shell has drawn it again ([`settle_clear`]).
-    /// Locked only while the terminal is.
-    kept: Mutex<Option<String>>,
+    /// The shell's answer to Clear, looked for in the output before the emulator gets it.
+    answer: Mutex<ClearAnswer>,
+    /// The Clears the terminal's server still has to carry out.
+    owed: Mutex<OwedClears>,
 }
 
 impl SharedState {
@@ -162,12 +166,17 @@ impl SharedState {
             dirty: AtomicBool::new(false),
             sender: OnceLock::new(),
             notes,
-            kept: Mutex::new(None),
+            answer: Mutex::default(),
+            owed: Mutex::default(),
         }
     }
 
-    fn keep(&self, row: Option<String>) {
-        *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = row;
+    fn answer(&self) -> MutexGuard<'_, ClearAnswer> {
+        self.answer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn owed(&self) -> MutexGuard<'_, OwedClears> {
+        self.owed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -285,6 +294,13 @@ struct RemoteLink {
     _writer: Task<()>,
 }
 
+impl RemoteLink {
+    fn clear(&self, shared: &SharedState) {
+        shared.owed().ask();
+        let _ = self.ops.send(RemoteOp::Clear);
+    }
+}
+
 impl TerminalSession {
     /// A session with an empty screen and no shell yet.
     fn empty(
@@ -368,6 +384,9 @@ pub struct TerminalPanel {
     /// The connection of the thread's environment, for a remote shell.
     connection: Option<Connection>,
     sessions: HashMap<SessionKey, TerminalSession>,
+    /// Terminals whose session went before their server had carried out a Clear. The next session
+    /// asks for it again.
+    owed_clears: HashSet<SessionKey>,
     /// The last request for each terminal that has had its shell ([`TerminalStart::Asked`]).
     served: HashMap<SessionKey, u64>,
     /// When each session was last on screen (a tick of [`Self::shown_tick`]), so the cap on
@@ -412,6 +431,7 @@ impl TerminalPanel {
             target: TerminalTarget::default(),
             connection: None,
             sessions: HashMap::new(),
+            owed_clears: HashSet::new(),
             served: HashMap::new(),
             shown_at: HashMap::new(),
             shown_tick: 0,
@@ -525,7 +545,11 @@ impl TerminalPanel {
 
     fn remove_session(&mut self, key: &SessionKey) -> Option<TerminalSession> {
         self.shown_at.remove(key);
-        self.sessions.remove(key)
+        let session = self.sessions.remove(key)?;
+        if session.shared.owed().unanswered > 0 {
+            self.owed_clears.insert(key.clone());
+        }
+        Some(session)
     }
 
     /// A deleted thread's terminal goes with it: its emulator and scrollback, and its shell (a
@@ -547,6 +571,7 @@ impl TerminalPanel {
             .collect();
         for key in &keys {
             self.remove_session(key);
+            self.owed_clears.remove(key);
         }
         if !keys.is_empty() {
             cx.notify();
@@ -817,6 +842,7 @@ impl TerminalPanel {
 
     fn start_as(&mut self, start: TerminalStart, fresh: bool, cx: &mut Context<'_, Self>) {
         let key = self.target.key.clone();
+        let owed = self.owed_clears.contains(&key);
         let session = if start == TerminalStart::Never
             || (start == TerminalStart::Join && !self.target.remote)
         {
@@ -828,7 +854,7 @@ impl TerminalPanel {
                 return;
             };
             let join = start == TerminalStart::Join;
-            self.start_remote_session(&key, connection, join, fresh, cx)
+            self.start_remote_session(&key, connection, join, fresh, owed, cx)
         } else {
             match self.target.folder {
                 TerminalFolder::Unbound => {
@@ -844,6 +870,9 @@ impl TerminalPanel {
                 }
             }
         };
+        if session.remote.is_some() {
+            self.owed_clears.remove(&key);
+        }
         self.sessions.insert(key, session);
         self.mark_shown();
         cx.notify();
@@ -868,9 +897,9 @@ impl TerminalPanel {
         let Some(session) = self.session() else {
             return;
         };
-        clear_screen(&session.term, &session.shared);
+        clear_screen(&mut session.term.lock(), &session.shared);
         if let Some(link) = &session.remote {
-            let _ = link.ops.send(RemoteOp::Clear);
+            link.clear(&session.shared);
         } else {
             self.write_bytes(FORM_FEED.as_bytes().to_vec());
         }
@@ -947,13 +976,14 @@ impl TerminalPanel {
 
     /// Joins (or starts, unless `join`) the thread's terminal on its own server, in the thread's
     /// folder. The server keeps the shell and its scrollback; the first snapshot repaints the
-    /// screen.
+    /// screen. `owed` clears it first, for a session that went before its Clear was carried out.
     fn start_remote_session(
         &self,
         key: &SessionKey,
         connection: Connection,
         join: bool,
         fresh: bool,
+        owed: bool,
         cx: &mut Context<'_, Self>,
     ) -> TerminalSession {
         let config = terminal_config(&settings::current(cx));
@@ -971,6 +1001,11 @@ impl TerminalPanel {
         );
         let (ops_tx, ops_rx) = mpsc::unbounded_channel();
         let state = Arc::new(RemoteState::new(session.size));
+        // A restart deletes the history itself. This comes before the reader hears a snapshot.
+        if owed && !fresh {
+            session.shared.owed().ask();
+            let _ = ops_tx.send(RemoteOp::Clear);
+        }
         let reader = remote_reader(
             cx,
             connection.clone(),
@@ -984,7 +1019,7 @@ impl TerminalPanel {
             cx,
             connection.clone(),
             thread_id,
-            session.shared.notes.clone(),
+            session.shared.clone(),
             ops_rx,
             state.online.subscribe(),
         );
@@ -1005,7 +1040,6 @@ impl TerminalPanel {
         match note {
             TermNote::Wakeup => {
                 session.shared.dirty.store(false, Ordering::Release);
-                settle_clear(&mut session.term.lock(), &session.shared);
             }
             TermNote::Exited => {
                 session.exited = true;
@@ -1078,10 +1112,7 @@ impl TerminalPanel {
             return;
         }
         session.size = next;
-        let mut term = session.term.lock();
-        settle_clear(&mut term, &session.shared);
-        term.resize(next);
-        drop(term);
+        session.term.lock().resize(next);
         if let Some(link) = &session.remote {
             link.state.set_size(next);
         }
@@ -1629,7 +1660,7 @@ fn spawn_pty(session: &mut TerminalSession, cwd: PathBuf) -> std::io::Result<()>
     let event_loop = EventLoop::new(
         session.term.clone(),
         Listener(session.shared.clone()),
-        pty,
+        WatchedPty::new(pty, session.shared.clone())?,
         true,
         false,
     )?;
@@ -1643,36 +1674,208 @@ fn spawn_pty(session: &mut TerminalSession, cwd: PathBuf) -> std::io::Result<()>
 /// Has a shell clear its screen and draw its prompt again, with what is typed on it.
 const FORM_FEED: &str = "\x0c";
 
+/// Looks for the shell's answer to the form feed in the output that follows a Clear.
+///
+/// The shell clears the screen, and Alacritty moves a cleared screen into the scrollback, the row
+/// Clear kept with it. So that one clear becomes an erase, which moves nothing. It is the shell's
+/// only while the output has not left that row: once a line is complete, or a terminal busy with a
+/// program shows the form feed as `^L`, what the screen holds is new output, and a clear moves it
+/// into the scrollback as ever.
+#[derive(Debug, Default)]
+struct ClearAnswer {
+    awaited: bool,
+    /// How many bytes of [`ERASE_ALL`] the output ends with.
+    seen: usize,
+    /// The output ends with a caret.
+    caret: bool,
+}
+
+const ERASE_ALL: &[u8] = b"\x1b[2J";
+
+/// What stands in for the last byte of [`ERASE_ALL`]: it drops the sequence so far, then erases
+/// from the first cell on, with the cursor back where it was.
+const ERASE_IN_PLACE: &[u8] = b"\x18\x1b7\x1b[H\x1b[J\x1b8";
+
+impl ClearAnswer {
+    fn await_it(&mut self, awaited: bool) {
+        *self = Self {
+            awaited,
+            ..Self::default()
+        };
+    }
+
+    /// The output as the emulator gets it.
+    fn pass<'a>(&mut self, output: &'a [u8]) -> Cow<'a, [u8]> {
+        if !self.awaited {
+            return Cow::Borrowed(output);
+        }
+        for (at, &byte) in output.iter().enumerate() {
+            let shown = self.caret && byte == b'L';
+            if shown || matches!(byte, b'\n' | b'\x0b' | b'\x0c') {
+                self.awaited = false;
+                break;
+            }
+            self.caret = byte == b'^';
+            self.seen = match byte {
+                b'\x1b' => 1,
+                _ if ERASE_ALL.get(self.seen) == Some(&byte) => self.seen + 1,
+                _ => 0,
+            };
+            if self.seen == ERASE_ALL.len() {
+                self.awaited = false;
+                return Cow::Owned([&output[..at], ERASE_IN_PLACE, &output[at + 1..]].concat());
+            }
+        }
+        Cow::Borrowed(output)
+    }
+}
+
+/// A local shell's PTY, whose output passes [`ClearAnswer`].
+struct WatchedPty {
+    pty: tty::Pty,
+    output: WatchedOutput,
+}
+
+struct WatchedOutput {
+    file: File,
+    shared: Arc<SharedState>,
+}
+
+impl WatchedPty {
+    fn new(pty: tty::Pty, shared: Arc<SharedState>) -> std::io::Result<Self> {
+        let file = pty.file().try_clone()?;
+        let output = WatchedOutput { file, shared };
+        Ok(Self { pty, output })
+    }
+}
+
+impl Read for WatchedOutput {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // The output grows at most once, by less than what stands in.
+        let room = buf.len().saturating_sub(ERASE_IN_PLACE.len());
+        if room == 0 {
+            return self.file.read(buf);
+        }
+        let got = self.file.read(&mut buf[..room])?;
+        let passed = match self.shared.answer().pass(&buf[..got]) {
+            Cow::Borrowed(_) => return Ok(got),
+            Cow::Owned(passed) => passed,
+        };
+        buf[..passed.len()].copy_from_slice(&passed);
+        Ok(passed.len())
+    }
+}
+
+impl tty::EventedReadWrite for WatchedPty {
+    type Reader = WatchedOutput;
+    type Writer = File;
+
+    unsafe fn register(
+        &mut self,
+        poll: &Arc<Poller>,
+        interest: PollEvent,
+        mode: PollMode,
+    ) -> std::io::Result<()> {
+        // SAFETY: the caller keeps `self`, and so the PTY it owns, for as long as it is registered.
+        unsafe { self.pty.register(poll, interest, mode) }
+    }
+
+    fn reregister(
+        &mut self,
+        poll: &Arc<Poller>,
+        interest: PollEvent,
+        mode: PollMode,
+    ) -> std::io::Result<()> {
+        self.pty.reregister(poll, interest, mode)
+    }
+
+    fn deregister(&mut self, poll: &Arc<Poller>) -> std::io::Result<()> {
+        self.pty.deregister(poll)
+    }
+
+    fn reader(&mut self) -> &mut WatchedOutput {
+        &mut self.output
+    }
+
+    fn writer(&mut self) -> &mut File {
+        self.pty.writer()
+    }
+}
+
+impl tty::EventedPty for WatchedPty {
+    fn next_child_event(&mut self) -> Option<tty::ChildEvent> {
+        self.pty.next_child_event()
+    }
+}
+
+impl OnResize for WatchedPty {
+    fn on_resize(&mut self, size: WindowSize) {
+        self.pty.on_resize(size);
+    }
+}
+
+/// The Clears a server still has to carry out. Until it has, what it remembers of the terminal
+/// holds what was cleared.
+#[derive(Debug, Default)]
+struct OwedClears {
+    /// Clears without an answer yet.
+    unanswered: usize,
+    /// Clears the stream has not told of yet (`cleared`), so a snapshot on its way may be from
+    /// before them.
+    unheard: usize,
+}
+
+impl OwedClears {
+    fn ask(&mut self) {
+        self.unanswered += 1;
+        self.unheard += 1;
+    }
+
+    fn answered(&mut self) {
+        self.unanswered = self.unanswered.saturating_sub(1);
+    }
+
+    fn heard(&mut self) {
+        self.unheard = self.unheard.saturating_sub(1);
+    }
+
+    /// A new attach starts. Its snapshot is from after every Clear the server has answered.
+    fn attach(&mut self) {
+        if self.unanswered == 0 {
+            self.unheard = 0;
+        }
+    }
+
+    /// Whether the snapshot that arrives may still hold what was cleared.
+    fn stale_snapshot(&mut self) -> bool {
+        let stale = self.unanswered > 0 || self.unheard > 0;
+        self.attach();
+        stale
+    }
+}
+
 /// Clears the screen and the scrollback. The row with the cursor moves to the top: it is the
 /// prompt with what is typed on it, or the line a program is at, and not every program draws it
-/// again.
-fn clear_screen(term: &FairMutex<Term<Listener>>, shared: &SharedState) {
-    let mut term = term.lock();
-    if term.mode().contains(TermMode::ALT_SCREEN) {
+/// again. A shell does, and then what it shares its row with goes too.
+fn clear_screen(term: &mut Term<Listener>, shared: &SharedState) {
+    let full_screen = term.mode().contains(TermMode::ALT_SCREEN);
+    if full_screen {
         // The lines to clear are behind the full-screen program, whose screen stays.
         let screen = term.grid().clone();
         term.swap_alt();
         clear_grid(term.grid_mut());
         term.swap_alt();
         *term.grid_mut() = screen;
-        shared.keep(None);
     } else {
-        let kept = clear_grid(term.grid_mut());
+        clear_grid(term.grid_mut());
         term.selection = None;
-        shared.keep(kept);
     }
+    shared.answer().await_it(!full_screen);
 }
 
-/// Clears `grid` but for the row with the cursor. Returns how that row starts: its text before the
-/// cursor, or all of it when there is none.
-fn clear_grid(grid: &mut Grid<Cell>) -> Option<String> {
+/// Clears `grid` but for the row with the cursor.
+fn clear_grid(grid: &mut Grid<Cell>) {
     let line = grid.cursor.point.line;
-    let row = row_text(grid, line);
-    let typed: String = row.chars().take(grid.cursor.point.column.0).collect();
-    let kept = [typed, row]
-        .into_iter()
-        .find(|text| !text.trim().is_empty());
-
     // Cleared rows have no colour, whatever the program prints in.
     let template = std::mem::take(&mut grid.cursor.template);
     if line < grid.bottommost_line() {
@@ -1687,34 +1890,6 @@ fn clear_grid(grid: &mut Grid<Cell>) -> Option<String> {
     let last = grid.last_column();
     grid[GridLine(0)][last].flags.remove(Flags::WRAPLINE);
     grid.clear_history();
-    kept
-}
-
-/// A shell answers the form feed by clearing the screen, and Alacritty moves a cleared screen into
-/// the scrollback. Once the shell has drawn its prompt again, the row Clear kept goes from there.
-/// What was printed since Clear stays.
-fn settle_clear(term: &mut Term<Listener>, shared: &SharedState) {
-    let mut kept = shared.kept.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(text) = kept.as_deref() else {
-        return;
-    };
-    let grid = term.grid_mut();
-    let rows = grid.history_size();
-    if rows == 0 {
-        return;
-    }
-    // A row only scrolls away while the cursor is in the last one: then the shell did not answer,
-    // and the row is a line like any other.
-    let cursor = grid.cursor.point.line;
-    let scrolled = cursor == grid.bottommost_line();
-    if scrolled || !row_text(grid, grid.topmost_line()).starts_with(text) {
-        *kept = None;
-    } else if row_text(grid, cursor).starts_with(text) {
-        // The oldest row goes, and the scrollback keeps its limit.
-        grid.update_history(rows - 1);
-        grid.update_history(Config::default().scrolling_history);
-        *kept = None;
-    }
 }
 
 fn row_text(grid: &Grid<Cell>, line: GridLine) -> String {
@@ -1741,7 +1916,8 @@ enum RemoteEnd {
     Failed(String),
 }
 
-/// Replaces the screen with what the server remembers of the terminal.
+/// Replaces the screen with what the server remembers of the terminal. What an owed Clear is to
+/// clear goes before anyone sees it.
 fn replace_screen(
     term: &FairMutex<Term<Listener>>,
     shared: &SharedState,
@@ -1749,10 +1925,13 @@ fn replace_screen(
     history: &str,
 ) {
     let mut term = term.lock();
-    shared.keep(None);
+    shared.answer().await_it(false);
     // RIS resets the emulator, then the scrollback goes (`ESC [ 3 J`).
     processor.advance(&mut *term, b"\x1bc\x1b[3J");
     processor.advance(&mut *term, history.as_bytes());
+    if shared.owed().stale_snapshot() {
+        clear_screen(&mut term, shared);
+    }
 }
 
 /// Feeds one event of the terminal's stream into the emulator.
@@ -1791,14 +1970,17 @@ fn apply_remote_event(
             }
         }
         TerminalAttachStreamEvent::Output(event) => {
-            processor.advance(&mut *term.lock(), event.data.as_bytes());
+            let mut term = term.lock();
+            let output = shared.answer().pass(event.data.as_bytes());
+            processor.advance(&mut *term, &output);
             RemoteOutcome {
                 redraw: true,
                 ..RemoteOutcome::default()
             }
         }
         TerminalAttachStreamEvent::Cleared(_) => {
-            clear_screen(term, shared);
+            shared.owed().heard();
+            clear_screen(&mut term.lock(), shared);
             RemoteOutcome {
                 redraw: true,
                 ..RemoteOutcome::default()
@@ -1860,6 +2042,7 @@ fn remote_reader(
             let Ok(payload) = serde_json::to_value(&input) else {
                 return;
             };
+            shared.owed().attach();
             let (_stream, mut events) = connection.stream_json("terminal.attach", payload);
             let started = Instant::now();
             let mut ended = false;
@@ -1948,7 +2131,7 @@ fn remote_writer(
     cx: &Context<'_, TerminalPanel>,
     connection: Connection,
     thread_id: String,
-    notes: mpsc::UnboundedSender<TermNote>,
+    shared: Arc<SharedState>,
     mut ops: mpsc::UnboundedReceiver<RemoteOp>,
     mut online: watch::Receiver<bool>,
 ) -> Task<()> {
@@ -1970,9 +2153,9 @@ fn remote_writer(
                     ("terminal.resize", None)
                 }
                 RemoteOp::Clear => {
-                    // A connection that drops under it brings the server's history back with the
-                    // next attach, so Clear goes out again then.
-                    while let Err(ClientError::Connection(_)) =
+                    // It goes out again with the next attach when the connection drops under it,
+                    // or with the next session when this one ends first.
+                    while let Err(ClientError::Connection(_) | ClientError::Closed) =
                         clear_on_server(&connection, &session).await
                     {
                         if online.changed().await.is_err()
@@ -1981,6 +2164,7 @@ fn remote_writer(
                             return;
                         }
                     }
+                    shared.owed().answered();
                     continue;
                 }
             };
@@ -1991,7 +2175,7 @@ fn remote_writer(
             // The attach stream tells whether the shell ended. Keep the screen and say that
             // the last keys may be missing.
             if connection.call_json(tag, payload).await.is_err() && tag == "terminal.write" {
-                let _ = notes.send(TermNote::InputLost);
+                let _ = shared.notes.send(TermNote::InputLost);
             }
         }
     })
@@ -2701,7 +2885,6 @@ mod remote_tests {
         let mut processor = AnsiProcessor::new();
         let mut hear = |value| {
             apply_remote_event(&term, &shared, &mut processor, event(value));
-            settle_clear(&mut term.lock(), &shared);
         };
         let old: String = (1..=40).map(|n| format!("old-{n}\r\n")).collect();
         let lines = || {
@@ -2722,6 +2905,44 @@ mod remote_tests {
         assert_eq!(lines(), ["% half"]);
         hear(snapshot(answer, "running"));
         assert_eq!(lines(), ["% half"]);
+    }
+
+    /// A snapshot from before an owed Clear shows nothing of what that Clear is to clear. One from
+    /// after it is shown whole.
+    #[test]
+    fn a_snapshot_shows_nothing_an_owed_clear_is_to_clear() {
+        let (term, shared) = test_term();
+        let mut processor = AnsiProcessor::new();
+        let mut hear = |value| {
+            apply_remote_event(&term, &shared, &mut processor, event(value));
+            let term = term.lock();
+            let grid = term.grid();
+            (grid.topmost_line().0..=grid.bottommost_line().0)
+                .map(|line| row_text(grid, GridLine(line)).trim_end().to_owned())
+                .filter(|row| !row.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let cleared = || json!({ "type": "cleared", "threadId": "t", "terminalId": "term-1" });
+        let old: String = (1..=40).map(|n| format!("old-{n}\r\n")).collect();
+        let before = || snapshot(&format!("{old}% half"), "running");
+        let after = || snapshot("new-1\r\nnew-2\r\n% ", "running");
+
+        shared.owed().ask();
+        shared.owed().ask();
+        shared.owed().attach();
+        assert_eq!(hear(before()), ["% half"]);
+        assert_eq!(hear(cleared()), ["% half"]);
+        assert_eq!(hear(before()), ["% half"], "the second Clear is still owed");
+        shared.owed().answered();
+        shared.owed().answered();
+        // The answer can overtake the stream it belongs to.
+        assert_eq!(hear(before()), ["% half"]);
+        assert_eq!(hear(cleared()), ["% half"]);
+        assert_eq!(hear(after()), ["new-1", "new-2", "%"]);
+        shared.owed().ask();
+        shared.owed().answered();
+        shared.owed().attach();
+        assert_eq!(hear(after()), ["new-1", "new-2", "%"], "attached since");
     }
 
     #[test]
@@ -2809,7 +3030,10 @@ mod clear_tests {
                 let session = self.panel.read(cx).session().expect("a session");
                 (session.term.clone(), session.shared.clone())
             });
-            self.processor.advance(&mut *term.lock(), text.as_bytes());
+            let mut term = term.lock();
+            let output = shared.answer().pass(text.as_bytes());
+            self.processor.advance(&mut *term, &output);
+            drop(term);
             Listener(shared).send_event(TermEvent::Wakeup);
             cx.run_until_parked();
         }
@@ -2903,6 +3127,76 @@ mod clear_tests {
         shell.resize(cx, 80, 8);
         shell.resize(cx, 80, 24);
         assert_eq!(shell.lines(cx).concat(), typed);
+    }
+
+    /// Bash starts its prompt behind output that ends without a line feed, so both share a row.
+    #[gpui_kit::test]
+    fn output_on_the_prompts_row_goes_once_the_shell_answers(cx: &mut TestAppContext) {
+        for (count, late) in [(0, ""), (5, ""), (100, ""), (5, "f")] {
+            let case = format!("{count} lines, {late:?} typed late");
+            let mut shell = Shell::new(cx);
+            shell.print_lines(cx, "old", count);
+            shell.print(cx, "old$ echo hal");
+            shell.clear(cx);
+            shell.assert_only(cx, &["old$ echo hal"], &format!("{case}, unanswered"));
+            shell.print(cx, late);
+            let prompt = format!("$ echo hal{late}");
+            shell.print(cx, &format!("\x1b[H\x1b[2J{prompt}"));
+            shell.assert_only(cx, &[&prompt], &case);
+            shell.print(cx, "\r\n");
+            shell.print_lines(cx, "new", 60);
+            assert_eq!(shell.lines(cx).len(), 61, "{case}");
+        }
+    }
+
+    /// A program that draws its status over again also clears the screen. The lines it completed
+    /// since Clear stay, whatever the next one starts with.
+    #[gpui_kit::test]
+    fn a_programs_own_clear_keeps_the_lines_it_completed(cx: &mut TestAppContext) {
+        let draws: [(&[&str], &[&str]); 4] = [
+            (
+                &[" done\r\n\x1b[H\x1b[2Jstep 10"],
+                &["step 1 done", "step 10"],
+            ),
+            (
+                &[" done\r\n", "\x1b[H\x1b[2J", "step 1 done"],
+                &["step 1 done", "step 1 done"],
+            ),
+            (&["\r\n", "\x1b[2J\x1b[H", "step 1"], &["step 1", "step 1"]),
+            // The terminal shows the form feed: a program is at work, no shell.
+            (&["^L ok\x1b[H\x1b[2Jstep 1"], &["step 1^L ok", "step 1"]),
+        ];
+        for (output, expected) in draws {
+            let mut shell = Shell::new(cx);
+            shell.print_lines(cx, "old", 40);
+            shell.print(cx, "step 1");
+            shell.clear(cx);
+            for part in output {
+                shell.print(cx, part);
+            }
+            shell.assert_only(cx, expected, &format!("{output:?}"));
+        }
+    }
+
+    #[test]
+    fn the_answer_is_erased_in_place_wherever_the_output_is_cut() {
+        let output = b"f\x1b[H\x1b[2J$ half\x1b[2J";
+        let expected = [
+            b"f\x1b[H\x1b[2".as_slice(),
+            ERASE_IN_PLACE,
+            b"$ half\x1b[2J",
+        ]
+        .concat();
+        for cut in 0..=output.len() {
+            let mut answer = ClearAnswer::default();
+            answer.await_it(true);
+            let (head, tail) = output.split_at(cut);
+            let mut passed = answer.pass(head).into_owned();
+            passed.extend_from_slice(&answer.pass(tail));
+            assert_eq!(passed, expected, "cut at {cut}");
+        }
+        let mut idle = ClearAnswer::default();
+        assert!(matches!(idle.pass(output), Cow::Borrowed(_)));
     }
 
     #[gpui_kit::test]
@@ -3019,6 +3313,26 @@ mod clear_tests {
             std::thread::sleep(Duration::from_millis(300));
             cx.run_until_parked();
             assert_eq!(shell.lines(cx), ["ready> echo half"], "{rows} rows");
+        }
+
+        // The same in bash, whose prompt starts on the row of unfinished output.
+        send(cx, "\u{15}exec bash --norc --noprofile\n");
+        std::thread::sleep(Duration::from_millis(500));
+        send(cx, "PS1='bash> '; seq -f 'old-%g' 100; printf old\n");
+        wait(cx, "bash's prompt", &|lines| {
+            lines.last().is_some_and(|l| l == "oldbash>")
+        });
+        send(cx, "echo half");
+        wait(cx, "typing in bash", &|lines| {
+            lines.last().is_some_and(|l| l == "oldbash> echo half")
+        });
+        shell.clear(cx);
+        for rows in [24, 8, 40, 24] {
+            std::thread::sleep(Duration::from_millis(300));
+            shell.resize(cx, 80, rows);
+            std::thread::sleep(Duration::from_millis(300));
+            cx.run_until_parked();
+            assert_eq!(shell.lines(cx), ["bash> echo half"], "bash, {rows} rows");
         }
     }
 }

@@ -4816,6 +4816,7 @@ impl RightPanel {
                 browser_titles: &browser_titles,
                 active_tab: self.tabs.id_of(&active),
                 tab_bar: &self.tab_bar,
+                room: None,
                 maximized: self.maximized,
                 owns_window_leading_edge: false,
                 panel_open: true,

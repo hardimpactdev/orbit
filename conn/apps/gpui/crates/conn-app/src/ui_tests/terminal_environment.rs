@@ -175,6 +175,8 @@ enum Control {
     Output(String),
     /// The shell exits.
     Exit,
+    /// The clears that wait ([`ScriptedServer::hold_clears`]) on the newest socket are carried out, and later ones at once.
+    ReleaseClears,
     /// The server starts over without the terminal, and closes every open socket.
     Restart,
 }
@@ -188,6 +190,7 @@ pub(super) struct ScriptedServer {
     pub(super) url: url::Url,
     connection: Connection,
     control: tokio::sync::broadcast::Sender<Control>,
+    holds: std::sync::Arc<std::sync::atomic::AtomicBool>,
     heard: std::sync::mpsc::Receiver<(usize, String, Value)>,
     seen: Vec<(usize, String, Value)>,
     _events: tokio::sync::mpsc::Receiver<ClientEvent>,
@@ -199,12 +202,13 @@ impl ScriptedServer {
         let (heard_tx, heard) = std::sync::mpsc::channel();
         let history = std::sync::Arc::new(std::sync::Mutex::new(Some(PROMPT.to_owned())));
         let sockets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let holds = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let addr = RT.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind a loopback listener");
             let addr = listener.local_addr().expect("listener address");
-            let control = control.clone();
+            let (control, held) = (control.clone(), holds.clone());
             tokio::spawn(async move {
                 while let Ok((tcp, _)) = listener.accept().await {
                     tokio::spawn(scripted_socket(
@@ -213,6 +217,7 @@ impl ScriptedServer {
                         control.subscribe(),
                         heard_tx.clone(),
                         history.clone(),
+                        held.clone(),
                     ));
                 }
             });
@@ -239,10 +244,31 @@ impl ScriptedServer {
             url,
             connection,
             control,
+            holds,
             heard,
             seen: Vec::new(),
             _events: events,
         }
+    }
+
+    /// Every `terminal.clear` from now on waits, history and answer alike.
+    fn hold_clears(&self) {
+        self.holds.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Carries out the clear that waits on the newest socket, and later ones at once.
+    fn release_clears(&self) {
+        self.holds.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.tell(Control::ReleaseClears);
+    }
+
+    /// Another connection to it, as after its link was renewed.
+    fn connect_again(&self) -> (Connection, tokio::sync::mpsc::Receiver<ClientEvent>) {
+        let config = ServerConfig {
+            http_base_url: self.url.clone(),
+            credential: Credential::Bearer("test-token".to_owned()),
+        };
+        Connection::start(config, RT.handle())
     }
 
     /// Its shell is gone, as after a restart of the server.
@@ -294,6 +320,7 @@ async fn scripted_socket(
     mut control: tokio::sync::broadcast::Receiver<Control>,
     heard: std::sync::mpsc::Sender<(usize, String, Value)>,
     history: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    holds: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     use conn_ws::{Exit, FromClient, FromServer, encode_server_frame};
     use futures::SinkExt as _;
@@ -303,6 +330,7 @@ async fn scripted_socket(
     };
     let socket = sockets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut attach_id = None;
+    let mut held = Vec::new();
     loop {
         let chunk = |request_id, event| {
             Message::Text(
@@ -322,6 +350,10 @@ async fn scripted_socket(
                         continue;
                     }
                     let _ = heard.send((socket, req.tag.clone(), req.payload.clone()));
+                    if holds.load(std::sync::atomic::Ordering::SeqCst) && req.tag == "terminal.clear" {
+                        held.push(req.id);
+                        continue;
+                    }
                     let folder = req.payload.get("cwd").is_some();
                     let screen = {
                         let mut history = history.lock().expect("history");
@@ -389,8 +421,25 @@ async fn scripted_socket(
                     let _ = ws.close(None).await;
                     return;
                 }
+                Ok(Control::ReleaseClears) => {
+                    let newest = sockets.load(std::sync::atomic::Ordering::SeqCst) == socket + 1;
+                    for request_id in held.drain(..).filter(|_| newest) {
+                        if let Some(history) = history.lock().expect("history").as_mut() {
+                            history.clear();
+                        }
+                        if let Some(id) = attach_id.clone() {
+                            let event = terminal_event("cleared", serde_json::json!({}));
+                            let _ = ws.send(chunk(id, event)).await;
+                        }
+                        let exit = Exit::success(Value::Null);
+                        let reply = FromServer::Exit { request_id, exit };
+                        let _ = ws.send(Message::Text(encode_server_frame(&reply).into())).await;
+                    }
+                }
                 Ok(Control::Output(data)) => {
-                    if let Some(history) = history.lock().expect("history").as_mut() {
+                    // Every open socket hears it, and the newest one remembers it.
+                    let newest = sockets.load(std::sync::atomic::Ordering::SeqCst) == socket + 1;
+                    if newest && let Some(history) = history.lock().expect("history").as_mut() {
                         history.push_str(&data);
                     }
                     if let Some(id) = attach_id.clone() {
@@ -810,6 +859,87 @@ fn cleared_output_stays_away_from_every_view_of_the_terminal(cx: &mut TestAppCon
             "the shell never restarts"
         );
     }
+}
+
+/// Clear pressed while the connection is away. The next attach still brings what the server
+/// remembers from before it, and none of that shows, however long the server takes, also when
+/// another connection takes over first.
+#[gpui_kit::test]
+fn an_old_snapshot_never_shows_what_was_cleared(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let mut server = ScriptedServer::start();
+    let panel = new_panel(cx);
+    let thread = || target(Some("studio"), "thread-a", "/srv/a", true);
+    show(cx, &panel, thread(), Some(server.connection.clone()));
+    let window = show_in_window(cx, &panel);
+    let lines = |cx: &mut TestAppContext| cx.read(|cx| panel.read(cx).lines_for_test());
+    let prompt = [PROMPT.trim_end()];
+    wait_until(cx, "the shell", |cx| lines(cx) == prompt);
+    let old: String = (1..=80).map(|n| format!("old-{n}\r\n")).collect();
+    server.tell(Control::Output(format!("{old}{PROMPT}")));
+    wait_until(cx, "the output", |cx| lines(cx).len() > 80);
+
+    server.hold_clears();
+    server.tell(Control::Drop);
+    wait_until(cx, "the drop", |cx| reconnecting(cx, &panel));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("terminal-clear-btn", cx);
+    })
+    .expect("the window is open");
+    assert_eq!(lines(cx), prompt);
+
+    // The server listens again, but keeps the clear waiting behind the old snapshot.
+    let mut asked = 0;
+    let mut _events = None;
+    for renewed in [false, true] {
+        if renewed {
+            let (connection, events) = server.connect_again();
+            _events = Some(events);
+            show(cx, &panel, thread(), Some(connection));
+            wait_until(cx, "the renewed link", |cx| {
+                assert_eq!(cleared_lines(&lines(cx)), Vec::<String>::new());
+                server.count("terminal.attach") == 3
+            });
+        }
+        wait_until(cx, "the clear", |cx| {
+            assert_eq!(cleared_lines(&lines(cx)), Vec::<String>::new());
+            server.count("terminal.clear") == asked + 1
+        });
+        asked += 1;
+        assert!(!reconnecting(cx, &panel), "the old snapshot has arrived");
+        for height in [200.0, 700.0, 400.0] {
+            cx.simulate_window_resize(window, size(px(640.0), px(height)));
+            render_frames(cx, window);
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(lines(cx), prompt, "renewed: {renewed}, {height}px high");
+        }
+    }
+
+    server.release_clears();
+    wait_until(cx, "the form feed", |_| server.count("terminal.write") == 1);
+    server.tell(Control::Output(format!("new\r\n{PROMPT}")));
+    let expected = ["agent$ new", "agent$"];
+    wait_until(cx, "new output", |cx| lines(cx) == expected);
+    let attaches = server.count("terminal.attach");
+    server.tell(Control::Drop);
+    wait_until(cx, "another attach", |cx| {
+        assert_eq!(cleared_lines(&lines(cx)), Vec::<String>::new());
+        server.count("terminal.attach") > attaches && !reconnecting(cx, &panel)
+    });
+    assert_eq!(lines(cx), expected, "the replay is whole and clear");
+    assert_eq!(server.count("terminal.clear"), asked);
+    assert_eq!(
+        server.count("terminal.close"),
+        0,
+        "the shell never restarts"
+    );
+}
+
+/// The lines among `lines` that a Clear took.
+fn cleared_lines(lines: &[String]) -> Vec<String> {
+    let old = lines.iter().filter(|line| line.contains("old-"));
+    old.cloned().collect()
 }
 
 /// The terminal under the thread and the one in the right panel are one view of one shell. Every

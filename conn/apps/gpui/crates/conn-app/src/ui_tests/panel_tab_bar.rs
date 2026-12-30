@@ -3,10 +3,10 @@
 //! one of them does.
 
 use conn_state::{PanelSurface, RightPanelTab};
-use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, MouseButton, Pixels, ScrollDelta,
-    TestAppContext, point, px,
+    TestAppContext, point, px, size,
 };
 use serde_json::json;
 
@@ -244,6 +244,104 @@ fn the_open_panel_tab_stays_whole_in_view(cx: &mut TestAppContext) {
     }
 }
 
+/// In the smallest window with the thread list open the panel is 264px wide. The widest tab still
+/// fits whole beside the header's controls, also beside a route in words, and nothing overlaps.
+#[gpui_kit::test]
+fn the_widest_open_tab_fits_the_narrowest_panel(cx: &mut TestAppContext) {
+    const ROUTED: &str = "routed-addon";
+    let bar = seven_panels(cx);
+    let resize = |cx: &mut TestAppContext, width: f32| {
+        let height = crate::MIN_WINDOW_HEIGHT_PX;
+        cx.simulate_window_resize(bar.window, size(px(width), px(height)));
+        // The first frame of the new width already has it right.
+        cx.update_window(bar.window, |_, window, cx| window.render_frame(cx))
+            .expect("the window is open");
+        bar.assert_open_tab_is_whole(cx, &format!("the first frame at {width}px"));
+        render_frames(cx, bar.window);
+    };
+    let assert_header = |cx: &mut TestAppContext, routed: bool, case: &str| {
+        bar.assert_open_tab_is_whole(cx, case);
+        let (strip, tab, _) = bar.measure(cx);
+        assert_eq!(tab.size.width, px(160.0), "{case}");
+        let window = bar.window;
+        let controls = cx
+            .update_window(window, |_, window, _| {
+                let mut controls = vec![strip, window.find("right-panel-add-btn").bounds()];
+                if routed {
+                    let id = format!("right-panel-route-btn-{ROUTED}");
+                    controls.push(window.find(id).bounds());
+                }
+                for label in ["Maximize right panel", "Toggle right panel"] {
+                    controls.push(window.find_by_label(label).bounds());
+                }
+                controls
+            })
+            .expect("the window is open");
+        for pair in controls.windows(2) {
+            assert!(
+                pair[0].right() <= pair[1].left() + px(0.02),
+                "{case}: {pair:?}"
+            );
+        }
+        let last = controls.last().expect("a control");
+        let viewport = cx
+            .update_window(window, |_, window, _| window.viewport_size().width)
+            .expect("the window is open");
+        assert!(last.right() <= viewport - px(4.0), "{case}: {last:?}");
+        assert!(controls.iter().all(|c| c.size.width >= px(24.0)), "{case}");
+        controls
+    };
+
+    // A page with a long title, between other tabs.
+    bar.update(cx, |app, cx| {
+        assert!(app.layout().sidebar_open);
+        let browser = app.right_panel_tabs().browser_ids().last();
+        app.select_right_panel_surface(PanelSurface::Browser(browser.expect("a browser")), cx);
+    });
+    let page = bar.browser(cx);
+    cx.update(|cx| {
+        page.update(cx, |page, cx| {
+            page.title_changed_for_test("A page with a much longer title", cx);
+        })
+    })
+    .expect("the browser is there");
+    render_frames(cx, bar.window);
+    let roomy = assert_header(cx, false, "a page, wide");
+    resize(cx, crate::MIN_WINDOW_WIDTH_PX);
+    assert_header(cx, false, "a page, smallest window");
+    // Scrolling by hand works there too, and stays.
+    let away = bar.scroll_away(cx);
+    render_frames(cx, bar.window);
+    assert_eq!(bar.measure(cx).1, away);
+    resize(cx, super::TEST_WINDOW_WIDTH);
+    let again = assert_header(cx, false, "wide again");
+    assert_eq!(again, roomy, "with room everything stands as designed");
+
+    // A panel with a route in words and a long name.
+    let mut addon = super::panels::registered_mission_control_addon();
+    ROUTED.clone_into(&mut addon.manifest.id);
+    "A panel with a long name".clone_into(&mut addon.manifest.name);
+    addon.manifest.url = Some("https://a-long-instance-name.panel.example.test/".to_owned());
+    bar.update(cx, |app, cx| {
+        app.set_panel_addons_for_test(vec![addon], cx);
+        app.select_right_panel_tab(RightPanelTab::Addon(ROUTED.to_owned()), cx);
+    });
+    for (window, panel) in [
+        (super::TEST_WINDOW_WIDTH, 900.0),
+        (super::TEST_WINDOW_WIDTH, 420.0),
+        (super::TEST_WINDOW_WIDTH, 360.0),
+        (crate::MIN_WINDOW_WIDTH_PX, 360.0),
+    ] {
+        resize(cx, window);
+        bar.set_width(cx, panel);
+        assert_header(
+            cx,
+            true,
+            &format!("a route, {panel}px in a {window}px window"),
+        );
+    }
+}
+
 #[gpui_kit::test]
 fn a_tab_bar_scrolled_by_hand_stays_until_something_changes(cx: &mut TestAppContext) {
     let bar = seven_panels(cx);
@@ -299,6 +397,7 @@ fn the_open_panel_tab_is_in_view_after_a_relaunch(cx: &mut TestAppContext) {
     let (window, app) = mount_two_thread_app(cx);
     let bar = Bar { window, app };
     bar.update(cx, |app, cx| {
+        app.run_terminals_on_servers_for_test();
         app.set_thread_panels_path_for_test(path.clone(), cx);
         app.learn_primary_environment_for_test("nick", cx);
         app.select_thread("thread-selected", cx);
