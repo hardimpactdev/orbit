@@ -468,8 +468,10 @@ pub fn bar_fill(tokens: &Tokens) -> Hsla {
     to_hsla(card_solid_fill(tokens)).blend(to_hsla(bar_control_fill(tokens)))
 }
 
-/// The line around a docked bar's containers. A light surface needs more of it to show as much.
-fn bar_control_border(tokens: &Tokens) -> Hsla {
+/// The line around a docked bar's containers and a [`thread_card`]. A light surface needs more of
+/// it to show as much.
+#[must_use]
+pub fn bar_control_border(tokens: &Tokens) -> Hsla {
     to_hsla(match tokens.appearance {
         Appearance::Dark => tokens.shell_inner_border,
         Appearance::Light => tokens.shell_inner_border.with_alpha(0.13),
@@ -552,6 +554,13 @@ fn bar_surface(tokens: &Tokens, element: Div) -> Div {
         .bg(to_hsla(bar_control_fill(tokens)))
         .border_1()
         .border_color(bar_control_border(tokens))
+}
+
+/// The lab's `.thread-card`: a card that floats over the thread (the thread details, a row's hover
+/// card), with the corners, fill and line of a docked bar's containers. The fill is opaque, as it
+/// lies over messages. The caller adds the card's own shadow.
+pub fn thread_card(tokens: &Tokens) -> Div {
+    bar_surface(tokens, v_flex()).bg(bar_fill(tokens))
 }
 
 /// A docked bar's container for text of more than one line (the lab's `TextBox`). The caller sets

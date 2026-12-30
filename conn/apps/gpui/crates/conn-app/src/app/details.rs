@@ -33,11 +33,27 @@ impl ConnMacApp {
         self.thread_details.open = !self.thread_details.open;
         self.thread_details.scripts_menu_open = false;
         self.thread_details.copy_menu = None;
+        self.thread_details.return_focus = None;
         if self.thread_details.open {
+            self.thread_details.return_focus = window.focused(cx);
             window.focus(&self.focus_handle, cx);
             self.refresh_thread_details(cx);
         }
         cx.notify();
+    }
+
+    /// After Escape closed the card, gives the keyboard back to what had it before the card,
+    /// unless it moved elsewhere or its place is gone meanwhile.
+    pub(super) fn return_details_focus(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.thread_details.open {
+            return;
+        }
+        if let Some(opener) = self.thread_details.return_focus.take()
+            && self.focus_handle.is_focused(window)
+            && self.focus_handle.contains(&opener, window)
+        {
+            window.focus(&opener, cx);
+        }
     }
 
     /// Loads VCS status (`vcs.refreshStatus`) and scheduled tasks for the open thread.
