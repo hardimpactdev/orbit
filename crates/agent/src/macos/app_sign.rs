@@ -69,6 +69,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use flate2::bufread::GzDecoder;
+use futures::TryStreamExt as _;
+use orbit_agent::Uplink;
 use orbit_agent::lane::Lane;
 use orbit_bulk::staging::Stored;
 use orbit_proto::ActionError;
@@ -338,9 +340,10 @@ impl tokio::io::AsyncRead for SyncFileReader {
     }
 }
 
-/// Real JetStream object channel bridging the blocking order thread to NATS in/out buckets.
+/// The node's in- and out-bucket for the blocking order thread. The Hub's object relay reads the first over either transport, and
+/// only NATS takes what goes into the second.
 pub(crate) struct JetStreamObjectChannel {
-    pub(crate) client: async_nats::Client,
+    pub(crate) uplink: Uplink,
     pub(crate) runtime: tokio::runtime::Handle,
     pub(crate) prefix: String,
     pub(crate) node: String,
@@ -367,13 +370,13 @@ impl ObjectChannel for JetStreamObjectChannel {
     ) -> Result<(u64, String), String> {
         let limit = expected.bytes;
         let mut out = create_input(dest)?;
-        let mut reader = object::Reader::new(self.client.clone(), &self.prefix, &self.node, name);
+        let mut chunks = std::pin::pin!(self.uplink.object(name));
         let mut hasher = Sha256::new();
         let mut total = 0u64;
         self.runtime.block_on(async {
             tokio::time::timeout(TRANSFER_TIMEOUT, async {
-                while let Some(chunk) = reader
-                    .next()
+                while let Some(chunk) = chunks
+                    .try_next()
                     .await
                     .map_err(|_| "failed to read input archive from object relay".to_owned())?
                 {
@@ -399,7 +402,11 @@ impl ObjectChannel for JetStreamObjectChannel {
 
     fn upload(&self, name: &str, src: &Path, limit: u64) -> Result<(u64, String), String> {
         let mut reader = SyncFileReader(open_output(src, limit)?);
-        let js = async_nats::jetstream::new(self.client.clone());
+        let client = self
+            .uplink
+            .nats()
+            .ok_or("signed archive upload failed (the order names NATS as its carrier, and the agent is not there)")?;
+        let js = async_nats::jetstream::new(client.clone());
         let bucket = self.out_bucket();
         let written = self.runtime.block_on(async {
             tokio::time::timeout(

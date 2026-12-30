@@ -269,7 +269,7 @@ impl Worker<'_> {
             return Err(REFUSED);
         }
         let journal =
-            Journal::open(&crate::macos::nats::journal_dir(self.state)).map_err(|_| REFUSED)?;
+            Journal::open(&crate::macos::context::journal_dir(self.state)).map_err(|_| REFUSED)?;
         let fence = format!("{op}.provider-template.fenced.0");
         let pending = self.state.join(PENDING);
         let saved: Option<Run> = match fs::read(&pending) {

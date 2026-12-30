@@ -67,7 +67,7 @@ exec "$SHELL" "$@"
 // independently of scans and network-change events, to reconcile drift
 // after confirmation and retry busy hosts without a full Tool order. An
 // agent that runs from Orbit.app is no agent Tool and has no version.
-pub(super) fn on_state_tick(ctx: &std::sync::Arc<super::nats::MacContext>) {
+pub(super) fn on_state_tick(ctx: &std::sync::Arc<super::context::MacContext>) {
     if ctx.awaiting_fixed_path {
         return;
     }

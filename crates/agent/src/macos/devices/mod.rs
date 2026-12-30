@@ -11,7 +11,7 @@ mod host;
 mod job;
 mod relay;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::{
     fmt, fs,
@@ -33,7 +33,7 @@ use serde_json::Value;
 use tokio::sync::{Notify, watch};
 use zeroize::Zeroizing;
 
-use super::{nats::ToolOrderParams, sync::MacSync};
+use super::{orders::ToolOrderParams, sync::MacSync};
 pub(super) use host::LiveHost;
 use host::{Host, Sdks, User};
 pub(crate) use job::user_main;

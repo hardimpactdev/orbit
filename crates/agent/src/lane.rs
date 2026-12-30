@@ -118,11 +118,6 @@ pub fn mismatch() -> ActionError {
 /// Asks the Hub something about the bulk lane, as this node.
 pub type Ask = Box<dyn Fn(Request) -> BoxFuture<'static, Result<Reply, Error>> + Send + Sync>;
 
-/// Asks [`over`] the node's NATS connection.
-pub fn over_nats(client: async_nats::Client, prefix: &str, node: &str) -> Ask {
-    over(Uplink::over_nats(client, prefix, node))
-}
-
 /// Asks the Hub as the node that `uplink` is there, and again while the Hub restarts.
 pub fn over(uplink: Uplink) -> Ask {
     Box::new(move |request| {
