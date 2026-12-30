@@ -9,10 +9,11 @@
 //! 1. The inner Incus is ready and every inner guest runs (a stopped one is started). The inner volume and the Hub
 //!    guest's root have room ([`MIN_FREE`]), read here and again before the proof: a fleet about to run out of disk
 //!    fails naming what is full, not as an unhealthy Hub.
-//! 2. **Runtime** ([`runtime`]): the Hub's guest must hold and run one runtime (both units on `current`'s binaries,
-//!    an agent beside it). It is kept for the commit when its provenance record names that identity and the commit (a
+//! 2. **Runtime** ([`runtime`]): the Hub's guest must hold and run one runtime (its units on `current`'s binaries,
+//!    `orbit-bus` among them when the runtime has one, and an agent beside it). It is kept for the commit when its provenance record names that identity and the commit (a
 //!    copy of a seed, on any branch), when `VERSION` names the commit and `current` holds the workspace's own build, or
-//!    when the release planner of a trusted main commit finds neither binary changed since the recorded one. Otherwise a
+//!    when the release planner of a trusted main commit finds no binary changed since the recorded one, and never while
+//!    its Hub could run beside a message bus it does not have. Otherwise a
 //!    pending publish of the commit is completed, or the runtime is published with the fan-out tooling the fleet carries
 //!    ([`RUNTIME_REFRESH`]) from the recorded binaries and verified `builds-main` binaries. A commit on `main` has no
 //!    other source: a pair that is missing or does not verify fails the phase, and nothing is built in its place. Only
@@ -20,8 +21,9 @@
 //!    A published runtime must then name the commit and the guest must hold and run exactly what was handed over.
 //!    A new task copy ([`prove_seed`]) is checked out at a newer commit than its seed and keeps the seed's fleet: the
 //!    record must name the seed's commit and the identity that runs, else the phase fails here, before any change.
-//! 3. The inner Hub answers `/api/v1/hub/status` with its database and NATS up; a kept runtime from before that
-//!    route answers `/api/v1/gateway/status`.
+//! 3. The inner Hub answers `/api/v1/hub/status` with its database up, and `/api/v1/realtime` names a message bus that can
+//!    be used. A runtime without `orbit-bus` shows NATS up in its status instead; one from before that route answers
+//!    `/api/v1/gateway/status`.
 //! 4. **Agents:** every node runs the Hub's agent (the SHA-256 of its running process's executable is that of
 //!    `/opt/orbit-agent/current/bin/orbit-agent` in the Hub's guest). Every guest mounts the container's one
 //!    `/srv/orbit-agent` read-only there, so a publish reaches them all. The nodes that run another agent restart at
@@ -48,7 +50,9 @@
 //! Git. The agent reads the commit's regular files from the node's mirror, so workspace edits cannot run as root.
 //! Publishes without a trusted refresh script retain the agent's bundled
 //! `orbit-runtime-refresh`, which re-renders the inner broker's config with `orbit-hub nats-config` and restarts
-//! `nats-server` when it changes before restarting `orbit-hub`. Only the one-time host-side bootstrap steps
+//! `nats-server` when it changes before restarting `orbit-hub`. It then starts `orbit-bus` on the config that
+//! `orbit-hub bus-config` prints, once the new Hub migrated its database, and brings the former runtime back when the Hub
+//! does not get on it. Only the one-time host-side bootstrap steps
 //! (`hub_db_ready`, initial `nats_auth_ensure` seed and include setup) stay outside the phase; a fleet that lacks
 //! them fails the Hub status check instead of being taken into a seed.
 //! The inner Hub is a separate fleet the outer agent has no NATS link to, so its health is read over its API with
@@ -655,9 +659,11 @@ impl Budget {
     }
 }
 
-/// The inner Hub's own status: it answers, and its database and NATS are up. The runtime step may keep a recorded
-/// runtime from before `/hub/status`, which serves the same status at `/gateway/status`: only a 404 asks there.
-fn hub_ready(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<(), String> {
+/// The inner Hub is ready: it answers, its database is up, and so is what its fleet runs on. In a runtime with a message
+/// `bus` that is a bus the Hub can use now, whatever it says of NATS; in one from before it, NATS. The runtime step may
+/// keep a recorded runtime from before `/hub/status`, which serves the same status at `/gateway/status`: only a 404 asks
+/// there.
+fn hub_ready(sh: &mut impl Inside, fleet: &NestedFleet, bus: bool) -> Result<(), String> {
     let status = match api_get(sh, fleet, "/hub/status") {
         Err(error) if error.contains("returned error: 404") => {
             api_get(sh, fleet, "/gateway/status")?
@@ -665,8 +671,19 @@ fn hub_ready(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<(), String> {
         answer => answer?,
     };
     let data = &status["data"];
-    if data["database_ok"] == true && data["nats_connected"] == true {
+    let database = data["database_ok"] == true;
+    if bus && database {
+        let realtime = api_get(sh, fleet, "/realtime")?;
+        return if usable_bus(&realtime["data"]["bus"]) {
+            Ok(())
+        } else {
+            Err("database_ok true, and no usable message bus".into())
+        };
+    }
+    if database && data["nats_connected"] == true {
         Ok(())
+    } else if bus {
+        Err(format!("database_ok {}", data["database_ok"]))
     } else {
         Err(format!(
             "database_ok {}, nats_connected {}",
@@ -675,16 +692,29 @@ fn hub_ready(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<(), String> {
     }
 }
 
+/// Whether the Hub's `bus` says where the message bus is and what to trust it by. It is null while the Hub cannot use it.
+fn usable_bus(bus: &Value) -> bool {
+    bus["endpoints"]
+        .as_array()
+        .is_some_and(|endpoints| !endpoints.is_empty())
+        && bus["root"].as_str().is_some_and(|root| !root.is_empty())
+}
+
 /// Waits for [`hub_ready`] within [`HUB_WAIT`].
-fn wait_hub(sh: &mut impl Inside, fleet: &NestedFleet, budget: &Budget) -> Result<(), ActionError> {
-    let mut ready = hub_ready(sh, fleet);
+fn wait_hub(
+    sh: &mut impl Inside,
+    fleet: &NestedFleet,
+    bus: bool,
+    budget: &Budget,
+) -> Result<(), ActionError> {
+    let mut ready = hub_ready(sh, fleet, bus);
     for wait in ProbeBackoff::new(HUB_WAIT) {
         if ready.is_ok() {
             break;
         }
         budget.secs(sh, 0, "gateway")?;
         sh.pause(wait);
-        ready = hub_ready(sh, fleet);
+        ready = hub_ready(sh, fleet, bus);
     }
     ready.map_err(|e| unhealthy("gateway", e))
 }
@@ -862,7 +892,7 @@ fn heard_since(
 
 /// Puts every node on the Hub's agent `wanted` through the shared mount (`agents` in [`builds`], which refuses a wrong
 /// mount of any guest before it stops anything); then waits until each node that changed runs it and the Hub heard from
-/// it since. A NATS or Hub that a kept runtime still ran from the previous build moves first, and the Hub is ready again
+/// it since. A unit of the Hub's guest that a kept runtime still ran from the previous build moves first, and the Hub is ready again
 /// before anything else. `behind` are the nodes that ran another agent, with what they ran. Answers whether an agent
 /// changed: an unfinished conversion counts, also where the agent already matched, so the roles converge after it.
 fn switch_agents(
@@ -870,6 +900,7 @@ fn switch_agents(
     fleet: &NestedFleet,
     behind: &[(&str, Option<String>)],
     wanted: &str,
+    bus: bool,
     budget: &Budget,
 ) -> Result<bool, ActionError> {
     let secs = budget.secs(sh, budget::AGENTS, "agent")?;
@@ -892,7 +923,7 @@ fn switch_agents(
         }
     }
     if moved {
-        wait_hub(sh, fleet, budget)?;
+        wait_hub(sh, fleet, bus, budget)?;
     }
     let before = |node: &str| behind.iter().find(|(n, _)| *n == node);
     let mut pending: Vec<&str> = fleet
@@ -1030,7 +1061,8 @@ fn phase(
         )?,
     };
     let mut changed = Vec::new();
-    if let Some((hub, agent)) = &rt.expected {
+    let mut bus = before.bus.is_some();
+    if let Some(files) = &rt.expected {
         changed.push("runtime");
         let built = runtime_commit(sh, fleet);
         if built.as_deref() != Some(commit) {
@@ -1050,22 +1082,25 @@ fn phase(
             |sh| identity(sh, fleet),
             runtime::Identity::starting,
         )?;
-        if !after.consistent() || after.hub != *hub || after.agent != *agent {
+        if !after.consistent() || after.files() != *files {
             return Err(unhealthy(
                 "runtime",
                 format_args!(
-                    "the Hub's guest does not hold and run the published binaries (orbit-hub {} runs {}, agent {}); a retry publishes them again",
+                    "the Hub's guest does not hold and run the published binaries (orbit-hub {} runs {}, orbit-bus {} runs {}, agent {}); a retry publishes them again",
                     short(&after.hub),
                     short(&after.running_hub),
+                    short(after.bus.as_ref().map_or("", |bus| &bus.binary)),
+                    short(&after.running_bus),
                     short(&after.agent),
                 ),
             ));
         }
+        bus = after.bus.is_some();
     }
 
     let runtime_ms = lap(sh.now());
-    // 3. The inner Hub answers with its database and NATS up.
-    wait_hub(sh, fleet, &budget)?;
+    // 3. The inner Hub answers with its database up, on the message bus or, without one, on NATS.
+    wait_hub(sh, fleet, bus, &budget)?;
 
     let hub_ready_ms = lap(sh.now());
     // 4. Every node runs the Hub's agent from the shared mount; after a runtime switch, the join.
@@ -1092,7 +1127,7 @@ fn phase(
             behind.push((node.as_str(), runs));
         }
     }
-    if switch_agents(sh, fleet, &behind, &wanted, &budget)? {
+    if switch_agents(sh, fleet, &behind, &wanted, bus, &budget)? {
         changed.push("agents");
     }
     let agents_ms = lap(sh.now());
@@ -1149,7 +1184,7 @@ fn phase(
                 }
             }
             if problems.is_empty() {
-                match hub_ready(sh, fleet) {
+                match hub_ready(sh, fleet, bus) {
                     Ok(()) => break,
                     Err(e) => problems.push(format!("gateway: {e}")),
                 }
@@ -1164,7 +1199,11 @@ fn phase(
     }
     // The record names what was proved: the identity read now, which must still be the one the step settled on.
     let proved = identity(sh, fleet);
-    if !proved.consistent() || proved.runtime_id != runtime_id || proved.agent != wanted {
+    if !proved.consistent()
+        || proved.runtime_id != runtime_id
+        || proved.agent != wanted
+        || proved.bus.is_some() != bus
+    {
         return Err(unhealthy(
             "runtime",
             "the Hub's guest changed its runtime during the proof",
@@ -1178,6 +1217,10 @@ fn phase(
         agent_sha256: wanted,
         hub: rt.hub.clone(),
         agent: rt.agent.clone(),
+        bus: proved
+            .bus
+            .zip(rt.bus.clone())
+            .map(|(files, built)| runtime::BusRecord { files, built }),
     };
     let provenance = serde_json::to_string(&provenance).map_err(|e| unhealthy("record", e))?;
     sh.outer(
@@ -1366,6 +1409,9 @@ pub(super) mod tests {
     const G0: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     const BUILT_GW: &str = "2222222222222222222222222222222222222222222222222222222222222222";
     const BUILT_AG: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+    const BUILT_BUS: &str = "7777777777777777777777777777777777777777777777777777777777777777";
+    const PUB_BUS: &str = "8888888888888888888888888888888888888888888888888888888888888888";
+    const UNIT: &str = "9999999999999999999999999999999999999999999999999999999999999999";
     const PUB_GW: &str = "4444444444444444444444444444444444444444444444444444444444444444";
     const PUB_AG: &str = "5555555555555555555555555555555555555555555555555555555555555555";
     const NATS: &str = "6666666666666666666666666666666666666666666666666666666666666666";
@@ -1655,6 +1701,19 @@ systemctl() {{
         running_hub: Option<String>,
         /// The SHA-256 of `target/release/orbit-hub` and `orbit-agent`, when both are there.
         target: Option<(String, String)>,
+        /// The checkout has the message bus, and the SHA-256 of the unit it has for it.
+        bus_unit: Option<&'static str>,
+        /// `target/release/orbit-bus` and `orbit-bus.service`.
+        target_bus: Option<String>,
+        target_bus_unit: Option<String>,
+        /// The runtime's Hub has `bus-config`, and its message bus with what its unit runs (none: the same).
+        bus_hub: bool,
+        bus: Option<runtime::BusFiles>,
+        running_bus: Option<String>,
+        /// The Hub says that it cannot use the message bus.
+        bus_down: bool,
+        /// The Hub is one that no longer speaks NATS.
+        bus_only: bool,
         pending: String,
         /// How many publishes fail after `current` and `VERSION` moved, before the Hub restarts and the agent
         /// folder moves; and whether the units never pick up a new runtime.
@@ -1734,6 +1793,10 @@ systemctl() {{
             self.target = Some(match binary {
                 Binary::Hub => (digest.into(), a),
                 Binary::Agent => (g, digest.into()),
+                Binary::Bus => {
+                    self.target_bus = Some(digest.into());
+                    return;
+                }
             });
         }
 
@@ -1828,6 +1891,17 @@ systemctl() {{
                         ));
                     }
                     let running = self.running_hub.clone().unwrap_or_else(|| current.clone());
+                    let mut files = files;
+                    if self.bus_hub {
+                        files += "bus_hub yes\n";
+                    }
+                    if let Some(bus) = &self.bus {
+                        let running = self.running_bus.as_ref().unwrap_or(&bus.binary);
+                        files += &format!(
+                            "current_orbit-bus {}\nbus_unit {}\nstate_orbit-bus active\nrunning_orbit-bus {running}\n",
+                            bus.binary, bus.unit
+                        );
+                    }
                     let mut out = format!(
                         "system running\n{files}state_orbit-gateway active\nrunning_orbit-gateway {running}\nstate_nats-server active\nrunning_nats-server {NATS}\n"
                     );
@@ -1870,10 +1944,19 @@ systemctl() {{
                     {
                         let nats = !self.nats_down && self.nats_moves == 0;
                         self.nats_moves = self.nats_moves.saturating_sub(1);
+                        if self.bus_only {
+                            return Ok(json!({"data": {"database_ok": true}}).to_string());
+                        }
                         return Ok(
                             json!({"data": {"database_ok": true, "nats_connected": nats}})
                                 .to_string(),
                         );
+                    }
+                    if url.ends_with("/realtime") {
+                        let bus = (self.bus.is_some() && !self.bus_down).then(|| {
+                            json!({"endpoints": ["quic://10.232.2.11:4470"], "root": "synthetic root"})
+                        });
+                        return Ok(json!({"data": {"bus": bus}}).to_string());
                     }
                     let node = url.rsplit('/').next().unwrap().to_owned();
                     let seen = if let Some(seen) = self.seen.get(&node) {
@@ -1956,6 +2039,17 @@ systemctl() {{
                 ["sh", "-c", READ_RECORDS, "sh", RUNTIME_REFRESH] => {
                     Ok(self.tool_digest(RUNTIME_REFRESH))
                 }
+                ["sha256sum", "--", bus] if bus.ends_with("/orbit-bus") => self
+                    .target_bus
+                    .as_ref()
+                    .map(|digest| format!("{digest}  orbit-bus\n"))
+                    .ok_or_else(|| "sha256sum: No such file or directory".into()),
+                ["sha256sum", "--", bus, _] if bus.ends_with("/orbit-bus") => self
+                    .target_bus
+                    .as_ref()
+                    .zip(self.target_bus_unit.as_ref())
+                    .map(|(b, u)| format!("{b}  orbit-bus\n{u}  orbit-bus.service\n"))
+                    .ok_or_else(|| "sha256sum: No such file or directory".into()),
                 ["sha256sum", "--", _, _] => self
                     .target
                     .as_ref()
@@ -1972,6 +2066,7 @@ systemctl() {{
                                     self.set_target(Binary::Hub, BUILT_GW)
                                 }
                                 "orbit-agent" => self.set_target(Binary::Agent, BUILT_AG),
+                                "orbit-bus" => self.set_target(Binary::Bus, BUILT_BUS),
                                 _ => panic!("unexpected fleet package {p}"),
                             }
                         }
@@ -1979,7 +2074,23 @@ systemctl() {{
                         self.clock += self.build_takes;
                         Ok(String::new())
                     } else if command.contains("Cargo.toml") {
-                        Ok("gateway\n".into())
+                        // Every checkout with the message bus has the Hub's current crate.
+                        let bus = self.bus_unit.is_some();
+                        Ok(if bus { "hub\n" } else { "gateway\n" }.into())
+                    } else if command
+                        .contains("if test -f crates/agent/assets/systemd/orbit-bus.service")
+                    {
+                        Ok(if self.bus_unit.is_some() {
+                            "bus\n"
+                        } else {
+                            "none\n"
+                        }
+                        .into())
+                    } else if command
+                        .contains("install -m 0644 crates/agent/assets/systemd/orbit-bus.service")
+                    {
+                        self.target_bus_unit = self.bus_unit.map(str::to_owned);
+                        Ok(String::new())
                     } else if command.contains("git rev-parse HEAD") {
                         Ok(if !command.contains(&self.head) {
                             "other\n"
@@ -2019,10 +2130,13 @@ systemctl() {{
                     }
                 }
                 ["sh", "-c", script, "sh", path, ..]
-                    if *script == runtime::CHECK_HUB || *script == runtime::CHECK_AGENT =>
+                    if [runtime::CHECK_HUB, runtime::CHECK_AGENT, runtime::CHECK_BUS]
+                        .contains(script) =>
                 {
                     let binary = if path.contains("orbit-hub") {
                         Binary::Hub
+                    } else if path.contains("orbit-bus") {
+                        Binary::Bus
                     } else {
                         Binary::Agent
                     };
@@ -2036,6 +2150,8 @@ systemctl() {{
                     self.installed.push((*to).to_owned());
                     if to.ends_with("orbit-hub") {
                         self.set_target(Binary::Hub, PUB_GW);
+                    } else if to.ends_with("orbit-bus") {
+                        self.set_target(Binary::Bus, PUB_BUS);
                     } else {
                         self.set_target(Binary::Agent, PUB_AG);
                     }
@@ -2059,6 +2175,14 @@ systemctl() {{
                     }
                     self.hub_agent = agent;
                     self.running_hub = self.units_stuck.then_some(old);
+                    // The script takes the bus with a Hub that has it, and refuses one without.
+                    self.bus_hub = self.bus_unit.is_some();
+                    self.bus = None;
+                    if self.bus_hub {
+                        let files = self.target_bus.clone().zip(self.target_bus_unit.clone());
+                        let (binary, unit) = files.ok_or("target/release has no orbit-bus")?;
+                        self.bus = Some(runtime::BusFiles { binary, unit });
+                    }
                     Ok(String::new())
                 }
                 [
@@ -2313,6 +2437,7 @@ systemctl() {{
             agent: runtime::Built::Build {
                 commit: commit.into(),
             },
+            bus: None,
         }
     }
 
@@ -2890,6 +3015,7 @@ systemctl() {{
                     agent_sha256: BUILT_AG.into(),
                     hub: runtime::Built::Build { commit: C1.into() },
                     agent: runtime::Built::Build { commit: C1.into() },
+                    bus: None,
                     proved: None,
                 })
                 .unwrap();
@@ -2963,6 +3089,222 @@ systemctl() {{
             "three retries for each of the three guests, no fixed wait"
         );
         assert_eq!(proved(&sh).commit, C1);
+    }
+
+    fn asked_bus(sh: &Fleet) -> bool {
+        sh.ran.iter().any(|r| r.ends_with("/api/v1/realtime"))
+    }
+
+    /// A fleet whose Hub can run beside a message bus, at a checkout that has it. With `bus` it runs one.
+    fn bus_fleet(bus: bool) -> Fleet {
+        let files = runtime::BusFiles {
+            binary: PUB_BUS.into(),
+            unit: UNIT.into(),
+        };
+        let mut sh = Fleet {
+            bus_hub: true,
+            bus_unit: Some(UNIT),
+            ..recorded().settled()
+        };
+        if bus {
+            sh.provenance = serde_json::to_string(&runtime::Record {
+                bus: Some(runtime::BusRecord {
+                    files: files.clone(),
+                    built: runtime::Built::Published {
+                        commit: C1.into(),
+                        sha256: "d".repeat(64),
+                    },
+                }),
+                ..record(C1)
+            })
+            .unwrap();
+            sh.target_bus = Some(files.binary.clone());
+            sh.target_bus_unit = Some(files.unit.clone());
+            sh.bus = Some(files);
+        }
+        sh
+    }
+
+    /// The record names the commit, and the planner finds nothing changed: neither keeps a runtime from before the message
+    /// bus. Its Hub and agent stay as they are, and only the bus is downloaded.
+    #[test]
+    fn a_runtime_from_before_the_bus_gets_it_at_its_next_refresh() {
+        for (commit, chain) in [(C1, vec![C1]), (C2, vec![C2, C1])] {
+            let mut sh = bus_fleet(false);
+            sh.head = commit.into();
+            sh.chain = chain.into_iter().map(String::from).collect();
+            sh.plans = [(C1.into(), vec![])].into();
+            let mut builds = Builds {
+                pairs: vec![(Binary::Bus, C1.into())],
+                ..Builds::default()
+            };
+            let origin = trusting(&[C1, C2], &mut builds);
+            let out = converge(&mut sh, &fleet(), commit, &records(), origin).unwrap();
+            assert_eq!(out["changed"], json!(["runtime"]), "{commit}");
+            assert_eq!(out["runtime"]["bus"]["from"], "published");
+            assert_eq!(builds.fetched, [Binary::Bus.asset(C1)]);
+            assert!(sh.built.is_empty());
+            let now = proved(&sh);
+            assert_eq!(
+                (now.hub_sha256.as_str(), now.agent_sha256.as_str()),
+                (G0, NEW)
+            );
+            assert_eq!((&now.hub, &now.agent), (&record(C1).hub, &record(C1).agent));
+            let bus = now.bus.expect("the record names the bus");
+            assert_eq!(
+                (bus.files.binary.as_str(), bus.files.unit.as_str()),
+                (PUB_BUS, UNIT)
+            );
+            // The next deploy of the commit has nothing left to do.
+            sh.ran.clear();
+            let out = converge(&mut sh, &fleet(), commit, &records(), Origin::local()).unwrap();
+            assert_eq!(
+                (&out["runtime"]["kept"], &out["changed"]),
+                (&json!("record"), &json!([]))
+            );
+        }
+    }
+
+    /// Seeds from before the message bus still give task copies, which stay on NATS as their seed was proved.
+    #[test]
+    fn a_task_copy_of_a_seed_from_before_the_bus_stays_on_nats() {
+        let mut sh = bus_fleet(false);
+        let out = prove_seed(&mut sh, &fleet(), C1, &records()).unwrap();
+        assert_eq!(out["runtime"]["kept"], "record");
+        assert!(!asked_bus(&sh) && !sh.ran.iter().any(|r| r == RUNTIME_REFRESH));
+        assert_eq!(proved(&sh).bus, None);
+        sh.nats_down = true;
+        let err = prove_seed(&mut sh, &fleet(), C1, &records()).unwrap_err();
+        assert!(err.to_string().contains("nats_connected false"), "{err}");
+
+        // A copy of a seed with the bus is proved on it.
+        let mut sh = bus_fleet(true);
+        sh.nats_down = true;
+        prove_seed(&mut sh, &fleet(), C1, &records()).unwrap();
+        assert!(proved(&sh).bus.is_some());
+        sh.running_bus = Some(OLD.into());
+        prove_seed(&mut sh, &fleet(), C1, &records()).unwrap_err();
+    }
+
+    /// With the message bus in the runtime only that bus counts: a Hub that says nothing of NATS is ready on it, and one that
+    /// is on NATS and not on the bus is not.
+    #[test]
+    fn a_hub_is_ready_on_its_bus_without_nats_and_never_without_its_bus() {
+        let mut sh = bus_fleet(true);
+        sh.bus_only = true;
+        let out = converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap();
+        assert_eq!(out["runtime"]["kept"], "record");
+        assert!(asked_bus(&sh));
+
+        let mut sh = bus_fleet(true);
+        sh.bus_down = true;
+        let err = converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap_err();
+        assert_eq!(err.code(), UNHEALTHY);
+        assert!(err.to_string().contains("no usable message bus"), "{err}");
+        assert!(!err.to_string().contains("synthetic root"));
+        assert!(!sh.ran.iter().any(|r| r.starts_with(FLEET_TOOL)));
+
+        for unusable in [
+            json!(null),
+            json!({}),
+            json!({"endpoints": [], "root": "r"}),
+            json!({"endpoints": ["quic://10.232.2.11:4470"], "root": ""}),
+            json!({"endpoints": ["quic://10.232.2.11:4470"]}),
+        ] {
+            assert!(!usable_bus(&unusable), "{unusable}");
+        }
+    }
+
+    /// A commit on main takes all three binaries from CI, and fails when the bus is not there. A branch builds it.
+    #[test]
+    fn the_bus_comes_from_main_or_from_the_local_build() {
+        let pairs = |all: &[Binary]| Builds {
+            pairs: all.iter().map(|b| (*b, C2.into())).collect(),
+            ..Builds::default()
+        };
+        let changed = || {
+            let mut sh = bus_fleet(true);
+            sh.plans = [(C1.into(), vec!["orbit-hub", "orbit-agent", "orbit-bus"])].into();
+            sh
+        };
+        let mut sh = changed();
+        let mut builds = pairs(&Binary::ALL);
+        converge(
+            &mut sh,
+            &fleet(),
+            C2,
+            &records(),
+            trusting(&[C1, C2], &mut builds),
+        )
+        .unwrap();
+        assert_eq!(builds.fetched, Binary::ALL.map(|b| b.asset(C2)));
+        assert_eq!(proved(&sh).bus.unwrap().files.binary, PUB_BUS);
+        assert!(sh.built.is_empty());
+
+        let without = [Binary::Hub, Binary::Agent];
+        let mut sh = changed();
+        let mut builds = pairs(&without);
+        let err = converge(
+            &mut sh,
+            &fleet(),
+            C2,
+            &records(),
+            trusting(&[C1, C2], &mut builds),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("orbit-bus: "), "{err}");
+        assert!(sh.built.is_empty() && builds.fetched.is_empty());
+        assert!(!sh.ran.iter().any(|r| r == RUNTIME_REFRESH));
+
+        let mut sh = changed();
+        let mut builds = pairs(&without);
+        converge(
+            &mut sh,
+            &fleet(),
+            C2,
+            &records(),
+            trusting(&[C1], &mut builds),
+        )
+        .unwrap();
+        assert_eq!(sh.built, ["orbit-hub,orbit-agent,orbit-bus"]);
+        assert_eq!(proved(&sh).bus.unwrap().files.binary, BUILT_BUS);
+
+        // A build that does not verify is never installed.
+        let mut sh = changed();
+        sh.bad_staged = vec![Binary::Bus];
+        let mut builds = pairs(&Binary::ALL);
+        converge(
+            &mut sh,
+            &fleet(),
+            C2,
+            &records(),
+            trusting(&[C1, C2], &mut builds),
+        )
+        .unwrap_err();
+        assert!(sh.installed.is_empty());
+    }
+
+    /// A pending publish that an agent from before the message bus wrote cannot run again for a checkout that has it: the
+    /// script refuses that Hub without its bus.
+    #[test]
+    fn a_pending_publish_without_the_bus_of_its_commit_is_not_repeated() {
+        let mut sh = bus_fleet(false);
+        sh.head = C2.into();
+        sh.target = Some((BUILT_GW.into(), BUILT_AG.into()));
+        let build = runtime::Built::Build { commit: C2.into() };
+        sh.pending = serde_json::to_string(&runtime::Pending {
+            commit: C2.into(),
+            hub_sha256: BUILT_GW.into(),
+            agent_sha256: BUILT_AG.into(),
+            hub: build.clone(),
+            agent: build,
+            bus: None,
+            proved: None,
+        })
+        .unwrap();
+        converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap();
+        assert_eq!(sh.built, ["orbit-hub,orbit-agent,orbit-bus"]);
+        assert!(proved(&sh).bus.is_some());
     }
 
     /// A unit read mid-restart is active and runs nothing yet (its main process is still `systemd-executor`): the
@@ -3797,27 +4139,27 @@ systemctl() {{
             "app-prod".into(),
             prod + chrono::Duration::milliseconds(100),
         );
-        assert!(switch_agents(&mut sh, &fleet(), &behind, NEW, &budget).unwrap());
+        assert!(switch_agents(&mut sh, &fleet(), &behind, NEW, false, &budget).unwrap());
         assert_eq!(sh.pauses, 0);
         sh.seen.insert("app-prod".into(), prod);
         sh.seen
             .insert("app-dev".into(), dev - chrono::Duration::milliseconds(1));
-        let err = switch_agents(&mut sh, &fleet(), &behind, NEW, &budget).unwrap_err();
+        let err = switch_agents(&mut sh, &fleet(), &behind, NEW, false, &budget).unwrap_err();
         assert!(err.message().contains("app-dev, app-prod"));
         // Without a stop time only a heartbeat from after the switch counts, and an unreadable one is refused.
         sh.switch_output = Some(String::new());
         sh.seen.insert("app-dev".into(), prod);
-        assert!(switch_agents(&mut sh, &fleet(), &behind[..1], NEW, &budget).is_err());
-        assert!(!switch_agents(&mut sh, &fleet(), &[], NEW, &budget).unwrap());
+        assert!(switch_agents(&mut sh, &fleet(), &behind[..1], NEW, false, &budget).is_err());
+        assert!(!switch_agents(&mut sh, &fleet(), &[], NEW, false, &budget).unwrap());
         // A converted node reports the stop of the agent on its own folder: an earlier heartbeat does not count.
         sh.switch_output = Some(format!("converted app-dev {}\n", dev.to_rfc3339()));
         sh.seen.insert("app-dev".into(), dev);
-        assert!(switch_agents(&mut sh, &fleet(), &[], NEW, &budget).is_err());
+        assert!(switch_agents(&mut sh, &fleet(), &[], NEW, false, &budget).is_err());
         sh.seen
             .insert("app-dev".into(), dev + chrono::Duration::milliseconds(1));
-        assert!(switch_agents(&mut sh, &fleet(), &[], NEW, &budget).unwrap());
+        assert!(switch_agents(&mut sh, &fleet(), &[], NEW, false, &budget).unwrap());
         sh.switch_output = Some("switched app-dev yesterday\n".into());
-        assert!(switch_agents(&mut sh, &fleet(), &behind[..1], NEW, &budget).is_err());
+        assert!(switch_agents(&mut sh, &fleet(), &behind[..1], NEW, false, &budget).is_err());
     }
 
     #[test]

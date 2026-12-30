@@ -104,6 +104,27 @@ fn number(value: &Value, path: &str) -> Result<i64> {
         .with_context(|| format!("missing integer {path}"))
 }
 
+/// The Hub has its database, and the message bus is up for it. Only a build whose `realtime` knows no bus needs NATS.
+fn ready(status: &Value, realtime: &Value) -> Result<()> {
+    ensure!(
+        status["database_ok"] == true,
+        "isolated Hub has no database"
+    );
+    let Some(bus) = realtime.get("bus") else {
+        ensure!(
+            status["nats_connected"] == true,
+            "isolated Hub is not connected to NATS"
+        );
+        return Ok(());
+    };
+    ensure!(
+        bus["endpoints"].as_array().is_some_and(|e| !e.is_empty())
+            && bus["root"].as_str().is_some_and(|root| !root.is_empty()),
+        "isolated Hub has no usable message bus"
+    );
+    Ok(())
+}
+
 #[expect(
     clippy::print_stdout,
     reason = "fan-out records the proof verdict from stdout"
@@ -167,10 +188,7 @@ impl Fleet {
             ),
         };
         let status = fleet.get("hub/status").await?;
-        ensure!(
-            status["database_ok"] == true && status["nats_connected"] == true,
-            "isolated Hub is not ready"
-        );
+        ready(&status, &fleet.get("realtime").await?)?;
         Ok(fleet)
     }
 
@@ -290,6 +308,34 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hub_is_ready_on_its_bus_and_only_a_build_without_one_needs_nats() {
+        let bus =
+            json!({"bus": {"endpoints": ["quic://10.232.2.11:4470"], "root": "synthetic root"}});
+        let (up, down) = (
+            json!({"database_ok": true, "nats_connected": true}),
+            json!({"database_ok": true, "nats_connected": false}),
+        );
+        // A Hub that is only on the bus says nothing of NATS.
+        for status in [&json!({"database_ok": true}), &up, &down] {
+            ready(status, &bus).expect("a usable bus is enough");
+        }
+        for unusable in [
+            json!({"bus": null}),
+            json!({"bus": {"endpoints": [], "root": "synthetic root"}}),
+            json!({"bus": {"endpoints": ["quic://10.232.2.11:4470"], "root": null}}),
+        ] {
+            let error = ready(&up, &unusable).expect_err("NATS does not stand in for the bus");
+            assert_eq!(error.to_string(), "isolated Hub has no usable message bus");
+        }
+        ready(&up, &json!({})).expect("a build from before the bus");
+        assert!(
+            ready(&down, &json!({})).is_err()
+                && ready(&json!({"database_ok": true}), &json!({})).is_err()
+        );
+        assert!(ready(&json!({"database_ok": false}), &bus).is_err());
+    }
 
     #[test]
     fn field_and_number_read_typed_pointers() {

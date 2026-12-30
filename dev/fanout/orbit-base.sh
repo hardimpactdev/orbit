@@ -13,9 +13,9 @@
 #              a runtime and a healthy Hub. Otherwise: set the base's memory limit, start it
 #              (capacity rule and guard), keep the inner hub.env (APP_KEY, ORBIT_DOMAIN_SUFFIX=test, WSS realtime),
 #              its egress proxy drop-in (<prefix>-egress-proxy.conf), and the inner guests' limits, bring /srv/workspace
-#              to main at origin/main, ensure the container-local Rust toolchain, build the runtime (gateway and agent,
-#              release, under the host's cargo slots) when it does not fit HEAD and switch the inner fleet to it
-#              (orbit-runtime-refresh), trust the Fleet Root CA in gateway, check the inner Hub, keep the inner fleet
+#              to main at origin/main, ensure the container-local Rust toolchain, build the runtime (orbit-hub, orbit-agent
+#              and orbit-bus, release, under the host's cargo slots) when it does not fit HEAD and switch the inner fleet to it
+#              (orbit-runtime-refresh; the message bus starts beside NATS once the new Hub has its database), trust the Fleet Root CA in gateway, check the inner Hub, keep the inner fleet
 #              joined (fanout-fleet.py join), cap the inner guests' journals, converge both nodes in full and empty the
 #              guests' package archives (fanout-fleet.py converge),
 #              stop cleanly, snapshot the container and its inner volume as base-<YYYYMMDD-HHMM>-<orbit sha12>, record
@@ -224,7 +224,8 @@ cmd_refresh() {
      hub.env (ORBIT_DOMAIN_SUFFIX=$INNER_DOMAIN_SUFFIX, WSS realtime); <prefix>-egress-proxy.conf drop-in on the inner
      Hub (proxy from the inner fleet, NO_PROXY $INNER_NO_PROXY); the inner guests' limits (inner-setup.sh limits)
   2. /srv/workspace: main at origin/main ${head:0:12} (refuse local changes to tracked files); container-local Rust toolchain
-  3. cargo build --locked --release -p orbit-hub -p orbit-agent as agent, when the runtime does not fit HEAD; orbit-runtime-refresh
+  3. cargo build --locked --release -p orbit-hub -p orbit-agent -p orbit-bus as agent, when the runtime does not fit HEAD;
+     orbit-runtime-refresh: the Hub beside NATS, then its database, then orbit-bus, or the runtime from before again
   4. the inner Hub's health + Fleet Root CA trust; the inner fleet joined (fanout-fleet.py join: node:add only when needed,
      the agent, every role active); fanout-fleet.py converge, which must succeed: every inner guest's journal
      capped at 100M, one full node.converge of app-dev and app-prod, apt-get clean in every inner guest; then the

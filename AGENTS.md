@@ -61,6 +61,6 @@ Every HTTP route has a Rust test that calls its method and path, or a reasoned e
 | When you change | Also check |
 | --- | --- |
 | Conn Server's `/api/orbit/*` routes, or how task threads start | `crates/proto/src/conn.rs`, `crates/agent/src/conn_relay/`, `crates/ext-tasks/src/teardown.rs` |
-| Hub broker config (`crates/hub-core/src/nats_config.rs`) | nested fleets: `crates/agent/src/executor/instance/fleet.rs`, `dev/fanout/orbit-runtime-refresh` |
+| Hub broker config (`crates/hub-core/src/nats_config.rs`), `orbit-hub bus-config` or `orbit-bus.service` | nested fleets: `crates/agent/src/executor/instance/fleet.rs`, `dev/fanout/orbit-runtime-refresh`; proof worlds: `proofs/lib/world.ts` |
 | A node role, a launcher script, or a file path that CI knows | `tools/ci-plan/test_*.py`, `monorepo/test_*.py` |
 | A Conn wire type | both clients, and installed clients that are older than the server |

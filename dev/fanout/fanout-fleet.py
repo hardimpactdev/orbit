@@ -21,11 +21,13 @@ holds the inner fleet), where `incus` reaches the inner guests. API requests run
   fanout-fleet.py journals
                           only converge's journal cap, which needs no healthy Hub: wait_fleet (fanout-common.sh) runs it to
                           free the inner volume when the Hub does not come up. A settled guest changes nothing.
-  fanout-fleet.py check   one line per node: online, agent, roles, then the running-binary attestation. Exits 1 when a node
-                          is offline, a role is not active, or the attestation fails.
+  fanout-fleet.py check   one line per node: online, agent, roles, then the message bus of a runtime that has one, then the
+                          running-binary attestation. Exits 1 when a node is offline, a role is not active, the Hub cannot use
+                          the bus, or the attestation fails.
   fanout-fleet.py attest [--json] [node...]
                           running-binary attestation: the SHA-256 of /proc/<MainPID>/exe of orbit-hub.service in the
-                          gateway guest against its staged /opt/orbit-runtime/current/bin/orbit-hub, and of
+                          gateway guest against its staged /opt/orbit-runtime/current/bin/orbit-hub, of its orbit-bus.service
+                          likewise when the runtime has an orbit-bus, and of
                           orbit-agent.service on each participating node (every app node by default) against the Hub's
                           /opt/orbit-agent/current/bin/orbit-agent. A matching VERSION or `current` symlink proves nothing
                           about the process that runs. Exits 0 when every process runs its expected binary, 10 when one runs
@@ -49,6 +51,8 @@ AGENT = "/opt/orbit-agent"
 RUNTIME_REFRESH = "/usr/local/sbin/orbit-runtime-refresh"
 RUNTIME = "/opt/orbit-runtime"
 HUB_UNIT = "orbit-hub.service"
+BUS_UNIT = "orbit-bus.service"
+BUS = f"{RUNTIME}/current/bin/orbit-bus"
 AGENT_UNIT = "orbit-agent.service"
 EXIT_STALE = 10
 EXIT_UNOBSERVABLE = 12
@@ -282,6 +286,18 @@ def inspect_guest(name):
     unit = HUB_UNIT if name == HUB_GUEST else AGENT_UNIT
     agent = f"{AGENT}/current/bin/orbit-agent"
     staged = f"{RUNTIME}/current/bin/orbit-hub" if name == HUB_GUEST else agent
+    found = inspect_unit(name, unit, staged, agent)
+    if name == HUB_GUEST and has_bus():
+        found["bus"] = inspect_unit(name, BUS_UNIT, BUS, agent)
+    return found
+
+
+def has_bus():
+    """Whether the runtime has a message bus. One from before it runs on NATS alone."""
+    return guest(HUB_GUEST, "test", "-x", BUS, check=False).returncode == 0
+
+
+def inspect_unit(name, unit, staged, agent):
     result = guest(name, "sh", "-c", INSPECT, "inspect", unit, staged, agent, f"{AGENT}/current", check=False)
     fields = result.stdout.splitlines() if result.returncode == 0 else []
     version, agent_hash, staged_hash, raw, live = fields if len(fields) == 5 else [""] * 5
@@ -312,12 +328,13 @@ def attest(nodes=None, *, observations=None):
     observations = observations or inspect_fleet(nodes or NODES)
     hub_expected = observations[HUB_GUEST]["staged"]
     agent_expected = observations[HUB_GUEST]["agent"][1]
-    targets = [(HUB_GUEST, "hub", HUB_UNIT, hub_expected, f"{RUNTIME}/current/bin/orbit-hub")]
-    targets += [(name, "technician", AGENT_UNIT, agent_expected, f"{AGENT}/current/bin/orbit-agent")
+    targets = [(HUB_GUEST, "hub", HUB_UNIT, hub_expected, f"{RUNTIME}/current/bin/orbit-hub", observations[HUB_GUEST])]
+    if bus := observations[HUB_GUEST].get("bus"):
+        targets.append((HUB_GUEST, "bus", BUS_UNIT, bus["staged"], BUS, bus))
+    targets += [(name, "technician", AGENT_UNIT, agent_expected, f"{AGENT}/current/bin/orbit-agent", observations[name])
                 for name in (nodes or list(NODES))]
     processes = []
-    for name, role, unit, expected, staged in targets:
-        running = observations[name]
+    for name, role, unit, expected, staged, running in targets:
         if expected is None:
             status, problem = "unobservable", f"no staged {staged} in {HUB_GUEST} to compare with"
         elif running["digest"] is None:
@@ -375,20 +392,36 @@ def share_agents():
     return moved, converted
 
 
+def hub_data(path):
+    """What the Hub answers there, or nothing."""
+    got = guest(HUB_GUEST, "curl", "--fail", "--silent", "--noproxy", "*", "--max-time", "5", API + path, check=False)
+    try:
+        data = json.loads(got.stdout)["data"]
+        return data if isinstance(data, dict) else {}
+    except (KeyError, TypeError, ValueError):
+        return {}
+
+
+def bus_usable():
+    """Whether the Hub is on the message bus and can use it. It names none while it cannot."""
+    bus = hub_data("/realtime").get("bus")
+    return isinstance(bus, dict) and bool(bus.get("endpoints") and bus.get("root"))
+
+
+def hub_ready(bus):
+    """The Hub answers with its database up and what the fleet runs on: the message bus, or NATS in a runtime without one."""
+    if bus:
+        return hub_data("/hub/status").get("database_ok") is True and bus_usable()
+    return any(data.get("database_ok") is True and data.get("nats_connected") is True
+               for data in map(hub_data, ("/hub/status", "/gateway/status")))
+
+
 def wait_hub():
-    """Waits until the Hub answers with its database and NATS up, after one of its units restarted."""
-    started = time.monotonic()
-    while True:
-        for path in ("/hub/status", "/gateway/status"):
-            got = guest(HUB_GUEST, "curl", "--fail", "--silent", "--noproxy", "*", "--max-time", "5", API + path, check=False)
-            try:
-                data = json.loads(got.stdout)["data"]
-                if data["database_ok"] is True and data["nats_connected"] is True:
-                    return
-            except (KeyError, TypeError, ValueError):
-                pass
+    """Waits until the Hub is ready after one of its units restarted."""
+    started, bus = time.monotonic(), has_bus()
+    while not hub_ready(bus):
         if time.monotonic() - started >= HUB_WAIT:
-            sys.exit(f"{HUB_GUEST}: the Hub has no database or NATS {HUB_WAIT}s after a restart")
+            sys.exit(f"{HUB_GUEST}: the Hub has no database or {'usable message bus' if bus else 'NATS'} {HUB_WAIT}s after a restart")
         time.sleep(1)
 
 
@@ -546,6 +579,10 @@ def check(healthy=None):
         roles = " ".join(f"{role}={state}" for role, state in wanted.items())
         online = "online" if n and n.get("online") else ("offline" if n else "unknown to the Hub")
         print(f"{'ok  ' if ok else 'FAIL'}  {name:<9} {online}, agent {agent}, roles {roles}")
+    if observations[HUB_GUEST].get("bus"):
+        usable = bus_usable()
+        failed |= not usable
+        print(f"{'ok  ' if usable else 'FAIL'}  {HUB_GUEST:<9} message bus {'usable' if usable else 'not usable by the Hub'}")
     code, evidence = attest(observations=observations)
     for line in attest_lines(evidence):
         print(line)

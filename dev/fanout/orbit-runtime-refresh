@@ -1,9 +1,11 @@
 #!/bin/bash
 # orbit-runtime-refresh: publish the release build in /srv/workspace/target/release to the base's folders and switch them.
 # Runs as root in a base or clone (fanout-common.sh installs it as /usr/local/sbin/orbit-runtime-refresh). Build first:
-#   su - agent -c 'cd /srv/workspace && cargo build --release -p orbit-hub -p orbit-agent'
+#   su - agent -c 'cd /srv/workspace && cargo build --release -p orbit-hub -p orbit-agent -p orbit-bus \
+#     && install -m 0644 crates/agent/assets/systemd/orbit-bus.service target/release/'
 #
 #   /srv/orbit-runtime/<id>/{VERSION,bin/orbit-hub,bin/nats-server}, current       mounted at /opt/orbit-runtime in gateway
+#   /srv/orbit-runtime/<id>/{bin/orbit-bus,units/}                                  only beside a Hub that has `bus-config`
 #   /srv/orbit-agent/<id>/{VERSION,bin/orbit-agent}, current                        mounted at /opt/orbit-agent in every guest
 #
 # Each <id> is the first 12 hex digits of a SHA-256 of what the version holds. Every mount is read-only and every guest
@@ -11,13 +13,20 @@
 #
 #   orbit-runtime-refresh                    publish. It never changes an app guest's mount: an orbit-agent from before
 #                                            the shared mount runs this script and then writes to the guest's own folder.
+#   orbit-runtime-refresh candidate          publish without the message bus: a Hub that has `bus-config` runs beside NATS, and
+#                                            the runtime before it can still come back. The caller makes the database and NATS
+#                                            ready, then runs `commit`. A Hub without `bus-config` is published whole.
+#   orbit-runtime-refresh commit [node...]   once the candidate Hub has its database: orbit-bus configured and started, and the
+#                                            Hub on it. Then the candidate stays. A failure is a `rollback`. Without a candidate
+#                                            it changes nothing.
+#   orbit-runtime-refresh rollback [node...] the binaries, units, configuration, database and records from before the candidate.
 #   orbit-runtime-refresh reserve [node...]  only the first step of a publish: room for the build in target/release. Prints
 #                                            the last proved builds as JSON, for the caller's pending record.
 #   orbit-runtime-refresh resume             exit 0 when that build is a publish of the checkout's commit that is not proved
 #                                            yet: publish it again. 3 when such a publish needs a build first, 1 for none.
 #   orbit-runtime-refresh agents [node...]   each node mounts /srv/orbit-agent and runs its current agent. Checks the mounts
-#                                            of every guest before it stops anything. Moves a Hub or NATS that runs from a
-#                                            previous build (`moved <unit>`). Converts a node that still has its own
+#                                            of every guest before it stops anything. Moves a Hub, NATS or orbit-bus that runs
+#                                            from a previous build (`moved <unit>`). Converts a node that still has its own
 #                                            /opt/orbit-agent, which stays as /opt/orbit-agent.local until `collect`. Prints
 #                                            `converted <node> <time>` while that is unfinished, and `switched <node> <time>`
 #                                            for each restarted agent: the old agent had stopped at that time.
@@ -26,6 +35,10 @@
 #
 # At rest each folder holds one build, and two from a publish until `collect`. The last proved build stays until the next
 # one is proved: a publish that finds both takes back the one that never was, or is refused.
+#
+# The message bus runs beside NATS. Its config holds a private key, so nothing prints it and it is only ever in the guest's
+# /run: orbit-bus.service makes a new one at each start (`bus-config` in the build's units/). A stopped guest, and so a seed or
+# a snapshot, holds none.
 set -euo pipefail
 RT=/srv/orbit-runtime
 AG=/srv/orbit-agent
@@ -35,10 +48,14 @@ GW_ENV=/etc/orbit/hub.env
 GW_UNIT=/etc/systemd/system/orbit-hub.service
 NATS_CONF=/etc/nats/nats.conf
 NATS_AUTH=/etc/nats/nats-auth.conf
+BUS_UNIT=/etc/systemd/system/orbit-bus.service
+API=http://10.232.2.11:8080/api/v1
 # What the outer orbit-agent proved last (crates/agent, instance/fleet/runtime.rs `Record`; none in a base or clone), and
 # the publish that is not proved yet (`Pending`, which this script writes itself where that agent did not).
 RECORD=/var/lib/orbit/nested-fleet-runtime
 PENDING=/var/lib/orbit/nested-fleet-runtime.pending
+# The builds a candidate replaced, while it is not committed.
+CANDIDATE=/var/lib/orbit/nested-fleet-runtime.candidate
 FLEET_TOOL=/usr/local/sbin/fanout-fleet
 LOCK=/run/lock/orbit-runtime-refresh.lock
 
@@ -48,12 +65,17 @@ BUILDS='
 from concurrent.futures import ThreadPoolExecutor
 import hashlib, json, os, re, shutil, stat, subprocess, sys, time
 
-RUNTIME, AGENT, RECORD, PENDING, FLEET_TOOL, MODE, *ARGS = sys.argv[1:]
+RUNTIME, AGENT, RECORD, PENDING, CANDIDATE, API, HUB_ENV, BUS_UNIT, FLEET_TOOL, MODE, *ARGS = sys.argv[1:]
 PROC = "/proc"
 HUB = "gateway"
 DRAIN_WAIT = 60
+# How long the candidate Hub may take to migrate and answer, and then to be on the message bus, in seconds.
+DATABASE_WAIT = 120
+BUS_WAIT = 60
 # The members of the outer orbit-agent records that name a Hub and an agent.
 HUB_SHA, AGENT_SHA = "gateway_sha256", "agent_sha256"
+# And, only for a runtime that has one, its orbit-bus and the unit it came with. A record from before the bus has neither.
+BUS_FILES = {"bus_sha256": "bin/orbit-bus", "bus_unit_sha256": "units/orbit-bus.service"}
 # The proved builds in the pending publish.
 KEYS = {RUNTIME: "runtime_id", AGENT: "agent_id"}
 MOUNTS = {"runtime": (RUNTIME, "/opt/orbit-runtime"), "agent": (AGENT, "/opt/orbit-agent")}
@@ -120,12 +142,17 @@ def current(root):
     return name
 
 
+def own(path):
+    # Root in a guest.
+    os.lchown(path, 1000000, 1000000)
+
+
 def link(root, name):
     staged = f"{root}/.current.new"
     if os.path.lexists(staged):
         os.unlink(staged)
     os.symlink(name, staged)
-    os.lchown(staged, 1000000, 1000000)
+    own(staged)
     os.rename(staged, f"{root}/current")
 
 
@@ -189,7 +216,7 @@ def read(path, *more):
     try:
         with open(path, opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW)) as file:
             record = json.load(file)
-        for field in (HUB_SHA, AGENT_SHA):
+        for field in (HUB_SHA, AGENT_SHA, *(BUS_FILES if any(field in record for field in BUS_FILES) else ())):
             if not re.fullmatch("[0-9a-f]{64}", record[field]):
                 raise ValueError
         for field in ("commit", *more):
@@ -208,7 +235,21 @@ def names(root, record, build):
         return record["runtime_id"] == build
     binary, field = ("orbit-hub", HUB_SHA) if root == RUNTIME else ("orbit-agent", AGENT_SHA)
     path = f"{root}/{build}/bin/{binary}"
-    return os.path.isfile(path) and digest(path) == record[field]
+    if not os.path.isfile(path) or digest(path) != record[field]:
+        return False
+    return root == AGENT or bus_digests(f"{root}/{build}") == {field: record.get(field) for field in BUS_FILES}
+
+
+def bus_digests(folder):
+    """The digests of the orbit-bus in the build and of its unit, None where it has none."""
+    return {field: digest(f"{folder}/{file}") if os.path.isfile(f"{folder}/{file}") else None
+            for field, file in BUS_FILES.items()}
+
+
+def hub_units():
+    """The units in the Hub guest that run from the runtime folder."""
+    bus = os.path.isfile(f"{RUNTIME}/current/bin/orbit-bus")
+    return ("nats-server", *(("orbit-bus",) if bus else ()), "orbit-hub")
 
 
 def proved(root):
@@ -243,6 +284,8 @@ def sweep(root, keep):
 
 def reserve(new, nodes):
     """Room for the new builds: beside each at most the last proved one stays."""
+    # One that was cut off before it was committed or taken back.
+    rollback(nodes)
     for root in new:
         clear(root)
     # At rest the only other build is current, and nothing has to be read.
@@ -252,7 +295,7 @@ def reserve(new, nodes):
     shared = [node for node in nodes if mounted(node, held.get(node, {}), "agent")]
     # The agents first: a role converge needs the Hub as it is.
     room(AGENT, new[AGENT], lambda: withdraw_agents(shared))
-    room(RUNTIME, new[RUNTIME], lambda: run(HUB, "the switch to the proved build", SWITCH, "nats-server", "orbit-hub"))
+    room(RUNTIME, new[RUNTIME], lambda: run(HUB, "the switch to the proved build", FIT + SWITCH, *hub_units()))
 
 
 def room(root, new, move):
@@ -300,22 +343,132 @@ def last_proved():
     return {key: names[0] if names else None for key, names in found.items()}
 
 
-def note(commit, hub, agent):
+def note(commit, hub, agent, runtime):
     """Records the publish that starts now, or completes the record of the outer orbit-agent."""
     held, before = read(PENDING), last_proved()
     source = {"from": "build", "commit": commit}
     record = {"commit": commit, HUB_SHA: hub, AGENT_SHA: agent, "gateway": source, "agent": source}
-    if held and (held["commit"], held[HUB_SHA], held[AGENT_SHA]) == (commit, hub, agent):
+    bus = {field: value for field, value in bus_digests(runtime).items() if value}
+    if bus:
+        record |= {**bus, "bus": source}
+    same = lambda one: [one.get(field) for field in ("commit", HUB_SHA, AGENT_SHA, *BUS_FILES)]
+    if held and same(held) == same(record):
         if "proved" in held:
             return
         record = held
     record["proved"] = before
-    os.makedirs(os.path.dirname(PENDING), exist_ok=True)
-    with open(f"{PENDING}.new", "w") as file:
+    store(PENDING, record)
+
+
+def store(path, record):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(f"{path}.new", "w") as file:
         json.dump(record, file)
         file.flush()
         os.fsync(file.fileno())
-    os.rename(f"{PENDING}.new", PENDING)
+    os.rename(f"{path}.new", path)
+
+
+# ---- the candidate: a Hub that has the message bus, until it is on it
+
+def hold():
+    """Keeps what the candidate replaces. The Hub stops here, so the copy of its database is whole."""
+    before = last_proved()
+    for root, key in KEYS.items():
+        # A publish of the same files gives the build that stays another VERSION.
+        version = f"{root}/{before[key]}/VERSION"
+        if before[key] and os.path.isfile(version):
+            with open(version) as file:
+                before[f"{key}_version"] = file.read()
+    store(CANDIDATE, before)
+    run(HUB, "the copy of what runs", HOLD)
+
+
+def commit(nodes):
+    """The candidate Hub on its message bus, or everything as it was."""
+    if not os.path.lexists(CANDIDATE):
+        return
+    try:
+        # bus-config reads the schema that the candidate Hub migrates before it answers.
+        wait_ready(DATABASE_WAIT, database_problem)
+        run(HUB, "the start of orbit-bus", FIT + BUS_START)
+        wait_ready(BUS_WAIT, lambda: database_problem() or bus_problem())
+    except Failed as error:
+        rollback(nodes)
+        raise Failed(f"{error}; the runtime from before this publish is back") from None
+    run(HUB, "dropping the copy of what ran", DROP)
+    os.unlink(CANDIDATE)
+
+
+def rollback(nodes):
+    """Both folders, the units, the configuration, the database and the pending record from before the candidate. Without a
+    build from before it, the guest is left with none. It can run again after an interruption."""
+    try:
+        with open(CANDIDATE) as file:
+            before = json.load(file)
+        kept = {root: before[key] for root, key in KEYS.items()}
+    except FileNotFoundError:
+        return
+    except (OSError, KeyError, TypeError, ValueError):
+        raise Failed(f"cannot read {CANDIDATE}") from None
+    for root, name in kept.items():
+        if name is not None and name not in builds(root):
+            raise Failed(f"{root} no longer holds {name}, the build from before this publish")
+    for root, name in kept.items():
+        if name is None:
+            if os.path.lexists(f"{root}/current"):
+                os.unlink(f"{root}/current")
+            continue
+        version = before.get(f"{KEYS[root]}_version")
+        if version is not None:
+            staged = f"{root}/{name}/.VERSION"
+            with open(staged, "w") as file:
+                file.write(version)
+            own(staged)
+            os.chmod(staged, 0o644)
+            os.rename(staged, f"{root}/{name}/VERSION")
+        link(root, name)
+    run(HUB, "the return to the runtime from before this publish", BACK + FIT + BACK_START)
+    if kept[AGENT]:
+        # Only a publish that runs again can have moved an agent already.
+        held = devices()
+        shared = [node for node in nodes if mounted(node, held.get(node, {}), "agent")]
+        if shared:
+            _, errors = every(shared, lambda node: run(node, "the switch to the agent from before", SWITCH, "orbit-agent"))
+            if errors:
+                raise Failed("; ".join(errors))
+    if os.path.lexists(PENDING):
+        os.unlink(PENDING)
+    os.unlink(CANDIDATE)
+    for root, name in kept.items():
+        sweep(root, {name})
+
+
+def ask(path):
+    done = incus("exec", HUB, "--", "curl", "--fail", "--silent", "--noproxy", "*", "--max-time", "5", API + path)
+    try:
+        data = json.loads(done.stdout)["data"]
+        return data if isinstance(data, dict) else {}
+    except (KeyError, TypeError, ValueError):
+        return {}
+
+
+def database_problem():
+    return None if ask("/hub/status").get("database_ok") is True else "the new Hub does not answer with its database up"
+
+
+def bus_problem():
+    bus = ask("/realtime").get("bus")
+    usable = isinstance(bus, dict) and bus.get("endpoints") and bus.get("root")
+    return None if usable else "the new Hub has no usable message bus"
+
+
+def wait_ready(bound, problem):
+    deadline = time.monotonic() + bound
+    while found := problem():
+        if time.monotonic() >= deadline:
+            raise Failed(f"{found} after {bound} s")
+        time.sleep(1)
 
 
 def resume(commit, release):
@@ -327,14 +480,18 @@ def resume(commit, release):
     if not held:
         return 1
     files = {HUB_SHA: f"{release}/orbit-hub", AGENT_SHA: f"{release}/orbit-agent"}
+    files |= {field: f"{release}/{os.path.basename(file)}" for field, file in BUS_FILES.items() if field in held}
     whole = all(os.path.isfile(path) and digest(path) == held[field] for field, path in files.items())
     return 0 if held["commit"] == commit and whole else 3
 
 
 # ---- the guests
 
-PRELUDE = r"""
-A=/opt/orbit-agent; B=/opt/orbit-agent.local
+PRELUDE = f"""
+HUB_ENV={HUB_ENV}; BUS_UNIT={BUS_UNIT}
+""" + r"""
+A=/opt/orbit-agent; B=/opt/orbit-agent.local; R=/opt/orbit-runtime/current
+D=/var/lib/orbit; N=/etc/nats; S=/var/lib/orbit-before
 fail() { echo "failed $1"; exit 1; }
 loaded() { [ "$(systemctl show --value -p LoadState "$1")" = loaded ]; }
 wanted() { case "$1" in orbit-agent | orbit-proxy) readlink -f "$A/current/bin/orbit-agent" ;; *) readlink -f "/opt/orbit-runtime/current/bin/$1" ;; esac; }
@@ -363,6 +520,69 @@ for unit do
   echo "switched $unit $stamp"
 done
 """
+
+# What a candidate changes and the runtime before it needs back, on the disk of the guest until the candidate is committed or
+# taken back. NATS keeps running. The folder gets its name last, so one that is there is whole.
+HOLD = r"""
+systemctl stop orbit-hub.service >/dev/null 2>&1 || fail "cannot stop orbit-hub"
+umask 077
+rm -rf "$S" "$S.new" && mkdir "$S.new" || fail "cannot make $S"
+for f in "$D/hub.db" "$D/hub.db-wal" "$D/hub.db-shm" "$N/nats-auth.conf" "$N/ws.pem"; do
+  [ ! -e "$f" ] || cp -a "$f" "$S.new/" 2>/dev/null || fail "cannot copy $f"
+done
+mv -T "$S.new" "$S" || fail "cannot make $S"
+"""
+
+DROP = r"""
+[ ! -d "$S" ] || mv -T "$S" "$S.new" || fail "cannot remove $S"
+rm -rf "$S.new" || fail "cannot remove $S"
+"""
+
+# orbit-bus.service as the current build has it, or no such unit where that has none: a build before the bus stays on NATS.
+FIT = r"""
+if [ -x "$R/bin/orbit-bus" ]; then
+  {
+    sed -e "s|{{prefix}}|orbit|g" -e "s|{{binary}}|$R/bin/orbit-bus|g" -e "s|{{config}}|/run/orbit-bus/bus.json|g" \
+      "$R/units/orbit-bus.service" && cat <<UNIT
+# The inner fleet: each start makes the server a new config, its key only in memory. Then no copy of this guest holds one.
+[Service]
+RuntimeDirectory=orbit-bus
+RuntimeDirectoryMode=0700
+ExecStartPre=+/bin/sh $R/units/bus-config $HUB_ENV /run/orbit-bus/bus.json
+UNIT
+  } >"$BUS_UNIT.new" && ! grep -q "{{" "$BUS_UNIT.new" || fail "cannot render orbit-bus.service"
+  chmod 0644 "$BUS_UNIT.new" && mv -f "$BUS_UNIT.new" "$BUS_UNIT" && systemctl daemon-reload >/dev/null 2>&1 \
+    && systemctl enable orbit-bus.service >/dev/null 2>&1 || fail "cannot install orbit-bus.service"
+elif [ -e "$BUS_UNIT" ]; then
+  systemctl disable orbit-bus.service >/dev/null 2>&1 && systemctl stop orbit-bus.service >/dev/null 2>&1 \
+    && rm -f "$BUS_UNIT" && systemctl daemon-reload >/dev/null 2>&1 || fail "cannot remove orbit-bus.service"
+fi
+"""
+
+BUS_START = r"""
+systemctl restart orbit-bus.service >/dev/null 2>&1 || fail "orbit-bus does not start"
+"""
+
+# The files of HOLD put back with every service stopped, then what the current build has started again. Without a copy
+# nothing was changed yet.
+BACK = r"""
+for u in orbit-hub orbit-bus nats-server; do
+  ! loaded "$u.service" || systemctl stop "$u.service" >/dev/null 2>&1 || fail "cannot stop $u"
+done
+if [ -d "$S" ]; then
+  rm -f "$D/hub.db" "$D/hub.db-wal" "$D/hub.db-shm" || fail "cannot replace the database"
+  for f in "$D/hub.db" "$D/hub.db-wal" "$D/hub.db-shm" "$N/nats-auth.conf" "$N/ws.pem"; do
+    [ ! -e "$S/${f##*/}" ] || cp -a "$S/${f##*/}" "$f" 2>/dev/null || fail "cannot put $f back"
+  done
+fi
+"""
+
+BACK_START = r"""
+for u in nats-server orbit-hub orbit-bus; do
+  [ -x "$R/bin/$u" ] && systemctl is-enabled -q "$u.service" 2>/dev/null || continue
+  systemctl start "$u.service" >/dev/null 2>&1 || fail "cannot start $u again"
+done
+""" + DROP
 
 # Moves the local folder aside. An interrupted conversion left it there already; a folder that an earlier orbit-agent
 # filled since then is newer and replaces it, unless that was cut off too.
@@ -490,10 +710,12 @@ def agents(nodes):
     build = current(AGENT)
     if build is None:
         raise Failed(f"{AGENT} has no current build")
+    # A publish that was cut off after its candidate is finished first, or taken back.
+    commit(nodes)
     checked = (build, digest(f"{AGENT}/{build}/bin/orbit-agent"))
     run(HUB, "the check of the shared agent", VALIDATE, *checked)
     # A kept runtime can have a NATS that an earlier publish left on the previous build, since its bytes were the same.
-    for line in run(HUB, "the switch to the current build", SWITCH, "nats-server", "orbit-hub").splitlines():
+    for line in run(HUB, "the switch to the current build", SWITCH, *hub_units()).splitlines():
         print(f"moved {line.split()[1]}")
 
     def step(node):
@@ -515,12 +737,13 @@ def collect(nodes):
         raise Failed("the current build is not proved")
     # A publish that was cut off can leave a healthy previous pair on current. That pair does not prove it: its record and
     # its builds stay until it is finished.
-    if publish and not all(current(root) and names(root, publish, current(root)) for root in (RUNTIME, AGENT)):
+    finished = lambda: all(current(root) and names(root, publish, current(root)) for root in (RUNTIME, AGENT))
+    if os.path.lexists(CANDIDATE) or publish and not finished():
         raise Failed("the last publish is not finished: publish it again")
     held = devices()
 
     def attest(guest):
-        mounts, units = (MOUNTS, ("nats-server", "orbit-hub")) if guest == HUB else (("agent",), ("orbit-agent", "orbit-proxy"))
+        mounts, units = (MOUNTS, hub_units()) if guest == HUB else (("agent",), ("orbit-agent", "orbit-proxy"))
         for name in mounts:
             if not mounted(guest, held.get(guest, {}), name):
                 raise Failed(f"{guest}: no {name} device")
@@ -559,6 +782,12 @@ def main():
         print(json.dumps(last_proved()))
     elif MODE == "note":
         note(*ARGS)
+    elif MODE == "hold":
+        hold()
+    elif MODE == "commit":
+        commit(ARGS)
+    elif MODE == "rollback":
+        rollback(ARGS)
     elif MODE == "resume":
         sys.exit(resume(*ARGS))
 
@@ -569,7 +798,7 @@ except (Failed, OSError) as error:
     # An OSError names only a path under the two folders.
     sys.exit(f"orbit-runtime-refresh: {error}")
 '
-builds() { python3 -I -c "$BUILDS" "$RT" "$AG" "$RECORD" "$PENDING" "$FLEET_TOOL" "$@"; }
+builds() { python3 -I -c "$BUILDS" "$RT" "$AG" "$RECORD" "$PENDING" "$CANDIDATE" "$API" "$GW_ENV" "$BUS_UNIT" "$FLEET_TOOL" "$@"; }
 
 # One run at a time: a publish and a collection must not see each other's half.
 exec 9>"$LOCK"
@@ -579,12 +808,12 @@ mode=${1:-publish}
 [ $# -eq 0 ] || shift
 [ $# -gt 0 ] || set -- app-dev app-prod
 case "$mode" in
-  publish) ;;
+  publish | candidate) ;;
   # The caller parses all of stdout: only the answer goes there, whatever a step on the way prints.
   reserve) exec 3>&1 1>&2 ;;
-  agents | collect) builds "$mode" "$@"; exit ;;
+  agents | collect | commit | rollback) builds "$mode" "$@"; exit ;;
   resume) builds resume "$commit" "$SRC"; exit ;;
-  *) echo "usage: orbit-runtime-refresh [reserve|resume|agents|collect [node...]]" >&2; exit 2 ;;
+  *) echo "usage: orbit-runtime-refresh [candidate|commit|rollback|reserve|resume|agents|collect [node...]]" >&2; exit 2 ;;
 esac
 
 install -d -m 755 "$RT" "$RT/cache" "$AG"
@@ -604,6 +833,15 @@ fi
 incus exec gateway -- test -f "$GW_UNIT" </dev/null \
   || { echo "orbit-runtime-refresh: the inner gateway has no orbit-hub.service; make this fleet again from a base seeded with orbit-hub" >&2; exit 1; }
 
+# A Hub that has `bus-config` runs beside the message bus of its own build. One without it stays on NATS alone.
+bus=0
+if LC_ALL=C grep -aqF bus-config "$SRC/orbit-hub"; then
+  bus=1
+  for file in orbit-bus orbit-bus.service; do
+    [ -f "$SRC/$file" ] || { echo "orbit-runtime-refresh: this Hub runs beside the message bus, and $SRC has no $file" >&2; exit 1; }
+  done
+fi
+
 # Every guest's mounts are right before anything moves.
 builds mounts
 
@@ -614,18 +852,52 @@ rt_stage=$(mktemp -d "$RT/.stage-XXXXXX")
 install -d -m 755 "$rt_stage/bin"
 install -m 755 "$SRC/orbit-hub" "$rt_stage/bin/"
 install -m 755 "$NATS" "$rt_stage/bin/nats-server"
+if [ "$bus" = 1 ]; then
+  install -m 755 "$SRC/orbit-bus" "$rt_stage/bin/"
+  install -d -m 755 "$rt_stage/units"
+  install -m 644 "$SRC/orbit-bus.service" "$rt_stage/units/"
+  # orbit-bus.service runs it before each start, as root. What the Hub prints is the key, and goes only to the private file.
+  # Its own words could quote more than the failure, so they go nowhere.
+  cat >"$rt_stage/units/bus-config" <<'SH'
+# bus-config <hub.env> <file>: writes the config of orbit-bus, its private key in it, to a file only root reads.
+set -eu
+umask 077
+hub=$(readlink -f "$0"); hub=${hub%/units/*}/bin/orbit-hub
+trap 'rm -f "$2.new"' EXIT
+rm -f "$2.new"
+set -a
+. "$1"
+set +a
+runuser -u orbit-hub -- "$hub" bus-config >"$2.new" 2>/dev/null || { echo "orbit-hub bus-config failed (exit $?)" >&2; exit 1; }
+[ -s "$2.new" ] || { echo "orbit-hub bus-config printed no config" >&2; exit 1; }
+mv -f "$2.new" "$2"
+SH
+  chmod 644 "$rt_stage/units/bus-config"
+fi
 printf 'commit=%s\nbuilt=%s\nnats=%s\n' "$commit" "$(date -u +%FT%TZ)" "$NATS_VERSION" > "$rt_stage/VERSION"
 ag_stage=$(mktemp -d "$AG/.stage-XXXXXX")
 install -d -m 755 "$ag_stage/bin"
 install -m 755 "$SRC/orbit-agent" "$ag_stage/bin/"
 printf 'commit=%s\n' "$commit" > "$ag_stage/VERSION"
-build_id() { (cd "$1" && sha256sum bin/* | sha256sum | cut -c1-12); }
+build_id() { (cd "$1" && shopt -s nullglob && sha256sum bin/* units/* | sha256sum | cut -c1-12); }
 rt=$(build_id "$rt_stage")
 ag=$(build_id "$ag_stage")
 last=$(builds reserve "$rt" "$ag" "$@")
-[ "$mode" = publish ] || { echo "$last" >&3; exit 0; }
+[ "$mode" != reserve ] || { echo "$last" >&3; exit 0; }
 # From here until the proof the publish is pending: a retry finishes it, and the previous build stays.
-builds note "$commit" "$(sha256sum "$rt_stage/bin/orbit-hub" | cut -d' ' -f1)" "$(sha256sum "$ag_stage/bin/orbit-agent" | cut -d' ' -f1)"
+builds note "$commit" "$(sha256sum "$rt_stage/bin/orbit-hub" | cut -d' ' -f1)" "$(sha256sum "$ag_stage/bin/orbit-agent" | cut -d' ' -f1)" "$rt_stage"
+if [ "$bus" = 1 ]; then
+  # Whatever fails from here until the commit, the runtime from before is back when this ends.
+  nodes=("$@")
+  leave() {
+    local code=$?
+    rm -rf "$RT"/.stage-* "$AG"/.stage-*
+    [ "$code" = 0 ] || builds rollback "${nodes[@]}" || echo "orbit-runtime-refresh: the runtime from before is not back; run this again" >&2
+    exit "$code"
+  }
+  trap leave EXIT
+  builds hold
+fi
 
 # publish <folder> <stage> <id>: moves the stage to <folder>/<id> (or drops it when that version exists) and flips
 # current. Inner root is uid 1000000 in the base's Incus, so this owner shows as root:root in the inner guests.
@@ -650,6 +922,7 @@ incus exec gateway -- sh -eu -c '
   gw_env=$1
   nats_conf=$2
   nats_auth=$3
+  bus_unit=$4
   nats_changed=0
   gw_bin=/opt/orbit-runtime/current/bin/orbit-hub
   nats_bin=/opt/orbit-runtime/current/bin/nats-server
@@ -733,6 +1006,14 @@ incus exec gateway -- sh -eu -c '
     fi
   fi
 
+  # A build before the message bus after one that has it: the fleet is on NATS alone again.
+  if [ -e "$bus_unit" ] && [ ! -x /opt/orbit-runtime/current/bin/orbit-bus ]; then
+    systemctl disable orbit-bus.service
+    systemctl stop orbit-bus.service
+    rm -f "$bus_unit"
+    systemctl daemon-reload
+  fi
+
   for u in nats-server orbit-hub; do
     changed=0
     [ "$u" = orbit-hub ] || changed=$nats_changed
@@ -753,4 +1034,7 @@ incus exec gateway -- sh -eu -c '
     fi
     systemctl restart "$u"
   done
-' sh "$GW_ENV" "$NATS_CONF" "$NATS_AUTH" </dev/null
+' sh "$GW_ENV" "$NATS_CONF" "$NATS_AUTH" "$BUS_UNIT" </dev/null
+
+# The candidate Hub is up beside NATS. Its message bus follows once its database is ready: here, or in the `commit` of the caller.
+[ "$bus" = 0 ] || [ "$mode" = candidate ] || builds commit "$@"

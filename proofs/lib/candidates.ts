@@ -8,7 +8,7 @@ export const manifest = "proof-build.json";
 export const sha = () => command(["git", "rev-parse", "HEAD"]);
 export const hash = (file: string) => command(["sha256sum", file]).split(" ")[0];
 
-export const candidateNames = ["orbit-hub", "orbit-agent", "orbit-dns"];
+export const candidateNames = ["orbit-hub", "orbit-agent", "orbit-dns", "orbit-bus"];
 const binaryHashes = (dir: string) => Object.fromEntries(candidateNames.map((name) => [name, hash(dir + "/" + name)]));
 
 // Only stamp executables Cargo identified in this invocation. An existing

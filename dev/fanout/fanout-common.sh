@@ -132,8 +132,11 @@ FENCE_MARKER=/etc/orbit/orbit-fanout
 # Files inside an outer container that may hold an earlier host bridge IP.
 REBIND_FILES="/etc/systemd/system/orbit-mail-2525.service /etc/systemd/system/orbit-mail-1025.service /etc/systemd/system.conf.d/90-orbit-runtime.conf /etc/systemd/system.conf.d/99-orbit-node-services.conf /etc/apt/apt.conf.d/90orbit-egress /etc/nftables.conf /etc/profile.d/99-orbit-node-services.sh /etc/profile.d/90-orbit-runtime.sh"
 TAG=user.fanout-clone
-# The Rust inputs of the runtime: a runtime built from another commit is stale when these differ.
-RUNTIME_SOURCES=(crates Cargo.toml Cargo.lock rust-toolchain.toml)
+# The Rust inputs of the runtime: a runtime built from another commit is stale when these differ. The Hub and the message bus
+# share the crates in contracts/.
+RUNTIME_SOURCES=(crates contracts Cargo.toml Cargo.lock rust-toolchain.toml)
+# The message bus's unit in the checkout, there since the Hub has `bus-config`.
+BUS_UNIT_SOURCE=crates/agent/assets/systemd/orbit-bus.service
 DRY_RUN=${DRY_RUN:-0}
 
 die() { echo "$PROG: $*" >&2; exit 1; }
@@ -342,9 +345,11 @@ rust_toolchain_ensure() { # rust_toolchain_ensure <ct>
 # ---- inside a container with Orbit's inner fleet ------------------------------------------------------------------
 
 # Probe from the serving guest. A base refresh first checks that the current runtime boots, then checks API readiness
-# after it installs the updated runtime.
+# after it installs the updated runtime. A runtime with orbit-bus is ready once the Hub can use that bus, whatever its status
+# says of NATS. Only one from before the bus needs NATS there.
+# Arguments: $1 the Hub's URL, $2 boot or ready, $3 the runtime's orbit-bus.
 # shellcheck disable=SC2016 # expanded in the container
-HUB_HEALTH_SH='set -e; url=$1
+HUB_HEALTH_SH='set -e; url=$1; bus=${3:-/opt/orbit-runtime/current/bin/orbit-bus}
 h=$(curl -sS --noproxy "*" -m 5 -o /dev/null -w "%{http_code}" "$url/health") || h=none
 [ "$h" = 200 ] || { echo "health $h"; exit 1; }
 [ "$2" != boot ] || { echo "health 200"; exit 0; }
@@ -352,7 +357,21 @@ h=$(curl -sS --noproxy "*" -m 5 -o /dev/null -w "%{http_code}" "$url/health") ||
 c=$(curl -sS --noproxy "*" -m 5 -o /dev/null -w "%{http_code}" "$url/api/v1/hub/status") || c=none
 p=hub; [ "$c" != 404 ] || p=gateway
 s=$(curl -fsS --noproxy "*" -m 5 "$url/api/v1/$p/status") || { echo "status unreachable"; exit 1; }
-printf "%s" "$s" | python3 -c "import json,sys; d=json.load(sys.stdin)[\"data\"]; ok=d.get(\"database_ok\") and d.get(\"nats_connected\"); print(\"health 200, database_ok %s, nats_connected %s, version %s\" % (d.get(\"database_ok\"), d.get(\"nats_connected\"), d.get(\"version\"))); sys.exit(0 if ok else 1)"'
+r=
+[ ! -x "$bus" ] || r=$(curl -fsS --noproxy "*" -m 5 "$url/api/v1/realtime") || { echo "realtime unreachable"; exit 1; }
+printf "%s\n%s\n" "$s" "$r" | python3 -c "
+import json, sys
+status, realtime = sys.stdin.read().split(\"\\n\")[:2]
+d = json.loads(status)[\"data\"]
+if realtime:
+    bus = json.loads(realtime)[\"data\"].get(\"bus\") or {}
+    up = bool(bus.get(\"endpoints\") and bus.get(\"root\"))
+    said = \"message bus \" + (\"usable\" if up else \"not usable\")
+else:
+    up = d.get(\"nats_connected\") is True
+    said = \"nats_connected %s\" % d.get(\"nats_connected\")
+print(\"health 200, database_ok %s, %s, version %s\" % (d.get(\"database_ok\"), said, d.get(\"version\")))
+sys.exit(0 if d.get(\"database_ok\") is True and up else 1)"'
 hub_health() { ig "$1" "$INNER_HUB" bash -c "$HUB_HEALTH_SH" health "$HUB_URL" "${2:-ready}"; }
 
 # The inner orbit-hub unit restarts every 2 s, but systemd's default start limit (5 starts in 10 s) gives up when NATS
@@ -395,6 +414,7 @@ wait_fleet() {
       hub_db_ready "$ct" || true
       nats_auth_ensure "$ct" || true
       hub_unit_fix "$ct" || true
+      bus_restart "$ct" || true
       fixed=1
     fi
     sleep 3
@@ -433,6 +453,9 @@ $dirty"
 # The commit the inner fleet's runtime was built from (VERSION in $RUNTIME_DIR/current).
 runtime_commit() { cx "$1" sed -n 's/^commit=//p' "$RUNTIME_DIR/current/VERSION" 2>/dev/null || true; }
 runtime_id() { cx "$1" readlink "$RUNTIME_DIR/current" 2>/dev/null || true; }
+# Whether the runtime's Hub can run beside the message bus and has none: it is from before the fleet had one.
+# shellcheck disable=SC2016 # expanded in the container
+runtime_lacks_bus() { cx "$1" sh -c 'cd "$1/current/bin" && [ ! -e orbit-bus ] && LC_ALL=C grep -aqF bus-config orbit-hub' bus "$RUNTIME_DIR" 2>/dev/null; }
 
 # Whether the runtime fits HEAD: built from HEAD, or from a commit with the same Rust inputs. Prints the reason when not.
 runtime_stale_reason() { # runtime_stale_reason <ct>
@@ -440,19 +463,20 @@ runtime_stale_reason() { # runtime_stale_reason <ct>
   built=$(runtime_commit "$ct")
   head=$(as_agent "$ct" "$WORKSPACE" git rev-parse HEAD)
   [ -n "$built" ] || { echo "no runtime VERSION in $ct"; return; }
+  ! runtime_lacks_bus "$ct" || { echo "the runtime has no orbit-bus beside its Hub"; return; }
   [ "$built" = "$head" ] && return 0
   as_agent "$ct" "$WORKSPACE" git cat-file -e "$built^{commit}" 2>/dev/null || { echo "runtime commit ${built:0:12} unknown to the checkout"; return; }
   as_agent "$ct" "$WORKSPACE" git diff --quiet "$built" "$head" -- "${RUNTIME_SOURCES[@]}" \
     || echo "runtime built from ${built:0:12}, HEAD ${head:0:12} changes ${RUNTIME_SOURCES[*]}"
 }
 
-# The release build of HEAD (gateway and agent) as agent in the container, under the host's cargo slots and guard, then the
+# The release build of HEAD (Hub, agent and, where HEAD has it, the message bus) as agent in the container, under the host's cargo slots and guard, then the
 # runtime folder switched and the inner services restarted (orbit-runtime-refresh). Skipped when the runtime fits HEAD.
 # A publish of HEAD that was cut off, or never proved, runs again from the binaries it had: VERSION moves first, so a
 # runtime that fits HEAD can still miss its agent or its restarts.
 runtime_install() { # runtime_install <ct> [force]
   local ct=$1 force=${2:-0} reason jobs unproved=1
-  local hub_package=orbit-hub agent_package=orbit-agent
+  local bus="" packages=(-p orbit-hub -p orbit-agent)
   tooling_push "$ct"
   if [ "$DRY_RUN" != 1 ]; then unproved=0; cx "$ct" "$RUNTIME_REFRESH" resume || unproved=$?; fi
   if [ "$unproved" = 0 ] && [ "$force" != 1 ]; then
@@ -467,8 +491,9 @@ runtime_install() { # runtime_install <ct> [force]
     return 0
   fi
   [ "$NO_BUILD" = 1 ] && die "$FANOUT_HOST never builds ($reason): relay a runtime: dev/fanout/orbit-host-copy.sh --runtime <host>:<clone> $FANOUT_HOST:$ct (from the Mac)"
+  if as_agent "$ct" "$WORKSPACE" test -f "$BUS_UNIT_SOURCE"; then bus=1; packages+=(-p orbit-bus); fi
   say "$ct: building the runtime (${reason:-forced})"
-  [ "$DRY_RUN" = 1 ] && { show as_agent "$ct" "$WORKSPACE" dev/cargo.sh build --release -p "$hub_package" -p "$agent_package"; printf '\n'; return 0; }
+  [ "$DRY_RUN" = 1 ] && { show as_agent "$ct" "$WORKSPACE" dev/cargo.sh build --release "${packages[@]}"; printf '\n'; return 0; }
   rust_toolchain_ensure "$ct"
   # shellcheck disable=SC2016
   # shellcheck source=dev/fanout/fanout-slots.sh
@@ -476,19 +501,26 @@ runtime_install() { # runtime_install <ct> [force]
   jobs=$(( $(nproc) / 2 > 0 ? $(nproc) / 2 : 1 ))
   mig_slot_acquire_guarded "$FANOUT_HOST" "$ct: cargo build --release (runtime)"
   as_agent "$ct" "$WORKSPACE" env CARGO_BUILD_JOBS="$jobs" CARGO_INCREMENTAL=0 MIG_CARGO_MIN_DISK_GB=5 nice -n 10 \
-    dev/cargo.sh build --locked --release -p "$hub_package" -p "$agent_package" || { mig_slot_release; die "the runtime build failed in $ct"; }
+    dev/cargo.sh build --locked --release "${packages[@]}" || { mig_slot_release; die "the runtime build failed in $ct"; }
   mig_slot_release
+  # The bus's unit goes beside its binary: orbit-runtime-refresh publishes both.
+  [ -z "$bus" ] || as_agent "$ct" "$WORKSPACE" install -m 0644 "$BUS_UNIT_SOURCE" target/release/ || die "cannot stage orbit-bus.service in $ct"
   runtime_publish "$ct"
 }
 
-# target/release published and the inner Hub's own settings ensured.
+# target/release published and the inner Hub's own settings ensured. The Hub first comes up beside NATS as a candidate. Only
+# with the database it can start on, and NATS as it needs it, does the message bus get its config and start. A failure on the
+# way brings the runtime from before back.
 runtime_publish() { # runtime_publish <ct>
   local ct=$1
   hub_env_ensure "$ct"
   hub_proxy_ensure "$ct"
-  cx "$ct" "$RUNTIME_REFRESH" || die "orbit-runtime-refresh failed in $ct"
-  hub_db_ready "$ct"
-  nats_auth_ensure "$ct"
+  cx "$ct" "$RUNTIME_REFRESH" candidate || die "orbit-runtime-refresh failed in $ct"
+  if ! hub_db_ready "$ct" || ! nats_auth_ensure "$ct"; then
+    cx "$ct" "$RUNTIME_REFRESH" rollback || warn "$ct: the runtime from before is not back"
+    die "the new inner Hub's database or NATS is not ready in $ct"
+  fi
+  cx "$ct" "$RUNTIME_REFRESH" commit || die "orbit-runtime-refresh failed in $ct"
   RUNTIME_CHANGED=1
 }
 
@@ -650,6 +682,10 @@ if ! grep -q "^include nats-auth.conf" "$conf"; then
 fi
 systemctl restart nats-server; systemctl reset-failed orbit-hub 2>/dev/null || true; systemctl restart orbit-hub'
 nats_auth_ensure() { ig "$1" "$INNER_HUB" bash -c "$NATS_AUTH_SH" | sed "s/^/[$PROG] $1 inner gateway: /"; }
+
+# A new config for the inner message bus, which its unit makes at each start: the database, and so the Fleet Root CA, may be new.
+# A fleet on NATS alone has no such unit.
+bus_restart() { ig "$1" "$INNER_HUB" sh -c 'systemctl is-enabled -q orbit-bus 2>/dev/null || exit 0; systemctl restart orbit-bus'; }
 
 # Trust the inner Fleet Root CA in the gateway guest's system trust store so TLS clients inside gateway (such as
 # realtime:auth's WebSocket check against wss://10.232.2.11:8443) verify the Fleet Root CA leaf cleanly.
