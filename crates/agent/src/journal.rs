@@ -11,6 +11,7 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use orbit_proto::rpc::OrderOutcomeReply;
 use orbit_proto::seal::SealKey;
 use orbit_proto::{ActionError, ActionRequest, ActionResult, Order, action, is_order_id};
 use serde::{Deserialize, Serialize};
@@ -258,6 +259,29 @@ impl Journal {
         }
     }
 
+    /// What became of `order`, of which `running` says whether the agent has it now. It changes nothing. The caller keeps the order
+    /// from ending in between, or one that just ended would look interrupted.
+    ///
+    /// # Errors
+    /// The words of a failed `order.outcome` call: the id is invalid, or the journal cannot be read.
+    pub fn outcome(&self, order: &str, running: bool) -> Result<OrderOutcomeReply, String> {
+        if !is_order_id(order) {
+            return Err("validation.failed: invalid order id".into());
+        }
+        let entry = self
+            .get(order)
+            .map_err(|err| format!("order.outcome_failed: could not read the journal: {err}"))?;
+        Ok(match entry {
+            Some(Entry {
+                result: Some(result),
+                ..
+            }) => OrderOutcomeReply::Ended(result),
+            _ if running => OrderOutcomeReply::Running,
+            Some(_) => OrderOutcomeReply::Interrupted,
+            None => OrderOutcomeReply::Unknown,
+        })
+    }
+
     /// Stores the kind and result of `order` durably before the receipt goes out.
     pub fn put(&self, order: &str, kind: &str, result: &ActionResult) -> std::io::Result<()> {
         self.write(order, kind, Some(result.clone()))
@@ -305,6 +329,26 @@ impl Journal {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_outcome_is_ended_only_with_a_result_and_is_no_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let kind = action::CI_SCALESET_RUN;
+        let outcome = |running| journal.outcome("op.1", running).unwrap();
+        assert_eq!(outcome(false), OrderOutcomeReply::Unknown);
+        assert_eq!(outcome(true), OrderOutcomeReply::Running, "it waits");
+        journal.start("op.1", kind).unwrap();
+        assert_eq!(outcome(true), OrderOutcomeReply::Running);
+        assert_eq!(outcome(false), OrderOutcomeReply::Interrupted);
+        assert_eq!(journal.get("op.1").unwrap().unwrap().result, None);
+        let result = ActionResult::success(uuid::Uuid::nil(), json!({"n": 1}));
+        journal.put("op.1", kind, &result).unwrap();
+        for running in [true, false] {
+            assert_eq!(outcome(running), OrderOutcomeReply::Ended(result.clone()));
+        }
+        assert!(journal.outcome("../op", false).is_err());
+    }
 
     #[test]
     fn stores_and_reads_results_by_order_and_refuses_bad_ids() {

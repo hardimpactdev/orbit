@@ -279,7 +279,7 @@ impl Shelf {
         // The manifest goes first, so a removal that stops halfway leaves no artifact that looks whole.
         missing_ok(fs::remove_file(dir.join(MANIFEST)))
             .and_then(|()| missing_ok(fs::remove_dir_all(&dir)))
-            .map_err(|e| local("remove", &dir, e))
+            .map_err(|e| local("remove an artifact of", &self.root, e))
     }
 
     /// The names of the folders here, whole or not.
@@ -306,7 +306,8 @@ impl Shelf {
     pub fn sweep(&self) -> Result<(), Error> {
         for name in self.names()? {
             if self.expired(&name)? {
-                tracing::info!(artifact = %name, "removing an expired bulk artifact");
+                // The folder does not say what kind it holds, and a signing order's name for it is in no log.
+                tracing::info!("removing an expired bulk artifact");
                 self.remove(&name)?;
             }
         }

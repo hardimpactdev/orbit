@@ -6,11 +6,11 @@ use std::net::Ipv4Addr;
 use orbit_proto::{
     DEVICES_CONVERGE_CAPABILITY, REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY as CAPABILITY,
     remote_control::RemoteControlTerminalOrder as TerminalOrder,
-    state::NodeRemoteControlTerminalStatus as Status,
+    state::{NodeRemoteControlTerminalStatus as Status, NodeState},
 };
 use tokio::runtime::Runtime;
 
-use super::tests::ctx;
+use super::super::context::tests::ctx;
 use super::*;
 use crate::macos::remote_control_terminal::tests::{Agent, Mac, NODE, Session};
 use crate::macos::shared_relay::tests::alone;

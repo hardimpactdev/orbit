@@ -573,10 +573,19 @@ impl Records {
     /// put in place, as its snapshot would carry it. Nothing is stored. None when the node is not on record.
     #[must_use]
     pub fn derive_strict(&self, name: &str) -> Option<Derived> {
+        let records = self.with_access(name, Access::Strict);
+        records.node(name).map(|node| records.derive(node))
+    }
+
+    /// The same records with `access` for the node `name`, whatever it has.
+    #[must_use]
+    pub(super) fn with_access(&self, name: &str, access: Access) -> Self {
         let mut records = self.clone();
         let mut nodes = records.fleet.nodes.iter_mut();
-        nodes.find(|node| node.name == name)?.firewall.access = Access::Strict;
-        records.node(name).map(|node| records.derive(node))
+        if let Some(node) = nodes.find(|node| node.name == name) {
+            node.firewall.access = access;
+        }
+        records
     }
 
     /// What `node` offers now.

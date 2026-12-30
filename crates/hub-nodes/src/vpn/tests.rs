@@ -602,6 +602,8 @@ async fn removing_cluster_member_sends_empty_cluster_lan_allows_to_remaining_mem
     assert_eq!(a_fw.params["snapshot"]["cluster_lan"], json!([]));
 
     // Reconnecting member converging individually also receives the empty list to clear stale rules.
+    let stale = serde_json::from_value(initial.params["snapshot"].clone()).unwrap();
+    agent.firewall("a", |firewall| firewall.held = Some(stale));
     let before = agent.runs().len();
     super::converge_node(&s, "a", super::PeerConverge::IfChanged)
         .await

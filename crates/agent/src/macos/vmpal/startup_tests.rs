@@ -90,8 +90,7 @@ impl Mac {
         &self,
         reply: impl FnOnce(Request) -> Result<Vec<u8>, String>,
     ) -> Result<Vec<u64>, String> {
-        reconcile_task_orphans(exclusive(), &self.sweep(), "alt", "mac", |topic, bytes| {
-            assert_eq!(topic, "alt.agent.mac.instance_inventory");
+        reconcile_task_orphans(exclusive(), &self.sweep(), "mac", |bytes| {
             assert!(try_exclusive().is_err());
             reply(serde_json::from_slice(&bytes).unwrap())
         })
@@ -241,12 +240,7 @@ fn startup_requires_fresh_complete_evidence_and_honors_cancellation() {
     }
     let mut expired = mac.sweep();
     expired.deadline = Instant::now();
-    assert!(
-        reconcile_task_orphans(exclusive(), &expired, "alt", "mac", |_, _| panic!(
-            "expired"
-        ))
-        .is_err()
-    );
+    assert!(reconcile_task_orphans(exclusive(), &expired, "mac", |_| panic!("expired")).is_err());
     assert!(mac.calls().is_empty());
     mac.host.answer("list", ok("garbage"));
     assert!(mac.run(|_| panic!("no snapshot")).is_err());
@@ -350,7 +344,7 @@ fn startup_excludes_concurrent_create_through_delete() {
     };
     std::thread::scope(|scope| {
         let (attempt, started) = std::sync::mpsc::channel();
-        let removed = reconcile_task_orphans(exclusive(), &sweep, "alt", "mac", |_, bytes| {
+        let removed = reconcile_task_orphans(exclusive(), &sweep, "mac", |bytes| {
             let reply = complete(serde_json::from_slice(&bytes).unwrap(), vec![]);
             let shared = &host;
             scope.spawn(move || {

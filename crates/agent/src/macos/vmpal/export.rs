@@ -10,6 +10,7 @@ use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 
+use orbit_agent::Uplink;
 use orbit_agent::lane::Lane;
 use orbit_git::bundle_header;
 use orbit_proto::ActionError;
@@ -44,13 +45,16 @@ pub(crate) trait BundleSink {
     fn upload(&self, object: &str, bundle: &[u8]) -> Result<(), ActionError>;
 }
 
+/// An order over the message bus names the bulk lane.
+const NO_NATS: &str = "the order names NATS as its carrier, and the agent is not there";
+
 fn not_transferred(detail: impl std::fmt::Display) -> ActionError {
     bundle_failed(NOT_TRANSFERRED, detail)
 }
 
-/// The node's out-bucket, written from a blocking order thread.
+/// The node's out-bucket, written from a blocking order thread. Only NATS has one.
 pub(crate) struct JetStreamSink {
-    pub(crate) client: async_nats::Client,
+    pub(crate) uplink: Uplink,
     pub(crate) runtime: tokio::runtime::Handle,
     pub(crate) prefix: String,
     pub(crate) node: String,
@@ -58,7 +62,8 @@ pub(crate) struct JetStreamSink {
 
 impl BundleSink for JetStreamSink {
     fn upload(&self, name: &str, bundle: &[u8]) -> Result<(), ActionError> {
-        let js = async_nats::jetstream::new(self.client.clone());
+        let client = self.uplink.nats().ok_or_else(|| not_transferred(NO_NATS))?;
+        let js = async_nats::jetstream::new(client.clone());
         let bucket = object::out_bucket(&self.prefix, &self.node);
         let mut reader = bundle;
         self.runtime

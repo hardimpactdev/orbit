@@ -41,7 +41,7 @@ mod proxy_cli;
 mod schedule_reports;
 #[cfg(target_os = "linux")]
 mod site_metrics;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 #[allow(dead_code)]
 mod test_bus;
 #[cfg(all(test, unix))]

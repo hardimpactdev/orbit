@@ -155,7 +155,7 @@ enum Drained {
 }
 
 impl Running {
-    fn claim(&self, order: &str) -> Result<RunningOrder, ClaimBusy> {
+    pub(super) fn claim(&self, order: &str) -> Result<RunningOrder, ClaimBusy> {
         let mut state = self.0.state.lock().expect("running orders");
         if state.running.contains_key(order) {
             return Err(ClaimBusy::Running);
@@ -350,6 +350,16 @@ impl Running {
         self.0.opened.notify_waiters();
     }
 
+    /// What became of the order `id` ([`Journal::outcome`]). No order ends while it looks.
+    pub(super) fn outcome(
+        &self,
+        journal: &Journal,
+        id: &str,
+    ) -> Result<rpc::OrderOutcomeReply, String> {
+        let state = self.0.state.lock().expect("running orders");
+        journal.outcome(id, state.running.contains_key(id))
+    }
+
     /// Signals work in flight or durably fences an order that has yet to start.
     pub(super) fn cancel(
         &self,
@@ -414,7 +424,7 @@ impl Drop for RelayHold {
     }
 }
 
-struct RunningOrder {
+pub(super) struct RunningOrder {
     running: Running,
     order: String,
     signal: Arc<OutputCancel>,

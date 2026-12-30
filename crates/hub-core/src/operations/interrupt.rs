@@ -290,6 +290,8 @@ pub async fn release(op: &Operation) -> db::Result<()> {
                 fdb::set_status(id, fdb::status::FAILED, Some(CODE), now).await?;
             }
         }
+        // Only a restore ends one: a restart resumes it. The node says itself which access it confirmed.
+        firewall::ACCESS => fdb::forget_switch(&op.node, op.id).await?,
         kinds::MACOS_APP_INSTALL => {
             if let Some(app_id) = text("app") {
                 let package = text("package").unwrap_or(app_id);

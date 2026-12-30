@@ -850,3 +850,97 @@ async fn an_earlier_manifest_is_refused() {
     assert!(format!("{err:#}").contains("manifest"), "{err:#}");
     assert!(entries(dir.path()).is_empty());
 }
+
+/// Nothing is left of the Hub but the backup, and the node put a switch back since. It says so, and that number is never given
+/// out again.
+#[tokio::test]
+async fn a_restored_backup_reuses_no_number_that_a_node_put_back() {
+    use orbit_hub_core::firewall::{fake, snapshot};
+    use orbit_proto::firewall::exposure::Access;
+
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live.db");
+    let copy = dir.path().join("copy.db");
+    let sealed = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+    let agent = crate::bus::fake::Agent::new(|_, _| Ok(serde_json::json!({})));
+    let comes = async |state: &crate::AppState| {
+        fake::announce_access(state, "data");
+        let online = crate::presence::test_come_online(state, "data", Utc::now()).await;
+        online.unwrap();
+    };
+    let ends = async |state: &crate::AppState| {
+        let begun = snapshot::switch::start(state, "data", Access::Strict).await;
+        let begun = begun.unwrap().unwrap();
+        let limit = std::time::Duration::from_secs(10);
+        let ended = crate::operations::wait_settled(state, begun.id, limit).await;
+        let Ok(ended) = ended else {
+            panic!("the switch is still open");
+        };
+        ended.status
+    };
+    let app = app::testing_on(&live, &sealed, std::sync::Arc::clone(&agent));
+    app.scope(async || {
+        let state = app.resolve::<crate::AppState>().await;
+        let settings = orbit_proto::RoleSettings::default();
+        let at = Some("10.44.0.10");
+        db::insert_node_with_settings("data", "10.44.0.10", &[], &settings, at, Utc::now()).await?;
+        db::set_nats_key("data", "synthetic-data").await?;
+        db::record_seal_key("data", &agent.seal_key("data")).await?;
+        let node = fake::Node {
+            tells_access: true,
+            reverts: Some(("firewall.unconfirmed", "no answer")),
+            ..fake::Node::default()
+        };
+        agent.keep_firewall("data", node);
+        comes(&state).await;
+        snapshot::deliver(&state, "data").await.unwrap();
+        let backup = Connection::open(&live).unwrap();
+        backup
+            .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+            .unwrap();
+        assert_eq!(ends(&state).await, db::Status::Failed);
+        laravel::db::default_connection()?.close().await;
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+    drop(app);
+    let retired = agent.firewall("data", |f| {
+        f.reverts = None;
+        f.switch.clone().unwrap().candidate
+    });
+    assert_eq!(retired.revision, 2);
+
+    let serving = Some(identity(OLD_NODE, OLD_ADDRESS));
+    let (bucket, _) = bucket_of(&fs::read(&copy).unwrap(), 1, serving.clone()).await;
+    let recovered = tempfile::tempdir().unwrap();
+    let database = recovered.path().join("hub.db");
+    let host = HostIdentity(serving);
+    restore(&bucket, &args("latest", &database, None), &host)
+        .await
+        .unwrap();
+    for start in 1..=2 {
+        let app = app::testing_on(&database, &sealed, std::sync::Arc::clone(&agent));
+        app.scope(async || {
+            let state = app.resolve::<crate::AppState>().await;
+            comes(&state).await;
+            if start == 1 {
+                snapshot::deliver(&state, "data").await.unwrap();
+            } else {
+                assert_eq!(ends(&state).await, db::Status::Succeeded);
+                let held = agent.firewall("data", |f| f.applied()).unwrap();
+                assert_eq!(held.digest, retired.digest, "the same switch");
+                assert_eq!(held.revision, retired.revision + 1);
+            }
+            let highest = db::get_node("data").await?.unwrap().firewall.highest;
+            assert!(highest >= retired.revision, "{start}");
+            assert!(!db::firewall::issued("data", retired).await?, "{start}");
+            laravel::db::default_connection()?.close().await;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .unwrap();
+        // The next start has only the records to tell.
+        agent.firewall("data", |f| f.switch = None);
+    }
+}

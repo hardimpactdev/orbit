@@ -913,7 +913,7 @@ fn mac_provider_host_going_back_during_a_download_wins_whatever_it_ends_with() {
     for (arrives, steps, outcome) in [(false, &[][..], Err(INSTALL)), (true, REFRESH, Ok(()))] {
         ARRIVES.store(arrives, Ordering::SeqCst);
         provider_cli::save_approved(&state, &withdrawn).unwrap();
-        let mut ctx = crate::macos::nats::tests::ctx();
+        let mut ctx = crate::macos::context::tests::ctx();
         ctx.state_dir = state.display().to_string();
         let ctx = Arc::new(ctx);
         let tick = ctx.sync.mutation_lock().try_lock_owned().unwrap();
@@ -924,7 +924,7 @@ fn mac_provider_host_going_back_during_a_download_wins_whatever_it_ends_with() {
             move || {
                 STARTED.wait();
                 let going_back = std::thread::spawn(move || {
-                    crate::macos::nats::dispatch_order(
+                    crate::macos::orders::dispatch_order(
                         &ctx,
                         orbit_proto::action::NODE_CONVERGE,
                         &params,
