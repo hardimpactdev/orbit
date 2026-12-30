@@ -855,9 +855,8 @@ struct Seen {
     fail_revoke: bool,
 }
 
-static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
-
-struct Recording;
+/// Records for the one application it was built with, so tests in one process never share it.
+struct Recording(Arc<Mutex<Seen>>);
 
 impl AccessRemovalHook for Recording {
     fn removed<'a>(&'a self, consumer: &'a str, serving: &'a str) -> HookFuture<'a> {
@@ -865,8 +864,7 @@ impl AccessRemovalHook for Recording {
             // Inside the transaction the grant is already gone.
             assert!(crate::locks::in_transaction());
             assert!(!db::access::has_grant(consumer, serving).await?);
-            let mut seen = SEEN.lock().unwrap();
-            let seen = seen.as_mut().unwrap();
+            let mut seen = self.0.lock().unwrap();
             seen.removed.push((consumer.into(), serving.into()));
             if seen.fail_removed {
                 return Err(laravel::Error::msg("hook refused"));
@@ -889,9 +887,8 @@ impl AccessRemovalHook for Recording {
                         .locks
                         .held(&crate::locks::Locks::node_access_key(consumer))
                 );
-                SEEN.lock()
-                    .unwrap()
-                    .as_mut()
+                self.0
+                    .lock()
                     .unwrap()
                     .revoked_identities
                     .push(consumer.into());
@@ -902,15 +899,18 @@ impl AccessRemovalHook for Recording {
                 assert!(state.locks.held(&key), "re-grants must wait for the revoke");
             }
             assert!(!db::access::has_grant(consumer, serving).await.unwrap());
-            let mut seen = SEEN.lock().unwrap();
-            let seen = seen.as_mut().unwrap();
-            seen.revoked.push((consumer.into(), serving.into()));
+            self.0
+                .lock()
+                .unwrap()
+                .revoked
+                .push((consumer.into(), serving.into()));
             Ok(())
         })
     }
 }
 
-struct FailingRevoke;
+/// Fails every revocation while its application's [`Seen::fail_revoke`] is set.
+struct FailingRevoke(Arc<Mutex<Seen>>);
 
 impl AccessRemovalHook for FailingRevoke {
     fn removed<'a>(&'a self, _: &'a str, _: &'a str) -> HookFuture<'a> {
@@ -924,7 +924,7 @@ impl AccessRemovalHook for FailingRevoke {
         change: Revocation<'a>,
     ) -> RevokeFuture<'a> {
         Box::pin(async move {
-            if SEEN.lock().unwrap().as_ref().unwrap().fail_revoke {
+            if self.0.lock().unwrap().fail_revoke {
                 let serving = match change {
                     Revocation::Grant { serving } => serving,
                     _ => node,
@@ -952,17 +952,54 @@ fn failing_revoke(serving: &str) -> serde_json::Value {
     )])
 }
 
-fn with_hook(s: &mut AppState) {
-    s.access_hooks = Arc::new(vec![Arc::new(FailingRevoke), Arc::new(Recording)]);
+/// A Hub with the recording hooks. A test resolves its own `Mutex<Seen>` from it.
+fn hooked() -> Application {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let recorder = Arc::clone(&seen);
+    crate::app::testing_builder(move |s| {
+        s.access_hooks = Arc::new(vec![
+            Arc::new(FailingRevoke(Arc::clone(&recorder))),
+            Arc::new(Recording(Arc::clone(&recorder))),
+        ]);
+    })
+    .with_services(move |services| {
+        services.instance_as(seen);
+    })
+    .create()
 }
 
-fn hooked() -> Application {
-    crate::app::testing_with(with_hook)
+/// Two Hubs in one process, as when tests run in parallel: neither sees the other's failure flag or records.
+#[tokio::test]
+async fn each_hooked_hub_has_its_own_recorder() {
+    let (failing, working) = (hooked(), hooked());
+    let failing_seen = failing.resolve::<Mutex<Seen>>().await;
+    let working_seen = working.resolve::<Mutex<Seen>>().await;
+    failing_seen.lock().unwrap().fail_revoke = true;
+    for (app, node, expected) in [
+        (&failing, "nick", StatusCode::BAD_GATEWAY),
+        (&working, "pad", StatusCode::OK),
+    ] {
+        app.scope(async || {
+            let s = state(app).await;
+            operator(app, node, "10.44.0.6", "macos").await;
+            let (status, body) = call(
+                &s,
+                Method::PATCH,
+                &format!("/api/v1/nodes/{node}"),
+                Some(json!({"wireguard_ip": "10.44.0.36"})),
+            )
+            .await;
+            assert_eq!(status, expected, "{body}");
+        })
+        .await;
+    }
+    assert_eq!(failing_seen.lock().unwrap().revoked_identities, ["nick"]);
+    assert_eq!(working_seen.lock().unwrap().revoked_identities, ["pad"]);
 }
 
 #[laravel::test(app = hooked)]
 async fn a_removal_runs_its_hooks_in_the_transaction_and_revokes_after(app: Application) {
-    *SEEN.lock().unwrap() = Some(Seen::default());
+    let seen = app.resolve::<Mutex<Seen>>().await;
     let s = state(&app).await;
     operator(&app, "nick", "10.44.0.6", "macos").await;
     db::insert_node("sabre", "10.44.0.10", &[], Utc::now())
@@ -973,16 +1010,15 @@ async fn a_removal_runs_its_hooks_in_the_transaction_and_revokes_after(app: Appl
     let pair = ("nick".to_owned(), "sabre".to_owned());
 
     // A hook that fails in the transaction rolls the removal back.
-    SEEN.lock().unwrap().as_mut().unwrap().fail_removed = true;
+    seen.lock().unwrap().fail_removed = true;
     let (status, _) = call(&s, Method::DELETE, uri, None).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(db::access::has_grant("nick", "sabre").await.unwrap());
-    assert!(SEEN.lock().unwrap().as_ref().unwrap().revoked.is_empty());
+    assert!(seen.lock().unwrap().revoked.is_empty());
 
     // A failed revoke answers 502, and the grant stays deleted.
     {
-        let mut seen = SEEN.lock().unwrap();
-        let seen = seen.as_mut().unwrap();
+        let mut seen = seen.lock().unwrap();
         seen.fail_removed = false;
         seen.fail_revoke = true;
     }
@@ -1009,7 +1045,7 @@ async fn a_removal_runs_its_hooks_in_the_transaction_and_revokes_after(app: Appl
     );
 
     // Running it again revokes again, though the grant is absent; `removed` does not run for an absent grant.
-    SEEN.lock().unwrap().as_mut().unwrap().fail_revoke = false;
+    seen.lock().unwrap().fail_revoke = false;
     let (status, body) = call(&s, Method::DELETE, uri, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"]["already_absent"], true);
@@ -1031,7 +1067,7 @@ async fn a_removal_runs_its_hooks_in_the_transaction_and_revokes_after(app: Appl
             json!({"offline": true, "force": true}),
         ),
     ] {
-        SEEN.lock().unwrap().as_mut().unwrap().fail_revoke = true;
+        seen.lock().unwrap().fail_revoke = true;
         // Re-enrolling sabre revokes sabre's identity; the rest revoke nick's.
         let revoked = if method == Method::POST {
             "sabre"
@@ -1067,7 +1103,7 @@ async fn a_removal_runs_its_hooks_in_the_transaction_and_revokes_after(app: Appl
         );
     }
     // Another name alone leaves who the node is as it was, so it asks nobody to revoke anything.
-    SEEN.lock().unwrap().as_mut().unwrap().fail_revoke = true;
+    seen.lock().unwrap().fail_revoke = true;
     for (node, name) in [("nick", "new-nick"), ("new-nick", "nick")] {
         let uri = format!("/api/v1/nodes/{node}");
         let (status, body) = call(&s, Method::PATCH, &uri, Some(json!({"name": name}))).await;
@@ -1076,7 +1112,7 @@ async fn a_removal_runs_its_hooks_in_the_transaction_and_revokes_after(app: Appl
     }
     // The failed removal released its claim, so the node takes records again until a repeat claims it.
     assert!(!db::node_removal::claimed("nick").await.unwrap());
-    SEEN.lock().unwrap().as_mut().unwrap().fail_revoke = false;
+    seen.lock().unwrap().fail_revoke = false;
     let (status, body) = call(
         &s,
         Method::DELETE,
@@ -1085,7 +1121,7 @@ async fn a_removal_runs_its_hooks_in_the_transaction_and_revokes_after(app: Appl
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let seen = SEEN.lock().unwrap().take().unwrap();
+    let seen = seen.lock().unwrap();
     assert_eq!(seen.removed, vec![pair.clone(), pair.clone()]);
     assert_eq!(seen.revoked, vec![pair.clone(), pair.clone(), pair]);
     assert_eq!(seen.revoked_identities, ["nick", "sabre", "nick", "nick"]);
@@ -1633,13 +1669,13 @@ async fn only_hub_authority_renames_a_node_or_changes_its_platform(app: Applicat
 
 #[laravel::test(app = hooked)]
 async fn rotating_a_wireguard_key_revokes_the_node_identity(app: Application) {
-    *SEEN.lock().unwrap() = Some(Seen::default());
+    let seen = app.resolve::<Mutex<Seen>>().await;
     let s = state(&app).await;
     operator(&app, "nick", "10.44.0.6", "macos").await;
     let key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
 
     // A failed revocation keeps the old key.
-    SEEN.lock().unwrap().as_mut().unwrap().fail_revoke = true;
+    seen.lock().unwrap().fail_revoke = true;
     let body = json!({"wireguard_public_key": key});
     let (status, refused) = call(&s, Method::PATCH, "/api/v1/nodes/nick", Some(body.clone())).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{refused}");
@@ -1658,7 +1694,7 @@ async fn rotating_a_wireguard_key_revokes_the_node_identity(app: Application) {
         Some(key)
     );
 
-    SEEN.lock().unwrap().as_mut().unwrap().fail_revoke = false;
+    seen.lock().unwrap().fail_revoke = false;
     let (status, body) = call(&s, Method::PATCH, "/api/v1/nodes/nick", Some(body)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
@@ -1679,7 +1715,7 @@ async fn rotating_a_wireguard_key_revokes_the_node_identity(app: Application) {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let seen = SEEN.lock().unwrap().take().unwrap();
+    let seen = seen.lock().unwrap();
     assert_eq!(seen.revoked_identities, ["nick", "nick"]);
 }
 
