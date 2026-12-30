@@ -171,8 +171,9 @@ mod tests {
         assert!(bun_arm64.url.ends_with("/bun-linux-aarch64.zip"));
 
         let php_default = php(PHP_DEFAULT).unwrap();
-        assert!(php_default.for_arch(x64).is_some());
-        assert!(php_default.for_arch(arm64).is_none());
+        let php_arm64 = php_default.for_arch(arm64).unwrap();
+        assert_ne!(php_arm64, php_default.for_arch(x64).unwrap());
+        assert!(php_arm64.url.ends_with("-linux-aarch64.tar.gz"));
         assert_ne!(incus_debs(x64), incus_debs(arm64));
         let (vm, base, client) = incus_debs(arm64);
         for pin in [vm, base, client] {

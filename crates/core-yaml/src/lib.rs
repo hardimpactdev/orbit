@@ -375,7 +375,17 @@ mod tests {
         assert_eq!(php.default, "8.5");
         assert_eq!(php.minors["8.5"].version, "8.5.13");
         assert!(php.supports("8.5") && !php.supports("8.4"));
-        assert!(php.minors["8.5"].linux_arm64.is_none());
+        let release = &php.minors["8.5"];
+        let arm = release.linux_arm64.as_ref().expect("ARM64 PHP pin");
+        let archive = release.url.rsplit('/').next().unwrap();
+        let tag = archive.strip_suffix("-linux-x86_64.tar.gz").unwrap();
+        assert_eq!(
+            arm.url,
+            format!(
+                "https://github.com/hardimpactdev/orbit/releases/download/{tag}/{tag}-linux-aarch64.tar.gz"
+            )
+        );
+        assert_ne!(arm.sha256, release.sha256);
         let bun = super::bun();
         assert!(bun.supports(bun.default));
         assert!(

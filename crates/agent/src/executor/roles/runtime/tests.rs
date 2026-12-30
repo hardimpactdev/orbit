@@ -3481,7 +3481,7 @@ fn chrome_headless_shell_unpacks_once_and_refuses_a_binary_that_is_no_elf() {
 }
 
 #[test]
-fn arm64_app_dev_plans_verified_arm64_tools_providers_bun_and_clean_php_blocker() {
+fn arm64_app_dev_uses_verified_native_tools_providers_bun_and_php() {
     let mut s = settings("orbit").with_role_settings(&orbit_proto::RoleSettings {
         linux_architecture: Some(LinuxArchitecture::Aarch64),
         ..Default::default()
@@ -3533,6 +3533,10 @@ fn arm64_app_dev_plans_verified_arm64_tools_providers_bun_and_clean_php_blocker(
         .unwrap()
         .for_arch(LinuxArchitecture::Aarch64)
         .unwrap();
+    let php_arm64 = pins::php(pins::PHP_DEFAULT)
+        .unwrap()
+        .for_arch(LinuxArchitecture::Aarch64)
+        .unwrap();
     let nats_arm64 = ServerBinary::pinned_for(LinuxArchitecture::Aarch64);
     for (url, sha256) in [
         (pins::NODE_LINUX_ARM64.url, pins::NODE_LINUX_ARM64.sha256),
@@ -3548,6 +3552,7 @@ fn arm64_app_dev_plans_verified_arm64_tools_providers_bun_and_clean_php_blocker(
         (pins::AGY_LINUX_ARM64.url, pins::AGY_LINUX_ARM64.sha256),
         (pins::GROK_LINUX_ARM64.url, pins::GROK_LINUX_ARM64.sha256),
         (bun_arm64.url, bun_arm64.sha256),
+        (php_arm64.url, php_arm64.sha256),
         (nats_arm64.url.as_str(), nats_arm64.sha256.as_str()),
         (ACTIONLINT_LINUX_ARM64.url, ACTIONLINT_LINUX_ARM64.sha256),
         (MOLD_LINUX_ARM64.url, MOLD_LINUX_ARM64.sha256),
@@ -3587,26 +3592,29 @@ fn arm64_app_dev_plans_verified_arm64_tools_providers_bun_and_clean_php_blocker(
             "unexpected x86_64 artifact on ARM64: {x64}"
         );
     }
-    // Check the missing PHP pin independently of the host's runtime directory ownership.
-    let php = steps
-        .iter()
+    // An absent pin must still fail before the agent changes the node.
+    let mut php = steps
+        .into_iter()
         .find(|step| {
             matches!(
                 step,
                 Step::RuntimeRelease {
                     language: Language::Php,
                     arch: LinuxArchitecture::Aarch64,
-                    archive: None,
+                    archive: Some(_),
                     ..
                 }
             )
         })
-        .expect("ARM64 PHP release without a published archive");
-    let err = super::super::prerequisites::check_paths(std::slice::from_ref(php)).unwrap_err();
+        .expect("ARM64 PHP release");
+    if let Step::RuntimeRelease { archive, .. } = &mut php {
+        *archive = None;
+    }
+    let err = super::super::prerequisites::check_paths(&[php]).unwrap_err();
     assert_eq!(err.code(), "role.prerequisite_conflict");
     assert!(err.message().contains("linux-aarch64"), "{err}");
 
-    // A pure Bun node on ARM64 has no PHP pin blocker.
+    // A Bun-only node requests no PHP archive.
     s.runtimes = Some(NodeRuntimes {
         php: Default::default(),
         bun: [pins::BUN_DEFAULT.to_owned()].into(),

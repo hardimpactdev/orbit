@@ -142,6 +142,9 @@ packages:
         version: "8.5.13"
         url: https://github.com/hardimpactdev/orbit-omega/releases/download/static-php-8.5.13-92bbfbb4cb2b/static-php-8.5.13-92bbfbb4cb2b-linux-x86_64.tar.gz
         sha256: 2fce2fdae7021d3a441b544e9c9bfec33183ab3db023b2564e4d7d34006faa57
+        linux-arm64:
+          url: https://github.com/hardimpactdev/orbit/releases/download/static-php-8.5.13-92bbfbb4cb2b/static-php-8.5.13-92bbfbb4cb2b-linux-aarch64.tar.gz
+          sha256: 86c040fa306b8d2227b39c6d7bdb786eb708ff0e5ee4cbe41d81197ec8bd9807
   # Development web service only. GitHub release asset 733124248.
   php-data-bridge:
     proofs: [app-roles, php-runtime]
