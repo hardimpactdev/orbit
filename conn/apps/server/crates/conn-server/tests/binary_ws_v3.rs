@@ -886,7 +886,8 @@ async fn bench_m21_10mib_snapshot_and_2000_token_streaming_v2_vs_v3() {
 }
 
 /// A Codex app-server that answers a realtime start with SDP naming the thread, and ends the
-/// call on a stop. Each thread gets its own native id; its turns complete at once.
+/// call on a stop. An `s=offer-late` start puts it behind: every frame of that call comes after
+/// its stop once `<script>.go` exists or the next call starts. Each thread gets its own native id; its turns complete at once.
 const VOICE_APP_SERVER: &str = r#"#!/bin/sh
 emit() { printf '%s\n' "$1"; }
 field() { printf '%s' "$line" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
@@ -906,10 +907,26 @@ while IFS= read -r line; do
     *'"method":"thread/realtime/start"'*)
       th=$(field threadId)
       emit "{\"id\":$id,\"result\":{}}"
+      case "$line" in *'s=offer-late'*) late=1; continue ;; esac
+      if [ "${late:-0}" = 1 ]; then
+        : > "$0.go"
+        while [ ! -e "$0.done" ]; do sleep 0.02; done
+        late=0
+      fi
       emit "{\"method\":\"thread/realtime/started\",\"params\":{\"threadId\":\"$th\",\"version\":\"v3\"}}"
       emit "{\"method\":\"thread/realtime/sdp\",\"params\":{\"threadId\":\"$th\",\"sdp\":\"v=0\\r\\ns=answer-$th\\r\\na=ice-pwd:synthetic-answer\\r\\n\"}}" ;;
     *'"method":"thread/realtime/stop"'*)
       emit "{\"id\":$id,\"result\":{}}"
+      if [ "${late:-0}" = 1 ]; then
+        (
+          while [ ! -e "$0.go" ]; do sleep 0.02; done
+          emit '{"method":"thread/realtime/started","params":{"threadId":"th1","version":"v3"}}'
+          emit '{"method":"thread/realtime/sdp","params":{"threadId":"th1","sdp":"v=0 synthetic-stale"}}'
+          emit '{"method":"thread/realtime/closed","params":{"threadId":"th1","reason":"requested"}}'
+          : > "$0.done"
+        ) &
+        continue
+      fi
       emit "{\"method\":\"thread/realtime/closed\",\"params\":{\"threadId\":\"$(field threadId)\",\"reason\":\"requested\"}}" ;;
     '{"id":'*'"method":'*) emit "{\"id\":$id,\"result\":{}}" ;;
   esac
@@ -1012,6 +1029,7 @@ async fn voice_owner_round_trip() {
             home_path: Some(dir.clone()),
             status_probe: false,
             model_manifest: conn_provider::testing::hub_catalog("codex", "gpt-6-luna"),
+            call_stop_timeout: Duration::from_millis(300),
             ..Default::default()
         },
     );
@@ -1225,6 +1243,45 @@ async fn voice_owner_round_trip() {
             native("th2", "t2")
         ]
     );
+
+    // Codex falls behind on a call whose owner leaves before the answer. The next owner, on
+    // another connection, gets its own call and nothing of the old one's.
+    let mut leaver = ws_connect(&url, &on.bearer).await;
+    let mut late = offer("call", "t1");
+    late["sdp"] = json!("v=0\r\ns=offer-late\r\n");
+    let log = || std::fs::read_to_string(dir.join("codex.stdin")).expect("stdin log");
+    ask(&mut leaver, 1, START, &late).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !log().contains("offer-late") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the offer reaches Codex");
+    let stops = log().matches("thread/realtime/stop").count();
+    drop(leaver);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while log().matches("thread/realtime/stop").count() == stops {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the closed connection stops its call");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut heir = ws_connect(&url, &on.bearer).await;
+    ask(&mut heir, 1, START, &offer("call", "t1")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::fs::write(dir.join("codex.go"), "").expect("let Codex catch up");
+    assert_eq!(hear(&mut heir, 1).await, answer("call", "th1"));
+    ask(&mut heir, 2, "server.probe", &json!({})).await;
+    assert!(matches!(hear(&mut heir, 2).await, Heard::Exit(_)));
+    assert_eq!(
+        log().matches("thread/realtime/stop").count(),
+        stops + 1,
+        "one stop for the call left behind, and the new one goes on"
+    );
+    drop(heir);
+
     // No signaling in the durable log.
     let events = engine.stored_events(0, 10_000).await.expect("events");
     let events = serde_json::to_string(&events).expect("events json");

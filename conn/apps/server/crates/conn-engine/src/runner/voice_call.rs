@@ -9,6 +9,9 @@
 //!
 //! One task owns each call from its admission to the provider's release. Dropping the event
 //! receiver, as a closed connection does, stops the call as [`Inner::stop_voice_call`] does.
+//! From then on the provider hears no offer, and the thread is free at once: a session that is
+//! still opening or loading finishes on its own ([`Inner::load_for_call`]), and the next turn
+//! or call waits for it.
 
 use std::collections::HashMap;
 
@@ -17,7 +20,7 @@ use tokio::sync::watch;
 
 use super::{
     Arc, Inner, LiveThread, Mutex, Ordering, ProviderThread, ResumeThreadInput, RuntimePolicy,
-    StartError, Value, from_json, is_subagent, json, lock, mpsc, native_thread_id,
+    StartError, Value, from_json, is_subagent, json, lock, mpsc, native_thread_id, oneshot,
     start_next_queued, thread_load_key,
 };
 use crate::directory::ThreadDirectory;
@@ -245,7 +248,7 @@ impl Inner {
     async fn run_voice_call(
         self: Arc<Self>,
         input: StartVoiceCall,
-        mut stopped: watch::Receiver<bool>,
+        stopped: watch::Receiver<bool>,
         events: mpsc::Sender<Result<VoiceCallEvent, VoiceCallRefusal>>,
     ) {
         let (calls, request) = (self.voice_calls.clone(), input.clone());
@@ -264,7 +267,7 @@ impl Inner {
             None => Ok(CallEnd::Stopped),
             Some(Ok(context)) => {
                 let end = self
-                    .hold_voice_call(&input, context, &mut stopped, &events)
+                    .hold_voice_call(&input, context, &stopped, &events)
                     .await;
                 self.release_voice_call(&input.thread_id).await;
                 end
@@ -280,7 +283,7 @@ impl Inner {
         self: &Arc<Self>,
         input: &StartVoiceCall,
         context: CallContext,
-        stopped: &mut watch::Receiver<bool>,
+        stopped: &watch::Receiver<bool>,
         events: &mpsc::Sender<Result<VoiceCallEvent, VoiceCallRefusal>>,
     ) -> Result<CallEnd, VoiceCallRefusal> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -288,23 +291,26 @@ impl Inner {
         if given_up(stopped, events) {
             return Ok(CallEnd::Stopped);
         }
-        // Runs to its end even when the owner left: a session opened halfway would leak.
-        let prepared = self
-            .voice_session(input, context, call)
-            .await
-            .map_err(|_| VoiceCallRefusal::Failed);
-        // The owner may have left while the thread loaded: then the provider hears nothing.
-        if given_up(stopped, events) {
-            return Ok(CallEnd::Stopped);
-        }
-        let (live, start) = prepared?;
-        let given_up = async {
+        let mut stop = stopped.clone();
+        let leaves = async {
             tokio::select! {
-                _ = stopped.wait_for(|stopped| *stopped) => {}
+                _ = stop.wait_for(|stopped| *stopped) => {}
                 () = events.closed() => {}
             }
         };
-        tokio::pin!(given_up);
+        tokio::pin!(leaves);
+        let (done, loaded) = oneshot::channel();
+        tokio::spawn(Arc::clone(self).load_for_call(input.clone(), context, call, done));
+        let loaded = tokio::select! {
+            biased;
+            () = &mut leaves => return Ok(CallEnd::Stopped),
+            loaded = loaded => loaded,
+        };
+        let (live, start) = loaded.ok().flatten().ok_or(VoiceCallRefusal::Failed)?;
+        // Nothing waits between this and the first poll of the start.
+        if given_up(stopped, events) {
+            return Ok(CallEnd::Stopped);
+        }
         let started = {
             let mut starting = live.session.start_call(start);
             tokio::select! {
@@ -312,7 +318,7 @@ impl Inner {
                 // First, so the provider holds the call by the time a stop names it. It holds
                 // it from the first poll on ([`Session::start_call`]).
                 started = &mut starting => started?,
-                () = &mut given_up => {
+                () = &mut leaves => {
                     let _ = tokio::join!(live.session.stop_call(call), &mut starting);
                     return Ok(CallEnd::Stopped);
                 }
@@ -321,10 +327,47 @@ impl Inner {
         let _ = events.try_send(Ok(VoiceCallEvent::Answer(started.answer)));
         tokio::select! {
             end = started.ended => Ok(end.unwrap_or(CallEnd::Lost)),
-            () = &mut given_up => {
+            () = &mut leaves => {
                 live.session.stop_call(call).await;
                 Ok(CallEnd::Stopped)
             }
+        }
+    }
+
+    /// Waits until no given up call still opens or loads the thread's session.
+    pub(crate) async fn session_loaded(&self, thread_id: &str) {
+        drop(self.voice_loads.lock(thread_id).await);
+    }
+
+    /// [`Self::voice_session`] as its own task: it runs to its end even when the owner left, as
+    /// a session opened halfway would leak.
+    async fn load_for_call(
+        self: Arc<Self>,
+        input: StartVoiceCall,
+        context: CallContext,
+        call: u64,
+        done: oneshot::Sender<Option<(Arc<LiveThread>, StartCallInput)>>,
+    ) {
+        let _loading = self.voice_loads.lock(&input.thread_id).await;
+        if done.is_closed() {
+            return;
+        }
+        let mut loaded = self.voice_session(&input, context, call).await.ok();
+        // An archive or a delete closes the sessions it finds, and this one was not there yet.
+        let tid = input.thread_id.clone();
+        let gone = self
+            .read(move |store| store.thread_record(&tid))
+            .await
+            .is_ok_and(|thread| {
+                thread.is_none_or(|t| !t["archivedAt"].is_null() || !t["deletedAt"].is_null())
+            });
+        if gone {
+            self.close_session(&input.thread_id).await;
+            loaded = None;
+        }
+        if done.send(loaded).is_err() {
+            // The call let go of the thread before this took the session for it.
+            self.release_live(&input.thread_id);
         }
     }
 
@@ -450,12 +493,17 @@ impl Inner {
         Some(Arc::clone(live))
     }
 
-    /// Frees the thread and starts what queued meanwhile.
-    async fn release_voice_call(&self, thread_id: &str) {
+    /// Gives the session back to the idle reaper.
+    fn release_live(&self, thread_id: &str) {
         if let Some(live) = self.live_thread(thread_id) {
             live.touch(self.clock.now_millis());
             lock(&live.state).voice_call = false;
         }
+    }
+
+    /// Frees the thread and starts what queued meanwhile.
+    async fn release_voice_call(&self, thread_id: &str) {
+        self.release_live(thread_id);
         let (calls, tid) = (self.voice_calls.clone(), thread_id.to_owned());
         let start_queued = !self.shutting_down();
         let released = self

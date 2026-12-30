@@ -52,7 +52,9 @@ change nothing.
 Send the stop only on the call's own connection. When that connection is gone, the call is over:
 do not keep the stop for the next one.
 
-The call also stops when the client interrupts the stream or its connection closes. Nothing is
+The call also stops when the client interrupts the stream or its connection closes. A call that
+stops before its offer went to Codex is never sent there, and the thread takes messages again at
+once, also while Conn still loads it. Nothing is
 resumed or sent again after a reconnect. To go on, start a new call with a new offer.
 
 ## Refusals

@@ -898,7 +898,9 @@ async fn a_turn_after_an_app_server_restart_names_the_reloaded_model() {
 /// `thread/realtime/*` as Codex 0.180.0 answers it: the offer's `s=` line picks what happens.
 /// Every stop gets one `closed`. For `s=late` and `s=deaf` Codex falls behind: the frames of
 /// the whole call, or those after its answer, come once `<script>.go` exists or the thread
-/// gets another start, in order. `<script>.hold` keeps a `thread/resume` waiting.
+/// gets another start, in order. For `s=stubborn` Codex is behind as well and refuses the first
+/// stop, so the call goes on. For `s=unload` it ends the call by unloading the thread. `s=doomed` refuses it and exits. `<script>.hold` keeps a
+/// `thread/resume` waiting, and all input behind it.
 const REALTIME: &str = r#"    *'"method":"thread/start"'*)
       n=$((${n:-0} + 1))
       emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"th$n\",\"createdAt\":1,\"updatedAt\":2}}}" ;;
@@ -911,20 +913,33 @@ const REALTIME: &str = r#"    *'"method":"thread/start"'*)
       closed() { say closed ',"reason":"requested"'; }
       case "$line" in
         *'"method":"thread/realtime/stop"'*)
+          if [ "${refuse:-0}" != 0 ]; then
+            emit "{\"id\":$id,\"error\":{\"code\":-32603,\"message\":\"failed to stop realtime conversation: synthetic-secret\"}}"
+            if [ "$refuse" = exit ]; then exit 1; fi
+            refuse=0
+            continue
+          fi
           ok
+          tail=1
           if [ "${behind:-}" = "$th" ]; then
             (
               while [ ! -e "$0.go" ]; do sleep 0.02; done
-              if [ "$missed" = all ]; then started; answer stale; fi
-              say error ',"message":"stale"'
-              closed
+              if [ "$missed" = unload ]; then
+                emit "{\"method\":\"thread/closed\",\"params\":{\"threadId\":\"$th\"}}"
+              else
+                if [ "$missed" = all ]; then started; answer stale; fi
+                say error ',"message":"stale"'
+                closed
+              fi
               : > "$0.done"
             ) &
           else closed; fi ;;
         *)
           if [ "${behind:-}" = "$th" ]; then
-            : > "$0.go"
-            while [ ! -e "$0.done" ]; do sleep 0.02; done
+            if [ "${tail:-0}" = 1 ]; then
+              : > "$0.go"
+              while [ ! -e "$0.done" ]; do sleep 0.02; done
+            else started; answer stale; fi
             behind=
           fi
           case "$line" in
@@ -932,6 +947,9 @@ const REALTIME: &str = r#"    *'"method":"thread/start"'*)
             *'s=silent'*) ok ;;
             *'s=mute'*) ;;
             *'s=late'*) behind=$th; missed=all; ok ;;
+            *'s=stubborn'*) behind=$th; missed=all; refuse=1; ok ;;
+            *'s=unload'*) behind=$th; missed=unload; ok ;;
+            *'s=doomed'*) refuse=exit; ok; started; answer doomed ;;
             *'s=deaf'*) behind=$th; missed=end; ok; started; answer deaf ;;
             *'s=broken'*) ok; say error ',"message":"401 synthetic-secret http://private.invalid/v1/live"' ;;
             *'s=breaks later'*) ok; started; answer later; say error ',"message":"synthetic-secret"' ;;
@@ -1193,6 +1211,8 @@ async fn realtime_owner_lifetime_keeps_a_late_call_from_the_next_owner() {
             Box::pin(late_frames("late", false)),
             Box::pin(late_frames("late", true)),
             Box::pin(late_frames("deaf", false)),
+            Box::pin(late_frames("stubborn", false)),
+            Box::pin(late_frames("unload", false)),
         );
     })
     .await
@@ -1226,7 +1246,7 @@ async fn late_frames(kind: &str, reopen: bool) {
         while realtime_starts(&f, "th1") == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        if kind == "late" {
+        if kind != "deaf" {
             f.session.stop_call(1).await;
         }
     });
@@ -1267,6 +1287,8 @@ async fn late_frames(kind: &str, reopen: bool) {
     f.session.stop_call(3).await;
     assert_eq!(end(next).await, CallEnd::Stopped);
     assert_eq!(realtime_starts(&f, "th1"), 2, "{kind}: call 2 was not sent");
+    let loads = usize::from(reopen || kind == "unload");
+    assert_eq!(count(&f, "thread/resume"), loads, "{kind}");
 
     let again = f.session.start_call(call(&f, 4, "before")).await.unwrap();
     assert!(again.answer.expose().contains("s=answer-before"));
@@ -1280,4 +1302,90 @@ async fn late_frames(kind: &str, reopen: bool) {
     assert_eq!(end(elsewhere).await, CallEnd::Stopped);
     other.close().await;
     f.finish().await;
+}
+
+/// Codex refuses a stop and its process ends. The stop is not tried on the next process, where
+/// the thread's next call runs.
+#[tokio::test]
+async fn realtime_owner_lifetime_keeps_a_stop_on_its_own_process() {
+    use conn_provider::realtime::CallEnd;
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let f = Fixture::open(
+            "realtime-doomed",
+            &script_with("null", &[], REALTIME),
+            Duration::from_secs(1),
+        )
+        .await;
+        let doomed = f.session.start_call(call(&f, 1, "doomed")).await.unwrap();
+        f.session.stop_call(1).await;
+        assert_eq!(end(doomed).await, CallEnd::Stopped);
+        let mut next = f.session.start_call(call(&f, 2, "after")).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(next.ended.try_recv().is_err(), "the next call goes on");
+        assert_eq!(count(&f, "thread/realtime/stop"), 1);
+        f.session.stop_call(2).await;
+        assert_eq!(end(next).await, CallEnd::Stopped);
+        f.finish().await;
+    })
+    .await
+    .expect("no call or stop hangs");
+}
+
+/// Codex reads nothing for now and its input is full. A call given up while its offer waits for
+/// room is withdrawn: its owner is free at once, and Codex hears neither offer nor stop.
+#[tokio::test]
+async fn realtime_owner_lifetime_withdraws_an_offer_that_waits_for_room() {
+    use conn_provider::realtime::{CallEnd, CallFailure};
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let f = Fixture::open(
+            "realtime-full",
+            &script_with("null", &[], REALTIME),
+            Duration::from_secs(1),
+        )
+        .await;
+        let hold = f.dir.join("codex.hold");
+        std::fs::write(&hold, "").unwrap();
+        let server = Arc::clone(&f.provider.server);
+        let mut waiting = vec![
+            server
+                .send("thread/resume", json!({"threadId": "th1"}))
+                .await
+                .unwrap(),
+        ];
+        let filler = json!({"filler": "x".repeat(60_000)});
+        while let Ok(sent) = tokio::time::timeout(
+            Duration::from_millis(200),
+            server.send("test/fill", filler.clone()),
+        )
+        .await
+        {
+            waiting.push(sent.unwrap());
+        }
+        let mut freed = Duration::MAX;
+        let (starting, ()) = tokio::join!(f.session.start_call(call(&f, 1, "after")), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let begun = tokio::time::Instant::now();
+            f.session.stop_call(1).await;
+            freed = begun.elapsed();
+        });
+        std::fs::remove_file(&hold).unwrap();
+        assert_eq!(starting.unwrap_err(), CallFailure::Stopped);
+        // The answer to this comes once Codex read all that was waiting.
+        server.request("config/read", json!({})).await.unwrap();
+        assert_eq!(realtime_starts(&f, "th1"), 0, "Codex hears no offer");
+        let next = f.session.start_call(call(&f, 2, "before")).await.unwrap();
+        assert!(next.answer.expose().contains("s=answer-before"));
+        assert_eq!(
+            realtime_starts(&f, "th1"),
+            1,
+            "the first offer was withdrawn"
+        );
+        assert_eq!(count(&f, "thread/realtime/stop"), 0);
+        assert!(freed < Duration::from_secs(1), "{freed:?}");
+        f.session.stop_call(2).await;
+        assert_eq!(end(next).await, CallEnd::Stopped);
+        f.finish().await;
+    })
+    .await
+    .expect("no call or stop hangs");
 }

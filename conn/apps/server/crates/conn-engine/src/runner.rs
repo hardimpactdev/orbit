@@ -1407,6 +1407,7 @@ impl Inner {
         if context.run["status"] != "starting" {
             return Err(StartError::Abandoned);
         }
+        self.session_loaded(thread_id).await;
         // Upstream starts a turn under the checkout's lease, which worktree cleanup removes it under:
         // a start waits out a removal, and cleanup's last read sees a started run.
         let lease = match (&self.checkpoints, &context.cwd) {

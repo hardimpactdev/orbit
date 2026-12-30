@@ -407,6 +407,10 @@ pub(crate) struct Inner {
     #[cfg(test)]
     pub(crate) worker_hooks: Mutex<crate::effect_worker::TestHooks>,
     thread_gates: crate::thread_locks::ThreadLocks,
+    /// Held while a voice call opens the thread's session and loads the thread in it. That may
+    /// outlast the call, so what uses the session next waits for it
+    /// ([`Inner::session_loaded`]).
+    pub(crate) voice_loads: crate::thread_locks::ThreadLocks,
     /// Each running launch holds a read guard; shutdown takes the write side, so it waits
     /// (up to `launch_grace`) for admitted launches to commit or remove what they made.
     launches: tokio::sync::RwLock<()>,
@@ -669,6 +673,7 @@ impl SqliteEngine {
                 detached: Mutex::new(Vec::new()),
                 kept_tools: Mutex::new(HashMap::new()),
                 thread_gates: Default::default(),
+                voice_loads: Default::default(),
                 command_output: crate::output::CommandOutputHub::default(),
                 live_preview: crate::live_preview::LivePreviewHub::default(),
                 turn_hub: std::sync::OnceLock::new(),
@@ -2040,8 +2045,13 @@ impl Inner {
                 self.stop_background_work(thread_id, run_id).await;
             }
             Effect::Respond { thread_id, request } => self.respond(thread_id, request).await,
-            Effect::CloseSession { thread_id } => self.close_session(&thread_id).await,
+            // A session that still opens for a voice call is not there to close yet.
+            Effect::CloseSession { thread_id } => {
+                self.session_loaded(&thread_id).await;
+                self.close_session(&thread_id).await;
+            }
             Effect::CloseThreadSessions { thread_id } => {
+                self.session_loaded(&thread_id).await;
                 self.close_thread_sessions(&thread_id).await;
             }
             Effect::ApplyModelSelection {

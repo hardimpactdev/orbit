@@ -274,7 +274,11 @@ holds the WebRTC media; Conn passes the SDP on and holds the call.
   `{"threadId", "reason": "requested"}`, also when no call runs. These frames name no call, so
   Conn sends one stop per call. From then on the thread owes one `closed`: until it comes, or
   `thread/closed`, every realtime frame on the thread is dropped and the next call, on any
-  session, waits before its offer. The owner is free after 5 s all the same.
+  session, waits before its offer. The owner is free after 5 s all the same. A stop that fails
+  (`-32603 "failed to stop realtime conversation: …"`) leaves the call running, so Conn sends it
+  again until Codex takes it, `thread not found`, or the process ends. Offers and stops go only
+  to the process that has the thread loaded, and an offer that still waits for room in its input
+  is taken back when the owner gives up.
 - **Closed:** any other reason is Codex ending the call.
 
 ## Exit and errors

@@ -634,6 +634,17 @@ impl AppServer {
     /// the process: a caller that gives up on the answer knows the request went out.
     pub async fn send(self: &Arc<Self>, method: &str, params: Value) -> Result<Reply, CallError> {
         let generation = self.ensure_started().await?;
+        self.send_on(generation, method, params).await
+    }
+
+    /// [`Self::send`] to the process of `generation` only. An error, and a future dropped before
+    /// it is ready, mean that the line never went out.
+    pub async fn send_on(
+        self: &Arc<Self>,
+        generation: u64,
+        method: &str,
+        params: Value,
+    ) -> Result<Reply, CallError> {
         let (id, rx) = self.open_slot(generation);
         let until = deadline(method);
         let reply = Reply {

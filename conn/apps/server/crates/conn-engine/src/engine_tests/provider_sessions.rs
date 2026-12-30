@@ -1336,13 +1336,25 @@ mod realtime_owner_lifetime {
         free(&engine).await;
         assert_eq!(said(&codex, "call native-1"), 0, "left before admission");
 
-        for (n, leaves) in [false, true].into_iter().enumerate() {
+        // While its session opens, or while the thread loads in it.
+        let cases = [
+            ("open", false),
+            ("open", true),
+            ("resume", false),
+            ("resume", true),
+        ];
+        for (n, (slow, leaves)) in cases.into_iter().enumerate() {
+            let case = format!("{slow}, leaves: {leaves}");
             clock.advance(Duration::from_secs(3600));
             engine.release_idle_sessions().await;
             assert_eq!(engine.inner().live_count(), 0);
             let (entered, loading) = tokio::sync::oneshot::channel();
             let (release, held) = tokio::sync::oneshot::channel();
-            *crate::lock(&codex.resume_gate) = Some((entered, held));
+            let gate = match slow {
+                "open" => &codex.open_session_gate,
+                _ => &codex.resume_gate,
+            };
+            *crate::lock(gate) = Some((entered, held));
             let mut starting = call(&engine, 1, "c", "t1", "one");
             timeout(Duration::from_secs(5), loading)
                 .await
@@ -1350,21 +1362,89 @@ mod realtime_owner_lifetime {
                 .unwrap();
             if leaves {
                 drop(starting);
-                tokio::task::yield_now().await;
-                release.send(()).unwrap();
             } else {
                 engine.stop_voice_call(1, "t1", "c").unwrap();
-                release.send(()).unwrap();
-                assert_eq!(ended(&mut starting).await, CallEnd::Stopped);
+                assert_eq!(ended(&mut starting).await, CallEnd::Stopped, "{case}");
             }
+            // The thread takes text before the slow load is over. Its turn waits for the load,
+            // so the two never use the session side by side.
             free(&engine).await;
-            assert_eq!(said(&codex, "call native-1"), n, "leaves: {leaves}");
+            let prompts = crate::lock(&codex.prompts).len();
+            let sessions = count(&codex.sessions);
+            dispatch(&engine, message("t1", &format!("text{n}"), "meanwhile")).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(crate::lock(&codex.prompts).len(), prompts, "{case}");
+            assert_eq!(count(&codex.sessions), sessions, "{case}");
+            release.send(()).unwrap();
+            let view = run_to_end(&engine, "t1", &format!("run:t1:{}", n + 2)).await;
+            assert_eq!(view["runs"][n + 1]["status"], "completed", "{case}");
+            assert_eq!(said(&codex, "call native-1"), n, "{case}");
 
-            let mut next = call(&engine, 2, "c", "t1", "two");
-            answered(&mut next).await;
+            let mut next = settled_call(&engine).await;
             engine.stop_voice_call(2, "t1", "c").unwrap();
             assert_eq!(ended(&mut next).await, CallEnd::Stopped);
         }
+        // Nothing of the given up calls keeps the session from the idle reaper.
+        clock.advance(Duration::from_secs(3600));
+        engine.release_idle_sessions().await;
+        assert_eq!(engine.inner().live_count(), 0);
+    }
+
+    /// A thread archived while its session still opens for a call keeps neither.
+    #[tokio::test]
+    async fn an_archive_ends_a_call_that_still_loads() {
+        let db = TempDb::new("voice-archived-loading");
+        let (engine, codex, clock) = codex(&db).await;
+        for leaves in [false, true] {
+            clock.advance(Duration::from_secs(3600));
+            engine.release_idle_sessions().await;
+            let (entered, loading) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel();
+            *crate::lock(&codex.open_session_gate) = Some((entered, held));
+            let mut starting = call(&engine, 1, "c", "t1", "one");
+            timeout(Duration::from_secs(5), loading)
+                .await
+                .expect("the session opens")
+                .unwrap();
+            if leaves {
+                engine.stop_voice_call(1, "t1", "c").unwrap();
+                assert_eq!(ended(&mut starting).await, CallEnd::Stopped);
+            }
+            let change = |kind: &str| json!({"type": kind, "commandId": format!("{kind}{leaves}"), "threadId": "t1"});
+            dispatch(&engine, change("thread.archive")).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            release.send(()).unwrap();
+            timeout(Duration::from_secs(5), async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                while engine.inner().live_count() > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("no session stays on an archived thread");
+            if !leaves {
+                let refused = heard(&mut starting).await;
+                assert_eq!(refused, Err(VoiceCallRefusal::Failed));
+            }
+            free(&engine).await;
+            assert_eq!(said(&codex, "call native-1"), 0);
+            dispatch(&engine, change("thread.unarchive")).await;
+        }
+    }
+
+    /// A call right after a turn, whose own effects may still settle.
+    async fn settled_call(engine: &SqliteEngine) -> Call {
+        for _ in 0..500 {
+            let mut next = call(engine, 2, "c", "t1", "two");
+            match heard(&mut next).await {
+                Ok(VoiceCallEvent::Answer(_)) => return next,
+                Err(VoiceCallRefusal::Busy) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                other => panic!("no answer: {other:?}"),
+            }
+        }
+        panic!("the thread stays busy")
     }
 
     /// An answer to an async question is a message from the user, so a call keeps it out like
