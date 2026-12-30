@@ -247,6 +247,8 @@ enum RemoteOp {
     },
     /// Empties the server's history, then has the shell draw its prompt into it.
     Clear,
+    /// Only the second half of that.
+    Redraw,
 }
 
 /// What the reader and the writer of one remote terminal share with the panel.
@@ -389,8 +391,8 @@ pub struct TerminalPanel {
     connection: Option<Connection>,
     sessions: HashMap<SessionKey, TerminalSession>,
     /// Terminals whose session went before their server had carried out a Clear. The next session
-    /// asks for it again. Each with the text of the row it kept.
-    owed_clears: HashMap<SessionKey, String>,
+    /// asks for what is left of it.
+    owed_clears: HashMap<SessionKey, Owed>,
     /// The last request for each terminal that has had its shell ([`TerminalStart::Asked`]).
     served: HashMap<SessionKey, u64>,
     /// When each session was last on screen (a tick of [`Self::shown_tick`]), so the cap on
@@ -550,12 +552,9 @@ impl TerminalPanel {
     fn remove_session(&mut self, key: &SessionKey) -> Option<TerminalSession> {
         self.shown_at.remove(key);
         let session = self.sessions.remove(key)?;
-        let mut owed = session.shared.owed();
-        if owed.any() {
-            self.owed_clears
-                .insert(key.clone(), std::mem::take(&mut owed.row));
+        if let Some(owed) = session.shared.owed().rest() {
+            self.owed_clears.insert(key.clone(), owed);
         }
-        drop(owed);
         Some(session)
     }
 
@@ -986,14 +985,14 @@ impl TerminalPanel {
 
     /// Joins (or starts, unless `join`) the thread's terminal on its own server, in the thread's
     /// folder. The server keeps the shell and its scrollback; the first snapshot repaints the
-    /// screen. `owed` clears it first, for a session that went before its Clear was carried out.
+    /// screen. `owed` is what is left of a Clear whose session went before it was carried out.
     fn start_remote_session(
         &self,
         key: &SessionKey,
         connection: Connection,
         join: bool,
         fresh: bool,
-        owed: Option<String>,
+        owed: Option<Owed>,
         cx: &mut Context<'_, Self>,
     ) -> TerminalSession {
         let config = terminal_config(&settings::current(cx));
@@ -1012,9 +1011,16 @@ impl TerminalPanel {
         let (ops_tx, ops_rx) = mpsc::unbounded_channel();
         let state = Arc::new(RemoteState::new(session.size));
         // A restart deletes the history itself. This comes before the reader hears a snapshot.
-        if let Some(row) = owed.filter(|_| !fresh) {
-            session.shared.owed().ask(row);
-            let _ = ops_tx.send(RemoteOp::Clear);
+        match owed.filter(|_| !fresh) {
+            Some(Owed::Clear { row }) => {
+                session.shared.owed().ask(row);
+                let _ = ops_tx.send(RemoteOp::Clear);
+            }
+            Some(Owed::Redraw) => {
+                session.shared.owed().redraw = true;
+                let _ = ops_tx.send(RemoteOp::Redraw);
+            }
+            None => {}
         }
         let reader = remote_reader(
             cx,
@@ -1967,6 +1973,18 @@ struct OwedClears {
     unheard: usize,
     /// The text of the row the last Clear kept.
     row: String,
+    /// The server's history is empty, but the form feed that has the shell draw its prompt into it
+    /// may not have reached the shell.
+    redraw: bool,
+}
+
+/// What is left of a Clear when its session goes, for the terminal's next session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Owed {
+    /// All of it. `row` is the text of the row it kept.
+    Clear { row: String },
+    /// Its form feed.
+    Redraw,
 }
 
 /// What a snapshot holds, by the Clears that are owed when it arrives.
@@ -1992,11 +2010,28 @@ impl OwedClears {
         self.in_flight = true;
     }
 
-    /// The one sent came to an end. One whose connection went is to be sent again.
-    fn settle(&mut self, answered: bool) {
+    /// The one sent came to an end. One whose connection went is to be sent again, unless the
+    /// stream told that it was carried out. Returns whether it was.
+    fn settle(&mut self, answered: bool) -> bool {
         self.in_flight = false;
-        if !answered {
+        let carried_out = answered || self.unheard == 0;
+        if carried_out {
+            self.redraw = true;
+        } else {
             self.unsent += 1;
+        }
+        carried_out
+    }
+
+    fn rest(&mut self) -> Option<Owed> {
+        if self.in_flight {
+            self.settle(false);
+        }
+        if self.any() {
+            let row = std::mem::take(&mut self.row);
+            Some(Owed::Clear { row })
+        } else {
+            self.redraw.then_some(Owed::Redraw)
         }
     }
 
@@ -2036,6 +2071,8 @@ fn clear_screen(term: &mut Term<Listener>, shared: &SharedState) {
         let screen = term.grid().clone();
         term.swap_alt();
         clear_grid(term.grid_mut());
+        // Nobody types on the row the program was started from.
+        wipe_kept_row(term.grid_mut());
         term.swap_alt();
         *term.grid_mut() = screen;
     } else {
@@ -2043,6 +2080,15 @@ fn clear_screen(term: &mut Term<Listener>, shared: &SharedState) {
         term.selection = None;
     }
     shared.answer().await_it(!full_screen);
+}
+
+/// Clears the one row [`clear_grid`] leaves.
+fn wipe_kept_row(grid: &mut Grid<Cell>) {
+    let template = std::mem::take(&mut grid.cursor.template);
+    grid.reset_region(..=GridLine(0));
+    grid.cursor.template = template;
+    grid.cursor.point.column = Column(0);
+    grid.cursor.input_needs_wrap = false;
 }
 
 /// The row with the cursor, as Clear leaves it.
@@ -2110,19 +2156,23 @@ fn replace_screen(
 ) {
     let mut term = term.lock();
     shared.answer().await_it(false);
+    // An update a program left open would hold back what follows, and show it later.
+    processor.stop_sync(&mut *term);
     // RIS resets the emulator, then the scrollback goes (`ESC [ 3 J`).
     processor.advance(&mut *term, b"\x1bc\x1b[3J");
     processor.advance(&mut *term, history.as_bytes());
-    let owed = shared.owed();
+    processor.stop_sync(&mut *term);
+    let mut owed = shared.owed();
     if owed.snapshot() == Remembered::Stale {
         clear_screen(&mut term, shared);
-        // The row with the cursor stays only where it showed already.
-        let shown = !owed.row.is_empty() && kept_row(&term).starts_with(&owed.row);
-        if !shown && !term.mode().contains(TermMode::ALT_SCREEN) {
-            let grid = term.grid_mut();
-            grid.reset_region(..=GridLine(0));
-            grid.cursor.point.column = Column(0);
+        // The row with the cursor stays only as it showed already.
+        if !term.mode().contains(TermMode::ALT_SCREEN) && kept_row(&term) != owed.row {
+            wipe_kept_row(term.grid_mut());
         }
+    } else if history.contains("\x1b[2J") {
+        // The screen was drawn again since Clear, so the form feed did reach the shell. Another
+        // one would leave a second prompt.
+        owed.redraw = false;
     }
 }
 
@@ -2182,7 +2232,9 @@ fn apply_remote_event(
         }
         TerminalAttachStreamEvent::Cleared(_) => {
             shared.owed().heard();
-            clear_screen(&mut term.lock(), shared);
+            let mut term = term.lock();
+            processor.stop_sync(&mut *term);
+            clear_screen(&mut term, shared);
             RemoteOutcome {
                 redraw: true,
                 ..RemoteOutcome::default()
@@ -2386,24 +2438,23 @@ fn remote_writer(
                             .call_json("terminal.clear", payload.clone())
                             .await;
                         let answered = !connection_lost(&cleared);
-                        shared.owed().settle(answered);
+                        let carried_out = shared.owed().settle(answered);
                         state.clearing.send_replace(false);
-                        if answered {
+                        if carried_out {
                             break;
                         }
                         if !attached_again(&mut online).await {
                             return;
                         }
                     }
-                    payload["data"] = FORM_FEED.into();
-                    while connection_lost(
-                        &connection
-                            .call_json("terminal.write", payload.clone())
-                            .await,
-                    ) {
-                        if !attached_again(&mut online).await {
-                            return;
-                        }
+                    if !redraw_on_server(&connection, payload, &shared, &mut online).await {
+                        return;
+                    }
+                    continue;
+                }
+                RemoteOp::Redraw => {
+                    if !redraw_on_server(&connection, payload, &shared, &mut online).await {
+                        return;
                     }
                     continue;
                 }
@@ -2427,6 +2478,28 @@ fn connection_lost<T>(answer: &Result<T, ClientError>) -> bool {
         answer,
         Err(ClientError::Connection(_) | ClientError::Closed)
     )
+}
+
+/// Sends the form feed until the server has it, or a snapshot shows that the shell got it. False
+/// when the session ends first; the next one goes on with it.
+async fn redraw_on_server(
+    connection: &Connection,
+    mut session: serde_json::Value,
+    shared: &SharedState,
+    online: &mut watch::Receiver<bool>,
+) -> bool {
+    session["data"] = FORM_FEED.into();
+    while shared.owed().redraw {
+        let sent = connection
+            .call_json("terminal.write", session.clone())
+            .await;
+        if !connection_lost(&sent) {
+            shared.owed().redraw = false;
+        } else if !attached_again(online).await {
+            return false;
+        }
+    }
+    true
 }
 
 /// Waits for the attach after the one the last request went out with. False when none comes.
@@ -3169,6 +3242,22 @@ mod remote_tests {
         let after = || snapshot("new-1\r\nnew-2\r\n% ", "running");
         let new = ["new-1", "new-2", "%"];
 
+        // What a program left open, and what it was started from, do not come later either.
+        shared.owed().ask("% half".to_owned());
+        let held_back = snapshot(&format!("{old}\x1b[?2026hold-41\r\nold-42"), "running");
+        assert_eq!(hear(held_back), shows(&[]));
+        let output = |data: &str| json!({ "type": "output", "threadId": "t", "terminalId": "term-1", "data": data });
+        assert_eq!(hear(output("% ")), shows(&["%"]));
+        let behind = snapshot(&format!("{old}old-41\x1b[?1049h\x1b[Hvim"), "running");
+        assert_eq!(hear(behind), shows(&["vim"]));
+        assert_eq!(hear(output("\x1b[?1049l% ")), shows(&["%"]));
+        // A last row that only starts like the one that showed holds more than that.
+        let more = snapshot(&format!("{old}% half old-41"), "running");
+        assert_eq!(hear(more), shows(&[]));
+        assert_eq!(hear(output("\x1b[?2026hold-43\r\n")), shows(&[]));
+        assert_eq!(hear(cleared()), shows(&[]), "held back until the Clear");
+        *shared.owed() = OwedClears::default();
+
         // Two Clears, neither sent: the snapshot is from before both.
         shared.owed().ask("% half".to_owned());
         shared.owed().ask("% half".to_owned());
@@ -3204,7 +3293,45 @@ mod remote_tests {
         shared.owed().send();
         shared.owed().settle(false);
         shared.owed().attach();
+        assert_eq!(hear(before()), shows(&[]), "only `%` showed");
+        shared.owed().ask("% half".to_owned());
         assert_eq!(hear(before()), shows(&["% half"]));
+    }
+
+    /// What the next session of a terminal does about a Clear, at every point the last one can go.
+    #[test]
+    fn a_session_that_goes_leaves_what_is_left_of_its_clear() {
+        let whole = || {
+            Some(Owed::Clear {
+                row: "% half".to_owned(),
+            })
+        };
+        let mut owed = OwedClears::default();
+        assert_eq!(owed.rest(), None);
+        owed.ask("% half".to_owned());
+        assert_eq!(owed.rest(), whole());
+        owed.row = "% half".to_owned();
+        owed.send();
+        assert_eq!(owed.rest(), whole(), "it may not have arrived");
+        owed.send();
+        owed.heard();
+        assert_eq!(owed.rest(), Some(Owed::Redraw), "the stream told of it");
+        owed.ask("% half".to_owned());
+        owed.send();
+        owed.settle(true);
+        assert_eq!(owed.rest(), Some(Owed::Redraw), "the history is empty");
+
+        let (term, shared) = test_term();
+        *shared.owed() = owed;
+        shared.owed().attach();
+        let mut processor = AnsiProcessor::new();
+        let mut hear = |history| {
+            let event = event(snapshot(history, "running"));
+            assert!(!apply_remote_event(&term, &shared, &mut processor, event).again);
+            shared.owed().rest()
+        };
+        assert_eq!(hear("new-1\r\n"), Some(Owed::Redraw), "no prompt yet");
+        assert_eq!(hear("new-1\r\n\x1b[H\x1b[2J% half"), None, "drawn");
     }
 
     #[test]

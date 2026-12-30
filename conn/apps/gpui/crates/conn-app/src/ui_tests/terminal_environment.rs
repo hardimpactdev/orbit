@@ -193,6 +193,10 @@ struct ClearScript {
     overflow: std::sync::Mutex<Option<(String, bool)>>,
     /// The connection goes under the next form feed, which never reaches the shell.
     drops_form_feed: std::sync::atomic::AtomicBool,
+    /// The connection goes after the next form feed. The shell answered it, but nobody hears.
+    drops_form_feed_answer: std::sync::atomic::AtomicBool,
+    /// What is typed on the prompt. The shell draws it again with it.
+    input: std::sync::Mutex<String>,
 }
 
 /// A loopback server that plays a terminal: like the real one it starts it for an attach that names
@@ -281,6 +285,11 @@ impl ScriptedServer {
             .holds
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.tell(Control::ReleaseClears);
+    }
+
+    /// `input` is typed on the prompt, without Enter.
+    fn type_ahead(&self, input: &str) {
+        input.clone_into(&mut self.script.input.lock().expect("input"));
     }
 
     /// The shell prints `text` while nobody is connected.
@@ -420,6 +429,7 @@ async fn scripted_socket(
                         // Clear empties the history, and the shell draws its prompt again for a
                         // form feed.
                         let (mut event, mut late) = (None, None);
+                        let mut unanswered = false;
                         if req.payload["data"] == "\x0c"
                             && script
                                 .drops_form_feed
@@ -445,11 +455,20 @@ async fn scripted_socket(
                                     };
                                 }
                             } else if req.payload["data"] == "\x0c" {
-                                let answer = format!("\x1b[H\x1b[2J\x1b[J{PROMPT}\x1b[K");
+                                let input = script.input.lock().expect("input").clone();
+                                let answer =
+                                    format!("\x1b[H\x1b[2J\x1b[J{PROMPT}{input}\x1b[K");
                                 history.push_str(&answer);
+                                unanswered = script
+                                    .drops_form_feed_answer
+                                    .swap(false, std::sync::atomic::Ordering::SeqCst);
                                 let data = serde_json::json!({ "data": answer });
                                 event = Some(terminal_event("output", data));
                             }
+                        }
+                        if unanswered {
+                            let _ = ws.close(None).await;
+                            return;
                         }
                         if let (Some(event), Some(id)) = (event, attach_id.clone()) {
                             let _ = ws.send(chunk(id, event)).await;
@@ -933,10 +952,11 @@ fn an_old_snapshot_never_shows_what_was_cleared(cx: &mut TestAppContext) {
     show(cx, &panel, thread(), Some(server.connection.clone()));
     let window = show_in_window(cx, &panel);
     let lines = |cx: &mut TestAppContext| cx.read(|cx| panel.read(cx).lines_for_test());
-    let prompt = [PROMPT.trim_end()];
-    wait_until(cx, "the shell", |cx| lines(cx) == prompt);
+    wait_until(cx, "the shell", |cx| lines(cx) == ["agent$"]);
     let old: String = (1..=80).map(|n| format!("old-{n}\r\n")).collect();
-    server.tell(Control::Output(format!("{old}{PROMPT}")));
+    server.type_ahead("echo half");
+    let prompt = ["agent$ echo half"];
+    server.tell(Control::Output(format!("{old}{PROMPT}echo half")));
     wait_until(cx, "the output", |cx| lines(cx).len() > 80);
 
     server.hold_clears();
@@ -978,8 +998,8 @@ fn an_old_snapshot_never_shows_what_was_cleared(cx: &mut TestAppContext) {
 
     server.release_clears();
     wait_until(cx, "the form feed", |_| server.count("terminal.write") == 1);
-    server.tell(Control::Output(format!("new\r\n{PROMPT}")));
-    let expected = ["agent$ new", "agent$"];
+    server.tell(Control::Output(format!("\r\nnew\r\n{PROMPT}")));
+    let expected = ["agent$ echo half", "new", "agent$"];
     wait_until(cx, "new output", |cx| lines(cx) == expected);
     let attaches = server.count("terminal.attach");
     server.tell(Control::Drop);
@@ -1131,6 +1151,73 @@ fn a_lost_form_feed_takes_no_new_output(cx: &mut TestAppContext) {
         lines == ["new-1", "new-2", "agent$"]
     });
     assert_eq!(server.count("terminal.clear"), 1);
+}
+
+/// The link goes for good between Clear and its form feed, and another connection takes over. It
+/// asks for the prompt with what is typed on it, unless the shell drew it already, and clears
+/// nothing again.
+#[gpui_kit::test]
+fn a_renewed_link_brings_the_prompt_back_once(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let once = std::sync::atomic::Ordering::SeqCst;
+    for reached_the_shell in [false, true] {
+        let case = format!("the form feed reached the shell: {reached_the_shell}");
+        let mut server = ScriptedServer::start();
+        let (window, panel) = panel_with_old_lines(cx, &server);
+        server.type_ahead("echo half");
+        server.tell(Control::Output("echo half".to_owned()));
+        wait_until(cx, "typing", |cx| {
+            terminal_lines(cx, &panel).last().map(String::as_str) == Some("agent$ echo half")
+        });
+        if reached_the_shell {
+            server.script.drops_form_feed_answer.store(true, once);
+        } else {
+            server.script.drops_form_feed.store(true, once);
+        }
+        press_clear(cx, window);
+        wait_until(cx, "the form feed", |_| server.count("terminal.write") == 1);
+        // The link stays away.
+        RT.block_on(server.connection.pause())
+            .expect("the connection stops");
+        let mut expected = vec!["agent$ echo half"];
+        if !reached_the_shell {
+            server.print_unseen("new-1\r\nnew-2\r\n");
+            expected = vec!["new-1", "new-2", "agent$ echo half"];
+        }
+        wait_until(cx, "the drop", |cx| reconnecting(cx, &panel));
+        assert_eq!(server.count("terminal.write"), 1, "{case}");
+
+        let (connection, _events) = server.connect_again();
+        let thread = target(Some("studio"), "thread-a", "/srv/a", true);
+        show(cx, &panel, thread, Some(connection));
+        wait_until(cx, "the prompt", |cx| {
+            let lines = terminal_lines(cx, &panel);
+            assert_eq!(cleared_lines(&lines), Vec::<String>::new(), "{case}");
+            lines == expected
+        });
+        // Nothing follows, and a replay shows the same.
+        for replay in [false, true] {
+            if replay {
+                let attaches = server.count("terminal.attach");
+                server.tell(Control::Drop);
+                wait_until(cx, "another attach", |cx| {
+                    server.count("terminal.attach") > attaches && !reconnecting(cx, &panel)
+                });
+            }
+            for height in [200.0, 700.0, 400.0] {
+                cx.simulate_window_resize(window, size(px(640.0), px(height)));
+                render_frames(cx, window);
+                std::thread::sleep(Duration::from_millis(30));
+                cx.run_until_parked();
+                let lines = terminal_lines(cx, &panel);
+                assert_eq!(lines, expected, "{case}, replay: {replay}, {height}px");
+            }
+        }
+        let writes = if reached_the_shell { 1 } else { 2 };
+        assert_eq!(server.count("terminal.write"), writes, "{case}");
+        assert_eq!(server.count("terminal.clear"), 1, "{case}");
+        assert_eq!(server.count("terminal.close"), 0, "{case}");
+    }
 }
 
 /// The lines among `lines` that a Clear took.
