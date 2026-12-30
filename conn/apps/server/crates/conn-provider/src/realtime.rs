@@ -4,6 +4,8 @@
 //! Nothing in this module carries a provider's own error text: it may quote SDP, ICE
 //! credentials or a private URL, so a failure is one of a few fixed kinds.
 
+use std::sync::Arc;
+
 use conn_contract::{ModelSelection, ProviderThread};
 use tokio::sync::oneshot;
 
@@ -12,13 +14,14 @@ use crate::RuntimePolicy;
 /// The most bytes of SDP one side of a call may send.
 pub const MAX_SDP_BYTES: usize = 64 * 1024;
 
-/// An SDP offer or answer. It holds ICE credentials, so `Debug` never shows it.
+/// An SDP offer or answer. It holds ICE credentials, so `Debug` never shows it. Clones share
+/// the one text.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Sdp(String);
+pub struct Sdp(pub(crate) Arc<str>);
 
 impl Sdp {
     pub fn new(sdp: String) -> Self {
-        Self(sdp)
+        Self(sdp.into())
     }
 
     pub fn expose(&self) -> &str {
@@ -26,7 +29,7 @@ impl Sdp {
     }
 
     pub fn into_inner(self) -> String {
-        self.0
+        self.0.as_ref().to_owned()
     }
 }
 

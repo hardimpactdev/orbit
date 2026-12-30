@@ -1390,6 +1390,156 @@ mod realtime_owner_lifetime {
         assert_eq!(engine.inner().live_count(), 0);
     }
 
+    async fn until(what: &str, holds: impl Fn() -> bool) {
+        timeout(Duration::from_secs(5), async {
+            while !holds() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    /// One load is slow, and its owner redials and gives up again and again. Only that load
+    /// goes on: no given up call leaves a waiter, a task or its offer behind.
+    #[tokio::test]
+    async fn given_up_redials_leave_nothing_behind_a_slow_load() {
+        use conn_provider::testing::sdp_holders;
+        let db = TempDb::new("voice-redials");
+        let (engine, codex, clock) = codex(&db).await;
+        let offer = Sdp::new(format!("v=0\r\na=ice-pwd:{SECRET}\r\n"));
+        let redial = || {
+            engine.start_voice_call(StartVoiceCall {
+                owner: 1,
+                call_id: "c".into(),
+                thread_id: "t1".into(),
+                offer: offer.clone(),
+            })
+        };
+        let loads = || engine.inner().voice_loads.users("t1");
+        let tasks = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
+        for (n, slow) in ["open", "resume"].into_iter().enumerate() {
+            clock.advance(Duration::from_secs(3600));
+            engine.release_idle_sessions().await;
+            assert_eq!(engine.inner().live_count(), 0);
+            let (entered, loading) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel();
+            let gate = match slow {
+                "open" => &codex.open_session_gate,
+                _ => &codex.resume_gate,
+            };
+            *crate::lock(gate) = Some((entered, held));
+            let mut first = redial();
+            timeout(Duration::from_secs(5), loading)
+                .await
+                .expect("the first call loads")
+                .unwrap();
+            engine.stop_voice_call(1, "t1", "c").unwrap();
+            assert_eq!(ended(&mut first).await, CallEnd::Stopped);
+            drop(first);
+            until("the load holds no offer", || sdp_holders(&offer) == 1).await;
+            assert_eq!(loads(), 1, "{slow}: only the load goes on");
+            let settled = tasks();
+
+            for i in 0..20 {
+                let mut again = redial();
+                // Admitted, and waiting for the load.
+                until("the redial waits for the load", || loads() == 2).await;
+                assert!(engine.inner().voice_calls.holds("t1"));
+                if i % 2 == 0 {
+                    engine.stop_voice_call(1, "t1", "c").unwrap();
+                    assert_eq!(ended(&mut again).await, CallEnd::Stopped);
+                }
+                drop(again);
+                free(&engine).await;
+                let left = format!("{slow}: redial {i} leaves something behind");
+                until(&left, || {
+                    loads() == 1 && sdp_holders(&offer) == 1 && tasks() == settled
+                })
+                .await;
+            }
+
+            // The thread takes text, whose turn waits for the load.
+            let prompts = crate::lock(&codex.prompts).len();
+            dispatch(&engine, message("t1", &format!("text-{slow}"), "meanwhile")).await;
+            until("the turn waits for the load", || loads() == 2).await;
+            assert_eq!(crate::lock(&codex.prompts).len(), prompts);
+            release.send(()).unwrap();
+            let view = run_to_end(&engine, "t1", &format!("run:t1:{}", n + 2)).await;
+            assert_eq!(view["runs"][n + 1]["status"], "completed");
+            assert_eq!(
+                said(&codex, "call native-1"),
+                n,
+                "no given up offer went out"
+            );
+            until("the lock is gone", || loads() == 0).await;
+            let mut next = settled_call(&engine).await;
+            engine.stop_voice_call(2, "t1", "c").unwrap();
+            assert_eq!(ended(&mut next).await, CallEnd::Stopped);
+        }
+        clock.advance(Duration::from_secs(3600));
+        engine.release_idle_sessions().await;
+        assert_eq!(engine.inner().live_count(), 0);
+    }
+
+    /// The same while the store is busy: a call given up before it is admitted lets go of its
+    /// offer at once, and of the thread as soon as the store answers.
+    #[tokio::test]
+    async fn a_call_given_up_at_a_busy_store_keeps_no_offer() {
+        use conn_provider::testing::sdp_holders;
+        let db = TempDb::new("voice-busy-store");
+        let (engine, codex, _) = codex(&db).await;
+        let (busy, is_busy) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let inner = engine.inner().clone();
+        let store = tokio::spawn(async move {
+            inner
+                .db(move |_| {
+                    let _ = busy.send(());
+                    let _ = released.recv();
+                })
+                .await;
+        });
+        is_busy.await.unwrap();
+        let offer = Sdp::new(format!("v=0\r\na=ice-pwd:{SECRET}\r\n"));
+        let mut calls = Vec::new();
+        for i in 0..6 {
+            calls.push(engine.start_voice_call(StartVoiceCall {
+                owner: 1,
+                call_id: format!("c{i}"),
+                thread_id: "t1".into(),
+                offer: offer.clone(),
+            }));
+        }
+        // Past their first check of the owner, into the wait for the store.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for i in 0..3 {
+            engine.stop_voice_call(1, "t1", &format!("c{i}")).unwrap();
+        }
+        calls.truncate(3);
+        let kept = timeout(Duration::from_secs(1), async {
+            while sdp_holders(&offer) > 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        release.send(()).unwrap();
+        store.await.unwrap();
+        kept.expect("given up calls keep no offer");
+        for call in &mut calls {
+            assert_eq!(ended(call).await, CallEnd::Stopped);
+        }
+        free(&engine).await;
+        assert_eq!(said(&codex, "call native-1"), 0);
+        let mut next = settled_call(&engine).await;
+        engine.stop_voice_call(2, "t1", "c").unwrap();
+        assert_eq!(ended(&mut next).await, CallEnd::Stopped);
+    }
+
     /// A thread archived while its session still opens for a call keeps neither.
     #[tokio::test]
     async fn an_archive_ends_a_call_that_still_loads() {

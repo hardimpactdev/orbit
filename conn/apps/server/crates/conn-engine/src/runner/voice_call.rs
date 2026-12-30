@@ -11,7 +11,8 @@
 //! receiver, as a closed connection does, stops the call as [`Inner::stop_voice_call`] does.
 //! From then on the provider hears no offer, and the thread is free at once: a session that is
 //! still opening or loading finishes on its own ([`Inner::load_for_call`]), and the next turn
-//! or call waits for it.
+//! or call waits for it. Only the owner's own task holds the offer, and it drops it as it gives
+//! up; a call that gives up while it waits for another's load leaves nothing behind.
 
 use std::collections::HashMap;
 
@@ -99,10 +100,8 @@ impl VoiceCalls {
         }
     }
 
-    fn forget(&self, input: &StartVoiceCall) {
-        lock(&self.0)
-            .stops
-            .remove(&(input.owner, input.call_id.clone()));
+    fn forget(&self, owner: u64, call_id: String) {
+        lock(&self.0).stops.remove(&(owner, call_id));
     }
 
     /// Whether the thread is in a call. Decided on under the store lock.
@@ -144,10 +143,17 @@ struct CallContext {
 
 type Admission = Result<CallContext, VoiceCallRefusal>;
 
+/// The thread's session, ready for a call. It knows nothing of the call's offer.
+struct Loaded {
+    live: Arc<LiveThread>,
+    provider_thread: ProviderThread,
+    model_selection: conn_contract::ModelSelection,
+    runtime_policy: RuntimePolicy,
+}
+
 /// Decides on a call and takes the thread for it. Runs under the store lock.
-fn admit(tx: &Tx<'_>, calls: &VoiceCalls, input: &StartVoiceCall) -> Result<Admission, String> {
+fn admit(tx: &Tx<'_>, calls: &VoiceCalls, owner: u64, tid: &str) -> Result<Admission, String> {
     use VoiceCallRefusal::{Busy, ThreadNotFound, Unsupported};
-    let tid = input.thread_id.as_str();
     let Some(thread) = tx
         .thread(tid)?
         .filter(|t| t["archivedAt"].is_null() && t["deletedAt"].is_null())
@@ -198,7 +204,7 @@ fn admit(tx: &Tx<'_>, calls: &VoiceCalls, input: &StartVoiceCall) -> Result<Admi
                 .and_then(|p| p["workspaceRoot"].as_str().map(str::to_owned)),
         )
     })??;
-    calls.hold(tid, input.owner);
+    calls.hold(tid, owner);
     Ok(Ok(CallContext {
         leaves_side_conversation: provider_thread["id"] != thread["activeProviderThreadId"],
         thread,
@@ -214,6 +220,17 @@ fn given_up(
     events: &mpsc::Sender<Result<VoiceCallEvent, VoiceCallRefusal>>,
 ) -> bool {
     *stopped.borrow() || events.is_closed()
+}
+
+/// Waits until [`given_up`].
+async fn gives_up(
+    mut stopped: watch::Receiver<bool>,
+    events: &mpsc::Sender<Result<VoiceCallEvent, VoiceCallRefusal>>,
+) {
+    tokio::select! {
+        _ = stopped.wait_for(|stopped| *stopped) => {}
+        () = events.closed() => {}
+    }
 }
 
 impl Inner {
@@ -251,37 +268,64 @@ impl Inner {
         stopped: watch::Receiver<bool>,
         events: mpsc::Sender<Result<VoiceCallEvent, VoiceCallRefusal>>,
     ) {
-        let (calls, request) = (self.voice_calls.clone(), input.clone());
-        let admitted = if given_up(&stopped, &events) {
-            None
-        } else {
-            let admitted = self.db(move |store| {
-                let tx = store.tx()?;
-                let admitted = admit(&tx, &calls, &request);
-                tx.rollback();
-                admitted
-            });
-            Some(admitted.await.unwrap_or(Err(VoiceCallRefusal::Failed)))
-        };
-        let end = match admitted {
-            None => Ok(CallEnd::Stopped),
-            Some(Ok(context)) => {
-                let end = self
-                    .hold_voice_call(&input, context, &stopped, &events)
-                    .await;
-                self.release_voice_call(&input.thread_id).await;
-                end
-            }
-            Some(Err(refusal)) => Err(refusal),
-        };
-        self.voice_calls.forget(&input);
+        let StartVoiceCall {
+            owner,
+            call_id,
+            thread_id,
+            offer,
+        } = input;
+        let end = self
+            .admit_voice_call(owner, &thread_id, offer, &stopped, &events)
+            .await;
+        self.voice_calls.forget(owner, call_id);
         let _ = events.try_send(end.map(VoiceCallEvent::Ended));
+    }
+
+    /// The call from its admission to the release of the thread.
+    async fn admit_voice_call(
+        self: &Arc<Self>,
+        owner: u64,
+        thread_id: &str,
+        offer: Sdp,
+        stopped: &watch::Receiver<bool>,
+        events: &mpsc::Sender<Result<VoiceCallEvent, VoiceCallRefusal>>,
+    ) -> Result<CallEnd, VoiceCallRefusal> {
+        if given_up(stopped, events) {
+            return Ok(CallEnd::Stopped);
+        }
+        let (calls, tid) = (self.voice_calls.clone(), thread_id.to_owned());
+        let admitting = self.db(move |store| {
+            let tx = store.tx()?;
+            let admitted = admit(&tx, &calls, owner, &tid);
+            tx.rollback();
+            admitted
+        });
+        tokio::pin!(admitting);
+        let admitted = tokio::select! {
+            biased;
+            () = gives_up(stopped.clone(), events) => {
+                drop(offer);
+                // The store may take the thread for the call all the same.
+                if matches!(admitting.await, Ok(Ok(_))) {
+                    self.release_voice_call(thread_id).await;
+                }
+                return Ok(CallEnd::Stopped);
+            }
+            admitted = &mut admitting => admitted,
+        };
+        let context = admitted.unwrap_or(Err(VoiceCallRefusal::Failed))?;
+        let end = self
+            .hold_voice_call(thread_id, offer, context, stopped, events)
+            .await;
+        self.release_voice_call(thread_id).await;
+        end
     }
 
     /// The call from the loaded thread to its end. The provider holds nothing of it afterwards.
     async fn hold_voice_call(
         self: &Arc<Self>,
-        input: &StartVoiceCall,
+        thread_id: &str,
+        offer: Sdp,
         context: CallContext,
         stopped: &watch::Receiver<bool>,
         events: &mpsc::Sender<Result<VoiceCallEvent, VoiceCallRefusal>>,
@@ -291,28 +335,33 @@ impl Inner {
         if given_up(stopped, events) {
             return Ok(CallEnd::Stopped);
         }
-        let mut stop = stopped.clone();
-        let leaves = async {
-            tokio::select! {
-                _ = stop.wait_for(|stopped| *stopped) => {}
-                () = events.closed() => {}
-            }
-        };
+        let leaves = gives_up(stopped.clone(), events);
         tokio::pin!(leaves);
         let (done, loaded) = oneshot::channel();
-        tokio::spawn(Arc::clone(self).load_for_call(input.clone(), context, call, done));
+        tokio::spawn(Arc::clone(self).load_for_call(thread_id.to_owned(), context, call, done));
         let loaded = tokio::select! {
             biased;
             () = &mut leaves => return Ok(CallEnd::Stopped),
             loaded = loaded => loaded,
         };
-        let (live, start) = loaded.ok().flatten().ok_or(VoiceCallRefusal::Failed)?;
+        let Loaded {
+            live,
+            provider_thread,
+            model_selection,
+            runtime_policy,
+        } = loaded.ok().flatten().ok_or(VoiceCallRefusal::Failed)?;
         // Nothing waits between this and the first poll of the start.
         if given_up(stopped, events) {
             return Ok(CallEnd::Stopped);
         }
         let started = {
-            let mut starting = live.session.start_call(start);
+            let mut starting = live.session.start_call(StartCallInput {
+                call,
+                provider_thread,
+                model_selection,
+                runtime_policy,
+                offer,
+            });
             tokio::select! {
                 biased;
                 // First, so the provider holds the call by the time a stop names it. It holds
@@ -339,22 +388,28 @@ impl Inner {
         drop(self.voice_loads.lock(thread_id).await);
     }
 
-    /// [`Self::voice_session`] as its own task: it runs to its end even when the owner left, as
-    /// a session opened halfway would leak.
+    /// [`Self::voice_session`] as its own task: once begun, it runs to its end even when the
+    /// owner left, as a session opened halfway would leak. Until then, while another load runs,
+    /// it goes away with its owner.
     async fn load_for_call(
         self: Arc<Self>,
-        input: StartVoiceCall,
+        thread_id: String,
         context: CallContext,
         call: u64,
-        done: oneshot::Sender<Option<(Arc<LiveThread>, StartCallInput)>>,
+        mut done: oneshot::Sender<Option<Loaded>>,
     ) {
-        let _loading = self.voice_loads.lock(&input.thread_id).await;
+        let _loading = tokio::select! {
+            biased;
+            () = done.closed() => return,
+            loading = self.voice_loads.lock(&thread_id) => loading,
+        };
+        // The owner may have left as the lock came.
         if done.is_closed() {
             return;
         }
-        let mut loaded = self.voice_session(&input, context, call).await.ok();
+        let mut loaded = self.voice_session(&thread_id, context, call).await.ok();
         // An archive or a delete closes the sessions it finds, and this one was not there yet.
-        let tid = input.thread_id.clone();
+        let tid = thread_id.clone();
         let gone = self
             .read(move |store| store.thread_record(&tid))
             .await
@@ -362,23 +417,22 @@ impl Inner {
                 thread.is_none_or(|t| !t["archivedAt"].is_null() || !t["deletedAt"].is_null())
             });
         if gone {
-            self.close_session(&input.thread_id).await;
+            self.close_session(&thread_id).await;
             loaded = None;
         }
         if done.send(loaded).is_err() {
             // The call let go of the thread before this took the session for it.
-            self.release_live(&input.thread_id);
+            self.release_live(&thread_id);
         }
     }
 
     /// The thread's session with its own conversation loaded, as a turn start prepares it.
     async fn voice_session(
         self: &Arc<Self>,
-        input: &StartVoiceCall,
+        thread_id: &str,
         context: CallContext,
         call: u64,
-    ) -> Result<(Arc<LiveThread>, StartCallInput), StartError> {
-        let thread_id = input.thread_id.as_str();
+    ) -> Result<Loaded, StartError> {
         let CallContext {
             thread,
             provider_thread,
@@ -474,14 +528,12 @@ impl Inner {
             lock(&live.state).provider_thread = Some(resumed.clone());
             resumed
         };
-        let start = StartCallInput {
-            call,
+        Ok(Loaded {
+            live,
             provider_thread: loaded,
             model_selection,
             runtime_policy,
-            offer: input.offer.clone(),
-        };
-        Ok((live, start))
+        })
     }
 
     /// The live session, kept from the idle reaper. Taken in one step with the lookup, as the

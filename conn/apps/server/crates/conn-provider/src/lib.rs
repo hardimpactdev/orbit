@@ -1303,6 +1303,11 @@ impl std::error::Error for ProviderError {}
 pub mod testing {
     use serde_json::{Value, json};
 
+    /// How many hold this SDP, `sdp` itself included.
+    pub fn sdp_holders(sdp: &crate::realtime::Sdp) -> usize {
+        std::sync::Arc::strong_count(&sdp.0)
+    }
+
     /// A received Hub catalog that has `model` for `provider`, for a test whose CLI is not
     /// probed.
     pub fn hub_catalog(provider: &str, model: &str) -> crate::LiveManifest {
