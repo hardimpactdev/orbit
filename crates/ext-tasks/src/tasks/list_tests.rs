@@ -165,9 +165,9 @@ async fn linux_capacity_prioritizes_nested_fleets_then_fifo_in_both_views(_app: 
         .unwrap();
     let now = Utc::now();
     let mut ids = Vec::new();
-    for (n, project) in [1, 2, 1, 2].into_iter().enumerate() {
+    for (n, project) in (0_i64..).zip([1, 2, 1, 2]) {
         let task = seed(project, "todo", None, TaskMode::Automated).await;
-        let at = now + chrono::Duration::seconds(n as i64);
+        let at = now + chrono::Duration::seconds(n);
         store::reserve_instance(task, &format!("queued-{n}"))
             .await
             .unwrap();
@@ -193,15 +193,15 @@ async fn linux_capacity_prioritizes_nested_fleets_then_fifo_in_both_views(_app: 
         page(reader, json!({})).await,
         page(reader, json!({"view":"summary"})).await,
     ] {
-        for (i, id) in expected.iter().enumerate() {
+        for (position, id) in (1_i64..).zip(&expected) {
             let item = rows["data"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .find(|item| item["id"] == *id)
                 .unwrap();
-            assert_eq!(item["start_waiting"]["position"], i + 1, "{item}");
-            assert_eq!(store::position(*id).await.unwrap(), Some((i + 1) as i64));
+            assert_eq!(item["start_waiting"]["position"], position, "{item}");
+            assert_eq!(store::position(*id).await.unwrap(), Some(position));
         }
     }
 }
