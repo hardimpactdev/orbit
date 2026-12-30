@@ -299,6 +299,28 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
                 green,
             })
         }
+        ("check_suite", Some("requested" | "rerequested")) => {
+            let check = delivery.check_suite?;
+            Some(MergeEvent::ChecksRunning {
+                head: check.head_sha,
+                pulls: check
+                    .pull_requests
+                    .into_iter()
+                    .map(|pr| pr.number)
+                    .collect(),
+            })
+        }
+        ("check_run", Some("created" | "rerequested")) => {
+            let check = delivery.check_run?;
+            Some(MergeEvent::ChecksRunning {
+                head: check.head_sha,
+                pulls: check
+                    .pull_requests
+                    .into_iter()
+                    .map(|pr| pr.number)
+                    .collect(),
+            })
+        }
         ("status", _)
             if matches!(
                 delivery.state.as_deref(),
@@ -320,6 +342,12 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
                     .into_iter()
                     .map(|branch| branch.name)
                     .collect(),
+            })
+        }
+        ("status", _) if delivery.state.as_deref() == Some("pending") => {
+            Some(MergeEvent::ChecksRunning {
+                head: delivery.sha?,
+                pulls: Vec::new(),
             })
         }
         ("push", _) if !delivery.deleted => Some(MergeEvent::Push {
@@ -656,7 +684,42 @@ mod tests {
             status("success"),
             Some(MergeEvent::Checks { green: true, .. })
         ));
-        assert!(status("pending").is_none());
+        assert!(matches!(
+            status("pending"),
+            Some(MergeEvent::ChecksRunning { head, pulls }) if head.as_str() == SHA && pulls.is_empty()
+        ));
+        for action in ["requested", "rerequested"] {
+            let suite = parse(
+                "check_suite",
+                json!({
+                    "action": action,
+                    "check_suite": {"head_sha": SHA, "pull_requests": [{"number": 7}]}
+                }),
+            );
+            assert!(
+                matches!(suite, Some(MergeEvent::ChecksRunning { head, pulls })
+                    if head.as_str() == SHA && pulls == vec![7]),
+                "check_suite {action}"
+            );
+        }
+        for action in ["created", "rerequested"] {
+            let run = parse(
+                "check_run",
+                json!({"action": action, "check_run": {"head_sha": SHA}}),
+            );
+            assert!(
+                matches!(run, Some(MergeEvent::ChecksRunning { head, pulls })
+                    if head.as_str() == SHA && pulls.is_empty()),
+                "check_run {action}"
+            );
+        }
+        assert!(
+            parse(
+                "check_run",
+                json!({"action": "in_progress", "check_run": {"head_sha": SHA}})
+            )
+            .is_none()
+        );
 
         let pull = json!({"number": 7, "head": {"sha": SHA}});
         let retargeted = parse(
