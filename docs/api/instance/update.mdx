@@ -23,6 +23,7 @@ Send at least one supported update field. Unknown fields (such as `auto_deploy`)
 | `shared_paths` | string[] \| null | Replace the shared directory list relative to the repository root. Pass `[]` to disable sharing, or `null` to restore the Project-type default (`storage` under the application folder for `laravel-app`, empty for other types). |
 | `never_sleep` | boolean \| null | `true` keeps the Instance awake. `false` allows idle sleep. `null` follows the default. By default, any attached Node service keeps a development Instance awake. An attached PowerSync service keeps a production Instance awake. |
 | `metrics` | boolean \| null | `true` enables FrankenPHP scrape discovery for the Instance. `false` disables it. `null` restores the default of `true` for production and `false` for development. |
+| `worker_node` | string \| null | The `app-prod` Node that runs the builds, Processes and Schedules of a production Instance, or `null` to run them on its own Node. You can change it until the first release serves. |
 
 ### Shared path rules
 
@@ -56,5 +57,7 @@ Each entry in `shared_paths` must follow these rules (the whole request is rejec
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance has this numeric ID. |
 | `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
+| `409` | `instance.worker_node_locked` | `worker_node` can't change once a release serves. |
+| `409` | `operation.target_busy` | The Instance has a WebSocket app, and the `websocket` role is moving. Change `worker_node` once that Operation ends. |
 | `422` | `validation.failed` | `"The request data is invalid."` — no update field was provided, a field is unknown, `branch` is not a valid Git branch name, `shared_paths` breaks a path rule, or `never_sleep` or `metrics` has the wrong type (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

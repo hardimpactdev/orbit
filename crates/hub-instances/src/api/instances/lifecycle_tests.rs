@@ -4839,6 +4839,129 @@ async fn the_source_keeps_the_listener_that_it_has(app: Application) {
     assert_eq!(db::held_paths::list().await.unwrap(), []);
 }
 
+/// Has `side` of Instance `id`, on the node `consumer`, lose the answer about a move of its listener from `other` to `data`.
+async fn lose_listener(s: &TestState, id: i64, side: db::websockets::Side, consumer: &'static str) {
+    use db::websockets::{Binding, bind, doubt_keeping};
+    use orbit_hub_core::firewall::exposures::Opening;
+    use orbit_proto::firewall::exposure::{Path, Protocol, Zone};
+
+    let [former, next] = ["other", "data"].map(|node| Binding::To(node.into()));
+    bind(id, side, &former).await.unwrap();
+    let op = operations::record("other", "proof.moves", json!({})).await;
+    let moved = operations::run_and_wait(s, op.unwrap(), move |_| async move {
+        let ways = ["other", "data"].map(|node| Opening {
+            node: node.into(),
+            consumer: Some(consumer.into()),
+            service: "reverb".into(),
+            zone: Zone::Wireguard,
+            port: 8443,
+            protocol: Protocol::Tcp,
+            path: Path::Host,
+            at: None,
+        });
+        doubt_keeping(id, side, &next, &ways).await.unwrap();
+        Ok(json!({}))
+    });
+    assert_eq!(moved.await.unwrap().status, db::Status::Succeeded);
+}
+
+/// `other` at `address` and `data` both serve Reverb with strict access, and Instance `id` has the app.
+async fn with_two_listeners(s: &TestState, id: i64, address: &str) {
+    use super::strict_path_tests::listener;
+    use orbit_hub_core::firewall::fake;
+
+    s.bus
+        .agent()
+        .unwrap()
+        .keep_firewall("other", fake::Node::default());
+    fake::announce_strict(s, "other").await;
+    for (node, address) in [("other", address), ("data", "10.44.0.10")] {
+        listener(node, address).await;
+    }
+    let chat = db::websockets::get("chat").await.unwrap().unwrap();
+    db::websockets::set_target(id, chat.id, Utc::now())
+        .await
+        .unwrap();
+}
+
+/// Nobody knows which of two listeners the Instance has when it moves. The source keeps its way to both until the transfer ended. The
+/// new container surely has the one that it was given, so nothing is in doubt any more.
+#[laravel::test(app = transfer_agent_app)]
+async fn a_move_ends_the_doubt_about_a_listener_and_keeps_both_until_then(app: Application) {
+    use orbit_hub_core::firewall::exposures::refresh;
+
+    let s = state(&app).await;
+    with_strict_database(&s).await;
+    with_two_listeners(&s, 1, "10.44.0.23").await;
+    lose_listener(&s, 1, db::websockets::Side::Web, "a").await;
+    refresh(&s).await;
+    let admits = || ["other", "data"].map(|node| admitted_to(&s, node, 8443));
+    let who = |other: &[&str], data: &[&str]| {
+        [other, data].map(|list| list.iter().map(ToString::to_string).collect::<Vec<_>>())
+    };
+    assert_eq!(admits(), who(&[FROM], &[FROM]));
+
+    let agent = s.bus.agent().unwrap().clone();
+    agent.hold_kind(action::INSTANCE_DESTROY);
+    let uri = "/api/v1/instances/1/transfer";
+    let (status, res) = post(&s, uri, Some(json!({"node": "b"}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    agent.wait_for_held_receipt().await;
+    assert_eq!(idb::get(1).await.unwrap().unwrap().node, "b");
+    refresh(&s).await;
+    assert_eq!(admits(), who(&[FROM], &[FROM, TO]), "until it ends");
+    let unresolved = db::websockets::unresolved_listeners().await.unwrap();
+    assert_eq!(unresolved, []);
+    s.bus.release_held();
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    refresh(&s).await;
+    assert_eq!(admits(), who(&[], &[TO]));
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+}
+
+/// Both sides of a split Instance are in doubt when its web side moves. That settles the web side alone: the worker keeps its container,
+/// and its ways to both listeners.
+#[laravel::test(app = split_transfer_app)]
+async fn a_split_move_keeps_the_doubt_about_the_listener_of_its_worker(app: Application) {
+    use db::websockets::Side;
+    use orbit_hub_core::firewall::exposures::refresh;
+
+    const ON_WORKER: &str = "10.44.0.23";
+    let s = state(&app).await;
+    let (id, _) = split_production(s.bus.agent().unwrap()).await;
+    worker_keeps_grants(&s);
+    with_unfinished_cache(&s, id, &[]).await;
+    prod_node("other", "10.44.0.25", true, s.bus.agent().unwrap()).await;
+    db::access::set_address("other", Some("10.44.0.25"))
+        .await
+        .unwrap();
+    with_two_listeners(&s, id, "10.44.0.25").await;
+    lose_listener(&s, id, Side::Web, "p1").await;
+    lose_listener(&s, id, Side::Worker, "w1").await;
+    refresh(&s).await;
+    for node in ["other", "data"] {
+        assert_eq!(admitted_to(&s, node, 8443), [FROM, ON_WORKER], "{node}");
+    }
+    move_to_p2(&s, id).await;
+    assert_eq!(admitted_to(&s, "other", 8443), [ON_WORKER]);
+    assert_eq!(admitted_to(&s, "data", 8443), [TO, ON_WORKER]);
+    let unresolved = db::websockets::unresolved_listeners().await.unwrap();
+    let sides = unresolved
+        .iter()
+        .map(|side| (side.side.as_str(), side.consumer.as_str()));
+    assert_eq!(sides.collect::<Vec<_>>(), [("worker", "w1")]);
+    let kept = db::held_paths::list().await.unwrap();
+    let kept: Vec<_> = kept
+        .iter()
+        .map(|held| (held.opening.node.as_str(), held.side))
+        .collect();
+    assert_eq!(
+        kept,
+        [("other", Some(Side::Worker)), ("data", Some(Side::Worker))]
+    );
+}
+
 /// A split production transfer moves only the web release: the retained worker is checked, trusts the destination,
 /// quiesces before the export, rebinds its services to the destination (same ports) before the import, and restores its
 /// work after the destination publishes the Routes. The import carries no Processes or Schedules; the worker's

@@ -1,9 +1,10 @@
-//! The paths that running Operations opened before they use them (`firewall_held_paths`), and the attachments that failed after
-//! they may have written an Instance's `.env` (`instance_unfinished_environments`).
+//! The paths that running Operations opened before they use them (`firewall_held_paths`), and what a change that failed may have
+//! left in an Instance (`instance_unfinished_environments`): values in its `.env`, or another websocket listener on one side.
 //!
 //! A path ends with its Operation: in the transaction that ends it ([`end`]), or at the next start when that Operation ended
-//! without this release ([`end_left`]). The one exception is the path of an unfinished environment, which the running app may
-//! use. It stays until a later change writes or removes the same keys ([`settle`]), or the Instance goes.
+//! without this release ([`end_left`]). The one exception is the path of something unfinished, which the running app may use.
+//! That of an environment stays until a later change writes or removes the same keys ([`settle`]). Those of a side whose listener
+//! is unresolved ([`keep_listeners`]) stay until it is certain again (`db::websockets::bind`). Both go with the Instance.
 
 use chrono::Utc;
 use laravel::db::Row;
@@ -16,13 +17,15 @@ use super::websockets::Side;
 use super::{Encrypted, Result, encrypt, sql, ts};
 use crate::firewall::exposures::Opening;
 
-/// One path that an Operation, or an unfinished environment, keeps open.
+/// One path that an Operation, or something unfinished, keeps open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Held {
     pub opening: Opening,
     pub operation: Uuid,
-    /// The Instance whose unfinished environment keeps it. None is a path that ends with `operation`.
+    /// The Instance whose unfinished environment, or unresolved listener, keeps it. None is a path that ends with `operation`.
     pub unfinished: Option<i64>,
+    /// The side of that Instance whose listener is unresolved. None is the path of an environment, or of `operation` alone.
+    pub side: Option<Side>,
 }
 
 /// The wire name of a zone, protocol or path.
@@ -38,10 +41,24 @@ fn named<T: DeserializeOwned>(row: &Row, column: usize) -> Result<T> {
         .map_err(|e| laravel::Error::msg(format!("a held path does not read: {e}")))
 }
 
+/// The opening in the first seven columns of `row`.
+fn opening(row: &Row) -> Result<Opening> {
+    Ok(Opening {
+        node: row.try_get(0)?,
+        consumer: row.try_get(1)?,
+        service: row.try_get(2)?,
+        zone: named::<Zone>(row, 3)?,
+        port: row.try_get(4)?,
+        protocol: named::<Protocol>(row, 5)?,
+        path: named::<Path>(row, 6)?,
+        at: None,
+    })
+}
+
 /// Every held path, in the order they were opened.
 pub async fn list() -> Result<Vec<Held>> {
     sql(
-        "SELECT n.name, c.name, p.service, p.zone, p.port, p.protocol, p.path, p.operation_id, u.instance_id
+        "SELECT n.name, c.name, p.service, p.zone, p.port, p.protocol, p.path, p.operation_id, u.instance_id, u.side
          FROM firewall_held_paths p JOIN nodes n ON n.id = p.node LEFT JOIN nodes c ON c.id = p.consumer_node
          LEFT JOIN instance_unfinished_environments u ON u.id = p.unfinished_id
          ORDER BY p.id",
@@ -51,28 +68,23 @@ pub async fn list() -> Result<Vec<Held>> {
     .iter()
     .map(|r| {
         Ok(Held {
-            opening: Opening {
-                node: r.try_get(0)?,
-                consumer: r.try_get(1)?,
-                service: r.try_get(2)?,
-                zone: named::<Zone>(r, 3)?,
-                port: r.try_get(4)?,
-                protocol: named::<Protocol>(r, 5)?,
-                path: named::<Path>(r, 6)?,
-                at: None,
-            },
+            opening: opening(r)?,
             operation: r
                 .try_get::<String>(7)?
                 .parse()
                 .map_err(|_| laravel::Error::msg("a held path names no Operation"))?,
             unfinished: r.try_get(8)?,
+            side: r
+                .try_get::<Option<String>>(9)?
+                .map(|side| Side::named(&side))
+                .transpose()?,
         })
     })
     .collect()
 }
 
-/// Opens `openings` for `operation`. One it holds already stays as it is. What an unfinished environment keeps does not count: it
-/// can end before the Operation does.
+/// Opens `openings` for `operation`. One it holds already stays as it is. What something unfinished keeps does not count: it can
+/// end before the Operation does.
 pub async fn hold(operation: Uuid, openings: &[Opening]) -> Result<()> {
     super::transaction(async |_| {
         for o in openings {
@@ -83,7 +95,7 @@ pub async fn hold(operation: Uuid, openings: &[Opening]) -> Result<()> {
     .await
 }
 
-/// Opens `o` for `operation`, or for the environment `unfinished` that it leaves, unless that has it already.
+/// Opens `o` for `operation`, or for what it leaves `unfinished`, unless that has it already.
 async fn open(operation: Uuid, o: &Opening, unfinished: Option<i64>) -> Result<()> {
     // A consumer nobody has breaks the foreign key. NULL would let in everyone.
     sql(
@@ -130,14 +142,18 @@ pub(super) async fn end(operation: Uuid) -> Result<()> {
 
 /// Ends, at a start, what is left of Operations that ended already. An earlier release, which served after a rollback, ends an
 /// Operation and knows nothing of its paths. One that a database restore ended has no `finished_at` yet: its own release ends
-/// its paths ([`super::mark_restored_operation_released`]).
+/// its paths ([`super::mark_restored_operation_released`]). An earlier release can also have settled a listener without its paths.
 pub async fn end_left() -> Result<()> {
-    sql(
+    for left in [
         "DELETE FROM firewall_held_paths WHERE unfinished_id IS NULL AND NOT EXISTS (
              SELECT 1 FROM operations o WHERE o.id = operation_id AND o.finished_at IS NULL)",
-    )?
-    .delete()
-    .await?;
+        "DELETE FROM instance_unfinished_environments WHERE side IS NOT NULL AND NOT EXISTS (
+             SELECT 1 FROM websocket_unresolved_listeners u
+             WHERE u.instance_id = instance_unfinished_environments.instance_id
+             AND u.side = instance_unfinished_environments.side)",
+    ] {
+        sql(left)?.delete().await?;
+    }
     Ok(())
 }
 
@@ -186,13 +202,24 @@ pub async fn begin(
     written: &[Written],
     openings: &[Opening],
 ) -> Result<i64> {
+    insert(operation, instance, None, attached, written, openings).await
+}
+
+async fn insert(
+    operation: Uuid,
+    instance: i64,
+    side: Option<Side>,
+    attached: Option<Attached>,
+    written: &[Written],
+    openings: &[Opening],
+) -> Result<i64> {
     let (database, app) = attached.map_or((None, None), Attached::ids);
     let written = sealed(written).await?;
     super::transaction(async |_| {
         let id = sql(
             "INSERT INTO instance_unfinished_environments
-                 (operation_id, instance_id, database_connection_id, websocket_app_id, written, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
+                 (operation_id, instance_id, database_connection_id, websocket_app_id, written, created_at, side)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING id",
         )?
         .bind(operation.to_string())
         .bind(instance)
@@ -200,6 +227,7 @@ pub async fn begin(
         .bind(app)
         .bind(&written)
         .bind(ts(Utc::now()))
+        .bind(side.map(Side::as_str))
         .scalar::<i64>()
         .await?
         .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
@@ -211,6 +239,43 @@ pub async fn begin(
     .await
 }
 
+/// Keeps `openings`, the ways of the unresolved `side` of `instance` to every listener that it may have, past `operation`. In
+/// the transaction that puts the side in doubt, before the order goes out. Answers what [`abandon`] takes back when the order
+/// never started. None when the side keeps all of them already.
+pub(super) async fn keep_listeners(
+    operation: Uuid,
+    instance: i64,
+    side: Side,
+    openings: &[Opening],
+) -> Result<Option<i64>> {
+    let kept = sql(
+        "SELECT n.name, c.name, p.service, p.zone, p.port, p.protocol, p.path
+         FROM firewall_held_paths p JOIN nodes n ON n.id = p.node LEFT JOIN nodes c ON c.id = p.consumer_node
+         JOIN instance_unfinished_environments u ON u.id = p.unfinished_id
+         WHERE u.instance_id = ?1 AND u.side = ?2",
+    )?
+    .bind(instance)
+    .bind(side.as_str())
+    .select()
+    .await?;
+    let kept: Vec<_> = kept.iter().map(opening).collect::<Result<_>>()?;
+    if openings.iter().all(|opening| kept.contains(opening)) {
+        return Ok(None);
+    }
+    let id = insert(operation, instance, Some(side), None, &[], openings).await?;
+    Ok(Some(id))
+}
+
+/// The listener of `side` is certain again, so its record alone says which one it needs. In the transaction that records it.
+pub(super) async fn settle_listeners(instance: i64, side: Side) -> Result<()> {
+    sql("DELETE FROM instance_unfinished_environments WHERE instance_id = ?1 AND side = ?2")?
+        .bind(instance)
+        .bind(side.as_str())
+        .delete()
+        .await?;
+    Ok(())
+}
+
 /// `written` as its column stores it. An error quotes no value.
 async fn sealed(written: &[Written]) -> Result<Encrypted<Value>> {
     let written = serde_json::to_value(written)
@@ -218,7 +283,7 @@ async fn sealed(written: &[Written]) -> Result<Encrypted<Value>> {
     encrypt(written).await
 }
 
-/// The environment recorded as `id` was not written after all. Its paths go with it (`ON DELETE CASCADE`), and those that the
+/// What is recorded as unfinished under `id` did not happen after all. Its paths go with it (`ON DELETE CASCADE`), and those that the
 /// Operation holds end with that.
 pub async fn abandon(id: i64) -> Result<()> {
     sql("DELETE FROM instance_unfinished_environments WHERE id = ?1")?
@@ -231,7 +296,7 @@ pub async fn abandon(id: i64) -> Result<()> {
 /// What unfinished attachments may have left on the sides of `instance`, the oldest first.
 pub async fn unfinished(instance: i64) -> Result<Vec<Unfinished>> {
     sql("SELECT id, database_connection_id, websocket_app_id, written FROM instance_unfinished_environments
-         WHERE instance_id = ?1 ORDER BY id")?
+         WHERE instance_id = ?1 AND side IS NULL ORDER BY id")?
         .bind(instance)
         .select()
         .await?

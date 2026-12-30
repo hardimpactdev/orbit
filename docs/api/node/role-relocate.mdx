@@ -168,7 +168,9 @@ Use [`operation:show`](/api/operation/show) with the returned ID. Wait for `poll
 
 If preparation fails, the source stays active and Orbit marks the destination role failed. If source retirement fails after the handoff, the destination continues serving. Check the Operation error before removing the source role.
 
-Moving `nats` or `bus` first [opens the ports](/architecture/firewall-access#what-the-hub-declares) the move uses. When a Node with strict access doesn't open them, the Operation fails with `firewall.path_not_open` before the port is used, and the source keeps the role and its running service. Moving `app-dev` opens the fleet's Mailpit to the destination in the same way. When its Node refuses, the destination gets no order.
+Moving `nats` or `bus` first [opens the ports](/architecture/firewall-access#what-the-hub-declares) the move uses. When a Node with strict access doesn't open them, the Operation fails with `firewall.path_not_open` before the port is used, and the source keeps the role and its running service. Moving `app-dev` opens the fleet's Mailpit to the destination in the same way. When its Node refuses, the destination gets no order. Moving `websocket` opens the new listener to every attached Instance before the first one changes to it. When the destination refuses, every Instance keeps its listener.
+
+When a Node doesn't confirm the listener of an Instance, neither on the way to the destination nor back, the Instance [keeps its paths to both](/architecture/firewall-access#a-listener-in-doubt). Deploy it, or change its attachments, to settle that. Do this before you remove the failed role from the destination.
 
 Pass an [`Idempotency-Key`](/concepts/operations#safe-retries) to replay the same request and get the same Operation.
 
