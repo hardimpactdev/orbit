@@ -7,7 +7,6 @@ import {
   Card,
   Cards,
   Detail,
-  DetailNotice,
   EmptyState,
   Failed,
   Filter,
@@ -101,6 +100,16 @@ const EXAMPLES: Readonly<Record<string, string>> = {
 type Action = "start" | "stop" | "restart";
 const DONE: Readonly<Record<Action, string>> = { start: "started", stop: "stopped", restart: "restarted" };
 
+/** The tab that was chosen last on each process, for as long as the lab is open. */
+const chosen = new Map<string, "log" | "overview">();
+/** What is wrong with a process, or why nobody can say, in a few words after its state. */
+const reasonOf = (process: Process) =>
+  process.errorCode || process.failedStep
+    ? [process.failedStep && `at ${process.failedStep}`, process.errorCode].filter(Boolean).join(", ")
+    : process.status
+      ? undefined
+      : awayReason(process)?.replace(/\.$/, "");
+
 function ProcessPage({
   process,
   section,
@@ -152,7 +161,8 @@ function ProcessPage({
   const each = useEachMeasured();
   const tracks = tracksOfProcess(fleet.history, process);
   const opening = useRowState(fleet, "cpu", "CPU");
-  const tab = section === "log" ? "log" : "";
+  // It is mostly opened for its log. An address that names a tab opens that one
+  const tab = section ? (section === "log" ? "log" : "overview") : (chosen.get(process.id) ?? "log");
   const measured = each || process.owner.type === "node";
   return (
     <>
@@ -163,7 +173,7 @@ function ProcessPage({
         title={process.name}
         actions={
           <>
-            {!tab && tracks.length > 0 && measured && (
+            {tab === "overview" && tracks.length > 0 && measured && (
               <PanelBarGroup>
                 <PeriodFilter />
               </PanelBarGroup>
@@ -198,26 +208,25 @@ function ProcessPage({
             </PanelBarGroup>
           </>
         }
-        facts={<ProcessStatus process={process} />}
-        notices={
+        facts={
           <>
-            {process.errorCode && (
-              <DetailNotice tone="error" lead={process.failedStep ? `Failed at ${process.failedStep}` : "Failed"}>
-                {process.errorCode}
-              </DetailNotice>
-            )}
-            {outcome.view}
+            <ProcessStatus process={process} />
+            {reasonOf(process)}
           </>
         }
+        notices={outcome.view}
         tabs={[
-          { id: "overview", label: "Overview" },
           { id: "log", label: "Log" },
+          { id: "overview", label: "Overview" },
         ]}
         section={tab}
-        onSection={(next) => open({ item: process.id, section: next === "overview" ? "" : next })}
+        onSection={(next) => {
+          chosen.set(process.id, next === "log" ? "log" : "overview");
+          open({ item: process.id, section: next });
+        }}
       >
         {tab === "log" ? (
-          <RecordLog lines={lines} next={next} live={running} />
+          <RecordLog fill lines={lines} next={next} live={running} />
         ) : (
           <>
             {tracks.length > 0 &&

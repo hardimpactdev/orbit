@@ -169,11 +169,14 @@ export function RecordLog({
   lines,
   next,
   live = true,
+  fill,
   actions,
 }: {
   lines: readonly string[];
   next?: readonly string[] | undefined;
   live?: boolean;
+  /** It takes all of the page that is left. */
+  fill?: boolean;
   actions?: ReactNode;
 }) {
   const state = useLabChoice("Mission Control", "log", "Log", ["live", "loading", "no lines", "unavailable"]);
@@ -196,6 +199,7 @@ export function RecordLog({
   return (
     <LogPane
       label="Log"
+      {...(fill && { fill })}
       lines={shown}
       loading={state === "loading"}
       error={state === "unavailable" ? "Access to this log was revoked." : undefined}

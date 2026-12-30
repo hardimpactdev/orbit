@@ -518,6 +518,19 @@
   color: var(--muted);
   font-size: 12px;
 }
+/* On an item's page: from the tabs to the panel's end. A window lower than that scrolls the page. */
+.mc-detail .mc-detail-content:has(> .mcx-log[data-fill]) {
+  flex: 1 0 240px;
+  min-height: 0;
+  padding-bottom: var(--control-inset);
+}
+.mc-detail-content > .mcx-log[data-fill] {
+  flex: 1 1 0;
+}
+.mcx .mcx-log[data-fill] pre {
+  flex: 1 1 0;
+  max-height: none;
+}
 /* In a card, the card is the only edge. */
 .mcx .mcx-card .mcx-log pre {
   margin: 0;

@@ -25,7 +25,7 @@ const PAGES = [
   ["runners", "runnersState", []],
   ["projects", "projectsState", ["item=orbit", "item=lumen", "item=orbit&section=dependencies", "item=orbit&section=documents"]],
   ["instances", "instancesState", ["item=orbit-production", "item=harbor-dev", "item=orbit-instance-filters", "item=orbit-instance-filters&state.mission-control.eachInstance=not%20measured", "item=orbit-production&section=dependencies", "item=orbit-production&section=deployment&sub=4131"]],
-  ["processes", "processesState", ["item=node-1-caddy&section=log", "item=harbor-production-queue", "item=orbit-production-horizon"]],
+  ["processes", "processesState", ["item=node-1-caddy&section=overview", "item=harbor-production-queue", "item=ledger-dev-queue", "item=orbit-production-horizon&section=details"]],
   ["schedules", "schedulesState", ["item=node-1-dump-databases", "item=node-1-dump-databases&section=log"]],
   ["databases", "databasesState", ["item=ledger"]],
   ["operations", "operationsState", ["item=8838", "item=8838&section=log"]],
@@ -353,6 +353,48 @@ const opened = async (OPENS) => {
 };
 
 /**
+ * Runs in the page. A process opens on its log, which fills the page and stands at its newest line; the period is only
+ * where it means something, and a process keeps the tab that was chosen for it.
+ */
+const processes = async () => {
+  const problems = [];
+  const fail = (rule, what, where = "") => problems.push({ rule, what, where });
+  const settle = () => new Promise((done) => setTimeout(() => requestAnimationFrame(() => setTimeout(done, 50)), 50));
+  const one = (selector) => document.querySelector(`.mc-page ${selector}`);
+  const show = async (address) => {
+    await go(`panel=mission-control&${address}`);
+    for (let i = 0; i < 100 && !one("h2, .mcx-table"); i++) await settle();
+    await settle();
+  };
+  const open = () => one("[role=tab][aria-selected=true]")?.textContent;
+  const period = () => !!one('[aria-label^="Period"]');
+  await show("view=processes&item=orbit-production-horizon");
+  const tabs = [...document.querySelectorAll(".mc-page [role=tab]")].map((tab) => tab.textContent).join();
+  if (tabs !== "Log,Overview" || open() !== "Log") fail("tabs", `${tabs}, with ${open()} open`);
+  if (period()) fail("tabs", "a period over the log");
+  const [log, page] = [one(".mcx-log pre"), document.querySelector(".mc-page").getBoundingClientRect()];
+  if (log.scrollHeight - log.scrollTop - log.clientHeight > 1) fail("log", "it does not stand at its newest line");
+  const under = page.bottom - log.getBoundingClientRect().bottom;
+  if (under > 40) fail("log", `${Math.round(under)}px of the page are left under it`);
+  one("[role=tab] + [role=tab]").click();
+  await settle();
+  if (open() !== "Overview" || !period() || !one(".mcx-recording")) fail("tabs", "the overview has no rows with their period");
+  await show("view=nodes");
+  await show("view=processes&item=orbit-production-horizon");
+  if (open() !== "Overview") fail("tabs", "a process forgets the tab that was chosen for it");
+  await show("view=processes&item=lumen-production-horizon");
+  if (open() !== "Log") fail("tabs", "another process has the tab of the first");
+  await show("view=processes&item=lumen-production-horizon&section=overview");
+  if (open() !== "Overview") fail("tabs", "an address does not open its tab");
+  for (const [item, want] of [["harbor-production-queue", "Inactive, wanted running"], ["ledger-dev-queue", "Failed·at start, process.exited"], ["relay-dev-queue", "Not observed·node-4 is offline"], ["kite-production-queue", "Not observed·kite/production is asleep"]]) {
+    await show(`view=processes&item=${item}`);
+    const said = [...document.querySelectorAll(".mc-page .mcx-facts > span")].map((fact) => fact.textContent.trim()).join("·");
+    if (said !== want) fail("facts", `"${said}", not "${want}"`, item);
+  }
+  return problems;
+};
+
+/**
  * One job for each page. `look` is the main script's own way to add a view to its results, `crashes` what the
  * browser threw or logged.
  */
@@ -420,6 +462,7 @@ export function pageJobs({ results, crashes }) {
           for (const value of OPENS[view] && state !== "dashboardState" ? ["all safe", "new", "one part failed", "loading", "error"] : [])
             await visit(page, `${view}, fleet ${value}`, 700, `view=${view}&state.mission-control.dashboardState=${encodeURIComponent(value)}`);
           if (view === "dashboard") await promised(page, "dashboard, one moment", dashboard);
+        if (view === "processes") await promised(page, "processes, log first", processes);
         },
       ]),
     ),

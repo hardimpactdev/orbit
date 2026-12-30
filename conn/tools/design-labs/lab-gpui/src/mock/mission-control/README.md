@@ -85,7 +85,8 @@ tabs. A main action is a `PanelBarPlay` or a `PanelBarButton primary` in `action
 **Detail page.** Every item's page has one order: breadcrumb, title with its actions, the facts one needs at first
 sight in a line, notices, tabs; then in the first tab, *Overview*, the rows of the recording that are about it, its
 `Properties` in a card, and the rest. A page without tabs has the same order. What stands in the line, a state or an
-address, is not said again in the card. A log has a tab of its own.
+address, is not said again in the card. A log has a tab of its own. A
+process is mostly opened for it, so there it comes first, fills the page (`fill`) and stands at its newest line.
 
 ```tsx
 <Detail list="Nodes" current={node.name} onBack={() => open({})} title={node.name}
