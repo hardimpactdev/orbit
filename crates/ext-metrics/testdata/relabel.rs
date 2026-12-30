@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 /// The labels of each series in a scrape of cAdvisor, with the labels of its target, an address and port.
-pub fn scraped(text: &str, target: &str) -> Vec<BTreeMap<String, String>> {
+pub(crate) fn scraped(text: &str, target: &str) -> Vec<BTreeMap<String, String>> {
     let label = regex::Regex::new(r#"([a-z_A-Z0-9]+)="([^"]*)""#).unwrap();
     let series = text.lines().map(|line| {
         let name = line.split(['{', ' ']).next().unwrap();
@@ -22,7 +22,7 @@ pub fn scraped(text: &str, target: &str) -> Vec<BTreeMap<String, String>> {
 
 /// Applies the scrape's rules of a Prometheus configuration as Prometheus does: a regex matches the whole joined value, an empty label is none, and
 /// a dropped series is `None`.
-pub fn relabel(
+pub(crate) fn relabel(
     config: &str,
     mut labels: BTreeMap<String, String>,
 ) -> Option<BTreeMap<String, String>> {

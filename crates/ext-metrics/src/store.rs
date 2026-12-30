@@ -196,10 +196,11 @@ pub(super) async fn has_whole_instances(
     Ok(row.is_some())
 }
 
-pub(super) async fn set_cadvisor_unit(db: &Connection, node: &str, on: bool) -> HostResult<()> {
+/// Records whether the node of `placement` runs cAdvisor as a unit.
+pub(super) async fn record_cadvisor_unit(db: &Connection, placement: &Exporters) -> HostResult<()> {
     db.query("UPDATE metrics_exporters SET cadvisor_unit = ?2 WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
-        .bind(node)
-        .bind(on)
+        .bind(&placement.node)
+        .bind(placement.cadvisor_unit)
         .statement()
         .await
         .map_err(|_| storage_error())?;

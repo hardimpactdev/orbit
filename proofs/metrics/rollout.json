@@ -1,0 +1,92 @@
+{
+ "about": "What the live proof metrics/lifecycle measured on a Node with one Instance and 21 filler systems, on a disposable world. Times are Unix seconds from Prometheus. proofs/offline/metrics.test.ts checks it.",
+ "rollout": {
+  "size": {
+   "instances": 22,
+   "series_before": 14526,
+   "series_after": 242,
+   "samples_before": 14582,
+   "samples_after": 298,
+   "exported_before": 14582,
+   "exported_after": 12806
+  },
+  "change": {
+   "began": 1798649013.931108,
+   "changed": 1798649031.1609828
+  },
+  "lines": [
+   {
+    "measure": "container_cpu_usage_seconds_total",
+    "times": [
+     1798648765.921,
+     1798648824.409,
+     1798648885.639,
+     1798648946.031,
+     1798649004.797,
+     1798649065.323,
+     1798649125.68
+    ]
+   },
+   {
+    "measure": "container_memory_usage_bytes",
+    "times": [
+     1798648765.921,
+     1798648824.409,
+     1798648885.639,
+     1798648946.031,
+     1798649004.797,
+     1798649065.323,
+     1798649125.68
+    ]
+   },
+   {
+    "measure": "container_memory_working_set_bytes",
+    "times": [
+     1798648765.921,
+     1798648824.409,
+     1798648885.639,
+     1798648946.031,
+     1798649004.797,
+     1798649065.323,
+     1798649125.68
+    ]
+   }
+  ],
+  "follow": {
+   "created": 1798649143.8487875,
+   "gone": 1798649188.9435332,
+   "exporter": [
+    "674ce0c3717f9fefa3d7e3bc2d306c2fe16899a0946b0d95777db826044607f2",
+    "674ce0c3717f9fefa3d7e3bc2d306c2fe16899a0946b0d95777db826044607f2"
+   ],
+   "removed": [
+    1798649185.987,
+    1798649185.987,
+    1798649185.987
+   ],
+   "stopped": [
+    1798648825.284,
+    1798648825.284,
+    1798648825.284,
+    1798648885.811,
+    1798648885.811,
+    1798648885.811,
+    1798648945.386,
+    1798648945.386,
+    1798648945.386,
+    1798649004.352,
+    1798649004.352,
+    1798649004.352,
+    1798649062.122,
+    1798649062.122,
+    1798649062.122,
+    1798649079.695,
+    1798649079.695,
+    1798649079.695,
+    1798649172.629,
+    1798649172.629,
+    1798649172.629
+   ]
+  }
+ }
+}

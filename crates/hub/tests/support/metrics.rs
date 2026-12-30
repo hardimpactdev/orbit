@@ -1727,9 +1727,18 @@ const CADVISOR_REMOVE: &str = "metrics.cadvisor_remove";
 
 /// Nodes on which no Docker answers.
 fn without_docker() -> Application {
-    crate::app::testing_mcp_with(|state| {
+    without_docker_refusing(0)
+}
+
+/// [`without_docker`], where the first `refusals` orders for the cAdvisor service fail.
+fn without_docker_refusing(refusals: usize) -> Application {
+    crate::app::testing_mcp_with(move |state| {
         state.node_http_address = Some((SERVING_IP, 8080).into());
-        let agent = Agent::new(|kind, params| match kind {
+        let converges = AtomicUsize::new(0);
+        let agent = Agent::new(move |kind, params| match kind {
+            CADVISOR_CONVERGE if converges.fetch_add(1, Ordering::Relaxed) < refusals => Err(
+                orbit_proto::ActionError::coded("metrics.cadvisor_not_running", "no answer"),
+            ),
             action::PROCESS_CREATE => Ok(json!({"state": "running"})),
             rpc::kind::DOCKER_AVAILABLE => Ok(json!(false)),
             action::METRICS_EXPORTER_CONVERGE => Ok(json!({
@@ -1795,6 +1804,35 @@ async fn a_node_with_instances_and_no_docker_reports_them_as_well(app: Applicati
     assert!(!kinds(from).contains(&CADVISOR_CONVERGE.to_owned()));
     serves(&app, &[("node-exporter", port)]).await;
     server.abort();
+}
+
+fn failing_first_service() -> Application {
+    without_docker_refusing(1)
+}
+
+/// A cAdvisor service that does not start leaves nothing and keeps the native exporter. A switch to an exporter that somebody
+/// else runs takes the service away.
+#[laravel::test(app = failing_first_service)]
+async fn a_cadvisor_service_goes_with_what_it_belongs_to(app: Application) {
+    let _grafana = strict_fleet(&app).await;
+    let (port, server) = start_exporter("text/plain").await;
+    let refused = refused_exporter(&app, json!({"port": port})).await;
+    assert_eq!(
+        refused.error_code.as_deref(),
+        Some("metrics.exporter_action_failed")
+    );
+    assert_eq!(orders(&app, CADVISOR_REMOVE).await, 1);
+    serves(&app, &[("node-exporter", port)]).await;
+
+    enrolled_exporter(&app, json!({"port": port})).await;
+    serves(&app, &[("cadvisor", 19102), ("node-exporter", port)]).await;
+
+    let (theirs, external) = start_exporter("text/plain").await;
+    enrolled_exporter(&app, json!({"mode": "external", "port": theirs})).await;
+    assert_eq!(orders(&app, CADVISOR_REMOVE).await, 2);
+    serves(&app, &[("node-exporter", theirs)]).await;
+    server.abort();
+    external.abort();
 }
 
 fn failing_removal() -> Application {

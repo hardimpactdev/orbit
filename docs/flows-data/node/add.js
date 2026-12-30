@@ -163,7 +163,7 @@
       "        N-->>B: Journaled exporter receipt",
       "        B-->>GW: Deliver receipt",
       "        %%> - enrolls or reconciles the host exporter, preserves external, Docker, and disabled selections, and logs hook failures without failing enrollment",
-      "        %%> - when Docker is reachable, creates or repairs a missing, stopped, or failed cAdvisor Process with the private WireGuard `/healthz` Docker `HEALTHCHECK`, while leaving an already active running cAdvisor Process and its stored spec unchanged (use `metrics:exporter:enable` to reconcile a running cAdvisor whose spec differs)",
+      "        %%> - when Docker is reachable, creates or repairs a missing, stopped, or failed cAdvisor Process with the private WireGuard `/healthz` Docker `HEALTHCHECK`, while leaving an already active running cAdvisor Process and its stored spec unchanged (use `metrics:exporter:enable` to reconcile a running cAdvisor whose spec differs). On an `app-dev` or `app-prod` node without Docker, installs or repairs the cAdvisor service instead",
       "      end",
       "      Note over GW: Finish node.add<br/>succeeded · version · roles_added",
       "      %%> Result:",

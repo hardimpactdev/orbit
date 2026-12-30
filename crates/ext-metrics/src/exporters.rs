@@ -502,7 +502,7 @@ async fn select_external(
     // Whatever Orbit runs beside the selection, or left behind, goes before the probe: it could answer in place of the external
     // one. A refusal costs nothing that serves.
     finish_switch(host, db, existing.as_mut()).await?;
-    if let Some(old) = &existing {
+    if let Some(old) = &mut existing {
         if !old.enabled {
             uninstall(host, old).await?;
         } else if old.address == address && manages(host, old, port).await? {
@@ -599,7 +599,6 @@ async fn remove_former(
     if next.mode == ExporterMode::External {
         remove_process(host, old, Exporter::Cadvisor).await?;
         remove_unit(host, db, next).await?;
-        next.cadvisor_unit = false;
     }
     Ok(())
 }
@@ -705,7 +704,6 @@ async fn install_docker(
     if let Some(old) = &mut existing {
         // Docker is there now, and its cAdvisor takes the port.
         remove_unit(host, db, old).await?;
-        old.cadvisor_unit = false;
         if old.address != address {
             store::reject_exporters(db, node).await?;
             uninstall(host, old).await?;
@@ -936,9 +934,9 @@ async fn converge_host(
             }
         }
         if runs_instances(facts) {
-            ensure_unit(host, db, &selected, running_cadvisor).await?;
+            ensure_unit(host, db, &mut selected, running_cadvisor).await?;
         } else {
-            remove_unit(host, db, &selected).await?;
+            remove_unit(host, db, &mut selected).await?;
         }
     }
     Ok(())
@@ -965,7 +963,7 @@ fn unit_order(placement: &Exporters) -> CadvisorConverge {
 async fn ensure_unit(
     host: &dyn Host,
     db: &Connection,
-    selected: &Exporters,
+    selected: &mut Exporters,
     running: RunningProcess,
 ) -> HostResult<()> {
     // A converge that comes by itself repairs the unit. Prometheus has the rule since the unit is there.
@@ -973,26 +971,32 @@ async fn ensure_unit(
     {
         scrape::take(host, db, selected).await?;
     }
+    let had_unit = std::mem::replace(&mut selected.cadvisor_unit, true);
     {
         let _publishing = publishing(host).await?;
         open(host, db, selected, &[Exporter::Cadvisor]).await?;
-        store::set_cadvisor_unit(db, &selected.node, true).await?;
+        store::record_cadvisor_unit(db, selected).await?;
     }
     let order = unit_order(selected);
     let result = host.metrics_cadvisor_converge(&selected.node, order).await;
-    if result.is_err() && !selected.cadvisor_unit {
+    if result.is_err() && !had_unit {
         // The agent leaves nothing of a first one that does not serve. One whose removal it does not confirm stays on record.
-        if host.metrics_cadvisor_remove(&selected.node).await.is_ok() {
-            store::set_cadvisor_unit(db, &selected.node, false).await?;
+        if let Err(why) = remove_unit(host, db, selected).await {
+            tracing::warn!(node = %selected.node, code = why.code, "a cAdvisor that did not start may be left");
         }
     }
     result
 }
 
-async fn remove_unit(host: &dyn Host, db: &Connection, placement: &Exporters) -> HostResult<()> {
+async fn remove_unit(
+    host: &dyn Host,
+    db: &Connection,
+    placement: &mut Exporters,
+) -> HostResult<()> {
     if placement.cadvisor_unit {
         host.metrics_cadvisor_remove(&placement.node).await?;
-        store::set_cadvisor_unit(db, &placement.node, false).await?;
+        placement.cadvisor_unit = false;
+        store::record_cadvisor_unit(db, placement).await?;
     }
     Ok(())
 }
@@ -1007,7 +1011,6 @@ async fn ensure_cadvisor(
     open(host, db, selected, &[Exporter::Cadvisor]).await?;
     // The one that the node ran before it had Docker holds the port.
     remove_unit(host, db, selected).await?;
-    selected.cadvisor_unit = false;
     ensure_process(host, db, selected, Exporter::Cadvisor, running).await
 }
 

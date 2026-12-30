@@ -5,6 +5,7 @@ import { record, section } from "../lib/evidence";
 import { ask, fixture } from "../lib/fixture";
 import { exec, script, until, type Guest } from "../lib/incus";
 import { development, instances, production, records } from "../lib/instances";
+import { checkRollout, type Rollout } from "./rollout";
 
 // `app-b` serves production Instances and has no Docker.
 const node = "dev", other = "app-a", bare = "app-b";
@@ -83,9 +84,12 @@ test(
         project("proof-metrics");
         const instance = await awake((await create("proof-metrics")).id);
         await run("POST", "/routes", { domain: "proof-metrics.test", instance_id: instance.id }, { kind: "route.create", node, seconds: 60 });
-        // The Nodes keep their firewall. Only the Hub's own probes come from another host.
-        for (const [on, port] of [[node, "9100"], [other, "9100"], [other, "19103"], [bare, "9100"], [bare, "19102"]] as const)
-          await run("POST", `/nodes/${on}/firewall-rules`, { action: "allow", protocol: "tcp", port, source: w.ips.gateway }, { kind: "firewall.allow", node: on, seconds: 60 });
+        // The Nodes keep their firewall. The Hub probes them and Prometheus reads them from another host, over a bridge that
+        // is no WireGuard network.
+        const open = { gateway: [[node, "9100"], [other, "9100"], [other, "19103"], [bare, "9100"], [bare, "19102"]], [node]: [[other, "9100"], [other, "19102"], [bare, "9100"], [bare, "19102"]] } as const;
+        for (const [from, ports] of Object.entries(open))
+          for (const [on, port] of ports)
+            await run("POST", `/nodes/${on}/firewall-rules`, { action: "allow", protocol: "tcp", port, source: w.ips[from as Guest] }, { kind: "firewall.allow", node: on, seconds: 60 });
         return instance;
       });
 
@@ -215,6 +219,7 @@ test(
         const up = () => (ask(w, node, prometheus + "/api/v1/targets?state=active").data.activeTargets as any[]).map((t) => ({ job: t.labels.job, node: t.labels.node ?? "", health: t.health, url: t.scrapeUrl }));
         const live = ["prometheus", "grafana", "task-insights", "node_exporter", "cadvisor", "caddy", "frankenphp"];
         await until("every target of this Node to be scraped", 100, () => live.every((job) => up().some((t) => t.job === job && (t.node === node || t.node === "") && t.health === "up")), true);
+        await until("the exporters of the second Node to be scraped", 100, () => ["node_exporter", "cadvisor"].every((job) => up().some((t) => t.job === job && t.node === other && t.health === "up")), true);
         facts.push({ targets: up() });
         const query = (q: string) => ask(w, node, `${prometheus}/api/v1/query?query=${encodeURIComponent(q)}`).data.result as any[];
         expect(query(`node_uname_info{node="${node}"}`)).toHaveLength(1);
@@ -257,15 +262,43 @@ test(
         const config = () => docker("exec", server(), "cat", file);
         const enableStack = () => run("POST", "/metrics", { node }, { kind: "metrics.enable", seconds: 240 });
 
-        // With the Instance they are at least twenty. Each is a system of its own, with units inside.
-        const fillers = Array.from({ length: 21 }, (_, i) => `proof-filler-${i + 1}`);
-        const incusOn = (on: Guest, ...args: string[]) => exec(w, on, ["incus", ...args], "", 120);
-        const fill = (on: Guest, project: string, names: string[]) => {
-          const [image] = incusOn(on, "image", "list", "--project", project, "-f", "csv", "-c", "f").split("\n");
-          const pool = incusOn(on, "profile", "device", "get", "default", "root", "pool", "--project", project);
-          for (const name of names) incusOn(on, "launch", image, name, "--project", project, "--no-profiles", "--storage", pool, "--quiet");
-        };
-        fill(node, development, fillers);
+        // Systems with units inside, from the Instance image. They have a project of their own, because Orbit's gives each
+        // container IDs that no other has, and a small host has none for twenty.
+        const project = "proof";
+        const filler = (i: number) => `/lxc.payload.${project}_filler-${i}`;
+        const fill = (on: Guest, source: string, pool: string, count: number) =>
+          script(
+            w,
+            on,
+            `
+{
+incus project create ${project} -c features.images=false -c features.profiles=false -c features.storage.volumes=false --quiet
+folder=$(mktemp -d /var/tmp/proof-XXXXXX)
+incus image export "$(incus image list --project ${source} -f csv -c f | head -n 1)" $folder/image --project ${source} --quiet
+incus image import $folder/image* --alias proof-filler --quiet
+rm -r $folder
+seq 1 ${count} | xargs -P 4 -I '{}' incus launch proof-filler 'filler-{}' --project ${project} --no-profiles --storage ${pool} --quiet >/dev/null 2>&1
+} </dev/null
+`,
+            240,
+          );
+        const empty = (on: Guest) =>
+          script(
+            w,
+            on,
+            `
+# The whole group is read before a command could take the rest of this script for its input.
+{
+incus delete --force --project ${project} $(incus list --project ${project} -f csv -c n)
+incus image delete proof-filler
+incus project delete ${project}
+} </dev/null
+`,
+            120,
+          );
+        const poolOf = (on: Guest, source: string) => exec(w, on, ["incus", "profile", "device", "get", "default", "root", "pool", "--project", source]);
+        const count = 21;
+        fill(node, development, poolOf(node, development), count);
 
         const wanted = config();
         const process = cadvisor()!, unasked = cadvisor(other)!;
@@ -288,7 +321,8 @@ test(
 
         // Everything that runs here and must go on: every other container, and the Instance.
         const others = () => docker("ps", "-q", "--no-trunc").split("\n").filter((id) => id !== cadvisor()!.id).toSorted().map((id) => docker("inspect", "-f", "{{.Id}} {{.State.StartedAt}} {{.State.Pid}}", id));
-        const pids = () => [container, ...fillers].map((name) => JSON.parse(incusOn(node, "query", `/1.0/instances/${name}/state?project=${development}`)).pid as number);
+        const pids = () =>
+          [[container, development], ...Array.from({ length: count }, (_, i) => [`filler-${i + 1}`, project])].map(([name, of]) => JSON.parse(exec(w, node, ["incus", "query", `/1.0/instances/${name}/state?project=${of}`])).pid as number);
         const running = { others: others(), pids: pids() };
 
         // Enabling the stack gives no Node a rule that it did not take.
@@ -329,31 +363,20 @@ test(
         expect([...wholes].filter((id) => id !== "/" && !/^\/lxc\.payload\.[^/]+$/.test(id!) && !/^\/system\.slice\/docker-[0-9a-f]{64}\.scope$/.test(id!))).toEqual([]);
         expect(containers(kept)).toBe(containers(current3m));
         expect(kept.filter(({ metric }) => metric.id === whole(container)).map(({ metric }) => metric.__name__).toSorted()).toEqual(measures);
-        const size = { instances: containers(current3m), series_before: new Set(current3m.map(({ metric }) => JSON.stringify(metric))).size, series_after: kept.length, samples_before: before.stored, samples_after: scraped(node).stored, exported_after: scraped(node).exported };
-        expect(size.series_after).toBeLessThan(size.series_before / 10);
+        const size = { instances: containers(current3m), series_before: new Set(current3m.map(({ metric }) => JSON.stringify(metric))).size, series_after: kept.length, samples_before: before.stored, samples_after: scraped(node).stored, exported_before: before.exported, exported_after: scraped(node).exported };
 
-        // One line for each measure of the Instance, with samples on both sides and no gap beyond the replacement: at most
-        // the scrape that it can miss.
+        // One line for each measure of the Instance, with samples on both sides.
         const lines = measures.map((measure) => {
           const [line, ...more] = query(`${measure}{node="${node}",id="${whole(container)}"}[30m]`);
           expect(more).toEqual([]);
-          const times = line.values.map(([time]) => time);
-          const gaps = times.slice(1).map((time, i) => time - times[i]);
-          return { measure, samples: times.length, before: times.filter((time) => time < began).at(-1)!, after: times.find((time) => time > changed)!, last: times.at(-1)!, largest_gap: Math.max(...gaps) };
+          return { measure, times: line.values.map(([time]) => time) };
         });
-        for (const line of lines) {
-          expect(line.before).toBeGreaterThan(began - 130);
-          expect(line.after).toBeLessThan(changed + 130);
-          expect(line.largest_gap).toBeLessThan(changed - began + 130);
-          expect(line.last).toBeGreaterThan(changed + 30);
-        }
         expect(number(`resets(container_cpu_usage_seconds_total{node="${node}",id="${whole(container)}"}[30m])`)).toBe(0);
-        facts.push({ size, change: { began, changed }, lines });
 
         // Its Process keeps what Prometheus loaded: one that is made again from it starts with the rule.
         const first = server();
         const id = Number(docker("inspect", "-f", '{{index .Config.Labels "orbit.process.id"}}', first));
-        await run("PATCH", "/processes/" + id, { restart_policy: "always" }, { kind: "process.update", node, seconds: 180 });
+        await run("PATCH", "/processes/" + id, { environment: { PROOF: "replaced" } }, { kind: "process.update", node, seconds: 180 });
         expect([server() === first, config()]).toEqual([false, taken]);
         await enableStack();
         expect(config()).toBe(taken);
@@ -369,21 +392,19 @@ test(
         const follower = cadvisor()!.id;
         const created = seconds();
         const next = await awake((await create("proof-metrics", "second")).id);
-        const id2 = whole(next.container), stoppedId = whole(fillers[0]);
+        const id2 = whole(next.container), stoppedId = filler(1);
         const times = (id: string) => measures.map((measure) => query(`${measure}{node="${node}",id="${id}"}[30m]`).flatMap(({ values }) => values.map(([time]) => time)));
         await until("the new Instance in Prometheus", 210, () => times(id2).every((all) => all.length > 0), true);
-        const start = Math.min(...times(id2).flat());
-        expect(start).toBeGreaterThan(created - 1);
-        incusOn(node, "stop", "--project", development, fillers[0]);
+        exec(w, node, ["incus", "stop", "--project", project, "filler-1"], "", 60);
         await destroy(next.id);
         const gone = seconds();
         await after(gone, node);
-        const ends = [stoppedId, id2].map((id) => Math.max(...times(id).flat()));
-        for (const end of ends) expect(end).toBeLessThan(gone + 1);
         expect(latest(node, "/lxc[.]payload[.][^/]+")).toBeGreaterThan(gone);
-        expect(cadvisor()!.id).toBe(follower);
-        facts.push({ follow: { created, start, gone, ends } });
-        incusOn(node, "delete", "--force", "--project", development, ...fillers);
+        const [stopped, removed] = [stoppedId, id2].map((id) => times(id).flat().toSorted((a, b) => a - b));
+        const rollout: Rollout = { size, change: { began, changed }, lines, follow: { created, gone, exporter: [follower, cadvisor()!.id], removed, stopped } };
+        facts.push({ rollout });
+        checkRollout(rollout);
+        empty(node);
 
         // Then the other Node is asked for, and the first keeps the rule.
         await enable(other);
@@ -396,7 +417,7 @@ test(
 
         // A Node with Incus and no Docker is measured by a service of its own.
         expect(script(w, bare, "command -v docker || true")).toBe("");
-        fill(bare, production, ["proof-filler"]);
+        fill(bare, production, poolOf(bare, production), 1);
         await enable(bare);
         expect(exporter(bare)).toMatchObject({ enabled: true, mode: "host", node_exporter: "running", cadvisor: "running" });
         const bareIp = w.ips[bare];
@@ -409,14 +430,14 @@ test(
         expect(unit()).toBe(service);
         await after(bareSince, bare);
         const bareKept = samples(bare, "");
-        expect(new Set(bareKept.map(({ metric }) => metric.id).filter(Boolean))).toEqual(new Set(["/", `/lxc.payload.${production}_proof-filler`]));
+        expect(new Set(bareKept.map(({ metric }) => metric.id).filter(Boolean))).toEqual(new Set(["/", filler(1)]));
         expect(bareKept.filter(({ metric }) => metric.id !== "/" && metric.id).map(({ metric }) => metric.__name__).toSorted()).toEqual(measures);
         expect(scraped(bare).exported).toBeGreaterThan(scraped(bare).stored);
         await disable(bare);
         await converge(bare);
         expect(exporter(bare)).toMatchObject({ enabled: false, cadvisor: "missing" });
         expect(script(w, bare, "ls /etc/systemd/system/orbit-cadvisor.service /opt/orbit/cadvisor 2>/dev/null || true")).toBe("");
-        incusOn(bare, "delete", "--force", "--project", production, "proof-filler");
+        empty(bare);
         outcomes.push({ id: "metrics-instances", lane: "LIVE", status: "kept", code: "whole instances only" });
       });
 
