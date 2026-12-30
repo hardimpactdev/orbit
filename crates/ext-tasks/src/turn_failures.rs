@@ -20,9 +20,6 @@ use crate::store::{self, sql, ts};
 /// Starts the `run_id` of a row that names the cause of a flag no Conn run raised. The flag's event ID follows.
 pub(crate) const FLAG: &str = "flag:";
 
-/// The longest class or code kept, in bytes.
-const MAX_WORD: usize = 64;
-
 /// One run's failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TurnFailure {
@@ -31,16 +28,9 @@ pub(crate) struct TurnFailure {
     pub code: Option<String>,
 }
 
-/// `text` when it is one plain identifier or number that no redaction rule touches. A provider's code is untrusted.
+/// `text` when it is one plain word. A provider's code is untrusted.
 fn word(text: Option<&str>) -> Option<String> {
-    let text = text?.trim();
-    let name = text.starts_with(|c: char| c.is_ascii_alphabetic())
-        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    let number = text.parse::<i32>().is_ok();
-    ((name || number)
-        && text.len() <= MAX_WORD
-        && orbit_redact::redact_credentials(&orbit_redact::redact_text(text)) == text)
-        .then(|| text.to_owned())
+    text.and_then(orbit_redact::plain_word)
 }
 
 impl TurnFailure {
@@ -433,7 +423,7 @@ mod tests {
             "ghp_synthetic_test_value",
             "/srv/private/path",
             "retry later",
-            &"x".repeat(MAX_WORD + 1),
+            &"x".repeat(orbit_redact::MAX_WORD + 1),
         ] {
             assert_eq!(word(Some(dropped)), None, "{dropped}");
         }

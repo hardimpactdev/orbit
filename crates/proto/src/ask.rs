@@ -11,8 +11,10 @@
 pub const STATE: &str = "state";
 /// One [`crate::Progress`] of a running order. The result repeats it, so nothing depends on this one.
 pub const PROGRESS: &str = "progress";
-/// One [`crate::conn::Observation`]. It is answered once every extension took it; until then the node sends it again, and
-/// nothing later of the same Instance.
+/// One [`Chat`]. It is answered once every extension took it; until then the node sends it again, and
+/// nothing later of the same Instance. A node keeps no list of what happened: it tells what is true of each chat now, all of
+/// it again on each connection and to each run of the Hub, so the Hub may miss the end of a run that another one followed.
+/// The last of a chat is its [`crate::conn::Event::Current`], which the Hub takes each time it is told.
 pub const CHAT: &str = "chat";
 /// One ended [`crate::ScheduleRun`]. The node keeps it until the Hub answered.
 pub const SCHEDULE_RUN: &str = "schedule-run";
@@ -43,6 +45,54 @@ pub const MODEL_FORWARDING: &str = "model-forwarding";
 pub const MODEL_ACCESS: &str = "model-access";
 /// The credential of one Instance for the AI router.
 pub const MODEL_CREDENTIAL: &str = "model-credential";
+
+/// One [`crate::conn::Observation`] as a node tells it over the bus: only its status, without what Conn Server is free to write
+/// ([`crate::conn::Event::status`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Chat {
+    #[serde(flatten)]
+    pub observation: crate::conn::Observation,
+    /// The [`crate::conn::Observation::identity`] of the whole observation, when something was left out of it. By this digest the
+    /// Hub finds that it had the same one over NATS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    whole: Option<String>,
+}
+
+impl Chat {
+    /// What a node may tell of `observation`. `word` is as in [`crate::conn::Event::status`].
+    #[must_use]
+    pub fn of(
+        observation: &crate::conn::Observation,
+        word: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        let event = observation.event.status(word);
+        let whole = (event != observation.event).then(|| observation.identity());
+        Self {
+            observation: crate::conn::Observation {
+                event,
+                ..observation.clone()
+            },
+            whole,
+        }
+    }
+
+    /// The identity of the observation as Conn Server caused it.
+    #[must_use]
+    pub fn identity(&self) -> String {
+        self.whole
+            .clone()
+            .unwrap_or_else(|| self.observation.identity())
+    }
+
+    /// Whether what stands for the whole observation is a digest.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        let digit = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        self.whole
+            .as_ref()
+            .is_none_or(|whole| whole.len() == 64 && whole.bytes().all(digit))
+    }
+}
 
 /// The last token of each NATS subject `<prefix>.agent.<node>.<endpoint>` on which a node tells or asks the Hub something,
 /// and what does the same over the bus. The Hub subscribes to no other one, so none can be without its counterpart.
@@ -84,6 +134,10 @@ pub fn endpoint(what: &str) -> Option<&'static str> {
 
 /// The code of a Hub that refuses what a node asks because it is not for that node.
 pub const DENIED: &str = "hub.request_denied";
+
+/// The code of a Hub that refuses a request because it is not what its name says. The same request never counts, so a node does
+/// not send it again.
+pub const INVALID: &str = "hub.request_invalid";
 
 /// Everything a node tells or asks the Hub.
 pub fn all() -> impl Iterator<Item = &'static str> {

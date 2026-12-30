@@ -49,6 +49,7 @@ bus.forbidden
 bus.hub_offline
 bus.hub_superseded
 bus.install_required
+bus.lost
 bus.no_service
 bus.orbit.invalid
 bus.pin_invalid
@@ -514,6 +515,7 @@ hub.failed
 hub.pub
 hub.public_key
 hub.request_denied
+hub.request_invalid
 hub_key.invalid
 hub_key.mismatch
 hub_key.pin

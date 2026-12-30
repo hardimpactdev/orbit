@@ -1,8 +1,10 @@
 //! Conn observations from a node and the inventory the node reconciles against.
 
 use chrono::{DateTime, Utc};
+use data_encoding::HEXLOWER;
 pub use orbit_hub_operations::turn_failure::TurnFailureReason;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 /// The running Instance IDs served by the requesting node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +63,30 @@ pub struct Observation {
     pub event: Event,
 }
 
+impl Observation {
+    /// Which event of its node's Instance this tells. Not how it tells it: an agent that starts anew tells what it finds again,
+    /// at another time and as part of its first look, and that is the same event.
+    ///
+    /// The Hub keeps this for every observation its extensions took, for as long as the Instance exists. So it must stay the
+    /// same for the same event in every release.
+    #[must_use]
+    pub fn identity(&self) -> String {
+        let Self {
+            instance_id: _,
+            event_id,
+            thread_id,
+            project_id: _,
+            delegated,
+            occurred_at: _,
+            initial: _,
+            event,
+        } = self;
+        let told = serde_json::to_vec(&(thread_id, delegated, event_id, event))
+            .expect("Conn observations are JSON");
+        HEXLOWER.encode(&Sha256::digest(told))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -102,6 +128,84 @@ pub enum Event {
     Cleared {
         request_id: String,
     },
+    /// What is true of the chat now, whole: it takes the place of every earlier one, and whoever hears it for the first time
+    /// needs no other. It is no result of a turn. Only the message bus carries it ([`crate::ask::CHAT`]).
+    Current {
+        /// The chat's newest run.
+        run_id: String,
+        standing: Standing,
+        /// Every open question and approval, oldest first. Any other one was answered or dropped.
+        requests: Vec<OpenRequest>,
+    },
+}
+
+/// How a chat's newest run stands ([`Event::Current`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Standing {
+    /// It goes on.
+    Running,
+    /// It was stopped, or a Conn Server that started again knows nothing of it. Other work of the chat may go on.
+    Stopped,
+    /// It finished or failed. Other work of the chat may go on.
+    Ended,
+    /// Nothing of the chat goes on ([`Event::WorkSettled`]).
+    Settled,
+    /// Nobody can tell: its Conn Server is gone.
+    Unreachable,
+}
+
+/// One open request of an [`Event::Current`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenRequest {
+    pub request_id: String,
+    pub kind: RequestKind,
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestKind {
+    Input,
+    Approval,
+}
+
+/// What stands for Conn's own words in an [`Event::WaitRefused`] that tells only the status.
+pub const WAIT_REFUSED: &str = "Conn Server refused to report when the agent's work settles.";
+
+impl Event {
+    /// The event without the text that Conn Server is free to choose. `word` leaves an error's class or code only when it is
+    /// one plain word. This is all that a node tells over the message bus.
+    #[must_use]
+    pub fn status(&self, word: impl Fn(&str) -> Option<String>) -> Self {
+        let mut event = self.clone();
+        match &mut event {
+            Self::TurnFailed {
+                error_class,
+                error_code,
+                ..
+            } => {
+                for text in [error_class, error_code] {
+                    *text = text.as_deref().and_then(&word);
+                }
+            }
+            Self::WaitRefused { message, .. } => WAIT_REFUSED.clone_into(message),
+            _ => {}
+        }
+        event
+    }
+}
+
+/// Whether the run `later` came after `run` on the same thread, by Conn's `run:<thread>:<n>`. `run` has ended then.
+#[must_use]
+pub fn is_later_run(later: &str, run: &str) -> bool {
+    let place = |run: &str| {
+        let (thread, n) = run.strip_prefix("run:")?.rsplit_once(':')?;
+        Some((thread.to_owned(), n.parse::<u64>().ok()?))
+    };
+    place(later)
+        .zip(place(run))
+        .is_some_and(|((a, later), (b, run))| a == b && later > run)
 }
 
 /// The largest receipt file a node reads, in bytes. A larger one reads as [`ReceiptFile::Invalid`].
@@ -569,4 +673,100 @@ pub struct HistoryChildrenPage {
     pub children: Vec<HistoryChild>,
     pub next_cursor: Option<String>,
     pub has_more: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The digests that the Hub of `b2df50801` noted for these events. A record of it counts for as long as its Instance exists.
+    #[test]
+    fn an_identity_is_the_one_every_hub_noted() {
+        let failed = |code: &str| Event::TurnFailed {
+            run_id: "r1".into(),
+            error_class: Some("provider_error".into()),
+            error_code: Some(code.into()),
+            error_reason: None,
+        };
+        let refused = Event::WaitRefused {
+            run_id: "r1".into(),
+            message: "synthetic words".into(),
+        };
+        for (name, event, noted) in [
+            (
+                "refused",
+                refused,
+                "8e0ee7b4d02f84ed272e38bb3dcd46355ae196323e8d2ad0b1d490301de21946",
+            ),
+            (
+                "failed",
+                failed("synthetic words"),
+                "4abf3de748b3b736390a2f4c9e018f2fb06f7146b03c4fd70407434d0155b12a",
+            ),
+            (
+                "plain",
+                failed("overloaded"),
+                "0f06c6b41156a17a60bbfed2f7fd4c705094d64954a1e27c0d8b1728f2f8b2fb",
+            ),
+        ] {
+            for initial in [false, true] {
+                let observation = Observation {
+                    instance_id: 7 + u64::from(initial),
+                    event_id: name.into(),
+                    thread_id: "thread".into(),
+                    project_id: format!("project {initial}"),
+                    delegated: false,
+                    occurred_at: Utc::now(),
+                    initial,
+                    event: event.clone(),
+                };
+                assert_eq!(observation.identity(), noted, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_run_is_one_of_the_same_thread_with_a_higher_number() {
+        assert!(is_later_run("run:a:b:10", "run:a:b:9"));
+        for (later, run) in [
+            ("run:a:1", "run:a:1"),
+            ("run:a:1", "run:a:2"),
+            ("run:b:2", "run:a:1"),
+            ("run-2", "run-1"),
+            ("run:a:x", "run:a:1"),
+        ] {
+            assert!(!is_later_run(later, run), "{later} {run}");
+        }
+    }
+
+    #[test]
+    fn a_status_keeps_no_text_that_conn_server_chose() {
+        let word = |text: &str| (!text.contains(' ')).then(|| text.to_owned());
+        let failed = |class: &str, code: Option<&str>| Event::TurnFailed {
+            run_id: "r1".into(),
+            error_class: Some(class.into()),
+            error_code: code.map(str::to_owned),
+            error_reason: Some(TurnFailureReason::ServerError),
+        };
+        let told = failed("provider_error", Some("some words")).status(word);
+        assert_eq!(told, failed("provider_error", None));
+        let refused = |message: &str| Event::WaitRefused {
+            run_id: "r1".into(),
+            message: message.into(),
+        };
+        assert_eq!(refused("some words").status(word), refused(WAIT_REFUSED));
+        let current = Event::Current {
+            run_id: "r1".into(),
+            standing: Standing::Running,
+            requests: vec![OpenRequest {
+                request_id: "q1".into(),
+                kind: RequestKind::Approval,
+                run_id: None,
+            }],
+        };
+        assert_eq!(current.status(word), current);
+        let wire = serde_json::json!({"type": "current", "run_id": "r1", "standing": "running",
+            "requests": [{"request_id": "q1", "kind": "approval", "run_id": null}]});
+        assert_eq!(serde_json::to_value(&current).unwrap(), wire);
+    }
 }

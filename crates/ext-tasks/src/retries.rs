@@ -896,6 +896,9 @@ pub(crate) async fn probe_answered(
 /// Drops `task`'s probe count in the caller's transaction, and its `node_offline` flag when the turn still runs.
 async fn clear_probe(task: i64, running: Running) -> HostResult<()> {
     delete(task, RetryKind::Probe).await?;
+    if running == Running::Yes {
+        workflow::reached_again(task).await?;
+    }
     let offline = store::get(task).await?.is_some_and(|row| {
         row.attention
             .is_some_and(|attention| attention.reason == AttentionReason::NodeOffline)

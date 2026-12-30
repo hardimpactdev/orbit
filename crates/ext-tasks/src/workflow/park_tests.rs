@@ -149,6 +149,7 @@ async fn drafted(group: &Row, verdict: Value) {
         progress: None,
         checkpoint: None,
         ended_at: None,
+        unreachable: false,
     };
     workflow.review.draft = Some(Draft {
         head: commit(HEAD),

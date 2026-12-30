@@ -139,6 +139,7 @@ async fn a_running_task_with_an_instance_and_no_workflow_is_flagged_and_task_sta
                 progress: None,
                 checkpoint: None,
                 ended_at: None,
+                unreachable: false,
             };
         }
         workflow
