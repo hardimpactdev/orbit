@@ -465,7 +465,9 @@ jobs:
     name: Publish PHP ${{ matrix.build.php_version }}
     needs: [publishing, definition, verified]
     if: >-
-      github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'hardimpactdev/orbit'
+      always() && needs.verified.result == 'success'
+      && needs.publishing.result == 'success' && needs.definition.result == 'success'
+      && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'hardimpactdev/orbit'
       && needs.publishing.outputs.enabled == 'true'
     runs-on: ubuntu-26.04
     permissions:

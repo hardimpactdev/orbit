@@ -17,8 +17,8 @@
 
 `builds-main` is on: it keeps Orbit's existing main builds, which the Hub and agents fetch
 (fleet releases). They run only for a main push that changed the Hub or the Agent. The Linux
-Conn Server builds only for a main push that selects it (conn_server.py select). `builds-rehearsal`,
-`static-php` and `core-yaml-nightly` are off until their own reviewed opt-in. Changing a switch is a reviewed
+Conn Server builds only for a main push that selects it (conn_server.py select). `static-php` publishes missing native builds after proof.
+`builds-rehearsal` and `core-yaml-nightly` are off until their own reviewed opt-in. Changing a switch is a reviewed
 change to this file: it sits under tools/ci-plan, so the change runs every check cold, and a main push reuses
 a proof only with main's own copy. The planner still describes the releases a change would make;
 the workflows and the write itself read this switch. Conn Server releases have their own reviewed

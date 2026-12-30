@@ -459,7 +459,7 @@ class StaticPhpProofTest(unittest.TestCase):
             ('linux-aarch64', '/lib/ld-linux-aarch64.so.1', 'AArch64', {'cli_extensions': ['pcov'], 'platform': 'linux-aarch64'}),
         ):
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as scratch:
-                folder, config = Path(scratch) / 'bin', Path(scratch) / 'php-config'
+                folder, config = Path(scratch).resolve() / 'bin', Path(scratch).resolve() / 'php-config'
                 folder.mkdir()
                 (Path(scratch) / 'build.json').write_text(json.dumps(manifest))
                 calls = []
@@ -479,7 +479,7 @@ class StaticPhpProofTest(unittest.TestCase):
                     prove.prove(folder, config, platform)
                 self.assertEqual([call.args[0].name for call in elf.call_args_list], ['php', 'frankenphp', 'pcov.so'])
                 self.assertEqual(calls, [[str(folder / 'php'), '-m'], 'serve'])
-                self.assertEqual((config / 'php-cli.ini').read_text(), f'extension={Path(scratch) / "modules/pcov.so"}\n')
+                self.assertEqual((config / 'php-cli.ini').read_text(), f'extension={folder.parent / "modules/pcov.so"}\n')
 
     def test_the_proof_refuses_mismatched_manifest_platform_before_running_binaries(self):
         with tempfile.TemporaryDirectory() as scratch, mock.patch.object(prove.subprocess, 'run') as run:
