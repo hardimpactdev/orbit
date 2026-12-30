@@ -2,6 +2,9 @@
 import { useEffect, useRef, useState } from "react";
 import { More } from "../../MissionControlProperties";
 import { ago, Copied, duration, matches, now, orderBy, RecordLog, Unread, useNow, useOutcome, utc } from "../processes/workload";
+import { PeriodFilter, useFleet, useLinks, useRowState } from "../recording/fleet";
+import { operationRow } from "../recording/operations";
+import { Recording } from "../recording/Recording";
 import {
   Card,
   Cards,
@@ -41,6 +44,7 @@ import {
   logOf,
   NEXT,
   OPERATIONS,
+  operationsIn,
   targetName,
   targetView,
   titleOf,
@@ -97,11 +101,12 @@ function OperationList({
   operations,
   open,
   cancel,
-}: Pick<PageProps, "open"> & { operations: readonly Operation[]; cancel: (id: number) => void }) {
+  links,
+}: Pick<PageProps, "open"> & { operations: readonly Operation[]; cancel: (id: number) => void; links: ReturnType<typeof useLinks<Operation>>["list"] }) {
   const [order, setOrder] = useState<Order>(NEWEST);
   const at = useNow(operations.some(isActive));
   const columns: readonly Column<Operation>[] = [
-    { key: "id", label: "Operation", width: "92px", cell: ({ id }) => id, sort: ({ id }) => id },
+    { key: "id", label: "Operation", width: "112px", cell: ({ id }) => id, sort: ({ id }) => id },
     { key: "kind", label: "Kind", width: "160px", from: 780, cell: ({ kind }) => kind, sort: ({ kind }) => kind },
     { key: "target", label: "Target", width: "19%", from: 780, cell: ({ target }) => targetName(target), sort: ({ target }) => targetName(target) },
     {
@@ -122,7 +127,7 @@ function OperationList({
     {
       key: "duration",
       label: "Duration",
-      width: "84px",
+      width: "96px",
       from: 780,
       align: "end",
       cell: (operation) => duration(tookOf(operation, at)),
@@ -131,7 +136,7 @@ function OperationList({
     {
       key: "started",
       label: "Started",
-      width: "88px",
+      width: "104px",
       from: 780,
       align: "end",
       muted: true,
@@ -155,6 +160,8 @@ function OperationList({
           <Card key={name} title={name} count={rows.length}>
             <Table
               label={`Operations, ${name}`}
+              roomy
+              {...links}
               rows={rows}
               rowId={({ id }) => String(id)}
               onOpen={({ id }) => open({ item: String(id) })}
@@ -428,7 +435,11 @@ export default function OperationsPage({ item, section, sub, open }: PageProps) 
     Object.keys(EXAMPLES).find((name) => EXAMPLES[name] === item) ?? "",
     (name) => open({ item: EXAMPLES[name]! }),
   );
-  const [operations, setOperations] = useState(OPERATIONS);
+  const [all, setOperations] = useState(OPERATIONS);
+  const fleet = useFleet();
+  const operations = operationsIn(all, fleet.scene);
+  const opening = useRowState(fleet, "operations", "Operations");
+  const links = useLinks((operation: Operation) => `kind:${operation.kind}`);
   const [search, setSearch] = useState("");
   const [kind, setKind] = useState("");
   const [turns, setTurns] = useState(false);
@@ -438,7 +449,7 @@ export default function OperationsPage({ item, section, sub, open }: PageProps) 
   useEffect(() => () => timers.current.forEach(clearTimeout), []);
   const later = (ms: number, run: () => void) => timers.current.push(window.setTimeout(run, ms));
   const change = (id: number, to: (operation: Operation) => Operation) =>
-    setOperations((all) => all.map((operation) => (operation.id === id ? to(operation) : operation)));
+    setOperations((before) => before.map((operation) => (operation.id === id ? to(operation) : operation)));
   const cancel = (id: number) => {
     change(id, (operation) => ({ ...operation, cancelRequested: true }));
     later(3200, () => change(id, cancelled));
@@ -490,9 +501,35 @@ export default function OperationsPage({ item, section, sub, open }: PageProps) 
       ),
   );
   const go = (next: string, on = sub) => open({ section: next.toLowerCase(), sub: on });
+  if (fleet.state === "error" || state === "empty")
+    return (
+      <Page label="Operations" title={<span aria-hidden="true">Operations</span>}>
+        {state === "empty" ? (
+          <EmptyState icon="fast" title="No operations">
+            What Orbit does on a node shows here, from the moment it starts.
+          </EmptyState>
+        ) : (
+          <Failed title="Operations not loaded" message="The Hub did not answer in time." retry={() => {}} />
+        )}
+      </Page>
+    );
+  const loading = opening.waiting || state === "loading";
   return (
     <Page
       label="Operations"
+      period={<PeriodFilter />}
+      rows={
+        <Recording
+          history={fleet.history}
+          tracks={[operationRow(fleet, kind, setKind)]}
+          open={open}
+          waiting={loading}
+          notes={opening.notes}
+          {...links.rows}
+          {...(kind && !links.rows.marked && { marked: [`kind:${kind}`] })}
+        />
+      }
+      line={false}
       search={search}
       onSearch={setSearch}
       filters={
@@ -535,18 +572,14 @@ export default function OperationsPage({ item, section, sub, open }: PageProps) 
         </>
       }
     >
-      {state === "loading" ? (
+      {loading ? (
         <Loading label="Loading operations…" />
       ) : state === "error" && failed ? (
         <Failed title="Operations not loaded" message="The Hub did not answer in time." retry={() => setFailed(false)} />
-      ) : state === "empty" ? (
-        <EmptyState icon="fast" title="No operations">
-          What Orbit does on a node shows here, from the moment it starts.
-        </EmptyState>
       ) : shown.length === 0 ? (
         <Nothing>No operation matches.</Nothing>
       ) : (
-        <OperationList operations={shown} open={open} cancel={cancel} />
+        <OperationList operations={shown} open={open} cancel={cancel} links={links.list} />
       )}
     </Page>
   );

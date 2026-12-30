@@ -1,4 +1,5 @@
 // The operations of the shared fleet: the orders Hub gave its nodes, with their steps and output. Invented.
+import type { Scene } from "../recording/history";
 import { instanceById, instanceName, nodeById } from "../shared/fleet";
 import { PROCESSES } from "../processes/fixture";
 import { before, clock } from "../processes/workload";
@@ -319,3 +320,7 @@ export const NEXT: Readonly<Record<string, readonly string[]>> = {
   "instance.create": ["Counting objects: 4182, done.", "Receiving objects: 48%", "Receiving objects: 91%", "Resolving deltas: 100%, done."],
   "node.converge": ["Setting up openssl (3.5.4)...", "Unpacking curl (8.17.0)...", "Setting up curl (8.17.0)...", "Processing triggers for systemd..."],
 };
+
+/** The operations as the state of the fleet has them: none failed in a calm one, and a new one has those since then. */
+export const operationsIn = (operations: readonly Operation[], { calm = false, fresh = false }: Scene): readonly Operation[] =>
+  operations.filter((operation) => !(calm && isFailed(operation)) && !(fresh && before(2 * 3600) > operation.created));
