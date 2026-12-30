@@ -234,9 +234,8 @@ function Results({
           </button>
         </p>
       )}
-      <PanelBar line label="Dependency report toolbar" className="mcx-projects-views">
+      <PanelBar label="Dependency report toolbar" className="mcx-projects-views">
         <PanelBarTabs<View>
-          underline
           label="Dependency report view"
           active={view}
           onPick={setView}
@@ -251,6 +250,7 @@ function Results({
           <Table
             key={source?.id}
             label="Versions"
+            roomy
             columns={packageColumns}
             rows={packages}
             rowId={(entry) => entry.id}
@@ -261,6 +261,7 @@ function Results({
           <Table
             key={source?.id}
             label="Findings"
+            roomy
             columns={findingColumns}
             rows={report?.findings ?? []}
             rowId={(finding) => finding.id}

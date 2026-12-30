@@ -49,7 +49,7 @@ const groups: readonly { readonly heading?: string; readonly sections: readonly 
         // The overview's Open count.
         count: PULL_REQUESTS.filter((pr) => pr.state === "open" || pr.state === "draft").length,
       },
-      { id: "projects", label: "Projects", icon: "folder-git", count: 9 },
+      { id: "projects", label: "Projects", icon: "folder-git", count: 9, problem: "error" },
       { id: "instances", label: "Instances", icon: "package", count: INSTANCES.length, problem: "error" },
       { id: "processes", label: "Processes", icon: "cpu", count: 30, problem: "error" },
       { id: "schedules", label: "Schedules", icon: "scheduled", count: 15, problem: "error" },

@@ -1,6 +1,7 @@
 // The Projects page's invented records. Names shared with other pages come from `../shared/fleet`; what a project's
 // instances and schedules are doing comes from their own pages.
-import { RECORDS } from "../instances/fixture";
+import { RECORDS, recordsIn } from "../instances/fixture";
+import type { Scene } from "../recording/history";
 import { SCHEDULES } from "../schedules/fixture";
 import { PROJECTS, type FleetProject } from "../shared";
 
@@ -29,9 +30,12 @@ export const PROJECT_RECORDS: readonly ProjectRecord[] = PROJECTS.map((project) 
   ...special[project.id],
 }));
 
+/** The projects as the state of the fleet has them: a new one has its first. */
+export const projectsIn = <Project extends { readonly id: string }>(projects: readonly Project[], { fresh = false }: Scene): readonly Project[] => (fresh ? projects.slice(0, 1) : projects);
+
 /** By name, as every list in the panel. */
-export const instancesOf = (project: string) =>
-  RECORDS.filter((record) => record.projectId === project).sort((a, b) => a.name.localeCompare(b.name));
+export const instancesOf = (project: string, scene: Scene = {}) =>
+  recordsIn(RECORDS, scene).filter((record) => record.projectId === project).sort((a, b) => a.name.localeCompare(b.name));
 
 /** The schedules of a project's instances, as the Schedules page has them. */
 export const schedulesOf = (project: string) => {

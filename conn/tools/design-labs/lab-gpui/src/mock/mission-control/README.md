@@ -237,6 +237,7 @@ them. A page for which nothing is measured has none.
 | | the list opens with | a thing's own page opens with |
 | --- | --- | --- |
 | Nodes | CPU, memory, disk | the same, and its vulnerabilities |
+| Projects | production deployments, project vulnerabilities | the same, then tasks finished or visitors: three at most |
 
 - **The same rows:** `useFleet()` has the state, the period and the rows of the whole fleet, `rowsOn(fleet, own, ids)`
   picks a page's, `Recording` draws them. A number is made once, so it is the same on both pages. The period

@@ -231,6 +231,7 @@ const dashboard = async () => {
 /** What a list opens with, how it is searched, what it can be shown with at most, and its first name's row. */
 const OPENS = {
   nodes: { rows: ["cpu", "memory", "disk"], search: "node-3", state: "15 machines" },
+  projects: { rows: ["deployments"], search: "harbor", state: "ready" },
 };
 /**
  * Runs in the page. The rows that a list opens with are the Dashboard's: the same numbers in every state and period.
