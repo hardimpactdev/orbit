@@ -39,6 +39,9 @@
 //! The fleet phase then reads the identity again: `VERSION` must name the commit, `current` and the Hub's agent must
 //! hold the binaries that were published, and both units must run them.
 //!
+//! A new task copy takes none of these ways: its branch starts at a newer commit than its seed, and its fleet stays the
+//! one the seed was proved with. [`seeded`] accepts only the record of the seed's commit and fails on anything else.
+//!
 //! Before a nested default's seed is taken, [`trim`] deletes everything else under `target`: a main deploy installs
 //! published binaries, so nothing would ever refresh or remove what a build left there. The binaries stay for 2, 3 and 5.
 //! [`compact_segments`] rewrites what the stopped guests' Incus databases keep allocated on the inner volume.
@@ -333,6 +336,46 @@ pub(super) struct Found<'a> {
     pub pending: Option<Pending>,
     /// The fleet's nodes, which can still run a publish that was never proved.
     pub nodes: &'a [String],
+}
+
+/// The step for a new task copy ([`super::prove_seed`]): the runtime stays when `record`, the text of the provenance
+/// record, names the seed's `commit` and the identity that runs. A record that is missing, does not parse, or names
+/// another commit or identity fails the step. `VERSION` and a pending publish prove nothing here, and nothing is
+/// repaired, built or published.
+pub(super) fn seeded(commit: &str, id: &Identity, record: &str) -> Result<Runtime, ActionError> {
+    let refused = |why: &str| {
+        unhealthy(
+            "provenance",
+            format_args!(
+                "{why}, so the inner fleet is not proved for the seed's commit {commit}; a task copy never repairs, builds or publishes its runtime"
+            ),
+        )
+    };
+    let record = record.trim();
+    if record.is_empty() {
+        return Err(refused("the copy has no readable provenance record"));
+    }
+    let record: Record = serde_json::from_str(record)
+        .map_err(|_| refused("the copy's provenance record is corrupt"))?;
+    if record.commit != commit {
+        return Err(refused("the copy's provenance record names another commit"));
+    }
+    if !id.consistent() {
+        return Err(refused(
+            "the Hub's guest does not run its runtime's binaries, or has no agent",
+        ));
+    }
+    if !record.names(id) {
+        return Err(refused(
+            "the copy's provenance record names another runtime or agent",
+        ));
+    }
+    Ok(Runtime::kept(
+        "record",
+        record.hub,
+        record.agent,
+        Vec::new(),
+    ))
 }
 
 /// The step; see the module.

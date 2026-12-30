@@ -386,7 +386,11 @@ fn devices_native_rows_follow_node_updates_without_a_server_or_vm(cx: &mut TestA
     let screen = "Open mini screen";
     let xcode = "Install Xcode to use iOS simulators";
     wait_until(cx, |cx| labelled(cx, window, screen));
-    assert!(labelled(cx, window, xcode) && labelled(cx, window, "Enable studio"));
+    assert!(labelled(cx, window, xcode));
+    assert!(
+        labelled(cx, window, "Manage device nodes") && !labelled(cx, window, "studio"),
+        "a Mac that is off is only under Manage"
+    );
     for online in [false, true] {
         mac.0.store(online, std::sync::atomic::Ordering::SeqCst);
         events

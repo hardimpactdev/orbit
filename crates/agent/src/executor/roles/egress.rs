@@ -57,11 +57,23 @@ pub fn proxy_host(proxy: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
+/// The node's compiler cache, which `<prefix>-proxy.service` serves to development containers. systemd makes it and
+/// gives it to [`user`].
+pub fn sccache_dir(s: &Settings) -> String {
+    format!("/var/cache/{}", sccache_name(&s.prefix))
+}
+
+fn sccache_name(prefix: &str) -> String {
+    format!("{prefix}-sccache")
+}
+
 /// Everything [`converge`] needs to configure `<prefix>-proxy.service` once the bridge address is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub prefix: String,
     projects: Vec<String>,
+    /// Those of [`Config::projects`] that hold development containers.
+    dev_projects: Vec<String>,
     /// The guarded bridge the proxy's clients are on.
     bridge: String,
     /// The stable image alias, which starts every image build container's reserved name.
@@ -81,7 +93,8 @@ impl Config {
             .instance_proxy
             .as_deref()
             .and_then(|raw| UpstreamProxy::parse(raw).ok());
-        let mut projects = crate::executor::instance::dev_projects(s);
+        let dev_projects = crate::executor::instance::dev_projects(s);
+        let mut projects = dev_projects.clone();
         projects.push(super::instances::project(
             s,
             super::runtime::Flavor::Production,
@@ -89,6 +102,7 @@ impl Config {
         Self {
             prefix: s.prefix.clone(),
             projects,
+            dev_projects,
             bridge: super::instances::bridge(s),
             image: super::instances::image(s),
             user: user(s),
@@ -118,8 +132,8 @@ pub fn prerequisites(s: &Settings) -> Vec<Step> {
     }]
 }
 
-/// Removal steps when the container host role leaves: stop and remove `<prefix>-proxy.service`
-/// and remove the dedicated system user.
+/// Removal steps when the container host role leaves: stop and remove `<prefix>-proxy.service`, its compiler cache
+/// and the dedicated system user.
 pub fn uninstall(s: &Settings) -> Vec<Step> {
     vec![
         Step::RemoveUnit {
@@ -129,8 +143,19 @@ pub fn uninstall(s: &Settings) -> Vec<Step> {
         Step::Remove {
             path: format!("/run/{}", user(s)),
         },
+        Step::Remove {
+            path: sccache_dir(s),
+        },
         Step::RemoveUser { name: user(s) },
     ]
+}
+
+/// The step when `app-dev` leaves and `app-prod` keeps the proxy: nobody may use the compiler cache any more. The
+/// running unit has the folder mounted, so only what is in it goes.
+pub fn clear_sccache(s: &Settings) -> Step {
+    Step::ClearFolder {
+        path: sccache_dir(s),
+    }
 }
 
 /// One socket unit keeps both TCP queues alive across process replacement.
@@ -149,7 +174,8 @@ pub(super) fn render_socket_unit(cfg: &Config, gateway: &str) -> String {
     )
 }
 
-/// Renders the hardened systemd unit serving both ports on the bridge gateway.
+/// Renders the hardened systemd unit serving both ports on the bridge gateway. Both app roles render the same unit; who
+/// may use the compiler cache is decided by the published owners, never here.
 pub fn render_proxy_unit(cfg: &Config, gateway: &str, cidr: &str) -> String {
     let upstream = match &cfg.upstream_proxy {
         Some(parent) => format!(" --upstream-proxy {parent}"),
@@ -171,6 +197,8 @@ pub fn render_proxy_unit(cfg: &Config, gateway: &str, cidr: &str) -> String {
          TimeoutStopSec=10s\n\
          Environment=ORBIT_PROXY_SERVICES={gateway}:{services}\n\
          Environment=ORBIT_PROXY_OWNER_DIR=/run/{user}\n\
+         Environment={sccache_env}=/var/cache/{sccache}\n\
+         CacheDirectory={sccache}\n\
          ReadOnlyPaths=-/run/{user}\n\
          ExecStart={binary} proxy --listen {gateway}:{port} --cidr {cidr}{upstream}\n\
          Restart=always\n\
@@ -200,6 +228,8 @@ pub fn render_proxy_unit(cfg: &Config, gateway: &str, cidr: &str) -> String {
         binary = cfg.binary,
         port = cfg.port,
         services = orbit_ai_forwarder::PORT,
+        sccache_env = crate::proxy_cli::SCCACHE_DIR_ENV,
+        sccache = sccache_name(&cfg.prefix),
     )
 }
 
@@ -437,12 +467,23 @@ impl Previous {
     }
 
     fn can_reload(&self, desired: &str, binary: &str) -> bool {
-        fn command(unit: &str) -> Option<&str> {
-            unit.lines().find(|line| line.starts_with("ExecStart="))
+        // A successor of a reload runs in the environment and the mounts of the process it replaces, so only a cold
+        // start takes a change to these.
+        fn fixed_at_start(unit: &str) -> impl Iterator<Item = &str> {
+            unit.lines().filter(|line| {
+                [
+                    "ExecStart=",
+                    "Environment=",
+                    "CacheDirectory=",
+                    "ReadOnlyPaths=",
+                ]
+                .iter()
+                .any(|key| line.starts_with(key))
+            })
         }
         // An older updater can start a reload-capable binary under the split
         // unit. Otherwise only an already merged unit understands HUP.
-        command(&self.contents) == command(desired)
+        fixed_at_start(&self.contents).eq(fixed_at_start(desired))
             && (self
                 .contents
                 .lines()
@@ -789,6 +830,61 @@ mod tests {
             .contents
             .replace("ExecReload=/bin/kill -HUP $MAINPID", "");
         assert!(!previous.can_reload(&desired, &cfg.binary));
+    }
+
+    /// A unit from before the compiler cache, or with another folder, starts cold: a reload would keep the old mounts.
+    #[test]
+    fn a_change_to_what_a_start_fixes_is_no_reload() {
+        let cfg = Config::from_settings(&settings("test"));
+        let desired = render_proxy_unit(&cfg, "10.1.0.1", "10.1.0.0/24");
+        let reloads = |contents: String| {
+            Previous {
+                contents,
+                path: cfg.unit.clone(),
+                executable: Some("/opt/test-agent/v1/bin/orbit-agent".into()),
+                pid: Some(23),
+            }
+            .can_reload(&desired, &cfg.binary)
+        };
+        assert!(reloads(desired.clone()), "only the binary changed");
+        for line in [
+            "Environment=ORBIT_PROXY_SCCACHE_DIR=/var/cache/test-sccache\n",
+            "CacheDirectory=test-sccache\n",
+            "ReadOnlyPaths=-/run/test-proxy\n",
+        ] {
+            assert!(desired.contains(line), "{desired}");
+            assert!(!reloads(desired.replace(line, "")), "{line}");
+            assert!(!reloads(
+                desired.replace(line, &line.replace("test", "other"))
+            ));
+        }
+    }
+
+    #[test]
+    fn both_app_roles_render_one_proxy_unit_and_removal_takes_the_compiler_cache() {
+        use super::super::{instances, runtime::Flavor};
+        let s = settings("orbit-alt");
+        let units = [Flavor::Development, Flavor::Production].map(|flavor| {
+            instances::install(&s, flavor)
+                .into_iter()
+                .find_map(|step| match step {
+                    Step::InstanceHost(host) => {
+                        Some(render_proxy_unit(&host.egress, "10.1.0.1", "10.1.0.0/24"))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        });
+        assert_eq!(units[0], units[1]);
+        let steps = uninstall(&s);
+        let position = |wanted: &Step| steps.iter().position(|step| step == wanted).unwrap();
+        // The unit holds the folder mounted until it stops.
+        assert!(
+            position(&Step::RemoveUnit { unit: unit(&s) })
+                < position(&Step::Remove {
+                    path: "/var/cache/orbit-alt-sccache".into()
+                })
+        );
     }
 
     #[test]

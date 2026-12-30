@@ -98,7 +98,8 @@
 .diff-files {
   flex: none;
   box-sizing: border-box;
-  padding: var(--side-list-space) var(--control-inset) var(--control-inset);
+  /* No search over it: the first row is as far from the line as from the sides. */
+  padding: var(--control-inset);
   overflow-y: auto;
   scrollbar-width: none;
 }
@@ -170,13 +171,20 @@
   align-items: center;
   gap: 8px;
   box-sizing: border-box;
-  height: 32px;
-  padding: 0 12px;
+  height: var(--file-head);
+  /* The checkbox at its end is centred under the last button of the bar. */
+  padding: var(--file-head-pad) calc(var(--control-inset) + (var(--bar-control) - var(--checkbox)) / 2) 0 12px;
   border-bottom: 1px solid var(--list-line);
   background: var(--bg);
 }
 .diff-head > .theme-icon {
   margin-right: -2px;
+}
+/* It reacts in the whole square of a container. */
+.diff-head > .lab-checkbox > input::after {
+  position: absolute;
+  inset: calc((var(--checkbox) - var(--bar-control)) / 2);
+  content: "";
 }
 .diff-head strong {
   flex: 1;

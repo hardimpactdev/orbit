@@ -18,6 +18,9 @@ use tokio::net::{TcpListener, TcpSocket};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
+/// Names the folder of the node's compiler cache. The unit sets it, and a successor inherits it.
+pub(crate) const SCCACHE_DIR_ENV: &str = "ORBIT_PROXY_SCCACHE_DIR";
+
 fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4()?
@@ -336,7 +339,8 @@ async fn serve_pair(
     listener: TcpListener,
     mut shutdown: watch::Receiver<()>,
 ) -> anyhow::Result<()> {
-    let door = crate::ai_forwarder::services(&config)?;
+    let sccache = std::env::var_os(SCCACHE_DIR_ENV).map(Into::into);
+    let door = crate::ai_forwarder::services(&config, sccache)?;
     let address = config.listen;
     let subnet = config.client_cidr;
     let mut other = shutdown.clone();

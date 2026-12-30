@@ -1,10 +1,12 @@
-//! Bridge-side model, annotation and device forwarding, and a node's own access to the AI router.
+//! Bridge-side model, annotation and device forwarding, the node's compiler cache, and a node's own access to the AI
+//! router.
 
 mod access;
 mod credential;
 mod devices;
 mod files;
 mod http;
+mod sccache;
 mod watch;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -31,7 +33,10 @@ pub use files::{
     conn_settings_path, conn_userdata_dir, is_instance_container, is_orbit_placeholder,
     is_placeholder_for, model_files, reconcile_conn_settings, without_obsolete_codex_provider,
 };
-pub use http::{BridgeState, Forwarder, PeerIdentity, PeerLookup, container_environment};
+pub use http::{
+    BridgeState, Forwarder, PeerIdentity, PeerLookup, SccacheLookup, container_environment,
+};
+pub use sccache::{SccacheBucket, SccacheCache, SccachePeer};
 pub use watch::{
     Connection, PermissionRefresh, connection_options, follow_access, track_connection,
 };

@@ -98,4 +98,35 @@ sqlite_env=()
 (cd conn/apps/server && check_flags "$linker" "-DSQLITE_WITHOUT_ZONEMALLOC -DSQLITE_DEFAULT_MEMSTATUS=0")
 sqlite_env=(LIBSQLITE3_FLAGS="-DSQLITE_WITHOUT_ZONEMALLOC -DSQLITE_DEFAULT_MEMSTATUS=0")
 (cd conn/apps/server && check_flags "$linker" "-DSQLITE_WITHOUT_ZONEMALLOC -DSQLITE_DEFAULT_MEMSTATUS=0")
-echo "Cargo profiles, workspace selection, SQLite flags and all Linux linker cases passed"
+# sccache: found on PATH outside an Instance with a cache on disk; in an Instance only through the node's cache, which
+# brings its own folder and limit. An explicit wrapper always stays.
+mkdir "$sandbox/sccache-bin"
+cat >"$sandbox/sccache-bin/cargo" <<'SH'
+#!/bin/bash
+printf '%s|%s|%s' "${RUSTC_WRAPPER-unset}" "${SCCACHE_DIR-unset}" "${SCCACHE_CACHE_SIZE-unset}"
+SH
+printf '#!/bin/bash\n' >"$sandbox/sccache-bin/sccache"
+chmod +x "$sandbox/sccache-bin/"*
+touch "$sandbox/instance"
+check_sccache() {
+  local expected=$1 instance=$2 got
+  got=$(env -i PATH="$sandbox/sccache-bin:$sandbox/bin" HOME="$sandbox" MIG_SLOT_DIR="$sandbox/slots" \
+    MIG_TMP_ROOT="$sandbox" MIG_CARGO_MIN_DISK_GB=0 CARGO_BUILD_JOBS=2 MIG_INSTANCE_FILE="$instance" "${@:3}" \
+    bash "$wrapper" test)
+  [ "$got" = "$expected" ] || { echo "sccache environment: got '$got', expected '$expected'" >&2; exit 1; }
+}
+found=$sandbox/sccache-bin/sccache
+endpoint=SCCACHE_WEBDAV_ENDPOINT=http://10.253.0.1:8319/sccache
+check_sccache "$found|/cache|1G" "$sandbox/none" SCCACHE_DIR=/cache SCCACHE_CACHE_SIZE=1G
+case "$(env -i PATH="$sandbox/sccache-bin:$sandbox/bin" HOME="$sandbox" MIG_SLOT_DIR="$sandbox/slots" \
+  MIG_TMP_ROOT="$sandbox" MIG_CARGO_MIN_DISK_GB=0 CARGO_BUILD_JOBS=2 MIG_INSTANCE_FILE="$sandbox/none" \
+  bash "$wrapper" test)" in
+  "$found|"*"/.cache/sccache|30G") ;;
+  *) echo "sccache defaults outside an Instance changed" >&2; exit 1 ;;
+esac
+check_sccache "unset|unset|unset" "$sandbox/instance"
+check_sccache "$found|unset|unset" "$sandbox/instance" "$endpoint"
+check_sccache "$found|unset|unset" "$sandbox/none" "$endpoint"
+check_sccache "/own/wrapper|unset|unset" "$sandbox/instance" RUSTC_WRAPPER=/own/wrapper
+check_sccache "/own/wrapper|unset|unset" "$sandbox/instance" RUSTC_WRAPPER=/own/wrapper "$endpoint"
+echo "Cargo profiles, workspace selection, sccache, SQLite flags and all Linux linker cases passed"

@@ -138,7 +138,12 @@ pub(in crate::firewall) async fn process(node: &str, name: &str, ports: &[&str])
     process.unwrap().id
 }
 
-async fn route(domain: &str, node: &str, publication: &str, upstream: Option<&str>) -> i64 {
+pub(in crate::firewall) async fn route(
+    domain: &str,
+    node: &str,
+    publication: &str,
+    upstream: Option<&str>,
+) -> i64 {
     let new = db::routes::NewRoute {
         domain: domain.into(),
         publication: publication.into(),
@@ -1249,7 +1254,7 @@ async fn a_refused_revision_goes_out_again_over_the_same_connection(app: Applica
 }
 
 /// A VPN, and with it the private DNS: each node answers as `<node>.fleet.test`.
-async fn private_names() {
+pub(in crate::firewall) async fn private_names() {
     let vpn = db::vpn::Settings {
         address: "10.44.0.1/24".into(),
         listen_port: 51820,
@@ -1748,18 +1753,48 @@ async fn an_unresolved_listener_is_named_and_admits_nobody(app: Application) {
     db::fail_role_removal("reverb", "websocket", now)
         .await
         .unwrap();
+    // The target of a move that failed, and whose Instances did not all come back: its role never was active. Its Reverb answered.
+    node("target", 13, &[]).await;
+    sql(host).unwrap().statement().await.unwrap();
+    db::set_role("target", "websocket", "pending", now)
+        .await
+        .unwrap();
+    let answered = NodeRecord {
+        node: "target".into(),
+        address: "10.44.0.13".into(),
+        ..listener.clone()
+    };
+    db::websockets::record_node(&answered).await.unwrap();
+    db::fail_role_removal("target", "websocket", now)
+        .await
+        .unwrap();
+    // A listener on record, and no role.
+    node("listens", 14, &[]).await;
+    let other = NodeRecord {
+        node: "listens".into(),
+        address: "10.44.0.14".into(),
+        ..listener.clone()
+    };
+    db::websockets::record_node(&other).await.unwrap();
     let web = db::websockets::Side::Web;
     let bind =
         async |binding: &Binding| db::websockets::bind(instance, web, binding).await.unwrap();
     bind(&Binding::Unresolved).await;
     let unresolved = async |name: &str| derived(&state, name).await.unresolved;
+    let may_listen = ["reverb", "next", "target", "listens"];
     let side = UnresolvedListener {
         instance_id: instance,
         side: "web".into(),
         consumer: "dev".into(),
         running: false,
     };
-    assert_eq!(unresolved("reverb").await, [side]);
+    for node in may_listen {
+        assert_eq!(
+            unresolved(node).await,
+            std::slice::from_ref(&side),
+            "{node}"
+        );
+    }
     assert_eq!(unresolved("dev").await, []);
     let admits = async |name: &str| only(open(&state, name).await, "reverb");
     assert_eq!(
@@ -1767,7 +1802,9 @@ async fn an_unresolved_listener_is_named_and_admits_nobody(app: Application) {
         (vec![], vec![])
     );
     bind(&Binding::To("reverb".into())).await;
-    assert_eq!(unresolved("reverb").await, []);
+    for node in may_listen {
+        assert_eq!(unresolved(node).await, [], "{node}");
+    }
     let admitted = pairs(&[("reverb-8443-tcp-wireguard", "dev")]);
     // It keeps the one it was given. That its next change would give it the active one opens nothing there.
     let former = (admitted.clone(), vec![]);
@@ -1807,6 +1844,115 @@ async fn an_unresolved_listener_is_named_and_admits_nobody(app: Application) {
         (vec![], admitted)
     );
     assert_eq!(unresolved("reverb").await, []);
+    // One that surely stayed on the target shows that Reverb runs there, whatever became of the role.
+    let admitted = pairs(&[("reverb-8443-tcp-wireguard", "dev")]);
+    bind(&Binding::To("target".into())).await;
+    assert_eq!(
+        (admits("target").await, admits("next").await),
+        (admitted, vec![])
+    );
+}
+
+/// The paths of a side in doubt go with the doubt alone: when it is certain again, when its Instance goes, and when the only order
+/// that raised it never started. The order back does not take back the doubt of the one before it.
+#[laravel::test(app = app)]
+async fn the_paths_of_an_unresolved_side_go_with_its_doubt(app: Application) {
+    use crate::db::websockets::{Side, bind, doubt_keeping, is_unresolved};
+    use crate::operations;
+
+    let state = crate::testing::state(&app).await;
+    node("old", 10, &["websocket"]).await;
+    node("next", 11, &["websocket"]).await;
+    node("dev", 12, &[]).await;
+    let host = "UPDATE nodes SET host = wireguard_ip WHERE wireguard_ip IS NOT NULL";
+    sql(host).unwrap().statement().await.unwrap();
+    let id = instance_on("dev", "shop", "laravel-app", "active").await;
+    let (old, next) = (Binding::To("old".into()), Binding::To("next".into()));
+    let side = Side::Worker;
+    let admits = async || {
+        let on = async |name: &str| only(open(&state, name).await, "reverb").len();
+        (on("old").await, on("next").await)
+    };
+    let kept = async || held_paths::list().await.unwrap().len();
+    let moves = async |back: bool, answered: bool| {
+        bind(id, side, &old).await.unwrap();
+        let (old, next) = (old.clone(), next.clone());
+        let op = operations::record("old", "proof.moves", json!({})).await;
+        let state = AppState::clone(&state);
+        let ran = operations::run_and_wait(&state, op.unwrap(), move |state| async move {
+            let records = Records::load(&state, None).await?;
+            let way = |node| records.listener_way("dev", records.node(node).unwrap());
+            let ways: Vec<_> = ["old", "next"].into_iter().filter_map(way).collect();
+            assert_eq!(ways.len(), 2);
+            let there = doubt_keeping(id, side, &next, &ways).await.unwrap();
+            if back {
+                let back = doubt_keeping(id, side, &old, &ways[..1]).await.unwrap();
+                back.take_back(id, side).await.unwrap();
+            }
+            if !answered {
+                there.take_back(id, side).await.unwrap();
+            }
+            Ok(json!({}))
+        });
+        assert_eq!(ran.await.unwrap().status, db::Status::Succeeded);
+    };
+    // It never started, so the side has what it had.
+    moves(false, false).await;
+    assert_eq!(
+        (kept().await, is_unresolved(id, side).await.unwrap()),
+        (0, false)
+    );
+    // The order there may have been carried out, and the one back never started.
+    moves(true, true).await;
+    assert_eq!(
+        (kept().await, is_unresolved(id, side).await.unwrap()),
+        (2, true)
+    );
+    assert_eq!(admits().await, (1, 1));
+    // What is certain about the other side says nothing about this one.
+    bind(id, Side::Web, &old).await.unwrap();
+    bind(id, side, &Binding::Unresolved).await.unwrap();
+    // A container that takes its place does not tell either.
+    db::websockets::replaced(id, side).await.unwrap();
+    assert_eq!((kept().await, admits().await), (2, (1, 1)));
+    bind(id, side, &next).await.unwrap();
+    assert_eq!(
+        (kept().await, is_unresolved(id, side).await.unwrap()),
+        (0, false)
+    );
+
+    // An earlier release settles the side and knows nothing of the paths. The next start ends them.
+    moves(false, true).await;
+    operations::resume(&state, |_, _| None).await.unwrap();
+    assert_eq!(kept().await, 2);
+    let settled = "DELETE FROM websocket_unresolved_listeners";
+    sql(settled).unwrap().statement().await.unwrap();
+    operations::resume(&state, |_, _| None).await.unwrap();
+    assert_eq!(kept().await, 0);
+
+    // Another worker node: what is in doubt was about the former one. The web side keeps its own.
+    moves(false, true).await;
+    bind(id, Side::Web, &Binding::Unresolved).await.unwrap();
+    let now = Utc::now();
+    db::instances::set_worker_node(id, None, now).await.unwrap();
+    assert_eq!(kept().await, 2, "the node is the same");
+    node("spare", 13, &[]).await;
+    db::instances::set_worker_node(id, Some("spare"), now)
+        .await
+        .unwrap();
+    assert_eq!(
+        (kept().await, admits().await),
+        (0, (1, 0)),
+        "the web side's"
+    );
+    assert!(!is_unresolved(id, side).await.unwrap());
+    assert!(is_unresolved(id, Side::Web).await.unwrap());
+
+    moves(false, true).await;
+    assert_eq!(kept().await, 2);
+    let gone = "DELETE FROM instances";
+    sql(gone).unwrap().statement().await.unwrap();
+    assert_eq!(kept().await, 0);
 }
 
 fn app_with_a_failing_worker() -> Application {
@@ -2183,4 +2329,339 @@ async fn a_number_from_an_earlier_release_carries_no_exposures(app: Application)
     let agent = state.bus.agent().unwrap();
     let held = agent.firewall("data", |f| f.held.clone()).unwrap();
     assert!(!held.source_sets.is_empty());
+}
+
+/// A Cluster with these members, each a node on record.
+pub(in crate::firewall) async fn cluster_of(name: &str, members: &[&str]) -> i64 {
+    let fields = Fields {
+        name: name.into(),
+        tld: None,
+    };
+    let now = Utc::now();
+    let cluster = db::clusters::insert(&fields, now).await.unwrap();
+    for member in members {
+        db::clusters::add_member(cluster, member, now)
+            .await
+            .unwrap();
+    }
+    cluster
+}
+
+pub(in crate::firewall) async fn routes_through(
+    cluster: i64,
+    router: &str,
+    status: &str,
+    retiring: Option<&str>,
+    state: State,
+) {
+    let now = Utc::now();
+    db::clusters::set_router(cluster, Some(router), Some(status), retiring, state, now)
+        .await
+        .unwrap();
+}
+
+pub(in crate::firewall) async fn active_route(domain: &str, node: &str, publication: &str) -> i64 {
+    let id = route(domain, node, publication, Some("http://127.0.0.1:9000")).await;
+    db::routes::set_status(id, "active", Utc::now())
+        .await
+        .unwrap();
+    id
+}
+
+/// Each node, address and port that `from` may dial, or the nodes that an unknown dial can lead to and why.
+fn dialled(records: &Records, from: &str, upstream: &str, restricted: bool) -> Vec<String> {
+    let dials = records.dial(from, upstream, restricted).into_iter();
+    let dials = dials.map(|dial| match dial {
+        Dial::Recorded(way) => format!(
+            "opens {} {}:{}",
+            way.node,
+            records.own_address(&way).unwrap(),
+            way.port
+        ),
+        Dial::Existing(way) if way.consumer.is_none() => {
+            format!("{} public:{}", way.node, way.port)
+        }
+        Dial::Existing(way) => format!("{} {}:{}", way.node, way.at.unwrap(), way.port),
+        Dial::Unknown { nodes, why } => format!("unknown {}: {why}", nodes.join(",")),
+    });
+    dials.collect()
+}
+
+/// The Router replaces the whole dial of a private production name: the member's address and own port, not what the private DNS or
+/// the URL says. Every other proxy dials its upstream as it is.
+#[laravel::test(app = app)]
+async fn a_router_dials_the_member_behind_a_production_name(app: Application) {
+    let state = crate::testing::state(&app).await;
+    for (name, last) in [("router", 10), ("shops", 11), ("plain", 12)] {
+        node(name, last, &["app-prod"]).await;
+    }
+    private_names().await;
+    let cluster = cluster_of("production", &["router", "shops", "plain"]).await;
+    routes_through(cluster, "router", "active", None, State::Active).await;
+    let settings = orbit_proto::RoleSettings {
+        caddy_https_port: Some(8443),
+        ..Default::default()
+    };
+    db::node_settings::set_settings("shops", &settings)
+        .await
+        .unwrap();
+    for (domain, node, publication) in [
+        ("shop.prod", "shops", "private"),
+        ("*.wild.prod", "shops", "private"),
+        ("public.prod", "shops", "public"),
+        ("own.prod", "router", "private"),
+    ] {
+        active_route(domain, node, publication).await;
+    }
+    let names = ["shop.prod", "*.wild.prod", "own.prod"];
+    let answer = crate::vpn_zone::ClusterAnswer {
+        cluster_id: cluster,
+        tld: None,
+        names: names.map(str::to_owned).into(),
+        router_address: [10, 44, 0, 10].into(),
+    };
+    db::vpn::set_cluster_answer(&answer, Utc::now())
+        .await
+        .unwrap();
+    let records = async || Records::load(&state, None).await.unwrap();
+    let shop = "https://shop.prod";
+    let ported = "https://shop.prod:9443";
+
+    let now = records().await;
+    for upstream in [shop, ported] {
+        let dials = dialled(&now, "router", upstream, false);
+        assert_eq!(dials, ["shops 10.44.0.11:8443"], "{upstream}");
+        // Any other node, and a restricted proxy, goes where the private DNS says: to the Router, which is itself for one.
+        assert_eq!(dialled(&now, "router", upstream, true), [""; 0]);
+    }
+    for restricted in [false, true] {
+        let dials = |upstream| dialled(&now, "plain", upstream, restricted);
+        assert_eq!(dials(shop), ["router 10.44.0.10:443"]);
+        assert_eq!(dials(ported), ["router 10.44.0.10:9443"]);
+    }
+    for own in [
+        "http://shop.prod",
+        "https://a.wild.prod",
+        "https://own.prod",
+    ] {
+        assert_eq!(dialled(&now, "router", own, false), [""; 0], "{own}");
+    }
+    for outside in ["https://public.prod", "https://unknown.prod"] {
+        assert_eq!(dialled(&now, "router", outside, false), [""; 0]);
+    }
+    // The LAN counts only when both have an address there.
+    lan("shops", 40).await;
+    let one = dialled(&records().await, "router", shop, false);
+    assert_eq!(one, ["shops 10.44.0.11:8443"]);
+    lan("router", 30).await;
+    let both = records().await;
+    assert_eq!(
+        dialled(&both, "router", shop, false),
+        ["shops 192.168.6.40:8443"]
+    );
+    // The record of the member's Cluster admits that dial, and none of the Router on a port of the URL.
+    let dials = both.dial("router", ported, false);
+    let [Dial::Existing(way)] = dials.as_slice() else {
+        panic!("no routed dial: {dials:?}")
+    };
+    assert!(both.opens(way) && both.sources(way).is_ok());
+}
+
+/// While a record cannot say what the Router's Caddy holds, every node it can name counts.
+#[laravel::test(app = app)]
+async fn a_router_that_may_hold_another_configuration_has_no_known_dial(app: Application) {
+    let state = crate::testing::state(&app).await;
+    for (name, last) in [("router", 10), ("shops", 11), ("former", 12), ("far", 13)] {
+        node(name, last, &["app-prod"]).await;
+    }
+    let cluster = cluster_of("production", &["router", "shops", "former"]).await;
+    let stable = async || routes_through(cluster, "router", "active", None, State::Active).await;
+    stable().await;
+    let shop = active_route("shop.prod", "shops", "private").await;
+    let now = Utc::now();
+    let dials = async |from: &str, upstream: &str| {
+        let records = Records::load(&state, None).await.unwrap();
+        dialled(&records, from, upstream, false).join(" ")
+    };
+    let known = "shops 10.44.0.11:443";
+    let unknown = async |from: &str, nodes: &str, why: &str| {
+        let found = dials(from, "https://shop.prod").await;
+        assert!(found.starts_with(&format!("unknown {nodes}:")), "{found}");
+        assert!(found.contains(why), "{found}");
+        // Only a private production name is any concern of that configuration.
+        assert_eq!(dials(from, "https://shop.example.test").await, "");
+    };
+    assert_eq!(dials("router", "https://shop.prod").await, known);
+
+    for (status, retiring) in [
+        ("staging", None),
+        ("activating", None),
+        ("active", Some("former")),
+    ] {
+        routes_through(cluster, "router", status, retiring, State::Active).await;
+        unknown("router", "former,shops", "changing its Router").await;
+        if retiring.is_some() {
+            unknown("former", "router,shops", "changing its Router").await;
+        }
+    }
+    stable().await;
+
+    for status in ["pending", "removing"] {
+        db::routes::set_status(shop, status, now).await.unwrap();
+        unknown("router", "former,shops", "the Route of shop.prod").await;
+    }
+    db::routes::set_status(shop, "active", now).await.unwrap();
+
+    let new = Some("192.168.6.40");
+    db::clusters::record_lan_refresh(cluster, "shops", None, new, None, now)
+        .await
+        .unwrap();
+    unknown("router", "former,shops", "address of node shops").await;
+    db::clusters::finish_lan_refresh("shops").await.unwrap();
+    db::clusters::record_router_lan_change(cluster, "router", None, new, now)
+        .await
+        .unwrap();
+    unknown("router", "former,shops", "address of node router").await;
+    db::clusters::finish_router_lan_change(cluster)
+        .await
+        .unwrap();
+    assert_eq!(dials("router", "https://shop.prod").await, known);
+
+    // One that it keeps from a former Cluster, or from before its own became inactive, can name any node, for any such name.
+    let held = "may hold an earlier Cluster configuration";
+    db::clusters::record_departure(cluster, "far", now)
+        .await
+        .unwrap();
+    unknown("far", "former,hub-host,router,shops", held).await;
+    let gone = dials("far", "https://gone.prod").await;
+    assert!(gone.contains(held), "{gone}");
+    routes_through(cluster, "router", "active", None, State::Inactive).await;
+    unknown("router", "far,former,hub-host,shops", held).await;
+    // It is over once the node holds what the records give.
+    let records = Records::load(&state, None).await.unwrap();
+    let records = records.with_current_config("router");
+    let left = dialled(&records, "router", "https://gone.prod", false);
+    assert_eq!(left, [""; 0]);
+}
+
+/// A LAN address is one node's alone only within a Cluster, whichever of the nodes was recorded first.
+#[laravel::test(app = app)]
+async fn a_proxy_dials_a_shared_lan_address_in_its_own_cluster(app: Application) {
+    let state = crate::testing::state(&app).await;
+    for (cluster, last) in [("one", 10), ("two", 20)] {
+        // The backend of one Cluster comes before its proxy, that of the other after it.
+        let [proxy, backend] = ["proxy", "backend"].map(|name| format!("{name}-{cluster}"));
+        for (name, last, address) in [(&proxy, last, 30), (&backend, last + 1, 40)] {
+            node(name, last, &[]).await;
+            lan(name, address).await;
+        }
+        cluster_of(cluster, &[&proxy, &backend]).await;
+    }
+    for (name, last) in [("outside", 30), ("distant", 31)] {
+        node(name, last, &[]).await;
+    }
+    lan("outside", 50).await;
+    // Something answers on one of them alone. That says nothing about which of them is dialled.
+    process("backend-one", "one", &["192.168.6.40:3000:80"]).await;
+    let records = Records::load(&state, None).await.unwrap();
+    let dials = |from: &str| dialled(&records, from, "http://192.168.6.40:3000", false);
+    assert_eq!(dials("proxy-one"), ["opens backend-one 192.168.6.40:3000"]);
+    assert_eq!(dials("proxy-two"), ["backend-two 192.168.6.40:3000"]);
+    let both = [
+        "backend-one 192.168.6.40:3000",
+        "backend-two 192.168.6.40:3000",
+    ];
+    for outside in ["outside", "distant"] {
+        assert_eq!(dials(outside), both, "{outside}");
+    }
+    assert_eq!(dials("backend-one"), [""; 0]);
+
+    // Only another Cluster has a node there: on this LAN it is somebody the Hub does not know.
+    db::node_settings::set_lan_ip("backend-two", None)
+        .await
+        .unwrap();
+    let records = Records::load(&state, None).await.unwrap();
+    let left = dialled(&records, "proxy-two", "http://192.168.6.40:3000", false);
+    assert_eq!(left, [""; 0]);
+}
+
+/// What an upstream names, as the node that dials it resolves it.
+#[laravel::test(app = app)]
+async fn an_upstream_leads_where_its_own_node_resolves_it(app: Application) {
+    let state = crate::testing::state(&app).await;
+    record_serving().await;
+    for (name, last) in [("proxy", 10), ("data", 11), ("other", 12)] {
+        node(name, last, &[]).await;
+    }
+    let bare = db::insert_node("bare", "203.0.113.9", &[], Utc::now()).await;
+    bare.unwrap();
+    db::insert_node("silent", "silent.example.test", &[], Utc::now())
+        .await
+        .unwrap();
+    process("data", "panel", &["10.44.0.11:3000:80"]).await;
+    active_route("named.internal.test", "data", "private").await;
+    active_route("lost.internal.test", "bare", "private").await;
+    private_names().await;
+    for (name, address, requester) in [
+        ("split.internal.test", "10.44.0.12", ""),
+        ("split.internal.test", "10.44.0.11", "proxy"),
+        ("here.internal.test", "127.0.0.1", ""),
+        ("away.internal.test", "198.51.100.7", ""),
+    ] {
+        sql("INSERT INTO private_dns_records (kind, name, address, requester) VALUES ('record', ?1, ?2, ?3)")
+            .unwrap()
+            .bind(name)
+            .bind(address)
+            .bind(requester)
+            .statement()
+            .await
+            .unwrap();
+    }
+    let records = Records::load(&state, None).await.unwrap();
+    let dials = |upstream: &str| dialled(&records, "proxy", upstream, false);
+    for recorded in [
+        "http://10.44.0.11:3000",
+        "http://[::ffff:a2c:b]:3000",
+        "http://Data.fleet.test:3000",
+        "http://named.internal.test:3000",
+        "http://split.internal.test:3000",
+    ] {
+        assert_eq!(
+            dials(recorded),
+            ["opens data 10.44.0.11:3000"],
+            "{recorded}"
+        );
+    }
+    assert_eq!(dials("http://data.fleet.test"), ["data 10.44.0.11:80"]);
+    assert_eq!(dials("https://data.fleet.test"), ["data 10.44.0.11:443"]);
+    // The node itself, and what is no node of the fleet.
+    for free in [
+        "http://127.0.0.1:3000",
+        "http://127.9.9.9:3000",
+        "http://0.0.0.0:3000",
+        "http://[::1]:3000",
+        "http://localhost:3000",
+        "http://here.internal.test:3000",
+        "http://10.44.0.10:3000",
+        "http://proxy.fleet.test:3000",
+        "http://198.51.100.7:3000",
+        "http://[2001:db8::7]:3000",
+        "http://away.internal.test:3000",
+        "http://unknown.fleet.test:3000",
+        "https://shop.example.test",
+        "https://unknown.prod",
+    ] {
+        assert_eq!(dials(free), [""; 0], "{free}");
+    }
+    // A name of the fleet that is answered nowhere, and the public address or name of a node.
+    for (lost, node) in [
+        ("https://lost.internal.test", "bare"),
+        ("http://bare.fleet.test:3000", "bare"),
+        ("http://x.silent.fleet.test:3000", "silent"),
+    ] {
+        let found = dials(lost).join(" ");
+        assert!(found.starts_with(&format!("unknown {node}:")), "{found}");
+    }
+    assert_eq!(dials("http://203.0.113.9:3000"), ["bare public:3000"]);
+    assert_eq!(dials("https://silent.example.test"), ["silent public:443"]);
 }

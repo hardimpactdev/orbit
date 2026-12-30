@@ -4,6 +4,7 @@ export * from "./table";
 export * from "./cards";
 export * from "./detail";
 export * from "./status";
+export * from "./health";
 export * from "./states";
 export * from "./log";
 export * from "./meter";

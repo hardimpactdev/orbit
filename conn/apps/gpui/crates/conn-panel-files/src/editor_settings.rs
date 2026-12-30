@@ -187,12 +187,13 @@ pub fn apply(tokens: &Tokens, cx: &mut App) {
             .collect()
     });
     let name = current(cx).palette.name(tokens.appearance);
-    let bg = hsla(tokens.shell_card);
+    let bg = hsla(conn_ui::chrome::card_solid_fill(tokens));
     if let Some(theme) = THEMES.iter().find(|t| t.name == name) {
         Theme::update(cx, |kit| {
             let mut theme = theme.clone();
             theme.style.editor_background = Some(bg);
-            theme.style.editor_active_line = Some(bg);
+            // The caret's line has no fill of its own.
+            theme.style.editor_active_line = Some(gpui_kit::Hsla { a: 0.0, ..bg });
             theme.style.editor_gutter_background = Some(bg);
             kit.highlight_theme = Arc::new(theme);
         });

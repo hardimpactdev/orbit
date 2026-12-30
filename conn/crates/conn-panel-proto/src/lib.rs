@@ -199,7 +199,7 @@ pub enum UiNode {
         #[serde(default)]
         children: Vec<UiNode>,
     },
-    /// Rounded toolbar pill container (`rounded-full`, `shell_control`, `1px` border).
+    /// A container of toolbar controls, drawn by the host (`conn_ui::chrome::bar_group`).
     PillGroup {
         #[serde(default)]
         children: Vec<UiNode>,

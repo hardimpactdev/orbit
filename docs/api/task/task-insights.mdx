@@ -145,10 +145,10 @@ Older Hubs omit all four fields.
 
 | Field | Meaning |
 | --- | --- |
-| `active`, `cleared`, `total` | The `turn_failed` flags of the period by [reason](/concepts/tasks#when-an-agent-run-fails). Each flag counts once, so the values add up to `turn_failed` in the same map of `attention_causes`. A flag without a typed run is `unknown`: one from before Orbit recorded reasons, a refused dispatch or a stalled turn. |
+| `active`, `cleared`, `total` | The `turn_failed` flags of the period by [reason](/concepts/tasks#when-an-agent-run-fails). Each flag counts once, so the values add up to `turn_failed` in the same map of `attention_causes`. A flag no Conn run raised, such as a refused dispatch, has a reason too. `unknown` is a run without evidence, or a flag from before Orbit recorded its cause. |
 | `retried` | Failed runs whose retry Orbit sent. They raised no flag, so they are not in the maps above. A retry that still waits is not counted. |
 | `recovered` | Failed runs whose own turn or a later one of the task ended well. |
-| `runs` | The newest 100 failed runs, newest first. `retries` is how many automatic retries the streak had spent. `outcome` is `observed` until the failure is decided, `waiting` while a retry waits, `retried` once it was sent, `stopped` when it flagged the task, or `settled` when the turn ended well all the same. |
+| `runs` | The newest 100 failed Conn runs, newest first. A turn that never reached Conn is not one. `retries` is how many automatic retries the streak had spent. `outcome` is `observed` until the failure is decided, `waiting` while a retry waits, `retried` once it was sent, `stopped` when it flagged the task, or `settled` when the turn ended well all the same. |
 
 Flags count when they were raised. Runs count when Conn says they failed, also when Orbit learns of it later. Older Hubs omit `turn_failures`.
 

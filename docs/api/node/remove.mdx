@@ -44,7 +44,7 @@ When `offline` is `false`, Orbit removes every role on the node except `hub` and
 - **If stopping the agent fails**: If `orbit-agent.service` cannot be stopped or stays active, nothing in the agent footprint is deleted. The agent, its unit, config, NATS key, and state folder stay intact so `node:remove` can be retried.
 - **Removed once the agent stops**:
   - The agent's systemd unit (`orbit-agent.service` disabled, `/etc/systemd/system/orbit-agent.service` deleted, systemd reloaded).
-  - The unit that [loads the firewall at boot](/architecture#load-the-table-before-the-network-starts) (`orbit-agent-firewall.service` stopped and disabled, `/etc/systemd/system/orbit-agent-firewall.service` deleted). The loaded firewall tables stay until the next reboot.
+  - The unit that [loads the firewall at boot](/architecture/node-firewall#load-the-table-before-the-network-starts) (`orbit-agent-firewall.service` stopped and disabled, `/etc/systemd/system/orbit-agent-firewall.service` deleted). The loaded firewall tables stay until the next reboot.
   - The agent's environment file (`/etc/orbit/agent.env`).
   - The node's NATS key file (`/etc/orbit/nats.nkey`).
   - The agent's state folder (`/var/lib/orbit/agent`, including `seal.key` and `journal/`).

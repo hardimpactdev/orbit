@@ -1,31 +1,72 @@
 /* The Dashboard page's own rules, each under a class of its own (`.mcx-dashboard-…`). */
 
-/* One screen from 720px of page width: the panes share the height that is left under the nodes, and each
-   scrolls its own rows. Narrower, they stand under each other, about nine rows high at most. */
+/* Its words, the page's name over them included, stand where a roomy table's do: 16px into a container, which is
+   `--control-inset` from the page's edge. */
+.mcx[aria-label="Dashboard"] {
+  --dashboard-words: calc(var(--field-pad) + var(--control-inset) + 2px);
+}
+.mcx[aria-label="Dashboard"] .mcx-title-bar .panel-bar-box > .panel-bar-text:first-child {
+  padding-left: var(--dashboard-words);
+}
+.mcx[aria-label="Dashboard"] .mcx-loading {
+  padding-inline: calc(var(--control-inset) + var(--dashboard-words));
+}
+/* The grid's lines reach the bar's and the page's edges. */
+.mcx .mcx-body:has(> .mcx-dashboard) {
+  padding-block: 0;
+}
+/* Sections with a line between two, which is the grid showing through its gaps. From 720px of page width they
+   share the height under the nodes, each scrolling its own rows, but none shows fewer than five: then the page
+   scrolls. Narrower, they stand under each other. */
 .mcx-dashboard {
   display: grid;
-  gap: 12px;
-  padding: 0 var(--control-inset);
+  gap: 1px;
+  background: var(--list-line);
 }
 .mcx-dashboard .mcx-group {
+  gap: 0;
   min-height: 0;
+  padding: 0 var(--control-inset) var(--control-inset);
+  background: var(--side);
 }
-.mcx-dashboard .mcx-card {
+/* The title and count stand on the page, as far over their words as under them. */
+.mcx .mcx-dashboard .mcx-group-head {
+  flex: none;
+  height: 37px;
+  padding-inline: var(--dashboard-words);
+  color: var(--muted);
+}
+.mcx .mcx-dashboard .mcx-group-head h3 {
+  color: inherit;
+  font: inherit;
+}
+.mcx .mcx-dashboard .mcx-group-head small {
+  margin-left: auto;
+  color: inherit;
+  font-size: inherit;
+}
+/* One container for the table, as high as its rows and no higher than it has room for. */
+.mcx .mcx-dashboard .mcx-group > .mcx-card {
+  --mcx-card: var(--board-lane);
   display: flex;
-  flex: 1;
+  flex: none;
   flex-direction: column;
-  min-height: 0;
-  max-height: 306px;
+  max-height: max(306px, var(--least, 0px));
   padding: 0;
+  border: 0;
+  border-radius: var(--control-corner);
+  background: var(--mcx-card);
+}
+.mcx .mcx-dashboard .mcx-card > .mcx-dashboard-pane {
+  margin: 0;
 }
 .mcx-dashboard-pane {
   --more: 0px;
   flex: 1;
   min-height: 0;
   overflow: hidden auto;
-  padding: 5px;
   scrollbar-width: none;
-  scroll-padding-block: 28px 24px;
+  scroll-padding-block: var(--mcx-head) 24px;
   mask-image: linear-gradient(to bottom, #000 calc(100% - var(--more)), transparent);
 }
 .mcx-dashboard-pane[data-more] {
@@ -33,19 +74,17 @@
 }
 @container mc-page (min-width: 720px) {
   .mcx-dashboard {
-    flex: 1 1 0;
+    flex: 1 0 auto;
     grid-template-columns: repeat(6, minmax(0, 1fr));
-    grid-template-rows: auto repeat(3, minmax(168px, 1fr));
-    min-height: 720px;
+    grid-template-rows: max-content repeat(3, auto);
   }
   .mcx-dashboard[data-quiet] {
-    grid-template-rows: auto repeat(2, minmax(168px, 1fr)) auto;
+    grid-template-rows: max-content repeat(2, auto) max-content;
   }
   /* A fleet with nothing in it has no rows to make room for. */
   .mcx-dashboard[data-empty] {
     flex: none;
     grid-template-rows: none;
-    min-height: 0;
   }
   .mcx-dashboard > * {
     grid-column: span 3;
@@ -59,8 +98,18 @@
   .mcx-dashboard > :nth-child(7) {
     grid-column: 1 / -1;
   }
-  .mcx-dashboard .mcx-card {
+  .mcx .mcx-dashboard .mcx-group > .mcx-card {
     max-height: none;
+  }
+  /* Under the nodes and clients, a container counts for its least rows and grows into the room there is. */
+  .mcx .mcx-dashboard .mcx-group:nth-child(n + 3) > .mcx-card {
+    flex: 1 0 auto;
+    height: var(--least);
+    max-height: var(--all);
+  }
+  .mcx .mcx-dashboard[data-quiet] .mcx-group:nth-child(7) > .mcx-card {
+    flex: none;
+    height: auto;
   }
 }
 
@@ -71,8 +120,8 @@
 .mcx .mcx-dashboard-pane .mcx-table th {
   position: sticky;
   z-index: 1;
-  top: -5px;
-  background: light-dark(var(--native-surface, #fff), color-mix(in oklab, var(--side) 96%, var(--ink)));
+  top: 0;
+  background: var(--board-lane);
 }
 
 /* A meter gives way in a narrow pane, its reading does not. */
@@ -82,4 +131,10 @@
 .mcx-dashboard .mcx-meter > i {
   flex: 0 1 48px;
   min-width: 0;
+}
+/* In a panel too narrow for a bar of any length, the reading stands alone. */
+@container mc-page (max-width: 559.98px) {
+  .mcx-dashboard .mcx-meter > i {
+    display: none;
+  }
 }

@@ -269,6 +269,20 @@ pub struct TaskPullRequest {
     pub commit: Option<String>,
     #[serde(default)]
     pub state: Option<PullRequestState>,
+    /// `None` when the Hub has not observed the pull request, or predates the field.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_enum"
+    )]
+    pub is_draft: Option<bool>,
+    /// `Some(false)` only when it is known to be in no merge queue. `None` also while the Hub cannot tell.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_enum"
+    )]
+    pub in_merge_queue: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2356,6 +2370,43 @@ mod tests {
         assert_eq!(state(4), Some(PullRequestState::Merged));
         assert_eq!(state(8), Some(PullRequestState::Closed));
         assert_eq!(state(12), None);
+    }
+
+    #[test]
+    fn draft_and_merge_queue_flags_keep_unknown_apart_from_false() {
+        let known = [
+            (json!(true), Some(true)),
+            (json!(false), Some(false)),
+            (Value::Null, None),
+            // A later Hub's other type is unknown and never costs the row.
+            (json!("maybe"), None),
+        ];
+        let mut rows = Vec::new();
+        let mut expected = Vec::new();
+        for (draft, is_draft) in &known {
+            for (queued, in_merge_queue) in &known {
+                let mut row = hub_task_row();
+                row["pull_request"] = json!({ "number": 5, "url": "u", "commit": "c", "state": "open",
+                    "checks": null, "is_draft": draft, "in_merge_queue": queued });
+                rows.push(row);
+                expected.push((*is_draft, *in_merge_queue));
+            }
+        }
+        // A Hub from before the fields.
+        let mut row = hub_task_row();
+        row["pull_request"] = json!({ "number": 5, "url": "u", "commit": "c", "state": "open" });
+        rows.push(row);
+        expected.push((None, None));
+        let page = decode_tasks_page(&json!({ "data": rows, "meta": {} })).expect("page");
+        assert_eq!(page.skipped, 0);
+        assert_eq!(page.tasks.len(), expected.len());
+        for ((row, summary), flags) in rows.iter().zip(&page.tasks).zip(expected) {
+            let pull = summary.pull_request.as_ref().expect("pull request");
+            assert_eq!((pull.is_draft, pull.in_merge_queue), flags);
+            assert_eq!(pull.state, Some(PullRequestState::Open));
+            let detail = try_decode_task_detail(&json!({ "data": row })).expect("detail");
+            assert_eq!(&detail.summary, summary);
+        }
     }
 
     #[test]

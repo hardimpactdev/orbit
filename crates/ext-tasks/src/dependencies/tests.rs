@@ -402,6 +402,33 @@ async fn the_starting_commit_must_hold_each_same_project_blocker_merge(_app: App
     assert_eq!(shown["attention"], Value::Null, "{shown}");
 }
 
+/// A copy that started at the default branch, past the blocker's merge, runs at once: no newer seed is waited for.
+#[laravel::test(app = app)]
+async fn a_copy_that_started_past_the_blocker_merge_runs_without_a_newer_seed(_app: Application) {
+    let fake = fake("awake").await;
+    fake.clone_succeeds.store(true, Ordering::SeqCst);
+    *fake.instance_override.lock().unwrap() = Some(Box::new(|facts| {
+        facts.starting_commit = Some(HEAD.into());
+    }));
+    let blocker = backlog(1).await;
+    let id = todo(&[blocker]).await;
+    merge_commit(blocker, BASE).await;
+    end(blocker, TaskStatus::Completed).await;
+    fake.ancestry
+        .lock()
+        .unwrap()
+        .insert((BASE.to_owned(), HEAD.to_owned()), true);
+    let reads = fake.ancestry_reads.load(Ordering::SeqCst);
+    released(&host(&fake), blocker).await;
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 1);
+    assert!(fake.ancestry_reads.load(Ordering::SeqCst) > reads);
+    assert!(!fake.calls().contains(&"instance_destroy"));
+    let shown = tasks::show(id).await.unwrap();
+    assert_eq!(shown["status"], "running", "{shown}");
+    assert_eq!(shown["start_waiting"], Value::Null, "{shown}");
+}
+
 #[laravel::test(app = app)]
 async fn queued_task_edit_reserved_unverified_blocker_ends_resumed_and_manual_starts(
     _app: Application,

@@ -37,14 +37,22 @@ const percent = (ratio: number) => `${Math.round(ratio * 100)}%`;
 const gigabytes = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)}G`;
 const say = ({ words, state }: State) => <Status {...(state && { state })}>{words}</Status>;
 
-/** A pane scrolls its own rows, and fades out at the bottom while there are more. */
+/** A pane scrolls its own rows, and fades out at the bottom while there are more. It tells its container how high
+   all of them are, and how high the least it may show is: five whole rows, and the fade over a sixth. */
 function Pane({ children }: { children: ReactNode }) {
   const area = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
-  // Keeps the fade in step with the scroll position and the size
+  // Keeps the fade in step with the scroll position and the size, and the container's measures with the rows
   useLayoutEffect(() => {
     const at = area.current!;
-    const sync = () => at.toggleAttribute("data-more", at.scrollHeight - at.clientHeight - at.scrollTop > 1);
+    const sync = () => {
+      const all = list.current!.getBoundingClientRect();
+      const rows = list.current!.querySelectorAll("tbody tr");
+      const least = rows.length > 5 ? rows[4]!.getBoundingClientRect().bottom - all.top + 24 : all.height;
+      at.parentElement!.style.setProperty("--least", `${least}px`);
+      at.parentElement!.style.setProperty("--all", `${all.height}px`);
+      at.toggleAttribute("data-more", at.scrollHeight - at.clientHeight - at.scrollTop > 1);
+    };
     const observer = new ResizeObserver(sync);
     observer.observe(at);
     observer.observe(list.current!);
@@ -61,10 +69,10 @@ function Pane({ children }: { children: ReactNode }) {
   );
 }
 
-const measure = (key: "cpu" | "memory" | "disk", label: string, limits?: { warn: number; bad: number }): Column<NodeRow> => ({
+const measure = (key: "cpu" | "memory" | "disk", label: string, limits?: { warn: number; bad: number }, width = "15%"): Column<NodeRow> => ({
   key,
   label,
-  width: "17%",
+  width,
   muted: true,
   sort: (node) => node.metrics?.[key] ?? -1,
   cell: ({ metrics }) => (metrics ? <Meter ratio={metrics[key]} {...limits} /> : NONE),
@@ -74,8 +82,8 @@ const workerColumns: readonly Column<NodeRow>[] = [
   { key: "state", label: "Status", width: "20%", from: 480, sort: (node) => node.state.words, cell: (node) => say(node.state) },
   measure("cpu", "CPU"),
   measure("memory", "Mem"),
-  measure("disk", "Disk", { warn: 0.8, bad: 0.9 }),
-  { key: "uptime", label: "Uptime", width: "14%", from: 480, muted: true, cell: (node) => node.metrics?.uptime ?? NONE },
+  measure("disk", "Disk", { warn: 0.8, bad: 0.9 }, "17%"),
+  { key: "uptime", label: "Uptime", width: "16%", from: 480, muted: true, cell: (node) => node.metrics?.uptime ?? NONE },
 ];
 /** A narrow row's second line: what its columns no longer say. */
 const line = (...parts: readonly (string | false | undefined)[]) => parts.filter(Boolean).join(" · ");
@@ -89,13 +97,14 @@ const workerDetail = (node: NodeRow) => (
     {node.metrics && ` · ${node.metrics.uptime}`}
   </>
 );
+const clientDetail = (node: NodeRow) => node.address;
 const clientColumns: readonly Column<NodeRow>[] = [
   { key: "name", label: "Name", width: "27%", sort: (node) => node.name, cell: (node) => node.name },
   { key: "state", label: "Status", width: "36%", sort: (node) => node.state.words, cell: (node) => say(node.state) },
-  { key: "ip", label: "WireGuard IP", cell: (node) => node.address, muted: true },
+  { key: "ip", label: "WireGuard IP", from: 320, cell: (node) => node.address, muted: true },
 ];
 const projectColumns: readonly Column<ProjectRow>[] = [
-  { key: "slug", label: "Slug", width: "44%", sort: (project) => project.slug, cell: (project) => project.slug },
+  { key: "slug", label: "Slug", width: "40%", sort: (project) => project.slug, cell: (project) => project.slug },
   { key: "branch", label: "Branch", width: "30%", sort: (project) => project.branch, cell: (project) => project.branch, muted: true },
   { key: "instances", label: "Instances", align: "end", muted: true, sort: (project) => project.instances, cell: (project) => project.instances },
 ];
@@ -108,7 +117,8 @@ const instanceColumns: readonly Column<InstanceRow>[] = [
 const processColumns: readonly Column<ProcessRow>[] = [
   { key: "name", label: "Name", sort: (row) => row.name, cell: (row) => row.name },
   { key: "where", label: "Where", width: "30%", from: 400, muted: true, sort: (row) => row.where, cell: (row) => row.where },
-  { key: "state", label: "Status", width: "112px", sort: (row) => row.state.words, cell: (row) => say(row.state) },
+  // Where a state's words are cut short here, the tooltip has all of them
+  { key: "state", label: "Status", width: "112px", sort: (row) => row.state.words, cell: (row) => <span data-tip={row.state.words}>{say(row.state)}</span> },
   {
     key: "cpu",
     label: "CPU",
@@ -121,7 +131,7 @@ const processColumns: readonly Column<ProcessRow>[] = [
   },
   {
     key: "memory",
-    label: "MEM",
+    label: "Mem",
     width: "56px",
     from: 400,
     align: "end",
@@ -206,27 +216,28 @@ function Overview({ fleet, state, open }: { fleet: Fleet; state: string; open: P
     <div className="mcx-dashboard" data-quiet={!attention.length || undefined} data-empty={empty || undefined}>
       <Card title="Nodes" count={workers.length}>
         <Pane>
-          <Table label="Nodes" columns={workerColumns} rows={workers} rowId={id} detail={workerDetail} onOpen={(row) => open({ view: "nodes", item: row.id })} empty="No nodes." />
+          <Table roomy label="Nodes" columns={workerColumns} rows={workers} rowId={id} detail={workerDetail} onOpen={(row) => open({ view: "nodes", item: row.id })} empty="No nodes." />
         </Pane>
       </Card>
       <Card title="Clients" count={clients.length}>
         <Pane>
-          <Table label="Clients" columns={clientColumns} rows={clients} rowId={id} onOpen={(row) => open({ view: "nodes", item: row.id })} empty="No clients." />
+          <Table roomy label="Clients" columns={clientColumns} rows={clients} rowId={id} detail={clientDetail} onOpen={(row) => open({ view: "nodes", item: row.id })} empty="No clients." />
         </Pane>
       </Card>
       <Card title="Projects" count={projects.length}>
         <Pane>
-          <Table label="Projects" columns={projectColumns} rows={projects} rowId={id} onOpen={(row) => open({ view: "projects", item: row.id })} empty="No projects." />
+          <Table roomy label="Projects" columns={projectColumns} rows={projects} rowId={id} onOpen={(row) => open({ view: "projects", item: row.id })} empty="No projects." />
         </Pane>
       </Card>
       <Card title="Instances" count={instances.length}>
         <Pane>
-          <Table label="Instances" columns={instanceColumns} rows={instances} rowId={id} onOpen={(row) => open({ view: "instances", item: row.id })} empty="No instances." />
+          <Table roomy label="Instances" columns={instanceColumns} rows={instances} rowId={id} onOpen={(row) => open({ view: "instances", item: row.id })} empty="No instances." />
         </Pane>
       </Card>
       <Card title="Processes" {...(!waiting && { count: processes.length })}>
         <Pane>
           <Table
+            roomy
             label="Processes"
             columns={processColumns}
             rows={processes}
@@ -239,12 +250,13 @@ function Overview({ fleet, state, open }: { fleet: Fleet; state: string; open: P
       </Card>
       <Card title="Schedules" count={schedules.length}>
         <Pane>
-          <Table label="Schedules" columns={scheduleColumns} rows={schedules} rowId={id} detail={scheduleDetail} onOpen={(row) => open({ view: "schedules", item: row.id })} empty="No schedules." />
+          <Table roomy label="Schedules" columns={scheduleColumns} rows={schedules} rowId={id} detail={scheduleDetail} onOpen={(row) => open({ view: "schedules", item: row.id })} empty="No schedules." />
         </Pane>
       </Card>
       <Card title="Needs attention" {...(!waiting && { count: attention.length })}>
         <Pane>
           <Table
+            roomy
             label="Needs attention"
             columns={attentionColumns}
             rows={attention}

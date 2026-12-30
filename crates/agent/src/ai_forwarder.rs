@@ -24,9 +24,12 @@ use std::{
 };
 
 use anyhow::Context as _;
-use orbit_ai_forwarder::{CredentialClient, Forwarder, PeerIdentity, follow_access, node_proof};
+use orbit_ai_forwarder::{
+    CredentialClient, Forwarder, PeerIdentity, SccacheBucket, SccacheCache, SccachePeer,
+    follow_access, node_proof,
+};
 use orbit_proto::seal::SealKey;
-use orbit_proxy::identity::{self, Identity};
+use orbit_proxy::identity::{self, Identity, SccacheAccess, SccacheDomain};
 use tokio::{
     net::UnixListener,
     sync::{Notify, watch},
@@ -58,11 +61,15 @@ pub(crate) fn prepare(directory: &Path, gid: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn services(config: &orbit_proxy::Config) -> anyhow::Result<Forwarder> {
+/// The services door. It serves the node's compiler cache from `sccache`, when the unit names that folder.
+pub(crate) fn services(
+    config: &orbit_proxy::Config,
+    sccache: Option<PathBuf>,
+) -> anyhow::Result<Forwarder> {
     let dir = config.owner_dir.clone();
     let policies = config.policy_dir.clone();
     let agent = Agent(socket_path(&dir));
-    Ok(Forwarder::new(agent.clone(), agent.clone(), move || {
+    let door = Forwarder::new(agent.clone(), agent.clone(), move || {
         let (agent, dir, policies) = (agent.clone(), dir.clone(), policies.clone());
         Box::pin(async move {
             let proof = tokio::fs::read_to_string(dir.join("node.proof"))
@@ -72,7 +79,14 @@ pub(crate) fn services(config: &orbit_proxy::Config) -> anyhow::Result<Forwarder
         })
     })?
     .with_peer_identity(peer_resolver(config.owner_dir.clone()))
-    .with_devices())
+    .with_devices();
+    Ok(match sccache {
+        Some(folder) => door.with_sccache(
+            SccacheCache::new(folder),
+            sccache_resolver(config.owner_dir.clone()),
+        ),
+        None => door,
+    })
 }
 
 pub(crate) async fn run(
@@ -167,6 +181,25 @@ fn peer_resolver(directory: PathBuf) -> impl Fn(IpAddr) -> orbit_ai_forwarder::P
                 // An image build holds no Instance and no credential.
                 Identity::Builder | Identity::Unknown => PeerIdentity::Unknown,
                 _ => PeerIdentity::Unavailable,
+            }
+        })
+    }
+}
+
+fn sccache_resolver(directory: PathBuf) -> impl Fn(IpAddr) -> orbit_ai_forwarder::SccacheLookup {
+    move |peer| {
+        let directory = directory.clone();
+        Box::pin(async move {
+            match identity::resolve_sccache(&directory, peer).await {
+                SccacheAccess::Allowed(SccacheDomain::Unrestricted) => {
+                    SccachePeer::Allowed(SccacheBucket::Unrestricted)
+                }
+                SccacheAccess::Allowed(SccacheDomain::Restricted) => {
+                    SccachePeer::Allowed(SccacheBucket::Restricted)
+                }
+                // A domain this door has no bucket for shares with nobody.
+                SccacheAccess::Allowed(_) | SccacheAccess::Denied => SccachePeer::Denied,
+                _ => SccachePeer::Unavailable,
             }
         })
     }
@@ -348,6 +381,68 @@ mod tests {
         assert!(response.contains("model_peer_unavailable"), "{response}");
     }
 
+    /// No agent answers here: the compiler cache needs only the published owners.
+    #[tokio::test(start_paused = true)]
+    async fn the_compiler_cache_serves_only_the_live_peers_without_the_agent() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let owners = dir.path().join("proxy");
+        let folder = dir.path().join("cache");
+        std::fs::create_dir(&owners).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let publish = |list: &str| std::fs::write(owners.join("owners.json"), list).unwrap();
+        std::fs::write(owners.join("owners.revision"), "1").unwrap();
+        let marker = std::fs::File::open(owners.join("owners.revision")).unwrap();
+        marker.try_lock().unwrap();
+        let mut config = orbit_proxy::Config::new(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.0/8".parse().unwrap(),
+        );
+        config.owner_dir = owners.clone();
+        config.policy_dir = dir.path().to_owned();
+        let door = serve(services(&config, Some(folder.clone())).unwrap()).await;
+        let plain = serve(services(&config, None).unwrap()).await;
+        let put = |door: std::net::SocketAddr| async move {
+            let mut guest = tokio::net::TcpStream::connect(door).await.unwrap();
+            guest
+                .write_all(b"PUT /sccache/a/b/c/abc HTTP/1.1\r\nHost: bridge\r\nContent-Length: 5\r\nConnection: close\r\n\r\nentry")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            guest.read_to_string(&mut response).await.unwrap();
+            response
+        };
+        // An owner is no peer, and neither are a list from an older agent and an image build.
+        for list in [
+            r#"{"revision":1,"owners":{"127.0.0.1":7}}"#,
+            r#"{"revision":1,"owners":{"127.0.0.1":7},"sccache_peers":{"127.0.0.2":"restricted"}}"#,
+            r#"{"revision":1,"owners":{},"sccache_peers":{"127.0.0.1":"restricted"}}"#,
+            r#"{"revision":1,"owners":{},"builder":"127.0.0.1","sccache_peers":{"127.0.0.1":"unrestricted"}}"#,
+        ] {
+            publish(list);
+            let response = put(door).await;
+            assert!(response.starts_with("HTTP/1.1 403"), "{list}: {response}");
+        }
+        // The same request lands where the published domain says. The other domain's entry does not make it a replacement.
+        for domain in ["unrestricted", "restricted"] {
+            publish(&format!(
+                r#"{{"revision":1,"owners":{{"127.0.0.1":7}},"sccache_peers":{{"127.0.0.1":"{domain}"}}}}"#
+            ));
+            let response = put(door).await;
+            assert!(response.starts_with("HTTP/1.1 201"), "{domain}: {response}");
+            assert_eq!(
+                std::fs::read_to_string(folder.join(domain).join("a/b/c/abc")).unwrap(),
+                "entry"
+            );
+        }
+        let response = put(plain).await;
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+        drop(marker);
+        let response = put(door).await;
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    }
+
     /// The Hub's record behind the credential checks of the annotation and device routes.
     struct Hub;
     impl orbit_ai_forwarder::CredentialVerifier for Hub {
@@ -397,7 +492,7 @@ mod tests {
         );
         config.owner_dir = owners.to_owned();
         config.policy_dir = root.to_owned();
-        services(&config).unwrap()
+        services(&config, None).unwrap()
     }
 
     /// This agent on a node that just started, beside a Hub at `60f6ad36`, behind its own door and behind the door of that
@@ -593,7 +688,7 @@ mod tests {
         let [_, socket] = sockets;
         socket.set_nonblocking(true).unwrap();
         let next = TcpListener::from_std(socket).unwrap();
-        tokio::spawn(services(&config).unwrap().serve(next, |_| true));
+        tokio::spawn(services(&config, None).unwrap().serve(next, |_| true));
         let pid = rustix::process::Pid::from_raw(proxy.id().unwrap() as i32).unwrap();
         rustix::process::kill_process(pid, rustix::process::Signal::USR1).unwrap();
         model(door, 'A', &router).await;

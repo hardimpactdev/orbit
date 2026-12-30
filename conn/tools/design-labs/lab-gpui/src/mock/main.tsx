@@ -12,7 +12,7 @@ import {
 import { createRoot } from "react-dom/client";
 import { LabInspector } from "./LabInspector";
 import { observeResize } from "../../../lab-shared/observeResize";
-import { Settings } from "./Settings";
+import { Settings, settingsPages } from "./Settings";
 import { PanelBar, PanelBarButton, PanelBarGroup, PanelBarSearch } from "./PanelBar";
 import { ShellDivider } from "./ShellDivider";
 import "./ThreadTools.css";
@@ -80,6 +80,35 @@ interface PanelLocation {
   end?: number;
   details?: boolean;
 }
+// What a link can open besides a thread and a panel.
+const settingsChoice: LabChoice = {
+  kind: "choice",
+  section: "Shell",
+  key: "settings",
+  label: "Settings",
+  options: ["closed", ...settingsPages],
+  fallback: "closed",
+};
+const drawerChoice: LabChoice = {
+  kind: "choice",
+  section: "Shell",
+  key: "terminalDrawer",
+  label: "Terminal drawer",
+  options: ["closed", "open"],
+  fallback: "closed",
+};
+/** Hidden from the start in a narrow window, where the list lies over the thread. */
+const threadListChoice: LabChoice = {
+  kind: "choice",
+  section: "Shell",
+  key: "threadList",
+  label: "Thread list",
+  options: ["shown", "hidden"],
+  fallback: innerWidth >= 760 ? "shown" : "hidden",
+};
+const useChoice = ({ section, key, label, options, fallback }: LabChoice) =>
+  useLabChoice(section, key, label, options, fallback);
+
 const panelSlug = (panel: Panel) => panel.toLowerCase().replaceAll(" ", "-");
 
 const allThreads = [...comparisonThreads, ...subagentThreads];
@@ -171,7 +200,9 @@ function ProjectMark({ name }: { name: string }) {
 function DesktopLab() {
   const [sidebarWidth, setSidebarWidth] = useState(253.3671875);
   const [panelWidth, setPanelWidth] = useState(600);
-  const [appearanceMenu, setAppearanceMenu] = useState(false);
+  const settingsPage = useChoice(settingsChoice);
+  const appearanceMenu = settingsPage !== settingsChoice.fallback;
+  const setAppearanceMenu = (open: boolean) => writeChoice(settingsChoice, open ? "Appearance" : settingsChoice.fallback);
   const [expanded, setExpanded] = useState(false);
   const [route, setRoute] = useState(readRoute);
   const { thread, panel, details } = route;
@@ -181,8 +212,10 @@ function DesktopLab() {
   const [project, setProject] = useState("");
   const [projectFromRail, setProjectFromRail] = useState(false);
   const [filter, setFilter] = useState(false);
-  const [sidebar, setSidebar] = useState(() => innerWidth >= 760);
-  const [terminal, setTerminal] = useState(false);
+  const sidebar = useChoice(threadListChoice) === "shown";
+  const setSidebar = (shown: boolean) => writeChoice(threadListChoice, shown ? "shown" : "hidden");
+  const terminal = useChoice(drawerChoice) === "open";
+  const setTerminal = (open: boolean) => writeChoice(drawerChoice, open ? "open" : "closed");
   // The right panel's size lives in the URL. Mission Control opens maximized, every other panel does not.
   const panelSize: LabChoice = {
     kind: "choice",
@@ -990,6 +1023,8 @@ function DesktopLab() {
       </main>
       {appearanceMenu && (
         <Settings
+          page={settingsPage}
+          onPage={(page) => writeChoice(settingsChoice, page)}
           id={theme.id}
           onTheme={chooseTheme}
           onClose={() => setAppearanceMenu(false)}

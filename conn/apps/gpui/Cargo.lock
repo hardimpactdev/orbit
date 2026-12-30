@@ -1386,6 +1386,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "conn-browser-panel"
+version = "0.1.0"
+dependencies = [
+ "conn-panel-proto",
+ "serde_json",
+]
+
+[[package]]
 name = "conn-cache"
 version = "0.1.0"
 dependencies = [
@@ -1560,6 +1568,7 @@ dependencies = [
  "conn-annotations",
  "conn-api-client",
  "conn-assets",
+ "conn-browser-panel",
  "conn-client",
  "conn-contract",
  "conn-desktop",
@@ -1630,6 +1639,7 @@ dependencies = [
  "conn-video",
  "futures",
  "gpui-kit",
+ "gpui-pre-apple",
  "image",
  "log",
  "serde_json",

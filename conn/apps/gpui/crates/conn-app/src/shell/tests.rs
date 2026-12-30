@@ -10,6 +10,11 @@ fn clip_of(content: Bounds<Pixels>) -> (CardClip, Corners<Pixels>) {
 
 #[test]
 fn cef_clips_each_touching_corner() {
+    assert_eq!(
+        card_content_corners(&ShellGeometry::default()),
+        Corners::all(px(13.5)),
+        "all four are parallel to the card's 14px"
+    );
     // A dragged panel's width is a fraction of a point, and stays one after every resize.
     for width in [360.0, 433.3, 800.1] {
         let card = Bounds::new(point(px(296.7), px(44.5)), size(px(width), px(599.0)));
@@ -42,6 +47,18 @@ fn cef_clips_each_touching_corner() {
             clip.frame_corners(part(44.0, 8.0, 8.0)),
             Corners::default(),
             "an inset frame below a toolbar keeps its own corners"
+        );
+        // A page beside a list touches the card on one side only.
+        let beside = Bounds::from_corners(
+            card.origin + point(px(140.3), px(37.0)),
+            card.bottom_right(),
+        );
+        assert_eq!(
+            clip.frame_corners(beside),
+            Corners {
+                bottom_right: corners.bottom_right,
+                ..Corners::default()
+            }
         );
         // The same edges, reached by adding up other widths.
         let nudged = Bounds::new(
@@ -88,7 +105,7 @@ fn the_light_outer_shell_is_the_labs_and_the_shared_tokens_stay() {
     let light = tokens_of("conn-light");
     let shell = outer_shell_fill(&light);
     assert_eq!((hex(shell).as_str(), shell.a), ("#eeeeee", 1.0));
-    assert_eq!(hex(thread_list_fill(&light)), "#fbfbfb");
+    assert_eq!(hex(card_fill(&light)), "#fbfbfb");
     assert_eq!(hex(light.shell_card), "#fbfbfb");
     assert_eq!(
         (hex(light.shell_fill).as_str(), light.shell_fill.a),
@@ -105,7 +122,7 @@ fn the_light_outer_shell_is_the_labs_and_the_shared_tokens_stay() {
 
     let dark = tokens_of("dark-ocean");
     assert_eq!(outer_shell_fill(&dark), dark.shell_fill);
-    assert_eq!(thread_list_fill(&dark), dark.shell_inner_fill);
+    assert_eq!(card_fill(&dark), dark.shell_inner_fill);
     assert_eq!(
         muted_on_outer_shell(&dark, dark.muted_foreground),
         dark.muted_foreground

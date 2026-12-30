@@ -336,13 +336,10 @@ impl Plan {
         }
     }
 
-    /// The Router's upstream for a member's sites at its saved addresses, on the member's own HTTPS port: its LAN
-    /// address, else its WireGuard address. A Router without a LAN address reaches every member at its WireGuard
-    /// address.
+    /// The Router's upstream for a member's sites at its saved addresses ([`member_upstream`]).
     fn upstream(&self, router: &Node, owner: &str) -> Result<String, JobError> {
         let member = self.node(owner)?;
-        let lan = member.lan_ip.as_deref().filter(|_| router.lan_ip.is_some());
-        let host = lan.or(member.wireguard_ip.as_deref()).ok_or_else(|| {
+        member_upstream(router, member).ok_or_else(|| {
             JobError::coded(
                 "route.target_invalid",
                 if router.lan_ip.is_some() {
@@ -354,9 +351,7 @@ impl Plan {
                     )
                 },
             )
-        })?;
-        // A member keeps its own HTTPS port, including a `caddy_https_port` override.
-        Ok(format!("{host}:{}", port(member)))
+        })
     }
 
     /// The Router's TLS probes of `owner`'s sites at its current upstream.
@@ -491,10 +486,6 @@ fn probe(domain: &str, address: &str, allowed_sources: &[std::net::IpAddr]) -> P
     }
 }
 
-fn port(node: &Node) -> u16 {
-    node.settings.caddy_https_port.unwrap_or(443)
-}
-
 fn sources<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Vec<String> {
     let mut addresses: Vec<_> = nodes
         .into_iter()
@@ -538,6 +529,7 @@ async fn withdraw_router(state: &AppState, id: i64, node: &str, config: Option<C
 }
 
 pub use orbit_hub_core::operations::cluster_routes::RouteChanges;
+use orbit_hub_core::operations::cluster_routes::member_upstream;
 
 pub async fn refresh_routes(
     state: &AppState,

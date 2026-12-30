@@ -14,6 +14,7 @@ const pages = {
   "Scheduled tasks": "clock",
   Keyboard: "keyboard",
 };
+export const settingsPages = Object.keys(pages);
 const rows: Record<string, string[][]> = {
   General: [
     ["Application", "Conn native desktop shell powered by Rust and GPUI.", "conn-gpui"],
@@ -65,6 +66,8 @@ const rows: Record<string, string[][]> = {
   ],
 };
 export function Settings({
+  page,
+  onPage,
   id,
   onTheme,
   onClose,
@@ -73,6 +76,8 @@ export function Settings({
   context,
   onContext,
 }: {
+  page: string;
+  onPage: (page: string) => void;
   id: string;
   onTheme: (id: string) => void;
   onClose: () => void;
@@ -81,7 +86,6 @@ export function Settings({
   context: boolean;
   onContext: () => void;
 }) {
-  const [page, setPage] = useState("Appearance");
   const [query, setQuery] = useState("");
   const dialog = useRef<HTMLDialogElement>(null);
   // Use the browser modal focus trap and restore focus to the rail on close.
@@ -126,7 +130,7 @@ export function Settings({
                 aria-pressed={!q && label === page}
                 onClick={() => {
                   setQuery("");
-                  setPage(label);
+                  onPage(label);
                 }}
               >
                 <Icon name={icon} />

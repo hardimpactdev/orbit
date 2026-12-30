@@ -9,13 +9,14 @@
 use std::time::Duration;
 
 use conn_theme::{Appearance, Tokens};
-use gpui_kit::component::h_flex;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyView, App, BoxShadow, ClickEvent, Context, Div, ElementId, FontWeight, Hsla,
-    InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Render, Role,
-    SharedString, SharedUri, Stateful, StatefulInteractiveElement, Styled, Window, div, img, point,
-    px,
+    AnyElement, AnyView, App, BoxShadow, ClickEvent, Context, Div, ElementId, Entity, FontFeatures,
+    FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
+    Render, Role, SharedString, SharedUri, Stateful, StatefulInteractiveElement, Styled, Svg,
+    Window, div, img, point, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
@@ -410,6 +411,375 @@ pub fn icon_button(
     }
 }
 
+// ─── Docked bars ────────────────────────────────────────────────────────────
+//
+// The design lab's `PanelBar`: 28px containers, 4px from the panel's edges and from each other,
+// with corners parallel to the card's, and a 1px line on the side of the page. A surface opts in
+// by building its bar from these; the pill controls around them stay as they are.
+
+/// From a docked bar's containers to the panel's edges, and from one container to the next.
+pub const BAR_INSET_PX: f32 = 4.0;
+/// A container: a group of controls or a field, its line included.
+pub const BAR_CONTROL_PX: f32 = 28.0;
+pub const BAR_CONTROL_RADIUS_PX: f32 = 10.0;
+/// What reacts in a container stands 2px inside it, its line included.
+pub const BAR_BUTTON_PX: f32 = 24.0;
+pub const BAR_BUTTON_RADIUS_PX: f32 = 8.0;
+pub const BAR_ICON_PX: f32 = 16.0;
+/// From a field's edge to its icon, the icon, and from there to the text.
+pub const BAR_FIELD_PAD_PX: f32 = 10.0;
+pub const BAR_FIELD_ICON_PX: f32 = 15.0;
+pub const BAR_FIELD_GAP_PX: f32 = 6.0;
+const BAR_LINE_PX: f32 = 1.0;
+/// A docked bar without a line: its containers and the space around them.
+pub const BAR_ROW_HEIGHT_PX: f32 = BAR_CONTROL_PX + 2.0 * BAR_INSET_PX;
+/// A docked bar: its containers, the space around them, and its line.
+pub const BAR_HEIGHT_PX: f32 = BAR_ROW_HEIGHT_PX + BAR_LINE_PX;
+
+/// Where a docked bar stands. Its line is on the other side, between it and the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarEdge {
+    Top,
+    Bottom,
+}
+
+/// How a docked bar's button is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarButtonState {
+    Idle,
+    /// What it opens is open, or it is pressed.
+    Open,
+    /// A setting that is not at its default.
+    On,
+    Disabled,
+}
+
+/// The fill of a docked bar's containers.
+fn bar_control_fill(tokens: &Tokens) -> conn_theme::Rgba {
+    match tokens.appearance {
+        Appearance::Dark => tokens.shell_field,
+        Appearance::Light => tokens.card,
+    }
+}
+
+/// The ground of what stands in a docked bar's container, for a fade into it.
+#[must_use]
+pub fn bar_fill(tokens: &Tokens) -> Hsla {
+    to_hsla(card_solid_fill(tokens)).blend(to_hsla(bar_control_fill(tokens)))
+}
+
+/// The line around a docked bar's containers and a [`thread_card`]. A light surface needs more of
+/// it to show as much.
+#[must_use]
+pub fn bar_control_border(tokens: &Tokens) -> Hsla {
+    to_hsla(match tokens.appearance {
+        Appearance::Dark => tokens.shell_inner_border,
+        Appearance::Light => tokens.shell_inner_border.with_alpha(0.13),
+    })
+}
+
+/// The line between a docked bar and the page.
+#[must_use]
+pub fn bar_line(tokens: &Tokens) -> Hsla {
+    let share = match tokens.appearance {
+        Appearance::Dark => 0.20,
+        Appearance::Light => 0.80,
+    };
+    to_hsla(composite_over(
+        tokens.sidebar_border.with_alpha(share),
+        card_solid_fill(tokens),
+    ))
+}
+
+/// One row of [`bar_group`]s and [`bar_field`]s without a line, for a bar that is one part with
+/// what follows it: a list under its search, a file under its path.
+pub fn bar_row(tokens: &Tokens) -> Div {
+    h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(BAR_INSET_PX))
+        .p(px(BAR_INSET_PX))
+        .border_color(bar_line(tokens))
+}
+
+/// A [`bar_row`] at `edge` of a panel, with its line.
+pub fn bar(tokens: &Tokens, edge: BarEdge) -> Div {
+    let row = bar_row(tokens);
+    match edge {
+        BarEdge::Top => row.border_b(px(BAR_LINE_PX)),
+        BarEdge::Bottom => row.border_t(px(BAR_LINE_PX)),
+    }
+}
+
+/// The lab's neutral overlays (`desktop.css`): white at `dark` in a dark theme, black at `light`
+/// in a light one, whatever the theme's tint.
+#[must_use]
+pub fn neutral_overlay(tokens: &Tokens, dark: f32, light: f32) -> Hsla {
+    match tokens.appearance {
+        Appearance::Dark => gpui_kit::hsla(0.0, 0.0, 1.0, dark),
+        Appearance::Light => gpui_kit::hsla(0.0, 0.0, 0.0, light),
+    }
+}
+
+/// The lab's `--hover`: a hovered row of a panel's side list.
+#[must_use]
+pub fn hover_fill(tokens: &Tokens) -> Hsla {
+    neutral_overlay(tokens, 0.05, 0.06)
+}
+
+/// The lab's `--selected`: the chosen row of a panel's side list.
+#[must_use]
+pub fn selected_fill(tokens: &Tokens) -> Hsla {
+    neutral_overlay(tokens, 0.075, 0.09)
+}
+
+/// Digits of one width, so numbers under each other line up.
+#[must_use]
+pub fn tabular_numbers() -> FontFeatures {
+    FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+}
+
+/// The container of a docked bar's controls.
+fn bar_container(tokens: &Tokens) -> Div {
+    bar_surface(tokens, h_flex())
+        .h(px(BAR_CONTROL_PX))
+        .items_center()
+}
+
+/// The shape, fill and line of a docked bar's containers.
+fn bar_surface(tokens: &Tokens, element: Div) -> Div {
+    element
+        .rounded(px(BAR_CONTROL_RADIUS_PX))
+        .bg(to_hsla(bar_control_fill(tokens)))
+        .border_1()
+        .border_color(bar_control_border(tokens))
+}
+
+/// The lab's `.thread-card`: a card that floats over the thread (the thread details, a row's hover
+/// card), with the corners, fill and line of a docked bar's containers. The fill is opaque, as it
+/// lies over messages. The caller adds the card's own shadow.
+pub fn thread_card(tokens: &Tokens) -> Div {
+    bar_surface(tokens, v_flex()).bg(bar_fill(tokens))
+}
+
+/// A docked bar's container for text of more than one line (the lab's `TextBox`). The caller sets
+/// its height. `focused` draws the focus line in place of its own.
+pub fn bar_text_box(tokens: &Tokens, focused: bool) -> Div {
+    bar_surface(tokens, v_flex())
+        .min_w_0()
+        .when(focused, |field| field.border_color(to_hsla(tokens.ring)))
+}
+
+/// [`bar_button`]s that belong together.
+pub fn bar_group(tokens: &Tokens) -> Div {
+    bar_container(tokens)
+        .flex_shrink_0()
+        .px(px(1.0))
+        .gap(px(2.0))
+}
+
+/// A text field that takes the width a docked bar has left: a leading icon, the input, and a
+/// trailing slot for a [`bar_button`]. `focused` draws the focus line in place of its own.
+pub fn bar_field(
+    tokens: &Tokens,
+    focused: bool,
+    icon_path: &'static str,
+    input: impl IntoElement,
+    trailing: Option<AnyElement>,
+) -> Div {
+    // The container's line is part of the padding.
+    let pad = BAR_FIELD_PAD_PX - 1.0;
+    bar_container(tokens)
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .pl(px(pad))
+        .pr(px(if trailing.is_some() { 1.0 } else { pad }))
+        .gap(px(BAR_FIELD_GAP_PX))
+        .text_size(px(UI_TEXT_PX))
+        .line_height(px(UI_LINE_HEIGHT_PX))
+        .when(focused, |field| field.border_color(to_hsla(tokens.ring)))
+        .child(superhero_icon(
+            icon_path,
+            BAR_FIELD_ICON_PX,
+            to_hsla(tokens.muted_foreground),
+        ))
+        .child(div().flex_1().min_w_0().child(input))
+        .children(trailing)
+}
+
+/// The text of a [`bar_field`].
+pub fn bar_input(state: &Entity<InputState>) -> Input {
+    Input::new(state)
+        .appearance(false)
+        .h(px(BAR_BUTTON_PX))
+        .px_0()
+        .text_size(px(UI_TEXT_PX))
+}
+
+/// The hover group of the button `id`, which its [`bar_icon`] follows.
+fn bar_button_group(id: &ElementId) -> SharedString {
+    format!("bar-button-{id}").into()
+}
+
+/// A control in a [`bar_group`] or a field's trailing slot: square with only an icon. The caller
+/// names it for accessibility and gives it its click.
+pub fn bar_button(
+    id: impl Into<ElementId>,
+    tokens: &Tokens,
+    state: BarButtonState,
+) -> Stateful<Div> {
+    let hover = conn_theme::color_mix_oklab(bar_control_fill(tokens), 0.88, tokens.foreground);
+    bar_button_shape(id.into(), tokens, state, to_hsla(hover))
+        .h(px(BAR_BUTTON_PX))
+        .min_w(px(BAR_BUTTON_PX))
+        .rounded(px(BAR_BUTTON_RADIUS_PX))
+}
+
+/// A [`bar_button`] that stands on the bar itself, as high as the containers beside it.
+pub fn bar_loose_button(
+    id: impl Into<ElementId>,
+    tokens: &Tokens,
+    state: BarButtonState,
+) -> Stateful<Div> {
+    let share = if state == BarButtonState::Idle {
+        0.94
+    } else {
+        0.88
+    };
+    let hover = conn_theme::color_mix_oklab(card_solid_fill(tokens), share, tokens.foreground);
+    bar_button_shape(id.into(), tokens, state, to_hsla(hover))
+        .h(px(BAR_CONTROL_PX))
+        .min_w(px(BAR_CONTROL_PX))
+        .rounded(px(BAR_CONTROL_RADIUS_PX))
+}
+
+/// How a [`bar_play_button`] is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarPlayState {
+    Ready,
+    Running,
+    /// There is nothing to run.
+    Off,
+}
+
+/// The main action of a panel that runs something: a filled square with a play icon, a spinner
+/// while it runs. The caller names it, gives it its tooltip and, when `Ready`, its click.
+pub fn bar_play_button(
+    id: impl Into<ElementId>,
+    tokens: &Tokens,
+    state: BarPlayState,
+) -> Stateful<Div> {
+    let hover = to_hsla(conn_theme::color_mix_oklab(
+        tokens.primary,
+        0.88,
+        tokens.foreground,
+    ));
+    let glyph = to_hsla(tokens.primary_foreground);
+    let button = h_flex()
+        .id(id)
+        .flex_shrink_0()
+        .size(px(BAR_CONTROL_PX))
+        .items_center()
+        .justify_center()
+        .rounded(px(BAR_CONTROL_RADIUS_PX))
+        .bg(to_hsla(tokens.primary));
+    // A triangle's weight is at its left: 1px further right it looks centred.
+    let play = || {
+        div().relative().left(px(1.0)).child(superhero_icon(
+            "superhero/play.svg",
+            BAR_ICON_PX,
+            glyph,
+        ))
+    };
+    match state {
+        BarPlayState::Ready => button
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .child(play()),
+        BarPlayState::Running => {
+            button.child(superhero_icon("superhero/spinner.svg", BAR_ICON_PX, glyph))
+        }
+        BarPlayState::Off => button.opacity(0.35).child(play()),
+    }
+}
+
+/// What docked bar buttons of every size share.
+fn bar_button_shape(
+    id: ElementId,
+    tokens: &Tokens,
+    state: BarButtonState,
+    hover: Hsla,
+) -> Stateful<Div> {
+    let ink = to_hsla(tokens.foreground);
+    let group = bar_button_group(&id);
+    let button = h_flex()
+        .id(id)
+        .group(group)
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .text_size(px(UI_TEXT_PX))
+        .line_height(px(UI_LINE_HEIGHT_PX))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(to_hsla(tokens.muted_foreground));
+    let button = match state {
+        BarButtonState::Disabled => return button.opacity(0.35),
+        BarButtonState::Idle => button,
+        BarButtonState::Open => button.bg(hover).text_color(ink),
+        BarButtonState::On => button.bg(alpha(tokens.primary, 0.16)).text_color(ink),
+    };
+    button
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover).text_color(ink))
+}
+
+/// The icon of the [`bar_button`] with the same `id` and `state`, in the colour of its text.
+pub fn bar_icon(
+    id: impl Into<ElementId>,
+    icon_path: &'static str,
+    tokens: &Tokens,
+    state: BarButtonState,
+) -> Svg {
+    let ink = to_hsla(tokens.foreground);
+    let muted = to_hsla(tokens.muted_foreground);
+    match state {
+        BarButtonState::Disabled => superhero_icon(icon_path, BAR_ICON_PX, muted),
+        BarButtonState::Idle => superhero_icon(icon_path, BAR_ICON_PX, muted)
+            .group_hover(bar_button_group(&id.into()), move |s| s.text_color(ink)),
+        BarButtonState::Open | BarButtonState::On => superhero_icon(icon_path, BAR_ICON_PX, ink),
+    }
+}
+
+/// The short line between two controls of one container.
+pub fn bar_divider(tokens: &Tokens) -> Div {
+    div()
+        .flex_shrink_0()
+        .w(px(BAR_LINE_PX))
+        .h(px(14.0))
+        .bg(bar_control_border(tokens))
+}
+
+/// A value in a docked bar's button: tinted with a fill and its text colour, or only outlined.
+pub fn bar_badge(tokens: &Tokens, tint: Option<(Hsla, Hsla)>) -> Div {
+    let badge = h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .h(px(20.0))
+        .px(px(6.0))
+        .rounded(px(4.0))
+        .text_size(px(XS_TEXT_PX))
+        .line_height(px(XS_LINE_HEIGHT_PX));
+    match tint {
+        Some((fill, text)) => badge.bg(fill).text_color(text),
+        None => badge
+            .border_1()
+            .border_color(to_hsla(tokens.border))
+            .text_color(to_hsla(tokens.foreground)),
+    }
+}
+
 /// AX label of an icon-only button, from its glyph (`superhero/refresh.svg` -> `Refresh`).
 fn icon_action_label(icon_path: &str) -> String {
     let stem = icon_path
@@ -760,7 +1130,79 @@ pub const MODAL_LAYER_PRIORITY: usize = 9;
 
 #[cfg(test)]
 mod tests {
-    use super::{AvatarActor, actor_initial, actor_tooltip_label, remote_avatar_uri};
+    use gpui_kit::TestSupportExt as _;
+
+    use super::*;
+
+    /// What a panel hides something with is the card's colour in the lab, on its neutral grey.
+    #[test]
+    fn an_opaque_card_fill_is_the_labs() {
+        for (theme, expected) in [
+            ("dark-ocean", [26, 30, 33]),
+            ("conn-light", [251, 251, 251]),
+        ] {
+            let theme = conn_theme::theme_by_id(theme).expect("a built-in theme");
+            let fill = card_solid_fill(&Tokens::derive(&theme));
+            let byte = |channel: f32| (channel * 255.0).round() as u8;
+            assert_eq!([byte(fill.r), byte(fill.g), byte(fill.b)], expected);
+            assert_eq!(fill.a, 1.0);
+        }
+    }
+
+    /// The strips of a rounded rectangle cover it to within a device pixel of the curve, once.
+    #[test]
+    fn rounded_strips_follow_the_curve_and_never_overlap() {
+        let radius = px(13.5);
+        let square = px(0.0);
+        for scale in [1.0, 2.0] {
+            for width in [360.0, 433.3] {
+                let bounds = gpui_kit::Bounds::new(
+                    point(px(296.7), px(81.5)),
+                    gpui_kit::size(px(width), px(300.0)),
+                );
+                for (top, bottom) in [(square, radius), (radius, square), (radius, radius)] {
+                    let corners = gpui_kit::Corners {
+                        top_left: top,
+                        top_right: top,
+                        bottom_left: bottom,
+                        bottom_right: bottom,
+                    };
+                    let strips = rounded_strips(bounds, corners, scale);
+                    let device = 1.0 / scale;
+                    let near = |a: gpui_kit::Pixels, b: gpui_kit::Pixels| {
+                        f32::from(a - b).abs() <= device + 0.01
+                    };
+                    assert!(near(strips[0].top(), bounds.top()));
+                    assert!(near(strips[strips.len() - 1].bottom(), bounds.bottom()));
+                    for pair in strips.windows(2) {
+                        assert_eq!(pair[0].bottom(), pair[1].top(), "one after another");
+                    }
+                    for strip in &strips {
+                        // Its ends are on the curve, or on the side where there is none.
+                        let middle = f32::from(strip.center().y);
+                        let above = middle - f32::from(bounds.top());
+                        let below = f32::from(bounds.bottom()) - middle;
+                        let (radius, from_end) = if above < below {
+                            (f32::from(top), above)
+                        } else {
+                            (f32::from(bottom), below)
+                        };
+                        for inset in [strip.left() - bounds.left(), bounds.right() - strip.right()]
+                        {
+                            let off = if from_end < radius {
+                                (radius - f32::from(inset)).hypot(radius - from_end) - radius
+                            } else {
+                                f32::from(inset)
+                            };
+                            assert!(off.abs() <= 1.5 * device, "{strip:?} is {off} off");
+                        }
+                    }
+                }
+                let whole = rounded_strips(bounds, gpui_kit::Corners::default(), scale);
+                assert_eq!(whole.len(), 1, "square corners take one pass");
+            }
+        }
+    }
 
     fn sample_actor<'a>(
         login: &'a str,
@@ -772,6 +1214,121 @@ mod tests {
             name,
             avatar_url,
         }
+    }
+
+    /// The docked controls beside the pill group every other panel still draws.
+    struct Bars(Tokens);
+
+    impl Render for Bars {
+        fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+            let tokens = &self.0;
+            let button = |id: &'static str, state| {
+                bar_button(id, tokens, state).test_support().child(bar_icon(
+                    id,
+                    "superhero/refresh.svg",
+                    tokens,
+                    state,
+                ))
+            };
+            let trailing = button("trailing", BarButtonState::Open).into_any_element();
+            div()
+                .size_full()
+                .child(
+                    bar(tokens, BarEdge::Top)
+                        .id("top")
+                        .test_support()
+                        .child(
+                            bar_group(tokens)
+                                .id("group")
+                                .test_support()
+                                .child(button("first", BarButtonState::Idle))
+                                .child(button("second", BarButtonState::Disabled)),
+                        )
+                        .child(
+                            bar_field(
+                                tokens,
+                                true,
+                                "superhero/globe.svg",
+                                div().id("text").test_support().child("address"),
+                                Some(trailing),
+                            )
+                            .id("field")
+                            .test_support(),
+                        ),
+                )
+                .child(
+                    bar(tokens, BarEdge::Bottom)
+                        .id("bottom")
+                        .test_support()
+                        .child(bar_group(tokens).child(bar_badge(tokens, None).child("200"))),
+                )
+                .child(
+                    toolbar_group(tokens)
+                        .id("pill")
+                        .test_support()
+                        .child(icon_button(
+                            "pill-button",
+                            "superhero/refresh.svg",
+                            tokens,
+                            false,
+                            |_, _, _| {},
+                        )),
+                )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn docked_controls_stand_beside_an_unchanged_toolbar_group(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        for theme in ["dark-ocean", "conn-light"] {
+            let tokens = Tokens::derive(&conn_theme::theme_by_id(theme).expect("a theme"));
+            let window = cx.update(|cx| {
+                gpui_kit::init(cx);
+                gpui_kit::open_window(Default::default(), cx, |_, cx| cx.new(|_| Bars(tokens)))
+                    .expect("a window")
+                    .0
+            });
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let at = |id: &'static str| {
+                    let bounds = window.find(id).bounds();
+                    (
+                        f32::from(bounds.origin.x),
+                        f32::from(bounds.origin.y),
+                        f32::from(bounds.size.width),
+                        f32::from(bounds.size.height),
+                    )
+                };
+                let width = at("top").2;
+                assert_eq!(at("top"), (0.0, 0.0, width, 37.0), "36px and its line");
+                assert_eq!(at("group"), (4.0, 4.0, 54.0, 28.0));
+                assert_eq!(at("first"), (6.0, 6.0, 24.0, 24.0));
+                assert_eq!(at("second"), (32.0, 6.0, 24.0, 24.0));
+                assert_eq!(at("field"), (62.0, 4.0, width - 66.0, 28.0));
+                assert_eq!(at("text").0, 62.0 + 10.0 + 15.0 + 6.0);
+                assert_eq!(at("trailing"), (width - 30.0, 6.0, 24.0, 24.0));
+                assert_eq!(at("bottom"), (0.0, 37.0, width, 37.0));
+                // The pill group as every other panel has it.
+                let (_, top, pill_width, pill_height) = at("pill");
+                assert_eq!((top, pill_width, pill_height), (74.0, width, 32.0));
+            })
+            .expect("the bars render");
+        }
+        let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").expect("a theme"));
+        let style = |mut group: Div| {
+            let style = group.style();
+            (
+                style.corner_radii.clone(),
+                style.padding.clone(),
+                style.size.clone(),
+            )
+        };
+        let pill = style(toolbar_group(&tokens));
+        assert_eq!(pill.0.top_left, Some(px(PILL_RADIUS_PX).into()));
+        assert_eq!(pill.1.left, Some(px(3.0).into()));
+        assert_eq!(pill.2.height, Some(px(32.0).into()));
+        let docked = style(bar_group(&tokens));
+        assert_eq!(docked.0.top_left, Some(px(10.0).into()));
     }
 
     #[test]
@@ -871,27 +1428,44 @@ pub fn focus_ring(tokens: &Tokens) -> gpui_kit::BoxShadow {
     }
 }
 
-/// Top corners of the shell's cards are 24px, concentric with the 32px pill toolbars and their 8px
-/// inset. Bottom corners use `ShellGeometry::shell_corner_px` (14px), concentric with the native
-/// macOS `NSWindow` corner across the 4px inset.
-pub const SHELL_TOP_CORNER_PX: f32 = 24.0;
-
-/// The corners of a shell card. Every card has the same ones, whatever stands beside it.
+/// The corners of a shell card: the window's 18px less the 4px inset. Every card has the same
+/// ones, whatever stands beside it.
 #[must_use]
 pub fn card_corners(geometry: &conn_theme::ShellGeometry) -> gpui_kit::Corners<gpui_kit::Pixels> {
-    let (top, bottom) = (px(SHELL_TOP_CORNER_PX), px(geometry.shell_corner_px));
-    gpui_kit::Corners {
-        top_left: top,
-        top_right: top,
-        bottom_left: bottom,
-        bottom_right: bottom,
+    gpui_kit::Corners::all(px(geometry.shell_corner_px))
+}
+
+/// The surface of every shell card: the thread list, the thread and the right panel. In dark it
+/// is translucent over the outer shell. In light it keeps the colour it has over the sidebar
+/// colour, whatever the outer shell behind it.
+#[must_use]
+pub fn card_fill(tokens: &Tokens) -> conn_theme::Rgba {
+    match tokens.appearance {
+        Appearance::Light => composite_over(tokens.shell_inner_fill, tokens.sidebar),
+        Appearance::Dark => tokens.shell_inner_fill,
     }
+}
+
+/// The neutral grey the design lab puts behind the dark shell, in place of the window's material.
+const SHELL_BACKDROP: conn_theme::Rgba =
+    conn_theme::Rgba::new(41.0 / 255.0, 41.0 / 255.0, 41.0 / 255.0, 1.0);
+
+/// [`card_fill`] as an opaque colour, for what has to hide something and still read as the card:
+/// a bar over a page, a file's gutter, a sticky header.
+#[must_use]
+pub fn card_solid_fill(tokens: &Tokens) -> conn_theme::Rgba {
+    let shell = composite_over(tokens.shell_fill, SHELL_BACKDROP);
+    composite_over(card_fill(tokens), shell)
 }
 
 /// How far above a card's bottom edge scrolling content with fills of its own ends, when those
 /// fills reach the card's sides (diff rows, the file viewer's line numbers). GPUI clips to
 /// rectangles; from here up the 14px corner is within half a point of the straight side.
 pub const CARD_BOTTOM_CLEAR_PX: f32 = 10.0;
+
+/// The same for a scrolling list whose rows stand [`BAR_INSET_PX`] from the card's side: from here
+/// up they are inside the curve.
+pub const CARD_LIST_CLEAR_PX: f32 = BAR_INSET_PX;
 
 /// The shell measures the card content during layout. CEF frames touching its corners
 /// use the same radii, even when a toolbar or footer separates one edge from the card.
@@ -956,6 +1530,106 @@ impl CardClip {
             bottom_right: radius(gpui_kit::Anchor::BottomRight),
         }
     }
+}
+
+/// Whether `at` is in `bounds` rounded by `corners`: a press outside the curve is not on what is
+/// painted inside it.
+#[must_use]
+pub fn rounded_contains(
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    corners: gpui_kit::Corners<gpui_kit::Pixels>,
+    at: gpui_kit::Point<gpui_kit::Pixels>,
+) -> bool {
+    if !bounds.contains(&at) {
+        return false;
+    }
+    let corners = corners.clamp_radii_for_quad_size(bounds.size);
+    let center = bounds.center();
+    let radius = match (at.x < center.x, at.y < center.y) {
+        (true, true) => corners.top_left,
+        (false, true) => corners.top_right,
+        (true, false) => corners.bottom_left,
+        (false, false) => corners.bottom_right,
+    };
+    let dx =
+        (radius - (at.x - bounds.left()).min(bounds.right() - at.x)).max(gpui_kit::Pixels::ZERO);
+    let dy =
+        (radius - (at.y - bounds.top()).min(bounds.bottom() - at.y)).max(gpui_kit::Pixels::ZERO);
+    f32::from(dx).hypot(f32::from(dy)) <= f32::from(radius)
+}
+
+/// Paints with `paint` inside `bounds` rounded by `corners`, for what GPUI only clips to
+/// rectangles: a video surface. `paint` runs once for each strip of [`rounded_strips`].
+pub fn paint_rounded(
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    corners: gpui_kit::Corners<gpui_kit::Pixels>,
+    window: &mut Window,
+    mut paint: impl FnMut(&mut Window),
+) {
+    for bounds in rounded_strips(bounds, corners, window.scale_factor()) {
+        window.with_content_mask(Some(gpui_kit::ContentMask { bounds }), &mut paint);
+    }
+}
+
+/// `bounds` rounded by `corners`, as rectangles from top to bottom that do not overlap: the
+/// straight part in one piece, and each corner in rows of a device pixel, of which equal
+/// neighbours are one.
+fn rounded_strips(
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    corners: gpui_kit::Corners<gpui_kit::Pixels>,
+    scale: f32,
+) -> Vec<gpui_kit::Bounds<gpui_kit::Pixels>> {
+    let corners = corners.clamp_radii_for_quad_size(bounds.size);
+    let device = |v: gpui_kit::Pixels| f32::from(v) * scale;
+    let (left, right) = (
+        device(bounds.left()).round(),
+        device(bounds.right()).round(),
+    );
+    let (top, bottom) = (
+        device(bounds.top()).round(),
+        device(bounds.bottom()).round(),
+    );
+    // How far a corner's curve is from the side, in the row whose middle is `from_end` from the
+    // top or the bottom.
+    let inset = |radius: gpui_kit::Pixels, from_end: f32| {
+        let radius = device(radius);
+        let up = (radius - from_end).max(0.0);
+        (radius - (radius * radius - up * up).max(0.0).sqrt()).round()
+    };
+    let row = |y: f32| {
+        let (above, below) = (y + 0.5 - top, bottom - y - 0.5);
+        (
+            inset(corners.top_left, above).max(inset(corners.bottom_left, below)),
+            inset(corners.top_right, above).max(inset(corners.bottom_right, below)),
+        )
+    };
+    let head = device(corners.top_left.max(corners.top_right)).ceil();
+    let tail = device(corners.bottom_left.max(corners.bottom_right)).ceil();
+    let straight = ((top + head).min(bottom), (bottom - tail).max(top + head));
+    let mut strips: Vec<(f32, f32, (f32, f32))> = Vec::new();
+    let mut add = |from: f32, to: f32, insets: (f32, f32)| match strips.last_mut() {
+        Some(last) if last.2 == insets => last.1 = to,
+        _ if to > from => strips.push((from, to, insets)),
+        _ => {}
+    };
+    let rows =
+        |from: f32, to: f32| (0..(to - from).max(0.0) as usize).map(move |n| from + n as f32);
+    for y in rows(top, straight.0) {
+        add(y, y + 1.0, row(y));
+    }
+    add(straight.0, straight.1, (0.0, 0.0));
+    for y in rows(straight.1, bottom) {
+        add(y, y + 1.0, row(y));
+    }
+    strips
+        .into_iter()
+        .map(|(from, to, insets)| {
+            gpui_kit::Bounds::from_corners(
+                point(px((left + insets.0) / scale), px(from / scale)),
+                point(px((right - insets.1) / scale), px(to / scale)),
+            )
+        })
+        .collect()
 }
 
 /// The padding between a timeline card's edge and its body.

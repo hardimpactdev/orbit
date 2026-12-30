@@ -215,10 +215,7 @@ fn every_reason_and_refusal_has_plain_words() {
         }
     }
     assert_eq!(hold_text(None), Refused::AtOnce(CANNOT_MERGE));
-    for code in RECORDED
-        .into_iter()
-        .chain([MAIN_RED, "tasks.pr_merge.brand_new"])
-    {
+    for code in RECORDED.into_iter().chain(["tasks.pr_merge.brand_new"]) {
         let words = match refusal_text(code) {
             Refused::Never => continue,
             Refused::AtOnce(text) | Refused::Stale(text) => text,
@@ -400,10 +397,7 @@ async fn a_merge_refusal_is_a_problem_at_once_after_an_hour_or_never(_app: Appli
     let id = task("waiting_for_review").await;
     workflow(id, json!({"Approved": HEAD})).await;
     let mut seen = [0; 3];
-    for code in RECORDED
-        .into_iter()
-        .chain([MAIN_RED, "tasks.pr_merge.brand_new"])
-    {
+    for code in RECORDED.into_iter().chain(["tasks.pr_merge.brand_new"]) {
         refuse(id, Some(code)).await;
         let mut set = Vec::new();
         for minutes in [0, 59, 60, 6000] {

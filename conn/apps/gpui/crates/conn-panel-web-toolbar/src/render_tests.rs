@@ -6,10 +6,12 @@ use std::rc::Rc;
 
 use conn_theme::Tokens;
 use conn_web_toolbar::model::ToolbarData;
-use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::prelude::*;
+use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds,
-    WindowOptions, px, size,
+    AnyWindowHandle, Bounds, Context, Entity, MouseButton, Pixels, Point, TestAppContext, Window,
+    WindowBounds, WindowOptions, canvas, div, point, px, size,
 };
 use serde_json::{Value, json};
 
@@ -121,6 +123,183 @@ pub(crate) fn has(cx: &mut TestAppContext, window: AnyWindowHandle, label: &str)
     .unwrap_or(false)
 }
 
+/// A panel with a page over a bar, `width` wide: how Browser and the API panel host it.
+struct DockHost {
+    bar: Entity<WebToolbar>,
+    area: Rc<Cell<Option<conn_web::Rect>>>,
+    width: f32,
+    /// Where the page was pressed, from its own corner.
+    pressed: Vec<(f32, f32)>,
+    renders: usize,
+}
+
+impl Render for DockHost {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        self.renders += 1;
+        let area = self.area.clone();
+        let bar = self
+            .bar
+            .read(cx)
+            .is_visible()
+            .then(|| WebToolbar::element(&self.bar, cx));
+        div()
+            .flex()
+            .flex_col()
+            .w(px(self.width))
+            .h(px(600.0))
+            .child(
+                div()
+                    .id("page")
+                    .test_support()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|host, event: &gpui_kit::MouseDownEvent, _, _| {
+                            let page = host.area.get().expect("page bounds");
+                            host.pressed.push((
+                                f32::from(event.position.x) - page.x,
+                                f32::from(event.position.y) - page.y,
+                            ));
+                        }),
+                    )
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                area.set(Some(conn_web::Rect {
+                                    x: f32::from(bounds.origin.x),
+                                    y: f32::from(bounds.origin.y),
+                                    width: f32::from(bounds.size.width),
+                                    height: f32::from(bounds.size.height),
+                                }));
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    ),
+            )
+            .children(bar)
+    }
+}
+
+/// A mounted [`DockHost`] and its docked bar.
+struct Dock {
+    window: AnyWindowHandle,
+    host: Entity<DockHost>,
+    bar: Entity<WebToolbar>,
+}
+
+impl Dock {
+    fn mount(cx: &mut TestAppContext) -> Self {
+        let dock = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let theme = conn_theme::theme_by_id("dark-ocean").expect("built-in theme");
+            let tokens = Tokens::derive(&theme);
+            apply_kit_theme(&tokens, cx);
+            let area = Rc::new(Cell::new(None));
+            let bar = cx.new(|cx| {
+                let view = Rc::new(RefCell::new(None));
+                let mut bar = WebToolbar::new(tokens, view, area.clone(), cx).docked();
+                bar.orbit.panic_on_hub_for_test();
+                bar.height_path =
+                    std::env::temp_dir().join(format!("conn-dock-{}.json", cx.entity_id()));
+                bar.resize.preferred = 384.0;
+                bar
+            });
+            let shown = bar.clone();
+            let (window, host) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Point::default(),
+                        size(px(1000.0), px(800.0)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    window.activate_window();
+                    cx.new(|_| DockHost {
+                        bar: shown,
+                        area,
+                        width: 900.0,
+                        pressed: Vec::new(),
+                        renders: 0,
+                    })
+                },
+            )
+            .expect("window opens");
+            Self { window, host, bar }
+        });
+        // The window's activation resets the pointer: have it behind us.
+        cx.run_until_parked();
+        dock
+    }
+
+    fn draw<R>(
+        &self,
+        cx: &mut TestAppContext,
+        f: impl FnOnce(&mut Window, &mut gpui_kit::App) -> R,
+    ) -> R {
+        cx.update_window(self.window, |_, window, cx| {
+            window.render_frame(cx);
+            f(window, cx)
+        })
+        .expect("the window is open")
+    }
+
+    fn resize(&self, cx: &mut TestAppContext, width: f32) {
+        cx.update(|cx| {
+            self.host.update(cx, |host, cx| {
+                host.width = width;
+                cx.notify();
+            });
+        });
+    }
+
+    fn bounds(&self, cx: &mut TestAppContext, id: &str) -> Option<Bounds<Pixels>> {
+        let id = gpui_kit::SharedString::from(id.to_owned());
+        self.draw(cx, |window, _| window.try_find(id).map(|el| el.bounds()))
+    }
+
+    fn item(&self, cx: &mut TestAppContext, id: PanelId) -> Option<Bounds<Pixels>> {
+        self.bounds(cx, &format!("laravel-toolbar-item-{}", id.key()))
+    }
+
+    fn click(&self, cx: &mut TestAppContext, id: PanelId) {
+        let id = gpui_kit::SharedString::from(format!("laravel-toolbar-item-{}", id.key()));
+        self.draw(cx, |window, cx| window.click(id, cx));
+    }
+
+    /// Moves the pointer and lets the hover delays pass.
+    fn point_at(&self, cx: &mut TestAppContext, at: Point<Pixels>) {
+        self.draw(cx, |window, cx| window.pointer_move(at, None, cx));
+        // The delay starts once its task ran.
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(150));
+        cx.run_until_parked();
+    }
+
+    /// Presses the page at `at`; the presses it got so far, from its own corner.
+    fn press(&self, cx: &mut TestAppContext, at: Point<Pixels>) -> Vec<(f32, f32)> {
+        self.draw(cx, |window, cx| {
+            window.pointer_move(at, None, cx);
+            window.pointer_down(at, MouseButton::Left, cx);
+            window.pointer_up(at, MouseButton::Left, cx);
+        });
+        cx.read(|cx| self.host.read(cx).pressed.clone())
+    }
+}
+
+const METRICS: [PanelId; 4] = [
+    PanelId::Timings,
+    PanelId::Memory,
+    PanelId::Database,
+    PanelId::Models,
+];
+
 #[gpui_kit::test]
 fn the_bar_shows_the_page_request_and_its_counters(cx: &mut TestAppContext) {
     let (window, bar) = mount(cx);
@@ -142,6 +321,166 @@ fn the_bar_shows_the_page_request_and_its_counters(cx: &mut TestAppContext) {
         "Eloquent models",
     ] {
         assert!(has(cx, window, label), "{label}");
+    }
+
+    // Docked under a page, with a route no bar has room for.
+    let dock = Dock::mount(cx);
+    let mut long = payload_value();
+    long["request"]["route_name"] =
+        json!("admin.catalogue.books.editions.reviews.moderation.index");
+    let long = data(long);
+    cx.update(|cx| {
+        dock.bar.update(cx, |bar, cx| {
+            bar.on_page_data(Some(long), "https://dock.test/", cx);
+        });
+    });
+    let mut shown = Vec::new();
+    let mut routes = Vec::new();
+    for width in [900.0, 672.0, 671.0, 520.0, 440.0, 399.0, 360.0, 300.0] {
+        dock.resize(cx, width);
+        let bar = dock.bounds(cx, "laravel-toolbar-bar").expect("the bar");
+        assert_eq!(bar.size, size(px(width), px(37.0)), "{width}");
+        assert_eq!(bar.bottom(), px(600.0), "{width}");
+        assert_eq!(
+            dock.item(cx, PanelId::Environment).is_some(),
+            width >= 672.0,
+            "{width}: the versions"
+        );
+        let metrics = METRICS.map(|id| dock.item(cx, id));
+        let count = metrics.iter().flatten().count();
+        assert!(
+            metrics[..count].iter().all(Option::is_some),
+            "{width}: the last metric goes first"
+        );
+        // Whatever is there is whole and in the bar, Orbit at every width.
+        let request = dock.item(cx, PanelId::Request).expect("the request");
+        let orbit = dock.item(cx, PanelId::Orbit).expect("Orbit");
+        assert_eq!(orbit.size, size(px(24.0), px(24.0)), "{width}");
+        let mut end = bar.left();
+        let row = [dock.item(cx, PanelId::Requests), Some(request)]
+            .into_iter()
+            .chain(metrics)
+            .chain([Some(orbit), dock.item(cx, PanelId::Environment)]);
+        for item in row.flatten() {
+            assert!(
+                item.left() >= end + px(2.0),
+                "{width}: {item:?} after {end}"
+            );
+            assert_eq!(item.top(), bar.top() + px(7.0), "{width}");
+            assert_eq!(item.size.height, px(24.0), "{width}");
+            end = item.right();
+        }
+        assert_eq!(end, bar.right() - px(6.0), "{width}: the bar is full");
+        shown.push(count);
+        routes.push(request.size.width);
+    }
+    assert_eq!(shown[0], 4, "{shown:?}");
+    // The versions leave at 672px and make room for what they pushed out.
+    assert!(shown[2] >= shown[1], "{shown:?}");
+    assert!(shown[2..].is_sorted_by(|a, b| a >= b), "{shown:?}");
+    assert!(shown[6] < 4, "{shown:?}");
+    assert_eq!(routes[2], routes[3], "a route has at most 18 characters");
+    assert!(routes[5] < routes[4], "and 12 in a narrow bar: {routes:?}");
+
+    // Narrow, Orbit opens on hover and stays on a click, without asking the Hub.
+    dock.resize(cx, 360.0);
+    let orbit = dock.item(cx, PanelId::Orbit).expect("Orbit").center();
+    let request = dock.item(cx, PanelId::Request).expect("a request").center();
+    let page = point(px(180.0), px(40.0));
+    dock.point_at(cx, orbit);
+    assert!(has(cx, dock.window, "orbit panel"), "hovered");
+    dock.point_at(cx, page);
+    assert!(!has(cx, dock.window, "orbit panel"), "left");
+    dock.click(cx, PanelId::Orbit);
+    let sheet = dock.bounds(cx, "laravel-toolbar-sheet").expect("a flyout");
+    let load = dock
+        .bounds(cx, "laravel-toolbar-orbit-load")
+        .expect("its button");
+    assert!(load.right() < sheet.right(), "{load:?} in {sheet:?}");
+    dock.point_at(cx, request);
+    assert!(has(cx, dock.window, "request panel"), "over the pinned one");
+    let sheet = dock.bounds(cx, "laravel-toolbar-sheet").expect("a flyout");
+    // The pointer crosses the bar's edge on its way, faster than the delay.
+    let edge = point(request.x, sheet.bottom() + px(3.0));
+    dock.draw(cx, |window, cx| window.pointer_move(edge, None, cx));
+    dock.point_at(cx, sheet.center());
+    assert!(has(cx, dock.window, "request panel"), "kept by the pointer");
+    dock.point_at(cx, page);
+    assert!(
+        has(cx, dock.window, "orbit panel"),
+        "the pinned one is back"
+    );
+
+    // The flyout is in line with the containers, right over the bar, and keeps its height.
+    let bar = dock.bounds(cx, "laravel-toolbar-bar").expect("the bar");
+    let sheet = dock.bounds(cx, "laravel-toolbar-sheet").expect("a flyout");
+    assert_eq!(sheet.left(), bar.left() + px(4.0));
+    assert_eq!(sheet.right(), bar.right() - px(4.0));
+    assert_eq!(sheet.bottom(), bar.top());
+    assert_eq!(sheet.size.height, px(384.0));
+    dock.draw(cx, |window, cx| {
+        let grip = sheet.origin + point(px(100.0), px(20.0));
+        window.drag(grip, grip - point(px(0.0), px(40.0)), cx);
+    });
+    let sheet = dock.bounds(cx, "laravel-toolbar-sheet").expect("a flyout");
+    assert_eq!(sheet.size.height, px(424.0));
+    let path = cx.read(|cx| dock.bar.read(cx).height_path.clone());
+    assert_eq!(
+        super::read_panel_height(&path),
+        424.0,
+        "the height is saved"
+    );
+    std::fs::remove_file(&path).expect("the saved height");
+    dock.draw(cx, |window, cx| {
+        let grip = sheet.origin + point(px(100.0), px(20.0));
+        window.drag(grip, point(grip.x, px(1.0)), cx);
+    });
+    let sheet = dock.bounds(cx, "laravel-toolbar-sheet").expect("a flyout");
+    assert_eq!(sheet.top(), px(4.0), "4px of the page stay above it");
+    std::fs::remove_file(&path).expect("the saved height");
+
+    // What a query asks for still leaves the bar as an event.
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let sink = seen.clone();
+    cx.update(|cx| {
+        cx.subscribe(&dock.bar, move |_, event: &WebToolbarEvent, _| {
+            sink.borrow_mut().push(event.clone());
+        })
+        .detach();
+        dock.bar.update(cx, |bar, cx| {
+            bar.set_project_root(Some("/srv/app".into()), cx);
+            bar.toggle(PanelId::Database, cx);
+        });
+    });
+    dock.draw(cx, |window, cx| {
+        window.click("source-query.0", cx);
+        window.click("open-query-0", cx);
+    });
+    assert_eq!(
+        &*seen.borrow(),
+        &[
+            WebToolbarEvent::OpenSource {
+                file: "app/Models/Post.php".to_owned(),
+                line: Some(10),
+            },
+            WebToolbarEvent::OpenQuery("select * from `posts` where id = 1".to_owned()),
+        ]
+    );
+
+    // An open panel follows the width it is given at once, with nothing else to redraw it.
+    cx.update(|cx| {
+        dock.bar
+            .update(cx, |bar, cx| bar.toggle(PanelId::Requests, cx))
+    });
+    for (width, wide) in [(900.0, true), (360.0, false), (900.0, true)] {
+        dock.resize(cx, width);
+        cx.run_until_parked();
+        let column = cx
+            .update_window(dock.window, |_, window, _| {
+                window.try_find("sort-requests-component").is_some()
+            })
+            .expect("window");
+        assert_eq!(column, wide, "{width}");
     }
 }
 
@@ -428,9 +767,51 @@ fn an_api_response_with_toolbar_headers_shows_the_bar_under_the_response(cx: &mu
     });
     assert!(cx.update(|cx| bar.read(cx).is_visible()));
     assert!(has(cx, window, "Timings"));
+    // A host that does not dock it has the bar as it was.
+    let undocked = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(id).bounds()
+        })
+        .expect("window")
+    };
+    let row = undocked(cx, "laravel-toolbar-bar");
+    assert_eq!(row.size.height, px(48.0));
+    let requests = undocked(cx, "laravel-toolbar-item-requests");
+    assert_eq!(requests.origin, point(px(10.0), px(12.5)));
     // Another project's tab starts empty.
     cx.update(|cx| bar.update(cx, |bar, cx| bar.set_tab_key("api:other", cx)));
     assert!(!cx.update(|cx| bar.read(cx).is_visible()));
+
+    // Docked, the API panel has one bar under the response, and none before it has data.
+    let dock = Dock::mount(cx);
+    dock.resize(cx, 500.0);
+    assert_eq!(dock.bounds(cx, "laravel-toolbar-bar"), None);
+    cx.update(|cx| {
+        dock.bar.update(cx, |bar, cx| {
+            bar.set_tab_key("api:project", cx);
+            bar.receive_api_response(
+                &draft,
+                &response(vec![ApiHeader::new(
+                    "x-toolbar",
+                    base64_json(&payload_value()),
+                )]),
+                cx,
+            );
+        });
+    });
+    let bars = dock.draw(cx, |window, _| {
+        window
+            .find_all_by_label("Laravel toolbar")
+            .iter()
+            .map(|bar| bar.bounds())
+            .collect::<Vec<_>>()
+    });
+    let page = dock.bounds(cx, "page").expect("the response");
+    assert_eq!(bars.len(), 1);
+    assert_eq!(bars[0].size, size(px(500.0), px(37.0)));
+    assert_eq!(bars[0].top(), page.bottom());
+    assert!(dock.item(cx, PanelId::Orbit).is_some());
 }
 
 fn payload_value() -> Value {
@@ -687,6 +1068,50 @@ mod bridge {
         load_page(cx, &bar, &unrelated, None);
         assert!(!cx.update(|cx| bar.read(cx).is_visible()));
         assert!(!has(cx, window, "Request details"));
+
+        // Docked with a panel pinned: the page has its whole area and its input back.
+        let dock = Dock::mount(cx);
+        let full = dock.bounds(cx, "page").expect("the page");
+        load_page(cx, &dock.bar, &html, None);
+        dock.click(cx, PanelId::Timings);
+        let sheet = dock.bounds(cx, "laravel-toolbar-sheet").expect("a panel");
+        let page = dock.bounds(cx, "page").expect("the page");
+        assert_eq!(full.bottom() - page.bottom(), px(37.0));
+        let on_sheet = sheet.center();
+        let on_bar = point(px(450.0), page.bottom() + px(18.0));
+        assert_eq!(
+            dock.press(cx, on_sheet),
+            [],
+            "the panel takes its own input"
+        );
+
+        // The page paints frames: neither the bar nor its open panel is rendered for them.
+        dock.point_at(cx, point(px(450.0), px(20.0)));
+        dock.draw(cx, |_, _| {});
+        let renders = |cx: &mut TestAppContext| {
+            cx.read(|cx| {
+                let bar = dock.bar.read(cx).renders_for_test;
+                (dock.host.read(cx).renders, bar)
+            })
+        };
+        // Only a notified view draws here: a forced frame would render everything.
+        let (page_before, bar_before) = renders(cx);
+        for _ in 0..5 {
+            cx.update(|cx| dock.host.update(cx, |_, cx| cx.notify()));
+            cx.run_until_parked();
+        }
+        assert_eq!(renders(cx), (page_before + 5, bar_before));
+        cx.update(|cx| dock.bar.update(cx, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        assert_eq!(renders(cx).1, bar_before + 1, "its own change still shows");
+
+        cx.update(|cx| dock.bar.update(cx, |bar, cx| bar.on_load_start(cx)));
+        load_page(cx, &dock.bar, &unrelated, None);
+        assert_eq!(dock.bounds(cx, "page"), Some(full), "no strip is left");
+        assert_eq!(dock.bounds(cx, "laravel-toolbar-sheet"), None);
+        let at = |at: Point<Pixels>| (f32::from(at.x), f32::from(at.y));
+        dock.press(cx, on_sheet);
+        assert_eq!(dock.press(cx, on_bar), [at(on_sheet), at(on_bar)]);
     }
 
     #[gpui_kit::test]
@@ -713,9 +1138,29 @@ mod bridge {
         assert!(!shown(cx, &bar).2, "the old id's payload is not taken");
         // A reply naming another request than the one asked about is refused too.
         let (other_id, _) = details(&other);
-        cx.update(|cx| bar.update(cx, |bar, cx| bar.on_details(&other_id, raw, cx)));
+        cx.update(|cx| bar.update(cx, |bar, cx| bar.on_details(&other_id, raw.clone(), cx)));
         assert!(!shown(cx, &bar).2, "a mismatched payload is refused");
         assert!(!has(cx, window, "Timings"));
+
+        // Docked with a panel pinned, a late reply brings neither back over the next page.
+        let dock = Dock::mount(cx);
+        let full = dock.bounds(cx, "page").expect("the page");
+        load_page(cx, &dock.bar, &large, None);
+        dock.click(cx, PanelId::Request);
+        assert!(has(cx, dock.window, "request panel"));
+        cx.update(|cx| {
+            dock.bar.update(cx, |bar, cx| {
+                bar.on_load_start(cx);
+                bar.on_details(&id, raw.clone(), cx);
+            });
+        });
+        assert_eq!(dock.bounds(cx, "page"), Some(full), "before the next page");
+        load_page(cx, &dock.bar, &load(fixture!("unrelated")), None);
+        cx.update(|cx| dock.bar.update(cx, |bar, cx| bar.on_details(&id, raw, cx)));
+        assert_eq!(dock.bounds(cx, "page"), Some(full), "after it");
+        assert_eq!(dock.bounds(cx, "laravel-toolbar-bar"), None);
+        let bottom = point(px(450.0), full.bottom() - px(10.0));
+        assert_eq!(dock.press(cx, bottom), [(450.0, 590.0)]);
     }
 
     #[gpui_kit::test]

@@ -18,6 +18,8 @@
 //!    other source: a pair that is missing or does not verify fails the phase, and nothing is built in its place. Only
 //!    a commit that is not on `main` (or a checkout the published builds do not fit) builds the rest locally.
 //!    A published runtime must then name the commit and the guest must hold and run exactly what was handed over.
+//!    A new task copy ([`prove_seed`]) is checked out at a newer commit than its seed and keeps the seed's fleet: the
+//!    record must name the seed's commit and the identity that runs, else the phase fails here, before any change.
 //! 3. The inner Hub answers `/api/v1/hub/status` with its database and NATS up; a kept runtime from before that
 //!    route answers `/api/v1/gateway/status`.
 //! 4. **Agents:** every node runs the Hub's agent (the SHA-256 of its running process's executable is that of
@@ -355,7 +357,7 @@ impl Inside for Session<'_> {
     }
 }
 
-fn unhealthy(check: &str, detail: impl std::fmt::Display) -> ActionError {
+pub(super) fn unhealthy(check: &str, detail: impl std::fmt::Display) -> ActionError {
     ActionError::coded(UNHEALTHY, format_args!("{check}: {detail}"))
 }
 
@@ -956,6 +958,28 @@ pub fn converge(
     records: &Records,
     origin: Origin<'_>,
 ) -> Result<Value, ActionError> {
+    phase(sh, fleet, commit, records, Some(origin))
+}
+
+/// Proves that a new task copy's fleet is the one its seed of `commit` was proved with ([`runtime::seeded`]) and is
+/// healthy, whatever commit the workspace is at.
+pub fn prove_seed(
+    sh: &mut impl Inside,
+    fleet: &NestedFleet,
+    commit: &str,
+    records: &Records,
+) -> Result<Value, ActionError> {
+    phase(sh, fleet, commit, records, None)
+}
+
+/// The phase of [`converge`] and, without an `origin` to take a runtime from, of [`prove_seed`].
+fn phase(
+    sh: &mut impl Inside,
+    fleet: &NestedFleet,
+    commit: &str,
+    records: &Records,
+    origin: Option<Origin<'_>>,
+) -> Result<Value, ActionError> {
     let mut last = sh.now();
     let budget = Budget(last + Duration::from_secs(PHASE_SECONDS));
     let mut lap = |now: Instant| {
@@ -984,24 +1008,27 @@ pub fn converge(
         runtime::Identity::starting,
     )?;
     let version = runtime_commit(sh, fleet);
-    let [record, pending, recorded] = read_records_and_sync_tools(sh, records, &origin.tools)?;
-    let record = serde_json::from_str(record.trim()).ok();
-    let pending = serde_json::from_str(pending.trim()).ok();
-    let rt = runtime::ensure(
-        sh,
-        &budget,
-        commit,
-        runtime::Found {
-            version: version.as_deref(),
-            identity: &before,
-            record,
-            pending,
-            nodes: &fleet.nodes,
-        },
-        origin,
-        &records.staging,
-        &records.pending,
-    )?;
+    let no_tools = Tools::default();
+    let tools = origin.as_ref().map_or(&no_tools, |o| &o.tools);
+    let [record, pending, recorded] = read_records_and_sync_tools(sh, records, tools)?;
+    let rt = match origin {
+        None => runtime::seeded(commit, &before, &record)?,
+        Some(origin) => runtime::ensure(
+            sh,
+            &budget,
+            commit,
+            runtime::Found {
+                version: version.as_deref(),
+                identity: &before,
+                record: serde_json::from_str(record.trim()).ok(),
+                pending: serde_json::from_str(pending.trim()).ok(),
+                nodes: &fleet.nodes,
+            },
+            origin,
+            &records.staging,
+            &records.pending,
+        )?,
+    };
     let mut changed = Vec::new();
     if let Some((hub, agent)) = &rt.expected {
         changed.push("runtime");
@@ -2210,6 +2237,18 @@ systemctl() {{
         converge(sh, &fleet(), C1, &records(), Origin::local())
     }
 
+    /// [`unchanged`] with a provenance record that does not parse.
+    pub(in super::super) fn corrupt() -> Fleet {
+        Fleet {
+            provenance: "{\"commit\":".into(),
+            ..recorded()
+        }
+    }
+
+    pub(in super::super) fn prove_seed_c1(sh: &mut Fleet) -> Result<Value, ActionError> {
+        prove_seed(sh, &fleet(), C1, &records())
+    }
+
     fn fleet() -> NestedFleet {
         NestedFleet {
             api: "http://10.232.2.11:8080".into(),
@@ -2787,6 +2826,105 @@ systemctl() {{
             assert!(
                 err.message().contains("not c1c1"),
                 "the fake publishes its head, C2: {err}"
+            );
+        }
+    }
+
+    /// A new task copy at `main`'s tip C2, whose binaries CI has not published, made of the seed of C1: the fleet stays
+    /// the seed's, waits for its units and passes the same health checks, and the record still names the seed's commit.
+    #[test]
+    fn a_new_task_copy_ahead_of_its_seed_keeps_the_fleet_the_seed_proved() {
+        let mut sh = recorded();
+        assert_eq!(sh.head, C2);
+        // The seed's runtime was built for C3 and kept for C1 by a docs-only deploy.
+        sh.runtime_commit = C3.into();
+        let guests: Vec<_> = std::iter::once(fleet().hub).chain(fleet().nodes).collect();
+        sh.stopped = guests.clone();
+        sh.boot_reads = 3;
+        let before = sh.provenance.clone();
+        let out = prove_seed(&mut sh, &fleet(), C1, &records()).unwrap();
+        assert_eq!(out["commit"], C1);
+        assert_eq!(out["started"], json!(guests));
+        assert_eq!(out["runtime"]["kept"], "record");
+        assert_eq!(out["changed"], json!([]));
+        assert_eq!(out["converged"], false);
+        assert_eq!(sh.pauses, 9, "three retries for each of the three guests");
+        assert_eq!(sh.provenance.trim(), before);
+        assert!(sh.planned.is_empty() && sh.built.is_empty() && sh.pushed.is_empty());
+        assert!(
+            !sh.ran
+                .iter()
+                .any(|r| r == RUNTIME_REFRESH || r.starts_with(FLEET_TOOL))
+        );
+
+        let mut down = recorded();
+        down.nats_down = true;
+        let err = prove_seed(&mut down, &fleet(), C1, &records()).unwrap_err();
+        assert_eq!(err.code(), UNHEALTHY);
+        assert!(!err.message().contains("provenance"), "{err}");
+    }
+
+    /// Whatever else would let [`converge`] keep, repair or publish a runtime, a new task copy without its seed's exact
+    /// proof fails before anything in the fleet changes.
+    #[test]
+    fn a_new_task_copy_without_its_seeds_exact_proof_fails_before_any_change() {
+        type Change = fn(&mut Fleet);
+        let cases: [(&str, Change); 8] = [
+            ("no readable provenance record", |f| f.provenance.clear()),
+            // VERSION names the seed's commit and the runtime holds the workspace's build: `converge` would keep it.
+            ("no readable provenance record", |f| {
+                f.provenance.clear();
+                f.target = Some((f.current_hub(), f.hub_agent.clone()));
+            }),
+            ("record is corrupt", |f| *f = corrupt()),
+            ("names another commit", |f| {
+                f.provenance = serde_json::to_string(&record(C2)).unwrap();
+            }),
+            // `converge` would publish these binaries again.
+            ("names another commit", |f| {
+                f.provenance = serde_json::to_string(&record(C3)).unwrap();
+                f.target = Some((BUILT_GW.into(), BUILT_AG.into()));
+                f.pending = serde_json::to_string(&runtime::Pending {
+                    commit: C1.into(),
+                    hub_sha256: BUILT_GW.into(),
+                    agent_sha256: BUILT_AG.into(),
+                    hub: runtime::Built::Build { commit: C1.into() },
+                    agent: runtime::Built::Build { commit: C1.into() },
+                    proved: None,
+                })
+                .unwrap();
+            }),
+            ("names another runtime or agent", |f| {
+                f.runtime_id = "999999999999".into();
+            }),
+            ("names another runtime or agent", |f| {
+                f.hub_agent = OLD.into();
+            }),
+            ("does not run its runtime's binaries", |f| {
+                f.running_hub = Some(OLD.into());
+            }),
+        ];
+        for (why, change) in cases {
+            let mut sh = recorded();
+            change(&mut sh);
+            let (provenance, pending) = (sh.provenance.clone(), sh.pending.clone());
+            let err = prove_seed(&mut sh, &fleet(), C1, &records()).unwrap_err();
+            assert_eq!(err.code(), UNHEALTHY, "{why}");
+            assert!(err.message().contains(why), "{why}: {err}");
+            assert!(err.message().contains(C1), "{why}: {err}");
+            assert_eq!((sh.provenance, sh.pending), (provenance, pending), "{why}");
+            assert!(
+                sh.planned.is_empty() && sh.built.is_empty() && sh.pushed.is_empty(),
+                "{why}"
+            );
+            assert!(sh.pushed_tools.is_empty(), "{why}");
+            assert!(
+                !sh.ran.iter().any(|r| r.starts_with("su ")
+                    || r.starts_with("bash ")
+                    || r.starts_with(RUNTIME_REFRESH)
+                    || r.starts_with(FLEET_TOOL)),
+                "{why}: {:#?}",
+                sh.ran
             );
         }
     }
