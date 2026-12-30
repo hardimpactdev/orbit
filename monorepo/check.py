@@ -32,6 +32,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import platform
 import posixpath
@@ -858,7 +859,8 @@ DIRECT_TEST_LIMIT = 4  # directly changed crates, over all three workspaces
 # Too slow for a local check (over half of Orbit's test time), or outside CI's default test filter.
 HOSTED_TEST_PACKAGES = {"orbit-hub", ci_plan.PROOF}
 # orbit-hub runs only the tests of its changed modules.
-HUB_ROOT = "crates/hub/src/main.rs"
+HUB_FOLDER = "crates/hub"
+HUB_ROOT = f"{HUB_FOLDER}/src/main.rs"
 HUB_TARGETED_TEST_LABEL = "targeted unit tests of orbit-hub"
 HUB_TARGETED_TEST_LIMIT = 80  # tests, over all changed modules
 DIRECT_INTEGRATION_TEST_LABEL = "changed integration tests"
@@ -978,11 +980,13 @@ RUST_PLAIN_STRING = re.compile(r'"[\w./-]+"')
 RUST_ATTRIBUTE = r"\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*"
 RUST_INNER_ATTRIBUTES = re.compile(rf"\s*(?:#!{RUST_ATTRIBUTE})*")
 RUST_ITEM = re.compile(rf"(?P<attributes>(?:#{RUST_ATTRIBUTE})+)"
-                       r"|\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?(?P<module>\w+)\s*(?P<end>[;{])|[{}]")
+                       r"|\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?(?P<module>\w+)\s*(?P<end>[;{])"
+                       r"|\bmacro_rules\s*!\s*(?:r#)?(?P<macro>\w+)\s*(?=[({\[])|[{}]")
+RUST_BRACKET = re.compile(r"[(\[{]|[)\]}]")
 RUST_TEST = re.compile(r"#\[(?:[\w:]+::)?test(?:\b|\s*\()")
 RUST_CFG = re.compile(r"\[\s*cfg\s*\(([^\]]*)\)\s*\]")
 RUST_PATH = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
-# What holds in a local Linux test build. The commands turn no Cargo feature on.
+# What holds in a local Linux test build, beside the crate's default features (default_features).
 RUST_LINUX_TEST_CFG = {("test", ""), ("unix", ""), ("debug_assertions", ""), ("target_os", "linux"),
                        ("target_family", "unix")}
 
@@ -1006,8 +1010,21 @@ def rust_code(text: str) -> str:
     return "".join(out) + text[at:]
 
 
-def rust_built(attributes: str) -> bool:
-    """Whether every `cfg` in `attributes` holds in a local Linux test build."""
+def default_features(manifest: dict) -> set[str]:
+    """The features of the package itself that a plain `cargo test -p <package>` turns on."""
+    features, enabled = manifest.get("features", {}), set()
+    pending = ["default"] if "default" in features else []
+    while pending:
+        name = pending.pop()
+        # `dep:<crate>` and `<crate>/<feature>` turn on nothing a `cfg` of this package sees.
+        if name not in enabled and not re.search("[:/]", name):
+            enabled.add(name)
+            pending += features.get(name, ())
+    return enabled
+
+
+def rust_built(attributes: str, features: set[str]) -> bool:
+    """Whether every `cfg` in `attributes` holds in a local Linux test build with these Cargo features."""
     def holds(tokens: list[str]) -> bool:
         name = tokens.pop(0)
         if tokens[:1] == ["("]:
@@ -1023,34 +1040,56 @@ def rust_built(attributes: str) -> bool:
         if tokens[:1] == ["="]:
             value = tokens[1].strip('"')
             del tokens[:2]
-        return (name, value) in RUST_LINUX_TEST_CFG
+        return value in features if name == "feature" else (name, value) in RUST_LINUX_TEST_CFG
     return all(holds(re.findall(r'\w+|"[^"]*"|[(),=]', cfg)) for cfg in RUST_CFG.findall(attributes))
 
 
-def rust_tests(root: str) -> tuple[dict[str, list[str]], Counter]:
+def rust_group_end(code: str, at: int) -> int:
+    """The end of the bracketed group that opens at `at`. Rust source always balances its brackets."""
+    depth = 0
+    for bracket in RUST_BRACKET.finditer(code, at):
+        depth += 1 if bracket.group() in "([{" else -1
+        if not depth:
+            return bracket.end()
+    return len(code)
+
+
+def rust_tests(root: str, features: set[str]) -> tuple[dict[str, list[str]], Counter]:
     """The module tree of the crate root `root`, read without a build: each file's module paths, and how many tests
-    each module (inline ones included) runs itself on Linux without `--ignored`."""
+    each module (inline ones included) runs itself on Linux with `features` and without `--ignored`. A module that
+    defines or calls a macro which writes tests has no known count: math.inf."""
     files: dict[str, list[str]] = {}
     tests: Counter = Counter()
+    sources: dict[str, str] = {}
+    macros: set[str] = set()  # those that write tests
+
+    def runs(attributes: str) -> bool:
+        return bool(RUST_TEST.search(attributes)) and "#[ignore" not in attributes and rust_built(attributes, features)
+
+    def scope_built(code: str, at: int) -> bool:
+        """Whether the inner attributes of the file or inline module that starts at `at` keep it in the build."""
+        return rust_built(RUST_INNER_ATTRIBUTES.match(code, at).group(), features)
 
     def walk(file: str, module: tuple[str, ...], owns_folder: bool, parents: tuple[str, ...]) -> None:
         if file in parents or not (ROOT / file).is_file():
             return
         code = rust_code((ROOT / file).read_text(encoding="utf-8", errors="replace"))
-        if not rust_built(RUST_INNER_ATTRIBUTES.match(code).group()):
+        if not scope_built(code, 0):
             return
         files.setdefault(file, []).append("::".join(module))
+        sources[file] = code
         folder = posixpath.dirname(file)
         # The crate root, a mod.rs and a #[path] file look for their modules beside them, any other file in its folder.
         children = folder if owns_folder else file.removesuffix(".rs")
         scopes: list[tuple[str, bool]] = []  # (inline module or "", built) of each open brace
-        attributes, attributes_end = "", -1
-        for item in RUST_ITEM.finditer(code):
+        attributes, attributes_end, at = "", -1, 0
+        while item := RUST_ITEM.search(code, at):
+            at = item.end()
             built = all(live for _, live in scopes)
             inline = [name for name, _ in scopes if name]
             if item["attributes"]:
-                attributes, attributes_end = item["attributes"], item.end()
-                if built and RUST_TEST.search(attributes) and "#[ignore" not in attributes and rust_built(attributes):
+                attributes, attributes_end = item["attributes"], at
+                if built and runs(attributes):
                     tests["::".join((*module, *inline))] += 1
                 continue
             if item.group() == "}":
@@ -1061,10 +1100,17 @@ def rust_tests(root: str) -> tuple[dict[str, list[str]], Counter]:
                 scopes.append(("", True))
                 continue
             own = attributes if attributes_end == item.start() else ""
+            if item["macro"]:
+                body, at = at, rust_group_end(code, at)
+                if built and rust_built(own, features) and any(
+                        runs(found["attributes"] or "") for found in RUST_ITEM.finditer(code, body, at)):
+                    macros.add(item["macro"])
+                    tests["::".join((*module, *inline))] = math.inf
+                continue
             name = item["module"]
             if item["end"] == "{":
-                scopes.append((name, rust_built(own)))
-            elif built and rust_built(own):
+                scopes.append((name, rust_built(own, features) and scope_built(code, at)))
+            elif built and rust_built(own, features):
                 child = (*module, *inline, name)
                 base = "/".join((children, *inline))
                 if path := RUST_PATH.search(own):
@@ -1076,12 +1122,18 @@ def rust_tests(root: str) -> tuple[dict[str, list[str]], Counter]:
                     walk(f"{base}/{name}/mod.rs", child, True, (*parents, file))
 
     walk(root, (), True, ())
+    if macros:
+        # A macro's tests belong to the module that calls it, often another file than the one that defines it.
+        call = re.compile(rf"\b(?:{'|'.join(sorted(macros))})\s*!\s*[(\[{{]")
+        for file, code in sources.items():
+            if call.search(code):
+                tests.update(dict.fromkeys(files[file], math.inf))
     return files, tests
 
 
 def hub_test_filters(paths: list[str]) -> list[str]:
     """The changed orbit-hub modules whose tests are few enough to run locally, without those inside another one."""
-    files, tests = rust_tests(HUB_ROOT)
+    files, tests = rust_tests(HUB_ROOT, default_features(ci_plan.read_toml(ROOT / HUB_FOLDER / "Cargo.toml")))
 
     def inside(module: str, parent: str) -> bool:
         return f"{module}::".startswith(f"{parent}::")
@@ -1096,17 +1148,37 @@ def hub_test_filters(paths: list[str]) -> list[str]:
     return filters if total <= HUB_TARGETED_TEST_LIMIT else []
 
 
+def integration_roots(folder: str, manifest: dict) -> dict[str, str]:
+    """The root file of each integration test target that `cargo test --test <name>` can run for the crate at `folder`:
+    its [[test]] entries, and those Cargo discovers in `tests/`."""
+    found = {}
+    for path in (ROOT / folder / "tests").glob("[!.]*"):
+        root = path if path.suffix == ".rs" else path / "main.rs"
+        if root.is_file():
+            found[path.stem if root == path else path.name] = root.relative_to(ROOT).as_posix()
+    declared = {test["name"]: posixpath.normpath(posixpath.join(folder, test["path"])) if "path" in test
+                else found.get(test["name"], f"{folder}/tests/{test['name']}.rs") for test in manifest.get("test", ())}
+    # Cargo skips a target without its features, and one without the harness runs no #[test].
+    features = default_features(manifest)
+    roots = {test["name"]: declared[test["name"]] for test in manifest.get("test", ())
+             if test.get("harness", True) and features.issuperset(test.get("required-features", ()))}
+    if manifest["package"].get("autotests", True):
+        roots |= {name: root for name, root in found.items()
+                  if name not in declared and root not in declared.values()}
+    return roots
+
+
 def integration_targets(paths: list[str], folder: str) -> list[str]:
-    """The integration test targets of the crate at `folder` that hold a changed file and at least one runnable test.
-    Like Cargo's discovery: `tests/<name>.rs`, and `tests/<name>/` only with a main.rs."""
-    roots = {}
-    for path in paths:
-        if path.startswith(f"{folder}/tests/") and path.endswith(".rs") and (ROOT / path).is_file():
-            name, _, rest = path.removeprefix(f"{folder}/tests/").partition("/")
-            root = f"{folder}/tests/{name}/main.rs" if rest else path
-            if (ROOT / root).is_file():
-                roots[name if rest else name.removesuffix(".rs")] = root
-    return sorted(name for name, root in roots.items() if rust_tests(root)[1].total())
+    """The integration test targets of the crate at `folder` whose module tree holds a changed file and at least one
+    runnable test."""
+    manifest = ci_plan.read_toml(ROOT / folder / "Cargo.toml")
+    features = default_features(manifest)
+    selected = []
+    for name, root in integration_roots(folder, manifest).items():
+        files, tests = rust_tests(root, features)
+        if tests.total() and not files.keys().isdisjoint(paths):
+            selected.append(name)
+    return sorted(selected)
 
 
 def add_direct_tests(paths: list[str], steps: list[Step], info: dict, *, graphs=None, workspace=None) -> None:

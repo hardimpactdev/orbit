@@ -2656,6 +2656,8 @@ esac
             found[s.group, name] = (s.cwd, tail[1:-2:2])
         return found
 
+    PACKAGE = '[package]\nname = "c"\n'
+
     @contextlib.contextmanager
     def rust_tree(self, files):
         with tempfile.TemporaryDirectory() as folder, patch.object(check, "ROOT", Path(folder)):
@@ -2701,6 +2703,7 @@ esac
             return "#[test]\nfn t() {}\n" * count
         limit = check.HUB_TARGETED_TEST_LIMIT
         with self.rust_tree({
+            "crates/hub/Cargo.toml": self.PACKAGE,
             check.HUB_ROOT: "mod full; mod half; mod rest; mod one; mod wide; mod near; mod over_near;",
             f"{self.HUB}/full.rs": tests(limit), f"{self.HUB}/half.rs": "mod inner;" + tests(limit // 2),
             f"{self.HUB}/half/inner.rs": tests(1), f"{self.HUB}/rest.rs": tests(limit - limit // 2 - 1),
@@ -2754,7 +2757,7 @@ esac
             **{f"c/src/{name}.rs": "#[test] fn a() {}" for name in
                ("line", "block", "quoted", "raw", "mac", "windows", "other", "untested")},
         }):
-            files, tests = check.rust_tests("c/src/main.rs")
+            files, tests = check.rust_tests("c/src/main.rs", set())
         self.assertEqual(files, {
             "c/src/main.rs": [""], "c/src/plain/mod.rs": ["plain"], "c/src/plain/child.rs": ["plain::child"],
             "c/src/plain/child/leaf.rs": ["plain::child::leaf"], "c/shared/support.rs": ["renamed"],
@@ -2771,6 +2774,12 @@ esac
             # A folder is a target only with a main.rs.
             (["crates/orbit-bus/tests/bus/fleet.rs"], {("orbit", "orbit-bus"): (".", ["bus"])}),
             (["crates/proto/tests/support/mod.rs"], {}),
+            # A module of a target, in a folder without a main.rs.
+            (["conn/crates/conn-orbit/tests/restored_remote/reauthorization.rs"],
+             {("conn-core", "conn-orbit"): ("conn", ["restored_remote"])}),
+            # Built only with `runner`, a default feature of the crate.
+            (["conn/crates/conn-database/tests/helper_stdio.rs"],
+             {("conn-core", "conn-database"): ("conn", ["helper_stdio"])}),
             (["conn/crates/conn-state/tests/reducers.rs"], {("conn-core", "conn-state"): ("conn", ["reducers"])}),
             # An Orbit member too: tested once.
             (["contracts/hub-shared-operations/tests/session_contract.rs"],
@@ -2782,6 +2791,7 @@ esac
 
     def test_integration_targets_need_a_runnable_test_and_a_main_file(self):
         with self.rust_tree({
+            "c/Cargo.toml": self.PACKAGE,
             "c/tests/plain.rs": "#[test] fn a() {}", "c/tests/ignored.rs": "#[test] #[ignore] fn a() {}",
             "c/tests/mac.rs": '//! Doc.\n#![cfg(target_os = "macos")]\n#[test] fn a() {}',
             "c/tests/feature.rs": '#![cfg(feature = "runner")]\n#[test] fn a() {}',
@@ -2793,6 +2803,119 @@ esac
             paths = [str(p.relative_to(check.ROOT)) for p in check.ROOT.rglob("*") if p.is_file()]
             for order in (sorted(paths), sorted(paths, reverse=True)):
                 self.assertEqual(check.integration_targets([*order, "c/tests/deleted.rs"], "c"), ["plain", "suite"])
+
+    def test_integration_targets_are_the_ones_cargo_builds(self):
+        test = "#[test] fn a() {}"
+        declared = '''
+            [features]
+            default = ["on"]
+            on = []
+            off = []
+            [[test]]
+            name = "renamed"
+            path = "tests/original.rs"
+            [[test]]
+            name = "elsewhere"
+            path = "checks/run.rs"
+            [[test]]
+            name = "plain"
+            [[test]]
+            name = "folder"
+            [[test]]
+            name = "own_main"
+            harness = false
+            [[test]]
+            name = "enabled"
+            required-features = ["on"]
+            [[test]]
+            name = "disabled"
+            required-features = ["off"]
+        '''
+        files = {
+            "c/tests/original.rs": "mod shared; " + test, "c/checks/run.rs": "mod beside; " + test,
+            "c/checks/beside.rs": "", "c/tests/plain.rs": test, "c/tests/folder/main.rs": test,
+            "c/tests/own_main.rs": test, "c/tests/enabled.rs": test, "c/tests/disabled.rs": test,
+            "c/tests/found.rs": 'mod shared; #[path = "found/part.rs"] mod part;', "c/tests/found/part.rs": test,
+            "c/tests/shared.rs": "", "c/tests/suite/main.rs": test,
+        }
+        for autotests, discovered in (("", ["found", "suite"]), ("autotests = true\n", ["found", "suite"]),
+                                      ("autotests = false\n", [])):
+            with self.subTest(autotests=autotests), self.rust_tree(
+                    {**files, "c/Cargo.toml": self.PACKAGE + autotests + declared}):
+                for paths, expected in (
+                    (files, sorted(["elsewhere", "enabled", "folder", "plain", "renamed", *discovered])),
+                    (["c/tests/original.rs"], ["renamed"]), (["c/checks/beside.rs"], ["elsewhere"]),
+                    (["c/tests/found/part.rs"], [t for t in discovered if t == "found"]),
+                    # Every target that holds the changed module.
+                    (["c/tests/shared.rs"], sorted(["renamed", *(t for t in discovered if t == "found")])),
+                    (["c/tests/own_main.rs", "c/tests/disabled.rs"], []),
+                ):
+                    self.assertEqual(check.integration_targets(list(paths), "c"), expected)
+
+    def test_default_features_decide_what_is_built(self):
+        manifest = {"features": {
+            "default": ["a", "dep:x", "x/y", "x?/z"], "a": ["b", "implicit"], "b": ["a"], "off": ["other"], "other": []}}
+        self.assertEqual(check.default_features(manifest), {"default", "a", "b", "implicit"})
+        self.assertEqual(check.default_features({}), set())
+        self.assertEqual(check.default_features({"features": {"off": []}}), set())
+        table = '[features]\ndefault = ["on"]\non = ["deep"]\ndeep = []\noff = []\n'
+        gated = "".join(f'#[cfg(feature = "{name}")] mod {name}; ' for name in ("deep", "off"))
+        with self.rust_tree({
+            "c/Cargo.toml": self.PACKAGE + table, "crates/hub/Cargo.toml": self.PACKAGE + table,
+            check.HUB_ROOT: gated, **{f"{self.HUB}/{name}.rs": "#[test] fn a() {}" for name in ("deep", "off")},
+            **{f"c/tests/{name}.rs": f'#![cfg(feature = "{name}")]\n#[test] fn a() {{}}' for name in ("deep", "off")},
+            "c/tests/without.rs": '#[cfg(not(feature = "deep"))] #[test] fn a() {}',
+        }):
+            self.assertEqual(check.integration_targets(
+                [f"c/tests/{name}.rs" for name in ("deep", "off", "without")], "c"), ["deep"])
+            self.assertEqual(check.hub_test_filters([f"{self.HUB}/{name}.rs" for name in ("deep", "off")]), ["deep"])
+
+    def test_a_macro_that_writes_tests_has_no_known_count(self):
+        test = "#[test] fn a() {}"
+        for body, unbounded in (
+            ("{ ($($n:ident)*) => { $(#[test] fn $n() { if true {} })* }; }", True),
+            ("( ($n:ident) => [ #[tokio::test(start_paused = true)] async fn $n() {} ] );", True),
+            ("[ ($n:ident) => { #[laravel::test(app = app)] async fn $n() {} } ];", True),
+            ("{ ($n:ident) => { #[test] #[ignore] fn $n() {} }; }", False),
+            ('{ ($n:ident) => { #[cfg(target_os = "macos")] #[test] fn $n() {} }; }', False),
+            ("{ () => {{ let quoted = \"#[test] fn a() {}\"; quoted }}; }", False),
+        ):
+            with self.subTest(body=body), self.rust_tree({
+                "crates/hub/Cargo.toml": self.PACKAGE, "c/Cargo.toml": self.PACKAGE,
+                check.HUB_ROOT: "mod outer; mod beside;", f"{self.HUB}/beside.rs": test,
+                f"{self.HUB}/outer.rs": f"mod writer; mod caller; mod plain; {test}",
+                f"{self.HUB}/outer/writer.rs": f"macro_rules! cases {body} {test}",
+                f"{self.HUB}/outer/caller.rs": f"cases! {{ a }} {test}", f"{self.HUB}/outer/plain.rs": test,
+                "c/tests/written.rs": f"macro_rules! cases {body} cases!(a);",
+            }):
+                def filters(*names):
+                    return check.hub_test_filters([f"{self.HUB}/{name}.rs" for name in names])
+                self.assertEqual(filters("outer", "beside"), ["beside"] if unbounded else ["beside", "outer"])
+                self.assertEqual(filters("outer/writer"), [] if unbounded else ["outer::writer"])
+                self.assertEqual(filters("outer/caller"), [] if unbounded else ["outer::caller"])
+                self.assertEqual(filters("outer/plain"), ["outer::plain"])
+                self.assertEqual(check.integration_targets(["c/tests/written.rs"], "c"), ["written"] if unbounded else [])
+        # The one macro of orbit-hub writes no test.
+        _, tests = check.rust_tests(check.HUB_ROOT, set())
+        self.assertNotIn(check.math.inf, tests.values())
+
+    def test_inner_cfgs_decide_for_their_file_or_inline_module(self):
+        mac = '#![cfg(target_os = "macos")]'
+        with self.rust_tree({
+            "c/Cargo.toml": self.PACKAGE, "c/tests/top.rs": f"//! Doc.\n#![allow(unused)]\n{mac}\n#[test] fn a() {{}}",
+            "c/tests/inline.rs": f"mod mac {{ {mac} mod part; #[test] fn a() {{}} mod deep {{ #[test] fn b() {{}} }} }}",
+            "c/tests/inline/mac/part.rs": "#[test] fn a() {}", "c/tests/mac/part.rs": "#[test] fn a() {}",
+            "c/tests/both.rs": f'''
+                mod mac {{ #![allow(unused)] {mac} #[test] fn a() {{}} }}
+                mod linux {{ #![cfg(target_os = "linux")] #[test] fn a() {{}} }}
+                #[test] fn a() {{}}
+            ''',
+        }):
+            self.assertEqual(check.integration_targets(
+                [p.relative_to(check.ROOT).as_posix() for p in check.ROOT.rglob("*.rs")], "c"), ["both"])
+            self.assertEqual(check.rust_tests("c/tests/both.rs", set())[1], {"linux": 1, "": 1})
+            self.assertEqual(check.rust_tests("c/tests/inline.rs", set()), ({"c/tests/inline.rs": [""]}, {}))
+            self.assertEqual(check.rust_tests("c/tests/top.rs", set()), ({}, {}))
 
     def test_too_many_changed_integration_targets_stay_in_hosted_ci(self):
         agent = [f"crates/agent/tests/{name}.rs" for name in
