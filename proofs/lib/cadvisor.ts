@@ -51,3 +51,27 @@ export function lineGaps(found: Series[], { from, to, every, counter = false }: 
   });
   return gaps;
 }
+
+/// What keeps the samples of an Instance on its old Node, `source`, and on its new one, `destination`, from showing that it moved
+/// between the seconds `left` and `arrived`. A query by the ID alone cannot tell: for five minutes the old samples answer it. So the
+/// new Node needs samples of its own, enough for a rate, and the old one has none from after the move. The Nodes are scraped at
+/// different seconds, so over the move up to `every` seconds are missing on either side. A `counter` has to grow on the new Node.
+export function moveGaps(source: Series[], destination: Series[], { left, arrived, every, counter = false }: { left: number; arrived: number; every: number; counter?: boolean }): string[] {
+  if (source.length !== 1) return [`${source.length} lines on the old Node`];
+  if (destination.length !== 1) return [`${destination.length} lines on the new Node`];
+  const samples = (series: Series) => series.values.map(([at, value]) => [at, Number(value)] as const);
+  const [old, fresh] = [samples(source[0]!), samples(destination[0]!).filter(([at]) => at > left)];
+  if (fresh.length < 2) return [`${fresh.length} samples on the new Node, a rate needs 2`];
+  const gaps: string[] = [];
+  const last = old.findLast(([at]) => at < left)?.[0];
+  if (last === undefined) gaps.push("no line on the old Node before the move");
+  if (old.some(([at]) => at > arrived)) gaps.push("the old Node still measures it after the move");
+  const over = fresh[0]![0] - (last ?? fresh[0]![0]), allowed = 2 * every + (arrived - left);
+  if (over > allowed) gaps.push(`${Math.round(over)} s without a sample over the move, ${Math.round(allowed)} s allowed`);
+  fresh.slice(1).forEach(([at], i) => {
+    const gap = at - fresh[i]![0];
+    if (gap > every) gaps.push(`${Math.round(gap)} s without a sample on the new Node, ${every} s allowed`);
+  });
+  if (counter && fresh.at(-1)![1] <= fresh[0]![1]) gaps.push("the counter does not grow on the new Node");
+  return gaps;
+}

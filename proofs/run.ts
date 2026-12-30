@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { resolveConnServer } from "./lib/apps";
 import { checkHost, enabled as golden } from "./lib/golden";
-import { bin, sha, verifiedBuild } from "./lib/candidates";
+import { bin, proofSources, sha, verifiedBuild } from "./lib/candidates";
 import { buildConnServer } from "./lib/conn-server";
 import { diagnostic, serialize } from "./lib/diagnostics";
 import { buildLive, runLive, type Live } from "./lib/live";
@@ -663,7 +663,7 @@ if (import.meta.main) {
   const passed = results.every((r) => r.ok) && !leaked.length && !stopping;
   console.log(table(results, total_ms));
   if (leaked.length) console.error("Leaked resources:\n" + leaked.join("\n"));
-  const summary = { passed, build_sha: sha(), project, pool: sharedPool, slot: base, build_ms: built, total_ms, lanes: results, leaked };
+  const summary = { passed, build_sha: sha(), sources: proofSources(), project, pool: sharedPool, slot: base, build_ms: built, total_ms, lanes: results, leaked };
   writeFileSync(out + "/summary.json", serialize(summary) + "\n");
   console.log(`Summary: ${out}/summary.json`);
   process.exitCode = passed ? 0 : 1;

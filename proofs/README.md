@@ -22,7 +22,7 @@ python3 -m unittest discover -s proofs/offline # the Python fixtures' own checks
 
 Filters combine: `--world a --only firewall --shard 1/1`. Shards are the same on every machine and split by expected length (`seconds` in [run.ts](run.ts)), where one shard takes as long as its longest lane.
 
-`run.ts` builds the candidates for `HEAD` if needed, and this checkout's Conn Server only when a chosen proof runs an agent (`conn` in [run.ts](run.ts)). That build is kept until a file in `conn/` or `contracts/` changes. It then brings up its worlds side by side, runs the proofs of each with a reset between them, binds each receipt to the running build, and always tears down. It writes logs, receipts and `summary.json` to `--out`, and fails if anything of its own is left behind.
+`run.ts` builds the candidates for `HEAD` if needed, and this checkout's Conn Server only when a chosen proof runs an agent (`conn` in [run.ts](run.ts)). That build is kept until a file in `conn/` or `contracts/` changes. It then brings up its worlds side by side, runs the proofs of each with a reset between them, binds each receipt to the running build and to the proof's own sources, and always tears down. A proof that ran from a file that is not the commit's is not bound, and fails. It writes logs, receipts and `summary.json` to `--out`, and fails if anything of its own is left behind.
 
 `--rust-live` runs the ignored `live_nats_` tests of the Hub's crates, four at a time. Alone it runs only them. With any filter it adds them beside the chosen worlds. `bun proofs/lib/live.ts` builds them once, with the number of tests each binary holds, and a binary passes only when that many ran and passed.
 
@@ -84,6 +84,14 @@ The default size is Beast's, a host with 16 threads and 128 GB. Set `CPUS`, `MEM
 
 Keep `--world-slots 3` at this size. With four, eight worlds start at once and some proofs run into their time limits. The swap is needed too: a world freezes a sleeping Instance and swaps it out. The disk is that large because the templates take 120 GiB, and a run that bakes new ones keeps the old until then. With 256 GiB it filled up.
 
+### Inside a container
+
+A machine that is itself a container, such as an Instance with a nested fleet, has no loop devices and no virtual machines, so it runs only topologies without `machines`. It keeps golden worlds as above, with these differences:
+
+- Both pools are made by hand, as directories on a Btrfs filesystem that do not exist yet: the one for `ORBIT_PROOF_POOL`, and for each slot `incus storage create golden-<topology>-<slot> btrfs source=<directory> user.proof-golden=pool`. The volumes notice by themselves that such a pool is an idmapped mount.
+- The machine has at least a million ids to give to a guest.
+- Guests need names and ports 80 and 443 of the internet from the bridge. Where the machine has only a proxy, something on it has to answer their DNS and pass their connections on to that proxy. A reserved address, such as one of `198.18.0.0/15`, is no use for that: an Instance's own proxy refuses it.
+
 ### Pull requests
 
 [proofs-spike.yml](../.github/workflows/proofs-spike.yml) builds everything once on a GitHub machine, then runs one shard on each proof machine, the Rust tests beside the first. It stays off until the repository variable `ORBIT_PROOF_CI_ENABLED` is `true`.
@@ -126,7 +134,7 @@ The other [fixtures](fixtures) are small services a proof starts in a guest: a c
 
 Baking it downloads what its proofs would otherwise wait for: the database and Metrics images by the digests Orbit pins, and the Composer packages of the two PHP applications in [fixtures/php-bridge](fixtures/php-bridge). Inside a proof Composer runs without a network. The downloads left are the Agent's own: the pinned Mailpit release when a Node takes `mail-dev`, `prometheus-node-exporter` from Ubuntu's archive, and the two earlier releases a rollout of provider versions starts from, Grok and CLIProxyAPI, which an Agent takes from their vendors only.
 
-Its Nodes enroll by their bridge address, so none has a WireGuard interface. The fleet's mail is only served on one, and `tunnel` in [lib/tunnel.ts](lib/tunnel.ts) gives two Nodes a real tunnel that holds their addresses. A receipt names the processes of the Hub and the Agents, so a proof leaves them running. One that needs an Agent away for a moment stops it with `SIGSTOP` (`agentAway` in [lib/lifecycle.ts](lib/lifecycle.ts)). One whose product flow restarts a service says so with `restarts`, and its receipt then names the last processes. Every binary is hashed again either way.
+Its Nodes enroll by their bridge address, so none has a WireGuard interface. The fleet's mail is only served on one, and `tunnel` in [lib/tunnel.ts](lib/tunnel.ts) gives two Nodes a real tunnel that holds their addresses. A receipt names the processes of the Hub and the Agents, so a proof leaves them running. One that needs an Agent away for a moment stops it with `SIGSTOP` (`agentAway` in [lib/lifecycle.ts](lib/lifecycle.ts)). One whose product flow restarts a service says so with `restarts`, best with the guests it does that on, so that a restart anywhere else still fails it. Its receipt then names the last processes. Every binary is hashed again either way.
 
 | Proof | What it proves | Warm |
 | --- | --- | --- |

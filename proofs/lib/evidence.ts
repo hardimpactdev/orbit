@@ -1,6 +1,7 @@
 import { expect } from "bun:test";
 import { writeFileSync } from "node:fs";
-import { readWorld, type World } from "./incus";
+import { proofSources } from "./candidates";
+import { readWorld, type Guest, type World } from "./incus";
 import { automaticTimings, operationTimings, resetTimings } from "./api";
 import { attest } from "./world";
 import type { Topology } from "./topology";
@@ -36,14 +37,27 @@ export async function section<T>({ facts }: Observations, name: string, work: ()
   return result;
 }
 
+type Process = { guest: Guest; service: string; pid: number };
+// The processes that are not those from before. A proof that restarts a service names the guests it does that on, and only
+// theirs may have another PID. `true` lets every one go.
+export function changed(before: Process[], after: Process[], restarts: boolean | readonly Guest[]) {
+  if (restarts === true) return [];
+  const pids = (rows: Process[]) => new Map(rows.map(({ guest, service, pid }) => [guest + " " + service, { guest, pid }]));
+  const [old, now] = [pids(before), pids(after)];
+  return [...new Set([...old.keys(), ...now.keys()])].filter((name) => {
+    const [was, is] = [old.get(name), now.get(name)];
+    return !was || !is || (was.pid !== is.pid && !(restarts || []).includes(is.guest));
+  });
+}
+
 // Keep observations as they arrive. A release may legitimately replace a PID between the
 // enrollment snapshot and the final sample used by diff. So may a proof whose product flow
-// restarts a service, which says so with `restarts`. Every binary is hashed again either way.
+// restarts a service, which says on which guests with `restarts`. Every binary is hashed again either way.
 export async function record(
   topology: Topology,
   chart: string,
   run: (w: World, observations: Observations, initial: Awaited<ReturnType<typeof attest>>) => Promise<void>,
-  { restarts = false } = {},
+  { restarts = false }: { restarts?: boolean | readonly Guest[] } = {},
 ) {
   if (!isChart(chart)) throw Error("invalid proof chart, expected family/command");
   const start = Date.now();
@@ -54,14 +68,15 @@ export async function record(
     const w = readWorld();
     if (w.topology !== topology) throw Error("wrong proof topology");
     const { build_sha, candidates, release, image_fingerprint, ips, commits } = w;
-    Object.assign(receipt, { world: w.id, build_sha, candidates, release, image_fingerprint, ips, commits });
+    Object.assign(receipt, { sources: proofSources(), world: w.id, build_sha, candidates, release, image_fingerprint, ips, commits });
     const initial = await attest(w);
     Object.assign(receipt, { initial });
     if (initial.digest !== w.attestation_digest) throw Error("world changed since enrollment");
     await run(w, observations, initial);
     const identity = await attest(w);
     Object.assign(receipt, { identity });
-    if (!w.release && !restarts && initial.digest !== identity.digest) throw Error("processes changed during proof");
+    const others = w.release ? [] : changed(initial.processes, identity.processes, restarts);
+    if (others.length) throw Error("processes changed during proof: " + others.join(", "));
     receipt.passed = true;
   } catch (error) {
     const message = diagnostic(error);

@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
 import { request } from "../lib/api";
-import { byInstance, cadvisorGaps, lineGaps, type Series } from "../lib/cadvisor";
+import { byInstance, cadvisorGaps, lineGaps, moveGaps, type Series } from "../lib/cadvisor";
 import { protect } from "../lib/diagnostics";
 import { record, section } from "../lib/evidence";
 import { ask, fixture } from "../lib/fixture";
 import { boot, exec, incusAsync, script, until, type Guest } from "../lib/incus";
 import { development, instances, records } from "../lib/instances";
+import { agentPid } from "../lib/lifecycle";
 
 // `other` has Docker for its database servers. `bare` hosts production Instances without it.
 const node = "dev", other = "app-a", bare = "app-b", hub: Guest = "gateway";
@@ -19,7 +20,7 @@ const simulated = { first: 900001, count: 22 };
 test(
   "Metrics scrape every Node and awake Instance for real, replace an old cAdvisor in place without a break in any Instance's line, and leave no trace when they go",
   () =>
-    record("app", "metrics/enable", async (w, observations) => {
+    record("app", "metrics/enable", async (w, observations, initial) => {
       const { facts, outcomes } = observations;
       const { ok, call, run, refuse, quiet, project, create, awake, power, destroy, show, online } = instances(w, observations);
       const [ip, otherIp, bareIp] = [w.ips[node], w.ips[other], w.ips[bare]];
@@ -400,8 +401,11 @@ test(
         await power(late.id, "wake");
         expect(measured(node, url)).toContain(late.id);
         // Moved to another Node: the same ID there, and no longer here. This world has one development Node, so only the cgroups move.
-        const memoryOf = (on: string, id: number, since: number) => samples(`container_memory_working_set_bytes{node="${on}",id=~".+_instance-${id}"}`, since);
-        await until("a scrape of both before they go", 150, () => [moved, late.id].every((id) => memoryOf(node, id, to).length === 1), true);
+        const both = ["cpu", "memory"] as const;
+        const metric = { cpu: "container_cpu_usage_seconds_total", memory: "container_memory_working_set_bytes" };
+        const of = (kind: (typeof both)[number], on: string, id: number, since: number) => samples(`${metric[kind]}{node="${on}",id=~".+_instance-${id}"}`, since);
+        await until("a scrape of both before they go", 150, () => [moved, late.id].every((id) => both.every((kind) => of(kind, node, id, to).length === 1)), true);
+        const left = seconds();
         legacyTool(node, ["unpayload", String(moved)]);
         legacyTool(bare, ["payloads", String(moved), "1"], "init.scope\nsystem.slice");
         await until("the moved Instance", 60, () => measured(bare, native).includes(moved) && !measured(node, url).includes(moved), true);
@@ -414,8 +418,9 @@ test(
         steady();
         expect(nativeProcess()).toBe(unit);
 
-        // Three scrapes after the replacement, and one of everything after the last change.
-        await until("scrapes after the last change", 240, () => count(to) >= 3 && count(removed) >= 1 && memoryOf(bare, moved, arrived).length === 1 && volume().kept < volume().scraped, true);
+        // Three scrapes after the replacement, one of everything after the last change, and enough of the new Node for a rate of its own.
+        const settledThere = () => both.every((kind) => (of(kind, bare, moved, arrived)[0]?.values.length ?? 0) >= 2);
+        await until("scrapes after the last change", 240, () => count(to) >= 3 && count(removed) >= 1 && settledThere() && volume().kept < volume().scraped, true);
         // The minute that is counted holds no scrape from before discovery told Prometheus about the new cAdvisor.
         await until("a minute of the new rule alone", 180, () => { const { series, kept } = volume(); return series > 0 && series <= kept; }, true);
         const now = volume();
@@ -445,22 +450,31 @@ test(
           const result = ask(w, node, `${prometheus}/api/v1/query_range?query=${encodeURIComponent(q)}&start=${end - steps * 15}&end=${end}&step=15`).data.result as Series[];
           return result.map(({ metric, values }) => ({ metric, whole: values.length === steps + 1 }));
         };
-        for (const kind of ["cpu", "memory"] as const) {
+        for (const kind of both)
           expect(range(byInstance(kind, [instance.id], ["node"]), from - scrape)).toEqual([{ metric: { node, orbit_instance: String(instance.id) }, whole: true }]);
-          expect(range(byInstance(kind, [moved]), to + 2 * scrape)).toEqual([{ metric: { orbit_instance: String(moved) }, whole: true }]);
+        // The moved one, from before it left until now. That line alone could still be made of the old Node's last five minutes, so each
+        // Node's own samples have to show the move, and the new Node's have to answer by themselves.
+        for (const kind of both) {
+          const source = of(kind, node, moved, start), destination = of(kind, bare, moved, left);
+          const times = (series: Series[]) => series.flatMap((s) => s.values.map(([at]) => Math.round(at - left)));
+          facts.push({ moved: kind, took: arrived - left, source: times(source), destination: times(destination) });
+          console.error("the moved Instance", kind, JSON.stringify({ took: arrived - left, source: times(source), destination: times(destination) }));
+          expect(moveGaps(source, destination, { left, arrived, every, counter: kind === "cpu" })).toEqual([]);
+          expect(range(byInstance(kind, [moved]), left - scrape)).toEqual([{ metric: { orbit_instance: String(moved) }, whole: true }]);
+          const answers = range(byInstance(kind, [moved], ["node"]), destination[0]!.values[1]![0]);
+          expect(answers.filter(({ metric }) => metric.node === bare)).toEqual([{ metric: { node: bare, orbit_instance: String(moved) }, whole: true }]);
         }
-        const places = query(byInstance("memory", [moved], ["node"])).map((s) => s.metric.node);
-        expect(places).toContain(bare);
         // The removed ones have a past and no present.
-        const last = (id: number) => Math.max(...memoryOf(node, id, start).flatMap((s) => s.values.map(([at]) => at)));
-        for (const id of [late.id, gone, moved]) {
-          expect(last(id)).toBeGreaterThan(to);
-          expect(last(id)).toBeLessThan(removed);
-        }
+        for (const kind of both)
+          for (const id of [late.id, gone, moved]) {
+            const last = Math.max(...of(kind, node, id, start).flatMap((s) => s.values.map(([at]) => at)));
+            expect(last).toBeGreaterThan(to);
+            expect(last).toBeLessThan(removed);
+          }
         steady();
       });
 
-      await section(observations, "a machine that goes off and on", async () => {
+      const agent = await section(observations, "a machine that goes off and on", async () => {
         const { before, prometheus: kept } = switched;
         const holds = () => {
           expect(cadvisor()).toMatchObject({ ...current, spec: switched.exporter.spec });
@@ -480,10 +494,13 @@ test(
         expect(targets().toSorted()).toEqual(before.targets.toSorted());
         // The whole machine.
         const { id, started } = cadvisor()!;
+        // Its Agent is still the one from the start. Only this may give it another.
+        expect(agentPid(w, node)).toBe(initial.processes.find(({ guest }) => guest === node)!.pid);
         await incusAsync("stop", `${w.id}-${node}`, "--timeout", "90");
         await boot(w, node);
         script(w, node, "mount -t tmpfs none /sys/class/hwmon");
         await online(node);
+        const agent = agentPid(w, node);
         await until("the stack after the start", 120, () => cadvisor()?.health === "healthy" && rule().jobs.length === 2, true);
         const back = seconds();
         expect(cadvisor()!.id).toBe(id);
@@ -500,6 +517,7 @@ test(
         expect(cadvisor()!.id).toBe(id);
         exec(w, node, ["docker", "rm", "--force", "proof-bystander"]);
         quiet(() => expect(ok("PATCH", "/instances/" + instance.id, { never_sleep: null }).data.never_sleep).toBe(false));
+        return agent;
       });
 
       await section(observations, "disabled and external exporters", async () => {
@@ -612,6 +630,7 @@ ss -Hltn 'sport = :9100 or sport = :19090 or sport = :13000 or sport = :19101 or
         outcomes.push({ id: "metrics", lane: "LIVE", status: "removed", code: "nothing left" });
       });
       facts.push({ call: call("GET", "/metrics/status").status });
-    }, { restarts: true }),
+      expect(agentPid(w, node)).toBe(agent);
+    }, { restarts: [node] }),
   1_800_000,
 );
