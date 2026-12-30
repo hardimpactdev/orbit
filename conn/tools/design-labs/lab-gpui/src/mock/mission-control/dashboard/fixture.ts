@@ -11,10 +11,10 @@ import { ago, now, ownerName } from "../processes/workload";
 import { ROUTES } from "../routes/fixture";
 import { SCHEDULES } from "../schedules/fixture";
 import { instanceById, instanceName, type Place, type StateName } from "../shared";
-import { startOf } from "./clock";
-import { NOW } from "./outlook";
-import { bySeriousness, shortName, standingOf, whereOf, type Safety } from "./safety";
-import { when } from "./words";
+import { startOf } from "../recording/clock";
+import { NOW } from "../recording/outlook";
+import { bySeriousness, shortName, standingOf, whereOf, type Safety } from "../recording/safety";
+import { when } from "../recording/words";
 
 /** A state in words. An ordinary one has no `state`. */
 export interface State {

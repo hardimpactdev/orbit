@@ -9,6 +9,7 @@ import { PERIODS } from "./clock";
 import type { History } from "./history";
 import { momentOf, spokenOf, type Entry, type Second, type Track, type Words } from "./tracks";
 import { clock, count as number, monthDay, percent, shortDay, weekday } from "./words";
+import "./recording.css";
 
 type Open = PageProps["open"];
 
@@ -52,7 +53,7 @@ const SecondNumber = ({ second, at }: { second: Second; at: number | undefined }
   const many = second.count(at);
   if (many === undefined) return null;
   return many ? (
-    <span className="mcx-dashboard-second" data-tone={second.bad ? "bad" : undefined}>
+    <span className="mcx-recording-second" data-tone={second.bad ? "bad" : undefined}>
       <b>{number(many)}</b> {second.words(many)}
     </span>
   ) : (
@@ -61,7 +62,7 @@ const SecondNumber = ({ second, at }: { second: Second; at: number | undefined }
 };
 
 const WordsUnder = ({ words: { text, change, tone } }: { words: Words }) => (
-  <span className="mcx-dashboard-words">
+  <span className="mcx-recording-words">
     {tone ? <Status state={tone === "busy" ? "running" : "attention"}>{text}</Status> : text}
     {change && <small>{change}</small>}
   </span>
@@ -83,24 +84,24 @@ export function Names({
   label: string;
 }) {
   return (
-    <ul className="mcx-dashboard-which" aria-label={label}>
+    <ul className="mcx-recording-which" aria-label={label}>
       {entries.map((entry) => {
         const words = (
           <>
-            {entry.drawn && <i className="mcx-dashboard-key" data-hue={hues[entry.key]} />}
-            <span className="mcx-dashboard-name">{entry.name}</span>
+            {entry.drawn && <i className="mcx-recording-key" data-hue={hues[entry.key]} />}
+            <span className="mcx-recording-name">{entry.name}</span>
             {entry.note && (
-              <span className="mcx-dashboard-note" data-tone={entry.tone}>
+              <span className="mcx-recording-note" data-tone={entry.tone}>
                 {entry.note}
               </span>
             )}
-            <span className="mcx-dashboard-value" data-standing={entry.standing}>
+            <span className="mcx-recording-value" data-standing={entry.standing}>
               {entry.value}
             </span>
           </>
         );
         const shared = {
-          className: "mcx-dashboard-entry",
+          className: "mcx-recording-entry",
           "data-tip": entry.tip,
           "data-pointed": entry.key === pointed || undefined,
           ...(onPoint && {
@@ -196,7 +197,7 @@ export function Recording({
   const middle = at === undefined ? 0 : middleOf(at, buckets, width);
   /** The starts of the days behind a chart, and the moment over it: cell after cell they make one line. */
   const times = (
-    <span className="mcx-dashboard-times" aria-hidden="true">
+    <span className="mcx-recording-times" aria-hidden="true">
       {ticks.map(({ at: index, left }) => index > 0 && <i key={index} style={{ left }} />)}
       {at !== undefined && <b style={{ left: middle }} />}
     </span>
@@ -204,7 +205,7 @@ export function Recording({
 
   return (
     <div
-      className="mcx-dashboard-recording"
+      className="mcx-recording"
       onPointerMove={follow}
       onPointerDown={follow}
       // A finger that is lifted leaves its moment to be read, until it touches something else
@@ -217,7 +218,7 @@ export function Recording({
         }
       }}
     >
-      <div className="mcx-dashboard-axis" data-moment={at !== undefined || undefined}>
+      <div className="mcx-recording-axis" data-moment={at !== undefined || undefined}>
         <small>{!history.from && `Against the ${PERIODS[history.period].span} before`}</small>
         <div
           ref={axis}
@@ -249,8 +250,8 @@ export function Recording({
         const note = notes[track.id];
         const quiet = waiting || note !== undefined;
         return (
-          <section key={track.id} className="mcx-dashboard-track" aria-label={track.label} data-form={track.form} data-track={track.id}>
-            <a className="statistic-cell mcx-dashboard-what" {...linkTo(track.to, open)}>
+          <section key={track.id} className="mcx-recording-track" aria-label={track.label} data-form={track.form} data-track={track.id}>
+            <a className="statistic-cell mcx-recording-what" {...linkTo(track.to, open)}>
               <StatisticText label={track.label} value={quiet ? "–" : track.value(at)}>
                 {!quiet && at === undefined && track.change && <Change {...track.change} />}
                 {!quiet && track.second && <SecondNumber second={track.second} at={at} />}
@@ -260,12 +261,12 @@ export function Recording({
               <span className="mcx-sr">Opens {track.page}</span>
             </a>
             {note !== undefined && !waiting ? (
-              <div className="mcx-dashboard-when mcx-dashboard-missing" data-time>
+              <div className="mcx-recording-when mcx-recording-missing" data-time>
                 {times}
                 {note}
               </div>
             ) : (
-              <a className="mcx-dashboard-when" data-time={track.id} tabIndex={-1} draggable={false} {...linkTo(track.to, open)}>
+              <a className="mcx-recording-when" data-time={track.id} tabIndex={-1} draggable={false} {...linkTo(track.to, open)}>
                 {times}
                 <Chart track={track} at={at} pointed={pointed} hues={hues} {...(waiting && { still: true })} />
               </a>
@@ -283,7 +284,7 @@ export function Recording({
 function Values({ history, tracks }: { history: History; tracks: readonly Track[] }) {
   const machines = tracks.filter(({ form }) => form === "lines");
   return (
-    <div className="mcx-sr mcx-dashboard-values">
+    <div className="mcx-sr mcx-recording-values">
       <table>
         <caption>Values over time</caption>
         <thead>

@@ -110,7 +110,7 @@ export function Chart({
     const over = Math.min(y(value), ground - 2);
     const place = { x: x(index) - thick / 2, y: over, width: thick };
     return (
-      <g className="mcx-dashboard-column" data-kind={kind}>
+      <g className="mcx-recording-column" data-kind={kind}>
         <rect {...place} height={ground - over} fill={kind === "all" ? `url(#${fill})` : undefined} />
         <rect {...place} height="1.5" />
       </g>
@@ -123,7 +123,7 @@ export function Chart({
       const steps = points.flatMap(([at, value]) => [`${INSET + at * slot},${top(value)}`, `${INSET + (at + 1) * slot},${top(value)}`]);
       const [from, to] = [INSET + points[0]![0] * slot, INSET + (points.at(-1)![0] + 1) * slot];
       return (
-        <g key={`${kind}${index}`} className="mcx-dashboard-level" data-kind={kind}>
+        <g key={`${kind}${index}`} className="mcx-recording-level" data-kind={kind}>
           <polygon points={`${from},${ground} ${steps.join(" ")} ${to},${ground}`} fill={kind === "all" ? `url(#${fill})` : undefined} />
           <polyline points={steps.join(" ")} />
         </g>
@@ -134,14 +134,14 @@ export function Chart({
       const path = line(points);
       // One measurement alone has no length: a dot
       if (points.length === 1 && path.length === 1)
-        return <circle key={`${name}${index}`} cx={x(points[0]![0])} cy={y(points[0]![1])} r="2.5" className="mcx-dashboard-dot" data-alone />;
+        return <circle key={`${name}${index}`} cx={x(points[0]![0])} cy={y(points[0]![1])} r="2.5" className="mcx-recording-dot" data-alone />;
       return (
         <polyline key={`${name}${index}`} points={path.join(" ")} />
       );
     });
 
   return (
-    <div className="mcx-dashboard-chart" ref={box} role="img" aria-label={`${track.label}. ${track.summary}`} data-form={form}>
+    <div className="mcx-recording-chart" ref={box} role="img" aria-label={`${track.label}. ${track.summary}`} data-form={form}>
       {width > 0 && !still && (
         <svg width={width} height={height} aria-hidden="true" data-part={part ? true : undefined} data-many={parts.length > MANY || undefined}>
           <defs>
@@ -170,11 +170,11 @@ export function Chart({
           )}
           {form === "lines" &&
             [...parts].reverse().map((item, index, all) => (
-              <g key={item.key} className="mcx-dashboard-line" data-hue={hues[item.key]} data-first={index === all.length - 1 || undefined} data-own={item.key === pointed || undefined}>
+              <g key={item.key} className="mcx-recording-line" data-hue={hues[item.key]} data-first={index === all.length - 1 || undefined} data-own={item.key === pointed || undefined}>
                 {draw(item.values, item.key)}
               </g>
             ))}
-          {track.marked && at === undefined && !part && highest > 0 && <circle cx={x(peakAt)} cy={y(highest)} r="2.5" className="mcx-dashboard-dot" data-alone data-hue={hues[parts[0]!.key]} />}
+          {track.marked && at === undefined && !part && highest > 0 && <circle cx={x(peakAt)} cy={y(highest)} r="2.5" className="mcx-recording-dot" data-alone data-hue={hues[parts[0]!.key]} />}
           {at !== undefined &&
             form !== "columns" &&
             (form === "level" ? [{ key: "all", values }] : parts).map((item) => {
@@ -182,13 +182,13 @@ export function Chart({
               // Among many machines only those that can be told apart have a dot
               const plain = parts.length > MANY && !hues[item.key] && item.key !== pointed;
               return value === undefined || plain ? null : (
-                <circle key={item.key} cx={x(at)} cy={y(value)} r="3.5" className="mcx-dashboard-dot" data-hue={hues[item.key]} data-own={item.key === pointed || undefined} />
+                <circle key={item.key} cx={x(at)} cy={y(value)} r="3.5" className="mcx-recording-dot" data-hue={hues[item.key]} data-own={item.key === pointed || undefined} />
               );
             })}
         </svg>
       )}
       {width > 0 && !still && form !== "lines" && highest > 0 && (
-        <span className="mcx-dashboard-peak" aria-hidden="true" hidden={at !== undefined || !!part} data-side={side} style={{ left: x(peakAt), top: y(highest) }}>
+        <span className="mcx-recording-peak" aria-hidden="true" hidden={at !== undefined || !!part} data-side={side} style={{ left: x(peakAt), top: y(highest) }}>
           {track.peak(highest)}
         </span>
       )}

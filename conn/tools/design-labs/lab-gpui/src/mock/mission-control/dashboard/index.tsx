@@ -21,15 +21,15 @@ import {
   type PageProps,
   type Place,
 } from "../shared";
-import { Ahead } from "./Ahead";
+import { Ahead } from "../recording/Ahead";
 import { HUB, isVulnerability, urgency, useIssues, withSafety, type Issue, type Issues, type State } from "./fixture";
-import { PERIODS, type Period } from "./clock";
-import { historyOf, type History, type Scene } from "./history";
-import { fillingOf, NOW, outlooks, unmeasured, worstLimit, type Outlook } from "./outlook";
-import { linkTo, Recording } from "./Recording";
-import { safetyOf, standingOf } from "./safety";
-import { tracksOf } from "./tracks";
-import { ahead, count, plural } from "./words";
+import { PERIODS, type Period } from "../recording/clock";
+import { historyOf, type History, type Scene } from "../recording/history";
+import { fillingOf, NOW, outlooks, unmeasured, worstLimit, type Outlook } from "../recording/outlook";
+import { linkTo, Recording } from "../recording/Recording";
+import { safetyOf, standingOf } from "../recording/safety";
+import { tracksOf } from "../recording/tracks";
+import { ahead, count, plural } from "../recording/words";
 import "./dashboard.css";
 
 const STATES = ["ready", "one warning", "all clear", "all safe", "gap", "new", "15 machines", "real amounts", "lookup failed", "one part failed", "loading", "error"] as const;

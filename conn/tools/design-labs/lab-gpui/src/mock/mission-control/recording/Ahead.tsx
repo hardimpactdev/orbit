@@ -33,12 +33,12 @@ export function Ahead({ providers, open }: { providers: readonly Outlook[]; open
       .map(({ label, resets, out }) => [`${label} limit`, out && `used up in ${left(out)}`, resets && `starts again in ${left(resets)}`].filter(Boolean).join(", "))
       .join(". ");
   return (
-    <section className="mcx-dashboard-track mcx-dashboard-ahead" aria-label="AI limits">
-      <a className="statistic-cell mcx-dashboard-what" {...linkTo({ view: "ai-router" }, open)}>
+    <section className="mcx-recording-track mcx-recording-ahead" aria-label="AI limits">
+      <a className="statistic-cell mcx-recording-what" {...linkTo({ view: "ai-router" }, open)}>
         <StatisticText label="Fullest AI limit" value={percent(fullest.used)}>
           <span>{first.name}</span>
         </StatisticText>
-        <span className="mcx-dashboard-words">
+        <span className="mcx-recording-words">
           {worst ? (
             <Status state="attention">
               {worst.provider === first ? "Runs" : `${worst.provider.name} runs`} out {ahead(worst.limit!.out!, NOW)}
@@ -49,8 +49,8 @@ export function Ahead({ providers, open }: { providers: readonly Outlook[]; open
         </span>
         <span className="mcx-sr">Opens AI router</span>
       </a>
-      <div className="mcx-dashboard-when" ref={week}>
-        <div className="mcx-dashboard-days" aria-hidden="true">
+      <div className="mcx-recording-when" ref={week}>
+        <div className="mcx-recording-days" aria-hidden="true">
           <span style={{ left: "var(--control-inset)" }}>Now</span>
           {midnights.map((time) => (
             // The first one stands on "Now" in a narrow cell, the last one would be cut
@@ -59,7 +59,7 @@ export function Ahead({ providers, open }: { providers: readonly Outlook[]; open
             </span>
           ))}
         </div>
-        <ul className="mcx-dashboard-lanes" aria-label="When each limit starts again">
+        <ul className="mcx-recording-lanes" aria-label="When each limit starts again">
           {providers.map((provider) => {
             const limit = worstLimit(provider) ?? provider.limits.at(-1)!;
             if (!limit.resets) return <li key={provider.id} />;

@@ -1,0 +1,529 @@
+/* The recording: the rows that say what a thing came to, when that was and what was behind it. The Dashboard is made
+   of them, and the pages of resources open with those about them. */
+
+/* Its words start where the Tasks page's do, the page's name in the bar included. */
+.mcx {
+  --machine-1: light-dark(#6f5fcb, #9585dc);
+  --machine-2: light-dark(#008f84, #2ea39a);
+  --recording-start: 16px;
+  --recording-end: 12px;
+  --chart: var(--native-mutedForeground);
+}
+.mcx .mcx-bar-title {
+  padding-left: calc(var(--recording-start) - var(--control-inset));
+  color: var(--ink);
+}
+/* What a change is against stands at the head of the numbers. Where they have no column, it is in the bar, and in a
+   narrow panel alone: the shell's bar has the name. */
+.mcx-bar-title > small {
+  display: none;
+  color: var(--muted);
+  font-size: 12px;
+}
+/* Nothing else is in this bar, so its filter keeps its words at any width. */
+.mcx > .panel-bar:has(.mcx-bar-title) .panel-bar-filter > span:not(.icon) {
+  display: inline;
+}
+.mcx .mcx-body:has(> .mcx-recording) {
+  gap: 0;
+  padding-block: 0;
+  scroll-padding-top: 29px;
+}
+
+/* Rows of three cells, the same columns in each. Lines run from edge to edge. */
+.mcx {
+  --what: 200px;
+  --which: 244px;
+}
+.mcx .mcx-recording {
+  position: relative;
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+}
+.mcx-recording-axis,
+.mcx-recording-track {
+  display: grid;
+  grid-template-columns: var(--what) minmax(0, 1fr) var(--which);
+}
+/* A high window's room is shared by all rows. */
+.mcx-recording-track {
+  flex: 1 0 auto;
+  min-height: 88px;
+  border-bottom: 1px solid var(--list-line);
+}
+.mcx-recording-track:is([data-form="lines"], [data-track="operations"], [data-track="vulnerabilities"], [data-track="updates"]) {
+  min-height: 93px;
+}
+.mcx-recording-track[data-track="visitors"] {
+  min-height: 113px;
+}
+.mcx-recording-ahead {
+  border-bottom: 0;
+}
+.mcx-recording-track > :nth-child(n + 2) {
+  border-inline-start: 1px solid var(--list-line);
+}
+
+/* The axis stays while the rows scroll, so that a moment always has its name. */
+.mcx-recording-axis {
+  position: sticky;
+  z-index: 3;
+  top: 0;
+  height: 29px;
+  border-bottom: 1px solid var(--list-line);
+  background: var(--side);
+}
+.mcx-recording-axis > small {
+  padding-inline-start: var(--recording-start);
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 28px;
+  white-space: nowrap;
+}
+.mcx-recording-axis > div {
+  grid-column: 2;
+  position: relative;
+  border-inline-start: 1px solid transparent;
+  cursor: default;
+}
+.mcx-recording-axis > div:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: -2px;
+}
+.mcx-recording-axis span,
+.mcx-recording-days span {
+  position: absolute;
+  padding-inline-start: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 28px;
+  white-space: nowrap;
+}
+.mcx-recording-axis span {
+  transition: opacity 120ms;
+}
+.mcx-recording-axis[data-moment] span {
+  opacity: 0.35;
+}
+.mcx-recording-axis output {
+  position: absolute;
+  top: 3px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--pop);
+  font-size: 12px;
+  line-height: 20px;
+  white-space: nowrap;
+  translate: var(--share);
+}
+/* Behind a chart the start of each day, over it the moment. Both run on over the row's line, into the next row. */
+.mcx-recording-times {
+  display: contents;
+}
+.mcx-recording-times > * {
+  position: absolute;
+  inset-block: 0 -1px;
+  width: 1px;
+  pointer-events: none;
+}
+.mcx-recording-times > i {
+  background: color-mix(in srgb, var(--list-line) 55%, transparent);
+}
+.mcx-recording-times > b {
+  z-index: 2;
+  translate: -0.5px;
+  background: color-mix(in srgb, var(--ink) 45%, transparent);
+}
+
+/* What: a number under its name, and a few words that say what it means. */
+.mcx .mcx-recording-what {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 8px 7px var(--recording-start);
+  color: inherit;
+  text-decoration: none;
+}
+/* The second number is as large as the first one. */
+.mcx-recording-second > b {
+  font-size: 18px;
+  font-weight: 500;
+}
+.mcx-recording-words {
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mcx-recording-words > small {
+  margin-inline-start: 6px;
+  font-size: 12px;
+}
+.mcx-recording-words .mcx-status {
+  max-width: 100%;
+  vertical-align: top;
+}
+.mcx-recording-words .state-icon {
+  margin-inline-start: -2px;
+}
+/* What is wrong is never cut: it takes a second line. */
+.mcx-recording-words:has(> .mcx-status) {
+  white-space: normal;
+}
+.mcx-recording-words > .mcx-status {
+  align-items: flex-start;
+}
+.mcx-recording-words > .mcx-status > .state-icon {
+  margin-block-start: 2px;
+}
+.mcx-recording-words > .mcx-status > span:last-child {
+  white-space: normal;
+}
+
+/* Muted and amber words on a hovered cell or name are darker in light, for 4.5:1. */
+.desktop[data-theme="light"] .mcx :is(.mcx-recording-what, .mcx-recording-entry):is(:hover, :focus-visible) {
+  --muted: color-mix(in oklab, var(--native-textMuted) 90%, #000);
+  --state-warning: color-mix(in oklab, var(--native-warningForeground) 92%, #000);
+}
+
+/* When. */
+.mcx-recording-when {
+  position: relative;
+  display: block;
+  min-width: 0;
+  color: inherit;
+  text-decoration: none;
+  touch-action: pan-y;
+}
+.mcx-recording-when:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: -2px;
+}
+.mcx-recording-chart {
+  position: absolute;
+  inset: 0;
+}
+.mcx-recording-chart > svg {
+  display: block;
+}
+/* A step of the line and its soft fill, for each bucket. */
+.mcx-recording-column > :last-child {
+  fill: color-mix(in srgb, var(--chart) 80%, var(--side));
+}
+[data-running] > .mcx-recording-column[data-kind="all"] {
+  opacity: 0.55;
+}
+[data-at] > .mcx-recording-column[data-kind="all"] > :first-child {
+  fill: color-mix(in srgb, var(--chart) 38%, transparent);
+}
+[data-at] > .mcx-recording-column[data-kind="all"] > :last-child {
+  fill: var(--ink);
+}
+.mcx-recording-column[data-kind="bad"] > *,
+.mcx-recording-level[data-kind="bad"] > polygon {
+  fill: var(--state-bad);
+}
+.mcx-recording-column[data-kind="own"] > :first-child {
+  fill: color-mix(in srgb, var(--ink) 32%, transparent);
+}
+.mcx-recording-column[data-kind="own"] > :last-child {
+  fill: var(--ink);
+}
+.mcx-recording-level > polyline {
+  fill: none;
+  stroke: color-mix(in srgb, var(--chart) 80%, var(--side));
+  stroke-width: 1.5;
+}
+.mcx-recording-level[data-kind="bad"] > polyline {
+  stroke: none;
+}
+.mcx-recording-level[data-kind="own"] > polygon {
+  fill: color-mix(in srgb, var(--ink) 32%, transparent);
+}
+.mcx-recording-level[data-kind="own"] > polyline {
+  stroke: var(--ink);
+}
+[data-hue="1"] {
+  --machine: var(--machine-1);
+}
+[data-hue="2"] {
+  --machine: var(--machine-2);
+}
+[data-hue="3"] {
+  --machine: var(--ink);
+}
+.mcx-recording-line polyline {
+  fill: none;
+  stroke: var(--machine, color-mix(in srgb, var(--chart) 70%, var(--side)));
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+.mcx-recording-line[data-own]:not([data-hue]) polyline {
+  stroke: var(--ink);
+}
+.mcx-recording-dot {
+  fill: var(--machine, var(--chart));
+  stroke: var(--side);
+  stroke-width: 2;
+}
+.mcx-recording-dot[data-alone] {
+  stroke: none;
+}
+.mcx-recording-dot[data-own]:not([data-hue]) {
+  fill: var(--ink);
+}
+/* Of many machines the ones without a colour stand back. */
+[data-form="lines"] [data-many] .mcx-recording-line:not([data-hue], [data-own]) {
+  opacity: 0.5;
+}
+[data-form="lines"] [data-part] .mcx-recording-line:not([data-own]) {
+  opacity: 0.35;
+}
+/* The highest value, over its place. */
+.mcx-recording-peak {
+  position: absolute;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  translate: -50% calc(-100% - 2px);
+}
+.mcx-recording-peak[data-side="start"] {
+  translate: -4px calc(-100% - 2px);
+}
+.mcx-recording-peak[data-side="end"] {
+  translate: calc(-100% + 4px) calc(-100% - 2px);
+}
+
+/* Which: a name, what changed about it, and its number. */
+.mcx .mcx-recording-which {
+  display: grid;
+  align-content: start;
+  min-width: 0;
+  margin: 0;
+  padding: 8px var(--recording-end) 4px var(--recording-end);
+  list-style: none;
+}
+.mcx-recording-which > li {
+  min-width: 0;
+  margin: 0;
+}
+.mcx-recording-entry {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  height: 20px;
+  margin-inline: -8px;
+  padding-inline: 8px;
+  border-radius: var(--control-inner-corner);
+  color: inherit;
+  line-height: 20px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+a.mcx-recording-entry:is(:hover, :focus-visible) {
+  background: var(--hover);
+}
+a.mcx-recording-entry:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: -1px;
+}
+/* A machine's line, before its name. */
+.mcx-recording-key {
+  align-self: center;
+  flex: none;
+  width: 10px;
+  height: 2px;
+  background: var(--machine, color-mix(in srgb, var(--chart) 70%, var(--side)));
+}
+.mcx-recording-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+}
+.mcx-recording-entry:is(:hover, :focus-visible, [data-pointed]) .mcx-recording-name {
+  color: var(--ink);
+}
+/* It gives way before the name does. */
+.mcx-recording-note {
+  flex: 0 100 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.mcx-recording-note[data-tone="warning"] {
+  color: var(--state-warning);
+}
+.mcx-recording-value[data-standing="quiet"] {
+  color: var(--muted);
+}
+.mcx-recording-value[data-standing="urgent"] {
+  color: var(--state-bad);
+}
+.mcx-recording-value {
+  flex: none;
+  min-width: 48px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* A row without a chart says why, in its place. */
+.mcx-recording-missing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  align-content: center;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  color: var(--muted);
+}
+
+/* The week ahead: a line per provider, level with its name, and the days behind and under them. */
+.mcx .mcx-recording-ahead {
+  flex: none;
+}
+.mcx .mcx-recording-lanes {
+  position: relative;
+  display: grid;
+  margin: 0;
+  padding: 8px 0 28px;
+  list-style: none;
+}
+/* Without room behind it the time stands on the end of its line. */
+.mcx-recording-lanes > [data-full] > span {
+  right: calc(100% - var(--resets));
+  left: auto;
+  padding-inline-start: 6px;
+  background: var(--side);
+}
+.mcx-recording-days {
+  position: absolute;
+  inset: 0;
+}
+.mcx-recording-days > span {
+  bottom: 0;
+}
+.mcx-recording-days > [data-line] {
+  top: 0;
+  border-inline-start: 1px solid color-mix(in srgb, var(--list-line) 55%, transparent);
+  align-content: end;
+}
+.mcx-recording-days > [data-quiet] {
+  color: transparent;
+}
+.mcx-recording-lanes > li {
+  position: relative;
+  height: 20px;
+  margin: 0;
+}
+.mcx-recording-lanes i,
+.mcx-recording-lanes b {
+  position: absolute;
+  top: 9px;
+  height: 2px;
+}
+.mcx-recording-lanes i {
+  left: var(--control-inset);
+  width: calc(var(--out) - var(--control-inset));
+  background: color-mix(in srgb, var(--chart) 70%, var(--side));
+}
+.mcx-recording-lanes b {
+  left: calc(var(--out) + 2px);
+  width: calc(var(--resets) - var(--out) - 2px);
+  background: repeating-linear-gradient(90deg, var(--state-warning) 0 4px, transparent 4px 7px);
+}
+.mcx-recording-lanes > li > span {
+  position: absolute;
+  left: calc(var(--resets) + 6px);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 20px;
+  white-space: nowrap;
+}
+/* For who does not see the charts. */
+.mcx-recording-values table {
+  width: 1px;
+  table-layout: fixed;
+}
+
+/* With less room the names keep only their number: what changed most is in the words. */
+@container mc-page (max-width: 759.98px) {
+  .mcx-recording-axis,
+  .mcx-recording-track {
+    --what: 176px;
+  }
+  .mcx-recording-track:not(.mcx-recording-ahead, [data-track="vulnerabilities"], [data-track="updates"]) .mcx-recording-note {
+    display: none;
+  }
+}
+/* Narrow: the number and its names side by side, the time under both. */
+@container mc-page (max-width: 619.98px) {
+  .mcx-recording-axis {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mcx-recording-axis > div {
+    grid-column: 1;
+    border: 0;
+  }
+  .mcx-recording-axis > small {
+    display: none;
+  }
+  .mcx-bar-title > small {
+    display: inline;
+  }
+  .mcx-bar-title > span {
+    margin-inline-end: 12px;
+  }
+  .mcx-recording-track {
+    grid-template-columns: minmax(0, 173fr) minmax(0, 179fr);
+    grid-template-rows: auto minmax(64px, 1fr);
+  }
+  .mcx-recording-words {
+    white-space: normal;
+  }
+  .mcx-recording-track > .mcx-recording-when {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    border: 0;
+  }
+}
+@container mc (max-width: 719px) {
+  .mcx-bar-title > span,
+  .mcx-recording-axis > small {
+    display: none;
+  }
+  .mcx-bar-title > small {
+    display: inline;
+  }
+}
+@container mc-page (max-width: 479.98px) {
+  .mcx .mcx-recording-note {
+    display: none;
+  }
+  .mcx-recording-value {
+    min-width: 0;
+  }
+  /* Of the updates how many are behind stays, and how long goes. */
+  .mcx .mcx-recording-track[data-track="updates"] .mcx-recording-note {
+    display: block;
+  }
+  .mcx-recording-note + .mcx-recording-value[data-standing="age"] {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mcx-recording-axis span {
+    transition: none;
+  }
+}

@@ -145,14 +145,14 @@ const dashboard = async () => {
   for (const period of ["24h", "7d", "30d"]) {
     await go(`panel=mission-control&view=dashboard&state.mission-control.dashboardPeriod=${period}`);
     await settle();
-    const tracks = all(".mcx-dashboard-track");
+    const tracks = all(".mcx-recording-track");
     places[period] = tracks.map((track) => Math.round(track.getBoundingClientRect().top)).join();
     const order = tracks.flatMap((track) => track.dataset.track ?? []).join(" ");
     if (order !== ORDER || tracks.length !== 11) fail("recording", `the rows are ${order}, and ${tracks.length} in all`, period);
     if (places[period] !== places["24h"]) fail("recording", "a row moves when the period changes", period);
 
-    const slider = document.querySelector(".mcx-dashboard-axis [role=slider]");
-    const numbers = () => all(".mcx-dashboard-what strong").map((number) => number.textContent);
+    const slider = document.querySelector(".mcx-recording-axis [role=slider]");
+    const numbers = () => all(".mcx-recording-what strong").map((number) => number.textContent);
     const press = async (key) => {
       slider.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
       await settle();
@@ -161,29 +161,29 @@ const dashboard = async () => {
     slider.focus();
     await press("End");
     await press("ArrowLeft");
-    const lines = all(".mcx-dashboard-times > b").map((line) => line.getBoundingClientRect().left);
+    const lines = all(".mcx-recording-times > b").map((line) => line.getBoundingClientRect().left);
     if (lines.length !== 10) fail("moment", `a line in ${lines.length} charts, not 10`, period);
     if (Math.max(...lines) - Math.min(...lines) > 0.1) fail("moment", "not one line through all charts", period);
     const now = numbers();
     if (now.slice(0, 10).join() === before.slice(0, 10).join()) fail("moment", "the numbers stay the period's", period);
     const spoken = slider.getAttribute("aria-valuetext");
-    for (const [index, name] of all(".mcx-dashboard-what .board-metric-label").slice(0, 10).entries())
+    for (const [index, name] of all(".mcx-recording-what .board-metric-label").slice(0, 10).entries())
       if (!spoken.includes(`${name.textContent} ${now[index]}`)) fail("moment", `"${name.textContent}" is not read out as ${now[index]}`, period);
     // A row speaks of one thing: the figure at the peak is the highest of what its number counts, and a line is only
     // drawn where something was measured.
     await press("Escape");
     const column = (name) => {
-      const at = all(".mcx-dashboard-values thead th").findIndex((head) => head.textContent === name);
-      return all(".mcx-dashboard-values tbody tr").map((row) => row.children[at].textContent);
+      const at = all(".mcx-recording-values thead th").findIndex((head) => head.textContent === name);
+      return all(".mcx-recording-values tbody tr").map((row) => row.children[at].textContent);
     };
     const ran = column("Operations").map((words) => parseInt(words));
     const row = document.querySelector('[data-track="operations"]');
-    const [number, peak, failed] = ["strong", ".mcx-dashboard-peak", ".mcx-dashboard-second b"].map((selector) => Number(row.querySelector(selector).textContent.replace(",", "")));
+    const [number, peak, failed] = ["strong", ".mcx-recording-peak", ".mcx-recording-second b"].map((selector) => Number(row.querySelector(selector).textContent.replace(",", "")));
     if (number !== ran.reduce((sum, count) => sum + count, 0) || peak !== Math.max(...ran)) fail("one count", `${number} operations with ${peak} at the peak, but ${ran.join(" ")} ran`, period);
     if (failed !== column("Operations").reduce((sum, words) => sum + Number(/(\d+) failed/.exec(words)?.[1] ?? 0), 0)) fail("one count", `${failed} failed, but the moments say otherwise`, period);
-    const rows = all(".mcx-dashboard-values tbody tr").length;
+    const rows = all(".mcx-recording-values tbody tr").length;
     if (rows !== { "24h": 24, "7d": 56, "30d": 30 }[period]) fail("recording", `${rows} moments in the table for screen readers`, period);
-    for (const chart of all(".mcx-dashboard-chart"))
+    for (const chart of all(".mcx-recording-chart"))
       if ((chart.getAttribute("aria-label") ?? "").length < 30) fail("recording", "a chart without a summary in words", chart.closest("section").getAttribute("aria-label"));
   }
   // Whatever the state, the verdict says something about safety, and the two rows agree with their own names: as many
@@ -192,11 +192,11 @@ const dashboard = async () => {
     await go(`panel=mission-control&view=dashboard&state.mission-control.dashboardState=${encodeURIComponent(state)}`);
     await settle();
     if (!/vulnerab|known by then/i.test(document.querySelector(".mcx-dashboard-verdict").textContent)) fail("safety", "the verdict says nothing about it", state);
-    const second = (id) => parseInt(document.querySelector(`[data-track="${id}"] .mcx-dashboard-second b`)?.textContent.replace(",", "") ?? "0");
+    const second = (id) => parseInt(document.querySelector(`[data-track="${id}"] .mcx-recording-second b`)?.textContent.replace(",", "") ?? "0");
     const said = all('[data-track="vulnerabilities"] [data-standing="urgent"]').map((value) => parseInt(value.textContent) || 1);
     if (said.reduce((sum, count) => sum + count, 0) !== second("vulnerabilities")) fail("safety", `${second("vulnerabilities")} need a person, but ${said.length} are named`, state);
-    const late = all('[data-track="updates"] .mcx-dashboard-entry').map((entry) => {
-      const words = entry.querySelector(".mcx-dashboard-note")?.textContent ?? entry.querySelector(".mcx-dashboard-value").textContent;
+    const late = all('[data-track="updates"] .mcx-recording-entry').map((entry) => {
+      const words = entry.querySelector(".mcx-recording-note")?.textContent ?? entry.querySelector(".mcx-recording-value").textContent;
       if (!/behind$/.test(words)) fail("safety", `"${words}" does not say that it is behind`, state);
       return parseInt(words) || 0;
     });
@@ -205,9 +205,9 @@ const dashboard = async () => {
     if (title !== under) fail("left line", `the verdict's second line starts ${under - title}px from its first`, state);
     if (late.reduce((sum, count) => sum + count, 0) !== second("updates")) fail("safety", `${second("updates")} behind, but ${late.join(" + ")}`, state);
     // A line is only drawn where it was looked up.
-    const known = [...document.querySelectorAll(".mcx-dashboard-values tbody tr")].map((row) => row.children[6].textContent !== "–");
+    const known = [...document.querySelectorAll(".mcx-recording-values tbody tr")].map((row) => row.children[6].textContent !== "–");
     const stretches = known.filter((is, at) => is && !known[at - 1]).length;
-    const drawn = all('[data-track="vulnerabilities"] .mcx-dashboard-level[data-kind="all"]').length;
+    const drawn = all('[data-track="vulnerabilities"] .mcx-recording-level[data-kind="all"]').length;
     if (state !== "new" && drawn !== stretches) fail("gap", `vulnerabilities in ${drawn} parts, known in ${stretches}`, state);
     if (state === "lookup failed" && known.at(-1)) fail("gap", "vulnerabilities go on after the last lookup", state);
   }
