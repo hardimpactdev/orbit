@@ -242,6 +242,7 @@ pub(crate) fn record(tx: &mut Tx<'_>, command: Value) -> Outcome {
         Err(
             CommandError::Rejected(e)
             | CommandError::ThreadArchived(e)
+            | CommandError::InVoiceCall(e)
             | CommandError::SelectionRefused(commands::SelectionRefusal { message: e, .. }),
         ) => {
             eprintln!("conn-engine: could not wake {thread_id}: {e}");

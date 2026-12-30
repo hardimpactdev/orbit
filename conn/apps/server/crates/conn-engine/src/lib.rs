@@ -113,6 +113,7 @@ pub use retention::{
     CompactionReport, DEFAULT_RETENTION_DAYS, RETENTION_DAYS_ENV, RetentionReport,
     compact_v2_storage, configured_retention_days, retention_evidence, run_retention_sweep,
 };
+pub use runner::voice_call::{StartVoiceCall, VoiceCallEvent, VoiceCallRefusal};
 pub use store::MaintenanceReport;
 pub use streaming::ResponseStreamingMode;
 pub use thread_actor::{
@@ -565,6 +566,10 @@ pub fn send_refusal(thread: &Value) -> Option<String> {
     })
 }
 
+/// The `cause._tag` of a dispatch refused because the thread is in a voice call. The refusal is
+/// not recorded: the same command goes through once the call ended.
+pub const IN_VOICE_CALL_ERROR: &str = "OrchestrationThreadInVoiceCallError";
+
 /// Settled: the user is done with the thread, so only the user starts work in it, and no
 /// scheduled task bound to it is enabled. `thread` is a thread row or a projection's `thread`.
 pub fn is_settled(thread: &Value) -> bool {
@@ -961,6 +966,30 @@ pub trait Engine: Send + Sync {
                 "this engine does not support {method}"
             )))
         })
+    }
+
+    /// Starts a voice call on an idle Codex thread. Its answer, then its one end, arrive on the
+    /// subscription; dropping it ends the call.
+    fn start_voice_call(
+        &self,
+        _input: StartVoiceCall,
+    ) -> Subscription<VoiceCallEvent, VoiceCallRefusal> {
+        let (events, received) = mpsc::channel(1);
+        let _ = events.try_send(Err(VoiceCallRefusal::Unsupported(
+            "This engine has no voice calls.",
+        )));
+        received
+    }
+
+    /// Asks `owner`'s call to end; its subscription reports the end. Repeats, and a stop for a
+    /// call that ended, change nothing.
+    fn stop_voice_call(
+        &self,
+        _owner: u64,
+        _thread_id: &str,
+        _call_id: &str,
+    ) -> Result<(), VoiceCallRefusal> {
+        Ok(())
     }
 
     /// Records a link card (`link_request.record`) without exposing an internal command

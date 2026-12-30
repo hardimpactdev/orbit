@@ -21,6 +21,30 @@ struct RuntimeRequestRespond {
     attachments_by_question_id: Option<Value>,
 }
 
+/// Whether the command answers a pending question with a user message (`message_reply` below).
+/// A dismissal, and an answer to a live request, send none.
+pub(super) fn sends_message(tx: &Tx<'_>, command: &Value) -> StoreResult<bool> {
+    let (Some(thread_id), Some(request_id)) =
+        (command["threadId"].as_str(), command["requestId"].as_str())
+    else {
+        return Ok(false);
+    };
+    Ok(!declines(&command["decision"])
+        && tx
+            .entity(thread_id, "runtimeRequests", request_id)?
+            .is_some_and(|request| request["status"] == "pending" && answered_by_message(&request)))
+}
+
+fn declines(decision: &Value) -> bool {
+    matches!(decision.as_str(), Some("decline" | "cancel"))
+}
+
+/// A question the provider can no longer take live (an imported or async one) is answered
+/// with a user message that starts a turn (upstream's `responseCapability.type: message`).
+fn answered_by_message(request: &Value) -> bool {
+    request["responseCapability"]["type"] == "message"
+}
+
 pub(super) fn runtime_request_respond(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let c: RuntimeRequestRespond = decode(command)?;
     live_thread(tx, &c.thread_id)?;
@@ -30,14 +54,9 @@ pub(super) fn runtime_request_respond(tx: &mut Tx<'_>, command: Value) -> Outcom
     if request["status"] != "pending" {
         return reject("This request was already answered or has expired.");
     }
-    let declined = matches!(
-        c.decision.as_ref().and_then(Value::as_str),
-        Some("decline" | "cancel")
-    );
+    let declined = c.decision.as_ref().is_some_and(declines);
     let node = request["nodeId"].as_str().map(str::to_owned);
-    // A question the provider can no longer take live (an imported or async one) is answered
-    // with a user message that starts a turn (upstream's `responseCapability.type: message`).
-    let is_message = request["responseCapability"]["type"] == "message";
+    let is_message = answered_by_message(&request);
     let message_reply = match is_message {
         true if !declined => {
             let item = node

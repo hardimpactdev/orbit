@@ -823,6 +823,7 @@ impl Inner {
                 row
             }
         } else {
+            self.session_loaded(&request.thread_id).await;
             let live = self.rollback_session(&context).await?;
             live.touch(self.clock.now_millis());
             // From here a restart cannot tell whether the provider rolled back. Exactly one
