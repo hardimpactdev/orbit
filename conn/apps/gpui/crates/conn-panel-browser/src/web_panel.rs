@@ -413,8 +413,20 @@ fn rgba_to_css(color: Rgba) -> String {
 }
 
 /// Serializes Conn's [`Tokens`] into the `window.__connPanel.setTheme({ appearance, vars })` payload.
+///
+/// The page is what the card beside it really shows, [`conn_ui::chrome::card_solid_fill`]. The
+/// theme mixes its colours for the opaque `shell_card`, so the text, the lines and the fills
+/// nearest to the page are sent with the contrast they have on that.
 #[must_use]
 pub fn theme_payload(tokens: &Tokens) -> Value {
+    let page = conn_ui::chrome::card_solid_fill(tokens);
+    let on_page = |color| {
+        rgba_to_css(conn_ui::color::keep_contrast(
+            color,
+            tokens.shell_card,
+            page,
+        ))
+    };
     let appearance = match tokens.appearance {
         Appearance::Dark => "dark",
         Appearance::Light => "light",
@@ -422,11 +434,10 @@ pub fn theme_payload(tokens: &Tokens) -> Value {
 
     let mut vars = Map::new();
     let entries: [(&str, String); 30] = [
-        // The right-panel surface sits on Conn's shell card fill.
-        ("--background", rgba_to_css(tokens.shell_card)),
-        ("--foreground", rgba_to_css(tokens.foreground)),
-        ("--muted", rgba_to_css(tokens.muted)),
-        ("--muted-foreground", rgba_to_css(tokens.muted_foreground)),
+        ("--background", rgba_to_css(page)),
+        ("--foreground", on_page(tokens.foreground)),
+        ("--muted", on_page(tokens.muted)),
+        ("--muted-foreground", on_page(tokens.muted_foreground)),
         ("--card", rgba_to_css(tokens.card)),
         ("--card-foreground", rgba_to_css(tokens.card_foreground)),
         ("--popover", rgba_to_css(tokens.popover)),
@@ -439,8 +450,8 @@ pub fn theme_payload(tokens: &Tokens) -> Value {
             "--secondary-foreground",
             rgba_to_css(tokens.secondary_foreground),
         ),
-        ("--border", rgba_to_css(tokens.border)),
-        ("--ring", rgba_to_css(tokens.ring)),
+        ("--border", on_page(tokens.border)),
+        ("--ring", on_page(tokens.ring)),
         ("--primary", rgba_to_css(tokens.primary)),
         (
             "--primary-foreground",
@@ -451,24 +462,18 @@ pub fn theme_payload(tokens: &Tokens) -> Value {
         ("--destructive", rgba_to_css(tokens.destructive)),
         (
             "--destructive-foreground",
-            rgba_to_css(tokens.destructive_foreground),
+            on_page(tokens.destructive_foreground),
         ),
         ("--success", rgba_to_css(tokens.success)),
-        (
-            "--success-foreground",
-            rgba_to_css(tokens.success_foreground),
-        ),
+        ("--success-foreground", on_page(tokens.success_foreground)),
         ("--warning", rgba_to_css(tokens.warning)),
-        (
-            "--warning-foreground",
-            rgba_to_css(tokens.warning_foreground),
-        ),
+        ("--warning-foreground", on_page(tokens.warning_foreground)),
         ("--info", rgba_to_css(tokens.info)),
-        ("--info-foreground", rgba_to_css(tokens.info_foreground)),
+        ("--info-foreground", on_page(tokens.info_foreground)),
         ("--code-background", rgba_to_css(tokens.code_background)),
         ("--shell-field", rgba_to_css(tokens.shell_field)),
-        ("--shell-control", rgba_to_css(tokens.shell_control)),
-        ("--shell-divider", rgba_to_css(tokens.shell_divider)),
+        ("--shell-control", on_page(tokens.shell_control)),
+        ("--shell-divider", on_page(tokens.shell_divider)),
         ("--radius", "0.5rem".to_owned()),
         ("--control-radius", "0.5rem".to_owned()),
     ];
@@ -3189,6 +3194,12 @@ impl WebPanelHost {
         std::mem::take(&mut *self.deliveries_for_test.borrow_mut())
     }
 
+    /// The theme the page has now, as [`Self::push_theme`] sends it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn theme_for_test(&self) -> Value {
+        theme_payload(&self.tokens)
+    }
+
     fn note_delivery(&self, _what: &'static str) {
         #[cfg(any(test, feature = "test-support"))]
         self.deliveries_for_test.borrow_mut().push(_what);
@@ -4461,8 +4472,8 @@ mod tests {
         }
         assert_eq!(
             vars.get("--background").and_then(Value::as_str),
-            Some("#161a1e"),
-            "dark-ocean panel background matches shell_card"
+            Some("#1a1e21"),
+            "dark-ocean panel background matches the card in the lab"
         );
         assert_eq!(
             vars.get("--radius").and_then(Value::as_str),
@@ -4479,6 +4490,120 @@ mod tests {
             Some("light"),
             "light theme maps to light appearance"
         );
+    }
+
+    /// Reads a colour of the payload back.
+    fn sent(payload: &Value, name: &str) -> Rgba {
+        let value = payload["vars"][name].as_str().unwrap_or_default();
+        conn_theme::parse_color(value).unwrap_or_else(|error| panic!("{name}: {error}"))
+    }
+
+    /// Reduce Transparency's tokens: the shell's fills without their alpha.
+    fn opaque(mut tokens: Tokens) -> Tokens {
+        tokens.shell_fill = tokens.shell_fill.with_alpha(1.0);
+        tokens.shell_inner_fill = tokens.shell_card;
+        tokens
+    }
+
+    #[test]
+    fn theme_payload_background_is_the_cards_own_colour_in_every_theme() {
+        for theme in conn_theme::builtin_themes() {
+            let tokens = Tokens::derive(&theme);
+            let card = conn_ui::chrome::card_solid_fill(&tokens);
+            assert_eq!(
+                theme_payload(&tokens)["vars"]["--background"],
+                json!(rgba_to_css(card)),
+                "{}",
+                theme.id
+            );
+        }
+    }
+
+    /// A card that is the theme's own opaque colour is sent as it is, with every other colour.
+    #[test]
+    fn theme_payload_of_an_opaque_card_is_the_themes_own_colours() {
+        let light = conn_theme::theme_by_id("conn-light").expect("a built-in theme");
+        let themes = conn_theme::builtin_themes();
+        let reduced = themes.iter().map(|theme| opaque(Tokens::derive(theme)));
+        for tokens in reduced.chain([Tokens::derive(&light)]) {
+            let payload = theme_payload(&tokens);
+            for (name, own) in [
+                ("--background", tokens.shell_card),
+                ("--foreground", tokens.foreground),
+                ("--muted", tokens.muted),
+                ("--muted-foreground", tokens.muted_foreground),
+                ("--border", tokens.border),
+                ("--ring", tokens.ring),
+                ("--shell-control", tokens.shell_control),
+                ("--shell-divider", tokens.shell_divider),
+            ] {
+                assert_eq!(payload["vars"][name], json!(rgba_to_css(own)), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn theme_payload_text_and_lines_keep_their_contrast_in_every_theme() {
+        use conn_ui::color::contrast;
+        for theme in conn_theme::builtin_themes() {
+            let tokens = Tokens::derive(&theme);
+            let payload = theme_payload(&tokens);
+            println!("{} {payload}", theme.id);
+            let page = sent(&payload, "--background");
+            let text = [
+                ("--foreground", tokens.foreground),
+                ("--muted-foreground", tokens.muted_foreground),
+                ("--destructive-foreground", tokens.destructive_foreground),
+                ("--success-foreground", tokens.success_foreground),
+                ("--warning-foreground", tokens.warning_foreground),
+                ("--info-foreground", tokens.info_foreground),
+            ];
+            let lines = [
+                ("--border", tokens.border),
+                ("--ring", tokens.ring),
+                ("--shell-control", tokens.shell_control),
+                ("--shell-divider", tokens.shell_divider),
+            ];
+            for (name, own) in text.into_iter().chain(lines) {
+                let before = contrast(own, tokens.shell_card);
+                let now = contrast(sent(&payload, name), page);
+                // White is all there is: the near-white text of these three cannot have on the
+                // lighter card what it had on the darker one.
+                let most = contrast(Rgba::new(1.0, 1.0, 1.0, 1.0), page);
+                let out_of_reach = name == "--foreground"
+                    && ["dark-mono", "dark-ocean", "iris-dark"].contains(&theme.id.as_str());
+                let least = if out_of_reach { most } else { before };
+                println!("{} {name} {before:.2} -> {now:.2}", theme.id);
+                assert!(now >= least, "{} {name}: {before} -> {now}", theme.id);
+            }
+            for (name, _) in text {
+                let now = contrast(sent(&payload, name), page);
+                assert!(now >= 4.5, "{} {name}: {now}", theme.id);
+            }
+        }
+    }
+
+    /// The shapes the panels draw from what they get: a raised box and an input
+    /// (`--shell-field`), a hovered and a selected row (white over the page).
+    #[test]
+    fn theme_payload_shapes_stay_visible_on_the_page_in_every_dark_theme() {
+        use conn_ui::color::contrast;
+        let white = Rgba::new(1.0, 1.0, 1.0, 1.0);
+        for theme in conn_theme::builtin_themes() {
+            if theme.appearance == Appearance::Light {
+                continue;
+            }
+            let payload = theme_payload(&Tokens::derive(&theme));
+            let page = sent(&payload, "--background");
+            for (shape, fill) in [
+                ("raised box or input", sent(&payload, "--shell-field")),
+                ("hovered row", white.with_alpha(0.05)),
+                ("selected row", white.with_alpha(0.075)),
+            ] {
+                let shown = contrast(fill, page);
+                assert!(shown >= 1.1, "{} {shape}: {shown}", theme.id);
+            }
+        }
     }
 
     /// `openPullRequestCode` must name the sending panel's environment, so the page gets it
