@@ -17,7 +17,7 @@ use gpui_kit::{
 
 use super::DatabasePanel;
 use super::store::{default_port_placeholder, name_placeholder, parse_port_input};
-use super::views::{hover_fill, line, raised, raised_rgba};
+use super::views::{line, raised, raised_rgba};
 use conn_ui::chrome::{
     self, FloatingSurfaceExt as _, PILL_RADIUS_PX, UI_LINE_HEIGHT_PX, UI_TEXT_PX,
 };
@@ -642,7 +642,7 @@ pub(crate) fn action_button(
     let id: ElementId = id.into();
     let label: SharedString = label.into();
     let ax_id = ax_id_for(&id);
-    let hover = hover_fill(tokens);
+    let hover = chrome::hover_fill(tokens);
     let button = h_flex()
         .id(id)
         .a11y_button(ax_id, label.clone())

@@ -535,7 +535,7 @@ All of them stand on the panel's own surface, with its 14px corners. All but Ter
 
 **Keyboard:** as in the app.
 
-**Unlike the app:** its bar is 48px with the scope, the base and the actions in pills of their own; its rows have 5px corners, no gap, 6px from the sides; its head is 32px with everything in its middle, and its checkbox is 16px, 12px from the edge. What the lab does not draw stays: the review of a pull request's file (threads, drafts, the verdict), and opening a definition from the code.
+**Unlike the app:** in a narrow bar the app shortens the head first and then the base, where the lab cuts a long base off; its scrollbar starts under the pinned head, so it takes no press from the checkbox. What the lab does not draw stays: the review of a pull request's file (threads, drafts, the verdict), and opening a definition from the code.
 
 ## Mission Control pages
 

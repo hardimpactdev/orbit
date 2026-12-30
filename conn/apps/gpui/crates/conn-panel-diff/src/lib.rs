@@ -1,13 +1,15 @@
-//! Diff right-panel surface: Conn toolbar (scope pill, `DiffStatLabel`, `ToolbarGroup`),
-//! toggleable Pierre-themed changed-files list, and one continuous multi-file diff with
-//! sticky file headers, Conn's gutter tints and clean T-junction split.
+//! Diff right-panel surface: a docked bar (`toolbar`), a toggleable list of the changed files,
+//! and one continuous multi-file diff with sticky file headers, Conn's gutter tints and clean
+//! T-junction split.
 //!
-//! Every changed file is flattened into rows of one virtualized `ListState`, so only rows near
-//! the viewport are built. GPUI has no `position: sticky`; the current file's header is drawn as
-//! an overlay from the list's scroll offset and pushed up by the next file's header.
+//! Every changed file is flattened into rows of one virtualized `ListState`, and the list of files
+//! is virtualized too, so only rows near the viewport are built. GPUI has no `position: sticky`;
+//! the current file's header is drawn as an overlay from the list's scroll offset and pushed up by
+//! the next file's header.
 
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -21,25 +23,26 @@ use conn_contract::{
     ReviewDiffPreviewInputSourceKind, ReviewDiffPreviewResult, ReviewDiffPreviewSourceKind,
     VcsListRefsInput, VcsListRefsResult,
 };
-use conn_theme::{Appearance, Rgba, Tokens, color_mix_srgb};
+use conn_theme::{Appearance, Rgba, Tokens, color_mix_oklab, color_mix_srgb};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarHandle};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, CursorStyle, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, SharedString, Styled, Subscription, Window, deferred, div,
-    list, px,
+    AnyElement, Bounds, Context, CursorStyle, Entity, FocusHandle, FontWeight, Hsla,
+    InteractiveElement, IntoElement, ListAlignment, ListOffset, ListState, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    ScrollHandle, SharedString, Size, Styled, Subscription, Window, canvas, div, list, point, px,
+    relative, size, uniform_list,
 };
 use serde_json::{Value, json};
 
 use conn_state::diff_parser::{DiffFile, DiffLine, DiffLineKind, parse_unified_diff};
 use conn_state::review_coordinates::ReviewSide;
 use conn_theme::highlight::{HighlightSpan, highlight_lines};
-use conn_ui::a11y::{ConnA11yExt as _, ListRowIds};
-use conn_ui::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _, PILL_RADIUS_PX};
+use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::chrome;
 use conn_ui::color::to_hsla;
 use conn_ui::file_icons;
 use conn_ui::icons::superhero_icon;
@@ -54,6 +57,7 @@ mod review_rows;
 pub mod review_submit;
 pub mod review_threads;
 mod thread_rows;
+mod toolbar;
 
 use definition_pointer::{CodeCell, DefinitionHover};
 pub use definitions::{
@@ -72,27 +76,28 @@ pub use review_threads::{
     PullRequestThreadsConnServer, PullRequestThreadsLoader, ReviewThreadError, ReviewThreadLayout,
     ReviewThreadsState,
 };
+use toolbar::{MenuTarget, PanelFit, ToolbarMenu};
 
 const FILE_LIST_WIDTH_PX: f32 = 216.0;
 const FILE_LIST_MIN_WIDTH_PX: f32 = 140.0;
 const FILE_LIST_MAX_WIDTH_PX: f32 = 420.0;
-const ROW_HEIGHT_PX: f32 = 28.0;
-const ROW_RADIUS_PX: f32 = 5.0;
+/// The share of a narrow panel the list takes at most.
+const FILE_LIST_NARROW_SHARE: f32 = 0.45;
+/// From one row of the list to the next. Half of it belongs to the row on either side, so the
+/// pointer is always on one.
+const FILE_ROW_GAP_PX: f32 = 2.0;
+const FILE_ICON_PX: f32 = 14.0;
 const UI_TEXT_PX: f32 = 13.0;
 const UI_LINE_HEIGHT_PX: f32 = 20.0;
-const TOOLBAR_PAD_Y_PX: f32 = 7.5;
-const TOOLBAR_PAD_START_PX: f32 = 8.0;
-const TOOLBAR_PAD_END_PX: f32 = 11.5;
-const TOOLBAR_HEIGHT_PX: f32 = 32.0;
-const TOOLBAR_INNER_PAD_PX: f32 = 3.0;
-const TOOLBAR_BTN_SIZE_PX: f32 = 24.0;
-/// The scope and base-ref triggers on the left of the toolbar.
-const SCOPE_CONTROL_HEIGHT_PX: f32 = 28.0;
-/// Fully rounded, like the control group on the right (`--toolbar-control-radius`).
-const SCOPE_CONTROL_RADIUS_PX: f32 = PILL_RADIUS_PX;
-/// File header height, border included. The sticky overlay and the in-list header share it.
-const FILE_HEADER_HEIGHT_PX: f32 = 32.0;
-/// Space under each file's last line. Its bottom edge is the 1px line before the next header.
+/// File header height, its line included. The sticky overlay and the in-list header share it.
+const FILE_HEADER_HEIGHT_PX: f32 = 34.0;
+const HEADER_LINE_PX: f32 = 1.0;
+/// Puts the middle of a header level with that of the list's first row, which starts one inset
+/// under the same line.
+const FILE_HEADER_PAD_TOP_PX: f32 =
+    2.0 * chrome::BAR_INSET_PX + chrome::BAR_CONTROL_PX - FILE_HEADER_HEIGHT_PX + HEADER_LINE_PX;
+const VIEWED_BOX_PX: f32 = 14.0;
+/// Space under each file's last line, before the 1px line over the next header.
 const FILE_END_GAP_PX: f32 = 12.0;
 /// Space under the last file so its final line is not flush with the panel edge.
 const LIST_TAIL_PX: f32 = 24.0;
@@ -229,7 +234,10 @@ impl DiffPalette {
     pub fn new(tokens: &Tokens) -> Self {
         // Conn derives diff row & gutter backgrounds from `--code-background`, re-rooted to
         // `--shell-card` in the right panel.
-        Self::on(tokens, tokens.shell_card)
+        Self {
+            divider: chrome::bar_line(tokens),
+            ..Self::on(tokens, tokens.shell_card)
+        }
     }
 
     /// The rule between rows, files and gutters.
@@ -423,6 +431,74 @@ fn sticky_push(next_header_top: f32) -> f32 {
     (next_header_top - FILE_HEADER_HEIGHT_PX).min(0.0)
 }
 
+/// The widest the file list may show in a panel of `panel_width`.
+fn file_list_cap(panel_width: Option<f32>) -> f32 {
+    match (PanelFit::of(panel_width), panel_width) {
+        (PanelFit::Narrow, Some(width)) => width * FILE_LIST_NARROW_SHARE,
+        _ => FILE_LIST_MAX_WIDTH_PX,
+    }
+}
+
+/// A drag of the line between the list and the diff.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SplitDrag {
+    from_x: f32,
+    /// The list's width on screen when the drag began, so the line follows the pointer at once.
+    shown: f32,
+    /// The width the reader had chosen, which a narrow panel may not show in full.
+    preferred: f32,
+}
+
+impl SplitDrag {
+    /// The width to keep with the pointer at `x`. At the cap of a narrow panel the wider choice
+    /// of before stays.
+    fn width_at(self, x: f32, cap: f32) -> f32 {
+        let wanted =
+            (self.shown + x - self.from_x).clamp(FILE_LIST_MIN_WIDTH_PX, FILE_LIST_MAX_WIDTH_PX);
+        if wanted >= cap {
+            self.preferred.max(cap).min(FILE_LIST_MAX_WIDTH_PX)
+        } else {
+            wanted
+        }
+    }
+}
+
+/// The diff's scroll position for its scrollbar, which starts under the pinned header: over it,
+/// the bar would take presses meant for the header's checkbox.
+#[derive(Clone)]
+struct ScrollbarUnderHeader(ListState);
+
+impl ScrollbarHandle for ScrollbarUnderHeader {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        let bounds = self.0.viewport_bounds();
+        let header = px(FILE_HEADER_HEIGHT_PX).min(bounds.size.height);
+        Bounds::new(
+            bounds.origin + point(px(0.0), header),
+            size(bounds.size.width, bounds.size.height - header),
+        )
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        ScrollbarHandle::offset(&self.0)
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        ScrollbarHandle::set_offset(&self.0, offset);
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        self.viewport_bounds().size + self.0.max_offset_for_scrollbar().into()
+    }
+
+    fn start_drag(&self) {
+        ScrollbarHandle::start_drag(&self.0);
+    }
+
+    fn end_drag(&self) {
+        ScrollbarHandle::end_drag(&self.0);
+    }
+}
+
 /// A request from the timeline to show one turn's diff, optionally on one file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DiffFocus {
@@ -583,16 +659,23 @@ pub struct DiffPanel {
     resolved_base_ref: Option<String>,
     resolved_head_ref: Option<String>,
     scope: DiffScope,
-    scope_menu_open: bool,
-    base_ref_menu_open: bool,
+    /// The open menu of the bar, and its row under the keyboard.
+    menu: Option<ToolbarMenu>,
+    /// The focus of the open menu's trigger, when the keyboard opened it.
+    menu_focus: Option<FocusHandle>,
+    menu_highlight: Option<MenuTarget>,
+    menu_scroll: ScrollHandle,
     ignore_whitespace: bool,
     state: DiffLoadState,
     selected_index: usize,
     view_mode: DiffViewMode,
     word_wrap: bool,
     file_tree_open: bool,
+    /// The width the reader chose. A narrow panel shows less of it and keeps the choice.
     file_list_width: f32,
-    split_drag: Option<(f32, f32)>,
+    split_drag: Option<SplitDrag>,
+    /// The panel's width at its last layout.
+    panel_width: Rc<Cell<Option<f32>>>,
     /// Viewed marks per diff scope (`viewed_scope_key`): display path to the file's fingerprint
     /// when it was marked. A mark counts only while the file's diff is unchanged. Kept across
     /// refreshes and scope switches; cleared when the thread or workspace changes.
@@ -690,8 +773,10 @@ impl DiffPanel {
             resolved_base_ref: None,
             resolved_head_ref: None,
             scope: DiffScope::Branch,
-            scope_menu_open: false,
-            base_ref_menu_open: false,
+            menu: None,
+            menu_focus: None,
+            menu_highlight: None,
+            menu_scroll: ScrollHandle::new(),
             ignore_whitespace: false,
             state: DiffLoadState::Empty,
             selected_index: 0,
@@ -700,6 +785,7 @@ impl DiffPanel {
             file_tree_open: true,
             file_list_width: FILE_LIST_WIDTH_PX,
             split_drag: None,
+            panel_width: Rc::new(Cell::new(None)),
             viewed: HashMap::new(),
             loaded_scope_key: String::new(),
             fingerprints: Vec::new(),
@@ -771,8 +857,7 @@ impl DiffPanel {
         self.base_ref = None;
         self.resolved_base_ref = None;
         self.resolved_head_ref = None;
-        self.scope_menu_open = false;
-        self.base_ref_menu_open = false;
+        self.close_menu();
         if self.pull_request.is_some() {
             // The local scopes reload when the pull request closes.
         } else if self.workspace_root.is_some() || self.thread_id.is_some() {
@@ -796,8 +881,7 @@ impl DiffPanel {
         } else {
             DiffScope::AllChanges
         };
-        self.scope_menu_open = false;
-        self.base_ref_menu_open = false;
+        self.close_menu();
         self.selected_index = 0;
         self.pending_reveal = None;
         // A panel created by the click that asked for a turn gets its thread afterwards; the
@@ -844,8 +928,7 @@ impl DiffPanel {
             None => DiffScope::AllChanges,
         };
         self.pending_reveal = focus.file;
-        self.scope_menu_open = false;
-        self.base_ref_menu_open = false;
+        self.close_menu();
     }
 
     /// Shows one changed pull request file at its exact `(baseSha, headSha)` revision, read
@@ -896,8 +979,7 @@ impl DiffPanel {
             loader,
             threads,
         });
-        self.scope_menu_open = false;
-        self.base_ref_menu_open = false;
+        self.close_menu();
         self.pending_reveal = None;
         self.selected_index = 0;
         self.reload(cx);
@@ -1438,733 +1520,104 @@ impl DiffPanel {
         .detach();
     }
 
-    fn render_toolbar(&self, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let fg = to_hsla(self.tokens.foreground);
-        let muted = to_hsla(self.tokens.muted_foreground);
-        let added = to_hsla(self.tokens.diff_added);
-        let removed = to_hsla(self.tokens.diff_removed);
-        let control_bg = to_hsla(self.tokens.shell_control);
-        let control_border = to_hsla(self.tokens.shell_divider_header);
-        let hover_bg = to_hsla(self.tokens.shell_highlight);
-
-        let (file_count, total_add, total_del) = match &self.state {
-            DiffLoadState::Loaded(files) => (
-                files.len(),
-                files.iter().map(|f| f.additions).sum::<usize>(),
-                files.iter().map(|f| f.deletions).sum::<usize>(),
-            ),
-            _ => (0, 0, 0),
-        };
-
-        let file_count_label = if file_count == 1 {
-            "1 file".to_owned()
-        } else {
-            format!("{file_count} files")
-        };
-
-        let wrap_color = if self.word_wrap { fg } else { muted };
-        let tree_color = if self.file_tree_open { fg } else { muted };
-        let split_color = if self.view_mode == DiffViewMode::Split {
-            fg
-        } else {
-            muted
-        };
-        let split_icon = match self.view_mode {
-            DiffViewMode::Unified => "superhero/diff-split.svg",
-            DiffViewMode::Split => "superhero/diff-unified.svg",
-        };
-
-        let pull_request = self.pull_request.is_some();
-        let has_git = self.workspace_root.is_some() && !pull_request;
-        let has_turns = !self.available_turns.is_empty() && !pull_request;
-        let can_pick_scope = has_git || has_turns;
-        let scope_label = self.scope_label();
-        let mut scope_slot = div().relative().child(
-            // Scope trigger: `DiffPanel.tsx` uses `size="xs" variant="secondary"` (8px radius); Nick asked for the toolbar pill so it matches the control group on the right.
-            h_flex()
-                .id("diff-scope-trigger")
-                .a11y_button("diff.scope.trigger", format!("Diff scope: {scope_label}"))
-                .test_support()
-                .h(px(SCOPE_CONTROL_HEIGHT_PX))
-                .px(px(8.0))
-                .gap(px(4.0))
-                .items_center()
-                .rounded(px(SCOPE_CONTROL_RADIUS_PX))
-                .bg(control_bg)
-                .border_1()
-                .border_color(control_border)
-                .text_size(px(UI_TEXT_PX))
-                .line_height(px(UI_LINE_HEIGHT_PX))
-                .text_color(fg)
-                .when(can_pick_scope, |el| {
-                    el.cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.base_ref_menu_open = false;
-                                this.scope_menu_open = !this.scope_menu_open;
-                                cx.notify();
-                            }),
-                        )
-                })
-                .child(scope_label)
-                .when(can_pick_scope, |el| {
-                    el.child(superhero_icon("superhero/chevron-down.svg", 12.0, muted))
-                }),
-        );
-        if self.scope_menu_open && can_pick_scope {
-            let pop_bg = to_hsla(self.tokens.popover);
-            let pop_fg = to_hsla(self.tokens.popover_foreground);
-            let pop_border = to_hsla(self.tokens.shell_inner_border);
-            let pop_div = to_hsla(self.tokens.glass_divider);
-            let mut menu = v_flex()
-                .id("diff-scope-menu")
-                .a11y_group("panel.diff.scope-menu", "Diff scope")
-                .absolute()
-                .top_full()
-                .left_0()
-                .mt(px(4.0))
-                .w(px(248.0))
-                .max_h(px(320.0))
-                .overflow_y_scroll()
-                .rounded(px(10.0))
-                .bg(pop_bg)
-                .border_1()
-                .border_color(pop_border)
-                .shadow_md()
-                .p(px(4.0))
-                .gap(px(2.0))
-                .floating_surface();
-
-            if has_git {
-                for (id, label, icon, target) in [
-                    (
-                        "diff-scope-branch",
-                        "Changes (branch)",
-                        "superhero/branch.svg",
-                        DiffScope::Branch,
-                    ),
-                    (
-                        "diff-scope-working-tree",
-                        "Uncommitted",
-                        "superhero/git-controls.svg",
-                        DiffScope::WorkingTree,
-                    ),
-                ] {
-                    let selected = self.scope == target;
-                    menu = menu.child(
-                        h_flex()
-                            .id(id)
-                            .a11y_button(SharedString::from(format!("diff.scope.{id}")), label)
-                            .h(px(26.0))
-                            .px(px(8.0))
-                            .gap(px(6.0))
-                            .items_center()
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .text_size(px(UI_TEXT_PX))
-                            .line_height(px(UI_LINE_HEIGHT_PX))
-                            .text_color(if selected { pop_fg } else { muted })
-                            .hover(move |s| s.bg(hover_bg).text_color(pop_fg))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.scope_menu_open = false;
-                                    if this.scope != target {
-                                        this.scope = target.clone();
-                                        this.reload(cx);
-                                    } else {
-                                        cx.notify();
-                                    }
-                                }),
-                            )
-                            .child(superhero_icon(
-                                icon,
-                                13.0,
-                                if selected { pop_fg } else { muted },
-                            ))
-                            .child(div().flex_1().truncate().child(label))
-                            .when(selected, |el| {
-                                el.child(superhero_icon("superhero/check.svg", 13.0, pop_fg))
-                            }),
-                    );
-                }
-
-                if !self.branch_commits.is_empty() {
-                    menu = menu
-                        .child(div().my(px(3.0)).h(px(1.0)).w_full().bg(pop_div))
-                        .child(
-                            div()
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .text_size(px(11.0))
-                                .text_color(muted)
-                                .child("Commits"),
-                        );
-                    let mut ids = ListRowIds::new("panel.diff.scope-commit");
-                    for commit in self.branch_commits.iter().take(12) {
-                        let short_sha = &commit.sha[..commit.sha.len().min(7)];
-                        let row_id = ids.id_for(short_sha);
-                        let target = DiffScope::Commit {
-                            sha: commit.sha.clone(),
-                            subject: commit.subject.clone(),
-                        };
-                        let selected = self.scope == target;
-                        let title = if commit.subject.trim().is_empty() {
-                            short_sha.to_owned()
-                        } else {
-                            commit.subject.clone()
-                        };
-                        menu = menu.child(
-                            h_flex()
-                                .id(row_id.clone())
-                                .a11y_button(row_id, format!("Commit {short_sha}"))
-                                .h(px(26.0))
-                                .px(px(8.0))
-                                .gap(px(6.0))
-                                .items_center()
-                                .rounded(px(6.0))
-                                .cursor_pointer()
-                                .text_size(px(UI_TEXT_PX))
-                                .line_height(px(UI_LINE_HEIGHT_PX))
-                                .text_color(if selected { pop_fg } else { muted })
-                                .hover(move |s| s.bg(hover_bg).text_color(pop_fg))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.scope_menu_open = false;
-                                        if this.scope != target {
-                                            this.scope = target.clone();
-                                            this.reload(cx);
-                                        } else {
-                                            cx.notify();
-                                        }
-                                    }),
-                                )
-                                .child(superhero_icon(
-                                    "superhero/commit.svg",
-                                    12.0,
-                                    if selected { pop_fg } else { muted },
-                                ))
-                                .child(div().flex_1().min_w_0().truncate().child(title))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(px(11.0))
-                                        .text_color(muted)
-                                        .child(short_sha.to_owned()),
-                                )
-                                .when(selected, |el| {
-                                    el.child(superhero_icon("superhero/check.svg", 13.0, pop_fg))
-                                }),
-                        );
-                    }
-                }
-            }
-
-            if has_turns {
-                if has_git {
-                    menu = menu
-                        .child(div().my(px(3.0)).h(px(1.0)).w_full().bg(pop_div))
-                        .child(
-                            div()
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .text_size(px(11.0))
-                                .text_color(muted)
-                                .child("Thread turns"),
-                        );
-                }
-                let all_selected = self.scope == DiffScope::AllChanges;
-                menu = menu.child(
-                    h_flex()
-                        .id("diff-scope-all")
-                        .a11y_button("panel.diff.scope-all", "All changes")
-                        .h(px(26.0))
-                        .px(px(8.0))
-                        .gap(px(6.0))
-                        .items_center()
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .text_size(px(UI_TEXT_PX))
-                        .line_height(px(UI_LINE_HEIGHT_PX))
-                        .text_color(if all_selected { pop_fg } else { muted })
-                        .hover(move |s| s.bg(hover_bg).text_color(pop_fg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.scope_menu_open = false;
-                                if this.scope != DiffScope::AllChanges {
-                                    this.scope = DiffScope::AllChanges;
-                                    this.reload(cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .child(div().flex_1().child("All turns"))
-                        .when(all_selected, |el| {
-                            el.child(superhero_icon("superhero/check.svg", 13.0, pop_fg))
-                        }),
-                );
-
-                for (idx, &turn) in self.available_turns.iter().enumerate() {
-                    let prev = idx
-                        .checked_sub(1)
-                        .and_then(|p| self.available_turns.get(p).copied())
-                        .unwrap_or(0);
-                    let target = DiffScope::Turn {
-                        from: prev,
-                        to: turn,
-                    };
-                    let selected = self.scope == target;
-                    menu = menu.child(
-                        h_flex()
-                            .id(SharedString::from(format!("diff-scope-turn-{turn}")))
-                            .a11y_button(
-                                format!("panel.diff.scope-turn.{turn}"),
-                                format!("Turn {turn}"),
-                            )
-                            .h(px(26.0))
-                            .px(px(8.0))
-                            .gap(px(6.0))
-                            .items_center()
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .text_size(px(UI_TEXT_PX))
-                            .line_height(px(UI_LINE_HEIGHT_PX))
-                            .text_color(if selected { pop_fg } else { muted })
-                            .hover(move |s| s.bg(hover_bg).text_color(pop_fg))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.scope_menu_open = false;
-                                    if this.scope != target {
-                                        this.scope = target.clone();
-                                        this.reload(cx);
-                                    } else {
-                                        cx.notify();
-                                    }
-                                }),
-                            )
-                            .child(div().flex_1().child(format!("Turn {turn}")))
-                            .when(selected, |el| {
-                                el.child(superhero_icon("superhero/check.svg", 13.0, pop_fg))
-                            }),
-                    );
-                }
-            }
-            scope_slot = scope_slot.child(deferred(menu).with_priority(3));
-        }
-
-        // Base ref comparison switcher (`main -> feat/foo`) shown for Branch scope.
-        let base_ref_slot = (has_git && self.scope == DiffScope::Branch).then(|| {
-            let base_label = self
-                .resolved_base_ref
-                .as_deref()
-                .or(self.base_ref.as_deref())
-                .unwrap_or("Automatic");
-            let head_label = self.resolved_head_ref.as_deref().unwrap_or("HEAD");
-            let mut slot = div().relative().child(
-                h_flex()
-                    .id("diff-base-ref-trigger")
-                    .a11y_button(
-                        "diff.base-ref.trigger",
-                        format!("Compare base {base_label} to {head_label}"),
-                    )
-                    .test_support()
-                    .h(px(SCOPE_CONTROL_HEIGHT_PX))
-                    .px(px(8.0))
-                    .gap(px(4.0))
-                    .items_center()
-                    .rounded(px(SCOPE_CONTROL_RADIUS_PX))
-                    .bg(control_bg)
-                    .border_1()
-                    .border_color(control_border)
-                    .text_size(px(12.0))
-                    .text_color(muted)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg).text_color(fg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.scope_menu_open = false;
-                            this.base_ref_menu_open = !this.base_ref_menu_open;
-                            if this.base_ref_menu_open {
-                                this.load_refs_if_needed(cx);
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .child(base_label.to_owned())
-                    .child(superhero_icon("superhero/arrow-right.svg", 11.0, muted))
-                    .child(div().text_color(fg).child(head_label.to_owned())),
-            );
-            if self.base_ref_menu_open {
-                let pop_bg = to_hsla(self.tokens.popover);
-                let pop_fg = to_hsla(self.tokens.popover_foreground);
-                let pop_border = to_hsla(self.tokens.shell_inner_border);
-                let mut menu = v_flex()
-                    .id("diff-base-ref-menu")
-                    .a11y_group("panel.diff.base-ref-menu", "Base branch")
-                    .absolute()
-                    .top_full()
-                    .left_0()
-                    .mt(px(4.0))
-                    .w(px(210.0))
-                    .max_h(px(260.0))
-                    .overflow_y_scroll()
-                    .rounded(px(10.0))
-                    .bg(pop_bg)
-                    .border_1()
-                    .border_color(pop_border)
-                    .shadow_md()
-                    .p(px(4.0))
-                    .gap(px(2.0))
-                    .floating_surface();
-
-                let auto_selected = self.base_ref.is_none();
-                menu = menu.child(
-                    h_flex()
-                        .id("diff-base-ref-auto")
-                        .a11y_button("panel.diff.base-ref-auto", "Automatic base branch")
-                        .h(px(26.0))
-                        .px(px(8.0))
-                        .gap(px(6.0))
-                        .items_center()
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .text_size(px(UI_TEXT_PX))
-                        .text_color(if auto_selected { pop_fg } else { muted })
-                        .hover(move |s| s.bg(hover_bg).text_color(pop_fg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.base_ref_menu_open = false;
-                                if this.base_ref.take().is_some() {
-                                    this.reload(cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .child(div().flex_1().child("Automatic"))
-                        .when(auto_selected, |el| {
-                            el.child(superhero_icon("superhero/check.svg", 13.0, pop_fg))
-                        }),
-                );
-
-                let mut ids = ListRowIds::new("panel.diff.base-ref");
-                for ref_name in &self.available_refs {
-                    let row_id = ids.id_for(ref_name);
-                    let selected = self.base_ref.as_deref() == Some(ref_name.as_str());
-                    let chosen = ref_name.clone();
-                    menu = menu.child(
-                        h_flex()
-                            .id(row_id.clone())
-                            .a11y_button(row_id, ref_name.to_string())
-                            .h(px(26.0))
-                            .px(px(8.0))
-                            .gap(px(6.0))
-                            .items_center()
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .text_size(px(UI_TEXT_PX))
-                            .text_color(if selected { pop_fg } else { muted })
-                            .hover(move |s| s.bg(hover_bg).text_color(pop_fg))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.base_ref_menu_open = false;
-                                    if this.base_ref.as_deref() != Some(chosen.as_str()) {
-                                        this.base_ref = Some(chosen.clone());
-                                        this.reload(cx);
-                                    } else {
-                                        cx.notify();
-                                    }
-                                }),
-                            )
-                            .child(div().flex_1().truncate().child(ref_name.clone()))
-                            .when(selected, |el| {
-                                el.child(superhero_icon("superhero/check.svg", 13.0, pop_fg))
-                            }),
-                    );
-                }
-                slot = slot.child(deferred(menu).with_priority(3));
-            }
-            slot
-        });
-
-        let whitespace_color = if self.ignore_whitespace { fg } else { muted };
-
-        h_flex()
-            .w_full()
-            .py(px(TOOLBAR_PAD_Y_PX))
-            .pl(px(TOOLBAR_PAD_START_PX))
-            .pr(px(TOOLBAR_PAD_END_PX))
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(scope_slot)
-                    .when_some(base_ref_slot, |el, slot| el.child(slot))
-                    .when(file_count > 0, |el| {
-                        el.child(
-                            div()
-                                .text_size(px(UI_TEXT_PX))
-                                .line_height(px(UI_LINE_HEIGHT_PX))
-                                .text_color(muted)
-                                .child(file_count_label),
-                        )
-                    }),
-            )
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(8.0))
-                    .when(total_add > 0 || total_del > 0, |el| {
-                        el.child(
-                            h_flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(UI_TEXT_PX))
-                                .line_height(px(UI_LINE_HEIGHT_PX))
-                                .when(total_add > 0, |el| {
-                                    el.child(div().text_color(added).child(format!("+{total_add}")))
-                                })
-                                .when(total_del > 0, |el| {
-                                    el.child(
-                                        div().text_color(removed).child(format!("-{total_del}")),
-                                    )
-                                }),
-                        )
+    /// The changed files. Only the rows in sight are built, so a large change scrolls like a
+    /// small one.
+    fn render_file_list(&self, files: &[DiffFile], cx: &mut Context<'_, Self>) -> AnyElement {
+        let half_gap = FILE_ROW_GAP_PX / 2.0;
+        let rows = uniform_list(
+            "diff-files-scroll",
+            files.len(),
+            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                let DiffLoadState::Loaded(files) = &this.state else {
+                    return Vec::new();
+                };
+                let files = Rc::clone(files);
+                range
+                    .filter_map(|index| {
+                        Some(this.render_file_row(index, files.get(index)?, files.len(), cx))
                     })
-                    .child(
-                        // ToolbarGroup pill: h-8, 3px inner padding, 24px ghost buttons inside.
-                        // Pressed toggles brighten their icon to `fg` with no fill (`nckrtl-shell-design`).
-                        h_flex()
-                            .h(px(TOOLBAR_HEIGHT_PX))
-                            .px(px(TOOLBAR_INNER_PAD_PX))
-                            .gap(px(2.0))
-                            .rounded(px(PILL_RADIUS_PX))
-                            .bg(control_bg)
-                            .border_1()
-                            .border_color(control_border)
-                            .items_center()
-                            .child(
-                                div()
-                                    .id("diff-refresh-btn")
-                                    .a11y_button("diff.refresh", "Refresh diff")
-                                    .size(px(TOOLBAR_BTN_SIZE_PX))
-                                    .rounded(px(PILL_RADIUS_PX))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| this.reload(cx)),
-                                    )
-                                    .conn_tooltip("Refresh diff", &self.tokens)
-                                    .child(superhero_icon("superhero/refresh.svg", 14.0, muted)),
-                            )
-                            .child(
-                                div()
-                                    .id("diff-whitespace-btn")
-                                    .a11y_button("diff.whitespace", "Ignore whitespace")
-                                    .size(px(TOOLBAR_BTN_SIZE_PX))
-                                    .rounded(px(PILL_RADIUS_PX))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.ignore_whitespace = !this.ignore_whitespace;
-                                            this.reload(cx);
-                                        }),
-                                    )
-                                    .conn_tooltip(
-                                        if self.ignore_whitespace {
-                                            "Show whitespace changes"
-                                        } else {
-                                            "Ignore whitespace"
-                                        },
-                                        &self.tokens,
-                                    )
-                                    .child(superhero_icon(
-                                        "superhero/whitespace.svg",
-                                        14.0,
-                                        whitespace_color,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("diff-mode-toggle-btn")
-                                    .a11y_button(
-                                        "panel.diff.mode-toggle",
-                                        "Toggle split or unified diff",
-                                    )
-                                    .size(px(TOOLBAR_BTN_SIZE_PX))
-                                    .rounded(px(PILL_RADIUS_PX))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| this.toggle_view_mode(cx)),
-                                    )
-                                    .conn_tooltip(
-                                        match self.view_mode {
-                                            DiffViewMode::Unified => "Split diff",
-                                            DiffViewMode::Split => "Unified diff",
-                                        },
-                                        &self.tokens,
-                                    )
-                                    .child(superhero_icon(split_icon, 14.0, split_color)),
-                            )
-                            .child(
-                                div()
-                                    .id("diff-wrap-btn")
-                                    .a11y_button("panel.diff.wrap", "Toggle line wrap")
-                                    .size(px(TOOLBAR_BTN_SIZE_PX))
-                                    .rounded(px(PILL_RADIUS_PX))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| this.toggle_word_wrap(cx)),
-                                    )
-                                    .conn_tooltip("Wrap lines", &self.tokens)
-                                    .child(superhero_icon(
-                                        "superhero/wrap-lines.svg",
-                                        14.0,
-                                        wrap_color,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("diff-tree-toggle-btn")
-                                    .a11y_button("panel.diff.tree-toggle", "Toggle file tree")
-                                    .size(px(TOOLBAR_BTN_SIZE_PX))
-                                    .rounded(px(PILL_RADIUS_PX))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.file_tree_open = !this.file_tree_open;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .conn_tooltip("Toggle file tree", &self.tokens)
-                                    .child(superhero_icon(
-                                        "superhero/file-tree.svg",
-                                        14.0,
-                                        tree_color,
-                                    )),
-                            ),
-                    ),
-            )
-    }
-
-    fn render_file_list(&self, files: &[DiffFile], cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let fg = to_hsla(self.tokens.foreground);
-        let added = to_hsla(self.tokens.diff_added);
-        let removed = to_hsla(self.tokens.diff_removed);
-        let hover_bg = to_hsla(self.tokens.shell_highlight);
-        let selected_bg = to_hsla(self.tokens.foreground.with_alpha(0.11));
-
-        let mut list = v_flex()
-            .id("diff-files-scroll")
+                    .collect()
+            }),
+        )
+        .size_full()
+        .px(px(chrome::BAR_INSET_PX))
+        .py(px(chrome::BAR_INSET_PX - half_gap));
+        div()
+            .id("diff-files")
             .a11y_group("panel.diff.files", "Changed files")
+            .test_support()
             .w(px(self.file_list_width))
+            .when(
+                PanelFit::of(self.panel_width.get()) == PanelFit::Narrow,
+                |el| el.max_w(relative(FILE_LIST_NARROW_SHARE)),
+            )
             .h_full()
             .flex_shrink_0()
-            .overflow_y_scroll()
-            .py(px(4.0))
-            .px(px(6.0));
+            .child(rows)
+            .into_any_element()
+    }
 
-        for (idx, file) in files.iter().enumerate() {
-            let selected = idx == self.selected_index;
-            let resolved_icon = file_icons::file_icon(&file.display_path, self.tokens.appearance);
-            let row = h_flex()
-                .id(SharedString::from(format!("diff-file-{idx}")))
-                .a11y_button(format!("panel.diff.file.{idx}"), file.display_path.clone())
-                .mx(px(2.0))
-                .h(px(ROW_HEIGHT_PX))
-                .px(px(8.0))
-                .gap(px(6.0))
-                .items_center()
-                .rounded(px(ROW_RADIUS_PX))
-                .cursor_pointer()
-                .when(selected, |el| el.bg(selected_bg))
-                .when(!selected, |el| el.hover(move |s| s.bg(hover_bg)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| this.select_file(idx, cx)),
-                )
-                .child(file_icons::icon_img(resolved_icon.asset, 14.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(UI_TEXT_PX))
-                        .line_height(px(UI_LINE_HEIGHT_PX))
-                        .text_color(fg)
-                        .child(file.display_path.clone()),
-                )
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .gap(px(4.0))
-                        .text_size(px(UI_TEXT_PX))
-                        .line_height(px(UI_LINE_HEIGHT_PX))
-                        .when(file.additions > 0, |el| {
-                            el.child(
-                                div()
-                                    .text_color(added)
-                                    .child(format!("+{}", file.additions)),
-                            )
-                        })
-                        .when(file.deletions > 0, |el| {
-                            el.child(
-                                div()
-                                    .text_color(removed)
-                                    .child(format!("-{}", file.deletions)),
-                            )
-                        }),
-                );
-            list = list.child(row);
-        }
-
-        list
+    fn render_file_row(
+        &self,
+        index: usize,
+        file: &DiffFile,
+        count: usize,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let tokens = &self.tokens;
+        let selected = index == self.selected_index;
+        let selected_bg = chrome::selected_fill(tokens);
+        let hover_bg = chrome::hover_fill(tokens);
+        let icon = file_icons::file_icon(&file.display_path, tokens.appearance);
+        let id = SharedString::from(format!("diff-file-{index}"));
+        div()
+            .id(id.clone())
+            .a11y_button(
+                format!("panel.diff.file.{index}"),
+                file.display_path.clone(),
+            )
+            .aria_selected(selected)
+            .aria_position_in_set(index + 1)
+            .aria_size_of_set(count)
+            .test_support()
+            .group(id.clone())
+            .w_full()
+            .py(px(FILE_ROW_GAP_PX / 2.0))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| this.select_file(index, cx)),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(chrome::BAR_CONTROL_PX))
+                    .px(px(10.0))
+                    .gap(px(6.0))
+                    .rounded(px(chrome::BAR_CONTROL_RADIUS_PX))
+                    .map(|el| {
+                        if selected {
+                            el.bg(selected_bg)
+                        } else {
+                            el.group_hover(id, move |s| s.bg(hover_bg))
+                        }
+                    })
+                    .child(file_icons::icon_img(icon.asset, FILE_ICON_PX))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("diff-file-path-{index}")))
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(UI_TEXT_PX))
+                            .line_height(px(UI_LINE_HEIGHT_PX))
+                            .text_color(self.palette.ui_fg)
+                            .child(file.display_path.clone()),
+                    )
+                    .child(counts(file.additions, file.deletions, 4.0, &self.palette)),
+            )
+            .into_any_element()
     }
 
     /// One file's header: type icon, path, counts and the viewed checkbox. `sticky` draws the copy
@@ -2185,11 +1638,44 @@ impl DiffPanel {
         let viewed_kind = if sticky { "sticky-viewed" } else { "viewed" };
         let header_icon = file_icons::file_icon(&file.display_path, self.tokens.appearance);
 
-        // A rounded, subdued box; checked it fills with the primary colour and shows a check.
+        // The lab's soft checkbox: 14px, and what reacts is the 28px around it. Its middle is
+        // under that of the bar's last button.
         let viewed = self.is_viewed(index, file);
-        let primary = to_hsla(self.tokens.primary);
+        let ink = to_hsla(self.tokens.foreground);
+        let ink_hover = to_hsla(color_mix_oklab(
+            self.tokens.foreground,
+            0.85,
+            self.tokens.shell_card,
+        ));
+        let hover_bg = chrome::hover_fill(&self.tokens);
+        let hit_id = SharedString::from(format!("diff-{viewed_kind}-{index}"));
+        let checkbox = div()
+            .id(SharedString::from(format!(
+                "diff-{viewed_kind}-box-{index}"
+            )))
+            .test_support()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(VIEWED_BOX_PX))
+            .rounded(px(5.0))
+            .map(|el| {
+                if viewed {
+                    el.bg(ink)
+                        .group_hover(hit_id.clone(), move |s| s.bg(ink_hover))
+                        .child(superhero_icon(
+                            "superhero/check.svg",
+                            12.0,
+                            to_hsla(self.tokens.shell_card),
+                        ))
+                } else {
+                    el.border_1()
+                        .border_color(checkbox_line(&self.tokens))
+                        .group_hover(hit_id.clone(), move |s| s.border_color(ink).bg(hover_bg))
+                }
+            });
         let viewed_checkbox = div()
-            .id(SharedString::from(format!("diff-{viewed_kind}-{index}")))
+            .id(hit_id.clone())
             .a11y_button(
                 format!("panel.diff.{viewed_kind}.{index}"),
                 format!(
@@ -2198,35 +1684,21 @@ impl DiffPanel {
                     if viewed { "unviewed" } else { "viewed" }
                 ),
             )
+            .test_support()
+            .group(hit_id)
             .flex()
             .items_center()
             .justify_center()
             .flex_none()
-            .size(px(16.0))
-            .rounded(px(5.0))
-            .border_1()
-            .border_color(if viewed {
-                primary
-            } else {
-                to_hsla(self.tokens.muted_foreground.with_alpha(0.45))
-            })
-            .bg(if viewed {
-                primary
-            } else {
-                to_hsla(self.tokens.shell_highlight)
-            })
+            .size(px(chrome::BAR_CONTROL_PX))
+            // The 8px of the header's gap are to the box, not to what reacts around it.
+            .ml(px((VIEWED_BOX_PX - chrome::BAR_CONTROL_PX) / 2.0))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_viewed(index);
                 cx.notify();
             }))
-            .when(viewed, |el| {
-                el.child(superhero_icon(
-                    "superhero/check.svg",
-                    12.0,
-                    to_hsla(self.tokens.primary_foreground),
-                ))
-            });
+            .child(checkbox);
 
         h_flex()
             .id(SharedString::from(format!("diff-{header_kind}-{index}")))
@@ -2234,16 +1706,21 @@ impl DiffPanel {
                 format!("panel.diff.{header_kind}.{index}"),
                 file.display_path.clone(),
             )
+            .test_support()
             .w_full()
             .h(px(FILE_HEADER_HEIGHT_PX))
             .flex_shrink_0()
-            .px(px(12.0))
+            .pt(px(FILE_HEADER_PAD_TOP_PX))
+            .pl(px(12.0))
+            .pr(px(chrome::BAR_INSET_PX))
             .gap(px(8.0))
             .items_center()
             .justify_between()
             .border_b_1()
             .border_color(pal.divider)
-            .when(sticky, |el| el.bg(pal.card_bg))
+            // It lies over its file's rows and, just after it is pinned, over the header in the
+            // list: a press on it reaches nothing below, and the wheel still scrolls the diff.
+            .when(sticky, |el| el.bg(pal.card_bg).block_mouse_except_scroll())
             .child(
                 h_flex()
                     .flex_1()
@@ -2257,9 +1734,11 @@ impl DiffPanel {
                             cx.notify();
                         }),
                     )
-                    .child(file_icons::icon_img(header_icon.asset, 14.0))
+                    .child(file_icons::icon_img(header_icon.asset, FILE_ICON_PX))
                     .child(
                         div()
+                            .id(SharedString::from(format!("diff-{header_kind}-path-{index}")))
+                            .test_support()
                             .flex_1()
                             .min_w_0()
                             .truncate()
@@ -2415,12 +1894,33 @@ impl DiffPanel {
                 let last = file + 1 >= files.len();
                 div()
                     .w_full()
-                    .h(px(FILE_END_GAP_PX))
+                    .h(px(FILE_END_GAP_PX + if last { 0.0 } else { HEADER_LINE_PX }))
                     .when(!last, |el| el.border_b_1().border_color(pal.divider))
                     .into_any_element()
             }
             DiffRow::Tail => div().w_full().h(px(LIST_TAIL_PX)).into_any_element(),
         }
+    }
+
+    /// Records the panel's width. What the width leaves out is chosen before it is known, so
+    /// crossing a breakpoint draws the panel once more.
+    fn measure_width(&self, cx: &Context<'_, Self>) -> impl IntoElement + use<> {
+        let measured = Rc::clone(&self.panel_width);
+        let panel = cx.weak_entity();
+        canvas(
+            move |bounds, _, cx| {
+                let width = Some(f32::from(bounds.size.width));
+                let before = measured.replace(width);
+                if PanelFit::of(before) != PanelFit::of(width) {
+                    cx.defer(move |cx| {
+                        let _ = panel.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_full()
     }
 
     /// The continuous multi-file diff: a virtualized list with the sticky header over it.
@@ -2453,8 +1953,11 @@ impl DiffPanel {
                     .child(
                         div()
                             .absolute()
-                            .inset_0()
-                            .child(div().size_full().vertical_scrollbar(&list_state)),
+                            .top(px(FILE_HEADER_HEIGHT_PX))
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .vertical_scrollbar(&ScrollbarUnderHeader(list_state)),
                     ),
             )
             .into_any_element()
@@ -2462,9 +1965,10 @@ impl DiffPanel {
 }
 
 impl Render for DiffPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.ensure_scroll_handler(cx);
-        let divider = to_hsla(self.tokens.shell_divider);
+        self.close_menu_without_focus(window);
+        let divider = chrome::bar_line(&self.tokens);
         let muted = to_hsla(self.tokens.muted_foreground);
 
         let content = match &self.state {
@@ -2510,6 +2014,7 @@ impl Render for DiffPanel {
                     let split_handle = div()
                         .id("diff-split-handle")
                         .a11y_group("panel.diff.split-handle", "Resize diff panes")
+                        .test_support()
                         .absolute()
                         .top_0()
                         .bottom_0()
@@ -2524,8 +2029,12 @@ impl Render for DiffPanel {
                                     this.file_list_width = FILE_LIST_WIDTH_PX;
                                     this.split_drag = None;
                                 } else {
-                                    this.split_drag =
-                                        Some((f32::from(event.position.x), this.file_list_width));
+                                    let cap = file_list_cap(this.panel_width.get());
+                                    this.split_drag = Some(SplitDrag {
+                                        from_x: f32::from(event.position.x),
+                                        shown: this.file_list_width.min(cap),
+                                        preferred: this.file_list_width,
+                                    });
                                 }
                                 cx.notify();
                             }),
@@ -2553,17 +2062,18 @@ impl Render for DiffPanel {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.scope_menu_open || this.base_ref_menu_open {
-                        this.scope_menu_open = false;
-                        this.base_ref_menu_open = false;
+                    if this.menu.is_some() {
+                        this.close_menu();
                         cx.notify();
                     }
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if let Some((from_x, start)) = this.split_drag {
-                    let next = (start + (f32::from(event.position.x) - from_x))
-                        .clamp(FILE_LIST_MIN_WIDTH_PX, FILE_LIST_MAX_WIDTH_PX);
+                if let Some(drag) = this.split_drag {
+                    let next = drag.width_at(
+                        f32::from(event.position.x),
+                        file_list_cap(this.panel_width.get()),
+                    );
                     if (next - this.file_list_width).abs() > 0.5 {
                         this.file_list_width = next;
                         cx.notify();
@@ -2578,9 +2088,10 @@ impl Render for DiffPanel {
                     }
                 }),
             )
+            .relative()
+            .child(self.measure_width(cx))
+            // The bar's own line runs across both columns.
             .child(self.render_toolbar(cx))
-            // One continuous horizontal divider under the toolbar across both columns.
-            .child(div().w_full().h(px(1.0)).bg(divider))
             .child(content)
     }
 }
@@ -2595,9 +2106,24 @@ fn muted_text(text: &str, color: gpui_kit::Hsla) -> impl IntoElement {
 
 /// A file's `+added -removed` counts; a zero count is left out.
 pub fn change_counts(additions: usize, deletions: usize, pal: &DiffPalette) -> AnyElement {
+    counts(additions, deletions, 6.0, pal)
+}
+
+/// The line of an empty checkbox: halfway between muted text and a container's own line.
+fn checkbox_line(tokens: &Tokens) -> Hsla {
+    let line = match tokens.appearance {
+        Appearance::Dark => Rgba::new(1.0, 1.0, 1.0, 0.08),
+        Appearance::Light => Rgba::new(0.0, 0.0, 0.0, 0.13),
+    };
+    to_hsla(color_mix_srgb(tokens.muted_foreground, 0.5, line))
+}
+
+/// [`change_counts`] with `gap` between the two.
+fn counts(additions: usize, deletions: usize, gap: f32, pal: &DiffPalette) -> AnyElement {
     h_flex()
         .flex_shrink_0()
-        .gap(px(6.0))
+        .gap(px(gap))
+        .font_features(chrome::tabular_numbers())
         .text_size(px(UI_TEXT_PX))
         .line_height(px(UI_LINE_HEIGHT_PX))
         .when(additions > 0, |el| {
@@ -3011,6 +2537,8 @@ fn pair_split_diff_rows(lines: &[DiffLine]) -> Vec<(Option<usize>, Option<usize>
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::test::TestWindowExt as _;
+
     use super::*;
 
     const THREE_FILE_PATCH: &str = "\
@@ -3079,6 +2607,121 @@ diff --git a/c.rs b/c.rs
             }
         );
         assert_eq!(rows[4], DiffRow::FileEnd { file: 0 });
+
+        // The same over many files: every section starts at its own header, and none is lost.
+        let files = parse_unified_diff(&large_patch(100, None));
+        assert_eq!(files.len(), LARGE_FILES);
+        for (mode, per_group) in [(DiffViewMode::Unified, 17), (DiffViewMode::Split, 15)] {
+            let (rows, starts) = build_rows(&files, mode);
+            assert_eq!(rows.len(), 100 * per_group + 1, "{mode:?}");
+            assert_eq!(starts.len(), files.len());
+            for (file, &start) in starts.iter().enumerate() {
+                assert_eq!(rows[start], DiffRow::Header { file });
+                assert_eq!(file_for_row(&starts, start), file);
+            }
+        }
+    }
+
+    const LARGE_FILES: usize = 300;
+
+    /// [`THREE_FILE_PATCH`] `groups` times, each in a folder of its own. `edited` changes a line
+    /// of that group's first file.
+    fn large_patch(groups: usize, edited: Option<usize>) -> String {
+        (0..groups)
+            .map(|group| {
+                let patch = THREE_FILE_PATCH
+                    .replace(" a/", &format!(" a/{group}/"))
+                    .replace(" b/", &format!(" b/{group}/"));
+                if edited == Some(group) {
+                    patch.replace("+new", "+newer")
+                } else {
+                    patch
+                }
+            })
+            .collect()
+    }
+
+    /// Scrolling, a jump near the end, another view and a refresh build only what is near the
+    /// viewport, in the diff and in the list of files.
+    #[gpui_kit::test]
+    fn a_large_diff_builds_only_the_rows_near_the_viewport(cx: &mut gpui_kit::TestAppContext) {
+        // The rows of 500px and the overdraw on either side, whatever they hold.
+        const MOST_FILES: usize = 60;
+        let (window, panel) = open_panel_at(cx, 900.0, 537.0, "dark-ocean", |panel| {
+            load(panel, &large_patch(100, None), "turn");
+        });
+        let list_rows = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, window, _| {
+                (0..LARGE_FILES)
+                    .filter(|index| {
+                        let id = SharedString::from(format!("diff-file-{index}"));
+                        window.try_find(id).is_some()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .expect("a window")
+        };
+        let built = |cx: &mut gpui_kit::TestAppContext| {
+            panel.read_with(cx, |panel, _| {
+                let mut files: Vec<_> = panel.highlights.keys().copied().collect();
+                files.sort_unstable();
+                files
+            })
+        };
+        let rows = list_rows(cx);
+        assert!(rows.len() <= 20 && rows[0] == 0, "{rows:?}");
+        assert!(built(cx).len() < MOST_FILES, "{:?}", built(cx));
+
+        // A wheel step builds a few more, not the rest.
+        cx.update_window(window, |_, window, cx| {
+            window.scroll(
+                "diff-file-header-0",
+                gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-300.0))),
+                cx,
+            );
+        })
+        .expect("a window");
+        frames(cx, window);
+        assert!(panel.read_with(cx, |panel, _| panel.selected_index) > 0);
+        assert!(built(cx).len() < MOST_FILES);
+
+        // A jump near the end builds nothing of what it passes.
+        panel.update(cx, |panel, cx| {
+            panel.highlights.clear();
+            panel.select_file(270, cx);
+        });
+        frames(cx, window);
+        assert!(shown(cx, window, "diff-file-header-270"));
+        let files = built(cx);
+        assert!(files.len() < MOST_FILES && files[0] > 200, "{files:?}");
+        assert!(list_rows(cx).len() <= 20);
+        click(cx, window, "diff-viewed-270");
+
+        // The other view, and a refresh of the same scope, stay on the file.
+        panel.update(cx, |panel, cx| {
+            panel.highlights.clear();
+            panel.toggle_view_mode(cx);
+        });
+        frames(cx, window);
+        panel.update(cx, |panel, cx| {
+            let files = parse_unified_diff(&large_patch(100, Some(80)));
+            let selected = loaded_files(panel).expect("loaded")[panel.selected_index]
+                .display_path
+                .clone();
+            panel.install_files(files, "turn".to_owned(), Some(selected));
+            cx.notify();
+        });
+        frames(cx, window);
+        assert_eq!(panel.read_with(cx, |panel, _| panel.selected_index), 270);
+        assert!(shown(cx, window, "diff-file-header-270"));
+        let files = built(cx);
+        assert!(files.len() < MOST_FILES && files[0] > 200, "{files:?}");
+        let marked: Vec<_> = viewed_files(cx, &panel)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, viewed)| viewed.then_some(index))
+            .collect();
+        assert_eq!(marked, [270], "an unchanged file keeps its mark");
     }
 
     #[test]
@@ -3105,8 +2748,191 @@ diff --git a/c.rs b/c.rs
     fn sticky_header_is_pushed_only_while_the_next_header_is_within_one_header() {
         assert!((sticky_push(200.0) - 0.0).abs() < f32::EPSILON);
         assert!((sticky_push(FILE_HEADER_HEIGHT_PX) - 0.0).abs() < f32::EPSILON);
-        assert!((sticky_push(20.0) - -12.0).abs() < f32::EPSILON);
+        assert!((sticky_push(20.0) - -14.0).abs() < f32::EPSILON);
         assert!((sticky_push(0.0) - -FILE_HEADER_HEIGHT_PX).abs() < f32::EPSILON);
+    }
+
+    /// Scrolls the diff so that `offset` of row `row` is above its top, and draws it.
+    fn scroll_to_row(
+        cx: &mut gpui_kit::TestAppContext,
+        window: gpui_kit::AnyWindowHandle,
+        panel: &Entity<DiffPanel>,
+        row: usize,
+        offset: f32,
+    ) {
+        panel.update(cx, |panel, cx| {
+            panel.list_state.scroll_to(ListOffset {
+                item_ix: row,
+                offset_in_item: px(offset),
+            });
+            panel.sync_selection_with_scroll();
+            cx.notify();
+        });
+        frames(cx, window);
+    }
+
+    /// The pinned header follows the reader from file to file: it is level with the list's first
+    /// row, leaves as the next one arrives, and its checkbox marks only the file it names.
+    #[gpui_kit::test]
+    fn sticky_header_hands_over_to_the_next_file(cx: &mut gpui_kit::TestAppContext) {
+        let (window, panel) = open_panel_at(cx, 700.0, 160.0, "dark-ocean", |panel| {
+            load(panel, THREE_FILE_PATCH, "turn");
+        });
+        let bar = bounds(cx, window, "diff-toolbar").bottom();
+        let view = bounds(cx, window, "diff-actions").right();
+        assert!(!shown(cx, window, "diff-sticky-header-0"), "at the top");
+
+        // Just pinned, over the first pixels of its own header in the list.
+        scroll_to_row(cx, window, &panel, 0, 5.0);
+        let pinned = bounds(cx, window, "diff-sticky-header-0");
+        assert_eq!((pinned.top(), pinned.size.height), (bar, px(34.0)));
+        let path = bounds(cx, window, "diff-sticky-header-path-0");
+        let row = bounds(cx, window, "diff-file-path-0");
+        assert_eq!(path.center().y, row.center().y);
+        assert_eq!(path.center().y - bar, px(18.0));
+        // One press marks it once, though the header in the list is right below.
+        click(cx, window, "diff-sticky-viewed-0");
+        assert_eq!(viewed_files(cx, &panel), [true, false, false]);
+        click(cx, window, "diff-sticky-viewed-0");
+        assert_eq!(viewed_files(cx, &panel), [false, false, false]);
+
+        // Ten pixels of the first file are left: the next header pushes the pinned one out.
+        let end = panel.read_with(cx, |panel, _| panel.file_starts[1] - 1);
+        scroll_to_row(
+            cx,
+            window,
+            &panel,
+            end,
+            FILE_END_GAP_PX + HEADER_LINE_PX - 10.0,
+        );
+        let leaving = bounds(cx, window, "diff-sticky-header-0");
+        let next = bounds(cx, window, "diff-file-header-1");
+        assert_eq!(leaving.top(), bar + px(10.0 - 34.0));
+        assert_eq!(leaving.bottom(), next.top(), "one line between the two");
+        assert!(!shown(cx, window, "diff-sticky-header-1"));
+        click(cx, window, "diff-viewed-1");
+        assert_eq!(viewed_files(cx, &panel), [false, true, false]);
+
+        // The next file is pinned in its turn, and only that one.
+        let second = panel.read_with(cx, |panel, _| panel.file_starts[1]);
+        scroll_to_row(cx, window, &panel, second, 0.0);
+        assert!(!shown(cx, window, "diff-sticky-header-0"));
+        assert!(!shown(cx, window, "diff-sticky-header-1"));
+        assert_eq!(bounds(cx, window, "diff-file-header-1").top(), bar);
+        scroll_to_row(cx, window, &panel, second, 20.0);
+        assert!(shown(cx, window, "diff-sticky-header-1"));
+        assert_eq!(panel.read_with(cx, |panel, _| panel.selected_index), 1);
+        // Its checkbox reacts to its right edge too, where the scrollbar shows below it.
+        let hit = bounds(cx, window, "diff-sticky-viewed-1");
+        assert_eq!(hit.right(), view);
+        cx.update_window(window, |_, window, cx| {
+            window.click_at("diff-sticky-viewed-1", point(px(26.0), px(14.0)), cx);
+        })
+        .expect("a window");
+        assert_eq!(viewed_files(cx, &panel), [false, false, false]);
+        assert!(
+            shown(cx, window, "diff-sticky-header-1"),
+            "nothing scrolled"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_list_the_header_and_the_checkbox_line_up(cx: &mut gpui_kit::TestAppContext) {
+        for (theme, width) in [("dark-ocean", 900.0), ("conn-light", 360.0)] {
+            let (window, panel) = open_panel_at(cx, width, 500.0, theme, |panel| {
+                load(panel, THREE_FILE_PATCH, "turn");
+            });
+            let bar = bounds(cx, window, "diff-toolbar");
+            assert_eq!(bar.size, size(px(width), px(37.0)));
+            // A row's bounds hold its 28px and half of the 2px gap on either side of it.
+            let first = bounds(cx, window, "diff-file-0");
+            let second = bounds(cx, window, "diff-file-1");
+            let list = bounds(cx, window, "diff-files");
+            assert_eq!(first.top() + px(1.0) - bar.bottom(), px(4.0));
+            assert_eq!(first.size.height, px(30.0));
+            assert_eq!(second.top(), first.bottom());
+            assert_eq!(first.left() - list.left(), px(4.0));
+            assert_eq!(list.right() - first.right(), px(4.0));
+
+            let header = bounds(cx, window, "diff-file-header-0");
+            assert_eq!((header.top(), header.size.height), (bar.bottom(), px(34.0)));
+            assert_eq!(header.left() - list.right(), px(1.0), "the line between");
+            for id in ["diff-file-path-0", "diff-file-header-path-0"] {
+                let text = bounds(cx, window, id);
+                assert_eq!(text.center().y - bar.bottom(), px(18.0), "{id}");
+            }
+            let tree = bounds(cx, window, "diff-tree-toggle-btn");
+            let hit = bounds(cx, window, "diff-viewed-0");
+            let checkbox = bounds(cx, window, "diff-viewed-box-0");
+            assert_eq!(checkbox.size, size(px(14.0), px(14.0)));
+            assert_eq!(hit.size, size(px(28.0), px(28.0)));
+            assert_eq!(checkbox.center(), hit.center());
+            assert_eq!(hit.center().x, tree.center().x, "at {width}");
+            assert_eq!(hit.center().y - bar.bottom(), px(18.0));
+
+            // The edge of what reacts marks its own file, and only that.
+            cx.update_window(window, |_, window, cx| {
+                window.click_at("diff-viewed-0", point(px(1.0), px(1.0)), cx);
+            })
+            .expect("a window");
+            assert_eq!(viewed_files(cx, &panel), [true, false, false]);
+            // The gap between two rows belongs to the nearer one.
+            cx.update_window(window, |_, window, cx| {
+                window.click_at("diff-file-1", point(px(20.0), px(0.5)), cx);
+            })
+            .expect("a window");
+            assert_eq!(panel.read_with(cx, |panel, _| panel.selected_index), 1);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_list_resizes_resets_and_keeps_its_width_in_a_narrow_panel(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let drag =
+            |cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, by: f32| {
+                let from = bounds(cx, window, "diff-split-handle").center();
+                cx.update_window(window, |_, window, cx| {
+                    window.drag(from, from + point(px(by), px(0.0)), cx);
+                })
+                .expect("a window");
+                frames(cx, window);
+                f32::from(bounds(cx, window, "diff-files").size.width)
+            };
+        let kept = |cx: &mut gpui_kit::TestAppContext, panel: &Entity<DiffPanel>| {
+            panel.read_with(cx, |panel, _| panel.file_list_width)
+        };
+        let reset = |cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle| {
+            cx.update_window(window, |_, window, cx| {
+                window.double_click("diff-split-handle", cx);
+            })
+            .expect("a window");
+            frames(cx, window);
+        };
+
+        let (window, panel) = open_panel_at(cx, 900.0, 500.0, "dark-ocean", |panel| {
+            load(panel, THREE_FILE_PATCH, "turn");
+        });
+        assert_eq!(drag(cx, window, 60.0), 276.0);
+        assert_eq!(drag(cx, window, 900.0), FILE_LIST_MAX_WIDTH_PX);
+        assert_eq!(drag(cx, window, -900.0), FILE_LIST_MIN_WIDTH_PX);
+        reset(cx, window);
+        assert_eq!(kept(cx, &panel), FILE_LIST_WIDTH_PX);
+
+        // 45% of 400px, while the wider choice stays for a wider panel.
+        let (window, panel) = open_panel_at(cx, 400.0, 500.0, "dark-ocean", |panel| {
+            load(panel, THREE_FILE_PATCH, "turn");
+            panel.file_list_width = 300.0;
+        });
+        assert_eq!(bounds(cx, window, "diff-files").size.width, px(180.0));
+        assert_eq!(drag(cx, window, 40.0), 180.0);
+        assert_eq!(kept(cx, &panel), 300.0);
+        // The line follows the pointer at once from where it stands.
+        assert_eq!(drag(cx, window, -20.0), 160.0);
+        assert_eq!(kept(cx, &panel), 160.0);
+        reset(cx, window);
+        assert_eq!(bounds(cx, window, "diff-files").size.width, px(180.0));
+        assert_eq!(kept(cx, &panel), FILE_LIST_WIDTH_PX);
     }
 
     #[test]
@@ -3137,38 +2963,347 @@ diff --git a/c.rs b/c.rs
         cx.new(|_| DiffPanel::new(tokens, None))
     }
 
-    #[gpui_kit::test]
-    fn left_toolbar_controls_are_pills_like_the_right_group(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::test::TestWindowExt as _;
-        let panel = cx.update(|cx| {
+    /// Opens a panel in a window of its own and fills it.
+    fn open_panel_at(
+        cx: &mut gpui_kit::TestAppContext,
+        width: f32,
+        height: f32,
+        theme: &str,
+        fill: impl FnOnce(&mut DiffPanel) + 'static,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<DiffPanel>) {
+        let tokens = Tokens::derive(&conn_theme::theme_by_id(theme).expect("a built-in theme"));
+        let (window, panel) = cx.update(|cx| {
             gpui_kit::init(cx);
-            let theme = conn_theme::theme_by_id("dark-ocean").expect("dark-ocean is built in");
-            let tokens = Tokens::derive(&theme);
-            gpui_kit::open_window(Default::default(), cx, |_, cx| {
-                cx.new(|_| {
-                    let mut panel = DiffPanel::new(tokens, None);
-                    panel.workspace_root = Some("/project".to_owned());
-                    panel.state = DiffLoadState::Empty;
-                    panel
-                })
-            })
+            gpui_kit::open_window(
+                gpui_kit::WindowOptions {
+                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                        Point::default(),
+                        size(px(width), px(height)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| {
+                    cx.new(|_| {
+                        let mut panel = DiffPanel::new(tokens, None);
+                        fill(&mut panel);
+                        panel
+                    })
+                },
+            )
             .expect("test window opens")
         });
-        let (window, _panel) = panel;
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            let height = px(SCOPE_CONTROL_HEIGHT_PX);
-            for id in ["diff-scope-trigger", "diff-base-ref-trigger"] {
-                let bounds = window.find(id).bounds();
-                assert_eq!(bounds.size.height, height, "{id} height");
-                // GPUI clamps a corner radius to half the shorter side, so the corner is half
-                // the height exactly when the radius is at least that.
-                let corner = px(SCOPE_CONTROL_RADIUS_PX).min(bounds.size.height / 2.0);
-                assert_eq!(corner, bounds.size.height / 2.0, "{id} is a pill");
-            }
-            assert_eq!(SCOPE_CONTROL_RADIUS_PX, PILL_RADIUS_PX);
+        frames(cx, window);
+        (window, panel)
+    }
+
+    fn load(panel: &mut DiffPanel, patch: &str, scope_key: &str) {
+        panel.install_files(parse_unified_diff(patch), scope_key.to_owned(), None);
+    }
+
+    fn frames(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle) {
+        for _ in 0..2 {
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .expect("a window");
+            cx.run_until_parked();
+        }
+    }
+
+    fn bounds(
+        cx: &mut gpui_kit::TestAppContext,
+        window: gpui_kit::AnyWindowHandle,
+        id: &'static str,
+    ) -> Bounds<Pixels> {
+        cx.update_window(window, |_, window, _| window.find(id).bounds())
+            .expect("a window")
+    }
+
+    fn shown(
+        cx: &mut gpui_kit::TestAppContext,
+        window: gpui_kit::AnyWindowHandle,
+        id: &'static str,
+    ) -> bool {
+        cx.update_window(window, |_, window, _| window.try_find(id).is_some())
+            .expect("a window")
+    }
+
+    fn click(
+        cx: &mut gpui_kit::TestAppContext,
+        window: gpui_kit::AnyWindowHandle,
+        id: &'static str,
+    ) {
+        cx.update_window(window, |_, window, cx| window.click(id, cx))
+            .expect("a window");
+        frames(cx, window);
+    }
+
+    fn press(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle, key: &str) {
+        cx.update_window(window, |_, window, cx| window.press(key, cx))
+            .expect("a window");
+        frames(cx, window);
+    }
+
+    fn has_focus(cx: &mut gpui_kit::TestAppContext, window: gpui_kit::AnyWindowHandle) -> bool {
+        cx.update_window(window, |_, window, cx| window.focused(cx).is_some())
+            .expect("a window")
+    }
+
+    fn viewed_files(cx: &mut gpui_kit::TestAppContext, panel: &Entity<DiffPanel>) -> Vec<bool> {
+        panel.read_with(cx, |panel, _| {
+            loaded_files(panel)
+                .expect("files are loaded")
+                .iter()
+                .enumerate()
+                .map(|(index, file)| panel.is_viewed(index, file))
+                .collect()
         })
-        .unwrap();
+    }
+
+    const ACTIONS: [&str; 5] = [
+        "diff-refresh-btn",
+        "diff-whitespace-btn",
+        "diff-mode-toggle-btn",
+        "diff-wrap-btn",
+        "diff-tree-toggle-btn",
+    ];
+
+    /// Every control of the bar is whole, inside its container and inside the panel.
+    fn assert_bar_is_whole(
+        cx: &mut gpui_kit::TestAppContext,
+        window: gpui_kit::AnyWindowHandle,
+        width: f32,
+        case: &str,
+    ) {
+        let source = bounds(cx, window, "diff-source");
+        let actions = bounds(cx, window, "diff-actions");
+        assert_eq!(bounds(cx, window, "diff-toolbar").size.height, px(37.0));
+        assert_eq!(source.origin, point(px(4.0), px(4.0)), "{case} at {width}");
+        assert_eq!(source.size.height, px(28.0));
+        assert_eq!(actions.right(), px(width - 4.0), "{case} at {width}");
+        assert_eq!(actions.size, size(px(132.0), px(28.0)), "{case} at {width}");
+        assert!(
+            source.right() + px(4.0) <= actions.left(),
+            "{case} at {width}: {source:?} {actions:?}"
+        );
+        for (index, id) in ACTIONS.into_iter().enumerate() {
+            let button = bounds(cx, window, id);
+            assert_eq!(button.size, size(px(24.0), px(24.0)), "{id}");
+            assert_eq!(
+                button.left() - actions.left(),
+                px(2.0 + 26.0 * index as f32),
+                "{id}"
+            );
+        }
+        let scope = bounds(cx, window, "diff-scope-trigger");
+        let label = bounds(cx, window, "diff-scope-label");
+        assert_eq!(scope.size.height, px(24.0));
+        assert!(label.size.width > px(20.0), "{case} at {width}: {label:?}");
+        assert!(scope.right() <= source.right());
+    }
+
+    #[gpui_kit::test]
+    fn left_toolbar_controls_share_one_container_at_every_width(cx: &mut gpui_kit::TestAppContext) {
+        for (width, file_count, totals) in [
+            (900.0, true, true),
+            (560.0, true, true),
+            (559.0, false, true),
+            (440.0, false, true),
+            (439.0, false, false),
+            (360.0, false, false),
+        ] {
+            let (window, panel) = open_panel_at(cx, width, 500.0, "dark-ocean", |panel| {
+                panel.workspace_root = Some("/project".to_owned());
+                panel.resolved_base_ref =
+                    Some("origin/release-2026-12-a-very-long-base-branch-name".to_owned());
+                panel.resolved_head_ref =
+                    Some("feature/an-even-longer-head-branch-name-for-the-bar".to_owned());
+                load(panel, THREE_FILE_PATCH, "branch:auto");
+            });
+            assert_bar_is_whole(cx, window, width, "long refs");
+            let source = bounds(cx, window, "diff-source");
+            let scope = bounds(cx, window, "diff-scope-trigger");
+            let divider = bounds(cx, window, "diff-source-divider");
+            let base = bounds(cx, window, "diff-base-ref-trigger");
+            assert_eq!(divider.size, size(px(1.0), px(14.0)));
+            assert_eq!(divider.left() - scope.right(), px(2.0));
+            assert_eq!(base.left() - divider.right(), px(2.0));
+            assert_eq!(base.size.height, px(24.0));
+            assert!(base.size.width >= px(48.0), "{base:?} at {width}");
+            assert_eq!(source.right() - base.right(), px(2.0));
+            for id in ["diff-base-label", "diff-head-label"] {
+                let label = bounds(cx, window, id);
+                assert!(label.size.width >= px(28.0), "{id} {label:?} at {width}");
+                assert!(label.left() >= base.left() && label.right() <= base.right());
+            }
+            assert_eq!(shown(cx, window, "diff-file-count"), file_count, "{width}");
+            assert_eq!(shown(cx, window, "diff-totals"), totals, "{width}");
+            if totals {
+                let totals = bounds(cx, window, "diff-totals");
+                assert!(totals.left() >= source.right());
+                assert!(totals.right() <= bounds(cx, window, "diff-actions").left());
+            }
+            // What is shortened is named in full.
+            let label = cx
+                .update_window(window, |_, window, _| {
+                    window
+                        .find("diff-base-ref-trigger")
+                        .label()
+                        .map(str::to_owned)
+                })
+                .expect("a window");
+            assert_eq!(
+                label.as_deref(),
+                Some(
+                    "Compare base origin/release-2026-12-a-very-long-base-branch-name to \
+                     feature/an-even-longer-head-branch-name-for-the-bar"
+                )
+            );
+            // Both menus stay in the panel, 4px under their container.
+            for (trigger, menu) in [
+                ("diff-scope-trigger", "diff-scope-menu"),
+                ("diff-base-ref-trigger", "diff-base-ref-menu"),
+            ] {
+                click(cx, window, trigger);
+                let menu = bounds(cx, window, menu);
+                assert_eq!(menu.top() - source.bottom(), px(4.0));
+                assert!(menu.left() >= px(4.0) && menu.right() <= px(width - 8.0));
+                click(cx, window, trigger);
+            }
+            assert!(panel.read_with(cx, |panel, _| panel.menu.is_none()));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_bar_stays_whole_without_a_diff_and_with_turns_only(cx: &mut gpui_kit::TestAppContext) {
+        type Fill = fn(&mut DiffPanel);
+        let cases: [(&str, Fill); 6] = [
+            ("loading", |panel| {
+                panel.workspace_root = Some("/project".to_owned());
+                panel.state = DiffLoadState::Loading;
+            }),
+            ("error", |panel| {
+                panel.workspace_root = Some("/project".to_owned());
+                panel.state = DiffLoadState::Error("Not connected to server.".to_owned());
+            }),
+            ("no changes", |panel| {
+                panel.workspace_root = Some("/project".to_owned());
+                load(panel, "", "branch:auto");
+            }),
+            ("no thread", |_| {}),
+            ("turns only", |panel| {
+                panel.scope = DiffScope::AllChanges;
+                panel.available_turns = vec![1, 2];
+                load(panel, THREE_FILE_PATCH, "all");
+            }),
+            ("a long commit", |panel| {
+                panel.workspace_root = Some("/project".to_owned());
+                panel.scope = DiffScope::Commit {
+                    sha: "abcdef123456".to_owned(),
+                    subject: "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW".to_owned(),
+                };
+                load(panel, THREE_FILE_PATCH, "commit");
+            }),
+        ];
+        for (case, fill) in cases {
+            for width in [900.0, 360.0] {
+                let (window, panel) = open_panel_at(cx, width, 500.0, "conn-light", fill);
+                assert_bar_is_whole(cx, window, width, case);
+                let has_diff = panel.read_with(cx, |panel, _| !panel.rows.is_empty());
+                assert_eq!(shown(cx, window, "diff-files"), has_diff, "{case}");
+                assert_eq!(
+                    shown(cx, window, "diff-totals"),
+                    has_diff && width > 440.0,
+                    "{case} at {width}"
+                );
+                // The list's button works in every state.
+                click(cx, window, "diff-tree-toggle-btn");
+                assert!(!panel.read_with(cx, |panel, _| panel.file_tree_open));
+                assert!(!shown(cx, window, "diff-files"), "{case}");
+                if case == "turns only" {
+                    assert!(!shown(cx, window, "diff-base-ref-trigger"));
+                    click(cx, window, "diff-scope-trigger");
+                    assert!(shown(cx, window, "diff-scope-turn-2"));
+                    assert!(!shown(cx, window, "diff-scope-branch"));
+                    click(cx, window, "diff-scope-turn-2");
+                    assert_eq!(
+                        panel.read_with(cx, |panel, _| panel.scope.clone()),
+                        DiffScope::Turn { from: 1, to: 2 }
+                    );
+                    assert!(!shown(cx, window, "diff-scope-menu"));
+                }
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_bar_works_by_keyboard_and_a_press_takes_no_focus(cx: &mut gpui_kit::TestAppContext) {
+        let (window, panel) = open_panel_at(cx, 700.0, 500.0, "dark-ocean", |panel| {
+            panel.workspace_root = Some("/project".to_owned());
+            panel.available_turns = vec![1];
+            panel.available_refs = vec!["main".to_owned(), "next".to_owned()];
+            load(panel, THREE_FILE_PATCH, "branch:auto");
+        });
+        let scope =
+            |cx: &mut gpui_kit::TestAppContext| panel.read_with(cx, |panel, _| panel.scope.clone());
+
+        // Presses leave the focus where it was: here, nowhere.
+        click(cx, window, "diff-wrap-btn");
+        click(cx, window, "diff-scope-trigger");
+        assert!(shown(cx, window, "diff-scope-menu"));
+        assert!(!has_focus(cx, window));
+        // A press on another control closes the menu.
+        click(cx, window, "diff-wrap-btn");
+        assert!(!shown(cx, window, "diff-scope-menu"));
+
+        // Nothing has the focus yet for Tab to start from.
+        cx.update_window(window, |_, window, cx| window.focus_next(cx))
+            .expect("a window");
+        frames(cx, window);
+        press(cx, window, "enter");
+        assert!(shown(cx, window, "diff-scope-menu"));
+        press(cx, window, "escape");
+        assert!(!shown(cx, window, "diff-scope-menu"));
+        // The trigger still has the focus: from the chosen row to the last, back to the first and
+        // one down.
+        press(cx, window, "down");
+        press(cx, window, "end");
+        press(cx, window, "home");
+        press(cx, window, "down");
+        press(cx, window, "enter");
+        assert_eq!(scope(cx), DiffScope::WorkingTree);
+        assert!(!shown(cx, window, "diff-scope-menu"));
+        press(cx, window, "space");
+        press(cx, window, "end");
+        press(cx, window, "space");
+        assert_eq!(scope(cx), DiffScope::Turn { from: 0, to: 1 });
+
+        panel.update(cx, |panel, cx| {
+            panel.scope = DiffScope::Branch;
+            load(panel, THREE_FILE_PATCH, "branch:auto");
+            cx.notify();
+        });
+        frames(cx, window);
+        press(cx, window, "tab");
+        press(cx, window, "enter");
+        assert!(shown(cx, window, "diff-base-ref-menu"));
+        press(cx, window, "down");
+        press(cx, window, "enter");
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.base_ref.clone()),
+            Some("main".to_owned())
+        );
+        // Tab leaves an open menu and closes it.
+        press(cx, window, "enter");
+        press(cx, window, "tab");
+        assert!(!shown(cx, window, "diff-base-ref-menu"));
+        // It went on to refresh; the list's button is the last of the five.
+        for _ in 0..4 {
+            press(cx, window, "tab");
+        }
+        press(cx, window, "space");
+        assert!(!panel.read_with(cx, |panel, _| panel.file_tree_open));
+        press(cx, window, "enter");
+        assert!(panel.read_with(cx, |panel, _| panel.file_tree_open));
     }
 
     #[gpui_kit::test]
@@ -3307,6 +3442,37 @@ diff --git a/package.json b/package.json
             !panel.read_with(cx, |panel, _| viewed(panel)),
             "a binary with new content is not viewed"
         );
+
+        // Among many files a refresh drops only the changed one's mark, and another base has none.
+        let marked = |cx: &mut gpui_kit::TestAppContext| -> Vec<usize> {
+            viewed_files(cx, &panel)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, viewed)| viewed.then_some(index))
+                .collect()
+        };
+        let main = viewed_scope_key(&DiffScope::Branch, Some("main"));
+        let next = viewed_scope_key(&DiffScope::Branch, Some("next"));
+        panel.update(cx, |panel, _| {
+            load(panel, &large_patch(100, None), &main);
+            for index in [0, 30, 299] {
+                panel.toggle_viewed(index);
+            }
+        });
+        assert_eq!(marked(cx), [0, 30, 299]);
+        panel.update(cx, |panel, _| {
+            load(panel, &large_patch(100, Some(10)), &main);
+        });
+        assert_eq!(marked(cx), [0, 299], "file 30 is the changed one");
+        panel.update(cx, |panel, _| {
+            load(panel, &large_patch(100, Some(10)), &next);
+        });
+        assert!(marked(cx).is_empty(), "the same files against another base");
+        panel.update(cx, |panel, _| panel.toggle_viewed(1));
+        panel.update(cx, |panel, _| {
+            load(panel, &large_patch(100, Some(10)), &main);
+        });
+        assert_eq!(marked(cx), [0, 299], "each base has its own marks");
     }
 
     #[test]
@@ -3532,7 +3698,6 @@ diff --git a/package.json b/package.json
 
     #[gpui_kit::test]
     fn pull_request_diff_renders_in_a_window_in_both_views(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::test::TestWindowExt as _;
         let conn_server = Rc::new(FakeConnServer::default());
         let (window, entity) = cx.update(|cx| {
             gpui_kit::init(cx);
