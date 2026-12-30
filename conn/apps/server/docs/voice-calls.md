@@ -108,5 +108,7 @@ Clients must not log SDP: `conn-client` and the contract types leave it out of `
 ## From Rust and Swift
 
 `conn-client` has `Connection::start_voice_call(thread_id, sdp) -> VoiceCall` with `next` and
-`stop`. `stop` returns at once when the call or its connection is gone. Dropping the `VoiceCall`
+`stop`. Without a connection, also while one is being set up, a call fails at once as
+`Disconnected` and is not kept for later. `stop` returns at once when the call or its connection is
+gone. Dropping the `VoiceCall`
 hangs up. `conn-ffi` does not expose it yet.

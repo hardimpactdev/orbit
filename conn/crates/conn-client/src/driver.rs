@@ -14,7 +14,7 @@ use conn_ws::{Exit, FromClient, FromServer, Request, RequestId, frame_parts};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
 use serde_json::value::RawValue;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, warn};
 use yawc::close::CloseCode;
@@ -74,6 +74,17 @@ const PROBE_DEADLINE: Duration = Duration::from_millis(1500);
 /// How many sessions a retry-safe call may be sent on before it fails with the session's error.
 const MAX_CALL_ATTEMPTS: u8 = 3;
 
+/// A payload its caller can take back while the command waits in the queue.
+pub(crate) type SharedPayload = Arc<std::sync::Mutex<Option<Value>>>;
+
+/// Takes what is left in `payload`.
+pub(crate) fn take_payload(payload: &SharedPayload) -> Option<Value> {
+    payload
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
 pub(crate) enum Command {
     SubscribeShell {
         include_idle_subagents: bool,
@@ -116,12 +127,14 @@ pub(crate) enum Command {
         tx: mpsc::Sender<Value>,
     },
     CancelStream(StreamId),
-    /// A stream of the session that is up now: refused while there is none, never sent again,
-    /// and `exit` hears how it ended. Without an answer to `exit`, the session was lost.
+    /// A stream of the session `session` only: refused on any other, never sent again, and
+    /// `exit` hears how it ended. Without an answer to `exit`, the session was lost. Its caller
+    /// takes `payload` back when it gives up, and then nothing is sent.
     StartSessionStream {
+        session: u64,
         stream_id: StreamId,
         tag: String,
-        payload: Value,
+        payload: SharedPayload,
         tx: mpsc::Sender<Value>,
         exit: oneshot::Sender<Result<(), ClientError>>,
     },
@@ -300,6 +313,8 @@ struct DriverState {
     access_revoked: bool,
     paused: bool,
     closed: bool,
+    /// The session that is up, as [`Guards::session`] tells it; 0 for none.
+    session: u64,
 }
 
 impl DriverState {
@@ -337,6 +352,7 @@ impl DriverState {
             access_revoked: false,
             paused: false,
             closed: false,
+            session: 0,
         }
     }
 
@@ -714,6 +730,23 @@ pub(crate) struct Guards {
     pub(crate) protocol: ProtocolPreference,
     /// Active transport updated on each successful connect.
     pub(crate) active_transport: Arc<AtomicU8>,
+    /// The session that is up, by a number of its own, or 0 while there is none: before the
+    /// first handshake is through, and from a session's end to the next one.
+    pub(crate) session: watch::Sender<u64>,
+}
+
+impl Guards {
+    fn begin_session(&self, state: &mut DriverState) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        state.session = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.session.send_replace(state.session);
+    }
+
+    /// The session is over and its streams are cleared.
+    fn end_session(&self, state: &mut DriverState) {
+        state.session = 0;
+        self.session.send_replace(0);
+    }
 }
 
 /// The message [`ConnectionStatus::Failed`] carries after an auth rejection.
@@ -1249,6 +1282,7 @@ pub(crate) async fn run(
 
         if let Some(quic_transport) = quic_session {
             state.connected();
+            guards.begin_session(&mut state);
             guards
                 .active_transport
                 .store(transport_to_u8(TransportKind::QuicV3), Ordering::Release);
@@ -1268,6 +1302,7 @@ pub(crate) async fn run(
             .await;
             state.requeue_or_fail_in_flight_calls("connection closed");
             state.clear_active_streams();
+            guards.end_session(&mut state);
             match outcome {
                 SessionOutcome::Closed => break,
                 SessionOutcome::Paused(done) => {
@@ -1397,6 +1432,7 @@ pub(crate) async fn run(
         match ws_result {
             Ok(ws_stream) => {
                 state.connected();
+                guards.begin_session(&mut state);
                 guards
                     .active_transport
                     .store(transport_to_u8(active_kind), Ordering::Release);
@@ -1424,6 +1460,7 @@ pub(crate) async fn run(
                 };
                 state.requeue_or_fail_in_flight_calls("connection closed");
                 state.clear_active_streams();
+                guards.end_session(&mut state);
 
                 match outcome {
                     SessionOutcome::Closed => break,
@@ -2259,12 +2296,20 @@ where
             send_generic_stream(state, stream_id, tag, payload, tx, None, ws_write).await?;
         }
         Command::StartSessionStream {
+            session,
             stream_id,
             tag,
             payload,
             tx,
             exit,
         } => {
+            if session != state.session {
+                let _ = exit.send(Err(ClientError::Connection("connection closed".to_owned())));
+                return Ok(());
+            }
+            let Some(payload) = take_payload(&payload) else {
+                return Ok(());
+            };
             send_generic_stream(state, stream_id, tag, payload, tx, Some(exit), ws_write).await?;
         }
         Command::CancelStream(stream_id) => {

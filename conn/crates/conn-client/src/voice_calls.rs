@@ -4,7 +4,8 @@
 //! whole contract.
 //!
 //! A call belongs to the connection it started on. It is never sent again after a reconnect:
-//! losing the connection ends it.
+//! losing the connection ends it. Without a connection, also while one is being set up, a call
+//! fails at once. An offer whose call was given up is not kept and not sent.
 
 use conn_contract::{
     OrchestrationStartVoiceCallError, OrchestrationStartVoiceCallInput,
@@ -13,9 +14,8 @@ use conn_contract::{
 };
 use serde_json::Value;
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
 
-use crate::{ClientError, Connection, StreamId};
+use crate::{ClientError, Connection, SessionStream};
 
 const TAG_START: &str = "orchestration.startVoiceCall";
 const TAG_STOP: &str = "orchestration.stopVoiceCall";
@@ -78,19 +78,16 @@ impl From<ClientError> for VoiceCallError {
 
 /// A call this client owns. Dropping it hangs up.
 pub struct VoiceCall {
-    connection: Connection,
     input: OrchestrationStopVoiceCallInput,
-    stream: StreamId,
-    events: mpsc::Receiver<Value>,
-    exit: Option<oneshot::Receiver<Result<(), ClientError>>>,
-    ended: bool,
+    /// `None` once the call ended.
+    stream: Option<SessionStream>,
 }
 
 impl std::fmt::Debug for VoiceCall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VoiceCall")
             .field("input", &self.input)
-            .field("ended", &self.ended)
+            .field("ended", &self.stream.is_none())
             .finish_non_exhaustive()
     }
 }
@@ -111,17 +108,12 @@ impl Connection {
             sdp,
         })
         .unwrap_or(Value::Null);
-        let (stream, events, exit) = self.session_stream(TAG_START, payload);
         VoiceCall {
-            connection: self.clone(),
             input: OrchestrationStopVoiceCallInput {
                 call_id,
                 thread_id: thread_id.to_owned(),
             },
-            stream,
-            events,
-            exit: Some(exit),
-            ended: false,
+            stream: Some(self.session_stream(TAG_START, payload)),
         }
     }
 }
@@ -130,29 +122,18 @@ impl VoiceCall {
     /// The next thing that happened: the answer once, then the end once, or an error in place
     /// of either. `None` after the end or an error.
     pub async fn next(&mut self) -> Option<Result<OrchestrationVoiceCallEvent, VoiceCallError>> {
-        if self.ended {
-            return None;
-        }
-        if let Some(event) = self.events.recv().await {
-            let event = serde_json::from_value(event).map_err(|_| VoiceCallError::Failed);
-            match event {
-                Ok(OrchestrationVoiceCallEvent::Answer(_)) => {}
-                Ok(OrchestrationVoiceCallEvent::Ended(_)) => self.ended = true,
-                Err(_) => self.finish(),
-            }
-            return Some(event);
-        }
-        // The stream closed without an end: a refusal, or a lost connection.
-        let exit = match self.exit.take() {
-            Some(exit) => exit.await,
-            None => return None,
+        let event = match self.stream.as_mut()?.next().await {
+            Ok(event) => serde_json::from_value(event).map_err(|_| VoiceCallError::Failed),
+            // The stream closed without an end: a refusal, or a lost connection.
+            Err(Ok(())) => Err(VoiceCallError::Failed),
+            Err(Err(error)) => Err(error.into()),
         };
-        self.ended = true;
-        Some(Err(match exit {
-            Ok(Err(error)) => error.into(),
-            Ok(Ok(())) => VoiceCallError::Failed,
-            Err(_) => VoiceCallError::Disconnected,
-        }))
+        match (&event, self.stream.take()) {
+            (Ok(OrchestrationVoiceCallEvent::Answer(_)), stream) => self.stream = stream,
+            (Ok(OrchestrationVoiceCallEvent::Ended(_)), Some(stream)) => stream.ended(),
+            _ => {}
+        }
+        Some(event)
     }
 
     /// Asks the server to hang up, also while the call starts. [`Self::next`] then reports the
@@ -165,27 +146,107 @@ impl VoiceCall {
     ///
     /// Returns [`VoiceCallError`] when the server refused the stop.
     pub async fn stop(&self) -> Result<(), VoiceCallError> {
+        let Some(stream) = &self.stream else {
+            return Ok(());
+        };
         let payload = serde_json::to_value(&self.input).map_err(|_| VoiceCallError::Failed)?;
-        let stopped = self
-            .connection
-            .call_on_stream(self.stream, TAG_STOP, payload)
-            .await;
+        let stopped = stream.call(TAG_STOP, payload).await;
         match stopped.map_err(VoiceCallError::from) {
             Ok(_) | Err(VoiceCallError::Disconnected) => Ok(()),
             Err(error) => Err(error),
         }
     }
-
-    fn finish(&mut self) {
-        self.ended = true;
-        self.connection.cancel_stream(self.stream);
-    }
 }
 
-impl Drop for VoiceCall {
-    fn drop(&mut self) {
-        if !self.ended {
-            self.finish();
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::{mpsc, watch};
+
+    use super::*;
+    use crate::driver::{Command, take_payload};
+
+    /// A connection on session `session` whose driver never gets to its queue.
+    fn blocked(
+        session: u64,
+    ) -> (
+        Connection,
+        mpsc::UnboundedReceiver<Command>,
+        watch::Sender<u64>,
+    ) {
+        let (cmd_tx, commands) = mpsc::unbounded_channel();
+        let (session_tx, session) = watch::channel(session);
+        let connection = Connection {
+            cmd_tx,
+            next_stream_id: Arc::default(),
+            http_base_url: url::Url::parse("http://127.0.0.1:9").expect("url"),
+            bearer: Arc::default(),
+            http: reqwest::Client::new(),
+            no_redirect_http: Arc::default(),
+            rt: tokio::runtime::Handle::current(),
+            auth_rejected: Arc::default(),
+            trust_rejected: Arc::default(),
+            identity_mismatch: Arc::default(),
+            expected_environment: Arc::default(),
+            active_transport: Arc::default(),
+            session,
+            panels: Arc::default(),
+        };
+        (connection, commands, session_tx)
+    }
+
+    /// How many starts the queue holds, and how many of them still have their offer.
+    fn queued(commands: &mut mpsc::UnboundedReceiver<Command>) -> (usize, usize) {
+        let starts: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                Command::StartSessionStream { payload, .. } => Some(payload),
+                _ => None,
+            })
+            .collect();
+        let offers = starts.iter().filter_map(take_payload).count();
+        (starts.len(), offers)
+    }
+
+    /// Calls given up before the driver gets to them leave no offer in its queue. Without a
+    /// session not even a start is queued.
+    #[tokio::test]
+    async fn given_up_voice_calls_leave_no_offer_in_a_blocked_queue() {
+        let dial =
+            |connection: &Connection| connection.start_voice_call("t", "v=0 synthetic".to_owned());
+        let (connection, mut commands, session) = blocked(1);
+        for _ in 0..20 {
+            drop(dial(&connection));
         }
+        assert_eq!(queued(&mut commands), (20, 0));
+        let kept = dial(&connection);
+        assert_eq!(queued(&mut commands), (1, 1), "a live call keeps its offer");
+        drop(kept);
+
+        // The session ends while the driver has not got to a call and its hang-up.
+        let mut call = dial(&connection);
+        let (event, stopped, ()) = tokio::join!(
+            async { call.next().await },
+            async {
+                tokio::task::yield_now().await;
+                dial(&connection).stop().await
+            },
+            async {
+                tokio::task::yield_now().await;
+                session.send_replace(0);
+            }
+        );
+        assert_eq!(event, Some(Err(VoiceCallError::Disconnected)));
+        assert_eq!(stopped, Ok(()));
+        drop(call);
+        assert_eq!(queued(&mut commands), (2, 0));
+
+        let mut none = dial(&connection);
+        assert_eq!(none.next().await, Some(Err(VoiceCallError::Disconnected)));
+        assert_eq!(none.stop().await, Ok(()));
+        for _ in 0..20 {
+            drop(dial(&connection));
+        }
+        assert!(commands.try_recv().is_err(), "nothing is queued");
     }
 }

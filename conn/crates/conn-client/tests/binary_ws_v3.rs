@@ -272,6 +272,11 @@ mod voice {
         >,
         /// Every voice request: connection, wire request id, tag and payload.
         heard: std::sync::Mutex<Vec<(usize, conn_proto::WireRequestId, String, Value)>>,
+        /// While set, a new connection gets no answer to its upgrade until `open`.
+        pub(super) hold: std::sync::atomic::AtomicBool,
+        pub(super) open: tokio::sync::Notify,
+        /// Upgrades held so far.
+        pub(super) held: std::sync::atomic::AtomicUsize,
     }
 
     impl VoiceServer {
@@ -385,6 +390,16 @@ mod voice {
                 connection += 1;
                 let voice = voice.clone();
                 tokio::spawn(async move {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    if let Some(voice) = &voice
+                        && voice.hold.load(SeqCst)
+                    {
+                        let open = voice.open.notified();
+                        tokio::pin!(open);
+                        open.as_mut().enable();
+                        voice.held.fetch_add(1, SeqCst);
+                        open.await;
+                    }
                     let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
                         return;
                     };
@@ -431,7 +446,14 @@ mod voice {
     pub(super) async fn voice_client(
         url: &Url,
     ) -> (Connection, tokio::sync::mpsc::Receiver<ClientEvent>) {
-        let (conn, mut events) = Connection::start_with_options(
+        let (conn, mut events) = dial(url);
+        next_connected(&mut events).await;
+        (conn, events)
+    }
+
+    /// [`voice_client`], before it is connected.
+    pub(super) fn dial(url: &Url) -> (Connection, tokio::sync::mpsc::Receiver<ClientEvent>) {
+        Connection::start_with_options(
             ServerConfig {
                 http_base_url: url.clone(),
                 credential: Credential::Bearer("tok".to_owned()),
@@ -441,9 +463,7 @@ mod voice {
                 protocol: ProtocolPreference::BinaryWsV3,
                 ..StartOptions::default()
             },
-        );
-        next_connected(&mut events).await;
-        (conn, events)
+        )
     }
 }
 
@@ -602,4 +622,107 @@ async fn voice_owner_round_trip() {
     for conn in [one, two, old] {
         conn.close();
     }
+}
+
+/// While an upgrade to the server is pending, for a first connection or a new one, there is no
+/// session: a call fails at once, a hang-up is done at once, and the socket that comes hears of
+/// neither. A call on that socket works.
+#[tokio::test]
+async fn voice_owner_round_trip_sends_nothing_from_a_pending_upgrade() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    use conn_client::voice_calls::{VoiceCall, VoiceCallError};
+    use conn_contract::OrchestrationVoiceCallEvent as Event;
+    use voice::{VoiceServer, dial, serve_voice};
+    const OFFER: &str = "v=0\r\na=ice-pwd:synthetic-offer\r\n";
+    async fn next(call: &mut VoiceCall, what: &str) -> Option<Result<Event, VoiceCallError>> {
+        tokio::time::timeout(Duration::from_secs(1), call.next())
+            .await
+            .unwrap_or_else(|_| panic!("{what} waits for the upgrade"))
+    }
+    let voice = std::sync::Arc::new(VoiceServer::default());
+    let url = serve_voice(Some(voice.clone())).await;
+    voice.hold.store(true, SeqCst);
+    let (conn, mut events) = dial(&url);
+
+    for (n, upgrade) in ["first", "second"].into_iter().enumerate() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while voice.held.load(SeqCst) == n {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the client dials");
+        let (starts, stops) = (voice.starts().len(), voice.stops());
+
+        let mut kept = conn.start_voice_call("t-pending", OFFER.to_owned());
+        for i in 0..20 {
+            let mut call = conn.start_voice_call("t-pending", OFFER.to_owned());
+            if i % 2 == 0 {
+                assert_eq!(
+                    next(&mut call, "a start").await,
+                    Some(Err(VoiceCallError::Disconnected)),
+                    "{upgrade}"
+                );
+                assert_eq!(next(&mut call, "a start").await, None);
+            }
+            if i % 3 == 0 {
+                tokio::time::timeout(Duration::from_secs(1), call.stop())
+                    .await
+                    .expect("a hang-up waits for the upgrade")
+                    .expect("no call, no error");
+            }
+        }
+
+        voice.hold.store(false, SeqCst);
+        voice.open.notify_waiters();
+        next_connected(&mut events).await;
+        conn.call_json("server.probe", json!({}))
+            .await
+            .expect("the new socket works");
+        assert_eq!(voice.starts().len(), starts, "{upgrade}: a stale start");
+        assert_eq!(voice.stops(), stops, "{upgrade}: a stale stop");
+        assert_eq!(
+            next(&mut kept, "a start").await,
+            Some(Err(VoiceCallError::Disconnected)),
+            "{upgrade}: a call made without a session never starts"
+        );
+
+        let mut fresh = conn.start_voice_call("t-fresh", OFFER.to_owned());
+        let answer = next(&mut fresh, "an answer").await;
+        assert!(matches!(answer, Some(Ok(Event::Answer(_)))), "{answer:?}");
+        fresh.stop().await.expect("the fresh call stops");
+        let end = next(&mut fresh, "an end").await;
+        assert!(matches!(end, Some(Ok(Event::Ended(_)))), "{end:?}");
+        assert_eq!(voice.starts().len(), starts + 1);
+
+        if upgrade == "first" {
+            // A call is up when the connection drops, and the next upgrade is held.
+            let mut up = conn.start_voice_call("t-up", OFFER.to_owned());
+            let answer = next(&mut up, "an answer").await;
+            assert!(matches!(answer, Some(Ok(Event::Answer(_)))), "{answer:?}");
+            voice.hold.store(true, SeqCst);
+            let mut dropped = conn.start_voice_call("t-drop", OFFER.to_owned());
+            let answer = next(&mut dropped, "an answer").await;
+            assert!(matches!(answer, Some(Ok(Event::Answer(_)))), "{answer:?}");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while voice.held.load(SeqCst) == 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the client dials again");
+            tokio::time::timeout(Duration::from_secs(1), up.stop())
+                .await
+                .expect("a hang-up waits for the upgrade")
+                .expect("the call is over");
+            for call in [&mut up, &mut dropped] {
+                assert_eq!(
+                    next(call, "a lost call").await,
+                    Some(Err(VoiceCallError::Disconnected))
+                );
+            }
+        }
+    }
+    conn.close();
 }
