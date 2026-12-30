@@ -34,6 +34,7 @@ import importlib.util
 import json
 import os
 import platform
+import posixpath
 import re
 import shutil
 import signal
@@ -42,6 +43,7 @@ import sys
 import tempfile
 import textwrap
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -828,8 +830,8 @@ def digest(rel: str) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else ""
 
 
-# --task-check (monorepo/task-check.sh): fast local lint/compile/static checks on Linux, and the unit tests of a
-# few directly changed crates (add_direct_tests). Heavy Rust test suites, multi-target/release builds, and negative
+# --task-check (monorepo/task-check.sh): fast local lint/compile/static checks on Linux, and the unit tests and changed
+# integration tests of a few directly changed crates (add_direct_tests). Heavy Rust test suites, multi-target/release builds, and negative
 # proofs run on Hosted Draft PR CI's parallel runners
 # (`rust` shards, `nats` shards, `conn-server-checks`, `conn-server-ci`, `conn-checks`, `remote-control`).
 TASK_CHECK_DEFERRED = {
@@ -855,6 +857,12 @@ DIRECT_TEST_LABEL = "unit tests of directly changed crates"
 DIRECT_TEST_LIMIT = 4  # directly changed crates, over all three workspaces
 # Too slow for a local check (over half of Orbit's test time), or outside CI's default test filter.
 HOSTED_TEST_PACKAGES = {"orbit-hub", ci_plan.PROOF}
+# orbit-hub runs only the tests of its changed modules.
+HUB_ROOT = "crates/hub/src/main.rs"
+HUB_TARGETED_TEST_LABEL = "targeted unit tests of orbit-hub"
+HUB_TARGETED_TEST_LIMIT = 80  # tests, over all changed modules
+DIRECT_INTEGRATION_TEST_LABEL = "changed integration tests"
+DIRECT_INTEGRATION_TEST_LIMIT = 8  # test targets, over all three workspaces
 
 # --task-check on a Mac: a macOS task VM (two slots per host) runs macOS checks, Remote Control and the prose check
 # that a prose-only change selects. Every other step Linux can run is deferred to hosted Linux CI, which runs it for
@@ -963,9 +971,148 @@ def direct_test_crates(paths: list[str], info: dict, groups, *, graphs, workspac
     return crates
 
 
+RUST_NOISE = re.compile(r"""//[^\n]*|/\*|(?<!\w)[bc]?r(?P<hashes>\#*)".*?"(?P=hashes)|"(?:\\.|[^"\\])*"
+                            |'(?:\\(?:x..|u\{[^}]*\}|.)|[^\\'])'""", re.S | re.X)
+RUST_COMMENT_EDGE = re.compile(r"/\*|\*/")
+RUST_PLAIN_STRING = re.compile(r'"[\w./-]+"')
+RUST_ATTRIBUTE = r"\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*"
+RUST_INNER_ATTRIBUTES = re.compile(rf"\s*(?:#!{RUST_ATTRIBUTE})*")
+RUST_ITEM = re.compile(rf"(?P<attributes>(?:#{RUST_ATTRIBUTE})+)"
+                       r"|\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?(?P<module>\w+)\s*(?P<end>[;{])|[{}]")
+RUST_TEST = re.compile(r"#\[(?:[\w:]+::)?test(?:\b|\s*\()")
+RUST_CFG = re.compile(r"\[\s*cfg\s*\(([^\]]*)\)\s*\]")
+RUST_PATH = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
+# What holds in a local Linux test build. The commands turn no Cargo feature on.
+RUST_LINUX_TEST_CFG = {("test", ""), ("unix", ""), ("debug_assertions", ""), ("target_os", "linux"),
+                       ("target_family", "unix")}
+
+
+def rust_code(text: str) -> str:
+    """Rust source without comments, and with only plain strings kept, so quoted code never counts as code."""
+    out, at = [], 0
+    while found := RUST_NOISE.search(text, at):
+        out.append(text[at:found.start()])
+        token, at = found.group(), found.end()
+        if token == "/*":  # Block comments nest.
+            depth = 1
+            while depth:
+                edge = RUST_COMMENT_EDGE.search(text, at)
+                if not edge:
+                    at = len(text)
+                    break
+                depth += 1 if edge.group() == "/*" else -1
+                at = edge.end()
+        out.append(" " if token.startswith("/") else token if RUST_PLAIN_STRING.fullmatch(token) else '""')
+    return "".join(out) + text[at:]
+
+
+def rust_built(attributes: str) -> bool:
+    """Whether every `cfg` in `attributes` holds in a local Linux test build."""
+    def holds(tokens: list[str]) -> bool:
+        name = tokens.pop(0)
+        if tokens[:1] == ["("]:
+            tokens.pop(0)
+            values = []
+            while tokens[0] != ")":
+                values.append(holds(tokens))
+                if tokens[0] == ",":
+                    tokens.pop(0)
+            tokens.pop(0)
+            return not values[0] if name == "not" else any(values) if name == "any" else all(values)
+        value = ""
+        if tokens[:1] == ["="]:
+            value = tokens[1].strip('"')
+            del tokens[:2]
+        return (name, value) in RUST_LINUX_TEST_CFG
+    return all(holds(re.findall(r'\w+|"[^"]*"|[(),=]', cfg)) for cfg in RUST_CFG.findall(attributes))
+
+
+def rust_tests(root: str) -> tuple[dict[str, list[str]], Counter]:
+    """The module tree of the crate root `root`, read without a build: each file's module paths, and how many tests
+    each module (inline ones included) runs itself on Linux without `--ignored`."""
+    files: dict[str, list[str]] = {}
+    tests: Counter = Counter()
+
+    def walk(file: str, module: tuple[str, ...], owns_folder: bool, parents: tuple[str, ...]) -> None:
+        if file in parents or not (ROOT / file).is_file():
+            return
+        code = rust_code((ROOT / file).read_text(encoding="utf-8", errors="replace"))
+        if not rust_built(RUST_INNER_ATTRIBUTES.match(code).group()):
+            return
+        files.setdefault(file, []).append("::".join(module))
+        folder = posixpath.dirname(file)
+        # The crate root, a mod.rs and a #[path] file look for their modules beside them, any other file in its folder.
+        children = folder if owns_folder else file.removesuffix(".rs")
+        scopes: list[tuple[str, bool]] = []  # (inline module or "", built) of each open brace
+        attributes, attributes_end = "", -1
+        for item in RUST_ITEM.finditer(code):
+            built = all(live for _, live in scopes)
+            inline = [name for name, _ in scopes if name]
+            if item["attributes"]:
+                attributes, attributes_end = item["attributes"], item.end()
+                if built and RUST_TEST.search(attributes) and "#[ignore" not in attributes and rust_built(attributes):
+                    tests["::".join((*module, *inline))] += 1
+                continue
+            if item.group() == "}":
+                if scopes:
+                    scopes.pop()
+                continue
+            if item.group() == "{":
+                scopes.append(("", True))
+                continue
+            own = attributes if attributes_end == item.start() else ""
+            name = item["module"]
+            if item["end"] == "{":
+                scopes.append((name, rust_built(own)))
+            elif built and rust_built(own):
+                child = (*module, *inline, name)
+                base = "/".join((children, *inline))
+                if path := RUST_PATH.search(own):
+                    target = posixpath.normpath(posixpath.join(base if inline else folder, path[1]))
+                    walk(target, child, True, (*parents, file))
+                elif (ROOT / f"{base}/{name}.rs").is_file():
+                    walk(f"{base}/{name}.rs", child, False, (*parents, file))
+                else:
+                    walk(f"{base}/{name}/mod.rs", child, True, (*parents, file))
+
+    walk(root, (), True, ())
+    return files, tests
+
+
+def hub_test_filters(paths: list[str]) -> list[str]:
+    """The changed orbit-hub modules whose tests are few enough to run locally, without those inside another one."""
+    files, tests = rust_tests(HUB_ROOT)
+
+    def inside(module: str, parent: str) -> bool:
+        return f"{module}::".startswith(f"{parent}::")
+
+    selected = set()
+    for module in {m for path in paths for m in files.get(path, ()) if m}:
+        if 0 < sum(n for name, n in tests.items() if inside(name, module)) <= HUB_TARGETED_TEST_LIMIT:
+            selected.add(module)
+    filters = sorted(m for m in selected if not any(m != other and inside(m, other) for other in selected))
+    # libtest matches a filter anywhere in a test's name, so count what these filters really run.
+    total = sum(n for name, n in tests.items() if any(f"{m}::" in f"{name}::" for m in filters))
+    return filters if total <= HUB_TARGETED_TEST_LIMIT else []
+
+
+def integration_targets(paths: list[str], folder: str) -> list[str]:
+    """The integration test targets of the crate at `folder` that hold a changed file and at least one runnable test.
+    Like Cargo's discovery: `tests/<name>.rs`, and `tests/<name>/` only with a main.rs."""
+    roots = {}
+    for path in paths:
+        if path.startswith(f"{folder}/tests/") and path.endswith(".rs") and (ROOT / path).is_file():
+            name, _, rest = path.removeprefix(f"{folder}/tests/").partition("/")
+            root = f"{folder}/tests/{name}/main.rs" if rest else path
+            if (ROOT / root).is_file():
+                roots[name if rest else name.removesuffix(".rs")] = root
+    return sorted(name for name, root in roots.items() if rust_tests(root)[1].total())
+
+
 def add_direct_tests(paths: list[str], steps: list[Step], info: dict, *, graphs=None, workspace=None) -> None:
-    """Run the unit tests of a few directly changed crates beside each workspace's `test` step, which stays deferred:
-    hosted CI runs their integration tests and every reverse dependent. A wide change gets no local test step."""
+    """Run the unit tests and the changed integration tests of a few directly changed crates beside each workspace's
+    `test` step, which stays deferred: hosted CI runs the rest and every reverse dependent. orbit-hub runs only the unit
+    tests of its changed modules. A wide change gets no local test step."""
     tests = {s.group: s for s in steps
              if s.group in DIRECT_TEST_WORKSPACES and s.label == "test" and not s.deferred and not s.needs}
     if not tests:
@@ -979,21 +1126,38 @@ def add_direct_tests(paths: list[str], steps: list[Step], info: dict, *, graphs=
         count = len({name for group in crates.values() for name in group})
         if count > DIRECT_TEST_LIMIT:
             reason = f"{count} directly changed crates, over the limit of {DIRECT_TEST_LIMIT}"
-    for group, step in tests.items():
-        if reason:
+    if reason:
+        for step in tests.values():
             step.deferred = f"{DEFERRED_REASON}: {reason}"
-            continue
-        # Some contracts crates are Orbit members too: their own workspace tests them once.
-        elsewhere = HOSTED_TEST_PACKAGES | (set(crates.get("contracts", ())) if group == "orbit" else set())
-        local = {name: folder for name, folder in crates[group].items() if name not in elsewhere}
-        if not local:
-            continue
-        # --lib errors on a selection of binary-only crates such as orbit-dns.
-        lib = ["--lib"] if any((ROOT / folder / "src/lib.rs").is_file() for folder in local.values()) else []
+        return
+    # Some contracts crates are Orbit members too: their own workspace tests them once.
+    own = {group: {name: folder for name, folder in crates[group].items()
+                   if name != ci_plan.PROOF and (group != "orbit" or name not in crates.get("contracts", ()))}
+           for group in tests}
+    targets = {(group, name): found for group in own for name, folder in own[group].items()
+               if (found := integration_targets(paths, folder))}
+    if sum(map(len, targets.values())) > DIRECT_INTEGRATION_TEST_LIMIT:
+        targets = {}
+    for group, step in tests.items():
         cargo = orbit_cargo() if group == "orbit" else ("cargo",)
-        steps.insert(steps.index(step), Step(
-            group, DIRECT_TEST_LABEL, step.cwd,
-            [*cargo, "test", "--locked", *package_args(sorted(local)), *lib, "--bins"], step.env))
+        local = {name: folder for name, folder in own[group].items() if name not in HOSTED_TEST_PACKAGES}
+        added = []
+        if local:
+            # --lib errors on a selection of binary-only crates such as orbit-dns.
+            lib = ["--lib"] if any((ROOT / folder / "src/lib.rs").is_file() for folder in local.values()) else []
+            added.append(Step(group, DIRECT_TEST_LABEL, step.cwd,
+                              [*cargo, "test", "--locked", *package_args(sorted(local)), *lib, "--bins"], step.env))
+        if "orbit-hub" in own[group] and (filters := hub_test_filters(paths)):
+            added.append(Step(group, HUB_TARGETED_TEST_LABEL, step.cwd,
+                              [*cargo, "test", "--locked", "-p", "orbit-hub", "--bin", "orbit-hub", "--",
+                               "--test-threads=4", *(f"{m}::" for m in filters)], step.env))
+        for name in sorted(own[group]):
+            if found := targets.get((group, name)):
+                added.append(Step(group, f"{DIRECT_INTEGRATION_TEST_LABEL} ({name})", step.cwd,
+                                  [*cargo, "test", "--locked", "-p", name, *(a for t in found for a in ("--test", t)),
+                                   "--", "--test-threads=4"], step.env))
+        at = steps.index(step)
+        steps[at:at] = added
 
 
 PROVIDER_PROOF_SUITES = ("ai-router-release", "managed-cli")
