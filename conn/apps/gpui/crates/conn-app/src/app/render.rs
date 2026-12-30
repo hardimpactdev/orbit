@@ -349,6 +349,7 @@ impl ConnMacApp {
                 .displayed_surface(self.right_panel_surface(), &open_tabs, cx);
         let browser_titles = self.browser_tab_titles(cx);
         let terminal_machine = self.right_panel.read(cx).terminal_machine(cx);
+        let tab_bar = self.right_panel.read(cx).tab_bar.clone();
         let active_route_addon = self.route_addon_for_surface(&active_surface);
         let active_route_default = active_route_addon
             .as_ref()
@@ -412,6 +413,7 @@ impl ConnMacApp {
                 open_tabs: &open_tabs,
                 browser_titles: &browser_titles,
                 active_tab: self.right_panel_tabs.id_of(&active_surface),
+                tab_bar: &tab_bar,
                 maximized: self.right_panel_maximized,
                 owns_window_leading_edge,
                 panel_open: self.layout.right_panel_open,

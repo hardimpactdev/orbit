@@ -3,6 +3,7 @@
 //! maximize and close/toggle controls. Bottom-dock is deferred (`docs/scope.md` #16), so its
 //! button is not drawn.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use conn_state::thread_tabs::TabId;
@@ -12,8 +13,8 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString, Styled,
-    Window, div, px,
+    App, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, ScrollHandle,
+    SharedString, Styled, Window, canvas, div, px,
 };
 
 use super::addons::{DEFAULT_ADDON_ICON, PanelAddon};
@@ -287,12 +288,80 @@ pub(crate) struct PanelRouteSwitcher<'a> {
     pub(crate) on_reload: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
+/// Where the tab bar is scrolled to. It is the one place that scrolls the bar to the open tab.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TabBarScroll {
+    handle: ScrollHandle,
+    /// The bar as it was when it last settled on the open tab.
+    settled: Rc<RefCell<Option<TabBar>>>,
+}
+
+/// What the open tab's place in the bar depends on.
+#[derive(Clone, Debug, PartialEq)]
+struct TabBar {
+    open: Option<TabId>,
+    tabs: Vec<(TabId, SharedString)>,
+    width: Pixels,
+}
+
+impl TabBarScroll {
+    /// Brings the open tab whole into view when it, the tabs or the bar's width changed since the
+    /// last time. Otherwise the bar stays where it was scrolled by hand. Call it before the bar is
+    /// placed in the same frame.
+    fn settle(&self, bar: TabBar, window: &Window) {
+        let mut settled = self.settled.borrow_mut();
+        if settled.as_ref() == Some(&bar) {
+            return;
+        }
+        let place = bar
+            .tabs
+            .iter()
+            .position(|(id, _)| Some(id) == bar.open.as_ref());
+        if let Some(place) = place {
+            if self.handle.children_count() == 0 {
+                // GPUI scrolls to no tab in the first frame of a bar, so the next one does it.
+                window.request_animation_frame();
+                return;
+            }
+            // Pages retitle their tabs by themselves, which leaves a bar scrolled away alone.
+            let retitled = settled
+                .as_ref()
+                .is_some_and(|before| before.differs_only_in_titles(&bar));
+            if !retitled || self.shows_whole(place) {
+                self.handle.scroll_to_item(place);
+            }
+        }
+        *settled = Some(bar);
+    }
+
+    /// Whether the tab at `place` was whole in view in the last frame.
+    fn shows_whole(&self, place: usize) -> bool {
+        let (bar, scrolled) = (self.handle.bounds(), self.handle.offset().x);
+        // Offsets are rounded to hundredths of a pixel.
+        let slack = px(0.02);
+        self.handle.bounds_for_item(place).is_some_and(|tab| {
+            tab.left() + scrolled >= bar.left() - slack
+                && tab.right() + scrolled <= bar.right() + slack
+        })
+    }
+}
+
+impl TabBar {
+    fn differs_only_in_titles(&self, other: &Self) -> bool {
+        self.open == other.open
+            && self.width == other.width
+            && self.tabs.len() == other.tabs.len()
+            && self.tabs.iter().zip(&other.tabs).all(|(a, b)| a.0 == b.0)
+    }
+}
+
 /// State passed to [`render_panel_header`].
 pub(crate) struct PanelHeaderProps<'a> {
     pub(crate) open_tabs: &'a [(TabId, PanelSurface)],
     /// Each open browser tab's title (`surfaceTitle`).
     pub(crate) browser_titles: &'a [(conn_state::BrowserTabId, String)],
     pub(crate) active_tab: Option<&'a TabId>,
+    pub(crate) tab_bar: &'a TabBarScroll,
     pub(crate) maximized: bool,
     /// The panel is maximized while the sidebar is collapsed, so the header owns the window's
     /// top-left corner: it clears the macOS traffic lights (`90px`) and shows the `PanelLeft`
@@ -372,12 +441,15 @@ pub(crate) fn render_panel_header(
     let mut tab_strip = h_flex()
         .id("right-panel-tab-strip")
         .a11y(gpui_kit::Role::TabList, "panel.tabs", "Right panel tabs")
+        .test_support()
         .min_w_0()
         .flex_shrink(1.0)
         .h_full()
         .items_center()
         .gap(px(4.0))
-        .overflow_x_scroll();
+        .overflow_x_scroll()
+        .track_scroll(&props.tab_bar.handle);
+    let mut titles = Vec::with_capacity(props.open_tabs.len());
 
     for (idx, (id, tab)) in props.open_tabs.iter().enumerate() {
         let active = Some(id) == props.active_tab;
@@ -401,6 +473,8 @@ pub(crate) fn render_panel_header(
             }
             _ => base_label,
         };
+        let label = SharedString::from(label);
+        titles.push((id.clone(), label.clone()));
         let icon_path = surface_icon_path(tab, props.addons, props.tokens.appearance);
         let group = SharedString::from(format!("right-panel-tab-group-{idx}"));
         let on_select = callbacks.on_select_tab.clone();
@@ -497,7 +571,7 @@ pub(crate) fn render_panel_header(
             .on_drag(
                 TabDrag {
                     id: id.clone(),
-                    label: label.clone().into(),
+                    label: label.clone(),
                     text: fg,
                     fill: highlight,
                 },
@@ -515,6 +589,31 @@ pub(crate) fn render_panel_header(
 
         tab_strip = tab_strip.child(tab_el);
     }
+
+    // Placed before the strip and as wide, so the strip scrolls in the frame that changed it.
+    let settle = {
+        let (tab_bar, open) = (props.tab_bar.clone(), props.active_tab.cloned());
+        canvas(
+            move |bounds, window, _| {
+                let bar = TabBar {
+                    open,
+                    tabs: titles,
+                    width: bounds.size.width,
+                };
+                tab_bar.settle(bar, window);
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    };
+    let tab_strip = h_flex()
+        .relative()
+        .min_w_0()
+        .flex_shrink(1.0)
+        .h_full()
+        .child(settle)
+        .child(tab_strip);
 
     // Trailing `+` trigger and anchored `dropdown-glass` add-panel menu.
     let on_toggle_add = callbacks.on_toggle_add_menu.clone();

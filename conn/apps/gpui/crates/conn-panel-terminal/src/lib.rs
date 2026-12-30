@@ -18,22 +18,22 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
 use alacritty_terminal::index::{Column, Line as GridLine, Point as GridPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::{
     CursorShape, CursorStyle as AnsiCursorStyle, Processor as AnsiProcessor,
 };
-use conn_client::Connection;
+use conn_client::{ClientError, Connection};
 use conn_contract::TerminalAttachStreamEvent;
 use conn_state::terminal_settings::{CursorStyle as TerminalCursorStyle, TerminalSettings};
 use conn_theme::Tokens;
@@ -151,6 +151,24 @@ struct SharedState {
     dirty: AtomicBool,
     sender: OnceLock<EventLoopSender>,
     notes: mpsc::UnboundedSender<TermNote>,
+    /// The start of the row Clear kept, until the shell has drawn it again ([`settle_clear`]).
+    /// Locked only while the terminal is.
+    kept: Mutex<Option<String>>,
+}
+
+impl SharedState {
+    fn new(notes: mpsc::UnboundedSender<TermNote>) -> Self {
+        Self {
+            dirty: AtomicBool::new(false),
+            sender: OnceLock::new(),
+            notes,
+            kept: Mutex::new(None),
+        }
+    }
+
+    fn keep(&self, row: Option<String>) {
+        *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = row;
+    }
 }
 
 #[derive(Clone)]
@@ -214,7 +232,11 @@ struct TerminalSession {
 /// A request for the server that owns a remote terminal, sent in order.
 enum RemoteOp {
     Write(String),
-    Resize { cols: u16, rows: u16 },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+    /// Empties the server's history, then has the shell draw its prompt into it.
     Clear,
 }
 
@@ -272,11 +294,7 @@ impl TerminalSession {
         cx: &mut Context<'_, TerminalPanel>,
     ) -> Self {
         let (notes_tx, mut notes_rx) = mpsc::unbounded_channel();
-        let shared = Arc::new(SharedState {
-            dirty: AtomicBool::new(false),
-            sender: OnceLock::new(),
-            notes: notes_tx,
-        });
+        let shared = Arc::new(SharedState::new(notes_tx));
         let term = Arc::new(FairMutex::new(Term::new(
             config,
             &size,
@@ -671,6 +689,19 @@ impl TerminalPanel {
         })
     }
 
+    /// Test helper: every row of the shown terminal that has text, its history first.
+    #[doc(hidden)]
+    pub fn lines_for_test(&self) -> Vec<String> {
+        self.session().map_or_else(Vec::new, |session| {
+            let term = session.term.lock();
+            let grid = term.grid();
+            (grid.topmost_line().0..=grid.bottommost_line().0)
+                .map(|line| row_text(grid, GridLine(line)).trim_end().to_owned())
+                .filter(|text| !text.is_empty())
+                .collect()
+        })
+    }
+
     /// Test helper: types `text` into the shown terminal, as the keyboard does.
     #[doc(hidden)]
     pub fn type_for_test(&mut self, text: &str, cx: &mut Context<'_, Self>) {
@@ -831,19 +862,19 @@ impl TerminalPanel {
         self.start_as(TerminalStart::Start, fresh, cx);
     }
 
-    /// Clears the terminal screen and scrollback (equivalent to Ctrl+L / clear).
+    /// Clears the screen and the scrollback but for the row with the cursor, and has the shell
+    /// draw its prompt again.
     fn clear_terminal(&mut self, cx: &mut Context<'_, Self>) {
-        if let Some(session) = self.session() {
-            let mut term = session.term.lock();
-            term.grid_mut().clear_history();
-            term.scroll_display(Scroll::Bottom);
-            drop(term);
-            if let Some(link) = &session.remote {
-                let _ = link.ops.send(RemoteOp::Clear);
-            }
-            self.write_bytes(b"\x0c".to_vec());
-            cx.notify();
+        let Some(session) = self.session() else {
+            return;
+        };
+        clear_screen(&session.term, &session.shared);
+        if let Some(link) = &session.remote {
+            let _ = link.ops.send(RemoteOp::Clear);
+        } else {
+            self.write_bytes(FORM_FEED.as_bytes().to_vec());
         }
+        cx.notify();
     }
 
     fn start_session(
@@ -974,6 +1005,7 @@ impl TerminalPanel {
         match note {
             TermNote::Wakeup => {
                 session.shared.dirty.store(false, Ordering::Release);
+                settle_clear(&mut session.term.lock(), &session.shared);
             }
             TermNote::Exited => {
                 session.exited = true;
@@ -1046,7 +1078,10 @@ impl TerminalPanel {
             return;
         }
         session.size = next;
-        session.term.lock().resize(next);
+        let mut term = session.term.lock();
+        settle_clear(&mut term, &session.shared);
+        term.resize(next);
+        drop(term);
         if let Some(link) = &session.remote {
             link.state.set_size(next);
         }
@@ -1603,6 +1638,90 @@ fn spawn_pty(session: &mut TerminalSession, cwd: PathBuf) -> std::io::Result<()>
     Ok(())
 }
 
+// ---------------------------------------------------------------- Clear
+
+/// Has a shell clear its screen and draw its prompt again, with what is typed on it.
+const FORM_FEED: &str = "\x0c";
+
+/// Clears the screen and the scrollback. The row with the cursor moves to the top: it is the
+/// prompt with what is typed on it, or the line a program is at, and not every program draws it
+/// again.
+fn clear_screen(term: &FairMutex<Term<Listener>>, shared: &SharedState) {
+    let mut term = term.lock();
+    if term.mode().contains(TermMode::ALT_SCREEN) {
+        // The lines to clear are behind the full-screen program, whose screen stays.
+        let screen = term.grid().clone();
+        term.swap_alt();
+        clear_grid(term.grid_mut());
+        term.swap_alt();
+        *term.grid_mut() = screen;
+        shared.keep(None);
+    } else {
+        let kept = clear_grid(term.grid_mut());
+        term.selection = None;
+        shared.keep(kept);
+    }
+}
+
+/// Clears `grid` but for the row with the cursor. Returns how that row starts: its text before the
+/// cursor, or all of it when there is none.
+fn clear_grid(grid: &mut Grid<Cell>) -> Option<String> {
+    let line = grid.cursor.point.line;
+    let row = row_text(grid, line);
+    let typed: String = row.chars().take(grid.cursor.point.column.0).collect();
+    let kept = [typed, row]
+        .into_iter()
+        .find(|text| !text.trim().is_empty());
+
+    // Cleared rows have no colour, whatever the program prints in.
+    let template = std::mem::take(&mut grid.cursor.template);
+    if line < grid.bottommost_line() {
+        grid.reset_region(line + 1..);
+    }
+    let rows = GridLine(0)..GridLine(grid.screen_lines() as i32);
+    grid.scroll_up(&rows, line.0 as usize);
+    grid.cursor.template = template;
+    grid.cursor.point.line = GridLine(0);
+    grid.saved_cursor.point.line = (grid.saved_cursor.point.line - line.0).max(GridLine(0));
+    // Its text no longer goes on in the next row.
+    let last = grid.last_column();
+    grid[GridLine(0)][last].flags.remove(Flags::WRAPLINE);
+    grid.clear_history();
+    kept
+}
+
+/// A shell answers the form feed by clearing the screen, and Alacritty moves a cleared screen into
+/// the scrollback. Once the shell has drawn its prompt again, the row Clear kept goes from there.
+/// What was printed since Clear stays.
+fn settle_clear(term: &mut Term<Listener>, shared: &SharedState) {
+    let mut kept = shared.kept.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(text) = kept.as_deref() else {
+        return;
+    };
+    let grid = term.grid_mut();
+    let rows = grid.history_size();
+    if rows == 0 {
+        return;
+    }
+    // A row only scrolls away while the cursor is in the last one: then the shell did not answer,
+    // and the row is a line like any other.
+    let cursor = grid.cursor.point.line;
+    let scrolled = cursor == grid.bottommost_line();
+    if scrolled || !row_text(grid, grid.topmost_line()).starts_with(text) {
+        *kept = None;
+    } else if row_text(grid, cursor).starts_with(text) {
+        // The oldest row goes, and the scrollback keeps its limit.
+        grid.update_history(rows - 1);
+        grid.update_history(Config::default().scrolling_history);
+        *kept = None;
+    }
+}
+
+fn row_text(grid: &Grid<Cell>, line: GridLine) -> String {
+    let row = &grid[line];
+    (0..grid.columns()).map(|col| row[Column(col)].c).collect()
+}
+
 // ---------------------------------------------------------------- terminal on the thread's server
 
 /// What one `terminal.attach` event did to the screen.
@@ -1623,8 +1742,14 @@ enum RemoteEnd {
 }
 
 /// Replaces the screen with what the server remembers of the terminal.
-fn replace_screen(term: &FairMutex<Term<Listener>>, processor: &mut AnsiProcessor, history: &str) {
+fn replace_screen(
+    term: &FairMutex<Term<Listener>>,
+    shared: &SharedState,
+    processor: &mut AnsiProcessor,
+    history: &str,
+) {
     let mut term = term.lock();
+    shared.keep(None);
     // RIS resets the emulator, then the scrollback goes (`ESC [ 3 J`).
     processor.advance(&mut *term, b"\x1bc\x1b[3J");
     processor.advance(&mut *term, history.as_bytes());
@@ -1633,6 +1758,7 @@ fn replace_screen(term: &FairMutex<Term<Listener>>, processor: &mut AnsiProcesso
 /// Feeds one event of the terminal's stream into the emulator.
 fn apply_remote_event(
     term: &FairMutex<Term<Listener>>,
+    shared: &SharedState,
     processor: &mut AnsiProcessor,
     event: TerminalAttachStreamEvent,
 ) -> RemoteOutcome {
@@ -1640,7 +1766,7 @@ fn apply_remote_event(
     match event {
         TerminalAttachStreamEvent::Snapshot(event) => {
             let snapshot = event.snapshot;
-            replace_screen(term, processor, &snapshot.history);
+            replace_screen(term, shared, processor, &snapshot.history);
             let end = match snapshot.status {
                 Status::Exited => Some(RemoteEnd::Exited),
                 Status::Error => {
@@ -1657,7 +1783,7 @@ fn apply_remote_event(
             }
         }
         TerminalAttachStreamEvent::Restarted(event) => {
-            replace_screen(term, processor, &event.snapshot.history);
+            replace_screen(term, shared, processor, &event.snapshot.history);
             RemoteOutcome {
                 ready: true,
                 redraw: true,
@@ -1672,9 +1798,7 @@ fn apply_remote_event(
             }
         }
         TerminalAttachStreamEvent::Cleared(_) => {
-            let mut term = term.lock();
-            term.grid_mut().clear_history();
-            term.scroll_display(Scroll::Bottom);
+            clear_screen(term, shared);
             RemoteOutcome {
                 redraw: true,
                 ..RemoteOutcome::default()
@@ -1745,7 +1869,7 @@ fn remote_reader(
                 let Ok(event) = serde_json::from_value::<TerminalAttachStreamEvent>(raw) else {
                     continue;
                 };
-                let outcome = apply_remote_event(&term, &mut processor, event);
+                let outcome = apply_remote_event(&term, &shared, &mut processor, event);
                 if outcome.ready {
                     // The shell is there. Without a folder a later attach only joins it: a server
                     // that lost it meanwhile starts no other behind the user's back.
@@ -1845,7 +1969,20 @@ fn remote_writer(
                     payload["rows"] = rows.into();
                     ("terminal.resize", None)
                 }
-                RemoteOp::Clear => ("terminal.clear", None),
+                RemoteOp::Clear => {
+                    // A connection that drops under it brings the server's history back with the
+                    // next attach, so Clear goes out again then.
+                    while let Err(ClientError::Connection(_)) =
+                        clear_on_server(&connection, &session).await
+                    {
+                        if online.changed().await.is_err()
+                            || online.wait_for(|up| *up).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    continue;
+                }
             };
             if let Some(data) = input {
                 payload["data"] = data.into();
@@ -1858,6 +1995,21 @@ fn remote_writer(
             }
         }
     })
+}
+
+/// Empties the server's history of the terminal, then has the shell draw its prompt into it, so
+/// that the next attach shows the prompt too.
+async fn clear_on_server(
+    connection: &Connection,
+    session: &serde_json::Value,
+) -> Result<(), ClientError> {
+    connection
+        .call_json("terminal.clear", session.clone())
+        .await?;
+    let mut redraw = session.clone();
+    redraw["data"] = FORM_FEED.into();
+    connection.call_json("terminal.write", redraw).await?;
+    Ok(())
 }
 
 /// Whether two optional connections are the same one.
@@ -2481,11 +2633,7 @@ mod remote_tests {
 
     fn test_term() -> (Arc<FairMutex<Term<Listener>>>, Arc<SharedState>) {
         let (notes, _rx) = mpsc::unbounded_channel();
-        let shared = Arc::new(SharedState {
-            dirty: AtomicBool::new(false),
-            sender: OnceLock::new(),
-            notes,
-        });
+        let shared = Arc::new(SharedState::new(notes));
         let term = Arc::new(FairMutex::new(Term::new(
             Config::default(),
             &GridSize::default(),
@@ -2520,21 +2668,60 @@ mod remote_tests {
 
     #[test]
     fn a_snapshot_and_output_reach_the_screen() {
-        let (term, _shared) = test_term();
+        let (term, shared) = test_term();
         let mut processor = AnsiProcessor::new();
-        let outcome =
-            apply_remote_event(&term, &mut processor, event(snapshot("agent$ ", "running")));
+        let outcome = apply_remote_event(
+            &term,
+            &shared,
+            &mut processor,
+            event(snapshot("agent$ ", "running")),
+        );
         assert!(outcome.ready && outcome.redraw && outcome.end.is_none());
         assert_eq!(first_row(&term), "agent$");
         let output = event(json!({
             "type": "output", "threadId": "t", "terminalId": "term-1", "data": "ls"
         }));
-        let outcome = apply_remote_event(&term, &mut processor, output);
+        let outcome = apply_remote_event(&term, &shared, &mut processor, output);
         assert!(outcome.redraw && !outcome.ready);
         assert_eq!(first_row(&term), "agent$ ls");
         // A later snapshot (a re-attach) replaces the screen instead of adding to it.
-        apply_remote_event(&term, &mut processor, event(snapshot("fresh", "running")));
+        apply_remote_event(
+            &term,
+            &shared,
+            &mut processor,
+            event(snapshot("fresh", "running")),
+        );
         assert_eq!(first_row(&term), "fresh");
+    }
+
+    /// Another viewer's Clear arrives as `cleared`, and the shell's answer as output.
+    #[test]
+    fn a_cleared_event_and_a_reattach_bring_nothing_back() {
+        let (term, shared) = test_term();
+        let mut processor = AnsiProcessor::new();
+        let mut hear = |value| {
+            apply_remote_event(&term, &shared, &mut processor, event(value));
+            settle_clear(&mut term.lock(), &shared);
+        };
+        let old: String = (1..=40).map(|n| format!("old-{n}\r\n")).collect();
+        let lines = || {
+            let term = term.lock();
+            let grid = term.grid();
+            (grid.topmost_line().0..=grid.bottommost_line().0)
+                .map(|line| row_text(grid, GridLine(line)).trim_end().to_owned())
+                .filter(|row| !row.is_empty())
+                .collect::<Vec<_>>()
+        };
+        hear(snapshot(&format!("{old}% half"), "running"));
+        hear(json!({ "type": "cleared", "threadId": "t", "terminalId": "term-1" }));
+        assert_eq!(lines(), ["% half"]);
+        let answer = "\x1b[H\x1b[2J\x1b[J% half\x1b[K";
+        hear(json!({
+            "type": "output", "threadId": "t", "terminalId": "term-1", "data": answer
+        }));
+        assert_eq!(lines(), ["% half"]);
+        hear(snapshot(answer, "running"));
+        assert_eq!(lines(), ["% half"]);
     }
 
     #[test]
@@ -2568,17 +2755,270 @@ mod remote_tests {
 
     #[test]
     fn an_exited_or_failed_terminal_ends_the_session() {
-        let (term, _shared) = test_term();
+        let (term, shared) = test_term();
         let mut processor = AnsiProcessor::new();
-        let outcome = apply_remote_event(&term, &mut processor, event(snapshot("", "exited")));
+        let outcome = apply_remote_event(
+            &term,
+            &shared,
+            &mut processor,
+            event(snapshot("", "exited")),
+        );
         assert_eq!(outcome.end, Some(RemoteEnd::Exited));
         let error = event(json!({
             "type": "error", "threadId": "t", "terminalId": "term-1", "message": "no such folder"
         }));
-        let outcome = apply_remote_event(&term, &mut processor, error);
+        let outcome = apply_remote_event(&term, &shared, &mut processor, error);
         assert_eq!(
             outcome.end,
             Some(RemoteEnd::Failed("no such folder".to_owned()))
         );
+    }
+}
+
+/// Clear, then what the shell and the window do next. The shell is played: a real one answers the
+/// form feed with the same bytes (`a_real_shell_keeps_cleared_output_away`).
+#[cfg(test)]
+mod clear_tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+
+    struct Shell {
+        panel: Entity<TerminalPanel>,
+        processor: AnsiProcessor,
+    }
+
+    impl Shell {
+        fn new(cx: &mut TestAppContext) -> Self {
+            let theme = conn_theme::theme_by_id("dark-ocean").expect("dark-ocean is built in");
+            let tokens = Tokens::derive(&theme);
+            let panel = cx.new(|cx| TerminalPanel::new(tokens, cx));
+            cx.update(|cx| {
+                panel.update(cx, |panel, cx| {
+                    let key = panel.target.key.clone();
+                    panel.insert_session_for_test(key, false, cx);
+                });
+            });
+            Self {
+                panel,
+                processor: AnsiProcessor::new(),
+            }
+        }
+
+        fn print(&mut self, cx: &mut TestAppContext, text: &str) {
+            let (term, shared) = cx.read(|cx| {
+                let session = self.panel.read(cx).session().expect("a session");
+                (session.term.clone(), session.shared.clone())
+            });
+            self.processor.advance(&mut *term.lock(), text.as_bytes());
+            Listener(shared).send_event(TermEvent::Wakeup);
+            cx.run_until_parked();
+        }
+
+        /// Prints `count` numbered lines.
+        fn print_lines(&mut self, cx: &mut TestAppContext, name: &str, count: usize) {
+            let lines: String = (1..=count).map(|n| format!("{name}-{n}\r\n")).collect();
+            self.print(cx, &lines);
+        }
+
+        /// zsh's answer to a form feed, with `prompt` as it stands.
+        fn answer(&mut self, cx: &mut TestAppContext, prompt: &str) {
+            let answer = format!("\x1b[H\x1b[2J\x1b[0m\x1b[27m\x1b[24m\x1b[J{prompt}\x1b[K");
+            self.print(cx, &answer);
+        }
+
+        fn clear(&self, cx: &mut TestAppContext) {
+            cx.update(|cx| self.panel.update(cx, |panel, cx| panel.clear_terminal(cx)));
+        }
+
+        fn resize(&self, cx: &mut TestAppContext, cols: u16, rows: u16) {
+            let next = GridSize {
+                cols,
+                rows,
+                ..GridSize::default()
+            };
+            cx.update(|cx| self.panel.update(cx, |panel, _| panel.resize(next)));
+        }
+
+        fn lines(&self, cx: &TestAppContext) -> Vec<String> {
+            cx.read(|cx| self.panel.read(cx).lines_for_test())
+        }
+
+        /// Makes the window lower and higher, narrower and wider: only `expected` is ever there.
+        fn assert_only(&self, cx: &mut TestAppContext, expected: &[&str], case: &str) {
+            assert_eq!(self.lines(cx), expected, "{case}");
+            for (cols, rows) in [(80, 8), (80, 24), (80, 50), (60, 24), (100, 24), (80, 24)] {
+                self.resize(cx, cols, rows);
+                assert_eq!(self.lines(cx), expected, "{case}, then {cols}x{rows}");
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn cleared_output_never_returns_and_the_prompt_stays_once(cx: &mut TestAppContext) {
+        // Less than the view, more than the view, and a last line without a line feed, after
+        // which zsh fills the row up so that its prompt starts on the next one.
+        let unfinished = format!("old%{}\r \r", " ".repeat(79));
+        for (count, last) in [(5, ""), (100, ""), (5, unfinished.as_str())] {
+            for prompt in ["% echo half", "~/code\r\n% echo half"] {
+                let case = format!("{count} lines, {last:?}, {prompt:?}");
+                let mut shell = Shell::new(cx);
+                shell.print_lines(cx, "old", count);
+                shell.print(cx, &format!("{last}{prompt}"));
+                shell.clear(cx);
+                // The shell has not answered yet. A window that changes now brings nothing back.
+                shell.assert_only(cx, &["% echo half"], &format!("{case}, unanswered"));
+                shell.answer(cx, prompt);
+                let expected: Vec<&str> = prompt.split("\r\n").collect();
+                shell.assert_only(cx, &expected, &case);
+                // Typing goes on where it was.
+                shell.print(cx, "way\r\n");
+                shell.print_lines(cx, "new", 60);
+                let lines = shell.lines(cx);
+                assert_eq!(lines[expected.len() - 1], "% echo halfway", "{case}");
+                assert_eq!(lines.len(), expected.len() + 60, "{case}: {lines:?}");
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn an_answer_in_pieces_or_after_more_typing_leaves_one_prompt(cx: &mut TestAppContext) {
+        let mut shell = Shell::new(cx);
+        shell.print_lines(cx, "old", 30);
+        shell.print(cx, "% echo hal");
+        shell.clear(cx);
+        shell.print(cx, "f");
+        shell.print(cx, "\x1b[H\x1b[2J");
+        shell.print(cx, "\x1b[J% ec");
+        shell.print(cx, "ho half");
+        shell.assert_only(cx, &["% echo half"], "in pieces");
+
+        // The text typed fills more than one row, with the cursor in the last.
+        let typed = format!("% {}", "x".repeat(198));
+        let mut shell = Shell::new(cx);
+        shell.print_lines(cx, "old", 30);
+        shell.print(cx, &typed);
+        shell.clear(cx);
+        shell.answer(cx, &typed);
+        assert_eq!(shell.lines(cx).concat(), typed);
+        shell.resize(cx, 80, 8);
+        shell.resize(cx, 80, 24);
+        assert_eq!(shell.lines(cx).concat(), typed);
+    }
+
+    #[gpui_kit::test]
+    fn clear_while_a_program_prints_keeps_what_comes_after(cx: &mut TestAppContext) {
+        let mut shell = Shell::new(cx);
+        shell.print(cx, "% make\r\n");
+        shell.print_lines(cx, "old", 40);
+        shell.print(cx, "step 1");
+        shell.clear(cx);
+        shell.print(cx, " done\r\n");
+        shell.print_lines(cx, "new", 60);
+        let mut expected = vec!["step 1 done".to_owned()];
+        expected.extend((1..=60).map(|n| format!("new-{n}")));
+        assert_eq!(shell.lines(cx), expected);
+        // The program ends, and only now the shell reads the form feed.
+        shell.print(cx, "% ");
+        shell.answer(cx, "% ");
+        let expected: Vec<&str> = expected
+            .iter()
+            .map(String::as_str)
+            .chain(["%", "%"])
+            .collect();
+        assert_eq!(shell.lines(cx), expected);
+
+        // Every new line can be scrolled back to.
+        cx.update(|cx| {
+            shell.panel.update(cx, |panel, _| {
+                let mut term = panel.session().expect("a session").term.lock();
+                term.scroll_display(Scroll::Top);
+                let top = GridLine(-(term.grid().display_offset() as i32));
+                let row: String = (0..11).map(|col| term.grid()[top][Column(col)].c).collect();
+                assert_eq!(row, "step 1 done");
+            });
+        });
+        shell.clear(cx);
+        shell.answer(cx, "% ");
+        shell.assert_only(cx, &["%"], "cleared again, from the top of the scrollback");
+    }
+
+    /// A prompt no shell redraws scrolls away with its command, like any line.
+    #[gpui_kit::test]
+    fn an_unanswered_prompt_stays_in_the_scrollback(cx: &mut TestAppContext) {
+        let mut shell = Shell::new(cx);
+        shell.print_lines(cx, "old", 40);
+        shell.print(cx, "sql> ");
+        shell.clear(cx);
+        shell.print(cx, "select\r\n");
+        for n in 1..=30 {
+            shell.print(cx, &format!("row-{n}\r\n"));
+        }
+        shell.print(cx, "sql> ");
+        let lines = shell.lines(cx);
+        assert_eq!(lines.first().map(String::as_str), Some("sql> select"));
+        assert_eq!(lines.len(), 32, "{lines:?}");
+    }
+
+    #[gpui_kit::test]
+    fn clear_reaches_the_lines_behind_a_full_screen_program(cx: &mut TestAppContext) {
+        let mut shell = Shell::new(cx);
+        shell.print_lines(cx, "old", 40);
+        shell.print(cx, "% vim\r\n\x1b[?1049h\x1b[H\x1b[31mtext in vim");
+        shell.clear(cx);
+        assert_eq!(
+            shell.lines(cx),
+            ["text in vim"],
+            "the program's screen stays"
+        );
+        shell.print(cx, "\x1b[?1049l\x1b[0m% ");
+        shell.assert_only(cx, &["%"], "after the program");
+    }
+
+    /// The same with the user's own zsh, which needs a real PTY and its time.
+    #[gpui_kit::test]
+    #[ignore = "starts a real zsh"]
+    fn a_real_shell_keeps_cleared_output_away(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let shell = Shell::new(cx);
+        let wait = |cx: &mut TestAppContext, what: &str, done: &dyn Fn(&[String]) -> bool| {
+            for _ in 0..200 {
+                cx.run_until_parked();
+                if done(&shell.lines(cx)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            panic!("no {what}: {:?}", shell.lines(cx));
+        };
+        let send = |cx: &mut TestAppContext, text: &str| {
+            cx.update(|cx| {
+                shell
+                    .panel
+                    .update(cx, |panel, cx| panel.send_text(text, cx))
+            });
+        };
+        cx.update(|cx| {
+            shell.panel.update(cx, |panel, _| {
+                spawn_pty(panel.session_mut().expect("a session"), "/".into())
+                    .expect("the shell starts");
+            });
+        });
+        send(cx, "PS1='ready> '; PROMPT=$PS1; seq -f 'old-%g' 100\n");
+        wait(cx, "output", &|lines| {
+            lines.iter().any(|l| l == "old-100") && lines.last().is_some_and(|l| l == "ready>")
+        });
+        send(cx, "echo half");
+        wait(cx, "typing", &|lines| {
+            lines.last().is_some_and(|l| l == "ready> echo half")
+        });
+        shell.clear(cx);
+        std::thread::sleep(Duration::from_millis(500));
+        cx.run_until_parked();
+        for rows in [24, 8, 40, 24] {
+            shell.resize(cx, 80, rows);
+            std::thread::sleep(Duration::from_millis(300));
+            cx.run_until_parked();
+            assert_eq!(shell.lines(cx), ["ready> echo half"], "{rows} rows");
+        }
     }
 }

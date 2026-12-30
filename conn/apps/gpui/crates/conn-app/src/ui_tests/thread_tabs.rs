@@ -531,6 +531,14 @@ fn thread_tabs_round_trip_configured_menu(cx: &mut TestAppContext) {
     let fresh_tab = format!("browser.{fresh}");
     let dragged = cx.update_window(studio.window, |_, window, cx| {
         window.render_frame(cx);
+        // The bar shows the open tab, the last one. Its first tabs are scrolled to by hand.
+        let start = gpui_kit::point(gpui_kit::px(2_000.0), gpui_kit::px(0.0));
+        window.scroll(
+            "right-panel-tab-strip",
+            gpui_kit::ScrollDelta::Pixels(start),
+            cx,
+        );
+        window.render_frame(cx);
         let from = tab(window, 0, &format!("browser.{first_here}"));
         let to = tab(window, 2, &fresh_tab);
         window.pointer_move(from, None, cx);

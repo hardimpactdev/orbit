@@ -163,6 +163,9 @@ fn sessions(
 
 // ------------------------------------------------ a connection that drops and comes back
 
+/// What the scripted shell shows when it starts and after a form feed.
+const PROMPT: &str = "agent$ ";
+
 /// What a test tells the scripted terminal server to do.
 #[derive(Clone, Debug)]
 enum Control {
@@ -194,7 +197,7 @@ impl ScriptedServer {
     pub(super) fn start() -> Self {
         let (control, _) = tokio::sync::broadcast::channel::<Control>(16);
         let (heard_tx, heard) = std::sync::mpsc::channel();
-        let history = std::sync::Arc::new(std::sync::Mutex::new(Some("agent$ ".to_owned())));
+        let history = std::sync::Arc::new(std::sync::Mutex::new(Some(PROMPT.to_owned())));
         let sockets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let addr = RT.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0")
@@ -323,7 +326,7 @@ async fn scripted_socket(
                     let screen = {
                         let mut history = history.lock().expect("history");
                         if history.is_none() && folder {
-                            *history = Some("agent$ ".to_owned());
+                            *history = Some(PROMPT.to_owned());
                         }
                         history.clone()
                     };
@@ -351,6 +354,23 @@ async fn scripted_socket(
                         });
                         let _ = ws.send(chunk(req.id, snapshot)).await;
                     } else {
+                        // Clear empties the history, and the shell draws its prompt again for a
+                        // form feed.
+                        let mut event = None;
+                        if let Some(history) = history.lock().expect("history").as_mut() {
+                            if req.tag == "terminal.clear" {
+                                history.clear();
+                                event = Some(terminal_event("cleared", serde_json::json!({})));
+                            } else if req.payload["data"] == "\x0c" {
+                                let answer = format!("\x1b[H\x1b[2J\x1b[J{PROMPT}\x1b[K");
+                                history.push_str(&answer);
+                                let data = serde_json::json!({ "data": answer });
+                                event = Some(terminal_event("output", data));
+                            }
+                        }
+                        if let (Some(event), Some(id)) = (event, attach_id.clone()) {
+                            let _ = ws.send(chunk(id, event)).await;
+                        }
                         let reply = FromServer::Exit {
                             request_id: req.id,
                             exit: Exit::success(Value::Null),
@@ -693,6 +713,103 @@ fn the_terminals_actions_float_over_its_first_row(cx: &mut TestAppContext) {
     wait_for_size(cx, &terminal, &mut server);
     assert_eq!(server.count("terminal.attach"), 2, "one press, one restart");
     assert_eq!(sessions(cx, &terminal).len(), 1);
+}
+
+/// What Clear cleared stays away through resizes, a thread switch and a lost connection, in the
+/// right panel and under the thread. Clear pressed while the connection is away counts too.
+#[gpui_kit::test]
+fn cleared_output_stays_away_from_every_view_of_the_terminal(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let mut server = ScriptedServer::start();
+    let (window, app, terminal) = mount_on_server(cx, &server);
+    let old: String = (1..=80).map(|n| format!("old-{n}\r\n")).collect();
+    let lines = |cx: &mut TestAppContext| cx.read(|cx| terminal.read(cx).lines_for_test());
+    let prompt = [PROMPT.trim_end()];
+    let resize = |cx: &mut TestAppContext, height: f32| {
+        cx.simulate_window_resize(window, size(px(1440.0), px(height)));
+        render_frames(cx, window);
+    };
+    for under_the_thread in [false, true] {
+        let view = format!("under the thread: {under_the_thread}");
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                if under_the_thread {
+                    app.toggle_right_panel(cx);
+                } else {
+                    app.select_right_panel_tab(conn_state::RightPanelTab::Terminal, cx);
+                }
+            })
+        });
+        if under_the_thread {
+            let root = cx.read(|cx| app.read(cx).root_focus_for_test());
+            cx.update_window(window, |_, window, cx| window.focus(&root, cx))
+                .expect("the window is open");
+            press(cx, window, "cmd-j");
+        }
+        render_frames(cx, window);
+        wait_until(cx, "the shell", |cx| !lines(cx).is_empty());
+        server.tell(Control::Output(format!("{old}{PROMPT}")));
+        wait_until(cx, "the output", |cx| lines(cx).len() > 80);
+
+        let clears = server.count("terminal.clear");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("terminal-clear-btn", cx);
+        })
+        .expect("the window is open");
+        assert_eq!(lines(cx), prompt, "{view}: at once");
+        wait_until(cx, "the form feed", |_| {
+            let last = server
+                .requests()
+                .iter()
+                .rfind(|(_, tag, _)| tag == "terminal.write");
+            last.is_some_and(|(.., sent)| sent["data"] == "\x0c")
+        });
+        wait_until(cx, "the clear", |_| {
+            server.count("terminal.clear") == clears + 1
+        });
+        let (_, _, rows) = drawn(cx, &terminal);
+        for height in [500.0, 900.0, 1200.0, 900.0] {
+            resize(cx, height);
+            assert_eq!(lines(cx), prompt, "{view}: {height}px high");
+        }
+        assert_eq!(drawn(cx, &terminal).2, rows);
+
+        for thread in ["thread-other", "thread-a"] {
+            cx.update(|cx| app.update(cx, |app, cx| app.select_thread(thread, cx)));
+            render_frames(cx, window);
+        }
+        assert_eq!(lines(cx), prompt, "{view}: after a thread switch");
+
+        let attaches = server.count("terminal.attach");
+        server.tell(Control::Drop);
+        wait_until(cx, "the attach", |cx| {
+            server.count("terminal.attach") > attaches && !reconnecting(cx, &terminal)
+        });
+        assert_eq!(lines(cx), prompt, "{view}: attached again");
+
+        // Clear while the connection is away reaches the server with the next attach.
+        server.tell(Control::Output(format!("{old}{PROMPT}")));
+        wait_until(cx, "the output", |cx| lines(cx).len() > 80);
+        server.tell(Control::Drop);
+        wait_until(cx, "the drop", |cx| reconnecting(cx, &terminal));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("terminal-clear-btn", cx);
+        })
+        .expect("the window is open");
+        wait_until(cx, "the late clear", |cx| {
+            server.count("terminal.clear") >= clears + 2 && lines(cx) == prompt
+        });
+        resize(cx, 500.0);
+        resize(cx, 900.0);
+        assert_eq!(lines(cx), prompt, "{view}: cleared while away");
+        assert_eq!(
+            server.count("terminal.close"),
+            0,
+            "the shell never restarts"
+        );
+    }
 }
 
 /// The terminal under the thread and the one in the right panel are one view of one shell. Every
