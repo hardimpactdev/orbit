@@ -5350,6 +5350,103 @@ pub(crate) mod tests {
         task.abort();
     }
 
+    /// The Hub gives every Node a UUID string `id`. The phone reaches the Node marked primary
+    /// whatever it is called and without an `agent` role, ahead of a saved granted Node. The same
+    /// Nodes without a grant open nothing, the saved session included.
+    #[test]
+    fn connect_primary_agent_reaches_the_granted_primary_among_nodes_with_uuids() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let (url, task) = rt.block_on(spawn_mock_conn_server(
+            "env-studio",
+            "held-bearer",
+            "unused",
+            "unused",
+            ORBIT_CLONE_WORKSPACE,
+        ));
+        let orbit = |granted: bool| {
+            let url = url.clone();
+            let transport = MockHub::new(move |req| {
+                let conn = |environment: &str, url: &str, primary: bool| {
+                    granted.then(|| {
+                        json!({"environment_id": environment, "label": null, "url": url,
+                               "is_primary_agent": primary})
+                    })
+                };
+                let data = match req.path.as_str() {
+                    "/me" => json!({"name": "phone", "profile": null}),
+                    "/nodes" => json!([
+                        {"id": "00000000-0000-4000-8000-000000000001", "name": "atlas",
+                         "host": "10.44.0.16", "online": true, "roles": [],
+                         "conn": conn("env-atlas", "http://10.44.0.16:3773", false)},
+                        {"id": "00000000-0000-4000-8000-000000000002", "name": "studio",
+                         "host": "10.44.0.17", "online": true,
+                         "roles": [{"role": "app-dev", "status": "active"}],
+                         "conn": conn("env-studio", &url, true)}
+                    ]),
+                    "/environments/env-studio/session" if granted => json!({
+                        "environment_id": "env-studio", "url": url, "token_type": "Bearer",
+                        "access_token": "held-bearer", "expires_at": null,
+                    }),
+                    other => panic!("unexpected path: {other}"),
+                };
+                Ok(HubResponse {
+                    status: 200,
+                    body: json!({"data": data}).to_string(),
+                })
+            });
+            OrbitCore::with_transport(transport).expect("core")
+        };
+        let saved = |server_id: &str, bearer: &str| {
+            Some(FfiOrbitSession {
+                server_id: server_id.to_owned(),
+                server_url: url.clone(),
+                bearer: bearer.to_owned(),
+            })
+        };
+
+        let listener = Arc::new(TestCoreListener::default());
+        let outcome = futures::executor::block_on(
+            orbit(true).connect_primary_agent(saved("env-atlas", "unused"), listener.clone()),
+        );
+        let FfiOrbitConnectOutcome::Connected {
+            core,
+            server_id,
+            label,
+            ..
+        } = outcome
+        else {
+            panic!("the granted primary Node connects: {outcome:?}");
+        };
+        assert_eq!(server_id, "env-studio");
+        assert_eq!(label, "studio");
+        assert!(
+            listener.wait_for(Duration::from_secs(10), |state| state.connected),
+            "the held session connected"
+        );
+        core.disconnect();
+
+        // The saved bearer would open this server, so only the missing grant keeps it closed.
+        let listener = Arc::new(TestCoreListener::default());
+        let outcome = futures::executor::block_on(
+            orbit(false)
+                .connect_primary_agent(saved("env-studio", "held-bearer"), listener.clone()),
+        );
+        assert_eq!(
+            failure_reason(outcome),
+            FfiOrbitConnectFailure::NoAgentNode,
+            "Nodes without a grant are not opened"
+        );
+        assert!(
+            !listener.wait_for(Duration::from_millis(300), |state| state.connected),
+            "the saved session opened nothing"
+        );
+        task.abort();
+    }
+
     /// A server that answers every request, the WebSocket handshake included, with 401.
     pub(crate) async fn spawn_rejecting_server() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
