@@ -42,15 +42,18 @@ When `offline` is `false`, Orbit removes every role on the node except `hub` and
   - `ingress` and other Caddy-using roles: `orbit-caddy.service`, `/etc/orbit/caddy`, `/opt/orbit/caddy`, `/var/lib/orbit/caddy`, `/var/cache/orbit/caddy`, and the `orbit-caddy` user once the last Caddy role is removed.
 - **If a role removal refuses or fails**: The Operation stops and the node record stays. Roles already removed stay deleted; every role not yet removed is marked `failed`. The node claim is released and `orbit-agent` keeps running, so `node:remove` can be called again.
 - **If stopping the agent fails**: If `orbit-agent.service` cannot be stopped or stays active, nothing in the agent footprint is deleted. The agent, its unit, config, NATS key, and state folder stay intact so `node:remove` can be retried.
+- **If stopping Rex fails**: A node with the Remote Control Terminal stops `orbit-rex.service` right after the agent, with up to three tries. While it stays active, nothing on the machine is deleted. The Hub already has the agent's answer and forgets the node, so finish on the machine as root: `/opt/orbit-agent/current/bin/orbit-agent node-remove-finish /var/lib/orbit/agent/node-remove-plan.json`. `journalctl -u orbit-agent-remove` shows why it stopped.
 - **Removed once the agent stops**:
   - The agent's systemd unit (`orbit-agent.service` disabled, `/etc/systemd/system/orbit-agent.service` deleted, systemd reloaded).
   - The unit that [loads the firewall at boot](/architecture/node-firewall#load-the-table-before-the-network-starts) (`orbit-agent-firewall.service` stopped and disabled, `/etc/systemd/system/orbit-agent-firewall.service` deleted). The loaded firewall tables stay until the next reboot.
+  - The unit of the Remote Control Terminal, when the node has it (`orbit-rex.service` stopped and disabled, `/etc/systemd/system/orbit-rex.service` deleted).
   - The agent's environment file (`/etc/orbit/agent.env`).
   - The node's NATS key file (`/etc/orbit/nats.nkey`).
   - The agent's state folder (`/var/lib/orbit/agent`, including `seal.key` and `journal/`).
   - `/etc/orbit` and `/var/lib/orbit` if empty after those removals.
 - **Kept on the node**:
   - The agent's binary folder (`/opt/orbit-agent`).
+  - What Rex kept for each account (`/var/lib/orbit-rex/<login_user>`, private to that account).
   - The login user (for example `orbit`).
   - The sudoers rule (`/etc/sudoers.d/orbit-<login_user>`).
   - The SSH hardening configuration.
@@ -60,7 +63,7 @@ When `offline` is `false`, Orbit removes every role on the node except `hub` and
 
 When `offline: true` is passed, Orbit cannot reach the node and performs a record-only removal on the Hub. Nothing on the host is stopped or deleted, so everything Orbit installed stays on the machine until you discard it or clean it up manually:
 
-- `orbit-agent.service`, `/etc/systemd/system/orbit-agent.service`, `/etc/systemd/system/orbit-agent-firewall.service`, which loads the saved firewall at every boot, `/etc/orbit/agent.env`, `/etc/orbit/nats.nkey`, `/var/lib/orbit/agent`, and `/opt/orbit-agent`.
+- `orbit-agent.service`, `/etc/systemd/system/orbit-agent.service`, `/etc/systemd/system/orbit-agent-firewall.service`, which loads the saved firewall at every boot, `orbit-rex.service` and `/etc/systemd/system/orbit-rex.service`, `/etc/orbit/agent.env`, `/etc/orbit/nats.nkey`, `/var/lib/orbit/agent`, and `/opt/orbit-agent`.
 - Every role's services and state, including Caddy (`orbit-caddy.service`, configuration, and certificates), the Reverb container and its files, Mailpit (`orbit-mail-dev.service` and its database), the Incus project, storage pool, and container bridge, managed database containers and their data volumes, and the runtime folders (`/opt/orbit-runtime` and `/var/cache/orbit/runtime-parts`).
 - The login user, sudoers rule, SSH hardening configuration, and any node-level Processes deleted from the Hub record.
 

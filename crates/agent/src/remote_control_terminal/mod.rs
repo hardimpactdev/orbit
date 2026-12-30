@@ -10,6 +10,8 @@
 //! at once, and the order under way finds it when it ends. Orders themselves take turns.
 
 mod admission;
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(test)]
 mod tests;
 

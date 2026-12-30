@@ -460,6 +460,16 @@ ip -br link show type wireguard`,
           () => ok("GET", "/nodes").data.map((n: any) => n.name),
         );
 
+        // Its Remote Control Terminal, with a stand-in for Rex, goes with the Agent. What Rex kept stays.
+        script(
+          w,
+          "node-b",
+          `
+printf '[Service]\\nStateDirectory=orbit-rex/orbit\\nStateDirectoryMode=0700\\nExecStart=/bin/sleep infinity\\n' > /etc/systemd/system/orbit-rex.service
+systemctl daemon-reload
+systemctl start orbit-rex.service`,
+        );
+
         const op = await run("DELETE", path, { force: true }, { kind: "node.remove", node: "node-b", seconds: 120 });
         expect(op.result).toMatchObject({ contacted: true, roles_removed: ["app-prod"] });
         refuse([
@@ -471,12 +481,13 @@ ip -br link show type wireguard`,
             w,
             "node-b",
             `
-for path in /etc/systemd/system/orbit-agent.service /etc/systemd/system/orbit-agent-firewall.service /etc/orbit/agent.env /etc/orbit/nats.nkey /var/lib/orbit/agent; do
+for path in /etc/systemd/system/orbit-agent.service /etc/systemd/system/orbit-agent-firewall.service /etc/systemd/system/orbit-rex.service /etc/orbit/agent.env /etc/orbit/nats.nkey /var/lib/orbit/agent; do
   test ! -e "$path" || echo "$path"
 done
-systemctl is-active orbit-agent orbit-caddy orbit-proxy | sort -u || true`,
+systemctl is-active orbit-agent orbit-caddy orbit-proxy orbit-rex | sort -u || true`,
           ) === "inactive",
         );
+        expect(script(w, "node-b", "stat -c '%a' /var/lib/orbit-rex/orbit; rm -r /var/lib/orbit-rex")).toBe("700");
 
         const joined = await run("POST", "/nodes", body, { kind: "node.add", node: "node-b", seconds: 180 });
         expect(joined.result.bootstrap.agent_version).toBeString();

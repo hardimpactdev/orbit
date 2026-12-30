@@ -50,9 +50,10 @@ sequenceDiagram
     %%> What it does:
     %%> - under systemd, launches a short-lived unit (`orbit-agent-remove`) outside the agent's cgroup to stop `orbit-agent.service` and verify its state is `inactive` or `failed`
     %%> - if stopping fails or the unit stays active, removes nothing so `node:agent:remove` can be retried
-    %%> - once stopped: disables and removes `/etc/systemd/system/orbit-agent.service` and `/etc/systemd/system/orbit-agent-firewall.service` (which loads the firewall before the network starts), reloads systemd, deletes the `inet <prefix>_firewall` and `inet <prefix>_firewall_observe` nftables tables via netlink when present (leaving external firewalls such as `ufw` untouched), removes `/etc/orbit/agent.env`, `/etc/orbit/nats.nkey`, and `/var/lib/orbit/agent` (`seal.key`, `journal/`, firewall state), and removes `/etc/orbit` and `/var/lib/orbit` only if empty
+    %%> - then stops `orbit-rex.service` when the node has it (Rex behind the Remote Control Terminal), with up to three tries. While it stays active, nothing is removed, so its unit and the removal plan stay: `orbit-agent node-remove-finish /var/lib/orbit/agent/node-remove-plan.json`, run as root on the machine, finishes the removal
+    %%> - once stopped: disables and removes `/etc/systemd/system/orbit-rex.service`, `/etc/systemd/system/orbit-agent.service` and `/etc/systemd/system/orbit-agent-firewall.service` (which loads the firewall before the network starts), reloads systemd, deletes the `inet <prefix>_firewall` and `inet <prefix>_firewall_observe` nftables tables via netlink when present (leaving external firewalls such as `ufw` untouched), removes `/etc/orbit/agent.env`, `/etc/orbit/nats.nkey`, and `/var/lib/orbit/agent` (`seal.key`, `journal/`, firewall state), and removes `/etc/orbit` and `/var/lib/orbit` only if empty
     %%> Kept on the host:
-    %%> - Hub files (its environment file and its database), `/opt/orbit-agent`, WireGuard configuration, `ufw`, login user, sudoers rule, and SSH config stay
+    %%> - Hub files (its environment file and its database), `/opt/orbit-agent`, each account's Rex state (`/var/lib/orbit-rex/<login_user>`), WireGuard configuration, `ufw`, login user, sudoers rule, and SSH config stay
     alt contact succeeded
       Note over GW: Return record to agentless<br/>agent: false · clear NATS key & Tools
       %%> Result:

@@ -258,7 +258,7 @@ impl Fixture {
 }
 
 /// Waits for `socket`, for no longer than a stuck stream needs to show itself.
-async fn within<T>(socket: impl Future<Output = T>) -> T {
+pub(super) async fn within<T>(socket: impl Future<Output = T>) -> T {
     let (done, waiting) = std::sync::mpsc::channel::<()>();
     let (stuck, is_stuck) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {

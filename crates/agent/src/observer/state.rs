@@ -39,6 +39,7 @@ use crate::executor::{
     firewall,
     node_setup::{Files, fleet_root_ca},
     role,
+    terminal::Terminal,
 };
 use orbit_agent_tools::agent_install::runtime;
 
@@ -178,6 +179,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         vm_observations: BTreeMap::new(),
         devices: None,
         device_settings: None,
+        // Only the running agent knows them ([`with_terminal`]).
         remote_control_terminal: None,
         remote_control_terminal_digest: None,
         vm_templates: Vec::new(),
@@ -188,7 +190,10 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         agent: None,
         boot_id: None,
         seq: 0,
-        extra_capabilities: Vec::new(),
+        // Every Linux agent also carries out `remote_control.drop_peer`: no node serves a Terminal it cannot revoke.
+        extra_capabilities: vec![
+            orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY.to_owned(),
+        ],
         apple_signing_team_id: None,
         apple_signing_targets: Vec::new(),
         app_install_targets: Vec::new(),
@@ -406,6 +411,14 @@ pub(crate) fn with_instance_conn_servers_using(
     state
 }
 
+/// Adds how the Remote Control Terminal stands now, and the order in force, to `state`.
+pub(crate) fn with_terminal(mut state: NodeState, terminal: &Terminal) -> NodeState {
+    let report = terminal.report();
+    state.remote_control_terminal = report.status;
+    state.remote_control_terminal_digest = report.digest;
+    state
+}
+
 fn instance_power(s: &Settings) -> Result<BTreeMap<u64, orbit_proto::PowerState>, String> {
     use orbit_proto::PowerState::{Asleep, Awake};
     orbit_caddy::block_on(async {
@@ -552,7 +565,12 @@ fn content(state: &NodeState) -> String {
                 .as_ref()
                 .map(DnsResolutionObservation::facts),
         ),
-        (&state.instance_power, &state.agent),
+        (
+            &state.instance_power,
+            &state.agent,
+            &state.remote_control_terminal,
+            &state.remote_control_terminal_digest,
+        ),
     ))
     .expect("state serializes");
     check::hex(&Sha256::digest(body))
@@ -680,7 +698,7 @@ impl DriftBackoff {
 
 /// Puts the node's state on its key subject `subject` on change and every [`STATE_INTERVAL`]. `changed`
 /// wakes it after an action; `broker` adds the agent's live NATS connection to each read. `conn_servers` holds the Conn Server
-/// reconciliation outcome of each running Instance. The DNS resolution probes run every
+/// reconciliation outcome of each running Instance, and `terminal` how the Terminal stands. The DNS resolution probes run every
 /// [`super::dns::PROBE_INTERVAL`] on a heartbeat tick, and a probe whose facts changed wakes a read.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
@@ -692,6 +710,7 @@ pub async fn run(
     changed: Arc<tokio::sync::Notify>,
     running: crate::executor::bus::Running,
     conn_servers: Arc<orbit_agent::conn_guest::DeferredConnServerSet>,
+    terminal: Arc<Terminal>,
     broker: Broker,
     facts: super::Facts,
     mut connection: orbit_ai_forwarder::Connection,
@@ -764,6 +783,7 @@ pub async fn run(
         );
         let probed = probes.latest();
         let st = conn_servers.clone();
+        let terminal = Arc::clone(&terminal);
         let mut state = match tokio::task::spawn_blocking(move || {
             let mut state = with_instance_conn_servers(observe(&s, &n, &k), &st);
             state.broker = Some(b.observe(chrono::Utc::now()));
@@ -771,7 +791,8 @@ pub async fn run(
                 probed.report(&mut state);
             }
             state.agent = Some(f.agent_state());
-            state
+            // Last: a change from here on asks for another read.
+            with_terminal(state, &terminal)
         })
         .await
         {
@@ -1618,6 +1639,161 @@ mod tests {
         assert!(sender.due(&state, now, Some(3)));
         sender.sent(&state, now, Some(3));
         assert!(!sender.due(&state, now, Some(3)));
+    }
+
+    fn terminal_off() -> orbit_proto::remote_control::RemoteControlTerminalOrder {
+        orbit_proto::remote_control::RemoteControlTerminalOrder::disabled()
+    }
+
+    #[tokio::test]
+    async fn terminal_status_and_digest_publish_and_a_reconnect_asks_for_the_order_again() {
+        use crate::executor::terminal::tests::Machine;
+        use async_nats::Event;
+        use futures::FutureExt as _;
+        use orbit_agent::remote_control_terminal::linux::on_bus_event;
+        use orbit_proto::state::NodeRemoteControlTerminalStatus as Status;
+
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let woken = || changed.notified().now_or_never().is_some();
+        let terminal = Machine::new().terminal_reporting(Arc::clone(&changed));
+        let read = || with_terminal(empty_state(), &terminal);
+        let (order, digest) = (terminal_off(), terminal_off().digest());
+        let mut sender = Sender::default();
+        let now = Instant::now();
+        let first = read();
+        assert_eq!(first.remote_control_terminal, None);
+        assert_eq!(first.remote_control_terminal_digest, None);
+        sender.sent(&first, now, Some(1));
+        assert!(!sender.due(&read(), now, Some(1)));
+
+        // An applied order alone publishes.
+        terminal.apply(order.clone()).await;
+        let applied = read();
+        assert_eq!(applied.remote_control_terminal, Some(Status::Off));
+        assert_eq!(applied.remote_control_terminal_digest, Some(digest.clone()));
+        assert!(sender.due(&applied, now, Some(1)));
+        sender.sent(&applied, now, Some(1));
+        assert!(!sender.due(&read(), now, Some(1)));
+
+        on_bus_event(&terminal, &Event::Disconnected);
+        assert_eq!(read().remote_control_terminal, Some(Status::Off));
+        assert_eq!(read().remote_control_terminal_digest, None);
+        assert!(!woken(), "nobody hears a report now");
+
+        on_bus_event(&terminal, &Event::Connected);
+        assert!(woken());
+        let back = read();
+        assert_eq!(back.remote_control_terminal_digest, None);
+        assert!(sender.due(&back, now, Some(3)));
+        sender.sent(&back, now, Some(3));
+
+        terminal.apply(order).await;
+        assert!(sender.due(&read(), now, Some(3)));
+        assert_eq!(read().remote_control_terminal_digest, Some(digest));
+    }
+
+    /// The agent's own connection and report loop on a real broker: what the Hub reads before the first order, after it,
+    /// and when the connection comes back.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn terminal_reports_follow_a_real_bus_connection() {
+        use futures::StreamExt as _;
+
+        let nats = crate::test_nats::Nats::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("nats.nkey");
+        fs::write(&seed, nkeys::KeyPair::new_user().seed().unwrap()).unwrap();
+        fs::set_permissions(&seed, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let mut roles = settings("terminal-bus");
+        roles.state = dir.path().join("state").display().to_string();
+        fs::create_dir_all(roles.role_marks()).unwrap();
+        let (url, seed_path) = (nats.url.clone(), seed.display().to_string());
+        let mut config = crate::Config::from_env_with(move |name| match name {
+            "ORBIT_NODE" => Some("n1".into()),
+            "ORBIT_NATS_URL" => Some(url.clone()),
+            "ORBIT_NATS_CREDENTIALS" => Some(seed_path.clone()),
+            _ => None,
+        })
+        .unwrap();
+        config.roles = roles.clone();
+
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let terminal = crate::executor::terminal::tests::Machine::new()
+            .terminal_reporting(Arc::clone(&changed));
+        let (connection, connected) = tokio::sync::watch::channel((0, false));
+        let budget = Duration::from_secs(10);
+        let client = crate::connect_nats(&config, connection, Arc::clone(&terminal), budget)
+            .await
+            .unwrap();
+        let hub = async_nats::connect(&nats.url).await.unwrap();
+        let subject = orbit_proto::kv::node_state_subject("orbit", "n1");
+        let js = async_nats::jetstream::new(hub.clone());
+        js.create_key_value(async_nats::jetstream::kv::Config {
+            bucket: "orbit_node_state".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut reports = hub.subscribe(subject.clone()).await.unwrap();
+        hub.flush().await.unwrap();
+        let facts = super::super::Facts::read(
+            "n1",
+            chrono::Utc::now(),
+            &roles,
+            String::new(),
+            crate::ai_forwarder::DirectReady::new(Arc::default()),
+            Default::default(),
+        );
+        let running = tokio::spawn(run(
+            async_nats::jetstream::new(client.clone()),
+            subject,
+            roles.clone(),
+            "n1".into(),
+            SessionKey::new().unwrap(),
+            Arc::clone(&changed),
+            Default::default(),
+            Arc::default(),
+            Arc::clone(&terminal),
+            Broker::new(
+                &nats.url,
+                crate::hub_switch::Store::in_state_dir(&roles.state),
+                client.clone(),
+            ),
+            facts,
+            connected,
+        ));
+        let mut until = async |what: &str, wanted: Option<String>| {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let report = reports.next().await.unwrap();
+                    let known: orbit_proto::state::KnownRoles =
+                        serde_json::from_slice(&report.payload).unwrap();
+                    assert!(
+                        known.supports(orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY)
+                    );
+                    let state: NodeState = serde_json::from_slice(&report.payload).unwrap();
+                    if state.remote_control_terminal_digest == wanted {
+                        return state;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("no report {what}"))
+        };
+        let first = until("before the first order", None).await;
+        assert_eq!(first.remote_control_terminal, None);
+        terminal.apply(terminal_off()).await;
+        changed.notify_one();
+        until("of the order", Some(terminal_off().digest())).await;
+
+        client.force_reconnect().await.unwrap();
+        let back = until("after the reconnect", None).await;
+        assert!(back.remote_control_terminal.is_some());
+        assert!(back.seq > first.seq);
+        terminal.apply(terminal_off()).await;
+        changed.notify_one();
+        until("of the order sent again", Some(terminal_off().digest())).await;
+        running.abort();
     }
 
     #[test]
