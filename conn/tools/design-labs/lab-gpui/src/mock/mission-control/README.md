@@ -73,11 +73,11 @@ column of long text `flex: true`, or it pushes the others out of a narrow panel.
 Below 560px of page width a filter in the bar shows its icon alone.
 `Filter` takes `find="Find a command"` for a long list and `counts={{ failed: 3 }}` for how many each
 option has. Several tables that sort as one take `order` and `onOrder`. A page without search, filters or actions has
-its name in the bar from 720px.
+its name in the bar from 720px; one with filters but no search can put it there with `title`.
 `selected` marks a row, `align: "end"` is for figures. `roomy` gives a row 12px (`--mcx-space`) over
 and under its words, starts them under the search's drawn icon and sets the headings in capitals. A page's
 own roomy table starts where the bar ends and its headings stick there; `<Page line={false}>` leaves out the
-line between the two, as Routes does. Routes and the Dashboard have `roomy`, to be judged there. A main
+line between the two, as Routes does. Routes has `roomy`, to be judged there. A main
 action is a `PanelBarPlay` or a `PanelBarButton primary` in `actions`.
 
 **Detail page.** Breadcrumb, title, actions, properties and tabs, as a task's.
@@ -109,15 +109,9 @@ as it is.
 </Cards>
 ```
 
-**Statistics.** `StatisticText` in `../Statistic.tsx` is a number under its name, shared with the Tasks
-page's insights; a `statistic-cell` takes their hover and focus. The Dashboard has eight at its top, each a link
-to its page, with "–" for a count that is not known. Eight stand in a row, then four, then two.
-
-**Sections.** The Dashboard's own `Section`: a line between two, each a title and count on the page and one
-container of a lane's colour with a `roomy` table. A section shows at least five whole rows; when the window
-is too low for that, the page scrolls. Rows that don't fit run to the line under the section and scroll under
-the headings; after the last one the container's corners and 4px of page come into view. The section is one
-scroller, named for the keyboard, with a thin scrollbar of its own over the rows.
+**Statistics.** `StatisticText` in `../Statistic.tsx` is a number under its name and `Change` how it differs from the
+period before, both shared with the Tasks page's insights; a `statistic-cell` takes their hover and focus. The
+Dashboard's rows begin with them.
 
 **States.** `<Status state={stateOf(route.label)}>{route.label}</Status>`: a state in words (see
 [State colours](#state-colours)). `<Loading />`, `<Failed title="Routes not loaded" message="…" retry={load} />`,
@@ -166,6 +160,39 @@ dialog and `confirm.ask` over it. Enter in a field sends; Escape closes a menu f
 `instanceName`: one fleet for all pages (4 nodes, 9 projects, 20 instances). Point your records at
 these ids. Everything is invented: `example.com` or `example.test` domains, no real names, hosts or
 addresses.
+
+## The Dashboard
+
+It says how it is going and what is changing, never what there is: records have pages. Do not add a list or a bare
+count to it.
+
+- **Verdict:** the only larger line of Mission Control, 22/28. "All is well.", or the two worst problems and how many
+  more, each a link, with a red or amber icon. Under it what will need a person: a limit or a disk that runs out.
+  "10 more are broken" leads to `section=critical`, what needs a look to `section=warnings`.
+- **One recording:** every row under it is on one time, and reads from left to right as *what* it came to, *when* that
+  was and *which* projects, kinds, models or machines were behind it. The period in the bar is that of the whole page
+  and moves no row. The axis stays while the rows scroll.
+- **A moment:** pointing at a chart draws one line through all of them, and every number on the page becomes that
+  moment's. On the axis the arrow keys do the same, up and down go through the machines, Escape gives the period back.
+  A finger leaves the moment to be read, and does not open the page.
+- **A name:** pointing at one draws its part in every row that has it: a project's deployments and its visitors, a
+  machine's CPU, memory and disk. A machine's line can be pointed at too.
+- **The week ahead:** the last row looks the other way. A line is as long as an AI limit lasts at the rate of now, and
+  amber from there until it starts again.
+- **Forms:** columns for what happened, each a step of the Tasks page's line with its soft fill, the running one
+  lighter; a line for how long; a line per machine, on a full scale from 0 to 100%, for how full. A gap is a gap.
+  Nothing has a legend: the names are beside the lines.
+- **Colour:** grey. Red is what failed, amber what runs out. The machines that lead a row have a hue, violet
+  `#9585dc` / `#6f5fcb` or teal `#2ea39a` / `#008f84`, the same in all rows; there are only two, and a third leader has
+  the text's colour. From 7 machines the others stand back.
+- **Words** under a number say what it means, in sentence case. A change under 5% has no colour.
+- **Narrow:** below 760px of page width the names keep only their number, below 620px a chart stands under its number
+  and names.
+- **Data:** `history.ts` makes 60 days, hour by hour, from the other pages' records: Tasks' totals, the instances'
+  deployments and visitors, the day's operations, the machines' disks. `outlook.ts` says when something runs out,
+  `tracks.ts` what each row says. A new row is an entry there.
+- **States:** `state.mission-control.dashboardState` is `ready`, `one warning`, `all clear`, `gap`, `new`,
+  `15 machines`, `one part failed`, `loading` or `error`; `dashboardPeriod` is `24h`, `7d` or `30d`.
 
 ## State colours
 
