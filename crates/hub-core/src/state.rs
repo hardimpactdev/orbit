@@ -767,9 +767,10 @@ pub struct Hooks {
     pub resolve_bootstrap_agent: Option<ResolveBootstrapAgent>,
     pub verify_darwin_agent_pin: Option<VerifyDarwinAgentPin>,
     pub verify_darwin_app_bundle_capable: Option<VerifyDarwinAppBundleCapable>,
-    pub refresh_cluster_routes: Option<RefreshClusterRoutes>,
-    /// Has a node drop the configuration of a Cluster it left, if an earlier attempt failed. Leaves a membership change
-    /// that still runs alone.
+    /// Has the Cluster Routers, the private DNS and the changed members follow a change of private Routes.
+    pub cluster_routes: Option<ClusterRoutes>,
+    /// Has a node drop or take the Cluster configuration it missed, unless a change of that Cluster still runs. The caller
+    /// holds the node's Route sends. A former Router whose sites or names need what it holds keeps it.
     pub clear_departed_clusters: Option<ClearDepartedClusters>,
     /// Whether the `dns` holder has yet to apply the private DNS zone as the records give it now.
     pub dns_outstanding: Option<DnsOutstanding>,
@@ -822,8 +823,20 @@ pub struct Hooks {
 use futures::future::BoxFuture;
 use operations::{JobError, JobResult};
 
-pub type RefreshClusterRoutes = for<'a> fn(
+/// What a change of private Routes asks of the Clusters it holds ([`operations::cluster_routes::RouteChanges`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClusterRoutesStep {
+    /// Before it publishes or commits anything: the Routers and the changed members take the configuration or rule they missed.
+    /// Fails while that would cut a site or a name off.
+    Settle,
+    /// After it: they take what the committed Routes give them.
+    Refresh,
+}
+
+/// One hook for both steps: every clone of the state carries the hooks, and so does each future that holds one.
+pub type ClusterRoutes = for<'a> fn(
     &'a AppState,
+    ClusterRoutesStep,
     &'a std::collections::BTreeMap<i64, Vec<&'a str>>,
 ) -> BoxFuture<'a, Result<(), JobError>>;
 pub type ClearDepartedClusters =

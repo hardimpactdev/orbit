@@ -4,6 +4,7 @@ use crate::{
     AppState,
     db::{Node, clusters},
     locks::{Claim, Key, ResourceKind},
+    state::ClusterRoutesStep,
 };
 use orbit_proto::role_settings::DEFAULT_CADDY_HTTPS_PORT;
 use std::collections::BTreeMap;
@@ -28,9 +29,14 @@ pub fn member_upstream(router: &Node, member: &Node) -> Option<String> {
 }
 
 /// Serializes private Route publication with other Route changes and Router cutovers.
+///
+/// The change that holds it can count on the Cluster's Router and the changed members: one that missed an earlier configuration or
+/// rule took it before [`Self::lock`] answers, or the lock is refused. Nothing of the change is published or committed by then.
 pub struct RouteChanges<'a> {
     state: &'a AppState,
     members: BTreeMap<i64, Vec<&'a str>>,
+    /// The active Router of each Cluster that has one.
+    routers: Vec<(i64, String)>,
     _claim: Claim,
 }
 
@@ -39,14 +45,18 @@ impl<'a> RouteChanges<'a> {
         state: &'a AppState,
         nodes: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self, JobError> {
-        Self::lock_where(state, nodes, |cluster| cluster.active_router().is_some()).await
+        // Moves of an Instance nest this deep: its state stays off their stack.
+        Box::pin(Self::lock_where(state, nodes, |cluster| {
+            cluster.active_router().is_some()
+        }))
+        .await
     }
 
     /// [`Self::lock`] for a Route a role manages, which no admission check keeps apart from Cluster changes: also waits
     /// out a change of the Router or the mode, and holds a Cluster in `direct` mode, whose proofs of Routes that now read
     /// `removing` [`Self::refresh`] retires.
     pub async fn lock_managed(state: &'a AppState, node: &'a str) -> Result<Self, JobError> {
-        Self::lock_where(state, [node], |_| true).await
+        Box::pin(Self::lock_where(state, [node], |_| true)).await
     }
 
     async fn lock_where(
@@ -55,6 +65,7 @@ impl<'a> RouteChanges<'a> {
         concerns: impl Fn(&clusters::Cluster) -> bool,
     ) -> Result<Self, JobError> {
         let mut members = BTreeMap::<i64, Vec<&str>>::new();
+        let mut routers = Vec::new();
         for node in nodes {
             if let Some(cluster) = clusters::for_member(node).await.map_err(db_error)?
                 && concerns(&cluster)
@@ -70,11 +81,35 @@ impl<'a> RouteChanges<'a> {
             .claim(keys, None)
             .await
             .map_err(|_| JobError::coded("cluster.router_busy", "The Cluster is changing."))?;
+        // Read under the claim: a Router change can have ended while this waited.
+        for &id in members.keys() {
+            let cluster = clusters::get(id).await.map_err(db_error)?;
+            let router = cluster.as_ref().and_then(clusters::Cluster::active_router);
+            routers.extend(router.map(|router| (id, router.to_owned())));
+        }
+        if let Some(follow) = state.hooks.cluster_routes {
+            follow(state, ClusterRoutesStep::Settle, &members).await?;
+        }
         Ok(Self {
             state,
             members,
+            routers,
             _claim: claim,
         })
+    }
+
+    /// Records that the Routers, and the rules of the changed members, have yet to follow the Routes, in the transaction that commits
+    /// those: after a restart before [`Self::refresh`] ended, they still do.
+    pub async fn record_pending(&self) -> crate::db::Result<()> {
+        let now = chrono::Utc::now();
+        for (id, router) in &self.routers {
+            clusters::router_pending(*id, router, now).await?;
+            let changed = self.members.get(id).into_iter().flatten();
+            for member in changed.filter(|member| **member != router) {
+                clusters::rule_owed(*id, member, now).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Leaves the changed nodes' own Caddies out of [`Self::refresh`]: they are gone, with the Cluster configuration they
@@ -86,8 +121,8 @@ impl<'a> RouteChanges<'a> {
 
     /// Reads the committed Routes after the member Caddies are ready, then publishes the Router and DNS.
     pub async fn refresh(&self) -> Result<(), JobError> {
-        if let Some(refresh) = self.state.hooks.refresh_cluster_routes {
-            refresh(self.state, &self.members).await?;
+        if let Some(follow) = self.state.hooks.cluster_routes {
+            follow(self.state, ClusterRoutesStep::Refresh, &self.members).await?;
         }
         Ok(())
     }

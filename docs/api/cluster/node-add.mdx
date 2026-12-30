@@ -15,7 +15,9 @@ curl -s -X PUT "$HUB/api/v1/clusters/1/nodes/beast"
 
 An inactive Cluster or a Cluster without a Router returns `200 OK` with the updated Cluster. Adding an existing member returns `200 OK` with the current Cluster.
 
-An active Cluster with a Router returns `202 Accepted` with a `cluster.node_add` [Operation](/concepts/operations). If the joining Node serves private Routes, Orbit checks that the Router can serve them, switches private DNS, and waits for cached answers to expire before limiting direct access to the Node.
+An active Cluster with a Router returns `202 Accepted` with a `cluster.node_add` [Operation](/concepts/operations). If the joining Node serves private Routes, Orbit checks that the Router can serve them, switches private DNS, and waits for cached answers to expire before limiting direct access to the Node. If a site the Router serves would lose its upstream, the Operation fails with `firewall.path_not_open` before the Router changes.
+
+A Node can already keep its private `.prod` sites to the [WireGuard network](/concepts/clusters#private-production-sites). It admits the Router before the Router gets a proxy for those sites, and both the Router and WireGuard visitors until cached answers have expired. If the change fails before the Node is a member, the Node goes back to the rule it had.
 
 A matching `Idempotency-Key` replays the original response or Operation.
 

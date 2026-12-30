@@ -38,6 +38,12 @@ sequenceDiagram
       %%> Result:
       %%> - records the Router without serving traffic or changing DNS; activating the Cluster later stages and probes it
     else Cluster is active
+      Note over GW: Check the sites both Routers serve<br/>their upstreams after the change
+      %%> What it does:
+      %%> - a site that proxies to a member's private production name gets another dial with the Router's configuration, so each strict node behind one has to let the new connection through
+      %%> - a prior Router that is online and missed an earlier configuration takes that first
+      %%> Failure:
+      %%> - `firewall.path_not_open` when a site would lose its upstream: no node, record or DNS answer changed
       GW->>R: cluster.router_prepare<br/>Fleet Root CA · leaf certificates
       Note over GW: Record staging<br/>prior Router and DNS stay selected
       GW->>M: Renew member leaves and allow both Routers<br/>cluster.caddy_configure · member_sources
@@ -57,6 +63,7 @@ sequenceDiagram
         Note over GW: Restore members and candidate<br/>prior Router and DNS kept · failed
         %%> Failure:
         %%> - fails the Operation with `route.probe_failed`, removes the candidate's Cluster sites, restores member access to the prior Router alone, and keeps the prior Router selection and DNS answers
+        %%> - without a prior Router the members are open to direct visitors again, except for private production sites: those admit only the WireGuard network, during the staging the candidate too
         %%> - Orbit never switches the Cluster to another mode or Router on its own
         %%> Retry:
         %%> - fix the candidate's port 443 listener, address or certificate, then run `cluster:router:set` again
@@ -68,17 +75,24 @@ sequenceDiagram
           Note over GW: Restore members and candidate<br/>prior Router and DNS kept · failed
           %%> Failure:
           %%> - fails the Operation with the hub's error code, removes the candidate's Cluster sites, restores member access to the prior Router alone, and keeps the prior Router selection; the hub keeps its prior answers
+          %%> - the hub may have applied the change it did not confirm, so Orbit waits until it confirms the prior answers and the other ones expired; while it does not, both Routers and the members keep serving either answer, and Orbit restores them after the hub confirmed
           %%> Retry:
           %%> - run `cluster:router:set` again once the hub accepts changes
         else DNS acknowledged
           Note over GW: Record candidate<br/>router_status: activating · retiring: prior Router
           V-->>GW: applied
           Note over GW: Wait for cached answers to expire<br/>DNS TTL + 1 s
-          GW->>M: Allow only the new Router<br/>cluster.caddy_configure · member_sources
+          %%> What it does:
+          %%> - checks the prior Router's sites again; when one would lose its upstream by now, the Operation fails with `firewall.path_not_open`, both Routers keep serving with `router_status: activating`, and the same request retries
           GW->>M: Withdraw the old Router's sites<br/>best-effort
+          GW->>M: Allow only the new Router<br/>cluster.caddy_configure · member_sources
+          %%> What it does:
+          %%> - a prior Router that kept its configuration and serves a site that proxies to a member's private name still dials that member itself: every owner goes on admitting it beside the new Router until it confirmed its withdrawal
           Note over GW: Record Router<br/>router_status: active · succeeded
           %%> Result:
-          %%> - `router`, `dns` (the hub's answer), and `withdrawn` (the old Router, with `error` when its withdrawal failed)
+          %%> - `router`, `dns` (the hub's answer), and `withdrawn` (the old Router, with `error` when it kept its configuration)
+          %%> Retry:
+          %%> - Orbit withdraws a prior Router that kept its configuration when the Hub starts, or at that node's next converge or Route change: once its sites work without it, the `dns` node confirmed the current zone and earlier answers expired
         end
       end
     end

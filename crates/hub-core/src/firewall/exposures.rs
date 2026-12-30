@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use orbit_proto::cluster::UpstreamUrl;
 use orbit_proto::firewall::exposure::{
-    ADMIN_SET, Destination, Exposure, Path, Protocol, Source, Zone,
+    ADMIN_SET, Access, Destination, Exposure, Path, Protocol, Source, Zone,
 };
 use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
 use orbit_proto::{BUS_ROLE, HUB_ROLE, MAILPIT_SMTP_PORT, MailTarget, is_hub_role};
@@ -268,7 +268,10 @@ pub(super) struct Fleet {
     /// The nodes a removal claimed. Nobody admits them any more.
     pub removing: BTreeSet<String>,
     pub clusters: Vec<Cluster>,
+    /// The leaving nodes that the Routers of their Cluster still bring visitors.
     pub departing: Vec<(String, i64)>,
+    /// The nodes whose Caddy may hold another configuration of a Cluster than the records give.
+    pub pending: BTreeSet<String>,
     pub vpn: Option<db::vpn::Settings>,
 }
 
@@ -284,7 +287,12 @@ impl Fleet {
             nodes: db::list_nodes(None, usize::MAX >> 1).await?,
             removing: db::vpn::removing_nodes().await?,
             clusters,
-            departing: db::clusters::departing_nodes().await?,
+            departing: db::clusters::departing_mail_holders().await?,
+            pending: db::clusters::departing_nodes()
+                .await?
+                .into_iter()
+                .map(|(node, _)| node)
+                .collect(),
             vpn: db::vpn::settings().await?,
         })
     }
@@ -341,6 +349,31 @@ impl Records {
         // One transaction, so that the records fit each other. The extensions answer about the same nodes, once.
         let read = db::transaction(async |_| Self::read(state, Fleet::load(planned).await?).await);
         let mut records = read.await.map_err(db_err)?;
+        records.extensions = declared(state, &records.fleet.nodes).await?;
+        Ok(records)
+    }
+
+    /// The records as `change` would leave them. Nothing of it stays: its transaction is rolled back.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load`], and why `change` fails.
+    pub(super) async fn planned(
+        state: &AppState,
+        change: impl AsyncFnOnce() -> db::Result<()>,
+    ) -> Result<Self, JobError> {
+        let mut planned = None;
+        let read = db::transaction(async |_| {
+            change().await?;
+            planned = Some(Self::read(state, Fleet::load(None).await?).await?);
+            Err::<(), _>(laravel::Error::msg("planned records are never kept"))
+        })
+        .await;
+        let mut records = match (planned, read) {
+            (Some(records), _) => records,
+            (None, Err(error)) => return Err(db_err(error).into()),
+            (None, Ok(())) => return Err("the planned records were not read".into()),
+        };
         records.extensions = declared(state, &records.fleet.nodes).await?;
         Ok(records)
     }
@@ -473,12 +506,11 @@ impl Records {
                 .iter()
                 .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
                 .collect::<db::Result<_>>()?;
-        // The Router of an inactive Cluster stays on record. Its withdrawal is best effort, and nothing says that it failed.
+        // The Router of an inactive Cluster stays on record. An earlier release did not record that its withdrawal failed.
         let inactive = |cluster: &&Cluster| cluster.state != db::clusters::State::Active;
         let former_config = fleet
-            .departing
+            .pending
             .iter()
-            .map(|(node, _)| node)
             .chain(
                 fleet
                     .clusters
@@ -986,6 +1018,85 @@ impl Records {
         self
     }
 
+    /// Whether `node` may hold another configuration of a Cluster than the records give.
+    pub(super) fn is_pending(&self, node: &str) -> bool {
+        self.fleet.pending.contains(node)
+    }
+
+    /// Whether only a proxy that `from` still has reaches the private production name of another node in `upstream`: the Cluster
+    /// configuration on record gives it none, and the private DNS leads `from` to nobody who serves the name.
+    pub(super) fn needs_proxy(&self, from: &str, upstream: &str) -> bool {
+        let Ok(target) = UpstreamUrl::parse(upstream) else {
+            return false;
+        };
+        let Some(name) = target.production_host() else {
+            return false;
+        };
+        let mut routes = self.private_routes();
+        let Some(route) = routes.find(|route| route.domain == name && route.node != from) else {
+            return false;
+        };
+        let answers = self.resolutions(from, name);
+        self.routed(from, name).is_none() && answers.into_iter().any(|at| !self.serves(route, at))
+    }
+
+    /// The private names of `node` that the private DNS does not lead a client to: neither to the node nor to a Router that has
+    /// them.
+    pub(super) fn unserved_names(&self, node: &str) -> Vec<&str> {
+        let own = self.private_routes().filter(|route| route.node == node);
+        own.filter(|route| route.active && !self.serves(route, self.client_answer(&route.domain)))
+            .map(|route| route.domain.as_str())
+            .collect()
+    }
+
+    /// The private names of other nodes that the private DNS leads clients to `node` for, though the Cluster configuration on
+    /// record gives it no proxy for them: only one that it kept answers there.
+    pub(super) fn led_back(&self, node: &str) -> Vec<&str> {
+        let own = |address: Option<IpAddr>| {
+            let at = address.map(|address| address.to_string());
+            at.is_some_and(|at| self.at(&at).any(|there| there.name == node))
+        };
+        let others = self.private_routes().filter(|route| route.node != node);
+        others
+            .filter(|route| route.active && own(self.client_answer(&route.domain)))
+            .filter(|route| self.routed(node, &route.domain).is_none())
+            .map(|route| route.domain.as_str())
+            .collect()
+    }
+
+    fn private_routes(&self) -> impl Iterator<Item = &Served> {
+        self.routes.iter().filter(|route| !route.public)
+    }
+
+    /// What the private DNS answers a client that has no answer of its own for `domain`, or for a name below a wildcard.
+    fn client_answer(&self, domain: &str) -> Option<IpAddr> {
+        let name = domain.replace("*.", "orbit-probe.");
+        let nobody = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        match self.names.as_ref()?.answer(&name, true, nobody) {
+            Answer::Address(address) => Some(IpAddr::V4(address)),
+            Answer::NoData | Answer::Forward => None,
+        }
+    }
+
+    /// Whether `address` serves the private `route`: its node does, and the active Router of the node's Cluster. An answer alone
+    /// says nothing, since a Cluster's suffix answers every name with its Router. An address that no node has is an operator's own.
+    fn serves(&self, route: &Served, address: Option<IpAddr>) -> bool {
+        let Some(address) = address.filter(|at| !at.is_unspecified() && !at.is_loopback()) else {
+            return false;
+        };
+        let at = address.to_string();
+        let mut there = self.at(&at).peekable();
+        there.peek().is_none()
+            || there.any(|node| {
+                let mut clusters = self.fleet.clusters.iter();
+                node.name == route.node
+                    || clusters.any(|cluster| {
+                        cluster.active_router() == Some(&node.name)
+                            && cluster.nodes.contains(&route.node)
+                    })
+            })
+    }
+
     /// The nodes that `from` can mean by the private `address` because it is their host on record, beside those in `placed`, which have it
     /// on WireGuard or on their LAN. A node can be enrolled that way without a `lan_ip`. As a LAN address it is none of another
     /// Cluster's.
@@ -1462,7 +1573,8 @@ fn caddy_ports(node: &Node, ingress: bool) -> BTreeSet<(u16, Protocol)> {
 }
 
 /// Who visits the node's Caddy over the LAN: the Routers of its Cluster, a retiring one and that of a Cluster it is leaving
-/// included, and the ingress nodes that share its LAN.
+/// included, and the ingress nodes that share its LAN. A strict node also keeps a Router that may still hold an earlier
+/// configuration, for as long as a site of that Router works by its proxy to the node.
 fn web_peers(records: &Records, node: &Node) -> Vec<(String, Reason)> {
     let mut out = Vec::new();
     for cluster in &records.fleet.clusters {
@@ -1476,6 +1588,29 @@ fn web_peers(records: &Records, node: &Node) -> Vec<(String, Reason)> {
             let routers = cluster.router.iter().chain(&cluster.retiring_router);
             let reason = record(format!("cluster {}", cluster.name));
             out.extend(routers.map(|router| (router.clone(), reason.clone())));
+        }
+    }
+    if node.firewall.access == Access::Strict {
+        let proxied = |router: &&String| {
+            let mut sites = records.routes.iter().filter(|site| site.node == **router);
+            sites.any(|site| {
+                let upstream = site.upstream.as_deref().map(UpstreamUrl::parse);
+                let Some(Ok(upstream)) = upstream else {
+                    return false;
+                };
+                let mut named = records.routes.iter().filter(|route| !route.public);
+                upstream.production_host().is_some_and(|name| {
+                    named.any(|route| route.domain == name && route.node == node.name)
+                })
+            })
+        };
+        let kept = records
+            .fleet
+            .pending
+            .iter()
+            .filter(|router| **router != node.name);
+        for router in kept.filter(proxied) {
+            out.push((router.clone(), record(format!("proxies kept by {router}"))));
         }
     }
     for ingress in &records.fleet.nodes {

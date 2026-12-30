@@ -262,7 +262,7 @@ pub async fn lan_changed(lan: Lan<'_>) -> Result<()> {
     };
     let marked = sql(
         "WITH lan (node, cluster_id) AS (
-             SELECT node, cluster_id FROM cluster_nodes UNION SELECT node, cluster_id FROM cluster_departures
+             SELECT node, cluster_id FROM cluster_nodes UNION SELECT node, cluster_id FROM cluster_departures WHERE cluster_id > 0
          )
          UPDATE nodes SET firewall_stale = 1 WHERE firewall_digest IS NOT NULL AND (
              firewall_peer_addresses IS NOT NULL OR id IN (

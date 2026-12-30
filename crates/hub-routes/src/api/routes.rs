@@ -1161,17 +1161,27 @@ impl Change {
             operations::run(state, op, move |s| async move {
                 let member = route.node.clone();
                 let cluster = if routed {
-                    Some(
-                        operations::cluster_routes::RouteChanges::lock(&s, [member.as_str()])
-                            .await?,
-                    )
+                    let member = [member.as_str()];
+                    match operations::cluster_routes::RouteChanges::lock(&s, member).await {
+                        Ok(cluster) => Some(cluster),
+                        Err(refused) => {
+                            self.fail_create(&route).await?;
+                            return Err(refused);
+                        }
+                    }
                 } else {
                     None
                 };
                 let published = self.publish(&s, route).await?;
-                let committed = db::transaction(async |_| published.try_commit().await)
-                    .await
-                    .map_err(db_err)?;
+                let committed = db::transaction(async |_| {
+                    let committed = published.try_commit().await?;
+                    if let (Some(_), Some(cluster)) = (&committed, &cluster) {
+                        cluster.record_pending().await?;
+                    }
+                    Ok(committed)
+                })
+                .await
+                .map_err(db_err)?;
                 let Some(result) = committed else {
                     return Err(published.withdraw(&s).await);
                 };
@@ -1860,7 +1870,8 @@ async fn converge_locked(
     candidate: Option<&Route>,
     step: Option<&str>,
 ) -> JobResult {
-    // A rule left from a Cluster the node is no member of any more would refuse the visitors of a new site.
+    // A rule left from a Cluster the node is no member of any more would refuse the visitors of a new site. A former Router
+    // whose sites still need the proxies it kept goes on with them.
     if let Some(clear) = state.hooks.clear_departed_clusters {
         clear(state, node).await?;
     }
