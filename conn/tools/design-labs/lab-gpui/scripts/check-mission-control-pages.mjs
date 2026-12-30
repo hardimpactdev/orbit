@@ -234,6 +234,7 @@ const OPENS = {
   projects: { rows: ["deployments"], search: "harbor", state: "ready" },
   instances: { rows: ["visitors", "deployments"], search: "harbor-dev", state: "ready" },
   operations: { rows: ["operations"], search: "8838", state: "ready" },
+  "ai-router": { rows: ["tokens"], search: "codex", state: "ready", least: 5 },
 };
 /**
  * Runs in the page. The rows that a list opens with are the Dashboard's: the same numbers in every state and period.

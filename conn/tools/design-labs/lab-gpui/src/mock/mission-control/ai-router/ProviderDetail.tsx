@@ -12,7 +12,13 @@ import {
   Switch,
   Table,
   usePrompt,
+  type PageProps,
 } from "../shared";
+import { Ahead } from "../recording/Ahead";
+import { PeriodFilter, useLinks, useRowState, type Fleet } from "../recording/fleet";
+import { accountOutlooks } from "../recording/outlook";
+import { tokensOf } from "../recording/provider";
+import { Recording } from "../recording/Recording";
 import type { Account, Provider } from "./fixture";
 import { PACE_LEGEND, paced, pooled, QuotaBars, QuotaResets, remainingText, resetText } from "./quota";
 
@@ -35,6 +41,8 @@ export function ProviderDetail({
   refresh,
   fails,
   onSwitch,
+  fleet,
+  open,
   onBack,
 }: {
   provider: Provider;
@@ -44,6 +52,8 @@ export function ProviderDetail({
   /** The router refuses to switch an account. */
   fails: boolean;
   onSwitch: (id: string, disabled: boolean) => void;
+  fleet: Fleet;
+  open: PageProps["open"];
   onBack: () => void;
 }) {
   const said = usePrompt();
@@ -61,13 +71,36 @@ export function ProviderDetail({
     return () => clearTimeout(timer);
   }, [switching]);
   const windows = pooled(provider.accounts);
+  const tokens = tokensOf(fleet.history, provider.id);
+  const ahead = fleet.state === "new" ? [] : accountOutlooks(provider.accounts, !!fleet.scene.calm);
+  const opening = useRowState(fleet, "tokens", "Tokens");
+  const links = useLinks((account: Account) => `account:${account.id}`);
   return (
     <Detail
       list="AI router"
       current={provider.name}
       onBack={onBack}
       title={provider.name}
-      actions={<PanelBarGroup>{refresh}</PanelBarGroup>}
+      actions={
+        <>
+          {tokens && (
+            <PanelBarGroup>
+              <PeriodFilter />
+            </PanelBarGroup>
+          )}
+          <PanelBarGroup>{refresh}</PanelBarGroup>
+        </>
+      }
+      rows={
+        (tokens || ahead.length > 0) && (
+          <>
+            {tokens && <Recording history={fleet.history} tracks={[tokens]} open={open} {...opening} />}
+            {!opening.waiting && ahead.length > 0 && (
+              <Ahead providers={ahead} open={open} label={ahead.length > 1 ? "Fullest account" : "Account limit"} kind="account" to={null} pointed={links.pointed} onPoint={links.rows.onPoint} />
+            )}
+          </>
+        )
+      }
       notices={
         refused ? (
           <DetailNotice tone="error" lead="Account not switched">
@@ -93,6 +126,7 @@ export function ProviderDetail({
           <Card title="Accounts" count={provider.accounts.length}>
             <Table
               label="Accounts"
+              {...links.list}
               rows={provider.accounts}
               rowId={(account) => account.id}
               empty="No accounts in this pool."

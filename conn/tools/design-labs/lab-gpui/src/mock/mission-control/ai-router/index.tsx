@@ -13,6 +13,13 @@ import {
   useLabChoice,
   type PageProps,
 } from "../shared";
+import { Ahead } from "../recording/Ahead";
+import { PeriodFilter, useFleet, useLinks, useRowState } from "../recording/fleet";
+import { outlooks } from "../recording/outlook";
+import { Recording } from "../recording/Recording";
+import { tokensOf } from "../recording/provider";
+import { rowsOn } from "../recording/Rows";
+import type { Pointed } from "../recording/tracks";
 import { COLLECTED_AT, PROVIDERS, type Provider } from "./fixture";
 import { ProviderDetail } from "./ProviderDetail";
 import { PACE_LEGEND, pooled, QuotaBars, QuotaResets } from "./quota";
@@ -30,6 +37,11 @@ export default function AiRouterPage({ item, open }: PageProps) {
   const [refreshed, setRefreshed] = useState(false);
   /** The accounts that were switched, by whether they are off now. */
   const [switched, setSwitched] = useState<Readonly<Record<string, boolean>>>({});
+  const fleet = useFleet();
+  const opening = useRowState(fleet, "tokens", "Tokens");
+  const links = useLinks((provider: Provider) => `provider:${provider.id}`);
+  /** What is pointed at in the week ahead. */
+  const [later, setLater] = useState<Pointed>([]);
   // Reading every account takes a moment
   useEffect(() => {
     if (!refreshing) return;
@@ -89,6 +101,8 @@ export default function AiRouterPage({ item, open }: PageProps) {
         refresh={refresh}
         fails={state === "switch fails"}
         onSwitch={(id, disabled) => setSwitched((before) => ({ ...before, [id]: disabled }))}
+        fleet={fleet}
+        open={open}
         onBack={() => open({})}
       />
     ) : (
@@ -106,20 +120,75 @@ export default function AiRouterPage({ item, open }: PageProps) {
         value.toLowerCase().includes(words),
       ),
   );
+  if (fleet.state === "error" || state === "empty")
+    return (
+      <Page label="AI router" title={<span aria-hidden="true">AI router</span>} actions={refresh}>
+        {state === "empty" ? (
+          <EmptyState icon="ai" title="No providers">
+            There are no provider pools in the snapshot.
+          </EmptyState>
+        ) : (
+          <Failed title="AI router not loaded" message="The Hub did not answer in time." retry={() => {}} />
+        )}
+      </Page>
+    );
+  const loading = opening.waiting || state === "loading";
+  const ahead = fleet.state === "new" ? [] : outlooks(!!fleet.scene.calm);
+  const [tokens] = rowsOn(fleet, { view: "ai-router" }, ["tokens"]);
+  /** A model stands for its provider, whose part is all of its models'. */
+  const row = {
+    ...tokens!,
+    parts: [
+      ...tokens!.parts,
+      ...providers.flatMap(({ id, name }) => {
+        const track = tokensOf(fleet.history, id);
+        return track ? [{ key: `provider:${id}`, name, values: track.values }] : [];
+      }),
+    ],
+    entries: (at?: number, pointed?: Pointed) =>
+      tokens!.entries!(at, pointed).map((entry) => {
+        const provider = fleet.history.models.find(({ id }) => entry.key === `model:${id}`)?.provider;
+        return { ...entry, ...(provider && { of: [`provider:${provider}`] }) };
+      }),
+  };
   return (
-    <Page label="AI router" search={search} onSearch={setSearch} searchLabel="Search providers and accounts" actions={refresh}>
-      {state === "loading" ? (
+    <Page
+      label="AI router"
+      period={<PeriodFilter />}
+      rows={
+        <>
+          <Recording history={fleet.history} tracks={[row]} open={open} waiting={loading} notes={opening.notes} marked={links.rows.marked ?? later} onPoint={links.rows.onPoint} />
+          {!loading && ahead.length > 0 && (
+            <Ahead
+              providers={ahead}
+              open={open}
+              to={null}
+              pointed={links.pointed}
+              onPoint={(keys) => {
+                setLater(keys);
+                links.rows.onPoint(keys);
+              }}
+            />
+          )}
+        </>
+      }
+      line={false}
+      search={search}
+      onSearch={setSearch}
+      searchLabel="Search providers and accounts"
+      actions={refresh}
+    >
+      {loading ? (
         <Loading />
       ) : state === "error" && !retried ? (
         <Failed title="Quotas not loaded" message="The Hub did not answer in time." retry={() => setRetried(true)} />
-      ) : state === "empty" ? (
-        <EmptyState icon="ai" title="No providers">
-          There are no provider pools in the snapshot.
-        </EmptyState>
       ) : (
         <>
           <Table
             label="AI router"
+            roomy
+            across={false}
+            {...links.list}
             rows={shown}
             rowId={(provider) => provider.id}
             onOpen={(provider) => open({ item: provider.id })}
