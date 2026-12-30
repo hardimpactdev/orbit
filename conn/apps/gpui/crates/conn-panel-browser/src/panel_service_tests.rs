@@ -267,6 +267,27 @@ fn record(runtime: &PanelServiceRuntime) -> Arc<Mutex<Vec<RuntimeEvent>>> {
     seen
 }
 
+/// Everything `seen` recorded, once it is at least `count` events. [`settle`] sees the new state,
+/// which the runtime publishes just before it emits the event, so the event may still be on its way.
+fn delivered(
+    runtime: &PanelServiceRuntime,
+    seen: &Mutex<Vec<RuntimeEvent>>,
+    count: usize,
+) -> Vec<RuntimeEvent> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while lock(seen).len() < count {
+        assert!(
+            Instant::now() < deadline,
+            "event {count} never came: {:?}",
+            lock(seen)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Whoever emits holds this until it is done, so an event too many is in as well.
+    drop(lock(&runtime.events));
+    lock(seen).clone()
+}
+
 #[test]
 fn a_start_or_a_link_that_fails_is_reported_so_whatever_waits_settles() {
     let connector = FakeConnector::new(false);
@@ -277,7 +298,8 @@ fn a_start_or_a_link_that_fails_is_reported_so_whatever_waits_settles() {
     runtime.request();
     settle(runtime);
     assert!(!runtime.is_running());
-    assert_eq!(*lock(&seen), vec![RuntimeEvent::ConnectFailed]);
+    let mut expected = vec![RuntimeEvent::ConnectFailed];
+    assert_eq!(delivered(runtime, &seen, 1), expected);
     // It starts, but the link's threads cannot: no `Running` is ever published.
     connector.spawn_fails.store(false, Ordering::Release);
     connector.split_fails.store(true, Ordering::Release);
@@ -286,17 +308,17 @@ fn a_start_or_a_link_that_fails_is_reported_so_whatever_waits_settles() {
     assert!(!runtime.is_running(), "no broken connection is published");
     assert_eq!(runtime.connection(), None);
     assert_eq!(runtime.link_threads(), 0);
-    assert_eq!(
-        *lock(&seen),
-        vec![RuntimeEvent::ConnectFailed, RuntimeEvent::ConnectFailed]
-    );
+    expected.push(RuntimeEvent::ConnectFailed);
+    assert_eq!(delivered(runtime, &seen, 2), expected);
     // A recovery look that fails is no failed start: it found nothing.
     runtime.try_connect_existing();
     settle(runtime);
-    assert_eq!(lock(&seen).last(), Some(&RuntimeEvent::NothingToRecover));
+    expected.push(RuntimeEvent::NothingToRecover);
+    assert_eq!(delivered(runtime, &seen, 3), expected);
     // A thread that could not start is reported the same way.
     runtime.report_unstarted(&RuntimeEvent::ConnectFailed);
-    assert_eq!(lock(&seen).last(), Some(&RuntimeEvent::ConnectFailed));
+    expected.push(RuntimeEvent::ConnectFailed);
+    assert_eq!(delivered(runtime, &seen, 4), expected);
     // And the next start works.
     connector.split_fails.store(false, Ordering::Release);
     runtime.request();
@@ -305,13 +327,11 @@ fn a_start_or_a_link_that_fails_is_reported_so_whatever_waits_settles() {
     let connection = runtime
         .connection()
         .unwrap_or_else(|| panic!("a connection"));
-    assert_eq!(
-        lock(&seen).last(),
-        Some(&RuntimeEvent::Connected {
-            recovered: false,
-            connection
-        })
-    );
+    expected.push(RuntimeEvent::Connected {
+        recovered: false,
+        connection,
+    });
+    assert_eq!(delivered(runtime, &seen, 5), expected);
     runtime.detach_if_started();
 }
 
