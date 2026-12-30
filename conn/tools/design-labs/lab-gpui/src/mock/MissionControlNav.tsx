@@ -11,7 +11,7 @@ import { PULL_REQUESTS } from "./pullRequestFixture";
 import { BOARD_TASKS } from "./tasksFixture";
 import "./MissionControlNav.css";
 
-export const TASKS_IN_PROGRESS = BOARD_TASKS.filter((task) => task.lane === "In progress").length;
+const TASKS_IN_PROGRESS = BOARD_TASKS.filter((task) => task.lane === "In progress").length;
 
 interface Section {
   readonly id: string;

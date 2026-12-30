@@ -1,218 +1,542 @@
 /* The Dashboard page's own rules, each under a class of its own (`.mcx-dashboard-…`). */
 
-/* Its words, the page's name over them included, stand where a roomy table's do: 16px into a container, which is
-   `--control-inset` from the page's edge. */
+/* Its words start where the Tasks page's do, the page's name in the bar included. */
 .mcx[aria-label="Dashboard"] {
-  --dashboard-words: calc(var(--field-pad) + var(--control-inset) + 2px);
+  --machine-1: light-dark(#6f5fcb, #9585dc);
+  --machine-2: light-dark(#008f84, #2ea39a);
+  --dashboard-start: 16px;
+  --dashboard-end: 12px;
+  --chart: var(--native-mutedForeground);
 }
-.mcx[aria-label="Dashboard"] .mcx-title-bar .panel-bar-box > .panel-bar-text:first-child {
-  padding-left: var(--dashboard-words);
+.mcx[aria-label="Dashboard"] .mcx-bar-title {
+  padding-left: calc(var(--dashboard-start) - var(--control-inset));
+  color: var(--ink);
 }
-.mcx[aria-label="Dashboard"] .mcx-loading {
-  padding-inline: calc(var(--control-inset) + var(--dashboard-words));
+/* What a change is against stands at the head of the numbers. Where they have no column, it is in the bar, and in a
+   narrow panel alone: the shell's bar has the name. */
+.mcx-bar-title > small {
+  display: none;
+  color: var(--muted);
+  font-size: 12px;
 }
-/* The grid's lines reach the bar's and the page's edges. */
-.mcx .mcx-body:has(> .mcx-dashboard) {
+/* Nothing else is in this bar, so its filter keeps its words at any width. */
+.mcx[aria-label="Dashboard"] > .panel-bar .panel-bar-filter > span:not(.icon) {
+  display: inline;
+}
+.mcx .mcx-body:has(> .mcx-dashboard-recording) {
   gap: 0;
   padding-block: 0;
+  scroll-padding-top: 29px;
 }
-/* The statistics: equal cells with a line between two and one under the last row, the grid showing through its
-   gaps. Eight in a row where no name is cut, else four, else two, so that no row is short. Words start as far from
-   a cell's left line as the sections' do, and stand as far under the line over them as over the one under them. */
-.mcx .mcx-dashboard-statistics {
+
+/* The verdict: the one line that is larger than the rest. */
+.mcx-dashboard-verdict {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1px;
+  align-content: center;
+  gap: 4px;
+  min-height: 93px;
+  box-sizing: border-box;
+  padding: 18px var(--dashboard-end) 18px var(--dashboard-start);
+  border-bottom: 1px solid var(--list-line);
+}
+.mcx .mcx-dashboard-verdict > .mcx-loading {
+  padding: 0;
+}
+.panel .mcx-dashboard-verdict > h3 {
   margin: 0;
   padding: 0;
-  border-bottom: 1px solid var(--list-line);
-  background: var(--list-line);
-  list-style: none;
+  border: 0;
+  font-size: 22px;
+  font-weight: 500;
+  line-height: 28px;
+  letter-spacing: -0.01em;
+  text-wrap: pretty;
 }
-.mcx-dashboard-statistics > li {
-  display: grid;
-  min-width: 0;
+.panel .mcx-dashboard-verdict > p {
   margin: 0;
+  padding: 0;
+  color: var(--muted);
+}
+.mcx-dashboard-verdict a {
+  border-radius: 4px;
+  color: inherit;
+  text-decoration: underline 1px color-mix(in srgb, currentColor 28%, transparent);
+  text-underline-offset: 0.22em;
+}
+.mcx-dashboard-verdict a:is(:hover, :focus-visible) {
+  text-decoration-color: currentColor;
+}
+.mcx-dashboard-verdict a:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: 2px;
+}
+
+/* The recording: rows of three cells, the same columns in each. Lines run from edge to edge. */
+.mcx[aria-label="Dashboard"] {
+  --what: 200px;
+  --which: 244px;
+}
+.mcx .mcx-dashboard-recording {
+  position: relative;
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+}
+.mcx-dashboard-axis,
+.mcx-dashboard-track {
+  display: grid;
+  grid-template-columns: var(--what) minmax(0, 1fr) var(--which);
+}
+/* A high window's room is shared by all rows. */
+.mcx-dashboard-track {
+  flex: 1 0 auto;
+  min-height: 93px;
+  border-bottom: 1px solid var(--list-line);
+}
+.mcx-dashboard-track[data-form="lines"] {
+  min-height: 118px;
+}
+.mcx-dashboard-track[data-track="visitors"] {
+  min-height: 142px;
+}
+.mcx-dashboard-ahead {
+  border-bottom: 0;
+}
+.mcx-dashboard-track > :nth-child(n + 2) {
+  border-inline-start: 1px solid var(--list-line);
+}
+
+/* The axis stays while the rows scroll, so that a moment always has its name. */
+.mcx-dashboard-axis {
+  position: sticky;
+  z-index: 3;
+  top: 0;
+  height: 29px;
+  border-bottom: 1px solid var(--list-line);
   background: var(--side);
 }
-.mcx-dashboard-statistics .statistic-cell {
+.mcx-dashboard-axis > small {
+  padding-inline-start: var(--dashboard-start);
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 28px;
+  white-space: nowrap;
+}
+.mcx-dashboard-axis > div {
+  grid-column: 2;
+  position: relative;
+  border-inline-start: 1px solid transparent;
+  cursor: default;
+}
+.mcx-dashboard-axis > div:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: -2px;
+}
+.mcx-dashboard-axis span,
+.mcx-dashboard-days span {
+  position: absolute;
+  padding-inline-start: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 28px;
+  white-space: nowrap;
+}
+.mcx-dashboard-axis span {
+  transition: opacity 120ms;
+}
+.mcx-dashboard-axis[data-moment] span {
+  opacity: 0.35;
+}
+.mcx-dashboard-axis output {
+  position: absolute;
+  top: 3px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--pop);
+  font-size: 12px;
+  line-height: 20px;
+  white-space: nowrap;
+  translate: var(--share);
+}
+/* Behind a chart the start of each day, over it the moment. Both run on over the row's line, into the next row. */
+.mcx-dashboard-times {
+  display: contents;
+}
+.mcx-dashboard-times > * {
+  position: absolute;
+  inset-block: 0 -1px;
+  width: 1px;
+  pointer-events: none;
+}
+.mcx-dashboard-times > i {
+  background: color-mix(in srgb, var(--list-line) 55%, transparent);
+}
+.mcx-dashboard-times > b {
+  z-index: 2;
+  translate: -0.5px;
+  background: color-mix(in srgb, var(--ink) 45%, transparent);
+}
+
+/* What: a number under its name, and a few words that say what it means. */
+.mcx .mcx-dashboard-what {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 10px 8px 10px calc(var(--control-inset) + var(--dashboard-words));
+  gap: 2px;
+  min-width: 0;
+  padding: 10px 8px 9px var(--dashboard-start);
   color: inherit;
   text-decoration: none;
 }
-@container mc-page (min-width: 560px) {
-  .mcx .mcx-dashboard-statistics {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
-}
-@container mc-page (min-width: 1040px) {
-  .mcx .mcx-dashboard-statistics {
-    grid-template-columns: repeat(8, minmax(0, 1fr));
-  }
-}
-/* Sections with a line between two, which is the grid showing through its gaps. From 720px of page width they
-   share the height under the nodes, each scrolling its own rows, but none shows fewer than five: then the page
-   scrolls. Narrower, they stand under each other. */
-.mcx-dashboard {
-  display: grid;
-  gap: 1px;
-  background: var(--list-line);
-}
-.mcx-dashboard .mcx-group {
-  gap: 0;
-  min-height: 0;
-  padding: 0 var(--control-inset);
-  position: relative;
-  background: var(--side);
-}
-/* The title and count stand on the page, as far over their words as under them. */
-.mcx .mcx-dashboard .mcx-group-head {
-  flex: none;
-  height: 37px;
-  padding-inline: var(--dashboard-words);
+.mcx-dashboard-words {
+  overflow: hidden;
   color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.mcx .mcx-dashboard .mcx-group-head h3 {
-  color: inherit;
-  font: inherit;
+.mcx-dashboard-words > small {
+  margin-inline-start: 6px;
+  font-size: 12px;
 }
-.mcx .mcx-dashboard .mcx-group-head small {
-  margin-left: auto;
-  color: inherit;
-  font-size: inherit;
+.mcx-dashboard-words .mcx-status {
+  max-width: 100%;
+  vertical-align: top;
 }
-/* The rows' scroller, from under the title to the grid's line: what does not fit is cut off there, straight. Its
-   rounded top holds the container's corners in place, whatever has scrolled under them. */
-.mcx-dashboard-pane {
+.mcx-dashboard-words .state-icon {
+  margin-inline-start: -2px;
+}
+/* What is wrong is never cut: it takes a second line. */
+.mcx-dashboard-words:has(> .mcx-status) {
+  white-space: normal;
+}
+.mcx-dashboard-words > .mcx-status {
+  align-items: flex-start;
+}
+.mcx-dashboard-words > .mcx-status > .state-icon {
+  margin-block-start: 2px;
+}
+.mcx-dashboard-words > .mcx-status > span:last-child {
+  white-space: normal;
+}
+
+/* Muted and amber words on a hovered cell or name are darker in light, for 4.5:1. */
+.desktop[data-theme="light"] .mcx :is(.mcx-dashboard-what, .mcx-dashboard-entry):is(:hover, :focus-visible) {
+  --muted: color-mix(in oklab, var(--native-textMuted) 90%, #000);
+  --state-warning: color-mix(in oklab, var(--native-warningForeground) 92%, #000);
+}
+
+/* When. */
+.mcx-dashboard-when {
   position: relative;
-  z-index: 0;
-  display: flex;
-  flex: none;
-  flex-direction: column;
-  min-height: 0;
-  max-height: max(310px, var(--least, 0px));
-  overflow: hidden auto;
-  border-radius: var(--control-corner) var(--control-corner) 0 0;
-  scrollbar-width: none;
-  scroll-padding-block: var(--mcx-head) var(--control-inset);
+  display: block;
+  min-width: 0;
+  color: inherit;
+  text-decoration: none;
+  touch-action: pan-y;
 }
-.mcx-dashboard-pane:focus-visible {
-  outline: none;
+.mcx-dashboard-when:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: -2px;
 }
-/* The ring is the section's, over its content: the headings and rows would cover one on the scroller. */
-.mcx-dashboard .mcx-group:has(> .mcx-dashboard-pane:focus-visible)::after {
+.mcx-dashboard-chart {
   position: absolute;
-  z-index: 1;
   inset: 0;
-  border: 2px solid var(--muted);
-  content: "";
+}
+.mcx-dashboard-chart > svg {
+  display: block;
+}
+/* A step of the line and its soft fill, for each bucket. */
+.mcx-dashboard-column > :last-child {
+  fill: color-mix(in srgb, var(--chart) 80%, var(--side));
+}
+[data-running] > .mcx-dashboard-column[data-kind="all"] {
+  opacity: 0.55;
+}
+[data-at] > .mcx-dashboard-column[data-kind="all"] > :first-child {
+  fill: color-mix(in srgb, var(--chart) 38%, transparent);
+}
+[data-at] > .mcx-dashboard-column[data-kind="all"] > :last-child {
+  fill: var(--ink);
+}
+.mcx-dashboard-column[data-kind="failed"] > * {
+  fill: var(--state-bad);
+}
+.mcx-dashboard-column[data-kind="own"] > :first-child {
+  fill: color-mix(in srgb, var(--ink) 32%, transparent);
+}
+.mcx-dashboard-column[data-kind="own"] > :last-child {
+  fill: var(--ink);
+}
+[data-hue="1"] {
+  --machine: var(--machine-1);
+}
+[data-hue="2"] {
+  --machine: var(--machine-2);
+}
+[data-hue="3"] {
+  --machine: var(--ink);
+}
+.mcx-dashboard-line polyline {
+  fill: none;
+  stroke: var(--machine, color-mix(in srgb, var(--chart) 70%, var(--side)));
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+.mcx-dashboard-line[data-own]:not([data-hue]) polyline {
+  stroke: var(--ink);
+}
+.mcx-dashboard-dot {
+  fill: var(--machine, var(--chart));
+  stroke: var(--side);
+  stroke-width: 2;
+}
+.mcx-dashboard-dot[data-alone] {
+  stroke: none;
+}
+.mcx-dashboard-dot[data-own]:not([data-hue]) {
+  fill: var(--ink);
+}
+/* Of many machines the ones without a colour stand back. */
+[data-form="lines"] [data-many] .mcx-dashboard-line:not([data-hue], [data-own]) {
+  opacity: 0.5;
+}
+[data-form="lines"] [data-part] .mcx-dashboard-line:not([data-own]) {
+  opacity: 0.35;
+}
+/* The highest value, over its place. */
+.mcx-dashboard-peak {
+  position: absolute;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   pointer-events: none;
+  translate: -50% calc(-100% - 2px);
 }
-/* A row with the focus comes into view whole. */
-.mcx .mcx-dashboard-pane .mcx-open {
-  scroll-margin-block: var(--mcx-space) calc(var(--mcx-space) + 16px);
+.mcx-dashboard-peak[data-side="start"] {
+  translate: -4px calc(-100% - 2px);
 }
-/* One container for the table, as high as its rows. Its end, and the space under it, scroll with them. */
-.mcx .mcx-dashboard .mcx-card {
-  --mcx-card: var(--board-lane);
-  flex: none;
-  overflow: clip;
-  margin: 0 0 var(--control-inset);
-  padding: 0;
-  border: 0;
-  border-radius: var(--control-corner);
-  background: var(--mcx-card);
+.mcx-dashboard-peak[data-side="end"] {
+  translate: calc(-100% + 4px) calc(-100% - 2px);
 }
-.mcx .mcx-dashboard .mcx-card > .mcx-table {
+
+/* Which: a name, what changed about it, and its number. */
+.mcx .mcx-dashboard-which {
+  display: grid;
+  align-content: start;
+  gap: 1px;
+  min-width: 0;
+  margin: 0;
+  padding: 8px var(--dashboard-end) 7px var(--dashboard-end);
+  list-style: none;
+}
+.mcx-dashboard-which > li {
+  min-width: 0;
   margin: 0;
 }
-/* Conn's thin scrollbar, over the rows: from under the headings to the grid's line, taking no width. */
-.mcx-dashboard-scrollbar {
-  position: sticky;
-  z-index: 2;
-  top: var(--mcx-head);
+.mcx-dashboard-entry {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  height: 24px;
+  margin-inline: -8px;
+  padding-inline: 8px;
+  border-radius: var(--control-inner-corner);
+  color: inherit;
+  line-height: 24px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+a.mcx-dashboard-entry:is(:hover, :focus-visible) {
+  background: var(--hover);
+}
+a.mcx-dashboard-entry:focus-visible {
+  outline: 1px solid var(--native-focus);
+  outline-offset: -1px;
+}
+/* A machine's line, before its name. */
+.mcx-dashboard-key {
+  align-self: center;
   flex: none;
-  height: 0;
+  width: 10px;
+  height: 2px;
+  background: var(--machine, color-mix(in srgb, var(--chart) 70%, var(--side)));
 }
-.mcx-dashboard-scrollbar > span {
-  position: absolute;
-  right: 0;
-  box-sizing: border-box;
-  width: 8px;
-  border: 2px solid transparent;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--muted) 28%, transparent) content-box;
-  touch-action: none;
+.mcx-dashboard-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
 }
-.mcx-dashboard-scrollbar > span:is(:hover, :active) {
-  background: color-mix(in srgb, var(--muted) 48%, transparent) content-box;
+.mcx-dashboard-entry:is(:hover, :focus-visible, [data-pointed]) .mcx-dashboard-name {
+  color: var(--ink);
 }
-@container mc-page (min-width: 720px) {
-  .mcx-dashboard {
-    flex: 1 0 auto;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-    grid-template-rows: max-content repeat(3, auto);
-  }
-  .mcx-dashboard[data-quiet] {
-    grid-template-rows: max-content repeat(2, auto) max-content;
-  }
-  /* A fleet with nothing in it has no rows to make room for. */
-  .mcx-dashboard[data-empty] {
-    flex: none;
-    grid-template-rows: none;
-  }
-  .mcx-dashboard > * {
-    grid-column: span 3;
-  }
-  .mcx-dashboard > :nth-child(1) {
-    grid-column: span 4;
-  }
-  .mcx-dashboard > :nth-child(2) {
-    grid-column: span 2;
-  }
-  .mcx-dashboard > :nth-child(7) {
-    grid-column: 1 / -1;
-  }
-  .mcx-dashboard .mcx-group > .mcx-dashboard-pane {
-    max-height: none;
-  }
-  /* Under the nodes and clients, a section counts for its least rows and grows into the room there is. */
-  .mcx-dashboard .mcx-group:nth-child(n + 3) > .mcx-dashboard-pane {
-    flex: 1 0 auto;
-    height: var(--least);
-    max-height: var(--all);
-  }
-  .mcx-dashboard[data-quiet] .mcx-group:nth-child(7) > .mcx-dashboard-pane {
-    flex: none;
-    height: auto;
-  }
+/* It gives way before the name does. */
+.mcx-dashboard-note {
+  flex: 0 100 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.mcx-dashboard-note[data-tone="warning"] {
+  color: var(--state-warning);
+}
+.mcx-dashboard-value {
+  flex: none;
+  min-width: 48px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
-/* Columns take their share of a pane, so what is long shortens and nothing scrolls sideways. The headers stay. */
-.mcx :is(.mcx-dashboard, .mcx-dashboard-issues) .mcx-table table {
+/* A row without a chart says why, in its place. */
+.mcx-dashboard-missing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  align-content: center;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  color: var(--muted);
+}
+
+/* The week ahead: a line per provider, level with its name, and the days behind and under them. */
+.mcx .mcx-dashboard-ahead {
+  flex: none;
+}
+.mcx .mcx-dashboard-lanes {
+  position: relative;
+  display: grid;
+  gap: 1px;
+  margin: 0;
+  padding: 8px 0 28px;
+  list-style: none;
+}
+/* Without room behind it the time stands on the end of its line. */
+.mcx-dashboard-lanes > [data-full] > span {
+  right: calc(100% - var(--resets));
+  left: auto;
+  padding-inline-start: 6px;
+  background: var(--side);
+}
+.mcx-dashboard-days {
+  position: absolute;
+  inset: 0;
+}
+.mcx-dashboard-days > span {
+  bottom: 0;
+}
+.mcx-dashboard-days > [data-line] {
+  top: 0;
+  border-inline-start: 1px solid color-mix(in srgb, var(--list-line) 55%, transparent);
+  align-content: end;
+}
+.mcx-dashboard-days > [data-quiet] {
+  color: transparent;
+}
+.mcx-dashboard-lanes > li {
+  position: relative;
+  height: 24px;
+  margin: 0;
+}
+.mcx-dashboard-lanes i,
+.mcx-dashboard-lanes b {
+  position: absolute;
+  top: 11px;
+  height: 2px;
+}
+.mcx-dashboard-lanes i {
+  left: var(--control-inset);
+  width: calc(var(--out) - var(--control-inset));
+  background: color-mix(in srgb, var(--chart) 70%, var(--side));
+}
+.mcx-dashboard-lanes b {
+  left: calc(var(--out) + 2px);
+  width: calc(var(--resets) - var(--out) - 2px);
+  background: repeating-linear-gradient(90deg, var(--state-warning) 0 4px, transparent 4px 7px);
+}
+.mcx-dashboard-lanes > li > span {
+  position: absolute;
+  left: calc(var(--resets) + 6px);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 24px;
+  white-space: nowrap;
+}
+/* For who does not see the charts. */
+.mcx-dashboard-values table {
+  width: 1px;
   table-layout: fixed;
 }
-.mcx .mcx-dashboard-pane .mcx-table th {
-  position: sticky;
-  z-index: 1;
-  top: 0;
-  background: var(--board-lane);
-}
 
-/* A meter gives way in a narrow pane, its reading does not. */
-.mcx-dashboard .mcx-meter {
-  display: flex;
-}
-.mcx-dashboard .mcx-meter > i {
-  flex: 0 1 48px;
-  min-width: 0;
-}
-/* In a panel too narrow for a bar of any length, the reading stands alone. */
-@container mc-page (max-width: 559.98px) {
-  .mcx-dashboard .mcx-meter > i {
+/* With less room the names keep only their number: what changed most is in the words. */
+@container mc-page (max-width: 759.98px) {
+  .mcx-dashboard-axis,
+  .mcx-dashboard-track {
+    --what: 176px;
+    --which: 210px;
+  }
+  .mcx-dashboard-track:not(.mcx-dashboard-ahead) .mcx-dashboard-note {
     display: none;
   }
+}
+/* Narrow: the number and its names side by side, the time under both. */
+@container mc-page (max-width: 619.98px) {
+  .mcx-dashboard-axis {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mcx-dashboard-axis > div {
+    grid-column: 1;
+    border: 0;
+  }
+  .mcx-dashboard-axis > small {
+    display: none;
+  }
+  .mcx-bar-title > small {
+    display: inline;
+  }
+  .mcx-bar-title > span {
+    margin-inline-end: 12px;
+  }
+  .mcx-dashboard-track {
+    grid-template-columns: minmax(0, 173fr) minmax(0, 179fr);
+    grid-template-rows: auto minmax(64px, 1fr);
+  }
+  .mcx-dashboard-track > .mcx-dashboard-when {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    border: 0;
+  }
+}
+@container mc (max-width: 719px) {
+  .mcx-bar-title > span,
+  .mcx-dashboard-axis > small {
+    display: none;
+  }
+  .mcx-bar-title > small {
+    display: inline;
+  }
+}
+@container mc-page (max-width: 479.98px) {
+  .mcx .mcx-dashboard-note {
+    display: none;
+  }
+  .mcx-dashboard-value {
+    min-width: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mcx-dashboard-axis span {
+    transition: none;
+  }
+}
+
+/* The lists behind the verdict: what is long shortens, and nothing scrolls sideways. */
+.mcx .mcx-dashboard-issues .mcx-table table {
+  table-layout: fixed;
 }

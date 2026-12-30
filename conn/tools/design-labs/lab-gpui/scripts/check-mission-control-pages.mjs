@@ -4,9 +4,16 @@
 // a state's word has one colour, the sidebar's dot says the worst state on its page, and a column or property is
 // written one way. What each page shows is its own.
 
-/** A page, what its states are chosen by, and the addresses of more of it than the list and a first detail. */
+/** A page, what its states are chosen by, the addresses of more of it than the list and a first detail, and its
+ *  states where they are not those of a list. */
+const LIST_STATES = ["loading", "error", "empty"];
 const PAGES = [
-  ["dashboard", "dashboardState", ["item=hub", "section=critical"]],
+  [
+    "dashboard",
+    "dashboardState",
+    ["section=hub", "section=critical", "section=warnings"],
+    ["one warning", "all clear", "gap", "new", "15 machines", "one part failed", "loading", "error"],
+  ],
   ["nodes", "", ["item=node-1", "item=node-3&section=firewall", "item=node-2&section=tools", "item=new"]],
   ["routes", "routesState", []],
   ["firewall", "firewallState", ["item=rule-10"]],
@@ -101,13 +108,11 @@ const look = () => {
       if (Math.abs(from - wanted) > 1.6) fail("left line", `"${first[1].slice(0, 24)}" starts ${from.toFixed(1)}px in, not ${wanted}`, element);
     }
   };
-  const roomy = (element) => !!element.closest(".mcx-group")?.querySelector(".mcx-table[data-roomy]");
-  // A roomy table's words, and what is said under it, stand under the search's drawn icon instead. The Dashboard's
-  // stand in containers, and its loading line under the page's name, which is level with theirs.
-  const line = root.querySelector('.mcx[aria-label="Dashboard"]') ? 20 : root.querySelector(".mcx-table[data-roomy]") ? 16 : 12;
-  starts(".mcx-card", "own", (element) => (roomy(element) ? 16 : 8));
-  starts(".mcx-group-head", "own", (element) => (roomy(element) ? 16 : 8));
-  starts(".statistic-cell", "own", 20);
+  // A roomy table's words, and what is said under it, stand under the search's drawn icon instead, and so do the
+  // Dashboard's, as the Tasks page's statistics.
+  const line = root.querySelector(".mcx-table[data-roomy]") ? 16 : 12;
+  starts(".mcx-card, .mcx-group-head", "own", 8);
+  starts(".statistic-cell, .mcx-dashboard-verdict", "page", 16);
   starts(".mcx-table:not(.mcx-card .mcx-table)", "page", (element) => (element.dataset.roomy ? 16 : 12));
   starts(".mc-properties:not(.mcx-card .mc-properties, dialog .mc-properties)", "page", 12);
   starts(".mc-detail-head h2, .mc-detail-notice, .mcx-cards > p, .mc-detail-content > p, .mc-rows", "page", 12);
@@ -124,6 +129,52 @@ const look = () => {
   const dot = document.querySelector(".mc-nav [aria-current] .mc-nav-count i")?.dataset.tone;
   const names = [...root.querySelectorAll(".mcx-table th, .mc-properties dt")].filter(visible).map((element) => element.textContent.trim()).filter(Boolean);
   return { problems, said, worst, dot: dot === "error" ? 2 : dot === "warning" ? 1 : 0, shellDot: !!document.querySelector(".mc-nav")?.checkVisibility(), names };
+};
+
+/**
+ * Runs in the page. The Dashboard is one recording: a period changes no row's place, the same moment is one line
+ * through every chart, each number becomes that moment's, and the keyboard reaches and reads all of it.
+ */
+const dashboard = async () => {
+  const problems = [];
+  const fail = (rule, what, where = "") => problems.push({ rule, what, where });
+  const settle = () => new Promise((done) => setTimeout(() => requestAnimationFrame(() => setTimeout(done, 50)), 50));
+  const all = (selector) => [...document.querySelectorAll(`.mc-page ${selector}`)];
+  const places = {};
+  for (const period of ["24h", "7d", "30d"]) {
+    await go(`panel=mission-control&view=dashboard&state.mission-control.dashboardPeriod=${period}`);
+    await settle();
+    const tracks = all(".mcx-dashboard-track");
+    places[period] = tracks.map((track) => Math.round(track.getBoundingClientRect().top)).join();
+    if (tracks.length !== 9) fail("recording", `${tracks.length} rows, not 9`, period);
+    if (places[period] !== places["24h"]) fail("recording", "a row moves when the period changes", period);
+
+    const slider = document.querySelector(".mcx-dashboard-axis [role=slider]");
+    const numbers = () => all(".mcx-dashboard-what strong").map((number) => number.textContent);
+    const press = async (key) => {
+      slider.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+      await settle();
+    };
+    const before = numbers();
+    slider.focus();
+    await press("End");
+    await press("ArrowLeft");
+    const lines = all(".mcx-dashboard-times > b").map((line) => line.getBoundingClientRect().left);
+    if (lines.length !== 8) fail("moment", `a line in ${lines.length} charts, not 8`, period);
+    if (Math.max(...lines) - Math.min(...lines) > 0.1) fail("moment", "not one line through all charts", period);
+    const now = numbers();
+    if (now.slice(0, 8).join() === before.slice(0, 8).join()) fail("moment", "the numbers stay the period's", period);
+    const spoken = slider.getAttribute("aria-valuetext");
+    for (const [index, name] of all(".mcx-dashboard-what .board-metric-label").slice(0, 8).entries())
+      if (!spoken.includes(`${name.textContent} ${now[index]}`)) fail("moment", `"${name.textContent}" is not read out as ${now[index]}`, period);
+    await press("Escape");
+    if (numbers().join() !== before.join()) fail("moment", "Escape does not give the period back", period);
+    const rows = all(".mcx-dashboard-values tbody tr").length;
+    if (rows !== { "24h": 24, "7d": 56, "30d": 30 }[period]) fail("recording", `${rows} moments in the table for screen readers`, period);
+    for (const chart of all(".mcx-dashboard-chart"))
+      if ((chart.getAttribute("aria-label") ?? "").length < 30) fail("recording", "a chart without a summary in words", chart.closest("section").getAttribute("aria-label"));
+  }
+  return problems;
 };
 
 /**
@@ -161,8 +212,15 @@ export function pageJobs({ results, crashes }) {
     results.push({ kind: "page", name, width, problems, excused: {}, table: {}, facts: {}, counts: { state: 0, running: 0, label: 0 } });
   };
 
+  /** What only the Dashboard promises: see `dashboard` below. */
+  const recording = async (page) => {
+    await page.size(1500);
+    const problems = JSON.parse(await page.evaluate(`(${dashboard})().then(JSON.stringify)`));
+    results.push({ kind: "page", name: "dashboard, one moment", width: 1500, problems, excused: {}, table: {}, facts: {}, counts: { state: 0, running: 0, label: 0 } });
+  };
+
   return Object.fromEntries(
-    PAGES.map(([view, state, more]) => [
+    PAGES.map(([view, state, more, states = LIST_STATES]) => [
       `page ${view}`,
       async (page) => {
         for (const [width, theme] of [[1500, ""], [700, "&theme=light"], [360, ""]]) {
@@ -179,8 +237,9 @@ export function pageJobs({ results, crashes }) {
           for (const rest of more) await visit(page, `${view} ${rest}`, width, `view=${view}&${rest}${theme}`);
         }
         await page.size(700);
-        for (const value of state ? ["loading", "error", "empty"] : [])
-          await visit(page, `${view}, ${value}`, 700, `view=${view}&state.mission-control.${state}=${value}`);
+        for (const value of state ? states : [])
+          await visit(page, `${view}, ${value}`, 700, `view=${view}&state.mission-control.${state}=${encodeURIComponent(value)}`);
+        if (view === "dashboard") await recording(page);
       },
     ]),
   );

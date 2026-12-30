@@ -17,13 +17,10 @@ export function Change({ change, tone }: { change: string; tone?: string | undef
 
 export function StatisticText({
   label,
-  note,
   value,
   children,
 }: {
   label: string;
-  /** Quiet words beside the name: the period. */
-  note?: string;
   /** "–" where it is not known. */
   value: ReactNode;
   /** What stands beside the number. */
@@ -31,10 +28,7 @@ export function StatisticText({
 }) {
   return (
     <>
-      <span className="board-metric-label">
-        {label}
-        {note && <small>{note}</small>}
-      </span>
+      <span className="board-metric-label">{label}</span>
       <span className="board-metric-summary">
         <strong>{value}</strong>
         {children}

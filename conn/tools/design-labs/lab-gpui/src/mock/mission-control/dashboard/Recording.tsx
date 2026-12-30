@@ -1,0 +1,300 @@
+// One recording of the fleet: a row for each thing Orbit measures, all on one time. A row says what it came to, draws
+// when that was, and names what was behind it. Pointing at a moment draws one line through all of them, and every
+// number becomes that moment's. Pointing at a name draws its part in every row that has it.
+import { useState, type FocusEvent, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { Change, StatisticText } from "../../Statistic";
+import { Status, type PageProps, type Place } from "../shared";
+import { bucketAt, Chart, lineAt, middleOf, useSize } from "./Chart";
+import { PERIODS, type History } from "./history";
+import { momentOf, type Entry, type Track, type Words } from "./tracks";
+import { clock, monthDay, percent, shortDay, weekday } from "./words";
+
+type Open = PageProps["open"];
+
+/** The page's address with another place of Mission Control open. */
+function hrefOf(to: Place) {
+  const url = new URL(location.href);
+  for (const key of ["item", "section", "sub", "file"] as const) {
+    const value = key === "file" ? undefined : to[key];
+    if (value) url.searchParams.set(key, value);
+    else url.searchParams.delete(key);
+  }
+  if (to.view) url.searchParams.set("view", to.view);
+  return url.href;
+}
+/** A link to a place. A click with a modifier opens it elsewhere, as any link does. */
+export const linkTo = (to: Place, open: Open) => ({
+  href: hrefOf(to),
+  onClick: (event: { button: number; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean; altKey: boolean; preventDefault: () => void }) => {
+    if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    open(to);
+  },
+});
+
+/** Where the axis has a word: at the start of a bucket, with a line through all rows. */
+function ticksOf({ period, starts }: History, width: number) {
+  const slot = width / starts.length;
+  const hour = (time: number) => new Date(time).getUTCHours();
+  const word = (time: number) => {
+    if (period === "24h") return hour(time) === 0 ? shortDay(time) : hour(time) % (slot * 3 < 48 ? 6 : 3) === 0 ? clock(time) : undefined;
+    if (period === "7d") return hour(time) === 0 ? (slot * 8 < 56 ? weekday(time) : shortDay(time)) : undefined;
+    return new Date(time).getUTCDay() === 1 ? monthDay(time) : undefined;
+  };
+  return starts.flatMap((time, at) => {
+    const words = word(time);
+    return words ? [{ at, words, left: middleOf(at - 0.5, starts.length, width) }] : [];
+  });
+}
+
+const WordsUnder = ({ words: { text, change, tone } }: { words: Words }) => (
+  <span className="mcx-dashboard-words">
+    {tone ? <Status state="attention">{text}</Status> : text}
+    {change && <small>{change}</small>}
+  </span>
+);
+
+export function Names({
+  entries,
+  hues = {},
+  pointed,
+  onPoint,
+  open,
+  label,
+}: {
+  entries: readonly Entry[];
+  hues?: Readonly<Record<string, number>>;
+  pointed?: string | undefined;
+  onPoint?: (key: string | undefined) => void;
+  open: Open;
+  label: string;
+}) {
+  return (
+    <ul className="mcx-dashboard-which" aria-label={label}>
+      {entries.map((entry) => {
+        const words = (
+          <>
+            {entry.drawn && <i className="mcx-dashboard-key" data-hue={hues[entry.key]} />}
+            <span className="mcx-dashboard-name">{entry.name}</span>
+            {entry.note && (
+              <span className="mcx-dashboard-note" data-tone={entry.tone}>
+                {entry.note}
+              </span>
+            )}
+            <span className="mcx-dashboard-value">{entry.value}</span>
+          </>
+        );
+        const shared = {
+          className: "mcx-dashboard-entry",
+          "data-tip": entry.tip,
+          "data-pointed": entry.key === pointed || undefined,
+          ...(onPoint && {
+            onPointerEnter: () => onPoint(entry.key),
+            onPointerLeave: () => onPoint(undefined),
+            onFocus: () => onPoint(entry.key),
+            onBlur: () => onPoint(undefined),
+          }),
+        };
+        return (
+          <li key={entry.key}>
+            {entry.to ? (
+              <a {...shared} {...linkTo(entry.to, open)}>
+                {words}
+              </a>
+            ) : (
+              <span {...shared}>{words}</span>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+export function Recording({
+  history,
+  tracks,
+  open,
+  waiting,
+  notes = {},
+}: {
+  history: History;
+  tracks: readonly Track[];
+  open: Open;
+  /** Nothing is loaded yet: the rows have their names and their places. */
+  waiting?: boolean;
+  /** What stands in a row in place of its chart: why it has none. */
+  notes?: Readonly<Record<string, ReactNode>>;
+}) {
+  const [axis, { width }] = useSize<HTMLDivElement>();
+  const [moment, setAt] = useState<number>();
+  /** The name that is pointed at, and the machine whose line is. */
+  const [named, setNamed] = useState<string>();
+  const [line, setLine] = useState<string>();
+  const pointed = named ?? line;
+  const buckets = history.starts.length;
+  const at = moment === undefined || waiting ? undefined : Math.min(moment, buckets - 1);
+  const measured = buckets - history.from;
+  /** The machines that lead a row have a colour, the same one in all rows. There are two, and a third is the text's. */
+  const leaders = new Set(tracks.filter(({ form }) => form === "lines").flatMap(({ parts }) => (parts[0] ? [parts[0].key] : [])));
+  const hues = Object.fromEntries([...leaders].sort().map((key, index) => [key, index + 1]));
+  const machines = tracks.find(({ form }) => form === "lines")?.parts ?? [];
+
+  function follow(event: PointerEvent<HTMLDivElement>) {
+    const cell = (event.target as Element).closest<HTMLElement>("[data-time]");
+    if (!cell) return leave();
+    const next = Math.max(history.from, bucketAt(event.clientX - axis.current!.getBoundingClientRect().left, buckets, width));
+    setAt(next);
+    const track = tracks.find(({ id, form }) => form === "lines" && id === cell.dataset.time);
+    setLine(track && lineAt(track, next, event.clientY - cell.getBoundingClientRect().top, cell.clientHeight));
+  }
+  function leave() {
+    setAt(undefined);
+    setLine(undefined);
+  }
+  function step(event: KeyboardEvent) {
+    const now = at ?? buckets - 1;
+    const through = { ArrowUp: -1, ArrowDown: 1 }[event.key];
+    if (through && machines.length) {
+      event.preventDefault();
+      const from = machines.findIndex(({ key }) => key === line);
+      setLine(machines[from < 0 ? (through > 0 ? 0 : machines.length - 1) : (from + through + machines.length) % machines.length]!.key);
+      setAt(now);
+    }
+    const next = { ArrowLeft: now - 1, ArrowRight: now + 1, Home: history.from, End: buckets - 1, PageUp: now - Math.round(buckets / 7), PageDown: now + Math.round(buckets / 7) }[event.key];
+    if (event.key === "Escape") leave();
+    if (next === undefined) return;
+    event.preventDefault();
+    setAt(Math.max(history.from, Math.min(buckets - 1, next)));
+  }
+  /** All of a moment in words, and of the machine that the keys chose. */
+  function spoken(index: number) {
+    const all = tracks.map((track) => [`${track.label} ${track.value(index)}`, track.whose?.(index)].filter(Boolean).join(", "));
+    const chosen = machines.find(({ key }) => key === line);
+    const own = tracks.flatMap(({ id, form, parts }) => {
+      const value = form === "lines" ? parts.find(({ key }) => key === chosen?.key)?.values[index] : undefined;
+      return value === undefined ? [] : [`${id} ${percent(value)}`];
+    });
+    return [momentOf(history, index), ...all, ...(chosen ? [`${chosen.name}: ${own.join(", ") || "not measured"}`] : [])].map((sentence) => `${sentence}.`).join(" ");
+  }
+  const ticks = ticksOf(history, width);
+  const middle = at === undefined ? 0 : middleOf(at, buckets, width);
+  /** The starts of the days behind a chart, and the moment over it: cell after cell they make one line. */
+  const times = (
+    <span className="mcx-dashboard-times" aria-hidden="true">
+      {ticks.map(({ at: index, left }) => index > 0 && <i key={index} style={{ left }} />)}
+      {at !== undefined && <b style={{ left: middle }} />}
+    </span>
+  );
+
+  return (
+    <div
+      className="mcx-dashboard-recording"
+      onPointerMove={follow}
+      onPointerDown={follow}
+      // A finger that is lifted leaves its moment to be read, until it touches something else
+      onPointerLeave={(event) => event.pointerType !== "touch" && leave()}
+      onClickCapture={(event) => {
+        const touched = (event.nativeEvent as globalThis.PointerEvent).pointerType === "touch";
+        if (touched && (event.target as Element).closest("a[data-time]")) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}
+    >
+      <div className="mcx-dashboard-axis" data-moment={at !== undefined || undefined}>
+        <small>{!history.from && `Against the ${PERIODS[history.period].span} before`}</small>
+        <div
+          ref={axis}
+          data-time
+          role="slider"
+          tabIndex={waiting ? undefined : 0}
+          aria-label="Moment"
+          aria-description="Left and right go through time, up and down through the machines"
+          aria-orientation="horizontal"
+          aria-valuemin={0}
+          aria-valuemax={Math.max(0, measured - 1)}
+          aria-valuenow={(at ?? buckets - 1) - history.from}
+          aria-valuetext={at === undefined ? "The whole period" : spoken(at)}
+          onKeyDown={step}
+          onFocus={(event: FocusEvent<HTMLDivElement>) => event.currentTarget.matches(":focus-visible") && setAt(buckets - 1)}
+          onBlur={leave}
+        >
+          {ticks.map(({ at: index, words, left }) => (
+            <span key={index} style={{ left }} hidden={left > width - 40}>
+              {words}
+            </span>
+          ))}
+          {at !== undefined && (
+            <output style={{ left: middle, ["--share" as string]: `${(-100 * middle) / width}%` }}>{momentOf(history, at)}</output>
+          )}
+        </div>
+      </div>
+      {tracks.map((track) => {
+        const note = notes[track.id];
+        const quiet = waiting || note !== undefined;
+        return (
+          <section key={track.id} className="mcx-dashboard-track" aria-label={track.label} data-form={track.form} data-track={track.id}>
+            <a className="statistic-cell mcx-dashboard-what" {...linkTo(track.to, open)}>
+              <StatisticText label={track.label} value={quiet ? "–" : track.value(at)}>
+                {!quiet && at === undefined && track.change && <Change {...track.change} />}
+                {!quiet && track.whose && <span>{track.whose(at)}</span>}
+              </StatisticText>
+              {!quiet && <WordsUnder words={track.words(at)} />}
+              <span className="mcx-sr">Opens {track.page}</span>
+            </a>
+            {note !== undefined && !waiting ? (
+              <div className="mcx-dashboard-when mcx-dashboard-missing" data-time>
+                {times}
+                {note}
+              </div>
+            ) : (
+              <a className="mcx-dashboard-when" data-time={track.id} tabIndex={-1} draggable={false} {...linkTo(track.to, open)}>
+                {times}
+                <Chart track={track} at={at} pointed={pointed} hues={hues} {...(waiting && { still: true })} />
+              </a>
+            )}
+            <Names entries={quiet ? [] : track.entries(at, pointed)} hues={hues} pointed={pointed} onPoint={setNamed} open={open} label={`${track.label}, by name`} />
+          </section>
+        );
+      })}
+      {!waiting && <Values history={history} tracks={tracks} />}
+    </div>
+  );
+}
+
+/** Every value of every chart, for who does not see them. */
+function Values({ history, tracks }: { history: History; tracks: readonly Track[] }) {
+  const machines = tracks.filter(({ form }) => form === "lines");
+  return (
+    <div className="mcx-sr mcx-dashboard-values">
+      <table>
+        <caption>Values over time</caption>
+        <thead>
+          <tr>
+            <th scope="col">Time</th>
+            {tracks.map((track) => (
+              <th scope="col" key={track.id}>
+                {track.label}
+              </th>
+            ))}
+            {machines.flatMap((track) => track.parts.map((part) => <th scope="col" key={track.id + part.key}>{`${part.name}, ${track.id}`}</th>))}
+          </tr>
+        </thead>
+        <tbody>
+          {history.starts.map((time, at) =>
+            at < history.from ? null : (
+              <tr key={time}>
+                <th scope="row">{momentOf(history, at)}</th>
+                {tracks.map((track) => (
+                  <td key={track.id}>{track.value(at)}</td>
+                ))}
+                {machines.flatMap((track) => track.parts.map((part) => <td key={track.id + part.key}>{part.values[at] === undefined ? "not measured" : track.peak(part.values[at])}</td>))}
+              </tr>
+            ),
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+}
