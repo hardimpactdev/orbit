@@ -319,7 +319,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 - **Top bar:** 44px of bare shell, without a line. "Settings / Appearance" 14/20 medium, 20px from the first card's start, what follows the first word muted and regular. Close is a 28px button with 10px corners, 11px before the second card's end.
 - **Two cards,** the pages at the left (208px, at most 34%) and the page at the right: 14px corners, 4px from the frame's edge and from each other, no line around or between them, the same background.
 - **Pages:** a [side list](#panel-bars) as in any panel, its search in a bar that stays while the rows scroll. A page's 16px icon has its centre under that of the search's icon, its name starts under the search's text. While something is searched none is chosen.
-- **A page:** a column of at most 720px, 28px at the sides, 20px above, 32px below. Groups stand 20px apart, each with its name over it (13/20 medium, 8px above it) in a container with 12px corners, a 1px line and the control fill, a line between two rows. A row has 12px above and below and 14px at the sides: its name over an explanation in muted text, and its control or value at the end. A switch is 28 by 16px.
+- **A page:** a column of at most 720px, 28px at the sides, 20px above, 32px below. Groups stand 20px apart, each with its name over it (13/20 medium, 8px above it) in a container with 12px corners, a 1px line and the control fill, a line between two rows. A row has 12px above and below and 14px at the sides: its name over an explanation in muted text, and its control or value at the end.
 - **Themes:** a row each, its colours in a pill, its name, and "Active" with a check at the chosen one, which has the selected fill.
 
 | Page | |
@@ -332,11 +332,11 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Light and dark:** the values are under [Colours](#colours); nothing else differs.
 
-**Keyboard:** ⌘, opens it, Escape and a click beside it close it, and the focus stays inside.
+**Keyboard:** as in the app: ⌘, opens and closes it, Escape and a click beside it close it, and the focus goes back to where it was. While the search has the focus its container has the focus line.
 
-**Unlike the app:** the pages and the page are one shape there, with a line between them; its search is 30px with 7px corners, its rows are 32px with 8px corners, and close is round. The list of pages stays the app's, with Editor and Passwords; the lab's "Projects" is only a sample.
+**Unlike the app:** the pages and the page are one shape there, with a line between them; its search is 30px with 7px corners, its rows are 32px with 8px corners, close is round, and its groups have 8px corners. In light its scrim is lighter, 25%. The list of pages stays the app's, with Editor and Passwords; the lab's "Projects" is only a sample.
 
-**Not part of this:** the controls on the pages (fields, choices, forms, tables). They stay as they are in the app, in the groups and rows described here.
+**Not part of this:** the controls on the pages (switches, fields, choices, forms, tables). They stay as they are in the app, in the groups and rows described here; its switch is 34 by 20px, larger than the one the lab draws here.
 
 ## The approved panels
 
@@ -494,7 +494,7 @@ All of them stand on the panel's own surface, with its 14px corners. All but Ter
 - **Cursor:** an outline of one character, filled while the terminal has the focus.
 - **Message:** under the output, 13/20 muted, 16px from the sides and 8px above and below, with a line over it. None while the shell simply runs.
 - **The machine** is not named; a screen reader hears "Terminal on node-2".
-- **[Under the thread](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.terminalDrawer=open)** (⌘J) it is the same panel, inside the thread's card: 280px high, a 1px line over it, and the card's own corners at the bottom. The composer keeps its 4px, now from that line. The line is dragged for the height, from 180px to three quarters of the card, a double click sets it back; only the pointer's shape says so, 3px on either side. It has no tabs and no close button: ⌘J or its button in the top bar closes it.
+- **[Under the thread](http://127.0.0.1:5800/?thread=orbit-task-receipt&state.shell.terminalDrawer=open)** (⌘J) it is the same panel, inside the thread's card: 280px high, a 1px line over it, and the card's own corners at the bottom. The composer keeps its 4px, now from that line. The line is dragged for the height, from 180px to three quarters of the window's height (the lab takes the card's), a double click sets it back; only the pointer's shape says so, 3px on either side. It has no tabs and no close button: ⌘J or its button in the top bar closes it. In the app the two are one view of one shell, so while the right panel shows Terminal it is not under the thread; the lab shows both.
 
 | State | |
 | --- | --- |
