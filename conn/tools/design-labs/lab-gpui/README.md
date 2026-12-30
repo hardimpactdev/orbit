@@ -16,8 +16,9 @@ These designs are approved for the Mac app:
 
 - **Conn's own window:** [Window](#window), [Thread list](#thread-list), [Composer](#composer), [Thread details](#thread-details), [Thread hover card](#thread-hover-card) and [Settings](#settings).
 - **Panels:** [Browser](#browser), [Database](#database), [Files](#files), [Devices](#devices), [MCP](#mcp), [API](#api), [Terminal](#terminal) and [Diff](#diff).
+- **Mission Control:** its [navigation](#navigation), the [Dashboard](#dashboard), [Nodes](#nodes), [Projects](#projects) and [Instances](#instances), each with the pages of what is in it.
 
-Still being designed, so not to be built from the lab yet: Mission Control's pages, Tasks and Pull requests.
+Still being designed, so not to be built from the lab yet: Mission Control's other pages (Routes, Firewall, Runners, Processes, Schedules, Databases, Operations, Activity, AI router), Tasks and Pull requests.
 
 - **What they share** is under [Shared design](#shared-design): the measures, the colours, the bar and the parts. What is particular to one of them is in its own section, with a link to its states.
 - **How they work stays as it is in the app** unless a section says otherwise: what a control does, its shortcuts, its words for screen readers, what is saved. What the app has and the lab does not draw stays too, in the shared measures and parts.
@@ -28,7 +29,7 @@ Still being designed, so not to be built from the lab yet: Mission Control's pag
 What is approved has its links in its own section. The others:
 
 - [Files walkthrough](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Http/Controllers/OrderController.php&start=16&end=20). ⌘click a PHP symbol or Laravel view, or focus it and press Enter. Select text in the editor, then choose Add selection. Right-click a tree row for its menu. The source link in chat reveals the Blade template.
-- [Mission Control](http://127.0.0.1:5800/?panel=mission-control), still being designed: [Mission Control pages](#mission-control-pages). In the URL `view` is the section (`tasks`, `pull-requests`), `item` what is open in it, `section` that item's tab and `file` the file of the Code tab. The State inspector's Mission Control section opens every state of a task, of its review and of a pull request; their fixtures are in `missionControlTasks.ts`, `tasksFixture.ts` and `pullRequestFixture.ts`. It opens maximized (`state.shell.panel=normal|maximized`). `state.mission-control.pages=current` shows the detail pages that ship today and `state.mission-control.propertyIcons=original|none` other property icons, to compare; nothing below describes those.
+- [Mission Control](http://127.0.0.1:5800/?panel=mission-control): [the approved pages](#the-approved-pages-of-mission-control), and [Tasks and Pull requests](#mission-control-pages), still being designed. In the URL `view` is the section (`tasks`, `pull-requests`), `item` what is open in it, `section` that item's tab and `file` the file of the Code tab. The State inspector's Mission Control section opens every state of a task, of its review and of a pull request; their fixtures are in `missionControlTasks.ts`, `tasksFixture.ts` and `pullRequestFixture.ts`. It opens maximized (`state.shell.panel=normal|maximized`). `state.mission-control.pages=current` shows the detail pages that ship today and `state.mission-control.propertyIcons=original|none` other property icons, to compare; nothing below describes those.
 - [Task ORB-287 objectives](http://127.0.0.1:5800/?thread=stalled-threads&panel=tasks&item=476&section=objectives).
 - [Pull requests](http://127.0.0.1:5800/?panel=pull-requests), its [Closed view](http://127.0.0.1:5800/?panel=pull-requests&section=closed) ([design](#overview)) and [PR #1931 changed files](http://127.0.0.1:5800/?panel=pull-requests&item=example-org%2Forbit%231931&section=code).
 
@@ -533,14 +534,223 @@ All of them stand on the panel's own surface, with its 14px corners. All but Ter
 
 **Unlike the app:** in a narrow bar the app shortens the head first and then the base, where the lab cuts a long base off; its scrollbar starts under the pinned head, so it takes no press from the checkbox. What the lab does not draw stays: the review of a pull request's file (threads, drafts, the verdict), and opening a definition from the code.
 
+## The approved pages of Mission Control
+
+The [Dashboard](#dashboard), [Nodes](#nodes), [Projects](#projects) and [Instances](#instances), each with the pages of what is in it. The sidebar and the breadcrumbs around them are under [Navigation](#navigation), bars, buttons and fields under [Parts](#parts). Everything shown is invented. How a page is made in the lab, and which file has which data, is in [its guide](src/mock/mission-control/README.md).
+
+They were made for a panel that fills the window; every width below is the page's, without the sidebar (209px with its line).
+
+### What they share
+
+**A list page,** from top to bottom:
+
+- **Page bar,** 37px with its line: the page's name (16px from the left) and at the right the period.
+- **[Rows](#rows-of-the-recording):** one to three, on one time axis.
+- **List bar,** 36px without a line: search, filters, actions. It stays at the top while the list scrolls. The search and the filters do not change the rows, and nothing over the list moves while one types.
+- **Table,** right under it. In a window of 1500 by 900 at least six of its lines are in view.
+
+**The page of one thing** has one order everywhere: breadcrumb (37px, stays); title (18/24 medium, 16px under it) with its actions; 8px under it one line of facts (14/20, muted, a `·` between two), only what one needs at first sight, which the properties do not say again; notices in the same type; tabs (stay under the breadcrumb); then in the first tab the rows about this thing, a card "Properties", and the rest. All words start 12px from the page's edge. A page without tabs has the same order.
+
+- **Cards:** 4px from the edges and 12px apart, 16px corners, a 1px line, a 28px heading over them (13/20 semibold, its count 12px muted). From 720px two stand side by side; a table with many columns has both.
+- **Tables** have one style, on the page and in a card: headings 34px, 12px medium in capitals with 0.03em spacing, muted; rows 35px, 13/20, with a line between them and none under the last. That is 12px over and under the letters. On a page the first words stand 16px from the edge, under the search's drawn icon; the headings stick under the bar. A heading sorts, a second click turns the order.
+- **A column that does not fit** is left out, and what matters of it stands in a second line (12/16, muted) under all columns; the row is then 52px.
+- **Colour:** a normal state is grey words. Amber differs or needs a look, blue with its turning icon is being worked on, red is broken or needs a person; always with an icon or words.
+
+#### Rows of the recording
+
+One recording of the fleet for all these pages. A row is the same wherever it stands: the same numbers, scale and period. It reads from left to right: how much, when, which.
+
+| Part | Values |
+| --- | --- |
+| Axis | 29px, 12px muted words. It stays at the top while the rows scroll, on a thing's page under breadcrumb and tabs. At its left "Against the 7 days before" where a number is compared |
+| How much | 200px (176px below 760px of page width). Name 13/20 muted; number 18/24 medium, beside it its change, its second number (failed, needs you, behind) or whose it is; a few words 13/20 that say what it means |
+| When | the rest. The chart starts 4px inside the cell; 1px lines at the start of each day run through all rows |
+| Which | 244px, on a thing's page 296px from 1000px. Up to four names (five for visitors), 20px each: name muted, a note 12px, the value at the end. More are one line, "6 others". Rows of a page that have no names give the charts this room |
+| Height | 93px, on the Dashboard 88px where there are three names, 113px for visitors. On a list 10% of the window's height, from 93 to 144px, never what the list leaves over; on the Dashboard the rows share a high window's room |
+
+- **Period:** Last 24 hours (24 columns of an hour), 7 days (56 of three hours), 30 days (30 days). One choice for all pages, kept from one to the next. The column that still runs is at 55%.
+- **Forms:** *columns* for what happened, a 1.5px step with a soft fill (30 to 12%), 2px apart, at most 24px wide, 24px free over the highest for its figure. A *level*, steps without a gap, for how many there are; its scale goes to 6 at least on a thing's page. *Lines* of 1.5px for how full a machine is, on a full scale from 0 to 100%. A line and a level break where nothing was measured.
+- **Colours of a chart:** the muted text colour. Red is the part that failed or needs a person, at the foot. The machines that lead a row have one of two hues, the same in every row: violet `#9585dc` / `#6f5fcb` and teal `#2ea39a` / `#008f84` (dark / light). From seven machines the others stand back at 50%. One line alone has no hue.
+- **A moment:** pointing at a chart draws one line through all rows, its name over the axis ("Sat 26 Dec, 09:00–12:00"), and every number and name becomes that moment's. Leaving gives the period back. A finger leaves the moment to be read.
+- **A name** that is pointed at draws its part in every row that has it, and the rest stands back at 35%. A machine's line can be pointed at too, within 10px.
+- **Rows and list** point at each other: a name or a line marks its lines in the table with the hover fill, a line of the table its names and its part of the charts. A name, a line and a row's number lead to the thing itself. Nothing leads to the page one is on.
+- **On the page of one thing** the names are what its number is made of, and come to it: what ran on a machine at its highest hour, what a deployment waited for. They mark their line in the page's own table.
+
+| Keyboard | |
+| --- | --- |
+| Tab | period, axis, then the numbers and names, then the list's bar and the table |
+| On the axis | Left and Right a column, Page Up and Page Down a seventh of the period, Home and End; Up and Down through the machines, on a machine's page through what runs on it; Escape gives the period back |
+| On a name | what pointing does; Enter opens it |
+| In a table | a heading sorts with Enter or Space; a row is one stop, at its first cell, tinted as a whole; Enter opens it |
+
+A screen reader hears of the axis the moment and every row's number, of a chart its row in a sentence, and has all values in a table of its own.
+
+**States of all of them,** for the whole fleet, so they hold from page to page: `state.mission-control.dashboardState` is `ready`, `one warning`, `all clear`, `all safe`, `gap` (a machine was not measured for a while), `new` (installed an hour ago), `15 machines`, `real amounts`, `lookup failed`, `one part failed`, `loading` or `error`; `dashboardPeriod` is `24h`, `7d` or `30d`. While it loads a row has its name, a dash and its place. A row that did not load says so in its chart's place, with Try again, and the list stays; a list that did not load leaves its rows.
+
+#### What Orbit cannot measure yet
+
+The lab invents these. Build the row with what there is, and leave out what is not known: no zero, no estimate.
+
+| Shown | Today |
+| --- | --- |
+| CPU and memory of a machine | measured by node_exporter on Linux and macOS, kept for 32 days. An offline machine, or one without the exporter, has no line |
+| CPU and memory of each instance and process | only on machines that measure their containers: Linux with Docker, by cAdvisor. Everywhere else a machine names programs, system and waiting for the disk, then "Not measured per instance", and an instance has one line in place of its rows ([both](http://127.0.0.1:5800/?panel=mission-control&view=nodes&item=node-1&state.mission-control.eachInstance=not%20measured) [states](http://127.0.0.1:5800/?panel=mission-control&view=instances&item=orbit-instance-filters&state.mission-control.eachInstance=not%20measured)) |
+| Disk of each instance | not at all. A machine's disk names its volumes |
+| Visitors over time | Plausible is read for totals and top pages of three periods, not for hours or days, and its "24 hours" begin at midnight. The columns need its time series |
+| What a deployment waited for | from merge to live is known as a median of merged tasks, by hour and by day. How much of it was waiting to start is not: a deployment has when it started and ended, not when its change was merged |
+| Deployments of 30 days | the 50 newest finished ones of each instance are listed |
+| Vulnerabilities | advisories of a project's locked packages, as they are now, and whether a machine's kernel has a security update. Not known are those of a machine's other packages, how many there were at an earlier moment, and what is accepted, exposed or being fixed |
+| Updates | known are what maintenance changed on a machine (its 100 newest receipts), the version a tool could have, and whether a machine waits for a restart. Not known are since when something is behind, and how many were at an earlier moment |
+| Tokens of each model over time | tokens are known by hour and by day for all models together |
+
+Checked against `docs/openapi.json` and the exporters' code on 30 December 2026.
+
+### Dashboard
+
+[The page](http://127.0.0.1:5800/?panel=mission-control&view=dashboard). It says how it is going, what is changing and whether everything is safe. It lists no records: those have pages.
+
+- **Verdict,** at least 88px: the only larger line of Mission Control, 22/28 medium. "All is well.", or the two worst problems and how many more, each an underlined link, with a red or amber icon in a column of its own. A machine that is gone comes first, then what is vulnerable and needs a person, then a site that could not go live. Under it (13/20, muted) always something about safety, then what will need a person: a limit or a disk that runs out. "11 more are broken" opens [Critical](http://127.0.0.1:5800/?panel=mission-control&view=dashboard&section=critical), what needs a look [Warnings](http://127.0.0.1:5800/?panel=mission-control&view=dashboard&section=warnings), each a title and a table.
+- **Rows,** in this order. In a window of 1500 by 900 all down to Updates are in view:
+
+| Row | Number, and beside it | Words under it | Chart | Names | Opens |
+| --- | --- | --- | --- | --- | --- |
+| Tasks finished | how many; change | "3 in progress, 6 waiting" | columns | projects | Tasks |
+| Operations | how many; failed | the failed share, and before | columns, failed ones red | "Took in all", then the kinds by time | Operations, failed |
+| Busiest CPU | the highest; whose | when | line per machine | machines, each its highest | the node |
+| Fullest memory | the same | when | line per machine | machines | the node |
+| Fullest disk | now; whose | "Full in 18 days", amber below 30 | line per machine | machines, with the time left | the node |
+| Vulnerabilities | known now; needs you | how many are being fixed, blue | level | the three most serious: where, and their state | where the worst is |
+| Updates by Orbit | made in the period; behind | the machine that waits for a restart, amber | columns | machines, tools, projects, instances: "7 of 19 behind", how long | Nodes |
+| Visitors | how many; change | who gained or lost most | columns | sites | Instances |
+| Production deployments | went live; change | half of them within this time after the merge | columns | projects, with that time | Instances |
+| Tokens spent | how many; change, never coloured | tokens per task | columns | models | the AI router |
+| Fullest AI limit | how much is used; whose | when it runs out, amber | the week ahead | providers, each limit | the AI router |
+
+- **The week ahead** looks the other way: a line per provider, as long as its limit lasts at the rate of now, dashed in amber from there until it starts again, with that time behind it. The days stand under it.
+- **A change** under 5% has no colour, and one of a few things is said as how many more or fewer.
+- **A vulnerability** counts once, however many packages, projects and machines have it. Its state follows from facts:
+
+| | when |
+| --- | --- |
+| needs you | critical or high, runs in production where the internet reaches it, and Orbit is not about to remove it: its task stopped for a decision or a restart, did not begin within a day, or takes more than 2 days (critical) or 7 (high); or there is no fix and it is used in attacks |
+| being fixed | a task or a maintenance run is on it |
+| no fix yet | Orbit takes the fix once there is one |
+| accepted | by a person, until a date |
+| can wait | the rest: less serious, or not reachable. The weekly round takes it |
+
+| State | |
+| --- | --- |
+| Good news | [all clear](http://127.0.0.1:5800/?panel=mission-control&view=dashboard&state.mission-control.dashboardState=all%20clear), [nothing known to be vulnerable](http://127.0.0.1:5800/?panel=mission-control&view=dashboard&state.mission-control.dashboardState=all%20safe), [one warning](http://127.0.0.1:5800/?panel=mission-control&view=dashboard&state.mission-control.dashboardState=one%20warning) |
+| Little known | [new installation](http://127.0.0.1:5800/?panel=mission-control&view=dashboard&state.mission-control.dashboardState=new&state.mission-control.dashboardPeriod=24h), [a gap](http://127.0.0.1:5800/?panel=mission-control&view=dashboard&state.mission-control.dashboardState=gap), [the lookup failed](http://127.0.0.1:5800/?panel=mission-control&view=dashboard&state.mission-control.dashboardState=lookup%20failed) |
+| Much | [fifteen machines](http://127.0.0.1:5800/?panel=mission-control&view=dashboard&state.mission-control.dashboardState=15%20machines), [with 30 projects and 143 vulnerabilities](http://127.0.0.1:5800/?panel=mission-control&view=dashboard&state.mission-control.dashboardState=real%20amounts) |
+| Not there | [loading](http://127.0.0.1:5800/?panel=mission-control&view=dashboard&state.mission-control.dashboardState=loading), [failed](http://127.0.0.1:5800/?panel=mission-control&view=dashboard&state.mission-control.dashboardState=error), [one row failed](http://127.0.0.1:5800/?panel=mission-control&view=dashboard&state.mission-control.dashboardState=one%20part%20failed) |
+
+**Narrow,** and for the rows of every page: below 760px the names keep only their number, or their state; below 620px number and names stand side by side with the chart, at least 64px high, under both; below 480px the last notes go. Below 720px of panel width the page's name is in the shell's bar.
+
+### Nodes
+
+[The list](http://127.0.0.1:5800/?panel=mission-control&view=nodes) opens with Busiest CPU, Fullest memory and Fullest disk. What is behind and what is vulnerable are columns: for one node they are facts, not trends.
+
+- **List bar:** search (name, addresses, platform, architecture, roles, status); All, Online and Attention as a switch with their counts; Create node. Attention is a node that is offline, failed, drifted or not verified, waits for a restart, has a vulnerability that needs a person, or whose memory or disk is as good as full. Without one it is not there.
+
+| Column | Width | From | Content |
+| --- | --- | --- | --- |
+| Name | 112px | | its roles in the tooltip |
+| Status | 112px | | Online; Updating blue; Drifted, Unverified amber; Offline, Failed red |
+| CPU now | shares the rest | | meter and share, amber from 80%, red from 90%. It is where the row's line ends |
+| Memory now | shares the rest | 480px | the same |
+| Disk | shares the rest | | meter and what is free, amber where it is full within 30 days or from 90%, red from 95% |
+| Updates | 176px | 980px | "Restart" amber, then "4 tools behind", "Packages, 6 tools behind" or "None behind" |
+| Vulnerabilities | 184px | 980px | "1 needs you" red "of 4"; "4 known, 2 being fixed"; "None known" |
+| WireGuard IP | 116px | 1200px | |
+| Uptime | 84px | 1200px | |
+
+Below 980px what is behind and vulnerable stands in the second line, below 640px the meters are their figures alone. What is not measured has a dash.
+
+[A node](http://127.0.0.1:5800/?panel=mission-control&view=nodes&item=node-1):
+
+- **Actions:** the period, on Overview only; "⋯" with Run doctor, Copy SSH command, Converge.
+- **Notices:** Offline, Unverified and why; "Setup failed" with its step; "Restart needed."
+- **Overview:** CPU, Memory and Disk with their size beside the number, and Vulnerabilities where there are any, by name with how serious they are. Then Differences, while Doctor finds some, or its report; Properties beside Metrics now (every core, memory, swap); Instances on this node, which the rows' names mark; its processes, schedules and operations. A node that nothing measures has no rows.
+- **Tools:** a toolbar that says when it was observed, with Install tool, Manager preferences and Refresh; the tools Orbit manages (recorded and observed version, amber where they differ; Update and Remove); the packages it found, with Adopt. While an operation holds the node, the toolbar says which and the buttons are off.
+- **Firewall,** on Linux: a toolbar with UFW's state, when it was observed and how many rules drift or are missing; the rules, Orbit's own locked; those missing from the live ones in a card of their own.
+- **[New node](http://127.0.0.1:5800/?panel=mission-control&view=nodes&item=new):** a form, at most 560px wide, with name, WireGuard IP, SSH host, port and user, host key fingerprint and roles. An error stands under its field.
+
+| State | |
+| --- | --- |
+| List | [loading](http://127.0.0.1:5800/?panel=mission-control&view=nodes&state.mission-control.nodesState=loading), [failed](http://127.0.0.1:5800/?panel=mission-control&view=nodes&state.mission-control.nodesState=error), [none](http://127.0.0.1:5800/?panel=mission-control&view=nodes&state.mission-control.nodesState=empty), [nothing measured](http://127.0.0.1:5800/?panel=mission-control&view=nodes&state.mission-control.nodesMetrics=unavailable), [one row failed](http://127.0.0.1:5800/?panel=mission-control&view=nodes&state.mission-control.dashboardState=one%20part%20failed), [fifteen](http://127.0.0.1:5800/?panel=mission-control&view=nodes&state.mission-control.dashboardState=15%20machines) |
+| Node | [waits for a restart, drifted](http://127.0.0.1:5800/?panel=mission-control&view=nodes&item=node-3), [offline](http://127.0.0.1:5800/?panel=mission-control&view=nodes&item=node-4), [setup failed](http://127.0.0.1:5800/?panel=mission-control&view=nodes&item=node-1&state.mission-control.node=setup%20failed); `state.mission-control.node` has also `updating`, `unverified`, `report expired`, `not seen`, `agentless` and `refresh failed` |
+| Tools | [the tab](http://127.0.0.1:5800/?panel=mission-control&view=nodes&item=node-1&section=tools), [a scan that failed](http://127.0.0.1:5800/?panel=mission-control&view=nodes&item=node-1&section=tools&state.mission-control.nodeTools=stale%20scan), [none](http://127.0.0.1:5800/?panel=mission-control&view=nodes&item=node-1&section=tools&state.mission-control.nodeTools=no%20scan) |
+| Firewall | [the tab](http://127.0.0.1:5800/?panel=mission-control&view=nodes&item=node-3&section=firewall), [outdated](http://127.0.0.1:5800/?panel=mission-control&view=nodes&item=node-3&section=firewall&state.mission-control.nodeFirewall=outdated), [not read](http://127.0.0.1:5800/?panel=mission-control&view=nodes&item=node-3&section=firewall&state.mission-control.nodeFirewall=not%20read), [inactive](http://127.0.0.1:5800/?panel=mission-control&view=nodes&item=node-3&section=firewall&state.mission-control.nodeFirewall=inactive) |
+
+### Projects
+
+[The list](http://127.0.0.1:5800/?panel=mission-control&view=projects) opens with Production deployments and Project vulnerabilities. The second counts what is vulnerable in projects; its last name, "On machines", has the rest of the Dashboard's number and leads to Nodes. An advisory marks every project that has it.
+
+- **List bar:** search (name, slug, code, branch, repository). By name at first.
+
+| Column | Width | From | Content |
+| --- | --- | --- | --- |
+| Name | shares the rest | | |
+| Slug | shares the rest | 900px | |
+| Default branch | 144px | 700px | |
+| Last deployment | 156px | | of what is in production: how long ago; "Failed 18m ago" red; "Running" blue |
+| Vulnerabilities | 184px | 620px | as on Nodes; below that width in the second line, where there are any |
+| Instances | 108px | | how many |
+
+[A project](http://127.0.0.1:5800/?panel=mission-control&view=projects&item=orbit):
+
+- **Overview:** at most three rows: Production deployments, with what the time from merge to live was made of; its vulnerabilities, where there are any; then Tasks finished, by title with when, else Visitors, by page ([one without vulnerabilities](http://127.0.0.1:5800/?panel=mission-control&view=projects&item=lumen)). One more or fewer of less than ten has no colour. Then Properties, Instances and Schedules. The code of three capitals is changed where it stands; Save shows once there is something to save.
+- **[Dependencies](http://127.0.0.1:5800/?panel=mission-control&view=projects&item=orbit&section=dependencies):** the lockfile in a selector as wide as the page, what is known about it, then Versions and Findings as a switch over their table, which stands on the page. More rows load near the end.
+- **[Documents](http://127.0.0.1:5800/?panel=mission-control&view=projects&item=orbit&section=documents):** the tree fills the page under the tabs; an open document takes its place and the tree stands at its right, 300px, or below 720px one of the two. Its tabs are Content, Version history and Details; ⌘S saves. Leaving a draft asks first.
+
+| State | |
+| --- | --- |
+| List | [loading](http://127.0.0.1:5800/?panel=mission-control&view=projects&state.mission-control.projectsState=loading), [failed](http://127.0.0.1:5800/?panel=mission-control&view=projects&state.mission-control.projectsState=error), [none](http://127.0.0.1:5800/?panel=mission-control&view=projects&state.mission-control.projectsState=empty), [one row failed](http://127.0.0.1:5800/?panel=mission-control&view=projects&state.mission-control.dashboardState=one%20part%20failed), [new](http://127.0.0.1:5800/?panel=mission-control&view=projects&state.mission-control.dashboardState=new) |
+| Dependencies | `state.mission-control.dependenciesState`: `loading`, `error`, `unavailable`, `stale`, `no report`, `results changed`, `more failed`, `PR unknown`, `no PR` |
+| Documents | `state.mission-control.documentsState`: `loading`, `error`, `empty`, `more failed`; `documentsExtension`: `on`, `loading`, `off` |
+| The code is refused | `state.mission-control.projectCode=fails` |
+
+### Instances
+
+[The list](http://127.0.0.1:5800/?panel=mission-control&view=instances) opens with Visitors and Production deployments. Their names are projects, and mark the project's instance in production; one in development has no part in them.
+
+- **List bar:** search (name, project, node, branch, domain, status); Node, Project and Status; once one is set "5 of 20", which resets them.
+
+| Column | Width | From | Content |
+| --- | --- | --- | --- |
+| Project | shares the rest | | below 632px `project/name` |
+| Name | shares the rest | 632px | a generated name is shortened in the middle |
+| Node | 96px | 632px | |
+| Placement | 128px | 900px | |
+| Domain | shares the rest | 632px | |
+| Status | 120px | | Active; Creating blue; Failed red |
+
+An instance [in production](http://127.0.0.1:5800/?panel=mission-control&view=instances&item=lumen-production) and [in development](http://127.0.0.1:5800/?panel=mission-control&view=instances&item=orbit-instance-filters):
+
+- **Facts:** status, Awake or Asleep, the domain, which opens it, with its copy button.
+- **Actions:** the period, on Overview only; "⋯" with Deploy, Profile, Sleep or Wake, and Enable or, red, Disable analytics.
+- **Overview, in production:** Visitors by page, Production deployments by what they waited for. **In development:** CPU and Memory as a share of its machine, the same as on the machine's page, by its processes and "Its other programs"; they mark their line in Processes.
+- **Then** Properties beside Top pages, which follow the page's period; Deployments, seven rows high with a fade where there are more; the operation that runs or ran last; Processes; Schedules; Queue and its Jobs; the application log. What an instance does not have has no card.
+- **[A deployment](http://127.0.0.1:5800/?panel=mission-control&view=instances&item=orbit-production&section=deployment&sub=4131)** has its state under the title, Properties, and its log, which a phase narrows.
+- **Dependencies** are the project's, for this instance's checkout.
+
+| State | |
+| --- | --- |
+| List | [loading](http://127.0.0.1:5800/?panel=mission-control&view=instances&state.mission-control.instancesState=loading), [failed](http://127.0.0.1:5800/?panel=mission-control&view=instances&state.mission-control.instancesState=error), [none](http://127.0.0.1:5800/?panel=mission-control&view=instances&state.mission-control.instancesState=empty), [one row failed](http://127.0.0.1:5800/?panel=mission-control&view=instances&state.mission-control.dashboardState=one%20part%20failed), [new](http://127.0.0.1:5800/?panel=mission-control&view=instances&state.mission-control.dashboardState=new) |
+| Instance | [its last deployment failed](http://127.0.0.1:5800/?panel=mission-control&view=instances&item=harbor-production), [setup failed](http://127.0.0.1:5800/?panel=mission-control&view=instances&item=harbor-dev), [being created](http://127.0.0.1:5800/?panel=mission-control&view=instances&item=compass-production), [asleep](http://127.0.0.1:5800/?panel=mission-control&view=instances&item=ledger-dev), [visitors not readable](http://127.0.0.1:5800/?panel=mission-control&view=instances&item=atlas-production), [partly unavailable](http://127.0.0.1:5800/?panel=mission-control&view=instances&item=orbit-production&state.mission-control.instanceState=partly%20unavailable), [its machine does not measure it](http://127.0.0.1:5800/?panel=mission-control&view=instances&item=orbit-instance-filters&state.mission-control.eachInstance=not%20measured) |
+| Its log | `state.mission-control.instanceLog`: `empty`, `not read`, `revoked` |
+| An action that does not start | `state.mission-control.instanceAction=fail` |
+| Profile | `state.mission-control.instanceProfile`: `ok`, `request fails`, `not profiled`, `loading` |
+
 ## Mission Control pages
 
-Still being designed: do not build from it yet. Tasks and Pull requests are described here. Every other page is a folder in
-[`src/mock/mission-control/`](src/mock/mission-control/README.md), which says how to build one in the lab.
+The navigation is approved. The rest of this section is about Tasks and Pull requests, which are still being designed: do not build from it yet. Every other page is a folder in
+[`src/mock/mission-control/`](src/mock/mission-control/README.md), which says how to build one in the lab; of these the [approved ones](#the-approved-pages-of-mission-control) have their own section.
 
 ### Navigation
 
-- **Sections:** Dashboard; Infrastructure (Nodes, Routes, Firewall, Runners); Workloads (Tasks, Pull requests, Projects, Instances, Processes, Schedules, Databases); History (Operations, Activity); Extensions (AI router, while it is on). Only Tasks and Pull requests open in the lab.
+- **Sections:** Dashboard; Infrastructure (Nodes, Routes, Firewall, Runners); Workloads (Tasks, Pull requests, Projects, Instances, Processes, Schedules, Databases); History (Operations, Activity); Extensions (AI router, while it is on).
 - **Sidebar, from 720px of panel width:** 208px with a line at its right, its own scroll. Rows are 32px with 10px corners, 2px apart, 4px from the panel's edge and from the line, 13/20, with a 14px icon on the middle of the thread list's marks and the label at the x of its titles. Headings start and counts end as far from a row's edge as the icon does, 10.5px. The sections menu of a narrow panel has the same positions in its 28px items. The current row has the selected fill, a hovered one the hover fill, as in the thread list. Headings 12/20 muted. Counts 12/20 muted at the row's end, with a 6px amber or red dot before them when the section has a problem.
 - **Bar, below 720px:** the 37px [page bar](#panel-bars), 8px gap: a button (`list`) in a container that opens a 200px menu with the same sections, then the section's name, or the breadcrumbs on a detail page.
 - **Breadcrumbs:** `Tasks / ORB-303`, `Pull requests / #4893`; 13/20, 12px from the edge in the 37px bar on top of the page. The first word is a muted link back to the list, the second medium. No database ID.
@@ -693,7 +903,7 @@ It follows its own page width.
 
 `npm run check:mission-control` proves this section and the [parts](#parts) it is built from. It builds the lab and serves that build, so nothing reloads under it, opens every page, tab, menu, prompt and state, wide and narrow, dark and light, edits with real clicks and keys, reads what the browser drew, and fails on anything else. Its few exceptions stand on top of `scripts/check-mission-control.mjs` with their reasons. It takes about a minute. Add a word such as `board` or `318` to check only what has it in its name (one that matches nothing fails and lists the names), or the address of a lab that already runs. It needs Chrome (`CHROME_PATH`).
 
-The other pages' views are in `scripts/check-mission-control-pages.mjs` (`page nodes` and so on). They are held to what those pages share: no errors, nothing sideways, the bar's measures, one left line, one colour for a state's word, a sidebar dot that matches its page, and one spelling for a column or property.
+The other pages' views are in `scripts/check-mission-control-pages.mjs` (`page nodes` and so on). They are held to what those pages share: one order on every page of one thing, one style for every table, rows with the Dashboard's numbers, no errors, nothing sideways, the bar's measures, one left line, one colour for a state's word, a sidebar dot that matches its page, and one spelling for a column or property.
 
 ## Live GPUI states
 

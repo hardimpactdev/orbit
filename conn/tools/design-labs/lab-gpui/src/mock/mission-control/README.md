@@ -173,72 +173,25 @@ addresses.
 
 ## The Dashboard
 
-It says how it is going, what is changing and whether everything is safe, never what there is: records have pages. Do
-not add a list or a bare count to it.
+What it shows, its measures, its states and what Orbit cannot measure yet are specified in
+[the lab's README](../../../README.md#dashboard). It says how it is going, what is changing and whether everything is
+safe, never what there is: do not add a list or a bare count to it. In the lab:
 
-- **Verdict:** the only larger line of Mission Control, 22/28. "All is well.", or the two worst problems and how many
-  more, each a link, with a red or amber icon in a column of its own, so that every line starts under the first letter.
-  A machine that is gone comes first, then what is vulnerable and needs a
-  person, then a site that could not go live. Under it always something about safety ("No known vulnerability needs
-  you."), then what will need a person: a limit or a disk that runs out. "11 more are broken" leads to
-  `section=critical`, what needs a look to `section=warnings`.
-- **One recording:** every row under it is on one time, and reads from left to right as *what* it came to, *when* that
-  was and *which* projects, kinds, models or machines were behind it. The period in the bar is that of the whole page
-  and moves no row. The axis stays while the rows scroll.
-- **Order:** by what the person who uses it values. Tasks finished, operations; how busy the machines are (CPU, memory,
-  disk), then how healthy everything is (vulnerabilities, updates); visitors and deployments, which are the same
-  projects; tokens and the AI limits, last, because time turns round there.
-- **A moment:** pointing at a chart draws one line through all of them, and every number on the page becomes that
-  moment's. On the axis the arrow keys do the same, up and down go through the machines, Escape gives the period back.
-  A finger leaves the moment to be read, and does not open the page.
-- **A name:** pointing at one draws its part in every row that has it: a project's tasks, visitors and deployments, a
-  machine's CPU, memory and disk. A machine's line can be pointed at too.
-- **The week ahead:** the last row looks the other way. A line is as long as an AI limit lasts at the rate of now, and
-  amber from there until it starts again.
-- **Forms:** columns for what happened, each a step of the Tasks page's line with its soft fill, the running one
-  lighter; a level, steps without a gap, for how many there are; a line per machine, on a full scale from 0 to 100%,
-  for how full. A line and a level break where nothing was measured. Nothing has a legend: the names are beside the
-  lines.
-- **One row, one count:** its title, its number, its columns and the figure at their peak are of the same thing. A
-  second number, as large, is a part of it or what is left of it: failed, needs you, behind. Red ones are also the foot
-  of the chart. Times beside names stand under a line that adds them up in words.
-- **Vulnerabilities:** each known one counts once, however many packages, projects and machines have it. Its state
-  follows from facts (`standingOf` in `safety.ts`):
-
-  | | when |
-  | --- | --- |
-  | needs you | critical or high, runs in production where the internet reaches it, and Orbit is not about to remove it: its task stopped for a decision or a restart, did not begin within a day, or takes more than 2 days (critical) or 7 (high); or there is no fix and it is used in attacks |
-  | being fixed | a task or a maintenance run is on it |
-  | no fix yet | Orbit takes the fix once there is one |
-  | accepted | by a person, until a date |
-  | can wait | the rest: less serious, or not reachable. The weekly round takes it |
-
-  Only the first is red. Three have a name, the others are one line that says there is nothing to do, or how many of
-  them need you.
-- **Updates:** the number and the columns are what Orbit brought by itself, the second number what is behind. A restart
-  is the one thing there that waits for a person, so it is amber.
-- **Colour:** grey. Red is what failed or needs a person, amber what runs out or waits, blue with its turning icon what
-  is being worked on. The machines that lead a row have a hue, violet `#9585dc` / `#6f5fcb` or teal `#2ea39a` /
-  `#008f84`, the same in all rows; there are only two, and a third leader has the text's colour. From 7 machines the
-  others stand back.
-- **Words** under a number say what it means, in sentence case. A change under 5% has no colour.
-- **Heights:** a row is 88px, 93px with four names, whose lines are 20px. In a window of 1500 by 900 everything down to
-  Updates is in view. A higher window's room is shared by all rows.
-- **Narrow:** below 760px of page width the names keep only their number, or their state, below 620px a chart stands
-  under its number and names.
 - **Data:** `history.ts` makes 60 days, hour by hour, from the other pages' records: Tasks' totals, the instances'
   deployments and visitors, the day's operations, the machines' disks. `safety.ts` has the vulnerabilities and updates,
   with a project's findings, a machine's tools and its restart from their pages. `outlook.ts` says when something runs
   out, `tracks.ts` what each row says. A new row is an entry there. Advisories and their packages are invented: ids
   begin with `EXA-`, packages with `@example/` or `example-`.
-- **States:** `state.mission-control.dashboardState` is `ready`, `one warning`, `all clear`, `all safe`, `gap`, `new`,
-  `15 machines`, `real amounts` (15 machines, 30 projects, 143 vulnerabilities), `lookup failed`, `one part failed`,
-  `loading` or `error`; `dashboardPeriod` is `24h`, `7d` or `30d`.
+- **One row, one count:** its title, its number, its columns and the figure at their peak are of the same thing. A
+  second number, as large, is a part of it or what is left of it. Times beside names stand under a line that adds them
+  up in words. Words under a number say what it means, in sentence case.
+- **States:** `state.mission-control.dashboardState` and `dashboardPeriod`; their values are in the specification.
 
 ## Rows on a resource's page
 
 A page of a resource opens with those of the Dashboard's rows that are about it, one to three, and its list stands under
-them. A page for which nothing is measured has none.
+them. A page for which nothing is measured has none. How they look and work is
+[specified](../../../README.md#what-they-share); this is how to make them.
 
 | | the list opens with | a thing's own page opens with |
 | --- | --- | --- |
