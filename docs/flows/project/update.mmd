@@ -19,7 +19,7 @@ sequenceDiagram
   %%> Request:
   %%> - `PATCH /api/v1/projects/{project}` and one or more updatable fields (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`, `instructions`, `mail`, `php_version`, `bun_version`, `external_domains`, `egress_allow_domains`, `app_bundle_ids`, `nested_fleet`)
   %%> - omitted fields stay unchanged; `external_domains` or `app_bundle_ids` replaces that list and `[]` clears it; `null` clears `instructions`, `php_version`, `bun_version` and `nested_fleet`; unknown fields and `null` for any other core field are refused (`422 validation.failed`)
-  %%> - with the Tasks extension enabled, the request may also set its Project settings `task_check` and `task_runner`, and each takes `null`: `task_check: null` clears the check, and `task_runner: null` clears the runner; `task_check` otherwise takes a nonblank command of at most 8192 bytes, containing no NUL characters
+  %%> - with the Tasks extension enabled, the request may also set its Project settings `task_mode` (`manual` or `autopilot`, the mode of new tasks that name none), `task_check` and `task_runner`. The last two take `null`: `task_check: null` clears the check, and `task_runner: null` clears the runner; `task_check` otherwise takes a nonblank command of at most 8192 bytes, containing no NUL characters
   %%> - a Tasks setting while the Tasks extension is disabled is refused (`409 extension.disabled`)
   Note over G: Authenticate and load Project<br/>WireGuard peer · lookup by slug
   %%> Requirements:

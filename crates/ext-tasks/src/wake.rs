@@ -55,6 +55,8 @@ pub(crate) struct WakeState {
     in_flight: Mutex<HashMap<String, Vec<i64>>>,
     /// The tasks whose running Linux wake was admitted without slots ([`Unslotted`]).
     unslotted: Mutex<HashSet<i64>>,
+    /// The tasks whose wake a Mac refused at its VM limit, and the Mac capacity epoch it happened in ([`refused`]).
+    refused: Mutex<(u64, HashSet<i64>)>,
 }
 
 impl Default for WakeState {
@@ -63,6 +65,7 @@ impl Default for WakeState {
             pending: tokio::sync::watch::Sender::new(0),
             in_flight: Mutex::default(),
             unslotted: Mutex::default(),
+            refused: Mutex::default(),
         }
     }
 }
@@ -178,6 +181,33 @@ pub(crate) async fn settled_claims() {
     crate::queue::linux_wakes_settled().await;
 }
 
+/// Records that a Mac refused `task`'s wake at its VM limit.
+async fn refuse(task: i64) {
+    let epoch = crate::queue::mac_epoch().await;
+    let state = state().await;
+    let mut refused = state
+        .refused
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if refused.0 != epoch {
+        *refused = (epoch, HashSet::new());
+    }
+    refused.1.insert(task);
+}
+
+/// Whether a Mac refused `task`'s wake at its VM limit and no Mac capacity changed since. Only the Mac queue tries it
+/// again then ([`drain_mac`]): an owner's freed slot is no VM capacity, and two refused wakes of one owner would
+/// otherwise start each other without end.
+pub(crate) async fn refused(task: i64) -> bool {
+    let epoch = crate::queue::mac_epoch().await;
+    let state = state().await;
+    let refused = state
+        .refused
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    refused.0 == epoch && refused.1.contains(&task)
+}
+
 /// The task instances on `node` whose wake holds its slots until it settles, recorded in core or not. Core counts each
 /// once beside its own records ([`orbit_extension::Extension::claimed_linux_wakes`]).
 pub(crate) async fn claimed_on(node: &str) -> Vec<i64> {
@@ -272,7 +302,7 @@ pub(crate) async fn drain_mac(host: &Arc<dyn Host>) -> HostResult<()> {
 
 /// Where a task instance runs, which decides what its wake waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Platform {
+pub(crate) enum Platform {
     Linux,
     Mac,
 }
@@ -597,6 +627,10 @@ async fn admit_requested(host: &Arc<dyn Host>, task: i64, lock: HostLock) -> Hos
         crate::merged::schedule(task);
         return Ok(());
     }
+    // While its owner runs another task, the wake waits for that one and keeps no node's slots from others.
+    if owner_holder(task).await?.is_some() {
+        return yield_slots(host, task).await;
+    }
     let hold = match claim_linux_slot(&state().await, &**host, task, Asker::Request).await? {
         SlotAdmission::Ready(hold) => hold,
         SlotAdmission::Deferred(_) => return Ok(()),
@@ -604,8 +638,26 @@ async fn admit_requested(host: &Arc<dyn Host>, task: i64, lock: HostLock) -> Hos
     match begin(host, task, lock, None, hold).await {
         // A rolled-back admission leaves the original wake request deferred.
         Err(error) if error.code == orbit_extension::INSTANCE_TASK_CAPACITY_REACHED => Ok(()),
+        Err(error) if error.code == crate::owner::BUSY => yield_slots(host, task).await,
         result => result.map(drop),
     }
+}
+
+/// Ends the wait for slots of a wake that cannot use them now, so its node takes others. The request stays.
+async fn yield_slots(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
+    if stop_waiting(task).await? {
+        crate::queue::wake_linux(host).await;
+    }
+    Ok(())
+}
+
+/// The other task of `task`'s owner that keeps `task` from waking: an owner may hold one slot only. The safety wake of a
+/// teardown runs whatever else the owner runs.
+async fn owner_holder(task: i64) -> HostResult<Option<i64>> {
+    if store::teardown(task).await?.is_some() {
+        return Ok(None);
+    }
+    crate::owner::holder(&tasks::find(task).await?, crate::owner::Asks::Wake).await
 }
 
 /// Serialize with wake admission so a queued request cannot claim a slot between the check and removal.
@@ -659,8 +711,12 @@ impl Request {
 }
 
 /// A Mac wake consumes a durable slot. Check the original host and take the slot
-/// inside the same transaction as the wake marker, before dispatch can begin.
+/// inside the same transaction as the wake marker, before dispatch can begin. On either platform the task's owner must
+/// hold no other slot ([`owner_holder`]).
 async fn claim_wake_slot(host: &dyn Host, task: i64) -> HostResult<()> {
+    if let Some(holder) = owner_holder(task).await? {
+        return Err(crate::owner::busy(holder));
+    }
     let Some(binding) = store::task_instance(task).await? else {
         return Ok(());
     };
@@ -784,6 +840,14 @@ async fn wake(
     if !completion_handled {
         crate::merged::after_hold(task).await?;
     }
+    // Its owner's slot is free again. A wake the Mac refused at its VM limit stays requested and waits for new capacity
+    // ([`refused`]), and one core sent back signalled the Linux queue, which looks at the owner's other wakes too.
+    if let Err(error) = &woken
+        && (error.code == INSTANCE_VM_LIMIT_REACHED
+            || matches!(store::wake_requested(task).await, Ok(false)))
+    {
+        crate::owner::released(host, task).await;
+    }
     woken
 }
 
@@ -856,6 +920,9 @@ async fn wake_and_resume(
         })
     };
     let lock = host.lock(SLUG, &task.to_string()).await?;
+    if woken.is_ok() {
+        workflow::gate::touch(task).await?;
+    }
     if let Err(error) = &woken
         && error.code == INSTANCE_VM_LIMIT_REACHED
         && let Some(instance) = instance
@@ -863,6 +930,7 @@ async fn wake_and_resume(
     {
         // Apple refused the start. Keep automatic work (including a safety wake)
         // pending until a real capacity event. Do not signal this release as new capacity.
+        refuse(task).await;
         tasks::transaction(async {
             store::release_refused_slot(task, instance).await?;
             if request.is_some_and(|r| r.retry) && store::teardown(task).await?.is_none() {

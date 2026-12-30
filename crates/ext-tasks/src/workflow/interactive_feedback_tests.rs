@@ -699,7 +699,7 @@ fn serve_preview(fake: &Fake) -> String {
 async fn linux_interactive(fake: &Fake, group: &Row) -> tasks_store::TaskInstance {
     let binding = tasks_store::task_instance(group.id).await.unwrap().unwrap();
     assert!(binding.host.is_none());
-    assert!(group.mode.is_interactive());
+    assert!(group.mode.is_manual());
     let url = serve_preview(fake);
     reserve(group.id).await;
     let preview = lifecycle::preview(fake, group, &binding)
@@ -1425,6 +1425,7 @@ async fn legacy_approval() -> i64 {
     let group = task_with_instance().await;
     super::park_tests::approved(&group).await;
     legacy_repair(group.id, "completed", review_only()).await;
+    super::conflict_tests::assessed_before_digests(group.id).await;
     group.id
 }
 

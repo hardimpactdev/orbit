@@ -81,8 +81,18 @@ mod feedback_ci_charge_migration;
 #[path = "../database/migrations/2026_12_20_995000_nullable_task_feedback_fixup_subtask.rs"]
 mod feedback_fixup_migration;
 mod groups;
+mod interventions;
 mod lifecycle;
 mod maintenance;
+/// The migration to the `manual` and `autopilot` modes, for the test that every task keeps the mode it ran in.
+#[cfg(test)]
+#[expect(dead_code, reason = "the test runs only its statements again")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "the test reads the statements from the migration itself, which `tasks_migrations` also loads"
+)]
+#[path = "../database/migrations/2026_12_30_960000_manual_task_mode.rs"]
+mod manual_mode_migration;
 mod merge;
 mod merged;
 mod metrics;
@@ -97,6 +107,7 @@ mod model;
 #[path = "../database/migrations/2026_12_24_950000_number_tasks.rs"]
 mod number_migration;
 mod objective;
+mod owner;
 mod park;
 mod pricing;
 mod problem;
@@ -240,6 +251,8 @@ impl Extension for Tasks {
             resolve_conflicts_route,
         );
         route.post("task:wake", "/tasks/{task}/wake", wake_route);
+        route.post("task:step", "/tasks/{task}/step", step_route);
+        route.post("task:park", "/tasks/{task}/park", park_route);
         route.put(
             "task:model-set",
             "/tasks/{task}/models/{role}",
@@ -339,7 +352,7 @@ impl Extension for Tasks {
     }
 
     fn scheduled_work(&self) -> &'static [ScheduledWork] {
-        static WORK: [ScheduledWork; 6] = [
+        static WORK: [ScheduledWork; 7] = [
             ScheduledWork {
                 period: workflow::ACTIVE_TURN_RECONCILE_PERIOD,
                 tick: || Box::pin(workflow::reconcile_active_turns_tick()),
@@ -373,6 +386,11 @@ impl Extension for Tasks {
             ScheduledWork {
                 period: metrics::REFRESH_PERIOD,
                 tick: || Box::pin(workflow::refresh_active_turns_tick()),
+                while_disabled: false,
+            },
+            ScheduledWork {
+                period: std::time::Duration::from_mins(1),
+                tick: || Box::pin(park::idle_gates()),
                 while_disabled: false,
             },
         ];
@@ -509,6 +527,7 @@ impl Extension for Tasks {
             runner::PROJECT_SETTING,
             maintenance::settings::AUTO_MERGE,
             maintenance::settings::MAINTENANCE,
+            maintenance::settings::TASK_MODE,
         ]
     }
 
@@ -553,6 +572,7 @@ impl Extension for Tasks {
             runner::set_project(project, &changes).await?;
             if changes.contains_key(maintenance::settings::AUTO_MERGE)
                 || changes.contains_key(maintenance::settings::MAINTENANCE)
+                || changes.contains_key(maintenance::settings::TASK_MODE)
             {
                 maintenance::settings::update(project, &changes).await?;
             }
@@ -628,6 +648,7 @@ async fn reconcile_tasks() -> HostResult<()> {
         // Before any workflow step pulls usage to price.
         pricing::sync_approved().await?;
         store::reconcile_parked_slots(None).await?;
+        workflow::gate::adopt_all(&*host).await?;
         workflow::reconcile(&host).await?;
         // A running task a restart cut off before its first turn was saved waits for `task:start`.
         lifecycle::flag_stranded(&*host).await?;
@@ -942,6 +963,34 @@ async fn finish_route(
     .await
 }
 
+/// `task:step` takes the next step of a manual task from the gate it is paused at.
+async fn step_route(
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+    body: Bytes,
+) -> HostResult<Response> {
+    lifecycle::step(
+        host.into(),
+        tasks::task_id(&json!(task))?,
+        workflow::gate::StepInput::parse(&body)?,
+    )
+    .await
+}
+
+/// `task:park` puts the awake task instance of an idle manual task to sleep and frees its slot.
+async fn park_route(
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+    body: Bytes,
+) -> HostResult<Response> {
+    lifecycle::park(
+        host.into(),
+        tasks::task_id(&json!(task))?,
+        workflow::gate::parse_park(&body)?,
+    )
+    .await
+}
+
 async fn cancel_route(
     host: Inject<dyn Host>,
     Path(task): Path<String>,
@@ -1128,6 +1177,7 @@ mod tests {
                 issue: None,
                 runner: None,
                 mode: None,
+                owner: None,
                 ready_at: None,
             },
             Utc::now(),
@@ -1482,6 +1532,7 @@ mod tests {
                 issue: None,
                 runner: None,
                 mode: None,
+                owner: None,
                 ready_at: None,
             },
             Utc::now(),
@@ -1769,6 +1820,7 @@ mod tests {
                 issue: None,
                 runner: None,
                 mode: None,
+                owner: None,
                 ready_at: ready_at.map(|s| t0 + chrono::Duration::seconds(s)),
             },
             t0,

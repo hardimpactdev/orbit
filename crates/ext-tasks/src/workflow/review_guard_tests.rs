@@ -765,6 +765,7 @@ async fn review_progress_survives_join_and_resume(_app: Application) {
         round.clone(),
         Uuid::now_v7(),
         "Merge main.",
+        crate::conflict::Source::Event,
     ))
     .await
     .unwrap();
@@ -805,6 +806,7 @@ async fn review_progress_survives_join_and_resume(_app: Application) {
         MergeRound { head, ..round },
         Uuid::now_v7(),
         "Merge main.",
+        crate::conflict::Source::Event,
     ))
     .await
     .unwrap();
@@ -918,6 +920,7 @@ async fn the_third_review_is_the_last_across_replays_a_reload_and_a_conflict(_ap
             round,
             Uuid::now_v7(),
             "Merge main.",
+            crate::conflict::Source::Event,
         ))
         .await
         .unwrap();
@@ -1116,6 +1119,7 @@ async fn a_held_ci_repair_costs_nothing() {
                         round,
                         Uuid::now_v7(),
                         "Merge main.",
+                        crate::conflict::Source::Event,
                     ))
                     .await
                     .unwrap();
@@ -1497,6 +1501,7 @@ async fn an_upgrade_with_a_rejected_draft_keeps_every_earlier_finding() {
                             round,
                             Uuid::now_v7(),
                             "Merge main.",
+                            crate::conflict::Source::Event,
                         ))
                         .await
                         .unwrap();
@@ -1860,13 +1865,15 @@ async fn interactive_edit_turns_do_not_count_and_the_review_after_finish_does(_a
             status: "running",
             issue: None,
             runner: None,
-            mode: Some(crate::model::TaskMode::Interactive),
+            mode: Some(crate::model::TaskMode::Manual),
+            owner: None,
             ready_at: None,
         },
         Utc::now(),
     )
     .await
     .unwrap();
+    crate::annotation::created_for_test(id).await;
     assert!(prepare_start(id).await.unwrap());
 
     // Four edit turns, each delivering a commit, as task:turn sends them.
@@ -3084,7 +3091,7 @@ async fn admits(task: i64, head: &Commit) -> bool {
 /// turn, and again for the next such update, always from the one original receipt.
 #[laravel::test(app = super::wake_tests::app)]
 async fn clean_update_carries_once(_app: Application) {
-    let (task, fake) = repaired(Obstacle::None).await;
+    let (task, fake) = Box::pin(repaired(Obstacle::None)).await;
     let host = fake.host();
     let (approved, update, tip) = (sha(1), sha(2), sha(3));
     let expected = |candidate: &Commit, onto: &Commit, published_base: &Commit| BaseUpdate {
@@ -3303,7 +3310,7 @@ async fn clean_update_carries_nothing_past_an_obstacle() {
     ] {
         super::wake_tests::app()
             .scope(async || {
-                let (task, fake) = repaired(obstacle).await;
+                let (task, fake) = Box::pin(repaired(obstacle)).await;
                 let turns = || {
                     fake.calls()
                         .iter()
@@ -3344,7 +3351,7 @@ async fn clean_update_carries_nothing_past_an_obstacle() {
 /// until the jobs of exactly that head are verified. A review of the head itself settles it, as its reviewer saw them.
 #[laravel::test(app = super::wake_tests::app)]
 async fn clean_update_keeps_the_hosted_ci_requirement(_app: Application) {
-    let (task, fake) = repaired(Obstacle::Hosted).await;
+    let (task, fake) = Box::pin(repaired(Obstacle::Hosted)).await;
     let update = sha(2);
     assert_eq!(count(CARRIES, task).await, 1);
     assert!(!fake.calls().contains(&"task_turn"));

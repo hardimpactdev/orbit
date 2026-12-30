@@ -25,7 +25,7 @@ curl -s -X POST "$HUB/api/v1/tasks/1/cancel"
 
 Read the Operation result to confirm teardown.
 
-- **Preview**: Destroying the Instance withdraws its own Routes, so an interactive Linux task's private preview stops answering with its copy, and `interactive.preview` becomes null. Only the Route bound to the task's Instance goes.
+- **Preview**: Destroying the Instance withdraws its own Routes, so a manual Linux task's private preview stops answering with its copy, and `interactive.preview` becomes null. Only the Route bound to the task's Instance goes.
 - **Retry**: When the Instance cannot be destroyed, the Operation fails and the task keeps its status and its slot. Repeat `task:cancel` to retry. On a cancelled task it finds nothing left and succeeds.
 - **Closed pull request.** A close without merge triggers cancellation after a live recheck. Reopening before that check prevents automatic cancellation. A cancellation already held for unsaved work is not repeated by itself. Reopening after teardown cannot restart the task.
 - **History**: The task's subtasks, receipts, agents and usage stay readable with [`task:show`](/api/task/show) and [`task:agent:list`](/api/task/agent-list).

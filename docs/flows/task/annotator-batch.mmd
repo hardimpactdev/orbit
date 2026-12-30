@@ -38,7 +38,7 @@ sequenceDiagram
     G->>D: One transaction<br/>reserve the Project · create the task · record the batch
     %%> What it does:
     %%> - takes the Project's annotator reservation, one per `(project_id, annotator)`, in the database
-    %%> - creates an interactive task in `backlog`: its title and brief from `title` and `brief` or from the annotations, cut to 160 and 8000 characters; without `objectives` one review objective, `annotations-addressed`
+    %%> - creates a `manual` task in `backlog`, without an owner. It edits in turns of its own and has no gates: its title and brief from `title` and `brief` or from the annotations, cut to 160 and 8000 characters; without `objectives` one review objective, `annotations-addressed`
     %%> - Entry 1 records the private source link `conn://thread/{environment}/{thread}`, read back only with Hub access
     %%> - records the requested start (`start_requested_at`) and the batch as `created`
     %%> - a concurrent batch that took the Project first rolls this one back (`409 tasks.reservation_taken`; retry the batch)

@@ -730,7 +730,9 @@ async fn started() -> (i64, std::sync::Arc<wake_tests::Fake>, String, String) {
     let workflow = queue(&group, Role::Implementer, None, "Go.").await.unwrap();
     store::save(group.id, &workflow).await.unwrap();
     let fake = wake_tests::fake("awake").await;
-    start_claimed(&fake.host(), group.id).await.unwrap();
+    Box::pin(start_claimed(&fake.host(), group.id))
+        .await
+        .unwrap();
     let first = wake_tests::handoff_in(&prompts(&fake)[0]);
     let thread = wake_tests::thread_of(group.id).await;
     (group.id, fake, thread, first)
@@ -1271,6 +1273,7 @@ pub(super) async fn insert_task(parent: Option<(i64, i64)>) -> Row {
             issue: None,
             runner: None,
             mode: None,
+            owner: None,
             ready_at: None,
         },
         Utc::now(),
@@ -1460,7 +1463,7 @@ async fn check(task: i64) {
             .code,
         "tasks.stale_check"
     );
-    tasks::transaction(async {
+    Box::pin(tasks::transaction(async {
         let workflow = checking(task, candidate.handoff_id, &candidate.commit).await?;
         let check = task_checks::Observation::live(
             candidate.handoff_id,
@@ -1479,7 +1482,7 @@ async fn check(task: i64) {
             }),
         );
         checked_delivery(task, workflow, candidate.commit, &check).await
-    })
+    }))
     .await
     .unwrap();
 }
@@ -1990,6 +1993,7 @@ async fn running_task(title: &'static str) -> i64 {
             issue: None,
             runner: None,
             mode: None,
+            owner: None,
             ready_at: None,
         },
         Utc::now(),
@@ -2383,7 +2387,7 @@ async fn interactive_workflow_pauses_in_idle_between_turns_and_preserves_old_row
     .unwrap()
     .unwrap();
     let old = tasks::find(old_id).await.unwrap();
-    assert_eq!(old.mode, crate::model::TaskMode::Automated);
+    assert_eq!(old.mode, crate::model::TaskMode::Autopilot);
     assert_eq!(interactive_view(&old).await.unwrap(), Value::Null);
     let old_wf: Workflow = serde_json::from_value(json!({
         "work": old_id,
@@ -2404,13 +2408,15 @@ async fn interactive_workflow_pauses_in_idle_between_turns_and_preserves_old_row
             status: "running",
             issue: None,
             runner: None,
-            mode: Some(crate::model::TaskMode::Interactive),
+            mode: Some(crate::model::TaskMode::Manual),
+            owner: None,
             ready_at: None,
         },
         Utc::now(),
     )
     .await
     .unwrap();
+    crate::annotation::created_for_test(interactive_id).await;
     assert!(prepare_start(interactive_id).await.unwrap());
     let (agent_id, thread_id) = accept(
         interactive_id,
@@ -2469,7 +2475,8 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
             status: "running",
             issue: None,
             runner: None,
-            mode: Some(crate::model::TaskMode::Interactive),
+            mode: Some(crate::model::TaskMode::Manual),
+            owner: None,
             ready_at: None,
         },
         Utc::now(),
@@ -2489,6 +2496,8 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
     .unwrap();
     let req_id = Uuid::new_v4();
     let wf = Workflow {
+        gate: None,
+        instruction: None,
         keeps_history: true,
         check_failures: 0,
         last_failed_check_commit: None,
@@ -2506,6 +2515,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
         legacy: None,
         review: ReviewRounds::default(),
         only_work: None,
+        manual: None,
         interactive: Some(InteractiveWorkflow {
             turns: 1,
             last_request: Some(InteractiveRequest {
@@ -3381,7 +3391,7 @@ async fn task_objective_integrated_delivery_and_independent_review(_app: Applica
     assert_eq!(evidence["deliveries"][0]["reported_checks"], json!([]));
     assert_eq!(evidence["checks"], json!([]));
     assert_eq!(evidence["reviews"], json!([]));
-    check(task).await;
+    Box::pin(check(task)).await;
     let reviewer = accept(
         task,
         "review",

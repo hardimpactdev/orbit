@@ -39,6 +39,8 @@ const INSTANCE_TIMEOUT: Duration = Duration::from_hours(2);
 const PROVISION: &str = "tasks.provision";
 const TURN: &str = "tasks.turn";
 const FINISH: &str = "tasks.finish";
+const STEP: &str = "tasks.step";
+const PARK: &str = "tasks.park";
 /// Core clone admission's refusal while the Project's default is creating, refreshing, failed or catching up.
 const SEED_IN_FLIGHT: &str = "instance.default_seed_in_flight";
 
@@ -223,15 +225,14 @@ struct WaitingView {
     message: String,
 }
 
-/// Where a task's Instance runs: on its macOS runner, or on a Linux copy of the Project's default. An interactive
-/// task with a macOS runner always starts on it; without one it starts on Linux only for a web-serving Project, with a
-/// private preview. Any other interactive task is refused and never falls back to a Linux Instance.
+/// Where a task's Instance runs: on its macOS runner, or on a Linux copy of the Project's default. A manual task's Linux
+/// copy of a web-serving Project has a private preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Target {
     Mac(runner::Runner),
     Linux {
-        /// An interactive web task: its copy serves a private preview.
-        interactive: bool,
+        /// The copy serves a private preview.
+        preview: bool,
     },
 }
 
@@ -243,22 +244,13 @@ impl Target {
         }
     }
 
-    fn interactive_web(&self) -> bool {
-        matches!(self, Self::Linux { interactive: true })
+    fn previews(&self) -> bool {
+        matches!(self, Self::Linux { preview: true })
     }
 }
 
-fn macos_runner_required() -> Refusal {
-    Refusal::new(
-        422,
-        "tasks.macos_runner_required",
-        "An interactive task needs a macOS runner (set runner on the task or task_runner on the Project), or a web-serving Project for a Linux copy with a private preview.",
-    )
-}
-
 /// Queues the start of top-level task `task` as it enters `todo`, in the caller's transaction, so no one has to press
-/// `task:start`. A move no wait fixes is refused: an interactive task with neither a macOS runner nor a web-serving
-/// Project, or a runner on an unknown or non-macOS node or in a Project without a `default_branch`. Only an undeclared
+/// `task:start`. A move no wait fixes is refused: a runner on an unknown or non-macOS node or in a Project without a `default_branch`. Only an undeclared
 /// Project can enter todo with an offline runner. The start begins once the transaction commits, as a resumed start: full slots, a full Linux
 /// fleet or a refreshing default make it wait, and any other failure flags `start_failed`.
 pub(crate) async fn enter_todo(task: &Row) -> HostResult<()> {
@@ -309,7 +301,7 @@ pub(crate) async fn admit_start(
     Ok(())
 }
 
-/// Whether an automated task of Project `id` could enter todo with the runner `own`, or without one with the Project's.
+/// Whether an autopilot task of Project `id` could enter todo with the runner `own`, or without one with the Project's.
 /// It is judged long before the task exists, so an offline node, which may be back by then, is not refused.
 pub(crate) async fn admit_later(
     host: &dyn Host,
@@ -334,7 +326,7 @@ pub(crate) fn admits(
     let facts = fleet.projects.iter().find(|p| p.id == task.project_id);
     let admitted = project
         .resolve(task.runner.as_ref())
-        .and_then(|runner| target_of(runner, task, facts))
+        .map(|runner| target_of(runner, task, facts))
         .and_then(|target| match target {
             Target::Mac(runner) => {
                 let hint = fleet.nodes.iter().find(|node| runner.hints(node));
@@ -470,27 +462,21 @@ async fn project_target(
     project: &runner::Project,
 ) -> HostResult<Target> {
     let runner = project.resolve(task.runner.as_ref())?;
-    let facts = if runner.is_none() && task.mode.is_interactive() {
+    let facts = if runner.is_none() && task.mode.is_manual() {
         host.project_by_id(task.project_id).await?
     } else {
         None
     };
-    target_of(runner, task, facts.as_ref())
+    Ok(target_of(runner, task, facts.as_ref()))
 }
 
-/// `project` decides only for an interactive task without a runner.
-fn target_of(
-    runner: Option<runner::Runner>,
-    task: &Row,
-    project: Option<&ProjectFacts>,
-) -> HostResult<Target> {
-    let interactive = task.mode.is_interactive();
+/// `project` decides only whether a manual task's Linux copy has a preview.
+fn target_of(runner: Option<runner::Runner>, task: &Row, project: Option<&ProjectFacts>) -> Target {
     match runner {
-        Some(runner) => Ok(Target::Mac(runner)),
-        None if interactive && !project.is_some_and(|p| p.serves_web) => {
-            Err(macos_runner_required())
-        }
-        None => Ok(Target::Linux { interactive }),
+        Some(runner) => Target::Mac(runner),
+        None => Target::Linux {
+            preview: task.mode.is_manual() && project.is_some_and(|p| p.serves_web),
+        },
     }
 }
 
@@ -503,6 +489,8 @@ pub(crate) async fn start(
     let task = group(id).await?;
     let binding = store::start_record(id).await?;
     let instance = binding.as_ref().and_then(|i| i.instance_id);
+    // First, so a task at a gate is told about its gate, not about its status.
+    workflow::gate::refuse_start(&task).await?;
     check_start(&task, instance).await?;
     // Refused before anything below clears a retry or starts the Operation.
     workflow::check_guidance(&task, start.guidance.as_deref()).await?;
@@ -578,6 +566,63 @@ pub(crate) async fn finish_interactive(
     .await
 }
 
+/// `task:step`: takes a manual task's next step from its gate.
+pub(crate) async fn step(
+    host: Arc<dyn Host>,
+    id: i64,
+    input: workflow::gate::StepInput,
+) -> HostResult<axum::response::Response> {
+    let lock = host.try_lock(SLUG, &id.to_string())?;
+    let task = group(id).await?;
+    workflow::gate::check_step(&*host, &task, &input).await?;
+    let worker = Arc::clone(&host);
+    host.start_operation_with_input(
+        STEP,
+        crate::operation_input(id),
+        lock,
+        Box::pin(
+            async move { OperationOutput::new(workflow::gate::step(&worker, id, input).await?) },
+        ),
+    )
+    .await
+}
+
+/// The output of a `tasks.park` Operation.
+#[derive(Debug, Serialize)]
+struct ParkOutcome {
+    task_id: i64,
+    instance_id: i64,
+}
+
+/// `task:park`: puts an idle manual task's awake task instance to sleep. The task lock goes before the Operation runs: a
+/// park takes it only to record the sleep, as nothing waits on a node with it.
+pub(crate) async fn park(
+    host: Arc<dyn Host>,
+    id: i64,
+    reason: Option<String>,
+) -> HostResult<axum::response::Response> {
+    let lock = host.try_lock(SLUG, &id.to_string())?;
+    let task = group(id).await?;
+    workflow::gate::check_park(&*host, &task).await?;
+    let parking = host.try_lock(SLUG, &format!("park:{id}"))?;
+    drop(lock);
+    let worker = Arc::clone(&host);
+    host.start_operation_with_input(
+        PARK,
+        crate::operation_input(id),
+        parking,
+        Box::pin(async move {
+            let instance = crate::park::asked(&worker, id).await?;
+            tasks::transaction(workflow::gate::record_park(id, reason.as_deref())).await?;
+            OperationOutput::new(ParkOutcome {
+                task_id: id,
+                instance_id: instance,
+            })
+        }),
+    )
+    .await
+}
+
 /// How a resume claims its task's lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Claim {
@@ -594,6 +639,8 @@ pub(crate) struct Starts {
     workers: Mutex<HashMap<i64, bool>>,
     /// Queued starts spawned after their commit whose resume has not yet begun its Operation.
     spawned: tokio::sync::watch::Sender<usize>,
+    /// The starts that hold their owner's slot while core decides on their copy.
+    owner_claims: Arc<crate::owner::Claims>,
 }
 
 impl Default for Starts {
@@ -601,6 +648,7 @@ impl Default for Starts {
         Self {
             workers: Mutex::default(),
             spawned: tokio::sync::watch::Sender::new(0),
+            owner_claims: Arc::default(),
         }
     }
 }
@@ -619,6 +667,10 @@ async fn starts() -> Arc<Starts> {
     laravel::resolve::<Starts>()
         .await
         .map_or_else(|_| Arc::clone(&FALLBACK_STARTS), Into::into)
+}
+
+pub(crate) async fn owner_claims() -> Arc<crate::owner::Claims> {
+    Arc::clone(&starts().await.owner_claims)
 }
 
 /// A spawned start counted until its resume has begun, even when its future drops first.
@@ -737,8 +789,8 @@ async fn resume(host: Arc<dyn Host>, worker: &Worker, claim: Claim) -> HostResul
     if !requested || tasks::status_of(&task)? != TaskStatus::Todo {
         return Ok(());
     }
-    // A start whose blockers have not all completed waits for them, with no Operation.
-    if dependencies::held(&host, id).await? {
+    // A start whose blockers have not all completed, or whose owner runs another task, waits with no Operation.
+    if dependencies::held(&host, id).await? || crate::owner::held(&host, id).await? {
         return Ok(());
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -774,8 +826,8 @@ async fn start_resumed(
 /// the task, then reads the task again: a start cancelled meanwhile has no reservation any more and is skipped.
 pub(crate) async fn start_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
     let lock = host.lock(SLUG, &id.to_string()).await?;
-    // A start whose blockers have not all completed gives its slot back and waits for them.
-    if dependencies::held(host, id).await? {
+    // A start whose blockers have not all completed, or whose owner runs another task, gives its slot back and waits.
+    if dependencies::held(host, id).await? || crate::owner::held(host, id).await? {
         return Ok(());
     }
     let binding = store::start_record(id).await?;
@@ -838,8 +890,8 @@ pub(crate) async fn start_linux_queued(host: &Arc<dyn Host>, id: i64) -> HostRes
         () = queue::removal_begins(id) => return Ok(false),
         lock = host.lock(SLUG, &id.to_string()) => lock?,
     };
-    // A start whose blockers have not all completed leaves the queue and waits for them.
-    if dependencies::held(host, id).await? {
+    // A start whose blockers have not all completed, or whose owner runs another task, leaves the queue and waits.
+    if dependencies::held(host, id).await? || crate::owner::held(host, id).await? {
         return Ok(false);
     }
     let Some(task) = store::get(id).await? else {
@@ -875,11 +927,16 @@ pub(crate) async fn start_linux_queued(host: &Arc<dyn Host>, id: i64) -> HostRes
 
 /// Releases the Linux FIFO drain handoff once core admission has either admitted the clone or
 /// committed the task's updated waiting/failed state.
-struct AdmissionSignal(Option<tokio::sync::oneshot::Sender<()>>);
+struct AdmissionSignal {
+    decided: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Holds the owner's slot until then.
+    owner: Option<crate::owner::Claim>,
+}
 
 impl AdmissionSignal {
     fn signal(&mut self) {
-        if let Some(tx) = self.0.take() {
+        self.owner = None;
+        if let Some(tx) = self.decided.take() {
             let _ = tx.send(());
         }
     }
@@ -891,9 +948,8 @@ impl Drop for AdmissionSignal {
     }
 }
 
-/// One provisioning attempt. A refusal because the default is not ready or Linux capacity is full
-/// records the wait; any other failure ends it. A resumed start's transient failure waits for an automatic retry
-/// ([`crate::retries`]); no other is retried.
+/// One provisioning attempt. One that ends without the task's Instance held its owner's slot in
+/// vain, or never took it, so the owner's other waiting tasks are looked at again.
 async fn attempt(
     host: &Arc<dyn Host>,
     id: i64,
@@ -902,7 +958,30 @@ async fn attempt(
     trigger: Trigger,
     admitted: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> HostResult<Outcome> {
-    let mut admitted = AdmissionSignal(admitted);
+    let outcome = Box::pin(attempt_admission(
+        host, id, created_at, guidance, trigger, admitted,
+    ))
+    .await;
+    if !matches!(outcome, Ok(Outcome::Started { .. })) {
+        crate::owner::released(host, id).await;
+    }
+    outcome
+}
+
+/// The work of [`attempt`]. A refusal because the default is not ready or Linux capacity is full records the wait; any other failure ends it. A resumed start's transient failure waits for an automatic retry
+/// ([`crate::retries`]); no other is retried.
+async fn attempt_admission(
+    host: &Arc<dyn Host>,
+    id: i64,
+    created_at: chrono::DateTime<Utc>,
+    guidance: Option<String>,
+    trigger: Trigger,
+    admitted: Option<tokio::sync::oneshot::Sender<()>>,
+) -> HostResult<Outcome> {
+    let mut admitted = AdmissionSignal {
+        decided: admitted,
+        owner: None,
+    };
     // Check identity before taking ownership (a deleted task's ID can be reused), then read
     // again inside admission so an edit or a withdrawn request cannot launch stale work.
     let current_start = async || {
@@ -943,17 +1022,30 @@ async fn attempt(
                 match dependencies::gate(id, task.project_id).await? {
                     dependencies::Gate::Waiting { ids, ended } => {
                         let wait = dependencies::hold(&task, &ids, ended.as_deref()).await?;
-                        return Ok((Some(wait), None));
+                        return Ok((Some((dependencies::BLOCKED, wait)), None));
                     }
                     dependencies::Gate::Unverifiable(message) => {
                         return Err(dependencies::unverified(message));
                     }
                     dependencies::Gate::Clear => {}
                 }
+                if task.owner.is_some() {
+                    if binding.is_none() {
+                        record_start_request(id).await?;
+                    }
+                    if let Some(wait) = crate::owner::hold(&task).await? {
+                        return Ok((Some((crate::owner::BUSY, wait)), None));
+                    }
+                }
+                // Also without an owner: one can be bound while core decides.
+                admitted.owner = Some(crate::owner::claim(id).await);
+                let binding = store::start_record(id).await?;
                 if binding
                     .as_ref()
                     .and_then(|b| b.waiting.as_ref())
-                    .is_some_and(|w| w.code == dependencies::BLOCKED)
+                    .is_some_and(|w| {
+                        matches!(w.code.as_str(), dependencies::BLOCKED | crate::owner::BUSY)
+                    })
                 {
                     store::clear_wait(id).await?;
                     tasks::publish(tasks::UPDATED, id).await?;
@@ -973,14 +1065,11 @@ async fn attempt(
             Ok((None, new_claim))
         })
         .await?;
-        if let Some((message, freed)) = held {
+        if let Some((code, (message, freed))) = held {
             if freed.is_some() {
                 queue::wake(host).await;
             }
-            return Ok(Provisioned::Waiting(WaitingView {
-                code: dependencies::BLOCKED,
-                message,
-            }));
+            return Ok(Provisioned::Waiting(WaitingView { code, message }));
         }
         if let Some(claim) = new_claim {
             owner = Owner::Claimed(claim);
@@ -1289,9 +1378,11 @@ async fn provision(
             Ok(
                 match crate::workflow::store::provisioned_runner(task.id).await? {
                     Some(runner) => Target::Mac(runner),
-                    None => Target::Linux {
-                        interactive: task.mode.is_interactive(),
-                    },
+                    None => target_of(
+                        None,
+                        &task,
+                        host.project_by_id(task.project_id).await?.as_ref(),
+                    ),
                 },
             )
         };
@@ -1484,7 +1575,7 @@ async fn provision(
                 name: name.clone(),
                 files: receipt_files(),
                 runner: placement.clone(),
-                preview: target.interactive_web(),
+                preview: target.previews(),
                 elsewhere: elsewhere.clone(),
             })
             .await;
@@ -2233,7 +2324,7 @@ async fn linux_copy(
     copy: &orbit_extension::InstanceFacts,
 ) -> HostResult<bool> {
     let domain = target
-        .interactive_web()
+        .previews()
         .then(|| format!("{}.{}", binding.name, host.domain_suffix()));
     if copy.branch.as_deref() != Some(binding.name.as_str()) || copy.domain != domain {
         return Ok(false);
@@ -2319,7 +2410,7 @@ pub(crate) async fn bind_prepared(id: i64, prepared: &PreparedInstance) -> HostR
     store::reserve_instance(id, &prepared.name).await?;
     let task = group(id).await?;
     let binding = store::task_instance(id).await?.ok_or_else(superseded)?;
-    let target = Target::Linux { interactive: false };
+    let target = Target::Linux { preview: false };
     if !wake::copy_of(&task, &binding, &copy)
         || !linux_copy(&*host, &binding, &target, &copy).await?
     {
@@ -2413,7 +2504,7 @@ pub(crate) async fn flag_stranded(host: &dyn Host) -> HostResult<()> {
     Ok(())
 }
 
-/// The private preview of an interactive Linux task's copy: only once the copy is active and its own private Route
+/// The private preview of a manual Linux task's copy: only once the copy is active and its own private Route
 /// under the configured suffix is live, bound to this task's Instance and the node core placed it on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Preview {
@@ -2443,14 +2534,14 @@ pub(crate) async fn preview(
     ))
 }
 
-/// The private domain an interactive task's copy would serve its preview at; none for a task that has no preview.
+/// The private domain a manual task's copy would serve its preview at; none for a task that has no preview.
 pub(crate) fn preview_domain(
     host: &dyn Host,
     task: &Row,
     binding: &store::TaskInstance,
 ) -> Option<String> {
     let open = tasks::status_of(task).is_ok_and(|status| !status.ended());
-    (binding.instance_id.is_some() && task.mode.is_interactive() && open)
+    (binding.instance_id.is_some() && task.mode.is_manual() && open)
         .then(|| format!("{}.{}", binding.name, host.domain_suffix()))
 }
 
@@ -2893,6 +2984,14 @@ async fn end_held(
     }
     // The task's final status committed: the tasks that wait for it are looked at again, oldest ready first.
     dependencies::released(worker, id).await;
+    // Its owner's next start, or the wake of one of its parked tasks, may take the slot now.
+    if let Err(error) = crate::owner::resume_free(worker).await {
+        tracing::warn!(
+            task = id,
+            code = error.code,
+            "Could not resume the owner's next task"
+        );
+    }
     crate::relay::changed(&**worker).await;
     // A shared repair of a red base branch ends with its task, so a later failure of the same check opens a new one.
     if let Err(error) = crate::PullRequestReactions

@@ -111,8 +111,8 @@ words!(pub(crate) HoldReason {
 });
 
 words!(pub TaskMode {
-    Automated = "automated",
-    Interactive = "interactive",
+    Autopilot = "autopilot",
+    Manual = "manual",
 });
 
 impl TaskStatus {
@@ -151,7 +151,7 @@ pub enum AttentionReason {
     StartFailed,
     /// The task instance slept and could not be woken for the step that needed it; the step waits for `task:start`.
     WakeFailed,
-    /// Automated post-publication repairs are exhausted, or interactive review reached its limit.
+    /// Automated post-publication repairs are exhausted, or the reviews reached their limit.
     ReviewLimit,
     /// The pull request merged, but the task Instance could not be removed; `task:complete` retries.
     CleanupFailed,
@@ -232,24 +232,42 @@ words!(pub(crate) Execution {
     MacRunner = "mac_runner",
 });
 
-/// How a task executes: automated check/review/publish, or interactive user-directed edits with explicit finish.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+/// Who advances a task between its steps. Both modes run the same engine: the same implementer and reviewer turns,
+/// receipts, Project check, publication and merge queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum TaskMode {
-    /// Automated implementer, check, independent reviewer and publication loop (the default).
-    #[default]
-    Automated,
-    /// User-directed interactive turns on a macOS runner, paused in idle between turns until explicit `task:finish`.
-    Interactive,
+    /// Orbit takes every step by itself.
+    Autopilot,
+    /// Orbit pauses at a gate ([`GateKind`]) after each step until `task:step` names the next one.
+    Manual,
 }
 
 impl TaskMode {
-    /// Whether this task uses the interactive edit loop.
-    pub fn is_interactive(self) -> bool {
-        self == Self::Interactive
+    /// Whether the task pauses at its gates.
+    pub fn is_manual(self) -> bool {
+        self == Self::Manual
     }
 }
+
+/// The gate a manual task is paused at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GateKind {
+    /// The implementer's turn ended and its Project check settled, passed or failed.
+    ImplementFinished,
+    /// The reviewer decided on the checked commit.
+    ReviewFinished,
+    /// Red CI, a merge conflict or requested changes reached the published pull request.
+    PostPublishAttention,
+}
+
+words!(pub(crate) GateKind {
+    ImplementFinished = "implement_finished",
+    ReviewFinished = "review_finished",
+    PostPublishAttention = "post_publish_attention",
+});
 
 #[cfg(test)]
 mod tests {

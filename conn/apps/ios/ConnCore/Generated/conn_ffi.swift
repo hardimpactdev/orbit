@@ -15980,7 +15980,7 @@ public struct FfiTaskDraftSubmission: Equatable, Hashable {
     public var status: String?
     public var issue: UInt32?
     /**
-     * `"automated"` or `"interactive"`.
+     * `"manual"` or `"autopilot"`.
      */
     public var mode: String?
     public var runner: FfiTaskRunner?
@@ -16022,7 +16022,7 @@ public struct FfiTaskDraftSubmission: Equatable, Hashable {
          * Left out, or `"backlog"`. A draft is never submitted in `todo`.
          */status: String?, issue: UInt32?, 
         /**
-         * `"automated"` or `"interactive"`.
+         * `"manual"` or `"autopilot"`.
          */mode: String?, runner: FfiTaskRunner?, 
         /**
          * A non-nil UUID picked once per draft and kept across retries. Save and start requires one.
@@ -16558,7 +16558,7 @@ public func FfiConverterTypeFfiTaskReadinessIssue_lower(_ value: FfiTaskReadines
 
 
 /**
- * The macOS runner of an interactive task (mirrors [`TaskRunner`]).
+ * The macOS runner of a task (mirrors [`TaskRunner`]).
  */
 public struct FfiTaskRunner: Equatable, Hashable {
     public var node: String

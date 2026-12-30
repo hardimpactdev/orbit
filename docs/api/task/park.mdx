@@ -1,0 +1,32 @@
+---
+title: "task:park"
+sidebarTitle: "task:park"
+description: "Put an idle manual task's task instance to sleep and free its slot."
+---
+
+Use `POST /api/v1/tasks/{task}/park` when a manual task has to wait and its slot is needed elsewhere. The task keeps its gate. [`task:step`](/api/task/step) wakes the task instance for its step, and [`task:wake`](/api/task/wake) wakes it on request.
+
+```bash
+curl -s -X POST "$HUB/api/v1/tasks/1/park" \
+  -H 'Content-Type: application/json' \
+  -d '{"reason": "Waiting for a product decision."}'
+```
+
+The body is optional and takes only `reason`, which `interventions` keeps. The answer is `202` with the `tasks.park` Operation. It succeeds once the task instance sleeps.
+
+## Flow
+
+<div className="flow-at" data-chart="task/park"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `404` | `not_found` | Task not found. |
+| `409` | `extension.busy` | Another task command holds the task. |
+| `409` | `tasks.not_manual` | The task runs on `autopilot`. |
+| `409` | `tasks.step_in_flight` | A turn, check, publication or wake is under way. |
+| `409` | `tasks.instance_asleep` | The task instance sleeps already. |
+| `409` | `tasks.instance_unavailable` | The task has no task instance. |
+| `409` | `tasks.park_failed` | The task instance stayed awake. Read it on the Operation. |
+| `422` | `validation_failed` | Invalid task ID or body. |

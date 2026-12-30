@@ -247,7 +247,7 @@ async fn create(
         ),
         brief: brief(defect, source),
         status: TaskStatus::Backlog,
-        mode: TaskMode::Automated,
+        mode: TaskMode::Autopilot,
         issue: None,
         runner: None,
         objectives: vec![crate::objective::review(
@@ -255,6 +255,7 @@ async fn create(
             "The reported failure no longer happens. Reproduce it on the current base first, then prove the fix with one focused regression test. If it does not reproduce, record that evidence instead.",
         )],
         blocked_by: Vec::new(),
+        owner: None,
         approved_by: None,
     })
     .await?;

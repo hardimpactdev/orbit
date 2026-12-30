@@ -35,8 +35,8 @@ pub(crate) const KIND: &str = "tasks.resolve_conflicts";
 const ALREADY_TRIED: &str = "tasks.merge_round_unavailable";
 
 /// What started a round.
-#[derive(Debug, Clone, Copy)]
-enum Source {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
     Event,
     Request,
 }
@@ -456,7 +456,7 @@ async fn admissible(
     if !matches!(status, TaskStatus::Reviewing | TaskStatus::WaitingForReview)
         || task.ended_at.is_some()
         || task.merged_at.is_some()
-        || workflow::interactive_editing(task).await?
+        || workflow::interactive_editing(task.id).await?
     {
         return Err(unavailable().into());
     }
@@ -472,7 +472,7 @@ async fn admissible(
         return Err(unavailable().into());
     }
     let head = publication.commit;
-    let managed = task.mode == TaskMode::Automated && view.draft.as_ref() == Some(&head);
+    let managed = task.mode == TaskMode::Autopilot && view.draft.as_ref() == Some(&head);
     // Only the managed draft can proceed before approval. A Ready PR still
     // needs its verified receipt, including when a human changed draft state.
     let approved = status == TaskStatus::WaitingForReview
@@ -639,7 +639,8 @@ async fn start(
                 if inserted.rows_affected() == 0 {
                     return Ok(true);
                 }
-                workflow::begin_merge_round(task, implementer, admitted, request_id, &text).await?;
+                workflow::begin_merge_round(task, implementer, admitted, request_id, &text, source)
+                    .await?;
                 Ok(false)
             })
             .await?;

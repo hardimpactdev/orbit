@@ -12,10 +12,19 @@ export function tasks(steps: ReturnType<typeof instances>) {
   const task = (id: number) => ok("GET", "/tasks/" + id).data;
   // A task that enters `todo` asks for its own start.
   function todo(project_id: number, title: string, text: string) {
-    const body = { project_id, title, mode: "interactive", brief: text, objectives: [objective] };
+    const body = { project_id, title, mode: "manual", brief: text, objectives: [objective] };
     const { id } = ok("POST", "/tasks", body, { status: 201 }).data;
-    expect(ok("PATCH", "/tasks/" + id, { status: "todo" }).data).toMatchObject({ status: "todo", mode: "interactive", interactive: { phase: "pending" } });
+    expect(ok("PATCH", "/tasks/" + id, { status: "todo" }).data).toMatchObject({ status: "todo", mode: "manual", interactive: { phase: "pending" } });
     return id as number;
+  }
+  // The task of an annotation batch edits in turns until it is finished. A Project has one at a time, and it enters
+  // `todo` by itself.
+  async function edits(project_id: number, title: string, text: string) {
+    const body = { project_id, batch_id: title, entry: "annotator", annotations: text, title, brief: text, objectives: [objective] };
+    const { task_id } = ok("POST", "/tasks/annotator-batches", body, { status: 201 }).data;
+    await until("the batch's task in todo", 30, () => task(task_id).status === "todo");
+    expect(task(task_id)).toMatchObject({ mode: "manual", manual_gate: null, interactive: { phase: "pending" } });
+    return task_id as number;
   }
   // Starting it again is allowed once that one lets go of it, and changes nothing it has.
   async function start(id: number, seconds = 240) {
@@ -24,5 +33,5 @@ export function tasks(steps: ReturnType<typeof instances>) {
     expect([reply.status, reply.code, reply.data?.kind]).toEqual([202, undefined, "tasks.provision"]);
     return wait(reply.data.id, seconds);
   }
-  return { task, todo, start };
+  return { task, todo, edits, start };
 }

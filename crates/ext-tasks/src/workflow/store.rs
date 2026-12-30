@@ -5,6 +5,7 @@ use orbit_proto::{
     instance_check::{Commit, MergeRound},
 };
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::json;
 
 use super::{Agent, AgentState, Role, Step, Workflow};
 use crate::{
@@ -158,15 +159,39 @@ pub(super) async fn running_operations(
         .collect()
 }
 
+/// Saves `workflow`. A manual task that pauses at gates is saved as [`super::ManualStep`] describes.
 pub(super) async fn save(task: i64, workflow: &Workflow) -> HostResult<()> {
+    let mut state = serde_json::to_value(workflow).map_err(invalid_record)?;
+    if workflow.interactive.is_none()
+        && let Some(implementer) = manual_implementer(task).await?
+    {
+        state["manual"] = json!({
+            "step": state["step"].take(),
+            "publish_operation": state["publish_operation"].take(),
+        });
+        state["step"] = json!({"InteractiveIdle": {"agent_id": implementer}});
+        state["interactive"] = json!({"turns": 0});
+    }
     sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)
          ON CONFLICT (task_id) DO UPDATE SET state = excluded.state")?
     .bind(task)
-    .bind(serde_json::to_string(workflow).map_err(invalid_record)?)
+    .bind(state.to_string())
     .statement()
     .await
     .map_err(crate::database_error)?;
     Ok(())
+}
+
+/// The implementer of `task` when it is manual.
+async fn manual_implementer(task: i64) -> HostResult<Option<i64>> {
+    sql(
+        "SELECT a.id FROM tasks t JOIN task_agents a ON a.task_id = t.id AND a.role = 'implementer'
+         WHERE t.id = ?1 AND t.task_mode = 'manual' ORDER BY a.id DESC LIMIT 1",
+    )?
+    .bind(task)
+    .scalar::<i64>()
+    .await
+    .map_err(crate::database_error)
 }
 
 pub(super) async fn agent_for(task: i64, role: Role) -> HostResult<i64> {

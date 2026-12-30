@@ -524,6 +524,8 @@
               "api/task/request-changes",
               "api/task/resolve-conflicts",
               "api/task/wake",
+              "api/task/step",
+              "api/task/park",
               "api/task/agent-list",
               "api/model-price/list",
               "api/model-price/create",

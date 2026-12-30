@@ -871,9 +871,7 @@ async fn feedback_during_a_held_sleep_waits_behind_an_older_deferred_wake(_app: 
 }
 
 #[laravel::test(app = app)]
-async fn an_interactive_linux_task_never_parks_also_after_finish_and_publication(
-    _app: Application,
-) {
+async fn a_finished_edit_loop_parks_once_it_is_published(_app: Application) {
     let group = interactive_started().await;
     // The user finished: the finished commit was checked, approved and published, and the task waits for review.
     let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
@@ -912,10 +910,8 @@ async fn an_interactive_linux_task_never_parks_also_after_finish_and_publication
             .is_none()
     );
     let fake = fake("awake").await;
-    stays_awake(&fake, group.id).await;
-    reconcile(&fake.host()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(sleeps(&fake), 0);
+    assert!(consider(&fake, group.id).await);
+    assert_eq!(sleeps(&fake), 1);
 }
 
 #[laravel::test(app = app)]

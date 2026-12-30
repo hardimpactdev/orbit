@@ -108,7 +108,11 @@ fn task_insights_decodes_with_and_without_deploy_and_maintenance_fields() {
     project["unblocked_queue_wait_seconds"] =
         json!({"samples": 1, "p50": 40.0, "p90": 40.0, "p95": 40.0});
     project["blocked_by_wait_seconds"] = json!({"samples": 1, "p50": 0.0, "p90": 0.0, "p95": 0.0});
-    let measured = report(&summary, &project);
+    let mut measured = report(&summary, &project);
+    measured["data"]["interventions"] = json!([{
+        "project_id": 7, "manual_tasks": 2, "untouched_tasks": 1, "untouched_share": 0.5,
+        "by_kind": {"step_override": 1}
+    }]);
     assert_eq!(
         round_trip::<TaskInsights>(200, &measured).expect("decode measured report"),
         measured
