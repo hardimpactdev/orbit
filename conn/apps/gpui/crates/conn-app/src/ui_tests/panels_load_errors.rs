@@ -30,7 +30,7 @@ pub(super) const BROWSER_VIEW: &str = "browser-load-error";
 pub(super) const BROWSER_RETRY: &str = "browser-load-error-retry";
 
 /// A page whose tools answer at once.
-struct AnsweringPage;
+pub(super) struct AnsweringPage;
 impl Cdp for AnsweringPage {
     fn send(&self, _: &str, _: serde_json::Value) -> CdpFuture {
         Box::pin(async { Ok(json!({ "result": { "value": "pong" } })) })

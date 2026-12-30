@@ -29,7 +29,7 @@ Use the [desktop design lab](../../../tools/design-labs/lab-gpui/README.md) for 
 - **Outer frame:** in dark, the macOS native vibrancy material tinted with `--shell-fill` (`sidebar 92% + fg` at `60%`). In light, opaque `sidebar 95% + fg` (`#eeeeee`), so the gaps between light cards show over any wallpaper; the shared `--shell-fill` token, which Conn for iPhone reads too, is unchanged. Muted text and icons in the headers are `8%` darker in light, for `4.5:1`. Reduce Transparency makes the dark fill opaque.
 - **Inner cards (`shell-inner-panel`):** the thread list, the thread, the right panel and the two cards of Settings have one fill (`chrome::card_fill`), a `76%` tint of `--shell-card` (`= --sidebar`) over the outer frame. In light it is opaque (`#fbfbfb`). Reduce Transparency falls back to opaque `--shell-card`.
 - What has to hide something and still read as the card (a docked bar, a file's gutter, a sticky header, the new tab page) paints `chrome::card_solid_fill`: the same colour made opaque over the lab's neutral grey (`#1a1e21` in Dark Ocean). Nested controls stay opaque (`--shell-control`).
-- The file viewer, diffs, explorer and chat share that surface. Web panels, the terminal and Settings re-root `--background` and `--terminal-background` to `--shell-card`. Chat fenced code blocks keep their own `--code-background`.
+- The file viewer, diffs, explorer and chat share that surface. Web panels get `chrome::card_solid_fill` as `--background`; the terminal and Settings re-root `--background` and `--terminal-background` to `--shell-card`. Chat fenced code blocks keep their own `--code-background`.
 
 ---
 
