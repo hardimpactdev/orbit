@@ -44,8 +44,8 @@ use crate::app::{ConnMacApp, PressMode};
 use crate::icons;
 use crate::panels::chrome::{self, ConnTooltipExt as _, FloatingSurfaceExt as _};
 use crate::shell::{
-    Beside, MACOS_TRAFFIC_LIGHTS_INSET_PX, inset_card, is_narrow, muted_on_outer_shell,
-    window_drag_area,
+    Beside, CARD_EDGE_PX, MACOS_TRAFFIC_LIGHTS_INSET_PX, inset_card, is_narrow,
+    muted_on_outer_shell, window_drag_area,
 };
 use crate::sidebar::drafts::{DraftSidebar, render_draft_rows, render_draft_undo_notice};
 use crate::sidebar::hover_card::render_thread_hover_card;
@@ -58,6 +58,9 @@ use crate::sidebar::{ThreadProject, render_project_favicon};
 use crate::theme::{hsla, hsla_alpha};
 use crate::turning::TurningSlots;
 
+/// From the card's content to what stands in it, so that this is [`chrome::BAR_INSET_PX`] from the
+/// painted card's edge.
+pub(super) const LIST_INSET_PX: f32 = chrome::BAR_INSET_PX - CARD_EDGE_PX;
 /// From a row's shape, as wide as the bar's containers, to its mark: the mark has its centre under
 /// that of the search's icon.
 pub(super) const ROW_PAD_PX: f32 =
@@ -72,6 +75,10 @@ const ROW_END_CENTER_PX: f32 = chrome::BAR_CONTROL_PX / 2.0;
 /// The slot at a row's end, as wide as the pin, and from there to the row's end.
 const ROW_END_SLOT_PX: f32 = 12.0;
 pub(super) const ROW_END_PAD_PX: f32 = ROW_END_CENTER_PX - ROW_END_SLOT_PX / 2.0;
+/// How far a control reaches out of that slot on either side.
+const ROW_END_REACH_PX: f32 = (chrome::BAR_BUTTON_PX - ROW_END_SLOT_PX) / 2.0;
+/// From one control at a row's end to the next, as in a bar's group.
+const ROW_END_CONTROL_GAP_PX: f32 = 2.0;
 /// A 20px badge at a row's end is centred as the pin is; a wider one ends where that one does.
 const ROW_END_BADGE_OUTDENT_PX: f32 = -(ROW_END_PAD_PX - (ROW_END_CENTER_PX - 20.0 / 2.0));
 /// From a title to what follows it.
@@ -422,6 +429,8 @@ pub(crate) fn render_thread_sidebar(
     );
 
     let top_row = chrome::bar_row(tokens)
+        .px(px(LIST_INSET_PX))
+        .pt(px(LIST_INSET_PX))
         .relative()
         .child(search_box)
         .child(
@@ -718,9 +727,9 @@ pub(crate) fn render_thread_sidebar(
         .on_scroll(cx.listener(|app, _, _, cx| app.dismiss_thread_hover(cx)))
         // The space over the first row scrolls with the list; the bar has its own part of it.
         .pt(px(LIST_SPACE_PX - chrome::BAR_INSET_PX))
-        .px(px(chrome::BAR_INSET_PX))
+        .px(px(LIST_INSET_PX))
         // Rows end inside the card's round corners.
-        .mb(px(chrome::CARD_LIST_CLEAR_PX))
+        .mb(px(LIST_INSET_PX))
         .gap(px(THREAD_GAP_PX))
         .children(thread_rows);
 
@@ -1654,8 +1663,21 @@ fn render_excerpt(excerpt: &Excerpt, query: &str, tokens: &Tokens) -> gpui_kit::
         .into_any_element()
 }
 
-/// A control in the slot at a row's end: it reacts in the 24px around its icon, as a bar's button
-/// does, and takes the slot's width.
+/// The controls at a row's end, [`ROW_END_GAP_PX`] after what stands before them. The last one has
+/// its icon in the slot there; none reaches into another.
+pub(super) fn row_end_controls(
+    controls: impl IntoIterator<Item = gpui_kit::AnyElement>,
+) -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(ROW_END_CONTROL_GAP_PX))
+        .mx(px(-ROW_END_REACH_PX))
+        .children(controls)
+}
+
+/// A control for [`row_end_controls`]: it reacts in the 24px around its icon, as a bar's button.
 pub(super) fn row_end_button(
     id: impl Into<gpui_kit::ElementId>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
@@ -1667,7 +1689,6 @@ pub(super) fn row_end_button(
         .justify_center()
         .flex_none()
         .size(px(chrome::BAR_BUTTON_PX))
-        .mx(px((ROW_END_SLOT_PX - chrome::BAR_BUTTON_PX) / 2.0))
         .rounded(px(chrome::BAR_BUTTON_RADIUS_PX))
         .cursor_pointer()
 }
@@ -2498,7 +2519,9 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpu
         .child(
             icons::concept("superhero/check-circle.svg", 14.0, muted)
                 .group_hover(settle_group, move |s| s.text_color(fg)),
-        );
+        )
+        .test_support()
+        .into_any_element();
     // While `⌘` is held the jump number takes the row's end, and the controls there are hidden
     // (`JUMP_HINT_SLOT_CLASS_NAME`); so does what a drop would do.
     let badge = match (&row.jump_hint, row.drop_verb()) {
@@ -2509,19 +2532,20 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpu
     let settles = badge.is_none() && !matches!(row.drag, RowDrag::Held(_));
     let discard = (row.unsent_draft && row.jump_hint.is_none())
         .then(|| render_discard_thread_draft_button(row, &group, cx));
-    // The pin is always at the row's end, so in a pinned row Settle stands before it.
-    let (settle_before_pin, end) = match badge {
-        Some(badge) => (None, Some(badge)),
-        None if is_pinned => (
-            settles.then_some(settle_btn),
-            Some(render_pin_indicator(row, cx)),
-        ),
-        None => (None, settles.then(|| settle_btn.into_any_element())),
+    let pin = (badge.is_none() && is_pinned).then(|| render_pin_indicator(row, cx));
+    let settle = settles.then_some(settle_btn);
+    // The pin is always at the row's end, so in a pinned row Settle stands before it: over the
+    // title's end, or in a place of its own beside Discard and the rename field.
+    let over_title = pin.is_some() && !row.is_renaming && !row.unsent_draft;
+    let (settle_over_title, settle) = if over_title {
+        (settle, None)
+    } else {
+        (None, settle)
     };
-    let body = match settle_before_pin {
+    let body = match settle_over_title {
         // The title runs up to the pin at rest and gives way to Settle under the pointer. GPUI lays
         // nothing out again on hover, so both are laid out and one of them is painted.
-        Some(settle_btn) if !row.is_renaming && !row.unsent_draft => row_body()
+        Some(settle) => row_body()
             .relative()
             .child(
                 row_body()
@@ -2534,24 +2558,24 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpu
                 row_body()
                     .absolute()
                     .inset_0()
-                    .pr(px((chrome::BAR_BUTTON_PX - ROW_END_SLOT_PX) / 2.0))
+                    // The pin's 24px start where this ends.
+                    .pr(px(ROW_END_REACH_PX + ROW_END_CONTROL_GAP_PX))
                     .invisible()
                     .group_hover(group.clone(), |s| s.visible())
                     .child(title())
-                    .child(settle_btn),
+                    .child(row_end_controls([settle])),
             ),
-        settle_btn => row_body()
+        None => row_body()
             .child(if row.is_renaming {
                 render_rename_field(row.rename_input, cx)
             } else {
                 title().into_any_element()
             })
-            .children(row.unsent_draft.then(|| render_unsent_indicator(row)))
-            .children(discard)
-            .children(settle_btn),
+            .children(row.unsent_draft.then(|| render_unsent_indicator(row))),
     };
+    let controls: Vec<_> = [discard, settle, pin].into_iter().flatten().collect();
 
-    let body = body.ml(px(ROW_MARK_GAP_PX));
+    let body = body.ml(px(ROW_MARK_GAP_PX - ROW_END_GAP_PX));
     #[cfg(test)]
     let body = body
         .id(("sidebar-title", row.row_key))
@@ -2573,6 +2597,7 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpu
         .flex()
         .flex_row()
         .items_center()
+        .gap(px(ROW_END_GAP_PX))
         .w_full()
         .h(px(SLIM_ROW_HEIGHT_PX))
         .pl(px(ROW_PAD_PX))
@@ -2581,7 +2606,8 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpu
         .cursor_pointer()
         .child(mark)
         .child(body)
-        .children(end.map(|end| div().flex_none().ml(px(ROW_END_GAP_PX)).child(end)));
+        .children((!controls.is_empty()).then(|| row_end_controls(controls)))
+        .children(badge);
 
     card = attach_row_keyboard(attach_row_interactions(card, row, cx), row, cx);
 
@@ -2661,7 +2687,9 @@ fn render_settled_row(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpu
             }
         }))
         .conn_tooltip("Un-settle thread", tokens)
-        .child(icons::concept("superhero/undo.svg", 14.0, muted));
+        .child(icons::concept("superhero/undo.svg", 14.0, muted))
+        .test_support()
+        .into_any_element();
 
     let mut slim = div()
         .id(("thread-row", row.row_key))
@@ -2688,14 +2716,17 @@ fn render_settled_row(row: &RowCtx<'_>, cx: &mut Context<'_, ConnMacApp>) -> gpu
                 .child(favicon_slot)
                 .child(title_el),
         )
-        .children(row.unsent_draft.then(|| render_unsent_indicator(row)))
-        .children(unsent_discard);
-    slim = match (&row.jump_hint, row.drop_verb()) {
-        (_, Some(verb)) => slim.child(render_drop_badge(verb, tokens)),
-        (Some(label), None) => slim.child(render_jump_hint(row, label)),
-        (None, None) if matches!(row.drag, RowDrag::Held(_)) => slim,
-        (None, None) => slim.child(unsettle_btn),
+        .children(row.unsent_draft.then(|| render_unsent_indicator(row)));
+    let (unsettle, badge) = match (&row.jump_hint, row.drop_verb()) {
+        (_, Some(verb)) => (None, Some(render_drop_badge(verb, tokens))),
+        (Some(label), None) => (None, Some(render_jump_hint(row, label))),
+        (None, None) if matches!(row.drag, RowDrag::Held(_)) => (None, None),
+        (None, None) => (Some(unsettle_btn), None),
     };
+    let controls: Vec<_> = [unsent_discard, unsettle].into_iter().flatten().collect();
+    slim = slim
+        .children((!controls.is_empty()).then(|| row_end_controls(controls)))
+        .children(badge);
     slim = attach_row_keyboard(attach_row_interactions(slim, row, cx), row, cx);
     div().w_full().child(row_surface(slim, row))
 }

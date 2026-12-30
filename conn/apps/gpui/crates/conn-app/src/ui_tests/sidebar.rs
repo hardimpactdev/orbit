@@ -14,9 +14,6 @@ use super::{
     press, release, render_twice, row_center, search_for, sidebar_rows, two_project_shell,
 };
 
-/// The space of a card's fill around its content, which the bar and the rows both stand in.
-const EDGE_PX: f32 = crate::shell::CARD_EDGE_PX;
-
 /// Whether the last frame painted a row's shape at `bounds` in `fill`.
 fn row_shape(
     window: &gpui_kit::Window,
@@ -68,9 +65,25 @@ fn search_and_pinned_divider_match_the_sidebar_spacing(cx: &mut TestAppContext) 
             let new_thread = window.find("sidebar-new-thread").bounds();
             let list = window.find("sidebar-thread-scroll").bounds();
 
-            // The bar: 28px containers, 4px from the card's edges and from each other.
-            assert_eq!(search.left(), px(4.0 + EDGE_PX + 4.0));
-            assert_eq!(tools.right(), px(width - EDGE_PX - 4.0));
+            // The bar: 28px containers, 4px from the painted card's edges and from each other.
+            let scale = window.scale_factor();
+            let card = window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| {
+                    quad.background
+                        == crate::theme::hsla(conn_ui::chrome::card_fill(&tokens)).into()
+                        && quad.corner_radii == gpui_kit::Corners::all(px(14.0)).scale(scale)
+                })
+                .map(|quad| quad.bounds)
+                .min_by(|a, b| a.left().partial_cmp(&b.left()).expect("a position"))
+                .expect("the list's card is painted");
+            let inset = px(4.0).scale(scale);
+            assert_eq!(card.right(), px(width).scale(scale), "the list's own card");
+            assert_eq!(search.left().scale(scale) - card.left(), inset);
+            assert_eq!(search.top().scale(scale) - card.top(), inset);
+            assert_eq!(card.right() - tools.right().scale(scale), inset);
+            assert_eq!(card.bottom() - list.bottom().scale(scale), inset);
             assert_eq!(tools.left() - search.right(), px(4.0));
             assert_eq!(
                 (search.size.height, tools.size.height),
@@ -97,6 +110,8 @@ fn search_and_pinned_divider_match_the_sidebar_spacing(cx: &mut TestAppContext) 
             ] {
                 assert_eq!(row.size.height, px(36.0));
                 assert_eq!((row.left(), row.right()), (search.left(), tools.right()));
+                assert_eq!(row.left().scale(scale) - card.left(), inset);
+                assert_eq!(card.right() - row.right().scale(scale), inset);
             }
             assert_eq!(first.top() - search.bottom(), px(16.0));
             assert_eq!(child.top() - first.bottom(), px(2.0));
@@ -141,7 +156,6 @@ fn search_and_pinned_divider_match_the_sidebar_spacing(cx: &mut TestAppContext) 
                 conn_ui::chrome::hover_fill(&tokens)
             ));
 
-            let scale = window.scale_factor();
             let line_size = size(first.size.width - px(19.0), px(1.0)).scale(scale);
             let line = window
                 .painted_quads()

@@ -26,7 +26,8 @@ use gpui_kit::{
 
 use crate::a11y::ConnA11yExt as _;
 use crate::app::ConnMacApp;
-use crate::panels::chrome::{self, FloatingSurfaceExt as _};
+use crate::panels::chrome::FloatingSurfaceExt as _;
+use crate::sidebar::thread_list::LIST_INSET_PX;
 use crate::sidebar::{hub_icon_to_orbit, project_icon_color, render_icon_face};
 use crate::theme::{hsla, hsla_alpha};
 
@@ -549,8 +550,8 @@ pub(crate) fn render_project_icon_editor(
         .a11y_group("sidebar.project-icon", format!("Edit icon for {label}"))
         .absolute()
         .top_full()
-        .left(px(chrome::BAR_INSET_PX))
-        .right(px(chrome::BAR_INSET_PX))
+        .left(px(LIST_INSET_PX))
+        .right(px(LIST_INSET_PX))
         .rounded(px(10.0))
         .bg(hsla(tokens.popover))
         .border_1()

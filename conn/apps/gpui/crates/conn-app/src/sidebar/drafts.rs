@@ -23,7 +23,8 @@ use crate::app::ConnMacApp;
 use crate::icons;
 use crate::panels::chrome::{self, ConnTooltipExt as _};
 use crate::sidebar::thread_list::{
-    ROW_END_GAP_PX, ROW_END_PAD_PX, ROW_MARK_GAP_PX, ROW_PAD_PX, ROW_TITLE_PX, row_end_button,
+    LIST_INSET_PX, ROW_END_GAP_PX, ROW_END_PAD_PX, ROW_MARK_GAP_PX, ROW_PAD_PX, ROW_TITLE_PX,
+    row_end_button, row_end_controls,
 };
 use crate::sidebar::tree::{RowFocus, SidebarTree, focus_ring};
 use crate::sidebar::{render_project_favicon, render_project_monogram};
@@ -220,7 +221,7 @@ fn render_draft_row(
             12.0,
             hsla(tokens.warning_foreground),
         ))
-        .child(discard);
+        .child(row_end_controls([discard.into_any_element()]));
     let preview = div()
         .mt(px(2.0))
         // Under the project's name. The row has room for two lines.
@@ -281,8 +282,8 @@ pub(crate) fn render_draft_undo_notice(
         .items_center()
         .gap(px(8.0))
         .flex_shrink_0()
-        .mx(px(chrome::BAR_INSET_PX))
-        .mb(px(chrome::BAR_INSET_PX))
+        .mx(px(LIST_INSET_PX))
+        .mb(px(LIST_INSET_PX))
         .px(px(ROW_PAD_PX))
         .h(px(36.0))
         .rounded(px(chrome::BAR_CONTROL_RADIUS_PX))
