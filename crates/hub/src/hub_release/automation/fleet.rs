@@ -871,7 +871,10 @@ async fn retry_targets(
         let Some(node) = db::get_node(&name).await? else {
             return Ok(None);
         };
-        if !eligible(app_state, &node) || !converges(&node) {
+        let Some(platform) = Platform::for_node(&node) else {
+            return Ok(None);
+        };
+        if !eligible(app_state, &node) || !platform.is_linux() {
             return Ok(None);
         }
         if let Some(sha) = agent_sha {
@@ -879,7 +882,7 @@ async fn retry_targets(
             else {
                 return Ok(None);
             };
-            if outdated(&tool, sha) {
+            if outdated(&tool, sha, platform) {
                 return Ok(None);
             }
         }

@@ -141,7 +141,7 @@ pub(crate) struct Admitted {
     pub operation: db::Operation,
     targets: Vec<Target>,
     full: bool,
-    deferred_agent_pin: Option<DeferredAgentPin>,
+    deferred_agent_pin: Option<Box<DeferredAgentPin>>,
 }
 
 impl Admitted {
@@ -152,7 +152,7 @@ impl Admitted {
                 s,
                 self.targets,
                 self.full,
-                self.deferred_agent_pin,
+                self.deferred_agent_pin.map(|pin| *pin),
                 origin,
             )
         });
@@ -224,7 +224,7 @@ pub(crate) async fn admit_fleet(
                 .update()
                 .await?;
             admitted.operation.input["deferred_agent_pin"] = json!(pin);
-            admitted.deferred_agent_pin = Some(pin);
+            admitted.deferred_agent_pin = Some(Box::new(pin));
         }
     }
     Ok(admitted)
@@ -289,7 +289,7 @@ async fn admit_operation(
         operation,
         targets,
         full,
-        deferred_agent_pin,
+        deferred_agent_pin: deferred_agent_pin.map(Box::new),
     })
 }
 

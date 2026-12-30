@@ -4742,7 +4742,7 @@ async fn deferred_fifo_mixed_linux_fleet_rollout_applies_per_architecture_pins(a
     arm_linux_node(&app_state, "arm-web", &[], true).await;
 
     // Hold shared work on x86-web so fleet admission queues in Hub FIFO and persists deferred_agent_pin.
-    let shared = operations::record(
+    let mut shared = operations::record(
         "x86-web",
         operations::kinds::instances::DEPLOY,
         json!({"instance_id": 106, "commit": AGENT}),
@@ -4762,9 +4762,9 @@ async fn deferred_fifo_mixed_linux_fleet_rollout_applies_per_architecture_pins(a
     // Finish the earlier shared operation so the queued fleet converge runs and applies both pins.
     let id = rollout.operation.id;
     rollout.start(&app_state);
-    operations::finish(shared.id, Ok(json!({"ok": true})))
-        .await
-        .unwrap();
+    shared.status = db::Status::Succeeded;
+    shared.finished_at = Some(Utc::now());
+    db::finish_operation(&shared).await.unwrap();
     finish(&app_state, id, db::Status::Succeeded).await;
 
     assert_eq!(

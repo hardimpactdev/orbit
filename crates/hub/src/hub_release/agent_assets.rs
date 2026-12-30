@@ -2450,12 +2450,12 @@ mod tests {
 
         // Verify live pin and download handlers directly against our fake GitHub API.
         let mut live_state = (*crate::api::tests::state(&app).await).clone();
-        live_state.github_api = github_api;
+        live_state.github_api = github_api.into();
         let live_state = Arc::new(live_state);
 
         // Pin handler returns the linux-aarch64 pin URL and digest.
         let pin_resp = pin(
-            Inject(Arc::clone(&live_state)),
+            Arc::clone(&live_state).into(),
             Path(COMMIT_SIGNED.into()),
             Ok(Query(PlatformQuery {
                 platform: Some("linux-aarch64".into()),
@@ -2484,21 +2484,21 @@ mod tests {
             let node_name = node_name.to_owned();
             async move {
                 let node_record = db::get_node(&node_name).await.unwrap().unwrap();
-                let mut req = Request::builder().body(Body::empty()).unwrap();
+                let mut req = axum::http::Request::new(Body::empty());
                 req.extensions_mut().insert(Caller {
-                    node_id: node_record.id.clone(),
+                    node_id: node_record.id,
                     node: node_name,
                     idempotency_scope: node_record.id.to_string(),
-                    generation: 1,
+                    generation: [1; 16],
                 });
                 download(
-                    Inject(live_state),
+                    live_state.into(),
                     Path(COMMIT_SIGNED.into()),
                     Ok(Query(PlatformQuery {
                         platform: platform_param,
                     })),
                     Ok(Query(parsed_grant)),
-                    req,
+                    Request::from_http(req),
                 )
                 .await
             }
