@@ -104,6 +104,7 @@ export default function ActivityPage({ item, open }: PageProps) {
   return (
     <Page
       label="Activity"
+      line={false}
       search={search}
       onSearch={setSearch}
       filters={
@@ -194,9 +195,10 @@ function Log({ rows, fresh, search, state, open }: { rows: readonly Activity[]; 
           </DetailNotice>
         </div>
       )}
-      <div ref={box}>
+      <div ref={box} className="mcx-list">
         <Table
           label="Activity"
+          roomy
           columns={columns}
           rows={shown}
           rowId={(row) => String(row.id)}
