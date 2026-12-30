@@ -14,12 +14,9 @@
 .mcx-ai-router-lines {
   display: grid;
   gap: 2px;
-  padding: 4px 0;
-  font-variant-numeric: tabular-nums;
-}
-/* In the roomy list as far from the lines between the rows as other words. */
-.mcx .mcx-table[data-roomy] .mcx-ai-router-lines {
+  /* As far from the lines between the rows as other words. */
   padding: 7px 0 8px;
+  font-variant-numeric: tabular-nums;
 }
 .mcx-ai-router-quota {
   display: grid;

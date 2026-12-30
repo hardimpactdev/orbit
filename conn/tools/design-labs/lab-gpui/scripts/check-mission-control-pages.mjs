@@ -80,7 +80,7 @@ const look = () => {
     }
   }
 
-  // Words and icons start on one line: 12px from the page's edge, or where a roomy table's words do.
+  // Words and icons start on one line: 12px from the page's edge, or where a table's words do.
   const drawn = (element) => {
     const found = [];
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
@@ -113,13 +113,13 @@ const look = () => {
       if (Math.abs(from - wanted) > 1.6) fail("left line", `"${first[1].slice(0, 24)}" starts ${from.toFixed(1)}px in, not ${wanted}`, element);
     }
   };
-  // A roomy table's words, and what is said under it, stand under the search's drawn icon instead, and so do the
+  // A table's words, and what is said under it, stand under the search's drawn icon instead, and so do the
   // Dashboard's, as the Tasks page's statistics.
-  const line = root.querySelector(".mcx-table[data-roomy]") ? 16 : 12;
-  // A card with a roomy table has its words on that line too, and so has its title.
-  starts(".mcx-card, .mcx-group-head", "own", (element) => (element.closest(".mcx-runners-nodes") || element.closest(".mcx-group")?.querySelector(":scope > .mcx-card > .mcx-table[data-roomy]") ? 12 : 8));
+  const line = root.querySelector(".mcx-table") ? 16 : 12;
+  // A list's cards have their words on that line too, and so have their titles.
+  starts(".mcx-card, .mcx-group-head", "own", (element) => (element.closest(".mcx-body") ? 12 : 8));
   starts(".mcx-recording-what, .mcx-dashboard-verdict", "page", (element) => (element.closest(".mc-detail") ? 12 : 16));
-  starts(".mcx-table:not(.mcx-card .mcx-table)", "page", (element) => (element.dataset.roomy ? 16 : 12));
+  starts(".mcx-table:not(.mcx-card .mcx-table)", "page", 16);
   starts(".mc-properties:not(.mcx-card .mc-properties, dialog .mc-properties)", "page", 12);
   starts(".mc-detail-head h2, .mc-detail-notice, .mcx-cards > p, .mc-detail-content > p, .mc-rows:not(.mcx-card .mc-rows)", "page", 12);
   starts(".mcx-body > p", "page", line);
@@ -136,6 +136,16 @@ const look = () => {
       const [what, when] = row.children;
       if (P.width > 620 && when.getBoundingClientRect().top > what.getBoundingClientRect().top + 1) fail("order", "a row's chart stands under its number", row);
     }
+  }
+
+  // Every table has one style, in a card or not.
+  for (const cell of root.querySelectorAll(".mcx-table :is(th, tbody tr:first-child td)")) {
+    const [style, box] = [getComputedStyle(cell), cell.getBoundingClientRect()];
+    if (!visible(cell) || style.visibility === "collapse" || box.height < 2) continue;
+    const head = cell.tagName === "TH";
+    if (style.fontSize !== (head ? "12px" : "13px") && !cell.dataset.mono) fail("table", `${head ? "a heading" : "a cell"} of ${style.fontSize}`, cell.closest("table"));
+    if (head && style.textTransform !== "uppercase") fail("table", "a heading not in capitals", cell.closest("table"));
+    if (box.height < 33.5) fail("table", `${head ? "headings" : "a row"} ${box.height}px high`, cell.closest("table"));
   }
 
   // What says a state, and with which colour.

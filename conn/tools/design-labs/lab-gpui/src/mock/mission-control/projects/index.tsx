@@ -92,7 +92,6 @@ export default function ProjectsPage(props: PageProps) {
       ) : (
         <Table
           label="Projects"
-          roomy
           {...links.list}
           rows={shown}
           rowId={(project) => project.id}

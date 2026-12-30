@@ -2,9 +2,7 @@
    stand `--control-inset` from the page's edges, and words start 12px from them. */
 .mcx {
   --mcx-text: calc(12px - var(--control-inset));
-  /* A table's outer cells, from where the table starts. */
-  --mcx-edge: 12px;
-  /* A `roomy` table's space over and under its words, and the height of its headings' row, line included. */
+  /* A table's space over and under its words, and the height of its headings' row, line included. */
   --mcx-space: 12px;
   --mcx-head: calc(2 * var(--mcx-space) + 10px);
   display: flex;
@@ -115,34 +113,27 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* `roomy`: words start under the drawn icon of the search over them, and end as far from the other side. A row is
+/* On a page its words start under the drawn icon of the search over them, and end as far from the other side. A row is
    as high as `--mcx-space` gives over and under its words, from capital top to baseline: a 20px line of them stands
    5px into its own box at both ends. */
-.mcx .mcx-table[data-roomy] {
+.mcx-table {
   --mcx-edge: calc(var(--control-inset) + var(--field-pad) + 2px);
+  font-size: 13px;
+  line-height: 20px;
 }
-.mcx .mcx-table[data-roomy] th {
-  height: var(--mcx-head);
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
+/* In a card they stand on the card's line. Under a list's bar that is the search's too, for the cards' titles and all
+   else in them; on an item's page it is that of the title and the tabs. */
+.mcx-card .mcx-table {
+  --mcx-edge: var(--mcx-text);
 }
-.mcx .mcx-table[data-roomy] td {
-  height: calc(var(--mcx-head) + 1px);
+.mcx-body .mcx-card {
+  --mcx-text: calc(var(--field-pad) + 1px);
 }
-/* A button takes neither from its heading by itself. */
-.mcx .mcx-table[data-roomy] th button {
-  letter-spacing: inherit;
-  text-transform: inherit;
-}
-/* In a card its words stand on the same line as those of a list that stands on the page, the card's title too. */
-.mcx .mcx-card > .mcx-table[data-roomy] {
-  --mcx-edge: calc(var(--field-pad) + 1px);
-}
-.mcx-group:has(> .mcx-card > .mcx-table[data-roomy]) > .mcx-group-head {
+.mcx-body .mcx-group-head {
   padding-inline-start: calc(var(--field-pad) + 2px);
 }
 /* With a second line, the same room over the first and under the second. */
-.mcx .mcx-table[data-roomy] td:has(> .mcx-row-detail) {
+.mcx .mcx-table td:has(> .mcx-row-detail) {
   padding-block: calc(var(--mcx-space) - 5px) calc(var(--mcx-space) - 4px);
 }
 /* That line runs on under all of the columns, whose own words stand beside the first line. */
@@ -165,20 +156,20 @@
 .mcx .mcx-table[data-across] tr:has(.mcx-row-detail) .mcx-meter {
   line-height: 20px;
 }
-.mcx .mcx-table[data-roomy] > .mcx-nothing {
+.mcx .mcx-table > .mcx-nothing {
   padding-block: calc(var(--mcx-space) - 5px);
 }
-/* A page's own roomy table starts at the bar's line, so that its headings are as far under it as over their own,
-   and they stay there while the rows scroll. What stands before the table keeps its space under the bar. */
-/* `.mcx-list` is a page's own box around its table. */
-.mcx .mcx-body:has(> .mcx-table[data-roomy], > .mcx-list) {
+/* A page's own table starts at the bar's line, so that its headings are as far under it as over their own,
+   and they stay there while the rows scroll. What stands before the table keeps its space under the bar. `.mcx-list` is
+   a page's own box around its table. */
+.mcx .mcx-body:has(> .mcx-table, > .mcx-list) {
   padding-top: 0;
   scroll-padding-top: var(--mcx-head);
 }
-.mcx .mcx-body:has(> .mcx-table[data-roomy], > .mcx-list) > :first-child:not(.mcx-table, .mcx-list) {
+.mcx .mcx-body:has(> .mcx-table, > .mcx-list) > :first-child:not(.mcx-table, .mcx-list) {
   margin-top: var(--control-inset);
 }
-.mcx :is(.mcx-body, .mcx-body > .mcx-list) > .mcx-table[data-roomy] th {
+.mcx :is(.mcx-body, .mcx-body > .mcx-list) > .mcx-table th {
   position: sticky;
   z-index: 1;
   top: 0;
@@ -197,7 +188,7 @@
   top: 0;
   background: var(--side);
 }
-.mcx :is(.mcx-body-rows, .mcx-body-rows > .mcx-list) > .mcx-table[data-roomy] th {
+.mcx :is(.mcx-body-rows, .mcx-body-rows > .mcx-list) > .mcx-table th {
   top: var(--mcx-list-bar);
   z-index: 3;
 }
@@ -224,13 +215,15 @@
   border-bottom: 0;
 }
 .mcx .mcx-table th {
-  height: 24px;
+  height: var(--mcx-head);
   color: var(--muted);
   font-size: 12px;
   font-weight: 500;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
 }
 .mcx .mcx-table td {
-  height: var(--bar-control);
+  height: calc(var(--mcx-head) + 1px);
 }
 .mcx .mcx-table [data-align="end"] {
   text-align: right;
@@ -248,6 +241,9 @@
   gap: 4px;
   color: inherit;
   font: inherit;
+  /* A button takes neither from its heading by itself. */
+  letter-spacing: inherit;
+  text-transform: inherit;
 }
 .mcx-table th button .icon {
   width: 12px;
@@ -287,10 +283,6 @@
   font-size: 12px;
   line-height: 16px;
   text-overflow: ellipsis;
-}
-/* With its second line a row is 44px. */
-.mcx .mcx-table td:has(> .mcx-row-detail) {
-  padding-block: 4px;
 }
 .mcx-meter {
   display: inline-flex;
@@ -429,7 +421,6 @@
    page, the card's line, 7px. */
 .mcx-card {
   --mcx-text: 7px;
-  --mcx-edge: 7px;
   --mcx-card: light-dark(var(--native-surface, #fff), color-mix(in oklab, var(--side) 96%, var(--ink)));
   min-width: 0;
   overflow: hidden;

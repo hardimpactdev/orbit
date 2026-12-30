@@ -1,4 +1,5 @@
-// A list with columns. Rows have the lab's list shape; a column drops out below its `from` width.
+// A list with columns: as much room over and under a row's words as beside them, and headings in capitals. A column
+// drops out below its `from` width.
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Icon } from "../../Icon";
 import "./shared.css";
@@ -38,8 +39,7 @@ export function Table<Row>({
   order: given,
   onOrder,
   empty = "Nothing here yet.",
-  roomy = false,
-  across = roomy,
+  across = true,
   marked,
   onPoint,
 }: {
@@ -60,9 +60,6 @@ export function Table<Row>({
   order?: Order | undefined;
   onOrder?: (order: Order) => void;
   empty?: ReactNode;
-  /** As much room over and under a row's words as beside them, which start under the search's icon, and the headings
-   *  in capitals. */
-  roomy?: boolean;
   /** The second line runs on under all columns. Not where another cell has two lines itself. */
   across?: boolean;
   /** Whether a row is pointed at elsewhere on the page. */
@@ -93,7 +90,7 @@ export function Table<Row>({
       })
     : rows;
   return (
-    <div ref={box} className="mcx-table" data-roomy={roomy || undefined} data-across={across || undefined}>
+    <div ref={box} className="mcx-table" data-across={across || undefined}>
       <table aria-label={label}>
         <thead>
           <tr>
@@ -102,13 +99,13 @@ export function Table<Row>({
                 key={column.key}
                 style={{ width: column.flex ? share : column.width }}
                 data-align={column.align}
-                aria-label={roomy ? column.label : undefined}
+                aria-label={column.label}
                 aria-sort={order?.key === column.key ? (order.descending ? "descending" : "ascending") : undefined}
               >
                 {column.sort ? (
                   <button
                     type="button"
-                    aria-label={roomy ? column.label : undefined}
+                    aria-label={column.label}
                     onClick={() =>
                       setOrder({ key: column.key, descending: order?.key === column.key && !order.descending })
                     }

@@ -250,7 +250,6 @@ function Results({
           <Table
             key={source?.id}
             label="Versions"
-            roomy
             columns={packageColumns}
             rows={packages}
             rowId={(entry) => entry.id}
@@ -261,7 +260,6 @@ function Results({
           <Table
             key={source?.id}
             label="Findings"
-            roomy
             columns={findingColumns}
             rows={report?.findings ?? []}
             rowId={(finding) => finding.id}

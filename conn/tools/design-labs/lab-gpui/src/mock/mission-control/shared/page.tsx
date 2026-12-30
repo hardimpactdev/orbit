@@ -37,7 +37,7 @@ export function Page({
   filters?: ReactNode;
   /** `PanelBarButton`s; they share one container. */
   actions?: ReactNode;
-  /** A line under the bar. Without it a `roomy` table's headings stand in one surface with the bar. */
+  /** A line under the bar. Without it a table's headings stand in one surface with the bar. */
   line?: boolean;
   /** The rows of the recording that the page opens with. */
   rows?: ReactNode;

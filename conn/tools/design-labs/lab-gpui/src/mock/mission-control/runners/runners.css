@@ -1,13 +1,7 @@
 /* The Runners page's own rules, each under a class of its own (`.mcx-runners-…`). */
 
-/* Inside its line a card's words are 1px nearer. */
-.mcx .mcx-runners-nodes .mcx-card {
-  --mcx-text: calc(var(--field-pad) + 1px);
-  --mcx-edge: var(--mcx-text);
-}
-/* The nodes, and right under them what their cells mean. Their words stand on the line of the lists under them. */
-.mcx .mcx-runners-nodes {
-  --mcx-text: calc(var(--field-pad) + 2px);
+/* The nodes, and right under them what their cells mean. */
+.mcx-runners-nodes {
   display: grid;
   gap: 8px;
 }
@@ -16,7 +10,7 @@
   flex-wrap: wrap;
   gap: 0 16px;
   margin: 0;
-  padding: 0 calc(var(--control-inset) + var(--mcx-text));
+  padding: 0 calc(var(--control-inset) + var(--field-pad) + 2px);
   color: var(--muted);
   font-size: 12px;
 }

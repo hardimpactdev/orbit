@@ -144,7 +144,6 @@ export default function InstancesPage({ item, section, sub, open }: PageProps) {
         <div className="mcx-list mcx-instances-list">
           <Table
             label="Instances"
-            roomy
             {...links.list}
             rows={rows}
             rowId={(record) => record.id}

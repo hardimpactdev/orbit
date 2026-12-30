@@ -117,6 +117,7 @@ export function ProviderDetail({
         <Card title="Accounts" count={provider.accounts.length}>
           <Table
             label="Accounts"
+            across={false}
             {...links.list}
             rows={provider.accounts}
             rowId={(account) => account.id}

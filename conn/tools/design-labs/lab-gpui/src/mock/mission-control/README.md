@@ -70,19 +70,17 @@ Import everything from `../shared`. It also re-exports the lab's parts: `PanelBa
 `from` is the table's width below which a column is left out: keep two or three without it. Give a
 column of long text `flex: true`, or it pushes the others out of a narrow panel.
 `detail={(r, out) => …}` adds a quiet second line while a column is left out, so nothing is lost when narrow; `out` has
-the keys of those columns, and a row for which it is `null` has no such line. In a roomy table it runs on under all
-columns; `across={false}` where another cell has two lines itself.
+the keys of those columns, and a row for which it is `null` has no such line. It runs on under all columns;
+`across={false}` where another cell has two lines itself.
 Below 560px of page width a filter in the bar shows its icon alone.
 `Filter` takes `find="Find a command"` for a long list and `counts={{ failed: 3 }}` for how many each
 option has. Several tables that sort as one take `order` and `onOrder`. A page without search, filters or actions has
 its name in the bar from 720px; one with filters but no search can put it there with `title`.
-`selected` marks a row, `align: "end"` is for figures. `roomy` gives a row 12px (`--mcx-space`) over
-and under its words, starts them under the search's drawn icon and sets the headings in capitals. A page's
-own roomy table starts where the bar ends and its headings stick there; `<Page line={false}>` leaves out the
-line between the two, as Routes does. Every list
-has both, and so has a table that stands on a detail's page by itself. In a card (`Processes`, by node) a roomy table's
-words stand on the same line. A table in a card of a detail stays as it is. A main
-action is a `PanelBarPlay` or a `PanelBarButton primary` in `actions`.
+`selected` marks a row, `align: "end"` is for figures. Every table has one style, on a page and in a card: a row has
+12px (`--mcx-space`) over and under its words, and headings are in capitals. On a page its words start under the
+search's drawn icon, its headings follow the bar without a line between them (`<Page line={false}>`) and stick there.
+In a card under a list's bar they start on the same line, in a card of an item's page on that of the title and the
+tabs. A main action is a `PanelBarPlay` or a `PanelBarButton primary` in `actions`.
 
 **Detail page.** Every item's page has one order: breadcrumb, title with its actions, the facts one needs at first
 sight in a line, notices, tabs; then in the first tab, *Overview*, the rows of the recording that are about it, its
@@ -308,7 +306,7 @@ The lab's, not the real panel's.
 - **Text:** words start and end 12px from the page's edges; 13/20 in lists, muted 12px for column
   headers and hints. A detail page's text is the task page's.
 - **Surface:** the panel's (`--side`). Do not give a page a background.
-- **Tables:** rows 28px, from edge to edge of the page or card, with a 1px line under the headings and
+- **Tables:** rows 35px, from edge to edge of the page or card, with a 1px line under the headings and
   between the rows, none under the last. Hover, focus and selection tint the whole row. A side list with a
   chosen row (a file tree, documents) keeps the lab's rounded rows without lines.
 - **Cards:** 16px corners, 4px from the edges, 12px between groups. Each is as high as what is in it.

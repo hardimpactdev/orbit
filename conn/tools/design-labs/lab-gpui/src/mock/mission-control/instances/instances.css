@@ -15,10 +15,11 @@
 /* `Scroller`: the head of its table stays, and it fades where there is more. */
 .mcx-instances-scroll {
   --more: 0px;
-  max-height: 260px;
+  /* The headings and seven rows. */
+  max-height: 279px;
   overflow: hidden auto;
   scrollbar-width: none;
-  scroll-padding-block: 28px 24px;
+  scroll-padding-block: var(--mcx-head) 24px;
   mask-image: linear-gradient(to bottom, #000 calc(100% - var(--more)), transparent);
 }
 .mcx-instances-scroll[data-more] {

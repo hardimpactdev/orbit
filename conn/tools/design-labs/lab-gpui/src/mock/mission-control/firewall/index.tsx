@@ -86,7 +86,6 @@ export default function FirewallPage({ item, open }: PageProps) {
         <div className="mcx-list mcx-firewall-list">
           <Table
             label="Firewall"
-            roomy
             rows={shown}
             rowId={(rule) => rule.id}
             onOpen={(rule) => open({ item: rule.id })}

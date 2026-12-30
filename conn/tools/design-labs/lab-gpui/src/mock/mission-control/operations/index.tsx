@@ -161,7 +161,6 @@ function OperationList({
           <Card key={name} title={name} count={rows.length}>
             <Table
               label={`Operations, ${name}`}
-              roomy
               {...links}
               rows={rows}
               rowId={({ id }) => String(id)}

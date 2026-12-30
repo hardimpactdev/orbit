@@ -198,7 +198,6 @@ function Log({ rows, fresh, search, state, open }: { rows: readonly Activity[]; 
       <div ref={box} className="mcx-list">
         <Table
           label="Activity"
-          roomy
           columns={columns}
           rows={shown}
           rowId={(row) => String(row.id)}

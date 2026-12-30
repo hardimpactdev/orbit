@@ -366,7 +366,6 @@ export default function ProcessesPage({ item, section, open }: PageProps) {
               <Card key={node.id} title={node.name} count={rows.length}>
                 <Table
                   label={`Processes on ${node.name}`}
-                  roomy
                   rows={rows}
                   rowId={(process) => process.id}
                   onOpen={(process) => open({ item: process.id })}

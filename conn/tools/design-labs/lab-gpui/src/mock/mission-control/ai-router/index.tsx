@@ -186,7 +186,6 @@ export default function AiRouterPage({ item, open }: PageProps) {
         <>
           <Table
             label="AI router"
-            roomy
             across={false}
             {...links.list}
             rows={shown}

@@ -236,7 +236,6 @@ export function NodesList({ open }: Pick<PageProps, "open">) {
       ) : (
         <Table
           label="Nodes"
-          roomy
           columns={COLUMNS}
           rows={shown}
           rowId={(node) => node.id}
