@@ -329,11 +329,12 @@ pub async fn transfer(state: AppState, plan: Plan) -> JobResult {
     if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
         let rollback = serde_json::from_value(rollback)
             .map_err(|e| format!("read the recorded transfer failure: {e}"))?;
-        return finish_rollback(&state, &plan, rollback).await;
+        return Box::pin(finish_rollback(&state, &plan, rollback)).await;
     }
     let mut cluster = None;
     if !cut_over().await? {
-        match before_cutover(&state, &plan).await {
+        // A relocation nests this in its own steps: the state of each part stays off their stack.
+        match Box::pin(before_cutover(&state, &plan)).await {
             Ok(held) => cluster = Some(held),
             // Before cutover no visit reached the destination: the source comes back as it was.
             Err(e) if !cut_over().await? => {
@@ -344,7 +345,7 @@ pub async fn transfer(state: AppState, plan: Plan) -> JobResult {
                     moved: false,
                 };
                 record_step(STEP_ROLLBACK_START, &json!(rollback)).await?;
-                return finish_rollback(&state, &plan, rollback).await;
+                return Box::pin(finish_rollback(&state, &plan, rollback)).await;
             }
             Err(e) => {
                 tracing::warn!(error = %e, "transfer: the cutover committed; the move goes on")
@@ -353,7 +354,7 @@ pub async fn transfer(state: AppState, plan: Plan) -> JobResult {
     }
     // After cutover the destination may already serve visits and take writes: never destroy it and never wake the stale
     // source again. The remaining work goes forward, also when the caller cancels.
-    super::cancel::settling(after_cutover(&state, &plan, cluster)).await
+    super::cancel::settling(Box::pin(after_cutover(&state, &plan, cluster))).await
 }
 
 async fn finish_rollback(state: &AppState, plan: &Plan, rollback: Rollback) -> JobResult {
