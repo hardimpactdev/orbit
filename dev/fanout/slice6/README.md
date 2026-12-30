@@ -10,7 +10,7 @@ Build the proof executable from this checkout.
 dev/cargo.sh build --locked -p orbit-slice6-proof
 ```
 
-Set each clone's checkout to the same full runtime SHA. Build and install it on the first clone with `orbit-clone.sh runtime`. Relay the built Hub and agent to the other clones with `orbit-host-copy.sh --runtime`.
+Set each clone's checkout to the same full runtime SHA. Build and install it on the first clone with `orbit-clone.sh runtime`. Relay the built Hub, message bus and agent to the other clones with `orbit-host-copy.sh --runtime`.
 
 ```sh
 dev/fanout/orbit-clone.sh runtime orbit-s6-proof-release

@@ -43,8 +43,6 @@ test(
         expect(reply.status).toBe(200);
         expect(reply.headers["cache-control"]).toBe("no-store");
         expect(data.token.length).toBeGreaterThan(20);
-        // This world runs no message bus: NATS alone serves it.
-        expect(data).not.toHaveProperty("ticket");
         const left = data.expires_at - Date.now() / 1000;
         expect(left).toBeGreaterThan(890);
         expect(left).toBeLessThanOrEqual(901);
@@ -88,7 +86,8 @@ test(
         for (const guest of ["gateway", "node-b"] as const) exec(w, guest, ["tee", "/run/proof-root.crt"], ca + "\n");
         quiet(() => {
           const shown = ok("GET", "/realtime").data;
-          expect(shown).toMatchObject({ url: `wss://${w.ips.gateway}:8443/`, subject: events, subjects: { fleet: events, profile: null }, auth_endpoint: "/api/v1/realtime/auth", bus: null });
+          expect(shown).toMatchObject({ url: `wss://${w.ips.gateway}:8443/`, subject: events, subjects: { fleet: events, profile: null }, auth_endpoint: "/api/v1/realtime/auth", bus: { endpoints: [`quic://${w.ips.gateway}:4470`], subject: "conn.events" } });
+          expect(shown.bus.root.trim()).toBe(ca.trim());
           for (const type of ["instance.updated", "operation.updated", "tool.created", "tool.updated", "tool.deleted"]) expect(shown.events).toContain(type);
         });
         const foreign = { headers: ["Origin: https://other.invalid", "Sec-Fetch-Site: cross-site"] };
@@ -111,6 +110,8 @@ test(
         expect(request(w, auth, "POST", undefined, foreign).text).not.toContain("token");
 
         const grant = quiet(() => mint());
+        // The bus that runs beside the broker takes the caller too, by a ticket.
+        expect(typeof grant.ticket).toBe("string");
         // The Hub keeps no copy of what it handed out.
         expect(request(w, "/activity?limit=20").text).not.toContain(grant.token);
         await hears("gateway", grant);
@@ -187,12 +188,12 @@ test(
         // passes the Hub's own inspection.
         const adopt = () =>
           JSON.parse(script(w, "gateway", `set -a; . /etc/orbit/hub.env; set +a; ${root}/current/bin/orbit-hub broker-adopt --node gateway | tail -1`, 60));
-        expect(roles("gateway")).toEqual([]);
+        expect(roles("gateway")).toEqual([["bus", "active"]]);
         expect(adopt()).toMatchObject({ adopted: true, node: "gateway", placement_created: true });
         expect(adopt()).toMatchObject({ adopted: true, unchanged: true });
         await restartHub(w);
         for (const name of ["node-a", "node-b"]) await online(name);
-        expect(roles("gateway")).toEqual([["nats", "active"]]);
+        expect(roles("gateway")).toEqual([["bus", "active"], ["nats", "active"]]);
         await ping("node-a");
 
         const path = "/nodes/node-b/roles/nats/relocate";
@@ -257,7 +258,8 @@ test(
         expect(cut.accepted).toBe(true);
         expect(cut.closed).not.toBeNull();
 
-        expect(roles("gateway")).toEqual([]);
+        // The bus stays where it is.
+        expect(roles("gateway")).toEqual([["bus", "active"]]);
         expect(roles("node-b")).toEqual([["app-prod", "active"], ["nats", "active"]]);
         const resumed = hubPid();
         expect(resumed).not.toBe(hub);

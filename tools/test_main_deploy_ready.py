@@ -13,7 +13,7 @@ import main_deploy_ready as gate
 
 
 HEAD, PARENT, OLD = CHAIN = ["bd01a9e4", "6c4f1016", "91abb4f2"]
-HUB, AGENT = gate.BINARIES
+HUB, AGENT, BUS = "orbit-hub", "orbit-agent", "orbit-bus"
 
 
 def pair(binary, sha, platforms=None):
@@ -27,11 +27,11 @@ def pair(binary, sha, platforms=None):
 
 
 def servers(sha):
-    """Current pairs of the two servers a runtime plan ignores."""
+    """Current pairs of Orbit's two servers. Only the bus is part of a runtime."""
     return pair("orbit-dns", sha) + pair("orbit-bus", sha)
 
 
-OLD_PAIRS = pair(HUB, OLD) + pair(AGENT, OLD)
+OLD_PAIRS = pair(HUB, OLD) + pair(AGENT, OLD) + pair(BUS, OLD)
 REAL_RELEASES = gate.releases
 # A planner from before 3P-9a still reads the manifest that 3P-9a deleted.
 CRASHING_PLANNER = (b"raise FileNotFoundError(2, 'No such file or directory', "
@@ -86,20 +86,19 @@ class PlannerTests(unittest.TestCase):
                 with fake_git({OLD: source}):
                     self.assertEqual(gate.releases(OLD, self.deadline), [])
 
-    def test_candidate_planner_ignores_dns_and_bus_only_changes(self):
-        for package, expected in [(HUB, [HUB]), ("orbit-dns", []), ("orbit-bus", [])]:
+    def test_candidate_planner_ignores_dns_only_changes_and_counts_the_bus(self):
+        for package, expected in [(HUB, [HUB]), ("orbit-dns", []), (BUS, [BUS])]:
             with self.subTest(package=package), fake_git({OLD: planner([package])}):
                 gate.releases.cache_clear()
                 self.assertEqual(gate.releases(OLD, self.deadline), expected)
-                if package != HUB:
-                    self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), {})
+                self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), dict.fromkeys(expected, 2))
 
     def test_only_its_own_name_counts_as_the_hub(self):
         for token, expected in [(HUB, {HUB: 2}), ("orbit-other", {})]:
             with self.subTest(token=token), fake_git({OLD: planner([token])}):
                 gate.releases.cache_clear()
                 self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), expected)
-        others = pair("orbit-other", HEAD) + pair(AGENT, HEAD)
+        others = pair("orbit-other", HEAD) + pair(AGENT, HEAD) + pair(BUS, HEAD)
         self.assertEqual(gate.missing_pairs(CHAIN, others, self.deadline), {HUB: 3})
 
     def test_supplement_selects_the_hub_only_without_its_pair(self):
@@ -131,10 +130,10 @@ class PlannerTests(unittest.TestCase):
                     with fake_git({OLD: base + planner(changes)}, target=target), contextlib.redirect_stderr(log):
                         assets = pair(HUB, HEAD) + OLD_PAIRS
                         self.assertEqual(gate.missing_pairs(CHAIN, assets, self.deadline),
-                                         {} if compatible else {AGENT: 2})
+                                         {} if compatible else {AGENT: 2, BUS: 2})
                     self.assertNotIn("synthetic-secret", log.getvalue())
 
-    def test_unverified_layout_bindings_reject_both_historical_pairs(self):
+    def test_unverified_layout_bindings_reject_every_historical_pair(self):
         alias = b"from os import X_OK as PLANNER_LAYOUT_VERSION"
         for target in [
             alias,
@@ -147,9 +146,9 @@ class PlannerTests(unittest.TestCase):
                 gate.releases.cache_clear()
                 with contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline),
-                                     {HUB: 2, AGENT: 2})
+                                     {HUB: 2, AGENT: 2, BUS: 2})
 
-    def test_crashed_or_timed_out_planner_makes_both_binaries_incompatible(self):
+    def test_crashed_or_timed_out_planner_makes_every_binary_incompatible(self):
         planners = {OLD: CRASHING_PLANNER, PARENT: b"raise SystemExit(3)", HEAD: planner([])}
         with fake_git(planners, timeouts={HEAD}):
             for sha, logged in [(OLD, "exited with 1"), (PARENT, "exited with 3"), (HEAD, "timed out")]:
@@ -160,9 +159,9 @@ class PlannerTests(unittest.TestCase):
                         self.assertEqual(gate.releases(sha, self.deadline), list(gate.BINARIES))
                     self.assertIn(f"{sha}: historical planner {logged}", stderr.getvalue())
             gate.releases.cache_clear()
-            # Never an empty plan: the newest complete pair stays incompatible for both binaries.
+            # Never an empty plan: the newest complete pair stays incompatible for every binary.
             with contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), {HUB: 2, AGENT: 2})
+                self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), {HUB: 2, AGENT: 2, BUS: 2})
 
     def test_extraction_failures_and_malformed_plans_still_raise(self):
         def unreadable(command, **kwargs):
@@ -184,7 +183,7 @@ class PlannerTests(unittest.TestCase):
                     gate.releases(OLD, self.deadline)
 
     def test_agent_requires_both_linux_x86_64_and_linux_aarch64_pairs(self):
-        hub = pair(HUB, HEAD)
+        hub = pair(HUB, HEAD) + pair(BUS, HEAD)
         x86_only = pair(AGENT, HEAD, platforms=("linux-x86_64",))
         arm64_only = pair(AGENT, HEAD, platforms=("linux-aarch64",))
         both = pair(AGENT, HEAD)
@@ -311,8 +310,37 @@ class DeploymentTests(unittest.TestCase):
         self.sleep.assert_called_once_with(15)
         self.assertIn(f"actions/workflows/ci.yml/runs?head_sha={PARENT}&event=push&per_page=100", self.api_paths)
 
+    def test_the_bus_the_fleet_needs_is_waited_for_until_its_bare_pair_is_there(self):
+        # An overlapping push finished first: the parent, which changed the bus, still builds it.
+        self.plan.side_effect = lambda sha, deadline: [BUS] if sha == OLD else []
+        others = pair(HUB, HEAD) + pair(AGENT, HEAD)
+        bus = pair(BUS, PARENT)
+        archive = [{**row, "name": row["name"].replace("x86_64", "x86_64.tar.gz")} for row in bus]
+        for old in ([], pair(BUS, OLD)):
+            with self.subTest(old=bool(old)):
+                self.sleep.reset_mock()
+                self.recent_runs = [{"head_sha": PARENT, "status": "in_progress"}]
+                self.assets.side_effect = [others + old, others + old + archive, others + old + bus[:1], others + old + bus]
+                gate.wait_for_builds(CHAIN)
+                self.assertEqual(self.sleep.call_args_list, [call(15)] * 3)
+
+    def test_a_missing_or_incompatible_bus_nobody_builds_refuses_the_deploy(self):
+        self.plan.side_effect = lambda sha, deadline: [BUS] if sha == OLD else []
+        others = pair(HUB, HEAD) + pair(AGENT, HEAD) + pair("orbit-dns", HEAD)
+        for old, words in ((pair(BUS, OLD), f"incompatible pair at {OLD}"), ([], "no complete pair")):
+            with self.subTest(words=words):
+                self.assets.side_effect = None
+                self.assets.return_value = others + old
+                with self.assertRaisesRegex(SystemExit, f"orbit-bus at {HEAD}.*{words}"):
+                    gate.wait_for_builds(CHAIN)
+
+    def test_a_missing_dns_server_holds_no_deploy_back(self):
+        self.assets.return_value = pair(HUB, HEAD) + pair(AGENT, HEAD) + pair(BUS, HEAD)
+        gate.wait_for_builds(CHAIN)
+        self.sleep.assert_not_called()
+
     def test_new_build_and_unchanged_ancestor(self):
-        self.assets.return_value = pair(HUB, HEAD) + pair(AGENT, OLD)
+        self.assets.return_value = pair(HUB, HEAD) + pair(AGENT, OLD) + pair(BUS, HEAD)
         gate.wait_for_builds(CHAIN)
         self.plan.assert_called_once_with(OLD, 900)
         self.assertFalse([p for p in self.api_paths if "ci.yml/runs" in p])
@@ -338,7 +366,7 @@ class DeploymentTests(unittest.TestCase):
     def test_first_publication(self):
         self.release_responses = [subprocess.CalledProcessError(1, "gh", stderr="(HTTP 404)"), {"id": 42}]
         self.recent_runs = [{"head_sha": PARENT, "status": "queued"}]
-        self.assets.return_value = pair(HUB, PARENT) + pair(AGENT, PARENT)
+        self.assets.return_value = pair(HUB, PARENT) + pair(AGENT, PARENT) + pair(BUS, PARENT)
         gate.wait_for_builds(CHAIN)
         self.sleep.assert_called_once_with(15)
 
@@ -354,7 +382,7 @@ class DeploymentTests(unittest.TestCase):
         self.sleep.assert_called_once_with(1)
 
     def test_deadline_stops_ancestor_scan_and_bounds_subprocesses(self):
-        self.assets.return_value = pair(AGENT, HEAD)
+        self.assets.return_value = pair(AGENT, HEAD) + pair(BUS, HEAD)
         self.addCleanup(REAL_RELEASES.cache_clear)
 
         def evaluate(sha, deadline):
@@ -379,7 +407,7 @@ class DeploymentTests(unittest.TestCase):
             with self.subTest(value=value):
                 agent = pair(AGENT, PARENT)
                 agent[index][key] = value
-                self.assets.return_value = pair(HUB, HEAD) + agent
+                self.assets.return_value = pair(HUB, HEAD) + agent + pair(BUS, HEAD)
                 with self.assertRaisesRegex(SystemExit, f"orbit-agent.*{PARENT}"):
                     gate.wait_for_builds(CHAIN)
         self.sleep.assert_not_called()
@@ -394,7 +422,7 @@ class DeploymentTests(unittest.TestCase):
 
     def test_stale_agent_with_crashed_planner_fails_cleanly(self):
         self.stale_agent({PARENT: planner([])})
-        self.assets.return_value = pair(HUB, HEAD) + pair(AGENT, OLD)
+        self.assets.return_value = pair(HUB, HEAD) + pair(AGENT, OLD) + pair(BUS, HEAD)
         self.recent_runs = [{"head_sha": PARENT, "status": "completed", "conclusion": "success"}]
         with self.assertRaisesRegex(
                 SystemExit, "no compatible ancestor CI run active: "
@@ -405,13 +433,13 @@ class DeploymentTests(unittest.TestCase):
     def test_fresh_agent_pair_restores_readiness_over_crashed_planner(self):
         # The new pair on main is the newest one, so the crashed planner of OLD is never run.
         self.stale_agent({PARENT: planner([HUB])})
-        self.assets.return_value = pair(HUB, HEAD) + pair(AGENT, OLD) + pair(AGENT, PARENT)
+        self.assets.return_value = pair(HUB, HEAD) + pair(AGENT, OLD) + pair(AGENT, PARENT) + pair(BUS, HEAD)
         gate.wait_for_builds(CHAIN)
         self.assertEqual(self.plan.call_args_list, [call(PARENT, 900)])
 
     def test_waits_for_fresh_agent_pair_after_crashed_planner(self):
         self.stale_agent({PARENT: planner([])})
-        stale = pair(HUB, HEAD) + pair(AGENT, OLD)
+        stale = pair(HUB, HEAD) + pair(AGENT, OLD) + pair(BUS, HEAD)
         self.assets.side_effect = [stale, stale + pair(AGENT, PARENT)]
         self.recent_runs = [{"head_sha": PARENT, "status": "in_progress"}]
         gate.wait_for_builds(CHAIN)
@@ -459,7 +487,7 @@ class DeploymentTests(unittest.TestCase):
     def test_a_compressed_hub_counts_and_a_pair_never_mixes_archive_and_binary(self):
         archive = [{"name": f"orbit-hub-{HEAD}-linux-x86_64.tar.gz" + ext, "state": "uploaded", "size": 42}
                    for ext in ("", ".sha256")]
-        agent = pair(AGENT, HEAD)
+        agent = pair(AGENT, HEAD) + pair(BUS, HEAD)
         self.assertEqual(gate.missing_pairs(CHAIN, archive + agent, 900), {})
         self.assertEqual(gate.missing_pairs(CHAIN, archive[:1] + pair(HUB, HEAD)[1:] + agent, 900), {HUB: 3})
 
@@ -472,6 +500,12 @@ class DeploymentTests(unittest.TestCase):
               patch.object(subprocess, "check_output", return_value="\n".join(chain))):
             gate.emit_supplement_plan()
         return dict(line.split("=", 1) for line in out.getvalue().splitlines()), err.getvalue()
+
+    def test_unreadable_assets_rebuild_every_runtime_binary(self):
+        with patch.object(gate, "published_assets", side_effect=OSError("synthetic")):
+            outputs, _ = self.emit_plan([], {"GITHUB_SHA": HEAD})
+        self.assertEqual(json.loads(outputs["releases"]), [HUB, AGENT, BUS])
+        self.assertEqual([outputs[f"{name}_changed"] for name in ("hub", "agent", "dns", "bus")], ["true", "true", "false", "true"])
 
     def test_active_compatible_ancestor_skips_redundant_supplement(self):
         # PARENT changed orbit-agent and is actively building it across its lifecycle. HEAD changed

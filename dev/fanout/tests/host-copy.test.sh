@@ -2,6 +2,7 @@
 # Tests of orbit-host-copy.sh's outer and inner rebind:
 #   - rebind_outer handles both distinct host bridges (Beast -> Shark) and identical host bridges (Beast -> Sabre)
 #   - rebind_inner converges the inner nodes after the rebind and egress check before snapshotting
+#   - --runtime relays a runtime with its message bus and that bus's unit, or one from before the bus without either
 #   bash dev/fanout/tests/host-copy.test.sh
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -77,6 +78,45 @@ rebind_with() { # rebind_with <list|stop|none>: rebind_inner with that inner ste
 }
 calls=$(rebind_with none)
 check "with the guests stopped, a missed clean stop is forced" "$(grep -c '^inc_on shark stop orbit-base --force$' <<<"$calls") $(tail -n 1 <<<"$calls")" "1 exit 0"
+# --runtime between two clones of this host. `incus exec` runs here, over a folder per clone, and the last step is only logged.
+relay=$stub/relay
+mkdir -p "$relay"
+cat >"$relay/incus" <<'S'
+#!/usr/bin/env bash
+case "$1" in
+  config) echo orbit-base; exit 0 ;;
+  exec) box=$RELAY/$4; shift 5 ;;
+  *) exit 1 ;;
+esac
+[ "$1" != runuser ] || shift 4
+argv=(); for arg; do argv+=("${arg//\/srv\//$box/srv/}"); done
+exec "${argv[@]}"
+S
+printf '#!/bin/sh\necho head\n' >"$relay/git"
+printf '#!/bin/sh\necho "2: eth0 inet 192.168.6.20/24"\n' >"$relay/ip"
+chmod +x "$relay"/{incus,git,ip}
+relay_runtime() { # relay_runtime <files of the source's runtime...>: the destination's target/release after the relay
+  rm -rf "$relay/src" "$relay/dst" "$relay/home"
+  mkdir -p "$relay"/src/srv/{orbit-runtime/current/{bin,units},orbit-agent/current/bin} "$relay/dst/srv/workspace/target/release" "$relay/home/orbit-fanout"
+  echo commit=head >"$relay/src/srv/orbit-runtime/current/VERSION"
+  echo agent >"$relay/src/srv/orbit-agent/current/bin/orbit-agent"
+  for file; do echo "relayed ${file##*/}" >"$relay/src/srv/orbit-runtime/current/$file"; done
+  # What an earlier build left in the destination is of another commit.
+  for file in orbit-hub orbit-bus orbit-bus.service; do echo stale >"$relay/dst/srv/workspace/target/release/$file"; done
+  cat >"$relay/home/orbit-fanout/fanout-common.sh" <<'S'
+for fn in tooling_push runtime_publish wait_fleet hub_ca_trust fleet_join fleet_converge; do eval "$fn() { echo \"$fn \$*\" >>\"\$RELAY/steps\"; }"; done
+S
+  : >"$relay/steps"
+  HOME="$relay/home" RELAY="$relay" PATH="$relay:$PATH" bash "$HERE/orbit-host-copy.sh" --runtime beast:src beast:dst >"$relay/out" 2>&1 || { cat "$relay/out"; return 1; }
+  (cd "$relay/dst/srv/workspace/target/release" && for file in *; do echo "$file: $(cat "$file")"; done)
+}
+check "a relay brings the bus and its unit" "$(relay_runtime bin/orbit-hub bin/orbit-bus units/orbit-bus.service)" \
+  "orbit-agent: agent"$'\n'"orbit-bus: relayed orbit-bus"$'\n'"orbit-bus.service: relayed orbit-bus.service"$'\n'"orbit-hub: relayed orbit-hub"
+check "a relay publishes in the steps of a local build" "$(paste -sd' ' "$relay/steps")" \
+  "tooling_push dst runtime_publish dst wait_fleet dst 120 hub_ca_trust dst fleet_join dst fleet_converge dst"
+check "a relay from before the bus leaves no bus of another build" "$(relay_runtime bin/orbit-hub)" \
+  "orbit-agent: agent"$'\n'"orbit-hub: relayed orbit-hub"
+
 for step in list stop; do
   calls=$(rebind_with "$step")
   check "a failed guest $step aborts the rebind" "$(tail -n 1 <<<"$calls")" "exit 1"
