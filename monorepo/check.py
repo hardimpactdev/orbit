@@ -437,6 +437,10 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
             Step("conn-desktop-node", "annotation overlay browser test", "conn/apps/gpui",
                  ["node", "--test", "crates/conn-panel-browser/src/browser_annotation_overlay.test.mjs"],
                  strict_argv=["crates/conn-panel-browser/run-overlay-browser-tests.sh", overlay_browser()]),
+            Step("conn-desktop-node", "web panel theme render: install", "conn/apps/gpui/panels/mcp",
+                 [os.environ.get("CONN_BUN", "bun"), "install", "--frozen-lockfile"]),
+            Step("conn-desktop-node", "web panel theme render", "conn/apps/gpui", ["node", "--test", PANEL_THEME_TEST],
+                 strict_argv=["crates/conn-panel-browser/run-overlay-browser-tests.sh", overlay_browser(), PANEL_THEME_TEST]),
         ]
     if sel.conn_docs:
         steps += [
@@ -490,6 +494,9 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
 
 
 # ---------------------------------------------------------------- running
+
+
+PANEL_THEME_TEST = "crates/conn-panel-browser/src/web_panel_theme.test.mjs"
 
 
 def overlay_browser() -> str:

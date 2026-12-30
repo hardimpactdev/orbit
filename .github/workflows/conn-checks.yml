@@ -97,6 +97,15 @@ jobs:
           set -euo pipefail
           node --test crates/conn-panel-browser/src/overlay_browser_runner.test.mjs
           crates/conn-panel-browser/run-overlay-browser-tests.sh "$(command -v google-chrome)"
+      # The same required run: a real panel in the theme Conn sends, its pixels read back.
+      - name: Web panel theme render
+        if: inputs.overlay
+        working-directory: conn/apps/gpui
+        run: |
+          set -euo pipefail
+          (cd panels/mcp && bun install --frozen-lockfile)
+          crates/conn-panel-browser/run-overlay-browser-tests.sh "$(command -v google-chrome)" \
+            crates/conn-panel-browser/src/web_panel_theme.test.mjs
 
   api:
     name: Hub API contract and decode-check

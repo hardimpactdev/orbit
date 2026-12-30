@@ -3486,6 +3486,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("node --test crates/conn-panel-browser/src/overlay_browser_runner.test.mjs", run)
         self.assertIn('crates/conn-panel-browser/run-overlay-browser-tests.sh "$(command -v google-chrome)"', run)
         self.assertNotIn("browser_annotation_overlay.test.mjs", run)  # never the skipping form
+        render = steps["Web panel theme render"]
+        self.assertEqual(render["if"], step["if"])
+        self.assertIn("(cd panels/mcp && bun install --frozen-lockfile)", render["run"])
+        self.assertIn('crates/conn-panel-browser/run-overlay-browser-tests.sh "$(command -v google-chrome)" \\\n'
+                      "  crates/conn-panel-browser/src/web_panel_theme.test.mjs", render["run"])
         for script in ("run-overlay-browser-tests.sh", "src/overlay_browser_runner.test.mjs"):
             self.assertTrue((ROOT / "conn/apps/gpui/crates/conn-panel-browser" / script).exists(), script)
         # The hosted Mac runs check.sh --gpui-only, which leaves the browser tests to Ubuntu.

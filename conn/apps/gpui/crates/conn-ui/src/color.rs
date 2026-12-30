@@ -63,16 +63,44 @@ fn luminance(color: Rgba) -> f32 {
     0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
 }
 
-/// `ink`, moved away from the page just as far as it takes to keep on `page` the contrast it has
-/// on `designed_for`. Where even white or black has less, it is that.
+/// The least contrast of text with what it stands on (WCAG AA).
+pub const TEXT_CONTRAST: f32 = 4.5;
+
+/// `color` in the 8-bit steps a screen shows and a page is sent.
 #[must_use]
-pub fn keep_contrast(ink: Rgba, designed_for: Rgba, page: Rgba) -> Rgba {
-    let wanted = contrast(ink, designed_for);
-    if contrast(ink, page) >= wanted {
+pub fn stepped(color: Rgba) -> Rgba {
+    let (r, g, b) = to_rgb8(color);
+    let channel = |byte: u8| f32::from(byte) / 255.0;
+    Rgba::new(channel(r), channel(g), channel(b), color.a)
+}
+
+/// Something opaque that a colour stands on: what the theme chose the colour for, what is there
+/// instead, and the least contrast it needs whatever it had.
+#[derive(Clone, Copy, Debug)]
+pub struct Ground {
+    pub designed_for: Rgba,
+    pub shown: Rgba,
+    pub at_least: f32,
+}
+
+/// `ink`, moved away from the first of `grounds` just as far as it takes to have on each the
+/// contrast it was designed to have there. Where even white or black has less, it is that.
+#[must_use]
+pub fn keep_contrast(ink: Rgba, grounds: &[Ground]) -> Rgba {
+    let Some(first) = grounds.first() else {
+        return ink;
+    };
+    let holds = |moved: Rgba| {
+        grounds.iter().all(|ground| {
+            let wanted = contrast(ink, ground.designed_for).max(ground.at_least);
+            contrast(moved, ground.shown) >= wanted
+        })
+    };
+    if holds(ink) {
         return ink;
     }
-    let shown = crate::chrome::composite_over(ink, designed_for);
-    let away = if luminance(shown) >= luminance(designed_for) {
+    let shown = crate::chrome::composite_over(ink, first.designed_for);
+    let away = if luminance(shown) >= luminance(first.designed_for) {
         1.0
     } else {
         0.0
@@ -80,7 +108,7 @@ pub fn keep_contrast(ink: Rgba, designed_for: Rgba, page: Rgba) -> Rgba {
     let end = Rgba::new(away, away, away, ink.a);
     (1..=u8::MAX)
         .map(|step| conn_theme::color_mix_oklab(end, f32::from(step) / 255.0, ink))
-        .find(|moved| contrast(*moved, page) >= wanted)
+        .find(|moved| holds(stepped(*moved)))
         .unwrap_or(end)
 }
 
@@ -102,6 +130,14 @@ mod tests {
         Rgba::new(channel, channel, channel, 1.0)
     }
 
+    fn on(designed_for: Rgba, shown: Rgba, at_least: f32) -> Ground {
+        Ground {
+            designed_for,
+            shown,
+            at_least,
+        }
+    }
+
     #[test]
     fn a_colour_keeps_its_contrast_on_another_page() {
         // Darker than its page, or lighter: it moves away from it, and no further than it must.
@@ -109,18 +145,38 @@ mod tests {
             let (ink, designed_for, page) = (grey(ink), grey(designed_for), grey(page));
             let wanted = contrast(ink, designed_for);
             assert!(contrast(ink, page) < wanted);
-            let kept = contrast(keep_contrast(ink, designed_for, page), page);
+            let kept = keep_contrast(ink, &[on(designed_for, page, 1.0)]);
+            let kept = contrast(kept, page);
             assert!(
                 kept >= wanted && kept < wanted * 1.02,
                 "{kept} for {wanted}"
             );
         }
         // Nothing to make up for: untouched.
-        assert_eq!(keep_contrast(grey(150), grey(20), grey(20)), grey(150));
-        assert_eq!(keep_contrast(grey(150), grey(28), grey(20)), grey(150));
+        for designed_for in [20, 28] {
+            let page = on(grey(designed_for), grey(20), 1.0);
+            assert_eq!(keep_contrast(grey(150), &[page]), grey(150));
+        }
         // Out of reach: the end of the scale. A translucent line stays translucent.
-        assert_eq!(keep_contrast(grey(252), grey(20), grey(28)), grey(255));
+        let page = on(grey(20), grey(28), 1.0);
+        assert_eq!(keep_contrast(grey(252), &[page]), grey(255));
         let line = grey(255).with_alpha(0.08);
-        assert_eq!(keep_contrast(line, grey(20), grey(28)).a, line.a);
+        assert_eq!(keep_contrast(line, &[page]).a, line.a);
+        // Text that had too little, on a light page and on a dark one, gets what it needs.
+        for (ink, page) in [(150, 250), (90, 20)] {
+            let (ink, page) = (grey(ink), grey(page));
+            assert!(contrast(ink, page) < TEXT_CONTRAST);
+            let kept = keep_contrast(ink, &[on(page, page, TEXT_CONTRAST)]);
+            let kept = contrast(kept, page);
+            assert!(
+                (TEXT_CONTRAST..TEXT_CONTRAST * 1.02).contains(&kept),
+                "{kept}"
+            );
+        }
+        // A second ground that lost more decides.
+        let row = on(grey(30), grey(48), 1.0);
+        let kept = keep_contrast(grey(150), &[page, row]);
+        assert!(contrast(kept, row.shown) >= contrast(grey(150), row.designed_for));
+        assert!(contrast(kept, page.shown) > contrast(grey(150), page.designed_for));
     }
 }

@@ -16,43 +16,15 @@
 // `run-overlay-browser-tests.sh`) nothing is skipped: the browser must be the executable
 // `CONN_OVERLAY_TEST_CHROME` names, Node must have `WebSocket`, and the file fails otherwise.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test, { after, before } from "node:test";
-import { forwardSignals, signalGroup, stopGroup } from "./browser_process.mjs";
+import { launchChrome, skip } from "./browser_chrome.mjs";
 
 const PREFIX = "__CONN_OVERLAY_RPC__:";
 const bridgeSource = readFileSync(new URL("./browser_overlay_bridge.js", import.meta.url), "utf8");
 const hitScript = readFileSync(new URL("./annotator_hit_test.js", import.meta.url), "utf8");
 const VIEW = { width: 900, height: 700 };
-
-const chromePath = [
-  process.env.CONN_OVERLAY_TEST_CHROME,
-  process.env.CHROME_PATH,
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  "/Applications/Chromium.app/Contents/MacOS/Chromium",
-  "/usr/bin/google-chrome",
-  "/usr/bin/chromium",
-  "/usr/bin/chromium-browser",
-].find((path) => path && existsSync(path));
-const skip =
-  !chromePath || typeof WebSocket !== "function"
-    ? "needs Chrome or Chromium (set CONN_OVERLAY_TEST_CHROME) and Node 22 or later"
-    : false;
-if (process.env.CONN_OVERLAY_TEST_REQUIRE === "1") {
-  const named = process.env.CONN_OVERLAY_TEST_CHROME;
-  if (!named || !existsSync(named) || chromePath !== named) {
-    throw new Error(
-      `CONN_OVERLAY_TEST_REQUIRE=1: CONN_OVERLAY_TEST_CHROME must name a browser (got ${JSON.stringify(named ?? null)})`,
-    );
-  }
-  if (typeof WebSocket !== "function") {
-    throw new Error("CONN_OVERLAY_TEST_REQUIRE=1: this Node has no WebSocket");
-  }
-}
 
 const FIXTURE = `<!doctype html>
 <html>
@@ -79,53 +51,10 @@ const FIXTURE = `<!doctype html>
 </body>
 </html>`;
 
-class Cdp {
-  constructor(socket) {
-    this.socket = socket;
-    this.nextId = 0;
-    this.pending = new Map();
-    this.listeners = new Set();
-    const fail = (reason) => {
-      this.closed = reason;
-      for (const entry of this.pending.values()) entry.reject(new Error(`${entry.method}: ${reason}`));
-      this.pending.clear();
-    };
-    socket.addEventListener("close", () => fail("the DevTools connection closed"));
-    socket.addEventListener("error", () => fail("the DevTools connection failed"));
-    socket.addEventListener("message", (event) => {
-      const message = JSON.parse(event.data);
-      if (message.id === undefined) {
-        for (const listener of this.listeners) listener(message);
-        return;
-      }
-      const entry = this.pending.get(message.id);
-      this.pending.delete(message.id);
-      if (!entry) return;
-      if (message.error) entry.reject(new Error(`${entry.method}: ${message.error.message}`));
-      else entry.resolve(message.result);
-    });
-  }
-
-  send(method, params = {}, sessionId) {
-    if (this.closed) return Promise.reject(new Error(`${method}: ${this.closed}`));
-    const id = ++this.nextId;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, method });
-      this.socket.send(JSON.stringify({ id, method, params, sessionId }));
-    });
-  }
-}
-
-let chrome;
+let browser;
 let cdp;
 let server;
 let origin;
-let profile;
-let unforward = () => {};
-
-process.on("exit", () => {
-  if (chrome?.pid) signalGroup(chrome, "SIGKILL");
-});
 
 before(async () => {
   if (skip) return;
@@ -136,55 +65,13 @@ before(async () => {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   origin = `http://127.0.0.1:${server.address().port}`;
 
-  profile = mkdtempSync(join(tmpdir(), "conn-browser-hit-test-"));
-  chrome = spawn(
-    chromePath,
-    [
-      // A Linux container has no user namespaces for Chrome's sandbox (an Orbit Instance turns them
-      // off). The browser only loads this file's own fixture from 127.0.0.1.
-      ...(process.platform === "linux" ? ["--no-sandbox"] : []),
-      "--headless=new",
-      "--remote-debugging-port=0",
-      `--user-data-dir=${profile}`,
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-extensions",
-      "--hide-scrollbars",
-      `--window-size=${VIEW.width},${VIEW.height}`,
-      "about:blank",
-    ],
-    { stdio: ["ignore", "ignore", "pipe"], detached: true },
-  );
-  unforward = forwardSignals(chrome);
-  const endpoint = await new Promise((resolve, reject) => {
-    let log = "";
-    const timer = setTimeout(() => reject(new Error(`Chrome did not start: ${log}`)), 20_000);
-    chrome.stderr.on("data", (chunk) => {
-      log += chunk;
-      const match = /DevTools listening on (ws:\/\/\S+)/.exec(log);
-      if (!match) return;
-      clearTimeout(timer);
-      resolve(match[1]);
-    });
-    chrome.once("exit", (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Chrome exited with ${code}: ${log}`));
-    });
-  });
-  const socket = new WebSocket(endpoint);
-  await new Promise((resolve, reject) => {
-    socket.addEventListener("open", resolve, { once: true });
-    socket.addEventListener("error", () => reject(new Error("No DevTools connection")), { once: true });
-  });
-  cdp = new Cdp(socket);
+  browser = await launchChrome(VIEW);
+  cdp = browser.cdp;
 });
 
 after(async () => {
-  cdp?.socket.close();
-  await stopGroup(chrome);
-  unforward();
+  await browser?.close();
   await new Promise((resolve) => (server ? server.close(resolve) : resolve()));
-  if (profile) rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 async function openPage(path = "/") {
