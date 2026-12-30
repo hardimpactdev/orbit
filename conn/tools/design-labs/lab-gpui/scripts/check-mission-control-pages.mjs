@@ -131,6 +131,14 @@ const look = () => {
     const tops = order.map((part) => part.getBoundingClientRect().top);
     if (tops.some((top, at) => at && top < tops[at - 1])) fail("order", `${order.map((part) => part.className || part.tagName).join(", ")} stand at ${tops.map(Math.round).join(", ")}px`, detail);
     if (detail.querySelector(":scope > .mc-properties")) fail("order", "properties stand over the tabs, not in a card", detail);
+    // While it scrolls the axis stops under what stays on top.
+    const axis = detail.querySelector(".mcx-recording-axis");
+    const top = () => Math.max(0, ...[".mc-crumbs", ".mc-detail-tabs"].flatMap((selector) => detail.querySelector(`:scope > ${selector}`) ?? []).filter(visible).map((part) => part.getBoundingClientRect().bottom));
+    if (axis) {
+      detail.scrollTop = axis.getBoundingClientRect().top - top() + 40;
+      if (detail.scrollTop && axis.getBoundingClientRect().top < top() - 1) fail("order", `the axis sticks ${Math.round(top() - axis.getBoundingClientRect().top)}px over what stays on top`, axis);
+      detail.scrollTop = 0;
+    }
     // The days of a row stand beside its number, not under it
     for (const row of detail.querySelectorAll(".mcx-recording-track")) {
       const [what, when] = row.children;

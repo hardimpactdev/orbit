@@ -553,8 +553,25 @@ button.mcx-recording-entry {
 /* On the page of one thing the words start under its title. */
 .mc-detail .mcx-recording {
   --recording-start: var(--page-pad);
+  /* What moves in it stays under the breadcrumb and the tabs. */
+  isolation: isolate;
   flex: none;
   font-size: 13px;
+}
+/* There the axis stops under the breadcrumb, which a narrow panel has not, and under the tabs, 4px higher than a bar. */
+.mc-detail {
+  --mc-crumbs: var(--page-bar-height);
+}
+@container mc (max-width: 719.98px) {
+  .mc-detail {
+    --mc-crumbs: 0px;
+  }
+}
+.mc-detail .mcx-recording-axis {
+  top: var(--mc-crumbs);
+}
+.mc-detail > .mc-detail-tabs ~ .mc-detail-content .mcx-recording-axis {
+  top: calc(var(--mc-crumbs) + var(--page-bar-height) + 4px);
 }
 .mc-detail .mcx-recording-track {
   flex: none;
