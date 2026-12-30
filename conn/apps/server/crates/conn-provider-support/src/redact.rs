@@ -60,25 +60,22 @@ fn ends_with_credential_word(key: &str) -> bool {
 
 /// `redactProviderFailureText`.
 pub fn redact(text: &str) -> String {
-    redact_with(text, |_, _, value| value.len())
-}
-
-/// The steps of [`redact`]. Of the value behind `Bearer` or `Basic`, `masked` characters go, given
-/// the text before the scheme, the scheme in lower case and the value.
-fn redact_with(text: &str, masked: impl Fn(&str, &str, &[char]) -> usize) -> String {
-    let text: String = text
-        .chars()
-        .map(|c| match c as u32 {
-            0..=0x08 | 0x0b | 0x0c | 0x0e..=0x1f | 0x7f => ' ',
-            _ => c,
-        })
-        .collect();
-    let text = urls(&text);
-    let text = auth_schemes(&text, masked);
+    let text = urls(&printable(text));
+    let text = auth_schemes(&text);
     let text = json_credentials(&text);
     let text = key_value_credentials(&text);
     let text = sk_tokens(&text);
     text.trim_matches(is_space).to_owned()
+}
+
+/// Step 1.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| match c as u32 {
+            0..=0x08 | 0x0b | 0x0c | 0x0e..=0x1f | 0x7f => ' ',
+            _ => c,
+        })
+        .collect()
 }
 
 /// `boundedText`: redacted, then cut to `max` UTF-16 units with `…` (never inside a
@@ -201,9 +198,8 @@ fn redact_url(matched: &str) -> String {
     format!("{scheme}://{host}{port}{path}{trailing}")
 }
 
-/// Step 3: `\b(Bearer|Basic)\s+[^\s,;]+`, case-insensitive → `$1 [REDACTED]`, for as
-/// much of the value as `masked` says ([`redact_with`]).
-fn auth_schemes(text: &str, masked: impl Fn(&str, &str, &[char]) -> usize) -> String {
+/// Step 3: `\b(Bearer|Basic)\s+[^\s,;]+`, case-insensitive → `$1 [REDACTED]`.
+fn auth_schemes(text: &str) -> String {
     let c = chars(text);
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -222,15 +218,10 @@ fn auth_schemes(text: &str, masked: impl Fn(&str, &str, &[char]) -> usize) -> St
             while k < c.len() && !is_space(c[k]) && !matches!(c[k], ',' | ';') {
                 k += 1;
             }
-            let masked = if j > after && k > j {
-                masked(&out, word, &c[j..k])
-            } else {
-                0
-            };
-            if masked > 0 {
+            if j > after && k > j {
                 out.extend(&c[i..after]);
                 out.push_str(" [REDACTED]");
-                i = j + masked;
+                i = k;
                 continue;
             }
         }
@@ -476,6 +467,108 @@ mod tests {
         }
     }
 
+    /// An assignment on the next line keeps its key and loses its value, whatever stands at the
+    /// end of the line before it.
+    #[test]
+    fn conversation_keeps_the_keys_of_the_next_line() {
+        let opaque = [
+            "synthetic-secret",
+            "syntheticopaquevalue",
+            "Zx9synth_77.etic~A",
+        ];
+        let before = [
+            "tokenType: Bearer",
+            "token_type=bearer",
+            "\"tokenType\": Bearer",
+            "type: Basic",
+            "scheme: Bearer # as usual",
+            "Authorization: Bearer",
+            "secret:",
+            "password:",
+        ];
+        let keys = [
+            "accessToken: ",
+            "access_token: ",
+            "\"accessToken\": ",
+            "- clientSecret: ",
+            "api_key = ",
+            "ACCESS_TOKEN=",
+            "password: ",
+            "accessToken: \"",
+        ];
+        for value in opaque {
+            for (first, key) in before.iter().flat_map(|b| keys.iter().map(move |k| (b, k))) {
+                for (end, indent) in [
+                    ("\n", ""),
+                    ("\n", "  "),
+                    ("\r\n", "\t"),
+                    ("\r\n\r\n", "    "),
+                ] {
+                    let close = if key.ends_with('"') { "\"" } else { "" };
+                    let text = format!(
+                        "my config{end}{indent}{first}{end}{indent}{key}{value}{close}{end}{indent}region: west"
+                    );
+                    let shown = conversation(&text);
+                    assert!(
+                        !shown.contains(value),
+                        "{first:?} {key:?} {end:?}: a value shows"
+                    );
+                    let mut expected = text.replace(value, "[REDACTED]");
+                    if first.starts_with("Authorization") {
+                        expected = expected.replace("Bearer", "[REDACTED]");
+                    }
+                    assert_eq!(shown, expected);
+                }
+            }
+        }
+        // Keys that name no credential stay with their values.
+        let plain = "token_type: Bearer\r\nexpires_in: 3600\r\nscope: read\r\n";
+        assert_eq!(conversation(plain), plain.trim_end());
+        // A token on a line of its own is no key, nor is one with padding.
+        for value in ["syntheticopaquevalue", "c3ludGhldGlj=", "c3ludGhldGlj=="] {
+            for rest in ["", "\nregion: west", " and more"] {
+                assert_eq!(
+                    conversation(&format!("Bearer\n  {value}{rest}")),
+                    format!("Bearer\n  [REDACTED]{rest}")
+                );
+            }
+        }
+        // On one line it is not clear which of the two is meant: neither shows.
+        let shown = conversation("Bearer synthetic-secret: syntheticopaquevalue ok");
+        assert!(!shown.contains("synthetic"), "{shown}");
+        for list in ["secret:\n  - ", "accessToken:\r\n    ", "- password: "] {
+            assert_eq!(
+                conversation(&format!("{list}synthetic\nregion: west")),
+                format!("{list}[REDACTED]\nregion: west")
+            );
+        }
+        for scalar in ["|", ">-"] {
+            assert_eq!(
+                conversation(&format!("accessToken: {scalar}\n  synthetic\nregion: west")),
+                format!("accessToken: {scalar}\n  [REDACTED]\nregion: west")
+            );
+        }
+    }
+
+    /// What is stored without its credentials is read again for the next call.
+    #[test]
+    fn conversation_leaves_its_own_marks() {
+        for text in [
+            "send Bearer synthetic now, or Basic ZGVtbzpwdw== then",
+            "Authorization: Bearer synthetic",
+            "{\"api_key\": \"synthetic\", \"token\": 'synthetic'}",
+            "the password is synthetic1. API key: synthetic!",
+            "tokenType: Bearer\n  accessToken: synthetic",
+            "type=Bearer client-secret: synthetic",
+            "send Bearer \"synthetic\" or `Bearer synthetic`: ok",
+            "Bearer\ntoken:synthetic, password: 'synthetic one'",
+        ] {
+            let once = conversation(text);
+            assert!(!once.contains("synthetic"), "{once}");
+            assert_eq!(conversation(&once), once);
+        }
+    }
+
     /// The other forms that a credential is quoted in.
     #[test]
     fn conversation_loses_other_credentials() {
@@ -494,6 +587,23 @@ mod tests {
                 "AWS_SECRET_ACCESS_KEY=[REDACTED] now",
             ),
             ("passwd: synthetic, ok", "passwd: [REDACTED], ok"),
+            (
+                "password: \"synthetic's one\" ok",
+                "password: \"[REDACTED]\" ok",
+            ),
+            (
+                "password = 'synthetic \"one\"' ok",
+                "password = '[REDACTED]' ok",
+            ),
+            ("token := synthetic now", "token := [REDACTED] now"),
+            ("`secret`:synthetic", "`secret`:[REDACTED]"),
+            ("**Token**: synthetic\nok", "**Token**: [REDACTED]\nok"),
+            ("token => 'synthetic' now", "token => '[REDACTED]' now"),
+            ("Basic synthetic:pw now", "Basic [REDACTED] now"),
+            (
+                "Bearer\naccessToken:synthetic",
+                "Bearer\naccessToken:[REDACTED]",
+            ),
             (
                 "{\"api key\": \"synthetic\"}",
                 "{\"api key\": \"[REDACTED]\"}",

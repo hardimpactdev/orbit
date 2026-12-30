@@ -2654,6 +2654,18 @@ fn realtime_direct_tail_once() {
                 "a basic test: Basic ZGVtbzpwdw== it is",
             ),
             segment("rt2", "s5", "user", "my password is synthetic1 now"),
+            segment(
+                "rt2",
+                "s6",
+                "user",
+                "tokenType: Bearer\naccessToken: synthetic-secret\nregion: west",
+            ),
+            segment(
+                "rt2",
+                "s7",
+                "assistant",
+                "tokenType: Bearer\r\n  accessToken: syntheticopaquevalue\r\nregion: west",
+            ),
         ],
     );
     let events: Vec<Value> = outs
@@ -2688,6 +2700,14 @@ fn realtime_direct_tail_once() {
             ("assistant", "Bearer [REDACTED]"),
             ("user", "a basic test: Basic [REDACTED] it is"),
             ("user", "my password is [REDACTED] now"),
+            (
+                "user",
+                "tokenType: Bearer\naccessToken: [REDACTED]\nregion: west"
+            ),
+            (
+                "assistant",
+                "tokenType: Bearer\r\n  accessToken: [REDACTED]\r\nregion: west"
+            ),
         ]
     );
     assert_eq!(events.len(), 2 * messages.len(), "one turn item for each");

@@ -1759,6 +1759,17 @@ async fn initial_items() {
         "or Basic ZGVtbzpwdw then",
         plain.clone(),
     ));
+    // The key of a credential on the line behind a scheme.
+    mixed.push(item(
+        "assistant_message",
+        "like tokenType: Bearer\r\n  accessToken: syntheticopaquevalue\r\nregion: west",
+        plain.clone(),
+    ));
+    mixed.push(item(
+        "user_message",
+        "tokenType: Bearer\naccessToken: synthetic-secret\nregion: west",
+        plain.clone(),
+    ));
     mixed.push(item("assistant_message", "last answer", plain.clone()));
 
     let mut seed = call(&f, 1, "broken");
@@ -1785,6 +1796,10 @@ async fn initial_items() {
         {"role": "assistant",
          "text": "a basic idea: set the header to Basic [REDACTED] for basic auth"},
         {"role": "user", "text": "or Basic [REDACTED] then"},
+        {"role": "assistant",
+         "text": "like tokenType: Bearer\r\n  accessToken: [REDACTED]\r\nregion: west"},
+        {"role": "user",
+         "text": "tokenType: Bearer\naccessToken: [REDACTED]\nregion: west"},
         {"role": "assistant", "text": "last answer"},
     ]);
     let frames = all_frames(&f);
@@ -1795,7 +1810,9 @@ async fn initial_items() {
         .collect();
     assert_eq!(seeds, [&expected, &expected]);
     let written = std::fs::read_to_string(f.dir.join("codex.stdin")).unwrap();
-    assert!(!written.contains("ZGVtbzpwdw"), "Codex gets the credential");
+    for hidden in ["ZGVtbzpwdw", "synthetic-secret", "syntheticopaquevalue"] {
+        assert!(!written.contains(hidden), "Codex gets a credential");
+    }
     assert_eq!(count(&f, "thread/inject_items"), 0);
     assert_eq!(count(&f, "turn/start"), 0);
     assert!(waiting(&mut f).is_empty(), "a seed is no message");

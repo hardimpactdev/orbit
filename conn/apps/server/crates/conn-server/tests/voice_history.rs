@@ -51,7 +51,9 @@ while IFS= read -r line; do
         heard s1 user 'the basic idea is to use api_key=synthetic-key-1 for it'
         heard s2 assistant 'I will send Authorization: Bearer synthetic-key-2 then'
         heard s3 user 'set the header to Basic ZGVtbzpwdw== for basic auth'
-        heard s4 assistant 'your password is synthetic1 then' ;;
+        heard s4 assistant 'your password is synthetic1 then'
+        heard s5 user 'tokenType: Bearer\naccessToken: synthetic-secret\nregion: west'
+        heard s6 assistant 'tokenType: Bearer\r\n  accessToken: syntheticopaquevalue\r\nregion: west' ;;
       esac ;;
     *'"method":"thread/realtime/stop"'*)
       emit "{\"id\":$id,\"result\":{}}"
@@ -335,6 +337,8 @@ async fn a_spoken_credential_is_not_stored() {
         "I will send Authorization: [REDACTED] [REDACTED] then",
         "set the header to Basic [REDACTED] for basic auth",
         "your password is [REDACTED] then",
+        "tokenType: Bearer\naccessToken: [REDACTED]\nregion: west",
+        "tokenType: Bearer\r\n  accessToken: [REDACTED]\r\nregion: west",
     ] {
         assert_eq!(shown(&view, said), (1, 1), "{said}: {}", view["messages"]);
     }

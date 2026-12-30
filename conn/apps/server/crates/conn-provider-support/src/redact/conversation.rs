@@ -1,15 +1,24 @@
 //! [`conversation`]: credentials in what people say or write to each other.
 //!
-//! It masks all that [`super::redact`] does, and more forms that a credential is quoted in. It
+//! It masks what [`super::redact`] does, and more forms that a credential is quoted in. It
 //! differs in one point: "basic" and "bearer" are words too. What follows them is still masked
 //! unless it is plainly a word, and a Basic value is known by what it holds: Base64 of
 //! `user:password`. So "the basic idea" stays, and no credential passes for looking harmless.
+//!
+//! Every rule reads the text as it was written and only names the [`Spans`] to mask. None sees
+//! what another one left, so none can take away the key by which the next one knows a value. A
+//! value also ends where the next line starts an assignment of its own ([`starts_assignment`]).
+
+use std::ops::Range;
 
 use conn_support::base64::url_decode;
 
-use super::{is_key_char, is_space, redact_with};
+use super::{is_key_char, is_space, is_word, printable, urls};
 
 const MASK: &str = "[REDACTED]";
+
+/// The parts of a text to mask, in bytes.
+type Spans = Vec<Range<usize>>;
 
 /// The words that may follow "bearer". Anything else there is a token.
 const BEARER_WORDS: &[&str] = &[
@@ -78,8 +87,10 @@ const PAIR_WORDS: &[&str] = &[
     "Oh", "Oid", "Oil", "Ok", "Oklch", "Old", "Older", "On", "One", "Only", "Onopen", "Onto", "Op",
     "Or", "Os", "Ou",
 ];
-/// Names of a credential, matched at the end of a key.
+/// Names of a credential, matched at the end of a key. `authorization` names one only by an
+/// assignment.
 const NAMES: &[&str] = &[
+    "authorization",
     "credential",
     "passcode",
     "passphrase",
@@ -134,25 +145,134 @@ const PREFIXES: &[&str] = &[
 
 /// The text as it may be stored in a conversation or given to another model.
 pub fn conversation(text: &str) -> String {
-    let text = redact_with(&private_keys(text), |before, scheme, value| {
-        let value: String = value.iter().collect();
-        let end = value.trim_end_matches(closes).len();
-        let core = value.get(..end).unwrap_or_default();
-        let named = before.trim_end_matches(|c| is_space(c) || opens(c) || matches!(c, ':' | '='));
-        let assigned = before
-            .get(named.len()..)
-            .is_some_and(|between| between.contains([':', '=']));
-        let word = core.trim_start_matches(opens);
-        let harmless = if assigned && named.to_ascii_lowercase().ends_with("authorization") {
-            false
-        } else if scheme == "bearer" {
-            parts(word).all(|part| BEARER_WORDS.contains(&part.to_ascii_lowercase().as_str()))
-        } else {
-            follows_basic(word)
-        };
-        if harmless { 0 } else { core.chars().count() }
-    });
-    assignments(&tokens(&text))
+    let text = urls(&printable(&private_keys(text)));
+    let mut spans = Spans::new();
+    schemes(&text, &mut spans);
+    assignments(&text, &mut spans);
+    prefixed(&text, &mut spans);
+    tokens(&text, &mut spans);
+    masked(&text, spans).trim_matches(is_space).to_owned()
+}
+
+fn masked(text: &str, mut spans: Spans) -> String {
+    spans.sort_by_key(|span| (span.start, span.end));
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for span in spans {
+        // One that overlaps the last shares its mark.
+        if span.start >= done {
+            out.push_str(text.get(done..span.start).unwrap_or_default());
+            out.push_str(MASK);
+        }
+        done = done.max(span.end);
+    }
+    out.push_str(text.get(done..).unwrap_or_default());
+    out
+}
+
+/// Whether `text` starts with `<key>:` or `<key>=` and is no value: a colon ends the key's
+/// word or that of a credential's name, and `=` stands apart or before a value, unlike the
+/// padding of Base64.
+fn starts_assignment(text: &str) -> bool {
+    let key = list_item(text).trim_start_matches(opens);
+    let Some(rest) = key
+        .find(|c| !is_key_char(c) && c != '.')
+        .filter(|end| *end > 0)
+        .and_then(|end| key.get(end..))
+    else {
+        return false;
+    };
+    let unquoted = rest.trim_start_matches(['"', '\'', '`', '*']);
+    let link = unquoted.trim_start_matches([' ', '\t']);
+    if let Some(value) = link.strip_prefix(':') {
+        let name = key.get(..key.len() - rest.len()).unwrap_or_default();
+        return value.is_empty()
+            || value.starts_with(|c| is_space(c) || c == '=')
+            || names_credential(name);
+    }
+    link.strip_prefix('=').is_some_and(|value| {
+        !value.is_empty()
+            && !value.starts_with('=')
+            && (link.len() < unquoted.len() || !value.starts_with(is_space))
+    })
+}
+
+/// Whether a key ends in the name of a credential.
+fn names_credential(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower
+        .char_indices()
+        .any(|(at, _)| lower.get(at..).and_then(name_len) == Some(lower.len() - at))
+}
+
+/// What stands behind the dashes of a YAML list.
+fn list_item(text: &str) -> &str {
+    let mut item = text;
+    while let Some(rest) = item.strip_prefix("- ") {
+        item = rest.trim_start_matches(' ');
+    }
+    item
+}
+
+/// Whether the value behind `gap` lies on a later line that is an assignment itself.
+fn is_next_assignment(gap: &str, value: &str) -> bool {
+    gap.contains(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) && starts_assignment(value)
+}
+
+/// The word at the start of `text`.
+fn word_of(text: &str) -> &str {
+    text.split(|c| is_space(c) || matches!(c, ',' | ';'))
+        .next()
+        .unwrap_or_default()
+}
+
+/// What follows "bearer" or "basic".
+fn schemes(text: &str, spans: &mut Spans) {
+    let lower = text.to_ascii_lowercase();
+    for scheme in ["bearer", "basic"] {
+        for (at, _) in lower.match_indices(scheme) {
+            let (Some(before), Some(rest)) = (text.get(..at), text.get(at + scheme.len()..)) else {
+                continue;
+            };
+            let value = rest.trim_start_matches(is_space);
+            let gap = rest.get(..rest.len() - value.len()).unwrap_or_default();
+            if before.ends_with(is_word) || gap.is_empty() || is_next_assignment(gap, value) {
+                continue;
+            }
+            // Quotes around the value stay. A mark from an earlier pass is no value.
+            let mut inner = value;
+            while !inner.starts_with(MASK)
+                && let Some(rest) = inner.strip_prefix(opens)
+            {
+                inner = rest;
+            }
+            let word = word_of(inner);
+            let word = match word.ends_with(MASK) {
+                true => word,
+                false => word.trim_end_matches(closes),
+            };
+            if !word.is_empty() && !inner.starts_with(MASK) && !is_harmless(before, scheme, word) {
+                let start = text.len() - inner.len();
+                spans.push(start..start + word.len());
+            }
+        }
+    }
+}
+
+/// Whether `word` behind a scheme is plainly no credential.
+fn is_harmless(before: &str, scheme: &str, word: &str) -> bool {
+    let named = before.trim_end_matches(|c| is_space(c) || opens(c) || matches!(c, ':' | '='));
+    let assigned = before
+        .get(named.len()..)
+        .is_some_and(|between| between.contains([':', '=']));
+    if assigned && named.to_ascii_lowercase().ends_with("authorization") {
+        return false;
+    }
+    if scheme == "bearer" {
+        parts(word).all(|part| BEARER_WORDS.contains(&part.to_ascii_lowercase().as_str()))
+    } else {
+        follows_basic(word)
+    }
 }
 
 /// Quotes and brackets that may stand before a value.
@@ -214,7 +334,7 @@ fn follows_basic(word: &str) -> bool {
     word.chars().count() <= 4
         || word.starts_with("http://")
         || word.starts_with("https://")
-        || (!word.contains(['=', '+'])
+        || (!word.contains(['=', '+', ':'])
             && parts(word).all(ordinary)
             // `my-secret` is a stand-in for one.
             && !(parts(word).count() > 1 && parts(word).last().is_some_and(names)))
@@ -249,36 +369,46 @@ fn is_pair(run: &str) -> bool {
         .is_some_and(|pair| pair.contains(':') && !pair.contains(char::is_control))
 }
 
-/// Tokens that show what they are wherever they stand: a Basic value away from its scheme, a
-/// JSON web token, and those with a well-known start.
-fn tokens(text: &str) -> String {
-    let in_token = |c: char| is_base64(c) || c == '.';
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(in_token) {
-        let (before, from) = rest.split_at(start);
-        let (run, after) = from.split_at(from.find(|c| !in_token(c)).unwrap_or(from.len()));
-        out.push_str(before);
-        // `<name>=<value>`, or the value alone.
-        let (name, value) = match run.split_once('=') {
-            Some((name, value)) if is_token(bare(value)) => (Some(name), value),
-            _ => (None, run),
-        };
-        if let Some(name) = name {
-            out.push_str(name);
-            out.push('=');
+/// Tokens with a well-known start, wherever a word begins.
+fn prefixed(text: &str, spans: &mut Spans) {
+    for prefix in PREFIXES.iter().chain(&["sk-"]) {
+        for (at, _) in text.match_indices(prefix) {
+            let (Some(before), Some(token)) = (text.get(..at), text.get(at..)) else {
+                continue;
+            };
+            let end = token.find(|c| !is_key_char(c) && c != '.');
+            let token = bare(token.get(..end.unwrap_or(token.len())).unwrap_or_default());
+            let body = token.get(prefix.len()..).unwrap_or_default();
+            let known = *prefix == "sk-" || body.contains(|c: char| c.is_ascii_digit());
+            if !before.ends_with(is_word) && body.len() >= 16 && known {
+                spans.push(at..at + token.len());
+            }
         }
-        let token = bare(value);
-        if is_token(token) {
-            out.push_str(MASK);
-            out.push_str(value.get(token.len()..).unwrap_or_default());
-        } else {
-            out.push_str(value);
-        }
-        rest = after;
     }
-    out.push_str(rest);
-    out
+}
+
+/// Tokens that show what they are: a Basic value away from its scheme, a JSON web token and an
+/// AWS key.
+fn tokens(text: &str, spans: &mut Spans) {
+    let in_token = |c: char| is_base64(c) || c == '.';
+    let mut from = 0;
+    while let Some(rest) = text.get(from..)
+        && let Some(start) = rest.find(in_token)
+    {
+        let run = rest.get(start..).unwrap_or_default();
+        let run = run
+            .get(..run.find(|c| !in_token(c)).unwrap_or(run.len()))
+            .unwrap_or_default();
+        // The run, or its value in `<name>=<value>`.
+        let value = run.split_once('=').map_or(run, |(_, value)| value);
+        for token in [run, value] {
+            if is_token(bare(token)) {
+                let at = from + start + run.len() - token.len();
+                spans.push(at..at + bare(token).len());
+            }
+        }
+        from += start + run.len();
+    }
 }
 
 /// Without the end of a sentence.
@@ -287,11 +417,6 @@ fn bare(run: &str) -> &str {
 }
 
 fn is_token(token: &str) -> bool {
-    let digits = |body: &str| body.contains(|c: char| c.is_ascii_digit());
-    let known = PREFIXES
-        .iter()
-        .filter_map(|prefix| token.strip_prefix(prefix))
-        .any(|body| body.len() >= 16 && digits(body));
     let aws = ["AKIA", "ASIA"]
         .iter()
         .filter_map(|prefix| token.strip_prefix(prefix))
@@ -300,7 +425,7 @@ fn is_token(token: &str) -> bool {
             body.len() == 16 && body.bytes().all(upper)
         });
     let jwt = token.starts_with("eyJ") && token.matches('.').count() == 2;
-    known || aws || jwt || (token.len() >= 8 && is_pair(token))
+    aws || jwt || (token.len() >= 8 && is_pair(token))
 }
 
 /// The length of a credential's name at the start of `text` (in lower case), as a whole word.
@@ -317,65 +442,96 @@ fn name_len(text: &str) -> Option<usize> {
 
 /// `<name>: value`, `<name>=value` and "the <name> is value". What a name "is" may be a word, so
 /// there only a mix of letters and digits is masked.
-fn assignments(text: &str) -> String {
+fn assignments(text: &str, spans: &mut Spans) {
     let lower = text.to_ascii_lowercase();
-    let mut out = String::with_capacity(text.len());
-    let (mut copied, mut at) = (0, 0);
-    while let Some(here) = lower.get(at..).filter(|here| !here.is_empty()) {
-        let step = here.chars().next().map_or(1, char::len_utf8);
-        let Some(len) = name_len(here) else {
-            at += step;
+    for (at, _) in lower.char_indices() {
+        let Some(len) = lower.get(at..).and_then(name_len) else {
             continue;
         };
-        at += len;
-        let Some((start, end)) = text.get(at..).and_then(assigned) else {
+        let end = at + len;
+        let Some(value) = text.get(end..).and_then(assigned) else {
             continue;
         };
-        let pwd = lower.get(..at).is_some_and(|name| name.ends_with("pwd"));
-        let value = text.get(at + start..at + end).unwrap_or_default();
+        let span = end + value.start..end + value.end;
         // The working directory.
-        if pwd && value.starts_with(['/', '~']) {
-            continue;
+        let path = text
+            .get(span.clone())
+            .is_some_and(|value| value.starts_with(['/', '~']));
+        if !(path && lower.get(..end).is_some_and(|name| name.ends_with("pwd"))) {
+            spans.push(span);
         }
-        out.push_str(text.get(copied..at + start).unwrap_or_default());
-        out.push_str(MASK);
-        at += end;
-        copied = at;
     }
-    out.push_str(text.get(copied..).unwrap_or_default());
-    out
 }
 
 /// Where the value lies that `rest`, the text behind a name, gives to it.
-fn assigned(rest: &str) -> Option<(usize, usize)> {
+fn assigned(rest: &str) -> Option<Range<usize>> {
     let name_end = rest.trim_start_matches(opens);
-    let quoted_name = name_end.len() < rest.len();
     let link = name_end.trim_start_matches(is_space);
-    let (value, plain) = match link.strip_prefix([':', '=']) {
-        Some(value) => (value, true),
+    let (behind, plain) = match link.strip_prefix([':', '=']) {
+        // Also `:=`, `==` and `=>`.
+        Some(behind) => (behind.strip_prefix(['=', '>']).unwrap_or(behind), true),
         None => {
             let word = link.split(|c: char| !c.is_alphanumeric()).next()?;
             if !["is", "was", "equals"].contains(&word.to_ascii_lowercase().as_str()) {
                 return None;
             }
-            let value = link.get(word.len()..)?;
-            match value.strip_prefix([':', '=']) {
-                Some(value) => (value, true),
-                None => (value, false),
-            }
+            let behind = link.get(word.len()..)?;
+            let value = behind.strip_prefix([':', '=']);
+            (value.unwrap_or(behind), value.is_some())
         }
     };
-    // "`Secret`: a token" explains a name. A value would be quoted as well.
-    let spaced = value.trim_start_matches(is_space);
-    let value = spaced.trim_start_matches(|c| is_space(c) || opens(c));
-    let plain = plain && (!quoted_name || value.len() < spaced.len());
-    let start = rest.len() - value.len();
-    let word = value
-        .split(|c| is_space(c) || matches!(c, ',' | ';'))
-        .next()?;
-    let word = word.trim_end_matches(closes);
-    let masks = !word.is_empty() && !word.starts_with("REDACTED") && (plain || mixes(word));
-    masks.then_some((start, start + word.len()))
+    let mut value = behind.trim_start_matches(is_space);
+    let gap = behind.get(..behind.len() - value.len())?;
+    if is_next_assignment(gap, value) {
+        return None;
+    }
+    value = list_item(value);
+    // A YAML block: the value starts on the next line.
+    if value.starts_with(['|', '>'])
+        && word_of(value)
+            .trim_start_matches(['|', '>', '+', '-'])
+            .is_empty()
+    {
+        value = value
+            .trim_start_matches(['|', '>', '+', '-'])
+            .trim_start_matches(is_space);
+    }
+    let bare = value.trim_start_matches(['"', '\'', '`', '\\', '“', '‘']);
+    let quoted = bare.len() < value.len();
+    let start = rest.len() - bare.len();
+    // A quoted value ends at the quote that began it.
+    let quote = value
+        .get(..value.len() - bare.len())
+        .and_then(|quotes| quotes.chars().next_back());
+    let closing = quote
+        .map(|quote| match quote {
+            '“' => '”',
+            '‘' => '’',
+            same => same,
+        })
+        .and_then(|quote| bare.find(quote))
+        .and_then(|end| bare.get(..end));
+    let word = match closing {
+        Some(text) => text.trim_end_matches('\\'),
+        None if plain => word_of(bare).trim_end_matches(['"', '\'', '`']),
+        None => word_of(bare).trim_end_matches(closes),
+    };
+    // "`Secret`: a token" explains a name, in more than a word.
+    let explains = rest.starts_with(['`', '*'])
+        && link.starts_with(':')
+        && gap.starts_with(' ')
+        && bare
+            .lines()
+            .next()
+            .and_then(|line| line.split_once(is_space))
+            .is_some_and(|(_, more)| more.contains(char::is_alphanumeric));
+    // A bracket, a dash or a comment is no value.
+    let mark = word.len() <= 2 && !word.contains(char::is_alphanumeric);
+    let masks = !word.is_empty()
+        && !mark
+        && !bare.starts_with(MASK)
+        && ((plain && (!explains || quoted)) || mixes(word));
+    masks.then_some(start..start + word.len())
 }
 
 /// Letters and digits in one value, unlike "128-bit" or "sha256".
