@@ -77,7 +77,7 @@ Below 560px of page width a filter in the bar shows its icon alone.
 option has. Several tables that sort as one take `order` and `onOrder`. A page without search, filters or actions has
 its name in the bar from 720px; one with filters but no search can put it there with `title`.
 `selected` marks a row, `align: "end"` is for figures. Every table has one style and touches both sides of its page or column: a row has
-9px (`--mcx-space`) over and under its words, so it is 28px high like an input, and headings are in capitals on diagonal stripes (`--mcx-head-fill`) with a line over and under them. The rows have the page's ground. On a page its words start under the
+9px (`--mcx-space`) over and under its words, so it is 28px high like an input, and headings are in capitals on a slightly lighter ground (`--mcx-head-fill`) with a line over and under it. The rows have the page's ground. On a page its words start under the
 search's drawn icon, its headings follow the bar without a line between them (`<Page line={false}>`) and stick there.
 In a group under a list's bar they start on the same line, on an item's page on that of the title and the
 tabs. A main action is a `PanelBarPlay` or a `PanelBarButton primary` in `actions`.

@@ -92,16 +92,10 @@
 }
 
 /* The table: from edge to edge of its page or column, a line between the rows and on both sides of the headings. Its rows
-   have the page's ground, its headings a slightly lighter one with stripes. */
+   have the page's ground, its headings a slightly lighter one; in light, where nothing is lighter, a slightly darker. */
 .mcx-table {
   --row-line: var(--list-line);
-  /* 1px at 45 degrees, 3px apart. From the rows' ground to the headings' to the stripes it is a step lighter each time; in
-     light a step darker. A stripe comes back
-     every 6px to the side, and is drawn in a tile of that size: on whole pixels all of them are alike. Its edges are soft. */
-  --mcx-stripe: light-dark(color-mix(in oklab, var(--row-line) 95%, var(--ink)), color-mix(in oklab, var(--side) 90%, var(--ink)));
-  --mcx-head-fill:
-    repeating-linear-gradient(135deg, #0000 0 1.37px, var(--mcx-stripe) 1.87px 2.37px, #0000 2.87px 4.2426px) 0 0 / 6px 6px,
-    light-dark(color-mix(in oklab, var(--side) 98.5%, var(--ink)), color-mix(in oklab, var(--side) 95%, var(--ink)));
+  --mcx-head-fill: color-mix(in oklab, var(--side) 96%, var(--ink));
   min-width: 0;
 }
 .mcx .mcx-table table {
@@ -174,7 +168,7 @@
 .mcx .mcx-body:has(> .mcx-table, > .mcx-list) > :first-child:not(.mcx-table, .mcx-list) {
   margin-top: var(--control-inset);
 }
-.mcx :is(.mcx-body, .mcx-body > .mcx-list) > .mcx-table thead {
+.mcx :is(.mcx-body, .mcx-body > .mcx-list) > .mcx-table th {
   position: sticky;
   z-index: 1;
   top: 0;
@@ -192,7 +186,7 @@
   top: 0;
   background: var(--side);
 }
-.mcx :is(.mcx-body-rows, .mcx-body-rows > .mcx-list) > .mcx-table thead {
+.mcx :is(.mcx-body-rows, .mcx-body-rows > .mcx-list) > .mcx-table th {
   top: var(--mcx-list-bar);
   z-index: 3;
 }
@@ -218,22 +212,11 @@
 .mcx .mcx-table tbody tr:last-child td {
   border-bottom: 0;
 }
-/* One surface under all of the headings, so that the stripes run on from one to the next. */
-.mcx .mcx-table thead {
-  position: relative;
-  isolation: isolate;
-}
-.mcx .mcx-table thead::before {
-  content: "";
-  position: absolute;
-  z-index: -1;
-  inset: 0;
-  background: var(--mcx-head-fill);
-}
 .mcx .mcx-table th {
   height: var(--mcx-head);
   border-top: 1px solid var(--row-line);
-  /* A little stronger than muted text, to stand on the stripes. */
+  background: var(--mcx-head-fill);
+  /* As readable on this ground as muted text is on the page: 4.5:1 or more. */
   color: color-mix(in srgb, var(--muted) 90%, var(--ink));
   font-size: 12px;
   font-weight: 500;
