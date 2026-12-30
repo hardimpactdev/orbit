@@ -68,6 +68,7 @@ export default function DatabasesPage({ item, open }: PageProps) {
   return (
     <Page
       label="Databases"
+      line={false}
       search={search}
       onSearch={setSearch}
       filters={<Filter label="Node" icon="server" value={node} options={NODE_NAMES} onChange={setNode} />}
@@ -87,6 +88,7 @@ export default function DatabasesPage({ item, open }: PageProps) {
             <Card title="Database servers" count={servers.length}>
               <Table
                 label="Database servers"
+                roomy
                 rows={servers}
                 rowId={(server) => server.slug}
                 onOpen={(server) => open({ view: "nodes", item: server.nodeId })}
@@ -129,6 +131,7 @@ export default function DatabasesPage({ item, open }: PageProps) {
           <Card title="Databases" count={shown.length}>
             <Table
               label="Databases"
+              roomy
               rows={shown}
               rowId={(database) => database.slug}
               onOpen={(database) => open({ item: database.slug })}
