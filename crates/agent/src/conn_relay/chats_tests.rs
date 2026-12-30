@@ -70,7 +70,7 @@ fn told(chats: &Chats) -> Vec<String> {
     std::iter::from_fn(|| {
         let next = chats.next()?;
         chats.taken(&next);
-        Some(match &next.event {
+        Some(match &next.observation.event {
             Event::Current {
                 run_id,
                 standing,
@@ -79,7 +79,7 @@ fn told(chats: &Chats) -> Vec<String> {
                 let open: Vec<_> = requests.iter().map(|it| it.request_id.as_str()).collect();
                 format!("{run_id} {standing:?} {open:?}")
             }
-            _ => next.event_id.clone(),
+            _ => next.observation.event_id.clone(),
         })
     })
     .collect()
@@ -156,7 +156,7 @@ async fn the_statement_has_every_open_request_and_no_other() {
     let running = stands(1, Standing::Running);
     note(&chats, &[running, question("a"), question("b")]).await;
     let on_its_way = chats.next().unwrap();
-    assert_eq!(on_its_way.event_id, "asks-a");
+    assert_eq!(on_its_way.observation.event_id, "asks-a");
     note(&chats, &[answered("a"), answered("of an earlier agent")]).await;
     chats.taken(&on_its_way);
     assert_eq!(told(&chats), ["asks-b", r#"run:t:1 Running ["b"]"#]);

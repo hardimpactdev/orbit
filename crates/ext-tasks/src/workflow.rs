@@ -3192,29 +3192,31 @@ pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> H
     Ok(())
 }
 
-/// Whether `observation` of the turn's thread shows that its run goes on no more, while nothing said how it ended. The run was
-/// stopped, or a later run ended: a node that lost the message bus for a while tells only the last end.
+/// Whether `observation` of the turn's thread shows that its run goes on no more, while nothing decided the turn. The run was
+/// stopped, or a later run ended: a node that lost the message bus for a while tells only the last end. While the turn holds an
+/// open request nobody asks about it, so what was told then counts once more with the statement that comes last.
 async fn left_behind(
     task: i64,
     coords: &ActiveTurnCoords,
     observation: &Observation,
 ) -> HostResult<bool> {
     let run = &coords.run_id;
-    let stopped = matches!(
-        observation.event,
+    let same_or_later = |other: &str| other == run || is_later_run(other, run);
+    // Whether it says so, and whether also of a turn whose end is known, which waits for its settle.
+    let (over, of_ended) = match &observation.event {
         Event::Current {
-            standing: Standing::Stopped,
-            ..
-        }
-    );
-    let over = match &observation.event {
-        Event::Current { run_id, .. } => stopped && (run_id == run || is_later_run(run_id, run)),
+            run_id, standing, ..
+        } => match standing {
+            Standing::Stopped | Standing::Settled => (same_or_later(run_id), true),
+            Standing::Ended => (same_or_later(run_id), false),
+            Standing::Running | Standing::Unreachable => (false, false),
+        },
         // The work after a stop settled, and that run has no other end.
-        Event::WorkSettled { run_id } => run_id == run || is_later_run(run_id, run),
+        Event::WorkSettled { run_id } => (same_or_later(run_id), false),
         Event::TurnFinished { run_id } | Event::TurnFailed { run_id, .. } => {
-            is_later_run(run_id, run)
+            (is_later_run(run_id, run), false)
         }
-        _ => false,
+        _ => (false, false),
     };
     let thread = coords.conn_ref.as_ref().map(|(_, thread)| thread);
     if !over || thread != Some(&observation.thread_id) {
@@ -3225,7 +3227,7 @@ async fn left_behind(
         matches!(&workflow.step, Step::Agent(ActiveAgent {
             turn: Turn::Accepted { run_id, ended, .. },
             ..
-        }) if run_id == run && (stopped || !ended))
+        }) if run_id == run && (of_ended || !ended))
     }))
 }
 
@@ -3773,22 +3775,30 @@ async fn remind(
 /// The `node_offline` attention message of a turn whose Conn Server is gone.
 const CONN_SERVER_GONE: &str = "The Conn Server of the task instance cannot be reached, so nobody can tell whether its agent still works. Orbit goes on with the turn once the Conn Server is back.";
 
-/// The task's active turn was found at work: a turn nobody could tell of is shown as at work again. In the caller's
+/// Somebody can tell of the task's active turn again: unless it is decided, it is shown as at work. In the caller's
 /// transaction.
-pub(crate) async fn found_at_work(task: i64) -> HostResult<()> {
+pub(crate) async fn reached_again(task: i64) -> HostResult<()> {
     let Some(mut workflow) = store::workflow(task).await? else {
         return Ok(());
     };
     let Step::Agent(active) = &mut workflow.step else {
         return Ok(());
     };
-    let Turn::Accepted { unreachable, .. } = &mut active.turn else {
+    let Turn::Accepted {
+        unreachable,
+        terminal,
+        ..
+    } = &mut active.turn
+    else {
         return Ok(());
     };
     if !std::mem::take(unreachable) {
         return Ok(());
     }
-    store::state(active.id, AgentState::Working).await?;
+    // What decided the turn meanwhile set the agent's state, and the attention it holds.
+    if !*terminal {
+        store::state(active.id, AgentState::Working).await?;
+    }
     store::save(task, &workflow).await
 }
 

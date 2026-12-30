@@ -1426,3 +1426,189 @@ async fn the_end_of_a_later_run_decides_the_turn_it_followed(_app: Application) 
     assert_delivered(task, &fake).await;
     assert_only_reviewed(&fake).await;
 }
+
+/// The bus was away while the question of the turn's run was answered, that run ended and a later one ended and settled. The
+/// node tells the last end, its settle and the statement, as `a_chat_that_ended_while_the_bus_was_away_ends_up_finished` in the
+/// agent has them. They decide the turn, also while the Hub still holds the question: no tick and no repeat is needed.
+#[laravel::test(app = app)]
+async fn what_a_reconnect_tells_decides_a_turn_that_still_held_a_question(_app: Application) {
+    let task = interactive_started().await.id;
+    let fake = fake("awake").await;
+    start_claimed(&fake.host(), task).await.unwrap();
+    let thread = thread_of(task).await;
+    let run = |n: u32| format!("run:{thread}:{n}");
+    let asks = |n: u32| Event::Input {
+        request_id: "q1".into(),
+        run_id: Some(run(n)),
+    };
+    runs_in(task, &run(1)).await;
+    hears(&fake, task, asks(1)).await;
+    assert_eq!(seen(task).await.0, "waiting_for_input");
+    let handoff = handoff_in(&prompts(&fake)[0]);
+    fake.receipts
+        .lock()
+        .unwrap()
+        .insert(handoff, valid_delivery());
+
+    // Run 2 is at work: the turn goes on, whatever ended before.
+    let completed = ThreadActivity {
+        latest_run_id: Some(run(2)),
+        ..run_answer(&run(1), "completed", None)
+    };
+    conn_answers(
+        &fake,
+        Some(ThreadActivity {
+            active_run_id: Some(run(2)),
+            work_settled: Some(false),
+            ..completed.clone()
+        }),
+    );
+    hears(&fake, task, current(&run(2), Standing::Running, &[])).await;
+    assert_eq!(seen(task).await, view("working", "working", None));
+    assert_eq!(active_run(task).await, (run(1), false));
+
+    hears(&fake, task, asks(1)).await;
+    conn_answers(&fake, Some(completed));
+    hears(&fake, task, tests::finished(&run(2))).await;
+    hears(&fake, task, tests::settled(&run(2), &[]).0).await;
+    hears(&fake, task, current(&run(2), Standing::Settled, &[])).await;
+    assert_eq!(seen(task).await, view("idle", "idle", None));
+    let row = tasks::find(task).await.unwrap();
+    assert_eq!(
+        interactive_view(&row).await.unwrap()["ready_to_finish"],
+        true
+    );
+    check_interactive_finish(&*fake.host(), &row, &InteractiveFinishInput::Normal)
+        .await
+        .unwrap();
+}
+
+/// The same with one run that ended as `status` while its question was still held: the last thing the node tells, that the chat
+/// stands as `standing`, decides it for `cause`.
+async fn decided_with_a_held_question(status: &str, standing: Standing, cause: &str) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    start_claimed(&fake.host(), task).await.unwrap();
+    let asks = Event::Input {
+        request_id: "q1".into(),
+        run_id: Some("run-1".into()),
+    };
+    hears(&fake, task, asks).await;
+    let reason = (status == "failed").then_some(TurnFailureReason::AuthFailed);
+    conn_answers(&fake, Some(run_answer("run-1", status, reason)));
+    if reason.is_some() {
+        let failed = failed_event(task, "run-1", reason).await;
+        observe(fake.host(), &failed).await.unwrap();
+    }
+    if standing == Standing::Settled {
+        hears(&fake, task, tests::settled("run-1", &[]).0).await;
+    }
+    assert_eq!(active_run(task).await, ("run-1".to_owned(), false));
+    hears(&fake, task, current("run-1", standing, &[])).await;
+    assert_eq!(active_run(task).await, ("run-1".to_owned(), true));
+    let failed = Some(AttentionReason::TurnFailed);
+    assert_eq!(attention(&tasks::find(task).await.unwrap()), failed);
+    let shown = tasks::show(task).await.unwrap();
+    assert_eq!(shown["attention"]["failure"]["reason"], cause);
+}
+
+#[laravel::test(app = app)]
+async fn a_failed_and_settled_run_is_decided_past_a_held_question(_app: Application) {
+    decided_with_a_held_question("failed", Standing::Settled, "auth_failed").await;
+}
+
+#[laravel::test(app = app)]
+async fn a_failed_run_is_decided_past_a_held_question(_app: Application) {
+    decided_with_a_held_question("failed", Standing::Ended, "auth_failed").await;
+}
+
+#[laravel::test(app = app)]
+async fn a_stopped_and_settled_run_is_decided_past_a_held_question(_app: Application) {
+    decided_with_a_held_question("cancelled", Standing::Settled, "stopped").await;
+}
+
+#[laravel::test(app = app)]
+async fn a_stopped_run_is_decided_past_a_held_question(_app: Application) {
+    decided_with_a_held_question("cancelled", Standing::Stopped, "stopped").await;
+}
+
+/// The watchdog finds the work settled before the node is back. What that decides stays, though nobody could tell of the turn
+/// until then: only a run that is found at work is shown so. The agent then has `state`, and it and the task `reason`.
+async fn decided_after_an_outage(
+    (task, fake): (i64, Arc<Fake>),
+    receipt: Option<ReceiptFile>,
+    state: &str,
+    reason: Option<AttentionReason>,
+) {
+    let (run, _) = active_run(task).await;
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent { id: agent, .. }) = workflow.step else {
+        panic!("expected an agent")
+    };
+    let settled = told(task, "late", current(&run, Standing::Settled, &[])).await;
+    hears(&fake, task, current(&run, Standing::Unreachable, &[])).await;
+    assert_eq!(store::agent(agent).await.unwrap().state, "stopped");
+    if let Some(receipt) = receipt {
+        let handoff = handoff_in(prompts(&fake).last().unwrap());
+        fake.receipts.lock().unwrap().insert(handoff, receipt);
+    }
+    conn_answers(&fake, Some(run_answer(&run, "completed", None)));
+    reconcile_active_turn(&fake.host(), task, Utc::now())
+        .await
+        .unwrap();
+    // The node is back later, and what it tells changes nothing.
+    for late in [None, Some(settled)] {
+        if let Some(late) = late {
+            observe(fake.host(), &late).await.unwrap();
+        }
+        assert_eq!(store::agent(agent).await.unwrap().state, state);
+        assert_eq!(attention(&tasks::find(task).await.unwrap()), reason);
+        let held = store::agent_attention(task).await.unwrap();
+        assert_eq!(held.map(|(_, reason, _)| reason), reason);
+    }
+}
+
+#[laravel::test(app = app)]
+async fn an_outage_hides_no_delivery_of_the_starting_commit(_app: Application) {
+    let turn = start_delivery(Some(HEAD)).await;
+    let task = turn.0;
+    let failed = Some(AttentionReason::TurnFailed);
+    Box::pin(decided_after_an_outage(
+        turn,
+        Some(valid_delivery()),
+        "failed",
+        failed,
+    ))
+    .await;
+    turn_failures::assert_causes(task, &[("no_changes", None)]).await;
+}
+
+#[laravel::test(app = app)]
+async fn an_outage_hides_no_missing_receipt(_app: Application) {
+    let (task, fake) = start_delivery(None).await;
+    // The one reminder is spent.
+    Box::pin(end_turn(&fake, &thread_of(task).await, "run-1", &[])).await;
+    let missing = Some(AttentionReason::MissingReceipt);
+    Box::pin(decided_after_an_outage(
+        (task, fake),
+        None,
+        "failed",
+        missing,
+    ))
+    .await;
+}
+
+#[laravel::test(app = app)]
+async fn an_outage_leaves_no_done_agent_at_work(_app: Application) {
+    let (task, fake) = start_delivery(None).await;
+    // Hold the check, so that only the implementer's turn is decided.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    fake.check_gates.lock().unwrap().push_back(Some(gate));
+    Box::pin(decided_after_an_outage(
+        (task, fake),
+        Some(valid_delivery()),
+        "done",
+        None,
+    ))
+    .await;
+}

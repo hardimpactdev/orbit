@@ -145,14 +145,14 @@ async fn tell(chats: &Chats, client: &Client, subject: &str, first_pause: Durati
             chats.again();
         }
         let next = if on.is_some() { chats.next() } else { None };
-        let Some(observation) = next else {
+        let Some(chat) = next else {
             tokio::select! {
                 () = hub.moved(on) => {}
                 () = chats.changed.notified() => {}
             }
             continue;
         };
-        let body = serde_json::to_vec(&*observation).expect("Conn observations are JSON");
+        let body = serde_json::to_vec(&*chat).expect("Conn observations are JSON");
         let answer = tokio::select! {
             biased;
             // The answer may be lost with the connection, and all is told again anyway.
@@ -160,14 +160,17 @@ async fn tell(chats: &Chats, client: &Client, subject: &str, first_pause: Durati
             answer = client.call(subject, body.into(), ANSWER) => answer,
         };
         let Err(error) = answer else {
-            chats.taken(&observation);
+            chats.taken(&chat);
             pause = first_pause;
             continue;
         };
-        let (instance, code) = (observation.instance_id, error.code().unwrap_or("bus.lost"));
+        let (instance, code) = (
+            chat.observation.instance_id,
+            error.code().unwrap_or("bus.lost"),
+        );
         if code == ask::INVALID {
             tracing::warn!(instance, code, "the Hub cannot read a Conn observation");
-            chats.taken(&observation);
+            chats.taken(&chat);
             continue;
         }
         tracing::debug!(instance, code, "the Hub did not take a Conn observation");

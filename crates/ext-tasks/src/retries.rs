@@ -897,7 +897,7 @@ pub(crate) async fn probe_answered(
 async fn clear_probe(task: i64, running: Running) -> HostResult<()> {
     delete(task, RetryKind::Probe).await?;
     if running == Running::Yes {
-        workflow::found_at_work(task).await?;
+        workflow::reached_again(task).await?;
     }
     let offline = store::get(task).await?.is_some_and(|row| {
         row.attention

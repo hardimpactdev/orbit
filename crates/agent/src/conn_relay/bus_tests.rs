@@ -451,7 +451,7 @@ async fn the_same_status_over_both_transports_is_the_same_to_the_hub() {
     for stream in [&over_bus, &over_nats] {
         turn(stream, "z", "turn_interrupted", "run:z:1");
         let failure = json!({"runId": "run:b:1", "errorClass": "provider_error",
-            "errorCode": "overloaded", "errorReason": "server_error"});
+            "errorCode": "synthetic words", "errorReason": "server_error"});
         let id = "b:turn_failed:run:b:1";
         frame(stream, id, "turn_failed", "delegated-b", failure);
         ended(stream, "a", "run:a:1");
@@ -468,32 +468,23 @@ async fn the_same_status_over_both_transports_is_the_same_to_the_hub() {
     }
     waits.sort();
     assert_eq!(waits, ["a", "a", "z"], "NATS asks nothing about a stop");
-    // What the Hub knows an observation by: all but where in a run of the agent it was seen.
-    let identity = |observation: Observation| {
-        let Observation {
-            event_id, event, ..
-        } = observation;
-        let status = event.status(orbit_redact::plain_word);
-        let event = serde_json::to_string(&status).unwrap();
-        (
-            observation.thread_id,
-            observation.delegated,
-            event_id,
-            event,
-        )
-    };
     let mut on_nats = HashSet::new();
     while on_nats.len() < 4 {
         let next = tokio::time::timeout(SOON, stored.recv());
-        on_nats.insert(identity(next.await.unwrap().unwrap()));
+        on_nats.insert(next.await.unwrap().unwrap().identity());
     }
     let events = || {
         let told = world.desk.told.lock().unwrap();
-        let told: Vec<_> = told.iter().map(read).collect();
-        let events = told
-            .into_iter()
-            .filter(|it| !matches!(it.event, Event::Current { .. }) && it.thread_id != "z");
-        events.map(identity).collect::<HashSet<_>>()
+        let chats = told
+            .iter()
+            .map(|body| serde_json::from_slice::<ask::Chat>(body).unwrap());
+        let events = chats.filter(|chat| {
+            let Observation {
+                event, thread_id, ..
+            } = &chat.observation;
+            !matches!(event, Event::Current { .. }) && thread_id != "z"
+        });
+        events.map(|it| it.identity()).collect::<HashSet<_>>()
     };
     eventually("the bus has all", || events().len() == 4).await;
     let on_bus = events();

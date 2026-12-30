@@ -1,8 +1,10 @@
 //! Conn observations from a node and the inventory the node reconciles against.
 
 use chrono::{DateTime, Utc};
+use data_encoding::HEXLOWER;
 pub use orbit_hub_operations::turn_failure::TurnFailureReason;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 /// The running Instance IDs served by the requesting node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +61,30 @@ pub struct Observation {
     pub initial: bool,
     #[serde(flatten)]
     pub event: Event,
+}
+
+impl Observation {
+    /// Which event of its node's Instance this tells. Not how it tells it: an agent that starts anew tells what it finds again,
+    /// at another time and as part of its first look, and that is the same event.
+    ///
+    /// The Hub keeps this for every observation its extensions took, for as long as the Instance exists. So it must stay the
+    /// same for the same event in every release.
+    #[must_use]
+    pub fn identity(&self) -> String {
+        let Self {
+            instance_id: _,
+            event_id,
+            thread_id,
+            project_id: _,
+            delegated,
+            occurred_at: _,
+            initial: _,
+            event,
+        } = self;
+        let told = serde_json::to_vec(&(thread_id, delegated, event_id, event))
+            .expect("Conn observations are JSON");
+        HEXLOWER.encode(&Sha256::digest(told))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -652,6 +678,52 @@ pub struct HistoryChildrenPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The digests that the Hub of `b2df50801` noted for these events. A record of it counts for as long as its Instance exists.
+    #[test]
+    fn an_identity_is_the_one_every_hub_noted() {
+        let failed = |code: &str| Event::TurnFailed {
+            run_id: "r1".into(),
+            error_class: Some("provider_error".into()),
+            error_code: Some(code.into()),
+            error_reason: None,
+        };
+        let refused = Event::WaitRefused {
+            run_id: "r1".into(),
+            message: "synthetic words".into(),
+        };
+        for (name, event, noted) in [
+            (
+                "refused",
+                refused,
+                "8e0ee7b4d02f84ed272e38bb3dcd46355ae196323e8d2ad0b1d490301de21946",
+            ),
+            (
+                "failed",
+                failed("synthetic words"),
+                "4abf3de748b3b736390a2f4c9e018f2fb06f7146b03c4fd70407434d0155b12a",
+            ),
+            (
+                "plain",
+                failed("overloaded"),
+                "0f06c6b41156a17a60bbfed2f7fd4c705094d64954a1e27c0d8b1728f2f8b2fb",
+            ),
+        ] {
+            for initial in [false, true] {
+                let observation = Observation {
+                    instance_id: 7 + u64::from(initial),
+                    event_id: name.into(),
+                    thread_id: "thread".into(),
+                    project_id: format!("project {initial}"),
+                    delegated: false,
+                    occurred_at: Utc::now(),
+                    initial,
+                    event: event.clone(),
+                };
+                assert_eq!(observation.identity(), noted, "{name}");
+            }
+        }
+    }
 
     #[test]
     fn a_later_run_is_one_of_the_same_thread_with_a_higher_number() {
