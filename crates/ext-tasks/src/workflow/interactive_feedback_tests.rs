@@ -196,7 +196,8 @@ async fn top_level_round(task: i64, source: &str, base: &str) -> Workflow {
     workflow
 }
 
-/// Publishes the approval as automatic scheduling does and waits until pull request 7 carries `head`.
+/// Publishes the approval as automatic scheduling does and waits until pull request 7 carries `head` and the task,
+/// which then only waits, has parked. The next round's turn goes out at the end of a wake ([`woken`]).
 async fn republished(fake: &Arc<Fake>, task: i64, head: &str) {
     live(head).await;
     publish::schedule(fake.host(), task);
@@ -205,6 +206,7 @@ async fn republished(fake: &Arc<Fake>, task: i64, head: &str) {
             .await
             .unwrap()
             .is_some_and(|pull| pull.commit == commit(head))
+            && fake.power() == "asleep"
         {
             break;
         }
@@ -212,6 +214,7 @@ async fn republished(fake: &Arc<Fake>, task: i64, head: &str) {
     }
     let pull = publish::pull_request(task).await.unwrap().unwrap();
     assert_eq!((pull.number, pull.commit), (7, commit(head)));
+    assert_eq!(fake.power(), "asleep", "the published task did not park");
 }
 
 fn request(head: &str, feedback: &str) -> correction::Input {
@@ -501,7 +504,7 @@ async fn interactive_github_feedback_and_red_ci_run_on_the_task_without_subtasks
         "4444444444444444444444444444444444444444",
         "5555555555555555555555555555555555555555",
     ];
-    for pair in heads.windows(2) {
+    for (round, pair) in (1..).zip(heads.windows(2)) {
         assert_eq!(
             record_feedback(group.id, red_ci(pair[0])).await.unwrap(),
             FeedbackAdmission::Recorded
@@ -512,8 +515,13 @@ async fn interactive_github_feedback_and_red_ci_run_on_the_task_without_subtasks
             FeedbackAdmission::Ignored
         );
         dispatch_feedback(&*host, group.id).await.unwrap();
+        // The parked task wakes first; the end of its wake sends the turn, which charges the round.
+        woken(&fake).await;
         let source = FeedbackSource::Checks(commit(pair[0])).key();
-        top_level_round(group.id, &source, pair[0]).await;
+        assert!(turn_accepted(
+            &top_level_round(group.id, &source, pair[0]).await
+        ));
+        assert_eq!(feedback::red_rounds(group.id).await.unwrap(), round);
         reviewed(group.id, "approved", pair[1]).await;
         republished(&fake, group.id, pair[1]).await;
         // The same red CI again, once its round is done, is ignored.
@@ -632,7 +640,7 @@ async fn interactive_annotator_batch_held_mid_finish_waits_through_a_rejection_t
     );
     republished(&fake, group.id, NEW).await;
     crate::retries::scheduled().await.unwrap();
-    settle(&fake).await;
+    woken(&fake).await;
     assert_eq!(
         annotation::held(group.id).await.unwrap(),
         Vec::<String>::new()
