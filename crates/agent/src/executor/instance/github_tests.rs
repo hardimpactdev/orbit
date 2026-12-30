@@ -380,6 +380,17 @@ fn the_typed_incus_device_mounts_only_the_socket_directory_read_only() {
 }
 
 #[test]
+fn either_mark_makes_a_container_a_restricted_clone() {
+    let restricted = |config: &[(&str, &str)]| {
+        restricted_config(|key| config.iter().find(|(k, _)| *k == key).map(|(_, v)| *v))
+    };
+    assert!(restricted(&[("user.orbit.restricted", "true")]));
+    assert!(restricted(&[("user.orbit.restricted_guest", "true")]));
+    assert!(!restricted(&[("user.orbit.restricted", "false")]));
+    assert!(!restricted(&[]));
+}
+
+#[test]
 fn restricting_a_clone_marks_it_restricted_and_removes_the_github_socket_device() {
     let incus = Fake::new();
     incus.insert(
@@ -403,7 +414,10 @@ fn restricting_a_clone_marks_it_restricted_and_removes_the_github_socket_device(
     restrict_at(PROJECT, INSTANCE, Some(incus.socket())).unwrap();
     restrict_at(PROJECT, INSTANCE, Some(incus.socket())).unwrap();
     let container = incus.doc(INSTANCE_API).unwrap();
-    assert_eq!(container["config"][RESTRICTED], "true");
+    assert_eq!(
+        container["config"],
+        json!({"user.orbit.restricted_guest": "true", "user.orbit.restricted": "true"})
+    );
     assert!(container["devices"].get(DEVICE_NAME).is_none());
     assert_eq!(container["devices"]["eth0"]["type"], "nic");
     assert_eq!(

@@ -76,11 +76,12 @@ pub fn config_ensure(input: &Input) -> Result<u32, Failure> {
     }
 }
 
-/// Admitted keys for [`config_ensure`]: the Instance keys, the restricted-guest marker, and the
+/// Admitted keys for [`config_ensure`]: the Instance keys, the restricted-guest markers, and the
 /// release identity keys (`user.orbit.release.*`), each checked against its strict grammar.
 pub fn admitted(key: &str, value: &str) -> bool {
     crate::instance::admitted(key, value)
-        || (key == "user.orbit.restricted_guest" && value == "true")
+        || (matches!(key, "user.orbit.restricted_guest" | "user.orbit.restricted")
+            && value == "true")
         || release_key(key, value)
         || nesting_key(key, value)
 }
@@ -421,6 +422,10 @@ mod tests {
             ("user.orbit.runtime.php", "8.5.13", false),
             ("user.orbit.runtime.bun", "", false),
             ("user.orbit.runtime.other", "8.5", false),
+            ("user.orbit.restricted", "true", true),
+            ("user.orbit.restricted", "false", false),
+            ("user.orbit.restricted_guest", "true", true),
+            ("user.orbit.restricted_guest", "false", false),
         ] {
             assert_eq!(admitted(key, value), ok, "{key}={value}");
         }

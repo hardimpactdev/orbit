@@ -72,6 +72,9 @@ pub struct Facts {
     /// The `limits.cpu` of each nested-fleet container by nested project and name
     /// ([`super::instances::read_cpu_limits`]); `None` for a project Incus did not list.
     pub nested_cpu_limits: BTreeMap<String, Option<BTreeMap<String, Option<String>>>>,
+    /// The production containers whose NIC still carries the development guard ACL, by project
+    /// ([`super::instances::read_shared_guards`]); `None` for a project Incus did not list.
+    pub shared_guards: BTreeMap<String, Option<Vec<String>>>,
     /// The `limits.cpu` a nested-fleet container gets on this node; `None` when its CPU count could not be read.
     pub nested_cpus: Option<String>,
     /// The containers of the active database servers of each `DatabaseServersRunning` step's prefix
@@ -139,6 +142,7 @@ impl Facts {
         let mut bridge_names: BTreeSet<&str> = BTreeSet::new();
         let mut projects: BTreeSet<&str> = BTreeSet::new();
         let mut prod_projects: BTreeSet<&str> = BTreeSet::new();
+        let mut prod_guards: BTreeMap<&str, String> = BTreeMap::new();
         let mut dev_pools: BTreeMap<&str, &str> = BTreeMap::new();
         let mut address_problems: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         let mut deferred_maintenance = BTreeMap::new();
@@ -163,6 +167,7 @@ impl Facts {
                         dev_pools.insert(host.project.as_str(), host.pool.as_str());
                     } else {
                         prod_projects.insert(host.project.as_str());
+                        prod_guards.insert(host.project.as_str(), host.development_guard());
                     }
                     nested_projects.extend(host.nested_project.as_deref());
                     for project in std::iter::once(&host.project).chain(&host.nested_project) {
@@ -208,6 +213,15 @@ impl Facts {
                     .map_err(|error| tracing::warn!(project, %error, "read nested CPU limits"))
                     .ok();
                 (project.to_owned(), limits)
+            })
+            .collect();
+        let shared_guards = prod_guards
+            .into_iter()
+            .map(|(project, guard)| {
+                let names = super::instances::read_shared_guards(&local, project, &guard)
+                    .map_err(|error| tracing::warn!(project, %error, "read container guards"))
+                    .ok();
+                (project.to_owned(), names)
             })
             .collect();
         let nested = super::instances::in_container();
@@ -257,6 +271,7 @@ impl Facts {
             address_problems,
             deferred_maintenance,
             nested_cpu_limits,
+            shared_guards,
             nested_cpus: crate::executor::instance::host_nested_cpus().ok(),
             clock: Clock::now(),
             swap_active,
@@ -515,6 +530,16 @@ fn instance_host_drift(
             _ => drifted.push(format!("container limits.cpu: {project}")),
         }
     }
+    if !host.isolated {
+        match facts.shared_guards.get(&host.project) {
+            Some(Some(names)) => drifted.extend(
+                names
+                    .iter()
+                    .map(|name| format!("container guard: {}/{name}", host.project)),
+            ),
+            _ => drifted.push(format!("container guard: {}", host.project)),
+        }
+    }
     let bridge = facts.bridges.get(&host.bridge);
     let address = bridge.and_then(|b| b.address.as_deref());
     match (bridge, address) {
@@ -666,6 +691,9 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         }),
         Step::RemoveUnit { unit } => !Path::new(&format!("/etc/systemd/system/{unit}")).exists(),
         Step::Remove { path } => fs::symlink_metadata(path).is_err(),
+        Step::ClearFolder { path } => {
+            fs::read_dir(path).map_or(true, |mut entries| entries.next().is_none())
+        }
         Step::RemoveUser { name } => accounts::uid(name).is_err(),
         Step::Release {
             prefix,
@@ -1318,9 +1346,25 @@ mod tests {
                 },
             )]
             .into(),
+            shared_guards: [(prod_host.project.clone(), Some(vec![]))].into(),
             clock,
             ..Facts::default()
         };
+        // A release that still carries the development guard drifts, and so does a project Incus did not list.
+        for (names, wanted) in [
+            (
+                Some(vec!["instance-3-abc".to_owned()]),
+                format!("container guard: {}/instance-3-abc", prod_host.project),
+            ),
+            (None, format!("container guard: {}", prod_host.project)),
+        ] {
+            let mut open = prod_facts.clone();
+            open.shared_guards = [(prod_host.project.clone(), names)].into();
+            assert_eq!(
+                instance_host_drift(&prod_host, &open, &unit_dir_str, &user, &group),
+                vec![wanted]
+            );
+        }
         assert_eq!(
             instance_host_drift(&prod_host, &prod_facts, &unit_dir_str, &user, &group),
             Vec::<String>::new()

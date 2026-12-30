@@ -52,9 +52,9 @@ use self::store::{
 };
 use self::vault_bridge::{VaultCredentialResolver, panel_connection_from_vault};
 use self::views::{
-    ConnectionMenuView, RESULT_TEXT_X_PX, ResultTab, hover_fill, menu_wanted_height,
-    render_connection_alert, render_connection_menu, render_notice, render_result_figures,
-    render_result_tabs, render_structure_list, selected_fill,
+    ConnectionMenuView, RESULT_TEXT_X_PX, ResultTab, menu_wanted_height, render_connection_alert,
+    render_connection_menu, render_notice, render_result_figures, render_result_tabs,
+    render_structure_list,
 };
 use conn_ui::a11y::{ConnA11yExt as _, ListRowIds};
 use conn_ui::chrome::{
@@ -1491,8 +1491,8 @@ impl DatabasePanel {
         let tokens = &self.tokens;
         let fg = to_hsla(tokens.foreground);
         let muted = to_hsla(tokens.muted_foreground);
-        let selected_bg = selected_fill(tokens);
-        let row_hover = hover_fill(tokens);
+        let selected_bg = chrome::selected_fill(tokens);
+        let row_hover = chrome::hover_fill(tokens);
 
         let focused = self.filter_input.focus_handle(cx).is_focused(window);
         let filter_field = chrome::bar_field(

@@ -33,6 +33,7 @@ use crate::{
     Upstream, Upstreams, annotation_route, authorize,
     devices::{self, Caller, DeviceRoute, Devices, Refused},
     route,
+    sccache::{SccacheCache, SccachePeer},
 };
 
 // Match Hub's screenshot limit and upload window.
@@ -47,7 +48,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// A model can think for minutes before its first byte, so only a stalled router times out.
 const MODEL_READ_TIMEOUT: Duration = Duration::from_secs(600);
 /// A response from the Hub, the AI router or this forwarder. The clients' own error types become one.
-type Body = UnsyncBoxBody<Bytes, std::io::Error>;
+pub(crate) type Body = UnsyncBoxBody<Bytes, std::io::Error>;
 type AnnotationBody = UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Conn and task runners pass these values to Claude, Codex, Grok, and Antigravity. The token is only a bridge
@@ -120,7 +121,7 @@ fn pick_headers(headers: &HeaderMap, names: &[&'static str]) -> HeaderMap {
     selected
 }
 
-fn full(body: Bytes) -> Body {
+pub(crate) fn full(body: Bytes) -> Body {
     Full::new(body)
         .map_err(|error| match error {})
         .boxed_unsync()
@@ -136,7 +137,7 @@ fn json(status: StatusCode, body: Bytes) -> Response<Body> {
     response
 }
 
-fn refusal(status: StatusCode, code: &'static str) -> Response<Body> {
+pub(crate) fn refusal(status: StatusCode, code: &'static str) -> Response<Body> {
     json(
         status,
         Bytes::from(format!(r#"{{"error":{{"code":"{code}"}}}}"#)),
@@ -225,6 +226,8 @@ pub struct Forwarder {
     peers: Option<PeerResolver>,
     /// Absent on a door that serves no device routes.
     devices: Option<Devices>,
+    /// The compiler cache and who may use it. Absent on a door that serves none.
+    sccache: Option<(SccacheCache, SccacheResolver)>,
 }
 
 /// What a node knows about the container behind a bridge peer address, read from its live container state.
@@ -244,6 +247,12 @@ pub type PeerLookup = Pin<Box<dyn Future<Output = PeerIdentity> + Send>>;
 
 /// Answers which container holds a bridge peer address, at the time of the request.
 type PeerResolver = Arc<dyn Fn(IpAddr) -> PeerLookup + Send + Sync>;
+
+/// A boxed lookup of [`SccachePeer`] for a bridge peer address.
+pub type SccacheLookup = Pin<Box<dyn Future<Output = SccachePeer> + Send>>;
+
+/// Answers whether a bridge peer address may use the compiler cache, at the time of the request.
+type SccacheResolver = Arc<dyn Fn(IpAddr) -> SccacheLookup + Send + Sync>;
 
 /// Refuses a request whose credential names a container other than the one that sent it.
 fn bind_peer(container: &str, address: IpAddr, peer: &PeerIdentity) -> Option<Response<Body>> {
@@ -288,6 +297,7 @@ impl Forwarder {
             annotations: Client::builder(TokioExecutor::new()).build(connector),
             peers: None,
             devices: None,
+            sccache: None,
         })
     }
 
@@ -306,6 +316,18 @@ impl Forwarder {
     #[must_use]
     pub fn with_devices(mut self) -> Self {
         self.devices = Some(Devices::new());
+        self
+    }
+
+    /// Serves the node's compiler cache at `/sccache/<key>` to the peers `resolve` allows, each in the bucket it names.
+    /// `sccache` sends no credential, so the bridge address decides alone. The route needs neither the agent nor model forwarding.
+    #[must_use]
+    pub fn with_sccache(
+        mut self,
+        cache: SccacheCache,
+        resolve: impl Fn(IpAddr) -> SccacheLookup + Send + Sync + 'static,
+    ) -> Self {
+        self.sccache = Some((cache, Arc::new(resolve)));
         self
     }
 
@@ -338,6 +360,11 @@ impl Forwarder {
         gateway: Option<IpAddr>,
         shutdown: impl Future<Output = ()>,
     ) -> std::io::Result<()> {
+        if let Some((cache, _)) = &self.sccache {
+            let cache = cache.clone();
+            // Requests wait for the count, readiness does not.
+            tokio::task::spawn_blocking(move || cache.reconcile());
+        }
         let forwarder = Arc::new(self);
         orbit_http1_server::serve(
             listener,
@@ -588,8 +615,37 @@ impl Forwarder {
         output
     }
 
+    async fn sccache(
+        &self,
+        parts: &hyper::http::request::Parts,
+        key: &str,
+        body: Incoming,
+        peer: IpAddr,
+    ) -> Response<Body> {
+        let Some((cache, resolve)) = &self.sccache else {
+            return refusal(StatusCode::NOT_FOUND, "sccache_not_configured");
+        };
+        match resolve(peer).await {
+            SccachePeer::Allowed(bucket) if parts.uri.query().is_none() => {
+                cache.serve(bucket, &parts.method, key, body).await
+            }
+            SccachePeer::Allowed(_) => refusal(StatusCode::BAD_REQUEST, "invalid_sccache_key"),
+            SccachePeer::Denied => {
+                tracing::warn!(%peer, "compiler cache peer refused");
+                refusal(StatusCode::FORBIDDEN, "sccache_peer_refused")
+            }
+            SccachePeer::Unavailable => {
+                refusal(StatusCode::SERVICE_UNAVAILABLE, "sccache_peer_unavailable")
+            }
+        }
+    }
+
     async fn forward(&self, request: Request<Incoming>, peer: IpAddr) -> Response<Body> {
         let (parts, body) = request.into_parts();
+        // Before the agent is asked for anything: a build goes on while it restarts.
+        if let Some(key) = parts.uri.path().strip_prefix("/sccache/") {
+            return self.sccache(&parts, key, body, peer).await;
+        }
         let device = self.devices.as_ref().and_then(|devices| {
             devices::route(&parts.method, &parts.uri).map(|route| (devices, route))
         });

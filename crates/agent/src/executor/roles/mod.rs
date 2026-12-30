@@ -758,6 +758,10 @@ pub enum Step {
     Remove {
         path: String,
     },
+    /// Removes everything in a folder and keeps the folder, which a running unit has mounted.
+    ClearFolder {
+        path: String,
+    },
     RemoveUser {
         name: String,
     },
@@ -924,6 +928,7 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
         ),
         _ => Vec::new(),
     });
+    let keeps_proxy = !going.contains(&Part::EgressProxy);
     for part in going {
         steps.extend(match part {
             Part::Caddy => caddy::uninstall(s),
@@ -935,6 +940,9 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
             Part::ModelForwarder => ai_forwarder::uninstall(s).into(),
             Part::Varnish => varnish::uninstall(s),
         });
+    }
+    if role == "app-dev" && keeps_proxy {
+        steps.push(egress::clear_sccache(s));
     }
     steps
 }
@@ -1161,7 +1169,9 @@ pub(crate) mod tests {
             Step::Dir(o) | Step::File { owned: o, .. } | Step::KeyFile { owned: o, .. } => {
                 vec![o.path.clone()]
             }
-            Step::Link { path, .. } | Step::Remove { path } => vec![sysctl_name(path)],
+            Step::Link { path, .. } | Step::Remove { path } | Step::ClearFolder { path } => {
+                vec![sysctl_name(path)]
+            }
             Step::DropIn { owned, .. } => vec![owned.path.clone()],
             Step::Sysctl { owned, .. } => vec![sysctl_name(&owned.path)],
             Step::DatabaseServersRunning { prefix, .. } => vec![format!("{prefix}-db-*")],
@@ -1328,6 +1338,14 @@ pub(crate) mod tests {
         assert!(alone.contains(&Step::Remove {
             path: "/var/cache/orbit/runtime-parts".into()
         }));
+        // The proxy app-prod keeps has the compiler cache mounted: it is emptied, and goes with the proxy.
+        let cache = "/var/cache/orbit-sccache";
+        let clear = Step::ClearFolder { path: cache.into() };
+        let remove = Step::Remove { path: cache.into() };
+        assert!(with_prod.contains(&clear) && !with_prod.contains(&remove));
+        assert!(alone.contains(&remove) && !alone.contains(&clear));
+        let prod_leaves = uninstall("app-prod", &["app-dev".into()], false, &s);
+        assert!(!prod_leaves.contains(&clear) && !prod_leaves.contains(&remove));
 
         // The websocket role keeps Caddy. App-dev owns the other parts.
         let with_ws = uninstall("app-dev", &["websocket".into()], false, &s);

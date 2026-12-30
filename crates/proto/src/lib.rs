@@ -1633,8 +1633,11 @@ impl ActionResult {
         }
     }
 
+    /// A failed receipt. The error's details travel as its `output`.
     pub fn failure(id: Uuid, error: impl Into<ActionError>) -> Self {
-        Self::failure_with_output(id, error, serde_json::Value::Null)
+        let error = error.into();
+        let details = error.details().cloned().unwrap_or_default();
+        Self::failure_with_output(id, error, details)
     }
 
     /// Builds a failed receipt carrying structured non-secret evidence in `output` alongside the
