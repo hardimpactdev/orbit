@@ -21,13 +21,13 @@ Use the [desktop design lab](../../../tools/design-labs/lab-gpui/README.md) for 
 | Sidebar maximum width | `480px` | Less in a small window, as drawn and as dragged: what leaves `640px` after the gap. The kept width returns with the room |
 | Sidebar minimum width | `208px` | Railless sidebar (`SIDEBAR_MIN_WIDTH = 208px`); `Hide`/`Show sidebar` locked at `x = 90px`, update button and `Settings` in header, all `28px` with `20px` clearance |
 | User chat bubble | `14px` | `--radius-bubble` |
-| Thread details & hover card | `10px` | `chrome::thread_card`: the control fill, opaque, and a `1px` line. The details stand `4px` from the thread card's top and right, `280px` wide or the thread less `24px`, and scroll from `16px` above its bottom; the hover card stands `4px` right of its row, level with its top, at most `320px` wide |
+| Thread details & hover card | `10px` | `chrome::thread_card`: the control fill, opaque, a `1px` line and one shadow (`0 8px 24px`, 20% black). The details stand `4px` from the thread card's top and right, `280px` wide or the thread less `24px`, and scroll from `16px` above its bottom; the hover card stands `4px` right of its row, level with its top, at most `320px` wide |
 | Floating surface (`dropdown-glass`) corner | `12px` (`rounded-xl`) | Rows inside: `8px` (`rounded-lg`), dividers: `--glass-divider` (`fg` @ 8%) |
 | Inset scrollbar | `16px` lane, `6px` thumb | Fully pill-rounded thumb, `5px` inset from card edges |
 
 ### Frosted macOS Surfaces
 - **Outer frame:** in dark, the macOS native vibrancy material tinted with `--shell-fill` (`sidebar 92% + fg` at `60%`). In light, opaque `sidebar 95% + fg` (`#eeeeee`), so the gaps between light cards show over any wallpaper; the shared `--shell-fill` token, which Conn for iPhone reads too, is unchanged. Muted text and icons in the headers are `8%` darker in light, for `4.5:1`. Reduce Transparency makes the dark fill opaque.
-- **Inner cards (`shell-inner-panel`):** the thread list, the thread, the right panel and the Settings content card have one fill (`chrome::card_fill`), a `76%` tint of `--shell-card` (`= --sidebar`) over the outer frame. In light it is opaque (`#fbfbfb`). Reduce Transparency falls back to opaque `--shell-card`.
+- **Inner cards (`shell-inner-panel`):** the thread list, the thread, the right panel and the two cards of Settings have one fill (`chrome::card_fill`), a `76%` tint of `--shell-card` (`= --sidebar`) over the outer frame. In light it is opaque (`#fbfbfb`). Reduce Transparency falls back to opaque `--shell-card`.
 - What has to hide something and still read as the card (a docked bar, a file's gutter, a sticky header, the new tab page) paints `chrome::card_solid_fill`: the same colour made opaque over the lab's neutral grey (`#1a1e21` in Dark Ocean). Nested controls stay opaque (`--shell-control`).
 - The file viewer, diffs, explorer and chat share that surface. Web panels, the terminal and Settings re-root `--background` and `--terminal-background` to `--shell-card`. Chat fenced code blocks keep their own `--code-background`.
 
@@ -89,7 +89,7 @@ The shared [shell token implementation](../../../crates/conn-theme/src/tokens.rs
 - **Key caps (`Kbd`):** Raised style using `--shell-highlight` fill and light text.
 - **Notices:** `4px`-inset rounded container, `bg-warning/10` + `text-warning` for warnings, `bg-info/10` + `text-info-foreground` for info; icon and text vertically centered on one line.
 - **Panel splits (Diff):** One continuous horizontal divider under the toolbar across both columns + one vertical divider meeting in a clean **T** (never double borders).
-- **Settings route modal (`AppRouteModal`):** Frosted frame, `44px` transparent header, inset left nav matching thread-row hover fills, inset content card with square rows (`rounded-none`) divided by `--shell-divider-raised` (no trailing bottom divider), trailing switches/pickers aligned with the row title line.
+- **Settings route modal (`AppRouteModal`):** A window over the window: at most `1040px` by `720px`, `24px` from the window's edges, `18px` corners, opaque outer shell (`chrome::outer_shell_solid_fill`), a `1px` line around its outside, over a scrim of 50% near black in light and dark. Under a `44px` header stand two cards, `4px` from the frame and from each other, `14px` corners, no line, both `chrome::card_solid_fill`: the pages (`34%`, at most `208px`) and the page. The pages are a side list as Database's tables, `28px` rows every `30px`, under a `chrome::bar_field` that stays while they scroll; a search chooses none of them, and a press on one ends the search. A page is a column of at most `720px` with `controls::settings_section` groups: `12px` corners, the control fill, a `1px` line around and between the rows, trailing switches/pickers aligned with the row title line.
 
 ---
 
