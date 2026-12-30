@@ -1485,10 +1485,10 @@ async fn realtime_owner_lifetime_after_an_unconfirmed_stop() {
             f.sends("before", &[]);
             f.sends("after", &first);
             f.sends("stopped", &[]);
+            let starts = f.count("thread/realtime/start");
             let mut call = f.call().await;
             if first.is_empty() {
-                let starts = f.count("thread/realtime/start");
-                until_count(&f, "thread/realtime/start", starts.max(1)).await;
+                until_count(&f, "thread/realtime/start", starts + 1).await;
             } else {
                 assert_eq!(next(&mut call).await, answer());
             }
