@@ -190,6 +190,98 @@ async fn a_preview_shows_what_rules_change_and_what_strict_access_closes(app: Ap
     assert_eq!(node.firewall.access, Access::Legacy);
 }
 
+/// `router` missed the configuration without `n1`, which left its Cluster, and a site of `router` still proxies to a name of `n1`.
+/// Only strict access keeps that way open, so a legacy node has to show it before it gets that.
+#[laravel::test(app = reading)]
+async fn a_legacy_node_shows_the_router_that_strict_access_keeps(app: Application) {
+    use crate::db::clusters::{self, State};
+
+    let state = state(&app).await;
+    fleet(&state).await;
+    let now = Utc::now();
+    for (name, last) in [("router", 13), ("member", 14)] {
+        let settings = orbit_proto::RoleSettings::default();
+        let address = format!("10.44.0.{last}");
+        db::insert_node_with_settings(name, "h", &[], &settings, Some(&address), now)
+            .await
+            .unwrap();
+        db::set_role(name, "app-prod", "active", now).await.unwrap();
+    }
+    for (name, last) in [("n1", 10), ("router", 13), ("member", 14)] {
+        db::node_settings::set_lan_ip(name, Some([192, 168, 6, last].into()))
+            .await
+            .unwrap();
+    }
+    let fields = clusters::Fields {
+        name: "production".into(),
+        tld: None,
+    };
+    let cluster = clusters::insert(&fields, now).await.unwrap();
+    for member in ["router", "member"] {
+        clusters::add_member(cluster, member, now).await.unwrap();
+    }
+    let active = State::Active;
+    clusters::set_router(cluster, Some("router"), Some("active"), None, active, now)
+        .await
+        .unwrap();
+    for (domain, node, publication, upstream) in [
+        ("shop.prod", "n1", "private", "http://127.0.0.1:9000"),
+        ("live.example.test", "router", "public", "https://shop.prod"),
+    ] {
+        let new = db::routes::NewRoute {
+            domain: domain.into(),
+            publication: publication.into(),
+            node: node.into(),
+            instance_id: None,
+            web_root: None,
+            upstream: Some(upstream.into()),
+        };
+        let id = db::routes::insert(&new, now).await.unwrap().unwrap();
+        db::routes::set_status(id, "active", now).await.unwrap();
+    }
+    for node in ["router", "n1"] {
+        clusters::router_pending(cluster, node, now).await.unwrap();
+    }
+    let deny = rule("deny", "443", "192.168.6.13", None).await;
+
+    let look = async |current: &str| {
+        let (status, body) = show(&state, "n1").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["access"]["current"], current);
+        let exposures = body["data"]["exposures"].clone();
+        let mut lan = exposures.as_array().unwrap().iter();
+        let lan = lan.find(|e| e["name"] == "web-443-tcp-lan").cloned();
+        let rules = body["data"]["rules"].as_array().unwrap().iter();
+        let ours = rules.filter(|rule| rule["id"] == deny);
+        let effects = ours.flat_map(|rule| rule["effects"].as_array().unwrap());
+        let blocks = effects.filter(|e| e["exposure"] == "web-443-tcp-lan");
+        (lan, blocks.count(), exposures)
+    };
+    let before = unchanged(&state).await;
+    let (lan, blocked, preview) = look("legacy").await;
+    let lan = lan.expect("strict access keeps the Router");
+    let router = json!([{"node": "router", "address": "192.168.6.13"}]);
+    assert_eq!(lan["consumers"], router);
+    let kept = json!([{"kind": "record", "name": "proxies kept by router"}]);
+    assert_eq!((&lan["reasons"], blocked), (&kept, 1));
+    // The node keeps its access, its revision and its table.
+    assert_eq!(unchanged(&state).await, before);
+    let held = state
+        .bus
+        .agent()
+        .unwrap()
+        .firewall("n1", |f| f.held.clone());
+    assert_eq!(held.unwrap().access, None, "its table names no access");
+
+    // It is what the node gets when it is strict.
+    fdb::set_access("n1", Access::Strict).await.unwrap();
+    assert_eq!(look("strict").await.2, preview);
+    fdb::set_access("n1", Access::Legacy).await.unwrap();
+    clusters::router_settled(cluster, "router").await.unwrap();
+    let (lan, blocked, _) = look("legacy").await;
+    assert_eq!((lan, blocked), (None, 0));
+}
+
 /// The path of a running Operation and that of an unfinished attachment are there with what keeps them, and go with it.
 #[laravel::test(app = reading)]
 async fn a_running_operation_and_an_unfinished_attachment_show_as_reasons(app: Application) {

@@ -103,7 +103,7 @@ pub struct AnnotationRootThread {
     pub attempt_id: i64,
 }
 
-pub use api::{Api, Operation, ToolInput};
+pub use api::{Api, Operation, Recorded, ToolInput};
 pub mod ci_places;
 pub mod deployment;
 pub mod task_groups;

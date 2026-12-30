@@ -2705,13 +2705,26 @@ async fn a_kept_router_configuration_opens_only_the_way_of_its_own_sites(app: Ap
         .await
         .unwrap();
     assert_eq!(over_lan().await, ["router"]);
-    // A node with legacy access keeps the firewall it has.
+    let given = derived(&state, "former").await;
+    // A node with legacy access keeps the firewall it has. What strict access would give it is the same all the same.
     strict(Access::Legacy).await;
     assert_eq!(over_lan().await, [""; 0]);
-    strict(Access::Strict).await;
+    let as_if = async || {
+        let records = Records::load(&state, None).await.unwrap();
+        let as_if = records.derive_strict("former").unwrap();
+        let former = records.node("former").unwrap();
+        assert_eq!(former.firewall.access, Access::Legacy);
+        (as_if, records.derive(former))
+    };
+    let (strictly, now_held) = as_if().await;
+    assert_eq!(strictly, given);
+    assert_ne!(strictly, now_held);
     db::clusters::router_settled(cluster, "router")
         .await
         .unwrap();
+    let (strictly, now_held) = as_if().await;
+    assert_eq!(strictly, now_held);
+    strict(Access::Strict).await;
     assert_eq!(over_lan().await, [""; 0]);
 
     // A node that owes its access rule is no Router, whatever its sites proxy to: nothing opens for it, nobody doubts where it

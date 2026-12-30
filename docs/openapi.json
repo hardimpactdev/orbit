@@ -40791,7 +40791,7 @@
           },
           "complete": {
             "type": "boolean",
-            "description": "False when flows can be missing: they are unknown, the reply was cut, or the node had no room to record another one."
+            "description": "False when the audit does not tell everything: the flows are unknown, the list of flows or of temporary grants was cut, or the node had no room to record another flow."
           },
           "observed_since": {
             "type": [

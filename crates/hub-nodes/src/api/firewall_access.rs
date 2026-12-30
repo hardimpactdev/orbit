@@ -1,7 +1,7 @@
 //! `node:firewall-access:show`: what strict access would open and close on one node.
 //!
-//! `GET /nodes/{node}/firewall-access` derives the node's source sets and exposures from the Hub's records, as its next snapshot
-//! carries them, and reads its audit (`firewall.audit`) for the flows that strict access would end. It changes nothing. Without the
+//! `GET /nodes/{node}/firewall-access` derives the node's source sets and exposures from the Hub's records, as its snapshot would
+//! carry them under strict access, and reads its audit (`firewall.audit`) for the flows that strict access would end. It changes nothing. Without the
 //! audit the rest still answers, and the flows are `unknown`.
 
 use axum::{Json, extract::Path, http::StatusCode};
@@ -18,6 +18,8 @@ pub fn routes(route: &mut super::Api<'_>) {
         "/nodes/{node}/firewall-access",
         show,
     );
+    // It writes nothing, not even that somebody asked.
+    route.quiet_read("node:firewall-access:show");
 }
 
 async fn show(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Json<Value>> {
@@ -41,7 +43,9 @@ async fn show(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Js
         .await
         .map_err(|e| internal(e.to_string()))?;
     let rules = db::firewall::list(Some(&n.name)).await?;
-    let Some(n) = records.node(&n.name) else {
+    // What is derived is as if. The node itself, and what the answer says of its access, stays as it is on record.
+    let derived = records.derive_strict(&n.name);
+    let Some((n, derived)) = records.node(&n.name).zip(derived) else {
         return Err(ApiError::not_found(format!("Node {} not found.", n.name)));
     };
     let reported = state.node_states.latest(&n.name);
@@ -57,7 +61,7 @@ async fn show(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Js
         names: records.names(),
         audit: audit.as_ref().map_err(String::as_str),
     };
-    let mut out = preview::of(&records.derive(n), rules, &context);
+    let mut out = preview::of(&derived, rules, &context);
     let numbered = &n.firewall;
     let applied = reported.as_ref().and_then(|f| f.applied);
     out["node"] = json!(n.name);

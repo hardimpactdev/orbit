@@ -5,7 +5,7 @@ openapi: "/openapi.json GET /api/v1/nodes/{node}/firewall-access"
 description: "See what strict access would open on a node, which traffic it would close, and what is still unknown."
 ---
 
-Check a Linux node before it gets [strict access](/architecture/firewall-access). The Hub derives every port the node has to offer from its own records, compares them with your firewall rules, and names the WireGuard traffic seen on the node that nothing would admit any more. The preview only reports this evidence. It changes nothing and recommends no rule.
+Check a Linux node before it gets [strict access](/architecture/firewall-access). The Hub derives every port the node has to offer from its own records, compares them with your firewall rules, and names the WireGuard traffic seen on the node that nothing would admit any more. The preview only reports this evidence. It changes nothing and recommends no rule. A successful request is not in the [Activity list](/api/activity/list) either.
 
 ```bash
 curl -s "$HUB/api/v1/nodes/node-a/firewall-access"
@@ -61,7 +61,7 @@ Then read the preview again. An allow you added shows in `rules` with what it do
 
 `admin` lists the nodes that could reach SSH, over WireGuard only. No rule and no exposure opens SSH to another node. `ssh_ports` has the ports the node keeps for SSH, or is null when its agent does not say.
 
-`exposures` lists every other port, as the node's next firewall revision carries it. `consumers` names the nodes that may use the port, or is null for everyone in the `zone`. [What the Hub declares](/architecture/firewall-access#what-the-hub-declares) lists the services and who gets in to each.
+`exposures` lists every other port, as the node's firewall revision would carry it under strict access. That can be more than a node with legacy access holds now: only a strict node keeps the way of [a Router that missed its configuration](/concepts/clusters#a-router-that-missed-its-configuration). `consumers` names the nodes that may use the port, or is null for everyone in the `zone`. [What the Hub declares](/architecture/firewall-access#what-the-hub-declares) lists the services and who gets in to each.
 
 `reasons` says what each port is for:
 
@@ -99,7 +99,7 @@ A rule without effects changes no exposure, because it is about another port or 
 `closed_flows` judges the flows of [`firewall:audit`](/api/firewall/audit#observed-flows). Each item is a flow that nothing would admit under strict access.
 
 - **What it does not cover.** Only WireGuard over IPv4 is recorded. Check traffic from the LAN and the internet yourself. A path that nobody used since `observed_since` is not there either.
-- **`complete`** is false when flows can be missing: they are unknown, the reply was cut, or the node had no room for another one.
+- **`complete`** is false when the audit does not tell everything: the flows are unknown, the list of flows or of temporary grants was cut, or the node had no room for another flow.
 - **`uncertain`** is true when the end of the flow depends on something the node did not report: a [temporary grant](/architecture/node-firewall#temporary-grants), its own WireGuard port or its SSH ports. Its agent is too old, the read failed, or the list was cut.
 - **Temporary openings.** A flow that a grant admits is not listed, as in a transfer between two nodes. [`firewall:audit`](/api/firewall/audit) lists the grants with the time each one ends.
 

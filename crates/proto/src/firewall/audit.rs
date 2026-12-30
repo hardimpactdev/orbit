@@ -127,10 +127,53 @@ pub struct Audit {
     /// The temporary grants the kernel holds open now. None from an agent from before this section.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grants: Option<Section<Grant>>,
-    /// The WireGuard UDP ports the node's policy admits from everywhere: the hub's, or the one of a hub switch under way.
-    /// Any other node admits none. None when the policy could not be read, or from an agent from before this member.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wireguard_ports: Option<Vec<u16>>,
+    /// The WireGuard UDP ports the node's policy admits from everywhere.
+    #[serde(default, skip_serializing_if = "WireguardPorts::is_unsupported")]
+    pub wireguard_ports: WireguardPorts,
+}
+
+/// What a node says of the WireGuard UDP ports its policy admits from everywhere: the hub's, or the one of a hub switch under way.
+/// On the wire it is a list, null for [`Self::Unread`], and no member at all for [`Self::Unsupported`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Option<Vec<u16>>", into = "Option<Vec<u16>>")]
+pub enum WireguardPorts {
+    /// These. Any other node than a hub admits none.
+    Admitted(Vec<u16>),
+    /// The policy could not be read.
+    Unread,
+    /// The agent is from before this member.
+    #[default]
+    Unsupported,
+}
+
+impl WireguardPorts {
+    /// The ports, when the node told them.
+    #[must_use]
+    pub fn told(&self) -> Option<&[u16]> {
+        match self {
+            Self::Admitted(ports) => Some(ports),
+            Self::Unread | Self::Unsupported => None,
+        }
+    }
+
+    fn is_unsupported(&self) -> bool {
+        *self == Self::Unsupported
+    }
+}
+
+impl From<Option<Vec<u16>>> for WireguardPorts {
+    fn from(ports: Option<Vec<u16>>) -> Self {
+        ports.map_or(Self::Unread, Self::Admitted)
+    }
+}
+
+impl From<WireguardPorts> for Option<Vec<u16>> {
+    fn from(ports: WireguardPorts) -> Self {
+        match ports {
+            WireguardPorts::Admitted(ports) => Some(ports),
+            WireguardPorts::Unread | WireguardPorts::Unsupported => None,
+        }
+    }
 }
 
 impl Audit {
@@ -298,7 +341,7 @@ mod tests {
             docker_ports: Section::without(Status::Absent),
             ufw_rules: Section::without(Status::Absent),
             grants: None,
-            wireguard_ports: None,
+            wireguard_ports: WireguardPorts::Unsupported,
         }
     }
 
@@ -309,15 +352,18 @@ mod tests {
             assert_eq!(older.get(member), None);
         }
         let read: Audit = serde_json::from_value(older).unwrap();
-        assert_eq!((read.grants, read.wireguard_ports), (None, None));
+        assert_eq!(read, quiet());
         // A read that found none, and one that failed, both say so.
         let mut none = quiet();
         none.grants = Some(Section::ok(Vec::new(), false));
-        none.wireguard_ports = Some(Vec::new());
+        none.wireguard_ports = WireguardPorts::Admitted(Vec::new());
         let mut failed = quiet();
         failed.grants = Some(Section::error("firewall_audit.read_failed"));
-        for audit in [none, failed] {
+        failed.wireguard_ports = WireguardPorts::Unread;
+        for (audit, ports) in [(none, "[]"), (failed, "null")] {
             let wire = serde_json::to_value(&audit).unwrap();
+            assert_eq!(wire["wireguard_ports"].to_string(), ports);
+            assert!(wire.get("wireguard_ports").is_some());
             assert_eq!(serde_json::from_value::<Audit>(wire).unwrap(), audit);
         }
     }

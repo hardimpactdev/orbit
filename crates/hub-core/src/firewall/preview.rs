@@ -317,12 +317,13 @@ fn closed(derived: &Derived, held: &[&Rule], context: &Context<'_>) -> Value {
             Some(item)
         })
         .collect();
+    let grants_cut = audit.grants.as_ref().is_some_and(|grants| grants.truncated);
     json!({
         "status": "ok",
         "error_code": null,
         "items": items,
-        // Callers can be missing when the reply was cut or the node had no room for another one.
-        "complete": !section.truncated && !flows.full,
+        // The audit does not tell everything when a list of it was cut or the node had no room for another caller.
+        "complete": !section.truncated && !flows.full && !grants_cut,
         "observed_since": flows.observed_since,
     })
 }
@@ -369,7 +370,7 @@ fn unless_ssh(
 ) -> Fate {
     let host = flow.path == FlowPath::Host;
     let udp = host && flow.protocol == Protocol::Udp;
-    let admitted = audit.wireguard_ports.as_deref();
+    let admitted = audit.wireguard_ports.told();
     if udp && admitted.is_some_and(|ports| ports.contains(&flow.port)) {
         return Fate::Stays;
     }

@@ -24,6 +24,7 @@ use orbit_firewall::store::Netfilter;
 use orbit_firewall::{Failure, ufw_shim};
 use orbit_proto::firewall::audit::{
     Audit, Flow, Flows, Grant, Listener, PublishedPort, RuleCounter, Section, Status,
+    WireguardPorts,
 };
 
 use super::{HostFirewall, listeners};
@@ -52,7 +53,7 @@ struct Rules {
     mode: Option<PolicyMode>,
     counters: Section<RuleCounter>,
     grants: Section<Grant>,
-    wireguard_ports: Option<Vec<u16>>,
+    wireguard_ports: WireguardPorts,
 }
 
 impl Rules {
@@ -62,7 +63,7 @@ impl Rules {
             mode,
             counters: Section::error(code.clone()),
             grants: Section::error(code),
-            wireguard_ports: None,
+            wireguard_ports: WireguardPorts::Unread,
         }
     }
 }
@@ -195,31 +196,29 @@ fn rules<N: Netfilter + Copy>(host: &HostFirewall<'_, N>, now: DateTime<Utc>) ->
         }
     };
     let confirmed = host.confirmed_firewall(&stored);
-    let wireguard_ports = Some(confirmed.policy.wireguard_ports.clone());
-    let unread = |code: String| Rules::unread(Some(mode), code);
-    let read = match host.netfilter.read(&super::table(&host.roles.prefix)) {
-        Ok(live) if live.present => Rules {
-            mode: Some(mode),
-            counters: counters(&live),
-            grants: granted(&live, now),
-            wireguard_ports: None,
-        },
+    let wireguard_ports = WireguardPorts::Admitted(confirmed.policy.wireguard_ports.clone());
+    let unread = |code: String| (Section::error(code.clone()), Section::error(code));
+    let absent = || {
+        (
+            Section::without(Status::Absent),
+            Section::without(Status::Absent),
+        )
+    };
+    let (counters, grants) = match host.netfilter.read(&super::table(&host.roles.prefix)) {
+        Ok(live) if live.present => (counters(&live), granted(&live, now)),
         // A shared host has no table until something needs one.
         Ok(_) => match confirmed.plan() {
-            Ok((None, _)) => Rules {
-                mode: Some(mode),
-                counters: Section::without(Status::Absent),
-                grants: Section::without(Status::Absent),
-                wireguard_ports: None,
-            },
+            Ok((None, _)) => absent(),
             Ok((Some(_), _)) => unread("firewall_audit.table_missing".into()),
             Err(failure) => unread(failed("rules", &failure)),
         },
         Err(failure) => unread(failed("rules", &failure)),
     };
     Rules {
+        mode: Some(mode),
+        counters,
+        grants,
         wireguard_ports,
-        ..read
     }
 }
 

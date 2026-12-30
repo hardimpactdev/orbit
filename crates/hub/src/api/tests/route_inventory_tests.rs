@@ -139,7 +139,7 @@ async fn registered_routes_export_with_admission_and_idempotency(app: Applicatio
             "tool": operation.tool,
             "extension": operation.extension,
             "peer": operation.peer,
-            "audit": operation.audit,
+            "audit": operation.audit(),
             "test_only": is_test_only(operation),
             "tool_input": operation.tool_input.is_some(),
             "admission": admission(&app, operation).await,

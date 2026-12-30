@@ -11,7 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use laravel::http::{Next, Request, middleware};
-pub use orbit_extension::{Api, Operation};
+pub use orbit_extension::{Api, Operation, Recorded};
 use serde_json::{Map, Value, json};
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

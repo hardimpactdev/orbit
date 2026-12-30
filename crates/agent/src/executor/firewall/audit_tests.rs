@@ -14,7 +14,7 @@ fn quiet() -> Readers {
             mode: Some(PolicyMode::Enforce),
             counters: Section::ok(Vec::new(), false),
             grants: Section::ok(Vec::new(), false),
-            wireguard_ports: Some(Vec::new()),
+            wireguard_ports: WireguardPorts::Admitted(Vec::new()),
         }),
         flows: Box::new(|| Flows {
             section: Section::ok(Vec::new(), false),
@@ -49,7 +49,7 @@ fn audit_tells_the_live_grants_and_the_admitted_wireguard_ports() {
     assert_eq!(read().grants.items, Some(Vec::new()));
     assert_eq!(
         read().wireguard_ports,
-        Some(Vec::new()),
+        WireguardPorts::Admitted(Vec::new()),
         "a member admits none"
     );
 
@@ -101,7 +101,7 @@ fn audit_tells_the_live_grants_and_the_admitted_wireguard_ports() {
 
     TestKernel::install_vpn(&roles);
     kernel.configure(&roles, Some(test_ports())).unwrap();
-    let hub = Some(vec![test_ports().wireguard.unwrap().get()]);
+    let hub = WireguardPorts::Admitted(vec![test_ports().wireguard.unwrap().get()]);
     assert_eq!(read().wireguard_ports, hub);
 }
 
@@ -159,7 +159,7 @@ fn audit_separates_an_absent_coexist_table_from_a_failed_read() {
     assert_eq!(mode, None);
     assert_eq!(code(&section), Some("firewall_audit.not_restored"));
     assert_eq!(code(&found.grants), Some("firewall_audit.not_restored"));
-    assert_eq!(found.wireguard_ports, None);
+    assert_eq!(found.wireguard_ports, WireguardPorts::Unread);
 
     kernel.restore(&roles, || Ok(PolicyMode::Coexist)).unwrap();
     let coexist = Some(PolicyMode::Coexist);
@@ -627,6 +627,45 @@ fn audit_returns_other_sections_when_one_reader_stalls() {
     assert!(READER_LIMIT < SECTION_LIMIT && SECTION_LIMIT < Duration::from_secs(20));
 }
 
+/// An agent that could not read its policy says so. Leaving the ports out is what an agent does that does not know them.
+#[test]
+fn audit_tells_unread_wireguard_ports_from_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = settings(&dir);
+    let kernel = TestKernel::default();
+    let ports = |read: Reader<Rules>, limit| {
+        let readers = Readers {
+            rules: read,
+            ..quiet()
+        };
+        let audit = collect(readers, limit);
+        serde_json::to_value(audit)
+            .unwrap()
+            .get("wireguard_ports")
+            .cloned()
+    };
+    let soon = Duration::from_millis(100);
+    let whole = Duration::from_secs(10);
+    let null = Some(serde_json::Value::Null);
+    let (release, stalled) = mpsc::channel::<()>();
+    let late = Box::new(move || {
+        let _ = stalled.recv();
+        Rules::unread(None, READ_FAILED)
+    });
+    assert_eq!(ports(late, soon), null, "the reader is not back in time");
+    drop(release);
+    let early = rules(&kernel.host(&roles), Utc::now());
+    assert_eq!(
+        ports(Box::new(|| early), whole),
+        null,
+        "nothing is restored yet"
+    );
+    kernel.restore(&roles, || Ok(PolicyMode::Enforce)).unwrap();
+    let member = rules(&kernel.host(&roles), Utc::now());
+    let none = Some(serde_json::json!([]));
+    assert_eq!(ports(Box::new(|| member), whole), none);
+}
+
 #[test]
 fn audit_caps_every_list_and_stays_under_the_reply_limit() {
     // As long as each entry can get, with characters that JSON escapes.
@@ -677,7 +716,7 @@ fn audit_caps_every_list_and_stays_under_the_reply_limit() {
             mode: Some(PolicyMode::Enforce),
             counters: Section::ok(vec![rule; full], false),
             grants: Section::ok(vec![grant; full], false),
-            wireguard_ports: Some(vec![u16::MAX; 2]),
+            wireguard_ports: WireguardPorts::Admitted(vec![u16::MAX; 2]),
         }),
         flows: Box::new(move || Flows {
             section: Section::ok(vec![flow; full], false),

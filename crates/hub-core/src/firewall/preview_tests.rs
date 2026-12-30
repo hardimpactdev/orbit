@@ -1,7 +1,7 @@
 use std::num::NonZeroU16;
 
 use chrono::Utc;
-use orbit_proto::firewall::audit::{Flows, Grant, Section};
+use orbit_proto::firewall::audit::{Flows, Grant, Section, WireguardPorts};
 use orbit_proto::firewall::exposure::{Exposure, Path};
 
 use super::*;
@@ -91,7 +91,7 @@ fn audit(items: Vec<Flow>) -> Audit {
         docker_ports: Section::without(Status::Absent),
         ufw_rules: none(),
         grants: Some(Section::ok(Vec::new(), false)),
-        wireguard_ports: Some(Vec::new()),
+        wireguard_ports: WireguardPorts::Admitted(Vec::new()),
     }
 }
 
@@ -122,13 +122,15 @@ fn effects(rules: Vec<Rule>) -> Vec<(i64, Vec<(String, String)>)> {
     effects_on(&derived(), rules)
 }
 
-/// The flows strict access would close by source node and port, with an uncertain one marked.
+/// The flows strict access would close by source node and port, with an uncertain one marked. The answer says whether the audit
+/// they come from was cut.
 fn closing(rules: Vec<Rule>, audit: &Audit) -> Vec<(String, u64, bool)> {
     let out = of(&derived(), rules, &context(Ok(audit)));
     let closed = &out["closed_flows"];
+    let cut = audit.grants.as_ref().is_some_and(|grants| grants.truncated);
     assert_eq!(
         (&closed["status"], &closed["complete"]),
-        (&json!("ok"), &json!(true))
+        (&json!("ok"), &json!(!cut))
     );
     let items = closed["items"].as_array().unwrap().iter();
     items
@@ -315,6 +317,35 @@ fn only_a_live_grant_of_the_same_tuple_keeps_a_flow() {
     }
 }
 
+/// The flows fit and the grants do not. The one with its grant in the list stays, and nobody knows about the others, so the answer
+/// is not whole. An uncut list says what there is.
+#[test]
+fn a_cut_list_of_grants_makes_the_answer_incomplete() {
+    let host = FlowPath::Host;
+    let mut audit = audit(vec![flow(DEV, 4460, host), flow(OTHER, 4460, host)]);
+    let grant = Grant {
+        interface: "orbit".into(),
+        source: DEV.into(),
+        destination: OWN.into(),
+        port: 4460,
+        until: None,
+    };
+    for cut in [true, false] {
+        audit.grants = Some(Section::ok(vec![grant.clone()], cut));
+        let out = of(&derived(), Vec::new(), &context(Ok(&audit)));
+        let closed = &out["closed_flows"];
+        assert_eq!(closed["complete"], !cut);
+        let items = closed["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["source_node"], "other");
+        assert_eq!(items[0]["uncertain"], cut);
+    }
+    // A full set of flows is incomplete with every grant there.
+    audit.flows.full = true;
+    let out = of(&derived(), Vec::new(), &context(Ok(&audit)));
+    assert_eq!(out["closed_flows"]["complete"], false);
+}
+
 #[test]
 fn wireguards_own_port_stays_only_where_the_node_admits_it() {
     let mut udp = flow(OTHER, 51820, FlowPath::Host);
@@ -330,14 +361,16 @@ fn wireguards_own_port_stays_only_where_the_node_admits_it() {
         closed(false),
         "a member admits nobody"
     );
-    audit.wireguard_ports = Some(vec![51820]);
+    audit.wireguard_ports = WireguardPorts::Admitted(vec![51820]);
     assert_eq!(
         closing(Vec::new(), &audit),
         closed(false)[1..],
         "a hub, or one that is about to be"
     );
-    audit.wireguard_ports = None;
-    assert_eq!(closing(Vec::new(), &audit), closed(true));
+    for untold in [WireguardPorts::Unread, WireguardPorts::Unsupported] {
+        audit.wireguard_ports = untold;
+        assert_eq!(closing(Vec::new(), &audit), closed(true));
+    }
 }
 
 /// An operator rule knows no interface: one for a public network opens a private web port to the internet.
