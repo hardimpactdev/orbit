@@ -54,6 +54,21 @@ The command also ends when the device is opened again, when the user turns acces
 
 The Devices panel does not show the devices agents open.
 
+### Showing the user a Mac's screen
+
+An agent opens the Devices panel in its own thread with `panel_open(panel: "devices")`. With `target: {kind: "thread_host"}` Desktop also connects to the Mac the thread runs on, and with `target: {kind: "node", name: "mini"}` to that one Mac. It uses the same rows, access and connection as a click in Devices, and gives the agent neither input nor a picture.
+
+| `status` | Meaning |
+| --- | --- |
+| `opening` | The panel opened. No Mac was asked for. |
+| `connecting` | The connection was accepted and has shown no frame within 10 seconds. It goes on. |
+| `live` | A frame of the Mac's screen is on display. |
+| `failed` | `reason` says why. Desktop never opens another Mac instead. |
+
+The user keeps their thread, keyboard focus and clipboard. When they look at another thread, Devices opened alone waits in the agent's thread, and a requested screen fails.
+
+A request for a Mac that is not ready changes nothing in the panel. A ready one takes the place of what the thread had open: another Mac's screen parks, and a simulator or emulator keeps running but its streams end. If the Mac goes away, the panel returns to the list.
+
 ## Web-panel add-ons and `conn-panel-proto`
 
 Conn supports three extensibility paths for side panels:

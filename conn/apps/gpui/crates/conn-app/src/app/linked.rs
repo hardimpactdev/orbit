@@ -1539,6 +1539,31 @@ impl ConnMacApp {
         }
     }
 
+    /// The node that hosts the threads of `environment`: that of the fleet target with exactly this id. Never this Mac,
+    /// the selected chat or a label instead.
+    pub(super) fn thread_host_node(&self, environment: &str) -> Result<String, String> {
+        let fleet = &self.orbit.fleet;
+        let mut hosts = fleet
+            .nodes
+            .iter()
+            .chain(&fleet.instances)
+            .filter(|target| target.server_id == environment)
+            .map(|target| target.node_name());
+        let Some(host) = hosts.next().flatten() else {
+            return Err(
+                "Orbit does not say which Mac hosts this thread. Name the Mac to connect to."
+                    .to_owned(),
+            );
+        };
+        if hosts.any(|other| other != Some(host)) {
+            return Err(
+                "Orbit lists this thread's server on more than one machine. Name the Mac to connect to."
+                    .to_owned(),
+            );
+        }
+        Ok(host.to_owned())
+    }
+
     /// Whether the chat was last pointed at `environment` (`None`: the primary one).
     pub(super) fn chat_shows_environment(&self, environment: Option<&str>) -> bool {
         self.linked.chat_env.as_deref() == environment
