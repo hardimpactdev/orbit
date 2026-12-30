@@ -3,6 +3,8 @@
 //! evidence of another attempt never answers for this one. The scope and the logs come from a pull request's own run:
 //! this module only reads them as bounded data and never runs or trusts what they say.
 
+mod cache;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read as _;
 
@@ -10,7 +12,7 @@ use chrono::{DateTime, Utc};
 use laravel::http::client::reqwest::Method;
 use orbit_extension::ci::{
     CiScope, FailedAttempt, FailedCheckRun, FailedJob, FailedJobsRerun, FailureHistory,
-    FailureHistoryQuery, FailurePeer, FailureSignature, JobFailure, RerunOutcome,
+    FailureHistoryQuery, FailurePeer, FailureSignature, HistoryGap, JobFailure, RerunOutcome,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -29,6 +31,8 @@ const SCOPE_BYTES: usize = 256 * 1024;
 /// The most job listings and job logs one history read costs.
 const MAX_ATTEMPTS: usize = 60;
 const MAX_LOGS: usize = 40;
+/// Cache hits cost no log reads. Scope reads still need their own bound.
+const MAX_SCOPES: usize = 40;
 /// Pages of the recent runs read; GitHub lists no more than these thousand.
 const HISTORY_PAGES: usize = 10;
 /// Maximum non-empty tail lines kept in [`FailedJob::excerpt`] when no structured failure is identified.
@@ -79,7 +83,9 @@ pub async fn attempt(
         }
         failed.push(failed_job(&client, run.workflow_id, job).await?);
     }
-    let scope = scope(&client, repository, &run).await.unwrap_or_default();
+    let scope = scope(&client, repository, &run, run.attempt)
+        .await
+        .unwrap_or_default();
     // A rerun during the reads would mix two attempts.
     let now = client.run(run.id).await?;
     if now.attempt != run.attempt
@@ -307,6 +313,7 @@ async fn scope(
     client: &ActionsClient,
     repository: &Repository,
     run: &Run,
+    through: u32,
 ) -> Result<Option<CiScope>> {
     let path = format!("{}/{}/artifacts", client.runs_path(), run.id);
     let rows = client.paged::<ArtifactPage>(&path, &[], JOB_PAGES).await?;
@@ -316,7 +323,7 @@ async fn scope(
             .name
             .strip_prefix(SCOPE_ARTIFACT)
             .and_then(|attempt| attempt.parse().ok())
-            .filter(|attempt| *attempt <= run.attempt)
+            .filter(|attempt| *attempt <= through)
         {
             named.entry(attempt).or_default().push(row);
         }
@@ -335,7 +342,8 @@ async fn scope(
         return Ok(None);
     }
     let packed = client.artifact(row.id).await?;
-    let scope = unpack(&packed).and_then(|text| serde_json::from_slice::<CiScope>(&text).ok());
+    let text = unpack(&packed).ok_or(ReadError::Unavailable)?;
+    let scope = serde_json::from_slice::<CiScope>(&text).ok();
     let name = format!("{}/{}", repository.owner, repository.name);
     let workflow = run.path.as_deref().and_then(|path| path.split('@').next());
     Ok(scope.filter(|scope| {
@@ -392,7 +400,7 @@ impl ActionsClient {
 }
 
 /// Finds `query`'s failures in the recent runs of the same workflow: pushes to the base branch and other pull
-/// requests, failed attempts a rerun turned green included. It keeps nothing.
+/// requests, failed attempts a rerun turned green included. Only completed attempts and complete parses persist.
 ///
 /// # Errors
 ///
@@ -404,37 +412,47 @@ pub async fn history(
     query: &FailureHistoryQuery,
 ) -> Result<FailureHistory> {
     let client = repository_client(api, repository, repository_id).await?;
-    let (runs, listed) = recent(&client, query.since).await?;
+    search(&client, repository, query).await
+}
+
+pub(super) async fn search(
+    client: &ActionsClient,
+    repository: &Repository,
+    query: &FailureHistoryQuery,
+) -> Result<FailureHistory> {
+    let (runs, listed) = recent(client, query.since).await?;
     let mut search = Search {
-        client: &client,
+        client,
         repository,
         query,
         attempts: 0,
         logs: 0,
-        peers: Vec::new(),
-        base_jobs: Vec::new(),
+        scopes: 0,
+        history: FailureHistory::default(),
     };
-    let mut complete = listed;
-    for run in runs {
-        let Some(pull_request) = independent(&run, query) else {
-            continue;
-        };
+    if !listed {
+        search.history.gaps.insert(HistoryGap::RunLimit);
+    }
+    if cache::prune().await.is_err() {
+        search.history.gaps.insert(HistoryGap::Cache);
+    }
+    // Preserve newest-first order within each group, even across listing pages.
+    let mut candidates: Vec<_> = runs
+        .iter()
+        .filter_map(|run| independent(run, query).map(|pull_request| (run, pull_request)))
+        .collect();
+    candidates.sort_by_key(|(_, pull_request)| pull_request.is_some());
+    for (run, pull_request) in candidates {
         if search.enough() {
-            complete = false;
+            search.history.gaps.insert(HistoryGap::BaseMatched);
             break;
         }
-        if search.run(&run, pull_request).await.is_none() {
-            complete = false;
-            if search.spent() {
-                break;
-            }
+        if let Err(gap) = search.run(run, pull_request).await {
+            search.history.gaps.insert(gap);
         }
     }
-    Ok(FailureHistory {
-        complete,
-        peers: search.peers,
-        base_jobs: search.base_jobs,
-    })
+    search.history.complete = search.history.gaps.is_empty();
+    Ok(search.history)
 }
 
 /// Every run since `since`, newest first, and whether the listing ended within its bound.
@@ -481,112 +499,198 @@ struct Search<'a> {
     query: &'a FailureHistoryQuery,
     attempts: usize,
     logs: usize,
-    peers: Vec<FailurePeer>,
-    base_jobs: Vec<u64>,
+    scopes: usize,
+    history: FailureHistory,
 }
 
-impl Search<'_> {
-    fn spent(&self) -> bool {
-        self.attempts >= MAX_ATTEMPTS || self.logs >= MAX_LOGS
-    }
+/// Only the fields of a completed red job that a later search needs.
+#[derive(serde::Serialize, Deserialize)]
+struct HistoryJob {
+    id: i64,
+    name: String,
+    platform: String,
+    at: DateTime<Utc>,
+}
 
-    /// Whether the base branch's newest match of every failure is known, which settles each of them.
+type Scan<T> = std::result::Result<T, HistoryGap>;
+
+impl Search<'_> {
     fn enough(&self) -> bool {
         self.query.signatures.iter().all(|signature| {
-            self.peers
+            self.history
+                .peers
                 .iter()
                 .any(|peer| peer.signature == *signature && peer.pull_request.is_none())
         })
     }
 
-    /// Reads `run`'s failed attempts; `None` when one could not be read in full.
-    async fn run(&mut self, run: &Run, pull_request: Option<u64>) -> Option<()> {
+    async fn run(&mut self, run: &Run, pull_request: Option<u64>) -> Scan<()> {
         let latest = run.completed()
             && !matches!(
                 run.conclusion,
                 Some(Conclusion::Success | Conclusion::Neutral | Conclusion::Skipped)
             );
-        // An earlier attempt of a rerun is finished whatever the latest one does.
+        // Earlier attempts must themselves be confirmed complete, even during a rerun.
         let attempts = (1..run.attempt).chain(latest.then_some(run.attempt));
         for attempt in attempts.rev() {
-            if self.spent() {
-                return None;
+            if self.enough() {
+                return Err(HistoryGap::BaseMatched);
             }
-            self.attempts += 1;
-            if attempt != run.attempt {
-                let read = self.client.attempt(run.id, attempt).await.ok()?;
-                if !read.completed() || read.head_sha != run.head_sha {
-                    return None;
+            let jobs = self.jobs(run, attempt).await?;
+            let start = self.history.peers.len();
+            for job in jobs {
+                if let Err(gap) = self.job(run, attempt, &job, pull_request).await {
+                    self.history.gaps.insert(gap);
                 }
             }
-            let jobs = self.client.jobs(run.id, attempt).await.ok()?;
-            for job in jobs.iter().filter(|job| red(job)) {
-                self.job(run, job, pull_request).await?;
+            // All matching jobs of this attempt share one scope. Earlier attempts cannot use a later plan.
+            if pull_request.is_some() && self.history.peers.len() > start {
+                if self.scopes == MAX_SCOPES {
+                    return Err(HistoryGap::ScopeLimit(MAX_SCOPES));
+                }
+                self.scopes += 1;
+                let scope = scope(self.client, self.repository, run, attempt)
+                    .await
+                    .map_err(|_| HistoryGap::GitHub)?;
+                for peer in &mut self.history.peers[start..] {
+                    peer.scope.clone_from(&scope);
+                }
             }
         }
-        Some(())
+        Ok(())
     }
 
-    async fn job(&mut self, run: &Run, job: &Job, pull_request: Option<u64>) -> Option<()> {
-        let (name, platform) = (stable_job(&job.name), platform(&job.labels));
-        let wanted: BTreeSet<&FailureSignature> = self
-            .query
-            .signatures
-            .iter()
-            .filter(|signature| signature.job == name && signature.platform == platform)
-            .collect();
-        // The window counts from the failure, not from when its run was created.
-        let Some(at) = job.completed_at.filter(|at| *at >= self.query.since) else {
-            return Some(());
-        };
-        if wanted.is_empty() || job.head_sha != run.head_sha {
-            return Some(());
+    async fn jobs(&mut self, run: &Run, attempt: u32) -> Scan<Vec<HistoryJob>> {
+        if let Some(jobs) = cache::read(run, attempt, cache::LISTING)
+            .await
+            .map_err(|_| HistoryGap::Cache)?
+        {
+            return Ok(jobs);
         }
-        if self.spent() {
-            return None;
+        if self.attempts == MAX_ATTEMPTS {
+            return Err(HistoryGap::AttemptLimit(MAX_ATTEMPTS));
         }
-        self.logs += 1;
-        let read = failed_job(self.client, run.workflow_id, job).await.ok()?;
-        // A log that shows only some of its failures proves neither a match nor the absence of one.
-        if !read.complete {
-            return None;
+        self.attempts += 1;
+        if attempt != run.attempt {
+            let read = self
+                .client
+                .attempt(run.id, attempt)
+                .await
+                .map_err(|_| HistoryGap::GitHub)?;
+            if !read.completed()
+                || read.head_sha != run.head_sha
+                || read.workflow_id != run.workflow_id
+            {
+                return Err(HistoryGap::GitHub);
+            }
         }
-        if pull_request.is_none() {
-            self.base_jobs.push(read.id);
-        }
-        let found: Vec<_> = read
-            .failures
-            .into_iter()
-            .filter(|failure| wanted.contains(&failure.signature))
-            .collect();
-        let mut read_scope = true;
-        if !found.is_empty() {
-            let scope = match pull_request {
-                Some(_) => scope(self.client, self.repository, run)
-                    .await
-                    .unwrap_or_else(|_| {
-                        read_scope = false;
-                        None
-                    }),
-                None => None,
-            };
-            for failure in found {
-                self.peers.push(FailurePeer {
-                    signature: failure.signature,
-                    files: failure.files,
-                    run: u64::try_from(run.id).ok()?,
-                    attempt: job.run_attempt,
-                    job: read.id,
-                    job_name: read.name.clone(),
-                    head: run.head_sha.clone(),
-                    at,
-                    pull_request,
-                    scope: scope.clone(),
+        let jobs = self
+            .client
+            .jobs(run.id, attempt)
+            .await
+            .map_err(|_| HistoryGap::GitHub)?;
+        let mut failed = Vec::new();
+        for job in jobs {
+            if job.status != Status::Completed
+                || job.conclusion.is_none()
+                || job.head_sha != run.head_sha
+            {
+                return Err(HistoryGap::GitHub);
+            }
+            if red(&job) {
+                failed.push(HistoryJob {
+                    id: job.id,
+                    name: job.name,
+                    platform: platform(&job.labels).to_owned(),
+                    at: job.completed_at.ok_or(HistoryGap::GitHub)?,
                 });
             }
         }
-        // A scope that was not read may be an independent one.
-        read_scope.then_some(())
+        // Job names are workflow input. Never persist credentials or change the name used for comparison.
+        if failed
+            .iter()
+            .all(|job| orbit_redact::redact_credentials(&job.name) == job.name)
+        {
+            cache::store(run, attempt, cache::LISTING, &failed)
+                .await
+                .map_err(|_| HistoryGap::Cache)?;
+        }
+        Ok(failed)
+    }
+
+    async fn failures(
+        &mut self,
+        run: &Run,
+        attempt: u32,
+        job: i64,
+    ) -> Scan<Vec<failure_log::Failure>> {
+        if let Some(found) = cache::read(run, attempt, job)
+            .await
+            .map_err(|_| HistoryGap::Cache)?
+        {
+            return Ok(found);
+        }
+        if self.logs == MAX_LOGS {
+            return Err(HistoryGap::LogLimit(MAX_LOGS));
+        }
+        self.logs += 1;
+        let log = self
+            .client
+            .job_log_tail(job, MAX_LOG_TAIL)
+            .await
+            .map_err(|_| HistoryGap::GitHub)?;
+        let read = failure_log::read(&log);
+        if !read.complete {
+            return Err(HistoryGap::ShortLog);
+        }
+        cache::store(run, attempt, job, &read.found)
+            .await
+            .map_err(|_| HistoryGap::Cache)?;
+        Ok(read.found)
+    }
+
+    async fn job(
+        &mut self,
+        run: &Run,
+        attempt: u32,
+        job: &HistoryJob,
+        pull_request: Option<u64>,
+    ) -> Scan<()> {
+        let name = stable_job(&job.name);
+        let wanted = |signature: &FailureSignature| {
+            signature.job == name && signature.platform == job.platform
+        };
+        if job.at < self.query.since || !self.query.signatures.iter().any(wanted) {
+            return Ok(());
+        }
+        let found = self.failures(run, attempt, job.id).await?;
+        let id = u64::try_from(job.id).map_err(|_| HistoryGap::GitHub)?;
+        if pull_request.is_none() {
+            self.history.base_jobs.push(id);
+        }
+        for failure in found {
+            let Some(signature) = self.query.signatures.iter().find(|sig| {
+                wanted(sig)
+                    && sig.workflow == run.workflow_id
+                    && sig.suite == failure.suite
+                    && sig.identity == failure.identity
+            }) else {
+                continue;
+            };
+            self.history.peers.push(FailurePeer {
+                signature: signature.clone(),
+                files: failure.files,
+                run: u64::try_from(run.id).map_err(|_| HistoryGap::GitHub)?,
+                attempt,
+                job: id,
+                job_name: job.name.clone(),
+                head: run.head_sha.clone(),
+                at: job.at,
+                pull_request,
+                scope: None,
+            });
+        }
+        Ok(())
     }
 }
 

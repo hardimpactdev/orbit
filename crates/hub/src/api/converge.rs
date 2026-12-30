@@ -2613,12 +2613,20 @@ mod tests {
         super::converge_pending_mac(&state, "mini").await.unwrap();
         settled_orders(&state, "mini", 1).await;
 
-        // The updated agent of `studio` says so in its first report, which is enough.
+        // The updated agent of `studio` says so in its first report, which is enough. The look that `reconcile_macs` started above
+        // can be so late that it finds the same. One of the two sends the order, and the other waits for its end and looks again.
+        // The agent pins the key while it carries the order out, and has reported that by then, so nothing is left to send.
         let boot = uuid::Uuid::new_v4();
+        agent.hold_kind(action::NODE_CONVERGE);
         reports("studio", boot, 1, None).await;
+        agent.wait_for_held_receipt().await;
+        super::reconcile_mac((*state).clone(), "studio".into());
+        let busy = super::converge_pending_mac(&state, "studio").await;
+        assert_eq!(busy.unwrap_err().status(), StatusCode::CONFLICT);
+        reports("studio", boot, 2, Some(&key)).await;
+        state.bus.release_held();
         let orders = settled_orders(&state, "studio", 1).await;
         assert_eq!(orders[0].params["hub_public_key"], key);
-        reports("studio", boot, 2, Some(&key)).await;
         super::converge_pending_mac(&state, "studio").await.unwrap();
         settled_orders(&state, "studio", 1).await;
     }

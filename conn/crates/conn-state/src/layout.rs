@@ -335,13 +335,14 @@ pub fn sidebar_max_width(viewport_w: f32, rail_w: f32) -> f32 {
 
 /// How wide the right panel may be with `left_w` of rail, sidebar and seams beside it
 /// (`getPreviewPanelMaxWidth`): at most 70% of the window and leaving the chat
-/// `CHAT_BESIDE_PANEL_MIN_WIDTH`, never under its own minimum.
+/// `CHAT_BESIDE_PANEL_MIN_WIDTH`. Where both do not fit, the panel gives way first: it is then
+/// drawn under its own `RIGHT_PANEL_MIN_WIDTH`.
 #[must_use]
 pub fn right_panel_max_width(viewport_w: f32, left_w: f32) -> f32 {
     let by_fraction = (viewport_w * RIGHT_PANEL_MAX_WINDOW_FRACTION).floor();
     let by_chat = (viewport_w - left_w).floor() - CHAT_BESIDE_PANEL_MIN_WIDTH;
-    // Keep max >= min, as Conn does; no fixed cap beyond the window's.
-    by_fraction.min(by_chat).max(RIGHT_PANEL_MIN_WIDTH)
+    // No fixed cap beyond the window's.
+    by_fraction.max(RIGHT_PANEL_MIN_WIDTH).min(by_chat).max(0.0)
 }
 
 impl LayoutState {
@@ -361,7 +362,7 @@ impl LayoutState {
     pub fn drag_right_panel_width(&mut self, wanted: f32, viewport_w: f32, left_w: f32) {
         if wanted.is_finite() {
             let max = right_panel_max_width(viewport_w, left_w);
-            self.right_panel_width = wanted.clamp(RIGHT_PANEL_MIN_WIDTH, max);
+            self.right_panel_width = wanted.max(RIGHT_PANEL_MIN_WIDTH).min(max);
         }
     }
 }
@@ -557,8 +558,15 @@ mod width_tests {
         assert_eq!(right_panel_max_width(1440.0, 287.0), 873.0);
         // A wide window: the 70% cap binds.
         assert_eq!(right_panel_max_width(1600.0, 100.0), 1120.0);
-        // No room for both minimums: the panel keeps its 360 and the chat gets the rest.
-        assert_eq!(right_panel_max_width(600.0, 287.0), RIGHT_PANEL_MIN_WIDTH);
+        // No room for both minimums (Conn for Mac's smallest window, beside a 208 sidebar and two
+        // gaps): the chat keeps its 280 and the panel gets the rest, whatever is asked.
+        assert_eq!(right_panel_max_width(760.0, 216.0), 264.0);
+        let mut layout = LayoutState::default();
+        for wanted in [100.0, 300.0, 900.0] {
+            layout.drag_right_panel_width(wanted, 760.0, 216.0);
+            assert_eq!(layout.right_panel_width, 264.0);
+        }
+        assert_eq!(right_panel_max_width(200.0, 216.0), 0.0);
         // A wide display: no fixed cap, 70% of a 3008 window (Nick's) is 2105.
         assert_eq!(right_panel_max_width(3008.0, 280.0), 2105.0);
     }

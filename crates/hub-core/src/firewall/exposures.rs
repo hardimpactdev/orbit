@@ -4,7 +4,8 @@
 //!
 //! - [`Records`] is one read of everything the derivation uses. Each kind of record has one function, which names the
 //!   [`Opening`]s of one node: [`web`], [`dns`], [`broker`], [`databases`], [`processes`], [`mailpit`], [`reverb`],
-//!   [`conn_server`], [`extensions`], and [`held`] for the paths that running Operations opened ([`super::paths`]).
+//!   [`conn_server`], [`extensions`], [`unfinished`] for those of an attachment that failed on its way, [`in_doubt`] for those of a
+//!   side whose listener is unresolved, and [`held`] for the paths that running Operations opened ([`super::paths`]).
 //! - Consumers are nodes. An Instance leaves its node with the node's own address, on WireGuard and on the LAN. One on the
 //!   same node comes over the Instance bridge, which the node's own policy guards.
 //! - Nothing marks the nodes a changed record touches. [`supervise`] derives every node again and compares it with what the
@@ -102,6 +103,9 @@ pub enum Reason {
     Record(String),
     /// A running Operation, which uses the path or is about to.
     Operation(Uuid),
+    /// A change of this Instance failed after it may have written the environment, or given a side another websocket listener. So
+    /// the app may use the path.
+    Unfinished(i64),
 }
 
 /// What one record opens.
@@ -110,7 +114,7 @@ type Entry = (Opening, Reason);
 /// What one kind of record opens on a node, or what the running Operations do.
 type Kind = fn(&Records, &Node) -> Vec<Entry>;
 
-/// Every kind but the paths that Operations hold.
+/// Every kind but the paths that Operations opened.
 const RECORDED: [Kind; 9] = [
     web,
     dns,
@@ -139,8 +143,9 @@ pub struct Derived {
     pub admin: BTreeMap<String, IpAddr>,
     /// By name.
     pub exposures: Vec<Declared>,
-    /// The sides that may use a listener of this node, as far as anyone knows. They are in no source set, so the node must
-    /// not get strict access before they are settled ([`db::websockets::unresolved_listeners`]).
+    /// The sides that may use a listener of this node, as far as anyone knows. Only a move of Reverb keeps their paths
+    /// ([`held_paths`]), so the node must not get strict access before they are settled
+    /// ([`db::websockets::unresolved_listeners`]).
     pub unresolved: Vec<UnresolvedListener>,
 }
 
@@ -299,7 +304,7 @@ pub struct Records {
     published: Vec<Published>,
     /// Those whose role is not active, too.
     listeners: Vec<NodeRecord>,
-    /// The roles that were active on a node once ([`Self::holds`]).
+    /// The roles that ran on a node once: they were active, or Reverb answered there ([`Self::holds`]).
     served: BTreeSet<(String, String)>,
     /// Each node that runs a side of an Instance, and the node of the listener that side was given.
     listener_uses: BTreeSet<(String, String)>,
@@ -526,12 +531,15 @@ impl Records {
     /// What `node` offers now.
     #[must_use]
     pub fn derive(&self, node: &Node) -> Derived {
-        self.derive_from(node, RECORDED.into_iter().chain([held as Kind]))
+        let kinds = RECORDED.into_iter();
+        self.derive_from(node, kinds.chain([unfinished as Kind, in_doubt, held]))
     }
 
-    /// What `node` offers without the paths that Operations hold.
+    /// What `node` offers without the paths that come and go with what an Operation did, which nobody decided about the node: those
+    /// that end with their Operation, and those of a side whose listener is unresolved, which end when that is certain. That of an
+    /// unfinished attachment counts as a record.
     pub(super) fn derive_recorded(&self, node: &Node) -> Derived {
-        self.derive_from(node, RECORDED.into_iter())
+        self.derive_from(node, RECORDED.into_iter().chain([unfinished as Kind]))
     }
 
     fn derive_from(&self, node: &Node, kinds: impl Iterator<Item = Kind>) -> Derived {
@@ -552,7 +560,7 @@ impl Records {
         Derived {
             admin: self.addresses(self.admins(), Zone::Wireguard, &node.name),
             exposures,
-            unresolved: if self.holds(node, "websocket") {
+            unresolved: if self.may_listen(node) {
                 self.unresolved.clone()
             } else {
                 Vec::new()
@@ -623,8 +631,8 @@ impl Records {
     }
 
     /// Whether the services of `role` run on `node`, or are about to. A `pending` role has a running Operation, which ends
-    /// that. One that is `removing` or `failed` counts when it was active before: what ran may still run. One whose first
-    /// install failed never served, also while it is removed. The Hub's own host holds the Hub's role whether or not it is
+    /// that. One that is `removing` or `failed` counts when it ran before: that may still run. One whose first install failed
+    /// never served, also while it is removed. The Hub's own host holds the Hub's role whether or not it is
     /// recorded.
     fn holds(&self, node: &Node, role: &str) -> bool {
         let served = |held: &db::Role| {
@@ -639,6 +647,13 @@ impl Records {
         } else {
             held.any(|held| held.role == role)
         }
+    }
+
+    /// Whether Reverb's listener may run on `node`: one is on record there, or the role in any state. When Instances do not come
+    /// back from the target of a move that failed, it keeps a running Reverb in a role that never was active.
+    fn may_listen(&self, node: &Node) -> bool {
+        self.listeners.iter().any(|l| l.node == node.name)
+            || node.roles.iter().any(|held| held.role == "websocket")
     }
 
     /// The zone in which `node` answers at `address` now. None when it is no address of the node, or no longer: a record can
@@ -1152,7 +1167,87 @@ impl Records {
         }
     }
 
-    /// Whether a record already gives `opening`, whatever the running Operations hold.
+    /// The way of `consumer` to Reverb's private listener on `node`, also before its role is active and after that failed.
+    pub(crate) fn listener_way(&self, consumer: &str, node: &Node) -> Option<Opening> {
+        let recorded = self.listeners.iter().find(|l| l.node == node.name);
+        // A failed removal drops that record. The listener is at the node's host address (`configure_listener`).
+        let address = recorded.map_or(node.host.as_str(), |listener| listener.address.as_str());
+        self.way(consumer, node, (REVERB, address, REVERB_PORT), Path::Host)
+    }
+
+    /// The ways that the web side of `instance` on `consumer` has now: to what a record gives of its `access`, to the `listener` it
+    /// was given last, and those of its unfinished environments. `known` as for [`Self::endpoints`].
+    pub(super) fn web_side(
+        &self,
+        (instance, consumer): (i64, &str),
+        access: &serde_json::Value,
+        known: &[EndpointNode],
+        listener: Option<&str>,
+    ) -> Vec<Opening> {
+        let listener = listener.and_then(|node| self.listener_way(consumer, self.node(node)?));
+        let recorded = self.endpoints(consumer, access, known).into_iter();
+        let recorded = recorded.chain(listener).filter(|o| self.opens(o));
+        let unfinished = self.held.iter().filter(|held| {
+            held.unfinished == Some(instance) && held.opening.consumer.as_deref() == Some(consumer)
+        });
+        recorded
+            .chain(unfinished.map(|held| held.opening.clone()))
+            .collect()
+    }
+
+    /// The ways to `server` on its `node`, of the nodes whose Instances attach it.
+    fn attached(&self, server: &DatabaseServer, node: &Node) -> Vec<Opening> {
+        let uses = self.database_uses.iter().filter(|u| u.server == server.id);
+        let ways = uses.filter_map(|used| {
+            let address = match used.network {
+                Network::Wireguard => &server.address,
+                Network::Lan => &server.lan_address,
+            };
+            let service = (DATABASE, address.as_deref()?, server.port);
+            let way = self.way(&used.consumer, node, service, Path::Docker)?;
+            // Attached over the LAN is never a way in over WireGuard.
+            (used.network == Network::Wireguard || way.zone == Zone::ClusterLan).then_some(way)
+        });
+        ways.collect()
+    }
+
+    /// The ways to database server `id` where it is now.
+    pub(super) fn current_server(&self, id: i64) -> Vec<Opening> {
+        let server = self.servers.iter().find(|server| server.id == id);
+        let there = server.and_then(|server| Some((server, self.node(&server.node)?)));
+        there.map_or_else(Vec::new, |(server, node)| self.attached(server, node))
+    }
+
+    /// The ways that the nodes whose Instances attach database server `id` need once it is on `destination`: at `address` over
+    /// WireGuard, and at the node's own address on the LAN. One that no record could open there is named too: its node cannot let it
+    /// in ([`Self::sources`]). What runs on `destination` itself needs none.
+    pub(super) fn moved_server(&self, id: i64, destination: &str, address: &str) -> Vec<Opening> {
+        let server = self.servers.iter().find(|server| server.id == id);
+        let Some((server, node)) = server.zip(self.node(destination)) else {
+            return Vec::new();
+        };
+        let uses = self
+            .database_uses
+            .iter()
+            .filter(|used| used.server == id && used.consumer != destination);
+        let ways = uses.map(|used| {
+            let (zone, at) = match used.network {
+                Network::Wireguard => (Self::zone(node, address), address.parse().ok()),
+                Network::Lan => (Some(Zone::ClusterLan), None),
+            };
+            // At an address that the node does not have, nobody gets in anywhere.
+            let zone = zone.unwrap_or(Zone::Wireguard);
+            Opening {
+                consumer: Some(used.consumer.clone()),
+                path: Path::Docker,
+                at,
+                ..everyone(destination, DATABASE, zone, server.port, Protocol::Tcp)
+            }
+        });
+        ways.collect()
+    }
+
+    /// Whether a record already gives `opening`, whatever the running Operations and unfinished attachments hold.
     #[must_use]
     pub fn opens(&self, opening: &Opening) -> bool {
         self.node(&opening.node).is_some_and(|node| {
@@ -1430,31 +1525,13 @@ fn broker(records: &Records, node: &Node) -> Vec<Entry> {
 
 /// The database servers of the node, for the nodes whose Instances attach one, on the network they attach it over.
 fn databases(records: &Records, node: &Node) -> Vec<Entry> {
-    let mut out = Vec::new();
-    for server in records.servers.iter().filter(|s| s.node == node.name) {
-        for used in records
-            .database_uses
-            .iter()
-            .filter(|u| u.server == server.id)
-        {
-            let address = match used.network {
-                Network::Wireguard => &server.address,
-                Network::Lan => &server.lan_address,
-            };
-            let way = address.as_deref().and_then(|at| {
-                let service = (DATABASE, at, server.port);
-                records.way(&used.consumer, node, service, Path::Docker)
-            });
-            // Attached over the LAN is never a way in over WireGuard.
-            let attached = |opening: &Opening| {
-                used.network == Network::Wireguard || opening.zone == Zone::ClusterLan
-            };
-            if let Some(opening) = way.filter(attached) {
-                out.push((opening, record(format!("database server {}", server.slug))));
-            }
-        }
-    }
-    out
+    let servers = records.servers.iter().filter(|s| s.node == node.name);
+    let entries = servers.flat_map(|server| {
+        let reason = record(format!("database server {}", server.slug));
+        let ways = records.attached(server, node).into_iter();
+        ways.map(move |opening| (opening, reason.clone()))
+    });
+    entries.collect()
 }
 
 /// The published ports of the node's own Processes, for the nodes whose Instances attach one and for those whose Routes
@@ -1515,15 +1592,12 @@ fn reverb(records: &Records, node: &Node) -> Vec<Entry> {
     if !records.holds(node, "websocket") {
         return Vec::new();
     }
-    let recorded = records.listeners.iter().find(|l| l.node == node.name);
-    // A failed removal drops that record. The listener is at the node's host address (`configure_listener`).
-    let address = recorded.map_or(node.host.as_str(), |listener| listener.address.as_str());
     let given = records
         .listener_uses
         .iter()
         .filter(|(_, listener)| *listener == node.name);
     let uses = given.filter_map(|(consumer, _)| {
-        let opening = records.way(consumer, node, (REVERB, address, REVERB_PORT), Path::Host)?;
+        let opening = records.listener_way(consumer, node)?;
         Some((opening, record("websocket listener")))
     });
     uses.collect()
@@ -1633,8 +1707,33 @@ impl Records {
     }
 }
 
-/// The paths that running Operations opened on the node. On its LAN they open to a consumer only what a record could.
+/// The paths that end with their Operation.
 fn held(records: &Records, node: &Node) -> Vec<Entry> {
+    opened(records, node, |held| {
+        let running = held.unfinished.is_none();
+        running.then_some(Reason::Operation(held.operation))
+    })
+}
+
+/// The paths of the attachments that failed after they may have written an environment.
+fn unfinished(records: &Records, node: &Node) -> Vec<Entry> {
+    opened(records, node, |held| {
+        let environment = held.unfinished.filter(|_| held.side.is_none());
+        environment.map(Reason::Unfinished)
+    })
+}
+
+/// The paths of the sides that may have another listener than the one on record.
+fn in_doubt(records: &Records, node: &Node) -> Vec<Entry> {
+    opened(records, node, |held| {
+        let listener = held.unfinished.filter(|_| held.side.is_some());
+        listener.map(Reason::Unfinished)
+    })
+}
+
+/// The paths that Operations opened on the node, of those that `reason` names one for. On its LAN they open to a consumer only
+/// what a record could.
+fn opened(records: &Records, node: &Node, reason: fn(&Held) -> Option<Reason>) -> Vec<Entry> {
     let admits = |opening: &Opening| match &opening.consumer {
         Some(consumer) if opening.zone == Zone::ClusterLan => {
             records.is_known_on_lan(consumer, node)
@@ -1645,7 +1744,7 @@ fn held(records: &Records, node: &Node) -> Vec<Entry> {
         .held
         .iter()
         .filter(|held| held.opening.node == node.name && admits(&held.opening))
-        .map(|held| (held.opening.clone(), Reason::Operation(held.operation)))
+        .filter_map(|held| Some((held.opening.clone(), reason(held)?)))
         .collect()
 }
 

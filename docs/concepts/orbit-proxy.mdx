@@ -38,7 +38,18 @@ The Orbit-services door is how an Instance reaches Orbit itself. It takes origin
 - **Annotations:** the annotation routes listed in [Routes the door forwards](/concepts/annotations#routes-the-door-forwards). The door forwards each request as the host, with its node proof and the calling Instance's ID, and the Hub narrows the caller to that Instance. Annotation routes are planned.
 - **Devices** (Linux hosts): two routes that let agents use [the devices of granted Macs](/concepts/instance-devices). The door asks the Hub before every operation and connects to the Mac itself. The guest never receives a token or an address.
 
+- **Compiler cache** (Linux hosts): `/sccache/<key>`, the node's shared cache for Rust builds. See [Compiler cache](#compiler-cache).
+
 Any other path is refused at the door. The caller's credential is only accepted from the source address of the Instance it belongs to, so a credential copied into another Instance is refused.
+
+### Compiler cache
+
+Development Instances on one Linux host, task Instances included, share what their Rust builds compile. `app-dev` installs a pinned `sccache` and sets `RUSTC_WRAPPER` and its storage address in each Instance, so `cargo` uses the cache without any setup.
+
+- **Who:** `sccache` sends no credential, so the door decides by the source address alone. The agent lists the addresses of development containers that have a single owner. Production releases and image builds are not listed and are refused with `403`. Production containers get no `sccache` variables either.
+- **Separation:** The door keeps two buckets. Restricted copies, the Instances of tasks and Schedule runs, share one, and all other development Instances share the other. The door picks the bucket from the owner list and a request cannot name one, so code compiled in a task never reaches an Instance without restrictions, and the other way round.
+- **Where:** Each host has its own cache in `/var/cache/orbit-sccache`. Both buckets together hold at most 20 GiB, uploads in progress included, and the least recently used entries go first, whichever bucket they are in. One entry is at most 256 MiB.
+- **When it is away:** A build then compiles as it would without a cache. The cache needs only the owner list, so it works while AI Router is off.
 
 ## One Instance identity
 
@@ -46,7 +57,7 @@ On Linux the root agent publishes bridge addresses and Instance IDs in `/run/orb
 
 Both doors check each request against the current revision. The agent holds a lock on that revision while subscribed to Incus. If the agent exits or loses the subscription, the list becomes unavailable until the agent reconnects and reads fresh inventory. The agent retries failed reads and checks again when a running Instance is waiting for DHCP. A reused address takes the new Instance's policy. An address claimed by multiple containers has no known owner.
 
-- The Orbit-services door requires a known owner and a matching credential.
+- The Orbit-services door requires a known owner and a matching credential. Its [compiler cache](#compiler-cache) requires a listed address instead.
 - If any Instance on the node has a restricted policy, the internet door returns `403 egress.identity_unavailable` for an unknown owner or a missing, unreadable or stale list. With no restrictions it still allows public IPv4 destinations.
 - Guest headers cannot change the caller's identity.
 

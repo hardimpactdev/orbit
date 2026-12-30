@@ -562,7 +562,7 @@ mod tests {
         let compact = RailGeometry::new(true);
         assert_eq!(compact.reach(), super::super::CHAT_NARROW_LANE_PADDING_X_PX);
         // The thread's content starts inside its card's edge; the gap is dragged from outside it.
-        let grab = crate::shell::GAP_GRAB_PX - crate::shell::INNER_BORDER_PX;
+        let grab = crate::shell::GAP_GRAB_PX - crate::shell::CARD_EDGE_PX;
         for rail in [compact, RailGeometry::new(false)] {
             assert!(rail.start() >= grab, "{rail:?} leaves the gap's strip free");
         }

@@ -297,7 +297,7 @@ fn task_attention_matches_requests_and_nudges_once_per_receipt() {
     ));
     assert!(matches!(
         failed.observe(&failure, ObserveMode::InteractiveEditing, &[], Contract::default()),
-        Transition::Failed(message, Some(_)) if message == "The agent turn failed in Conn (provider)."
+        Transition::Failed(message, _) if message == "The agent turn failed in Conn (provider)."
     ));
     assert!(matches!(
         failed.observe(
@@ -552,7 +552,7 @@ fn a_refused_wait_applies_only_to_its_own_turn_end() {
     );
     assert!(matches!(
         implementer.observe(&refusal("run-1"), ObserveMode::Automated, &[], Contract::default()),
-        Transition::Failed(message, None) if message.ends_with("unknown tool")
+        Transition::Unusable(message, TurnFailureReason::Unconfirmed) if message.ends_with("unknown tool")
     ));
     assert!(matches!(
         implementer.observe(
@@ -615,7 +615,7 @@ fn a_refused_wait_applies_only_to_its_own_turn_end() {
             &[],
             Contract::default()
         ),
-        Transition::Failed(..)
+        Transition::Unusable(_, TurnFailureReason::Unconfirmed)
     ));
 }
 
@@ -1093,7 +1093,7 @@ async fn handoff_single_correction_that_stalls_is_retried_without_a_second_one(_
         agent,
         "The turn stalled.",
         StallRecovery::RetryOnce,
-        None,
+        Found::Ended(TurnFailureReason::Stalled),
     )
     .await
     .unwrap();
@@ -1144,7 +1144,7 @@ async fn handoff_single_correction_that_stalls_is_retried_without_a_second_one(_
         agent,
         "The turn stalled.",
         StallRecovery::RetryOnce,
-        None,
+        Found::Ended(TurnFailureReason::Stalled),
     )
     .await
     .unwrap();
@@ -1779,6 +1779,7 @@ async fn a_refused_settle_wait_flags_the_task_with_conns_text(_app: Application)
     let attention = tasks::find(group.id).await.unwrap().attention.unwrap();
     assert_eq!(attention.reason, AttentionReason::TurnFailed);
     assert_eq!(attention.message.as_deref(), Some(text));
+    turn_failures::assert_causes(group.id, &[("unconfirmed", None)]).await;
     assert_eq!(store::agent(agent).await.unwrap().state, "failed");
     assert!(
         tasks::transaction(async { prepare_start(group.id).await })
@@ -3144,6 +3145,27 @@ async fn sibling_attention_survives_peer_finish(_app: Application) {
         attention_now.message.as_deref(),
         Some("The agent turn failed in Conn (overloaded).")
     );
+
+    // Another reason hides the sibling's failure for a while. The flag that shows it again has the cause it had before.
+    tasks::transaction(async {
+        turn_failures::flagged(
+            group.id,
+            Some(sibling),
+            &TurnFailure::from_conn(Some(TurnFailureReason::Fatal), None, Some("overloaded")),
+            Utc::now(),
+        )
+        .await?;
+        attention(group.id, implementer.0, AttentionReason::AgentQuestion).await?;
+        store::state(implementer.0, AgentState::Done).await?;
+        recompute_attention(group.id).await
+    })
+    .await
+    .unwrap();
+    turn_failures::assert_causes(
+        group.id,
+        &[("fatal", Some("overloaded")), ("fatal", Some("overloaded"))],
+    )
+    .await;
 
     // B moves on: nothing holds the task's attention.
     tasks::transaction(async {

@@ -169,7 +169,8 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         }
     }
     if ci_infra_only(red.checked, &red.ci.statuses, &failing) {
-        if published(&*host, &*reviews, &red).await?
+        if reviews.admission_refusal(red.task).await?.as_deref() != Some(repairs::MAIN_RED)
+            && published(&*host, &*reviews, &red).await?
             && route::infrastructure(&host, &reviews, &red, &failing).await?
         {
             return Ok(Red::Held);
@@ -242,20 +243,15 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             Route::Elsewhere(attribution) => (None, Some(attribution)),
         }
     };
-    // An eviction names no check to compare with the base branch: its checks there are not read. Neither are those of a
-    // failure the task repairs.
-    let shared = if attribution.is_some() || matches!(red.checked, Checked::Evicted(_)) {
-        Shared::Own
-    } else {
-        repairs::hold(
-            &*host,
-            &red,
-            &failing,
-            elsewhere.as_ref(),
-            refusal.as_deref(),
-        )
-        .await?
-    };
+    // A changed set of PR failures cannot replace the checks a shared repair already holds.
+    let shared = repairs::hold(
+        &*host,
+        &red,
+        &failing,
+        elsewhere.as_ref(),
+        refusal.as_deref(),
+    )
+    .await?;
     let spent = matches!(&shared, Shared::Held(hold) if hold.exhausted());
     problem::settle(
         red.task,
@@ -263,13 +259,8 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         spent.then_some(HoldReason::BaseRepairSpent),
     )
     .await?;
-    if matches!(shared, Shared::Held(_)) {
-        let checks: Vec<_> = failing
-            .iter()
-            .filter(|check| check.concrete())
-            .map(|check| check.name)
-            .collect();
-        crate::store::await_base(red.task, red.base_branch, &checks).await?;
+    if let Shared::Held(hold) = &shared {
+        hold.record(red.task).await?;
     }
     if matches!(shared, Shared::Held(_) | Shared::Settling) {
         reviews
@@ -294,7 +285,7 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         return Ok(Red::Not);
     }
     if let (Shared::Own, Some(elsewhere)) = (&shared, elsewhere) {
-        route::rerun(&host, &reviews, &red, &failing, elsewhere).await?;
+        route::elsewhere(&host, &reviews, &red, &failing, elsewhere).await?;
         return Ok(Red::Held);
     }
     let failing = match &attribution {
@@ -1318,7 +1309,6 @@ mod tests {
             history: String::new(),
             excerpt: None,
             base: BTreeSet::new(),
-            compared: true,
         };
         let failing_check = |name: &'static str, job: Option<u64>| Failing {
             name,

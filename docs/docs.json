@@ -66,6 +66,17 @@
             ]
           },
           {
+            "group": "Architecture",
+            "pages": [
+              "architecture/hub",
+              "architecture/node-agent",
+              "architecture/messages",
+              "architecture/nodes",
+              "architecture/node-firewall",
+              "architecture/firewall-access"
+            ]
+          },
+          {
             "group": "Concepts",
             "pages": [
               "concepts/nodes-and-roles",

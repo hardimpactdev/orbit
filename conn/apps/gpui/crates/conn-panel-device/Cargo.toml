@@ -33,5 +33,8 @@ gpui-kit = { workspace = true, features = ["test-support"] }
 # A paused clock for the relay's timing tests.
 tokio = { workspace = true, features = ["test-util"] }
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui-pre-apple = "0.3.11"
+
 [lints]
 workspace = true

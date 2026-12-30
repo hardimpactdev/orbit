@@ -30,6 +30,16 @@ pub enum TurnFailureReason {
     InstanceUnavailable,
     /// The provider refused the request itself, so the same request fails again.
     Fatal,
+    /// The run was interrupted or cancelled in Conn without a failure. Set by the Hub, never by Conn Server.
+    Stopped,
+    /// The run made no progress, or its work did not settle, for longer than the Hub waits. Set by the Hub.
+    Stalled,
+    /// Conn could not say how the run's work ended. Set by the Hub.
+    Unconfirmed,
+    /// The turn's prompt could not be prepared, or Conn refused or did not acknowledge it. Set by the Hub.
+    DispatchFailed,
+    /// The run delivered the commit its task started from. Set by the Hub.
+    NoChanges,
     /// No structured evidence, conflicting evidence, or a reason this build does not know.
     #[default]
     #[serde(other)]
@@ -48,6 +58,11 @@ impl TurnFailureReason {
         Self::AuthFailed,
         Self::InstanceUnavailable,
         Self::Fatal,
+        Self::Stopped,
+        Self::Stalled,
+        Self::Unconfirmed,
+        Self::DispatchFailed,
+        Self::NoChanges,
         Self::Unknown,
     ];
 
@@ -64,6 +79,11 @@ impl TurnFailureReason {
             Self::AuthFailed => "auth_failed",
             Self::InstanceUnavailable => "instance_unavailable",
             Self::Fatal => "fatal",
+            Self::Stopped => "stopped",
+            Self::Stalled => "stalled",
+            Self::Unconfirmed => "unconfirmed",
+            Self::DispatchFailed => "dispatch_failed",
+            Self::NoChanges => "no_changes",
             Self::Unknown => "unknown",
         }
     }

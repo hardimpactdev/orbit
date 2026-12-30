@@ -1838,6 +1838,16 @@ async fn destroy(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult
             };
             ApiError::conflict("operation.target_busy", message)
         })?;
+        // An attach that still runs is busy, above. This one is over and may have left the database in use.
+        let left = crate::db::held_paths::Attached::Database(d.id);
+        if let Some(instance) = crate::db::held_paths::left_in(left).await?.first() {
+            return Err(ApiError::conflict(
+                "database.connection_attached",
+                format!(
+                    "a failed attach may have left database {slug} in the .env of Instance {instance}; detach it there first"
+                ),
+            ));
+        }
         let logins = logins(&d).await?;
         ddb::set_database_status(d.id, "removing", Utc::now()).await?;
         let input = json!({

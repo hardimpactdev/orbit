@@ -30,7 +30,7 @@ use crate::{
 };
 
 /// Refusals recorded on the task as `last_admission_refusal`: each says why its pull request is not in the queue.
-pub(crate) const RECORDED: [&str; 23] = [
+pub(crate) const RECORDED: [&str; 24] = [
     "tasks.pr_merge.auto_merge_off",
     "tasks.pr_merge.outside_author",
     "tasks.pr_merge.outside_task",
@@ -46,6 +46,7 @@ pub(crate) const RECORDED: [&str; 23] = [
     "tasks.pr_merge.dependency_waiting",
     "tasks.pr_merge.merge_queue_unavailable",
     "tasks.pr_merge.ci_infra_failure",
+    super::repairs::MAIN_RED,
     super::retry::CI_RETRY,
     super::retry::CI_REPEATED,
     orbit::PROJECT,
@@ -782,6 +783,12 @@ async fn candidate(
             (None, early)
         }
     };
+    if ci.as_ref().is_some_and(|ci| ci.failure().is_none())
+        && reviews.admission_refusal(task).await?.as_deref() == Some(super::repairs::MAIN_RED)
+        && super::repairs::waiting(task, repository, &pull.base.name).await?
+    {
+        return Ok(None);
+    }
     // Red CI must clear the infrastructure and shared-base holds before red_ci::checks verifies it.
     let mut evidence = None;
     if let Some(ci) = ci.as_ref().filter(|ci| hosted && ci.green) {
@@ -1293,7 +1300,10 @@ async fn reconcile_task(
             let refusal = reviews.admission_refusal(task).await?;
             let keeps = match refusal.as_deref() {
                 Some(super::repairs::MAIN_RED) => {
-                    red.is_err() || !ci.green || recorded.evicted_for_ci(&head)
+                    red.is_err()
+                        || !ci.green
+                        || recorded.evicted_for_ci(&head)
+                        || super::repairs::waiting(task, repository, &pull.base.name).await?
                 }
                 Some(super::red_ci::CI_INFRA_FAILURE | super::retry::CI_RETRY) => unsettled,
                 _ => false,

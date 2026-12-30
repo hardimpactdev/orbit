@@ -18,7 +18,7 @@ use super::{
 
 /// A database the test never reaches: a SQLite file that does not exist.
 #[cfg(feature = "panel-database")]
-fn unreachable_database() -> conn_database::api::PanelConnection {
+pub(super) fn unreachable_database() -> conn_database::api::PanelConnection {
     let mut connection = conn_database::api::new_connection(None);
     connection.name = "test".to_owned();
     connection.connection.driver = conn_database::DatabaseDriver::Sqlite;
@@ -670,16 +670,18 @@ fn render_disabled_primary_secret_card_screenshots() {
     }
 }
 
-/// The fill of the right panel's card, inside its hairline edge: what its content covers.
-fn right_panel_card(window: &gpui_kit::Window, app: &ConnMacApp) -> gpui_kit::Quad {
+/// What the right panel's card shows its content in: its fill, less the edge around it.
+fn right_panel_card(
+    window: &gpui_kit::Window,
+    app: &ConnMacApp,
+) -> gpui_kit::Bounds<gpui_kit::ScaledPixels> {
     use gpui_kit::px;
     let geometry = conn_theme::ShellGeometry::default();
     let scale = window.scale_factor();
-    let edge = px(crate::shell::INNER_BORDER_PX);
-    let right = (window.viewport_size().width - px(geometry.shell_inset_px) - edge).scale(scale);
-    let top = (px(geometry.header_height_px) + edge).scale(scale);
-    let fill = crate::theme::hsla(app.tokens_for_test().shell_card);
-    window
+    let right = (window.viewport_size().width - px(geometry.shell_inset_px)).scale(scale);
+    let top = px(geometry.header_height_px).scale(scale);
+    let fill = crate::theme::hsla(crate::shell::card_fill(app.tokens_for_test()));
+    let card = window
         .painted_quads()
         .into_iter()
         .find(|quad| {
@@ -687,7 +689,12 @@ fn right_panel_card(window: &gpui_kit::Window, app: &ConnMacApp) -> gpui_kit::Qu
                 && quad.bounds.top() == top
                 && quad.background == fill.into()
         })
-        .expect("the right panel card")
+        .expect("the right panel card");
+    let edge = px(crate::shell::CARD_EDGE_PX).scale(scale);
+    gpui_kit::Bounds::from_corners(
+        card.bounds.origin + gpui_kit::point(edge, edge),
+        card.bounds.bottom_right() - gpui_kit::point(edge, edge),
+    )
 }
 
 /// A loaded add-on frame fills its tab right up to the curves of the shell card.
@@ -769,7 +776,7 @@ fn loaded_web_frame_follows_the_right_panel_card_corners() {
         let (bounds, scale) = ctx
             .update_window(window, |_, w, cx| {
                 w.render_frame(cx);
-                (right_panel_card(w, app.read(cx)).bounds, w.scale_factor())
+                (right_panel_card(w, app.read(cx)), w.scale_factor())
             })
             .unwrap();
         let empty = ctx.capture_screenshot(window).unwrap();
@@ -784,9 +791,8 @@ fn loaded_web_frame_follows_the_right_panel_card_corners() {
         let loaded = ctx.capture_screenshot(window).unwrap();
         for left in [true, false] {
             for top in [true, false] {
-                // Top corners are 24px (cutting off 2px and 6px) and bottom corners are 14px
-                // (cutting off 2px); at 10px every corner must show the frame.
-                for inset in [2.0, 6.0, 10.0] {
+                // The curve is 4px from a corner on its diagonal.
+                for inset in [1.0, 3.0, 5.0, 10.0] {
                     let offset = px(inset).scale(scale);
                     let x = if left {
                         bounds.left() + offset
@@ -799,8 +805,7 @@ fn loaded_web_frame_follows_the_right_panel_card_corners() {
                         bounds.bottom() - offset
                     };
                     let (x, y) = (x.as_f32() as u32, y.as_f32() as u32);
-                    let outside = inset == 2.0 || (top && inset == 6.0);
-                    let expected = if outside {
+                    let expected = if inset < 4.0 {
                         *empty.get_pixel(x, y)
                     } else {
                         frame_color
@@ -816,14 +821,144 @@ fn loaded_web_frame_follows_the_right_panel_card_corners() {
     }
 }
 
+/// A page in either Browser follows the card's bottom corners at any width, and its top is
+/// straight under the bar. The Orbit toolbar docked under it takes those corners over.
 #[cfg(all(target_os = "macos", feature = "panel-web-toolbar"))]
 #[test]
-fn loaded_browser_footer_preserves_the_shell_corner_pixel() {
+fn loaded_browser_page_and_its_dock_follow_the_card_corners() {
     use crate::panels::{set_test_declarative_browser_enabled, shots};
     use gpui_kit::RenderImage;
     use std::sync::Arc;
 
-    let _browser_mode = set_test_declarative_browser_enabled(Some(false));
+    let frame_color = image::Rgba([255, 0, 255, 255]);
+    for declarative in [false, true] {
+        let _browser_mode = set_test_declarative_browser_enabled(Some(declarative));
+        let mut ctx = shots::context();
+        let tokens = shots::tokens_for("dark-ocean");
+        let (window, app) =
+            shots::open(&mut ctx, &tokens.clone(), (1100.0, 420.0), move |w, cx| {
+                ConnMacApp::new("dark-ocean".into(), tokens, None, w, cx)
+            });
+        ctx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_shell(kitchen_sink_shell(), cx);
+                app.select_thread("thread-selected", cx);
+                app.add_right_panel_tab(conn_state::RightPanelTab::Browser, cx);
+            })
+        });
+        ctx.run_until_parked();
+        for _ in 0..2 {
+            ctx.update_window(window, |_, w, cx| w.render_frame(cx))
+                .unwrap();
+            ctx.run_until_parked();
+        }
+        let page = ctx.update(|cx| {
+            let app = app.read(cx);
+            let id = app.right_panel_tabs().browser_ids().last().unwrap();
+            app.browser_weak_for_test(id, cx)
+                .unwrap()
+                .upgrade()
+                .unwrap()
+        });
+        ctx.update(|cx| {
+            page.update(cx, |page, cx| {
+                page.restore("https://example.test/", cx);
+                let image = image::RgbaImage::from_pixel(1100, 420, frame_color);
+                page.set_frame_for_test(
+                    Arc::new(RenderImage::new(vec![image::Frame::new(image)])),
+                    cx,
+                );
+            })
+        });
+        for docked in [false, true] {
+            if docked {
+                ctx.update(|cx| {
+                    page.update(cx, |page, cx| {
+                        page.laravel_toolbar().update(cx, |bar, cx| {
+                            bar.on_page_update(
+                                serde_json::from_value(json!({"request_id": "r1", "profiler": {}}))
+                                    .unwrap(),
+                                cx,
+                            );
+                            assert!(bar.is_visible());
+                        });
+                        cx.notify();
+                    })
+                });
+            }
+            for width in [600.0, 433.3, 377.7] {
+                let at = format!("declarative={declarative} docked={docked} width={width}");
+                ctx.update(|cx| {
+                    app.update(cx, |app, cx| app.set_right_panel_width_for_test(width, cx))
+                });
+                ctx.run_until_parked();
+                let (card, view, scale) = ctx
+                    .update_window(window, |_, w, cx| {
+                        w.render_frame(cx);
+                        w.render_frame(cx);
+                        let view = w.find("browser-page-viewport").bounds();
+                        (right_panel_card(w, app.read(cx)), view, w.scale_factor())
+                    })
+                    .unwrap();
+                let image = ctx.capture_screenshot(window).unwrap();
+                let shell = *image.get_pixel(
+                    (card.left().as_f32() - 2.0 * scale) as u32,
+                    card.center().y.as_f32() as u32,
+                );
+                let (left, right) = (card.left().as_f32(), card.right().as_f32());
+                let bottom = card.bottom().as_f32();
+                // `inset` points from both sides of a bottom corner.
+                let corner = |left_side: bool, inset: f32| {
+                    let x = if left_side {
+                        left + inset * scale
+                    } else {
+                        right - inset * scale
+                    };
+                    *image.get_pixel(x as u32, (bottom - inset * scale) as u32)
+                };
+                for left_side in [true, false] {
+                    for inset in [1.0, 2.5] {
+                        assert_eq!(corner(left_side, inset), shell, "{at}: outside the curve");
+                    }
+                    assert_ne!(corner(left_side, 5.0), shell, "{at}: inside the curve");
+                    assert_eq!(corner(left_side, 5.0) == frame_color, !docked, "{at}");
+                    // The page's edges at a bar run on to the card's sides.
+                    let x = if left_side {
+                        left + scale
+                    } else {
+                        right - 2.0 * scale
+                    };
+                    let mut straight = vec![f32::from(view.top()) + 1.0];
+                    if docked {
+                        assert!(
+                            f32::from(view.bottom()) * scale < bottom - 20.0 * scale,
+                            "{at}"
+                        );
+                        straight.push(f32::from(view.bottom()) - 2.0);
+                    }
+                    for y in straight {
+                        assert_eq!(
+                            *image.get_pixel(x as u32, (y * scale) as u32),
+                            frame_color,
+                            "{at}: square at a bar"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A drawn Mermaid file runs from the bar to the card's own bottom corners, in what it paints and
+/// in what it takes: both with the explorer closed, only the left one with the explorer beside it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_diagram_in_files_follows_the_card_corners_it_touches() {
+    use crate::panels::shots;
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{MouseButton, RenderImage, point, px};
+    use std::sync::Arc;
+
     let mut ctx = shots::context();
     let tokens = shots::tokens_for("dark-ocean");
     let (window, app) = shots::open(&mut ctx, &tokens.clone(), (1100.0, 420.0), move |w, cx| {
@@ -833,73 +968,110 @@ fn loaded_browser_footer_preserves_the_shell_corner_pixel() {
         app.update(cx, |app, cx| {
             app.set_shell(kitchen_sink_shell(), cx);
             app.select_thread("thread-selected", cx);
-            app.add_right_panel_tab(conn_state::RightPanelTab::Browser, cx);
         })
     });
     ctx.run_until_parked();
-    ctx.update_window(window, |_, w, cx| w.render_frame(cx))
-        .unwrap();
-    let page = ctx.update(|cx| {
-        let app = app.read(cx);
-        let id = app.right_panel_tabs().browser_ids().last().unwrap();
-        app.browser_weak_for_test(id, cx)
-            .unwrap()
-            .upgrade()
-            .unwrap()
+    let files = ctx.update(|cx| {
+        app.read(cx)
+            .right_panel_for_test()
+            .read(cx)
+            .files_for_test()
     });
+    let shown = conn_state::PanelSurface::File("flow.mmd".into());
     let frame_color = image::Rgba([255, 0, 255, 255]);
-    ctx.update(|cx| {
-        page.update(cx, |page, cx| {
-            page.restore("https://example.test/", cx);
-            let image = image::RgbaImage::from_pixel(1100, 420, frame_color);
-            page.set_frame_for_test(
-                Arc::new(RenderImage::new(vec![image::Frame::new(image)])),
-                cx,
-            );
-        })
-    });
-    let (x, y, inner_x) = ctx
-        .update_window(window, |_, w, cx| {
-            w.render_frame(cx);
-            let card = right_panel_card(w, app.read(cx)).bounds;
-            let scale = w.scale_factor();
-            let right = card.right().as_f32();
-            (
-                (right - 2.0 * scale) as u32,
-                (card.bottom().as_f32() - 2.0 * scale) as u32,
-                (right - 24.0 * scale) as u32,
-            )
-        })
-        .unwrap();
-    let before = ctx.capture_screenshot(window).unwrap();
-    assert_eq!(*before.get_pixel(inner_x, y - 10), frame_color);
-    let shell_color = *before.get_pixel(x, y);
-    assert_ne!(shell_color, frame_color);
-    ctx.update(|cx| {
-        page.update(cx, |page, cx| {
-            page.laravel_toolbar().update(cx, |bar, cx| {
-                bar.on_page_update(
-                    serde_json::from_value(json!({"request_id": "r1", "profiler": {}})).unwrap(),
-                    cx,
-                );
-                assert!(bar.is_visible());
+    for (width, explorer) in [(560.0, true), (533.3, true), (533.3, false), (433.3, false)] {
+        // Another tab in between, as a switch away and back. No server answers with the file.
+        ctx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_right_panel_width_for_test(width, cx);
+                app.add_right_panel_tab(conn_state::RightPanelTab::Diff, cx);
+            })
+        });
+        ctx.run_until_parked();
+        ctx.update_window(window, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        ctx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.select_right_panel_surface(shown.clone(), cx)
             });
-            cx.notify();
+            files.update(cx, |files, cx| {
+                files.show_rendered_for_test("flow.mmd", "flowchart LR\nA-->B", cx)
+            });
+        });
+        ctx.run_until_parked();
+        ctx.update_window(window, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        ctx.update_window(window, |_, w, cx| {
+            if w.try_find("files-navigator-resize").is_some() != explorer {
+                w.click("files-toggle-navigator", cx);
+            }
         })
-    });
-    ctx.update_window(window, |_, w, cx| w.render_frame(cx))
         .unwrap();
-    let after = ctx.capture_screenshot(window).unwrap();
-    assert_ne!(
-        *after.get_pixel(inner_x, y - 10),
-        frame_color,
-        "footer covers the frame"
-    );
-    assert_eq!(
-        *after.get_pixel(x, y),
-        shell_color,
-        "shell outside the footer arc"
-    );
+        let surface = ctx.update(|cx| {
+            let surface = files
+                .read(cx)
+                .diagram_surface_for_test()
+                .expect("the diagram's page");
+            surface.update(cx, |surface, cx| {
+                let image = image::RgbaImage::from_pixel(1100, 420, frame_color);
+                let frame = RenderImage::new(vec![image::Frame::new(image)]);
+                surface.set_frame_for_test(Some(Arc::new(frame)), cx);
+            });
+            surface
+        });
+        ctx.run_until_parked();
+        let (card, view, scale) = ctx
+            .update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                w.render_frame(cx);
+                let has_explorer = w.try_find("files-navigator-resize").is_some();
+                assert_eq!(has_explorer, explorer);
+                (
+                    right_panel_card(w, app.read(cx)),
+                    w.find("file-preview-viewport").bounds(),
+                    w.scale_factor(),
+                )
+            })
+            .unwrap();
+        let at = format!("{width} explorer={explorer}");
+        let (left, bottom) = (card.left().as_f32() / scale, card.bottom().as_f32() / scale);
+        assert!((f32::from(view.left()) - left).abs() < 1.0, "{at}");
+        assert!((f32::from(view.bottom()) - bottom).abs() < 1.0, "{at}");
+        let image = ctx.capture_screenshot(window).unwrap();
+        // 3.5px from both sides is outside the card's 13.5px curve, though inside an 11px one.
+        let inset = px(3.5);
+        for (corner, rounded) in [
+            (view.origin + point(inset, inset), false),
+            (view.top_right() + point(-inset, inset), false),
+            (view.bottom_left() + point(inset, -inset), true),
+            (view.bottom_right() - point(inset, inset), !explorer),
+        ] {
+            let pixel = *image.get_pixel(
+                (f32::from(corner.x) * scale) as u32,
+                (f32::from(corner.y) * scale) as u32,
+            );
+            // The curve's own pixels are blended: a corner that is cut is not the page's colour.
+            assert_eq!(pixel != frame_color, rounded, "{at}: paint at {corner:?}");
+            let downs = |ctx: &mut gpui_kit::HeadlessAppContext| {
+                ctx.update(|cx| {
+                    let sent = surface.read(cx).sent_pointer_for_test();
+                    sent.iter().filter(|event| event.0 == "down").count()
+                })
+            };
+            let before = downs(&mut ctx);
+            ctx.update_window(window, |_, w, cx| {
+                w.pointer_move(corner, None, cx);
+                w.pointer_down(corner, MouseButton::Left, cx);
+                w.pointer_up(corner, MouseButton::Left, cx);
+            })
+            .unwrap();
+            assert_eq!(
+                downs(&mut ctx) == before,
+                rounded,
+                "{at}: a press at {corner:?}"
+            );
+        }
+    }
 }
 
 /// Presses at `from`, drags past the page to `to`, and releases there.

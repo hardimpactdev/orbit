@@ -252,6 +252,44 @@ fn fleet_failure_retry_after_replica_refresh() {
     assert_eq!(copy.io.doc(TARGET).unwrap()["status"], "Running");
 }
 
+/// A new task copy answers the commit it checked out as its start and its seed's as the fleet's. One whose seed's proof
+/// is corrupt fails in the fleet phase and is removed, as after any other fleet failure.
+#[test]
+fn a_new_task_copy_reports_its_checkout_and_goes_without_its_seeds_proof() {
+    let boot = |fleet| {
+        let mut m = Fake {
+            nested: true,
+            seed_fleet: true,
+            fleet: Some(InnerFleet(fleet)),
+            replica: Some(Box::new(ReplicaCopy::new())),
+            origin: "tip".into(),
+            ..fresh()
+        };
+        let plan = CreatePlan {
+            seed: false,
+            source_instance_id: Some(1),
+            ..plan(&[])
+        };
+        let result = create(&mut m, &plan);
+        (*m.replica.unwrap(), result)
+    };
+    let (copy, result) = boot(super::super::super::fleet::tests::unchanged());
+    let out = result.unwrap();
+    assert_eq!(out["commit"], "tip");
+    assert_eq!(out["fleet"]["commit"], "c1".repeat(20));
+    assert_eq!(copy.io.doc(TARGET).unwrap()["status"], "Running");
+
+    let (copy, result) = boot(super::super::super::fleet::tests::corrupt());
+    let error = result.unwrap_err();
+    assert_eq!(error.code(), "instance.nested_fleet_unhealthy");
+    assert_eq!(error.phase(), Some("fleet"));
+    assert!(error.message().contains("record is corrupt"), "{error}");
+    for path in [TARGET, VOLUME, ACL] {
+        assert!(copy.io.doc(path).is_none(), "{path} stayed");
+    }
+    check_task_copy(&copy.io, &copy.source).unwrap();
+}
+
 #[test]
 fn fleet_failure_preserves_existing_copies() {
     let name = "task-7-b548a831dd2a494a9a0f4e30468a16d7";

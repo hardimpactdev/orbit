@@ -8,8 +8,8 @@ use gpui_kit::{Bounds, Pixels};
 pub(super) const MENU_MAX_HEIGHT_PX: f32 = 420.0;
 /// Space kept between the menu and the window edge.
 pub(super) const MENU_WINDOW_MARGIN_PX: f32 = 8.0;
-/// Gap between the trigger and the menu (`sideOffset={6}`).
-pub(super) const MENU_SIDE_OFFSET_PX: f32 = 6.0;
+/// Gap between the selector and the menu (`.lab-db-menu`: `margin: 4px 0 0`).
+pub(super) const MENU_SIDE_OFFSET_PX: f32 = 4.0;
 /// The menu never gets shorter than this, even in a tiny window.
 const MENU_MIN_HEIGHT_PX: f32 = 96.0;
 

@@ -69,13 +69,15 @@ struct CreateParams {
     #[serde(default)]
     branch: Option<String>,
     /// The branch a copy's `branch` starts from when the origin lacks it, such as a new task instance's: the Project's
-    /// default branch. None starts it at the seed's commit.
+    /// default branch. None starts it at the seed's commit. A nested task copy keeps its seed's inner fleet either way
+    /// ([`Container::seed_fleet`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_branch: Option<String>,
     /// The default's seed to copy; none makes the container from the Instance image.
     #[serde(default)]
     source: Option<Source>,
-    /// A restricted seed clone's files, installed before its workspace setup.
+    /// A restricted seed clone's files, installed before its workspace setup. The Hub sends them, also an empty list, for
+    /// every task Instance and for no other.
     #[serde(default)]
     agent_home_files: Option<Vec<AgentHomeFile>>,
     /// A default's container from a seed archive in place of the Instance image: an existing seed it adopts.
@@ -771,6 +773,28 @@ impl<'a> Container<'a> {
         })
     }
 
+    /// The seed's commit, when this is a new nested task copy: its branch, which the origin lacks, starts at the base
+    /// branch's head, while its inner fleet stays the one its seed was proved with. The commit comes from the snapshot
+    /// the copy was made of, a local seed's or a verified replica's. None for every other Instance, whose fleet follows
+    /// its checkout: a default, a feature copy, and a task whose branch the origin already has. The mirror still answers
+    /// that when a resumed create skips the checkout.
+    fn seed_fleet(&self) -> Result<Option<&str>, ActionError> {
+        let (Some(_), Some(source), Some(_)) = (&self.nested, &self.source, &self.agent_home_files)
+        else {
+            return Ok(None);
+        };
+        let on_origin = mirror_has_branch(&self.mirror, self.branch()?)
+            .map_err(|e| super::fleet::unhealthy("checkout", e))?;
+        if on_origin {
+            return Ok(None);
+        }
+        source
+            .snapshot
+            .strip_prefix("seed-")
+            .map(Some)
+            .ok_or_else(|| "params.source.snapshot is not seed-<commit>".into())
+    }
+
     fn feature_memory(
         &self,
         fleet: &NestedFleet,
@@ -875,6 +899,14 @@ pub(super) fn mirror_has_first_parent(
 /// mirror that holds no such branch holds no commit on it: that is "no". An error is the mirror failing to answer,
 /// and never "no".
 fn mirror_on_branch(mirror: &str, branch: &str, wanted: &str) -> Result<bool, String> {
+    if !mirror_has_branch(mirror, branch)? {
+        return Ok(false);
+    }
+    mirror_has_first_parent(mirror, branch, wanted).map_err(|e| e.to_string())
+}
+
+/// Whether the mirror holds `branch`, which it does once a fetch found it on the origin. An error is never "no".
+fn mirror_has_branch(mirror: &str, branch: &str) -> Result<bool, String> {
     let history = orbit_git::history_read(
         &orbit_git::NodeSystem::new(),
         &orbit_git::HistoryInput::new(
@@ -885,10 +917,7 @@ fn mirror_on_branch(mirror: &str, branch: &str, wanted: &str) -> Result<bool, St
     )
     .map_err(git_error)?;
     match history.answers.as_slice() {
-        [Answer::Commit(None)] => Ok(false),
-        [Answer::Commit(Some(_))] => {
-            mirror_has_first_parent(mirror, branch, wanted).map_err(|e| e.to_string())
-        }
+        [Answer::Commit(commit)] => Ok(commit.is_some()),
         other => Err(format!("unexpected history_read answer: {other:?}")),
     }
 }
@@ -1329,6 +1358,11 @@ impl Machine for Container<'_> {
         let root_copy_ms = copy.elapsed().as_millis();
         let runtime = Instant::now();
         let (s, project, name) = (&self.ctx.roles, &self.project, &self.name);
+        // Before it can run: until the mark is there, the node takes it for a container without restrictions, which
+        // shares its compiled code with those.
+        if self.agent_home_files.is_some() {
+            super::github::mark_restricted(project, name)?;
+        }
         self.record_create_runtime(
             |sel| super::record_selection_config(s, project, name, sel).map(|(_, running)| running),
             |sel, running| super::publish_selection(s, FLAVOR, project, name, sel, running),
@@ -2331,8 +2365,14 @@ fi
     fn check_fleet(&mut self, commit: &str) -> Result<Value, ActionError> {
         use super::fleet::{self, BRANCH, Origin, Releases};
 
-        if self.nested.is_none() {
-            return Err("not a nested-fleet Instance".into());
+        let nested = self.nested.as_ref().ok_or("not a nested-fleet Instance")?;
+        let records = fleet::Records::of(&self.ctx.roles.prefix);
+        let container = fleet::Container {
+            project: &self.project,
+            name: &self.name,
+        };
+        if let Some(seed) = self.seed_fleet()? {
+            return fleet::prove_seed(&mut container.session(), nested, seed, &records);
         }
         // Trust is main's: a commit counts as trusted only on main's first-parent chain in the node's mirror, and only
         // a trusted commit's planner and published builds are used, whatever branch the Instance is on.
@@ -2351,23 +2391,13 @@ fi
             on_main: Box::new(on_main),
             releases: github.as_mut().map(|g| g as &mut dyn Releases),
         };
-        let nested = self.nested.as_ref().ok_or("not a nested-fleet Instance")?;
         // A default's inner volume follows the fleet's size before the phase reads its free space and before the seed.
         let grown = match (&self.source, self.inner()) {
             (None, Some(inner)) => inner.grow(nested)?,
             _ => None,
         };
-        let mut proved = fleet::converge(
-            &mut fleet::Container {
-                project: &self.project,
-                name: &self.name,
-            }
-            .session(),
-            nested,
-            commit,
-            &fleet::Records::of(&self.ctx.roles.prefix),
-            origin,
-        )?;
+        let mut proved =
+            fleet::converge(&mut container.session(), nested, commit, &records, origin)?;
         if let Some((from, size)) = grown {
             proved["inner_volume"] = json!({"grown_from": from, "size": size});
         }
@@ -2418,6 +2448,8 @@ mod tests {
         use crate::executor::roles::egress;
         use orbit_proto::replica::{Identity, Verified};
 
+        const TOOLSET: instances::Toolset = instances::Toolset::Development { sccache: true };
+
         let ctx = crate::executor::tests::ctx();
         let s = &ctx.roles;
         let selection = instances::Selection {
@@ -2438,6 +2470,8 @@ mod tests {
                 }),
             });
             m.runtime = Some(selection.clone());
+            // As a task's create: a restricted clone gets the same environment as any development container.
+            m.agent_home_files = Some(Vec::new());
             m
         };
         let gateway = "10.20.0.1";
@@ -2447,7 +2481,7 @@ mod tests {
                 &instances::Runtime::Selected(sel.clone()),
                 &egress::origin(gateway),
                 true,
-                FLAVOR,
+                TOOLSET,
             )
         };
         let expected = render(&selection);
@@ -2470,6 +2504,9 @@ mod tests {
             },
         )
         .unwrap();
+        assert!(expected.iter().any(|(path, content)| {
+            path.contains("/systemd/") && content.contains(" RUSTC_WRAPPER=")
+        }));
         let recorded = instances::Runtime::of(&config.unwrap());
         assert_eq!(recorded, instances::Runtime::Selected(selection.clone()));
         if !replica {
@@ -2482,7 +2519,8 @@ mod tests {
             m = request();
         }
         m.rebind_before_start(true, || {
-            let files = super::super::rebind::files(s, &recorded, gateway, None, None, true)?;
+            let files =
+                super::super::rebind::files(s, &recorded, gateway, None, None, true, TOOLSET)?;
             writes.extend(
                 files
                     .into_iter()
@@ -3072,6 +3110,62 @@ mod tests {
         assert_eq!(final_state.workspace.branch.as_deref(), Some("main"));
         assert_eq!(final_state.workspace.head.as_deref(), Some(fx.c3.as_str()));
         assert!(!final_state.workspace.dirty);
+    }
+
+    /// Only a new nested task copy keeps its seed's fleet, from a local seed and from a verified replica alike.
+    #[test]
+    fn only_a_new_nested_task_copy_keeps_its_seeds_fleet() {
+        use orbit_proto::replica::{Identity, Verified};
+
+        let fx = git_fixture();
+        let ctx = crate::executor::tests::ctx();
+        let task = |replica: bool| {
+            let mut m = Container::new(&ctx, 42, "task-7".into(), String::new()).unwrap();
+            m.mirror = fx.mirror.clone();
+            m.branch = Some("task-7".into());
+            m.base_branch = Some("main".into());
+            m.agent_home_files = Some(Vec::new());
+            m.nested = Some(
+                serde_json::from_value(
+                    json!({"api": "http://10.42.1.1:8080", "nodes": ["app-dev"]}),
+                )
+                .unwrap(),
+            );
+            m.source = Some(Source {
+                instance_id: 1,
+                snapshot: format!("seed-{}", fx.c1),
+                replica: replica.then(|| Verified {
+                    generation: uuid::Uuid::nil(),
+                    identity: Identity {
+                        container: "a".repeat(64),
+                        inner: Some("b".repeat(64)),
+                    },
+                }),
+            });
+            m
+        };
+        for replica in [false, true] {
+            assert_eq!(task(replica).seed_fleet().unwrap(), Some(fx.c1.as_str()));
+        }
+        type Change = fn(&mut Container<'_>);
+        let changes: [(&str, Change); 4] = [
+            ("a branch the origin has", |m| {
+                m.branch = Some("side".into())
+            }),
+            ("a feature copy", |m| m.agent_home_files = None),
+            ("a plain copy", |m| m.nested = None),
+            ("a default", |m| m.source = None),
+        ];
+        for (what, change) in changes {
+            let mut m = task(false);
+            change(&mut m);
+            assert_eq!(m.seed_fleet().unwrap(), None, "{what}");
+        }
+        // A mirror that cannot be read does not say that the branch is new.
+        let mut unread = task(false);
+        unread.mirror = format!("{}/gone.git", fx.mirror);
+        let error = unread.seed_fleet().unwrap_err();
+        assert_eq!(error.code(), crate::executor::instance::fleet::UNHEALTHY);
     }
 
     #[test]

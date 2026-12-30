@@ -1,0 +1,33 @@
+---
+title: "Node bootstrap and roles"
+description: "How a machine becomes a node over one SSH session, and what each role runs on it."
+---
+
+## Node bootstrap
+
+Before a machine can talk to the Hub over NATS, [`node:add`](/api/node/add) runs one pinned SSH bootstrap session inside the `node.add` Operation, then hands over all ongoing work to `orbit-agent`:
+
+1. Issues a per-node NATS nkey and connects over key-only SSH as `ssh_user` (`root` by default) after verifying `ssh_host_fingerprint`, checking `/etc/os-release` for Ubuntu 26.04 (`resolute`) before making any host change.
+2. Creates or reuses `login_user` (`orbit` by default; refusing `uid 0`, home `/`, and any symlink path), installs the Hub's SSH public key, and grants passwordless sudo (validated with `visudo -cf` when `sudo` is present).
+3. Copies `orbit-agent` into `/opt/orbit-agent/current/bin/orbit-agent` if absent, delivers the NATS nkey seed over SSH stdin into `/etc/orbit/nats.nkey` (`root`, mode `0600`), writes `/etc/orbit/agent.env` (including the Hub's public key the node pins, `ORBIT_HUB_PUBLIC_KEY`, and `ORBIT_INSTANCE_PROXY` when set), and enables and starts `orbit-agent.service`. Once SSH bootstrap finishes, the Hub stores the public `nats_key` and records the `bootstrap` phase in one transaction so a resumed `node.add` never runs SSH bootstrap or rotates the key again.
+4. Waits for the agent's first presence put on `$KV.<prefix>_presence.<node>` after the key was stored (recording `version` and the node's X25519 `seal_key`). The job wakes on each presence change rather than polling.
+5. Sends a sealed `node.setup` order (30-minute timeout) over NATS JetStream so the agent verifies Ubuntu 26.04 (`resolute`) and account/sudoers path safety, installs Orbit's base packages (`ca-certificates`, `curl`, `gnupg`, `libnss-resolve`, `openssh-client`, `sudo`, `wireguard`), and when `harden_ssh` is `true`, closes root SSH login afterwards after verifying `login_user` key access (rolling back if the check fails), records the `setup` phase, and then applies each requested initial role in sorted order under `<operation>.role.add.<role>`.
+
+Every step is idempotent. Once `orbit-agent` is running and putting heartbeats over NATS, SSH is no longer used for day-to-day operations.
+
+## Roles
+
+A node is any Linux machine enrolled in an Orbit fleet. Roles are assigned during [`node:add`](/api/node/add) or changed later with [`node:role:add`](/api/node/role-add) and [`node:role:remove`](/api/node/role-remove).
+
+| Role | Responsibility |
+| --- | --- |
+| `hub` | Marks the node running the Hub, NATS JetStream, and the Hub SQLite database. |
+| `app-dev` | Hosts development Instances in Incus containers (creating `/var/lib/orbit/instance-pool` and its own btrfs pool on nested nodes, with AppArmor off inside containers and role downloads routed through the node's egress proxy) with Caddy, FrankenPHP, static PHP, and Composer. |
+| `mail-dev` | Runs the fleet's one Mailpit, where every development Instance's mail goes, and Caddy for its UI at `mailpit.<suffix>`, which answers only visitors on the WireGuard network. |
+| `app-prod` | Hosts production Instances in Incus release containers with Caddy and the production PHP runtime. |
+| `database` | Runs managed PostgreSQL, MySQL, and Valkey database servers in Docker. |
+| `websocket` | Runs the Reverb websocket server and Caddy. |
+| `vpn` | Runs the fleet's WireGuard hub and private DNS server. |
+| `ingress` | Runs the public edge web proxy for Routes. |
+
+Each role assignment on a node tracks its own status: `pending`, `active`, `removing`, or `failed`. See [Nodes and roles](/concepts/nodes-and-roles#role-compatibility-and-admission) for role conflicts, fleet-wide singleton roles (`hub`, `vpn`, `websocket`, `nats`), protected `vpn` and `nats` rules, and node removal guards.

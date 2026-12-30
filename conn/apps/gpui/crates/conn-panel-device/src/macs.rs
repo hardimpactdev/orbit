@@ -26,7 +26,7 @@ pub struct DeviceFleet {
     pub hub: Option<OrbitFleetClient>,
 }
 
-/// The color of a status: a dot and its text, never a fill.
+/// How a status is meant. Only a problem has a color; everything else is grey.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tone {
     Success,
@@ -34,6 +34,12 @@ pub(super) enum Tone {
     Error,
     Muted,
     Progress,
+}
+
+impl Tone {
+    pub(super) const fn is_problem(self) -> bool {
+        matches!(self, Self::Warning | Self::Error)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +139,13 @@ pub(super) fn needs(mac: &OrbitFleetNode) -> Vec<Need> {
     }
 }
 
+/// Whether the Mac's Screen waits for a permission that only a person there can give.
+pub(super) fn needs_permission(mac: &OrbitFleetNode) -> bool {
+    mac.online
+        && mac.remote_control_enabled
+        && mac.remote_control.as_deref() == Some("needs_permissions")
+}
+
 pub(super) fn screen_ready(mac: &OrbitFleetNode) -> bool {
     mac.online && mac.remote_control_enabled && mac.remote_control.as_deref() == Some("ready")
 }
@@ -143,7 +156,7 @@ pub(super) fn screen_status(mac: &OrbitFleetNode) -> Status {
         return status(Tone::Muted, "Off");
     }
     if !mac.online {
-        return status(Tone::Muted, "Offline");
+        return status(Tone::Warning, "Offline");
     }
     match mac.remote_control.as_deref() {
         Some("ready") => status(Tone::Success, "Ready"),
@@ -232,7 +245,7 @@ pub(super) fn simulators_status(mac: &OrbitFleetNode, tools: Option<&[OrbitNodeT
         return status(Tone::Muted, "Off");
     }
     if !mac.online {
-        return status(Tone::Muted, "Offline");
+        return status(Tone::Warning, "Offline");
     }
     if let Some(setup) = setup(mac, tools) {
         return if setup.failed {
@@ -521,6 +534,7 @@ mod tests {
         let mut mac = mac(true, true, "ready", json!({}));
         mac.online = false;
         assert_eq!(last_seen(&mac, 0), "recently");
+        assert_eq!(mac_status(&mac, None), status(Tone::Warning, "Offline"));
         mac.last_seen = Some("2026-12-26T09:00:00Z".into());
         let at = conn_state::parse_iso8601_epoch_ms("2026-12-26T09:14:30Z").expect("time");
         assert_eq!(last_seen(&mac, at), "14m ago");

@@ -1639,6 +1639,7 @@ dependencies = [
  "conn-video",
  "futures",
  "gpui-kit",
+ "gpui-pre-apple",
  "image",
  "log",
  "serde_json",

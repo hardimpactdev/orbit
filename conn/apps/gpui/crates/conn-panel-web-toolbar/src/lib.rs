@@ -1026,7 +1026,7 @@ impl WebToolbar {
             .rounded(px(12.0))
             .border_1()
             .border_color(to_hsla(tokens.shell_divider_header))
-            .bg(to_hsla(tokens.shell_card))
+            .bg(to_hsla(conn_ui::chrome::card_solid_fill(&tokens)))
             .text_color(to_hsla(tokens.foreground))
             .shadow_lg()
             .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
@@ -1264,7 +1264,7 @@ impl Render for WebToolbar {
         }
         self.sync_available();
         let corners = self.frame_corners.clone();
-        let fill = to_hsla(self.tokens.shell_card);
+        let fill = to_hsla(conn_ui::chrome::card_solid_fill(&self.tokens));
         let background = canvas(
             |_, _, _| (),
             move |bounds, (), window, _| {

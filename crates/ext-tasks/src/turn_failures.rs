@@ -3,15 +3,22 @@
 //! The history outlives the attention flag's message, which any later `turn_failed` replaces, and it also holds the runs
 //! Orbit retried without a flag. Only the shared reason decides anything ([`TurnFailureReason::transient`]); the class
 //! and code are kept for people, and only when they read as plain words.
+//!
+//! Every `turn_failed` flag has a row that names its cause. One no Conn run raised, as when a prompt never went out, has
+//! a row of its own ([`flagged`]) that only the flag counts of `task:insights` read: it is no failed run.
 
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use orbit_extension::HostResult;
+use laravel::db::Row;
+use orbit_extension::{HostResult, Refusal};
 use orbit_proto::conn::{RunState, TurnFailureReason};
 use serde::Serialize;
 
 use crate::store::{self, sql, ts};
+
+/// Starts the `run_id` of a row that names the cause of a flag no Conn run raised. The flag's event ID follows.
+pub(crate) const FLAG: &str = "flag:";
 
 /// The longest class or code kept, in bytes.
 const MAX_WORD: usize = 64;
@@ -66,6 +73,26 @@ impl TurnFailure {
             code: None,
         }
     }
+
+    /// Why a turn's prompt did not go out, with the last part of the refusal's code. The message can hold a provider's or
+    /// a person's text, so it is never read.
+    pub(crate) fn dispatch(error: &Refusal) -> Self {
+        let reason = match error.code {
+            "tasks.instance_unavailable" | "conn.instance_unavailable" => {
+                TurnFailureReason::InstanceUnavailable
+            }
+            // A person must restore these. A credential its node has not fetched yet only held the prompt back.
+            "ai_router.credential_revoked" | "ai_router.credential_mismatch" => {
+                TurnFailureReason::AuthFailed
+            }
+            _ => TurnFailureReason::DispatchFailed,
+        };
+        Self {
+            reason,
+            class: None,
+            code: word(error.code.rsplit('.').next()),
+        }
+    }
 }
 
 /// Where a failed run belongs.
@@ -116,6 +143,53 @@ pub(crate) async fn stopped(
     .await
     .map_err(crate::database_error)?;
     Ok(())
+}
+
+/// Names, in the caller's transaction, why `task`'s open `turn_failed` flag was raised without a failed Conn run. The
+/// first cause of a flag stays: a later message on it never changes its reason. `agent` is the one whose turn it was, or
+/// the task's newest agent, or 0 when it has none yet.
+pub(crate) async fn flagged(
+    task: i64,
+    agent: Option<i64>,
+    failure: &TurnFailure,
+    at: DateTime<Utc>,
+) -> HostResult<()> {
+    sql("INSERT INTO task_turn_failures
+             (task_id, agent_id, run_id, reason, error_class, error_code, outcome, failed_at, attention_event_id)
+         SELECT ?1, coalesce(?2, (SELECT max(a.id) FROM task_agents a WHERE a.task_id = ?1), 0),
+                ?3 || e.id, ?4, ?5, ?6, 'stopped', ?7, e.id
+         FROM task_attention_events e
+         WHERE e.task_id = ?1 AND e.cleared_at IS NULL AND e.reason = 'turn_failed'
+           AND NOT EXISTS (SELECT 1 FROM task_turn_failures f WHERE f.attention_event_id = e.id)")?
+    .bind(task)
+    .bind(agent)
+    .bind(FLAG)
+    .bind(failure.reason.as_str())
+    .bind(failure.class.as_deref())
+    .bind(failure.code.as_deref())
+    .bind(ts(at))
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(())
+}
+
+/// Gives a `turn_failed` flag that shows again, because `agent` still holds it, the cause it had before.
+pub(crate) async fn flagged_again(task: i64, agent: i64) -> HostResult<()> {
+    let Some(row) = sql(
+        "SELECT reason, error_class, error_code, failed_at FROM task_turn_failures
+         WHERE task_id = ?1 AND agent_id = ?2 AND outcome = 'stopped' ORDER BY id DESC LIMIT 1",
+    )?
+    .bind(task)
+    .bind(agent)
+    .select_one()
+    .await
+    .map_err(crate::database_error)?
+    else {
+        return Ok(());
+    };
+    let (failure, at) = stored(&row)?;
+    flagged(task, Some(agent), &failure, at).await
 }
 
 /// Keeps one row per run. A decision keeps the time the run failed, and an observation never undoes a decision.
@@ -186,6 +260,11 @@ pub(crate) async fn undecided(
     else {
         return Ok(None);
     };
+    stored(&row).map(Some)
+}
+
+/// The failure and its time in a row of `reason, error_class, error_code, failed_at`.
+fn stored(row: &Row) -> HostResult<(TurnFailure, DateTime<Utc>)> {
     let failure = || -> laravel::Result<(TurnFailure, String)> {
         Ok((
             TurnFailure {
@@ -197,7 +276,7 @@ pub(crate) async fn undecided(
         ))
     };
     let (failure, at) = failure().map_err(crate::database_error)?;
-    Ok(Some((failure, store::parse_time(&at)?)))
+    Ok((failure, store::parse_time(&at)?))
 }
 
 /// A turn of `task` ended well: the failed runs before it recovered, and one still undecided did no harm. The runs that
@@ -233,9 +312,11 @@ pub(crate) async fn shown(ids: &str) -> store::Result<HashMap<i64, Shown>> {
          WHERE f.task_id IN (SELECT value FROM json_each(?1))
            AND f.attention_event_id = (SELECT max(e.id) FROM task_attention_events e
                                        WHERE e.task_id = f.task_id AND e.reason = 'turn_failed')
+           AND f.run_id NOT LIKE ?2 || '%'
          ORDER BY f.id",
     )?
     .bind(ids)
+    .bind(FLAG)
     .select()
     .await?;
     let mut shown = HashMap::new();
@@ -257,9 +338,81 @@ pub(crate) async fn shown(ids: &str) -> store::Result<HashMap<i64, Shown>> {
     Ok(shown)
 }
 
+/// The reason and code of each `turn_failed` flag of `task`, oldest first, as `task:insights` counts them. `None` is a
+/// flag without a cause, which it counts as `unknown`.
+#[cfg(test)]
+pub(crate) async fn causes(task: i64) -> Vec<Option<(String, Option<String>)>> {
+    let rows = sql(
+        "SELECT (SELECT json_array(f.reason, f.error_code) FROM task_turn_failures f
+                 WHERE f.attention_event_id = e.id ORDER BY f.id DESC LIMIT 1)
+         FROM task_attention_events e WHERE e.task_id = ?1 AND e.reason = 'turn_failed' ORDER BY e.id",
+    )
+    .unwrap()
+    .bind(task)
+    .select()
+    .await
+    .unwrap();
+    rows.iter()
+        .map(|row| {
+            row.try_get::<Option<String>>(0)
+                .unwrap()
+                .map(|cause| serde_json::from_str(&cause).unwrap())
+        })
+        .collect()
+}
+
+/// Asserts what [`causes`] tells of `task`.
+#[cfg(test)]
+pub(crate) async fn assert_causes(task: i64, expected: &[(&str, Option<&str>)]) {
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|(reason, code)| Some(((*reason).to_owned(), code.map(str::to_owned))))
+        .collect();
+    assert_eq!(causes(task).await, expected);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dispatch_refusal_names_its_reason_and_never_its_text() {
+        use TurnFailureReason::{AuthFailed, DispatchFailed, InstanceUnavailable};
+        for (code, reason, word) in [
+            ("conn.prompt_failed", DispatchFailed, "prompt_failed"),
+            (
+                "ai_router.credential_missing",
+                DispatchFailed,
+                "credential_missing",
+            ),
+            (
+                "ai_router.credential_revoked",
+                AuthFailed,
+                "credential_revoked",
+            ),
+            (
+                "ai_router.credential_mismatch",
+                AuthFailed,
+                "credential_mismatch",
+            ),
+            (
+                "conn.instance_unavailable",
+                InstanceUnavailable,
+                "instance_unavailable",
+            ),
+            ("validation_failed", DispatchFailed, "validation_failed"),
+        ] {
+            let refusal = Refusal::conflict(code, "TOKEN=synthetic-test-value at /srv/private");
+            let failure = TurnFailure::dispatch(&refusal);
+            assert_eq!(
+                (failure.reason, failure.code.as_deref()),
+                (reason, Some(word))
+            );
+            assert_eq!(failure.class, None);
+            assert!(!failure.reason.transient(), "{code}");
+            assert!(!format!("{failure:?}").contains("synthetic"), "{failure:?}");
+        }
+    }
 
     #[test]
     fn turn_failure_words_never_carry_a_secret_or_free_text() {

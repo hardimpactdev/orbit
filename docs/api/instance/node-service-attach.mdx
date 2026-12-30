@@ -18,6 +18,10 @@ curl -s -X POST "$HUB/api/v1/instances/12/node-service-targets" \
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `instance-node-service-attach`.
 
+## A node with strict access
+
+The service's node may have [strict access](/architecture/firewall-access). Orbit then opens its firewall to the Instance's nodes before it changes the running Instance, also when another Instance there uses the service already. When that node does not confirm it, or an operator rule denies it, the Operation fails with `firewall.path_not_open`. The request answers `502` and nothing changes.
+
 ## Error codes
 
 | Status | Code | Meaning |
@@ -26,3 +30,4 @@ curl -s -X POST "$HUB/api/v1/instances/12/node-service-targets" \
 | `404` | `not_found` | Instance not found. |
 | `409` | `conflict` | Instance lifecycle busy or attachment conflict. |
 | `422` | `validation.failed` | Invalid Node service target payload. |
+| `502` | `instance.node_service_attach_failed` | The Operation failed. Its own error says why. |

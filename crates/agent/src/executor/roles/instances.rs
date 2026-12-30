@@ -465,6 +465,74 @@ pub(crate) fn runtime_conf_path(prefix: &str) -> String {
     format!("/etc/systemd/system.conf.d/90-{prefix}-runtime.conf")
 }
 
+/// Names the compiler Cargo wraps `rustc` with: the runtime folder's `sccache` ([`runtime::sccache`]).
+const RUSTC_WRAPPER_ENV: &str = "RUSTC_WRAPPER";
+/// Where that `sccache` listens for its own clients.
+const SCCACHE_SERVER_UDS_ENV: &str = "SCCACHE_SERVER_UDS";
+
+/// Which development variables a container's runtime environment holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Toolset {
+    /// None: a production container.
+    Production,
+    /// The test tools and Cargo's build parity.
+    Development {
+        /// And the node's compiler cache on the services door. All of its variables or none.
+        sccache: bool,
+    },
+}
+
+impl Toolset {
+    /// What a container of `flavor` gets from the runtime folder `root`. A restricted clone gets the same as any other
+    /// development container: the services door decides whose compiled code each of them shares. A runtime folder from
+    /// before `sccache` has no wrapper to name, and Cargo fails without it.
+    pub(crate) fn of(root: &str, flavor: Flavor) -> Self {
+        match flavor {
+            Flavor::Production => Self::Production,
+            Flavor::Development => Self::Development {
+                sccache: Path::new(&runtime::sccache(root)).exists(),
+            },
+        }
+    }
+}
+
+/// The variables that send a container's Rust builds to the node's compiler cache, without the socket of `sccache`'s
+/// own server, which depends on the user. The check of the cache at the server's start is off: a build that starts
+/// while the agent restarts must not fail on it, and a cache that stays away is only a miss.
+fn sccache_environment(root: &str, bridge: &str) -> [(&'static str, String); 4] {
+    [
+        (RUSTC_WRAPPER_ENV, runtime::sccache(root)),
+        (
+            "SCCACHE_WEBDAV_ENDPOINT",
+            format!("http://{bridge}:{}/sccache", orbit_ai_forwarder::PORT),
+        ),
+        ("SCCACHE_WEBDAV_DISABLE_CREATE_DIR", "true".to_owned()),
+        ("SCCACHE_SKIP_CACHE_CHECK", "true".to_owned()),
+    ]
+}
+
+/// `sccache`'s socket in the runtime folder `run` of its user. Unlike the default port and `HOME`, it is the same for
+/// every shell and unit of one user and for no other.
+fn sccache_socket(prefix: &str, run: &str) -> String {
+    format!("{run}/{prefix}-sccache.sock")
+}
+
+/// The login shell's part of [`sccache_environment`]. A user without a runtime folder of their own, such as
+/// `www-data`, gets none of it, also when a unit passed it on.
+fn sccache_shell(prefix: &str, env: &[(&str, String)]) -> String {
+    let exports: String = env
+        .iter()
+        .map(|(key, value)| format!(" {key}={value}"))
+        .collect();
+    let names: String = env.iter().map(|(key, _)| format!(" {key}")).collect();
+    format!(
+        "_orbit_run=/run/user/$(id -u)\nif [ -w \"$_orbit_run\" ]; then\n    \
+         export{exports} {SCCACHE_SERVER_UDS_ENV}={}\nelse\n    \
+         unset{names} {SCCACHE_SERVER_UDS_ENV}\nfi\nunset _orbit_run\n",
+        sccache_socket(prefix, "$_orbit_run")
+    )
+}
+
 /// Linker flags pairing the x86-64 `runtime::MOLD` binary in `root/bin` with Cargo's native
 /// `x86_64-unknown-linux-gnu` target.
 fn cargo_x86_64_linux_gnu_rustflags(root: &str) -> String {
@@ -482,17 +550,20 @@ fn cargo_x86_64_linux_gnu_rustflags(root: &str) -> String {
 /// ([`runtime::chrome_headless_shell`]), and target-scoped Cargo build parity flags ([`CARGO_INCREMENTAL_ENV`] and
 /// [`CARGO_X86_64_LINUX_GNU_RUSTFLAGS_ENV`]) matching the x86-64 `app-dev` `mold` toolchain so raw `cargo`,
 /// `dev/cargo.sh`, and `monorepo/task-check.sh` share one build fingerprint without affecting `musl` or production
-/// builds.
+/// builds. With `sccache` in its [`Toolset`] and an egress proxy, whose host is the bridge address, they also get
+/// [`sccache_environment`].
 fn runtime_env_files(
     prefix: &str,
     dirs: &str,
     vp_home: &str,
     proxy: Option<&str>,
     pkg_cache: bool,
-    development: bool,
+    toolset: Toolset,
 ) -> [(String, String); 2] {
     let mut systemd_env = environment(vp_home, proxy, pkg_cache);
     let mut shell_env = environment(vp_home, proxy, false);
+    let mut sccache = String::new();
+    let development = toolset != Toolset::Production;
     if development {
         let root = runtime::root_for(prefix);
         let chrome = runtime::chrome_headless_shell(&root);
@@ -508,12 +579,21 @@ fn runtime_env_files(
             systemd_env.push(dev_env.clone());
             shell_env.push(dev_env);
         }
+        if toolset == (Toolset::Development { sccache: true })
+            && let Some(bridge) = container_proxy(proxy).and_then(egress::proxy_host)
+        {
+            let env = sccache_environment(&root, bridge);
+            sccache = sccache_shell(prefix, &env);
+            systemd_env.extend(env);
+            let run = format!("/run/user/{}", crate::executor::instance::AGENT_UID);
+            systemd_env.push((SCCACHE_SERVER_UDS_ENV, sccache_socket(prefix, &run)));
+        }
     }
     let path = format!("{dirs}:{SYSTEM_PATH}");
     let path = path.as_str();
     let profile = if development {
         format!(
-            "# Managed by Orbit.\n{}export {}\n{}",
+            "# Managed by Orbit.\n{}export {}\n{}{sccache}",
             shell_path_prepend(dirs),
             shell_assignments("$PATH", &shell_env),
             pkg_cache_shell_guard(pkg_cache)
@@ -546,7 +626,7 @@ pub fn node_bound_files(
     rt: &Runtime,
     proxy: &str,
     pkg_cache: bool,
-    flavor: Flavor,
+    toolset: Toolset,
 ) -> Vec<(String, String)> {
     proxy_bound_files(
         &s.prefix,
@@ -555,7 +635,7 @@ pub fn node_bound_files(
         &apt_egress_conf(s),
         proxy,
         pkg_cache,
-        flavor == Flavor::Development,
+        toolset,
     )
 }
 
@@ -567,10 +647,10 @@ fn proxy_bound_files(
     apt_conf: &str,
     proxy: &str,
     pkg_cache: bool,
-    development: bool,
+    toolset: Toolset,
 ) -> Vec<(String, String)> {
     let mut files =
-        runtime_env_files(prefix, dirs, vp_home, Some(proxy), pkg_cache, development).to_vec();
+        runtime_env_files(prefix, dirs, vp_home, Some(proxy), pkg_cache, toolset).to_vec();
     if let Some(proxy) = container_proxy(Some(proxy)) {
         files.push((
             apt_conf.to_owned(),
@@ -842,7 +922,12 @@ fn image_recipe(inputs: &RecipeInputs<'_>) -> Vec<GuestStep> {
         apt_egress_conf,
         proxy,
         pkg_cache,
-        development,
+        if development {
+            // The node installs the runtime folder before it builds an image.
+            Toolset::Development { sccache: true }
+        } else {
+            Toolset::Production
+        },
     ) {
         steps.push(file(path, 0o644, content));
     }
@@ -1273,7 +1358,7 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         path: path(s),
         vp_home: vp_home(s),
         egress: egress::Config::from_settings(s),
-        guard_acl: access::guard_acl(s),
+        guard_acl: access::guard_acl(&s.prefix, flavor),
         allowed_bridge_ports: access::bridge_ports(flavor),
         mail: access::mail_files(s, flavor),
         isolated: flavor == Flavor::Development,
@@ -1587,7 +1672,7 @@ fn removal(s: &Settings, flavor: Flavor) -> Removal {
         owner: pool_owner(s),
         pkg_cache_volume: pkg_cache_volume(s),
         folder: nested_pool_source(s, flavor),
-        guard_acl: access::guard_acl(s),
+        guard_acl: access::guard_acl(&s.prefix, flavor),
     }
 }
 
@@ -1963,6 +2048,14 @@ pub struct Host {
     pub address_problems: String,
     /// The executable in the agent folder that `zram-swap.service` runs ([`super::zram_unit`]).
     pub zram_helper: super::zram_unit::Helper,
+}
+
+impl Host {
+    /// The guard ACL of the node's development containers, which production containers carried too before each flavor
+    /// had its own.
+    pub(super) fn development_guard(&self) -> String {
+        access::guard_acl(&self.egress.prefix, Flavor::Development)
+    }
 }
 
 /// Orbit's Instance restrictions on the project: only this bridge, only isolated unprivileged containers, no VMs. Backups
@@ -2582,6 +2675,19 @@ fn converge_existing_instances(
         ..Maintenance::default()
     };
     let mut problems = Vec::new();
+    let mut guarded = false;
+    if !host.isolated {
+        use crate::executor::instance::incus;
+        let (changed, issues) = converge_guards(
+            &mut maintenance,
+            items,
+            host,
+            |name| Ok(incus::instance(&host.project, name)?.map(|present| present.status)),
+            |request| orbit_incus::device_ensure(request).map_err(incus_err),
+        );
+        guarded = changed;
+        problems.extend(issues);
+    }
     // First: Conn's reconciliation reads the limit after this converge.
     let mut limited = false;
     if is_nested {
@@ -2695,7 +2801,7 @@ fn converge_existing_instances(
             crate::executor::schedules::converge_reporter(&host.egress.prefix, &host.project, name)
         },
     );
-    let mut changed = limited;
+    let mut changed = limited || guarded;
     for pass in [no_dns, vp_homes, runtime_env, reporters] {
         let (updated, issues) = pass?;
         changed |= updated;
@@ -2820,6 +2926,89 @@ fn converge_nested_cpus(
                 tracing::warn!(%project, container = %name, %error, "set the CPU limit failed");
                 maintenance.skipped.insert(name.clone());
                 problems.push(format!("{project}/{name}: limits.cpu: {error}"));
+            }
+        }
+    }
+    (changed, problems)
+}
+
+/// The production containers of a `recursion=1` instance list whose own NIC carries the guard ACL `shared`, each with the
+/// NIC's ACLs. A container that takes its NIC from the profile gets the profile's guard.
+fn shared_guards(items: &[Value], shared: &str) -> BTreeMap<String, String> {
+    items
+        .iter()
+        .filter(|item| takes_limits(item["status"].as_str().unwrap_or_default()))
+        .filter_map(|item| {
+            let name = item["name"].as_str()?;
+            container_instance(name)?;
+            let acls = item["devices"]["eth0"]["security.acls"].as_str()?;
+            acls.split(',')
+                .any(|acl| acl == shared)
+                .then(|| (name.to_owned(), acls.to_owned()))
+        })
+        .collect()
+}
+
+/// The names [`shared_guards`] finds in `project` now, for the drift check.
+pub(super) fn read_shared_guards(
+    local: &Local,
+    project: &str,
+    shared: &str,
+) -> Result<Vec<String>, String> {
+    let items: Vec<Value> = local
+        .query(
+            &format!("/1.0/instances?project={project}&recursion=1"),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .map_err(|f| format!("{}: {}", f.code, f.detail))?;
+    Ok(shared_guards(&items, shared).into_keys().collect())
+}
+
+/// Moves each production container of `items` from the development guard ACL to its own flavor's, under its Instance's
+/// lock. Incus applies it on the node, so a frozen container gets it too, and nothing in it restarts. Answers whether
+/// one changed, and each that could not be changed as a problem: the drift check names it until a later converge does.
+fn converge_guards(
+    maintenance: &mut Maintenance,
+    items: &[Value],
+    host: &Host,
+    mut status: impl FnMut(&str) -> Result<Option<String>, String>,
+    mut ensure: impl FnMut(&orbit_incus::DeviceRequest) -> Result<u32, String>,
+) -> (bool, Vec<String>) {
+    let project = &host.project;
+    let shared = host.development_guard();
+    let mut changed = false;
+    let mut problems = Vec::new();
+    for (name, acls) in shared_guards(items, &shared) {
+        let Some(_guard) =
+            container_instance(&name).and_then(|id| maintenance.hold(project, &name, id))
+        else {
+            continue;
+        };
+        let acls: Vec<&str> = acls
+            .split(',')
+            .map(|acl| if acl == shared { &host.guard_acl } else { acl })
+            .collect();
+        let request = orbit_incus::DeviceRequest {
+            project: project.clone(),
+            instance: name.clone(),
+            device: "eth0".into(),
+            merge: true,
+            timeout_ms: 60_000,
+            config: Some(BTreeMap::from([
+                ("type".to_owned(), "nic".to_owned()),
+                ("security.acls".to_owned(), acls.join(",")),
+            ])),
+            ..orbit_incus::DeviceRequest::default()
+        };
+        let applied = status(&name).and_then(|live| match live {
+            Some(status) if takes_limits(&status) => ensure(&request),
+            _ => Ok(0),
+        });
+        match applied {
+            Ok(changes) => changed |= changes > 0,
+            Err(error) => {
+                tracing::warn!(%project, container = %name, %error, "move to the production guard failed");
+                problems.push(format!("{project}/{name}: guard ACL: {error}"));
             }
         }
     }
@@ -3026,7 +3215,7 @@ fn converge_container_runtime_env(
         &host.vp_home,
         Some(proxy),
         pkg_cache,
-        host.isolated,
+        Toolset::of(&host.runtime, Flavor::Development),
     );
     push_runtime_env(&host.project, name, files, running)
 }
@@ -4168,6 +4357,9 @@ mod tests {
     use super::*;
     use crate::executor::roles::tests::settings;
 
+    const DEV: Toolset = Toolset::Development { sccache: false };
+    const CACHED: Toolset = Toolset::Development { sccache: true };
+
     #[test]
     fn names_follow_orbit_with_the_prefix() {
         let s = settings("orbit");
@@ -4192,7 +4384,7 @@ mod tests {
     #[test]
     fn a_login_shell_names_each_runtime_folder_once() {
         let dirs = "/opt/r/php/8.5/bin:/opt/r/bin";
-        let (_, profile) = &runtime_env_files("orbit", dirs, "/vp", None, false, true)[1];
+        let (_, profile) = &runtime_env_files("orbit", dirs, "/vp", None, false, DEV)[1];
         let login = |path: &str, times: usize| {
             let script = format!(
                 "PATH='{path}'\n{}printf %s \"$PATH\"",
@@ -4234,7 +4426,7 @@ mod tests {
         ] {
             let dirs = runtime_dirs(&s, &rt).join(":");
             let [(_, systemd), (_, profile)] =
-                runtime_env_files("orbit", &dirs, "/vp", None, false, true);
+                runtime_env_files("orbit", &dirs, "/vp", None, false, DEV);
             let assignment = format!(" ORBIT_TEST_NATS_SERVER={nats}");
             assert!(systemd.contains(&assignment), "{systemd}");
             assert!(profile.contains(&assignment), "{profile}");
@@ -4247,7 +4439,9 @@ mod tests {
                 .output()
                 .unwrap();
             assert_eq!(String::from_utf8(out.stdout).unwrap(), nats);
-            for (_, text) in runtime_env_files("orbit", &dirs, "/vp", None, false, false) {
+            for (_, text) in
+                runtime_env_files("orbit", &dirs, "/vp", None, false, Toolset::Production)
+            {
                 assert!(!text.contains(TEST_NATS_SERVER_ENV), "{text}");
             }
         }
@@ -4266,7 +4460,7 @@ mod tests {
         for rt in [Runtime::Legacy, selected] {
             let dirs = runtime_dirs(&s, &rt).join(":");
             let [(_, systemd), (_, profile)] =
-                runtime_env_files("orbit", &dirs, "/vp", None, false, true);
+                runtime_env_files("orbit", &dirs, "/vp", None, false, DEV);
             let assignment = format!(" CONN_OVERLAY_TEST_CHROME={chrome}");
             assert!(systemd.contains(&assignment), "{systemd}");
             assert!(profile.contains(&assignment), "{profile}");
@@ -4279,7 +4473,9 @@ mod tests {
                 .output()
                 .unwrap();
             assert_eq!(String::from_utf8(out.stdout).unwrap(), chrome);
-            for (_, text) in runtime_env_files("orbit", &dirs, "/vp", None, false, false) {
+            for (_, text) in
+                runtime_env_files("orbit", &dirs, "/vp", None, false, Toolset::Production)
+            {
                 assert!(!text.contains(OVERLAY_TEST_CHROME_ENV), "{text}");
             }
         }
@@ -4292,7 +4488,7 @@ mod tests {
     fn a_runtime_env_refresh_writes_what_changed_and_reloads_a_running_manager_once() {
         let s = settings("orbit");
         let proxy = "http://10.253.0.1:3128";
-        let files = || node_bound_files(&s, &Runtime::Legacy, proxy, false, Flavor::Development);
+        let files = || node_bound_files(&s, &Runtime::Legacy, proxy, false, DEV);
         // What the container held before the converge: the same files without the live NATS tests' variable.
         let mut held: BTreeMap<String, Vec<u8>> = files()
             .into_iter()
@@ -4362,7 +4558,7 @@ mod tests {
             "/var/lib/orbit/vite-plus-home",
             None,
             false,
-            true,
+            DEV,
         );
         let expected_rustflags = "-C link-arg=-fuse-ld=mold -C link-arg=-B/opt/orbit-runtime/bin";
         assert!(
@@ -4404,6 +4600,113 @@ mod tests {
                 "/opt/orbit-runtime/php/8.5/bin:/opt/orbit-runtime/bin:/usr/bin:/bin|/opt/orbit-runtime/bin/nats-server|0|{expected_rustflags}"
             )
         );
+    }
+
+    const SCCACHE_NAMES: [&str; 5] = [
+        "RUSTC_WRAPPER",
+        "SCCACHE_WEBDAV_ENDPOINT",
+        "SCCACHE_WEBDAV_DISABLE_CREATE_DIR",
+        "SCCACHE_SKIP_CACHE_CHECK",
+        "SCCACHE_SERVER_UDS",
+    ];
+
+    /// The five variables of the node's compiler cache are there together or not at all.
+    #[test]
+    fn only_a_development_container_with_a_proxy_builds_through_the_compiler_cache() {
+        let s = settings("orbit-alt");
+        let dirs = runtime_dirs(&s, &Runtime::Legacy).join(":");
+        let render = |proxy, toolset| {
+            runtime_env_files("orbit-alt", &dirs, "/vp", proxy, false, toolset)
+                .map(|(_, text)| text)
+        };
+        let proxy = Some("http://10.253.2.1:3128");
+        let [systemd, profile] = render(proxy, CACHED);
+        assert!(
+            systemd.ends_with(
+                " RUSTC_WRAPPER=/opt/orbit-alt-runtime/bin/sccache \
+                 SCCACHE_WEBDAV_ENDPOINT=http://10.253.2.1:8319/sccache \
+                 SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true SCCACHE_SKIP_CACHE_CHECK=true \
+                 SCCACHE_SERVER_UDS=/run/user/2750/orbit-alt-sccache.sock\n"
+            ),
+            "{systemd}"
+        );
+        for (proxy, toolset) in [
+            (proxy, DEV),
+            (proxy, Toolset::Production),
+            (None, CACHED),
+            (Some("http://user:pass@10.253.2.1:3128"), CACHED),
+        ] {
+            for text in render(proxy, toolset) {
+                for name in SCCACHE_NAMES {
+                    assert!(!text.contains(name), "{proxy:?} {toolset:?}: {text}");
+                }
+            }
+        }
+        // The project's profile does not carry them: they come and go with these files alone.
+        let Some(Step::InstanceHost(host)) = install(&s, Flavor::Development)
+            .into_iter()
+            .find(|step| matches!(step, Step::InstanceHost(_)))
+        else {
+            panic!("no instance host");
+        };
+        let shared = super::profile(&host, proxy, true);
+        assert!(!format!("{shared:?}").contains("SCCACHE"));
+
+        // A shell gets its own user's socket, and nothing when that user has no folder for one.
+        let folder = tempfile::tempdir().unwrap();
+        let shell = |profile: &str| {
+            let print: String = SCCACHE_NAMES
+                .iter()
+                .map(|name| format!("printf '%s|' \"${{{name}-unset}}\"\n"))
+                .collect();
+            let out = std::process::Command::new("sh")
+                .args(["-eu", "-c", &format!("{profile}{profile}{print}")])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", "/elsewhere")
+                .env("RUSTC_WRAPPER", "/opt/orbit-alt-runtime/bin/sccache")
+                .env(
+                    "SCCACHE_SERVER_UDS",
+                    "/run/user/2750/orbit-alt-sccache.sock",
+                )
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let run = folder.path().display().to_string();
+        let id = String::from_utf8(
+            std::process::Command::new("id")
+                .arg("-u")
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let id = id.trim();
+        std::fs::create_dir(folder.path().join(id)).unwrap();
+        assert!(profile.contains("/run/user/$(id -u)"), "{profile}");
+        assert_eq!(
+            shell(&profile.replace("/run/user/", &format!("{run}/"))),
+            format!(
+                "/opt/orbit-alt-runtime/bin/sccache|http://10.253.2.1:8319/sccache|true|true|{run}/{id}/orbit-alt-sccache.sock|"
+            )
+        );
+        assert_eq!(
+            shell(&profile.replace("/run/user/", &format!("{run}/missing/"))),
+            "unset|unset|unset|unset|unset|"
+        );
+    }
+
+    #[test]
+    fn a_runtime_folder_from_before_sccache_gives_no_compiler_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let toolset = |flavor| Toolset::of(root.path().to_str().unwrap(), flavor);
+        assert_eq!(toolset(Flavor::Development), DEV);
+        std::fs::create_dir(root.path().join("bin")).unwrap();
+        std::fs::write(root.path().join("bin/sccache"), "").unwrap();
+        assert_eq!(toolset(Flavor::Development), CACHED);
+        assert_eq!(toolset(Flavor::Production), Toolset::Production);
     }
 
     const PRODUCTION_IDENTITY: &str =
@@ -4613,8 +4916,7 @@ mod tests {
             let written = recipe_files(
                 &ImageBuild::from_settings(&s, Flavor::Development).recipe(proxy, pkg_cache),
             );
-            let files =
-                node_bound_files(&s, &Runtime::Legacy, proxy, pkg_cache, Flavor::Development);
+            let files = node_bound_files(&s, &Runtime::Legacy, proxy, pkg_cache, CACHED);
             assert_eq!(files.len(), 3);
             for (path, content) in &files {
                 assert_eq!(
@@ -4873,7 +5175,7 @@ mod tests {
             owner: pool_owner(&s),
             pkg_cache_volume: pkg_cache_volume(&s),
             folder: folder.display().to_string(),
-            guard_acl: access::guard_acl(&s),
+            guard_acl: access::guard_acl(&s.prefix, f),
         };
         (orbit_incus::fake::Fake::new(), removal)
     }
@@ -6971,6 +7273,133 @@ mod tests {
         assert_eq!(
             pins,
             [("instance-6494".to_owned(), "10.253.0.40".to_owned())]
+        );
+    }
+
+    /// Production containers from before each flavor had its own guard, sleeping ones too, move to theirs once. Their
+    /// own ACL and reserved address stay.
+    #[test]
+    fn production_containers_leave_the_development_guard_once() {
+        let s = settings("orbit");
+        let Some(Step::InstanceHost(host)) = install(&s, Flavor::Production)
+            .into_iter()
+            .find(|step| matches!(step, Step::InstanceHost(_)))
+        else {
+            panic!("no release host");
+        };
+        assert_eq!(host.guard_acl, "orbit-releases");
+        let project = &host.project;
+        let fake = orbit_incus::fake::Fake::new();
+        let local = Local::at(&fake.socket());
+        let url = |name: &str| format!("/1.0/instances/{name}?project={project}");
+        let nic = |acls: &str| {
+            json!({"eth0": {"type": "nic", "network": "orbitinst0", "ipv4.address": "10.253.2.9",
+                "security.acls": acls}})
+        };
+        let names = [
+            (
+                "instance-901471-abc",
+                "Running",
+                nic("orbit-instances,orbit-instance-901471"),
+            ),
+            (
+                "instance-901472-abc",
+                "Frozen",
+                nic("orbit-instances,orbit-instance-901472"),
+            ),
+            ("prepare-instance-901473", "Stopped", nic("orbit-instances")),
+            (
+                "instance-901474-abc",
+                "Running",
+                nic("orbit-releases,orbit-instance-901474"),
+            ),
+            // It takes the profile's NIC.
+            ("instance-901475-abc", "Running", json!({})),
+        ];
+        for (name, status, devices) in &names {
+            fake.insert(
+                &url(name),
+                json!({"name": name, "type": "container", "status": status, "config": {}, "devices": devices}),
+            );
+        }
+        let list = || -> Vec<Value> {
+            let items: Vec<_> = names
+                .iter()
+                .map(|(name, ..)| fake.doc(&url(name)).unwrap())
+                .collect();
+            fake.insert(
+                &format!("/1.0/instances?project={project}&recursion=1"),
+                json!(items),
+            );
+            items
+        };
+        let left = || {
+            list();
+            read_shared_guards(&local, project, "orbit-instances").unwrap()
+        };
+        let converge = |items: &[Value]| {
+            converge_guards(
+                &mut Maintenance::default(),
+                items,
+                &host,
+                |name| {
+                    Ok(fake
+                        .doc(&url(name))
+                        .map(|c| c["status"].as_str().unwrap().into()))
+                },
+                |request| {
+                    orbit_incus::device_ensure(&orbit_incus::DeviceRequest {
+                        socket: Some(fake.socket()),
+                        ..request.clone()
+                    })
+                    .map_err(|f| f.detail)
+                },
+            )
+        };
+        assert_eq!(left().len(), 3);
+        assert_eq!(converge(&list()), (true, vec![]));
+        assert!(left().is_empty());
+        let acls = |name: &str| fake.doc(&url(name)).unwrap()["devices"]["eth0"].clone();
+        assert_eq!(
+            acls("instance-901472-abc"),
+            json!({"type": "nic", "network": "orbitinst0", "ipv4.address": "10.253.2.9",
+                "security.acls": "orbit-releases,orbit-instance-901472"})
+        );
+        assert_eq!(
+            acls("prepare-instance-901473")["security.acls"],
+            "orbit-releases"
+        );
+        let calls = fake.calls().len();
+        assert_eq!(converge(&list()), (false, vec![]));
+        assert_eq!(fake.calls().len(), calls, "a repeat asks Incus nothing");
+
+        // One that fails is named and stops no other.
+        for name in ["instance-901471-abc", "instance-901472-abc"] {
+            let mut doc = fake.doc(&url(name)).unwrap();
+            doc["devices"]["eth0"]["security.acls"] = json!("orbit-instances");
+            fake.insert(&url(name), doc);
+        }
+        let mut moved = Vec::new();
+        let (changed, problems) = converge_guards(
+            &mut Maintenance::default(),
+            &list(),
+            &host,
+            |_| Ok(Some("Running".into())),
+            |request| {
+                if request.instance.starts_with("instance-901471") {
+                    return Err("Incus down".into());
+                }
+                moved.push(request.instance.clone());
+                Ok(1)
+            },
+        );
+        assert!(changed);
+        assert_eq!(moved, ["instance-901472-abc"]);
+        assert_eq!(
+            problems,
+            [format!(
+                "{project}/instance-901471-abc: guard ACL: Incus down"
+            )]
         );
     }
 

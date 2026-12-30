@@ -443,8 +443,8 @@ fn strict_digest(node: &db::Node, records: &Records, derived: &Derived) -> Optio
 }
 
 /// Decides about the numbers that nodes got after the backup this database was restored from, before anything else changes the
-/// records. Paths that Operations opened or closed since are no other policy, so the Hub takes such a number for its own and
-/// goes on from there. It does when its records give the very policy that the node got, without those paths: the operator
+/// records. Paths that Operations opened or closed since, or that a settled listener let go, are no other policy, so the Hub takes such
+/// a number for its own and goes on from there. (A listener in doubt that the backup does not know was left out by the restore.) It does when its records give the very policy that the node got, without those paths: the operator
 /// rules, the transport ports, the Cluster LAN, what a strict node uses and the addresses its peers dial. Any other node is
 /// ahead of this Hub, as one that somebody else numbered.
 ///
