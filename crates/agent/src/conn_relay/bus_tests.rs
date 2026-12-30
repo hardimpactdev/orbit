@@ -465,6 +465,14 @@ fn parts(identity: String, observation: &Observation, event: &Event) -> Got {
     )
 }
 
+/// Whether the Hub gets the same of each event over both transports, and knows each by an identity of its own. It gives its
+/// extensions only the first of two that share one.
+fn agree(on_nats: &[Got], on_bus: &[Got]) -> bool {
+    let set = |all: &[Got]| all.iter().cloned().collect::<HashSet<_>>();
+    let own = |all: &[Got]| all.iter().map(|it| &it.0).collect::<HashSet<_>>().len() == all.len();
+    set(on_nats) == set(on_bus) && own(on_nats) && own(on_bus)
+}
+
 /// Both transports carry one event in the same words, by which the Hub counts it once. NATS carries no statement.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_same_status_over_both_transports_is_the_same_to_the_hub() {
@@ -513,9 +521,19 @@ async fn the_same_status_over_both_transports_is_the_same_to_the_hub() {
     };
     eventually("the bus has all", || events().len() == 4).await;
     let bodies = events();
-    let on_bus: HashSet<_> = bodies.iter().map(|body| got(body)).collect();
-    assert_eq!(on_nats.iter().map(expected).collect::<HashSet<_>>(), on_bus);
+    let mut want: Vec<_> = on_nats.iter().map(expected).collect();
+    let mut have: Vec<_> = bodies.iter().map(|body| got(body)).collect();
+    assert_eq!((want.len(), have.len()), (4, 4));
+    assert!(agree(&want, &have), "{want:#?} {have:#?}");
     assert!(stored.try_recv().is_err());
+
+    // Were the settle known by the identity of its run's end, the Hub would take it for told, though both transports agree.
+    for side in [&mut want, &mut have] {
+        let of = |kind: &str| side.iter().position(|it| it.4["type"] == kind).unwrap();
+        let (end, settle) = (of("turn_finished"), of("work_settled"));
+        side[settle].0 = side[end].0.clone();
+    }
+    assert!(!agree(&want, &have), "one identity for two events");
 
     // The failure lost its private code on the way, and its digest is of the whole. Whatever else was wrong in it would show.
     let failed = |it: &Observation| matches!(it.event, Event::TurnFailed { .. });
