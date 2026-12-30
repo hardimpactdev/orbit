@@ -72,7 +72,7 @@ const sections = groups.flatMap((group) => group.sections);
 export const openSection = (view: string) => sections.find((entry) => entry.id === view)?.id ?? "tasks";
 
 /** The Dashboard's states in which it says "All is well." While it does, no section has a dot. */
-const WELL = ["all clear", "new"];
+const WELL = ["all clear", "all safe", "new"];
 
 function Row({ section, current, onOpen }: { section: Section; current: string; onOpen: (id: string) => void }) {
   const well = useSyncExternalStore(subscribe, () => WELL.includes(readChoice("Mission Control", "dashboardState", ""))) && current === "dashboard";

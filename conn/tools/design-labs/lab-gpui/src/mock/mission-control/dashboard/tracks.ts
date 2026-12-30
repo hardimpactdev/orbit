@@ -1,11 +1,13 @@
 // The rows of the Dashboard's recording. Each answers three questions: what it came to, when that was, and which
 // projects, kinds, models or machines were behind it. `at` is a moment, a bucket of the period; without one a row
 // speaks of the whole period.
+import { BOARD_TASKS } from "../../tasksFixture";
 import type { Place } from "../shared";
-import { PERIODS, startOf } from "./clock";
+import { bucketsOf, PERIODS, startOf } from "./clock";
 import type { History, Measure } from "./history";
 import { fillingOf, NOW } from "./outlook";
-import { changed, count, longDay, percent, plural, seconds, start, tokens, toneOf, when } from "./words";
+import { aboutOf, bySeriousness, shortName, standingOf, whereOf, type Vulnerability } from "./safety";
+import { changed, clock, count, longDay, percent, plural, seconds, start, tokens, toneOf, weekday, when } from "./words";
 
 export type Values = readonly (number | undefined)[];
 
@@ -20,6 +22,8 @@ export interface Entry {
   /** What the note says is wrong. */
   readonly tone?: "warning";
   readonly value: string;
+  /** The value is a state in words: a person is needed, or not. */
+  readonly standing?: "urgent" | "quiet";
   readonly to?: Place;
   readonly tip?: string;
 }
@@ -32,7 +36,17 @@ export interface Part {
 export interface Words {
   readonly text: string;
   readonly change?: string;
-  readonly tone?: "warning";
+  /** What needs a look, or what is being worked on. */
+  readonly tone?: "warning" | "busy";
+}
+/** A second number, as large as the first: how many of them went wrong, or what is still to do. */
+export interface Second {
+  readonly count: (at?: number) => number | undefined;
+  readonly words: (count: number) => string;
+  /** In place of a zero. */
+  readonly none: string;
+  /** Red. */
+  readonly bad?: boolean;
 }
 export interface Track {
   readonly id: string;
@@ -43,15 +57,14 @@ export interface Track {
   readonly value: (at?: number) => string;
   /** The machine that the number is of, beside it. */
   readonly whose?: (at?: number) => string | undefined;
-  /** How many of them went wrong: a second number, in red. */
-  readonly wrong?: (at?: number) => number;
+  readonly second?: Second;
   readonly change?: { readonly change: string; readonly tone: string };
   readonly words: (at?: number) => Words;
-  /** Columns for what happened, a line for how long, a line per machine for how full. */
-  readonly form: "columns" | "line" | "lines";
+  /** Columns for what happened, a level for how many there are, a line per machine for how full. */
+  readonly form: "columns" | "level" | "lines";
   readonly values: Values;
-  /** The part of the columns that failed. */
-  readonly failed?: Values;
+  /** The red part of it. */
+  readonly bad?: Values;
   readonly parts: readonly Part[];
   /** The top of the scale. Without it the highest value is. */
   readonly top?: number;
@@ -84,12 +97,17 @@ function listed<Item extends Measure>(
   return [...items.slice(0, lines - 1).map(entry), { key: "others", name: `${rest.length} others`, tip: `${rest.length} other ${many}`, ...others(rest) }];
 }
 
-export const LINES = 3;
-export const MORE_LINES = 4;
+const LINES = 3;
+const MORE_LINES = 4;
+/** Vulnerabilities by name, over the line with the others. */
+const NAMED = 3;
+const UPDATE_PAGES = { machines: "nodes", tools: "nodes", projects: "projects", instances: "instances" } as const;
+/** How many tasks a lane of the board has. */
+const lane = (name: string) => BOARD_TASKS.filter((task) => task.lane === name).length;
 
 /** `away` are the machines that nothing measures, and why. */
 export function tracksOf(history: History, away: readonly { readonly id: string; readonly name: string; readonly why: string }[]): readonly Track[] {
-  const { live, projects, merged, lead, waited, took, operations, failed, kinds, machines, peaks, visitors, sites, unread } = history;
+  const { tasks, taskProjects, live, projects, lead, operations, failed, kinds, machines, peaks, open, urgent, updates, updateKinds, behind, safety, visitors, sites, unread } = history;
   const project = (id: string): Place => ({ view: "instances", item: `${id}-production` });
   /** The share of the operations that failed, in this period or the one before. */
   const failing = (when: "total" | "before") => (operations[when] && failed[when] !== undefined ? percent(failed[when] / operations[when]) : undefined);
@@ -158,56 +176,77 @@ export function tracksOf(history: History, away: readonly { readonly id: string;
     .map((site) => ({ site, by: site.total! - site.before! }))
     .sort((a, b) => Math.abs(b.by) - Math.abs(a.by))[0];
 
+  const onBoard = history.from ? "1 in progress, none waiting" : `${lane("In progress")} in progress, ${lane("To do")} waiting`;
+  /** The hour that a bucket ends with, and the one of the last lookup. */
+  const instants = bucketsOf(history.period).map(([first]) => first);
+  const latest = safety.lookedUp;
+  const isOpen = (item: Vulnerability, back: number) => back >= latest && !["fixed", undefined].includes(standingOf(item, back));
+  const standing = (which: string, at?: number) => {
+    const back = at === undefined ? latest : instants[at]!;
+    return back < latest ? 0 : safety.vulnerabilities.filter((item) => standingOf(item, back) === which).length;
+  };
+  /** The most serious first. Where none is left, those that were fixed last. */
+  const known = open.total === undefined ? [] : safety.vulnerabilities.filter((item) => isOpen(item, latest)).sort(bySeriousness(latest));
+  const worst = known.length ? known : safety.vulnerabilities.filter((item) => standingOf(item, latest) === "fixed").sort((a, b) => a.gone! - b.gone!).slice(0, NAMED);
+  function advisories(at?: number): readonly Entry[] {
+    const back = at === undefined ? latest : instants[at]!;
+    const said = (item: Vulnerability) => (back < latest ? undefined : standingOf(item, back));
+    // The others are those of the same moment, which may be gone by now
+    const named = new Set(worst.slice(0, NAMED));
+    const rest = safety.vulnerabilities.filter((item) => isOpen(item, back) && !named.has(item));
+    const forYou = rest.filter((item) => said(item) === "needs you").length;
+    return [
+      ...worst.slice(0, NAMED).map(
+        (item): Entry => ({
+          key: `advisory:${item.id}`,
+          name: shortName(item),
+          note: whereOf(item),
+          value: said(item) ?? "–",
+          standing: said(item) === "needs you" ? "urgent" : "quiet",
+          to: item.places[0]!.to,
+          tip: aboutOf(item, back),
+        }),
+      ),
+      ...(rest.length
+        ? [
+            {
+              key: "others",
+              name: `${count(rest.length)} others`,
+              value: forYou ? `${count(forYou)} ${forYou === 1 ? "needs" : "need"} you` : "nothing to do",
+              standing: forYou ? ("urgent" as const) : ("quiet" as const),
+              to: { view: "projects" },
+              tip: `${(["being fixed", "no fix yet", "accepted", "can wait"] as const)
+                .map((which) => `${count(rest.filter((item) => said(item) === which).length)} ${which}`)
+                .join(", ")}${safety.entries ? `. All of them in ${count(safety.entries.affected)} of ${count(safety.entries.all)} package entries` : ""}`,
+            },
+          ]
+        : []),
+    ];
+  }
+
   return [
     {
-      id: "live",
-      label: "Went live",
-      to: { view: "instances" },
-      page: "Instances",
-      value: (at) => say(of(live, at), count),
-      change: tonedChange(live, "more"),
-      words: (at) => {
-        const tasks = of(merged, at);
-        return tasks === undefined ? { text: "" } : { text: `${plural(tasks, "task")} merged`, ...(at === undefined && { change: changed(merged.total, merged.before) }) };
-      },
+      id: "tasks",
+      label: "Tasks finished",
+      to: { view: "tasks" },
+      page: "Tasks",
+      value: (at) => say(of(tasks, at), count),
+      change: tonedChange(tasks, "more"),
+      words: (at) => ({ text: at === undefined ? onBoard : "" }),
       form: "columns",
-      values: live.values,
-      parts: projects.map((item) => ({ key: `project:${item.id}`, name: item.id, values: item.values })),
+      values: tasks.values,
+      parts: taskProjects.map((item) => ({ key: `project:${item.id}`, name: item.id, values: item.values })),
       peak: count,
       entries: (at, pointed) =>
         listed(
-          projects,
+          taskProjects,
           LINES,
           pointed,
-          (item) => ({ key: `project:${item.id}`, name: item.id, value: say(of(item, at), count), to: project(item.id), ...(at === undefined && { note: changed(item.total, item.before) }) }),
-          (rest) => ({ value: count(sumOf(rest.map((item) => of(item, at)))), to: { view: "instances" } }),
+          (item) => ({ key: `project:${item.id}`, name: item.id, value: say(of(item, at), count), to: { view: "tasks" }, ...(at === undefined && { note: changed(item.total, item.before) }) }),
+          (rest) => ({ value: count(sumOf(rest.map((item) => of(item, at)))), to: { view: "tasks" } }),
           "projects",
         ),
-      summary: `${plural(live.total ?? 0, "deployment")} went live in ${span}, most of ${projects.slice(0, 2).map((item) => `${item.id} (${count(item.total!)})`).join(" and ")}.`,
-    },
-    {
-      id: "lead",
-      label: "From merge to live",
-      to: { view: "tasks" },
-      page: "Tasks",
-      value: (at) => say(of(lead, at), seconds),
-      change: tonedChange(lead, "less"),
-      words: (at) => {
-        const deployments = of(live, at) ?? 0;
-        return { text: !deployments ? "Nothing went live" : deployments === 1 ? "One deployment" : at === undefined ? "Half were faster" : `Middle of ${count(deployments)}` };
-      },
-      form: "line",
-      values: lead.values,
-      parts: [
-        { key: "waited", name: "Waiting to start", values: waited.values },
-        { key: "took", name: "Deploying", values: took.values },
-      ],
-      peak: seconds,
-      entries: (at) => [
-        { key: "waited", name: "Waiting to start", value: say(of(waited, at), seconds), to: { view: "tasks" } },
-        { key: "took", name: "Deploying", value: say(of(took, at), seconds), to: { view: "operations" } },
-      ],
-      summary: `From merge to live took ${say(lead.total, seconds)} in the middle case: ${say(waited.total, seconds)} waiting and ${say(took.total, seconds)} deploying.`,
+      summary: `${plural(tasks.total ?? 0, "task")} finished in ${span}, most of ${taskProjects.slice(0, 2).map((item) => `${item.id} (${count(item.total!)})`).join(" and ")}. ${onBoard}.`,
     },
     {
       id: "operations",
@@ -215,7 +254,7 @@ export function tracksOf(history: History, away: readonly { readonly id: string;
       to: { view: "operations", section: "failed" },
       page: "Operations",
       value: (at) => say(of(operations, at), count),
-      wrong: (at) => of(failed, at) ?? 0,
+      second: { count: (at) => of(failed, at), words: () => "failed", none: "none failed", bad: true },
       words: (at) => {
         if (!of(operations, at)) return { text: "None ran" };
         if (at !== undefined) return { text: "" };
@@ -226,7 +265,7 @@ export function tracksOf(history: History, away: readonly { readonly id: string;
       },
       form: "columns",
       values: operations.values,
-      failed: failed.values,
+      bad: failed.values,
       parts: [],
       peak: count,
       entries: (at, pointed) => [
@@ -248,33 +287,6 @@ export function tracksOf(history: History, away: readonly { readonly id: string;
         ),
       ],
       summary: `${count(failed.total ?? 0)} of ${plural(operations.total ?? 0, "operation")} failed in ${span}. ${kinds[0] ? `${kinds[0].id} took most time, ${seconds(kinds[0].total!)}.` : ""}`,
-    },
-    {
-      id: "tokens",
-      label: "Tokens spent",
-      to: { view: "tasks" },
-      page: "Tasks",
-      value: (at) => say(of(history.tokens, at), tokens),
-      change: { change: changed(history.tokens.total, history.tokens.before), tone: "neutral" },
-      words: (at) => {
-        if (at === undefined) return history.perTask ? { text: `${history.perTask.value} per task`, change: history.perTask.change } : { text: "" };
-        const tasks = of(merged, at);
-        return { text: tasks ? `${plural(tasks, "task")} merged` : "No task merged" };
-      },
-      form: "columns",
-      values: history.tokens.values,
-      parts: history.models.map((item) => ({ key: `model:${item.id}`, name: item.id, values: item.values })),
-      peak: tokens,
-      entries: (at, pointed) =>
-        listed(
-          history.models,
-          LINES,
-          pointed,
-          (item) => ({ key: `model:${item.id}`, name: item.id, value: say(of(item, at), tokens), to: { view: "ai-router", item: item.provider }, ...(at === undefined && { note: changed(item.total, item.before) }) }),
-          (rest) => ({ value: tokens(sumOf(rest.map((item) => of(item, at)))), to: { view: "ai-router" } }),
-          "models",
-        ),
-      summary: `${say(history.tokens.total, tokens)} tokens in ${span}: ${history.models.map((item) => `${item.id} ${tokens(item.total!)}`).join(", ")}.`,
     },
     capacity("cpu", "Busiest CPU"),
     capacity("memory", "Fullest memory"),
@@ -303,6 +315,58 @@ export function tracksOf(history: History, away: readonly { readonly id: string;
           return { note: left, ...(soon && { tone: "warning" as const }), tip: `${item.id} gains ${machine.daily.toFixed(1)} GiB a day, by its past week` };
         }),
       summary: `Disks now: ${disk.measures.map((item) => `${item.id} ${say(item.total, percent)}, ${filling(item.id).words}`).join("; ")}.`,
+    },
+    {
+      id: "vulnerabilities",
+      label: "Vulnerabilities",
+      to: known[0]?.places[0]?.to ?? { view: "projects" },
+      page: known[0] ? `${known[0].places[0]!.name}, where the most serious one is` : "Projects",
+      value: (at) => say(of(open, at), count),
+      second: { count: (at) => (of(open, at) ? of(urgent, at) : undefined), words: (many) => (many === 1 ? "needs you" : "need you"), none: "none needs you", bad: true },
+      words: (at) => {
+        if (latest && at === undefined) return { text: `Looked up ${weekday(startOf(latest))} ${clock(startOf(latest))}`, tone: "warning" };
+        if (at === undefined && !open.total && worst[0]) return { text: `Last one fixed ${when(startOf(worst[0].gone!), NOW)}` };
+        const fixing = standing("being fixed", at);
+        return fixing ? { text: `${count(fixing)} being fixed`, ...(at === undefined && { tone: "busy" as const }) } : { text: "" };
+      },
+      form: "level",
+      values: open.values,
+      bad: urgent.values,
+      parts: worst.slice(0, NAMED).map((item) => ({ key: `advisory:${item.id}`, name: shortName(item), values: instants.map((back) => (isOpen(item, back) ? 1 : undefined)) })),
+      peak: count,
+      entries: (at) => advisories(at),
+      summary: `${plural(open.total ?? 0, "known vulnerability", "known vulnerabilities")}, ${count(urgent.total ?? 0)} of them for you: ${worst.slice(0, NAMED).map((item) => `${shortName(item)} in ${whereOf(item)}, ${standingOf(item, latest)}`).join("; ")}.`,
+    },
+    {
+      id: "updates",
+      label: "Updates by Orbit",
+      to: { view: "nodes" },
+      page: "Nodes",
+      value: (at) => say(of(updates, at), count),
+      second: { count: (at) => of(behind, at), words: () => "behind", none: "none behind" },
+      words: (at) => {
+        const [first, ...more] = safety.restarts;
+        if (at !== undefined || !first) return { text: "" };
+        return { text: more.length ? `${more.length + 1} machines to restart` : `${first} needs a restart`, tone: "warning" };
+      },
+      form: "columns",
+      values: updates.values,
+      parts: updateKinds.map((item) => ({ key: `updated:${item.id}`, name: item.id, values: item.values })),
+      peak: count,
+      entries: (at) =>
+        updateKinds.map((item) => {
+          const { of: all, oldest } = safety.behind[item.id];
+          const late = of(item.behind, at);
+          return {
+            key: `updated:${item.id}`,
+            name: item.id,
+            value: late === undefined ? "–" : at === undefined ? `${count(late)} of ${count(all)}` : count(late),
+            ...(at === undefined && !!late && { note: `oldest ${plural(oldest, "day")}` }),
+            to: { view: UPDATE_PAGES[item.id] },
+            tip: `${plural(item.total ?? 0, "update")} of ${item.id} in ${span}. ${late ? `${plural(late, item.id.slice(0, -1))} behind, the oldest for ${plural(oldest, "day")}` : "None is behind"}`,
+          };
+        }),
+      summary: `Orbit made ${plural(updates.total ?? 0, "update")} in ${span}. Behind are ${updateKinds.map((item) => `${count(item.behind.total ?? 0)} of ${count(safety.behind[item.id].of)} ${item.id}`).join(", ")}. ${safety.restarts.length ? `${safety.restarts.join(", ")} ${safety.restarts.length === 1 ? "waits" : "wait"} for a restart.` : "No machine waits for a restart."}`,
     },
     {
       id: "visitors",
@@ -335,6 +399,68 @@ export function tracksOf(history: History, away: readonly { readonly id: string;
       },
       summary: `${say(visitors.total, count)} visitors in ${span}: ${sites.map((item) => `${item.id} ${count(item.total!)}`).join(", ")}.`,
     },
+    {
+      id: "deployments",
+      label: "Production deployments",
+      to: { view: "instances" },
+      page: "Instances",
+      value: (at) => say(of(live, at), count),
+      change: tonedChange(live, "more"),
+      words: (at) => {
+        const took = of(lead, at);
+        return took === undefined ? { text: "Nothing went live" } : { text: `${seconds(took)} after the merge`, ...(at === undefined && { change: changed(lead.total, lead.before) }) };
+      },
+      form: "columns",
+      values: live.values,
+      parts: projects.map((item) => ({ key: `project:${item.id}`, name: item.id, values: item.values })),
+      peak: count,
+      entries: (at, pointed) =>
+        listed(
+          projects,
+          LINES,
+          pointed,
+          (item) => {
+            const took = of(item.lead, at);
+            return {
+              key: `project:${item.id}`,
+              name: item.id,
+              value: say(of(item, at), count),
+              to: project(item.id),
+              ...(took !== undefined && { note: `in ${seconds(took)}`, tip: `Half of ${item.id}’s were live within ${seconds(took)} of the merge, ${seconds(of(item.waited, at)!)} of it waiting to start` }),
+            };
+          },
+          (rest) => ({ value: count(sumOf(rest.map((item) => of(item, at)))), to: { view: "instances" } }),
+          "projects",
+        ),
+      summary: `${plural(live.total ?? 0, "deployment")} went live in ${span}, half of them within ${say(lead.total, seconds)} of the merge, most of ${projects.slice(0, 2).map((item) => `${item.id} (${count(item.total!)})`).join(" and ")}.`,
+    },
+    {
+      id: "tokens",
+      label: "Tokens spent",
+      to: { view: "tasks" },
+      page: "Tasks",
+      value: (at) => say(of(history.tokens, at), tokens),
+      change: { change: changed(history.tokens.total, history.tokens.before), tone: "neutral" },
+      words: (at) => {
+        if (at === undefined) return history.perTask ? { text: `${history.perTask.value} per task`, change: history.perTask.change } : { text: "" };
+        const finished = of(tasks, at);
+        return { text: finished ? `${plural(finished, "task")} finished` : "No task finished" };
+      },
+      form: "columns",
+      values: history.tokens.values,
+      parts: history.models.map((item) => ({ key: `model:${item.id}`, name: item.id, values: item.values })),
+      peak: tokens,
+      entries: (at, pointed) =>
+        listed(
+          history.models,
+          LINES,
+          pointed,
+          (item) => ({ key: `model:${item.id}`, name: item.id, value: say(of(item, at), tokens), to: { view: "ai-router", item: item.provider }, ...(at === undefined && { note: changed(item.total, item.before) }) }),
+          (rest) => ({ value: tokens(sumOf(rest.map((item) => of(item, at)))), to: { view: "ai-router" } }),
+          "models",
+        ),
+      summary: `${say(history.tokens.total, tokens)} tokens in ${span}: ${history.models.map((item) => `${item.id} ${tokens(item.total!)}`).join(", ")}.`,
+    },
   ];
 }
 function tonedChange(measure: Measure, better: "more" | "less") {
@@ -342,8 +468,11 @@ function tonedChange(measure: Measure, better: "more" | "less") {
   return { change, tone: toneOf(change, better) };
 }
 
-/** A row's number in words, with what went wrong and whose it is. */
-export const spokenOf = ({ value, wrong, whose }: Track, at: number) => [value(at), wrong?.(at) && `${count(wrong(at))} failed`, whose?.(at)].filter(Boolean).join(", ");
+/** A row's number in words, with its second one and whose it is. */
+export function spokenOf({ value, second, whose }: Track, at: number) {
+  const more = second?.count(at);
+  return [value(at), more && `${count(more)} ${second!.words(more)}`, whose?.(at)].filter(Boolean).join(", ");
+}
 
 /** A moment by name: "Sat 26 Dec, 09:00–12:00". The last one still runs. */
 export function momentOf({ period, starts }: History, at: number) {

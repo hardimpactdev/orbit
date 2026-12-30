@@ -7,7 +7,7 @@ import { Status, type PageProps, type Place } from "../shared";
 import { bucketAt, Chart, lineAt, middleOf, useSize } from "./Chart";
 import { PERIODS } from "./clock";
 import type { History } from "./history";
-import { momentOf, spokenOf, type Entry, type Track, type Words } from "./tracks";
+import { momentOf, spokenOf, type Entry, type Second, type Track, type Words } from "./tracks";
 import { clock, count as number, monthDay, percent, shortDay, weekday } from "./words";
 
 type Open = PageProps["open"];
@@ -48,19 +48,21 @@ function ticksOf({ period, starts }: History, width: number) {
   });
 }
 
-/** The second number of a row, as large as the first. */
-const Wrong = ({ count }: { count: number }) =>
-  count ? (
-    <span className="mcx-dashboard-wrong" data-tone="bad">
-      <b>{number(count)}</b> failed
+const SecondNumber = ({ second, at }: { second: Second; at: number | undefined }) => {
+  const many = second.count(at);
+  if (many === undefined) return null;
+  return many ? (
+    <span className="mcx-dashboard-second" data-tone={second.bad ? "bad" : undefined}>
+      <b>{number(many)}</b> {second.words(many)}
     </span>
   ) : (
-    <span>none failed</span>
+    <span>{second.none}</span>
   );
+};
 
 const WordsUnder = ({ words: { text, change, tone } }: { words: Words }) => (
   <span className="mcx-dashboard-words">
-    {tone ? <Status state="attention">{text}</Status> : text}
+    {tone ? <Status state={tone === "busy" ? "running" : "attention"}>{text}</Status> : text}
     {change && <small>{change}</small>}
   </span>
 );
@@ -92,7 +94,9 @@ export function Names({
                 {entry.note}
               </span>
             )}
-            <span className="mcx-dashboard-value">{entry.value}</span>
+            <span className="mcx-dashboard-value" data-standing={entry.standing}>
+              {entry.value}
+            </span>
           </>
         );
         const shared = {
@@ -249,7 +253,7 @@ export function Recording({
             <a className="statistic-cell mcx-dashboard-what" {...linkTo(track.to, open)}>
               <StatisticText label={track.label} value={quiet ? "–" : track.value(at)}>
                 {!quiet && at === undefined && track.change && <Change {...track.change} />}
-                {!quiet && track.wrong && <Wrong count={track.wrong(at)} />}
+                {!quiet && track.second && <SecondNumber second={track.second} at={at} />}
                 {!quiet && track.whose && <span>{track.whose(at)}</span>}
               </StatisticText>
               {!quiet && <WordsUnder words={track.words(at)} />}

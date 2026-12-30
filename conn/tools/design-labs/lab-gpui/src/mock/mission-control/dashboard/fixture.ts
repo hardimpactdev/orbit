@@ -11,6 +11,10 @@ import { ago, now, ownerName } from "../processes/workload";
 import { ROUTES } from "../routes/fixture";
 import { SCHEDULES } from "../schedules/fixture";
 import { instanceById, instanceName, type Place, type StateName } from "../shared";
+import { startOf } from "./clock";
+import { NOW } from "./outlook";
+import { bySeriousness, shortName, standingOf, whereOf, type Safety } from "./safety";
+import { when } from "./words";
 
 /** A state in words. An ordinary one has no `state`. */
 export interface State {
@@ -166,7 +170,10 @@ function issuesOf(nodes: readonly NodeRecord[], rules: readonly FirewallRule[]) 
     warnings: sorted.filter((issue) => issue.state.state !== "failed"),
   };
 }
-export type Issues = ReturnType<typeof issuesOf>;
+export interface Issues {
+  readonly critical: readonly Issue[];
+  readonly warnings: readonly Issue[];
+}
 
 /** Everything that is not as it should be, as the other pages have it now. */
 export function useIssues() {
@@ -174,8 +181,48 @@ export function useIssues() {
   const rules = RULES.use();
   return useMemo(() => issuesOf(nodes, rules), [nodes, rules]);
 }
-/** What a person hears first: a machine that is gone, then a site that could not go live, then the rest in order. */
-export const urgency = ({ kind, said }: Issue) => (kind === "Node" ? 0 : said.endsWith("deploy failed") ? 1 : 2 + RANK.indexOf(kind));
+export const isVulnerability = ({ kind }: Issue) => kind === "Vulnerability";
+/** The problems with those vulnerabilities that need a person, and whether Orbit still looks for them. */
+export function withSafety({ critical, warnings }: Issues, { vulnerabilities, lookedUp }: Safety): Issues {
+  const unsafe = vulnerabilities.filter((item) => standingOf(item, lookedUp) === "needs you").sort(bySeriousness(lookedUp));
+  return {
+    critical: [
+      ...critical.filter(({ kind }) => kind === "Node"),
+      ...unsafe.map(
+        (item): Issue => ({
+          id: item.id,
+          kind: "Vulnerability",
+          name: item.package,
+          where: whereOf(item),
+          state: { words: "Needs you", state: "failed" },
+          to: item.places[0]!.to,
+          since: `${Math.max(1, Math.round((item.known - lookedUp) / 24))}d ago`,
+          said: `${item.places.length === 1 ? `${item.places[0]!.name}’s ` : ""}${shortName(item)} is vulnerable`,
+        }),
+      ),
+      ...critical.filter(({ kind }) => kind !== "Node"),
+    ],
+    warnings: lookedUp
+      ? [
+          {
+            id: "lookup",
+            kind: "Lookup",
+            name: "Vulnerabilities",
+            where: "—",
+            state: { words: "Not looked up", state: "attention" },
+            to: { view: "projects" },
+            since: `${Math.round(lookedUp / 24)}d ago`,
+            said: `Vulnerabilities were not looked up since ${when(startOf(lookedUp), NOW)}`,
+          },
+          ...warnings,
+        ]
+      : warnings,
+  };
+}
+/** What a person hears first: a machine that is gone, then what is not safe, then a site that could not go live, then
+ *  the rest in order. */
+export const urgency = (issue: Issue) =>
+  issue.kind === "Node" ? 0 : isVulnerability(issue) ? 1 : issue.said.endsWith("deploy failed") ? 2 : 3 + RANK.indexOf(issue.kind);
 
 export interface Fact {
   readonly icon: string;

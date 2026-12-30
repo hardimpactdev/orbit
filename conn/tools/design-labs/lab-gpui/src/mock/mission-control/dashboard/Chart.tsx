@@ -1,5 +1,5 @@
-// One track of the recording: columns for what happened, a line for how long, a line per machine for how full. All
-// share the same time, so that one moment is the same number of pixels from the left in each.
+// One track of the recording: columns for what happened, a level for how many there are, a line per machine for how
+// full. All share the same time, so that one moment is the same number of pixels from the left in each.
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import type { Track, Values } from "./tracks";
 
@@ -79,7 +79,7 @@ export function Chart({
 }) {
   const [box, { width, height }] = useSize<HTMLDivElement>();
   const fill = useId();
-  const { values, form, parts, failed } = track;
+  const { values, form, parts, bad } = track;
   const buckets = values.length;
   const ground = height - INSET;
   const known = values.filter((value) => value !== undefined);
@@ -96,18 +96,16 @@ export function Chart({
   const side = x(peakAt) < 24 ? "start" : x(peakAt) > width - 24 ? "end" : undefined;
 
   const line = (points: readonly (readonly [number, number])[]) => {
-    // At both ends it runs on to the cell's edge: a point is the middle of its bucket. How long something took was
-    // measured in all of a bucket, so there a stretch is as wide as the columns over it, also one bucket alone
+    // At both ends it runs on to the cell's edge: a point is the middle of its bucket
     const [first, last] = [points[0]!, points.at(-1)!];
-    const own = form === "line";
     return [
-      ...(first[0] === 0 || own ? [`${first[0] ? x(first[0]) - thick / 2 : INSET},${y(first[1])}`] : []),
+      ...(first[0] === 0 ? [`${INSET},${y(first[1])}`] : []),
       ...points.map(([index, value]) => `${x(index)},${y(value)}`),
-      ...(last[0] === buckets - 1 || own ? [`${last[0] < buckets - 1 ? x(last[0]) + thick / 2 : width - INSET},${y(last[1])}`] : []),
+      ...(last[0] === buckets - 1 ? [`${width - INSET},${y(last[1])}`] : []),
     ];
   };
   /** A step of the line, with the same soft fill under it: a count belongs to all of its bucket. */
-  const column = (index: number, value: number | undefined, kind: "all" | "failed" | "own") => {
+  const column = (index: number, value: number | undefined, kind: "all" | "bad" | "own") => {
     if (!value) return null;
     const over = Math.min(y(value), ground - 2);
     const place = { x: x(index) - thick / 2, y: over, width: thick };
@@ -118,17 +116,27 @@ export function Chart({
       </g>
     );
   };
-  const draw = (series: Values, name: string, props: Record<string, unknown> = {}, filled = false) =>
+  /** How many there are holds for all of a bucket, and goes on into the next: steps without a gap between them. */
+  const level = (series: Values, kind: "all" | "bad" | "own") =>
+    stretches(kind === "all" ? series : series.map((value) => value || undefined)).map((points, index) => {
+      const top = (value: number) => Math.min(y(value), ground - (kind === "all" ? 2 : 3));
+      const steps = points.flatMap(([at, value]) => [`${INSET + at * slot},${top(value)}`, `${INSET + (at + 1) * slot},${top(value)}`]);
+      const [from, to] = [INSET + points[0]![0] * slot, INSET + (points.at(-1)![0] + 1) * slot];
+      return (
+        <g key={`${kind}${index}`} className="mcx-dashboard-level" data-kind={kind}>
+          <polygon points={`${from},${ground} ${steps.join(" ")} ${to},${ground}`} fill={kind === "all" ? `url(#${fill})` : undefined} />
+          <polyline points={steps.join(" ")} />
+        </g>
+      );
+    });
+  const draw = (series: Values, name: string) =>
     stretches(series).map((points, index) => {
       const path = line(points);
       // One measurement alone has no length: a dot
       if (points.length === 1 && path.length === 1)
         return <circle key={`${name}${index}`} cx={x(points[0]![0])} cy={y(points[0]![1])} r="2.5" className="mcx-dashboard-dot" data-alone />;
       return (
-        <g key={`${name}${index}`} {...props}>
-          {filled && <polygon points={`${path[0]!.split(",")[0]},${ground} ${path.join(" ")} ${path.at(-1)!.split(",")[0]},${ground}`} fill={`url(#${fill})`} />}
-          <polyline points={path.join(" ")} />
-        </g>
+        <polyline key={`${name}${index}`} points={path.join(" ")} />
       );
     });
 
@@ -138,8 +146,8 @@ export function Chart({
         <svg width={width} height={height} aria-hidden="true" data-part={part ? true : undefined} data-many={parts.length > MANY || undefined}>
           <defs>
             <linearGradient id={fill} x1="0" y1={head} x2="0" y2={ground} gradientUnits="userSpaceOnUse">
-              <stop stopColor="var(--chart)" stopOpacity={form === "columns" ? 0.3 : 0.22} />
-              <stop offset="1" stopColor="var(--chart)" stopOpacity={form === "columns" ? 0.12 : 0} />
+              <stop stopColor="var(--chart)" stopOpacity={form === "level" ? 0.22 : 0.3} />
+              <stop offset="1" stopColor="var(--chart)" stopOpacity={form === "level" ? 0.02 : 0.12} />
             </linearGradient>
           </defs>
           {form === "columns" &&
@@ -148,15 +156,16 @@ export function Chart({
               return (
                 <g key={index} data-at={index === at || undefined} data-running={index === buckets - 1 || undefined}>
                   {column(index, value, "all")}
-                  {column(index, failed?.[index], "failed")}
+                  {column(index, bad?.[index], "bad")}
                   {column(index, part?.values[index], "own")}
                 </g>
               );
             })}
-          {form === "line" && (
+          {form === "level" && (
             <>
-              {draw(values, "all", { className: "mcx-dashboard-line" }, true)}
-              {part && draw(part.values, "part", { className: "mcx-dashboard-line", "data-own": true })}
+              {level(values, "all")}
+              {part && level(part.values, "own")}
+              {bad && level(bad, "bad")}
             </>
           )}
           {form === "lines" &&
@@ -168,7 +177,7 @@ export function Chart({
           {track.marked && at === undefined && !part && highest > 0 && <circle cx={x(peakAt)} cy={y(highest)} r="2.5" className="mcx-dashboard-dot" data-alone data-hue={hues[parts[0]!.key]} />}
           {at !== undefined &&
             form !== "columns" &&
-            (form === "line" ? [{ key: "all", values }, ...(part ? [part] : [])] : parts).map((item) => {
+            (form === "level" ? [{ key: "all", values }] : parts).map((item) => {
               const value = item.values[at];
               // Among many machines only those that can be told apart have a dot
               const plain = parts.length > MANY && !hues[item.key] && item.key !== pointed;

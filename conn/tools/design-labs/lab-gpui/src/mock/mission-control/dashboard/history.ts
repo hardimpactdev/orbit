@@ -8,6 +8,7 @@ import { RECORDS } from "../instances/fixture";
 import { NODE_RECORDS } from "../nodes/fixture";
 import { instanceById } from "../shared";
 import { bucketsOf, hash, HOURS, MINUTES, spanOf, startOf, THIS_HOUR, type Period } from "./clock";
+import { behindAt, safetyOf, standingOf, UPDATE_KINDS, type Safety, type SafetyScene, type UpdateKind, type Vulnerability } from "./safety";
 
 const HOUR = 3_600_000;
 const hourOfDay = (back: number) => new Date(startOf(back)).getUTCHours();
@@ -33,15 +34,18 @@ function shareOut(totals: readonly (readonly [from: number, to: number, total: n
   }
   return hours;
 }
-/** The same for things that are counted: they fall where the running sum passes a whole. */
+/** The same for things that are counted: each falls in an hour by chance, sooner where the weight is. */
 function countOut(totals: Parameters<typeof shareOut>[0], weight: (back: number) => number) {
   const shares = shareOut(totals, weight);
-  let sum = 0.5;
-  return shares.map((share) => {
-    const before = Math.floor(sum);
-    sum += share;
-    return Math.floor(sum + 1e-9) - before;
-  });
+  const hours = new Float64Array(HOURS);
+  for (const [from, , total] of totals)
+    for (let index = 0; index < total; index++) {
+      let left = hash(from, index, 57) * total;
+      let back = from;
+      while (left >= shares[back]!) left -= shares[back++]!;
+      hours[back]! += 1;
+    }
+  return hours;
 }
 
 /* Tasks: the totals of its insights for each period, and what they were in the one before. */
@@ -60,6 +64,13 @@ const parts = (day: number, dayBefore: number, week: number, weekBefore: number,
 /** Agents work day and night, a little less towards the morning. */
 const agents = (back: number) => (0.55 + 0.45 * wave(hourOfDay(back), 15)) * (0.5 + hash(back, 7)) + release(back) * 1.6;
 const MERGED = countOut(parts(4, 4, 27, 30, 117, 129), (back) => agents(back) * (0.4 + hash(back, 3)));
+/** Whose tasks they were. The past day's are those in the board's lane Done. */
+const OF_LATE = ["orbit", "lumen", "orbit", "atlas"];
+const TASK_PROJECTS = [["orbit", 0.52], ["ledger", 0.16], ["atlas", 0.12], ["lumen", 0.1], ["quill", 0.1]] as const;
+const FINISHED = [...MERGED].flatMap((count, back) => Array.from({ length: count }, (_, index) => ({ back, index }))).map(({ back, index }, at) => {
+  let pick = hash(back, index, 51);
+  return { back, project: OF_LATE[at] ?? (TASK_PROJECTS.find(([, share]) => (pick -= share) < 0) ?? TASK_PROJECTS[0])[0] };
+});
 const TOKENS = shareOut(parts(6.77e6, 7.44e6, 45.7e6, 55.7e6, 198e6, 238.6e6), agents);
 /** Each model's part of an hour's tokens. The first one takes over from the second in the past week. */
 const MODELS: readonly (readonly [name: string, provider: string, weight: (back: number) => number])[] = [
@@ -246,15 +257,13 @@ const SITES: readonly Site[] = RECORDS.filter((record) => record.kind === "produ
 });
 
 /** What the page can be shown with, beside the fleet as it is. */
-export interface Scene {
+export interface Scene extends SafetyScene {
   /** Nothing is wrong, and nothing runs out. */
   readonly calm?: boolean;
   /** A machine was not measured for a while. */
   readonly gap?: boolean;
   /** Orbit was installed an hour ago. */
   readonly fresh?: boolean;
-  /** Fifteen machines in place of the lab's four. */
-  readonly large?: boolean;
 }
 
 const LARGE = [
@@ -286,12 +295,13 @@ export interface History {
   readonly starts: readonly number[];
   /** The bucket in which Orbit began to measure, where that is in the period. */
   readonly from: number;
+  readonly tasks: Measure;
+  readonly taskProjects: readonly Measure[];
   readonly live: Measure;
-  readonly projects: readonly Measure[];
-  readonly merged: Measure;
+  /** Seconds from the merge until it was live, the middle one, and of these until it started. */
   readonly lead: Measure;
   readonly waited: Measure;
-  readonly took: Measure;
+  readonly projects: readonly (Measure & { readonly lead: Measure; readonly waited: Measure })[];
   readonly operations: Measure;
   readonly failed: Measure;
   /** Seconds of each kind. */
@@ -303,6 +313,14 @@ export interface History {
   readonly machines: readonly { readonly id: string; readonly size: number; readonly daily: number; readonly cpu: Measure; readonly memory: Measure; readonly disk: Measure }[];
   /** The hour each machine's CPU and memory stood highest, in hours back. */
   readonly peaks: Readonly<Record<"cpu" | "memory", Readonly<Record<string, number>>>>;
+  /** The known vulnerabilities, and those of them that need a person: how many there are at each moment. */
+  readonly open: Measure;
+  readonly urgent: Measure;
+  /** What Orbit updated, and what is behind. */
+  readonly updates: Measure;
+  readonly updateKinds: readonly (Measure & { readonly id: UpdateKind; readonly behind: Measure })[];
+  readonly behind: Measure;
+  readonly safety: Safety;
   readonly visitors: Measure;
   readonly sites: readonly Measure[];
   /** Sites whose figures cannot be read. */
@@ -316,17 +334,18 @@ const highest: Fold = (values) => (values.length ? Math.max(...values) : undefin
 /** Hours run back in time, so the first is the newest. */
 const newest: Fold = (values) => values[0];
 
-export function historyOf(period: Period, { calm = false, gap = false, fresh = false, large = false }: Scene = {}): History {
+export function historyOf(period: Period, scene: Scene = {}): History {
+  const { calm = false, gap = false, fresh = false, large = false } = scene;
   const buckets = bucketsOf(period);
   const { end, before } = spanOf(period);
-  const known = fresh ? 2 : HOURS;
+  const history = fresh ? 2 : HOURS;
   const over = (hourly: Hourly, fold: Fold, from: number, to: number) => {
     const values: number[] = [];
-    for (let back = from; back < Math.min(to, known); back++) {
+    for (let back = from; back < Math.min(to, history); back++) {
       const value = hourly(back);
       if (value !== undefined) values.push(value);
     }
-    return from >= known ? undefined : fold(values);
+    return from >= history ? undefined : fold(values);
   };
   const measure = (id: string, hourly: Hourly, fold: Fold): Measure => ({
     id,
@@ -344,9 +363,9 @@ export function historyOf(period: Period, { calm = false, gap = false, fresh = f
 
   const deploys = DEPLOYS.filter(({ failed, running }) => !failed && !running).filter(({ project }) => !fresh || project === "orbit");
   /** The middle one of the deployments in a stretch. */
-  const middle = (id: string, seconds: (deploy: Deploy) => number): Measure => {
+  const middle = (id: string, seconds: (deploy: Deploy) => number, own: readonly Deploy[] = deploys): Measure => {
     const of = (from: number, to: number) => {
-      const values = deploys.filter(({ back }) => back >= from && back < Math.min(to, known)).map(seconds).sort((a, b) => a - b);
+      const values = own.filter(({ back }) => back >= from && back < Math.min(to, history)).map(seconds).sort((a, b) => a - b);
       return values.length ? values[Math.floor(values.length / 2)] : undefined;
     };
     return { id, values: buckets.map(([first, last]) => of(first, last + 1)), total: of(0, end), before: fresh ? undefined : of(...before) };
@@ -377,21 +396,40 @@ export function historyOf(period: Period, { calm = false, gap = false, fresh = f
   const peak = (key: "cpu" | "memory") =>
     Object.fromEntries(
       machines.map((item) => {
-        const values = item.hourly[key].slice(0, Math.min(end, known)) as number[];
+        const values = item.hourly[key].slice(0, Math.min(end, history)) as number[];
         return [item.id, values.indexOf(Math.max(...values))];
       }),
     );
+  const safety = safetyOf(scene);
+  /** How many there are at a moment: a bucket has the number at its end, and none after the last lookup. */
+  const level = (id: string, at: (back: number) => number, since = 0): Measure => ({
+    id,
+    values: buckets.map(([first]) => (fresh || first < since ? undefined : at(first))),
+    total: fresh ? undefined : at(since),
+    before: fresh ? undefined : at(end),
+  });
+  const known = (which: (item: Vulnerability, back: number) => boolean) => (back: number) => safety.vulnerabilities.filter((item) => which(item, back)).length;
+  const updateKinds = UPDATE_KINDS.map((kind) => ({
+    ...counted(kind, safety.applied.filter((item) => item.kind === kind), ({ count }) => count),
+    id: kind,
+    behind: level(kind, (back) => behindAt(kind, safety.behind[kind], back)),
+  }));
   const sites = SITES.flatMap(({ project, hours }) => (hours && !fresh ? [measure(project, (back) => hours[back], sum)] : []));
   return {
     period,
     starts: buckets.map(([, oldest]) => startOf(oldest)),
-    from: fresh ? buckets.findIndex(([, oldest]) => oldest < known) + (buckets.at(-1)![1] >= known ? buckets.length : 0) : 0,
+    from: fresh ? buckets.findIndex(([, oldest]) => oldest < history) + (buckets.at(-1)![1] >= history ? buckets.length : 0) : 0,
+    tasks: measure("tasks", (back) => MERGED[back], sum),
+    taskProjects: largest(TASK_PROJECTS.map(([project]) => counted(project, FINISHED.filter((task) => task.project === project)))),
     live: counted("live", deploys),
-    projects: largest([...new Set(deploys.map(({ project }) => project))].map((project) => counted(project, deploys.filter((deploy) => deploy.project === project)))),
-    merged: measure("merged", (back) => MERGED[back], sum),
     lead: middle("lead", ({ waited, took }) => waited + took),
     waited: middle("waited", ({ waited }) => waited),
-    took: middle("took", ({ took }) => took),
+    projects: largest(
+      [...new Set(deploys.map(({ project }) => project))].map((project) => {
+        const own = deploys.filter((deploy) => deploy.project === project);
+        return { ...counted(project, own), lead: middle(project, ({ waited, took }) => waited + took, own), waited: middle(project, ({ waited }) => waited, own) };
+      }),
+    ),
     operations: counted("operations", orders),
     failed: counted("failed", orders.filter(({ failed }) => failed)),
     kinds: largest(
@@ -410,6 +448,12 @@ export function historyOf(period: Period, { calm = false, gap = false, fresh = f
     ),
     machines: machines.map(({ hourly: _, ...item }) => item),
     peaks: { cpu: peak("cpu"), memory: peak("memory") },
+    open: level("open", known((item, back) => !["fixed", undefined].includes(standingOf(item, back))), safety.lookedUp),
+    urgent: level("urgent", known((item, back) => standingOf(item, back) === "needs you"), safety.lookedUp),
+    updates: counted("updates", safety.applied, ({ count }) => count),
+    updateKinds,
+    behind: level("behind", (back) => UPDATE_KINDS.reduce((all, kind) => all + behindAt(kind, safety.behind[kind], back), 0)),
+    safety,
     visitors: measure("visitors", (back) => (fresh ? undefined : SITES.reduce((all, { hours }) => all + (hours?.[back] ?? 0), 0)), sum),
     sites: largest(sites),
     unread: fresh || calm ? [] : SITES.flatMap(({ project, hours }) => (hours ? [] : [project])),

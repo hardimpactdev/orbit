@@ -22,23 +22,27 @@ import {
   type Place,
 } from "../shared";
 import { Ahead } from "./Ahead";
-import { HUB, urgency, useIssues, type Issue, type Issues, type State } from "./fixture";
+import { HUB, isVulnerability, urgency, useIssues, withSafety, type Issue, type Issues, type State } from "./fixture";
 import { PERIODS, type Period } from "./clock";
 import { historyOf, type History, type Scene } from "./history";
 import { fillingOf, NOW, outlooks, unmeasured, worstLimit, type Outlook } from "./outlook";
 import { linkTo, Recording } from "./Recording";
+import { safetyOf, standingOf } from "./safety";
 import { tracksOf } from "./tracks";
 import { ahead, count, plural } from "./words";
 import "./dashboard.css";
 
-const STATES = ["ready", "one warning", "all clear", "gap", "new", "15 machines", "one part failed", "loading", "error"] as const;
+const STATES = ["ready", "one warning", "all clear", "all safe", "gap", "new", "15 machines", "real amounts", "lookup failed", "one part failed", "loading", "error"] as const;
 type LabState = (typeof STATES)[number];
 const SCENES: Partial<Record<LabState, Scene>> = {
   "one warning": { calm: true },
   "all clear": { calm: true },
+  "all safe": { calm: true, safe: true },
   gap: { gap: true },
   new: { fresh: true, calm: true },
   "15 machines": { large: true },
+  "real amounts": { large: true, real: true },
+  "lookup failed": { calm: true, stale: true },
 };
 const PAGES = { overview: "", critical: "critical", warnings: "warnings", hub: "hub" } as const;
 
@@ -64,7 +68,8 @@ export default function DashboardPage({ section, open }: PageProps) {
     (page) => open({ section: PAGES[page as keyof typeof PAGES] }),
   );
   const issues = shownIn(useIssues(), state);
-  if (section === "critical" || section === "warnings") return <IssueList critical={section === "critical"} rows={issues[section]} open={open} />;
+  if (section === "critical" || section === "warnings")
+    return <IssueList critical={section === "critical"} rows={withSafety(issues, safetyOf(SCENES[state] ?? {}))[section]} open={open} />;
   if (section === "hub") return <Hub open={open} />;
   return (
     <Page
@@ -99,7 +104,7 @@ export default function DashboardPage({ section, open }: PageProps) {
 
 /** The problems in the inspector's state: as they are, one of them, or none. */
 function shownIn(issues: Issues, state: LabState): Issues {
-  if (state === "all clear" || state === "new") return { critical: [], warnings: [] };
+  if (["all clear", "all safe", "new", "lookup failed"].includes(state)) return { critical: [], warnings: [] };
   if (state === "one warning") return { critical: [], warnings: issues.warnings.filter((issue) => issue.kind === "Node") };
   return issues;
 }
@@ -108,6 +113,7 @@ function Overview({ period, state, issues, open }: { period: Period; state: LabS
   const history = useMemo(() => historyOf(period, SCENES[state]), [period, state]);
   const calm = !!SCENES[state]?.calm;
   const tracks = useMemo(() => tracksOf(history, state === "new" ? [] : unmeasured(calm)), [history, state, calm]);
+  const all = useMemo(() => withSafety(issues, history.safety), [issues, history]);
   const [retried, setRetried] = useState(false);
   const providers = useMemo(() => (state === "new" ? [] : outlooks(calm)), [state, calm]);
   const waiting = state === "loading";
@@ -122,6 +128,10 @@ function Overview({ period, state, issues, open }: { period: Period; state: LabS
       </>
     );
   else if (!history.sites.length) notes.visitors = "No site counts its visitors yet.";
+  if (state === "new") {
+    notes.vulnerabilities = "Nothing is known yet. The first lookup runs tomorrow at 06:00.";
+    notes.updates = "Nothing is known yet. Orbit looks for updates tonight at 03:00.";
+  }
   return (
     <>
       {waiting ? (
@@ -129,7 +139,7 @@ function Overview({ period, state, issues, open }: { period: Period; state: LabS
           <Loading />
         </div>
       ) : (
-        <Verdict issues={issues} history={history} providers={providers} fresh={state === "new"} open={open} />
+        <Verdict issues={all} history={history} providers={providers} fresh={state === "new"} open={open} />
       )}
       <Recording history={history} tracks={tracks} open={open} waiting={waiting} notes={notes} />
       {!waiting && providers.length > 0 && <Ahead providers={providers} open={open} />}
@@ -137,11 +147,37 @@ function Overview({ period, state, issues, open }: { period: Period; state: LabS
   );
 }
 
-/** All is well, or what needs a person, in one line. Under it what will need one. */
+/** What the verdict names, and how many of the problems that covers. */
+interface Named {
+  readonly to: Place;
+  readonly said: string;
+  readonly covers: number;
+}
+/** What is broken, the most urgent first. The vulnerabilities that need a person are one thing to say. */
+function named(critical: readonly Issue[]): readonly Named[] {
+  const sorted = [...critical].sort((a, b) => urgency(a) - urgency(b));
+  const unsafe = sorted.filter(isVulnerability);
+  return sorted.flatMap((issue): Named[] => {
+    if (!isVulnerability(issue) || unsafe.length === 1) return [{ to: issue.to, said: issue.said, covers: 1 }];
+    return issue === unsafe[0] ? [{ to: { section: "critical" }, said: `${count(unsafe.length)} vulnerabilities need you`, covers: unsafe.length }] : [];
+  });
+}
+/** Always something about safety: what is being done, or that nothing asks for a person. */
+function safetyWords(history: History) {
+  const { open, urgent, safety } = history;
+  if (open.total === undefined) return "Nothing is known about vulnerabilities yet";
+  const fixing = safety.vulnerabilities.filter((item) => standingOf(item, safety.lookedUp) === "being fixed").length;
+  if (urgent.total) return fixing ? `${plural(fixing, "other vulnerability is", "other vulnerabilities are")} being fixed` : undefined;
+  if (safety.lookedUp) return "None of those known by then needs you";
+  return open.total ? "No known vulnerability needs you" : "No known vulnerability";
+}
+
+/** All is well, or what needs a person, in one line. Under it whether everything is safe, and what will need one. */
 function Verdict({ issues, history, providers, fresh, open }: { issues: Issues; history: History; providers: readonly Outlook[]; fresh: boolean; open: PageProps["open"] }) {
   const { critical, warnings } = issues;
   const link = (to: Place, words: string) => <a {...linkTo(to, open)}>{words}</a>;
-  const [first, second, ...others] = [...critical].sort((a, b) => urgency(a) - urgency(b));
+  const [first, second] = named(critical);
+  const others = critical.length - (first?.covers ?? 0) - (second?.covers ?? 0);
   const coming = [
     ...providers.flatMap((provider) => {
       const limit = worstLimit(provider);
@@ -152,6 +188,7 @@ function Verdict({ issues, history, providers, fresh, open }: { issues: Issues; 
       return soon ? [{ at: NOW + days * 86_400_000, to: { view: "nodes", item: id }, words: `${id}’s disk is ${words}` }] : [];
     }),
   ].sort((a, b) => a.at - b.at);
+  const safe = safetyWords(history);
   return (
     <section className="mcx-dashboard-verdict" aria-label="Verdict">
       <h3>
@@ -160,14 +197,14 @@ function Verdict({ issues, history, providers, fresh, open }: { issues: Issues; 
             <StateIcon state="failed" /> {link(first.to, first.said)}
             {second && (
               <>
-                {others.length ? ", " : " and "}
+                {others ? ", " : " and "}
                 {link(second.to, second.said)}
               </>
             )}
-            {others.length > 0 && (
+            {others > 0 && (
               <>
                 {" and "}
-                {link({ section: "critical" }, `${count(others.length)} more ${others.length === 1 ? "is" : "are"} broken`)}
+                {link({ section: "critical" }, `${count(others)} more ${others === 1 ? "is" : "are"} broken`)}
               </>
             )}
             .
@@ -177,13 +214,16 @@ function Verdict({ issues, history, providers, fresh, open }: { issues: Issues; 
             <StateIcon state="attention" /> {link(warnings[0].to, warnings[0].said)}
             {warnings.length > 1 && <> and {link({ section: "warnings" }, `${count(warnings.length - 1)} more need a look`)}</>}.
           </>
+        ) : fresh ? (
+          "All is well so far."
         ) : (
           "All is well."
         )}
       </h3>
       <p>
+        {safe && `${safe}. `}
         {fresh ? (
-          "Orbit has measured for an hour. A trend takes a day."
+          "Orbit has measured for an hour, and a trend takes a day."
         ) : (
           <>
             {first && warnings.length > 0 && <>{link({ section: "warnings" }, `${plural(warnings.length, "thing")} need${warnings.length === 1 ? "s" : ""} a look`)}. </>}
