@@ -61,6 +61,8 @@ use self::workspace::{ToolsInputs, WorkspaceMenu, render_workspace};
 /// The Device panel entity.
 pub struct DevicePanel {
     tokens: Tokens,
+    /// The clip of the shell card the panel stands in: a screen runs to the card's corners.
+    card_clip: conn_ui::chrome::CardClip,
     /// The Macs, their devices and the one each thread has open.
     hub: FleetState,
     /// What the list is searched for. It stays while a page, a device or a screen is open.
@@ -169,7 +171,12 @@ impl DevicePanel {
         )
     }
 
-    pub fn new(tokens: Tokens, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
+    pub fn new(
+        tokens: Tokens,
+        card_clip: conn_ui::chrome::CardClip,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
         let tools_inputs = ToolsInputs::new(window, cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(pages::SEARCH));
         cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
@@ -189,6 +196,7 @@ impl DevicePanel {
             });
         Self {
             tokens,
+            card_clip,
             hub: FleetState::default(),
             search,
             width: Rc::default(),

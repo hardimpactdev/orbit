@@ -232,8 +232,7 @@ impl BrowserPanel {
         } else {
             self.render_recent_list(rows, notice, cx).into_any_element()
         };
-        // `RightPanelTabs.tsx` re-roots `--background` to `--shell-card` for the preview, so the
-        // page and its list are `shell_card`. The page is drawn over a view that forwards its
+        // The page and its list are the card's own colour. The page is drawn over a view that forwards its
         // clicks to Chromium: keep them here.
         let page = v_flex()
             .id("browser-recent-page")
@@ -251,7 +250,10 @@ impl BrowserPanel {
         div()
             .absolute()
             .inset_0()
-            .child(self.card_clip.background(to_hsla(self.tokens.shell_card)))
+            .child(
+                self.card_clip
+                    .background(to_hsla(conn_ui::chrome::card_solid_fill(&self.tokens))),
+            )
             .child(page)
             .into_any_element()
     }
@@ -322,7 +324,7 @@ impl BrowserPanel {
                 .rounded(px(LIST_RADIUS_PX))
                 .border_1()
                 .border_color(alpha(self.tokens.border, 0.7))
-                .bg(to_hsla(self.tokens.shell_card)),
+                .bg(to_hsla(conn_ui::chrome::card_solid_fill(&self.tokens))),
             |list, (index, row)| list.child(self.render_recent_row(index, count, row, cx)),
         );
         v_flex()

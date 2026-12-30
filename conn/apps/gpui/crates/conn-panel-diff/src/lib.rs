@@ -236,11 +236,10 @@ impl DiffPalette {
     /// The right panel's colours.
     #[must_use]
     pub fn new(tokens: &Tokens) -> Self {
-        // Conn derives diff row & gutter backgrounds from `--code-background`, re-rooted to
-        // `--shell-card` in the right panel.
+        // The rows and gutters mix into the card they stand on.
         Self {
             divider: chrome::bar_line(tokens),
-            ..Self::on(tokens, tokens.shell_card)
+            ..Self::on(tokens, chrome::card_solid_fill(tokens))
         }
     }
 
@@ -1655,7 +1654,7 @@ impl DiffPanel {
         )
         .size_full()
         .px(px(chrome::BAR_INSET_PX))
-        .py(px(chrome::BAR_INSET_PX - half_gap));
+        .pt(px(chrome::BAR_INSET_PX - half_gap));
         div()
             .id("diff-files")
             .a11y_group("panel.diff.files", "Changed files")
@@ -1666,6 +1665,7 @@ impl DiffPanel {
                 |el| el.max_w(relative(FILE_LIST_NARROW_SHARE)),
             )
             .h_full()
+            .pb(px(chrome::CARD_LIST_CLEAR_PX - half_gap))
             // It gives way to the diff's own minimum, not to what the diff holds.
             .min_w_0()
             .flex_shrink_1()
@@ -1761,7 +1761,7 @@ impl DiffPanel {
         let ink_hover = to_hsla(color_mix_oklab(
             self.tokens.foreground,
             0.85,
-            self.tokens.shell_card,
+            chrome::card_solid_fill(&self.tokens),
         ));
         let hover_bg = chrome::hover_fill(&self.tokens);
         let hit_id = SharedString::from(format!("diff-{viewed_kind}-{index}"));
@@ -1782,7 +1782,7 @@ impl DiffPanel {
                         .child(superhero_icon(
                             "superhero/check.svg",
                             12.0,
-                            to_hsla(self.tokens.shell_card),
+                            to_hsla(chrome::card_solid_fill(&self.tokens)),
                         ))
                 } else {
                     el.border_1()

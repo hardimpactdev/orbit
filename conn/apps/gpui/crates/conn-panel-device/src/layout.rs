@@ -8,8 +8,8 @@ use conn_theme::{Appearance, Rgba, Tokens, color_mix_oklab};
 use conn_ui::a11y::ConnA11yExt as _;
 use conn_ui::chrome::{
     self, BAR_CONTROL_PX, BAR_CONTROL_RADIUS_PX, BAR_FIELD_GAP_PX, BAR_FIELD_ICON_PX,
-    BAR_FIELD_PAD_PX, BAR_INSET_PX, BarEdge, PILL_RADIUS_PX, UI_TEXT_PX, XS_LINE_HEIGHT_PX,
-    XS_TEXT_PX,
+    BAR_FIELD_PAD_PX, BAR_INSET_PX, BarEdge, CARD_LIST_CLEAR_PX, PILL_RADIUS_PX, UI_TEXT_PX,
+    XS_LINE_HEIGHT_PX, XS_TEXT_PX,
 };
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
@@ -387,7 +387,7 @@ pub(super) fn page(
     scroller(id, label)
         .pt(px(CARD_GAP_PX - BAR_INSET_PX))
         .px(px(BAR_INSET_PX))
-        .pb(px(BAR_INSET_PX))
+        .mb(px(CARD_LIST_CLEAR_PX))
         .child(v_flex().w_full().gap(px(CARD_GAP_PX)).children(sections))
 }
 

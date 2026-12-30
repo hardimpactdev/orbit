@@ -367,6 +367,13 @@ impl IsolatedSurface {
         self
     }
 
+    /// Clips the frames and the pointer to the shell card the surface stands in, in place of
+    /// corners of its own: for a page that fills a panel.
+    pub fn with_card_clip(mut self, clip: conn_ui::chrome::CardClip) -> Self {
+        self.panel_clip = Some(clip);
+        self
+    }
+
     /// `page` builds the host page's HTML from the surface prefix, which the page's script must
     /// put in front of every line it writes to the console for the owner.
     pub fn new(
@@ -1633,7 +1640,11 @@ impl Render for IsolatedSurface {
                         move |event: &gpui_kit::PinchEvent, phase, window, cx| {
                             if phase.bubble()
                                 && id.should_handle_scroll(window)
-                                && crate::web_pointer::contains(bounds, corners, event.position)
+                                && conn_ui::chrome::rounded_contains(
+                                    bounds,
+                                    corners,
+                                    event.position,
+                                )
                             {
                                 let _ = target.update(cx, |surface, _| surface.handle_pinch(event));
                                 cx.stop_propagation();
@@ -1753,6 +1764,35 @@ mod tests {
         .unwrap();
     }
 
+    /// A page inside a card of the timeline keeps corners of its own, wherever it stands.
+    #[test]
+    fn a_page_without_a_card_clip_keeps_its_own_corners() {
+        let mut ctx = shots::context();
+        let tokens = shots::tokens_for("dark-ocean");
+        let (window, surface) =
+            shots::open(&mut ctx, &tokens.clone(), (480.0, 320.0), move |w, cx| {
+                IsolatedSurface::new(|_| String::new(), "test.page", "Page", tokens, w, cx)
+            });
+        ctx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            let end = w.viewport_size();
+            // 11px corners: 3.2px on the diagonal.
+            for (inset, inside) in [(2.5, false), (3.5, true)] {
+                for corner in [
+                    point(px(inset), px(inset)),
+                    point(end.width - px(inset), end.height - px(inset)),
+                ] {
+                    let before = surface.read(cx).last_release;
+                    w.pointer_down(corner, MouseButton::Left, cx);
+                    w.pointer_up(corner, MouseButton::Left, cx);
+                    let took = surface.read(cx).last_release != before;
+                    assert_eq!(took, inside, "{corner:?}");
+                }
+            }
+        })
+        .unwrap();
+    }
+
     #[test]
     fn clipped_corner_rejects_input_and_focus_but_finishes_an_inside_drag() {
         let mut ctx = shots::context();
@@ -1784,8 +1824,9 @@ mod tests {
                 }
             })
         });
-        let outside = point(px(8.0), px(2.0));
-        let inside = point(px(8.0), px(7.0));
+        // 14px corners: a curve that is 2px down at 7px from the side, and 4px on the diagonal.
+        let outside = point(px(5.0), px(2.0));
+        let inside = point(px(5.0), px(5.0));
         let button = MouseButton::Left;
         ctx.update_window(window, |_, w, cx| {
             w.render_frame(cx);
@@ -1802,6 +1843,21 @@ mod tests {
                 None,
                 "shell click reached the page"
             );
+        })
+        .unwrap();
+        assert_eq!(inputs.get(), 0);
+        // The other three corners are the card's too.
+        ctx.update_window(window, |_, w, cx| {
+            let end = w.viewport_size();
+            for corner in [
+                point(end.width - px(3.0), px(2.0)),
+                point(px(2.0), end.height - px(3.0)),
+                point(end.width - px(3.0), end.height - px(3.0)),
+            ] {
+                w.pointer_down(corner, button, cx);
+                w.pointer_up(corner, button, cx);
+                assert_eq!(surface.read(cx).last_release, None, "{corner:?}");
+            }
         })
         .unwrap();
         assert_eq!(inputs.get(), 0);

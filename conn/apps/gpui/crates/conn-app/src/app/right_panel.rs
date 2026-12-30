@@ -1186,15 +1186,30 @@ impl ConnMacApp {
                 self.terminal_drawer_height =
                     clamp_terminal_drawer_height(start + (from_y - y), viewport_h);
             }
-            SeamDrag::Sidebar { from_x, start, .. } => {
+            SeamDrag::Sidebar {
+                from_x,
+                start,
+                initial,
+            } => {
+                let wanted = start + (x - from_x);
                 let (kept, shown) = (
                     self.layout.sidebar_width,
                     self.sidebar_effective_width(viewport_w),
                 );
                 self.layout
-                    .drag_sidebar_width(start + (x - from_x), viewport_w, PANEL_GAP_PX);
+                    .drag_sidebar_width(wanted, viewport_w, PANEL_GAP_PX);
+                // Past a stop the drag goes on from where the list stopped, so the first move
+                // back moves the seam instead of first undoing the overshoot.
+                let width = self.layout.sidebar_width;
+                if width != wanted {
+                    self.seam_drag = Some(SeamDrag::Sidebar {
+                        from_x: x,
+                        start: width,
+                        initial,
+                    });
+                }
                 // A drag that moves nothing leaves the width kept for a wider window.
-                if self.layout.sidebar_width == shown {
+                if width == shown {
                     self.layout.sidebar_width = kept;
                 }
             }
@@ -1211,8 +1226,7 @@ impl ConnMacApp {
                 let beside = self.beside_chat_and_panel_width(viewport_w);
                 self.layout
                     .drag_right_panel_width(wanted, viewport_w, beside);
-                // Past a stop the drag goes on from where the panel stopped, so the first move
-                // back moves the seam instead of first undoing the overshoot.
+                // As for the thread list.
                 let width = self.layout.right_panel_width;
                 if width != wanted {
                     self.seam_drag = Some(SeamDrag::RightPanel {
@@ -1291,7 +1305,8 @@ impl ConnMacApp {
     }
 
     /// The right panel's width as drawn: the width kept for it, held to what the window and the
-    /// sidebar leave (`getPreviewPanelMaxWidth`), or a narrow window's fixed one.
+    /// sidebar leave beside the thread's minimum (`getPreviewPanelMaxWidth`), or a narrow window's
+    /// fixed one. A wider window shows the kept width again.
     pub(super) fn right_panel_effective_width(&self, viewport_w: f32) -> f32 {
         if is_narrow(viewport_w) {
             return narrow_panel_width(viewport_w);
@@ -1302,7 +1317,6 @@ impl ConnMacApp {
                 viewport_w,
                 self.beside_chat_and_panel_width(viewport_w),
             ))
-            .max(conn_state::RIGHT_PANEL_MIN_WIDTH)
     }
 
     /// The chat column's width as drawn in a window `viewport_w` wide: what the sidebar, the

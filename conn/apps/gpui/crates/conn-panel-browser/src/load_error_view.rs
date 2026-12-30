@@ -89,7 +89,7 @@ pub fn render_load_error(
         .gap(px(GAP_PX))
         .px(px(SIDE_PAD_PX))
         .occlude()
-        .child(card_clip.background(to_hsla(tokens.background)))
+        .child(card_clip.background(to_hsla(conn_ui::chrome::card_solid_fill(tokens))))
         .child(
             line()
                 .font_weight(FontWeight::MEDIUM)

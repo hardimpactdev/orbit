@@ -3,16 +3,17 @@
 //! Follows `docs/design-spec.md` §1 and the desktop design lab (`tools/design-labs/lab-gpui`):
 //! - Each visible card (thread list, thread, right panel) stands on its own, `4px` from the window
 //!   edge (`ShellGeometry::shell_inset_px`) and `4px` ([`PANEL_GAP_PX`]) from the next card.
-//! - Every card has `24px` top corners (concentric with the `32px` pill toolbars and their `8px`
-//!   inset) and `14px` bottom corners (`ShellGeometry::shell_corner_px`, concentric with the
-//!   native macOS outer `NSWindow` corner across the `4px` inset).
-//! - Every side of a card carries the same `0.5px` `shell_inner_border`, drawn on the outer shell.
-//! - A gap is bare outer shell over the window's full height, the `44px` header included.
+//! - Every card has four `14px` corners (`ShellGeometry::shell_corner_px`, concentric with the
+//!   native macOS outer `NSWindow` corner across the `4px` inset), the same fill
+//!   ([`card_fill`]) and no line around it.
+//! - A gap is bare outer shell over the window's full height. Between two headers a short divider
+//!   stands in the middle of it.
 //! - Below [`NARROW_WINDOW_PX`] the thread list and the right panel lie over the thread
 //!   ([`narrow_overlay`]).
 
 use conn_theme::{Appearance, Rgba, ShellGeometry, Tokens, color_mix_oklab};
-pub(crate) use conn_ui::chrome::{CardClip, card_corners};
+pub(crate) use conn_ui::chrome::{CardClip, card_corners, card_fill};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Bounds, Corners, Div, InteractiveElement as _, MouseButton, ParentElement as _, Pixels, Size,
     Styled as _, WindowControlArea, div, point, px, size,
@@ -22,10 +23,13 @@ use crate::theme::hsla;
 
 /// Left inset reserving space for macOS traffic lights (`x = 90px`).
 pub(crate) const MACOS_TRAFFIC_LIGHTS_INSET_PX: f32 = 90.0;
-/// The hairline edge of a card (`0.5px`, on every side).
-pub(crate) const INNER_BORDER_PX: f32 = 0.5;
+/// The space of a card's fill around its content, on every side.
+pub(crate) const CARD_EDGE_PX: f32 = 0.5;
 /// The outer shell shown between two cards. A layout counts it once, as a column of its own.
 pub(crate) const PANEL_GAP_PX: f32 = 4.0;
+/// The divider in the header's part of a gap.
+pub(crate) const HEADER_DIVIDER_WIDTH_PX: f32 = 1.0;
+pub(crate) const HEADER_DIVIDER_HEIGHT_PX: f32 = 16.0;
 /// How far a gap's resize handle reaches into the card on either side.
 pub(crate) const GAP_GRAB_PX: f32 = 4.0;
 
@@ -81,18 +85,6 @@ pub(crate) fn outer_shell_fill(tokens: &Tokens) -> Rgba {
     }
 }
 
-/// The thread list's card. In light it keeps the colour it has over the sidebar colour, whatever
-/// the outer shell behind it.
-#[must_use]
-pub(crate) fn thread_list_fill(tokens: &Tokens) -> Rgba {
-    match tokens.appearance {
-        Appearance::Light => {
-            conn_ui::chrome::composite_over(tokens.shell_inner_fill, tokens.sidebar)
-        }
-        Appearance::Dark => tokens.shell_inner_fill,
-    }
-}
-
 /// `muted` text or an icon as it stands on the outer shell (the headers): darker in light, to
 /// keep a contrast of 4.5:1.
 #[must_use]
@@ -111,34 +103,23 @@ pub(crate) struct Beside {
     pub(crate) right: bool,
 }
 
-/// The corners of a card's fill and content, inside its hairline edge.
+/// The corners of a card's content, inside its [`CARD_EDGE_PX`].
 #[must_use]
 pub(crate) fn card_content_corners(geometry: &ShellGeometry) -> Corners<Pixels> {
-    card_corners(geometry).map(|radius| *radius - px(INNER_BORDER_PX))
+    card_corners(geometry).map(|radius| *radius - px(CARD_EDGE_PX))
 }
 
-/// Builds a shell card around `content`: its hairline edge on the outer shell, and inside it
-/// `fill` under the content.
+/// Builds a shell card around `content`.
 #[must_use]
 pub(crate) fn inset_card(
     tokens: &Tokens,
     geometry: &ShellGeometry,
     beside: Beside,
-    fill: Rgba,
     content: Div,
 ) -> Div {
     let inset = px(geometry.shell_inset_px);
     let margin = |beside: bool| if beside { px(0.0) } else { inset };
-    let content = rounded(content, card_content_corners(geometry))
-        .relative()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h_0()
-        .min_w_0()
-        .overflow_hidden()
-        .bg(hsla(fill));
-    rounded(div(), card_corners(geometry))
+    div()
         .flex()
         .flex_col()
         .flex_1()
@@ -147,28 +128,45 @@ pub(crate) fn inset_card(
         .ml(margin(beside.left))
         .mr(margin(beside.right))
         .mb(inset)
-        .border(px(INNER_BORDER_PX))
-        .border_color(hsla(tokens.shell_inner_border))
-        .child(content)
+        .p(px(CARD_EDGE_PX))
+        .rounded(px(geometry.shell_corner_px))
+        .bg(hsla(card_fill(tokens)))
+        .child(
+            content
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden(),
+        )
 }
 
-fn rounded(card: Div, corners: Corners<Pixels>) -> Div {
-    card.rounded_tl(corners.top_left)
-        .rounded_tr(corners.top_right)
-        .rounded_bl(corners.bottom_left)
-        .rounded_br(corners.bottom_right)
-}
-
-/// The outer shell between two cards. Its header part moves the window, as the headers beside it.
+/// The outer shell between two cards. Its header part moves the window, as the headers beside it,
+/// and shows the `divider` between them: decoration, so the pointer goes through it.
 #[must_use]
-pub(crate) fn panel_gap(geometry: &ShellGeometry) -> Div {
+pub(crate) fn panel_gap(tokens: &Tokens, geometry: &ShellGeometry, divider: bool) -> Div {
+    let header = div()
+        .w_full()
+        .h(px(geometry.header_height_px))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(divider, |header| {
+            header.child(
+                div()
+                    .flex_none()
+                    .w(px(HEADER_DIVIDER_WIDTH_PX))
+                    .h(px(HEADER_DIVIDER_HEIGHT_PX))
+                    .bg(hsla(tokens.shell_divider_header)),
+            )
+        });
     div()
         .w(px(PANEL_GAP_PX))
         .h_full()
         .flex_shrink_0()
-        .child(window_drag_area(
-            div().w_full().h(px(geometry.header_height_px)),
-        ))
+        .child(window_drag_area(header))
 }
 
 /// Makes `area` of a header move the window, and zoom it on a double click.
@@ -176,12 +174,34 @@ pub(crate) fn panel_gap(geometry: &ShellGeometry) -> Div {
 pub(crate) fn window_drag_area<E: gpui_kit::InteractiveElement>(area: E) -> E {
     area.window_control_area(WindowControlArea::Drag)
         .on_mouse_down(MouseButton::Left, |event, window, _| {
-            if event.click_count == 2 {
-                window.zoom_window();
-            } else {
-                window.start_window_move();
-            }
+            move_or_zoom(event.click_count == 2, window);
         })
+}
+
+#[cfg(not(test))]
+fn move_or_zoom(zoom: bool, window: &gpui_kit::Window) {
+    if zoom {
+        window.zoom_window();
+    } else {
+        window.start_window_move();
+    }
+}
+
+/// The test platform can do neither: it panics. A test reads [`header_presses`] instead.
+#[cfg(test)]
+fn move_or_zoom(zoom: bool, _: &gpui_kit::Window) {
+    HEADER_PRESSES.with_borrow_mut(|presses| presses.push(zoom));
+}
+
+#[cfg(test)]
+thread_local! {
+    static HEADER_PRESSES: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The presses that reached a [`window_drag_area`] since the last call, and whether each zooms.
+#[cfg(test)]
+pub(crate) fn header_presses() -> Vec<bool> {
+    HEADER_PRESSES.take()
 }
 
 /// The edge of the window a [`narrow_overlay`] lies at.

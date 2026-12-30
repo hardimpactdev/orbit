@@ -1722,7 +1722,8 @@ fn render_lab_parity_screenshots() {
                 cx,
                 |window, cx| {
                     let panel = cx.new(|cx| DatabasePanel::new(tokens.clone(), window, cx));
-                    let background = conn_ui::color::to_hsla(tokens.shell_card);
+                    let background =
+                        conn_ui::color::to_hsla(conn_ui::chrome::card_solid_fill(&tokens));
                     cx.new(|_| LabFrame { panel, background })
                 },
             )

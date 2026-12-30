@@ -86,7 +86,7 @@ fn files_panel(
     window: &mut Window,
     cx: &mut Context<'_, FilesPanel>,
 ) -> FilesPanel {
-    let mut files = FilesPanel::new(tokens, None, window, cx);
+    let mut files = FilesPanel::new(tokens, None, Default::default(), window, cx);
     files.set_tree_for_test("/project", directories(), expanded, selected);
     files
 }

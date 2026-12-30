@@ -108,7 +108,7 @@ impl ResultsGrid {
             .w_full()
             .min_w(px(total_width))
             .items_center()
-            .bg(to_hsla(tokens.shell_card))
+            .bg(to_hsla(chrome::card_solid_fill(tokens)))
             .border_b_1()
             .border_color(chrome::bar_line(tokens))
             .font_weight(FontWeight::MEDIUM)

@@ -1038,7 +1038,7 @@ mod panel_tests {
             let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").expect("theme"));
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| {
-                    let mut files = FilesPanel::new(tokens, None, window, cx);
+                    let mut files = FilesPanel::new(tokens, None, Default::default(), window, cx);
                     // Toggling the Markdown view must not touch the user's saved choices.
                     files.prefs_path = None;
                     if let Some(hub) = hub {

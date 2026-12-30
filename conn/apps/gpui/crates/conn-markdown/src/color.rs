@@ -47,9 +47,9 @@ pub fn fade_ends(surface: Rgba) -> (Hsla, Hsla) {
     (hsla(surface.with_alpha(1.0)), hsla(surface.with_alpha(0.0)))
 }
 
-/// The page the chat cards sit on: the chat pane's opaque `shell_card`.
+/// The page the chat cards sit on: the thread's card, as an opaque colour.
 pub fn chat_page(tokens: &Tokens) -> Rgba {
-    tokens.shell_card.with_alpha(1.0)
+    conn_ui::chrome::card_solid_fill(tokens)
 }
 
 /// The surface of the changed-files card (lab `.m-changes-card`): the inset above in dark, the
