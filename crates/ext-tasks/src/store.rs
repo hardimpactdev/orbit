@@ -1406,13 +1406,20 @@ pub(crate) async fn provisioned(task: i64, instance: i64, now: DateTime<Utc>) ->
     Ok(())
 }
 
-/// Ends a task with `status`, clearing its attention, which closes its open `task_attention_events` row.
+/// Ends a task with `status`, clearing its attention, which closes its open `task_attention_events` row. Returns whether the
+/// task was open until now: a repeated end counts nothing.
 pub(crate) async fn end(
     task: i64,
     status: crate::model::TaskStatus,
     now: DateTime<Utc>,
-) -> Result<()> {
+) -> Result<bool> {
     let now = ts(now);
+    let open =
+        sql("SELECT status NOT IN ('completed', 'failed', 'cancelled') FROM tasks WHERE id = ?1")?
+            .bind(task)
+            .scalar::<bool>()
+            .await?
+            .unwrap_or(false);
     sql(
         "UPDATE tasks SET status = ?2, ended_at = COALESCE(ended_at, ?3), updated_at = ?3,
             attention_reason = NULL, attention_message = NULL, attention_since = NULL
@@ -1443,7 +1450,7 @@ pub(crate) async fn end(
         .bind(task)
         .statement()
         .await?;
-    Ok(())
+    Ok(open)
 }
 
 /// Task groups that still own a running workflow's Instance.

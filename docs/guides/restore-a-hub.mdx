@@ -48,6 +48,8 @@ When the Hub host is lost, `orbit-hub hub-restore` recreates the Hub's SQLite da
     3. Checks the backup ID, SHA-256 digests and size against the pointer and manifest, and requires SQLite's `PRAGMA integrity_check` to return `ok`.
     4. Writes the database into a private directory beside the target path, flushes it to disk, renames it into place and flushes the directory.
 
+    Before that rename it also starts another epoch of the [event counters](/concepts/metrics#event-counters) in its private copy.
+
     A failure at any step leaves no database and no partial file behind.
   </Step>
 

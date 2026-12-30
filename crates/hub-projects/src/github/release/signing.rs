@@ -2701,8 +2701,12 @@ mod tests {
         format!("sha256:{}", format!("{byte:02x}").repeat(32))
     }
 
+    /// When the runs of these tests started. The clock is read once: the offsets of one fixture are seconds apart, and a
+    /// slow test would shift those it takes later.
     fn base_time() -> DateTime<Utc> {
-        Utc::now() - TimeDelta::minutes(10)
+        static BASE: LazyLock<DateTime<Utc>> =
+            LazyLock::new(|| Utc::now() - TimeDelta::minutes(10));
+        *BASE
     }
 
     fn make_run(id: i64, run_number: i64, attempt: u32, sha: &str) -> Value {

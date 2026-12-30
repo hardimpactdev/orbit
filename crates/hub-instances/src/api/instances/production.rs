@@ -553,17 +553,6 @@ async fn rollback(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<
         }
         let op = operations::record(&i.node, ops::ROLLBACK, rollback_input).await?;
         let now = op.created_at;
-        if let Some(mut queued) = queued {
-            queued.status = db::Status::Cancelled;
-            queued.error_code = Some("operation.superseded".into());
-            queued.error = Some(format!(
-                "operation.superseded: superseded by rollback {}",
-                op.id
-            ));
-            queued.result = Some(json!({"superseded_by": op.id, "cancel_requested": true}));
-            queued.finished_at = Some(now);
-            db::finish_operation_in_tx(&queued).await?;
-        }
         let operation = op.id.to_string();
         crate::db::deployments::open_rollback(
             &crate::db::deployments::Start {
@@ -578,6 +567,18 @@ async fn rollback(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<
             now,
         )
         .await?;
+        // The end of the queued deploy counts, so it comes last.
+        if let Some(mut queued) = queued {
+            queued.status = db::Status::Cancelled;
+            queued.error_code = Some("operation.superseded".into());
+            queued.error = Some(format!(
+                "operation.superseded: superseded by rollback {}",
+                op.id
+            ));
+            queued.result = Some(json!({"superseded_by": op.id, "cancel_requested": true}));
+            queued.finished_at = Some(now);
+            db::finish_operation_in_tx(&queued).await?;
+        }
         Ok((i.id, op))
     })
     .await?;

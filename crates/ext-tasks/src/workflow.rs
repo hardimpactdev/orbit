@@ -5783,7 +5783,7 @@ async fn refresh_active_turn(host: &dyn Host, task: i64) -> HostResult<()> {
         let same = turn_coords(task)
             .await?
             .is_some_and(|(now, _)| now == coords);
-        if same && metrics::save(task, coords.agent_id, conversation, &reading).await? {
+        if same && metrics::save(host, task, coords.agent_id, conversation, &reading).await? {
             changed(task).await?;
         }
         Ok(())
@@ -6118,7 +6118,9 @@ pub(crate) async fn reconcile_active_turn(
                 && let Some((environment, thread)) = &coords.conn_ref
             {
                 Box::pin(tasks::transaction(async {
-                    if metrics::save(task, agent_id, (environment, thread), &reading).await? {
+                    if metrics::save(&**host, task, agent_id, (environment, thread), &reading)
+                        .await?
+                    {
                         changed(task).await?;
                     }
                     Ok(())

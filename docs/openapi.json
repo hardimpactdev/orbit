@@ -18349,7 +18349,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Prometheus HTTP Service Discovery for the Metrics node's WireGuard identity. Host mode publishes node_exporter on port 9100 by default and registered cAdvisor Processes on port 19102 when the agent is online. Online host-mode nodes with a configured Caddy listener publish direct web targets on port 19101. The __metrics_path__ label selects /metrics for Caddy and /frankenphp/<id> for awake, routed Instances with effective metrics enabled (true by default for production and false for development). Host exporters and node-level Caddy metrics include eligible app-dev nodes. Discovery omits disabled selections. External node_exporter targets remain visible when the WireGuard address matches, even if the agent is offline.",
+        "description": "Prometheus HTTP Service Discovery for the Metrics node's WireGuard identity. Host mode publishes node_exporter on port 9100 by default and registered cAdvisor Processes on port 19102 when the agent is online. Online host-mode nodes with a configured Caddy listener publish direct web targets on port 19101. The __metrics_path__ label selects /metrics for Caddy and /frankenphp/<id> for awake, routed Instances with effective metrics enabled (true by default for production and false for development). Host exporters and node-level Caddy metrics include eligible app-dev nodes. Discovery omits disabled selections. External node_exporter targets remain visible when the WireGuard address matches, even if the agent is offline. The Hub itself is a target twice: task-insights at /api/v1/metrics/task-insights and event-counters at /api/v1/metrics/counters.",
         "responses": {
           "200": {
             "description": "The live scrape target groups. The array is empty before the stack is deployed.",
@@ -18387,6 +18387,42 @@
           },
           "409": {
             "description": "The extension is disabled."
+          }
+        }
+      }
+    },
+    "/api/v1/metrics/counters": {
+      "get": {
+        "operationId": "metrics-counters",
+        "summary": "Scrape the durable event counters",
+        "tags": [
+          "Extensions"
+        ],
+        "description": "Returns Prometheus counters of finished Operations by recorded kind, node and status, a histogram of the time from creation to finish by kind, production deploys by Project and result, top-level tasks by Project and result, and final task tokens by provider, model and type. Counting started with the release that added them, and goes on while the Metrics and Tasks switches are off. Every series has an epoch label, which a database restore replaces, and a baseline timestamp. Available over HTTP to WireGuard peers with Hub access and to the node running Metrics.",
+        "responses": {
+          "200": {
+            "description": "Prometheus text exposition. The task and token series are left out while Tasks is disabled.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "text/plain; version=0.0.4; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The Metrics switch is off (extension.disabled)."
           }
         }
       }
