@@ -123,6 +123,32 @@ impl ChatView {
         self.anchored_prompt.clone()
     }
 
+    /// Loads a queued message into the composer, as its Edit does. The open queue can lie over the
+    /// controls of a request, so a test of what they do acts without the pointer.
+    pub(crate) fn edit_queued_run_for_test(
+        &mut self,
+        run_id: &str,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.edit_queued_run(run_id, window, cx);
+    }
+
+    /// Accept on the panel of the approval of entry `entry_id`, as a press on it.
+    pub(crate) fn accept_approval_for_test(&mut self, entry_id: &str, cx: &mut Context<'_, Self>) {
+        self.answer_own_approval(entry_id, "accept", cx);
+    }
+
+    /// The Send of the panel of the question of entry `entry_id`, as a press on it.
+    pub(crate) fn send_answer_for_test(
+        &mut self,
+        entry_id: &str,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.answer_question_from_panel(entry_id, true, window, cx);
+    }
+
     /// Returns the child composer entity for headless GPUI tests.
     pub(crate) fn composer_for_test(&self) -> Entity<Composer> {
         self.composer.clone()

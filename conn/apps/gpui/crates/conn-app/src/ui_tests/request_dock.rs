@@ -351,7 +351,10 @@ fn a_queued_edit_beside_a_request_loses_no_text(cx: &mut TestAppContext) {
         .map(|(_, draft)| draft.text)
         .collect();
     assert_eq!(saved, ["a note"]);
+    // The edit outlives the question too, and its Cancel gives the note back.
     dock.show(cx, thread(Asks::Nothing, &QUEUED));
+    assert_eq!(dock.prompt(cx), "fourth");
+    dock.act(cx, |window, cx| window.press("escape", cx));
     assert_eq!(dock.prompt(cx), "a note");
 }
 

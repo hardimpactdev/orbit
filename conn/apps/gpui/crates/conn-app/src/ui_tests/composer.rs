@@ -2472,7 +2472,10 @@ pub(super) fn connect_mock(addr: std::net::SocketAddr) -> Connection {
 }
 
 /// Pumps GPUI until `done` holds, or five seconds pass.
-fn pump_until(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) -> bool {
+pub(super) fn pump_until(
+    cx: &mut TestAppContext,
+    mut done: impl FnMut(&mut TestAppContext) -> bool,
+) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
         cx.run_until_parked();
@@ -2515,7 +2518,9 @@ fn a_parked_draft_never_uploads_to_another_server(cx: &mut TestAppContext) {
                 chat.set_connection(Some(conn.clone()), cx);
             });
             let key = format!("thread:{thread}");
-            composer.update(cx, |c, cx| c.sync_draft_key(Some(&key), window, cx));
+            composer.update(cx, |c, cx| {
+                c.sync_draft_key(Some(&key), Some(&key), window, cx);
+            });
         });
     };
 
@@ -3646,7 +3651,7 @@ fn a_file_dropped_on_the_composer_card_is_attached(cx: &mut TestAppContext) {
             chat.set_connection(Some(conn.clone()), cx);
         });
         composer.update(cx, |c, cx| {
-            c.sync_draft_key(Some("thread:drop"), window, cx)
+            c.sync_draft_key(Some("thread:drop"), Some("thread:drop"), window, cx)
         });
     });
     let tmp = std::env::temp_dir().join(format!("conn-gpui-drop-{}.txt", std::process::id()));
