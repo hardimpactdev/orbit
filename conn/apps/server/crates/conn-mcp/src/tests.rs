@@ -3983,6 +3983,106 @@ async fn panel_open_delivers_each_panel_to_the_callers_desktop_and_stays_hidden(
         });
         assert_eq!(result, json!({"panel":panel,"shownOn":"Mac"}));
     }
+    // Devices carries the thread and the Mac to the desktop, whose status is the answer.
+    for (target, status) in [
+        (None, "opening"),
+        (Some(json!({"kind":"thread_host"})), "connecting"),
+        (Some(json!({"kind":"node","name":"mini"})), "live"),
+    ] {
+        let mut args = json!({"panel":"devices"});
+        if let Some(target) = &target {
+            args["target"] = target.clone();
+        }
+        let (result, ()) = tokio::join!(agent.ok("panel_open", args), async {
+            let request = desktop.recv().await.unwrap();
+            let sent = conn_contract::to_json(&request);
+            assert_eq!(sent["threadId"], json!(thread));
+            assert_eq!(sent["panel"], "devices");
+            assert_eq!(sent.get("target"), target.as_ref());
+            broker.respond(
+                from_json(json!({"requestId":request.request_id,"ok":true,"deviceName":"studio","devicesStatus":status}))
+                    .unwrap(),
+            );
+        });
+        assert_eq!(
+            result,
+            json!({"panel":"devices","status":status,"shownOn":"studio"})
+        );
+    }
+    let (result, ()) = tokio::join!(
+        agent.ok(
+            "panel_open",
+            json!({"panel":"devices","target":{"kind":"thread_host"}})
+        ),
+        async {
+            let request = desktop.recv().await.unwrap();
+            broker.respond(
+                from_json(json!({"requestId":request.request_id,"ok":false,"deviceName":"studio","error":"mini is offline."}))
+                    .unwrap(),
+            );
+        }
+    );
+    assert_eq!(
+        result,
+        json!({"panel":"devices","status":"failed","reason":"mini is offline."})
+    );
+    // An ambiguous request, or another panel's argument, never reaches the desktop.
+    for (arguments, why) in [
+        (
+            json!({"panel":"devices","url":"http://localhost:1"}),
+            "browser panel only",
+        ),
+        (json!({"panel":"devices","tabId":"t"}), "browser panel only"),
+        (
+            json!({"panel":"devices","profileId":"p"}),
+            "browser panel only",
+        ),
+        (
+            json!({"panel":"devices","sql":"select 1"}),
+            "database panel only",
+        ),
+        (
+            json!({"panel":"browser","target":{"kind":"thread_host"}}),
+            "devices panel only",
+        ),
+        (
+            json!({"panel":"devices","target":{"kind":"thread_host","name":"mini"}}),
+            "name applies to kind",
+        ),
+        (
+            json!({"panel":"devices","target":{"kind":"node"}}),
+            "needs the name of one Mac",
+        ),
+        (
+            json!({"panel":"devices","target":{"kind":"node","name":"  "}}),
+            "needs the name of one Mac",
+        ),
+        (
+            json!({"panel":"devices","target":{"kind":"node","name":"m".repeat(64)}}),
+            "needs the name of one Mac",
+        ),
+        (
+            json!({"panel":"devices","target":{"kind":"desktop"}}),
+            "Expected kind",
+        ),
+        (
+            json!({"panel":"devices","target":{"kind":"node","name":"mini","url":"x"}}),
+            "Expected an object",
+        ),
+        (
+            json!({"panel":"devices","target":"mini"}),
+            "Expected object",
+        ),
+    ] {
+        let refused = agent
+            .request(
+                "tools/call",
+                json!({"name":"panel_open","arguments":arguments}),
+            )
+            .await;
+        assert!(refused.to_string().contains(why), "{why}: {refused}");
+        assert!(desktop.try_recv().is_err(), "{why}");
+    }
     // A tabId must name one of the thread's desktop tabs; nothing is asked of the desktop.
     let unknown = agent
         .request(
@@ -4019,6 +4119,17 @@ async fn panel_open_delivers_each_panel_to_the_callers_desktop_and_stays_hidden(
             .as_str()
             .unwrap()
             .contains("No Conn desktop app")
+    );
+    let missing = agent
+        .request(
+            "tools/call",
+            json!({"name":"panel_open","arguments":{"panel":"devices","target":{"kind":"thread_host"}}}),
+        )
+        .await;
+    assert_eq!(missing["result"]["isError"], true);
+    assert!(
+        error_text(&missing).contains("No Conn desktop app"),
+        "{missing}"
     );
     f.service.config.engine.shutdown().await;
 }

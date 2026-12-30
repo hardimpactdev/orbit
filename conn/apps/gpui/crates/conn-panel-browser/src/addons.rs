@@ -2153,6 +2153,7 @@ mod tests {
             mcp: None,
             mcp_call: None,
             addon_result: None,
+            devices_status: None,
         };
         let connect = McpAddonAction::Connect {
             server_id: "s".to_owned(),

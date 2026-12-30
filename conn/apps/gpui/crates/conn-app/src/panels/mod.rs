@@ -3136,7 +3136,7 @@ impl RightPanel {
 
     /// Mounts the Device panel on first use with the latest theme tokens, connection, server
     /// config, thread, annotations and visibility.
-    fn ensure_device(
+    pub(crate) fn ensure_device(
         &mut self,
         window: &mut Window,
         cx: &mut Context<'_, Self>,

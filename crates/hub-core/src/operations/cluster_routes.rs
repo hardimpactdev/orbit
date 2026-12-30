@@ -3,6 +3,7 @@ use super::JobError;
 use crate::{
     AppState,
     db::{Node, clusters},
+    firewall::paths,
     locks::{Claim, Key, ResourceKind},
     state::ClusterRoutesStep,
 };
@@ -37,7 +38,7 @@ pub struct RouteChanges<'a> {
     members: BTreeMap<i64, Vec<&'a str>>,
     /// The active Router of each Cluster that has one.
     routers: Vec<(i64, String)>,
-    _claim: Claim,
+    claim: Claim,
 }
 
 impl<'a> RouteChanges<'a> {
@@ -94,8 +95,23 @@ impl<'a> RouteChanges<'a> {
             state,
             members,
             routers,
-            _claim: claim,
+            claim,
         })
+    }
+
+    /// Makes sure that the Routers reach the changed members, before one of those gets a new private site.
+    ///
+    /// # Errors
+    ///
+    /// As [`paths::open_routed_member`].
+    pub async fn open_members(&self) -> Result<(), JobError> {
+        for (id, router) in &self.routers {
+            let changed = self.members.get(id).into_iter().flatten();
+            for member in changed.filter(|member| **member != router) {
+                Box::pin(paths::open_routed_member(self.state, member)).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Records that the Routers, and the rules of the changed members, have yet to follow the Routes, in the transaction that commits
@@ -110,6 +126,12 @@ impl<'a> RouteChanges<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Keeps the Clusters for a change that nothing of them follows ([`Self::refresh`]).
+    #[must_use]
+    pub fn into_claim(self) -> Claim {
+        self.claim
     }
 
     /// Leaves the changed nodes' own Caddies out of [`Self::refresh`]: they are gone, with the Cluster configuration they

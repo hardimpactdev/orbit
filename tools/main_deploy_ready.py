@@ -2,7 +2,8 @@
 
     python3 tools/main_deploy_ready.py --admit            # ci.yml's Admit main build: wait, then build or not
     python3 tools/main_deploy_ready.py --supplement-plan  # what an admitted push has to build
-    python3 tools/main_deploy_ready.py                    # the readiness check of a push that was not superseded
+    python3 tools/main_deploy_ready.py --covered          # Linux deploy ready: every binary it needs is verified
+    python3 tools/main_deploy_ready.py                    # Main deploy ready: a deployment of it finds its runtime
 
 Two rules hold everywhere here.
 
@@ -35,9 +36,9 @@ import publishing
 
 DEPTH = 200
 KEYED_LOOKUPS = 5
-# The runtime binaries fleet/runtime.rs selects, then every binary this checkout publishes.
-BINARIES = ("orbit-hub", "orbit-agent")
-SUPPLEMENT_BINARIES = (*BINARIES, "orbit-dns", "orbit-bus")
+# The runtime binaries fleet/runtime.rs selects, then every binary this checkout publishes, in the order of the plan's flags.
+BINARIES = ("orbit-hub", "orbit-agent", "orbit-bus")
+SUPPLEMENT_BINARIES = ("orbit-hub", "orbit-agent", "orbit-dns", "orbit-bus")
 # The archive suffixes each binary's asset may carry, preferred first. A bare name is the binary itself.
 SUFFIXES = {"orbit-hub": (".tar.gz", ""), "orbit-agent": (".tar.gz",), "orbit-dns": ("",),
             "orbit-bus": ("",)}
@@ -151,7 +152,7 @@ def releases(base, deadline):
             if not isinstance(changed, list) or not all(isinstance(name, str) for name in changed):
                 raise ValueError(f"{base}: invalid releases list")
             # As runtime.rs, ignore unrelated packages so a DNS-only release
-            # cannot invalidate both runtime builds until both are republished.
+            # cannot invalidate the runtime builds until all are republished.
             return released(changed, BINARIES)
     raise ValueError(f"{base}: planner returned no releases")
 
@@ -777,9 +778,12 @@ def published_assets():
     return github_read(github.assets, release_id)
 
 
-def wait_for_builds(chain, *, own_run=0, own=(), built=None):
-    """Wait until every binary HEAD needs is covered: by what this run built (`built`) and published (`own`), or by a
-    verified pair."""
+def wait_for_builds(chain, binaries=BINARIES, *, own_run=0, own=(), built=None):
+    """Wait until each of `binaries` that HEAD needs is covered: by what this run built (`built`) and published
+    (`own`), or by a verified pair.
+
+    A deployment takes the fleet's own BINARIES, and orbit-dns holds none back. A push that covers older ones answers
+    for all SUPPLEMENT_BINARIES, because those end without a build once it is ready."""
     deadline = time.monotonic() + 900
     uploaded = {}
 
@@ -787,7 +791,7 @@ def wait_for_builds(chain, *, own_run=0, own=(), built=None):
         assets = published_assets()
         uploaded.clear()
         uploaded.update({a["name"]: a for a in assets if a["state"] == "uploaded"})
-        return missing_pairs(chain, assets, deadline, SUPPLEMENT_BINARIES, own_run=own_run, own=own, built=built)
+        return missing_pairs(chain, assets, deadline, binaries, own_run=own_run, own=own, built=built)
     missing = uncovered()
     while missing:
         waiting = ", ".join(missing)
@@ -820,14 +824,14 @@ def wait_for_builds(chain, *, own_run=0, own=(), built=None):
             details = []
             for binary in blockers:
                 limit = missing[binary]
-                last = f"incompatible pair at {chain[limit]}" if limit < len(chain) else "no verified pair"
+                last = f"incompatible pair at {chain[limit]}" if limit < len(chain) else "no complete pair that counts"
                 details.append(f"{binary} at {chain[0]} (first parent {parent}, {last})")
             raise SystemExit(f"builds-main: {reason}: " + "; ".join(details))
         print(f"Waiting for builds-main: {waiting}", flush=True)
         time.sleep(min(15, remaining))
         time_left(deadline, waiting)
         missing = uncovered()
-    print("builds-main has verified compatible Linux pairs for " + ", ".join(SUPPLEMENT_BINARIES))
+    print("builds-main has verified compatible Linux pairs for " + ", ".join(binaries))
 
 
 def emit_supplement_plan():
@@ -861,7 +865,7 @@ def emit_supplement_plan():
                 dns, bus = dns and "orbit-dns" not in done, bus and "orbit-bus" not in done
             missing = missing_pairs(chain, assets, deadline, SUPPLEMENT_BINARIES, own_run=own_run)
             clean = clean or needs_clean_build(chain, missing, deadline)
-        except (subprocess.SubprocessError, ValueError, KeyError, SystemExit) as error:
+        except (Exception, SystemExit) as error:
             # Nothing is known to be covered, so every binary may be owed: whatever a superseded push left included.
             print(f"builds-main: could not verify what is covered ({type(error).__name__}: "
                   f"{github.describe(error)}); building every binary", file=sys.stderr)
@@ -897,7 +901,8 @@ def main():
     ).splitlines()
     if not chain or chain[0] != os.environ["GITHUB_SHA"]:
         raise SystemExit("Expected the main push commit at HEAD")
-    wait_for_builds(chain, own_run=int(os.environ["GITHUB_RUN_ID"]), own=json.loads(os.environ["PUBLISHED"]),
+    binaries = SUPPLEMENT_BINARIES if sys.argv[1:] == ["--covered"] else BINARIES
+    wait_for_builds(chain, binaries, own_run=int(os.environ["GITHUB_RUN_ID"]), own=json.loads(os.environ["PUBLISHED"]),
                     built=json.loads(os.environ["BUILT"]))
 
 

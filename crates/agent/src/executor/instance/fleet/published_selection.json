@@ -43,6 +43,15 @@
   {"name": "an empty and an oversized red pair, reverted", "binary": "orbit-hub", "chain": ["c", "b", "a", "g"], "verified": ["g"], "changed_since": ["a", "b"],
    "assets": {"b": {"linux-x86_64.tar.gz": 0, "linux-x86_64.tar.gz.sha256": 9}, "a": {"linux-x86_64.tar.gz": 268435457, "linux-x86_64.tar.gz.sha256": 9}, "g": {"linux-x86_64.tar.gz": 9, "linux-x86_64.tar.gz.sha256": 9}},
    "served": "g", "covered": true},
+  {"name": "an unchanged verified message bus, which is published bare", "binary": "orbit-bus", "chain": ["c", "b", "g"], "verified": ["g"], "changed_since": [],
+   "assets": {"g": {"linux-x86_64": 9, "linux-x86_64.sha256": 9}},
+   "served": "g", "covered": true},
+  {"name": "a red message bus, reverted to the verified one", "binary": "orbit-bus", "chain": ["c", "b", "a", "g"], "verified": ["g"], "changed_since": ["a"],
+   "assets": {"a": {"linux-x86_64": 9, "linux-x86_64.sha256": 9}, "g": {"linux-x86_64": 9, "linux-x86_64.sha256": 9}},
+   "served": null, "covered": false},
+  {"name": "a message bus under an archive's name", "binary": "orbit-bus", "chain": ["c", "a", "g"], "verified": ["g"], "changed_since": ["a"],
+   "assets": {"a": {"linux-x86_64.tar.gz": 9, "linux-x86_64.tar.gz.sha256": 9}, "g": {"linux-x86_64": 9, "linux-x86_64.sha256": 9}},
+   "served": "g", "covered": true},
   {"name": "nothing published", "binary": "orbit-agent", "chain": ["c", "g"], "verified": ["g"], "changed_since": [],
    "assets": {}, "served": null, "covered": false}
 ]

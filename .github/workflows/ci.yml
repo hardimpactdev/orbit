@@ -1987,14 +1987,14 @@ jobs:
         with:
           fetch-depth: 200
           persist-credentials: false
-      - name: Require compatible builds-main runtime pairs
+      - name: Require verified builds-main coverage
         if: needs.admission.outputs.superseded_by == ''
         env:
           GH_TOKEN: ${{ github.token }}
           RUSTUP_AUTO_INSTALL: "1"
           PUBLISHED: ${{ needs.publish.result == 'success' && needs.admission.outputs.releases || '[]' }}
           BUILT: ${{ needs.publish.outputs.built || '{}' }}
-        run: python3 tools/main_deploy_ready.py
+        run: python3 tools/main_deploy_ready.py --covered
 
   # Orbit requires every matching check on a SHA to pass. Give skipped runs on other events
   # a different name so a merge group sharing the main commit cannot block deployment. A superseded main push takes

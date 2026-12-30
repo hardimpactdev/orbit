@@ -31,6 +31,8 @@ struct Pending {
     remaining: usize,
     answer: oneshot::Sender<DesktopPanelResponse>,
     connection: Option<u64>,
+    /// The last refusal, for when a desktop that has not answered never does.
+    refusal: Option<DesktopPanelResponse>,
 }
 
 #[derive(Debug)]
@@ -165,6 +167,8 @@ impl PanelBroker {
             && let Some(entry) = state.pending.remove(&response.panel.request_id)
         {
             let _ = entry.answer.send(response);
+        } else if let Some(entry) = state.pending.get_mut(&response.panel.request_id) {
+            entry.refusal = Some(response);
         }
     }
 
@@ -264,6 +268,7 @@ impl PanelBroker {
                     remaining,
                     connection,
                     answer: tx,
+                    refusal: None,
                 },
             );
             (
@@ -276,24 +281,32 @@ impl PanelBroker {
         };
         let panel = conn_contract::to_json(&request.panel);
         let panel = panel.as_str().unwrap_or("requested");
-        let result = tokio::time::timeout(timeout, answer).await;
+        let answered = match tokio::time::timeout(timeout, answer).await {
+            Ok(answer) => answer.ok(),
+            // One desktop refused and another stayed silent: the refusal says why.
+            Err(_) => self
+                .state()
+                .pending
+                .remove(&guard.id)
+                .and_then(|entry| entry.refusal),
+        };
         drop(guard);
-        match result {
-            Ok(Ok(mut response)) if response.panel.ok => {
+        match answered {
+            Some(mut response) if response.panel.ok => {
                 response
                     .panel
                     .device_name
                     .get_or_insert_with(|| "Conn desktop".into());
                 Ok(response)
             }
-            Ok(Ok(response)) => Err(PanelError {
+            Some(response) => Err(PanelError {
                 reason: "rejected",
                 message: response
                     .panel
                     .error
                     .unwrap_or_else(|| format!("Conn could not show the {panel} panel.")),
             }),
-            _ => Err(PanelError {
+            None => Err(PanelError {
                 reason: "timeout",
                 message: format!(
                     "No Conn desktop showed the {panel} panel within {} s.",
@@ -537,6 +550,48 @@ mod tests {
         assert!(
             broker.state().pending.is_empty(),
             "cancelled waits release pending entries"
+        );
+
+        // Devices waits no longer than any panel, and a refusal outlasts a desktop that stays silent.
+        let devices = || -> AgentPanelRequest {
+            from_json(
+                json!({"requestId":"pending", "threadId":"t", "panel":"devices",
+                "target":{"kind":"node","name":"mini"}, "focusWindow":true}),
+            )
+            .expect("devices request")
+        };
+        let started = tokio::time::Instant::now();
+        let silent = broker
+            .show(devices(), Duration::from_secs(15))
+            .await
+            .expect_err("no answer");
+        assert_eq!(started.elapsed(), Duration::from_secs(15));
+        assert_eq!(
+            (silent.reason, silent.message.as_str()),
+            (
+                "timeout",
+                "No Conn desktop showed the devices panel within 15 s."
+            )
+        );
+        let _older = broker.subscribe().expect("a second desktop");
+        while desktop.try_recv().is_ok() {}
+        let (refused, ()) = tokio::join!(broker.show(devices(), Duration::from_secs(15)), async {
+            let request = desktop.recv().await.expect("desktop receives");
+            broker.respond(
+                from_json(
+                    json!({"requestId":request.request_id,"ok":false,"error":"mini is offline."}),
+                )
+                .expect("refusal"),
+            );
+        });
+        let refused = refused.expect_err("nobody showed it");
+        assert_eq!(
+            (refused.reason, refused.message.as_str()),
+            ("rejected", "mini is offline.")
+        );
+        assert!(
+            broker.state().pending.is_empty(),
+            "a timeout and a refusal release pending entries"
         );
         broker.respond(
             from_json(json!({"requestId":"unknown","ok":true})).expect("unknown response"),

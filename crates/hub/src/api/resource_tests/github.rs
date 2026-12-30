@@ -264,6 +264,160 @@ fn managed_webhook_targets_the_agentless_hub_serving_node() {
     }));
 }
 
+/// The webhook Route moves to a strict ingress node only once everyone gets in there. Refused, it stays where it was.
+#[test]
+fn a_moving_webhook_route_waits_for_the_firewall_of_its_new_node() {
+    use crate::bus::fake::Agent;
+    use laravel::crypt::{Cipher, Encrypter};
+    use orbit_hub_core::firewall::fake;
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(|_, _| Ok(json!({})));
+    let app = crate::app::testing_on(&dir.path().join("hub.db"), &key, agent.clone());
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        store_app_with_secret(TEST_KEY, None).await;
+        webhook_ingress().await;
+        let now = chrono::Utc::now();
+        db::insert_node("next", "192.0.2.3", &[], now)
+            .await
+            .unwrap();
+        db::set_role("next", "ingress", "active", now)
+            .await
+            .unwrap();
+        crate::presence::test_seen("next", "0.1.0", now)
+            .await
+            .unwrap();
+        db::set_nats_key("next", "synthetic-next").await.unwrap();
+        for node in ["edge", "next"] {
+            db::record_seal_key(node, &agent.seal_key(node))
+                .await
+                .unwrap();
+        }
+        agent.keep_firewall("next", fake::Node::default());
+        fake::announce_strict(&s, "next").await;
+        let publish = async |node: &str| {
+            let body = json!({"domain": "hooks.example.com", "node": node, "sync_github": false,
+                "webhook_secret": WEBHOOK_SECRET});
+            call(&s, Method::PUT, WEBHOOK_CONFIG, Some(body)).await
+        };
+        let caddy = |node: &str| {
+            let runs = agent.runs().into_iter();
+            runs.filter(|r| r.node == node && r.kind.starts_with("route."))
+                .count()
+        };
+        let owner = async || {
+            let route = db::routes::by_domain("hooks.example.com").await.unwrap();
+            route.unwrap().node
+        };
+        let (status, body) = publish("edge").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        agent.firewall("next", |f| f.fails = Some("firewall.apply_failed"));
+        let (status, body) = publish("next").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let last = db::list_operations(&db::OperationFilter::default(), 1).await;
+        let (_, last) = last.unwrap().remove(0);
+        assert_eq!(last.error_code.as_deref(), Some("firewall.path_not_open"));
+        let error = last.error.unwrap();
+        assert!(error.contains("firewall.apply_failed"), "{error}");
+        assert_eq!((caddy("edge"), caddy("next")), (1, 0));
+        assert_eq!(owner().await, "edge");
+
+        agent.firewall("next", |f| f.fails = None);
+        let (status, body) = publish("next").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(caddy("next"), 1);
+        assert_eq!(owner().await, "next");
+    }));
+}
+
+/// The Hub restarts after the new node took the webhook site and before the move is on record. Both nodes go back to that: the
+/// previous one serves the webhook, and the new one drops it.
+#[test]
+fn a_restart_during_a_webhook_move_restores_the_previous_node() {
+    use crate::bus::fake::Agent;
+    use laravel::crypt::{Cipher, Encrypter};
+    use orbit_proto::action;
+    use std::collections::BTreeSet;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(|_, _| Ok(json!({})));
+    let first = crate::app::testing_on(&path, &key, agent.clone());
+    laravel::testing::__run(first.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&first).await;
+        store_app_with_secret(TEST_KEY, None).await;
+        webhook_ingress().await;
+        let now = chrono::Utc::now();
+        db::insert_node("next", "192.0.2.3", &[], now)
+            .await
+            .unwrap();
+        db::set_role("next", "ingress", "active", now)
+            .await
+            .unwrap();
+        crate::presence::test_seen("next", "0.1.0", now)
+            .await
+            .unwrap();
+        for node in ["edge", "next"] {
+            db::record_seal_key(node, &agent.seal_key(node))
+                .await
+                .unwrap();
+        }
+        let publish = async |node: &str| {
+            let body = json!({"domain": "hooks.example.com", "node": node, "sync_github": false,
+                "webhook_secret": WEBHOOK_SECRET});
+            call(&s, Method::PUT, WEBHOOK_CONFIG, Some(body)).await
+        };
+        let (status, body) = publish("edge").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        agent.hold_kind(action::ROUTE_CADDY_CHANGE);
+        tokio::select! {
+            answer = publish("next") => panic!("the move ended: {answer:?}"),
+            () = agent.wait_for_held_receipt() => {}
+        }
+    }));
+    drop(first);
+    agent.hold(false);
+    let before = agent.runs().len();
+
+    let second = crate::app::testing_on(&path, &key, agent.clone());
+    laravel::testing::__run(second.scope(async || {
+        let s = state(&second).await;
+        for node in ["edge", "next"] {
+            crate::presence::test_seen(node, "0.1.0", chrono::Utc::now())
+                .await
+                .unwrap();
+        }
+        let unsettled = crate::api::routes::unsettled_nodes().await.unwrap();
+        let both = ["edge", "next"].map(str::to_owned);
+        assert_eq!(unsettled, BTreeSet::from(both));
+        crate::operations::resume(&s).await.unwrap();
+        crate::api::routes::restore_recorded(&s, unsettled).await;
+        let recent = db::list_operations(&db::OperationFilter::default(), 2).await;
+        for (_, op) in recent.unwrap() {
+            assert_eq!(op.kind, "route.caddy_converge");
+            let done = crate::api::tests::finished(&s, &op.id.to_string()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+        }
+        let route = db::routes::by_domain("hooks.example.com").await.unwrap();
+        assert_eq!(route.unwrap().node, "edge");
+        let runs = agent.runs().split_off(before);
+        let sites = |node: &str| {
+            let last = runs
+                .iter()
+                .rfind(|r| r.node == node && r.kind == action::ROUTE_CADDY_CONVERGE);
+            last.unwrap().params["sites"].as_array().unwrap().clone()
+        };
+        assert_eq!(sites("edge")[0]["domain"], "hooks.example.com");
+        assert!(sites("next").is_empty());
+    }));
+}
+
 const HUB_WITHOUT_ADDRESS: &str = "hub";
 
 fn hub_without_address() -> Application {

@@ -666,7 +666,8 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(eval_github_expression(other["if"], {"github.event_name": event, "github.ref": ref}),
                              (event, ref) == ("push", "refs/heads/main"))
         self.assertEqual(checkout["with"], {"fetch-depth": 200, "persist-credentials": False})
-        self.assertEqual(assets["run"], "python3 tools/main_deploy_ready.py")
+        # What covers older pushes answers for every binary. A deployment (below) needs only the fleet's own.
+        self.assertEqual(assets["run"], "python3 tools/main_deploy_ready.py --covered")
         for published, expected in (("success", '["orbit-hub"]'), ("skipped", "[]"), ("failure", "[]")):
             context = {"needs.publish.result": published, "needs.admission.outputs.releases": '["orbit-hub"]'}
             self.assertEqual(str(eval_github_expression(assets["env"]["PUBLISHED"], context)), expected)

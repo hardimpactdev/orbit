@@ -37,13 +37,23 @@ sequenceDiagram
     %%> Next:
     %%> - follow the Operation with `operation:show`
     opt a private Route in a Cluster with an active Router
-      Note over GW: Settle the Router<br/>only if it missed an earlier configuration
+      Note over GW: Settle the Router, check its way<br/>only a Router that missed an earlier configuration gets one
       %%> What it does:
       %%> - checks that the sites the Router serves work without its earlier configuration, has the `dns` node confirm the current zone, waits for earlier answers to expire, then sends the Router its current configuration
       %%> - does the same for the serving node if it is a former Router that kept its configuration
+      %%> - for a Route that is or becomes private, checks that the serving node admits the Router on its HTTPS port
       %%> Failure:
       %%> - `firewall.path_not_open` when a strict node would drop the new connection, or the error of the `dns` node or the Router: the serving node gets nothing and the Route is marked `failed`
     end
+    Note over GW: Check the way to the site<br/>firewall.path_not_open
+    %%> What it does:
+    %%> - waits for its turn to send to the serving node, and has that node take the Cluster configuration it missed, which can change where its Caddy dials
+    %%> - for a `public` Route only, opens the serving node's web ports to everyone, HTTPS over UDP too
+    %%> - for a custom proxy, opens the port of the Node Process behind `upstream` to the serving node. Any other port on a node with strict access needs an operator's rule or another exposure
+    %%> - on a Cluster's Router, `https://<name>.prod` leads to the member that serves the name, on that member's own HTTPS port
+    %%> - nothing waits for a node without strict access, for an upstream on the serving node itself or for a host outside the fleet
+    %%> Failure:
+    %%> - `firewall.path_not_open` when a node with strict access does not confirm the way or an operator denies it: Caddy gets nothing, the Route is marked `failed`, and what the Operation opened closes
     %% deviation: whole-action route.caddy_converge order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, Ansible, and cfgmgmt; private sites take certificates from the node CA under the Fleet Root CA, which the Hub issues per node and sends sealed, and public sites use ACME, instead of per-site CSR signing (operation:direct:certificate-sign)
     GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.forward on orbit.agent.{node}.orders
     %%> What it does:

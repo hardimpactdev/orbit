@@ -1,10 +1,10 @@
-//! Orbit's published main builds: the commit-keyed `orbit-hub` and `orbit-agent` assets and their `.sha256` checksums
+//! Orbit's published main builds: the commit-keyed `orbit-hub`, `orbit-agent` and `orbit-bus` assets and their `.sha256` checksums
 //! on the repository's `builds-main` release, as CI's `tools/ci-plan/github.py publish` uploads them. Main's CI
-//! publishes a binary only for a push that changed its release inputs, so a commit holds either binary, both or
-//! neither.
+//! publishes a binary only for a push that changed its release inputs, so a commit holds any of them, or none.
 //!
-//! Each binary is published as an archive of one regular file, `<stem>-<commit>-linux-x86_64.tar.gz`. A commit
-//! that holds only the Hub's bare executable, `<stem>-<commit>-linux-x86_64`, is read as well
+//! The Hub and the agent are each published as an archive of one regular file, `<stem>-<commit>-linux-x86_64.tar.gz`, and
+//! the message bus as its bare executable, `<stem>-<commit>-linux-x86_64`. A commit that holds only the Hub's bare
+//! executable is read as well
 //! ([`BinaryNames::published_names`]).
 //!
 //! The agent reads the release and downloads an asset itself, with the Project's read token when the order carries one
@@ -36,11 +36,13 @@ const MAX_CHECKSUM: u64 = 512;
 const MAX_LISTING: usize = 4 * 1024 * 1024;
 const PAGE: usize = 100;
 
-/// One of the two runtime binaries.
+/// One of the runtime's binaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Binary {
     Hub,
     Agent,
+    /// The message bus that runs beside the Hub, in a runtime whose Hub has `bus-config`.
+    Bus,
 }
 
 /// Cargo, the release planner, the installed runtime and CI publication can rename independently.
@@ -57,7 +59,7 @@ pub(super) struct BinaryNames {
 }
 
 impl Binary {
-    pub const ALL: [Self; 2] = [Self::Hub, Self::Agent];
+    pub const ALL: [Self; 3] = [Self::Hub, Self::Agent, Self::Bus];
 
     pub(super) const fn names(self) -> BinaryNames {
         match self {
@@ -75,6 +77,14 @@ impl Binary {
                 release_token: "orbit-agent",
                 executable: "orbit-agent",
                 asset_stem: "orbit-agent",
+                former: None,
+            },
+            Self::Bus => BinaryNames {
+                role: self,
+                cargo_package: "orbit-bus",
+                release_token: "orbit-bus",
+                executable: "orbit-bus",
+                asset_stem: "orbit-bus",
                 former: None,
             },
         }
@@ -98,9 +108,12 @@ impl BinaryNames {
         token == self.release_token || Some(token) == self.former
     }
 
-    /// Its archive for `commit`: the name CI publishes it under.
+    /// The name CI publishes it under for `commit`: an archive, but for the message bus.
     pub(super) fn asset(self, commit: &str) -> String {
-        format!("{}{ARCHIVE}", self.bare(commit))
+        match self.role {
+            Binary::Hub | Binary::Agent => format!("{}{ARCHIVE}", self.bare(commit)),
+            Binary::Bus => self.bare(commit),
+        }
     }
 
     /// Every name its asset for `commit` may have on [`TAG`], preferred first: the archive, then for the Hub the bare
@@ -108,7 +121,7 @@ impl BinaryNames {
     pub(super) fn published_names(self, commit: &str) -> impl Iterator<Item = String> {
         let bare = match self.role {
             Binary::Hub => Some(self.bare(commit)),
-            Binary::Agent => None,
+            Binary::Agent | Binary::Bus => None,
         };
         std::iter::once(self.asset(commit)).chain(bare)
     }
@@ -549,8 +562,23 @@ mod tests {
         );
         for binary in Binary::ALL {
             assert_eq!(binary.asset(&c), names(binary)[0]);
-            assert!(binary.asset(&c).ends_with(ARCHIVE));
+            assert_eq!(
+                binary.asset(&c).ends_with(ARCHIVE),
+                binary != Binary::Bus,
+                "{binary:?}"
+            );
         }
+    }
+
+    /// CI publishes the message bus as its bare executable, and nothing is looked up as its archive.
+    #[test]
+    fn the_message_bus_is_published_bare() {
+        let commit = "a".repeat(40);
+        let bus = Binary::Bus.names();
+        let bare = format!("orbit-bus-{commit}-linux-x86_64");
+        assert_eq!(bus.asset(&commit), bare);
+        assert_eq!(bus.published_names(&commit).collect::<Vec<_>>(), [bare]);
+        assert!(bus.released_as("orbit-bus") && !bus.released_as("orbit-hub"));
     }
 
     #[test]

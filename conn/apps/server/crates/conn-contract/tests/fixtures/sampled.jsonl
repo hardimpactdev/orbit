@@ -2351,8 +2351,15 @@
 {"key":"rpc::orchestration::subscribe_thread::Error","value":{"_tag":"EnvironmentAuthorizationError","message":"","requiredScope":"environment:maintain","requiredPermission":"�"}}
 {"key":"rpc::panels::requests::Payload","value":{"deviceName":"+!x'"}}
 {"key":"rpc::panels::requests::Item","value":{"requestId":"33_","threadId":"\u0000","panel":"diff","focusWindow":false}}
+{"key":"rpc::panels::requests::Item","value":{"requestId":"r1","threadId":"t1","panel":"devices","focusWindow":true}}
+{"key":"rpc::panels::requests::Item","value":{"requestId":"r2","threadId":"t1","panel":"devices","target":{"kind":"thread_host"},"focusWindow":true}}
+{"key":"rpc::panels::requests::Item","value":{"requestId":"r3","threadId":"t1","panel":"devices","target":{"kind":"node","name":"mini"},"focusWindow":false}}
 {"key":"rpc::panels::requests::Error","value":{"_tag":"EnvironmentAuthorizationError","message":"","requiredScope":"preview:operate"}}
 {"key":"rpc::panels::respond::Payload","value":{"requestId":"😀","ok":false,"database":{"connection":"\t","columns":[],"rowCount":-4.4e-323,"rows":[{" ":null,"&2N=":[]},{},{"�":[{},{},null,-383609671240789800000],"\n":"�","*qQi":"\t"},{"0":false,"😀":{},"":null,"�":-1.7976931348623145e+308}],"truncated":true}}}
+{"key":"rpc::panels::respond::Payload","value":{"requestId":"r1","ok":true,"deviceName":"studio","devicesStatus":"opening"}}
+{"key":"rpc::panels::respond::Payload","value":{"requestId":"r2","ok":true,"deviceName":"studio","devicesStatus":"connecting"}}
+{"key":"rpc::panels::respond::Payload","value":{"requestId":"r3","ok":true,"deviceName":"studio","devicesStatus":"live"}}
+{"key":"rpc::panels::respond::Payload","value":{"requestId":"r4","ok":false,"deviceName":"studio","error":"mini is offline."}}
 {"key":"rpc::panels::respond::Success","value":null}
 {"key":"rpc::panels::respond::Error","value":{"_tag":"EnvironmentAuthorizationError","message":"HSUw","requiredScope":"terminal:operate","requiredPermission":"PM[L"}}
 {"key":"rpc::peer_links::answer_request::Payload","value":{"threadId":"|2rS","turnItemId":"z3,O","answer":{"type":"decline"}}}

@@ -202,7 +202,8 @@ Startup recovery also puts the records an interrupted Operation held into the st
 | `conn.session_hold` | An `issuing` held session turns `revoking`. |
 | `database_server.create`, `database.create` | A `pending` server or database is `failed`. |
 | `database_server.destroy`, `database.destroy` | A `removing` server or database gets back its previous status. |
-| `route.create` | A `pending` Route is `failed`. |
+| `route.create` | A `pending` Route is `failed`. The Hub converges its node, which takes the site off. |
+| `route.update`, `route.target_set`, `route.cache_token_rotate` | The Route is as it was before. The Hub converges its node, which serves that again. |
 | `route.destroy` | A `removing` Route gets back its previous status. |
 | `tool.install`, `tool.update`, `tool.remove`, `tool.converge` | The Tool is `failed`, with `error_code` `operation.interrupted`. |
 | `tool.apt_repository_add`, `tool.apt_repository_remove` | The repository is `failed`. |

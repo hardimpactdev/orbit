@@ -1,7 +1,7 @@
 //! Thread-scoped panel display on connected desktops; browser tab automation needs preview.
 
 use super::{Args, Cx, ToolError, ToolResult, bool_arg, fail, str_arg};
-use conn_contract::{AgentPanelKind, AgentPanelRequest, from_json};
+use conn_contract::{AgentPanelKind, AgentPanelRequest, AgentPanelTarget, from_json};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -32,6 +32,10 @@ pub(super) async fn open(cx: &Cx<'_>, args: &Args) -> ToolResult {
     if panel != "database" && args.contains_key("sql") {
         return Err(invalid("sql applies to the database panel only."));
     }
+    if panel != "devices" && args.contains_key("target") {
+        return Err(invalid("target applies to the devices panel only."));
+    }
+    let target = args.get("target").map(devices_target).transpose()?;
     if str_arg(args, "url").is_some() && str_arg(args, "tabId").is_some() {
         return Err(invalid("Pass url or tabId, not both."));
     }
@@ -47,6 +51,7 @@ pub(super) async fn open(cx: &Cx<'_>, args: &Args) -> ToolResult {
         "diff" => AgentPanelKind::Diff,
         "files" => AgentPanelKind::Files,
         "terminal" => AgentPanelKind::Terminal,
+        "devices" => AgentPanelKind::Devices,
         _ => return Err(super::internal("Unknown panel kind")),
     };
     if browser && (args.contains_key("url") || args.contains_key("tabId")) {
@@ -67,13 +72,75 @@ pub(super) async fn open(cx: &Cx<'_>, args: &Args) -> ToolResult {
         addon_action: None,
         addon_tool: None,
         addon_args: None,
+        target,
         focus_window: bool_arg(args, "focusWindow").unwrap_or(true),
     };
-    let shown = broker
-        .show(request, Duration::from_secs(15))
-        .await
-        .map_err(|e| ToolError::Message(e.message))?;
+    let shown = broker.show(request, Duration::from_secs(15)).await;
+    if panel_kind == AgentPanelKind::Devices {
+        return devices_result(shown);
+    }
+    let shown = shown.map_err(|e| ToolError::Message(e.message))?;
     Ok(json!({"panel":panel,"shownOn":shown.device_name.unwrap_or_else(|| "Conn desktop".into())}))
+}
+
+/// The Mac `panel_open` connects Devices to. The desktop resolves it: it alone knows which Mac
+/// hosts this server's threads and which Macs Devices lists.
+fn devices_target(target: &Value) -> Result<AgentPanelTarget, ToolError> {
+    let invalid = |message: &str| {
+        Err(ToolError::InvalidParams(format!(
+            "{message}\n  at [\"target\"]"
+        )))
+    };
+    let known = |key: &String| matches!(key.as_str(), "kind" | "name");
+    if !target
+        .as_object()
+        .is_some_and(|target| target.keys().all(known))
+    {
+        return invalid("Expected an object with kind, and name for kind \"node\"");
+    }
+    let name = target.get("name");
+    match target["kind"].as_str() {
+        Some("thread_host") if name.is_none() => {}
+        Some("thread_host") => return invalid("name applies to kind \"node\" only"),
+        Some("node") => match name.and_then(Value::as_str) {
+            Some(name) if !name.trim().is_empty() && name.len() <= MAX_NODE_NAME => {}
+            _ => return invalid("kind \"node\" needs the name of one Mac"),
+        },
+        _ => return invalid("Expected kind \"thread_host\" or \"node\""),
+    }
+    from_json(target.clone()).map_err(super::internal)
+}
+
+/// The longest node name the Hub takes.
+const MAX_NODE_NAME: usize = 63;
+
+/// How Devices stands. A desktop that refused, or answered nothing in time, is `failed` with its
+/// reason; only a missing desktop fails the call, as for every panel.
+fn devices_result(
+    shown: Result<conn_contract::AgentPanelResponse, crate::ports::PanelPortError>,
+) -> ToolResult {
+    let shown = match shown {
+        Ok(shown) => shown,
+        Err(e) if e.reason == "no_desktop" => return Err(ToolError::Message(e.message)),
+        Err(e) => {
+            let mut reason = e.message;
+            if e.reason == "timeout" {
+                reason.push_str(" It may run an older Conn.");
+            }
+            return Ok(json!({"panel":"devices","status":"failed","reason":reason}));
+        }
+    };
+    let status = shown.devices_status.ok_or_else(|| {
+        ToolError::Message(
+            "The Conn desktop answered without saying how Devices stands. It may run an older Conn."
+                .into(),
+        )
+    })?;
+    Ok(json!({
+        "panel": "devices",
+        "status": status,
+        "shownOn": shown.device_name.unwrap_or_else(|| "Conn desktop".into()),
+    }))
 }
 
 /// Timeout for `panel_list_tools` desktop relay.
@@ -113,6 +180,7 @@ pub(super) async fn list_tools(cx: &Cx<'_>, args: &Args) -> ToolResult {
         addon_action: Some("list_tools".into()),
         addon_tool: None,
         addon_args: None,
+        target: None,
         focus_window: false,
     };
     let shown = broker
@@ -197,6 +265,7 @@ pub(super) async fn call_tool(cx: &Cx<'_>, args: &Args) -> ToolResult {
         addon_action: Some("call_tool".into()),
         addon_tool: Some(tool_name.to_owned()),
         addon_args: Some(tool_args),
+        target: None,
         focus_window: bool_arg(args, "focusWindow").unwrap_or(true),
     };
     let shown = broker
@@ -267,6 +336,7 @@ pub(super) async fn set_route(cx: &Cx<'_>, args: &Args) -> ToolResult {
         addon_action: Some("set_route".into()),
         addon_tool: None,
         addon_args: Some(json!({ "url": next_url })),
+        target: None,
         focus_window: bool_arg(args, "focusWindow").unwrap_or(false),
     };
     let shown = broker
@@ -341,6 +411,7 @@ async fn browser_tab(
         addon_action: None,
         addon_tool: None,
         addon_args: None,
+        target: None,
         focus_window: bool_arg(args, "focusWindow").unwrap_or(true),
     };
     let shown = broker
@@ -416,6 +487,7 @@ pub(super) async fn database_query(cx: &Cx<'_>, args: &Args) -> ToolResult {
         addon_action: None,
         addon_tool: None,
         addon_args: None,
+        target: None,
         focus_window: bool_arg(args, "focusWindow").unwrap_or(true),
     };
     let shown = broker

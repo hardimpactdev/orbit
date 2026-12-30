@@ -17,7 +17,7 @@ import main_deploy_ready as gate
 
 
 HEAD, PARENT, OLD = CHAIN = ["bd01a9e4", "6c4f1016", "91abb4f2"]
-HUB, AGENT = gate.BINARIES
+HUB, AGENT, BUS = "orbit-hub", "orbit-agent", "orbit-bus"
 
 
 def pair(binary, sha, platforms=None):
@@ -34,11 +34,11 @@ def pair(binary, sha, platforms=None):
 
 
 def servers(sha):
-    """Current pairs of the two servers a runtime plan ignores."""
+    """Current pairs of Orbit's two servers. Only the bus is part of a runtime."""
     return pair("orbit-dns", sha) + pair("orbit-bus", sha)
 
 
-OLD_PAIRS = pair(HUB, OLD) + pair(AGENT, OLD)
+OLD_PAIRS = pair(HUB, OLD) + pair(AGENT, OLD) + pair(BUS, OLD)
 REAL_RELEASES = gate.releases
 REAL_NEEDS_CLEAN = gate.needs_clean_build
 REAL_RELEASABLE = gate.releasable
@@ -101,20 +101,19 @@ class PlannerTests(unittest.TestCase):
                 with fake_git({OLD: source}):
                     self.assertEqual(gate.releases(OLD, self.deadline), [])
 
-    def test_candidate_planner_ignores_dns_and_bus_only_changes(self):
-        for package, expected in [(HUB, [HUB]), ("orbit-dns", []), ("orbit-bus", [])]:
+    def test_candidate_planner_ignores_dns_only_changes_and_counts_the_bus(self):
+        for package, expected in [(HUB, [HUB]), ("orbit-dns", []), (BUS, [BUS])]:
             with self.subTest(package=package), fake_git({OLD: planner([package])}):
                 gate.releases.cache_clear()
                 self.assertEqual(gate.releases(OLD, self.deadline), expected)
-                if package != HUB:
-                    self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), {})
+                self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), dict.fromkeys(expected, 2))
 
     def test_only_its_own_name_counts_as_the_hub(self):
         for token, expected in [(HUB, {HUB: 2}), ("orbit-other", {})]:
             with self.subTest(token=token), fake_git({OLD: planner([token])}):
                 gate.releases.cache_clear()
                 self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), expected)
-        others = pair("orbit-other", HEAD) + pair(AGENT, HEAD)
+        others = pair("orbit-other", HEAD) + pair(AGENT, HEAD) + pair(BUS, HEAD)
         self.assertEqual(gate.missing_pairs(CHAIN, others, self.deadline), {HUB: 3})
 
     def test_supplement_selects_the_hub_only_without_its_pair(self):
@@ -147,10 +146,10 @@ class PlannerTests(unittest.TestCase):
                     with fake_git({OLD: base + planner(changes)}, target=target), contextlib.redirect_stderr(log):
                         assets = pair(HUB, HEAD) + OLD_PAIRS
                         self.assertEqual(gate.missing_pairs(CHAIN, assets, self.deadline),
-                                         {} if compatible else {AGENT: 2})
+                                         {} if compatible else {AGENT: 2, BUS: 2})
                     self.assertNotIn("synthetic-secret", log.getvalue())
 
-    def test_unverified_layout_bindings_reject_both_historical_pairs(self):
+    def test_unverified_layout_bindings_reject_every_historical_pair(self):
         alias = b"from os import X_OK as PLANNER_LAYOUT_VERSION"
         for target in [
             alias,
@@ -163,9 +162,9 @@ class PlannerTests(unittest.TestCase):
                 gate.releases.cache_clear()
                 with contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline),
-                                     {HUB: 2, AGENT: 2})
+                                     {HUB: 2, AGENT: 2, BUS: 2})
 
-    def test_crashed_or_timed_out_planner_makes_both_binaries_incompatible(self):
+    def test_crashed_or_timed_out_planner_makes_every_binary_incompatible(self):
         planners = {OLD: CRASHING_PLANNER, PARENT: b"raise SystemExit(3)", HEAD: planner([])}
         with fake_git(planners, timeouts={HEAD}):
             for sha, logged in [(OLD, "exited with 1"), (PARENT, "exited with 3"), (HEAD, "timed out")]:
@@ -176,9 +175,9 @@ class PlannerTests(unittest.TestCase):
                         self.assertEqual(gate.releases(sha, self.deadline), list(gate.BINARIES))
                     self.assertIn(f"{sha}: historical planner {logged}", stderr.getvalue())
             gate.releases.cache_clear()
-            # Never an empty plan: the newest complete pair stays incompatible for both binaries.
+            # Never an empty plan: the newest complete pair stays incompatible for every binary.
             with contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), {HUB: 2, AGENT: 2})
+                self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS, self.deadline), {HUB: 2, AGENT: 2, BUS: 2})
 
     def test_extraction_failures_and_malformed_plans_still_raise(self):
         def unreadable(command, **kwargs):
@@ -200,7 +199,7 @@ class PlannerTests(unittest.TestCase):
                     gate.releases(OLD, self.deadline)
 
     def test_agent_requires_both_linux_x86_64_and_linux_aarch64_pairs(self):
-        hub = pair(HUB, HEAD)
+        hub = pair(HUB, HEAD) + pair(BUS, HEAD)
         x86_only = pair(AGENT, HEAD, platforms=("linux-x86_64",))
         arm64_only = pair(AGENT, HEAD, platforms=("linux-aarch64",))
         both = pair(AGENT, HEAD)
@@ -387,7 +386,7 @@ class DeploymentTests(unittest.TestCase):
         """wait_for_builds() with both servers covered. A test of the servers calls it itself."""
         real = gate.published_assets
         with patch.object(gate, "published_assets", side_effect=lambda: [*real(), *servers(HEAD)]):
-            gate.wait_for_builds(CHAIN, **options)
+            gate.wait_for_builds(CHAIN, gate.SUPPLEMENT_BINARIES, **options)
 
     def all_made(self, sha):
         """Every file that is there came from an accepted build."""
@@ -481,6 +480,37 @@ class DeploymentTests(unittest.TestCase):
         self.wait()
         self.sleep.assert_called_once_with(15)
         self.assertIn(f"actions/workflows/ci.yml/runs?head_sha={PARENT}&event=push&per_page=100", self.api_paths)
+
+    def test_the_bus_the_fleet_needs_is_waited_for_until_its_bare_pair_is_there(self):
+        # An overlapping push finished first: the parent, which changed the bus, still builds it.
+        self.plan.side_effect = lambda sha, deadline: [BUS] if sha == OLD else []
+        others = pair(HUB, HEAD) + pair(AGENT, HEAD)
+        bus = pair(BUS, PARENT)
+        archive = [{**row, "name": row["name"].replace("x86_64", "x86_64.tar.gz")} for row in bus]
+        for old in ([], pair(BUS, OLD)):
+            with self.subTest(old=bool(old)):
+                self.sleep.reset_mock()
+                self.recent_runs = [{"head_sha": PARENT, "status": "in_progress"}]
+                self.assets.side_effect = [others + old, others + old + archive, others + old + bus[:1], others + old + bus]
+                gate.wait_for_builds(CHAIN)
+                self.assertEqual(self.sleep.call_args_list, [call(15)] * 3)
+
+    def test_a_missing_or_incompatible_bus_nobody_builds_refuses_the_deploy(self):
+        self.plan.side_effect = lambda sha, deadline: [BUS] if sha == OLD else []
+        others = pair(HUB, HEAD) + pair(AGENT, HEAD) + pair("orbit-dns", HEAD)
+        for old, words in ((pair(BUS, OLD), f"incompatible pair at {OLD}"), ([], "no complete pair")):
+            with self.subTest(words=words):
+                self.published = others + old
+                with self.assertRaisesRegex(SystemExit, f"orbit-bus at {HEAD}.*{words}"):
+                    gate.wait_for_builds(CHAIN)
+
+    def test_a_missing_dns_server_holds_no_deploy_back(self):
+        self.published = pair(HUB, HEAD) + pair(AGENT, HEAD) + pair(BUS, HEAD)
+        gate.wait_for_builds(CHAIN)
+        self.sleep.assert_not_called()
+        # It is still no coverage: an older push that changed orbit-dns must not end without a build because of it.
+        with self.assertRaisesRegex(SystemExit, f"orbit-dns at {HEAD}.*no complete pair"):
+            gate.wait_for_builds(CHAIN, gate.SUPPLEMENT_BINARIES)
 
     def test_new_build_and_unchanged_ancestor(self):
         self.published = pair(HUB, HEAD) + pair(AGENT, OLD)
@@ -582,7 +612,7 @@ class DeploymentTests(unittest.TestCase):
 
     def test_waits_for_fresh_agent_pair_after_crashed_planner(self):
         self.stale_agent({PARENT: planner([])})
-        stale = pair(HUB, HEAD) + pair(AGENT, OLD)
+        stale = pair(HUB, HEAD) + pair(AGENT, OLD) + pair(BUS, HEAD)
         self.assets.side_effect = [stale, stale + pair(AGENT, PARENT)]
         self.recent_runs = [{"head_sha": PARENT, "status": "in_progress"}]
         self.wait()
@@ -635,7 +665,7 @@ class DeploymentTests(unittest.TestCase):
         archive = [{"name": name + ext, "state": "uploaded", "size": 42, "digest": f"sha256:{digest}",
                     "uploader": {"login": gate.PUBLISHER}} for ext, digest in (
                         ("", "a" * 64), (".sha256", hashlib.sha256(f"{'a' * 64}  {name}\n".encode()).hexdigest()))]
-        agent = pair(AGENT, HEAD)
+        agent = pair(AGENT, HEAD) + pair(BUS, HEAD)
         self.published = archive
         self.assertEqual(gate.missing_pairs(CHAIN, archive + agent, 900), {})
         self.assertEqual(gate.missing_pairs(CHAIN, archive[:1] + pair(HUB, HEAD)[1:] + agent, 900), {HUB: 3})
@@ -649,6 +679,13 @@ class DeploymentTests(unittest.TestCase):
               patch.object(subprocess, "check_output", return_value="\n".join(chain))):
             gate.emit_supplement_plan()
         return dict(line.split("=", 1) for line in out.getvalue().splitlines()), err.getvalue()
+
+    def test_unreadable_assets_rebuild_every_binary(self):
+        # Not only the fleet's: orbit-dns can be what a superseded push left.
+        with patch.object(gate, "published_assets", side_effect=OSError("synthetic")):
+            outputs, _ = self.emit_plan([], {"GITHUB_SHA": HEAD})
+        self.assertEqual(json.loads(outputs["releases"]), [HUB, AGENT, "orbit-dns", BUS])
+        self.assertEqual({outputs[f"{name}_changed"] for name in ("hub", "agent", "dns", "bus")}, {"true"})
 
     # ---- admission: one build at a time, and only the newest eligible push that waits -----------------------------
 
@@ -1375,43 +1412,57 @@ class DeploymentTests(unittest.TestCase):
         # A planner that cannot answer selects the binary instead of dropping it.
         self.current_plan.side_effect = lambda sha, deadline: None
         outputs, _ = self.emit_plan(OLD_PAIRS + servers(OLD), self.ENV)
-        self.assertEqual(json.loads(outputs["releases"]), ["orbit-dns", "orbit-bus"])
+        self.assertEqual(json.loads(outputs["releases"]), ["orbit-dns"])
+        self.plan.side_effect = lambda sha, deadline: list(gate.BINARIES)  # As releases() answers for a crash.
+        outputs, _ = self.emit_plan(OLD_PAIRS + servers(OLD), self.ENV)
+        self.assertEqual(json.loads(outputs["releases"]), list(gate.SUPPLEMENT_BINARIES))
 
     def test_readiness_covers_the_servers_too(self):
         """No push reports success while it leaves out an owed server."""
         for server in ("orbit-dns", "orbit-bus"):
             with self.subTest(server):
                 self.current_plan.side_effect = lambda sha, deadline: [server] if sha == OLD else []
-                self.plan.side_effect = lambda sha, deadline: []
+                self.plan.side_effect = lambda sha, deadline: [b for b in [server] if b in gate.BINARIES and sha == OLD]
                 self.published = OLD_PAIRS + servers(OLD)
                 with self.assertRaisesRegex(SystemExit, f"{server} at {HEAD}"):
-                    gate.wait_for_builds(CHAIN)
+                    gate.wait_for_builds(CHAIN, gate.SUPPLEMENT_BINARIES)
                 self.published += pair(server, HEAD)
-                gate.wait_for_builds(CHAIN, own=[server])
+                gate.wait_for_builds(CHAIN, gate.SUPPLEMENT_BINARIES, own=[server])
+
+    def test_a_deployment_needs_the_fleets_binaries_and_coverage_needs_all(self):
+        env = {"GITHUB_SHA": HEAD, "GITHUB_RUN_ID": "5", "PUBLISHED": '["orbit-hub"]', "BUILT": '{"a":"b"}'}
+        for arguments, binaries in (([], [HUB, AGENT, BUS]), (["--covered"], [HUB, AGENT, "orbit-dns", BUS])):
+            with (self.subTest(arguments=arguments), patch.dict(gate.os.environ, env),
+                  patch.object(gate.sys, "argv", ["main_deploy_ready.py", *arguments]),
+                  patch.object(gate.publishing, "enabled", return_value=True),
+                  patch.object(subprocess, "check_output", return_value="\n".join(CHAIN)),
+                  patch.object(gate, "wait_for_builds") as wait):
+                gate.main()
+                wait.assert_called_once_with(CHAIN, tuple(binaries), own_run=5, own=[HUB], built={"a": "b"})
 
     def test_readiness_takes_this_runs_own_publication_and_nobody_elses_word(self):
         self.real_releasable()
         self.sha_runs = {OLD: [push_run(1, OLD, status="completed")], HEAD: [push_run(5, HEAD)]}
         self.run_jobs = {(1, 1): producer(gate.SUPPLEMENT_BINARIES), (5, 1): producer([HUB], ready=None)}
         self.published = OLD_PAIRS + servers(OLD) + pair(HUB, HEAD)
-        gate.wait_for_builds(CHAIN, own_run=5, own=[HUB])
+        gate.wait_for_builds(CHAIN, gate.SUPPLEMENT_BINARIES, own_run=5, own=[HUB])
         # Its publish job hands over the same without another request to GitHub.
         built = publication(HEAD, [HUB])
         self.notices = {row["id"]: [] for row in self.run_jobs[5, 1]}
         with self.assertRaisesRegex(SystemExit, "orbit-hub"):
-            gate.wait_for_builds(CHAIN, own_run=5, own=[HUB])
-        gate.wait_for_builds(CHAIN, own_run=5, own=[HUB], built=built)
+            gate.wait_for_builds(CHAIN, gate.SUPPLEMENT_BINARIES, own_run=5, own=[HUB])
+        gate.wait_for_builds(CHAIN, gate.SUPPLEMENT_BINARIES, own_run=5, own=[HUB], built=built)
         for lie in ({}, dict([*built.items()][:1]), built | {next(iter(built)): "sha256:" + "e" * 64}):
             with self.assertRaisesRegex(SystemExit, "orbit-hub"):
-                gate.wait_for_builds(CHAIN, own_run=5, own=[HUB], built=lie)
+                gate.wait_for_builds(CHAIN, gate.SUPPLEMENT_BINARIES, own_run=5, own=[HUB], built=lie)
         self.sleep.assert_not_called()
         self.notices = {}
         with self.assertRaisesRegex(SystemExit, "orbit-hub"):
-            gate.wait_for_builds(CHAIN, own_run=5, own=[])
+            gate.wait_for_builds(CHAIN, gate.SUPPLEMENT_BINARIES, own_run=5, own=[])
         # GitHub shows the digest of a fresh upload a moment late.
         late = [row | {"digest": None} for row in pair(HUB, HEAD)]
         self.assets.side_effect = [OLD_PAIRS + servers(OLD) + late, self.published]
-        gate.wait_for_builds(CHAIN, own_run=5, own=[HUB])
+        gate.wait_for_builds(CHAIN, gate.SUPPLEMENT_BINARIES, own_run=5, own=[HUB])
         self.sleep.assert_called_once_with(15)
 
     def foreign(self, binary, sha, platforms=None):
@@ -1448,11 +1499,11 @@ class DeploymentTests(unittest.TestCase):
                             if platforms and own:
                                 continue  # It would have added the missing half, and GitHub shows it later.
                             with self.assertRaisesRegex(SystemExit, f"{binary} at {HEAD}"):
-                                gate.wait_for_builds(CHAIN, own_run=5, own=own, built=built)
+                                gate.wait_for_builds(CHAIN, gate.SUPPLEMENT_BINARIES, own_run=5, own=own, built=built)
                         self.sleep.assert_not_called()
                         self.published += [row for row in pair(binary, HEAD) if platforms and platforms[0] not in row["name"]]
                         with self.assertRaisesRegex(SystemExit, f"{binary} at {HEAD}"):
-                            gate.wait_for_builds(CHAIN, own_run=5, own=[binary], built=publication(HEAD, [binary]))
+                            gate.wait_for_builds(CHAIN, gate.SUPPLEMENT_BINARIES, own_run=5, own=[binary], built=publication(HEAD, [binary]))
                         # The next push builds at its own commit and is ready.
                         chain = ["next", *CHAIN]
                         self.sha_runs["next"] = [push_run(6, "next")]
@@ -1461,12 +1512,12 @@ class DeploymentTests(unittest.TestCase):
                         outputs, _ = self.emit_plan(self.published, self.ENV | {"GITHUB_SHA": "next", "GITHUB_RUN_ID": "6"}, chain=chain)
                         self.assertEqual(json.loads(outputs["releases"]), [binary])
                         self.published += pair(binary, "next")
-                        gate.wait_for_builds(chain, own_run=6, own=[binary], built=publication("next", [binary]))
+                        gate.wait_for_builds(chain, gate.SUPPLEMENT_BINARIES, own_run=6, own=[binary], built=publication("next", [binary]))
                     else:
                         with self.assertRaisesRegex(SystemExit, f"{binary} at {HEAD}"):
-                            gate.wait_for_builds(CHAIN, own_run=5)
+                            gate.wait_for_builds(CHAIN, gate.SUPPLEMENT_BINARIES, own_run=5)
                         self.published += pair(binary, HEAD)
-                        gate.wait_for_builds(CHAIN, own_run=5, own=[binary], built=publication(HEAD, [binary]))
+                        gate.wait_for_builds(CHAIN, gate.SUPPLEMENT_BINARIES, own_run=5, own=[binary], built=publication(HEAD, [binary]))
 
     def test_a_duplicate_goes_through_the_real_publisher_without_laundering_what_it_finds(self):
         """Run 2 of a commit finds a Hub that no build accounts for. It builds, publish() keeps the file as it keeps
@@ -1523,10 +1574,10 @@ class DeploymentTests(unittest.TestCase):
                 self.assertNotEqual(built[name], before[name])
                 self.published = listed(fake)
                 if first:
-                    gate.wait_for_builds(chain, own_run=2, own=[HUB], built=built)
+                    gate.wait_for_builds(chain, gate.SUPPLEMENT_BINARIES, own_run=2, own=[HUB], built=built)
                     continue
                 with self.assertRaisesRegex(SystemExit, f"{HUB} at {sha}"):
-                    gate.wait_for_builds(chain, own_run=2, own=[HUB], built=built)
+                    gate.wait_for_builds(chain, gate.SUPPLEMENT_BINARIES, own_run=2, own=[HUB], built=built)
                 # Also if that check had passed for whatever reason, no later push takes the file for covered.
                 self.run_jobs[2, 1] = [row | {"conclusion": "success"} for row in self.run_jobs[2, 1]
                                        if row["name"] not in (gate.LINUX_ARM64_AGENT_JOB, gate.DARWIN_AGENT_JOB)]
@@ -1546,21 +1597,21 @@ class DeploymentTests(unittest.TestCase):
         self.sha_runs = {OLD: [push_run(1, OLD, status="completed")], HEAD: [rerun]}
         self.published = pair(HUB, HEAD) + pair(AGENT, OLD) + servers(OLD)
         self.run_jobs = {(1, 1): producer([AGENT, "orbit-dns", "orbit-bus"]), (5, 1): first, (5, 2): second}
-        gate.wait_for_builds(CHAIN, own_run=5, own=[HUB], built=json.loads(self.notices[other][0]["message"])["assets"])
+        gate.wait_for_builds(CHAIN, gate.SUPPLEMENT_BINARIES, own_run=5, own=[HUB], built=json.loads(self.notices[other][0]["message"])["assets"])
         self.assertEqual(gate.releasable(HEAD)[f"orbit-hub-{HEAD}-linux-x86_64"],
                          {publication(HEAD, [HUB])[f"orbit-hub-{HEAD}-linux-x86_64"], "sha256:" + "e" * 64})
         # An attempt that did not build, or not on an allowed runner, accounts for nothing.
         for change in ({"conclusion": "failure"}, {"labels": ["self-hosted"]}, {"run_attempt": 2}):
             self.run_jobs[5, 1] = [row | change if row["name"] == gate.LINUX_JOB else row for row in first]
             with self.subTest(change=change), self.assertRaisesRegex(SystemExit, "orbit-hub"):
-                gate.wait_for_builds(CHAIN, own_run=5, own=[HUB], built={})
+                gate.wait_for_builds(CHAIN, gate.SUPPLEMENT_BINARIES, own_run=5, own=[HUB], built={})
         for change in ({"labels": ["self-hosted"]}, {"labels": None}, {"run_attempt": 2}):
             self.run_jobs[5, 1] = [row | change if row["name"] == gate.PUBLISH_JOB else row for row in first]
             with self.subTest(publish=change), self.assertRaisesRegex(SystemExit, "orbit-hub"):
-                gate.wait_for_builds(CHAIN, own_run=5, own=[HUB], built={})
+                gate.wait_for_builds(CHAIN, gate.SUPPLEMENT_BINARIES, own_run=5, own=[HUB], built={})
         self.run_jobs[5, 1] = [row | {"conclusion": "failure"} if row["name"] == gate.VERDICT_JOB else row for row in first]
         with self.assertRaisesRegex(SystemExit, "orbit-hub"):
-            gate.wait_for_builds(CHAIN, own_run=5, own=[HUB], built={})
+            gate.wait_for_builds(CHAIN, gate.SUPPLEMENT_BINARIES, own_run=5, own=[HUB], built={})
 
     def test_readiness_never_waits_for_a_superseded_push(self):
         """PARENT gave way and still runs its other jobs. It never gets a pair, so waiting for one is pointless."""
@@ -1716,7 +1767,7 @@ class DeploymentTests(unittest.TestCase):
         # A sound pair that was never released does not count itself, but nothing speaks against it while it fits.
         self.unreleased = {PARENT}
         self.assertEqual(gate.missing_pairs(CHAIN, pair(HUB, PARENT) + OLD_PAIRS, 900), {})
-        self.assertEqual(gate.missing_pairs(CHAIN, pair(HUB, PARENT) + pair(AGENT, OLD), 900), {HUB: 3})
+        self.assertEqual(gate.missing_pairs(CHAIN, pair(HUB, PARENT) + pair(AGENT, OLD) + pair(BUS, OLD), 900), {HUB: 3})
 
     def test_a_red_pair_in_front_of_a_revert_is_replaced(self):
         """G is verified. A changed a binary and left its whole pair, but its check is red. B reverts that, and docs-only
@@ -1733,13 +1784,13 @@ class DeploymentTests(unittest.TestCase):
                     assets = OLD_PAIRS + servers(OLD) + front
                     self.published = assets
                     with self.assertRaisesRegex(SystemExit, f"{binary} at c"):
-                        gate.wait_for_builds(chain[1:])
+                        gate.wait_for_builds(chain[1:], gate.SUPPLEMENT_BINARIES)
                     outputs, _ = self.emit_plan(assets, self.ENV | {"GITHUB_SHA": "c"}, chain=chain[1:])
                     self.assertEqual(json.loads(outputs["releases"]), [binary])
                     # Changes are still counted from G, the last verified one, and never from the red commit.
                     self.assertEqual(outputs["supplement_agent_base"], OLD if binary == AGENT else "")
                     self.published = assets + pair(binary, "c")
-                    gate.wait_for_builds(chain[1:], own=[binary])
+                    gate.wait_for_builds(chain[1:], gate.SUPPLEMENT_BINARIES, own=[binary])
                     outputs, _ = self.emit_plan(self.published, self.ENV | {"GITHUB_SHA": "d"}, chain=chain)
                     self.assertEqual(json.loads(outputs["releases"]), [])
                     # Without the revert's older verified pair it is the same, and without a revert as well.

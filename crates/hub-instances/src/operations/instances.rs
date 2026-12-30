@@ -294,26 +294,32 @@ pub(super) async fn publish_routes(
     i: &Instance,
 ) -> Result<Option<String>, JobError> {
     let routes = rdb::for_instance(i.id).await.map_err(db_err)?;
-    let ids: Vec<i64> = routes
-        .iter()
-        .filter(|r| r.status == "pending")
-        .map(|r| r.id)
-        .collect();
+    let private = |r: &rdb::Route| r.publication == "private";
     let member = routes
         .iter()
-        .any(|r| r.publication == "private" && matches!(r.status.as_str(), "pending" | "active"))
+        .any(|r| private(r) && matches!(r.status.as_str(), "pending" | "active"))
         .then_some(i.node.as_str());
     let cluster = super::cluster_routes::RouteChanges::lock(state, member).await?;
-    if ids.is_empty() {
+    let pending: Vec<rdb::Route> = routes
+        .into_iter()
+        .filter(|r| r.status == "pending")
+        .collect();
+    if pending.is_empty() {
         cluster.refresh().await?;
         return Ok(None);
     }
-    crate::api::routes::converge_step(state, &i.node, &ids, None, "publish")
+    let published = async {
+        if pending.iter().any(private) {
+            cluster.open_members().await?;
+        }
+        crate::api::routes::publish_step(state, &i.node, &pending, "publish").await
+    };
+    published
         .await
-        .map_err(|e| e.map_message(|text| format!("route: {text}")))?;
+        .map_err(|e: JobError| e.map_message(|text| format!("route: {text}")))?;
     crate::db::transaction(async |_| {
-        for id in ids {
-            rdb::set_status(id, "active", Utc::now()).await?;
+        for route in &pending {
+            rdb::set_status(route.id, "active", Utc::now()).await?;
         }
         Ok(())
     })
@@ -428,7 +434,7 @@ pub(super) async fn withdraw_routes(
         }
     }
     let res = if plan.contact {
-        let converge = crate::api::routes::converge_step(state, &node, &[], None, step);
+        let converge = crate::api::routes::converge_step(state, &node, step);
         phases.run_async("caddy", converge).await
     } else {
         Ok(Value::Null)
