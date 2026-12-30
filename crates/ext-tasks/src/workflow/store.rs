@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use orbit_extension::{AcceptedTaskTurn, HostResult, Refusal};
 use orbit_proto::{
     conn::{LineDiff, Usage},
@@ -224,12 +224,14 @@ pub(crate) async fn agents(task: i64, work: Option<i64>) -> HostResult<Vec<Agent
 
 /// Stores the metrics Conn reported for exactly `agent`'s conversation `conversation` on `environment`, on the agent's
 /// row and on that conversation's own record. A reply about a conversation the agent no longer holds is stale, from an
-/// earlier attempt, and changes neither.
+/// earlier attempt, and changes neither. A reply asked for (`asked_at`) before the stored one was is late and changes
+/// neither. Called inside a transaction.
 pub(crate) async fn save_metrics(
     agent: i64,
     (environment, conversation): (&str, &str),
     usage: Option<&Usage>,
     diff: Option<&LineDiff>,
+    asked_at: DateTime<Utc>,
 ) -> HostResult<()> {
     let usage = usage.map(encode).transpose()?;
     let diff = diff.map(encode).transpose()?;
@@ -239,17 +241,22 @@ pub(crate) async fn save_metrics(
         conversation,
         usage.as_deref(),
         diff.as_deref(),
+        asked_at,
     )
     .await?;
     sql(
         "UPDATE task_agents SET usage = coalesce(?4, usage), line_diff = coalesce(?5, line_diff)
-         WHERE id = ?1 AND environment_id = ?2 AND conversation_id = ?3",
+         WHERE id = ?1 AND environment_id = ?2 AND conversation_id = ?3
+           AND NOT EXISTS (SELECT 1 FROM task_agent_conversations
+                           WHERE agent_id = ?1 AND environment_id = ?2 AND conversation_id = ?3
+                             AND metrics_updated_at > ?6)",
     )?
     .bind(agent)
     .bind(environment)
     .bind(conversation)
     .bind(usage)
     .bind(diff)
+    .bind(ts(asked_at))
     .statement()
     .await
     .map_err(crate::database_error)?;

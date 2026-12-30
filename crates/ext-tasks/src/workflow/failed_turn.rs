@@ -303,7 +303,13 @@ pub(crate) async fn retry_failed_turn(
     };
     let judged = match (coords.instance_id, &coords.conn_ref) {
         (Some(instance), Some((environment, thread))) => match host
-            .task_turn_status(instance, environment, thread, run)
+            .task_turn_status(
+                instance,
+                environment,
+                thread,
+                run,
+                coords.base_commit.as_deref(),
+            )
             .await?
         {
             TaskTurnStatus::Active { activity, .. } => {
@@ -473,5 +479,6 @@ async fn waiting_coords(task: i64, run: &str) -> HostResult<Option<ActiveTurnCoo
             .await?
             .and_then(|binding| binding.instance_id),
         conn_ref: agent.environment_id.zip(agent.conversation_id),
+        base_commit: tasks_store::actual_base(task).await?.0,
     }))
 }

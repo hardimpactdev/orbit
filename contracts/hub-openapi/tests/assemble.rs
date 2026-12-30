@@ -998,6 +998,17 @@ fn task_list_documents_summary_lanes_and_page_totals() {
         assert_eq!(fields[name]["type"], kind, "{name}");
         assert_eq!(fields[name], schemas["Task"]["properties"][name], "{name}");
     }
+    // Both are live, and the reads that show them say so with their charts.
+    for name in ["tokens", "line_diff"] {
+        let text = fields[name]["description"].as_str().expect("description");
+        assert!(text.contains("about every 20 seconds"), "{name}");
+        for flow in [
+            include_str!("../../../docs/flows/task/list.mmd"),
+            include_str!("../../../docs/flows/task/show.mmd"),
+        ] {
+            assert!(flow.contains(&format!("`{name}`")), "{name}");
+        }
+    }
     for name in ["state", "checks"] {
         let field = &fields["pull_request"]["properties"][name];
         assert_eq!(field["type"], json!(["string", "null"]), "{name}");

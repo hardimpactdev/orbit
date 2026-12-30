@@ -858,6 +858,7 @@ async fn refuses_recovery_when_late_acceptance_or_settlement_races_instance_chec
         last_progress_at: Some(Utc::now()),
         baseline_progress: None,
         progress: None,
+        checkpoint: None,
         ended_at: None,
     };
     store::save(task.id, &wf).await.unwrap();

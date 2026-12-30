@@ -447,6 +447,15 @@ fn usage(missing: u64) -> String {
     .to_string()
 }
 
+/// Usage of a conversation whose first turn has reported nothing yet.
+fn unstarted() -> String {
+    let mut usage: Value = serde_json::from_str(&usage(1)).unwrap();
+    for (_, count) in usage["totals"].as_object_mut().unwrap() {
+        *count = json!(0);
+    }
+    usage.to_string()
+}
+
 async fn agent(task: i64, role: &str, own: Option<String>, conversations: &[Option<String>]) {
     let agent: i64 = store::sql(
         "INSERT INTO task_agents (task_id, scope_id, role, scope, provider, model, effort, state, created_at, usage)
@@ -484,14 +493,20 @@ async fn a_task_sums_its_known_usage_and_counts_its_objectives(_app: Application
     let shown = show(id).await.unwrap();
     assert_eq!(shown["tokens"], Value::Null);
     assert_eq!(shown["objective_counts"], json!({"checked": 0, "total": 1}));
-    agent(id, "implementer", Some(usage(1)), &[Some(usage(1)), None]).await;
+    agent(
+        id,
+        "starting",
+        Some(unstarted()),
+        &[Some(unstarted()), None],
+    )
+    .await;
     assert_eq!(show(id).await.unwrap()["tokens"], Value::Null);
     // Its kept conversations replace the agent's own snapshot, and an agent without one counts its own.
     agent(
         id,
         "reviewer",
         Some(usage(0)),
-        &[Some(usage(0)), Some(usage(1)), Some(usage(0))],
+        &[Some(usage(0)), Some(unstarted()), Some(usage(0))],
     )
     .await;
     agent(id, "fixer", Some(usage(0)), &[]).await;
@@ -520,6 +535,102 @@ async fn a_task_sums_its_known_usage_and_counts_its_objectives(_app: Application
     // A task from before objectives has no counts.
     run("UPDATE tasks SET objectives = NULL").await;
     assert_eq!(show(id).await.unwrap()["objective_counts"], Value::Null);
+}
+
+/// `tokens` and `line_diff` of task `id`, which the list, the summary and the task read must agree on.
+async fn live(reader: Reader<'_>, id: i64) -> [Value; 2] {
+    let shown = read(reader, id).await.unwrap();
+    let full = page(reader, json!({})).await;
+    let summary = page(reader, json!({"view": "summary"})).await;
+    for list in [&full, &summary] {
+        let rows = list["data"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["id"] == id).unwrap();
+        for field in ["tokens", "line_diff"] {
+            assert_eq!(row[field], shown[field], "{field}");
+        }
+    }
+    ["tokens", "line_diff"].map(|field| shown[field].clone())
+}
+
+/// Stores what conversation `thread` of the implementer reported, `minute` minutes into the hour.
+async fn reported(thread: i64, minute: u32, usage: Option<String>, lines: (u64, u64)) {
+    store::sql(
+        "UPDATE task_agent_conversations SET usage = ?2, line_diff = ?3, metrics_updated_at = ?4
+         WHERE conversation_id = ?1 AND agent_id = (SELECT id FROM task_agents WHERE role = 'implementer')",
+    )
+    .unwrap()
+    .bind(thread.to_string())
+    .bind(usage)
+    .bind(
+        json!({"threadId": "t", "turns": 0, "files": 1, "additions": lines.0, "deletions": lines.1})
+            .to_string(),
+    )
+    .bind(format!("2026-12-02 10:{minute:02}:00+00:00"))
+    .statement()
+    .await
+    .unwrap();
+}
+
+#[laravel::test(app = app)]
+async fn a_running_task_shows_its_live_tokens_and_lines_until_its_pull_request_is_observed(
+    _app: Application,
+) {
+    projects().await;
+    let host = fake("awake").await;
+    let reader = Reader {
+        host: &*host,
+        caller: &orbit_extension::testing::caller("operator"),
+    };
+    let id = created(1).await;
+    store::reserve_instance(id, "copy").await.unwrap();
+    store::provisioned(id, 41, Utc::now()).await.unwrap();
+    let lines =
+        |additions: u64, deletions: u64| json!({"additions": additions, "deletions": deletions});
+    agent(id, "implementer", None, &[None, None]).await;
+    assert_eq!(live(reader, id).await, [Value::Null, Value::Null]);
+    // Nothing changed in the checkout yet: null, never 0.
+    reported(0, 1, Some(usage(0)), (0, 0)).await;
+    assert_eq!(live(reader, id).await, [json!(1237), Value::Null]);
+    reported(0, 2, Some(usage(0)), (0, 4)).await;
+    assert_eq!(live(reader, id).await, [json!(1237), lines(0, 4)]);
+    // A follow-up turn starts in the same conversation: its own usage is missing, what is known stays.
+    reported(0, 3, Some(usage(1)), (7, 4)).await;
+    assert_eq!(live(reader, id).await, [json!(1237), lines(7, 4)]);
+    // A new conversation adds its tokens. Both read the same checkout, so its lines replace the earlier ones.
+    reported(1, 4, Some(unstarted()), (8, 4)).await;
+    assert_eq!(live(reader, id).await, [json!(1237), lines(8, 4)]);
+    reported(1, 5, Some(usage(0)), (9, 4)).await;
+    assert_eq!(live(reader, id).await, [json!(2 * 1237), lines(9, 4)]);
+    // The newest reading decides, also in the older conversation. A reviewer's changes nothing.
+    reported(0, 6, Some(usage(0)), (10, 4)).await;
+    agent(id, "reviewer", None, &[Some(usage(1))]).await;
+    run(
+        "UPDATE task_agent_conversations SET metrics_updated_at = '2026-12-02 11:00:00+00:00',
+         line_diff = '{\"threadId\":\"t\",\"turns\":0,\"files\":0,\"additions\":0,\"deletions\":0}'
+         WHERE agent_id = (SELECT id FROM task_agents WHERE role = 'reviewer')",
+    )
+    .await;
+    assert_eq!(live(reader, id).await, [json!(3 * 1237), lines(10, 4)]);
+
+    // The published pull request counts from its first observation in the Project's current repository on.
+    publication(id, "acme/shop", 1).await;
+    run("INSERT INTO pr_sources (project_id, repository_id, repository) VALUES (1, 500, 'acme/shop')").await;
+    run("INSERT INTO pull_requests (project_id, repository_id, number, url, state, additions, deletions) VALUES
+        (1, 500, 2, 'https://github.com/acme/shop/pull/2', 'open', 90, 90),
+        (1, 400, 1, 'https://github.com/acme/shop/pull/1', 'open', 91, 91)").await;
+    assert_eq!(live(reader, id).await, [json!(3 * 1237), lines(10, 4)]);
+    run("INSERT INTO pull_requests (project_id, repository_id, number, url, state, additions, deletions, is_draft, in_merge_queue)
+         VALUES (1, 500, 1, 'https://github.com/acme/shop/pull/1', 'open', 12, 3, 1, 0)").await;
+    assert_eq!(live(reader, id).await, [json!(3 * 1237), lines(12, 3)]);
+    assert_eq!(
+        flags(reader, &[id]).await,
+        [json!(["open", true, false])],
+        "the pull request keeps its draft and queue state"
+    );
+    // An observed empty diff is known, and later work in the checkout does not replace it.
+    run("UPDATE pull_requests SET additions = 0, deletions = 0 WHERE number = 1").await;
+    reported(1, 7, Some(usage(0)), (50, 5)).await;
+    assert_eq!(live(reader, id).await, [json!(3 * 1237), lines(0, 0)]);
 }
 
 /// `pull-request:list` names the publishing task of each entry through this read.
@@ -552,7 +663,7 @@ async fn a_pull_request_names_the_task_that_published_it(_app: Application) {
     )
     .await;
     agent(tasks[1], "reviewer", Some(usage(0)), &[]).await;
-    agent(tasks[2], "implementer", Some(usage(1)), &[]).await;
+    agent(tasks[2], "implementer", Some(unstarted()), &[]).await;
     store::end(tasks[1], TaskStatus::Completed, Utc::now())
         .await
         .unwrap();

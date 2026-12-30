@@ -517,7 +517,7 @@ async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_aft
         }))).await;
         assert_eq!(status, StatusCode::CREATED, "{price}");
 
-        // Reads never reach Conn: the agent list and the task answer what the last workflow checkpoint stored (nothing
+        // Reads never reach Conn: the agent list and the task answer what the last pull stored (nothing
         // yet), however often, over HTTP and MCP, with no metrics read on the sidecar.
         let agents_path = format!("{T}/{task}/agents");
         for _ in 0..2 {
