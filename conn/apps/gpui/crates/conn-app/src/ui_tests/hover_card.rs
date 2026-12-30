@@ -19,7 +19,7 @@ use super::{
 };
 
 /// The fill painted for the element at `bounds`, and its line, which GPUI may paint in pieces.
-fn painted_card(window: &gpui_kit::Window, bounds: Bounds<Pixels>) -> (Quad, Vec<Quad>) {
+pub(super) fn painted_card(window: &gpui_kit::Window, bounds: Bounds<Pixels>) -> (Quad, Vec<Quad>) {
     let scale = window.scale_factor();
     let close = |a: Pixels, b: Pixels| f32::from(a - b).abs() <= 0.5;
     let boxes: Vec<Quad> = window
