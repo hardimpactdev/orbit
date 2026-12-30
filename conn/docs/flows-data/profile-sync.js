@@ -43,6 +43,8 @@
       "    %%> Fallback safety:",
       "    %%> - While disconnected, `conn-orbit::realtime` tries again and polls every 30s. After each connect, bus move or Hub restart it asks for a full read, and while it is on the bus it does not poll",
       "    %%> - When the Hub refuses the device (`peer.identity_unknown`, `node_access.required`), it stops until the app calls `retry_after_access_refresh`",
+      "    %%> - Conn for Mac then says so in Settings › Connections, keeps what it last read, and stops its own fleet, profile and Project timers too. **Sync now** and every other profile read the user asks for ends that and asks again",
+      "    %%> - A notice comes once. When the fleet read it asks for gets no answer, Conn for Mac reads again after 1, 2, 4, 8 and then every 15 seconds until the Hub answers, and then the tasks and the profile once more",
       "    ClientB->>Orbit: Fetch authoritative settings<br/>GET /api/v1/conn/profiles/{id}/settings",
       "    Orbit-->>ClientB: Updated settings & themes<br/>200 OK",
       "    Note over ClientB: Apply new theme, workspaces, panels, or thread tabs<br/>live UI update without restart",

@@ -22,7 +22,7 @@ use conn_desktop::orbit::{
     OrbitProjectsClient, OrbitSessionStore, OrbitSyncSnapshot, OrbitWorkspace, PANELS_SECTION,
     PROFILE_SCHEMA_VERSION, ProfileAppearance, ProfileAppearanceMode, ProfileError,
     ProfilePanelsSection, ProfileThemeAppearance, ProfileThemeSlot, SectionMeta, SectionPatch,
-    ThemeSlotSource, extract_section, merge_appearance, merge_device_section,
+    TasksErrorReason, ThemeSlotSource, extract_section, merge_appearance, merge_device_section,
     parse_profile_appearance, parse_profile_device_section, parse_profile_panels, to_hub_form,
 };
 use conn_theme::{Appearance, Rgba, ThemeDefinition, theme_from_role_colors};
@@ -178,9 +178,34 @@ pub(crate) fn authorization_withdrawn(error: &ProfileError) -> bool {
     )
 }
 
+/// Why `error` is the Hub refusing this device as a whole, if it is: the same two codes stop
+/// the realtime follower. Another `401` or `403` is about one request.
+#[must_use]
+pub(crate) fn device_refusal(error: &ProfileError) -> Option<TasksErrorReason> {
+    match error {
+        ProfileError::Hub {
+            code,
+            status: 401 | 403,
+            ..
+        } => match code.as_str() {
+            "peer.identity_unknown" => Some(TasksErrorReason::NotANode),
+            "node_access.required" => Some(TasksErrorReason::AccessRequired),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// How long to wait before the fleet is read again after `failures` earlier waits: 1, 2, 4, 8,
+/// then 15 seconds.
+#[must_use]
+pub(crate) fn fleet_retry_pause(failures: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((1 << failures.min(4)).min(15))
+}
+
 /// The Hub a [`HubProjectSync`] reads and writes the Hub's Projects through.
 #[derive(Clone)]
-struct HubServer(Arc<dyn conn_desktop::orbit::HubTransport>);
+pub(crate) struct HubServer(Arc<dyn conn_desktop::orbit::HubTransport>);
 
 impl std::fmt::Debug for HubServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -481,6 +506,17 @@ pub(crate) enum ProfileTrigger {
 }
 
 impl ProfileTrigger {
+    /// Conn started the read by itself. After the Hub refused this device it starts none.
+    pub(crate) const fn is_background(self) -> bool {
+        matches!(self, Self::Startup | Self::Realtime | Self::Renewal)
+    }
+
+    /// Whether the read includes the fleet. ProfileChanged also comes from the follower's poll
+    /// while no notice can arrive; FleetChanged covers instance changes and each reconnect.
+    pub(crate) const fn reads_fleet(self) -> bool {
+        !matches!(self, Self::Renewal | Self::Realtime)
+    }
+
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Startup => "startup",
@@ -599,7 +635,12 @@ pub(crate) struct OrbitSyncState {
     pub(crate) fleet_pending: bool,
     /// Shared by event-driven fleet refreshes and per-viewer token requests.
     pub(crate) fleet_client: Option<OrbitFleetClient>,
+    /// The newest fleet read. Only its answers are applied, and only it tries again.
     pub(crate) fleet_generation: u64,
+    /// The last fleet read got no answer, so what else a notice asked for may be old as well.
+    pub(crate) fleet_away: bool,
+    /// The Hub refused this device: nothing asks it in the background until the user does.
+    pub(crate) refused: Option<TasksErrorReason>,
     pub(crate) sessions: OrbitSessionStore,
     pub(crate) active_server_id: Option<String>,
     pub(crate) connecting_server_id: Option<String>,
@@ -635,6 +676,9 @@ pub(crate) struct OrbitSyncState {
     /// `#[gpui::test]` breaks its `TestScheduler`).
     #[cfg(test)]
     pub(crate) fleet_refreshes_for_test: usize,
+    /// The Hub profile reads go to in tests.
+    #[cfg(test)]
+    pub(crate) profile_hub_for_test: Option<HubServer>,
 }
 
 impl Default for OrbitSyncState {
@@ -673,6 +717,8 @@ impl Default for OrbitSyncState {
             fleet_pending: orbit_sync_enabled_by_env(),
             fleet_client: None,
             fleet_generation: 0,
+            fleet_away: false,
+            refused: None,
             sessions,
             active_server_id: None,
             connecting_server_id: None,
@@ -693,6 +739,8 @@ impl Default for OrbitSyncState {
             profile_fetches: ProfileFetches::default(),
             #[cfg(test)]
             fleet_refreshes_for_test: 0,
+            #[cfg(test)]
+            profile_hub_for_test: None,
         }
     }
 }
@@ -844,6 +892,20 @@ impl OrbitSyncState {
         }
         self.persist_snapshot();
         Some((effects, app_backup, desktop_backup))
+    }
+
+    /// The Hub client for one profile read ([`profile_read_hub`]).
+    pub(crate) fn profile_hub(&self) -> Result<Arc<dyn HubTransport>, ProfileError> {
+        #[cfg(test)]
+        if let Some(hub) = &self.profile_hub_for_test {
+            return Ok(Arc::clone(&hub.0));
+        }
+        profile_read_hub()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_profile_hub(&mut self, hub: Arc<dyn HubTransport>) {
+        self.profile_hub_for_test = Some(HubServer(hub));
     }
 
     pub(crate) fn fleet_client(&mut self) -> Option<OrbitFleetClient> {
@@ -1359,10 +1421,11 @@ async fn timed<T>(future: impl std::future::Future<Output = T>) -> (T, u128) {
 /// Fetches `/me`, then `/profiles`, `/profiles/{id}/settings`, the Orbit Nodes & Instances fleet
 /// and, with a reader, the Hub's `project-sync` snapshot at once.
 pub(crate) async fn fetch_orbit_profile(
+    hub: Result<Arc<dyn HubTransport>, ProfileError>,
     project_sync: Option<ProjectSyncReader>,
     trigger: ProfileTrigger,
 ) -> Result<OrbitFetchResult, ProfileError> {
-    let hub = profile_read_hub()?;
+    let hub = hub?;
     let client = OrbitProfileClient::new(Arc::clone(&hub));
     let (node, me_ms) = timed(client.me()).await;
     read_after_me(hub, node?, me_ms, project_sync, trigger).await
@@ -1408,13 +1471,11 @@ pub(crate) async fn read_after_me(
     let ((profiles, profiles_ms), (fleet, fleet_ms), settings) = tokio::join!(
         timed(client.profiles()),
         timed(async {
-            // ProfileChanged also fires on the fallback timer while NATS is offline.
-            // FleetChanged handles both live instance changes and reconnect catch-up.
-            if matches!(trigger, ProfileTrigger::Renewal | ProfileTrigger::Realtime) {
-                None
-            } else {
+            if trigger.reads_fleet() {
                 // A read that failed is no empty fleet: the last one known stays.
                 fleet_client.list_fleet(Some(&node.name)).await.ok()
+            } else {
+                None
             }
         }),
         settings_then_project_sync,
@@ -2228,6 +2289,38 @@ pub(crate) mod tests {
             ConfirmedHubAccount::of("https://hub.orbit", &unnamed),
             None,
             "a node id never stands in for the account"
+        );
+    }
+
+    #[test]
+    fn fleet_retries_wait_longer_up_to_fifteen_seconds() {
+        let pauses: Vec<u64> = (0..7).map(|n| fleet_retry_pause(n).as_secs()).collect();
+        assert_eq!(pauses, [1, 2, 4, 8, 15, 15, 15]);
+        assert_eq!(fleet_retry_pause(u32::MAX).as_secs(), 15);
+    }
+
+    #[test]
+    fn only_a_refusal_of_the_device_itself_stops_conn() {
+        let hub = |status, code: &str| ProfileError::Hub {
+            code: code.to_owned(),
+            message: "synthetic".to_owned(),
+            status,
+        };
+        for status in [401, 403] {
+            assert_eq!(
+                device_refusal(&hub(status, "peer.identity_unknown")),
+                Some(TasksErrorReason::NotANode)
+            );
+            assert_eq!(
+                device_refusal(&hub(status, "node_access.required")),
+                Some(TasksErrorReason::AccessRequired)
+            );
+            assert_eq!(device_refusal(&hub(status, "peer.origin_forbidden")), None);
+        }
+        assert_eq!(device_refusal(&hub(503, "node_access.required")), None);
+        assert_eq!(
+            device_refusal(&ProfileError::Unreachable("down".to_owned())),
+            None
         );
     }
 

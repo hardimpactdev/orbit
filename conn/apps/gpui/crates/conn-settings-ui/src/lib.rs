@@ -1541,6 +1541,18 @@ impl SettingsModal {
             OrbitSyncStatus::Offline(reason) => {
                 ("Hub unreachable".to_owned(), muted, reason.clone())
             }
+            OrbitSyncStatus::Refused(reason) => (
+                "Access refused".to_owned(),
+                hsla(self.tokens.warning),
+                format!(
+                    "{} Conn shows what it last read and asks nothing more. Once that is fixed in Orbit, choose Sync now.",
+                    match reason {
+                        conn_desktop::orbit::TasksErrorReason::NotANode =>
+                            "The Orbit Hub does not know this Mac as a node.",
+                        _ => "The Orbit Hub refused this Mac: it needs access to the Hub.",
+                    }
+                ),
+            ),
         };
 
         let sync_btn = div()
@@ -1549,6 +1561,7 @@ impl SettingsModal {
                 "settings.orbit.sync-now",
                 "Sync Orbit profile and fleet now",
             )
+            .test_support()
             .px(px(10.0))
             .py(px(5.0))
             .rounded(px(7.0))
@@ -1572,6 +1585,9 @@ impl SettingsModal {
             .gap(px(10.0))
             .child(
                 div()
+                    .id("conn-settings-orbit-status")
+                    .a11y_group("settings.orbit.status", orbit_status_text.clone())
+                    .test_support()
                     .flex()
                     .flex_row()
                     .items_center()

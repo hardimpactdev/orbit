@@ -3,14 +3,19 @@
 use gpui_kit::Context;
 
 use super::ConnMacApp;
-use crate::orbit_sync::{ProfileFetchDone, ProfileRequest, ProfileTrigger};
+use super::tab_sync::worth_retrying;
+use crate::orbit_sync::{
+    OrbitSyncStatus, ProfileFetchDone, ProfileRequest, ProfileTrigger, device_refusal,
+    fleet_retry_pause,
+};
+use conn_desktop::orbit::{ProfileError, ProfileResult, TasksErrorReason};
 
 /// How often the Hub's `project-sync` snapshot is read again between other triggers.
 const PROJECT_SYNC_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl ConnMacApp {
-    /// Listens to app-wide Orbit Hub NATS notices (`FleetChanged`, `ProfileChanged`) on
-    /// the shared `private-orbit` WebSocket so Nodes, Instances, and profiles refresh live.
+    /// Listens to the app-wide Orbit Hub notices (`FleetChanged`, `ProfileChanged`) of the shared
+    /// follower so Nodes, Instances, and profiles refresh live.
     pub(super) fn pump_orbit_realtime(
         mut events: tokio::sync::broadcast::Receiver<conn_desktop::orbit::OrbitRealtimeEvent>,
         cx: &mut Context<'_, Self>,
@@ -66,6 +71,55 @@ impl ConnMacApp {
         .detach();
     }
 
+    /// Takes over each refusal of this device that the shared follower meets.
+    pub(super) fn pump_orbit_refusals(
+        mut refusal: tokio::sync::watch::Receiver<Option<TasksErrorReason>>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let reason = *refusal.borrow_and_update();
+                if let Some(reason) = reason
+                    && this
+                        .update(cx, |app, cx| app.device_refused(reason, cx))
+                        .is_err()
+                {
+                    break;
+                }
+                if refusal.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The Hub refused this device: Conn says so, keeps what it shows, and asks nothing by itself
+    /// until [`Self::retry_orbit_access`].
+    fn device_refused(&mut self, reason: TasksErrorReason, cx: &mut Context<'_, Self>) {
+        self.orbit.refused = Some(reason);
+        self.orbit.status = OrbitSyncStatus::Refused(reason);
+        if reason == TasksErrorReason::NotANode {
+            // Whose Projects these are is no longer known. A Mac without Hub authority may still
+            // have access to its own.
+            self.withdraw_project_identity(cx);
+        }
+        self.orbit.fleet_pending &= self.orbit.is_used_here();
+        self.advance_draft_machine(cx);
+        self.refresh_settings_orbit_info(cx);
+        cx.notify();
+    }
+
+    /// The user has Conn ask the Hub again, so this device's access may have been refreshed. The
+    /// follower that stopped goes on; no other one starts. Returns whether the Hub had refused it.
+    fn retry_orbit_access(&mut self) -> bool {
+        let refused = self.orbit.refused.take().is_some();
+        if refused {
+            self.orbit_tasks.retry_after_access_refresh();
+        }
+        refused
+    }
+
     /// Checks the current profile binding periodically so the follower can pick up changes.
     pub(super) fn start_orbit_profile_channel_renewal(cx: &mut Context<'_, Self>) {
         cx.spawn(async move |this, cx| {
@@ -104,7 +158,7 @@ impl ConnMacApp {
     /// Reads the Hub's projects, icons and filings once (`GET /api/v1/project-sync`) and applies
     /// the snapshot when it validated whole; a failure keeps the last one.
     pub(crate) fn refresh_project_sync(&mut self, cx: &mut Context<'_, Self>) {
-        if !crate::orbit_sync::orbit_sync_enabled_by_env() {
+        if self.orbit.refused.is_some() || !crate::orbit_sync::orbit_sync_enabled_by_env() {
             return;
         }
         let Some(reader) = self.orbit.project_sync.reader() else {
@@ -213,8 +267,13 @@ impl ConnMacApp {
         self.shell.set_hub_environment_ids(ids);
     }
 
-    /// Background refresh of the Orbit Nodes & Instances fleet triggered by Orbit NATS notices.
+    /// Background refresh of the Orbit Nodes & Instances fleet. A notice comes once, so a read the
+    /// Hub does not answer is tried again until it does, a newer refresh replaces this one, or the
+    /// Hub refuses this device. The last fleet stays meanwhile.
     pub(super) fn refresh_orbit_fleet(&mut self, cx: &mut Context<'_, Self>) {
+        if self.orbit.refused.is_some() {
+            return;
+        }
         // Tests count the request instead: the Hub is not there, and a Tokio task finishing
         // after a `#[gpui::test]` trips the next test's `TestScheduler`.
         #[cfg(test)]
@@ -227,25 +286,76 @@ impl ConnMacApp {
         };
         self.orbit.fleet_generation += 1;
         let generation = self.orbit.fleet_generation;
-        let local_node = self.orbit.node.as_ref().map(|n| n.name.clone());
-        self.refresh_orbit_nodes(client.clone(), generation, cx);
         cx.spawn(async move |this, cx| {
-            let task = crate::live::RT
-                .spawn(async move { client.list_fleet(local_node.as_deref()).await });
-            if let Ok(Ok(fleet)) = task.await {
-                let _ = this.update(cx, |app, cx| {
-                    // A slower, older response must not restore a stopped VM.
-                    if app.orbit.fleet_generation != generation {
-                        return;
+            let mut failures = 0;
+            loop {
+                let started = this.update(cx, |app, cx| {
+                    if app.orbit.fleet_generation != generation || app.orbit.refused.is_some() {
+                        return None;
                     }
-                    app.orbit.apply_fleet(fleet);
-                    app.sync_linked_environments(cx);
-                    app.refresh_settings_orbit_info(cx);
-                    cx.notify();
+                    let nodes = app.refresh_orbit_nodes(client.clone(), generation, cx);
+                    let local_node = app.orbit.node.as_ref().map(|n| n.name.clone());
+                    let client = client.clone();
+                    let fleet = crate::live::RT
+                        .spawn(async move { client.list_fleet(local_node.as_deref()).await });
+                    Some((nodes, fleet))
                 });
+                let Ok(Some((nodes, fleet))) = started else {
+                    break;
+                };
+                let outcome = fleet
+                    .await
+                    .unwrap_or_else(|err| Err(ProfileError::Unreachable(err.to_string())));
+                let again =
+                    this.update(cx, |app, cx| app.finish_fleet_read(generation, outcome, cx));
+                nodes.await;
+                if !matches!(again, Ok(true)) {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(fleet_retry_pause(failures))
+                    .await;
+                failures += 1;
             }
         })
         .detach();
+    }
+
+    /// Applies the answer to the fleet read of `generation`. Returns whether to read again.
+    fn finish_fleet_read(
+        &mut self,
+        generation: u64,
+        outcome: ProfileResult<conn_desktop::orbit::OrbitFleet>,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        // A slower, older response must not restore a stopped VM.
+        if self.orbit.fleet_generation != generation {
+            return false;
+        }
+        match outcome {
+            Ok(fleet) => {
+                self.orbit.apply_fleet(fleet);
+                self.sync_linked_environments(cx);
+                self.refresh_settings_orbit_info(cx);
+                if std::mem::take(&mut self.orbit.fleet_away) {
+                    // The tasks and the profile were asked for with the fleet, and the Hub was
+                    // away for them too.
+                    self.orbit_tasks.refresh_tasks();
+                    self.sync_orbit_profile(true, ProfileTrigger::Realtime, cx);
+                }
+                cx.notify();
+                false
+            }
+            Err(err) => {
+                if let Some(reason) = device_refusal(&err) {
+                    self.device_refused(reason, cx);
+                    return false;
+                }
+                let again = worth_retrying(&err);
+                self.orbit.fleet_away |= again;
+                again
+            }
+        }
     }
 
     /// Reads the node registry by itself, for the Macs Devices shows: an outage of the Instance or Project registries says
@@ -255,7 +365,7 @@ impl ConnMacApp {
         client: conn_desktop::orbit::OrbitFleetClient,
         generation: u64,
         cx: &mut Context<'_, Self>,
-    ) {
+    ) -> gpui_kit::Task<()> {
         cx.spawn(async move |this, cx| {
             let task = crate::live::RT.spawn(async move { client.list_nodes(None).await });
             if let Ok(Ok(nodes)) = task.await {
@@ -268,7 +378,6 @@ impl ConnMacApp {
                 });
             }
         })
-        .detach();
     }
 
     #[cfg(test)]
@@ -280,6 +389,24 @@ impl ConnMacApp {
     ) {
         self.orbit.fleet_client = Some(hub);
         Self::pump_orbit_realtime(events, cx);
+    }
+
+    /// Reads the profile from `hub`, and takes over what `tasks` and its follower say from now on.
+    #[cfg(test)]
+    pub(crate) fn follow_orbit_for_test(
+        &mut self,
+        hub: std::sync::Arc<dyn conn_desktop::orbit::HubTransport>,
+        tasks: crate::orbit_tasks::OrbitTasksRuntime,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.orbit.install_profile_hub(hub);
+        self.orbit_tasks = std::sync::Arc::new(tasks);
+        Self::pump_orbit_refusals(self.orbit_tasks.refusal(), cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn orbit_status_for_test(&self) -> &OrbitSyncStatus {
+        &self.orbit.status
     }
 
     /// How many fleet re-reads the app requested in this test.
@@ -361,7 +488,8 @@ impl ConnMacApp {
 
     /// Syncs workspaces, appearance, and desktop settings from Orbit Hub on `live::RT`. One
     /// read runs at a time: a request while one runs is read once right after it
-    /// ([`crate::orbit_sync::ProfileFetches`]).
+    /// ([`crate::orbit_sync::ProfileFetches`]). After the Hub refused this device only a read the
+    /// user asked for starts, and it ends the refusal.
     pub(crate) fn sync_orbit_profile(
         &mut self,
         allow_theme_adopt: bool,
@@ -372,6 +500,16 @@ impl ConnMacApp {
             allow_theme_adopt,
             trigger,
         };
+        if trigger.is_background() {
+            if self.orbit.refused.is_some() {
+                return;
+            }
+        } else if self.retry_orbit_access() {
+            // A read from before may still be refused. Its answer says nothing any more.
+            let generation = self.orbit.profile_fetches.supersede();
+            self.start_profile_read(generation, request, cx);
+            return;
+        }
         if let Some(generation) = self.orbit.profile_fetches.request(request) {
             self.start_profile_read(generation, request, cx);
         }
@@ -384,7 +522,11 @@ impl ConnMacApp {
         cx: &mut Context<'_, Self>,
     ) {
         let project_sync = self.begin_profile_fetch(cx);
-        let read = crate::orbit_sync::fetch_orbit_profile(project_sync, request.trigger);
+        let read = crate::orbit_sync::fetch_orbit_profile(
+            self.orbit.profile_hub(),
+            project_sync,
+            request.trigger,
+        );
         self.await_profile_fetch(generation, request, read, false, cx);
     }
 
@@ -420,15 +562,28 @@ impl ConnMacApp {
                 )),
             };
             let _ = this.update(cx, |app, cx| {
-                if fleet_generation != app.orbit.fleet_generation
-                    && let Ok(result) = &mut outcome
-                {
-                    result.fleet = None;
+                let mut fleet_unread = false;
+                if let Ok(result) = &mut outcome {
+                    if fleet_generation != app.orbit.fleet_generation {
+                        result.fleet = None;
+                    } else if result.fleet.is_none() {
+                        fleet_unread = request.trigger.reads_fleet();
+                    } else {
+                        // This answer ends an older read that still tries.
+                        app.orbit.fleet_generation += 1;
+                        if std::mem::take(&mut app.orbit.fleet_away) {
+                            app.orbit_tasks.refresh_tasks();
+                        }
+                    }
                 }
                 if clears_notice {
                     app.orbit.notice = None;
                 }
                 app.finish_profile_fetch(generation, request, outcome, cx);
+                // Another Hub identity starts its own.
+                if fleet_unread && fleet_generation == app.orbit.fleet_generation {
+                    app.refresh_orbit_fleet(cx);
+                }
             });
         })
         .detach();
@@ -445,6 +600,14 @@ impl ConnMacApp {
         else {
             return;
         };
+        // Binding and creating a profile may need more access than this device needs otherwise.
+        if !matches!(
+            request.trigger,
+            ProfileTrigger::Bind | ProfileTrigger::Create
+        ) && let Some(reason) = outcome.as_ref().err().and_then(device_refusal)
+        {
+            self.device_refused(reason, cx);
+        }
         // Most notices are about another section, such as a tab opened elsewhere: they say nothing
         // about the theme shown here.
         let appearance = outcome.as_ref().ok().and_then(|result| {
@@ -458,12 +621,17 @@ impl ConnMacApp {
             && appearance == Some((snapshot.profile_id, snapshot.appearance_version));
         self.finish_orbit_fetch(outcome, request.allow_theme_adopt && !same_theme, cx);
         if let Some((generation, next)) = next {
-            self.start_profile_read(generation, next, cx);
+            if self.orbit.refused.is_some() {
+                let _ = self.orbit.profile_fetches.finish(generation);
+            } else {
+                self.start_profile_read(generation, next, cx);
+            }
         }
     }
 
     /// Binds this device's Orbit Node to `profile_id` and adopts its synced workspaces & themes.
     pub(super) fn bind_orbit_profile(&mut self, profile_id: i64, cx: &mut Context<'_, Self>) {
+        self.retry_orbit_access();
         let generation = self.orbit.profile_fetches.supersede();
         let project_sync = self.begin_profile_fetch(cx);
         let request = ProfileRequest {
@@ -574,6 +742,10 @@ impl ConnMacApp {
                 self.orbit.fleet_pending &= self.orbit.is_used_here();
                 self.advance_draft_machine(cx);
             }
+        }
+        if let Some(reason) = self.orbit.refused {
+            // A read from before the refusal is shown, but the refusal still stands.
+            self.orbit.status = OrbitSyncStatus::Refused(reason);
         }
         // Another profile, Hub or account hides the brief submissions made under the old one.
         self.push_brief_submissions(cx);
@@ -721,6 +893,7 @@ impl ConnMacApp {
 
     /// Creates a new Orbit profile (`POST /profiles`), binds this Node to it, and syncs.
     pub(super) fn create_orbit_profile(&mut self, name: String, cx: &mut Context<'_, Self>) {
+        self.retry_orbit_access();
         self.orbit.notice = Some(format!("Creating Orbit profile \"{name}\"…"));
         let generation = self.orbit.profile_fetches.supersede();
         let project_sync = self.begin_profile_fetch(cx);

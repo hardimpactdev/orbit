@@ -465,8 +465,7 @@ pub(crate) struct ConnMacApp {
     /// terminal run a local shell; any launch Orbit may still connect waits for the Hub-confirmed
     /// server's `terminal.attach` instead.
     offline_demo: bool,
-    /// App-owned Orbit Tasks client & shared NATS follower (`EVENTS` + `PROFILE_NOTICES`),
-    /// independent of whether the Tasks panel is mounted.
+    /// App-owned Orbit Tasks client & shared realtime follower, independent of whether the Tasks panel is mounted.
     orbit_tasks: std::sync::Arc<crate::orbit_tasks::OrbitTasksRuntime>,
     /// Orbit task previews being opened in a Browser tab.
     task_previews: preview::TaskPreviews,
@@ -1440,6 +1439,7 @@ impl ConnMacApp {
             if let Some(rx) = app.orbit_tasks.subscribe_task_invalidations() {
                 Self::pump_panel_route_invalidations(rx, cx);
             }
+            Self::pump_orbit_refusals(app.orbit_tasks.refusal(), cx);
             Self::start_orbit_profile_channel_renewal(cx);
             Self::start_project_sync_refresh(cx);
         }
