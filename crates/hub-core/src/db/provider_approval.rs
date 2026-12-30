@@ -163,3 +163,80 @@ pub async fn changing(node: &str) -> Result<bool> {
     .await?
     .is_some())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+    use orbit_proto::role_settings::LinuxArchitecture;
+
+    async fn upgrade() {
+        db::sql(
+            "DELETE FROM migrations WHERE migration = '2026_12_30_120000_provider_approval_arm64'",
+        )
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+        laravel::db::migrate().await.unwrap();
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn arm_downloads_follow_the_proven_set_while_a_newer_canary_waits(
+        _app: laravel::Application,
+    ) {
+        let full: ApprovedSet =
+            serde_json::from_str(include_str!("../../database/provider-approval-arm64.json"))
+                .unwrap();
+        full.validate().unwrap();
+        assert!(
+            full.releases()
+                .iter()
+                .all(|(_, release)| release.linux_arm64.is_some())
+        );
+        let pair = full.clone().without_linux_arm64();
+        assert_eq!(
+            pair.digest(),
+            "bbbf3d3f61812eaf3561887aba4538ab38fe0764da791d9c9af2029e4c77673c"
+        );
+        let mut other = pair.clone();
+        other.grok.linux_x64.sha256 = "ab".repeat(32);
+        let mut expected = Approval {
+            clis: Some(pair.clone()),
+            first: Some(First {
+                node: "canary".into(),
+                clis: other,
+            }),
+            previous: Some(Previous {
+                clis: pair.clone(),
+                routers: vec![],
+                proven: false,
+            }),
+            rolled_out: true,
+            ..Approval::default()
+        };
+        store(&expected).await.unwrap();
+        upgrade().await;
+        expected.clis = Some(full.clone());
+        expected.previous.as_mut().unwrap().clis = full.clone();
+        let upgraded = load().await.unwrap();
+        assert_eq!(upgraded, expected);
+        assert_eq!(upgraded.template_digest(), Some(pair.digest()));
+        db::insert_node("web", "10.0.0.5", &[], chrono::Utc::now())
+            .await
+            .unwrap();
+        let mut node = db::get_node("web").await.unwrap().unwrap();
+        node.platform = "linux".into();
+        assert_eq!(upgraded.of(&node), Some(pair.clone()));
+        node.settings.linux_architecture = Some(LinuxArchitecture::Aarch64);
+        assert_eq!(upgraded.of(&node), Some(full.clone()));
+
+        expected.first.as_mut().unwrap().clis = pair;
+        store(&expected).await.unwrap();
+        upgrade().await;
+        expected.first.as_mut().unwrap().clis = full;
+        assert_eq!(load().await.unwrap(), expected);
+        upgrade().await;
+        assert_eq!(load().await.unwrap(), expected);
+    }
+}
