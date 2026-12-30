@@ -41,6 +41,9 @@ mod proxy_cli;
 mod schedule_reports;
 #[cfg(target_os = "linux")]
 mod site_metrics;
+#[cfg(all(test, target_os = "linux"))]
+#[allow(dead_code)]
+mod test_bus;
 #[cfg(all(test, unix))]
 mod test_nats;
 // The macOS model forwarder's registry and wiring are plain logic too.
@@ -586,6 +589,8 @@ async fn serve() -> anyhow::Result<()> {
     .context("settle an interrupted agent install")?;
     // Presence and state are raw puts on the node's own KV keys; the node holds no JetStream API.
     let js = async_nats::jetstream::new(client.clone());
+    let uplink =
+        orbit_agent::Uplink::over_nats(client.clone(), &config.subject_prefix, &config.node);
     let direct = ai_forwarder::DirectReady::new(std::sync::Arc::clone(&changed));
     let hub_key = orbit_agent::lane::HubKey::new(config.hub_public_key);
     let facts = observer::Facts::read(
@@ -597,7 +602,7 @@ async fn serve() -> anyhow::Result<()> {
         hub_key.clone(),
     );
     tokio::spawn(observer::run(
-        js.clone(),
+        js,
         orbit_proto::kv::presence_subject(&config.subject_prefix, &config.node),
         facts.clone(),
     ));
@@ -613,6 +618,8 @@ async fn serve() -> anyhow::Result<()> {
     let (registry_ready, websocket_ready) = tokio::sync::watch::channel(false);
     let websocket_apps = tokio::spawn(observer::websocket_apps::run(
         config.clone(),
+        uplink.clone(),
+        connected.clone(),
         std::sync::Arc::clone(&seal),
         enable,
         registry_ready,
@@ -632,9 +639,7 @@ async fn serve() -> anyhow::Result<()> {
         std::sync::Arc::clone(&runs_queued),
     ));
     tokio::spawn(schedule_reports::deliver(
-        client.clone(),
-        config.subject_prefix.clone(),
-        config.node.clone(),
+        uplink.clone(),
         config.roles.clone(),
         std::sync::Arc::clone(&runs_queued),
     ));
@@ -654,8 +659,8 @@ async fn serve() -> anyhow::Result<()> {
         lan_shutdown.clone(),
     ));
     tokio::spawn(observer::state::run(
-        js,
-        orbit_proto::kv::node_state_subject(&config.subject_prefix, &config.node),
+        uplink.clone(),
+        orbit_proto::state::Sequence::default(),
         config.roles.clone(),
         config.node.clone(),
         session_key.clone(),
@@ -674,7 +679,7 @@ async fn serve() -> anyhow::Result<()> {
     // The bulk lane: the offers a former run stored go on, and peers with a ticket may dial in. No order runs yet.
     let lane = orbit_agent::lane::Lane::new(
         &config.node,
-        orbit_agent::lane::over_nats(client.clone(), &config.subject_prefix, &config.node),
+        orbit_agent::lane::over(uplink.clone()),
         hub_key.clone(),
         std::path::Path::new(&config.roles.state),
     );
@@ -711,8 +716,8 @@ async fn serve() -> anyhow::Result<()> {
         ),
         model_access: std::sync::Arc::default(),
         roles: config.roles,
-        nats: Some(executor::Nats {
-            client: client.clone(),
+        link: Some(executor::Link {
+            uplink: uplink.clone(),
             runtime: tokio::runtime::Handle::current(),
         }),
         subject_prefix: config.subject_prefix.clone(),
@@ -752,14 +757,12 @@ async fn serve() -> anyhow::Result<()> {
         tokio::spawn(async move { relay.follow(client, &prefix, &node, connection).await })
     };
     let egress_policy = tokio::spawn(egress_policy::follow(
-        client.clone(),
-        config.subject_prefix.clone(),
-        config.node.clone(),
+        uplink.clone(),
         connected.clone(),
         egress_policy::directory(&executor::roles::egress::user(&ctx.roles)),
     ));
     let model_forwarding = tokio::spawn(ai_forwarder::run(
-        client.clone(),
+        uplink.clone(),
         std::sync::Arc::clone(&ctx),
         connected,
         std::sync::Arc::clone(&seal),
@@ -825,6 +828,7 @@ async fn serve() -> anyhow::Result<()> {
     let executor = tokio::spawn(executor::bus::run(
         executor::bus::Bus {
             client: client.clone(),
+            uplink,
             prefix: config.subject_prefix.clone(),
             node: config.node.clone(),
             journal,

@@ -5,12 +5,12 @@ use anyhow::{Context as _, Result};
 use async_nats::{Client, ConnectOptions, Event, ServerError};
 use futures::{FutureExt as _, StreamExt as _};
 use hyper::body::Bytes;
+use orbit_proto::ask;
 use orbit_proto::conn::inventory_changed;
 use tokio::sync::watch;
 
-use crate::{
-    Access, AccessState, AccessUpdate, OpenKey, access_changed, access_subject, access_updates,
-};
+use crate::uplink::{ANSWER, Notice, Uplink, Way};
+use crate::{Access, AccessState, AccessUpdate, OpenKey, access_changed, access_updates};
 
 /// The state of the NATS connection. Generations preserve reconnects even when notifications coalesce.
 pub type Connection = watch::Receiver<(u64, bool)>;
@@ -121,13 +121,7 @@ const PENDING_KEY: Duration = Duration::from_secs(15);
 /// The pause after a sync that failed while the node was connected, such as during a Hub restart.
 const ACCESS_RETRY: Duration = Duration::from_secs(2);
 
-/// Keeps `access` equal to the Hub's record over the node's NATS connection. It subscribes before it asks for the complete
-/// state, so no change falls between them. A Hub that restarts leaves the node what it holds, and has it ask again. A lost
-/// connection drops it: the node cannot hear of a revocation then, and starts from the complete state once it is back.
-///
-/// A Hub of the previous release says nothing here when it accepts the destroy of an Instance, or when that destroy fails.
-/// Beside one, which is known by the origin it does not name, the node also asks again whenever the Hub notifies its nodes
-/// that an Instance changed: the complete state leaves out an Instance that is being destroyed.
+/// [`follow_access_over`] the node's NATS connection.
 ///
 /// # Errors
 ///
@@ -136,6 +130,27 @@ pub async fn follow_access(
     client: &Client,
     prefix: &str,
     node: &str,
+    connection: Connection,
+    access: &Access,
+    open: &OpenKey<'_>,
+) -> Result<()> {
+    let uplink = Uplink::over_nats(client.clone(), prefix, node);
+    follow_access_over(&uplink, connection, access, open).await
+}
+
+/// Keeps `access` equal to the Hub's record. It subscribes before it asks for the complete
+/// state, so no change falls between them. A Hub that restarts leaves the node what it holds, and has it ask again. A lost
+/// connection drops it: the node cannot hear of a revocation then, and starts from the complete state once it is back.
+///
+/// On NATS a Hub of the previous release says nothing here when it accepts the destroy of an Instance, or when that destroy fails.
+/// Beside one, which is known by the origin it does not name, the node also asks again whenever the Hub notifies its nodes
+/// that an Instance changed: the complete state leaves out an Instance that is being destroyed.
+///
+/// # Errors
+///
+/// Returns an error when the connection's state can no longer be read.
+pub async fn follow_access_over(
+    uplink: &Uplink,
     mut connection: Connection,
     access: &Access,
     open: &OpenKey<'_>,
@@ -150,7 +165,7 @@ pub async fn follow_access(
                 change?;
                 continue;
             }
-            result = access_session(client, prefix, node, access, open, &mut warned) => result.err(),
+            result = access_session(uplink, access, open, &mut warned) => result.err(),
         };
         if let Some(error) = failed {
             // A Hub that restarts fails every attempt until it is back.
@@ -172,9 +187,56 @@ pub async fn follow_access(
 }
 
 async fn access_session(
+    uplink: &Uplink,
+    access: &Access,
+    open: &OpenKey<'_>,
+    warned: &mut bool,
+) -> Result<()> {
+    match &uplink.0 {
+        Way::Nats {
+            client,
+            prefix,
+            node,
+        } => updated_session(client, prefix, node, uplink, access, open, warned).await,
+        Way::Bus { .. } => noticed_session(uplink, access, open, warned).await,
+    }
+}
+
+/// Asks for the complete state and holds it. Answers whether it has all that the node waits for.
+async fn complete_state(uplink: &Uplink, access: &Access, open: &OpenKey<'_>) -> Result<bool> {
+    let answer = uplink.ask(ask::MODEL_ACCESS, Bytes::new(), ANSWER).await?;
+    // The parser's message can quote the document.
+    let state: AccessState = serde_json::from_slice(&answer)
+        .map_err(|_| anyhow::anyhow!("invalid model access state"))?;
+    Ok(access.replace(state, open))
+}
+
+/// Over the message bus, where the Hub says only that something changed: the complete state is read each time.
+async fn noticed_session(
+    uplink: &Uplink,
+    access: &Access,
+    open: &OpenKey<'_>,
+    warned: &mut bool,
+) -> Result<()> {
+    let mut changes = uplink
+        .changes(Notice::ModelAccess, |prefix, _| access_changed(prefix))
+        .await?;
+    loop {
+        let complete = complete_state(uplink, access, open).await?;
+        *warned = false;
+        tokio::select! {
+            told = changes.next() => drop(told?),
+            () = tokio::time::sleep(PENDING_KEY), if !complete && !*access.ready().borrow() => {}
+        }
+    }
+}
+
+/// Over NATS, where the Hub also sends each change in order.
+async fn updated_session(
     client: &Client,
     prefix: &str,
     node: &str,
+    uplink: &Uplink,
     access: &Access,
     open: &OpenKey<'_>,
     warned: &mut bool,
@@ -186,13 +248,7 @@ async fn access_session(
     loop {
         // The state asked for next holds every change these told of.
         while instances.next().now_or_never().flatten().is_some() {}
-        let reply = client
-            .request(access_subject(prefix, node), Bytes::new())
-            .await?;
-        // The parser's message can quote the document.
-        let state: AccessState = serde_json::from_slice(&reply.payload)
-            .map_err(|_| anyhow::anyhow!("invalid model access state"))?;
-        let complete = access.replace(state, open);
+        let complete = complete_state(uplink, access, open).await?;
         *warned = false;
         let retry = tokio::time::sleep(PENDING_KEY);
         tokio::pin!(retry);

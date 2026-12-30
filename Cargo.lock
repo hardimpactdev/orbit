@@ -3449,8 +3449,8 @@ dependencies = [
 name = "orbit-agent-database"
 version = "0.1.0"
 dependencies = [
- "async-nats",
  "base64 0.23.1",
+ "bytes",
  "chrono",
  "flate2",
  "futures",
@@ -3535,11 +3535,14 @@ dependencies = [
  "hyper-util",
  "libc",
  "nkeys",
+ "orbit-bus",
+ "orbit-bus-client",
  "orbit-http",
  "orbit-http1-server",
  "orbit-hub-operations",
  "orbit-hub-shared-operations",
  "orbit-proto",
+ "rcgen",
  "reqwest",
  "serde",
  "serde_json",

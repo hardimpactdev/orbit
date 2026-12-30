@@ -33,11 +33,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_nats::jetstream;
+use orbit_agent::Uplink;
 use orbit_agent_tools::agent_install;
 use orbit_incus::OutputCancel;
 use orbit_proto::jetstream::with_progress_ack;
 use orbit_proto::seal::SealKey;
-use orbit_proto::{ActionRequest, ActionResult, Order, Progress, rpc, subject};
+use orbit_proto::{ActionRequest, ActionResult, Order, Progress, ask, rpc};
 use uuid::Uuid;
 
 use super::{
@@ -79,6 +80,8 @@ pub type Runner = fn(&Context, &ActionRequest) -> ActionResult;
 #[derive(Clone)]
 pub struct Bus {
     pub client: async_nats::Client,
+    /// Where the phase reports of a running order go.
+    pub uplink: Uplink,
     pub prefix: String,
     pub node: String,
     pub journal: Journal,
@@ -810,14 +813,13 @@ impl LinuxOrderHandler {
             };
             (result, agent_install::take_pending().map(PreparedSwap::new))
         });
-        let subject = subject::progress(&self.bus.prefix, &self.bus.node);
         let forward = async {
             loop {
                 tokio::select! {
                     done = &mut work => {
                         // Phases reported just before the end still go out, in order.
                         while let Ok(p) = phases.try_recv() {
-                            publish_progress(&self.bus, &subject, &p).await;
+                            publish_progress(&self.bus.uplink, &p).await;
                         }
                         return done.unwrap_or_else(|err| {
                             (
@@ -829,7 +831,7 @@ impl LinuxOrderHandler {
                             )
                         });
                     }
-                    Some(p) = phases.recv() => publish_progress(&self.bus, &subject, &p).await,
+                    Some(p) = phases.recv() => publish_progress(&self.bus.uplink, &p).await,
                 }
             }
         };
@@ -837,11 +839,11 @@ impl LinuxOrderHandler {
     }
 }
 
-/// Sends one phase report. Plain NATS: a lost report changes nothing, the receipt names every phase.
-async fn publish_progress(bus: &Bus, subject: &str, p: &Progress) {
+/// Sends one phase report. A lost one changes nothing: the receipt names every phase.
+async fn publish_progress(uplink: &Uplink, p: &Progress) {
     tracing::info!(order = %p.order, phase = %p.phase, state = %p.state, seconds = ?p.seconds, "phase");
     if let Ok(body) = serde_json::to_vec(p)
-        && let Err(err) = bus.client.publish(subject.to_owned(), body.into()).await
+        && let Err(err) = uplink.tell(ask::PROGRESS, body).await
     {
         tracing::debug!(%err, order = %p.order, "progress not sent");
     }
@@ -851,7 +853,7 @@ async fn publish_progress(bus: &Bus, subject: &str, p: &Progress) {
 mod tests {
     use chrono::Utc;
     use futures::StreamExt as _;
-    use orbit_proto::{Receipt, action, stream};
+    use orbit_proto::{Receipt, action, stream, subject};
 
     use super::*;
     use crate::test_nats::Nats;
@@ -866,6 +868,47 @@ mod tests {
             return ActionResult::success(req.id, serde_json::json!({"outcome": "ok"}));
         }
         ActionResult::success(req.id, serde_json::json!({"kind": req.kind}))
+    }
+
+    /// Phase reports go over the message bus in order. One that the Hub does not take, and a Hub that is away, hold up nothing.
+    #[tokio::test]
+    async fn progress_goes_over_the_bus_in_order_and_never_holds_up_the_order() {
+        use crate::test_bus::{Line, eventually};
+
+        let mut line = Line::start().await;
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&heard);
+        let answer = move |report: &[u8]| {
+            let report: Progress = serde_json::from_slice(report).unwrap();
+            let refused = report.phase == "refused";
+            told.lock().unwrap().push(report.phase);
+            if refused {
+                return Err(orbit_bus_proto::Refusal::new("hub.failed", "synthetic"));
+            }
+            Ok(b"null".to_vec())
+        };
+        line.answer(ask::PROGRESS, answer).await;
+        let report = |phase: &str| Progress {
+            order: "op.0".into(),
+            phase: phase.into(),
+            state: "running".into(),
+            seconds: None,
+            detail: None,
+        };
+        let uplink = line.uplink();
+        for phase in ["one", "refused", "two"] {
+            publish_progress(&uplink, &report(phase)).await;
+        }
+        assert_eq!(*heard.lock().unwrap(), ["one", "refused", "two"]);
+        line.cut().await;
+        let hub = line.node.hub();
+        eventually("the Hub is away", || {
+            *hub.borrow() == orbit_bus_proto::control::HubPresence::Offline
+        })
+        .await;
+        let began = std::time::Instant::now();
+        publish_progress(&uplink, &report("nobody")).await;
+        assert!(began.elapsed() < Duration::from_secs(1));
     }
 
     /// A broker relocation switches an agent through the broker it leaves. The Hub waits for that order's receipt there,
@@ -885,8 +928,8 @@ mod tests {
         let client = async_nats::connect(&old.url).await.unwrap();
         let mut ctx = crate::executor::tests::ctx();
         ctx.nats_url.clone_from(&old.url);
-        ctx.nats = Some(crate::executor::Nats {
-            client: client.clone(),
+        ctx.link = Some(crate::executor::Link {
+            uplink: Uplink::over_nats(client.clone(), prefix, node),
             runtime: tokio::runtime::Handle::current(),
         });
         let state = ctx.roles.state.clone();
@@ -894,6 +937,7 @@ mod tests {
         let seal = Arc::new(SealKey::generate());
         let bus = Bus {
             client: client.clone(),
+            uplink: Uplink::over_nats(client.clone(), prefix, node),
             prefix: prefix.into(),
             node: node.into(),
             journal: Journal::open(journal_dir.path()).unwrap(),
@@ -1019,6 +1063,7 @@ mod tests {
         let seal = Arc::new(SealKey::generate());
         let bus = Bus {
             client: client.clone(),
+            uplink: Uplink::over_nats(client.clone(), prefix, node),
             prefix: prefix.into(),
             node: node.into(),
             journal: Journal::open(journal_dir.path()).unwrap(),

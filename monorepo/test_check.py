@@ -2621,18 +2621,33 @@ esac
 
     def bus_proof(self, *paths, **kwargs):
         """The suites of the agent bus proof that run, with their arguments, and the reasons of the `test` steps."""
-        steps, _ = self.cli_steps(*paths, **kwargs)
+        with patch.dict(check.os.environ, {"ORBIT_TEST_NATS_SERVER": "/tools/nats-server"}):
+            steps, _ = self.cli_steps(*paths, **kwargs)
         label = check.AGENT_BUS_PROOF_LABEL
         self.assertFalse([s for s in steps if s.label.startswith(label) and (s.deferred or s.needs)])
         return ({s.label.removeprefix(label).strip(): s.argv for s in steps if s.label.startswith(label)},
                 {s.group: s.deferred for s in steps if s.group in check.DIRECT_TEST_WORKSPACES and s.label == "test"})
 
-    def test_a_changed_agent_bus_module_runs_its_five_suites_also_in_a_wide_change(self):
-        cargo = ["dev/cargo.sh", "test", "--locked", "-p", "orbit-agent", "--lib"]
-        expected = {suite: [*cargo, f"{suite}::tests::", "--", "--test-threads=4"]
-                    for suite in ("bus", "bus_orders", "journal", "orders", "lane")}
+    def test_a_changed_agent_bus_module_runs_every_suite_also_in_a_wide_change(self):
+        def suite(package, target, first, *more):
+            return ["dev/cargo.sh", "test", "--locked", "-p", package, *target, first, "--", *more]
+        limit, library, binary = "--test-threads=4", ["--lib"], ["--bin", "orbit-agent"]
+        expected = {name: suite("orbit-agent", library, f"{name}::tests::", limit)
+                    for name in ("bus", "bus_orders", "hub_calls", "journal", "orders", "lane")}
         # `orders::tests::` alone would also match the tests of bus_orders.
         expected["orders"] += ["--skip", "bus_orders::tests::"]
+        expected |= {
+            "calls beside NATS": suite("orbit-agent", library, "hub_calls::tests::live_nats_", limit, "--ignored"),
+            "uplink": suite("orbit-ai-forwarder", library, "uplink::tests::", limit),
+            "agent calls and logs": suite("orbit-agent", binary, "executor::calls::", "executor::logs::",
+                                          "executor::database::", "executor::bus::", limit),
+            "agent settings": suite("orbit-agent", binary, "egress_policy::", "observer::websocket_apps::",
+                                    "ai_forwarder::", "github_credentials::", "wake::", limit,
+                                    *(part for name in check.AGENT_BUS_PROOF_SUITES["agent settings"].skip
+                                      for part in ("--skip", name))),
+            "agent reports": suite("orbit-agent", binary, "observer::state::", "schedule_reports::", limit),
+            "agent firewall": suite("orbit-agent", binary, "executor::firewall::confirm::", limit),
+            "hub state": suite("orbit-hub-core", library, "presence::tests::a_node_", limit)}
         wide = f"{check.DEFERRED_REASON}: the change is cross-cutting"
         bus = "crates/agent/src/bus.rs"
         for paths, reason in (([bus], check.DEFERRED_REASON), (["Cargo.lock", bus], wide),
@@ -2661,13 +2676,33 @@ esac
         with patch.object(check, "IS_LINUX", False), patch.object(check, "IS_MAC", True):
             self.assertEqual(self.bus_proof(bus)[0], {})
 
+    def test_the_agent_bus_proof_finds_a_nats_server_or_says_that_it_needs_one(self):
+        suite = check.AGENT_BUS_PROOF_SUITES["calls beside NATS"]
+        for given, found, server in (("/given", "/found", "/given"), (None, "/found", "/found"), (None, None, None)):
+            env = {k: v for k, v in os.environ.items() if k != "ORBIT_TEST_NATS_SERVER"}
+            env |= {"ORBIT_TEST_NATS_SERVER": given} if given else {}
+            with self.subTest(given=given, found=found), patch.dict(check.os.environ, env, clear=True), \
+                    patch.object(check.shutil, "which", return_value=found):
+                step = check.agent_bus_step("calls beside NATS", suite)
+                self.assertEqual(step.env.get("ORBIT_TEST_NATS_SERVER"), server)
+                # Without one a strict run fails: it is a missing tool, and no step that does not apply here.
+                self.assertEqual((bool(step.needs), step.kind), (server is None, "tool"))
+
     def test_the_agent_bus_proof_names_tests_that_exist(self):
-        for suite, required in check.AGENT_BUS_PROOF_SUITES.items():
-            tests = check.ROOT / f"crates/agent/src/{suite}_tests.rs"
-            source = tests if required else check.ROOT / f"crates/agent/src/{suite}.rs"
-            for name in required:
-                self.assertIn(f"fn {name}(", source.read_text())
-            self.assertIn("mod tests", (check.ROOT / f"crates/agent/src/{suite}.rs").read_text())
+        crates = {"orbit-agent": "agent", "orbit-ai-forwarder": "ai-forwarder", "orbit-hub-core": "hub-core"}
+        for name, suite in check.AGENT_BUS_PROOF_SUITES.items():
+            src = check.ROOT / "crates" / crates[suite.package] / "src"
+            for module in (m.removesuffix("::tests::") for m in suite.modules if m.endswith("::tests::")):
+                self.assertIn("mod tests", (src / f"{module}.rs").read_text())
+            for test in suite.required:
+                with self.subTest(suite=name, test=test):
+                    self.assertTrue(test.startswith(suite.modules))
+                    *folders, module, tests, function = test.split("::")
+                    base = src.joinpath(*folders)
+                    files = [base / f"{module}.rs", base / f"{module}_tests.rs", base / module / "mod.rs",
+                             base / module / f"{tests}.rs"]
+                    found = [path for path in files if path.is_file() and f"fn {function}(" in path.read_text()]
+                    self.assertEqual(len(found), 1, files)
 
     HUB = "crates/hub/src"
 

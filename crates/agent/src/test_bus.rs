@@ -9,11 +9,15 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use axum::{Json, Router, routing::post};
 use ed25519_dalek::SigningKey;
+use orbit_ai_forwarder::Uplink;
 use orbit_bus::{Bus, Config, Limits};
+use orbit_bus_client::client::Serving;
 use orbit_bus_client::proto::directory::{Directory, Update};
-use orbit_bus_client::proto::{Endpoint, Principal, fleet};
+use orbit_bus_client::proto::{Endpoint, Principal, Refusal, fleet};
 use orbit_bus_client::{Client, Credentials, link::Tuning};
+use orbit_proto::ask;
 use orbit_proto::node_key::{CERTIFY_PATH, Certified, Certify};
+use orbit_proto::object::{BUS_MISSING, BusChunk, ReadRequest};
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     PublicKeyData, SubjectPublicKeyInfo,
@@ -100,9 +104,13 @@ impl Fleet {
     }
 
     fn dial(&self, principal: &Principal, bus: &Bus) -> Client {
+        self.dial_at(principal, endpoint(bus))
+    }
+
+    fn dial_at(&self, principal: &Principal, bus: Endpoint) -> Client {
         let (certificate, key) = self.own(principal);
         Client::start(orbit_bus_client::Config {
-            endpoints: vec![endpoint(bus)],
+            endpoints: vec![bus],
             root: self.root.clone(),
             credentials: Credentials::Certificate { certificate, key },
             tuning: Tuning::default(),
@@ -113,6 +121,12 @@ impl Fleet {
     /// The Hub on `bus`, which lets both nodes in from then on.
     pub async fn hub(&self, bus: &Bus) -> Client {
         let hub = self.dial(&Principal::Hub, bus);
+        self.admit(&hub).await;
+        hub
+    }
+
+    /// Has the bus that `hub` is on let both nodes in. A bus that starts knows nobody.
+    async fn admit(&self, hub: &Client) {
         let node = |id: &str| {
             let acl = fleet::node_acl(id).unwrap();
             (Principal::Node(id.into()), acl)
@@ -126,7 +140,6 @@ impl Fleet {
         hub.sync_directory(stamp, &Update::Snapshot(directory))
             .await
             .unwrap();
-        hub
     }
 
     /// A connected node with a certificate of its own.
@@ -137,11 +150,147 @@ impl Fleet {
     }
 }
 
-pub fn endpoint(bus: &Bus) -> Endpoint {
-    Endpoint {
-        host: bus.address.ip().to_string(),
-        port: bus.address.port(),
+/// One bus with a Hub that a test plays, and one node.
+pub struct Line {
+    pub fleet: Arc<Fleet>,
+    bus: Option<Bus>,
+    address: SocketAddr,
+    pub hub: Client,
+    pub node: Client,
+    /// What the Hub answers. Dropped, it answers nothing.
+    serving: Vec<Serving>,
+}
+
+// The library's tests need less of it than the binary's.
+#[allow(dead_code)]
+impl Line {
+    pub async fn start() -> Self {
+        let fleet = Fleet::new();
+        let bus = fleet.any_bus("one").await;
+        let hub = fleet.hub(&bus).await;
+        let node = fleet.node(&bus).await;
+        Self {
+            address: bus.address,
+            bus: Some(bus),
+            fleet,
+            hub,
+            node,
+            serving: Vec::new(),
+        }
     }
+
+    pub fn uplink(&self) -> Uplink {
+        Uplink::over_bus(self.node.clone(), NODE)
+    }
+
+    /// The node's connection, as the agent follows it.
+    pub fn connection(&self) -> orbit_ai_forwarder::Connection {
+        orbit_ai_forwarder::bus_connection(&self.node, |_| {})
+    }
+
+    /// As [`Self::connection`], with the Hub at its other end.
+    pub fn reach(&self) -> orbit_ai_forwarder::Connection {
+        orbit_ai_forwarder::bus_reach(&self.node)
+    }
+
+    /// Opens a connection of its own each time.
+    pub fn dial(&self) -> orbit_ai_forwarder::Dial {
+        let (fleet, bus) = (Arc::clone(&self.fleet), at(self.address));
+        Arc::new(move || {
+            let client = fleet.dial_at(&Principal::Node(NODE.into()), bus.clone());
+            Box::pin(async move {
+                client.connected().await;
+                Ok(Uplink::over_bus(client, NODE))
+            })
+        })
+    }
+
+    /// The Hub answers `what` with `answer` from now on.
+    pub async fn answer(
+        &mut self,
+        what: &str,
+        answer: impl Fn(&[u8]) -> Result<Vec<u8>, Refusal> + Send + Sync + 'static,
+    ) {
+        let subject = fleet::to_hub(what, NODE);
+        let serving = self.hub.serve_calls(&subject, move |request| {
+            let answer = answer(&request.payload).map(Into::into);
+            async move { answer }
+        });
+        self.serving.push(serving.await.unwrap());
+    }
+
+    /// The Hub keeps object `name` with `chunks` for the node. What it calls the place of a chunk is nobody else's business.
+    pub async fn keeps(&mut self, name: &str, chunks: Vec<Vec<u8>>) {
+        let name = name.to_owned();
+        let place = |at: usize| u64::MAX - 7 * at as u64;
+        let answer = move |request: &[u8]| {
+            let request: ReadRequest = serde_json::from_slice(request).unwrap();
+            if request.name != name {
+                return Err(Refusal::new(BUS_MISSING, "synthetic"));
+            }
+            let at = match request.after {
+                0 => 0,
+                after => (0..chunks.len()).find(|at| place(*at) == after).unwrap() + 1,
+            };
+            let chunk = chunks.get(at).map(|bytes| BusChunk {
+                seq: place(at),
+                bytes: bytes.clone().into(),
+            });
+            Ok(BusChunk::encode(chunk.as_ref()).into())
+        };
+        self.answer(ask::OBJECT, answer).await;
+    }
+
+    /// The Hub answers nothing any more.
+    pub fn silence(&mut self) {
+        self.serving.clear();
+    }
+
+    /// The Hub says that something changed.
+    pub async fn notify(&self, notice: fleet::Notice) {
+        let subject = notice.subject(NODE);
+        self.hub
+            .publish(&subject, Default::default())
+            .await
+            .unwrap();
+    }
+
+    /// Another Hub process takes the place of the one before. The node's connection stays, and nothing is answered yet.
+    pub async fn replace_hub(&mut self) {
+        self.silence();
+        let bus = self.bus.as_ref().unwrap();
+        self.hub = self.fleet.hub(bus).await;
+    }
+
+    /// Nobody is connected any more.
+    pub async fn cut(&mut self) {
+        self.bus.take().unwrap().stop().await;
+        let mut status = self.node.status();
+        let gone = status.wait_for(|status| status.connected.is_none());
+        tokio::time::timeout(SOON, gone).await.unwrap().unwrap();
+    }
+
+    /// The bus is there again, and both ends come back by themselves.
+    pub async fn mend(&mut self) {
+        self.bus = Some(self.fleet.bus("one", self.address).await);
+        let back = async {
+            self.hub.connected().await;
+            self.fleet.admit(&self.hub).await;
+            self.node.connected().await;
+        };
+        tokio::time::timeout(SOON, back).await.unwrap();
+    }
+}
+
+fn at(address: SocketAddr) -> Endpoint {
+    Endpoint {
+        host: address.ip().to_string(),
+        port: address.port(),
+    }
+}
+
+pub fn endpoint(bus: &Bus) -> Endpoint {
+    at(bus.address)
 }
 
 /// What the Hub's HTTP knows and does.

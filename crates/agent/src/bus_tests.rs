@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use ed25519_dalek::SigningKey;
-use orbit_bus_client::client::Connected;
+use orbit_bus_client::client::{Connected, Event};
 use orbit_bus_client::proto::fleet;
 use orbit_proto::bulk::encode_hub_key;
 
@@ -151,6 +151,45 @@ async fn a_missing_malformed_or_changed_pin_connects_to_nothing() {
         eventually("the node asks", || http.desk.certified() > certified + 1).await;
         assert!(bus.client.borrow().is_none());
     }
+}
+
+/// What proves that the node still gets to its Hub is a connection that was not there before. The agent's own one stays as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dialed_connection_is_a_new_one_beside_the_agents_own() {
+    let fleet = Fleet::new();
+    let server = fleet.any_bus("one").await;
+    let hub = fleet.hub(&server).await;
+    let _asks = hub
+        .serve_calls(&fleet::from_nodes("echo"), async |request| {
+            Ok(request.payload)
+        })
+        .await
+        .unwrap();
+    let node = Node::new();
+    let http = Http::start(&fleet, node.key().public(), &[&server]).await;
+    let unpinned = Bus::start(node.settings(&http.url, None)).unwrap();
+    let refused = unpinned.dial()().await.unwrap_err();
+    assert!(refused.contains("no certificate"), "{refused}");
+
+    let pinned = Some(public(&fleet.hub_key));
+    let bus = Bus::start(node.settings(&http.url, pinned)).unwrap();
+    let (client, own) = connected(&bus).await;
+    let mut nodes = hub.watch_presence().await.unwrap();
+    let mut newest = async || loop {
+        if let Event::Item(presence) = nodes.next().await.unwrap() {
+            return presence.connection_id.unwrap();
+        }
+    };
+    assert_eq!(newest().await, own.connection_id);
+    let dialed = tokio::time::timeout(SOON, bus.dial()()).await.unwrap();
+    let dialed = dialed.unwrap();
+    assert_ne!(newest().await, own.connection_id);
+    for uplink in [&dialed, &bus.uplink().await] {
+        assert_eq!(uplink.ask("echo", "hi", SOON).await.unwrap(), "hi");
+    }
+    dialed.close().await;
+    assert_eq!(newest().await, own.connection_id, "the Hub has it back");
+    assert_eq!(client.status().borrow().connected, Some(own));
 }
 
 /// The first certificate has ended when the bus restarts, and nobody gives another one: only the renewed one gets in.
@@ -416,6 +455,8 @@ fn the_shipped_agent_opens_no_bus_connection() {
         "bus_tests.rs",
         "bus_orders.rs",
         "bus_orders_tests.rs",
+        "hub_calls.rs",
+        "hub_calls_tests.rs",
         "test_bus.rs",
     ];
     let own = own.map(|name| src.join(name));
@@ -429,6 +470,11 @@ fn the_shipped_agent_opens_no_bus_connection() {
         "BusOrders",
         "CERTIFY_PATH",
         "nodes/bus-certificate",
+        // What carries the binary's own questions, settings and reports. It makes only the one over NATS.
+        "over_bus",
+        "bus_connection(&",
+        "bus_reach(&",
+        "hub_calls::serve",
     ];
     for file in files.iter().filter(|file| !own.contains(file)) {
         let text = fs::read_to_string(file).unwrap();

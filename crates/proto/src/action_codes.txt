@@ -513,6 +513,7 @@ hub.endpoint
 hub.failed
 hub.pub
 hub.public_key
+hub.request_denied
 hub_key.invalid
 hub_key.mismatch
 hub_key.pin
@@ -725,7 +726,9 @@ limits.memory.swap
 limits.processes
 limits.virtual-machines
 log.ended
+log.limit
 log.lines
+log.source_failed
 log.streams_apply
 macos.app_install
 macos.app_install.drift_scan.wire_names
