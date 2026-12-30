@@ -1,4 +1,4 @@
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::Ipv4Addr;
 
 use laravel::{
     crypt::Encrypted,
@@ -43,16 +43,33 @@ pub(super) struct Exporters {
     /// The port of Caddy's metrics listener. In a mode other than host, one is only on record while the exporter of a host
     /// enrollment that had succeeded is still to be removed ([`Self::gives_back`]).
     pub caddy_metrics_port: Option<u16>,
-    /// The port of the native cAdvisor that Orbit gave the node, while it is still there or may be. In host mode it is the scrape
-    /// target. In another mode it is still to be removed.
-    pub native_cadvisor_port: Option<u16>,
+    /// The native cAdvisor that Orbit gave the node, while it is still there or may be. In host mode it is a scrape target. In
+    /// another mode it is still to be removed.
+    pub native_cadvisor: Option<NativeCadvisor>,
+}
+
+/// Where a node's one native cAdvisor listens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct NativeCadvisor {
+    pub port: u16,
+    /// Where it was before it was ordered to `port`, until the agent's answer to that comes. Without one it can be at either, and
+    /// can still move.
+    pub earlier: Option<u16>,
+}
+
+impl NativeCadvisor {
+    /// The ports it can be at.
+    pub(super) fn ports(self) -> impl Iterator<Item = u16> {
+        [Some(self.port), self.earlier].into_iter().flatten()
+    }
 }
 
 impl Exporters {
-    /// Where the native cAdvisor listens, when there is one.
-    pub(super) fn native_cadvisor(&self) -> Option<SocketAddrV4> {
-        let port = self.native_cadvisor_port?;
-        Some(SocketAddrV4::new(self.address, port))
+    /// The ports that the native cAdvisor can be at. None without one.
+    pub(super) fn native_cadvisor_ports(&self) -> impl Iterator<Item = u16> {
+        self.native_cadvisor
+            .into_iter()
+            .flat_map(NativeCadvisor::ports)
     }
 
     /// Whether the node has a native exporter of Orbit, or may still have one.
@@ -103,12 +120,18 @@ fn exporter_row(row: &Row) -> HostResult<Exporters> {
             .map_err(|_| storage_error())?,
         docker_available: row.try_get(6).map_err(|_| storage_error())?,
         caddy_metrics_port: port(row, 7)?,
-        native_cadvisor_port: port(row, 8)?,
+        native_cadvisor: match port(row, 8)? {
+            Some(at) => Some(NativeCadvisor {
+                port: at,
+                earlier: port(row, 9)?,
+            }),
+            None => None,
+        },
     })
 }
 
 pub(super) async fn exporters(db: &Connection) -> HostResult<Vec<Exporters>> {
-    db.query("SELECT (SELECT name FROM nodes WHERE id = node), deployment, address, enabled, mode, port, docker_available, caddy_metrics_port, native_cadvisor_port FROM metrics_exporters ORDER BY (SELECT name FROM nodes WHERE id = node)")
+    db.query("SELECT (SELECT name FROM nodes WHERE id = node), deployment, address, enabled, mode, port, docker_available, caddy_metrics_port, native_cadvisor_port, native_cadvisor_earlier_port FROM metrics_exporters ORDER BY (SELECT name FROM nodes WHERE id = node)")
         .select()
         .await
         .map_err(|_| storage_error())?
@@ -118,7 +141,7 @@ pub(super) async fn exporters(db: &Connection) -> HostResult<Vec<Exporters>> {
 }
 
 pub(super) async fn node_exporters(db: &Connection, node: &str) -> HostResult<Option<Exporters>> {
-    db.query("SELECT (SELECT name FROM nodes WHERE id = node), deployment, address, enabled, mode, port, docker_available, caddy_metrics_port, native_cadvisor_port FROM metrics_exporters WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
+    db.query("SELECT (SELECT name FROM nodes WHERE id = node), deployment, address, enabled, mode, port, docker_available, caddy_metrics_port, native_cadvisor_port, native_cadvisor_earlier_port FROM metrics_exporters WHERE node = (SELECT id FROM nodes WHERE name = ?1)")
         .bind(node)
         .select_one()
         .await
@@ -132,11 +155,12 @@ pub(super) async fn select_exporters(db: &Connection, selected: &Exporters) -> H
     db.query(
         "INSERT INTO metrics_exporters
             (node, deployment, address, enabled, mode, port, docker_available, caddy_metrics_port,
-             native_cadvisor_port)
-         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             native_cadvisor_port, native_cadvisor_earlier_port)
+         VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT (node) DO UPDATE SET address = excluded.address, enabled = excluded.enabled,
              mode = excluded.mode, port = excluded.port, docker_available = excluded.docker_available,
-             caddy_metrics_port = excluded.caddy_metrics_port, native_cadvisor_port = excluded.native_cadvisor_port",
+             caddy_metrics_port = excluded.caddy_metrics_port, native_cadvisor_port = excluded.native_cadvisor_port,
+             native_cadvisor_earlier_port = excluded.native_cadvisor_earlier_port",
     )
     .bind(&selected.node)
     .bind(&selected.deployment)
@@ -150,7 +174,8 @@ pub(super) async fn select_exporters(db: &Connection, selected: &Exporters) -> H
     .bind(i64::from(selected.port))
     .bind(selected.docker_available)
     .bind(selected.caddy_metrics_port.map(i64::from))
-    .bind(selected.native_cadvisor_port.map(i64::from))
+    .bind(selected.native_cadvisor.map(|native| i64::from(native.port)))
+    .bind(selected.native_cadvisor.and_then(|native| native.earlier).map(i64::from))
     .statement()
     .await
     .map_err(|_| storage_error())?;
@@ -169,7 +194,7 @@ pub(super) async fn reject_exporters(db: &Connection, node: &str) -> HostResult<
 
 pub(super) async fn clear_exporter_runtime(db: &Connection, node: &str) -> HostResult<()> {
     db.query(
-        "UPDATE metrics_exporters SET docker_available = 0, caddy_metrics_port = NULL, native_cadvisor_port = NULL WHERE node = (SELECT id FROM nodes WHERE name = ?1)",
+        "UPDATE metrics_exporters SET docker_available = 0, caddy_metrics_port = NULL, native_cadvisor_port = NULL, native_cadvisor_earlier_port = NULL WHERE node = (SELECT id FROM nodes WHERE name = ?1)",
     )
         .bind(node)
         .statement()

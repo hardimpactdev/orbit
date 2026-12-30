@@ -1524,7 +1524,7 @@ impl Host for Fake {
         &'a self,
         node: &'a str,
         input: orbit_extension::CadvisorConverge,
-    ) -> BoxFuture<'a, HostResult<()>> {
+    ) -> BoxFuture<'a, HostResult<Result<(), Refusal>>> {
         unreachable!("metrics_cadvisor_converge")
     }
 

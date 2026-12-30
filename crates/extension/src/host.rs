@@ -1268,12 +1268,13 @@ pub trait Host: Transactions {
         node: &'a str,
         unit: ExporterUnit,
     ) -> BoxFuture<'a, HostResult<()>>;
-    /// Applies the native cAdvisor of a node without Docker, and answers once it serves.
+    /// Applies the native cAdvisor of a node without Docker, and answers once it serves. The inner refusal is the agent's: the node
+    /// has the cAdvisor from before. The outer one means that no answer came, so nobody knows which one the node has.
     fn metrics_cadvisor_converge<'a>(
         &'a self,
         node: &'a str,
         input: CadvisorConverge,
-    ) -> BoxFuture<'a, HostResult<()>>;
+    ) -> BoxFuture<'a, HostResult<Result<(), Refusal>>>;
     /// Removes the node's native cAdvisor, if there is one.
     fn metrics_cadvisor_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>>;
     /// Updates the Caddy listener for a different scraper or removes it.

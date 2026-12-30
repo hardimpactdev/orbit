@@ -4877,3 +4877,179 @@ async fn a_native_cadvisor_leaves_node_exporter_its_port(app: Application) {
         ]
     );
 }
+
+/// Sends `body` to the exporter of `EXPORTER` and loses the agent's answer to its next order of `kind`. Meanwhile `node` does on
+/// the node what the test says the agent did with the order. Answers the failed Operation.
+async fn enable_unheard<T>(
+    app: &Application,
+    body: Value,
+    kind: &'static str,
+    node: impl AsyncFnOnce() -> T,
+) -> (db::Operation, T) {
+    let state = state(app).await;
+    let agent = state.bus.agent().unwrap();
+    let nth = agent.runs().iter().filter(|run| run.kind == kind).count() + 1;
+    agent.hold_nth_kind(kind, nth);
+    let put = app.request(Method::PUT, EXPORTERS).json(body).await;
+    let operation = accepted(&put);
+    agent.wait_for_held_receipt().await;
+    let done = node().await;
+    let order = agent
+        .runs()
+        .iter()
+        .rfind(|run| run.kind == kind)
+        .unwrap()
+        .order
+        .clone();
+    assert!(state.bus.lose_order_reply(&order));
+    agent.hold(false);
+    let status = outcome(app, &operation, "metrics.exporter_enable").await;
+    assert_eq!(status, OperationStatus::Failed);
+    let id = operation["id"].as_str().unwrap().parse().unwrap();
+    (db::get_operation(id).await.unwrap().unwrap(), done)
+}
+
+async fn gone(server: JoinHandle<()>) {
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}
+
+/// The ports of cAdvisor that `EXPORTER` opens to its readers.
+async fn open_cadvisor_ports(app: &Application) -> Vec<u16> {
+    let state = state(app).await;
+    orbit_hub_core::firewall::exposures::refresh(&state).await;
+    let readers = vec![SERVING_IP.to_string(), NODE_IP.to_string()];
+    let open = metrics_exposures(state.bus.agent().unwrap()).into_iter();
+    open.filter_map(|(name, admits)| {
+        let port = name.strip_prefix("cadvisor-")?.split('-').next()?;
+        assert_eq!(admits, readers, "{name}");
+        port.parse().ok()
+    })
+    .collect()
+}
+
+static UNHEARD_MOVE: InstanceHost = InstanceHost::new(false);
+
+fn unheard_move() -> Application {
+    instance_host(&UNHEARD_MOVE)
+}
+
+/// node_exporter goes to the port of the native cAdvisor, which moves first. The Hub never hears whether it did. Prometheus, the
+/// readers' access and the status follow the cAdvisor that serves, wherever that is, and nobody has to ask again.
+#[laravel::test(app = unheard_move)]
+async fn a_native_cadvisor_is_found_after_a_move_that_nobody_heard_of(app: Application) {
+    const IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 39);
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, IP).await;
+    let stack = app.post(METRICS).json(json!({"node": NODE})).await;
+    settled(&app, &accepted(&stack), "metrics.enable").await;
+    strict_node(&*state(&app).await, EXPORTER).await;
+    let (port, _unit) = listen(IP, 0).await;
+    let first = listen_cadvisor(IP, 19104).await;
+    enrolled_exporter(&app, json!({"port": port})).await;
+    assert_eq!(open_cadvisor_ports(&app).await, [19104]);
+    let serves_at = async |cadvisor: u16| {
+        let mut target = native_target(IP);
+        target["targets"] = json!([format!("{IP}:{cadvisor}")]);
+        assert_eq!(cadvisor_targets(&app).await, [target]);
+        assert!(open_cadvisor_ports(&app).await.contains(&cadvisor));
+        app.get(METRICS_STATUS)
+            .await
+            .assert_json_path("data.exporters.0.mode", "host")
+            .assert_json_path("data.exporters.0.port", port)
+            .assert_json_path("data.exporters.0.node_exporter", "running")
+            .assert_json_path("data.exporters.0.cadvisor", "running");
+    };
+    let onto_its_port = json!({"port": 19104});
+
+    // The agent said no, and has the one from before running. The record is as it was.
+    UNHEARD_MOVE.fail(
+        action::METRICS_CADVISOR_CONVERGE,
+        "metrics.cadvisor_not_ready",
+    );
+    refused_exporter(&app, onto_its_port.clone()).await;
+    serves_at(19104).await;
+    assert_eq!(open_cadvisor_ports(&app).await, [19104]);
+
+    // The order never got there, or gets there only after the Hub gave up on it.
+    let converge = action::METRICS_CADVISOR_CONVERGE;
+    enable_unheard(&app, onto_its_port.clone(), converge, async || ()).await;
+    serves_at(19104).await;
+    gone(first).await;
+    let second = listen_cadvisor(IP, 19105).await;
+    serves_at(19105).await;
+    // A Hub that restarts knows no less.
+    let hub = state(&app).await;
+    orbit_hub_core::operations::resume(&hub, |_, _| None)
+        .await
+        .unwrap();
+    serves_at(19105).await;
+
+    // Back at 19104 before the next try, whose order does get there.
+    gone(second).await;
+    let first = listen_cadvisor(IP, 19104).await;
+    serves_at(19104).await;
+    let (_, second) = enable_unheard(&app, onto_its_port.clone(), converge, async || {
+        gone(first).await;
+        Some(listen_cadvisor(IP, 19105).await)
+    })
+    .await;
+    serves_at(19105).await;
+
+    // Asked again, both have an endpoint of their own, and only cAdvisor's is open for it.
+    let (_, _moved) = listen(IP, 19104).await;
+    enrolled_exporter(&app, onto_its_port).await;
+    let mut target = native_target(IP);
+    target["targets"] = json!([format!("{IP}:19105")]);
+    assert_eq!(cadvisor_targets(&app).await, [target]);
+    assert_eq!(open_cadvisor_ports(&app).await, [19105]);
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.port", 19104)
+        .assert_json_path("data.exporters.0.node_exporter", "running")
+        .assert_json_path("data.exporters.0.cadvisor", "running");
+    drop(second);
+}
+
+static UNHEARD_REMOVAL: InstanceHost = InstanceHost::new(false);
+
+fn unheard_removal() -> Application {
+    instance_host(&UNHEARD_REMOVAL)
+}
+
+/// The one in Docker answers, and the native one goes. When the Hub never hears of that, Prometheus still reads the one that is left.
+#[laravel::test(app = unheard_removal)]
+async fn a_removed_native_cadvisor_that_nobody_heard_of_hides_no_other(app: Application) {
+    const IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 40);
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, IP).await;
+    let stack = app.post(METRICS).json(json!({"node": NODE})).await;
+    settled(&app, &accepted(&stack), "metrics.enable").await;
+    strict_node(&*state(&app).await, EXPORTER).await;
+    let (port, _unit) = listen(IP, 0).await;
+    let native = listen_cadvisor(IP, 19104).await;
+    let _docker = listen_cadvisor(IP, 19102).await;
+    enrolled_exporter(&app, json!({"port": port})).await;
+    assert_eq!(cadvisor_targets(&app).await, [native_target(IP)]);
+
+    UNHEARD_REMOVAL.docker.store(true, Ordering::Relaxed);
+    let removal = action::METRICS_CADVISOR_REMOVE;
+    // It did not get there: the native one goes on.
+    enable_unheard(&app, json!({"port": port}), removal, async || ()).await;
+    assert_eq!(cadvisor_targets(&app).await, [native_target(IP)]);
+    enable_unheard(&app, json!({"port": port}), removal, async || {
+        gone(native).await
+    })
+    .await;
+    assert_eq!(cadvisor_targets(&app).await, [docker_target(IP)]);
+    assert!(open_cadvisor_ports(&app).await.contains(&19102));
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.cadvisor", "running");
+
+    enrolled_exporter(&app, json!({"port": port})).await;
+    assert_eq!(cadvisor_targets(&app).await, [docker_target(IP)]);
+    assert_eq!(open_cadvisor_ports(&app).await, [19102]);
+}

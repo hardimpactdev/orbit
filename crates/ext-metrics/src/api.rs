@@ -567,17 +567,25 @@ async fn exporter_status(
                 Ok(if native { status.host_probe() } else { status })
             };
             let cadvisor = async {
-                if native && let Some(endpoint) = selected.native_cadvisor() {
-                    let address = facts.as_ref().and_then(|node| node.wireguard_address);
-                    let client = probe_client.filter(|_| address == Some(selected.address));
-                    Ok(match client {
-                        Some(client) => exporters::probe_cadvisor(client, endpoint).await,
-                        None => Runtime::Unknown,
-                    })
-                } else if native && selected.docker_available {
-                    Ok(runtime(Exporter::Cadvisor).await?.host_cadvisor())
-                } else {
-                    Ok(Runtime::Missing)
+                let target = match &facts {
+                    Some(facts) if native && facts.wireguard_address == Some(selected.address) => {
+                        exporters::cadvisor_target(host, &selected, facts).await?
+                    }
+                    _ => None,
+                };
+                let in_docker = Exporter::Cadvisor.address(selected.address);
+                match (target, probe_client) {
+                    (Some((endpoint, _)), Some(client)) if endpoint != in_docker => {
+                        Ok(exporters::probe_cadvisor(client, endpoint).await)
+                    }
+                    // The node is at another address than its exporters.
+                    (None, _) if native && selected.native_cadvisor.is_some() => {
+                        Ok(Runtime::Unknown)
+                    }
+                    _ if native && selected.docker_available => {
+                        Ok(runtime(Exporter::Cadvisor).await?.host_cadvisor())
+                    }
+                    _ => Ok(Runtime::Missing),
                 }
             };
             tokio::try_join!(probe, cadvisor)?

@@ -74,7 +74,7 @@ cAdvisor can include cgroups by the start of their name, but cannot stop at whol
 
 Run [`metrics:exporter:enable`](/api/metrics/exporter-enable) on one node at a time. When Prometheus does not have this rule, Orbit gives it to Prometheus first, which checks the new configuration before it takes the place of the current one. A Prometheus that you stopped gets it too and stays stopped. [`metrics:enable`](/api/metrics/enable) does the same. The `orbit-agent` on the Metrics node has to report that it can run this check. Otherwise the call fails with `process.startup_check_unsupported` and changes nothing, so update that agent first. Then Orbit updates the node's cAdvisor, which leaves a short gap in its series. When the check, an image or a replacement fails, the running Prometheus and cAdvisor stay. Repeating a successful call changes nothing.
 
-When Docker comes to a node with a native cAdvisor, the next convergence starts cAdvisor in Docker beside it. Orbit removes the native one only after the other answers.
+When Docker comes to a node with a native cAdvisor, the next convergence starts cAdvisor in Docker beside it. Orbit removes the native one only after the other answers. If Orbit loses contact with the node during such a change, Prometheus reads whichever cAdvisor answers, and the next convergence completes the change.
 
 ## Event counters
 
