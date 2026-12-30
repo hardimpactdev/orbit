@@ -3,8 +3,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use orbit_bus_client::client::LogReader;
-use orbit_proto::rpc::{Answer, kind};
+use orbit_proto::conn::{ReceiptFile, Work};
+use orbit_proto::dependencies::Inventory;
+use orbit_proto::firewall::Report;
+use orbit_proto::rpc::{Answer, Call, kind};
 use orbit_proto::seal::SealKey;
+use orbit_proto::state::NodeState;
+use orbit_proto::websocket_apps::App;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
@@ -14,160 +19,471 @@ use crate::test_nats::Nats;
 
 const SECRET: &str = "synthetic-hunter2";
 
-/// Decides every kind of call: most fail with a word of their own, so that no two are alike.
+/// Decides every kind of call, and says of each that it did. An answer holds something of its request, so it shows that the request
+/// came whole.
 #[derive(Default)]
 struct Desk {
+    handled: Mutex<Vec<&'static str>>,
     /// Holds each `tool.scan` until it is told to go on.
     go_on: Option<Arc<Notify>>,
     running: AtomicUsize,
     ended: AtomicUsize,
 }
 
-fn own(what: &str) -> String {
-    format!("desk.{what}: refused")
+impl Desk {
+    fn note<C: Call>(&self, _: &C) {
+        self.handled.lock().unwrap().push(C::KIND);
+    }
+
+    /// The kinds that were handled since the last look.
+    fn handled(&self) -> Vec<&'static str> {
+        std::mem::take(&mut self.handled.lock().unwrap())
+    }
+}
+
+fn state(node: &str) -> NodeState {
+    serde_json::from_value(json!({
+        "node": node, "observed_at": "2026-12-30T00:00:00Z", "roles": {}, "tools": {}, "settings": "s",
+    }))
+    .unwrap()
 }
 
 impl rpc::Handler for Desk {
     async fn model_catalog_deliver(
         &self,
-        _: rpc::ModelCatalogDeliver,
+        call: rpc::ModelCatalogDeliver,
     ) -> Result<rpc::ModelCatalogReply, String> {
-        Err(own("model_catalog"))
+        self.note(&call);
+        Ok(rpc::ModelCatalogReply {
+            revision: call.catalog.revision,
+            applied: call.instance_id == Some(7),
+        })
     }
     async fn annotation_deliver(
         &self,
-        _: rpc::AnnotationDeliver,
+        call: rpc::AnnotationDeliver,
     ) -> Result<rpc::AnnotationDeliverReply, String> {
-        Err(own("annotation"))
+        self.note(&call);
+        Ok(rpc::AnnotationDeliverReply {
+            posted: call.annotation_id == 5,
+        })
     }
-    async fn task_turn(&self, _: rpc::TaskTurn) -> Result<rpc::TaskTurnReply, String> {
-        Err(own("task_turn"))
+    async fn task_turn(&self, call: rpc::TaskTurn) -> Result<rpc::TaskTurnReply, String> {
+        self.note(&call);
+        let rpc::TaskTurnTarget::Existing { thread_id } = call.target else {
+            return Err("desk.target: another target".into());
+        };
+        Ok(rpc::TaskTurnReply {
+            thread_id,
+            run_id: call.prompt,
+        })
     }
-    async fn task_metrics(&self, _: rpc::TaskMetrics) -> Result<rpc::TaskMetricsReply, String> {
-        Err(own("task_metrics"))
+    async fn task_metrics(&self, call: rpc::TaskMetrics) -> Result<rpc::TaskMetricsReply, String> {
+        self.note(&call);
+        Ok(rpc::TaskMetricsReply {
+            usage: Err(call.thread_id),
+            line_diff: Err("no diff".into()),
+            activity: None,
+        })
     }
-    async fn task_receipt(
-        &self,
-        _: rpc::TaskReceipt,
-    ) -> Result<orbit_proto::conn::ReceiptFile, String> {
-        Err(own("task_receipt"))
+    async fn task_receipt(&self, call: rpc::TaskReceipt) -> Result<ReceiptFile, String> {
+        self.note(&call);
+        Ok(ReceiptFile::Present(call.handoff.to_string()))
     }
-    async fn task_work(&self, _: rpc::TaskWork) -> Result<orbit_proto::conn::Work, String> {
-        Err(own("task_work"))
+    async fn task_work(&self, call: rpc::TaskWork) -> Result<Work, String> {
+        self.note(&call);
+        Ok(work(call.instance_id))
     }
-    async fn task_history(&self, _: rpc::TaskHistory) -> Result<rpc::TaskHistoryReply, String> {
-        Err(own("task_history"))
+    async fn task_history(&self, call: rpc::TaskHistory) -> Result<rpc::TaskHistoryReply, String> {
+        self.note(&call);
+        Ok(history(&call.thread_id))
     }
     fn docker_process_state(
         &self,
         call: rpc::DockerProcessState,
     ) -> Result<Option<String>, String> {
+        self.note(&call);
         Ok(Some(call.name))
     }
-    fn docker_available(&self, _: rpc::DockerAvailable) -> Result<bool, String> {
+    fn docker_available(&self, call: rpc::DockerAvailable) -> Result<bool, String> {
+        self.note(&call);
         Ok(true)
     }
     async fn caddy_metrics_discovery(
         &self,
-        _: rpc::CaddyMetricsDiscovery,
+        call: rpc::CaddyMetricsDiscovery,
     ) -> Result<Option<orbit_proto::metrics::CaddyMetricsTargets>, String> {
+        self.note(&call);
         Ok(None)
     }
-    fn cancel_order(&self, _: rpc::CancelOrder) -> Result<rpc::CancelOrderReply, String> {
+    fn cancel_order(&self, call: rpc::CancelOrder) -> Result<rpc::CancelOrderReply, String> {
+        self.note(&call);
         Ok(rpc::CancelOrderReply::Finished)
     }
-    fn websocket_health(&self, _: rpc::WebsocketHealth) -> Result<bool, String> {
-        Ok(true)
+    fn websocket_health(&self, call: rpc::WebsocketHealth) -> Result<bool, String> {
+        self.note(&call);
+        Ok(call.0.key == "key")
     }
-    fn firewall_list(&self, _: rpc::FirewallList) -> Result<orbit_proto::firewall::Report, String> {
-        Err(own("firewall_list"))
+    fn firewall_list(&self, call: rpc::FirewallList) -> Result<Report, String> {
+        self.note(&call);
+        Ok(firewall())
     }
     fn firewall_audit(
         &self,
-        _: rpc::FirewallAudit,
+        call: rpc::FirewallAudit,
     ) -> Result<orbit_proto::firewall::audit::Audit, String> {
-        Err(own("firewall_audit"))
+        self.note(&call);
+        Err("desk.audit: refused".into())
     }
     fn process_logs(&self, call: rpc::ProcessLogs) -> Result<rpc::ProcessLogsReply, String> {
+        self.note(&call);
         assert_ne!(call.name, "panics", "synthetic");
         Ok(rpc::ProcessLogsReply {
             unit: call.name,
             output: "line\n".into(),
         })
     }
-    fn schedule_logs(&self, _: rpc::ScheduleLogs) -> Result<rpc::ScheduleLogsReply, String> {
-        Err(own("schedule_logs"))
+    fn schedule_logs(&self, call: rpc::ScheduleLogs) -> Result<rpc::ScheduleLogsReply, String> {
+        self.note(&call);
+        Ok(rpc::ScheduleLogsReply {
+            unit: call.schedule_id,
+            output: "ran\n".into(),
+            truncated: false,
+        })
     }
-    fn dependency_scan(
-        &self,
-        _: rpc::DependencyScan,
-    ) -> Result<orbit_proto::dependencies::Inventory, String> {
-        Err(own("dependency_scan"))
+    fn dependency_scan(&self, call: rpc::DependencyScan) -> Result<Inventory, String> {
+        self.note(&call);
+        Ok(inventory(call.instance_id))
     }
-    fn node_doctor(&self, _: rpc::NodeDoctor) -> Result<orbit_proto::state::NodeState, String> {
-        Err(own("node_doctor"))
+    fn node_doctor(&self, call: rpc::NodeDoctor) -> Result<NodeState, String> {
+        self.note(&call);
+        Ok(state(NODE))
     }
-    fn tool_scan(&self, _: rpc::ToolScan) -> Result<rpc::ToolScanReply, String> {
+    fn tool_scan(&self, call: rpc::ToolScan) -> Result<rpc::ToolScanReply, String> {
+        self.note(&call);
         self.running.fetch_add(1, Ordering::SeqCst);
         if let Some(go_on) = &self.go_on {
             tokio::runtime::Handle::current().block_on(go_on.notified());
         }
         self.ended.fetch_add(1, Ordering::SeqCst);
-        Err(own("tool_scan"))
+        Ok(rpc::ToolScanReply {
+            managers: Vec::new(),
+        })
     }
-    fn broker_inspect(&self, _: rpc::BrokerInspect) -> Result<rpc::BrokerInspection, String> {
-        Err(own("broker_inspect"))
+    fn broker_inspect(&self, call: rpc::BrokerInspect) -> Result<rpc::BrokerInspection, String> {
+        self.note(&call);
+        Ok(broker(&call.ports))
     }
-    fn database_tables(&self, _: rpc::DatabaseTables) -> Result<rpc::TableNames, String> {
-        Err(own("database_tables"))
+    fn database_tables(&self, call: rpc::DatabaseTables) -> Result<rpc::TableNames, String> {
+        self.note(&call);
+        Ok(rpc::TableNames {
+            tables: vec![call.login.database.clone()],
+        })
     }
-    fn database_schema(&self, _: rpc::DatabaseSchema) -> Result<rpc::SchemaTables, String> {
-        Err(own("database_schema"))
+    fn database_schema(&self, call: rpc::DatabaseSchema) -> Result<rpc::SchemaTables, String> {
+        self.note(&call);
+        Err(format!("desk.schema: {}", call.login.address))
     }
     fn database_query(&self, call: rpc::DatabaseQuery) -> Result<rpc::QueryRows, String> {
-        Err(format!("desk.database_query: {} rows", call.sql.len()))
+        self.note(&call);
+        Ok(rows(call.sql.len()))
     }
 }
 
-/// Params for every kind of call that the handler reads, by kind.
-fn params(kind: &str) -> Value {
-    let id = uuid::Uuid::nil();
-    let login = json!({
-        "driver": "pgsql", "address": "10.44.0.9", "port": 5432, "database": "shop", "username": "shop",
-        "password": SECRET,
-    });
-    match kind {
-        kind::DOCKER_AVAILABLE | kind::CADDY_METRICS_DISCOVERY => Value::Null,
-        kind::DOCKER_PROCESS_STATE => json!({"id": 1, "name": "worker"}),
-        kind::PROCESS_LOGS => {
-            json!({"process_id": 1, "name": "worker", "runtime": "systemd", "lines": 5})
-        }
-        kind::TASK_RECEIPT => json!({"instance_id": 1, "handoff": id}),
-        kind::DATABASE_TABLES | kind::DATABASE_SCHEMA => json!({"login": login}),
-        kind::DATABASE_QUERY => json!({"login": login, "sql": "select 1"}),
-        <rpc::CancelOrder as rpc::Call>::KIND => json!({"id": "op.0", "kind": "node.converge"}),
-        <rpc::DependencyScan as rpc::Call>::KIND => json!({"instance_id": 1, "production": false}),
-        // Some of these are no such call: that is an answer too.
-        _ => json!({}),
+fn work(instance: u64) -> Work {
+    serde_json::from_value(json!({"readAt": instance.to_string(), "state": "clean"})).unwrap()
+}
+
+fn history(thread: &str) -> rpc::TaskHistoryReply {
+    rpc::TaskHistoryReply {
+        version: orbit_proto::conn::TASK_HISTORY_VERSION,
+        thread_id: thread.into(),
+        delegated_from: None,
+        status: rpc::TaskHistoryStatus::Complete,
+        reason: None,
+        items: Vec::new(),
+        omitted_items: 0,
+        oversized_items: Vec::new(),
+        export_next_cursor: None,
+        export_has_more: false,
+        children: Vec::new(),
+        children_next_cursor: None,
+        children_has_more: false,
     }
 }
 
-fn calls() -> Vec<(String, Value)> {
-    let more = [
-        <rpc::CancelOrder as rpc::Call>::KIND,
-        <rpc::DependencyScan as rpc::Call>::KIND,
-    ];
-    let mut calls: Vec<_> = kind::ALL
-        .iter()
-        .chain(&more)
-        .map(|kind| ((*kind).to_owned(), params(kind)))
-        .collect();
-    calls.push(("instance.destroy".into(), json!({"id": 7})));
-    calls.push((kind::PROCESS_LOGS.into(), json!({"name": "worker"})));
-    let mut panics = params(kind::PROCESS_LOGS);
-    panics["name"] = json!("panics");
-    calls.push((kind::PROCESS_LOGS.into(), panics));
-    calls
+fn firewall() -> Report {
+    let report =
+        json!({"table": "orbit", "present": true, "in_sync": true, "rules": [], "live": []});
+    serde_json::from_value(report).unwrap()
+}
+
+fn inventory(instance: u64) -> Inventory {
+    Inventory {
+        lockfiles: vec![format!("{instance}/bun.lock")],
+        packages: Vec::new(),
+    }
+}
+
+fn broker(ports: &[u16]) -> rpc::BrokerInspection {
+    rpc::BrokerInspection {
+        unit: format!("{ports:?}"),
+        ..Default::default()
+    }
+}
+
+fn rows(count: usize) -> rpc::QueryRows {
+    rpc::QueryRows {
+        columns: vec!["n".into()],
+        row_count: count,
+        rows: Vec::new(),
+        truncated: false,
+    }
+}
+
+/// A call that the node understands.
+struct Valid {
+    kind: &'static str,
+    params: Value,
+    /// What the handler answers to it.
+    answer: Result<Value, String>,
+    /// Whether a handler decides it. The protocol itself acknowledges the one that does not.
+    handled: bool,
+}
+
+fn valid<C: Call>(call: &C, answer: Result<C::Reply, String>) -> Valid {
+    Valid {
+        kind: C::KIND,
+        params: serde_json::to_value(call).unwrap(),
+        answer: answer.map(|reply| serde_json::to_value(reply).unwrap()),
+        handled: C::KIND != kind::TASK_REVIEW_READY,
+    }
+}
+
+/// A request that its node can read for every kind of call.
+fn valid_calls() -> Vec<Valid> {
+    let login = || rpc::DatabaseLogin {
+        driver: rpc::SqlDriver::Pgsql,
+        address: "10.44.0.9".into(),
+        port: 5432,
+        database: "shop".into(),
+        username: "shop".into(),
+        password: SECRET.into(),
+    };
+    let models: Value =
+        serde_json::from_str(include_str!("../../../contracts/ai-router-models.json")).unwrap();
+    let catalog: rpc::ModelCatalog =
+        serde_json::from_value(models["list"]["answer"]["catalog"].clone()).unwrap();
+    let revision = catalog.revision;
+    let handoff = uuid::Uuid::from_u128(9);
+    vec![
+        valid(
+            &rpc::ModelCatalogDeliver {
+                instance_id: Some(7),
+                environment_id: "env".into(),
+                catalog,
+            },
+            Ok(rpc::ModelCatalogReply {
+                revision,
+                applied: true,
+            }),
+        ),
+        valid(
+            &rpc::AnnotationDeliver {
+                instance_id: Some(7),
+                environment_id: "env".into(),
+                thread_id: "thread".into(),
+                annotation_id: 5,
+                revision: 1,
+            },
+            Ok(rpc::AnnotationDeliverReply { posted: true }),
+        ),
+        valid(&rpc::TaskReviewReady {}, Ok(true)),
+        valid(
+            &rpc::TaskTurn {
+                instance_id: 7,
+                request_id: handoff,
+                target: rpc::TaskTurnTarget::Existing {
+                    thread_id: "thread".into(),
+                },
+                prompt: "go on".into(),
+                agent_home_files: Vec::new(),
+            },
+            Ok(rpc::TaskTurnReply {
+                thread_id: "thread".into(),
+                run_id: "go on".into(),
+            }),
+        ),
+        valid(
+            &rpc::TaskMetrics {
+                instance_id: 7,
+                thread_id: "thread".into(),
+                run_id: None,
+                base_commit: None,
+            },
+            Ok(rpc::TaskMetricsReply {
+                usage: Err("thread".into()),
+                line_diff: Err("no diff".into()),
+                activity: None,
+            }),
+        ),
+        valid(
+            &rpc::TaskReceipt {
+                instance_id: 7,
+                handoff,
+            },
+            Ok(ReceiptFile::Present(handoff.to_string())),
+        ),
+        valid(&rpc::TaskWork { instance_id: 41 }, Ok(work(41))),
+        valid(
+            &rpc::TaskHistory {
+                instance_id: 7,
+                thread_id: "thread".into(),
+                include_export: true,
+                export_cursor: None,
+                include_children: false,
+                children_cursor: None,
+                limit: Some(5),
+            },
+            Ok(history("thread")),
+        ),
+        valid(
+            &rpc::DockerProcessState {
+                id: 1,
+                name: "worker".into(),
+            },
+            Ok(Some("worker".into())),
+        ),
+        valid(&rpc::DockerAvailable, Ok(true)),
+        valid(&rpc::CaddyMetricsDiscovery, Ok(None)),
+        valid(
+            &rpc::WebsocketHealth(App {
+                app_id: "chat".into(),
+                key: "key".into(),
+                secret: SECRET.into(),
+                credential_generation: 1,
+            }),
+            Ok(true),
+        ),
+        valid(&rpc::FirewallList {}, Ok(firewall())),
+        valid(&rpc::FirewallAudit {}, Err("desk.audit: refused".into())),
+        valid(
+            &process_logs("worker"),
+            Ok(rpc::ProcessLogsReply {
+                unit: "worker".into(),
+                output: "line\n".into(),
+            }),
+        ),
+        valid(
+            &rpc::ScheduleLogs {
+                instance_id: Some(7),
+                schedule_id: "nightly".into(),
+                production: false,
+                lines: 5,
+                redact: vec![SECRET.into()],
+            },
+            Ok(rpc::ScheduleLogsReply {
+                unit: "nightly".into(),
+                output: "ran\n".into(),
+                truncated: false,
+            }),
+        ),
+        valid(&rpc::NodeDoctor {}, Ok(state(NODE))),
+        valid(
+            &rpc::ToolScan {},
+            Ok(rpc::ToolScanReply {
+                managers: Vec::new(),
+            }),
+        ),
+        valid(
+            &rpc::DatabaseTables { login: login() },
+            Ok(rpc::TableNames {
+                tables: vec!["shop".into()],
+            }),
+        ),
+        valid(
+            &rpc::DatabaseSchema { login: login() },
+            Err("desk.schema: 10.44.0.9".into()),
+        ),
+        valid(
+            &rpc::DatabaseQuery {
+                login: login(),
+                sql: "select 1".into(),
+            },
+            Ok(rows(8)),
+        ),
+        valid(
+            &rpc::BrokerInspect {
+                ports: vec![4222, 4253],
+            },
+            Ok(broker(&[4222, 4253])),
+        ),
+        valid(
+            &rpc::CancelOrder {
+                id: "op.0".into(),
+                kind: "node.converge".into(),
+            },
+            Ok(rpc::CancelOrderReply::Finished),
+        ),
+        valid(
+            &rpc::DependencyScan {
+                instance_id: 41,
+                production: false,
+            },
+            Ok(inventory(41)),
+        ),
+    ]
+}
+
+fn process_logs(name: &str) -> rpc::ProcessLogs {
+    rpc::ProcessLogs {
+        process_id: 1,
+        name: name.into(),
+        instance_id: None,
+        production: false,
+        runtime: rpc::ProcessRuntime::Systemd,
+        lines: 5,
+    }
+}
+
+/// Every kind that the node answers has exactly one valid call here. The two whose names stand apart from [`kind::ALL`] are calls
+/// too.
+fn assert_complete(calls: &[Valid]) {
+    let mut own: Vec<_> = calls.iter().map(|call| call.kind).collect();
+    let mut all = [
+        kind::ALL,
+        &[rpc::CancelOrder::KIND, rpc::DependencyScan::KIND],
+    ]
+    .concat();
+    own.sort_unstable();
+    all.sort_unstable();
+    assert_eq!(own, all);
+}
+
+/// What is no call of the node: its kind, its params and how the refusal begins. No handler hears of these.
+fn refused_calls() -> [(&'static str, Value, &'static str); 4] {
+    [
+        (
+            "instance.destroy",
+            json!({"id": 7}),
+            "rpc.unknown: no call instance.destroy",
+        ),
+        (
+            kind::PROCESS_LOGS,
+            json!({"name": "worker"}),
+            "validation.failed: the process.logs call is unreadable: ",
+        ),
+        (
+            kind::TASK_WORK,
+            json!({}),
+            "validation.failed: the task.work call is unreadable: ",
+        ),
+        (
+            kind::MODEL_CATALOG_DELIVER,
+            json!({"catalog": SECRET}),
+            "validation.failed: invalid model catalog delivery",
+        ),
+    ]
 }
 
 async fn over_bus(line: &Line, kind: &str, params: &Value) -> Vec<u8> {
@@ -186,45 +502,52 @@ fn said(answer: &[u8]) -> Result<Value, String> {
     answer.into_result()
 }
 
-/// Each kind reaches its own method, and what is none is refused in words that hold nothing of it.
+/// Each kind reaches its own method, and the Hub gets what that says.
 #[tokio::test(flavor = "multi_thread")]
-async fn every_call_is_answered_and_an_unknown_one_is_refused() {
+async fn every_valid_call_reaches_its_handler_over_the_bus() {
     let line = Line::start().await;
-    let _calls = serve_calls(&line.node, NODE, Arc::new(Desk::default()))
+    let desk = Arc::new(Desk::default());
+    let _calls = serve_calls(&line.node, NODE, Arc::clone(&desk))
         .await
         .unwrap();
-    let mut answers = Vec::new();
-    for (kind, params) in calls() {
-        answers.push((kind.clone(), said(&over_bus(&line, &kind, &params).await)));
+    let calls = valid_calls();
+    assert_complete(&calls);
+    for call in calls {
+        let answer = said(&over_bus(&line, call.kind, &call.params).await);
+        assert_eq!(answer, call.answer, "{}", call.kind);
+        let handled: &[_] = if call.handled { &[call.kind] } else { &[] };
+        assert_eq!(desk.handled(), handled, "{}", call.kind);
     }
-    let of = |kind: &str| &answers.iter().find(|(own, _)| own == kind).unwrap().1;
-    for kind in kind::ALL {
-        let unread = matches!(of(kind), Err(why) if why.starts_with("rpc."));
-        assert!(!unread, "{kind}: {:?}", of(kind));
+}
+
+/// What is no call, or none that the node can read, is refused before any handler, and the refusal says nothing of a secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_or_unreadable_call_is_refused_before_any_handler() {
+    let line = Line::start().await;
+    let desk = Arc::new(Desk::default());
+    let _calls = serve_calls(&line.node, NODE, Arc::clone(&desk))
+        .await
+        .unwrap();
+    for (kind, params, reason) in refused_calls() {
+        let refused = said(&over_bus(&line, kind, &params).await).unwrap_err();
+        assert!(refused.starts_with(reason), "{refused}");
+        assert!(!refused.contains(SECRET), "{refused}");
     }
-    assert_eq!(of(kind::DOCKER_PROCESS_STATE), &Ok(json!("worker")));
-    assert_eq!(
-        of(kind::PROCESS_LOGS),
-        &Ok(json!({"unit": "worker", "output": "line\n"}))
-    );
-    assert_eq!(of(kind::TOOL_SCAN), &Err(own("tool_scan")));
-    assert_eq!(
-        of("instance.destroy"),
-        &Err("rpc.unknown: no call instance.destroy".into())
-    );
-    assert_eq!(
-        answers.last().unwrap().1,
-        Err("rpc.failed: the call panicked".into())
-    );
     let subject = fleet::to_node(NODE, fleet::RPC);
     let malformed = line.hub.call(&subject, SECRET.into(), SOON).await.unwrap();
     assert_eq!(
         said(&malformed),
         Err("rpc.request_invalid: the request is not a call".into())
     );
+    assert_eq!(desk.handled(), [""; 0]);
+    // A handler that panics is told as a failed call.
+    let panics = serde_json::to_value(process_logs("panics")).unwrap();
+    let failed = said(&over_bus(&line, kind::PROCESS_LOGS, &panics).await);
+    assert_eq!(failed, Err("rpc.failed: the call panicked".into()));
 }
 
-/// The same bytes come back over the bus and over a real `nats-server`, for every kind and for what is none.
+/// The same bytes come back over the bus and over a real `nats-server`: for a valid call of every kind, which reaches its handler
+/// once each way, and for what is no call, which reaches none.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn live_nats_every_call_gets_the_same_answer_over_both() {
@@ -237,28 +560,47 @@ async fn live_nats_every_call_gets_the_same_answer_over_both() {
     let agent = async_nats::connect(&nats.url).await.unwrap();
     let hub = async_nats::connect(&nats.url).await.unwrap();
     let recipient = seal.public();
-    tokio::spawn(rpc::serve(agent.clone(), "orbit", NODE, seal, desk));
-    let mut compared = 0;
-    for (kind, params) in calls() {
+    let subject = orbit_proto::subject::rpc("orbit", NODE);
+    tokio::spawn(rpc::serve(agent, "orbit", NODE, seal, Arc::clone(&desk)));
+    let over_nats = async |kind: &str, params: &Value| {
         let expires = chrono::Utc::now() + chrono::TimeDelta::minutes(1);
-        let id = format!("rpc-{compared}");
+        let id = "rpc-synthetic".to_owned();
         let order =
-            orbit_proto::Order::sealed(id, kind.clone(), NODE, &params, expires, &recipient)
-                .unwrap();
-        let order = serde_json::to_vec(&order).unwrap();
-        let subject = orbit_proto::subject::rpc("orbit", NODE);
-        // The first one may come before the node listens.
-        let over_nats = loop {
-            let answer = hub.request(subject.clone(), order.clone().into()).await;
-            match answer {
-                Ok(answer) => break answer.payload.to_vec(),
-                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            orbit_proto::Order::sealed(id, kind.into(), NODE, params, expires, &recipient).unwrap();
+        let order = Bytes::from(serde_json::to_vec(&order).unwrap());
+        let answered = async {
+            loop {
+                match hub.request(subject.clone(), order.clone()).await {
+                    Ok(answer) => return answer.payload.to_vec(),
+                    // The node does not listen yet, so nobody got it.
+                    Err(error) => assert_eq!(
+                        error.kind(),
+                        async_nats::RequestErrorKind::NoResponders,
+                        "{kind}"
+                    ),
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        assert_eq!(over_bus(&line, &kind, &params).await, over_nats, "{kind}");
-        compared += 1;
+        tokio::time::timeout(SOON, answered).await.unwrap()
+    };
+    let calls = valid_calls();
+    assert_complete(&calls);
+    for call in calls {
+        let handled: &[_] = if call.handled { &[call.kind] } else { &[] };
+        let nats = over_nats(call.kind, &call.params).await;
+        assert_eq!(said(&nats), call.answer, "{} over NATS", call.kind);
+        assert_eq!(desk.handled(), handled, "{} over NATS", call.kind);
+        let bus = over_bus(&line, call.kind, &call.params).await;
+        assert_eq!(bus, nats, "{}", call.kind);
+        assert_eq!(desk.handled(), handled, "{} over the bus", call.kind);
     }
-    assert_eq!(compared, kind::ALL.len() + 5);
+    for (kind, params, reason) in refused_calls() {
+        let nats = over_nats(kind, &params).await;
+        assert!(said(&nats).unwrap_err().starts_with(reason), "{kind}");
+        assert_eq!(over_bus(&line, kind, &params).await, nats, "{kind}");
+    }
+    assert_eq!(desk.handled(), [""; 0]);
 }
 
 /// A call that began runs on when the Hub gives it up, and holds one of the slots until it ends.
@@ -490,8 +832,9 @@ async fn no_log_shows_what_a_call_or_a_live_log_holds() {
     let _logs = serve_logs(&line.node, NODE, Arc::new(Written::default()))
         .await
         .unwrap();
-    let query = params(kind::DATABASE_QUERY);
-    assert!(said(&over_bus(&line, kind::DATABASE_QUERY, &query).await).is_err());
+    for call in valid_calls() {
+        over_bus(&line, call.kind, &call.params).await;
+    }
     let wrong = json!({"login": SECRET});
     over_bus(&line, kind::DATABASE_QUERY, &wrong).await;
     let subject = fleet::to_node(NODE, fleet::LOG);
