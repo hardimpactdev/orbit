@@ -326,8 +326,7 @@ describe("saved requests", () => {
       { id: "f1", name: "team", value: "R&D", enabled: true },
       { id: "f2", name: "debug", value: "1", enabled: false },
     ];
-    const before = shown(owner).bucket.tabs[0];
-    store.updateTab(owner, "req00001", { bodyMode: "form", form, body: formBody(before, form) });
+    store.updateTab(owner, "req00001", { bodyMode: "form", form, body: formBody(form) });
     await savedRequestsIdle();
     const saved = host.posts[0].project.requests[0] as Record<string, unknown>;
     expect(saved).toMatchObject({ body: "team=R%26D", bodyMode: "form" });

@@ -212,11 +212,11 @@ describe("the body as it is typed and sent", () => {
 describe("a form's rows", () => {
   const names = (rows: ReturnType<typeof formRows>) =>
     rows.map((row) => [row.name, row.value, row.enabled]);
-  const draft = (body: string, form: ApiRequestDraft["form"] = []) => ({ body, form });
+  const read = (body: string, form: ApiRequestDraft["form"] = []) => formRows({ body, form });
 
   test("show values as they are and send them whole", () => {
     const body = "team=R%26D&q=foo?bar&?x=1&note=a+b%3Dc&flag";
-    const rows = formRows(draft(body));
+    const rows = read(body);
     expect(names(rows)).toEqual([
       ["team", "R&D", true],
       ["q", "foo?bar", true],
@@ -224,33 +224,44 @@ describe("a form's rows", () => {
       ["note", "a b=c", true],
       ["flag", "", true],
     ]);
-    expect(formBody(draft(body), rows)).toBe(body);
+    expect(formBody(rows)).toBe(body);
     const added = [...rows, { id: "new", name: "to", value: "R&D #1", enabled: true }];
-    expect(formBody(draft(body), added)).toBe(`${body}&to=R%26D+%231`);
+    expect(formBody(added)).toBe(`${body}&to=R%26D+%231`);
   });
 
-  test("an edit leaves the bytes of the other fields alone", () => {
-    // Latin-1, a space as %20 and a name without "=" would all come out different.
-    const body = "city=Orl%E9ans&name=a%20b&flag&last=1";
-    const rows = formRows(draft(body));
-    const edited = rows.map((row) => (row.name === "last" ? { ...row, value: "2" } : row));
-    expect(formBody(draft(body), edited)).toBe("city=Orl%E9ans&name=a%20b&flag&last=2");
-    expect(formBody(draft(body), rows.slice(1))).toBe("name=a%20b&flag&last=1");
+  test("keep the bytes they were read with in any order, until their text changes", () => {
+    const body = "city=Orl%E9ans&a=x%20y&a=x+y&nl=1%0D%0A2&flag";
+    const rows = read(body);
+    expect(formBody([...rows].reverse())).toBe("flag&nl=1%0D%0A2&a=x+y&a=x%20y&city=Orl%E9ans");
+    const change = (index: number, patch: { name?: string; value?: string }) =>
+      formBody(rows.map((row, at) => (at === index ? { ...row, ...patch } : row)));
+    expect(change(1, { value: "x z" })).toBe("city=Orl%E9ans&a=x+z&a=x+y&nl=1%0D%0A2&flag");
+    expect(change(0, { name: "to wn" })).toBe("to+wn=Orl%E9ans&a=x%20y&a=x+y&nl=1%0D%0A2&flag");
+    expect(change(4, { value: "1" })).toBe("city=Orl%E9ans&a=x%20y&a=x+y&nl=1%0D%0A2&flag=1");
   });
 
   test("rows that are off or empty stay, and are not sent", () => {
-    const off = formRows(draft("a=1&b=2")).map((row) =>
-      row.name === "a" ? { ...row, enabled: false } : row,
-    );
-    const rows = [...off, { id: "new", name: "", value: "", enabled: true }];
-    const body = formBody(draft("a=1&b=2"), rows);
-    expect(body).toBe("b=2");
-    expect(formRows(draft(body, rows))).toBe(rows);
-    // Changed elsewhere, the body decides; what is off is kept.
-    expect(names(formRows(draft("c=3", rows)))).toEqual([
+    const rows = [
+      ...read("a=x%20y&b=2").map((row) => (row.name === "a" ? { ...row, enabled: false } : row)),
+      { id: "new", name: "", value: "", enabled: true },
+    ];
+    expect(formBody(rows)).toBe("b=2");
+    expect(read("b=2", rows)).toBe(rows);
+    // Changed elsewhere, the body decides; what is off is kept, with its bytes.
+    const changed = read("c=3", rows);
+    expect(names(changed)).toEqual([
       ["c", "3", true],
-      ["a", "1", false],
+      ["a", "x y", false],
     ]);
+    expect(formBody(changed.map((row) => ({ ...row, enabled: true })))).toBe("c=3&a=x%20y");
+  });
+
+  test("a body that only changed its bytes replaces those of the rows", () => {
+    const rows = read("q=a%20b&n=1");
+    const edited = read("q=a+b&n=1", rows).map((row) =>
+      row.name === "n" ? { ...row, value: "2" } : row,
+    );
+    expect(formBody(edited)).toBe("q=a+b&n=2");
   });
 });
 

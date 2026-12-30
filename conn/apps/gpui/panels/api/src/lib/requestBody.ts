@@ -1,4 +1,4 @@
-import type { ApiRequestDraft, KeyValueRow } from "@/types";
+import type { ApiRequestDraft, FormRow } from "@/types";
 
 export function sendsNoBody(method: string): boolean {
   return method === "GET" || method === "HEAD";
@@ -16,44 +16,55 @@ export function requestBody(
 // that is off has no place in it, so the draft's `form` keeps the rows as they were edited, for as
 // long as the page lives.
 
-type Form = Pick<ApiRequestDraft, "body" | "form">;
-
 /** The encoded fields of a form's body. */
-const fields = (body: string) => body.split("&").filter((field) => field !== "" && field !== "=");
+const fields = (body: string) => body.split("&").filter((field) => field !== "");
 
-const inBody = (row: KeyValueRow) => row.enabled && (row.name !== "" || row.value !== "");
+function decode(field: string) {
+  // The "&" keeps a leading "?", which `URLSearchParams` would drop.
+  const [[name, value]] = [...new URLSearchParams(`&${field}`)];
+  return { name, value };
+}
+
+const encode = (text: string) => new URLSearchParams([["", text]]).toString().slice(1);
+
+/** A row as it goes out. Decoding is not always undone by encoding (`%20`, `%E9`, a name without
+ * "="), so what still says the same as the field it was read from stays as it stood there. */
+function encoded({ name, value, field }: FormRow): string {
+  if (field === undefined) return `${encode(name)}=${encode(value)}`;
+  const read = decode(field);
+  if (read.name === name && read.value === value) return field;
+  const [readName, ...readValue] = field.split("=");
+  return [
+    read.name === name ? readName : encode(name),
+    read.value === value ? readValue.join("=") : encode(value),
+  ].join("=");
+}
+
+/** An empty row waits for its name, unless the body was read with a field that is empty. */
+const inBody = (row: FormRow) =>
+  row.enabled && (row.name !== "" || row.value !== "" || row.field === "=");
+
+/** The body that a form's rows make. */
+export function formBody(rows: readonly FormRow[]): string {
+  return rows.filter(inBody).map(encoded).join("&");
+}
 
 /** A form's rows. When the body was changed elsewhere it decides, and only rows that are off are
  * kept. */
-export function formRows({ body, form }: Form): readonly KeyValueRow[] {
-  const sent = fields(body).map((field, index) => {
-    // The "&" keeps a leading "?", which `URLSearchParams` would drop.
-    const [[name, value]] = [...new URLSearchParams(`&${field}`)];
-    return { id: `form-${index}`, name, value, enabled: true };
-  });
-  const on = form.filter(inBody);
-  const same =
-    on.length === sent.length &&
-    on.every((row, index) => row.name === sent[index].name && row.value === sent[index].value);
-  if (same) return form;
+export function formRows({
+  body,
+  form,
+}: Pick<ApiRequestDraft, "body" | "form">): readonly FormRow[] {
+  const sent = fields(body);
+  if (formBody(form) === sent.join("&")) return form;
   const off = form.filter((row) => !row.enabled);
-  return [...sent, ...off.map((row, index) => ({ ...row, id: `off-${index}` }))];
-}
-
-/** The body that edited rows make. A field nobody changed keeps the bytes it had. */
-export function formBody(draft: Form, rows: readonly KeyValueRow[]): string {
-  const encoded = fields(draft.body);
-  const before = new Map(
-    formRows(draft)
-      .filter(inBody)
-      .map((row, index) => [row.id, { ...row, field: encoded[index] }]),
-  );
-  return rows
-    .filter(inBody)
-    .map((row) => {
-      const old = before.get(row.id);
-      if (old && old.name === row.name && old.value === row.value) return old.field;
-      return new URLSearchParams([[row.name, row.value]]).toString();
-    })
-    .join("&");
+  return [
+    ...sent.map((field, index) => ({
+      id: `form-${index}`,
+      ...decode(field),
+      enabled: true,
+      field,
+    })),
+    ...off.map((row, index) => ({ ...row, id: `off-${index}` })),
+  ];
 }
