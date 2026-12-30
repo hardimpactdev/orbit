@@ -5309,6 +5309,40 @@ describe("the panel's page", () => {
     expect((await field("project")).value).toBe("One");
   });
 
+  test("what play runs stays in the list, chosen, while a search does not match it", async () => {
+    const host = pageHost();
+    await open(host);
+    const rows = () =>
+      all(".mcp-items-list button").map((row) => [row.textContent, row.getAttribute("aria-pressed")]);
+    await press("list");
+    await press("Playground");
+    await type("Filter tools", "finds");
+    expect(rows()).toEqual([
+      ["list", "true"],
+      ["Search tasks", "false"],
+    ]);
+    expect((await button("Call tool")).getAttribute("aria-label")).toBe("Call tool list");
+    key({ metaKey: true });
+    await shown(() => text().includes("list on 1"));
+    expect(host.sent("call").map((b) => b.tool)).toEqual(["list"]);
+
+    await type("Filter tools", "nothing");
+    expect(rows()).toEqual([["list", "true"]]);
+    expect(all(".mcp-items-list")[0]!.textContent).toContain("No matches");
+    await type("Filter tools", "");
+    expect(rows().map(([name]) => name)).toEqual(["Search tasks", "list"]);
+
+    // Also the first one of a list, which is open without a press
+    await press("Resources");
+    await type("Filter resources", "nothing");
+    expect(rows()).toEqual([["Record", "true"]]);
+    expect((await button("Read resource")).getAttribute("aria-label")).toBe("Read resource Record");
+    await press("Prompts");
+    await type("Filter prompts", "nothing");
+    expect(rows()).toEqual([["Review", "true"]]);
+    expect((await button("Get prompt")).getAttribute("aria-label")).toBe("Get prompt Review");
+  });
+
   test("a thread's draft, result and error stay out of the next thread's panel", async () => {
     const host = pageHost(["readResource"]);
     await open(host);

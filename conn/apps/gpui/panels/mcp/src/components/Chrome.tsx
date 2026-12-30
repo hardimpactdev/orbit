@@ -82,14 +82,17 @@ export function BarButton({
   );
 }
 
-/** The item's main action, submitting `form`. `running` is what it says while it waits. */
+/** The main action on `item`, submitting `form`. `running` is what it says while it waits. */
 export const Play = ({
   label,
+  item,
   running,
   disabled,
   form,
 }: {
   label: string;
+  /** What it runs, as the list shows it: for screen readers, which do not have the list in view. */
+  item: string;
   running?: string | false;
   disabled?: boolean;
   form: string;
@@ -98,7 +101,7 @@ export const Play = ({
     type="submit"
     form={form}
     icon={running ? "spinner" : "play"}
-    label={running || label}
+    label={(running || label) + " " + item}
     data-tip={running || label + " (⌘↵)"}
     data-primary
     aria-busy={!!running || undefined}
@@ -297,9 +300,15 @@ export function Rail({
 }) {
   const [filter, setFilter] = useState("");
   const needle = filter.trim().toLowerCase();
-  const shown = items.filter((i) =>
-    (i.label + " " + (i.detail ?? "")).toLowerCase().includes(needle),
-  );
+  const matches = (i: (typeof items)[number]) =>
+    (i.label + " " + (i.detail ?? "")).toLowerCase().includes(needle);
+  const found = items.filter(matches);
+  // What is open beside the list stays in it, at its top, so that what play runs is always seen
+  const kept = items.filter((i) => i.id === selected && !matches(i));
+  const list = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (needle) list.current!.scrollTop = 0;
+  }, [needle]);
   const label = "Filter " + kind.toLowerCase();
   return (
     <aside className="mcp-items">
@@ -322,6 +331,7 @@ export function Rail({
         </label>
       </Bar>
       <div
+        ref={list}
         className="mcp-items-list"
         role="group"
         aria-label={kind}
@@ -333,7 +343,7 @@ export function Rail({
             <span>{error}</span>
           </p>
         )}
-        {shown.map((i) => (
+        {[...kept, ...found].map((i) => (
           <div key={i.id}>
             {!needle && i.id === templates && <small>Templates</small>}
             <button type="button" aria-pressed={i.id === selected} onClick={() => select(i.id)}>
@@ -341,7 +351,7 @@ export function Rail({
             </button>
           </div>
         ))}
-        {!shown.length && (
+        {!found.length && (
           <p>{loading ? "Loading…" : needle ? "No matches" : "No " + kind.toLowerCase()}</p>
         )}
       </div>

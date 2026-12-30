@@ -212,6 +212,9 @@ function Overview({
   );
 }
 
+/** A tool's name for people, in the list and on the play button. */
+const labelOf = (tool: McpTool) => tool.title || tool.annotations?.title || tool.name;
+
 export function Tools({ play, setPlay }: { play: boolean; setPlay: (v: boolean) => void }) {
   const s = useMcpPanelStore();
   const form = useId();
@@ -230,7 +233,7 @@ export function Tools({ play, setPlay }: { play: boolean; setPlay: (v: boolean) 
         kind="Tools"
         items={items.map((t) => ({
           id: t.name,
-          label: t.title || t.annotations?.title || t.name,
+          label: labelOf(t),
           detail: t.description,
         }))}
         selected={s.selectedTool}
@@ -263,6 +266,7 @@ export function Tools({ play, setPlay }: { play: boolean; setPlay: (v: boolean) 
                 <Play
                   form={form}
                   label="Call tool"
+                  item={labelOf(tool)}
                   running={s.invocation.status === "running" && "Calling…"}
                 />
               </>

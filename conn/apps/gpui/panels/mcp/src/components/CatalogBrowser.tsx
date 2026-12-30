@@ -233,7 +233,13 @@ function CatalogDetail({
         {play && (
           <>
             <BarSpacer />
-            <Play form={form} label={action} running={busy && action} disabled={!canRead} />
+            <Play
+              form={form}
+              label={action}
+              item={item.title || item.name}
+              running={busy && action}
+              disabled={!canRead}
+            />
           </>
         )}
       </Bar>
