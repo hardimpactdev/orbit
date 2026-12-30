@@ -2,6 +2,7 @@
 //! server: a No project thread on another machine (`agent`'s `/home/orbit`) included. A folder
 //! is a path on one server, so no server is ever asked for another server's path.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use conn_client::{Credential, ServerConfig};
@@ -34,6 +35,14 @@ const AGENT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 /// A loopback server whose every folder holds `files`. It reports each `projects.*` file
 /// request and leaves every other request unanswered.
 fn spawn_files_server(files: &'static [&'static str]) -> (url::Url, Requests) {
+    spawn_files_server_with(files, None)
+}
+
+/// [`spawn_files_server`], which answers a file read only once `reads` lets it.
+fn spawn_files_server_with(
+    files: &'static [&'static str],
+    reads: Option<Arc<tokio::sync::Semaphore>>,
+) -> (url::Url, Requests) {
     let (tx, rx) = std::sync::mpsc::channel();
     let addr = crate::live::RT.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -43,6 +52,7 @@ fn spawn_files_server(files: &'static [&'static str]) -> (url::Url, Requests) {
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 let tx = tx.clone();
+                let reads = reads.clone();
                 tokio::spawn(async move {
                     let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
                         return;
@@ -93,6 +103,12 @@ fn spawn_files_server(files: &'static [&'static str]) -> (url::Url, Requests) {
                                 _ => continue,
                             };
                             let _ = tx.send((req.tag.clone(), req.payload.clone()));
+                            if req.tag == "projects.readFile"
+                                && let Some(reads) = &reads
+                                && let Ok(permit) = reads.acquire().await
+                            {
+                                permit.forget();
+                            }
                             let reply = conn_ws::FromServer::Exit {
                                 request_id: req.id,
                                 exit: conn_ws::Exit::success(answer),
@@ -977,4 +993,159 @@ fn a_line_from_another_mac_waits_for_the_panel_to_show(cx: &mut TestAppContext) 
     open_at(cx, 4, 3);
     toggle(cx);
     wait_for_mark(cx, "third");
+}
+
+/// Hub with one Markdown document. Its second read waits for `late`.
+struct OneOrbitDocument {
+    late: std::cell::RefCell<Option<tokio::sync::oneshot::Receiver<()>>>,
+    reads: std::cell::Cell<usize>,
+}
+
+impl conn_panel_files::OrbitDocumentSource for OneOrbitDocument {
+    fn load(
+        &self,
+        _: conn_state::OrbitDocumentRef,
+    ) -> conn_panel_files::LocalFuture<Result<conn_panel_files::OrbitDocumentView, String>> {
+        let read = self.reads.get() + 1;
+        self.reads.set(read);
+        let late = (read > 1).then(|| self.late.borrow_mut().take()).flatten();
+        Box::pin(async move {
+            if let Some(late) = late {
+                let _ = late.await;
+            }
+            Ok(conn_panel_files::OrbitDocumentView {
+                name: "Guide.md".into(),
+                path: "Plans/Guide.md".into(),
+                revision: read as i64,
+                media_type: "text/markdown".into(),
+                content: conn_panel_files::OrbitDocumentContent::Text("# From Orbit\n".into()),
+            })
+        })
+    }
+
+    fn load_image(
+        &self,
+        _: String,
+    ) -> conn_panel_files::LocalFuture<Result<(&'static str, Vec<u8>), String>> {
+        Box::pin(async { Err("no pictures".into()) })
+    }
+}
+
+/// A workspace file opened from an Orbit document shows its own loading state for as long as
+/// its read takes: the document's text never stands under the workspace's crumbs, and More
+/// actions is about the file. The document's late refresh and then the read change nothing else.
+#[gpui_kit::test]
+fn a_file_opened_from_an_orbit_document_never_shows_the_document_as_its_own(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let reads = Arc::new(tokio::sync::Semaphore::new(0));
+    let (url, requests) = spawn_files_server_with(PRIMARY_FILES, Some(reads.clone()));
+    let (window, app) = mount_app_with_server(
+        cx,
+        Some(crate::live::StartupServer {
+            config: config(url),
+            label: Some("nick".to_owned()),
+            orbit_server_id: Some("nick".to_owned()),
+        }),
+    );
+    let (release_document, late) = tokio::sync::oneshot::channel();
+    let files = cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.select_thread("thread-selected", cx);
+        });
+        let files = app
+            .read(cx)
+            .right_panel_for_test()
+            .read(cx)
+            .files_for_test();
+        files.update(cx, |files, _| {
+            files.set_orbit_document_source(std::rc::Rc::new(OneOrbitDocument {
+                late: std::cell::RefCell::new(Some(late)),
+                reads: std::cell::Cell::default(),
+            }));
+        });
+        files
+    });
+    render_frames(cx, window);
+    wait_for_rows(cx, &app, PRIMARY_FILES);
+
+    let document = conn_state::OrbitDocumentRef::new("orbit", 341).expect("a document");
+    let show = |cx: &mut TestAppContext, surface: PanelSurface| {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| app.select_right_panel_surface(surface, cx));
+        });
+    };
+    let shown = |cx: &mut TestAppContext| cx.read(|cx| files.read(cx).preview_for_test());
+    show(cx, PanelSurface::OrbitDocument(document));
+    wait_until(cx, "the document showing", |cx| shown(cx).0 == "text");
+    render_frames(cx, window);
+    // Its refresh is still on its way when the file opens.
+    cx.update_window(window, |_, window, cx| {
+        window.click("files-orbit-refresh", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("files-orbit-header").is_some());
+        assert_eq!(files.read(cx).preview_for_test().1, "# From Orbit\n");
+    })
+    .expect("window");
+
+    let loading = ("loading", "notes.txt".to_owned());
+    let assert_loading = |cx: &mut TestAppContext| {
+        assert_eq!(shown(cx), loading);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            for gone in [
+                "files-orbit-header",
+                "files-orbit-refresh",
+                "files-file-controls",
+            ] {
+                assert!(window.try_find(gone).is_none(), "{gone}");
+            }
+            let crumb = |index: usize| {
+                window.try_find(gpui_kit::SharedString::from(format!("files-crumb-{index}")))
+            };
+            assert!(crumb(1).is_some() && crumb(2).is_none(), "project, file");
+        })
+        .expect("window");
+    };
+    show(cx, PanelSurface::File("notes.txt".to_owned()));
+    // From the first frame on.
+    assert_loading(cx);
+    let mut heard_read = false;
+    wait_until(cx, "the read reaching the server", |_| {
+        heard_read |= heard(&requests).iter().any(|(tag, payload)| {
+            tag == "projects.readFile" && payload["relativePath"] == "notes.txt"
+        });
+        heard_read
+    });
+    assert_loading(cx);
+    // More actions is about the requested file, never empty.
+    cx.update_window(window, |_, window, cx| {
+        window.click("files-preview-more-btn", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("files-row-menu-copy-relative").is_some());
+        window.click("files-row-menu-copy-relative", cx);
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("notes.txt"));
+    })
+    .expect("window");
+
+    release_document.send(()).expect("the refresh still waits");
+    settle(cx);
+    assert_loading(cx);
+
+    reads.add_permits(1);
+    wait_until(cx, "the file showing", |cx| shown(cx).0 == "text");
+    assert_eq!(shown(cx).1, FILE_TEXT);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("files-orbit-header").is_none());
+        assert!(files.read(cx).orbit_document().is_none());
+    })
+    .expect("window");
+    assert_eq!(
+        active_surface(cx, &app),
+        Some(PanelSurface::File("notes.txt".to_owned()))
+    );
 }

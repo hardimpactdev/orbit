@@ -373,6 +373,123 @@ fn vm_pool_resume_sizes_each_mac_to_the_current_panel(cx: &mut TestAppContext) {
     assert_eq!(widths(&resumed), [Some(1000)]);
 }
 
+/// A size the display did not take is fitted, with the reason, and the reason's own coming and going asks for nothing.
+/// It bars no size either: back from another one, the first is asked for again, by a layout and by a resume.
+#[gpui_kit::test]
+fn vm_pool_a_failed_size_never_loops_and_is_asked_for_again_later(cx: &mut TestAppContext) {
+    use conn_client::screen::ScreenDisplayMode::{Dynamic, Fixed};
+    let rt = idle_runtime();
+    let (window, shell, panel) = shell_panel(cx, &rt, 700.);
+    let resize = |cx: &mut TestAppContext, width: f32| {
+        cx.update(|cx| {
+            shell.update(cx, |shell, cx| {
+                shell.width = width;
+                cx.notify();
+            })
+        });
+        render(cx, window);
+    };
+    let why = "the display did not settle (virtual_display_failed)";
+    let told = |cx: &mut TestAppContext| labels(cx, window).iter().any(|label| label == why);
+    let settle = |cx: &mut TestAppContext| {
+        render(cx, window);
+        wait(cx, Duration::from_secs(5));
+        render(cx, window);
+        wait(cx, Duration::from_secs(5));
+    };
+    let log = open(cx, window, &panel, &rt, 1);
+    let mut epoch = 1;
+    let mut answer = |cx: &mut TestAppContext, works: bool| {
+        epoch += 1;
+        if !works {
+            let error = VmEvent::ServerError {
+                code: super::super::vm_stream::RESIZE_FAILED.to_owned(),
+                message: "the display did not settle".to_owned(),
+            };
+            vm_event(cx, &panel, error);
+        }
+        let mode = if works { Dynamic } else { Fixed };
+        vm_event(cx, &panel, VmEvent::Config(vm_config(epoch, Some(mode))));
+    };
+    let viewport = |cx: &TestAppContext| {
+        cx.read(|cx| {
+            panel
+                .read(cx)
+                .vm
+                .viewport
+                .get()
+                .expect("viewport")
+                .size
+                .height
+        })
+    };
+
+    for resumes in [false, true] {
+        let whole = viewport(cx);
+        answer(cx, false);
+        settle(cx);
+        assert!(told(cx));
+        assert!(viewport(cx) + px(20.) < whole, "the notice takes its place");
+        assert!(log.take().is_empty(), "and asks for no size");
+
+        resize(cx, 1000.);
+        wait(cx, Duration::from_millis(200));
+        assert_eq!(widths(&log.take()), [Some(1000)]);
+        answer(cx, true);
+        settle(cx);
+        assert!(!told(cx));
+        assert_eq!(viewport(cx), whole);
+        assert!(log.take().is_empty(), "nor does its going");
+
+        if resumes {
+            view(cx, &panel, owner("env-a", "a"), false, true);
+            log.take();
+            resize(cx, 700.);
+            view(cx, &panel, owner("env-a", "a"), true, true);
+            render(cx, window);
+            let resumed = log.take();
+            assert_eq!(resumed[0], ScreenClientMessage::Resume);
+            assert_eq!(widths(&resumed), [Some(700)], "at once");
+        } else {
+            resize(cx, 700.);
+            wait(cx, Duration::from_millis(199));
+            assert!(log.take().is_empty(), "debounced");
+            wait(cx, Duration::from_millis(1));
+            assert_eq!(widths(&log.take()), [Some(700)]);
+        }
+        settle(cx);
+        assert!(log.take().is_empty(), "once");
+    }
+}
+
+/// A helper that names no mode is asked once for each size the panel gets, and stays fitted.
+#[gpui_kit::test]
+fn vm_pool_a_mac_that_cannot_resize_is_asked_once_for_each_panel_size(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, shell, panel) = shell_panel(cx, &rt, 700.);
+    let log = open(cx, window, &panel, &rt, 1);
+    for (epoch, width) in [(2, 1000_u16), (3, 700)] {
+        vm_event(cx, &panel, VmEvent::Config(vm_config(epoch, None)));
+        render(cx, window);
+        wait(cx, Duration::from_secs(5));
+        assert!(
+            log.take().is_empty(),
+            "the answer and its notice ask nothing"
+        );
+        let fitted = super::super::vm_session::CANNOT_RESIZE;
+        assert!(labels(cx, window).iter().any(|label| label == fitted));
+        cx.update(|cx| {
+            shell.update(cx, |shell, cx| {
+                shell.width = f32::from(width);
+                cx.notify();
+            })
+        });
+        render(cx, window);
+        wait(cx, Duration::from_secs(5));
+        assert_eq!(widths(&log.take()), [Some(u32::from(width))]);
+    }
+}
+
 /// A clipboard read sent before a park is still answered after the resume, on the same socket.
 /// Its reply is the cancelled Copy's, never the next one's.
 #[gpui_kit::test]

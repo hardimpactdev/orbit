@@ -335,9 +335,12 @@ pub(super) fn toolbar(
     label: &'static str,
     line: bool,
 ) -> impl IntoElement + ParentElement + use<> {
-    chrome::bar(tokens, BarEdge::Top)
-        .when(!line, |bar| bar.border_b_0())
-        .id("device-toolbar")
+    let bar = if line {
+        chrome::bar(tokens, BarEdge::Top)
+    } else {
+        chrome::bar_row(tokens)
+    };
+    bar.id("device-toolbar")
         .a11y(Role::Toolbar, "panel.device-toolbar", label)
         .test_support()
 }

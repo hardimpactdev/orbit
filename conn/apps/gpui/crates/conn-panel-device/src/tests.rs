@@ -1042,8 +1042,8 @@ fn widen(cx: &mut TestAppContext, panel: &Entity<DevicePanel>, by: f32) {
     });
 }
 
-/// A helper that cannot resize names no mode: its own display is fitted, and said so. Its answer asks for nothing again,
-/// only another panel size does, once. Input waits for the new epoch's picture.
+/// A helper that cannot resize names no mode: its own display is fitted, and said so. Neither its answer nor the notice
+/// asks for a size again. Input waits for the new epoch's picture.
 #[gpui_kit::test]
 fn a_mac_that_cannot_resize_is_fitted_and_not_asked_in_a_loop(cx: &mut TestAppContext) {
     use conn_client::screen::ScreenDisplayMode;
@@ -1054,7 +1054,7 @@ fn a_mac_that_cannot_resize_is_fitted_and_not_asked_in_a_loop(cx: &mut TestAppCo
     let fitted = |cx: &mut TestAppContext| {
         labels(cx, window)
             .iter()
-            .any(|label| label == super::vm_screen::CANNOT_RESIZE)
+            .any(|label| label == super::vm_session::CANNOT_RESIZE)
     };
     ask_for_size(cx, &panel);
     let asked = |messages: &[ScreenClientMessage]| {
@@ -1069,15 +1069,14 @@ fn a_mac_that_cannot_resize_is_fitted_and_not_asked_in_a_loop(cx: &mut TestAppCo
     assert!(asked(&sent(cx, &panel)));
     assert_eq!(epoch(cx), Some(1));
 
-    // The notice under the bar takes its height from the viewport, which is one more size.
+    // The notice under the bar takes its height from the viewport, not from the size to ask for.
     vm_event(cx, &panel, VmEvent::Config(vm_config(2, None)));
     assert!(fitted(cx));
     assert_eq!(epoch(cx), None, "the picture is still the old epoch's");
     cx.simulate_keystrokes(window, "enter");
     assert!(sent(cx, &panel).is_empty(), "so nothing is typed into it");
     advance(cx, 200);
-    assert!(asked(&sent(cx, &panel)));
-
+    assert!(sent(cx, &panel).is_empty(), "the notice is no other size");
     vm_event(cx, &panel, VmEvent::Config(vm_config(3, None)));
     assert!(fitted(cx), "the notice stays");
     advance(cx, 5000);
@@ -1110,39 +1109,6 @@ fn a_mac_that_cannot_resize_is_fitted_and_not_asked_in_a_loop(cx: &mut TestAppCo
         ],
         "nor does a resume at the same size"
     );
-}
-
-/// A display that did not take a size is fitted, and says why until it takes one. The size that failed is not asked for
-/// again when the notice, and with it the smaller viewport, goes.
-#[gpui_kit::test]
-fn a_failed_resize_keeps_its_reason_and_is_not_tried_again(cx: &mut TestAppContext) {
-    use conn_client::screen::ScreenDisplayMode::{Dynamic, Fixed};
-    let rt = idle_runtime();
-    let (window, panel) = parkable_vm(cx, &rt, true);
-    let _ = sent(cx, &panel);
-    let why = "the display did not settle (virtual_display_failed)";
-    let told = |cx: &mut TestAppContext| labels(cx, window).iter().any(|label| label == why);
-    ask_for_size(cx, &panel);
-    assert_eq!(sent(cx, &panel).len(), 1);
-    vm_event(
-        cx,
-        &panel,
-        VmEvent::ServerError {
-            code: super::vm_stream::RESIZE_FAILED.to_owned(),
-            message: "the display did not settle".to_owned(),
-        },
-    );
-    vm_event(cx, &panel, VmEvent::Config(vm_config(2, Some(Fixed))));
-    assert!(told(cx));
-    advance(cx, 200);
-    assert_eq!(sent(cx, &panel).len(), 1, "the size beside the notice");
-    vm_event(cx, &panel, VmEvent::Config(vm_config(3, Some(Dynamic))));
-    assert!(!told(cx));
-    advance(cx, 5000);
-    assert!(sent(cx, &panel).is_empty(), "not the one that failed");
-    widen(cx, &panel, 100.);
-    advance(cx, 200);
-    assert_eq!(sent(cx, &panel).len(), 1, "another one is");
 }
 
 /// A notice belongs to the socket and epoch that raised it.

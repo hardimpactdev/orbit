@@ -87,13 +87,14 @@ use super::layout::{
 use super::search::Search;
 use super::ui::{
     DeviceMenuEntry, DeviceMenuRow, MenuAnchor, SM_LINE_HEIGHT_PX, SM_TEXT_PX,
-    device_dropdown_menu, icon_button, icon_button_untipped, loose,
+    device_dropdown_menu, icon_button, icon_button_untipped,
 };
 use super::vm_capture::{Capture, PERMISSION_LABEL, place_viewport};
 use super::vm_hotkey::{FORWARD_NOTIFICATION, FocusAnnouncer, FocusGate};
 use super::vm_paste::{CLIPBOARD_READ_REFUSED, CLIPBOARD_WRITE_ERRORS, PasteKey, Write};
 use super::vm_session::{
-    MAX_PARKED_REMOTE_SESSIONS, ParkTimer, RemoteControlSession, SessionId, StreamTasks, TargetKey,
+    CANNOT_RESIZE, MAX_PARKED_REMOTE_SESSIONS, ParkTimer, RemoteControlSession, SessionId,
+    StreamTasks, TargetKey,
 };
 use super::vm_stream::{
     KeyRoute, PARK_TIMEOUT, RESIZE_DEBOUNCE, RESIZE_FAILED, ScreenTarget, VmEvent, VmFrame,
@@ -113,10 +114,6 @@ const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const SCREEN_LOCKED: &str = "The remote Mac's screen is locked.";
 /// Why a target the user disconnected shows no screen, to another thread that opened it too.
 const USER_DISCONNECTED: &str = "You disconnected from this screen.";
-/// Why a Mac's desktop does not fill the panel.
-pub(super) const CANNOT_RESIZE: &str =
-    "Remote Control on this Mac cannot resize its display, so it is fitted instead.";
-
 /// The Virtual Machines list and the window's Remote Control sessions, kept on [`DevicePanel`].
 pub(super) struct VmState {
     entries: Vec<ScreenTarget>,
@@ -135,6 +132,8 @@ pub(super) struct VmState {
     selected_by_thread: HashMap<Option<PanelOwner>, TargetKey>,
     pub(super) focus: FocusHandle,
     pub(super) viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// What the notice that the picture is fitted takes of the panel over the viewport, else 0.
+    fit_notice: Rc<Cell<Pixels>>,
     intercept: Option<Subscription>,
     /// The viewport holds keyboard focus and its window is the key window, as the last focus,
     /// blur or window activation change left it.
@@ -230,6 +229,7 @@ impl VmState {
             selected_by_thread: HashMap::new(),
             focus,
             viewport: Rc::new(Cell::new(None)),
+            fit_notice: Rc::default(),
             intercept: None,
             in_key_window: false,
             announcer: FocusAnnouncer::default(),
@@ -856,12 +856,13 @@ impl DevicePanel {
                 // its place for the late answer.
                 session.pastes.cancel_all();
                 // A new epoch supersedes what the last one reported, but not why its picture is fitted.
+                if config.mode == Some(ScreenDisplayMode::Dynamic) {
+                    session.resize_error = None;
+                }
                 session.note = match config.mode {
                     // Only an older helper leaves the mode out: it cannot resize at all.
                     None if session.requested_size.is_some() => Some(CANNOT_RESIZE.to_owned()),
-                    Some(ScreenDisplayMode::Fixed) => {
-                        session.failed_size.as_ref().map(|(_, why)| why.clone())
-                    }
+                    Some(ScreenDisplayMode::Fixed) => session.resize_error.clone(),
                     _ => None,
                 };
                 session.config = Some(config);
@@ -897,7 +898,7 @@ impl DevicePanel {
             VmEvent::ServerError { code, message } => {
                 session.note = Some(format!("{message} ({code})"));
                 if code == RESIZE_FAILED {
-                    session.failed_size = session.requested_size.zip(session.note.clone());
+                    session.resize_error.clone_from(&session.note);
                 }
                 if code == CLIPBOARD_READ_REFUSED {
                     session.copy_refused();
@@ -1141,12 +1142,14 @@ impl DevicePanel {
         .detach();
     }
 
-    /// The display size to ask for: the viewport's, in points.
+    /// The display size to ask for: the viewport's, in points. The notice that the picture is fitted does not count:
+    /// it comes with a size that failed and goes with one that works, so counting it would ask for one after the other
+    /// without end.
     fn vm_viewport_size(&self) -> Option<(u32, u32)> {
         let bounds = self.vm.viewport.get()?;
         Some(dynamic_size(
             f32::from(bounds.size.width),
-            f32::from(bounds.size.height),
+            f32::from(bounds.size.height + self.vm.fit_notice.get()),
         ))
     }
 
@@ -1601,16 +1604,12 @@ impl DevicePanel {
             VmStatus::Disconnected(_) | VmStatus::Connecting(Some(_))
         ) {
             toolbar = toolbar.child(
-                loose(chrome::bar_button(
-                    "vm-reconnect",
-                    tokens,
-                    BarButtonState::Idle,
-                ))
-                .a11y_button("panel.vm-reconnect", "Reconnect")
-                .px(px(8.0))
-                .on_click(cx.listener(|p, _, _, cx| p.vm_reconnect(cx)))
-                .child("Reconnect")
-                .test_support(),
+                chrome::bar_loose_button("vm-reconnect", tokens, BarButtonState::Idle)
+                    .a11y_button("panel.vm-reconnect", "Reconnect")
+                    .px(px(8.0))
+                    .on_click(cx.listener(|p, _, _, cx| p.vm_reconnect(cx)))
+                    .child("Reconnect")
+                    .test_support(),
             );
         }
         let mut actions = chrome::bar_group(tokens);
@@ -1658,6 +1657,10 @@ impl DevicePanel {
         };
 
         let on_screen = self.vm.shown.is_some();
+        let fit_notice = self.vm.fit_notice.clone();
+        // The notice is laid out before the viewport, which reads what it took.
+        let notes_fit =
+            session.notes_fit() && notice.as_ref().map(|(text, _)| text) == session.note.as_ref();
         let viewport_bounds = self.vm.viewport.clone();
         let viewport_on_screen = self.vm.capture.viewport_on_screen.clone();
         let tap_control = Arc::clone(&self.vm.capture.control);
@@ -1679,6 +1682,9 @@ impl DevicePanel {
                     .get()
                     .is_none_or(|old| old.size != bounds.size);
                 viewport_bounds.set(Some(bounds));
+                if !notes_fit {
+                    fit_notice.set(px(0.0));
+                }
                 place_viewport(&viewport_on_screen, &tap_control, window, bounds);
                 if resized {
                     cx.defer(move |cx| {
@@ -1829,6 +1835,18 @@ impl DevicePanel {
                         message.clone(),
                     )
                     .test_support()
+                    .relative()
+                    .when(notes_fit, |el| {
+                        let height = self.vm.fit_notice.clone();
+                        el.child(
+                            canvas(
+                                move |bounds, _, _| height.set(bounds.size.height),
+                                |_, (), _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                    })
                     .w_full()
                     .flex_shrink_0()
                     .px(px(12.0))

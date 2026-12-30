@@ -23,6 +23,10 @@ use super::vm_stream::{
 };
 use super::vm_stream_stats::VmStreamStats;
 
+/// Why a Mac's desktop does not fill the panel.
+pub(super) const CANNOT_RESIZE: &str =
+    "Remote Control on this Mac cannot resize its display, so it is fitted instead.";
+
 /// How many targets stay parked besides the shown one. One more closes the least recently used.
 pub(super) const MAX_PARKED_REMOTE_SESSIONS: usize = 6;
 
@@ -87,9 +91,8 @@ pub(super) struct RemoteControlSession {
     pub(super) painted: Rc<Cell<Option<(u64, u64)>>>,
     pub(super) config: Option<VmConfig>,
     pub(super) hello: Option<VmHello>,
-    /// The size the display last did not take, and why. It is not asked for again: the notice of the failure changes the
-    /// viewport, so taking the next size and going back would otherwise never end.
-    pub(super) failed_size: Option<((u32, u32), String)>,
+    /// Why the display did not take the size last asked for, until it takes one.
+    pub(super) resize_error: Option<String>,
     /// Whether this socket said `hello`, and so may be asked for a size (again after a reconnect).
     pub(super) configured: bool,
     /// The display size last asked of this socket, in points.
@@ -138,7 +141,7 @@ impl RemoteControlSession {
             painted: Rc::new(Cell::new(None)),
             config: None,
             hello: None,
-            failed_size: None,
+            resize_error: None,
             configured: false,
             requested_size: None,
             size_due: false,
@@ -175,8 +178,14 @@ impl RemoteControlSession {
 
     /// Whether the Mac's display should change to the viewport's `size`.
     pub(super) fn follows_viewport(&self, size: (u32, u32)) -> bool {
-        let failed = self.failed_size.as_ref().map(|(size, _)| *size);
-        self.configured && is_resize(self.requested_size, size) && is_resize(failed, size)
+        self.configured && is_resize(self.requested_size, size)
+    }
+
+    /// Whether the note says why the picture is fitted.
+    pub(super) fn notes_fit(&self) -> bool {
+        self.note
+            .as_deref()
+            .is_some_and(|note| note == CANNOT_RESIZE || self.resize_error.as_deref() == Some(note))
     }
 
     pub(super) fn send(&self, message: ScreenClientMessage) -> bool {
@@ -241,7 +250,7 @@ impl RemoteControlSession {
         self.note = None;
         self.configured = false;
         self.requested_size = None;
-        self.failed_size = None;
+        self.resize_error = None;
         self.size_due = false;
         self.config = None;
         self.frame = None;

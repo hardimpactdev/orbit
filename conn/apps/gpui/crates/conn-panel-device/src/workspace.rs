@@ -23,15 +23,16 @@ use super::fleet::OpenDevice;
 use super::macs::platform_name;
 use super::stream::StreamStatus;
 use super::ui::{
-    LoadingStage, compact_input, device_loading_view, enabled, icon_button, loose,
-    outline_sm_button, outline_xs_button,
+    LoadingStage, compact_input, device_loading_view, enabled, icon_button, outline_sm_button,
+    outline_xs_button,
 };
 use conn_annotations::{
     AnnotationAction, PinComposerCallbacks, QueuePopoverCallbacks, render_pin_composer,
     render_pins_overlay, render_queue_popover, toggle_annotation_dictation,
 };
 use conn_ui::chrome::{
-    self, BAR_HEIGHT_PX, BarButtonState, BarEdge, CONTROL_RADIUS_PX, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
+    self, BAR_HEIGHT_PX, BarButtonState, BarEdge, CONTROL_RADIUS_PX, ConnTooltipExt as _,
+    XS_LINE_HEIGHT_PX, XS_TEXT_PX,
 };
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
@@ -119,7 +120,8 @@ pub(super) fn render_workspace(
             .min_h_0()
             .min_w_0()
             .w_full()
-            .child(render_device_stream(panel, open, cx)),
+            .child(render_device_stream(panel, open, cx))
+            .children(render_annotation_queue(panel, cx)),
     );
 
     let mut workspace = h_flex().relative().size_full().min_h_0().child(stage);
@@ -509,13 +511,16 @@ fn render_controls_bar(
         .child(
             chrome::bar_group(tokens)
                 .child(annotate.test_support())
-                .child(render_annotation_queue(panel, cx)),
+                .child(render_queue_button(panel, cx)),
         );
     bar.test_support()
 }
 
-/// The queue's button with how many annotations wait, and the queue under it while it is open.
-fn render_annotation_queue(panel: &DevicePanel, cx: &mut Context<'_, DevicePanel>) -> Div {
+/// The button of the annotation queue, with how many wait.
+fn render_queue_button(
+    panel: &DevicePanel,
+    cx: &mut Context<'_, DevicePanel>,
+) -> impl IntoElement + use<> {
     let tokens = &panel.tokens;
     let entity = cx.entity();
     let waiting = panel.annotations.counts().waiting;
@@ -525,7 +530,7 @@ fn render_annotation_queue(panel: &DevicePanel, cx: &mut Context<'_, DevicePanel
     } else {
         "Annotations queue".to_owned()
     };
-    let button = icon_button(
+    icon_button(
         "device-rail-annotations-queue",
         "panel.device.device-rail-annotations-queue",
         "superhero/checklist.svg",
@@ -536,15 +541,12 @@ fn render_annotation_queue(panel: &DevicePanel, cx: &mut Context<'_, DevicePanel
         } else {
             BarButtonState::Idle
         },
-        {
-            let entity = entity.clone();
-            move |_, _, cx| {
-                entity.update(cx, |p, cx| {
-                    p.workspace_menu = None;
-                    p.annotations.toggle_queue();
-                    cx.notify();
-                });
-            }
+        move |_, _, cx| {
+            entity.update(cx, |p, cx| {
+                p.workspace_menu = None;
+                p.annotations.toggle_queue();
+                cx.notify();
+            });
         },
     )
     .aria_expanded(queue_open)
@@ -566,9 +568,17 @@ fn render_annotation_queue(panel: &DevicePanel, cx: &mut Context<'_, DevicePanel
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(waiting.to_string()),
         )
-    });
-    let mut queue_anchor = div().relative().child(button.test_support());
-    if queue_open {
+    })
+    .test_support()
+}
+
+/// The open annotation queue, over the screen under its button.
+fn render_annotation_queue(
+    panel: &DevicePanel,
+    cx: &mut Context<'_, DevicePanel>,
+) -> Option<AnyElement> {
+    let entity = cx.entity();
+    panel.annotations.queue_open.then(|| {
         let callbacks = QueuePopoverCallbacks {
             on_toggle_annotating: Some({
                 let entity = entity.clone();
@@ -636,11 +646,8 @@ fn render_annotation_queue(panel: &DevicePanel, cx: &mut Context<'_, DevicePanel
                 })
             },
         };
-        queue_anchor =
-            queue_anchor.child(render_queue_popover(&panel.annotations, tokens, callbacks));
-    }
-
-    queue_anchor
+        render_queue_popover(&panel.annotations, &panel.tokens, callbacks)
+    })
 }
 
 /// The Tools drawer: the app in front, launching another one, and a simulator's event log.
@@ -659,21 +666,18 @@ fn render_tools_panel(
 
     let close = {
         let entity = entity.clone();
-        loose(icon_button(
-            "device-tools-close",
-            "panel.device-tools-close",
-            "superhero/close.svg",
-            "Close tools",
-            tokens,
-            BarButtonState::Idle,
-            move |_, _, cx| {
+        let (id, state) = ("device-tools-close", BarButtonState::Idle);
+        chrome::bar_loose_button(id, tokens, state)
+            .a11y_button("panel.device-tools-close", "Close tools")
+            .conn_tooltip("Close tools", tokens)
+            .on_click(move |_, _, cx| {
                 entity.update(cx, |p, cx| {
                     p.tools_open = false;
                     p.sync_event_log_stream(cx);
                     cx.notify();
                 });
-            },
-        ))
+            })
+            .child(chrome::bar_icon(id, "superhero/close.svg", tokens, state))
     };
     let header = chrome::bar(tokens, BarEdge::Top)
         // Its words start with those under it.

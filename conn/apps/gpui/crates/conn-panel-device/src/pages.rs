@@ -32,7 +32,7 @@ use super::macs::{self, Need, Setup, Status, Tone};
 use super::search::Search;
 use super::ui::{
     DeviceMenuEntry, DeviceMenuRow, MenuAnchor, busy_button, device_dropdown_menu, enabled,
-    icon_button, loose,
+    icon_button,
 };
 
 pub(super) const SEARCH: &str = "Search devices";
@@ -165,7 +165,7 @@ impl DevicePanel {
         let search = self.search(searchable, cx);
         let mut sections = vec![card.into_any_element()];
         let vms = self.render_vm_section(&search, cx);
-        if vms.is_none() && search.is_on() {
+        if vms.is_none() {
             sections.push(self.render_no_match(palette, cx));
         }
         sections.extend(vms);
@@ -328,7 +328,7 @@ impl DevicePanel {
 
     fn back_button(&self, cx: &mut Context<'_, Self>) -> impl IntoElement + use<> {
         let (id, state) = ("device-back", BarButtonState::Idle);
-        loose(chrome::bar_button(id, &self.tokens, state))
+        chrome::bar_loose_button(id, &self.tokens, state)
             .a11y_button("panel.device-back", "Back to devices")
             // Its icon starts 16 px from the panel's edge.
             .pl(px(12.0))
@@ -505,10 +505,18 @@ impl DevicePanel {
                 .text_center(),
             )
             .test_support();
-        let mut sections = vec![hero.into_any_element()];
-        sections.extend(self.render_vm_section(&Search::default(), cx));
+        // The switches stay whatever is searched: only the VMs under them are.
+        let searchable = self.lists_vms();
+        let search = self.search(searchable, cx);
+        let mut sections = self.render_problems(palette, cx);
+        sections.push(hero.into_any_element());
+        let vms = self.render_vm_section(&search, cx);
+        if vms.is_none() {
+            sections.push(self.render_no_match(palette, cx));
+        }
+        sections.extend(vms);
         self.render_page(
-            self.list_bar(false, window, cx),
+            self.list_bar(searchable, window, cx),
             centered_page("device-list", "Device list", sections),
         )
     }
@@ -523,25 +531,7 @@ impl DevicePanel {
         let macs = self.hub.macs();
         let searchable = !macs.is_empty() || self.lists_vms();
         let search = self.search(searchable, cx);
-        let mut sections = Vec::new();
-        if let Some(notice) = self.notice() {
-            sections.push(self.render_notice(
-                palette,
-                "device-notice",
-                notice.to_owned(),
-                true,
-                cx,
-            ));
-        }
-        if let Some(error) = &self.hub.read_error {
-            sections.push(self.render_notice(
-                palette,
-                "device-read-error",
-                error.clone(),
-                false,
-                cx,
-            ));
-        }
+        let mut sections = self.render_problems(palette, cx);
         let mut groups: Vec<AnyElement> = macs
             .iter()
             .filter(|mac| macs::is_enabled(mac))
@@ -568,6 +558,30 @@ impl DevicePanel {
             self.list_bar(searchable, window, cx),
             page("device-list", "Device list", sections),
         )
+    }
+
+    /// Why the thread's last device is not open and what the last read of the registry met.
+    fn render_problems(&self, palette: &Palette, cx: &mut Context<'_, Self>) -> Vec<AnyElement> {
+        let mut sections = Vec::new();
+        if let Some(notice) = self.notice() {
+            sections.push(self.render_notice(
+                palette,
+                "device-notice",
+                notice.to_owned(),
+                true,
+                cx,
+            ));
+        }
+        if let Some(error) = &self.hub.read_error {
+            sections.push(self.render_notice(
+                palette,
+                "device-read-error",
+                error.clone(),
+                false,
+                cx,
+            ));
+        }
+        sections
     }
 
     fn render_notice(

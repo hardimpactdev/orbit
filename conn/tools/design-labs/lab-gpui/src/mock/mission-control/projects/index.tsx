@@ -40,7 +40,7 @@ export default function ProjectsPage(props: PageProps) {
       {state === "loading" ? (
         <Loading />
       ) : state === "error" ? (
-        <Failed title="Projects not loaded" message="Orbit did not answer in time." retry={() => setState("ready")} />
+        <Failed title="Projects not loaded" message="The Hub did not answer in time." retry={() => setState("ready")} />
       ) : state === "empty" ? (
         <EmptyState icon="folder-git" title="No projects">
           A project appears here once Orbit has its repository.

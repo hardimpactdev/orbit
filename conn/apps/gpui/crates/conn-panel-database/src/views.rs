@@ -1,7 +1,7 @@
 //! Stateless UI renderers for the Database surface: the connection menu, the result section
-//! tabs, the scrollable result rows grid (`RowsGrid`), the table column structure list
-//! (`StructureList`), the query notice and the connection error alert, plus the desktop lab's
-//! control colours (`--raised`, `--line`, `--hover`, `--selected` in `desktop.css`).
+//! tabs, the table column structure list (`StructureList`), the query notice and the connection
+//! error alert, plus the desktop lab's control colours (`--raised`, `--line`, `--hover`,
+//! `--selected` in `desktop.css`). The rows of a query are in `results.rs`.
 
 use conn_database::DatabaseColumn;
 use conn_database::api::{
@@ -15,14 +15,16 @@ use gpui_kit::component::input::{Enter, Input, InputState, MoveDown, MoveUp};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, App, BoxShadow, Context, Div, Entity, FontFeatures, FontWeight, Hsla,
+    Anchor, AnyElement, App, BoxShadow, Context, Entity, FontFeatures, FontWeight, Hsla,
     IntoElement, MouseButton, ParentElement, Role, ScrollHandle, SharedString, Styled, Window,
     anchored, deferred, div, point, px,
 };
 
 use super::DatabasePanel;
 use super::picker::{MENU_SIDE_OFFSET_PX, MENU_WINDOW_MARGIN_PX, MenuPlacement, PickerRows};
-use super::store::{CellDisplay, format_cell_value, format_column_details, measure_column_widths};
+use super::store::{
+    TRUNCATED_LABEL, format_column_details, format_duration, format_result_summary,
+};
 use conn_ui::chrome::{
     self, ConnTooltipExt as _, FloatingSurfaceExt as _, UI_LINE_HEIGHT_PX, UI_TEXT_PX, XS_TEXT_PX,
 };
@@ -72,7 +74,7 @@ pub(crate) fn menu_wanted_height(
     search + 28.0 * (rows.len() + footer_rows) as f32 + 24.0 * headings as f32 + 16.0
 }
 
-/// Conn's `ConnectionMenu` popup (`dropdown-glass`, `sideOffset={6}`, `align="start"`): a search
+/// Conn's `ConnectionMenu` popup (`dropdown-glass`, 4px under the selector, `align="start"`): a search
 /// field, the connections in a list that scrolls, and the actions below it.
 pub(crate) fn render_connection_menu(
     view: &ConnectionMenuView<'_>,
@@ -381,7 +383,7 @@ pub(crate) fn render_connection_menu(
     let edge = if opens_up {
         div().top(px(-MENU_SIDE_OFFSET_PX))
     } else {
-        div().top(px(chrome::CONTROL_HEIGHT_PX + MENU_SIDE_OFFSET_PX))
+        div().top(px(chrome::BAR_CONTROL_PX + MENU_SIDE_OFFSET_PX))
     };
     deferred(
         edge.absolute().left(px(0.0)).child(
@@ -406,7 +408,7 @@ pub(crate) fn render_connection_alert(tokens: &Tokens, error: &str) -> AnyElemen
         .w_full()
         .flex_shrink_0()
         .border_b_1()
-        .border_color(line(tokens))
+        .border_color(chrome::bar_line(tokens))
         .p(px(8.0))
         .child(
             h_flex()
@@ -429,132 +431,13 @@ pub(crate) fn render_connection_alert(tokens: &Tokens, error: &str) -> AnyElemen
         .into_any_element()
 }
 
-/// The header and rows share a horizontal viewport. Only the rows scroll vertically.
-pub(crate) fn render_rows_grid(tokens: &Tokens, result: &DatabaseQueryResult) -> AnyElement {
-    if result.columns.is_empty() {
-        // The same muted hint as the panel's others (`.panel p`).
-        return div()
-            .px(px(RESULT_CELL_PAD_X_PX))
-            .mt(px(13.0))
-            .text_size(px(UI_TEXT_PX))
-            .line_height(px(UI_LINE_HEIGHT_PX))
-            .text_color(to_hsla(tokens.muted_foreground))
-            .child("The query returned no columns.")
-            .into_any_element();
-    }
-
-    let mono: SharedString = MONO_FONT.into();
-    let fg = to_hsla(tokens.foreground);
-    let muted = to_hsla(tokens.muted_foreground);
-    let divider = line(tokens);
-    let header_bg = to_hsla(tokens.shell_card);
-    let row_hover = hover_fill(tokens);
-
-    let widths = measure_column_widths(result);
-    let total_width: f32 = widths.iter().sum();
-    let last_col = widths.len().saturating_sub(1);
-
-    let mut header_row = h_flex()
-        .id("db-results-header")
-        .test_support()
-        .a11y_group("panel.database.results.header", "Result columns")
-        .flex_shrink_0()
-        .w_full()
-        .min_w(px(total_width))
-        .items_center()
-        .bg(header_bg)
-        .border_b_1()
-        .border_color(divider)
-        .font_family(mono.clone())
-        .text_size(px(XS_TEXT_PX))
-        .line_height(px(17.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(muted);
-
-    for (index, column) in result.columns.iter().enumerate() {
-        let width = widths.get(index).copied().unwrap_or(120.0);
-        let mut cell = div()
-            .px(px(RESULT_CELL_PAD_X_PX))
-            .py(px(10.0))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .truncate()
-            .child(column.clone());
-        if index == last_col {
-            cell = cell.flex_1().min_w(px(width));
-        } else {
-            cell = cell.w(px(width)).flex_shrink_0();
-        }
-        header_row = header_row.child(cell);
-    }
-
-    let mut body = v_flex()
-        .id("db-results-body")
-        .w_full()
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .font_family(mono)
-        .text_size(px(XS_TEXT_PX))
-        .line_height(px(17.0));
-
-    for (row_index, row) in result.rows.iter().enumerate() {
-        let mut line = h_flex()
-            .id(SharedString::from(format!("db-row-{row_index}")))
-            .a11y_group(
-                format!("panel.database.row.{row_index}"),
-                format!("Result row {}", row_index + 1),
-            )
-            .flex_shrink_0()
-            .w_full()
-            .min_w(px(total_width))
-            .items_center()
-            .border_b_1()
-            .border_color(divider)
-            .text_color(fg)
-            .hover(move |s| s.bg(row_hover));
-
-        for (col_index, column) in result.columns.iter().enumerate() {
-            let width = widths.get(col_index).copied().unwrap_or(120.0);
-            let mut cell = div()
-                .px(px(RESULT_CELL_PAD_X_PX))
-                .py(px(10.0))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .truncate();
-            if col_index == last_col {
-                cell = cell.flex_1().min_w(px(width));
-            } else {
-                cell = cell.w(px(width)).flex_shrink_0();
-            }
-            match format_cell_value(row.get(column)) {
-                CellDisplay::Null => {
-                    cell = cell.italic().text_color(muted).child("NULL");
-                }
-                CellDisplay::Text(text) => {
-                    cell = cell.child(text);
-                }
-            }
-            line = line.child(cell);
-        }
-        body = body.child(line);
-    }
-
-    v_flex()
-        .size_full()
-        .min_w(px(total_width))
-        .child(header_row)
-        .child(body)
-        .into_any_element()
-}
-
 /// Column metadata list (`StructureList` in `DatabasePanel.tsx`).
 pub(crate) fn render_structure_list(tokens: &Tokens, columns: &[DatabaseColumn]) -> AnyElement {
     let mono: SharedString = MONO_FONT.into();
     let fg = to_hsla(tokens.foreground);
     let muted = to_hsla(tokens.muted_foreground);
     let warning = to_hsla(tokens.warning_foreground);
-    let divider = line(tokens);
+    let divider = chrome::bar_line(tokens);
 
     let mut list = v_flex().w_full().pb(px(8.0));
     for column in columns {
@@ -592,7 +475,8 @@ pub(crate) fn render_structure_list(tokens: &Tokens, columns: &[DatabaseColumn])
                 .items_center()
                 .gap(px(12.0))
                 .py(px(8.0))
-                .px(px(16.0))
+                .pl(px(RESULT_TEXT_X_PX))
+                .pr(px(16.0))
                 .border_b_1()
                 .border_color(divider)
                 .child(name_col)
@@ -610,14 +494,17 @@ pub(crate) fn render_structure_list(tokens: &Tokens, columns: &[DatabaseColumn])
     list.into_any_element()
 }
 
-/// `.lab-db-results th, td`: `padding: 10px 12px`. The first column's text starts 12px in, under
-/// the first result tab's label (`.lab-db-resultbar`: `padding-left: 12px`).
-pub(super) const RESULT_CELL_PAD_X_PX: f32 = 12.0;
-/// `.lab-db-resultbar`: at least 44px tall with its divider.
-const RESULT_TABS_HEIGHT_PX: f32 = 44.0;
-/// A result tab's count (`<small>` in a 13px tab: CSS `font-size: smaller`, 13 / 1.2).
-const RESULT_COUNT_TEXT_PX: f32 = UI_TEXT_PX / 1.2;
-/// The underline under the open result tab (`box-shadow: inset 0 -2px var(--ink)`).
+/// Where the first result tab's label, the results' first column and their hints start
+/// (`--db-text-x`): a tab's padding past the bar's inset.
+pub(super) const RESULT_TEXT_X_PX: f32 = chrome::BAR_INSET_PX + TAB_PAD_X_PX;
+/// A result tab: its word's padding, the gap to its count, and the space to the next one.
+const TAB_PAD_X_PX: f32 = 8.0;
+const TAB_COUNT_GAP_PX: f32 = 6.0;
+const TABS_GAP_PX: f32 = 8.0;
+/// The row of underlined tabs: a bar with one more inset above its words, its line included. With
+/// the query box's own inset the words' 28px start 12px under the box.
+pub(super) const RESULT_TABS_HEIGHT_PX: f32 = chrome::BAR_HEIGHT_PX + chrome::BAR_INSET_PX;
+/// The underline of the open tab, over the bar's line.
 const RESULT_TAB_UNDERLINE_PX: f32 = 2.0;
 
 /// Sets a flex item's grow factor (`flex-grow`), for `fr` columns that share one row.
@@ -651,22 +538,22 @@ fn overlay(tokens: &Tokens, dark: f32, light: f32) -> Hsla {
 
 /// The lab's `--line`: a raised control's 1px border.
 pub(crate) fn line(tokens: &Tokens) -> Hsla {
-    overlay(tokens, 0.08, 0.08)
+    overlay(tokens, 0.08, 0.13)
 }
 
 /// The lab's `--hover`. Like `background: var(--hover)`, it replaces a raised control's fill
 /// rather than tinting it.
 pub(crate) fn hover_fill(tokens: &Tokens) -> Hsla {
-    overlay(tokens, 0.05, 0.03)
+    overlay(tokens, 0.05, 0.06)
 }
 
 /// The lab's `--selected`.
 pub(crate) fn selected_fill(tokens: &Tokens) -> Hsla {
-    overlay(tokens, 0.075, 0.05)
+    overlay(tokens, 0.075, 0.09)
 }
 
-/// `.lab-db-notice`: a query or table error, 8px from the edges with 6px corners, the warning
-/// text colour on 10% of itself, and no glyph.
+/// `.lab-db-notice`: a query or table error, 8px under the tabs and 4px from the sides with 6px
+/// corners, the warning text colour on 10% of itself, and no glyph.
 pub(crate) fn render_notice(
     tokens: &Tokens,
     id: &'static str,
@@ -677,9 +564,9 @@ pub(crate) fn render_notice(
         .id(id)
         .test_support()
         .a11y(Role::Alert, format!("panel.database.{id}"), text.clone())
-        .m(px(8.0))
-        .px(px(12.0))
-        .py(px(8.0))
+        .mx(px(chrome::BAR_INSET_PX))
+        .my(px(8.0))
+        .p(px(8.0))
         .rounded(px(6.0))
         .bg(chrome::alpha(tokens.warning_foreground, 0.10))
         .text_size(px(UI_TEXT_PX))
@@ -696,29 +583,24 @@ pub(crate) struct ResultTab {
     pub(crate) count: Option<usize>,
 }
 
-/// `.lab-db-resultbar`: the Rows and Structure tabs, 44px with the divider under them, the first
-/// label 12px in and 10px between tabs. Each count is a smaller tabular number 3px after its
-/// label. The open tab is marked by a square 2px underline in the text colour along its bottom,
-/// just above the divider.
+/// The row under the query box: Rows and Structure, underlined, and at its end the quiet
+/// `figures` of the result (`PanelBarFigures`), with the bar's line under them.
 pub(crate) fn render_result_tabs(
     tokens: &Tokens,
     tabs: &[ResultTab],
     active: &str,
+    figures: Option<AnyElement>,
     on_select: impl Fn(&'static str, &mut Window, &mut App) + Clone + 'static,
-) -> Div {
+) -> impl IntoElement {
     let fg = to_hsla(tokens.foreground);
     let muted = to_hsla(tokens.muted_foreground);
-    let tabular = FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]));
-    let mut row = h_flex()
-        .w_full()
-        .flex_shrink_0()
-        .h(px(RESULT_TABS_HEIGHT_PX))
-        .items_stretch()
-        .gap(px(10.0))
-        .pl(px(RESULT_CELL_PAD_X_PX))
-        .pr(px(8.0))
-        .border_b_1()
-        .border_color(line(tokens));
+    let tab_height = RESULT_TABS_HEIGHT_PX - chrome::BAR_INSET_PX;
+    let mut strip = h_flex()
+        .id("db-result-tabs")
+        .min_w_0()
+        .h(px(tab_height))
+        .gap(px(TABS_GAP_PX))
+        .overflow_x_scroll();
     for tab in tabs {
         let is_active = tab.id == active;
         let on_select = on_select.clone();
@@ -733,13 +615,19 @@ pub(crate) fn render_result_tabs(
             )
             .relative()
             .flex_none()
+            .h_full()
             .items_center()
-            .gap(px(3.0))
+            .gap(px(TAB_COUNT_GAP_PX))
+            .px(px(TAB_PAD_X_PX))
+            // The words are centred above the bar's line.
+            .pb(px(1.0))
             .cursor_pointer()
             .whitespace_nowrap()
             .text_size(px(UI_TEXT_PX))
             .line_height(px(UI_LINE_HEIGHT_PX))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(if is_active { fg } else { muted })
+            .when(!is_active, |el| el.hover(move |s| s.text_color(fg)))
             .on_click(move |_, window, cx| on_select(tab_id, window, cx))
             .child(tab.label);
         if let Some(count) = tab.count {
@@ -747,24 +635,103 @@ pub(crate) fn render_result_tabs(
                 div()
                     .id(SharedString::from(format!("db-result-tabs-{tab_id}-count")))
                     .test_support()
-                    .text_size(px(RESULT_COUNT_TEXT_PX))
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(muted)
-                    .font_features(tabular.clone())
+                    .font_features(tabular_numbers())
                     .child(count.to_string()),
             );
         }
         if is_active {
             button = button.child(
                 div()
+                    .id("db-result-tabs-underline")
+                    .test_support()
                     .absolute()
                     .left_0()
                     .right_0()
                     .bottom_0()
                     .h(px(RESULT_TAB_UNDERLINE_PX))
-                    .bg(fg),
+                    .bg(chrome::alpha(tokens.foreground, 0.80)),
             );
         }
-        row = row.child(button);
+        strip = strip.child(button);
     }
-    row
+    div()
+        .id("db-result-bar")
+        .test_support()
+        .relative()
+        .flex_shrink_0()
+        .w_full()
+        .h(px(RESULT_TABS_HEIGHT_PX))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(1.0))
+                .bg(chrome::bar_line(tokens)),
+        )
+        .child(
+            h_flex()
+                .size_full()
+                .items_center()
+                .gap(px(chrome::BAR_INSET_PX))
+                .pt(px(chrome::BAR_INSET_PX))
+                .px(px(chrome::BAR_INSET_PX))
+                .child(strip)
+                .children(figures),
+        )
+}
+
+/// What stands at the end of the tabs' row: "First 500 rows" when rows were cut off, then how
+/// long the query took. Without room for both the duration goes; the cut-off stays, shortened
+/// if it must be.
+pub(crate) fn render_result_figures(tokens: &Tokens, result: &DatabaseQueryResult) -> AnyElement {
+    let figures = h_flex()
+        .id("db-result-figures")
+        .test_support()
+        .a11y_group("panel.database.result-figures", format_result_summary(result))
+        .flex_1()
+        .min_w_0()
+        // One line, level with the tabs' words. What has no room wraps out of sight.
+        .h(px(UI_LINE_HEIGHT_PX))
+        .mb(px(1.0))
+        .flex_wrap()
+        .content_start()
+        .justify_end()
+        .gap(px(8.0))
+        .overflow_hidden()
+        .pr(px(chrome::BAR_INSET_PX))
+        .text_size(px(UI_TEXT_PX))
+        .line_height(px(UI_LINE_HEIGHT_PX))
+        .whitespace_nowrap()
+        .font_features(tabular_numbers())
+        .text_color(to_hsla(tokens.muted_foreground));
+    let figures = if result.truncated {
+        figures.child(
+            div()
+                .id("db-result-truncated")
+                .test_support()
+                .min_w_0()
+                .truncate()
+                .child(TRUNCATED_LABEL),
+        )
+    } else {
+        // The line's first item, without a width: the duration can only wrap away behind one.
+        figures.child(div().w_0().h_full().mr(px(-8.0)))
+    };
+    figures
+        .child(
+            div()
+                .id("db-result-duration")
+                .test_support()
+                .flex_none()
+                .child(format_duration(result)),
+        )
+        .into_any_element()
+}
+
+fn tabular_numbers() -> FontFeatures {
+    FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
 }

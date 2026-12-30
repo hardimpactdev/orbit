@@ -15,6 +15,8 @@ import {
   useLabChoice,
   usePrompt,
   type PageProps,
+  healthState,
+  stateOf,
 } from "../shared";
 import { DatabaseDetail } from "./DatabaseDetail";
 import { DATABASES, SERVERS, type Database } from "./fixture";
@@ -74,7 +76,7 @@ export default function DatabasesPage({ item, open }: PageProps) {
       {state === "loading" ? (
         <Loading />
       ) : state === "error" && !retried ? (
-        <Failed title="Databases not loaded" message="Hub did not answer in time." retry={() => setRetried(true)} />
+        <Failed title="Databases not loaded" message="The Hub did not answer in time." retry={() => setRetried(true)} />
       ) : state === "empty" ? (
         <EmptyState icon="database" title="No databases">
           A database appears here once a server or an instance has one.
@@ -116,7 +118,7 @@ export default function DatabasesPage({ item, open }: PageProps) {
                     label: "Status",
                     width: "104px",
                     cell: (server) => (
-                      <Status {...(server.status !== "Active" && { state: "attention" })}>{server.status}</Status>
+                      <Status state={server.status === "Stopped" ? healthState("broken") : stateOf(server.status)}>{server.status}</Status>
                     ),
                     sort: (server) => server.status,
                   },

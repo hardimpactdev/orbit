@@ -374,14 +374,6 @@ pub(super) fn busy_button(
     .opacity(1.0)
 }
 
-/// A bar's button that stands on the bar itself, as high as the containers and with their corners.
-pub(super) fn loose(button: Stateful<Div>) -> Stateful<Div> {
-    button
-        .h(px(chrome::BAR_CONTROL_PX))
-        .min_w(px(chrome::BAR_CONTROL_PX))
-        .rounded(px(chrome::BAR_CONTROL_RADIUS_PX))
-}
-
 /// Stage for [`device_loading_view`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LoadingStage {

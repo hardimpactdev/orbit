@@ -142,6 +142,88 @@ fn devices_first_run_offers_both_switches_of_every_mac(cx: &mut TestAppContext) 
     assert!(!has(&labels(cx, window), "Turn on a Mac"), "one Mac is on");
 }
 
+/// VMs are ready whatever the Macs' switches say: with every Mac off they are searched under the page that turns one on.
+#[gpui_kit::test]
+fn devices_first_run_searches_its_vms_and_keeps_its_switches(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = mount(cx);
+    let first = vm_candidate(&rt);
+    let mut second = vm_candidate(&rt);
+    second.instance_id = 2;
+    second.label = "build-box".to_owned();
+    second.host = Some("attic".to_owned());
+    second.current = true;
+    let fleet = DeviceFleet {
+        read: next_read(),
+        nodes: Some(nodes(&[mac("node-2", false, false, json!({}))])),
+        hub: Some(first.hub.clone()),
+        vms: vec![first, second],
+        ..DeviceFleet::default()
+    };
+    cx.update(|cx| panel.update(cx, |p, cx| p.set_fleet(fleet, cx)));
+    for (query, one, two) in [
+        ("", true, true),
+        ("MAC-VM", true, false),
+        ("attic", false, true),
+        ("virtual this thread", false, true),
+        ("machine ready", true, true),
+        ("nowhere", false, false),
+    ] {
+        search(cx, window, &panel, query);
+        let rows = labels(cx, window);
+        assert_eq!(has(&rows, "Open mac-vm-1 screen"), one, "{query}: {rows:?}");
+        assert_eq!(
+            has(&rows, "Open build-box screen"),
+            two,
+            "{query}: {rows:?}"
+        );
+        let none = rows.iter().any(|row| row.starts_with("No devices match"));
+        assert_eq!(none, !one && !two, "{query}: {rows:?}");
+        assert!(has(&rows, "Turn on a Mac"), "{query}");
+        assert!(!has(&rows, "Search devices, nothing to search"));
+        for label in ["Screen on node-2", "Simulators on node-2"] {
+            assert_eq!(switch(cx, window, label), Some(false), "{query}");
+        }
+    }
+    click(cx, window, "device-search-clear");
+    click(cx, window, "vm-row-2");
+    cx.read(|cx| {
+        let key = panel.read(cx).vm.selected_key().cloned();
+        assert_eq!(key.as_deref(), Some("2"), "the row's own target");
+    });
+    cx.update(|cx| panel.update(cx, |p, cx| p.vm_close(cx)));
+    assert!(has(&labels(cx, window), "Open mac-vm-1 screen"));
+}
+
+/// A refresh that fails says so beside the switches, which show what the Hub last said, and one that works clears it.
+#[gpui_kit::test]
+fn devices_first_run_tells_a_failed_refresh(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, panel) = mount(cx);
+    let row = mac("node-2", false, false, json!({}));
+    let hub = Arc::new(Hub {
+        rows: Mutex::new(vec![row.clone()]),
+        ..Hub::default()
+    });
+    registry(
+        cx,
+        &panel,
+        Some(&OrbitFleetClient::new(hub.clone())),
+        &[row],
+    );
+    let error = "Could not read the Macs from the Hub.";
+    assert!(!has(&labels(cx, window), error));
+    for down in [true, false] {
+        hub.down.store(down, std::sync::atomic::Ordering::SeqCst);
+        click(cx, window, "device-refresh");
+        wait_until(cx, |cx| cx.read(|cx| !panel.read(cx).hub.reading));
+        let rows = labels(cx, window);
+        assert_eq!(has(&rows, error), down, "{rows:?}");
+        assert!(has(&rows, "Turn on a Mac") && has(&rows, "Refresh devices"));
+        assert_eq!(switch(cx, window, "Screen on node-2"), Some(false));
+    }
+}
+
 #[gpui_kit::test]
 fn devices_enabling_follows_the_tools_the_hub_records(cx: &mut TestAppContext) {
     let (window, panel) = mount(cx);
@@ -729,10 +811,12 @@ fn devices_simulator_controls_keep_their_names_in_a_narrow_panel(cx: &mut TestAp
                 assert_eq!(f32::from(bar.right()) == width, width < 540.0);
                 window.click("device-tools-close", cx);
                 window.render_frame(cx);
+                let bar_alone = window.find_by_label("Device controls").bounds();
                 assert!(window.try_find_by_label("Close tools").is_none());
                 window.click("device-rail-annotations-queue", cx);
                 assert!(panel.read(cx).annotations.queue_open);
                 window.render_frame(cx);
+                assert_eq!(window.find_by_label("Device controls").bounds(), bar_alone);
                 window.click("device-rail-annotations-queue", cx);
                 assert!(!panel.read(cx).annotations.queue_open, "it closes it too");
                 window.render_frame(cx);
@@ -750,6 +834,8 @@ struct Hub {
     rows: Mutex<Vec<Value>>,
     refuse: Mutex<Option<(u16, &'static str)>>,
     writes: Mutex<Vec<Value>>,
+    /// Reads of the registry meet an outage.
+    down: std::sync::atomic::AtomicBool,
 }
 
 impl HubTransport for Hub {
@@ -760,7 +846,9 @@ impl HubTransport for Hub {
                 body: body.to_string(),
             })
         };
+        let down = self.down.load(std::sync::atomic::Ordering::SeqCst);
         let reply = match (request.method, request.path.as_str()) {
+            (HubMethod::Get, "/nodes") if down => Err(HubError::Timeout),
             (HubMethod::Get, "/nodes") => answer(200, json!({"data": *self.rows.lock().unwrap()})),
             (HubMethod::Get, "/tools") => answer(200, json!({"data": []})),
             (HubMethod::Patch, "/nodes/node-2/settings") => {

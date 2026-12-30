@@ -274,13 +274,21 @@ pub(crate) fn format_column_details(column: &DatabaseColumn) -> String {
     text
 }
 
-/// Formats the duration line under the editor (`"First 500 rows · 12 ms"` or `"12 ms"`).
+/// What stands beside the tabs when a query returned more rows than the panel takes.
+pub(crate) const TRUNCATED_LABEL: &str = "First 500 rows";
+
+/// How long a query took (`"12 ms"`).
+pub(crate) fn format_duration(result: &DatabaseQueryResult) -> String {
+    format!("{} ms", result.duration_ms.round() as i64)
+}
+
+/// The figures beside the result tabs in words (`"First 500 rows · 12 ms"` or `"12 ms"`).
 pub(crate) fn format_result_summary(result: &DatabaseQueryResult) -> String {
-    let ms = result.duration_ms.round() as i64;
+    let duration = format_duration(result);
     if result.truncated {
-        format!("First 500 rows · {ms} ms")
+        format!("{TRUNCATED_LABEL} · {duration}")
     } else {
-        format!("{ms} ms")
+        duration
     }
 }
 

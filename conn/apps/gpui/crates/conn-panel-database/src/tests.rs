@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use conn_database::api::{ConnectionSource, PanelConnection, new_connection};
+use conn_database::api::{ConnectionSource, DatabaseQueryResult, PanelConnection, new_connection};
 use conn_database::{DatabaseConnection, DatabaseDriver};
 use conn_theme::Tokens;
 use gpui_kit::AppContext as _;
@@ -16,7 +16,6 @@ use gpui_kit::{
 use super::picker::{PickerRows, menu_placement, step_row};
 use super::store::{DatabaseStore, name_placeholder};
 use super::{DISCONNECTED, DatabasePanel};
-use conn_ui::chrome;
 use conn_ui::empty_state::split_lines;
 
 const PANEL_WIDTH_PX: f32 = 520.0;
@@ -104,6 +103,17 @@ fn open_panel_sized(
     theme: &str,
     height: f32,
 ) -> (AnyWindowHandle, Entity<DatabasePanel>, tempfile::TempDir) {
+    open_panel_at(cx, scenario, theme, PANEL_WIDTH_PX, height)
+}
+
+/// [`open_panel`] in a window of another size.
+fn open_panel_at(
+    cx: &mut TestAppContext,
+    scenario: Scenario,
+    theme: &str,
+    width: f32,
+    height: f32,
+) -> (AnyWindowHandle, Entity<DatabasePanel>, tempfile::TempDir) {
     let folder = project_folder(scenario.env);
     let root = folder.path().to_string_lossy().into_owned();
     let tokens = tokens_for(theme);
@@ -113,7 +123,7 @@ fn open_panel_sized(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                     Point::default(),
-                    size(px(PANEL_WIDTH_PX), px(height)),
+                    size(px(width), px(height)),
                 ))),
                 ..Default::default()
             },
@@ -421,8 +431,8 @@ fn disconnect_clears_the_selection_and_stays_cleared(cx: &mut TestAppContext) {
     assert!(!shown(cx, window, "db-add-btn"));
     let run = bounds(cx, window, "db-run-btn");
     let disconnect = bounds(cx, window, "db-disconnect-btn");
-    assert_eq!(disconnect.size, size(px(32.0), px(32.0)));
-    assert!(disconnect.left() >= run.right(), "after Run");
+    assert_eq!(disconnect.size, size(px(24.0), px(24.0)));
+    assert!(disconnect.right() <= run.left(), "Run is at the end");
     click(cx, window, "db-disconnect-btn");
     assert_eq!(selected_id(cx, &panel), None);
     assert!(shown(cx, window, "db-pick"));
@@ -455,26 +465,78 @@ fn disconnect_clears_the_selection_and_stays_cleared(cx: &mut TestAppContext) {
     assert!(shown(cx, window, "db-pick"));
 }
 
+fn close(a: Pixels, b: f32) -> bool {
+    (a - px(b)).abs() < px(0.6)
+}
+
+/// 36px alone, 37px with the line a connection brings, from a narrow panel to a wide one. The
+/// selector takes what the controls after it leave.
 #[gpui_kit::test]
-fn the_toolbar_is_49px_tall_with_and_without_a_connection(cx: &mut TestAppContext) {
-    let (window, _panel, _folder) = open_panel(cx, Scenario::default(), "dark-ocean");
-    assert_eq!(bounds(cx, window, "db-toolbar").size.height, px(49.0));
+fn the_bar_is_36px_and_a_connection_adds_its_line(cx: &mut TestAppContext) {
     let scenario = Scenario {
         env: true,
         ..Scenario::default()
     };
-    let (window, _panel, _folder) = open_panel(cx, scenario, "dark-ocean");
-    assert_eq!(bounds(cx, window, "db-toolbar").size.height, px(49.0));
-    // Tasks' navigation bar is 49px; Files and the others pad their bars with 8px too.
-    assert_eq!(
-        chrome::CONTROL_HEIGHT_PX + 2.0 * 8.0 + 1.0,
-        49.0,
-        "32px control, 8px padding, 1px border"
-    );
+    for width in [360.0_f32, PANEL_WIDTH_PX, 900.0] {
+        let (window, panel, _folder) =
+            open_panel_at(cx, scenario, "dark-ocean", width, PANEL_HEIGHT_PX);
+        assert_eq!(bounds(cx, window, "db-toolbar").size.height, px(37.0));
+        let selector = bounds(cx, window, "db-connection-trigger");
+        let tools = bounds(cx, window, "db-connection-tools");
+        let refresh = bounds(cx, window, "db-refresh-btn");
+        let disconnect = bounds(cx, window, "db-disconnect-btn");
+        let run = bounds(cx, window, "db-run-btn");
+        assert_eq!(selector.origin, point_at(4.0, 4.0));
+        assert_eq!(selector.size.height, px(28.0));
+        assert_eq!(tools.left() - selector.right(), px(4.0), "at {width}");
+        assert!(tools.contains(&refresh.center()) && tools.contains(&disconnect.center()));
+        assert_eq!(run.size, size(px(28.0), px(28.0)));
+        assert_eq!(run.left() - tools.right(), px(4.0));
+        assert_eq!(run.right(), px(width - 4.0));
+        // The chevron is at the selector's end, as far in as its icon is at the start.
+        let chevron = bounds(cx, window, "db-connection-chevron");
+        assert_eq!(selector.right() - chevron.right(), px(10.0));
+        let name = bounds(cx, window, "db-connection-name");
+        assert!(name.size.width > px(0.0) && name.right() < chevron.left());
+        assert!(!shown(cx, window, "db-add-btn"));
+        let tables = bounds(cx, window, "db-tables");
+        assert!(
+            close(tables.size.width, (width * 0.29).clamp(100.0, 208.0)),
+            "{tables:?} at {width}"
+        );
+
+        // A form is one part with its bar.
+        click(cx, window, "db-connection-trigger");
+        click(cx, window, "db-menu-add");
+        assert_eq!(bounds(cx, window, "db-toolbar").size.height, px(36.0));
+        cx.update(|cx| panel.update(cx, |panel, cx| panel.cancel_editing(cx)));
+
+        cx.update(|cx| panel.update(cx, |panel, cx| panel.disconnect(cx)));
+        frames(cx, window);
+        assert_eq!(bounds(cx, window, "db-toolbar").size.height, px(36.0));
+        let selector = bounds(cx, window, "db-connection-trigger");
+        let add = bounds(cx, window, "db-add-btn");
+        assert_eq!(add.size, size(px(28.0), px(28.0)));
+        assert_eq!(add.right(), px(width - 4.0));
+        assert_eq!(add.left() - selector.right(), px(4.0));
+        assert!(!shown(cx, window, "db-run-btn"));
+        assert!(!shown(cx, window, "db-connection-tools"));
+    }
 }
 
 #[gpui_kit::test]
-fn a_query_with_no_rows_still_counts_them_and_an_error_is_a_plain_notice(cx: &mut TestAppContext) {
+fn the_menu_hangs_4px_under_the_selector(cx: &mut TestAppContext) {
+    let (window, _panel, _folder) = open_panel(cx, menu_scenario(), "dark-ocean");
+    open_menu(cx, window);
+    let selector = bounds(cx, window, "db-connection-trigger");
+    let menu = bounds(cx, window, "db-connection-menu");
+    assert_eq!(menu.top() - selector.bottom(), px(4.0));
+}
+
+/// The search and the rows share their edges and shape; the search narrows the rows, and Escape
+/// empties it and leaves it. The open table stays chosen through both.
+#[gpui_kit::test]
+fn the_tables_line_up_with_their_search_and_follow_it(cx: &mut TestAppContext) {
     let scenario = Scenario {
         env: true,
         ..Scenario::default()
@@ -483,34 +545,373 @@ fn a_query_with_no_rows_still_counts_them_and_an_error_is_a_plain_notice(cx: &mu
     let fixture = lab_fixture();
     cx.update(|cx| {
         panel.update(cx, |panel, cx| {
-            let reply = Ok((vec!["?column?".to_owned()], Vec::new()));
-            show_lab_workspace(panel, &fixture, "select 1 where 1 = 0", reply);
+            show_lab_workspace(panel, &fixture, "", Ok((Vec::new(), Vec::new())));
             cx.notify();
         });
     });
     frames(cx, window);
-    // The lab shows `Rows 0`, not a bare `Rows`, and the table's column count beside Structure.
-    assert!(shown(cx, window, "db-result-tabs-rows-count"));
-    assert!(shown(cx, window, "db-result-tabs-structure-count"));
-    // 10px above and below a 17px line, and the 1px border under it.
+    const TASKS: &str = "panel.database.table.tasks";
+    const USERS: &str = "panel.database.table.users";
+    let search = bounds(cx, window, "db-table-filter");
+    assert_eq!(search.size.height, px(28.0));
     assert_eq!(
-        bounds(cx, window, "db-results-header").size.height,
-        px(38.0)
+        search.top() - bounds(cx, window, "db-toolbar").bottom(),
+        px(4.0)
     );
-    assert!(labelled(cx, window, "Refresh"));
+    // A row's bounds hold the 28px shape and half of the 2px gap on either side of it.
+    let first = bounds(cx, window, "panel.database.table.api_tokens");
+    let second = bounds(cx, window, "panel.database.table.audit_log");
+    assert_eq!(first.top() + px(1.0) - search.bottom(), px(8.0));
+    assert_eq!(second.top() - first.top(), px(30.0));
+    assert_eq!(
+        (first.left(), first.right()),
+        (search.left(), search.right())
+    );
 
+    click(cx, window, "db-table-filter");
+    type_text(cx, window, "TASK");
+    assert!(shown(cx, window, TASKS) && shown(cx, window, "panel.database.table.subtasks"));
+    assert!(!shown(cx, window, USERS));
+    type_text(cx, window, "zzz");
+    assert!(shown(cx, window, "db-no-tables"));
+    press(cx, window, "escape");
+    assert!(shown(cx, window, USERS), "every table is back");
+    let (value, focused) = cx
+        .update_window(window, |_, window, cx| {
+            let input = panel.read(cx).filter_input.clone();
+            let handle = gpui_kit::Focusable::focus_handle(&input, cx);
+            (
+                input.read(cx).value().to_string(),
+                handle.is_focused(window),
+            )
+        })
+        .expect("a window");
+    assert_eq!((value.as_str(), focused), ("", false));
+    let picked = cx.update(|cx| panel.read(cx).picked.clone().map(|picked| picked.table));
+    assert_eq!(picked.as_deref(), Some("tasks"));
+    assert_eq!(selected_id(cx, &panel).as_deref(), Some("env"));
+
+    click(cx, window, USERS);
+    let picked = cx.update(|cx| panel.read(cx).picked.clone().map(|picked| picked.table));
+    assert_eq!(picked.as_deref(), Some("users"));
+}
+
+/// `count` rows of `columns` columns, as a capped reply when `truncated`.
+fn wide_result(columns: usize, count: usize, truncated: bool) -> DatabaseQueryResult {
+    let columns: Vec<String> = (0..columns).map(|c| format!("column_{c}")).collect();
+    let rows = (0..count)
+        .map(|row| {
+            columns
+                .iter()
+                .map(|column| (column.clone(), serde_json::json!(format!("{column} {row}"))))
+                .collect()
+        })
+        .collect();
+    DatabaseQueryResult {
+        columns,
+        rows,
+        row_count: count,
+        truncated,
+        duration_ms: 12.4,
+    }
+}
+
+/// Answers the query that runs, as the runner would.
+fn answer(
+    cx: &mut TestAppContext,
+    panel: &Entity<DatabasePanel>,
+    outcome: Result<DatabaseQueryResult, String>,
+) {
     cx.update(|cx| {
         panel.update(cx, |panel, cx| {
-            let reply = Err("no such table: nope");
-            show_lab_workspace(panel, &fixture, "select * from nope", reply);
-            cx.notify();
+            let run = panel.runs.last().expect("a running query").id;
+            panel.finish_run(run, outcome, cx);
         });
     });
+}
+
+#[gpui_kit::test]
+fn a_query_with_no_rows_still_counts_them_and_an_error_is_a_plain_notice(cx: &mut TestAppContext) {
+    let scenario = Scenario {
+        env: true,
+        ..Scenario::default()
+    };
+    // The narrowest panel: what was cut off still has to be said there.
+    for width in [360.0_f32, PANEL_WIDTH_PX] {
+        let (window, panel, _folder) =
+            open_panel_at(cx, scenario, "dark-ocean", width, PANEL_HEIGHT_PX);
+        let fixture = lab_fixture();
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                let reply = Ok((vec!["?column?".to_owned()], Vec::new()));
+                show_lab_workspace(panel, &fixture, "select 1 where 1 = 0", reply);
+                cx.notify();
+            });
+        });
+        frames(cx, window);
+        // The lab shows `Rows 0`, not a bare `Rows`, and the table's column count beside Structure.
+        assert!(shown(cx, window, "db-result-tabs-rows-count"));
+        assert!(shown(cx, window, "db-result-tabs-structure-count"));
+        assert!(shown(cx, window, "db-result-duration"));
+        assert!(!shown(cx, window, "db-result-truncated"));
+        // 10px above and below a 17px line, and the 1px border under it.
+        assert_eq!(
+            bounds(cx, window, "db-results-header").size.height,
+            px(38.0)
+        );
+        assert!(labelled(cx, window, "Refresh"));
+
+        // The words' 28px start 12px under the box, and the open tab's line runs from x = 4.
+        let sql = bounds(cx, window, "db-sql-box");
+        let bar = bounds(cx, window, "db-result-bar");
+        assert_eq!(bar.top() - sql.bottom(), px(4.0));
+        assert_eq!(bar.size.height, px(41.0));
+        let underline = bounds(cx, window, "db-result-tabs-underline");
+        assert_eq!(underline.size.height, px(2.0));
+        assert_eq!(underline.bottom(), bar.bottom());
+        assert_eq!(underline.left() - bar.left(), px(4.0));
+
+        // Cut off: said once, beside the tabs, and Rows has no count.
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                let query = panel.query.as_mut().expect("a query");
+                query.result = Some(std::rc::Rc::new(wide_result(3, 500, true)));
+                cx.notify();
+            });
+        });
+        frames(cx, window);
+        assert!(!shown(cx, window, "db-result-tabs-rows-count"));
+        assert!(shown(cx, window, "db-result-tabs-structure-count"));
+        assert!(labelled(cx, window, "First 500 rows · 12 ms"));
+        let figures = bounds(cx, window, "db-result-figures");
+        let cut = bounds(cx, window, "db-result-truncated");
+        assert!(cut.size.width > px(60.0), "{cut:?} at {width}");
+        assert!(cut.top() == figures.top() && cut.right() <= figures.right());
+        let duration = bounds(cx, window, "db-result-duration");
+        assert_eq!(
+            duration.top() == figures.top(),
+            width > 400.0,
+            "without room the duration wraps out of sight: {duration:?} in {figures:?}"
+        );
+
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                let reply = Err("no such table: nope");
+                show_lab_workspace(panel, &fixture, "select * from nope", reply);
+                cx.notify();
+            });
+        });
+        frames(cx, window);
+        assert!(shown(cx, window, "db-query-error"));
+        assert!(labelled(cx, window, "no such table: nope"));
+        // A failed query has no rows to count, to time or to show.
+        assert!(!shown(cx, window, "db-result-tabs-rows-count"));
+        assert!(!shown(cx, window, "db-result-figures"));
+        assert!(!shown(cx, window, "db-results-header"));
+        // Structure stays, with its count.
+        assert!(shown(cx, window, "db-result-tabs-structure-count"));
+        click(cx, window, "db-result-tabs-structure");
+        assert!(!shown(cx, window, "db-query-error"));
+        assert_eq!(cx.update(|cx| panel.read(cx).tab), "structure");
+    }
+}
+
+/// A capped result of many columns scrolls both ways and builds only what is in sight. A key
+/// typed in the editor builds none of it again.
+#[gpui_kit::test]
+fn typing_beside_a_full_grid_lays_out_none_of_its_rows(cx: &mut TestAppContext) {
+    let scenario = Scenario {
+        env: true,
+        ..Scenario::default()
+    };
+    let (window, panel, _folder) = open_panel(cx, scenario, "dark-ocean");
+    click(cx, window, "db-sql-box");
+    cx.simulate_input(window, "select 1");
+    press(cx, window, "cmd-enter");
+    answer(cx, &panel, Ok(wide_result(20, 500, true)));
+    cx.run_until_parked();
+    let grid = cx.update(|cx| panel.read(cx).grid.clone());
+    let built = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let grid = grid.read(cx);
+            (grid.renders, grid.rows_built)
+        })
+    };
+
+    let before = built(cx);
+    cx.simulate_input(window, " + 2");
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).sql_for_test()).as_deref(),
+        Some("select 1 + 2")
+    );
+    assert_eq!(built(cx), before, "a key redraws the panel, not its rows");
+
+    let scroll = |cx: &mut TestAppContext, x: f32, y: f32| {
+        cx.update_window(window, |_, w, cx| {
+            let delta = gpui_kit::ScrollDelta::Pixels(point_at(x, y));
+            w.scroll("db-results-across", delta, cx);
+        })
+        .expect("a window");
+        frames(cx, window);
+    };
+    assert_eq!(cx.update(|cx| grid.read(cx).scrolled()), (0.0, 0.0));
+    let before = built(cx);
+    scroll(cx, 0.0, -9000.0);
+    scroll(cx, -700.0, 0.0);
+    let (across, down) = cx.update(|cx| grid.read(cx).scrolled());
+    assert!(down <= -9000.0 && across <= -700.0, "{across}, {down}");
+    let after = built(cx);
+    let per_frame = (after.1 - before.1) / (after.0 - before.0).max(1);
+    assert!(per_frame < 40, "{per_frame} rows a frame, of 500");
+
+    // Another result starts at its first row and column.
+    press(cx, window, "cmd-enter");
+    answer(cx, &panel, Ok(wide_result(20, 500, true)));
+    frames(cx, window);
+    assert_eq!(cx.update(|cx| grid.read(cx).scrolled()), (0.0, 0.0));
+}
+
+/// The query's box: 3 rows to 12 with its text, never more than 45% of the pane, its first row
+/// level with the tables' search. The caret stays in it, and undo gives back rows and text.
+#[gpui_kit::test]
+fn the_query_box_grows_with_its_text_and_keeps_the_caret_in_view(cx: &mut TestAppContext) {
+    let scenario = Scenario {
+        env: true,
+        ..Scenario::default()
+    };
+    let (window, panel, _folder) = open_panel(cx, scenario, "dark-ocean");
+    let box_height = |cx: &mut TestAppContext| bounds(cx, window, "db-sql-box").size.height;
+    let caret = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let editor = panel.read(cx).sql_input.read(cx);
+            assert_eq!(editor.line_height(), Some(px(18.0)));
+            let caret = editor.prepaint_caret_geometry().expect("a caret");
+            caret.cursor_bounds() + caret.scroll_offset()
+        })
+    };
+    let sql = |cx: &mut TestAppContext| {
+        cx.update(|cx| panel.read(cx).sql_for_test())
+            .expect("a connection")
+    };
+    assert_eq!(box_height(cx), px(66.0), "3 rows");
+    let area = bounds(cx, window, "db-sql-box");
+    let search = bounds(cx, window, "db-table-filter");
+    assert_eq!(area.top(), search.top(), "level with the search");
+    assert_eq!(area.right(), px(PANEL_WIDTH_PX - 4.0));
+
+    click(cx, window, "db-sql-box");
+    frames(cx, window);
+    let first = caret(cx);
+    assert!(close(first.left() - area.left(), 10.0), "{first:?}");
+    assert!(
+        (first.center().y - search.center().y - px(1.0)).abs() <= px(1.0),
+        "{first:?} beside {search:?}"
+    );
+
+    cx.simulate_input(window, "selec");
+    assert_eq!(sql(cx), "selec", "an unfinished word is kept as typed");
+    for _ in 0..4 {
+        press(cx, window, "enter");
+    }
+    assert_eq!(box_height(cx), px(5.0 * 18.0 + 12.0));
+    cx.simulate_input(window, "from users");
+    for _ in 0..20 {
+        press(cx, window, "enter");
+    }
+    assert_eq!(box_height(cx), px(12.0 * 18.0 + 12.0));
+    let area = bounds(cx, window, "db-sql-box");
+    let at = caret(cx);
+    assert!(
+        at.top() >= area.top() && at.bottom() <= area.bottom(),
+        "{at:?} in {area:?}"
+    );
+    assert!(
+        cx.update(|cx| panel.read(cx).sql_input.read(cx).scroll_offset().y) < px(0.0),
+        "it scrolls past 12 rows"
+    );
+
+    let full = sql(cx);
+    for _ in 0..60 {
+        press(cx, window, "cmd-z");
+    }
+    assert_eq!((sql(cx).as_str(), box_height(cx)), ("", px(66.0)));
+    for _ in 0..60 {
+        press(cx, window, "cmd-shift-z");
+    }
+    assert_eq!((sql(cx), box_height(cx)), (full, px(12.0 * 18.0 + 12.0)));
+
+    // A low pane keeps room for the results, and a long line takes the rows it wraps to.
+    let (window, panel, _folder) = open_panel_at(cx, scenario, "dark-ocean", 360.0, 300.0);
+    click(cx, window, "db-sql-box");
+    cx.simulate_input(window, &"select 1, ".repeat(10));
+    frames(cx, window);
+    let rows = cx.update(|cx| {
+        let editor = panel.read(cx).sql_input.read(cx);
+        assert!(!editor.value().contains('\n'));
+        editor.display_map().wrap_row_count()
+    });
+    assert!(rows > 3, "{rows} rows");
+    let height = bounds(cx, window, "db-sql-box").size.height;
+    let most = (300.0_f32 - 37.0) * 0.45;
+    assert!(
+        close(height, (rows as f32 * 18.0 + 12.0).min(most)),
+        "{height:?} for {rows} rows, at most {most}"
+    );
+    for _ in 0..12 {
+        press(cx, window, "enter");
+    }
+    assert!(close(bounds(cx, window, "db-sql-box").size.height, most));
+}
+
+/// Play and ⌘↵ or ⌃↵ run what is typed, one query at a time, and a blank editor runs nothing.
+#[gpui_kit::test]
+fn a_blank_or_busy_editor_runs_nothing(cx: &mut TestAppContext) {
+    let scenario = Scenario {
+        env: true,
+        ..Scenario::default()
+    };
+    let (window, panel, _folder) = open_panel(cx, scenario, "dark-ocean");
+    let runs = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let panel = panel.read(cx);
+            (panel.run_id, panel.runs.len())
+        })
+    };
+    click(cx, window, "db-sql-box");
+    cx.simulate_input(window, "  ");
+    press(cx, window, "cmd-enter");
+    press(cx, window, "ctrl-enter");
+    click(cx, window, "db-run-btn");
+    assert_eq!(runs(cx), (0, 0), "blank");
+
+    click(cx, window, "db-sql-box");
+    press_clear(cx, window);
+    cx.simulate_input(window, "selec");
+    press(cx, window, "enter");
+    cx.simulate_input(window, "1");
+    click(cx, window, "db-run-btn");
+    assert_eq!(runs(cx), (1, 1));
+    click(cx, window, "db-run-btn");
+    click(cx, window, "db-sql-box");
+    press(cx, window, "cmd-enter");
+    press(cx, window, "ctrl-enter");
+    assert_eq!(runs(cx), (1, 1), "one at a time");
+
+    answer(cx, &panel, Err("syntax error at \"selec\"".to_owned()));
     frames(cx, window);
     assert!(shown(cx, window, "db-query-error"));
-    assert!(labelled(cx, window, "no such table: nope"));
-    // A failed query has no rows to count.
-    assert!(!shown(cx, window, "db-result-tabs-rows-count"));
+    press(cx, window, "cmd-enter");
+    assert_eq!(runs(cx), (2, 1));
+    answer(cx, &panel, Ok(wide_result(1, 2, false)));
+    frames(cx, window);
+    assert!(!shown(cx, window, "db-query-error"));
+    press(cx, window, "ctrl-enter");
+    assert_eq!(runs(cx), (3, 1));
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).sql_for_test()).as_deref(),
+        Some("selec\n1"),
+        "the shortcuts type nothing"
+    );
 }
 
 #[gpui_kit::test]
@@ -778,6 +1179,9 @@ fn nothing_matching_says_so_and_keeps_the_actions(cx: &mut TestAppContext) {
     // Enter with nothing to pick keeps the menu open.
     press(cx, window, "enter");
     assert!(cx.update(|cx| panel.read(cx).menu_open));
+    assert_eq!(selected_id(cx, &panel).as_deref(), Some("env"));
+    click(cx, window, "db-menu-add");
+    assert!(shown(cx, window, "db-connection-form"));
 }
 
 #[gpui_kit::test]
@@ -934,21 +1338,21 @@ fn stepping_wraps_and_an_empty_list_stays_at_the_first_row() {
 
 #[test]
 fn the_menu_height_is_the_smaller_of_420_and_the_room_it_has() {
-    let trigger = Bounds::new(Point::new(px(8.0), px(8.0)), size(px(200.0), px(32.0)));
+    let trigger = Bounds::new(Point::new(px(4.0), px(4.0)), size(px(200.0), px(28.0)));
     let tall = menu_placement(Some(trigger), 900.0, 2000.0);
     assert!(!tall.opens_up);
     assert_eq!(tall.max_height, 420.0, "capped");
-    // 300px window: below the trigger there are 300 - 40 - 6 - 8 = 246px.
+    // 300px window: below the trigger there are 300 - 32 - 4 - 8 = 256px.
     let short = menu_placement(Some(trigger), 300.0, 2000.0);
     assert!(!short.opens_up, "no more room above");
-    assert_eq!(short.max_height, 246.0);
+    assert_eq!(short.max_height, 256.0);
     // A menu that fits needs no flip, wherever the trigger is.
     let low = Bounds::new(Point::new(px(8.0), px(500.0)), size(px(200.0), px(32.0)));
     assert!(!menu_placement(Some(low), 600.0, 40.0).opens_up);
     // Near the bottom with a long list: more room above, so it opens upwards and fits there.
     let up = menu_placement(Some(low), 600.0, 2000.0);
     assert!(up.opens_up);
-    assert_eq!(up.max_height, 420.0_f32.min(500.0 - 14.0));
+    assert_eq!(up.max_height, 420.0_f32.min(500.0 - 12.0));
     // Before the trigger is measured, the window still bounds it.
     let first = menu_placement(None, 300.0, 2000.0);
     assert_eq!(first.max_height, 284.0);
@@ -1247,19 +1651,17 @@ fn show_lab_workspace(
     panel.query = Some(match reply {
         Ok((columns, rows)) => super::QueryState {
             key,
-            running: false,
-            result: Some(conn_database::api::DatabaseQueryResult {
+            result: Some(std::rc::Rc::new(DatabaseQueryResult {
                 row_count: rows.len(),
                 columns,
                 rows,
                 truncated: false,
                 duration_ms: fixture.duration_ms,
-            }),
+            })),
             error: None,
         },
         Err(error) => super::QueryState {
             key,
-            running: false,
             result: None,
             error: Some(error.to_owned()),
         },
@@ -1280,6 +1682,7 @@ fn render_lab_parity_screenshots() {
     use gpui_kit::test::TestEventExt as _;
 
     const LAB_WIDTH_PX: f32 = 596.0;
+    const NARROW_WIDTH_PX: f32 = 360.0;
     const LAB_HEIGHT_PX: f32 = 803.0;
     const LAB_SQL: &str = "select * from \"tasks\" limit 100";
     let Some(dir) = std::env::var_os("CONN_DB_SHOTS_DIR") else {
@@ -1295,7 +1698,12 @@ fn render_lab_parity_screenshots() {
         std::sync::Arc::new(conn_assets::superhero::AppAssets),
         gpui_kit::platform::current_headless_renderer,
     );
-    for (theme, label) in [("dark-ocean", "dark"), ("conn-light", "light")] {
+    for (theme, label, width) in [
+        ("dark-ocean", "dark", LAB_WIDTH_PX),
+        ("conn-light", "light", LAB_WIDTH_PX),
+        ("dark-ocean", "dark-narrow", NARROW_WIDTH_PX),
+        ("conn-light", "light-narrow", NARROW_WIDTH_PX),
+    ] {
         let tokens = tokens_for(theme);
         let (window, frame) = ctx.update(|cx| {
             gpui_kit::init(cx);
@@ -1305,7 +1713,7 @@ fn render_lab_parity_screenshots() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                         Point::default(),
-                        size(px(LAB_WIDTH_PX), px(LAB_HEIGHT_PX)),
+                        size(px(width), px(LAB_HEIGHT_PX)),
                     ))),
                     focus: false,
                     show: false,
@@ -1418,6 +1826,93 @@ fn render_lab_parity_screenshots() {
         })
         .expect("a window");
         shoot(&mut ctx, "menu");
+
+        // SQL as it is typed: every key colours what stands there, finished or not, and the box
+        // grows with it. The image shows the colours the editor's theme has for them.
+        set(&mut ctx, Some(env_folder.path()), true, &|panel, _| {
+            show_lab_workspace(panel, &fixture, "", rows());
+            let query = panel.query.as_mut().expect("a query");
+            query.result = Some(std::rc::Rc::new(wide_result(6, 500, true)));
+        });
+        settle(&mut ctx);
+        let box_at = |ctx: &mut gpui_kit::HeadlessAppContext| {
+            ctx.update_window(window, |_, w, _| w.find("db-sql-box").bounds())
+                .expect("a window")
+        };
+        // How many of the box's pixels have the colour of `name`.
+        let coloured = |ctx: &mut gpui_kit::HeadlessAppContext, name: &str| {
+            let area = box_at(ctx);
+            let wanted = ctx.update(|cx| {
+                use gpui_kit::component::ActiveTheme as _;
+                let style = cx.theme().highlight_theme.style(name);
+                gpui_kit::Rgba::from(style.and_then(|s| s.color).expect("a syntax colour"))
+            });
+            let image = ctx.capture_screenshot(window).expect("a screenshot");
+            let scale = image.width() as f32 / width;
+            let inside =
+                |x: u32, y: u32| area.contains(&point_at(x as f32 / scale, y as f32 / scale));
+            let near = |pixel: &[u8]| {
+                [wanted.r, wanted.g, wanted.b]
+                    .iter()
+                    .zip(pixel)
+                    .all(|(want, got)| (want * 255.0 - f32::from(*got)).abs() <= 12.0)
+            };
+            image
+                .enumerate_pixels()
+                .filter(|(x, y, pixel)| inside(*x, *y) && near(&pixel.0))
+                .count()
+        };
+        ctx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            let handle = panel.read(cx).sql_input.focus_handle(cx);
+            window.focus(&handle, cx);
+        })
+        .expect("a window");
+        settle(&mut ctx);
+        let type_sql = |ctx: &mut gpui_kit::HeadlessAppContext, text: &str| {
+            ctx.update_window(window, |_, w, c| w.input(text, c))
+                .expect("typed text");
+            settle(ctx);
+        };
+        assert_eq!(coloured(&mut ctx, "keyword"), 0, "nothing typed yet");
+        type_sql(&mut ctx, "select id fro");
+        shoot(&mut ctx, "typing-unfinished");
+        let one_word = coloured(&mut ctx, "keyword");
+        assert!(one_word > 0, "`select` is coloured");
+        assert_eq!(coloured(&mut ctx, "string"), 0);
+        type_sql(&mut ctx, "m tasks where status = 'op");
+        assert!(coloured(&mut ctx, "keyword") > one_word, "`from`, `where`");
+        assert!(coloured(&mut ctx, "string") > 0, "an open string");
+        let three_rows = box_at(&mut ctx).size.height;
+        ctx.update_window(window, |_, w, c| {
+            w.input("en'", c);
+            for line in ["and priority > 2", "order by id", "limit 100"] {
+                w.press("enter", c);
+                w.input(line, c);
+            }
+        })
+        .expect("typed lines");
+        settle(&mut ctx);
+        shoot(&mut ctx, "typing-lines");
+        assert!(coloured(&mut ctx, "number") > 0, "`2` and `100`");
+        assert!(box_at(&mut ctx).size.height > three_rows);
+        ctx.update_window(window, |_, w, c| {
+            for _ in 0..12 {
+                w.press("enter", c);
+                w.input("-- more", c);
+            }
+        })
+        .expect("typed lines");
+        shoot(&mut ctx, "typing-scrolled");
+        assert_eq!(box_at(&mut ctx).size.height, px(12.0 * 18.0 + 12.0));
+        ctx.update_window(window, |_, window, cx| window.blur(cx))
+            .expect("a window");
+
+        // While its query runs the play button turns into a spinner.
+        ctx.update(|cx| {
+            panel.update(cx, |panel, cx| panel.run_current_sql(cx));
+        });
+        shoot(&mut ctx, "running");
 
         // Vault's database open: its mark in the trigger, and the menu's check beside it.
         set(&mut ctx, Some(env_folder.path()), true, &|panel, cx| {
@@ -1533,6 +2028,81 @@ fn a_query_waiting_for_its_thread_counts_as_busy_until_it_goes(cx: &mut TestAppC
     assert!(!busy(cx, &panel));
 }
 
+/// Vault answers a load and a query after the user has gone to another thread. Its own draft and
+/// results stay, nothing runs, and the first thread's query waits for that thread.
+#[gpui_kit::test]
+fn a_late_vault_reply_leaves_another_threads_draft_alone(cx: &mut TestAppContext) {
+    let scenario = Scenario {
+        vault: 1,
+        ..Scenario::default()
+    };
+    let (window, panel, folder) = open_panel(cx, scenario, "dark-ocean");
+    let root = folder.path().to_string_lossy().into_owned();
+    let first = conn_state::PanelOwner::new("env-a", "thread-a");
+    let second = conn_state::PanelOwner::new("env-a", "thread-b");
+    let draft = |cx: &mut TestAppContext, sql: &str| {
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.select_connection("vault:1", cx);
+                panel.set_agent_sql(sql.to_owned(), cx);
+            });
+        });
+        frames(cx, window);
+    };
+    cx.update(|cx| panel.update(cx, |panel, _| panel.set_owner(Some(first.clone()))));
+    draft(cx, "select 'a'");
+    click(cx, window, "db-sql-box");
+    press(cx, window, "cmd-enter");
+    let (run, load) = cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            let run = panel.runs.last().expect("a running query").id;
+            let load = panel.begin_vault_load_for_test();
+            panel
+                .queue_sql(&first, "select 'queued'".to_owned(), cx)
+                .expect("queued");
+            panel.set_owner(Some(second.clone()));
+            panel.set_project(Some("project-2".to_owned()), Some(root), cx);
+            (run, load)
+        })
+    });
+    draft(cx, "select 'b'");
+
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.finish_vault_load_for_test(load, vec![vault_connection(1)], cx);
+            panel.finish_run(run, Ok(wide_result(1, 1, false)), cx);
+        });
+    });
+    frames(cx, window);
+    cx.update(|cx| {
+        let panel = panel.read(cx);
+        assert_eq!(panel.sql_for_test().as_deref(), Some("select 'b'"));
+        assert_eq!(panel.sql_input.read(cx).value().as_ref(), "select 'b'");
+        assert!(panel.query.is_none(), "the first thread's rows stay away");
+        assert_eq!((panel.run_id, panel.runs.len()), (1, 0));
+        assert_eq!(
+            panel.pending_sql_for_test(&first).as_deref(),
+            Some("select 'queued'")
+        );
+    });
+    assert!(!shown(cx, window, "db-results-header"));
+
+    // Back in the first thread its query lands in the editor and waits for the user.
+    let root = folder.path().to_string_lossy().into_owned();
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.set_owner(Some(first.clone()));
+            panel.set_project(Some(PROJECT.to_owned()), Some(root), cx);
+        });
+    });
+    frames(cx, window);
+    cx.update(|cx| {
+        let panel = panel.read(cx);
+        assert_eq!(panel.sql_input.read(cx).value().as_ref(), "select 'queued'");
+        assert_eq!(panel.run_id, 1, "never run by itself");
+    });
+}
+
 #[gpui_kit::test]
 fn a_failed_save_of_the_sql_counts_as_unsaved(cx: &mut TestAppContext) {
     let (_window, panel, _folder) = open_panel(cx, Scenario::default(), "dark-ocean");
@@ -1545,31 +2115,168 @@ fn a_failed_save_of_the_sql_counts_as_unsaved(cx: &mut TestAppContext) {
     assert!(!busy(cx, &panel));
 }
 
-/// The in-flight count `run_sql` and `run_agent_query` keep around each runner call. A real
-/// runner call is not started here: its answer comes on the shared Tokio runtime, which the
-/// deterministic test scheduler refuses (and aborts on once the test has ended).
+/// The runs `run_sql` and `run_agent_query` keep until the runner answers. A real runner call is
+/// not started here: its answer comes on the shared Tokio runtime, which the deterministic test
+/// scheduler refuses (and aborts on once the test has ended).
 #[gpui_kit::test]
 fn a_running_query_counts_as_busy(cx: &mut TestAppContext) {
-    let (_window, panel, _folder) = open_panel(cx, Scenario::default(), "dark-ocean");
-    cx.update(|cx| {
-        panel.update(cx, |panel, _| {
-            panel.begin_query();
-            panel.begin_query();
+    let scenario = Scenario {
+        env: true,
+        ..Scenario::default()
+    };
+    let (_window, panel, _folder) = open_panel(cx, scenario, "dark-ocean");
+    let (first, second) = cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            let connection = panel.selected_connection().expect("a connection");
+            let first = panel.begin_run(&connection, "select 1".to_owned(), cx);
+            (
+                first,
+                panel.begin_run(&connection, "select 2".to_owned(), cx),
+            )
         })
     });
+    let finish = |cx: &mut TestAppContext, id: u64| {
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.finish_run(id, Ok(wide_result(1, id as usize, false)), cx);
+            });
+        });
+    };
     assert!(busy(cx, &panel), "two runs have not answered yet");
-    cx.update(|cx| panel.update(cx, |panel, _| panel.end_query()));
+    finish(cx, second);
     assert!(
         busy(cx, &panel),
         "a superseded run still holds its connection"
     );
-    cx.update(|cx| {
-        panel.update(cx, |panel, _| {
-            panel.end_query();
-            panel.end_query();
-        })
+    cx.update(|cx| assert!(panel.read(cx).active_run().is_none(), "but blocks no other"));
+    finish(cx, first);
+    finish(cx, first);
+    assert!(!busy(cx, &panel));
+    let rows = cx.update(|cx| {
+        let query = panel.read(cx).query.as_ref().expect("a query");
+        query.result.as_ref().map(|result| result.row_count)
     });
-    assert!(!busy(cx, &panel), "the count never goes below zero");
+    assert_eq!(rows, Some(second as usize), "the newer answer stays");
+}
+
+/// A query still runs after a visit to another project, or after a disconnect: back on its
+/// connection the panel is busy until the answer, which it shows.
+#[gpui_kit::test]
+fn a_query_stays_busy_through_a_visit_to_another_project(cx: &mut TestAppContext) {
+    let scenario = Scenario {
+        env: true,
+        ..Scenario::default()
+    };
+    let (window, panel, folder) = open_panel(cx, scenario, "dark-ocean");
+    let root = folder.path().to_string_lossy().into_owned();
+    let go = |cx: &mut TestAppContext, project: &str| {
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.set_project(Some(project.to_owned()), Some(root.clone()), cx);
+            });
+        });
+        frames(cx, window);
+    };
+    let started = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let panel = panel.read(cx);
+            (panel.run_id, panel.runs.len())
+        })
+    };
+    // Every way to run what the editor holds.
+    let try_to_run = |cx: &mut TestAppContext| {
+        click(cx, window, "db-run-btn");
+        click(cx, window, "db-sql-box");
+        press(cx, window, "cmd-enter");
+        press(cx, window, "ctrl-enter");
+    };
+    click(cx, window, "db-sql-box");
+    cx.simulate_input(window, "select pg_sleep(60)");
+    press(cx, window, "cmd-enter");
+    assert_eq!(started(cx), (1, 1));
+
+    // The other project has the same `.env` database: it is not busy with this one's query.
+    go(cx, "project-2");
+    cx.update(|cx| assert!(panel.read(cx).active_run().is_none()));
+    go(cx, PROJECT);
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).sql_for_test()).as_deref(),
+        Some("select pg_sleep(60)")
+    );
+    assert!(labelled(cx, window, "Running…"));
+    try_to_run(cx);
+    assert_eq!(started(cx), (1, 1), "still the one request");
+
+    click(cx, window, "db-disconnect-btn");
+    click(cx, window, "db-pick-row-env");
+    try_to_run(cx);
+    assert_eq!(started(cx), (1, 1), "nor after a disconnect");
+
+    answer(cx, &panel, Ok(wide_result(2, 3, false)));
+    frames(cx, window);
+    assert!(!labelled(cx, window, "Running…"));
+    assert!(shown(cx, window, "db-results-header"), "its answer shows");
+    press(cx, window, "cmd-enter");
+    assert_eq!(started(cx), (2, 1), "a fresh run is possible");
+}
+
+/// A double click on a table browses it once. Another table is a choice of its own and takes
+/// over the results.
+#[gpui_kit::test]
+fn a_table_clicked_twice_is_browsed_once(cx: &mut TestAppContext) {
+    let scenario = Scenario {
+        env: true,
+        ..Scenario::default()
+    };
+    let (window, panel, _folder) = open_panel(cx, scenario, "dark-ocean");
+    let fixture = lab_fixture();
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            show_lab_workspace(panel, &fixture, "", Ok((Vec::new(), Vec::new())));
+            cx.notify();
+        });
+    });
+    frames(cx, window);
+    const USERS: &str = "panel.database.table.users";
+    let submitted = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let panel = panel.read(cx);
+            let statements = panel.runs.iter().map(|run| run.statement.clone());
+            (panel.run_id, statements.collect::<Vec<_>>())
+        })
+    };
+    cx.update_window(window, |_, w, cx| w.double_click(USERS, cx))
+        .expect("a window");
+    frames(cx, window);
+    click(cx, window, USERS);
+    let (count, statements) = submitted(cx);
+    assert_eq!((count, statements.len()), (1, 1), "{statements:?}");
+    assert!(statements[0].contains("users"));
+
+    answer(cx, &panel, Ok(wide_result(2, 7, false)));
+    frames(cx, window);
+    let rows = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let query = panel.read(cx).query.as_ref().expect("a query");
+            query.result.as_ref().map(|result| result.row_count)
+        })
+    };
+    assert_eq!(rows(cx), Some(7), "the first request's answer shows");
+
+    click(cx, window, USERS);
+    assert_eq!(submitted(cx).0, 2, "it can be browsed again");
+    click(cx, window, "panel.database.table.tasks");
+    let (count, statements) = submitted(cx);
+    assert_eq!(count, 3, "another table is not held back");
+    assert!(statements[1].contains("tasks"));
+    answer(cx, &panel, Ok(wide_result(2, 9, false)));
+    let late = cx.update(|cx| panel.read(cx).runs[0].id);
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.finish_run(late, Ok(wide_result(2, 1, false)), cx);
+        });
+    });
+    assert_eq!(rows(cx), Some(9), "the chosen table's rows stay");
 }
 
 #[gpui_kit::test]

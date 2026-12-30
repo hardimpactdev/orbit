@@ -1414,8 +1414,16 @@ pub fn render_queue_popover(
         );
     }
 
-    // Under the right edge of the toolbar button it belongs to.
-    let positioned = div().absolute().top(px(38.0)).right(px(0.0)).child(card);
+    // Under a docked bar: at the top right of the content below it, which is its positioned
+    // ancestor and the most it is wide.
+    let positioned = div()
+        .absolute()
+        .top_0()
+        .left(px(conn_ui::chrome::BAR_INSET_PX))
+        .right(px(conn_ui::chrome::BAR_INSET_PX))
+        .flex()
+        .justify_end()
+        .child(card.max_w_full());
 
     conn_ui::overlay::deferred(positioned)
         .with_priority(3)

@@ -5,7 +5,7 @@ openapi: "/openapi.json POST /api/v1/nodes/{node}/firewall-rules"
 description: "Allow or deny traffic to one port or port range on a Linux node."
 ---
 
-Create one firewall rule on a Linux node: `action: allow` opens a port or range to a source, `action: deny` blocks it. The Hub records the rule and the node's agent applies it in the node's own nftables table (see [Node firewall](/architecture#node-firewall)). The reply is the Operation that applies it; the rule, its status and its drift are in [`firewall-rule:list`](/api/firewall-rule/list).
+Create one firewall rule on a Linux node: `action: allow` opens a port or range to a source, `action: deny` blocks it. The Hub records the rule and the node's agent applies it in the node's own nftables table (see [Node firewall](/architecture/node-firewall)). The reply is the Operation that applies it; the rule, its status and its drift are in [`firewall-rule:list`](/api/firewall-rule/list).
 
 ```bash
 curl -s -H 'Content-Type: application/json' \
@@ -22,7 +22,7 @@ curl -s -H 'Content-Type: application/json' \
 - **WireGuard access.** In `Enforce` mode, only the `vpn` node admits WireGuard UDP from every source. This applies to both the fleet port and the node's local `ListenPort` when they differ. On other Cluster members, Orbit admits new WireGuard traffic only from the LAN addresses of peers in the same Cluster. Both ports remain protected against denies on every node.
 - **Redundant allows.** When the node's own policy already opens the port to any source (SSH, WireGuard on `vpn`, or another public role port) and no deny rule covers it, the node adds no rule and answers `protected: true`. The Hub then deletes the record it made, and the Operation succeeds with `result.rule_id: null`, `result.outcome: rule_exists` and `result.protected: true`.
 - **Shared-host coexistence mode.** On a shared host where an external active `ufw` owns inbound policy, the node's table runs in coexistence mode (`policy accept`) and refuses operator `allow` rules with `firewall_rule.allow_unavailable`; manage inbound allows in the external firewall there.
-- **One complete snapshot.** The rule travels in the node's whole, numbered firewall snapshot (see [Node firewall](/architecture#node-firewall)). A rule the node refuses stays out of later snapshots and never blocks another rule. When the node's answer is lost, the revision it reports decides whether the rule is `active`; until it reports, the Operation keeps running. [`operation:cancel`](/api/operation/cancel) ends the wait.
+- **One complete snapshot.** The rule travels in the node's whole, numbered firewall snapshot (see [Node firewall](/architecture/node-firewall)). A rule the node refuses stays out of later snapshots and never blocks another rule. When the node's answer is lost, the revision it reports decides whether the rule is `active`; until it reports, the Operation keeps running. [`operation:cancel`](/api/operation/cancel) ends the wait.
 - **One change per node.** While another `firewall.*` Operation runs on the node, the request answers `409 operation.target_busy`.
 - **Narrower sources first.** The node checks one address before a CIDR before `any`, allow or deny alike, and otherwise keeps creation order. An allow from one address above a deny from `any` on the same port lets that address through.
 - **Results.** On success the rule becomes `active`, the Hub reads the node's table back, and `result` holds `rule_id`, `outcome` (`applied` or `rule_exists`), `table`, `rules` (how many the node holds), `revision` (the firewall revision the node is on) and `drift`. On failure the rule becomes `failed` with `error_code`, and the Operation fails with the same code; create it again after fixing the cause.
@@ -62,7 +62,7 @@ A failed Operation's `error` starts with its code:
 | `firewall_rule.conflict`, `firewall_rule.overlap`, `firewall_rule.id_taken`, `firewall_rule.limit` | The node's own rules refused it; `limit` means the node holds 512 rules. |
 | `firewall_rule.allow_unavailable` | An external active firewall controls inbound access on this shared host, so operator `allow` rules are refused. |
 | `firewall_rule.protected_port` | The node refused a `deny` overlapping a WireGuard listen port that the node protects. |
-| `firewall_rule.unconfirmed` | With the changed table the node did not reach the Hub over a new connection within 20 seconds. The former table is loaded again (see [Node firewall](/architecture#keep-a-changed-table-only-when-the-hub-confirms-it)). |
+| `firewall_rule.unconfirmed` | With the changed table the node did not reach the Hub over a new connection within 20 seconds. The former table is loaded again (see [Node firewall](/architecture/node-firewall#keep-a-changed-table-only-when-the-hub-confirms-it)). |
 | `firewall_rule.busy` | Another firewall change on the node did not end within 60 seconds. |
 | `firewall_rule.apply_failed`, `firewall_rule.verify_failed` | The kernel refused the table, or the table read back differs. Nothing changed on refusal. |
 | `firewall_rule.read_failed`, `firewall_rule.store_failed` | The node could not read its table or save its snapshot. |
