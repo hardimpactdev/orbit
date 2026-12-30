@@ -774,17 +774,14 @@ pub async fn task_vm_counts() -> Result<HashMap<String, usize>> {
     .collect()
 }
 
-/// The `instances AS i` filter for an awake Linux task Instance holding a `task_slots` slot. The
-/// restricted marker (`instance_restricted_guests`) is what makes it a task Instance: core writes it
-/// in the create transaction only for the tasks extension's restricted clone, so a feature Instance
-/// never matches. Binds `?2` production kind, `?3` default name, `?4..?6` counted statuses, `?7` the power: awake, or
-/// asleep for one whose wake holds a slot.
-macro_rules! counted_linux_task_copy {
+/// The `instances AS i` identity filter for a Linux task Instance eligible to hold a `task_slots`
+/// slot. The restricted marker (`instance_restricted_guests`) is what makes it a task Instance:
+/// core writes it in the create transaction only for the tasks extension's restricted clone, so a
+/// feature Instance never matches. Binds `?2` production kind and `?3` default name.
+macro_rules! linux_task_copy_identity {
     () => {
         "i.kind != ?2
          AND i.name != ?3
-         AND i.status IN (?4, ?5, ?6)
-         AND i.power = ?7
          AND NOT EXISTS (
              SELECT 1 FROM instance_nested AS n
              WHERE n.instance_id = i.id AND n.candidate = 1
@@ -801,6 +798,17 @@ macro_rules! counted_linux_task_copy {
              SELECT 1 FROM instance_restricted_guests AS r
              WHERE r.instance_id = i.id
          )"
+    };
+}
+
+/// [`linux_task_copy_identity!`] plus status and power filters (`?4..?6` counted statuses, `?7`
+/// power: awake, or asleep for one whose wake holds a slot).
+macro_rules! counted_linux_task_copy {
+    () => {
+        concat!(
+            "i.status IN (?4, ?5, ?6) AND i.power = ?7 AND ",
+            linux_task_copy_identity!()
+        )
     };
 }
 
@@ -1407,9 +1415,93 @@ pub async fn incoming_production_transfer(node: &str) -> Result<bool> {
 }
 
 /// The Linux `task_slots` that awake task Instances on `node` and task Instances on their way there
-/// ([`incoming_linux_task_slots`]) take. Wakes come beside them ([`waking_linux_task_slots`]).
+/// ([`incoming_linux_task_slots`]) take, read from one SQLite snapshot so a transfer cutover cannot
+/// drop a copy between separate queries. Wakes come beside them ([`waking_linux_task_slots`]).
 pub async fn reserved_linux_task_slots(node: &str) -> Result<usize> {
-    Ok(awake_linux_task_slots(node).await? + incoming_linux_task_slots(node).await?)
+    let slots: i64 = sql(concat!(
+        "SELECT COALESCE(SUM(",
+        task_slot_weight!(),
+        "), 0) FROM instances AS i WHERE ",
+        linux_task_copy_identity!(),
+        " AND (
+             (i.node = (SELECT id FROM nodes WHERE name = ?1)
+              AND i.status IN (?4, ?5, ?6)
+              AND i.power = ?7)
+             OR (i.node IS NOT (SELECT id FROM nodes WHERE name = ?1)
+                 AND i.id IN (
+                     SELECT json_extract(o.params, '$.instance_id') FROM operations AS o
+                     WHERE o.status = 'running'
+                       AND o.kind = 'instance.transfer'
+                       AND json_extract(o.params, '$.destination') = (SELECT id FROM nodes WHERE name = ?1)
+                 ))
+         )"
+    ))?
+    .bind(node)
+    .bind(kind::PRODUCTION)
+    .bind(DEFAULT)
+    .bind(status::CREATING)
+    .bind(status::ACTIVE)
+    .bind(status::DESTROYING)
+    .bind(power::AWAKE)
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    Ok(usize::try_from(slots).unwrap_or(0))
+}
+
+/// The Linux `task_slots` on `node` taken by awake task Instances, incoming task transfers, and
+/// sleeping task Instances whose wake is on its way (excluding `except`), read from one SQLite
+/// snapshot so a concurrent wake completing or transfer cutting over cannot drop a counted copy
+/// between separate queries.
+pub async fn taken_linux_task_slots(
+    node: &str,
+    claimed: &[i64],
+    except: Option<i64>,
+) -> Result<usize> {
+    let slots: i64 = sql(concat!(
+        "SELECT COALESCE(SUM(",
+        task_slot_weight!(),
+        "), 0) FROM instances AS i WHERE ",
+        linux_task_copy_identity!(),
+        " AND (
+             (i.node = (SELECT id FROM nodes WHERE name = ?1)
+              AND i.status IN (?4, ?5, ?6)
+              AND (
+                  i.power = ?7
+                  OR (i.power = ?8
+                      AND i.id IS NOT ?11
+                      AND (i.id IN (SELECT value FROM json_each(?10))
+                           OR EXISTS (
+                               SELECT 1 FROM operations AS o
+                               WHERE o.kind = ?9
+                                 AND o.status IN ('queued', 'running')
+                                 AND json_extract(o.params, '$.instance_id') = i.id
+                           )))
+              ))
+             OR (i.node IS NOT (SELECT id FROM nodes WHERE name = ?1)
+                 AND i.id IN (
+                     SELECT json_extract(o.params, '$.instance_id') FROM operations AS o
+                     WHERE o.status = 'running'
+                       AND o.kind = 'instance.transfer'
+                       AND json_extract(o.params, '$.destination') = (SELECT id FROM nodes WHERE name = ?1)
+                 ))
+         )"
+    ))?
+    .bind(node)
+    .bind(kind::PRODUCTION)
+    .bind(DEFAULT)
+    .bind(status::CREATING)
+    .bind(status::ACTIVE)
+    .bind(status::DESTROYING)
+    .bind(power::AWAKE)
+    .bind(power::ASLEEP)
+    .bind(crate::operations::kinds::INSTANCE_WAKE)
+    .bind(serde_json::json!(claimed).to_string())
+    .bind(except)
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    Ok(usize::try_from(slots).unwrap_or(0))
 }
 
 /// The `task_slots` the sleeping Linux task Instances on `node` take whose wake is on its way, each counted once: those
@@ -1959,6 +2051,7 @@ mod unit_tests {
         db::insert_operation(&transfer).await.unwrap();
         assert_eq!(incoming_linux_task_slots("n2").await.unwrap(), 2);
         assert_eq!(reserved_linux_task_slots("n2").await.unwrap(), 2);
+        assert_eq!(taken_linux_task_slots("n2", &[], None).await.unwrap(), 2);
         assert_eq!(awake_linux_task_slots("n2").await.unwrap(), 0);
 
         set_power(nested, power::ASLEEP, now).await.unwrap();
@@ -1968,18 +2061,48 @@ mod unit_tests {
                 .await
                 .unwrap()
         };
+        let taken = async |claimed: &[i64], except| {
+            taken_linux_task_slots("n1", claimed, except).await.unwrap()
+        };
         assert_eq!(waking(&[], None).await, 0, "asleep, it takes none");
+        assert_eq!(taken(&[], None).await, 1, "only awake sibling taken");
         assert_eq!(waking(&[nested], None).await, 2, "claimed");
+        assert_eq!(
+            taken(&[nested], None).await,
+            3,
+            "awake sibling + claimed wake"
+        );
         let wake = open(
             crate::operations::kinds::INSTANCE_WAKE,
             serde_json::json!({"instance_id": nested}),
         );
         db::insert_operation(&wake).await.unwrap();
         assert_eq!(waking(&[nested], None).await, 2, "claimed and recorded");
+        assert_eq!(
+            taken(&[nested], None).await,
+            3,
+            "claimed and recorded counted once"
+        );
         assert_eq!(waking(&[], None).await, 2, "recorded");
+        assert_eq!(taken(&[], None).await, 3, "recorded wake counted");
         assert_eq!(waking(&[nested], Some(nested)).await, 0, "left out");
+        assert_eq!(
+            taken(&[nested], Some(nested)).await,
+            1,
+            "waking copy left out"
+        );
         set_power(nested, power::AWAKE, now).await.unwrap();
         assert_eq!(waking(&[nested], None).await, 0, "awake");
+        assert_eq!(
+            taken(&[nested], None).await,
+            3,
+            "awake + stale claim counted once"
+        );
+        assert_eq!(
+            taken(&[], Some(nested)).await,
+            3,
+            "awake copy not hidden by except"
+        );
         assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 3);
     }
 
