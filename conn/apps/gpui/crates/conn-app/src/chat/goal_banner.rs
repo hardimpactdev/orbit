@@ -39,7 +39,7 @@ const ROW_HEIGHT_PX: f32 = 34.0;
 /// How far the tray's top runs behind the composer card.
 const TUCK_PX: f32 = 16.0;
 /// The tray's bottom corners: the composer's.
-const TRAY_RADIUS_PX: f32 = 16.0;
+const TRAY_RADIUS_PX: f32 = super::composer::COMPOSER_RADIUS_PX;
 /// The row's content starts this far in from the tray's inner left edge.
 const ROW_PAD_LEFT_PX: f32 = 12.0;
 /// The objective's text opacity, as a queued message's.

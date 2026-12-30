@@ -3,14 +3,20 @@
 //! The timeline `List` fills the entire chat pane behind the floating composer, while the
 //! scrollbar, jump pill, and composer lane stack in a flex column above it. Measuring the
 //! composer lane inside `prepaint` *before* prepainting the timeline gives `EndSpacer` and the
-//! message lane width the exact current frame's geometry with zero frame-to-frame feedback loop,
-//! and lets [`super::viewport::TimelineViewport`] commit its pending diff at the frame boundary
-//! so GPUI's painted wheel listener always operates on the exact tree it painted.
+//! message lane width the exact current frame's geometry with zero frame-to-frame feedback loop.
+//! The timeline is painted only down to the composer (or what is attached above it): the space
+//! around and between them is the thread's card, whose dark fill is translucent and could not
+//! hide a message. It also lets [`super::viewport::TimelineViewport`] commit its pending diff at
+//! the frame boundary, so GPUI's painted wheel listener always operates on the exact tree it
+//! painted.
 
 use gpui_kit::{
-    AnyElement, App, Bounds, Display, Element, ElementId, FlexDirection, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, Pixels, Position, Size, Style, Window, px,
+    AnyElement, App, Bounds, ContentMask, Display, Element, ElementId, FlexDirection,
+    GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Position, Size, Style,
+    Window, px,
 };
+
+use super::COMPOSER_CARD_INSET_PX;
 
 type PrepaintHook = Box<dyn FnOnce(Bounds<Pixels>, Option<Bounds<Pixels>>, &mut Window, &mut App)>;
 
@@ -50,7 +56,8 @@ pub(super) struct TimelineStackLayout {
 
 impl Element for TimelineStack {
     type RequestLayoutState = TimelineStackLayout;
-    type PrepaintState = ();
+    /// Where the timeline shows.
+    type PrepaintState = Bounds<Pixels>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -112,7 +119,7 @@ impl Element for TimelineStack {
         layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> Self::PrepaintState {
         let list_bounds = window.layout_bounds(layout.timeline_id);
         let lane_bounds = layout.composer_id.map(|id| window.layout_bounds(id));
         if let Some(hook) = self.on_prepaint.take() {
@@ -126,6 +133,12 @@ impl Element for TimelineStack {
         for overlay in &mut self.overlays {
             overlay.prepaint(window, cx);
         }
+        let mut shown = list_bounds;
+        if let Some(lane) = lane_bounds {
+            let end = lane.top() + px(COMPOSER_CARD_INSET_PX);
+            shown.size.height = (end.min(list_bounds.bottom()) - list_bounds.top()).max(px(0.0));
+        }
+        shown
     }
 
     fn paint(
@@ -134,11 +147,13 @@ impl Element for TimelineStack {
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
         _layout: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
+        shown: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.timeline.paint(window, cx);
+        window.with_content_mask(Some(ContentMask { bounds: *shown }), |window| {
+            self.timeline.paint(window, cx);
+        });
         self.above_composer.paint(window, cx);
         if let Some(lane) = &mut self.composer_lane {
             lane.paint(window, cx);

@@ -1019,6 +1019,12 @@ fn a_longer_queue_shows_the_first_in_line_with_one_or_two_cards_peeking_behind(
 
 #[gpui_kit::test]
 fn hovering_the_pile_opens_it_over_the_thread_without_moving_the_composer(cx: &mut TestAppContext) {
+    for context_strip in [false, true] {
+        the_pile_opens_over_the_thread(cx, context_strip);
+    }
+}
+
+fn the_pile_opens_over_the_thread(cx: &mut TestAppContext, context_strip: bool) {
     let texts = [
         "first in line",
         "second in line",
@@ -1026,7 +1032,19 @@ fn hovering_the_pile_opens_it_over_the_thread_without_moving_the_composer(cx: &m
         "fourth in line",
     ];
     let mounted = mount_with_queue(cx, &texts);
+    cx.update(|cx| {
+        mounted.app.update(cx, |app, cx| {
+            app.set_persist_composer_context_strip(context_strip, cx);
+        });
+    });
+    settle_timeline(cx, mounted.window);
     let (closed_tray, closed_composer) = tray_and_composer(cx, mounted.window);
+    assert!(
+        (f32::from(closed_tray.left() - closed_composer.left()) - TRAY_INSET).abs() <= 0.6
+            && (f32::from(closed_composer.right() - closed_tray.right()) - TRAY_INSET).abs() <= 0.6
+            && (f32::from(closed_tray.bottom() - closed_composer.top()) - TUCK).abs() <= 0.6,
+        "{closed_tray:?} attached to {closed_composer:?}"
+    );
     let first = row_label(1, texts.len(), texts[0]);
     let closed_first = all_labelled(cx, mounted.window, &first);
 

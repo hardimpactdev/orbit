@@ -58,10 +58,10 @@ const MAX_PEEK_CARDS: usize = 2;
 /// rounded top corners, so the tray's sides carry on down behind them.
 const TUCK_PX: f32 = 16.0;
 /// How far the tray's left and right edges sit inside the composer's. Clear of the composer's
-/// 16px corner curve, so the tucked part never shows past it.
+/// corner curve, so the tucked part never shows past it.
 pub(super) const TRAY_INSET_PX: f32 = 20.0;
 /// Corner radius of the tray: the composer's.
-const TRAY_RADIUS_PX: f32 = 16.0;
+const TRAY_RADIUS_PX: f32 = super::composer::COMPOSER_RADIUS_PX;
 /// How far from the composer's fill toward the border colour the light tray's fill sits.
 const LIGHT_FILL_MIX: f32 = 0.75;
 /// How much of the composer's fill the dark tray keeps. The rest is the page background, so the
@@ -543,7 +543,10 @@ pub(super) fn button_hover_fill(tokens: &Tokens) -> conn_theme::Rgba {
 /// The tray's surface colours: the fill, and the border it shares with the composer.
 #[must_use]
 pub(super) fn tray_surface_colors(tokens: &Tokens) -> (Hsla, Hsla) {
-    (hsla(tray_fill(tokens)), hsla(tokens.shell_inner_border))
+    (
+        hsla(tray_fill(tokens)),
+        conn_ui::chrome::bar_control_border(tokens),
+    )
 }
 
 impl ChatView {

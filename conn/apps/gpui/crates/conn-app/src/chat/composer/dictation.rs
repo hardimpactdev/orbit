@@ -11,10 +11,10 @@ use gpui_kit::{
 
 use super::super::color::{hsla, hsla_alpha};
 use super::super::icons;
-use super::footer::FOOTER_CONTROL_HEIGHT_PX;
+use super::footer::{FOOTER_CONTROL_HEIGHT_PX, FOOTER_CONTROL_RADIUS_PX};
 use super::{Composer, DictationState, ICON_MICROPHONE};
 use crate::a11y::ConnA11yExt as _;
-use crate::panels::chrome::ConnTooltipExt as _;
+use crate::panels::chrome::{self, ConnTooltipExt as _};
 
 impl Composer {
     /// Toggles Operator voice dictation: starts a session when idle, stops & transcribes when
@@ -262,7 +262,7 @@ pub(super) fn render_microphone_button<FClick>(
 where
     FClick: Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 {
-    let highlight_bg = hsla(tokens.shell_highlight);
+    let highlight_bg = chrome::hover_fill(tokens);
     let fg = hsla(tokens.foreground);
     let muted = hsla(tokens.muted_foreground);
     let destructive = hsla(tokens.destructive);
@@ -293,7 +293,7 @@ where
         .items_center()
         .justify_center()
         .size(px(FOOTER_CONTROL_HEIGHT_PX))
-        .rounded_full()
+        .rounded(px(FOOTER_CONTROL_RADIUS_PX))
         .cursor_pointer()
         .on_click(on_click)
         .conn_tooltip(tooltip, tokens)

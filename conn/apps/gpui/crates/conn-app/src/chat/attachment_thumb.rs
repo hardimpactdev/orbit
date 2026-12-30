@@ -150,9 +150,9 @@ pub(super) fn load_viewer_image(
     Some((Arc::new(image), size, cost))
 }
 
-/// The widest a sent bubble gets: 80% of the capped chat column. Thumbnails decode for this
+/// The widest a sent bubble gets: 80% of the messages' text at its widest. Thumbnails decode for this
 /// width, so resizing the window never decodes again.
-const BUBBLE_MAX_PX: f32 = super::CHAT_CONTENT_MAX_WIDTH_PX * 0.8;
+const BUBBLE_MAX_PX: f32 = (super::THREAD_COLUMN_PX - 2.0 * super::COMPOSER_TEXT_PX) * 0.8;
 
 /// The pixel size to decode a gallery tile at, in a gallery of `columns` at `scale`.
 pub(super) fn gallery_tile_target(columns: usize, scale: f32) -> TargetPx {

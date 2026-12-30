@@ -24,9 +24,7 @@ use super::question_logic::{
     question_primary, shortcut_option_index, split_recommended_label,
 };
 use super::request_stack::panel_colors;
-use super::{
-    BODY_FONT_PX, CHAT_CONTENT_MAX_WIDTH_PX, ChatView, UI_FONT_PX, UI_LINE_HEIGHT_PX, icons,
-};
+use super::{BODY_FONT_PX, ChatView, THREAD_COLUMN_PX, UI_FONT_PX, UI_LINE_HEIGHT_PX, icons};
 use crate::a11y::ConnA11yExt as _;
 
 /// `scrollFade` of `ComposerBanner.Scroll`.
@@ -74,7 +72,7 @@ impl QuestionPanelState {
             can_respond: true,
             context: None,
             scroll: ScrollHandle::new(),
-            content_width: CHAT_CONTENT_MAX_WIDTH_PX - 6.0 - 8.0,
+            content_width: THREAD_COLUMN_PX - 6.0 - 8.0,
             clamp: None,
             focus_claimed: None,
             displaced: DisplacedAnswers::default(),
@@ -641,7 +639,7 @@ impl ChatView {
                 .flex_col()
                 .gap(px(6.0))
                 .w_full()
-                .rounded(px(16.0))
+                .rounded(px(conn_ui::chrome::BAR_BUTTON_RADIUS_PX))
                 .px(px(12.0))
                 .py(px(14.0))
                 .when(selected, |d| d.bg(hsla_alpha(tokens.foreground, 0.06)))
@@ -855,7 +853,7 @@ impl ChatView {
             .items_start()
             .gap(px(10.0))
             .w_full()
-            .rounded(px(16.0))
+            .rounded(px(conn_ui::chrome::BAR_BUTTON_RADIUS_PX))
             .px(px(12.0))
             .py(px(14.0))
             .bg(hsla_alpha(self.tokens.foreground, 0.06))

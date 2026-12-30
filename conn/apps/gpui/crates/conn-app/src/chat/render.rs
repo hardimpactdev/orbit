@@ -17,10 +17,11 @@ use super::color::{hsla, hsla_alpha};
 use super::spinner::TurningArc;
 use super::user_bubble::UserBubble;
 use super::{
-    ASSISTANT_META_HEIGHT_PX, BODY_FONT_PX, BODY_LINE_HEIGHT_PX, CHAT_CONTENT_MAX_WIDTH_PX,
-    COMPOSER_CARD_INSET_PX, ChatEvent, ChatView, TIMELINE_INSET_PX, UI_FONT_PX, UI_LINE_HEIGHT_PX,
-    USER_ACTIONS_HEIGHT_PX, artifact_template, background_command, background_work, composer_state,
-    icons, markdown, selection, timeline_layout, timeline_spacing, toc,
+    ASSISTANT_META_HEIGHT_PX, BODY_FONT_PX, BODY_LINE_HEIGHT_PX, COLUMN_INSET_PX,
+    COMPOSER_CARD_INSET_PX, COMPOSER_TEXT_PX, ChatEvent, ChatView, THREAD_COLUMN_PX,
+    TIMELINE_INSET_PX, UI_FONT_PX, UI_LINE_HEIGHT_PX, USER_ACTIONS_HEIGHT_PX, artifact_template,
+    background_command, background_work, composer_state, icons, markdown, selection,
+    timeline_layout, timeline_spacing, toc,
 };
 use crate::a11y::ConnA11yExt as _;
 
@@ -279,7 +280,7 @@ impl ChatView {
         // Banners float over the timeline; a press on one is its own.
         super::selection::owns_presses(div())
             .w_full()
-            .max_w(px(CHAT_CONTENT_MAX_WIDTH_PX))
+            .max_w(px(THREAD_COLUMN_PX))
             .mx_auto()
             .mb(px(8.0))
             .px(px(12.0))
@@ -368,7 +369,7 @@ impl ChatView {
         super::selection::owns_presses(div().id("chat-notice-banner"))
             .a11y(gpui_kit::Role::Status, "chat.notice", message.to_owned())
             .w_full()
-            .max_w(px(CHAT_CONTENT_MAX_WIDTH_PX))
+            .max_w(px(THREAD_COLUMN_PX))
             .mx_auto()
             .mb(px(8.0))
             .px(px(12.0))
@@ -584,22 +585,15 @@ impl ChatView {
             VirtualItem::WorktreeSetup { .. } => self.render_worktree_setup_row(cx),
         };
 
-        // Conn `.chat-content-lane`: centered `max-w-(--chat-content-max-width)` (736px) with
-        // 48px horizontal padding (16px when narrow) and 16px top timeline inset carried on the
-        // first row.
-        let mut outer = div()
-            .id(("chat-vitem", idx))
-            .w_full()
-            .min_w_0()
-            .px(px(self.width.lane_padding_px()))
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(CHAT_CONTENT_MAX_WIDTH_PX))
-                    .mx_auto()
-                    .min_w_0()
-                    .child(body),
-            );
+        // The row is as wide as it was measured (`text_column_px`), centred like the composer, so
+        // their texts share both edges. The first row carries the 16px above the timeline.
+        let mut outer = div().id(("chat-vitem", idx)).w_full().min_w_0().child(
+            div()
+                .w(px(self.sent_lane_px))
+                .mx_auto()
+                .min_w_0()
+                .child(body),
+        );
         if idx == 0 {
             outer = outer.pt(px(timeline_spacing::START_GAP_PX));
         }
@@ -740,9 +734,7 @@ impl ChatView {
             this.composer_height_px = composer_h;
             this.end_spacer_height_px = next_end_h;
 
-            let next_lane_px = (f32::from(list_bounds.size.width)
-                - 2.0 * this.width.lane_padding_px())
-            .clamp(0.0, CHAT_CONTENT_MAX_WIDTH_PX);
+            let next_lane_px = super::text_column_px(f32::from(list_bounds.size.width));
             let lane_width_changed = (this.sent_lane_px - next_lane_px).abs() > 0.5;
             this.sent_lane_px = next_lane_px;
 
@@ -1026,7 +1018,7 @@ impl Render for ChatView {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .px(px(self.width.lane_padding_px()))
+                .px(px(COLUMN_INSET_PX + COMPOSER_TEXT_PX))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -1057,7 +1049,7 @@ impl Render for ChatView {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .px(px(self.width.lane_padding_px()))
+                .px(px(COLUMN_INSET_PX + COMPOSER_TEXT_PX))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -1131,20 +1123,18 @@ impl Render for ChatView {
                 )
                 .child(virtual_list);
 
-            if let Some(toc_overlay) = toc::render_toc_overlay(
+            let toc_overlay = toc::render_toc_overlay(
                 self.toc_entries(),
                 self.whole_outline.is_none() && (self.has_more_history || self.has_newer_history),
                 active_toc,
                 hovered_slot,
                 toc::TocPlace {
-                    compact: self.width.is_narrow(),
+                    compact: !self.width.is_wide(),
                     under_side_cards: self.under_side_cards,
                 },
                 &self.tokens,
                 cx,
-            ) {
-                container = container.child(toc_overlay);
-            }
+            );
 
             // In-flow above the composer lane: scrollbar and "Latest" jump pill sit cleanly above
             // the composer on Frame 1 with zero measured-height lag.
@@ -1154,6 +1144,13 @@ impl Render for ChatView {
                     .inset_0()
                     .child(div().size_full().vertical_scrollbar(&scrollbar_handle)),
             );
+            // Beside the composer the minimap has the timeline's whole height. A compact one would
+            // lie over the composer's edge, so it has the height above it.
+            if self.width.is_wide() {
+                container = container.children(toc_overlay);
+            } else {
+                above = above.children(toc_overlay);
+            }
             if show_latest_pill {
                 above = above.child(toc::render_scroll_to_bottom_pill(
                     self.under_side_cards,
@@ -1177,7 +1174,7 @@ impl Render for ChatView {
                 .relative()
                 .flex_shrink_0()
                 .w_full()
-                .px(px(self.width.lane_padding_px()))
+                .px(px(COLUMN_INSET_PX))
                 .pt(px(COMPOSER_CARD_INSET_PX));
             lane = lane.children(self.render_unstarted_banners(cx));
             if let Some(error) = self.error_banner.as_deref() {
@@ -1186,10 +1183,12 @@ impl Render for ChatView {
                 lane = lane.child(self.render_notice_banner(notice));
             }
             lane.child(
-                div()
+                // A press between the composer and what is attached to it is on the card, not on
+                // the messages that stop above it.
+                super::selection::owns_presses(div())
                     .relative()
                     .w_full()
-                    .max_w(px(CHAT_CONTENT_MAX_WIDTH_PX))
+                    .max_w(px(THREAD_COLUMN_PX))
                     .mx_auto()
                     .when_some(request_stack, |inner, stack| inner.child(stack))
                     // The queued messages sit in a tray whose bottom edge tucks behind the composer.
@@ -1225,7 +1224,7 @@ impl Render for ChatView {
                     .right_0()
                     .flex()
                     .justify_center()
-                    .px(px(self.width.lane_padding_px()))
+                    .px(px(COLUMN_INSET_PX + COMPOSER_TEXT_PX))
                     .pt(px(12.0))
                     .child(conn_ui::overlay::cover(banner))
                     .into_any_element(),

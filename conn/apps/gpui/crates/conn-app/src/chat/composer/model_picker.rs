@@ -157,16 +157,11 @@ pub(super) struct PickerGeometry {
 
 impl PickerGeometry {
     /// `composer_px` is the composer's measured width, or `0.0` before the first paint. The room
-    /// is the lab's `100cqw`: the composer plus the lane padding (`lane_padding_px`) on both
-    /// sides.
-    pub(super) fn measure(
-        viewport_w: f32,
-        viewport_h: f32,
-        composer_px: f32,
-        lane_padding_px: f32,
-    ) -> Self {
+    /// is the lab's `100cqw`: the composer and the least space beside it. A wider thread changes
+    /// nothing, as the picker is at its widest before the composer is.
+    pub(super) fn measure(viewport_w: f32, viewport_h: f32, composer_px: f32) -> Self {
         let room = if composer_px > 0.0 {
-            composer_px + 2.0 * lane_padding_px
+            composer_px + 2.0 * conn_ui::chrome::BAR_INSET_PX
         } else {
             viewport_w
         };
@@ -859,7 +854,7 @@ mod traits_tests {
     /// Wide windows take the full shell; a narrow lane or a 570px window goes compact.
     #[test]
     fn geometry_follows_viewport_and_composer_room() {
-        let wide = PickerGeometry::measure(1440.0, 900.0, 736.0, 48.0);
+        let wide = PickerGeometry::measure(1440.0, 900.0, 736.0);
         assert_eq!(wide.shell_width, 480.0);
         assert_eq!(wide.shell_height, 264.0);
         assert!(!wide.compact);
@@ -868,8 +863,8 @@ mod traits_tests {
         assert!(!wide.stacked, "list and settings side by side");
         assert_eq!(wide.model_list_width(), 235.0);
 
-        let lane = PickerGeometry::measure(900.0, 700.0, 300.0, 48.0);
-        assert_eq!(lane.shell_width, 300.0);
+        let lane = PickerGeometry::measure(900.0, 700.0, 300.0);
+        assert_eq!(lane.shell_width, 280.0);
         assert!(lane.compact);
         // Beside the settings the list would keep 136px: the settings go under it.
         assert!(lane.stacked);
@@ -879,11 +874,11 @@ mod traits_tests {
             "taller, up to 47.25% of the window"
         );
 
-        let tiny = PickerGeometry::measure(570.0, 700.0, 0.0, 48.0);
+        let tiny = PickerGeometry::measure(570.0, 700.0, 0.0);
         assert!(tiny.compact);
         assert_eq!(tiny.shell_width, 480.0);
         assert_eq!(tiny.shell_height, 256.0);
-        let short = PickerGeometry::measure(900.0, 480.0, 736.0, 48.0);
+        let short = PickerGeometry::measure(900.0, 480.0, 736.0);
         assert!((short.shell_height - 226.8).abs() < 0.01);
     }
 }

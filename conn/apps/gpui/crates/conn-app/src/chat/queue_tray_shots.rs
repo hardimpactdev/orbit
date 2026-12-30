@@ -431,7 +431,7 @@ fn queued_row_text_and_icons_are_centred_in_each_band() {
 #[test]
 fn the_more_button_hover_box_is_concentric_with_the_tray_corner() {
     use super::queue_tray::{ICON_BUTTON_PX, ICON_BUTTON_RADIUS_PX};
-    const TRAY_RADIUS: f32 = 16.0;
+    const TRAY_RADIUS: f32 = conn_ui::chrome::BAR_CONTROL_RADIUS_PX;
     let mut ctx = headless_context();
     for count in [1, 3] {
         let (window, _) = open_thread_scene(

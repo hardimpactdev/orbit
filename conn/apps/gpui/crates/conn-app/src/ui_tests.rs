@@ -60,7 +60,7 @@ mod image_viewer;
 mod linked_environments;
 #[cfg(feature = "memory-bench")]
 mod memory_bench;
-mod narrow_thread;
+pub(crate) mod narrow_thread;
 mod open_thread;
 mod orchestrator_thread;
 mod panel_route;

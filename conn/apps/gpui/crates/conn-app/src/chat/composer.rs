@@ -3,12 +3,12 @@
 //! Visual parity with real Conn (`ChatComposer.tsx`, `ComposerSurface.tsx`,
 //! `ComposerControlsBar.tsx`, `ComposerPrimaryActions.tsx`, `ComposerSpeechButton.tsx`,
 //! `ProviderModelPicker.tsx`, `ComposerCommandMenu.tsx`):
-//! - Card: `16px` radius (`rounded-2xl`), `tokens.card` (light) / `tokens.shell_field` (dark)
-//!   fill, `1px` `tokens.shell_inner_border` hairline border.
-//! - Body: `px-4 pt-4 pb-2` (`16px` / `16px` / `8px`), `14px` text, `2` min lines, `8` max lines.
-//! - Footer: `px-2 pb-2` (`8px` / `8px`), right-aligned controls (`gap-2` = `8px`):
-//!   provider icon + model name (`28px` height), microphone button (`28px`, button only),
-//!   and `32px` round send button (or destructive stop button while working).
+//! Its shape and measures are the design lab's (`lab-gpui`, Composer), with its line included:
+//! - Card: `10px` corners, `tokens.card` (light) / `tokens.shell_field` (dark) fill, a `1px` line,
+//!   `93px` high with two lines of text.
+//! - Body: the text `16px` from the sides and `10px` under the top, `14/22`, `2` to `8` lines.
+//! - Footer: `4px` under the text, `28px` controls with `8px` corners, `4px` apart. The attach
+//!   icon starts where the text does; the send (or stop) button ends `6px` from the edges.
 
 mod actions;
 mod branch_picker;
@@ -67,8 +67,19 @@ pub(super) const COMPOSER_PLACEHOLDER: &str = super::composer_state::DEFAULT_COM
 pub(super) const COMPOSER_MIN_LINES: usize = 2;
 pub(super) const COMPOSER_MAX_LINES: usize = 8;
 
-/// Composer card corner radius matching Conn's `rounded-2xl` (`16px`).
-const COMPOSER_RADIUS_PX: f32 = 16.0;
+/// The composer's corners, which everything attached to it shares.
+pub(super) const COMPOSER_RADIUS_PX: f32 = conn_ui::chrome::BAR_CONTROL_RADIUS_PX;
+/// The composer's line, which its padding stands inside.
+const COMPOSER_LINE_PX: f32 = 1.0;
+/// From the inside of the composer's line to its text.
+const TEXT_INSET_PX: f32 = super::COMPOSER_TEXT_PX - COMPOSER_LINE_PX;
+/// From the composer's line to the text under it, and from its other sides to the tools.
+const CARD_PAD_TOP_PX: f32 = 10.0;
+const CARD_PAD_PX: f32 = 5.0;
+/// From the text to the tools, and from one tool to the next.
+const TOOLS_GAP_PX: f32 = 4.0;
+/// From staged files to the text under them.
+const STRIP_GAP_PX: f32 = 14.0;
 /// Side of a staged image's chip in the attachment strip, in logical px.
 const STAGED_CHIP_PX: f32 = 64.0;
 /// Composer card shadow: a large blur, a low alpha and a small upward offset. GPUI's blur radius
@@ -78,10 +89,6 @@ const COMPOSER_SHADOW_BLUR_PX: f32 = 32.0;
 const COMPOSER_SHADOW_OFFSET_Y_PX: f32 = -4.0;
 const COMPOSER_SHADOW_ALPHA_DARK: f32 = 0.22;
 const COMPOSER_SHADOW_ALPHA_LIGHT: f32 = 0.08;
-/// Bottom gap below the composer card when the context strip is hidden: the card's bottom
-/// lines up with the bottom of the sidebar's last line (Conn's `sm:h-[1.25rem]` was 4px lower).
-const COMPOSER_BOTTOM_SPACER_PX: f32 =
-    crate::sidebar::thread_list::SIDEBAR_LAST_LINE_BOTTOM_INSET_PX;
 /// Symmetric vertical margin around the `22px` bottom context strip (`9px` top + `9px` bottom)
 /// so the strip sits visually balanced between the composer card and the bottom of the chat card.
 const CONTEXT_STRIP_VERTICAL_MARGIN_PX: f32 = 9.0;
@@ -329,8 +336,8 @@ pub(crate) struct Composer {
     picker_highlighted_index: usize,
     /// Composer width and distance from the top of the window to its picker anchor.
     picker_room_px: std::rc::Rc<std::cell::Cell<Option<(f32, f32)>>>,
-    /// The thread's layout (`ChatView::set_width`): its lane padding and whether the trigger
-    /// has room for the effort word.
+    /// The thread's layout (`ChatView::set_width`): whether the trigger has room for the effort
+    /// word.
     chat_width: super::ChatWidth,
     active_trigger: Option<ComposerTrigger>,
     dismissed_trigger_text: Option<String>,
@@ -566,7 +573,7 @@ impl Composer {
             picker_provider_filter: None,
             picker_highlighted_index: 0,
             picker_room_px: std::rc::Rc::default(),
-            chat_width: super::ChatWidth::Regular,
+            chat_width: super::ChatWidth::default(),
             active_trigger: None,
             dismissed_trigger_text: None,
             menu_highlighted_index: 0,
@@ -1186,7 +1193,7 @@ pub(crate) fn composer_surface_colors(tokens: &Tokens) -> (gpui_kit::Hsla, gpui_
     let bg = hsla(composer_fill(tokens));
     // Web Conn's glass is 80% over a 12px backdrop blur. GPUI has no per-element backdrop blur
     // (gpui-kit#3598), so the card stays opaque until it lands (Nick, 2026-11-23).
-    (bg, hsla(tokens.shell_inner_border))
+    (bg, conn_ui::chrome::bar_control_border(tokens))
 }
 
 /// The composer card's fill token: `card` in light, `shell_field` in dark. The queue tray

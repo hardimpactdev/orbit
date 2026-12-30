@@ -163,6 +163,11 @@ impl Composer {
         self.textarea.read(cx).selected_range()
     }
 
+    /// The prompt's own editor, for a test that types through the input method.
+    pub(crate) fn textarea_for_test(&self) -> gpui_kit::Entity<super::TextareaState> {
+        self.textarea.clone()
+    }
+
     /// Where the textarea laid out its text (scrolled origin) and its visible box, last frame.
     #[must_use]
     pub(crate) fn textarea_bounds_for_test(

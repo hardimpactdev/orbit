@@ -267,7 +267,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Keyboard:** as in the app.
 
-**Unlike the app:** its box has 16px corners and stands 48px from the sides (16px in a narrow thread) and 16px from the bottom; its messages keep those 48px too. Its buttons are round, send and stop 32px; the queue, the goal and the requests have the box's 16px. What the lab does not draw stays: the context meter, the chips for permissions, plan mode and machine, the strip with branch and worktree under the box, the stash, the menus for files, skills and commands, dictation's states, what is said about the provider. A chip or button of these in the tools is 28px with 8px corners.
+**Unlike the app:** what the lab does not draw stays there: the prompt minimap (compact beside the messages' text, whole where a wide thread leaves 48px beside the box), the context meter, the chips for permissions, plan mode and machine, the strip with branch and worktree under the box, the stash, the menus for files, skills and commands, dictation's states, what is said about the provider. A chip or button of these in the tools is 28px with 8px corners.
 
 **Open:** the messages themselves, their cards, and the space between them are not part of this. The lab spaces them differently from the app; only their column is approved.
 

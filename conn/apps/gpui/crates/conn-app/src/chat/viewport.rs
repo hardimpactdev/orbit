@@ -544,6 +544,8 @@ impl TimelineViewport {
         }
 
         if !did_reset && (self.remeasure_all || lane_width_changed) && !desired.is_empty() {
+            #[cfg(test)]
+            crate::render_stats::rendered(|c| &mut c.timeline_remeasure);
             self.list.remeasure_items(0..desired.len());
         } else if !did_reset && !self.dirty_ids.get_mut().is_empty() {
             let dirty_ids = std::mem::take(self.dirty_ids.get_mut());

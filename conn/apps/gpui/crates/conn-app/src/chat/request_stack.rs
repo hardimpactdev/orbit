@@ -1,7 +1,7 @@
 //! The request stack above the composer: every request that waits for an answer (approvals of the
 //! thread and of its children, questions, secret requests) as one card, with up to two cards
 //! showing behind it for the requests that wait their turn. Styled after the mobile composer
-//! panels of the approved desktop lab, with the desktop's 16px radius.
+//! panels of the approved desktop lab, with the composer's corners.
 //!
 //! Approvals come before questions, as on the server's shell row: an approval of the thread or of
 //! a child shows on top, and questions and secret requests wait behind every approval. Within each
@@ -28,7 +28,7 @@ use super::{ChatEvent, ChatView, MONO_FONT_FAMILY, UI_FONT_PX, UI_LINE_HEIGHT_PX
 use crate::a11y::ConnA11yExt as _;
 
 /// The desktop composer's corner radius, which the panels share.
-const PANEL_RADIUS_PX: f32 = 16.0;
+const PANEL_RADIUS_PX: f32 = super::composer::COMPOSER_RADIUS_PX;
 /// Space between the panel's edge and its header, body and actions.
 const PANEL_INSET_PX: f32 = 3.0;
 /// How far each card behind the current one shows above it.
@@ -393,7 +393,7 @@ impl ChatView {
                 .bg(hsla(color_mix_oklab(colors.surface, weight, colors.page)))
         };
         // The stack floats over the timeline; a press on it is its own.
-        let mut deck = super::selection::owns_presses(div().id("request-stack"))
+        let mut deck = super::selection::owns_presses(div().id("request-stack").test_support())
             .a11y_group(
                 "chat.request-stack",
                 if total == 1 {

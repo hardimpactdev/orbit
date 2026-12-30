@@ -24,8 +24,8 @@ use super::actions::{self, PrimaryActionInput, resolve_primary_action};
 use super::context_meter;
 use super::dictation::render_microphone_button;
 use super::footer::{
-    self, FOOTER_CONTROL_HEIGHT_PX, footer_permissions_visible, render_interaction_mode_toggle,
-    render_permissions_chip,
+    self, FOOTER_CONTROL_HEIGHT_PX, FOOTER_CONTROL_RADIUS_PX, footer_permissions_visible,
+    render_interaction_mode_toggle, render_permissions_chip,
 };
 use super::menus::render_command_menu;
 use super::model_picker::{self, ModelOption, ModelPickerView, render_model_picker};
@@ -33,13 +33,14 @@ use super::stash::{render_stash_badge, render_stash_menu};
 use super::tokens;
 use super::uploads::{chip_upload, format_byte_size};
 use super::{
-    AttachmentUploadStatus, COMPOSER_BOTTOM_SPACER_PX, COMPOSER_RADIUS_PX,
+    AttachmentUploadStatus, CARD_PAD_PX, CARD_PAD_TOP_PX, COMPOSER_RADIUS_PX,
     CONTEXT_STRIP_VERTICAL_MARGIN_PX, Composer, ComposerEvent, DictationState, ICON_ATTACH,
-    MODEL_LABEL_MAX_WIDTH_PX, MODEL_PICKER_SHORTCUT_LABEL, chat_attachment_id,
-    chat_attachment_name, composer_card_shadow, composer_surface_colors,
+    MODEL_LABEL_MAX_WIDTH_PX, MODEL_PICKER_SHORTCUT_LABEL, STRIP_GAP_PX, TEXT_INSET_PX,
+    TOOLS_GAP_PX, chat_attachment_id, chat_attachment_name, composer_card_shadow,
+    composer_surface_colors,
 };
 use crate::a11y::ConnA11yExt as _;
-use crate::panels::chrome::ConnTooltipExt as _;
+use crate::panels::chrome::{self, ConnTooltipExt as _};
 
 /// Why Send waits while the draft has files its machine is not known to hold.
 const FOREIGN_FILES_REASON: &str = "Remove and reattach the marked files";
@@ -75,7 +76,8 @@ impl Composer {
             .w_full()
             .h(px(22.0))
             .my(px(CONTEXT_STRIP_VERTICAL_MARGIN_PX))
-            .px(px(8.0))
+            // Its controls' own 6px puts their icons and labels in the text's column.
+            .px(px(super::super::COMPOSER_TEXT_PX - 6.0))
             .text_size(px(12.0))
             .line_height(px(16.0))
             .text_color(muted)
@@ -103,7 +105,7 @@ impl Composer {
         let tokens = self.tokens.clone();
         let fg = hsla(tokens.foreground);
         let muted = hsla(tokens.muted_foreground);
-        let hover = hsla(tokens.shell_highlight);
+        let hover = chrome::hover_fill(&tokens);
         let label = if setup_instance.is_some() {
             "Open provider settings"
         } else {
@@ -118,7 +120,7 @@ impl Composer {
             .gap(px(6.0))
             .h(px(FOOTER_CONTROL_HEIGHT_PX))
             .px(px(8.0))
-            .rounded_full()
+            .rounded(px(FOOTER_CONTROL_RADIUS_PX))
             .text_size(px(13.0))
             .line_height(px(20.0))
             .font_weight(FontWeight::MEDIUM)
@@ -195,7 +197,7 @@ impl Render for Composer {
         let tokens = self.tokens.clone();
 
         let (card_bg, card_border) = composer_surface_colors(&tokens);
-        let highlight_bg = hsla(tokens.shell_highlight);
+        let highlight_bg = chrome::hover_fill(&tokens);
         let fg = hsla(tokens.foreground);
         let muted = hsla(tokens.muted_foreground);
 
@@ -280,9 +282,8 @@ impl Render for Composer {
             // It gives way to the microphone and send button and clips what no longer fits.
             .overflow_hidden()
             .h(px(FOOTER_CONTROL_HEIGHT_PX))
-            .pl(px(8.0))
-            .pr(px(6.0))
-            .rounded_full()
+            .px(px(6.0))
+            .rounded(px(FOOTER_CONTROL_RADIUS_PX))
             .cursor_pointer()
             .text_size(px(13.0))
             .line_height(px(20.0))
@@ -402,7 +403,7 @@ impl Render for Composer {
             .items_center()
             .justify_center()
             .size(px(FOOTER_CONTROL_HEIGHT_PX))
-            .rounded_full()
+            .rounded(px(FOOTER_CONTROL_RADIUS_PX))
             .cursor_pointer()
             .hover(move |s| s.bg(highlight_bg).text_color(fg))
             .on_click(cx.listener(|composer, _, window, cx| {
@@ -483,7 +484,6 @@ impl Render for Composer {
             } else {
                 card_border
             })
-            .shadow(vec![composer_card_shadow(&tokens)])
             .overflow_hidden();
 
         if is_editing_queued {
@@ -496,7 +496,7 @@ impl Render for Composer {
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .px(px(14.0))
+                    .px(px(TEXT_INSET_PX))
                     .py(px(6.0))
                     .border_b_1()
                     .border_color(hsla(tokens.shell_divider))
@@ -560,8 +560,10 @@ impl Render for Composer {
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
-                .px(px(14.0))
-                .pt(px(12.0));
+                .px(px(TEXT_INSET_PX))
+                .pt(px(CARD_PAD_TOP_PX))
+                // The text brings its own space above it.
+                .pb(px(STRIP_GAP_PX - CARD_PAD_TOP_PX));
             for (idx, att) in existing_queued_attachments.iter().enumerate() {
                 let att_id = chat_attachment_id(att).to_owned();
                 let att_name = chat_attachment_name(att);
@@ -769,9 +771,8 @@ impl Render for Composer {
         }
 
         // `Textarea` with `Size::XSmall` applies 4px horizontal / 0px vertical internal
-        // editor padding (versus 10px / 8px at the default `Size::Medium`), so wrapping
-        // with `px(12) pt(14) pb(6)` yields Conn's exact `px-4 pt-3.5` (16px / 14px)
-        // text inset aligned with the footer attach button below.
+        // editor padding (versus 10px / 8px at the default `Size::Medium`), which counts toward
+        // the text's inset.
         let token_dir = self.thread_directory.clone();
         let token_root = self.workspace_root.clone();
         let token_theme = tokens.clone();
@@ -780,7 +781,11 @@ impl Render for Composer {
         let click_root = self.workspace_root.clone();
         card = card
             .child(
-                div().px(px(12.0)).pt(px(14.0)).pb(px(6.0)).child(
+                div()
+                    .px(px(TEXT_INSET_PX - 4.0))
+                    .pt(px(CARD_PAD_TOP_PX))
+                    .pb(px(TOOLS_GAP_PX))
+                    .child(
                     Textarea::new(&self.textarea)
                         .accessibility_id("composer.input")
                         .disabled(choice_only)
@@ -848,13 +853,13 @@ impl Render for Composer {
                         }),
                 ),
             )
-            // `ComposerPromptLengthValidation`: `role="alert"`, `px-4 pb-2 text-xs`.
+            // `ComposerPromptLengthValidation`: `role="alert"`, `text-xs`, under the text.
             .when_some(length_alert, |el, message| {
                 el.child(
                     div()
                         .id("composer-prompt-length-alert")
                         .a11y(gpui_kit::Role::Alert, "composer.prompt-length", message.clone())
-                        .px(px(16.0))
+                        .px(px(TEXT_INSET_PX))
                         .pb(px(8.0))
                         .text_size(px(12.0))
                         .line_height(px(16.0))
@@ -868,18 +873,12 @@ impl Render for Composer {
                     .flex_row()
                     .items_start()
                     .justify_between()
-                    .gap(px(8.0))
-                    .px(px(8.0))
-                    .pb(px(8.0))
-                    // Centered on the first line of controls, as tall as the primary action.
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .h(px(super::actions::PRIMARY_ACTION_SIZE_PX))
-                            .child(attach_btn),
-                    )
+                    .gap(px(TOOLS_GAP_PX))
+                    // The attach icon stands 6px in its button and starts where the text does.
+                    .pl(px(TEXT_INSET_PX - (FOOTER_CONTROL_HEIGHT_PX - 16.0) / 2.0))
+                    .pr(px(CARD_PAD_PX))
+                    .pb(px(CARD_PAD_PX))
+                    .child(attach_btn)
                     // The model picker and the chips share a line with the microphone and the
                     // primary action while they keep their least width (`controls_min_px`); with
                     // less room, as for a plan's Implement beside a 280px thread, the microphone
@@ -893,14 +892,14 @@ impl Render for Composer {
                             .min_w_0()
                             .items_center()
                             .justify_end()
-                            .gap(px(4.0))
+                            .gap(px(TOOLS_GAP_PX))
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .justify_end()
-                                    .gap(px(4.0))
+                                    .gap(px(TOOLS_GAP_PX))
                                     .flex_grow(1.0)
                                     .flex_basis(px(0.0))
                                     .min_w(px(controls_min_px))
@@ -927,12 +926,18 @@ impl Render for Composer {
                                     .flex_none()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(TOOLS_GAP_PX))
                                     .child(mic_btn)
-                                    .child(div().ml(px(4.0)).child(action_btn)),
+                                    .child(action_btn),
                             ),
                     ),
             );
+
+        let card = div()
+            .relative()
+            .w_full()
+            .child(composer_shadow(&tokens))
+            .child(card);
 
         // The composer floats over the timeline: a press anywhere on it (the prompt, its padding,
         // the footer, the context strip) is the composer's, never a transcript selection's.
@@ -1144,7 +1149,7 @@ impl Render for Composer {
             root = if self.persist_context_strip {
                 root.child(self.render_context_strip(&tokens, cx))
             } else {
-                root.pb(px(COMPOSER_BOTTOM_SPACER_PX))
+                root.pb(px(super::super::COLUMN_INSET_PX))
             };
         }
 
@@ -1195,7 +1200,6 @@ impl Render for Composer {
                 f32::from(viewport.width),
                 f32::from(viewport.height),
                 room.map_or(0.0, |(width, _)| width),
-                self.chat_width.lane_padding_px(),
             );
             if let Some((_, top)) = room {
                 // The new-thread composer is centered. Reserve the popup gap and top margin.
@@ -1244,4 +1248,28 @@ impl Render for Composer {
 
         root
     }
+}
+
+/// The composer's shadow, behind it and over the tray that tucks under it. It reaches the bottom
+/// corners of the thread's card, which GPUI clips to a rectangle, so it is painted inside the
+/// card's curve and never falls on the outer shell.
+fn composer_shadow(tokens: &Tokens) -> impl IntoElement + use<> {
+    let shadow = composer_card_shadow(tokens);
+    let corners = crate::shell::card_content_corners(&conn_theme::ShellGeometry::default());
+    gpui_kit::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            // What the shell lets the thread paint in is the card's content.
+            let content = window.content_mask().bounds;
+            chrome::paint_rounded(content, corners, window, |window| {
+                window.paint_drop_shadows(
+                    bounds,
+                    gpui_kit::Corners::all(px(COMPOSER_RADIUS_PX)),
+                    std::slice::from_ref(&shadow),
+                );
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
 }

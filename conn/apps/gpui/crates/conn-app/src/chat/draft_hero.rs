@@ -4,7 +4,7 @@ use super::color::hsla;
 use super::composer_state::{
     draft_id_from_key, new_thread_draft_key, thread_draft_key, thread_id_from_key,
 };
-use super::{CHAT_CONTENT_MAX_WIDTH_PX, ChatView};
+use super::{COLUMN_INSET_PX, ChatView, THREAD_COLUMN_PX};
 use crate::a11y::ConnA11yExt as _;
 use crate::drafts::DraftContent;
 use gpui_kit::TestSupportExt as _;
@@ -139,12 +139,7 @@ impl ChatView {
     /// Full chat-card layout while composing a draft: headline above, composer centered,
     /// notices detached below so they never move the centered card.
     pub(super) fn render_draft_hero(&mut self, cx: &mut Context<'_, Self>) -> AnyElement {
-        let lane = || {
-            div()
-                .w_full()
-                .max_w(px(CHAT_CONTENT_MAX_WIDTH_PX))
-                .mx_auto()
-        };
+        let lane = || div().w_full().max_w(px(THREAD_COLUMN_PX)).mx_auto();
         let heading = "What should we work on?";
         let headline = div()
             .id("draft-heading")
@@ -171,7 +166,7 @@ impl ChatView {
             .size_full()
             .min_h_0()
             .min_w_0()
-            .px(px(self.width.lane_padding_px()))
+            .px(px(COLUMN_INSET_PX))
             .child(
                 div()
                     .flex_1()
