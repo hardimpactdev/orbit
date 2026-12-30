@@ -4245,6 +4245,7 @@ dependencies = [
  "futures",
  "laravel-rust",
  "orbit-extension",
+ "orbit-host",
  "orbit-hub-core",
  "orbit-hub-databases",
  "orbit-hub-operations",

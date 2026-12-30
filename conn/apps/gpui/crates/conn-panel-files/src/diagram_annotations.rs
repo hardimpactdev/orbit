@@ -7,7 +7,7 @@
 use super::*;
 use conn_annotations::{
     AnnotationAction, CreateReply, MoveTargets, PendingPinDraft, PinComposerCallbacks,
-    QueuePopoverAnchor, QueuePopoverCallbacks, is_annotation_toggle_shortcut, render_pin_composer,
+    QueuePopoverCallbacks, is_annotation_toggle_shortcut, render_pin_composer,
     render_queue_popover, toggle_annotation_dictation,
 };
 use conn_state::{AnnotationPinPoint, AnnotationRecord, DetectedDomElement};
@@ -390,7 +390,6 @@ impl FilesPanel {
         Some(render_queue_popover(
             &self.annotations,
             &self.tokens,
-            QueuePopoverAnchor::BelowRight,
             callbacks,
         ))
     }

@@ -281,7 +281,7 @@ async fn add(
             }
         }
         retained.push(selected.clone());
-        let Some(change) = access_change(&state, &i, &retained).await? else {
+        let Some(change) = access_change(&state, &i, &retained, Some(&selected)).await? else {
             return Ok((targets::insert(&selected).await?, true, None));
         };
         let mut input = json!({"instance_id": i.id, "process": process.id});
@@ -317,10 +317,12 @@ async fn add(
     Ok(data(result))
 }
 
+/// The node's change to the services in `targets`, of which `added` is new. None while nothing of the Instance runs.
 async fn access_change(
     state: &AppState,
     i: &db::instances::Instance,
     targets: &[Target],
+    added: Option<&Target>,
 ) -> ApiResult<Option<Change>> {
     if i.container.is_none() && i.release_live.is_none() {
         return Ok(None);
@@ -338,6 +340,9 @@ async fn access_change(
         forget: Vec::new(),
         access,
         restore_autostart,
+        restore: Vec::new(),
+        adds: added.map(attach::service_node).into_iter().collect(),
+        attaches: None,
     }))
 }
 
@@ -355,7 +360,7 @@ async fn detach(
                 ApiError::not_found("The Instance has no matching Node service target.")
             })?;
         let target = retained.remove(index);
-        let change = access_change(&state, &i, &retained).await?;
+        let change = access_change(&state, &i, &retained, None).await?;
         let mut input = json!({"instance_id": i.id, "target": target.id});
         if let Some(worker) = i.worker_node.as_deref() {
             input["worker_node"] = json!(worker);
