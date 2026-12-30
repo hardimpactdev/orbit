@@ -1155,6 +1155,34 @@ impl Records {
         }
     }
 
+    /// The way of `consumer` to Reverb's private listener on `node`.
+    fn listener_way(&self, consumer: &str, node: &Node) -> Option<Opening> {
+        let recorded = self.listeners.iter().find(|l| l.node == node.name);
+        // A failed removal drops that record. The listener is at the node's host address (`configure_listener`).
+        let address = recorded.map_or(node.host.as_str(), |listener| listener.address.as_str());
+        self.way(consumer, node, (REVERB, address, REVERB_PORT), Path::Host)
+    }
+
+    /// The ways that the web side of `instance` on `consumer` has now: to what a record gives of its `access`, to the `listener` it
+    /// was given last, and those of its unfinished environments. `known` as for [`Self::endpoints`].
+    pub(super) fn web_side(
+        &self,
+        (instance, consumer): (i64, &str),
+        access: &serde_json::Value,
+        known: &[EndpointNode],
+        listener: Option<&str>,
+    ) -> Vec<Opening> {
+        let listener = listener.and_then(|node| self.listener_way(consumer, self.node(node)?));
+        let recorded = self.endpoints(consumer, access, known).into_iter();
+        let recorded = recorded.chain(listener).filter(|o| self.opens(o));
+        let unfinished = self.held.iter().filter(|held| {
+            held.unfinished == Some(instance) && held.opening.consumer.as_deref() == Some(consumer)
+        });
+        recorded
+            .chain(unfinished.map(|held| held.opening.clone()))
+            .collect()
+    }
+
     /// The ways to `server` on its `node`, of the nodes whose Instances attach it.
     fn attached(&self, server: &DatabaseServer, node: &Node) -> Vec<Opening> {
         let uses = self.database_uses.iter().filter(|u| u.server == server.id);
@@ -1308,7 +1336,7 @@ pub struct EndpointNode {
 const WEB: &str = "web";
 const DATABASE: &str = "database";
 const PROCESS: &str = "process";
-const REVERB: &str = "reverb";
+pub(crate) const REVERB: &str = "reverb";
 const BROKER: &str = "broker";
 
 /// The address and port of `[host_ip:]host_port:container_port[/tcp]`. Without an address it is loopback's.
@@ -1552,15 +1580,12 @@ fn reverb(records: &Records, node: &Node) -> Vec<Entry> {
     if !records.holds(node, "websocket") {
         return Vec::new();
     }
-    let recorded = records.listeners.iter().find(|l| l.node == node.name);
-    // A failed removal drops that record. The listener is at the node's host address (`configure_listener`).
-    let address = recorded.map_or(node.host.as_str(), |listener| listener.address.as_str());
     let given = records
         .listener_uses
         .iter()
         .filter(|(_, listener)| *listener == node.name);
     let uses = given.filter_map(|(consumer, _)| {
-        let opening = records.way(consumer, node, (REVERB, address, REVERB_PORT), Path::Host)?;
+        let opening = records.listener_way(consumer, node)?;
         Some((opening, record("websocket listener")))
     });
     uses.collect()

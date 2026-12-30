@@ -4303,6 +4303,376 @@ async fn an_unfinished_environment_moves_with_its_instance(app: Application) {
     assert_eq!(admitted(&s), ["10.44.0.22"]);
 }
 
+/// Whether the next `instance.connection_environment` of [`late_failing_app`] `N` fails after it may have written. Tests run side by
+/// side, so each has its own.
+static LATE_FAILURE: [std::sync::atomic::AtomicBool; 3] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+
+/// [`transfer_agent_app`], where an attachment can fail late.
+fn late_failing_app<const N: usize>() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = Agent::new(|kind, params| match kind {
+            action::INSTANCE_TRANSFER_EXPORT => Ok(exported(params)),
+            action::INSTANCE_TRANSFER_IMPORT => {
+                Ok(json!({"container": "instance-1", "address": "10.253.1.20"}))
+            }
+            action::INSTANCE_CONNECTION_ENVIRONMENT
+                if LATE_FAILURE[N].swap(false, std::sync::atomic::Ordering::SeqCst) =>
+            {
+                Err(ActionError::coded("instance.environment_failed", "late"))
+            }
+            action::INSTANCE_CONNECTION_ENVIRONMENT => Ok(json!({
+                "environment": {"status": "changed"}, "access": {"changed": true},
+            })),
+            _ => Ok(json!({})),
+        });
+        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+/// Whom `node` lets in to `port`, in the snapshot it applied last.
+fn admitted_to(s: &TestState, node: &str, port: u16) -> Vec<String> {
+    use orbit_proto::firewall::exposure::Source;
+
+    let agent = s.bus.agent().unwrap();
+    let held = agent.firewall(node, |f| f.held.clone()).unwrap();
+    let on_port = held.exposures.iter().filter(|e| e.port.get() == port);
+    let sets = on_port.map(|e| match &e.source {
+        Source::Set(set) => &held.source_sets[set],
+        Source::Any => panic!("{node} opens {port} to everyone"),
+    });
+    sets.flatten().map(ToString::to_string).collect()
+}
+
+/// Attaches the database `cache` under `CACHE` to Instance 1. `late` has it fail after it may have written.
+async fn attach_cache<const N: usize>(s: &TestState, late: bool) {
+    LATE_FAILURE[N].store(late, std::sync::atomic::Ordering::SeqCst);
+    let uri = "/api/v1/instances/1/database-connections/cache";
+    let body = Some(json!({"prefix": "CACHE"}));
+    let (status, res) = call(s, Method::PUT, uri, body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = finished(s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"] == "failed", late, "{done}");
+    let left = db::held_paths::unfinished(1).await.unwrap();
+    assert_eq!(left.len(), usize::from(late));
+}
+
+const FROM: &str = "10.44.0.21";
+const TO: &str = "10.44.0.22";
+
+/// A first attachment under a new prefix failed late, so the file that moves along can have its lines. The destination gets in to that
+/// server too before the source stops, or nothing moves. Its container gets the access, and the path is its own until the write settles.
+#[laravel::test(app = late_failing_app::<0>)]
+async fn a_moved_file_keeps_the_access_of_an_unfinished_attachment(app: Application) {
+    use super::strict_path_tests::{database, deny_on};
+    use orbit_hub_core::firewall::{exposures::refresh, paths, snapshot};
+
+    let s = state(&app).await;
+    with_strict_database(&s).await;
+    database("cache", "data", 5433, "10.44.0.10", None).await;
+    attach_cache::<0>(&s, true).await;
+    refresh(&s).await;
+    assert_eq!(admitted_to(&s, "data", 5433), [FROM]);
+
+    let deny = deny_on(&s, "data", "5433", TO).await;
+    let before = db::held_paths::list().await.unwrap();
+    let (op, runs) = transferred(&s, "denied-0").await;
+    assert_eq!(op.error_code.as_deref(), Some(paths::NOT_OPEN), "{op:?}");
+    assert!(op.error.unwrap().contains("node data"));
+    assert!(
+        !runs
+            .iter()
+            .any(|run| { run.node == "b" || run.kind == action::INSTANCE_TRANSFER_EXPORT })
+    );
+    assert_eq!(idb::get(1).await.unwrap().unwrap().node, "a");
+    assert_eq!(db::held_paths::list().await.unwrap(), before);
+    refresh(&s).await;
+    assert_eq!(admitted_to(&s, "data", 5433), [FROM]);
+    db::firewall::delete(deny).await.unwrap();
+    snapshot::deliver(&s, "data").await.unwrap();
+
+    let agent = s.bus.agent().unwrap().clone();
+    let skip = agent.runs().len();
+    agent.hold_kind(action::INSTANCE_DESTROY);
+    let uri = "/api/v1/instances/1/transfer";
+    let (status, res) = post(&s, uri, Some(json!({"node": "b"}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    agent.wait_for_held_receipt().await;
+    let runs = agent.runs().split_off(skip);
+    let at = |kind: &str| runs.iter().position(|run| run.kind == kind).unwrap();
+    let opened = runs[..at(action::INSTANCE_TRANSFER_EXPORT)]
+        .iter()
+        .rfind(|run| run.kind == action::FIREWALL_APPLY)
+        .unwrap();
+    let opened: orbit_proto::firewall::Snapshot =
+        serde_json::from_value(opened.params["snapshot"].clone()).unwrap();
+    for port in [5432, 5433] {
+        let exposure = opened.exposures.iter().find(|e| e.port.get() == port);
+        let orbit_proto::firewall::exposure::Source::Set(set) = &exposure.unwrap().source else {
+            panic!("{port} is open to everyone");
+        };
+        assert!(opened.source_sets[set].contains(&TO.parse().unwrap()));
+    }
+    let order = &runs[at(action::INSTANCE_CONNECTION_ENVIRONMENT)].params;
+    let endpoints = [5432, 5433].map(|port| json!({"address": "10.44.0.10", "port": port}));
+    assert_eq!(order["access"]["endpoints"], json!(endpoints));
+    assert_eq!(order["environment"]["remove"], json!([]));
+    refresh(&s).await;
+    for port in [5432, 5433] {
+        assert_eq!(admitted_to(&s, "data", port), [FROM, TO], "until it ends");
+    }
+    s.bus.release_held();
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    refresh(&s).await;
+    for port in [5432, 5433] {
+        assert_eq!(admitted_to(&s, "data", port), [TO]);
+    }
+    let left = db::held_paths::list().await.unwrap();
+    assert_eq!((left.len(), left[0].unfinished), (1, Some(1)));
+
+    // The same attach settles it there.
+    attach_cache::<0>(&s, false).await;
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+    refresh(&s).await;
+    assert_eq!(admitted_to(&s, "data", 5433), [TO]);
+}
+
+/// The unfinished attachment was of a server on the source itself, which its file reaches over the source's bridge. On the destination
+/// that line leads to the source's private address, where Orbit wrote it, and the source lets the destination in.
+#[laravel::test(app = late_failing_app::<1>)]
+async fn a_moved_file_reaches_what_was_local_to_the_source(app: Application) {
+    use super::strict_path_tests::database;
+    use orbit_hub_core::firewall::{exposures::refresh, fake};
+    use orbit_hub_core::operations::attach::fingerprint;
+
+    let s = state(&app).await;
+    with_strict_database(&s).await;
+    s.bus
+        .agent()
+        .unwrap()
+        .keep_firewall("a", fake::Node::default());
+    fake::announce_strict(&s, "a").await;
+    database("cache", "a", 5433, FROM, None).await;
+    let server = db::databases::get_server("cache").await.unwrap().unwrap();
+    let bridge = Some("10.253.0.1");
+    db::databases::set_server_bindings(server.id, FROM, bridge, None, Utc::now())
+        .await
+        .unwrap();
+    attach_cache::<1>(&s, true).await;
+    refresh(&s).await;
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+
+    let (op, runs) = transferred(&s, "local-0").await;
+    assert_eq!(op.status, db::Status::Succeeded, "{:?}", op.error);
+    let order = runs
+        .iter()
+        .find(|run| run.kind == action::INSTANCE_CONNECTION_ENVIRONMENT);
+    let order = &order.unwrap().params;
+    let line = json!({"key": "CACHE_HOST", "value": FROM});
+    let set = order["environment"]["set"].as_array().unwrap();
+    assert!(set.contains(&line), "{set:?}");
+    let was = fingerprint("CACHE_HOST", "10.253.0.1");
+    assert_eq!(
+        order["environment"]["remove"],
+        json!([{"key": "CACHE_HOST", "fingerprint": was}])
+    );
+    let endpoints = order["access"]["endpoints"].as_array().unwrap();
+    assert!(endpoints.contains(&json!({"address": FROM, "port": 5433})));
+    let left = db::held_paths::unfinished(1).await.unwrap();
+    assert_eq!(left[0].written[0].values["CACHE_HOST"], FROM);
+    refresh(&s).await;
+    assert_eq!(admitted_to(&s, "a", 5433), [TO]);
+}
+
+/// A WebSocket app of which the first attachment failed late moves along too. The destination's container reaches Reverb at the listener
+/// that its node picks, and has the way there. The source loses its own to the former one once the transfer ended.
+#[laravel::test(app = late_failing_app::<2>)]
+async fn a_moved_file_with_an_unfinished_websocket_app_gets_a_listener(app: Application) {
+    use super::strict_path_tests::listener;
+    use orbit_hub_core::firewall::{exposures::refresh, fake};
+
+    let s = state(&app).await;
+    with_strict_database(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    agent.keep_firewall("other", fake::Node::default());
+    fake::announce_strict(&s, "other").await;
+    listener("other", "10.44.0.23").await;
+    LATE_FAILURE[2].store(true, std::sync::atomic::Ordering::SeqCst);
+    let uri = "/api/v1/instances/1/websocket-apps/chat";
+    let (status, res) = call(&s, Method::PUT, uri, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    listener("data", "10.44.0.10").await;
+    refresh(&s).await;
+    assert_eq!(admitted_to(&s, "other", 8443), [FROM]);
+
+    let (op, runs) = transferred(&s, "websocket-0").await;
+    assert_eq!(op.status, db::Status::Succeeded, "{:?}", op.error);
+    let mut runs = runs.iter();
+    let order = runs.find(|run| run.kind == action::INSTANCE_CONNECTION_ENVIRONMENT);
+    let access = &order.unwrap().params["access"];
+    assert_eq!(
+        access["hosts"],
+        json!([{"address": "10.44.0.10", "name": "reverb.orbit"}])
+    );
+    let endpoint = json!({"address": "10.44.0.10", "port": 8443});
+    assert!(access["endpoints"].as_array().unwrap().contains(&endpoint));
+    let left = db::held_paths::unfinished(1).await.unwrap();
+    let written = &left[0].written[0];
+    assert_eq!(written.listener.as_deref(), Some("10.44.0.10"));
+    refresh(&s).await;
+    assert_eq!(admitted_to(&s, "other", 8443), Vec::<String>::new());
+    assert_eq!(admitted_to(&s, "data", 8443), [TO]);
+}
+
+/// Node `data` with strict access, the database `shop` that `id` attaches and `cache` that it does not, and what a late failed first
+/// attach of `cache` leaves on each of `sides`.
+async fn with_unfinished_cache(s: &TestState, id: i64, sides: &[(db::websockets::Side, &str)]) {
+    use super::strict_path_tests::database;
+    use orbit_hub_core::firewall::exposures::{Opening, refresh};
+    use orbit_hub_core::firewall::fake;
+    use orbit_proto::firewall::exposure::{Path, Protocol, Zone};
+
+    prod_node("data", "10.44.0.10", true, s.bus.agent().unwrap()).await;
+    let nodes = [("data", 10), ("p1", 21), ("p2", 22), ("w1", 23)];
+    for (node, last) in nodes {
+        if db::get_node(node).await.unwrap().is_some() {
+            let address = format!("10.44.0.{last}");
+            db::access::set_address(node, Some(&address)).await.unwrap();
+        }
+    }
+    let agent = s.bus.agent().unwrap();
+    agent.keep_firewall("data", fake::Node::default());
+    fake::announce_strict(s, "data").await;
+    let shop = database("shop", "data", 5432, "10.44.0.10", None).await;
+    attach_shop(id, shop).await;
+    let cache = database("cache", "data", 5433, "10.44.0.10", None).await;
+    let values = json!({"CACHE_HOST": "10.44.0.10", "CACHE_PORT": "5433"});
+    let written = sides.iter().map(|(side, _)| db::held_paths::Written {
+        side: *side,
+        values: values.as_object().unwrap().clone(),
+        listener: None,
+    });
+    let openings = sides.iter().map(|(_, consumer)| Opening {
+        node: "data".into(),
+        consumer: Some((*consumer).into()),
+        service: "database".into(),
+        zone: Zone::Wireguard,
+        port: 5433,
+        protocol: Protocol::Tcp,
+        path: Path::Docker,
+        at: None,
+    });
+    let (written, openings): (Vec<_>, Vec<_>) = (written.collect(), openings.collect());
+    let attached = Some(db::held_paths::Attached::Database(cache));
+    db::held_paths::begin(uuid::Uuid::new_v4(), id, attached, &written, &openings)
+        .await
+        .unwrap();
+    refresh(s).await;
+}
+
+async fn move_to_p2(s: &TestState, id: i64) {
+    let uri = format!("/api/v1/instances/{id}/transfer");
+    let (status, res) = post(s, &uri, Some(json!({"node": "p2"}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = finished(s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    orbit_hub_core::firewall::exposures::refresh(s).await;
+}
+
+/// The import of a production release writes its whole `.env`, so an unfinished attachment is gone with the move, and so is its path,
+/// from both nodes. What is attached stays reachable.
+#[laravel::test(app = production_transfer_app)]
+async fn a_production_move_ends_what_its_new_file_does_not_have(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    prod_node("p1", "10.44.0.21", true, &agent).await;
+    prod_node("p2", "10.44.0.22", true, &agent).await;
+    let id = production_on("p1", "shop").await;
+    with_unfinished_cache(&s, id, &[(db::websockets::Side::Web, "p1")]).await;
+    assert_eq!(admitted_to(&s, "data", 5433), [FROM]);
+    move_to_p2(&s, id).await;
+    assert_eq!(admitted_to(&s, "data", 5432), [TO]);
+    assert_eq!(admitted_to(&s, "data", 5433), Vec::<String>::new());
+    assert!(db::held_paths::unfinished(id).await.unwrap().is_empty());
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+}
+
+/// The worker of a split Instance keeps its file, so it keeps what is unfinished in that, and its path. The web side keeps neither.
+#[laravel::test(app = split_transfer_app)]
+async fn a_split_move_keeps_only_what_is_unfinished_on_the_worker(app: Application) {
+    use db::websockets::Side;
+
+    const ON_WORKER: &str = "10.44.0.23";
+    let s = state(&app).await;
+    let (id, _) = split_production(s.bus.agent().unwrap()).await;
+    worker_keeps_grants(&s);
+    with_unfinished_cache(&s, id, &[(Side::Web, "p1"), (Side::Worker, "w1")]).await;
+    assert_eq!(admitted_to(&s, "data", 5433), [FROM, ON_WORKER]);
+    move_to_p2(&s, id).await;
+    assert_eq!(admitted_to(&s, "data", 5432), [TO, ON_WORKER]);
+    assert_eq!(admitted_to(&s, "data", 5433), [ON_WORKER]);
+    let left = db::held_paths::unfinished(id).await.unwrap();
+    assert_eq!(left.len(), 1);
+    let sides: Vec<_> = left[0].written.iter().map(|w| w.side).collect();
+    assert_eq!(sides, [Side::Worker]);
+    assert_eq!(left[0].written[0].values["CACHE_PORT"], "5433");
+}
+
+/// The Instance has the listener on `other` since before the one on `data` came, which comes first by name. The source keeps its way to
+/// the one it has until the transfer ends, and the destination has its way to the one it gets before the import.
+#[laravel::test(app = transfer_agent_app)]
+async fn the_source_keeps_the_listener_that_it_has(app: Application) {
+    use super::strict_path_tests::listener;
+    use orbit_hub_core::firewall::{exposures::refresh, fake};
+
+    let s = state(&app).await;
+    with_strict_database(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    agent.keep_firewall("other", fake::Node::default());
+    fake::announce_strict(&s, "other").await;
+    listener("other", "10.44.0.23").await;
+    let uri = "/api/v1/instances/1/websocket-apps/chat";
+    let (status, res) = call(&s, Method::PUT, uri, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    listener("data", "10.44.0.10").await;
+    refresh(&s).await;
+    let none = Vec::<String>::new();
+    assert_eq!(admitted_to(&s, "other", 8443), [FROM]);
+    assert_eq!(admitted_to(&s, "data", 8443), none);
+
+    agent.hold_kind(action::INSTANCE_TRANSFER_IMPORT);
+    agent.hold_kind(action::INSTANCE_DESTROY);
+    let uri = "/api/v1/instances/1/transfer";
+    let (status, res) = post(&s, uri, Some(json!({"node": "b"}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    agent.wait_for_held_receipt().await;
+    assert_eq!(
+        admitted_to(&s, "data", 8443),
+        [TO],
+        "before the import ends"
+    );
+    let mut import = agent.runs().into_iter();
+    let import = import.rfind(|run| run.kind == action::INSTANCE_TRANSFER_IMPORT);
+    assert!(s.bus.release_order(&import.unwrap().order));
+    agent.wait_for_held_receipt().await;
+    assert_eq!(idb::get(1).await.unwrap().unwrap().node, "b");
+    refresh(&s).await;
+    assert_eq!(admitted_to(&s, "other", 8443), [FROM], "until it ends");
+    assert_eq!(admitted_to(&s, "data", 8443), [TO]);
+    s.bus.release_held();
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    refresh(&s).await;
+    assert_eq!(admitted_to(&s, "other", 8443), none);
+    assert_eq!(admitted_to(&s, "data", 8443), [TO]);
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+}
+
 /// A split production transfer moves only the web release: the retained worker is checked, trusts the destination,
 /// quiesces before the export, rebinds its services to the destination (same ports) before the import, and restores its
 /// work after the destination publishes the Routes. The import carries no Processes or Schedules; the worker's

@@ -40,12 +40,24 @@ fn named<T: DeserializeOwned>(row: &Row, column: usize) -> Result<T> {
 
 /// Every held path, in the order they were opened.
 pub async fn list() -> Result<Vec<Held>> {
+    select(None).await
+}
+
+/// The paths that `environment` keeps open.
+pub async fn needed_by(environment: &Unfinished) -> Result<Vec<Opening>> {
+    let held = select(Some(environment.id)).await?.into_iter();
+    Ok(held.map(|held| held.opening).collect())
+}
+
+/// Every held path, or only those of the environment `unfinished`.
+async fn select(unfinished: Option<i64>) -> Result<Vec<Held>> {
     sql(
         "SELECT n.name, c.name, p.service, p.zone, p.port, p.protocol, p.path, p.operation_id, u.instance_id
          FROM firewall_held_paths p JOIN nodes n ON n.id = p.node LEFT JOIN nodes c ON c.id = p.consumer_node
          LEFT JOIN instance_unfinished_environments u ON u.id = p.unfinished_id
-         ORDER BY p.id",
+         WHERE ?1 IS NULL OR p.unfinished_id = ?1 ORDER BY p.id",
     )?
+    .bind(unfinished)
     .select()
     .await?
     .iter()
@@ -252,18 +264,55 @@ pub async fn unfinished(instance: i64) -> Result<Vec<Unfinished>> {
         .collect()
 }
 
-/// The web side of `instance` moves to `node`, and what is unfinished in its environment with it: the paths of that lead from there
-/// from now on. In the transaction that moves the Instance, before its record names `node`.
-pub(super) async fn follow(instance: i64, node: &str) -> Result<()> {
-    sql(
-        "UPDATE firewall_held_paths SET consumer_node = (SELECT id FROM nodes WHERE name = ?2)
-         WHERE consumer_node = (SELECT node FROM instances WHERE id = ?1)
-         AND unfinished_id IN (SELECT id FROM instance_unfinished_environments WHERE instance_id = ?1)",
-    )?
-    .bind(instance)
-    .bind(node)
-    .update()
-    .await?;
+/// An unfinished environment as the web side of its Instance has it on another node, with the paths it needs from there.
+pub struct Carried {
+    pub unfinished: Unfinished,
+    pub openings: Vec<Opening>,
+}
+
+/// The web side of `instance` moved away from the node `from`. Of its unfinished environments the `carried` ones go on in its file on
+/// the new node. Nothing is left of any other one there. A worker keeps what is its own: its file did not move. In the transaction that
+/// moves the Instance.
+pub async fn move_web(instance: i64, from: &str, carried: &[Carried]) -> Result<()> {
+    for mut environment in unfinished(instance).await? {
+        let id = environment.id;
+        let operation: Option<String> =
+            sql("SELECT operation_id FROM instance_unfinished_environments WHERE id = ?1")?
+                .bind(id)
+                .scalar()
+                .await?;
+        let operation = operation
+            .and_then(|operation| operation.parse().ok())
+            .ok_or_else(|| laravel::Error::msg("an unfinished environment names no Operation"))?;
+        environment.written.retain(|side| side.side != Side::Web);
+        sql("DELETE FROM firewall_held_paths WHERE unfinished_id = ?1 AND consumer_node = (SELECT id FROM nodes WHERE name = ?2)")?
+            .bind(id)
+            .bind(from)
+            .delete()
+            .await?;
+        if let Some(moved) = carried.iter().find(|moved| moved.unfinished.id == id) {
+            let written = moved.unfinished.written.iter().cloned();
+            environment.written.extend(written);
+            for opening in &moved.openings {
+                open(operation, opening, Some(id)).await?;
+            }
+        }
+        record(&environment).await?;
+    }
+    Ok(())
+}
+
+/// Records what is still `written` of an unfinished environment. One without any value is finished.
+async fn record(environment: &Unfinished) -> Result<()> {
+    let mut sides = environment.written.iter();
+    if sides.all(|side| side.values.is_empty()) {
+        return abandon(environment.id).await;
+    }
+    sql("UPDATE instance_unfinished_environments SET written = ?2 WHERE id = ?1")?
+        .bind(environment.id)
+        .bind(&sealed(&environment.written).await?)
+        .update()
+        .await?;
     Ok(())
 }
 
@@ -298,19 +347,7 @@ pub async fn settle(instance: i64, keys: &[&str]) -> Result<()> {
         for side in &mut environment.written {
             side.values.retain(|key, _| !keys.contains(&key.as_str()));
         }
-        if environment
-            .written
-            .iter()
-            .all(|side| side.values.is_empty())
-        {
-            abandon(environment.id).await?;
-            continue;
-        }
-        sql("UPDATE instance_unfinished_environments SET written = ?2 WHERE id = ?1")?
-            .bind(environment.id)
-            .bind(&sealed(&environment.written).await?)
-            .update()
-            .await?;
+        record(&environment).await?;
     }
     Ok(())
 }

@@ -134,21 +134,22 @@ pub async fn open_access(
     open_by(state, records, openings, Vec::new()).await
 }
 
-/// [`keep`] for what a container on `consumer` has of its `access` on record, while its Instance moves to another node. `known` as
-/// for [`open_access`].
+/// [`keep`] for every way that the web side of `instance` on `consumer` has now, while it moves to another node: to its attachments
+/// in `access` ([`open_access`]), to the websocket listener on the node `listener`, which it was given last, and to what its unfinished
+/// environments may use.
 ///
 /// # Errors
 ///
 /// As [`keep`].
-pub async fn keep_access(
+pub async fn keep_web_side(
     state: &AppState,
-    consumer: &str,
+    (instance, consumer): (i64, &str),
     access: &Value,
     known: &[EndpointNode],
+    listener: Option<&str>,
 ) -> Result<(), JobError> {
     let records = Records::load(state, None).await?;
-    let mut used = records.endpoints(consumer, access, known);
-    used.retain(|opening| records.opens(opening));
+    let used = records.web_side((instance, consumer), access, known, listener);
     keep(state, used).await
 }
 

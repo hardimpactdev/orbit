@@ -1781,7 +1781,7 @@ async fn a_service_on_a_shared_lan_address_is_judged_on_its_own_node(app: Applic
 }
 
 /// `node` serves Reverb at `address`, and the app `chat` is there to attach.
-async fn listener(node: &str, address: &str) {
+pub(super) async fn listener(node: &str, address: &str) {
     let now = Utc::now();
     db::set_role(node, "websocket", "active", now)
         .await

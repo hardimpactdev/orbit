@@ -107,6 +107,8 @@ const PRODUCTION_FLAVOR: &str = "production";
 // Operation step keys recorded in `operation_steps`.
 /// The destination's web ports are open to everyone. The Operation holds them open, also over a Hub restart.
 const STEP_WEB_OPEN: &str = "forward.web_open";
+/// So is what an unfinished change of the Instance may use.
+const STEP_LEFTOVERS_OPEN: &str = "forward.leftovers_open";
 const STEP_EXPORT: &str = "forward.export";
 const STEP_COPY: &str = "forward.copy";
 /// Recorded before sending `instance.transfer_import` to the destination so a timeout, lost reply,
@@ -439,6 +441,15 @@ async fn before_cutover<'a>(
         .await
         .map_err(attach::NodeRenderError::into_op_error)?;
     Box::pin(open_paths(state, plan, &i, &dest_env, &dest_access)).await?;
+    // A development container moves with its `.env`, and so does what an unfinished change left in it. A production import writes the
+    // whole file, so there nothing is left of that.
+    let (dest_access, leftovers) = if plan.production.is_some() {
+        (dest_access, attach::Leftovers::default())
+    } else {
+        let to = plan.destination.as_str();
+        Box::pin(attach::take_along(state, &i, to, &dest_env, dest_access)).await?
+    };
+    Box::pin(open_leftovers(state, &leftovers)).await?;
     // A split transfer's retained worker and the destination web node: they reach each other.
     let split = match (plan.worker_node(), &plan.production) {
         (Some(worker), Some(release)) => {
@@ -590,15 +601,17 @@ async fn before_cutover<'a>(
         // The import installed the destination's `.env` and access and checked readiness before it pointed the
         // upstream at the release.
         let cluster = plan.lock_routes(state).await?;
-        move_records(plan, &container, &address, &dest_env, &dest_access).await?;
+        let given = (&dest_env, &dest_access, &leftovers);
+        move_records(plan, &container, &address, given).await?;
         return Ok(cluster);
     }
     // Re-render `.env` and network access for the destination node before waking and cutting over traffic.
     if load_step(STEP_ENVIRONMENT).await?.is_none() {
-        let set: Vec<Value> = dest_env
+        let mut set: Vec<Value> = dest_env
             .iter()
             .map(|(k, v)| json!({"key": k, "value": instances::render_value(v)}))
             .collect();
+        set.extend(leftovers.set.iter().cloned());
         send_step(
             state,
             &plan.destination,
@@ -607,7 +620,7 @@ async fn before_cutover<'a>(
             json!({
                 "instance_id": plan.instance_id,
                 "application": instances::application(&i, &p),
-                "environment": {"set": set, "remove": []},
+                "environment": {"set": set, "remove": leftovers.remove},
                 "access": dest_access,
             }),
         )
@@ -638,7 +651,8 @@ async fn before_cutover<'a>(
         super::instances::conn_publication(&i, &plan.destination, port).await?;
     }
     let cluster = plan.lock_routes(state).await?;
-    move_records(plan, &container, &address, &dest_env, &dest_access).await?;
+    let given = (&dest_env, &dest_access, &leftovers);
+    move_records(plan, &container, &address, given).await?;
     Ok(cluster)
 }
 
@@ -653,25 +667,24 @@ async fn open_paths(
     environment: &Map<String, Value>,
     access: &Value,
 ) -> Result<(), JobError> {
-    let known = async |i: &Instance, access: &Value| {
-        let mut known = attach::endpoint_nodes(i, &i.node).await?;
-        known.extend(attach::listener_node(&i.node, access).await?);
-        Ok::<_, laravel::Error>(known)
-    };
-    let source = attach::current_access(i, &state.domain_suffix)
+    let source = attach::web_side(i, &state.domain_suffix)
         .await
         .map_err(db_err)?;
-    let owners = known(i, &source).await.map_err(db_err)?;
-    paths::keep_access(state, &plan.source, &source, &owners).await?;
+    let (side, listener) = ((i.id, plan.source.as_str()), source.listener.as_deref());
+    paths::keep_web_side(state, side, &source.access, &source.nodes, listener).await?;
     let there = Instance {
         node: plan.destination.clone(),
         environment: environment.clone(),
         ..i.clone()
     };
+    let owners = attach::endpoint_nodes(&there, &there.node);
+    let mut owners = owners.await.map_err(db_err)?;
+    let listener = attach::listener_node(&there.node, access);
+    owners.extend(listener.await.map_err(db_err)?);
     let side = instances::Side {
         node: &plan.destination,
         access,
-        owners: known(&there, access).await.map_err(db_err)?,
+        owners,
     };
     instances::open_paths(state, &[side]).await?;
     let routes = db::routes::for_instance(i.id).await.map_err(db_err)?;
@@ -683,6 +696,15 @@ async fn open_paths(
         record_step(STEP_WEB_OPEN, &json!({})).await?;
     }
     Ok(())
+}
+
+/// [`open_paths`] for what an unfinished change left in the file that moves along.
+async fn open_leftovers(state: &AppState, leftovers: &attach::Leftovers) -> Result<(), JobError> {
+    if leftovers.openings.is_empty() || load_step(STEP_LEFTOVERS_OPEN).await?.is_some() {
+        return Ok(());
+    }
+    paths::open(state, leftovers.openings.clone()).await?;
+    Ok(record_step(STEP_LEFTOVERS_OPEN, &json!({})).await?)
 }
 
 /// What a split transfer's destination web release reaches on the retained worker.
@@ -1093,8 +1115,7 @@ async fn move_records(
     plan: &Plan,
     container: &str,
     address: &str,
-    environment: &Map<String, Value>,
-    access: &Value,
+    (environment, access, leftovers): (&Map<String, Value>, &Value, &attach::Leftovers),
 ) -> Result<(), JobError> {
     let conn_target = match plan.conn_to {
         Some(port) => Some((host(&plan.destination).await?, port)),
@@ -1105,11 +1126,7 @@ async fn move_records(
     let moved = db::transaction(async |_| {
         idb::move_to(plan.instance_id, &plan.destination, container, address, now).await?;
         idb::set_environment(plan.instance_id, environment, now).await?;
-        // The destination wrote every stored key. The worker of a split Instance has its own file, which stays as it was.
-        if plan.worker_node().is_none() {
-            let keys: Vec<&str> = environment.keys().map(String::as_str).collect();
-            db::held_paths::settle(plan.instance_id, &keys).await?;
-        }
+        db::held_paths::move_web(plan.instance_id, &plan.source, &leftovers.carried).await?;
         let web = db::websockets::Side::Web;
         attach::bind_listener(plan.instance_id, web, &plan.destination, access).await?;
         // Only the live release moved: the destination keeps no `old` until its next deploy. For a split Instance this

@@ -35,12 +35,12 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{JobResult, db_err, require_online};
-use crate::firewall::exposures::{EndpointNode, Opening};
+use crate::firewall::exposures::{EndpointNode, Opening, REVERB};
 use crate::{
     AppState,
     db::{
         databases::{self as ddb, Database, Server},
-        held_paths::{self, Attached, Unfinished, Written},
+        held_paths::{self, Attached, Carried, Unfinished, Written},
         instances::{self as idb, Instance},
         node_services as nsdb,
         websockets::{self as wdb, App},
@@ -796,6 +796,129 @@ async fn access_only(i: &Instance, access: Value) -> Result<Change, super::JobEr
     })
 }
 
+/// What the web side of an Instance has now: its access but for the websocket listener, the node behind each endpoint, and the node of
+/// the listener that it was given last for certain. That is not always the one it would get today.
+pub struct WebSide {
+    pub access: Value,
+    pub nodes: Vec<EndpointNode>,
+    pub listener: Option<String>,
+}
+
+pub async fn web_side(i: &Instance, suffix: &str) -> crate::db::Result<WebSide> {
+    let targets = ddb::targets(i.id).await?.into_iter();
+    let prefixes: Vec<String> = targets.map(|target| target.prefix).collect();
+    let services = nsdb::list(i.id).await?;
+    Ok(WebSide {
+        access: access(&i.node, &prefixes, &i.environment, None, suffix, &services),
+        nodes: endpoint_nodes(i, &i.node).await?,
+        listener: wdb::last_listener(i.id, wdb::Side::Web).await?,
+    })
+}
+
+/// What unfinished changes leave in the `.env` of an Instance whose container moves with its file.
+#[derive(Default)]
+pub struct Leftovers {
+    pub carried: Vec<Carried>,
+    /// Every way that they need from the new node, those that nobody could come through too.
+    pub openings: Vec<Opening>,
+    /// The lines that lead nowhere from the new node, with the value they get there, and the fingerprint of each as it was: a line
+    /// that somebody changed since stays.
+    pub set: Vec<Value>,
+    pub remove: Vec<Value>,
+}
+
+/// Takes along what unfinished changes may have left in the `.env` of development Instance `i`, which moves to the node `to` and gets
+/// every key of `env` written there. Answers `access`, that of its attachments there, with what the rest may use, and that rest. What
+/// ran on the Instance's own node is reached at its private address from `to`, as by a worker. Reverb is reached at the listener that
+/// `to` picks, where every app is served.
+pub async fn take_along(
+    state: &AppState,
+    i: &Instance,
+    to: &str,
+    env: &Map<String, Value>,
+    mut access: Value,
+) -> Result<(Value, Leftovers), super::JobError> {
+    let mut out = Leftovers::default();
+    let left = held_paths::unfinished(i.id).await.map_err(db_err)?;
+    if left.is_empty() {
+        return Ok((access, out));
+    }
+    let view = WorkerView::load(&i.node, to).await.map_err(db_err)?;
+    let local = ddb::list_servers_on_node(&i.node).await.map_err(db_err)?;
+    let active = wdb::node_records().await.map_err(db_err)?;
+    let records = Records::load(state, None).await?;
+    let way = |node: &str, address: &str, port: u16| {
+        let known = EndpointNode {
+            node: node.to_owned(),
+            address: address.to_owned(),
+            port,
+        };
+        let access = json!({"endpoints": [{"address": address, "port": port}]});
+        records.endpoints(to, &access, &[known])
+    };
+    let (mut set, mut remove) = (Map::new(), BTreeSet::new());
+    for mut unfinished in left {
+        let mut sides = unfinished.written.drain(..);
+        let Some(mut web) = sides.find(|written| written.side == wdb::Side::Web) else {
+            continue;
+        };
+        drop(sides);
+        web.values.retain(|key, _| !env.contains_key(key));
+        if web.values.is_empty() {
+            continue;
+        }
+        let hosts = web
+            .values
+            .keys()
+            .filter_map(|key| key.strip_suffix("_HOST"));
+        let there = view.environment(&set_over(env, &web.values), hosts);
+        for (key, value) in &mut web.values {
+            if let Some(moved) = there.get(key).filter(|moved| *moved != value) {
+                let line = fingerprint(key, &super::instances::render_value(value));
+                remove.insert((key.clone(), line));
+                set.insert(key.clone(), moved.clone());
+                value.clone_from(moved);
+            }
+        }
+        // To what is on other nodes it has paths on record. What was local needs one now.
+        let mut openings = held_paths::needed_by(&unfinished).await.map_err(db_err)?;
+        openings.retain(|o| o.consumer.as_ref() == Some(&i.node) && o.service != REVERB);
+        for opening in &mut openings {
+            opening.consumer = Some(to.to_owned());
+        }
+        for (host, port) in dialed(env, &web.values) {
+            let host = host.to_string();
+            let is_there =
+                |s: &Server| s.address.as_ref() == Some(&host) && s.port == i64::from(port);
+            if local.iter().any(is_there) {
+                openings.extend(way(&i.node, &host, port));
+            }
+        }
+        let picked = listener_for(to, &active).filter(|_| web.values.contains_key(REVERB_APP));
+        web.listener = listener_at(to, picked);
+        if let Some((at, picked)) = web.listener.as_ref().zip(picked) {
+            openings.extend(way(&picked.node, at, REVERB_PORT));
+            access = with_listener(access, &state.domain_suffix, Some(at.clone()));
+        }
+        unfinished.written = vec![web];
+        out.carried.push(Carried {
+            openings: paths::used(&records, &openings),
+            unfinished,
+        });
+        out.openings.extend(openings);
+    }
+    let carried = out.carried.iter().map(|carried| &carried.unfinished);
+    access = left_access(access, wdb::Side::Web, env, carried, &BTreeSet::new());
+    let rendered =
+        |(key, value)| json!({"key": key, "value": super::instances::render_value(value)});
+    out.set = set.iter().map(rendered).collect();
+    let removed = remove.iter();
+    out.remove = removed
+        .map(|(key, line)| json!({"key": key, "fingerprint": line}))
+        .collect();
+    Ok((access, out))
+}
+
 /// What one side of an Instance gets from a change, and the order that takes it there.
 struct Order {
     side: wdb::Side,
@@ -863,14 +986,14 @@ fn dialed(stored: &Map<String, Value>, set: &Map<String, Value>) -> Vec<(Ipv4Add
 
 /// `access` of `side` with the databases that the unfinished changes in `left` may have given it, but for those of the keys in
 /// `settled`.
-fn left_access(
+fn left_access<'a>(
     mut access: Value,
     side: wdb::Side,
     stored: &Map<String, Value>,
-    left: &[Unfinished],
+    left: impl IntoIterator<Item = &'a Unfinished>,
     settled: &BTreeSet<&str>,
 ) -> Value {
-    let written = left.iter().flat_map(|unfinished| &unfinished.written);
+    let written = left.into_iter().flat_map(|unfinished| &unfinished.written);
     for written in written.filter(|written| written.side == side) {
         let mut values = written.values.clone();
         values.retain(|key, _| !settled.contains(key.as_str()));

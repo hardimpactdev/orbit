@@ -1193,7 +1193,6 @@ pub async fn move_to(
     let now = ts(now);
     crate::db::transaction(async |_| {
         let capacity_changed = move_affects_linux_task_capacity(id, node).await?;
-        super::held_paths::follow(id, node).await?;
         // Before the Instance's node changes: the Processes on its current (web) node move, a worker's stay.
         let processes = sql("UPDATE processes SET node = (SELECT id FROM nodes WHERE name = ?2), updated_at = ?3
              WHERE instance_id = ?1 AND node = (SELECT node FROM instances WHERE id = ?1) RETURNING id")?
