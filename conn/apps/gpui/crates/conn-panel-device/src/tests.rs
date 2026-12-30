@@ -966,6 +966,7 @@ fn a_panel_without_a_stream_has_no_active_stream(cx: &mut TestAppContext) {
 mod devices_native;
 mod devices_streams;
 mod hub_hosts;
+mod mac_screen;
 mod vm_capture;
 mod vm_pool;
 

@@ -18,9 +18,9 @@ import publishing
 
 DEPTH = 200
 KEYED_LOOKUPS = 5
-# The runtime binaries fleet/runtime.rs selects, then every binary this checkout publishes.
-BINARIES = ("orbit-hub", "orbit-agent")
-SUPPLEMENT_BINARIES = (*BINARIES, "orbit-dns", "orbit-bus")
+# The runtime binaries fleet/runtime.rs selects, then every binary this checkout publishes, in the order of the plan's flags.
+BINARIES = ("orbit-hub", "orbit-agent", "orbit-bus")
+SUPPLEMENT_BINARIES = ("orbit-hub", "orbit-agent", "orbit-dns", "orbit-bus")
 # The archive suffixes each binary's asset may carry, preferred first. A bare name is the binary itself.
 SUFFIXES = {"orbit-hub": (".tar.gz", ""), "orbit-agent": (".tar.gz",), "orbit-dns": ("",),
             "orbit-bus": ("",)}
@@ -111,7 +111,7 @@ def releases(base, deadline):
             if not isinstance(changed, list) or not all(isinstance(name, str) for name in changed):
                 raise ValueError(f"{base}: invalid releases list")
             # As runtime.rs, ignore unrelated packages so a DNS-only release
-            # cannot invalidate both runtime builds until both are republished.
+            # cannot invalidate the runtime builds until all are republished.
             return released(changed, BINARIES)
     raise ValueError(f"{base}: planner returned no releases")
 
@@ -415,7 +415,7 @@ def wait_for_builds(chain):
         time.sleep(min(15, remaining))
         time_left(deadline, waiting)
         missing = missing_pairs(chain, published_assets(), deadline)
-    print("builds-main has compatible Linux pairs for orbit-hub and orbit-agent")
+    print(f"builds-main has compatible Linux pairs for {', '.join(BINARIES)}")
 
 
 def emit_supplement_plan():
@@ -443,7 +443,7 @@ def emit_supplement_plan():
             packages = dict(plan_packages)
             for b in ordered:
                 packages.setdefault(b, plan.RELEASE_PACKAGES[b])
-            gw, ag = True, True
+            gw, ag, bus = True, True, True
         else:
             ordered, packages, gw, ag, dns, bus, agent_base = supplement_plan(
                 chain, assets, plan_releases, plan_packages, gw, ag, dns, bus, time.monotonic() + 180,

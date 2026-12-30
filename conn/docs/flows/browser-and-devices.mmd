@@ -76,4 +76,34 @@ sequenceDiagram
     %%> - An emulator is known by its virtual device, not by its port: before input or a screenshot goes to it, the Mac's list has to show that device under that ID
     %%> - Works with "Allow agents to use devices" off
     %%> - When the Mac goes offline its stream ends at once, and the thread's device streams again once the Mac is back
+  and An agent shows the user a Mac's screen
+    Agent->>Server: Open Devices, alone or with a Mac<br/>panel_open(panel: "devices", target?)
+    %%> Target:
+    %%> - `{kind: "thread_host"}` is the Mac the calling thread runs on, whichever Mac Desktop runs on; `{kind: "node", name}` is one Mac by its exact name
+    %%> - A target with another panel, a `name` with `thread_host` and browser or database fields are refused here
+    %%> - Without a connected Desktop the call fails
+    Server->>Desktop: Request for the calling thread<br/>panels.requests
+    %%> What Desktop does:
+    %%> - Without a target it opens Devices in that thread. With one it first finds the Mac, and leaves the panel as it is until that Mac is ready
+    %%> - It switches no thread and takes no keyboard focus; a screen it puts in the place of another gets keys only after a click on it
+    %%> - Finds the thread's host by the requesting server's environment ID in the Orbit fleet, never by this Mac, the selected chat or a label
+    alt no target
+      Desktop-->>Server: opening
+    else the user looks at another thread, or the Mac is unknown, ambiguous, offline, not shared or this one
+      Desktop--xServer: The reason. The panel stays as it was, and nothing connects
+    else one ready Mac
+      %%> - It takes the place of what the thread had open before Devices shows: another Mac parks, and the streams of a simulator or emulator end while the device runs on
+      %%> - When it goes away again the panel returns to the list, never to what was open before
+      Desktop->>Hub: Ask for its screen, as the row's button does<br/>POST /api/v1/nodes/{node}/remote-control/token
+      alt a frame is painted within 10 s
+        Desktop-->>Server: live
+      else still connecting
+        Desktop-->>Server: connecting
+        %%> - The connection goes on, and its picture shows when it comes
+      else refused or ended
+        Desktop--xServer: The reason, without address or token
+      end
+    end
+    Server-->>Agent: opening · connecting · live · failed with a reason
+    %%> - The server waits 15 s for Desktop. No answer in that time is `failed` too
   end

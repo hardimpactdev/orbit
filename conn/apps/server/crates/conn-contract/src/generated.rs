@@ -451,6 +451,7 @@ pub mod lit {
     literal!(ThreadFork = "thread.fork");
     literal!(ThreadGuestMessageDismiss = "thread.guest-message.dismiss");
     literal!(ThreadGuestShareClose = "thread.guest-share.close");
+    literal!(ThreadHost = "thread_host");
     literal!(ThreadInteractionModeSet = "thread.interaction-mode.set");
     literal!(ThreadIssueLink = "thread.issue.link");
     literal!(ThreadIssueUnlink = "thread.issue.unlink");
@@ -13399,6 +13400,47 @@ pub enum AgentPanelKind {
     Terminal,
     #[serde(rename = "addon")]
     Addon,
+    #[serde(rename = "devices")]
+    Devices,
+}
+
+/// The Mac that hosts the requesting thread, whichever Mac the desktop runs on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPanelTargetThreadHost {
+    pub kind: lit::ThreadHost,
+}
+
+/// The one Mac that Devices lists under exactly this node name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPanelTargetNode {
+    pub kind: lit::Node,
+    pub name: String,
+}
+
+tagged_union! {
+    AgentPanelTarget, "kind",
+    variants { ThreadHost(AgentPanelTargetThreadHost), Node(AgentPanelTargetNode) },
+    dispatch {
+        "thread_host" => [ThreadHost(AgentPanelTargetThreadHost)],
+        "node" => [Node(AgentPanelTargetNode)],
+    },
+    fallback []
+}
+
+/// How Devices stands in an `ok` answer. A failure is an answer that is not `ok`, with its `error`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AgentPanelDevicesStatus {
+    /// The panel opened; no Mac was asked for.
+    #[serde(rename = "opening")]
+    Opening,
+    /// The connection was accepted and has shown no frame yet.
+    #[serde(rename = "connecting")]
+    Connecting,
+    /// A frame of the Mac's screen is on display.
+    #[serde(rename = "live")]
+    Live,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -13467,6 +13509,9 @@ pub struct AgentPanelRequest {
         deserialize_with = "crate::support::optional_json::deserialize"
     )]
     pub addon_args: Option<Json>,
+    /// `devices` only: the Mac to connect to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<AgentPanelTarget>,
     pub focus_window: bool,
 }
 
@@ -13539,6 +13584,8 @@ pub struct AgentPanelResponse {
         deserialize_with = "crate::support::optional_json::deserialize"
     )]
     pub addon_result: Option<Json>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices_status: Option<AgentPanelDevicesStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

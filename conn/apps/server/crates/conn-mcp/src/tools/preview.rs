@@ -674,6 +674,7 @@ async fn open_desktop_tab(cx: &Cx<'_>, preview: &Preview, environment: &str, thr
         addon_action: None,
         addon_tool: None,
         addon_args: None,
+        target: None,
         focus_window: false,
     };
     if panels

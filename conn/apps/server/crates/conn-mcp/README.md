@@ -434,6 +434,12 @@ panel request or contacting a tab. With access, the [desktop relay](../conn-prev
 navigates the thread’s tab to `url` or selects the tab named by `tabId`. Either makes that
 tab current for the agent.
 
+`panel_open` with `panel: "devices"` answers with a `status`: `opening`, `connecting`, `live` or
+`failed` with a `reason`. An optional `target` names the thread's host or one Mac. The desktop
+resolves it, because only the desktop knows which Mac hosts this server and which Macs Devices
+lists. A desktop that refuses, or stays silent for 15 seconds, is `failed`. A missing desktop fails
+the call.
+
 `mcp_call` and `mcp_connect` go through the same panel broker, with upstream's 90-second action
 timeout.
 

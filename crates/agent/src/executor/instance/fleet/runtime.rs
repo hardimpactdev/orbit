@@ -2,9 +2,14 @@
 //! what proves it.
 //!
 //! **Identity** ([`Identity`]): what the Hub's guest actually holds and runs: the runtime id `current` names, the
-//! SHA-256 of its Hub and `nats-server`, of the executables their units run, and of the Hub's agent.
-//! A runtime counts only when both units run `current`'s binaries ([`Identity::consistent`]); an unfinished publish
+//! SHA-256 of its Hub, `nats-server` and `orbit-bus`, of the executables their units run, and of the Hub's agent.
+//! A runtime counts only when its units run `current`'s binaries ([`Identity::consistent`]); an unfinished publish
 //! (`current` or `VERSION` moved, the units still on the old binaries, or the agent folder not moved yet) never does.
+//!
+//! **Message bus:** a runtime whose Hub has `bus-config` runs `orbit-bus` beside `nats-server`. A checkout has it when it
+//! holds [`BUS_UNIT`], and then the bus is one more binary of the step, handed over with that unit. A runtime from before
+//! that keeps its NATS alone, until its Hub could have a bus ([`Identity::lacks_bus`]): then none of the ways below that
+//! keep a runtime holds, and the bus is published beside the binaries it has. Its record has no bus, and still names it.
 //!
 //! In order, the first that holds:
 //!
@@ -43,7 +48,8 @@
 //! one the seed was proved with. [`seeded`] accepts only the record of the seed's commit and fails on anything else.
 //!
 //! Before a nested default's seed is taken, [`trim`] deletes everything else under `target`: a main deploy installs
-//! published binaries, so nothing would ever refresh or remove what a build left there. The binaries stay for 2, 3 and 5.
+//! published binaries, so nothing would ever refresh or remove what a build left there. The binaries and the bus's unit
+//! stay for 2, 3 and 5.
 //! [`compact_segments`] rewrites what the stopped guests' Incus databases keep allocated on the inner volume.
 
 use std::collections::BTreeMap;
@@ -65,6 +71,9 @@ use super::{Budget, Inside, RUNTIME_REFRESH, incus, tool, unhealthy};
 /// The workspace the fleet's runtime is built from, and where `orbit-runtime-refresh` reads the binaries.
 const WORKSPACE: &str = "/srv/workspace";
 const RELEASE: &str = "/srv/workspace/target/release";
+/// The unit of the message bus in the checkout, there since the Hub has `bus-config`, and its name in [`RELEASE`].
+const BUS_UNIT: &str = "crates/agent/assets/systemd/orbit-bus.service";
+const STAGED_BUS_UNIT: &str = "orbit-bus.service";
 /// Trusted fallback for publishes without a refresh script from a verified main deploy, and the `agents` and `collect`
 /// modes of every phase ([`super::builds`]).
 pub(super) const RUNTIME_REFRESH_SCRIPT: &str = include_str!(concat!(
@@ -101,6 +110,27 @@ pub struct Record {
     #[serde(rename = "gateway")]
     pub hub: Built,
     pub agent: Built,
+    /// The runtime's message bus; none in a record from before it, or of a Hub without it.
+    #[serde(flatten)]
+    pub bus: Option<BusRecord>,
+}
+
+/// The message bus of a [`Record`] or a [`Pending`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BusRecord {
+    #[serde(flatten)]
+    pub files: BusFiles,
+    #[serde(rename = "bus")]
+    pub built: Built,
+}
+
+/// The SHA-256 of a runtime's `orbit-bus` and of the unit it came with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BusFiles {
+    #[serde(rename = "bus_sha256")]
+    pub binary: String,
+    #[serde(rename = "bus_unit_sha256")]
+    pub unit: String,
 }
 
 impl Record {
@@ -108,12 +138,14 @@ impl Record {
         self.runtime_id == id.runtime_id
             && self.hub_sha256 == id.hub
             && self.agent_sha256 == id.agent
+            && self.bus.as_ref().map(|b| &b.files) == id.bus.as_ref()
     }
 
-    fn built(&self, binary: Binary) -> (&Built, &str) {
+    fn built(&self, binary: Binary) -> Option<(&Built, &str)> {
         match binary {
-            Binary::Hub => (&self.hub, &self.hub_sha256),
-            Binary::Agent => (&self.agent, &self.agent_sha256),
+            Binary::Hub => Some((&self.hub, &self.hub_sha256)),
+            Binary::Agent => Some((&self.agent, &self.agent_sha256)),
+            Binary::Bus => self.bus.as_ref().map(|b| (&b.built, &*b.files.binary)),
         }
     }
 }
@@ -128,10 +160,30 @@ pub struct Pending {
     #[serde(rename = "gateway")]
     pub hub: Built,
     pub agent: Built,
+    #[serde(flatten)]
+    pub bus: Option<BusRecord>,
     /// The builds that were proved last when this publish started, as `orbit-runtime-refresh reserve` names them. They
     /// stay until a proof, whatever is published before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proved: Option<Value>,
+}
+
+impl Pending {
+    fn files(&self) -> Files {
+        Files {
+            hub: self.hub_sha256.clone(),
+            agent: self.agent_sha256.clone(),
+            bus: self.bus.as_ref().map(|b| b.files.clone()),
+        }
+    }
+}
+
+/// The SHA-256 of the files a runtime is made of, `nats-server` aside.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Files {
+    pub hub: String,
+    pub agent: String,
+    pub bus: Option<BusFiles>,
 }
 
 /// What the Hub's guest holds and runs. Empty strings where it holds or runs nothing.
@@ -142,15 +194,21 @@ pub struct Identity {
     /// The SHA-256 of the selected Hub and `nats-server` in `current/bin`.
     pub hub: String,
     pub nats: String,
+    /// The message bus in `current`; none in a runtime from before it.
+    pub bus: Option<BusFiles>,
+    /// The Hub in `current` has `bus-config`, so it can run beside a message bus.
+    pub bus_hub: bool,
     /// The SHA-256 of the executable each unit's main process runs.
     pub running_hub: String,
     pub running_nats: String,
+    pub running_bus: String,
     /// The SHA-256 of the Hub's agent (`/opt/orbit-agent/current/bin/orbit-agent`).
     pub agent: String,
     /// `systemctl is-system-running` in the guest, and each unit's `ActiveState`: whether it may still be starting.
     pub system: String,
     pub state_hub: String,
     pub state_nats: String,
+    pub state_bus: String,
     /// Two installations are ambiguous even when they have identical bytes.
     conflicting_hubs: bool,
 }
@@ -161,9 +219,11 @@ pub struct Identity {
 pub(super) const IDENTITY: &str = r#"rt=/opt/orbit-runtime/current
 echo "system $(systemctl is-system-running 2>/dev/null)"
 echo "runtime_id $(readlink "$rt")"
-for u in orbit-gateway orbit-hub nats-server; do
+for u in orbit-gateway orbit-hub nats-server orbit-bus; do
   disk=$rt/bin/$u
   state=$(systemctl show --value -p ActiveState "$u.service" 2>/dev/null)
+  # A runtime from before the message bus has none.
+  [ "$u" != orbit-bus ] || [ -e "$disk" ] || continue
   # systemd also reports inactive for a unit that does not exist.
   if [ "$u" != nats-server ] && [ ! -e "$disk" ]; then
     case "$state" in
@@ -193,6 +253,8 @@ for u in orbit-gateway orbit-hub nats-server; do
     echo "running_$u $(sha256sum "$exe" 2>/dev/null | cut -d' ' -f1)"
   fi
 done
+[ ! -e "$rt/bin/orbit-bus" ] || echo "bus_unit $(sha256sum "$rt/units/orbit-bus.service" 2>/dev/null | cut -d' ' -f1)"
+! LC_ALL=C grep -aqF bus-config "$rt/bin/orbit-hub" 2>/dev/null || echo "bus_hub yes"
 echo "agent $(sha256sum /opt/orbit-agent/current/bin/orbit-agent 2>/dev/null | cut -d' ' -f1)"
 true
 "#;
@@ -203,6 +265,7 @@ impl Identity {
     pub fn parse(out: &str) -> Self {
         let mut id = Self::default();
         let mut hub_unit = None;
+        let (mut bus, mut bus_unit) = (None, String::new());
         for line in out.lines() {
             let Some((key, value)) = line.split_once(' ') else {
                 continue;
@@ -230,10 +293,33 @@ impl Identity {
                 "agent" => id.agent = value,
                 "system" => id.system = value,
                 "state_nats-server" => id.state_nats = value,
+                "current_orbit-bus" => bus = Some(value),
+                "running_orbit-bus" => id.running_bus = value,
+                "state_orbit-bus" => id.state_bus = value,
+                "bus_unit" => bus_unit = value,
+                "bus_hub" => id.bus_hub = value == "yes",
                 _ => {}
             }
         }
+        id.bus = bus.map(|binary| BusFiles {
+            binary,
+            unit: bus_unit,
+        });
         id
+    }
+
+    /// Its Hub can run beside a message bus, and has none: the runtime is from before the fleet had one.
+    #[must_use]
+    pub fn lacks_bus(&self) -> bool {
+        self.bus_hub && self.bus.is_none()
+    }
+
+    pub(super) fn files(&self) -> Files {
+        Files {
+            hub: self.hub.clone(),
+            agent: self.agent.clone(),
+            bus: self.bus.clone(),
+        }
     }
 
     /// Whether the guest may still be bringing its units up, so a read now would find no running binary that a moment
@@ -243,7 +329,9 @@ impl Identity {
     #[must_use]
     pub fn starting(&self) -> bool {
         // Units that run are judged as they are, however the rest of the guest's boot goes.
-        if self.conflicting_hubs || (!self.running_hub.is_empty() && !self.running_nats.is_empty())
+        let bus_runs = self.bus.is_none() || !self.running_bus.is_empty();
+        if self.conflicting_hubs
+            || (!self.running_hub.is_empty() && !self.running_nats.is_empty() && bus_runs)
         {
             return false;
         }
@@ -251,9 +339,10 @@ impl Identity {
         matches!(self.system.as_str(), "" | "initializing" | "starting")
             || unit(&self.state_hub)
             || unit(&self.state_nats)
+            || unit(&self.state_bus)
     }
 
-    /// Both units run `current`'s binaries, and the Hub has an agent.
+    /// Every unit runs `current`'s binary, and the Hub has an agent. A runtime without a message bus can be consistent.
     #[must_use]
     pub fn consistent(&self) -> bool {
         let hex = |d: &str| published::is_hex(d, 64);
@@ -264,6 +353,9 @@ impl Identity {
             && hex(&self.agent)
             && self.running_hub == self.hub
             && self.running_nats == self.nats
+            && self.bus.as_ref().is_none_or(|bus| {
+                hex(&bus.binary) && hex(&bus.unit) && self.running_bus == bus.binary
+            })
     }
 }
 
@@ -275,8 +367,9 @@ pub struct Runtime {
     pub kept: Option<&'static str>,
     pub hub: Built,
     pub agent: Built,
-    /// What a publish handed over: the SHA-256 of `orbit-hub` and `orbit-agent`, which the identity must then show.
-    pub expected: Option<(String, String)>,
+    pub bus: Option<Built>,
+    /// What a publish handed over, which the identity must then show.
+    pub expected: Option<Files>,
     /// Why a faster source was not used.
     pub notes: Vec<String>,
 }
@@ -287,16 +380,24 @@ impl Runtime {
             "kept": self.kept,
             "gateway": self.hub,
             "agent": self.agent,
+            "bus": self.bus,
             "notes": self.notes,
         })
     }
 
-    fn kept(why: &'static str, hub: Built, agent: Built, notes: Vec<String>) -> Self {
+    fn kept(
+        why: &'static str,
+        hub: Built,
+        agent: Built,
+        bus: Option<Built>,
+        notes: Vec<String>,
+    ) -> Self {
         Self {
             published: false,
             kept: Some(why),
             hub,
             agent,
+            bus,
             expected: None,
             notes,
         }
@@ -341,7 +442,7 @@ pub(super) struct Found<'a> {
 /// The step for a new task copy ([`super::prove_seed`]): the runtime stays when `record`, the text of the provenance
 /// record, names the seed's `commit` and the identity that runs. A record that is missing, does not parse, or names
 /// another commit or identity fails the step. `VERSION` and a pending publish prove nothing here, and nothing is
-/// repaired, built or published.
+/// repaired, built or published: a seed from before the message bus gives copies without it.
 pub(super) fn seeded(commit: &str, id: &Identity, record: &str) -> Result<Runtime, ActionError> {
     let refused = |why: &str| {
         unhealthy(
@@ -374,6 +475,7 @@ pub(super) fn seeded(commit: &str, id: &Identity, record: &str) -> Result<Runtim
         "record",
         record.hub,
         record.agent,
+        record.bus.map(|b| b.built),
         Vec::new(),
     ))
 }
@@ -402,44 +504,55 @@ pub(super) fn ensure(
             "the Hub's guest does not run its runtime's binaries, or has no agent: an unfinished publish".into(),
         );
     }
+    // What holds and runs without the message bus its Hub can have is whole, and still not what the commit runs.
+    let whole = consistent && !id.lacks_bus();
+    if consistent && !whole {
+        notes.push(
+            "the runtime is from before the message bus, which its Hub can run beside".into(),
+        );
+    }
     // A record counts only for the identity it was proved with, and only while that identity runs.
     let record = found.record.filter(|r| consistent && r.names(id));
-    if let Some(r) = record.as_ref().filter(|r| r.commit == commit) {
+    if let Some(r) = record.as_ref().filter(|r| whole && r.commit == commit) {
         return Ok(Runtime::kept(
             "record",
             r.hub.clone(),
             r.agent.clone(),
+            r.bus.as_ref().map(|b| b.built.clone()),
             notes,
         ));
     }
     // VERSION and interrupted publishes take precedence over the planner.
     let digests = std::cell::OnceCell::new();
-    if found.pending.is_some() || (consistent && found.version == Some(commit)) {
-        digests.get_or_init(|| release_digests(sh));
+    if found.pending.is_some() || (whole && found.version == Some(commit)) {
+        let bus = id.bus.is_some() || found.pending.as_ref().is_some_and(|p| p.bus.is_some());
+        digests.get_or_init(|| release_digests(sh, bus));
     }
     let target = digests.get().and_then(Option::as_ref);
     // A publish of this commit that completed but was never proved (a later check failed): the guest holds and runs
     // exactly the pending binaries, so it stays, under the sources the publish used.
-    if consistent
+    if whole
         && found.version == Some(commit)
         && let Some(p) = found
             .pending
             .as_ref()
-            .filter(|p| p.commit == commit && p.hub_sha256 == id.hub && p.agent_sha256 == id.agent)
+            .filter(|p| p.commit == commit && p.files() == id.files())
     {
         return Ok(Runtime::kept(
             "pending",
             p.hub.clone(),
             p.agent.clone(),
+            p.bus.as_ref().map(|b| b.built.clone()),
             notes,
         ));
     }
-    if consistent && found.version == Some(commit) {
-        if target == Some(&(id.hub.clone(), id.agent.clone())) {
+    if whole && found.version == Some(commit) {
+        if target == Some(&id.files()) {
             let v = Built::Version {
                 commit: commit.to_owned(),
             };
-            return Ok(Runtime::kept("version", v.clone(), v, notes));
+            let bus = id.bus.is_some().then(|| v.clone());
+            return Ok(Runtime::kept("version", v.clone(), v, bus, notes));
         }
         notes.push(
             "VERSION names the commit, but the runtime does not hold the workspace's release build"
@@ -447,8 +560,10 @@ pub(super) fn ensure(
         );
     }
     // An unfinished publish of this commit whose binaries are still in place: publish them again.
+    // One recorded without the message bus that the checkout has is from an agent that did not know it.
     if let Some(p) = found.pending.filter(|p| p.commit == commit)
-        && target == Some(&(p.hub_sha256.clone(), p.agent_sha256.clone()))
+        && target == Some(&p.files())
+        && (p.bus.is_some() || !has_bus(sh)?)
     {
         notes.push("an unfinished publish of the commit runs again".into());
         return publish(
@@ -495,16 +610,19 @@ pub(super) fn ensure(
             ));
         } else {
             match plan(sh, &r.commit) {
-                Ok(changed) if changed.is_empty() => {
+                Ok(changed) if changed.is_empty() && whole => {
                     return Ok(Runtime::kept(
                         "unchanged",
                         r.hub.clone(),
                         r.agent.clone(),
+                        r.bus.as_ref().map(|b| b.built.clone()),
                         notes,
                     ));
                 }
                 Ok(changed) => {
-                    notes.push(format!("{} changed since {}", changed.join(", "), r.commit));
+                    if !changed.is_empty() {
+                        notes.push(format!("{} changed since {}", changed.join(", "), r.commit));
+                    }
                     since_record = Some((r, changed));
                 }
                 Err(e) => notes.push(format!("no release plan since {}: {e}", r.commit)),
@@ -512,13 +630,21 @@ pub(super) fn ensure(
         }
     }
 
-    let target = digests.get_or_init(|| release_digests(sh));
+    let with_bus = has_bus(sh)?;
+    let binaries = if with_bus {
+        &Binary::ALL[..]
+    } else {
+        &[Binary::Hub, Binary::Agent]
+    };
+    let target = digests.get_or_init(|| release_digests(sh, false));
+    // Read apart from the others: a missing bus takes no other binary's source away.
+    let target_bus = with_bus.then(|| release_digest(sh, Binary::Bus)).flatten();
     let build = Built::Build {
         commit: commit.to_owned(),
     };
-    let mut sources = [build.clone(), build];
+    let mut sources = vec![build; binaries.len()];
     // Which binaries still need the local build: a reused or published one does not, whatever its recorded source.
-    let mut needs_build = [true, true];
+    let mut needs_build = vec![true; binaries.len()];
     let mut fetched: Vec<Binary> = Vec::new();
     let mut candidates = Vec::new();
     let mut chain = None;
@@ -530,19 +656,20 @@ pub(super) fn ensure(
         && published
         && (origin.on_main)(commit).map_err(|e| unread(&on_main_of(commit), &e))?;
     let mut unpublished = Vec::new();
-    for (i, binary) in Binary::ALL.into_iter().enumerate() {
+    for (i, &binary) in binaries.iter().enumerate() {
         if !eligible {
             break;
         }
         // The recorded binary, unchanged since its proof and still in target/release.
         if let Some((r, changed)) = &since_record
             && !binary.names().changed_in(changed)
+            && let Some((built, digest)) = r.built(binary)
         {
-            let (built, digest) = r.built(binary);
-            let held = target.as_ref().map(|(g, a)| match binary {
-                Binary::Hub => g,
-                Binary::Agent => a,
-            });
+            let held = match binary {
+                Binary::Hub => target.as_ref().map(|t| &t.hub),
+                Binary::Agent => target.as_ref().map(|t| &t.agent),
+                Binary::Bus => target_bus.as_ref(),
+            };
             if held.map(String::as_str) == Some(digest) {
                 sources[i] = built.clone();
                 needs_build[i] = false;
@@ -623,7 +750,7 @@ pub(super) fn ensure(
         }
     }
     // The local build of whatever has no other source, before the published binaries go in beside it.
-    let mut builds: Vec<_> = Binary::ALL
+    let mut builds: Vec<_> = binaries
         .iter()
         .zip(needs_build)
         .filter(|(_, needed)| *needed)
@@ -651,20 +778,37 @@ pub(super) fn ensure(
     if let Some(name) = hub_name {
         share_name(sh, Binary::Hub.names(), name).map_err(|e| unhealthy("runtime", e))?;
     }
-    let _ = sh.outer(30, &["rm", "-rf", "--", staging]);
-    let (hub_sha256, agent_sha256) = release_digests(sh).ok_or_else(|| {
-        unhealthy(
-            "runtime",
-            format_args!("{RELEASE} does not hold both binaries"),
+    if with_bus {
+        as_agent(
+            sh,
+            30,
+            &format!("install -m 0644 {BUS_UNIT} {RELEASE}/{STAGED_BUS_UNIT}"),
         )
-    })?;
-    let [hub, agent] = sources;
+        .map_err(|e| unhealthy("runtime", format_args!("the message bus's unit: {e}")))?;
+    }
+    let _ = sh.outer(30, &["rm", "-rf", "--", staging]);
+    let files = release_digests(sh, with_bus)
+        .filter(|files| files.bus.is_some() == with_bus)
+        .ok_or_else(|| {
+            unhealthy(
+                "runtime",
+                format_args!("{RELEASE} does not hold every binary"),
+            )
+        })?;
+    let mut sources = sources.into_iter();
+    let (Some(hub), Some(agent)) = (sources.next(), sources.next()) else {
+        unreachable!("the Hub and the agent are in every runtime")
+    };
     let pending = Pending {
         commit: commit.to_owned(),
-        hub_sha256,
-        agent_sha256,
+        hub_sha256: files.hub,
+        agent_sha256: files.agent,
         hub,
         agent,
+        bus: files
+            .bus
+            .zip(sources.next())
+            .map(|(files, built)| BusRecord { files, built }),
         proved: None,
     };
     publish(
@@ -676,6 +820,27 @@ pub(super) fn ensure(
         notes,
         &origin.tools,
     )
+}
+
+/// Whether the checkout has the message bus ([`BUS_UNIT`]).
+///
+/// # Errors
+///
+/// When the checkout could not be read: that is no answer, and a runtime without the bus is not its stand-in.
+fn has_bus(sh: &mut impl Inside) -> Result<bool, ActionError> {
+    let probe = format!("if test -f {BUS_UNIT}; then echo bus; else echo none; fi");
+    match as_agent(sh, 30, &probe).as_deref().map(str::trim) {
+        Ok("bus") => Ok(true),
+        Ok("none") => Ok(false),
+        Ok(_) => Err(unhealthy(
+            "runtime",
+            "the probe for the message bus gave no answer",
+        )),
+        Err(e) => Err(unhealthy(
+            "runtime",
+            format_args!("whether the checkout has the message bus could not be read: {e}"),
+        )),
+    }
 }
 
 /// The checkout's Cargo package and executable of the Hub. The checkout can be on either side of the crate move and
@@ -751,28 +916,49 @@ fn publish(
     Ok(Runtime {
         published: true,
         kept: None,
-        expected: Some((pending.hub_sha256, pending.agent_sha256)),
+        expected: Some(pending.files()),
         hub: pending.hub,
         agent: pending.agent,
+        bus: pending.bus.map(|b| b.built),
         notes,
     })
 }
 
+/// The SHA-256 of the files `names` in `target/release`; none unless all are there.
+fn digests_of<const N: usize>(sh: &mut impl Inside, names: [&str; N]) -> Option<[String; N]> {
+    let paths = names.map(|name| format!("{RELEASE}/{name}"));
+    let mut argv = vec!["sha256sum", "--"];
+    argv.extend(paths.iter().map(String::as_str));
+    let out = sh.outer(120, &argv).ok()?;
+    let digests: Vec<_> = out
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|d| published::is_hex(d, 64))
+        .map(str::to_owned)
+        .collect();
+    digests.try_into().ok()
+}
+
+/// The SHA-256 of `binary` in `target/release`, when it is there.
+fn release_digest(sh: &mut impl Inside, binary: Binary) -> Option<String> {
+    digests_of(sh, [binary.names().executable]).map(|[digest]| digest)
+}
+
 /// The SHA-256 of `target/release/orbit-hub` and `orbit-agent`; none unless both are there. An Agent from before the
-/// rename left the Hub's binary only under its former name.
-fn release_digests(sh: &mut impl Inside) -> Option<(String, String)> {
+/// rename left the Hub's binary only under its former name. With `bus` also of the message bus and its unit, when both
+/// are there.
+fn release_digests(sh: &mut impl Inside, bus: bool) -> Option<Files> {
     let hub = Binary::Hub.names();
-    let agent = format!("{RELEASE}/{}", Binary::Agent.names().executable);
-    let out = [hub.executable]
+    let agent = Binary::Agent.names().executable;
+    let [hub, agent] = [hub.executable]
         .into_iter()
         .chain(hub.former)
-        .find_map(|name| {
-            let hub = format!("{RELEASE}/{name}");
-            sh.outer(120, &["sha256sum", "--", &hub, &agent]).ok()
-        })?;
-    let mut digests = out.lines().filter_map(|l| l.split_whitespace().next());
-    let (g, a) = (digests.next()?, digests.next()?);
-    (published::is_hex(g, 64) && published::is_hex(a, 64)).then(|| (g.to_owned(), a.to_owned()))
+        .find_map(|name| digests_of(sh, [name, agent]))?;
+    let bus = bus
+        .then(|| digests_of(sh, [Binary::Bus.names().executable, STAGED_BUS_UNIT]))
+        .flatten()
+        .map(|[binary, unit]| BusFiles { binary, unit });
+    Some(Files { hub, agent, bus })
 }
 
 /// Whether the checkout is a clean work tree at `commit` in an x86_64 container: the planner reads the tree, and the
@@ -1017,6 +1203,7 @@ fn check_staged(
     let script = match binary.role {
         Binary::Hub => CHECK_HUB,
         Binary::Agent => CHECK_AGENT,
+        Binary::Bus => CHECK_BUS,
     };
     sh.outer(
         120,
@@ -1074,6 +1261,16 @@ tar -xzf "$1" -C "$out" --no-same-owner --no-same-permissions "$5"
 [ -f "$out/$5" ] && [ ! -L "$out/$5" ]
 runuser -u agent -- mkdir -p "$4"
 install -o agent -g "$(id -g agent)" -m 0755 "$out/$5" "$4/.$5.published"
+"#;
+
+/// As [`CHECK_HUB`] for the message bus, which is published bare and names itself by its executable.
+pub(super) const CHECK_BUS: &str = r#"set -eu
+[ "$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ] || { echo "SHA-256 changed in the container" >&2; exit 1; }
+runuser -u agent -- mkdir -p "$4"
+new="$4/.$5.published"
+install -o agent -g "$(id -g agent)" -m 0755 "$1" "$new"
+version=$(runuser -u agent -- "$new" --version) || { echo "it does not answer --version" >&2; rm -f "$new"; exit 1; }
+[ "$version" = "$5 $3" ] || { echo "it names itself '$version'" >&2; rm -f "$new"; exit 1; }
 "#;
 
 /// Moves the checked binary over `target/release/<executable>` in one rename, so a hard link Cargo keeps to its own
@@ -1275,6 +1472,7 @@ pub fn trim(sh: &mut impl Inside) -> Result<Value, ActionError> {
         argv.push(binary.executable);
         argv.extend(binary.former);
     }
+    argv.push(STAGED_BUS_UNIT);
     argv.push("--");
     argv.extend(CARGO_SLOTS);
     let failed = |e: String| ActionError::from(format!("trimming the workspace's target: {e}"));
@@ -2190,6 +2388,9 @@ mod tests {
             "release/.cargo-artifact-lock",
             "release/orbit-hub",
             "release/orbit-hub.d",
+            "release/orbit-bus",
+            "release/orbit-bus.d",
+            "release/orbit-bus.service",
             "release/.orbit-hub.published",
             "release/liborbit_agent.rlib",
             "release/build/serde/0a/out/libserde.rlib",
@@ -2224,7 +2425,7 @@ mod tests {
         )
         .unwrap();
         let before = disk.tree();
-        let digests = release_digests(&mut disk).unwrap();
+        let digests = release_digests(&mut disk, true).unwrap();
 
         let out = trim(&mut disk).unwrap();
         assert_eq!(out["state"], "trimmed");
@@ -2239,6 +2440,8 @@ mod tests {
                 "release/.cargo-build-lock",
                 "release/.cargo-lock",
                 "release/orbit-agent",
+                "release/orbit-bus",
+                "release/orbit-bus.service",
                 &former,
                 "release/orbit-hub",
                 "tests",
@@ -2253,7 +2456,7 @@ mod tests {
         assert_eq!(after["release/orbit-hub"], after[&former]);
         let links = std::fs::metadata(disk.at("release/orbit-hub")).unwrap();
         assert_eq!(links.nlink(), 2);
-        assert_eq!(release_digests(&mut disk), Some(digests));
+        assert_eq!(release_digests(&mut disk, true), Some(digests));
         for path in &outside {
             assert_eq!(std::fs::read_to_string(path).unwrap(), "stays");
         }
@@ -2598,6 +2801,8 @@ systemctl() {{
     struct Container {
         /// The checkout's crate folders and their manifests. No probe is expected unless the test supplies them.
         manifests: Option<&'static [(&'static str, &'static str)]>,
+        /// The checkout has the message bus.
+        bus: bool,
         /// `(from, to)` of every second name given in `target/release`.
         shared: Vec<(String, String)>,
         pushed: Vec<String>,
@@ -2606,6 +2811,8 @@ systemctl() {{
         installed: Vec<String>,
         removed: Vec<String>,
         builds: Vec<String>,
+        /// The commands that put the message bus's unit beside its binary.
+        units: Vec<String>,
         /// The first-parent chain `git rev-list` lists; just [`COMMIT`] when empty.
         chain: Vec<&'static str>,
         planner_error: &'static str,
@@ -2649,6 +2856,9 @@ systemctl() {{
                     return Ok(r#"{"runtime_id": null, "agent_id": null}"#.into());
                 }
                 ["uname", "-m"] => return Ok(ARCH.into()),
+                ["su", .., cmd] if cmd.contains(&format!("test -f {BUS_UNIT}")) => {
+                    return Ok(if self.bus { "bus\n" } else { "none\n" }.into());
+                }
                 ["su", .., cmd] if cmd.contains("git rev-parse HEAD") => {
                     return Ok("clean\n".into());
                 }
@@ -2675,6 +2885,9 @@ systemctl() {{
                     return Err(self.planner_error.into());
                 }
                 ["su", .., cmd] if cmd.contains("cargo build") => self.builds.push(cmd.to_string()),
+                ["su", .., cmd] if cmd.contains("install -m 0644") => {
+                    self.units.push(cmd.to_string());
+                }
                 ["su", "-", "agent", "-c", cmd] if cmd.contains("Cargo.toml") => {
                     let workspace = tempfile::tempdir().unwrap();
                     for (name, manifest) in self.manifests.expect("unexpected manifest probe") {
@@ -2694,7 +2907,7 @@ systemctl() {{
                 [
                     "sh",
                     "-c",
-                    CHECK_HUB | CHECK_AGENT,
+                    CHECK_HUB | CHECK_AGENT | CHECK_BUS,
                     "sh",
                     path,
                     _,
@@ -2831,6 +3044,15 @@ systemctl() {{
     /// [`CHECK_HUB`] for real over `staged`, with only the calls that need root or an `agent` user replaced: whether it
     /// passed, what it said, and whether the checked binary waits in `release`.
     fn check_hub(dir: &std::path::Path, staged: &std::path::Path) -> (bool, String, bool) {
+        check_staged_file(dir, staged, CHECK_HUB, "orbit-hub")
+    }
+
+    fn check_staged_file(
+        dir: &std::path::Path,
+        staged: &std::path::Path,
+        script: &str,
+        executable: &str,
+    ) -> (bool, String, bool) {
         use std::os::unix::fs::PermissionsExt as _;
         let stubs = dir.join("stubs");
         if !stubs.exists() {
@@ -2846,7 +3068,7 @@ systemctl() {{
             }
         }
         let release = dir.join("release");
-        let published = release.join(".orbit-hub.published");
+        let published = release.join(format!(".{executable}.published"));
         let _ = std::fs::remove_file(&published);
         let digest = format!("{:x}", {
             use sha2::Digest as _;
@@ -2857,11 +3079,11 @@ systemctl() {{
                 "PATH",
                 format!("{}:{}", stubs.display(), std::env::var("PATH").unwrap()),
             )
-            .args(["-c", CHECK_HUB, "sh"])
+            .args(["-c", script, "sh"])
             .arg(staged)
             .args([&digest, COMMIT])
             .arg(&release)
-            .arg("orbit-hub")
+            .arg(executable)
             .output()
             .unwrap();
         (
@@ -2894,6 +3116,24 @@ systemctl() {{
             let (passed, said, waits) = check_hub(dir.path(), &staged);
             assert_eq!(passed, accepted, "{version}: {said}");
             assert_eq!(waits, accepted, "{version}");
+        }
+    }
+
+    /// The message bus's bare executable names itself by its commit, and is not one of the others.
+    #[test]
+    fn a_staged_bus_names_itself_at_its_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join(format!("orbit-bus-{COMMIT}-linux-x86_64"));
+        for (version, accepted) in [
+            (format!("orbit-bus {COMMIT}"), true),
+            (format!("orbit-bus {OLD}"), false),
+            (format!("orbit-hub {COMMIT}"), false),
+            (format!("orbit-bus {COMMIT} dirty"), false),
+        ] {
+            hub_binary(&staged, &version);
+            let (passed, said, waits) =
+                check_staged_file(dir.path(), &staged, CHECK_BUS, "orbit-bus");
+            assert_eq!((passed, waits), (accepted, accepted), "{version}: {said}");
         }
     }
 
@@ -2991,7 +3231,10 @@ systemctl() {{
                 fail_hub,
                 batches: 0,
             };
-            let mut sh = Container::default();
+            let mut sh = Container {
+                bus: true,
+                ..Container::default()
+            };
             let result = ensure(
                 &mut sh,
                 &Budget(Instant::now() + Duration::from_secs(600)),
@@ -3037,8 +3280,9 @@ systemctl() {{
                         "/stage".to_owned(),
                         format!("{RELEASE}/.orbit-hub.published"),
                         format!("{RELEASE}/.orbit-agent.published"),
+                        format!("{RELEASE}/.orbit-bus.published"),
                     ],
-                    "neither the downloads nor the checked agent stay"
+                    "neither the downloads nor the checked binaries stay"
                 );
                 continue;
             }
@@ -3057,6 +3301,9 @@ systemctl() {{
             );
             assert!(matches!(runtime.hub, Built::Published { .. }));
             assert!(matches!(runtime.agent, Built::Published { .. }));
+            assert!(matches!(runtime.bus, Some(Built::Published { .. })));
+            let staged = format!("install -m 0644 {BUS_UNIT} {RELEASE}/{STAGED_BUS_UNIT}");
+            assert!(sh.units.iter().any(|cmd| cmd.ends_with(&staged)));
         }
     }
 
@@ -3071,7 +3318,7 @@ systemctl() {{
         fn has(&mut self, binary: Binary, commit: &str) -> Result<bool, String> {
             Ok(match binary {
                 Binary::Hub => commit == COMMIT,
-                Binary::Agent => commit == OLD,
+                Binary::Agent | Binary::Bus => commit == OLD,
             })
         }
 
@@ -3102,10 +3349,39 @@ systemctl() {{
     struct Script {
         dir: tempfile::TempDir,
         ran: Vec<String>,
+        /// The release build has the message bus.
+        bus: bool,
     }
 
     #[cfg(target_os = "linux")]
     impl Script {
+        fn with_bus() -> Self {
+            let mut script = Self::new();
+            script.bus = true;
+            let release = script.dir.path().join("release");
+            for (file, text) in [
+                ("orbit-hub", "bus-config\n"),
+                ("orbit-bus", "bus\n"),
+                ("orbit-bus.service", "[Service]\n"),
+            ] {
+                std::fs::write(release.join(file), text).unwrap();
+            }
+            script
+        }
+
+        fn sha256(&self, file: &str) -> String {
+            use sha2::{Digest as _, Sha256};
+            let bytes = std::fs::read(self.dir.path().join("release").join(file)).unwrap();
+            format!("{:x}", Sha256::digest(bytes))
+        }
+
+        fn staged_bus(&self) -> BusFiles {
+            BusFiles {
+                binary: self.sha256("orbit-bus"),
+                unit: self.sha256(STAGED_BUS_UNIT),
+            }
+        }
+
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             // A child writes the stubs: no process another test forks can hold one open for writing.
@@ -3137,6 +3413,7 @@ chmod 0755 bin/curl bin/incus"##;
             Self {
                 dir,
                 ran: Vec::new(),
+                bus: false,
             }
         }
 
@@ -3148,10 +3425,14 @@ chmod 0755 bin/curl bin/incus"##;
             let path = self.dir.path().join("pending");
             let pending = Pending {
                 commit: COMMIT.into(),
-                hub_sha256: "b".repeat(64),
-                agent_sha256: "c".repeat(64),
+                hub_sha256: self.sha256("orbit-hub"),
+                agent_sha256: self.sha256("orbit-agent"),
                 hub: build.clone(),
-                agent: build,
+                agent: build.clone(),
+                bus: self.bus.then(|| BusRecord {
+                    files: self.staged_bus(),
+                    built: build,
+                }),
                 proved: None,
             };
             let tools = Default::default();
@@ -3204,6 +3485,8 @@ chmod 0755 bin/curl bin/incus"##;
                         ("SRC", "release"),
                         ("RECORD", "record"),
                         ("PENDING", "pending"),
+                        ("CANDIDATE", "candidate"),
+                        ("BUS_UNIT", "orbit-bus.service"),
                         ("LOCK", "lock"),
                     ] {
                         let line = args[2]
@@ -3213,6 +3496,9 @@ chmod 0755 bin/curl bin/incus"##;
                             .to_owned();
                         args[2] = args[2].replacen(&line, &format!("{name}={root}/{folder}"), 1);
                     }
+                    let head = "$(git -C /srv/workspace -c safe.directory='*' rev-parse HEAD 2>/dev/null || echo unknown)";
+                    assert!(args[2].contains(head));
+                    args[2] = args[2].replacen(head, COMMIT, 1);
                 }
                 ("sh", _) if args[2] == super::super::PERSIST => {}
                 _ => {
@@ -3268,6 +3554,92 @@ chmod 0755 bin/curl bin/incus"##;
         assert!(sh.publish().is_err());
         assert!(sh.pending().is_none());
         assert!(!sh.ran.iter().any(|r| r == RUNTIME_REFRESH));
+    }
+
+    /// The agent and the script read each other's pending record, with a message bus in it and from before it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_agent_and_the_script_share_the_record_of_the_message_bus() {
+        let resume = [
+            "bash",
+            "-c",
+            RUNTIME_REFRESH_SCRIPT,
+            RUNTIME_REFRESH,
+            "resume",
+        ];
+        let mut sh = Script::with_bus();
+        sh.publish().unwrap();
+        let pending = sh.pending().unwrap();
+        assert_eq!(pending.files().bus, Some(sh.staged_bus()));
+        // The script finds the same files that the agent handed over, and no longer once one of them is another.
+        sh.outer(30, &resume).unwrap();
+        for file in ["orbit-bus", STAGED_BUS_UNIT] {
+            let path = sh.dir.path().join("release").join(file);
+            let text = std::fs::read(&path).unwrap();
+            std::fs::write(&path, "another").unwrap();
+            sh.outer(30, &resume).unwrap_err();
+            std::fs::write(&path, text).unwrap();
+        }
+        sh.outer(30, &resume).unwrap();
+
+        // The members as the script writes them, in a pending publish and in a record.
+        let build = json!({"from": "build", "commit": COMMIT});
+        let mut written = json!(pending);
+        assert_eq!(written["bus_sha256"], sh.staged_bus().binary);
+        assert_eq!(written["bus_unit_sha256"], sh.staged_bus().unit);
+        assert_eq!(written["bus"], build);
+        written["runtime_id"] = "0123456789ab".into();
+        let record: Record = serde_json::from_value(written.clone()).unwrap();
+        assert_eq!(record.bus, pending.bus);
+
+        // Either one from before the bus reads as it did, and is written as it was.
+        let members = written.as_object_mut().unwrap();
+        members.retain(|name, _| !name.starts_with("bus"));
+        let mut former: Record = serde_json::from_value(written.clone()).unwrap();
+        assert_eq!(former.bus, None);
+        written.as_object_mut().unwrap().remove("proved");
+        assert_eq!(json!(former), written);
+        let identity = Identity {
+            runtime_id: "0123456789ab".into(),
+            hub: former.hub_sha256.clone(),
+            agent: former.agent_sha256.clone(),
+            ..Identity::default()
+        };
+        assert!(former.names(&identity));
+        former.bus = pending.bus;
+        assert!(!former.names(&identity));
+    }
+
+    /// The guest's message bus counts only as its unit runs it, and a runtime without one is whole for a Hub that has none.
+    #[test]
+    fn an_identity_with_a_message_bus_counts_only_while_that_runs() {
+        let [hub, nats, bus, unit, agent] = ["a", "b", "c", "d", "e"].map(|d| d.repeat(64));
+        let nats_only = format!(
+            "system running\nruntime_id 0123456789ab\ncurrent_orbit-hub {hub}\nrunning_orbit-hub {hub}\n\
+             current_nats-server {nats}\nrunning_nats-server {nats}\nagent {agent}\n"
+        );
+        let id = Identity::parse(&nats_only);
+        assert!(id.consistent() && !id.starting() && !id.lacks_bus());
+        // The Hub could have one: a copy of such a fleet is still whole.
+        let id = Identity::parse(&format!("{nats_only}bus_hub yes\n"));
+        assert!(id.consistent() && !id.starting() && id.lacks_bus());
+
+        let staged = format!("{nats_only}bus_hub yes\ncurrent_orbit-bus {bus}\nbus_unit {unit}\n");
+        let id = Identity::parse(&format!(
+            "{staged}state_orbit-bus active\nrunning_orbit-bus {bus}\n"
+        ));
+        assert!(id.consistent() && !id.starting() && !id.lacks_bus());
+        assert_eq!(id.bus, Some(BusFiles { binary: bus, unit }));
+        // One that restarts is waited for. One that failed or runs another file is no message bus.
+        let id = Identity::parse(&format!("{staged}state_orbit-bus activating\n"));
+        assert!(!id.consistent() && id.starting());
+        for broken in [
+            "state_orbit-bus failed\n",
+            &format!("running_orbit-bus {hub}\n"),
+        ] {
+            let id = Identity::parse(&format!("{staged}{broken}"));
+            assert!(!id.consistent() && !id.starting(), "{broken}");
+        }
     }
 
     fn found(identity: &Identity) -> Found<'_> {
@@ -3466,6 +3838,7 @@ chmod 0755 bin/curl bin/incus"##;
             agent_sha256: running.agent.clone(),
             hub: Built::Build { commit: OLD.into() },
             agent: Built::Build { commit: OLD.into() },
+            bus: None,
         };
         // Which commit the mirror fails on, and whether the Hub's guest has a record of OLD.
         for (unread_at, with_record) in [(COMMIT, false), (OLD, false), (OLD, true)] {

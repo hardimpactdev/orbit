@@ -38,7 +38,7 @@ Slots number from `--slot`, 0 unless given, up to 9. Each slot has its own subne
 
 A `control` world uses 2 to 3 GiB of memory and may use 9. An `app` world uses up to 2 GiB beside the page cache, up to 5 with it, and may use 19. On 16 cores a warm run of `app` takes about ten minutes on its four slots: 40 seconds to bring them up, then 1,990 seconds of proofs, of which `ai-router/provider-rollout` alone takes 350. That one follows the Hub's own clock, which looks at a rollout once a minute. The first run on a host also bakes the four golden worlds and takes 20 minutes.
 
-The world takes its `nats-server` from `ORBIT_TEST_NATS_SERVER`, else from `/opt/orbit-runtime/bin`, else from `PATH`, and refuses any other release than the one Orbit pins.
+The world takes its `nats-server` from `ORBIT_TEST_NATS_SERVER`, else from `/opt/orbit-runtime/bin`, else from `PATH`, and refuses any other release than the one Orbit pins. The message bus, `orbit-bus`, is one of the candidates and runs beside it in every world. A world is ready once its Hub can use the bus.
 
 ## Settings
 

@@ -108,7 +108,7 @@ The Hub reads the App subscriptions at startup and every five minutes. It also r
 
 ### Manage the webhook
 
-Call `PUT /api/v1/github/app/webhook` with a `domain` that resolves to the ingress Node. The managed Route forwards only `/api/v1/github/webhook` over HTTPS to the Hub's WireGuard address. GitHub receives the URL and signing secret by default.
+Call `PUT /api/v1/github/app/webhook` with a `domain` that resolves to the ingress Node. The managed Route forwards only `/api/v1/github/webhook` over HTTPS to the Hub's WireGuard address. When the ingress Node has [strict firewall access](/architecture/firewall-access#the-way-to-a-site), it has to let everyone reach its web ports first, and a strict Hub Node has to let the ingress Node in. A refused move leaves the webhook on the Node it had. GitHub receives the URL and signing secret by default.
 
 For an existing App, subscribe to **Push**, **Check suite**, **Check run**, **Commit status**, **Release**, **Pull request**, **Merge group**, **Pull request review**, **Pull request review comment**, **Pull request review thread**, and **Issue comment** in its GitHub settings and install it on the deployment and release repositories. Orbit records that a task's pull request merged only from a `pull_request` event, so task insights stay empty without it. `merge_group` reports merge queue evictions, and the review and comment events keep pull request feedback live. A new App registered with a webhook already requests these events. [`github:app:show`](/api/github/app-show) lists any of the eleven that GitHub does not report in `missing_events`.
 

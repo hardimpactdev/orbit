@@ -1500,6 +1500,18 @@ impl ChatView {
         cx.notify();
     }
 
+    /// The draft key of what the chat shows, whichever request is on top: the open new-thread
+    /// draft's or the thread's. It owns the edits of the messages queued there.
+    fn shown_draft_key(&self) -> Option<String> {
+        match &self.draft {
+            Some(draft) => Some(composer_state::new_thread_draft_key(&draft.draft_id)),
+            None => self
+                .thread_id
+                .as_deref()
+                .map(composer_state::thread_draft_key),
+        }
+    }
+
     fn begin_edit_queued(
         &mut self,
         entry_id: String,
@@ -1509,9 +1521,12 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        let Some(thread_key) = self.shown_draft_key() else {
+            return;
+        };
         self.editing_queued_run_id = Some(run_id.clone());
         self.composer.update(cx, |c, cx| {
-            c.begin_edit_queued(run_id, text, attachments, window, cx);
+            c.begin_edit_queued(thread_key, run_id, text, attachments, window, cx);
         });
         self.remeasure_for_id(&entry_id);
         cx.notify();

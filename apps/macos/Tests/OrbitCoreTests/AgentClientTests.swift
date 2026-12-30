@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 @testable import OrbitCore
+import Synchronization
 import Testing
 
 @Test func socketSelectionUsesExactlyOnePath() {
@@ -112,13 +113,91 @@ private func serveOne(listener: Int32, answer: String) throws -> Data {
     #expect(json["method"] as? String == "settings.set_auto_maintain")
 }
 
-/// The agent pins the Hub's key an enrollment names. A Hub from before the key names none, and neither does the request.
+/// A Hub that gives every request to its host the same answer and keeps what it received. Each test uses its own host.
+private final class EnrollmentHub: URLProtocol, @unchecked Sendable {
+    struct Received: Sendable {
+        let method: String?
+        let path: String
+        let contentType: String?
+        let body: Data
+    }
+
+    private struct Host {
+        let status: Int
+        let answer: String
+        var received: [Received] = []
+    }
+
+    private static let hosts = Mutex<[String: Host]>([:])
+
+    /// A client of a new host, and a reader of the requests that host received.
+    static func client(
+        status: Int = 200, answer: String
+    ) -> (client: AgentClient, received: @Sendable () -> [Received]) {
+        let name = "\(UUID().uuidString.lowercased()).invalid"
+        hosts.withLock { $0[name] = Host(status: status, answer: answer) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [EnrollmentHub.self]
+        let client = AgentClient(
+            hubBaseURL: URL(string: "https://\(name)")!, session: URLSession(configuration: configuration))
+        return (client, { hosts.withLock { $0[name]?.received ?? [] } })
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let url = request.url!
+        let received = Received(
+            method: request.httpMethod, path: url.path,
+            contentType: request.value(forHTTPHeaderField: "Content-Type"), body: body())
+        let host = Self.hosts.withLock { hosts in
+            hosts[url.host!]!.received.append(received)
+            return hosts[url.host!]!
+        }
+        let response = HTTPURLResponse(url: url, statusCode: host.status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(host.answer.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    private func body() -> Data {
+        guard let stream = request.httpBodyStream else { return request.httpBody ?? Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var bytes = [UInt8](repeating: 0, count: 512)
+        while case let count = stream.read(&bytes, maxLength: bytes.count), count > 0 {
+            data.append(contentsOf: bytes.prefix(count))
+        }
+        return data
+    }
+}
+
+private func enrollmentAnswer(key: String? = nil) -> String {
+    let member = key.map { #","hub_public_key":"\#($0)""# } ?? ""
+    return #"{"data":{"node":"mac","ip":"10.6.0.7","nats_url":"nats://10.6.0.1:4222","subject_prefix":"orbit"\#(member)},"credentials":{"nats_seed":"synthetic-seed"}}"#
+}
+
+/// The Hub and the agent get the same account. The agent pins the Hub's key an enrollment names. A Hub from before the
+/// key names none, and neither does the request.
 @Test(arguments: [nil, String(repeating: "A", count: 43)])
 func enrollmentForwardsTheHubKeyOnlyWhenTheHubNamesOne(key: String?) async throws {
-    let member = key.map { #","hub_public_key":"\#($0)""# } ?? ""
-    let answered = #"{"data":{"node":"mac","ip":"10.6.0.7","nats_url":"nats://10.6.0.1:4222","subject_prefix":"orbit"\#(member)},"credentials":{"nats_seed":"synthetic-seed"}}"#
-    let enrolled = try JSONDecoder().decode(SelfEnrollEnvelope.self, from: Data(answered.utf8))
+    let hub = EnrollmentHub.client(answer: enrollmentAnswer(key: key))
+    let enrolled = try await hub.client.selfEnroll(primaryUser: "someone")
+    #expect(enrolled.data.node == "mac")
+    #expect(enrolled.data.ip == "10.6.0.7")
     #expect(enrolled.data.hubPublicKey == key)
+    #expect(enrolled.credentials.natsSeed == "synthetic-seed")
+
+    let received = hub.received()
+    #expect(received.count == 1)
+    let request = try #require(received.first)
+    #expect(request.method == "POST")
+    #expect(request.path == "/api/v1/nodes/whoami/enroll")
+    #expect(request.contentType == "application/json")
+    #expect(String(decoding: request.body, as: UTF8.self) == #"{"primary_user":"someone"}"#)
 
     let (json, _) = try await exchange(answer: #"{"ok":true,"data":{"enrolled":true,"node":"mac"}}"#) { client in
         try await blocking {
@@ -132,6 +211,46 @@ func enrollmentForwardsTheHubKeyOnlyWhenTheHubNamesOne(key: String?) async throw
     ]
     expected["hub_public_key"] = key
     #expect(json["params"] as? [String: String] == expected)
+}
+
+@Test(arguments: ["a", "_", "_svc-1", "a23456789012345678901234567890_-"])
+func enrollmentNamesAnAccountTheHubCanStore(user: String) async throws {
+    let hub = EnrollmentHub.client(answer: enrollmentAnswer())
+    _ = try await hub.client.selfEnroll(primaryUser: user)
+    let received = hub.received()
+    #expect(received.count == 1)
+    #expect(received.first?.contentType == "application/json")
+    #expect(received.first.map { String(decoding: $0.body, as: UTF8.self) } == #"{"primary_user":"\#(user)"}"#)
+}
+
+/// The Mac still enrolls, with the empty body that names no account.
+@Test(arguments: [
+    "", "root", "Someone", "some.one", "some one", "1someone", "-someone", "someone\n", "s\u{f6}meone", "someone\u{301}",
+    String(repeating: "a", count: 33),
+])
+func enrollmentLeavesOutAnAccountTheHubCannotStore(user: String) async throws {
+    let hub = EnrollmentHub.client(answer: enrollmentAnswer())
+    let enrolled = try await hub.client.selfEnroll(primaryUser: user)
+    #expect(enrolled.credentials.natsSeed == "synthetic-seed")
+    let received = hub.received()
+    #expect(received.count == 1)
+    let request = try #require(received.first)
+    #expect(request.method == "POST")
+    #expect(request.contentType == nil)
+    #expect(request.body.isEmpty)
+}
+
+/// An earlier Hub refuses the field. The client reports that once and names nothing else from the answer.
+@Test func aRefusedEnrollmentIsSentOnceAndDisclosesNoCredential() async throws {
+    let hub = EnrollmentHub.client(
+        status: 422,
+        answer: #"{"error":{"code":"validation.failed","message":"unknown field"},"credentials":{"nats_seed":"synthetic-seed"}}"#)
+    let error = await #expect(throws: AgentClientError.self) {
+        try await hub.client.selfEnroll(primaryUser: "someone")
+    }
+    #expect(error?.localizedDescription == "unknown field")
+    #expect(!String(reflecting: error).contains("synthetic-seed"))
+    #expect(hub.received().count == 1)
 }
 
 @Test func authenticatedDevelopmentSocketStreamsSnapshotEvents() async throws {

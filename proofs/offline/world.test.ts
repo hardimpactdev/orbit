@@ -2,11 +2,11 @@ import "./env";
 import { builtCandidates, hash, testStamp, verifiedBuild } from "../lib/candidates";
 import { withAgentPaused } from "../lib/traffic";
 import { test, expect } from "bun:test";
-import { statSync, readFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { statSync, readFileSync, readdirSync, existsSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { parse } from "../world";
 import { members, readWorld, command, volumePool, type World } from "../lib/incus";
-import { verifyProcess, disks, down, enroll, losetup, manage, runnerForwarding, warm } from "../lib/world";
+import { bus, busUsable, verifyProcess, disks, down, enroll, losetup, manage, runnerForwarding, warm } from "../lib/world";
 
 import { diagnostic, serialize } from "../lib/diagnostics";
 import { natsServer, pinnedNats, runtimeNats } from "../lib/nats";
@@ -274,12 +274,13 @@ function stageCandidates(dir: string) {
   writeFileSync(dir + "/orbit-hub", hub, { mode: 0o755 });
   writeFileSync(dir + "/orbit-agent", "candidate agent", { mode: 0o755 });
   writeFileSync(dir + "/orbit-dns", "candidate resolver", { mode: 0o755 });
+  writeFileSync(dir + "/orbit-bus", "candidate bus", { mode: 0o755 });
   const output = (name: string) =>
     JSON.stringify({ reason: "compiler-artifact", executable: dir + "/" + name });
   const commit = testStamp(build_sha);
   writeFileSync(dir + "/orbit-hub-b", hub.replace(build_sha, commit), { mode: 0o755 });
   const release = { commit, sha256: hash(dir + "/orbit-hub-b") };
-  const candidates = builtCandidates(dir, ["orbit-hub", "orbit-agent", "orbit-dns"].map(output).join("\n"));
+  const candidates = builtCandidates(dir, ["orbit-hub", "orbit-agent", "orbit-dns", "orbit-bus"].map(output).join("\n"));
   writeFileSync(dir + "/proof-build.json", JSON.stringify({ build_sha, candidates, release }));
   return { build_sha, candidates, release, hubOnly: output("orbit-hub") };
 }
@@ -412,6 +413,59 @@ esac`,
     if (existsSync(dir + "/state")) rmSync(nestedSetting(readWorld(dir + "/state")), { force: true });
     rmSync(dir, { recursive: true });
   }
+});
+
+// The setup runs for real here, over one folder: only what reaches the machine is replaced.
+test("a world starts the message bus beside NATS, with its key only in a private file in memory", () => {
+  const dir = mkdtempSync(tmpdir() + "/proof-");
+  const secret = "synthetic-key";
+  const inside = (text: string) => text.replace(/\/(etc|run|opt)\//g, `${dir}/$1/`);
+  const sh = (source: string) =>
+    Bun.spawnSync(["bash", "-eu", "-o", "pipefail", "-s"], {
+      stdin: Buffer.from(inside(source)),
+      env: { PATH: dir + "/bin:" + process.env.PATH, DIR: dir },
+    });
+  try {
+    for (const path of ["bin", "etc/orbit", "etc/systemd/system", "run/orbit-bus", "opt/hub"]) mkdirSync(dir + "/" + path, { recursive: true });
+    writeFileSync(dir + "/etc/orbit/hub.env", "ORBIT_DB=known\n", { mode: 0o600 });
+    // It prints the key, and refuses while the database does not know the role. What it says then is a secret too.
+    writeFileSync(
+      dir + "/opt/hub/orbit-hub",
+      `#!/bin/sh\n[ "$1 $ORBIT_DB" = "bus-config known" ] || exit 1\necho ${secret}\ntest -e "$DIR/migrated" || { echo ${secret} >&2; exit 1; }\n`,
+      { mode: 0o755 },
+    );
+    // As systemd: what the unit runs first, then the server. Two units are up already.
+    writeFileSync(
+      dir + "/bin/systemctl",
+      `#!/bin/sh\necho "$*" >>"$DIR/calls"\ncase "$1" in daemon-reload) exit 0 ;; esac\n$(sed -n 's/^ExecStartPre=+//p' "$DIR/etc/systemd/system/orbit-bus.service")\n`,
+      { mode: 0o755 },
+    );
+    const early = sh(bus.start("/opt/hub"));
+    expect(early.exitCode).not.toBe(0);
+    expect(early.stderr.toString()).toBe("orbit-hub bus-config failed (exit 1)\n");
+    expect(readdirSync(dir + "/run/orbit-bus")).toEqual([]);
+    writeFileSync(dir + "/migrated", "");
+    const started = sh(bus.start("/opt/hub"));
+    expect([started.exitCode, started.stdout.toString(), started.stderr.toString()]).toEqual([0, "", ""]);
+    expect(readFileSync(dir + "/run/orbit-bus/bus.json", "utf8")).toBe(secret + "\n");
+    expect(statSync(dir + "/run/orbit-bus/bus.json").mode & 0o777).toBe(0o600);
+    expect(readFileSync(dir + "/calls", "utf8").trim().split("\n").slice(-2)).toEqual(["daemon-reload", "enable --now orbit-bus"]);
+    const unit = readFileSync(dir + "/etc/systemd/system/orbit-bus.service", "utf8");
+    expect(unit).not.toContain("{{");
+    expect(unit).toContain(inside("\nExecStart=/opt/orbit-runtime/current/bin/orbit-bus\n"));
+    expect(unit).toContain(inside("\nEnvironment=ORBIT_BUS_CONFIG=/run/orbit-bus/bus.json\n"));
+    // Neither unit may start or stop with the other.
+    expect(unit).not.toMatch(/^(Wants|Requires|BindsTo|PartOf)=.*(nats|orbit-hub)/m);
+    for (const file of ["bus-config", "hub.env"]) expect(readFileSync(dir + "/etc/orbit/" + file, "utf8")).not.toContain(secret);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("a world is ready on a usable message bus, whatever its Hub says of NATS", () => {
+  const usable = { endpoints: ["quic://10.241.10.11:4470"], root: "synthetic root" };
+  expect(busUsable({ bus: usable })).toBe(true);
+  for (const bus of [null, undefined, {}, { ...usable, endpoints: [] }, { ...usable, root: null }]) expect(busUsable({ bus, nats_connected: true })).toBe(false);
 });
 
 test("sabotage stops the attested process and resumes it even if the probe throws", async () => {

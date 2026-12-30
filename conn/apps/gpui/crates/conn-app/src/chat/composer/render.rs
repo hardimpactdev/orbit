@@ -194,10 +194,12 @@ impl Render for Composer {
         let attachments_ready = self.attachments_ready();
         let has_non_empty_text = !self.textarea.read(cx).value().trim().is_empty();
         let send_action = composer_send_action(&self.pending_request, !has_non_empty_text);
-        let choice_only = self
-            .pending_request
-            .question
-            .is_some_and(|q| !q.allow_custom_answer);
+        // A queued message being edited is no answer: it stays editable.
+        let choice_only = !is_editing_queued
+            && self
+                .pending_request
+                .question
+                .is_some_and(|q| !q.allow_custom_answer);
         let has_sendable = if is_editing_queued {
             has_non_empty_text && attachments_ready
         } else if self.pending_request.question.is_some() {

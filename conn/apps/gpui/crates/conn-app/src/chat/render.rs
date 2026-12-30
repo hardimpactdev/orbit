@@ -980,20 +980,14 @@ impl Render for ChatView {
 
         self.clear_stale_queue_drag(cx);
         self.refresh_request_stack(cx);
-        let draft_key = if let Some(draft) = &self.draft {
-            Some(composer_state::new_thread_draft_key(&draft.draft_id))
-        } else {
-            self.thread_id
-                .as_deref()
-                .map(composer_state::thread_draft_key)
-        };
+        let thread_key = self.shown_draft_key();
         // A question's answer lives apart from the thread's draft, as in Conn.
         let draft_key = self
             .pending_question_id
             .as_deref()
             .filter(|_| self.draft.is_none())
             .map(composer_state::question_answer_draft_key)
-            .or(draft_key);
+            .or_else(|| thread_key.clone());
         let pending_request = self.composer_pending_request();
         // What the thread has beyond its least height goes to the prompt. With less, only the room
         // over the dock gives way.
@@ -1003,7 +997,7 @@ impl Render for ChatView {
         self.composer.update(cx, |c, cx| {
             c.set_pending_request(pending_request, cx);
             c.set_max_lines(prompt_lines, cx);
-            c.sync_draft_key(draft_key.as_deref(), window, cx)
+            c.sync_draft_key(thread_key.as_deref(), draft_key.as_deref(), window, cx)
         });
 
         if self

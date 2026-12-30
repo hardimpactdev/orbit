@@ -515,7 +515,28 @@ impl DevicePanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let candidate = candidate.into();
+        self.vm_select(candidate.into(), cx);
+        self.vm_capture_click();
+        window.focus(&self.vm.focus, cx);
+        self.vm_track_focus(window);
+        cx.notify();
+    }
+
+    /// Opens the listed screen `key` as its row does, for someone other than the user: the keyboard stays where it is.
+    pub(super) fn vm_open_unfocused(&mut self, key: &TargetKey, cx: &mut Context<'_, Self>) {
+        let Some(target) = self.vm.entries.iter().find(|vm| vm.key() == *key).cloned() else {
+            return;
+        };
+        self.vm_dismiss_switcher(cx);
+        if self.vm.shown.as_ref() != Some(key) {
+            // The user may be typing into the Mac this replaces. The new one gets keys after a click on it.
+            self.vm.capture.latched = true;
+        }
+        self.vm_select(target, cx);
+    }
+
+    /// Puts `candidate`'s screen in the panel's thread, on the session it has or a new one.
+    fn vm_select(&mut self, candidate: ScreenTarget, cx: &mut Context<'_, Self>) {
         let key = candidate.key();
         let session = self
             .vm
@@ -531,9 +552,6 @@ impl DevicePanel {
             .selected_by_thread
             .insert(self.vm.owner.clone(), key);
         self.vm_follow_selection(cx);
-        self.vm_capture_click();
-        window.focus(&self.vm.focus, cx);
-        self.vm_track_focus(window);
         cx.notify();
     }
 
