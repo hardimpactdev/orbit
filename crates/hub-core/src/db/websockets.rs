@@ -4,7 +4,8 @@
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
 
-use super::{Encrypted, Result, encrypt, sql, time, ts};
+use super::{Encrypted, Result, encrypt, held_paths, sql, time, ts};
+use crate::firewall::exposures::Opening;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -367,11 +368,23 @@ impl Binding {
     }
 }
 
-/// Records which listener the `side` of an Instance has now, for certain: whatever was in doubt about it is settled. One that is
-/// [unresolved](Binding::Unresolved) leaves the last certain one on record beside the doubt. While the
-/// Instance has no attachment on record, as during its first one, the listener is kept beside
+/// Records which listener the `side` of an Instance has now, for certain: whatever was in doubt about it is settled, and the paths
+/// that were kept for it go ([`doubt_keeping`]). One that is [unresolved](Binding::Unresolved) leaves the last certain one on
+/// record beside the doubt. While the Instance has no attachment on record, as during its first one, the listener is kept beside
 /// (`websocket_unattached_listeners`).
 pub async fn bind(instance_id: i64, side: Side, binding: &Binding) -> Result<()> {
+    if *binding == Binding::Unresolved {
+        return unresolve(instance_id, side).await.map(drop);
+    }
+    crate::db::transaction(async |_| {
+        record(instance_id, side, binding.node()).await?;
+        held_paths::settle_listeners(instance_id, side).await
+    })
+    .await
+}
+
+/// Puts the listener on `node` on record for the `side`, or none, and takes the doubt back.
+async fn record(instance_id: i64, side: Side, node: Option<&str>) -> Result<()> {
     let update = match side {
         Side::Web => {
             "UPDATE websocket_app_targets SET listener_node = (SELECT id FROM nodes WHERE name = ?2) WHERE instance_id = ?1"
@@ -380,15 +393,8 @@ pub async fn bind(instance_id: i64, side: Side, binding: &Binding) -> Result<()>
             "UPDATE websocket_app_targets SET worker_listener_node = (SELECT id FROM nodes WHERE name = ?2) WHERE instance_id = ?1"
         }
     };
-    if *binding == Binding::Unresolved {
-        return unresolve(instance_id, side).await;
-    }
     crate::db::transaction(async |_| {
-        let attached = sql(update)?
-            .bind(instance_id)
-            .bind(binding.node())
-            .update()
-            .await?;
+        let attached = sql(update)?.bind(instance_id).bind(node).update().await?;
         for settled in [
             "DELETE FROM websocket_unattached_listeners WHERE instance_id = ?1 AND side = ?2",
             "DELETE FROM websocket_unresolved_listeners WHERE instance_id = ?1 AND side = ?2",
@@ -399,8 +405,8 @@ pub async fn bind(instance_id: i64, side: Side, binding: &Binding) -> Result<()>
                 .delete()
                 .await?;
         }
-        match binding {
-            Binding::To(node) if attached == 0 => sql(
+        match node {
+            Some(node) if attached == 0 => sql(
                 "INSERT INTO websocket_unattached_listeners (instance_id, side, listener_node)
                      SELECT ?1, ?2, id FROM nodes WHERE name = ?3",
             )?
@@ -416,30 +422,84 @@ pub async fn bind(instance_id: i64, side: Side, binding: &Binding) -> Result<()>
     .await
 }
 
-/// Notes the Operation that put the side in doubt, unless it was in doubt before.
-async fn unresolve(instance_id: i64, side: Side) -> Result<()> {
+/// Notes the Operation that put the side in doubt, unless it was in doubt before. Answers whether it was not.
+async fn unresolve(instance_id: i64, side: Side) -> Result<bool> {
     let operation = crate::operations::current_operation().map(|id| id.to_string());
     sql("INSERT INTO websocket_unresolved_listeners (instance_id, side, operation_id) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING")?
         .bind(instance_id)
         .bind(side.as_str())
         .bind(operation)
-        .statement()
+        .update()
         .await
-        .map(drop)
+        .map(|raised| raised > 0)
 }
 
 /// Records, before an order is sent, that the `side` of an Instance may have `binding` from now on. What it had stays on
 /// record, and the side is unresolved unless they are the same. So whatever becomes of the order or of this Hub, nobody takes
-/// the former listener for certain. [`bind`] settles it, or [`keep`].
-pub async fn doubt(instance_id: i64, side: Side, binding: &Binding) -> Result<()> {
+/// the former listener for certain. [`bind`] settles it, or [`keep`]. Answers whether the side was certain before.
+pub async fn doubt(instance_id: i64, side: Side, binding: &Binding) -> Result<bool> {
     crate::db::transaction(async |_| {
         let recorded = last_listener(instance_id, side).await?;
-        if recorded.map_or(Binding::None, Binding::To) != *binding {
-            unresolve(instance_id, side).await?;
+        if recorded.map_or(Binding::None, Binding::To) == *binding {
+            return Ok(false);
         }
-        Ok(())
+        unresolve(instance_id, side).await
     })
     .await
+}
+
+/// What [`doubt_keeping`] recorded for one order, for when that order never started ([`Doubt::take_back`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Doubt {
+    /// The side was certain before.
+    raised: bool,
+    /// The record that keeps the paths.
+    kept: Option<i64>,
+}
+
+/// [`doubt`], which also keeps `openings`, the ways of the side to every listener that it may have, while it is unresolved. They
+/// outlive the running Operation: only [`bind`] ends them, or the Instance's removal.
+pub async fn doubt_keeping(
+    instance_id: i64,
+    side: Side,
+    binding: &Binding,
+    openings: &[Opening],
+) -> Result<Doubt> {
+    crate::db::transaction(async |_| {
+        let raised = doubt(instance_id, side, binding).await?;
+        let kept = match crate::operations::running_operation() {
+            Some(operation) if is_unresolved(instance_id, side).await? => {
+                held_paths::keep_listeners(operation, instance_id, side, openings).await?
+            }
+            _ => None,
+        };
+        Ok(Doubt { raised, kept })
+    })
+    .await
+}
+
+impl Doubt {
+    /// The order never reached the container of the `side`, so all is as it was before it. A doubt from before stays, with its
+    /// paths, also one that an earlier order of the same Operation left.
+    pub async fn take_back(self, instance_id: i64, side: Side) -> Result<()> {
+        crate::db::transaction(async |_| {
+            if let Some(kept) = self.kept {
+                held_paths::abandon(kept).await?;
+            }
+            if self.raised {
+                keep(instance_id, side).await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+/// Whether nobody knows which listener the `side` of an Instance has.
+pub async fn is_unresolved(instance_id: i64, side: Side) -> Result<bool> {
+    let doubts = "SELECT EXISTS (SELECT 1 FROM websocket_unresolved_listeners WHERE instance_id = ?1 AND side = ?2)";
+    let doubts = sql(doubts)?.bind(instance_id).bind(side.as_str());
+    Ok(doubts.scalar().await?.unwrap_or(false))
 }
 
 /// The node of the listener that the `side` of an Instance was given last for certain.
@@ -457,25 +517,18 @@ pub async fn last_listener(instance_id: i64, side: Side) -> Result<Option<String
 
 /// [`last_listener`], when nothing put it in doubt since.
 pub async fn settled_listener(instance_id: i64, side: Side) -> Result<Option<String>> {
-    let doubts = sql(
-        "SELECT COUNT(*) FROM websocket_unresolved_listeners WHERE instance_id = ?1 AND side = ?2",
-    )?
-    .bind(instance_id)
-    .bind(side.as_str())
-    .scalar::<i64>()
-    .await?;
-    match doubts {
-        Some(0) => last_listener(instance_id, side).await,
-        _ => Ok(None),
+    if is_unresolved(instance_id, side).await? {
+        return Ok(None);
     }
+    last_listener(instance_id, side).await
 }
 
 /// Records that another container serves `side` now, which came back with a listener of its own time that no record tells. The one on
-/// record was the former container's, and lets nobody in any more.
+/// record was the former container's, and lets nobody in any more. Paths that were kept for the side stay: nothing is certain yet.
 pub async fn replaced(instance_id: i64, side: Side) -> Result<()> {
     crate::db::transaction(async |_| {
-        bind(instance_id, side, &Binding::None).await?;
-        unresolve(instance_id, side).await
+        record(instance_id, side, None).await?;
+        unresolve(instance_id, side).await.map(drop)
     })
     .await
 }
@@ -486,13 +539,19 @@ pub async fn keep(instance_id: i64, side: Side) -> Result<()> {
     let Some(operation) = crate::operations::current_operation() else {
         return Ok(());
     };
-    sql("DELETE FROM websocket_unresolved_listeners WHERE instance_id = ?1 AND side = ?2 AND operation_id = ?3")?
-        .bind(instance_id)
-        .bind(side.as_str())
-        .bind(operation.to_string())
-        .delete()
-        .await
-        .map(drop)
+    crate::db::transaction(async |_| {
+        let taken_back = sql("DELETE FROM websocket_unresolved_listeners WHERE instance_id = ?1 AND side = ?2 AND operation_id = ?3")?
+            .bind(instance_id)
+            .bind(side.as_str())
+            .bind(operation.to_string())
+            .delete()
+            .await?;
+        if taken_back > 0 {
+            held_paths::settle_listeners(instance_id, side).await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// One side of an Instance that has a listener nobody knows.
@@ -623,8 +682,23 @@ fn node_row(r: &Row) -> Result<NodeRecord> {
     })
 }
 
-/// Records the listener configuration and its time.
+/// Records the listener configuration and its time. Reverb answered on that node, so its role counts as one that ran
+/// (`node_roles_served`), also when a move to it fails before it is active: Instances may not come back from there.
 pub async fn record_node(r: &NodeRecord) -> Result<()> {
+    crate::db::transaction(async |_| {
+        put_node(r).await?;
+        sql("INSERT INTO node_roles_served (node, role)
+             SELECT r.node, r.role FROM node_roles r JOIN nodes n ON n.id = r.node WHERE n.name = ?1 AND r.role = 'websocket'
+             ON CONFLICT (node, role) DO NOTHING")?
+            .bind(&r.node)
+            .statement()
+            .await
+            .map(drop)
+    })
+    .await
+}
+
+async fn put_node(r: &NodeRecord) -> Result<()> {
     sql("INSERT INTO websocket_nodes (node, epoch, revision, address, bridge_address, applied_at)
          VALUES ((SELECT id FROM nodes WHERE name = ?1), ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (node) DO UPDATE SET epoch = excluded.epoch, revision = excluded.revision,

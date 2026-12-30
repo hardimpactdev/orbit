@@ -969,6 +969,399 @@ async fn strict_node(state: &TestState, name: &str, address: &str) {
     fake::announce_strict(state, name).await;
 }
 
+/// What the node of a side answers when Instance `.0` gets the listener at the address `.2` there. None carries it out.
+type Answers = fn(i64, &str, &str) -> Option<Result<Value, orbit_proto::ActionError>>;
+
+/// The answers in the test `N`.
+static ANSWERS: [std::sync::Mutex<Answers>; 4] =
+    [const { std::sync::Mutex::new(|_, _, _| None) }; 4];
+
+fn answers<const N: usize>(answers: Answers) {
+    *ANSWERS[N].lock().unwrap() = answers;
+}
+
+fn no_answer() -> Option<Result<Value, orbit_proto::ActionError>> {
+    Some(Err("no answer in time".to_owned().into()))
+}
+
+fn moving_app<const N: usize>() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|kind, params| {
+            let rebinds = kind == orbit_proto::action::INSTANCE_CONNECTION_ENVIRONMENT;
+            let answers = *ANSWERS[N].lock().unwrap();
+            let instance = params["instance_id"].as_i64().unwrap_or_default();
+            let side = params["role"].as_str().unwrap_or("web");
+            let address = params["access"]["hosts"][0]["address"].as_str();
+            rebinds
+                .then(|| answers(instance, side, address.unwrap_or_default()))
+                .flatten()
+                .unwrap_or_else(|| Ok(json!({})))
+        });
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+const SOURCE: &str = "10.44.0.10";
+const TARGET: &str = "10.44.0.11";
+const APPS: &str = "10.44.0.12";
+const WORKER: &str = "10.44.0.13";
+
+/// Reverb on the strict `source`, a strict `target`, and three Instances that have it: `blog` on `apps`, and `shop` and `news`,
+/// each with its web side there and its workers on `worker`. Nothing on `other` uses it.
+async fn reverb_fleet(state: &TestState) -> [i64; 3] {
+    use db::websockets::{Binding, NodeRecord, Side};
+
+    let agent = state.bus.agent().unwrap();
+    for (name, address, role) in [
+        ("source", SOURCE, "websocket"),
+        ("target", TARGET, ""),
+        ("apps", APPS, "app-prod"),
+        ("worker", WORKER, "app-prod"),
+        ("other", "10.44.0.14", "app-prod"),
+    ] {
+        relocation_node(agent, name, address, role).await;
+        db::access::set_address(name, Some(address)).await.unwrap();
+    }
+    for (name, address) in [("source", SOURCE), ("target", TARGET)] {
+        strict_node(state, name, address).await;
+    }
+    let now = Utc::now();
+    let registry = db::websockets::version().await.unwrap();
+    let listener = NodeRecord {
+        node: "source".into(),
+        epoch: registry.epoch,
+        revision: registry.revision,
+        address: SOURCE.into(),
+        bridge_address: None,
+        applied_at: now,
+    };
+    db::websockets::record_node(&listener).await.unwrap();
+    db::websockets::create("chat", "chat", "key", "synthetic", now)
+        .await
+        .unwrap()
+        .unwrap();
+    let chat = db::websockets::get("chat").await.unwrap().unwrap();
+    let mut ids = [0; 3];
+    for (id, name) in ids.iter_mut().zip(["blog", "shop", "news"]) {
+        let active = db::instances::status::ACTIVE;
+        *id = crate::api::tests::instance_on("apps", name, "laravel-app", active).await;
+        db::websockets::set_target(*id, chat.id, now).await.unwrap();
+        let to_source = Binding::To("source".into());
+        db::websockets::bind(*id, Side::Web, &to_source)
+            .await
+            .unwrap();
+        if name != "blog" {
+            db::instances::set_worker_node(*id, Some("worker"), now)
+                .await
+                .unwrap();
+            db::websockets::bind(*id, Side::Worker, &to_source)
+                .await
+                .unwrap();
+        }
+    }
+    orbit_hub_core::firewall::exposures::refresh(state).await;
+    assert_eq!(listeners(state), sides(&[APPS, WORKER], &[]));
+    ids
+}
+
+/// Who gets in to Reverb by `snapshot`.
+fn let_in(snapshot: &orbit_proto::firewall::Snapshot) -> Vec<String> {
+    let mut exposures = snapshot.exposures.iter();
+    let Some(reverb) = exposures.find(|e| e.name == "reverb-8443-tcp-wireguard") else {
+        return Vec::new();
+    };
+    assert_eq!(reverb.path, orbit_proto::firewall::exposure::Path::Host);
+    let orbit_proto::firewall::exposure::Source::Set(set) = &reverb.source else {
+        panic!("Reverb is open to everyone: {reverb:?}");
+    };
+    let set = snapshot.source_sets[set].iter();
+    set.map(ToString::to_string).collect()
+}
+
+/// Who gets in to Reverb on `source` and on `target`, by the snapshots that they hold.
+fn listeners(state: &TestState) -> [Vec<String>; 2] {
+    let agent = state.bus.agent().unwrap();
+    ["source", "target"].map(|node| {
+        let held = agent.firewall(node, |f| f.held.clone());
+        held.as_ref().map(let_in).unwrap_or_default()
+    })
+}
+
+fn sides(source: &[&str], target: &[&str]) -> [Vec<String>; 2] {
+    [source, target].map(|list| list.iter().map(ToString::to_string).collect())
+}
+
+/// Who gets in to Reverb on `node` by the last snapshot that it got among `runs`.
+fn sent_last(runs: &[crate::bus::fake::Run], node: &str) -> Vec<String> {
+    use serde::Deserialize as _;
+
+    let is_ours = |run: &&crate::bus::fake::Run| {
+        run.node == node && run.kind == orbit_proto::action::FIREWALL_APPLY
+    };
+    let last = runs.iter().rfind(is_ours).unwrap();
+    let_in(&orbit_proto::firewall::Snapshot::deserialize(&last.params["snapshot"]).unwrap())
+}
+
+/// The index of each rebind among all orders, with its Instance, its node and the listener it leads to.
+fn rebinds(state: &TestState) -> Vec<(usize, i64, String, String)> {
+    let runs = state.bus.agent().unwrap().runs().into_iter().enumerate();
+    let ours = runs.filter(|(_, r)| r.kind == orbit_proto::action::INSTANCE_CONNECTION_ENVIRONMENT);
+    ours.map(|(at, run)| {
+        let to = run.params["access"]["hosts"][0]["address"].as_str();
+        let instance = run.params["instance_id"].as_i64().unwrap();
+        (at, instance, run.node, to.unwrap_or_default().to_owned())
+    })
+    .collect()
+}
+
+/// Moves Reverb from `source` to `target`, and brings every node to what the Hub knows then.
+async fn move_reverb(state: &TestState) -> Value {
+    let body = json!({"force": true});
+    let (status, reply) = relocate(state, "target", "websocket", body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let done = finished(state, reply["data"]["id"].as_str().unwrap()).await;
+    orbit_hub_core::firewall::exposures::refresh(state).await;
+    done
+}
+
+/// The sides that are named as unresolved on each node that names any.
+async fn named(state: &TestState) -> Vec<(String, Vec<(i64, String)>)> {
+    let records = orbit_hub_core::firewall::exposures::Records::load(state, None).await;
+    let records = records.unwrap();
+    let mut named = Vec::new();
+    for name in ["apps", "other", "source", "target", "worker"] {
+        let unresolved = records.derive(records.node(name).unwrap()).unresolved;
+        let sides = unresolved.into_iter().map(|u| (u.instance_id, u.side));
+        let sides: Vec<_> = sides.collect();
+        if !sides.is_empty() {
+            named.push((name.to_owned(), sides));
+        }
+    }
+    named
+}
+
+/// A deny in front of Reverb's port on `node`: that takes the revision, and the workers could not connect.
+async fn deny_workers(node: &str) -> i64 {
+    let rule = db::firewall::NewRule {
+        node,
+        action: "deny",
+        port: "8443",
+        protocol: "tcp",
+        source: WORKER,
+        label: None,
+    };
+    let deny = db::firewall::insert(&rule, Utc::now()).await.unwrap();
+    db::sql("UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1")
+        .unwrap()
+        .bind(deny)
+        .statement()
+        .await
+        .unwrap();
+    deny
+}
+
+/// The new listener is not active yet when the Instances rebind to it. It lets both sides of every Instance in before the first of
+/// them moves. A deny for one side stops all of them.
+#[laravel::test(app = moving_app::<0>)]
+async fn websocket_relocate_opens_the_listener_of_a_strict_target_for_both_sides(app: Application) {
+    use orbit_proto::action;
+
+    let state = state(&app).await;
+    let [blog, shop, news] = reverb_fleet(&state).await;
+    let agent = state.bus.agent().unwrap();
+    let deny = deny_workers("target").await;
+    let done = move_reverb(&state).await;
+    assert_eq!(done["error_code"], "firewall.path_not_open", "{done}");
+    assert_eq!(rebinds(&state), []);
+    assert_eq!(bound().await, ["source"; 5].join(" "));
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+    assert_eq!(named(&state).await, []);
+    assert_eq!(listeners(&state), sides(&[APPS, WORKER], &[]));
+    db::firewall::delete(deny).await.unwrap();
+
+    let before = agent.runs().len();
+    let done = move_reverb(&state).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let rebound = rebinds(&state);
+    let went = rebound
+        .iter()
+        .map(|(_, id, node, to)| (*id, node.as_str(), to.as_str()));
+    let expected = [
+        (blog, "apps", TARGET),
+        (shop, "apps", TARGET),
+        (shop, "worker", TARGET),
+        (news, "apps", TARGET),
+        (news, "worker", TARGET),
+    ];
+    assert_eq!(went.collect::<Vec<_>>(), expected);
+    let runs = agent.runs();
+    // Both listeners as they were when the first rebind went out.
+    assert_eq!(sent_last(&runs[..rebound[0].0], "target"), [APPS, WORKER]);
+    assert_eq!(sent_last(&runs[..rebound[0].0], "source"), [APPS, WORKER]);
+    // The former one stays open until its role goes.
+    let is_source = |run: &&crate::bus::fake::Run| run.node == "source";
+    let removed = runs
+        .iter()
+        .rposition(|run| is_source(&run) && run.kind == action::ROLE_REMOVE);
+    let removed = removed.unwrap();
+    let mut meanwhile = runs[before..removed].iter().filter(is_source);
+    assert!(removed > rebound[4].0);
+    assert!(meanwhile.all(|run| {
+        run.kind != action::FIREWALL_APPLY
+            || sent_last(std::slice::from_ref(run), "source") == [APPS, WORKER]
+    }));
+    assert_eq!(bound().await, ["target"; 5].join(" "));
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+    assert_eq!(listeners(&state), sides(&[], &[APPS, WORKER]));
+}
+
+/// The last worker does not confirm the new listener, so every Instance goes back. Both sides still find the former one open then.
+#[laravel::test(app = moving_app::<1>)]
+async fn a_rollback_returns_each_side_to_its_former_listener(app: Application) {
+    let state = state(&app).await;
+    let [blog, shop, news] = reverb_fleet(&state).await;
+    answers::<1>(|id, side, to| (id == 3 && (side, to) == ("worker", TARGET)).then(no_answer)?);
+    assert_eq!(news, 3);
+    let done = move_reverb(&state).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    let rebound = rebinds(&state);
+    let back = rebound.iter().filter(|(.., to)| to == SOURCE);
+    let back: Vec<_> = back
+        .map(|(at, id, node, _)| (*at, *id, node.as_str()))
+        .collect();
+    let went = back.iter().map(|(_, id, node)| (*id, *node));
+    let expected = [
+        (blog, "apps"),
+        (shop, "apps"),
+        (shop, "worker"),
+        (news, "apps"),
+        (news, "worker"),
+    ];
+    assert_eq!(went.collect::<Vec<_>>(), expected);
+    let runs = state.bus.agent().unwrap().runs();
+    for (at, ..) in back {
+        assert_eq!(sent_last(&runs[..at], "source"), [APPS, WORKER]);
+        assert_eq!(sent_last(&runs[..at], "target"), [APPS, WORKER]);
+    }
+    // The way back is certain, so nothing is left of the move.
+    assert_eq!(bound().await, ["source"; 5].join(" "));
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+    assert_eq!(named(&state).await, []);
+    assert_eq!(listeners(&state), sides(&[APPS, WORKER], &[]));
+    let role = db::get_role("target", "websocket").await.unwrap();
+    assert!(role.is_none());
+}
+
+/// The former listener refuses the workers by the time the move fails. An Instance with one gets no order back, so it stays on the
+/// target for certain, which goes on letting it in with a role that never was active. The others go back.
+#[laravel::test(app = moving_app::<3>)]
+async fn an_instance_that_cannot_go_back_keeps_the_new_listener(app: Application) {
+    let state = state(&app).await;
+    let [blog, _, news] = reverb_fleet(&state).await;
+    let agent = state.bus.agent().unwrap();
+    answers::<3>(|id, side, to| (id == 3 && (side, to) == ("worker", TARGET)).then(no_answer)?);
+    assert_eq!(news, 3);
+    agent.hold_nth_kind(orbit_proto::action::INSTANCE_CONNECTION_ENVIRONMENT, 5);
+    let body = json!({"force": true});
+    let (status, reply) = relocate(&state, "target", "websocket", body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    agent.wait_for_held_receipt().await;
+    deny_workers("source").await;
+    state.bus.release_held();
+    let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    orbit_hub_core::firewall::exposures::refresh(&state).await;
+    let rebound = rebinds(&state).into_iter();
+    let back = rebound.filter(|(.., to)| to == SOURCE);
+    let back: Vec<_> = back.map(|(_, id, node, _)| (id, node)).collect();
+    assert_eq!(back, [(blog, "apps".to_owned())]);
+    assert_eq!(bound().await, "source target target target source");
+    // `blog`, and the workers of `news` that may still be there.
+    let expected = sides(&[APPS, WORKER], &[APPS, WORKER]);
+    assert_eq!(listeners(&state), expected);
+    let news = vec![(news, "worker".to_owned())];
+    let expected = ["source", "target"].map(|node| (node.to_owned(), news.clone()));
+    assert_eq!(named(&state).await, expected);
+}
+
+/// Neither the move nor the way back of the workers gets an answer. They keep their paths to both listeners, on the target too, whose
+/// role never was active, until a change of the attachment settles each of them. The web sides went back for certain.
+#[laravel::test(app = moving_app::<2>)]
+async fn an_unanswered_worker_keeps_both_listeners_until_it_is_settled(app: Application) {
+    use orbit_hub_core::firewall::exposures::refresh;
+
+    let state = state(&app).await;
+    let [blog, shop, news] = reverb_fleet(&state).await;
+    // The workers of `shop` took the new listener for certain, and those of `news` maybe. Neither confirms the way back.
+    answers::<2>(|id, side, to| (side == "worker" && (id == 3 || to == SOURCE)).then(no_answer)?);
+    assert_eq!(news, 3);
+    let done = move_reverb(&state).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    let role = async |node: &str| {
+        let role = db::get_role(node, "websocket").await.unwrap();
+        role.unwrap().status
+    };
+    assert_eq!(
+        (role("source").await, role("target").await),
+        ("active".to_owned(), "failed".to_owned())
+    );
+    assert_eq!(bound().await, "source source source target source");
+    let both = sides(&[APPS, WORKER], &[WORKER]);
+    let doubts = |ids: &[i64]| {
+        let sides: Vec<_> = ids.iter().map(|id| (*id, "worker".to_owned())).collect();
+        ["source", "target"].map(|node| (node.to_owned(), sides.clone()))
+    };
+    let kept = db::held_paths::list().await.unwrap();
+    let owners: Vec<_> = kept.iter().map(|held| held.unfinished).collect();
+    assert_eq!(owners.iter().filter(|o| **o == Some(shop)).count(), 2);
+    assert_eq!(owners.iter().filter(|o| **o == Some(news)).count(), 2);
+    assert_eq!(owners.len(), 4);
+    for _start in 0..2 {
+        assert_eq!(listeners(&state), both);
+        assert_eq!(named(&state).await, doubts(&[shop, news]));
+        orbit_hub_core::operations::resume(&state, |_, _| None)
+            .await
+            .unwrap();
+        refresh(&state).await;
+        assert_eq!(db::held_paths::list().await.unwrap(), kept);
+    }
+
+    let change = async |method: Method, id: i64| {
+        let uri = format!("/api/v1/instances/{id}/websocket-apps/chat");
+        let (status, reply) = call(&state, method, &uri, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+        refresh(&state).await;
+        done["status"].as_str().unwrap().to_owned()
+    };
+    // Another Instance changes, and no container of `shop` takes its change.
+    answers::<2>(|id, _, _| {
+        let deferred = json!({"environment": {"status": "deferred"}});
+        (id == 2).then_some(Ok(deferred))
+    });
+    assert_eq!(shop, 2);
+    assert_eq!(change(Method::PUT, blog).await, "succeeded");
+    assert_eq!(change(Method::PUT, shop).await, "succeeded");
+    assert_eq!(db::held_paths::list().await.unwrap(), kept);
+    assert_eq!(listeners(&state), both);
+    assert_eq!(named(&state).await, doubts(&[shop, news]));
+
+    // One is settled. The other one on that node may still use both.
+    assert_eq!(change(Method::PUT, news).await, "succeeded");
+    assert_eq!(listeners(&state), both);
+    assert_eq!(named(&state).await, doubts(&[shop]));
+    // A detach settles it too, and with it goes the path that nobody uses.
+    answers::<2>(|_, _, _| None);
+    assert_eq!(change(Method::DELETE, shop).await, "succeeded");
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+    assert_eq!(named(&state).await, []);
+    assert_eq!(listeners(&state), sides(&[APPS, WORKER], &[]));
+    assert_eq!(change(Method::DELETE, news).await, "succeeded");
+    assert_eq!(listeners(&state), sides(&[APPS], &[]));
+}
+
 /// A relocation whose source does not answer the removal of its role.
 fn relocation_app_with_failed_retirement() -> Application {
     crate::app::testing_with(|state| {

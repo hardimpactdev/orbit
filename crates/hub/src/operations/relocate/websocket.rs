@@ -1,5 +1,6 @@
-//! The `websocket` (Reverb) playbook. The target's listener applies the websocket registry and waits for it, then each
-//! attached Instance rebinds to the listener it now reaches, before the source's Reverb goes.
+//! The `websocket` (Reverb) playbook. The target's listener applies the websocket registry and waits for it. Then its port opens
+//! to both sides of every attached Instance, and only after that each of them rebinds to the listener it now reaches, before the
+//! source's Reverb goes.
 
 use futures::future::BoxFuture;
 use orbit_proto::action;
@@ -15,6 +16,9 @@ use crate::{
 };
 
 pub(super) struct Websocket;
+
+/// Every listener that a rebind leads to, or leads away from, is open.
+const OPENED: &str = "listeners.opened";
 
 impl Playbook for Websocket {
     fn role(&self) -> &'static str {
@@ -70,6 +74,9 @@ impl Playbook for Websocket {
 /// Rebinds each attached Instance that reached the source's listener to the target's, or (`rollback`) back to the
 /// listener it had. Each Instance records `instance.<id>.binding` before its order, so a rollback restores only the
 /// Instances the transfer began to switch.
+///
+/// The transfer opens the way of all Instances to their next listener before the first rebind, so a refusal leaves every one where
+/// it is. A rollback opens the way back for each Instance by itself: one that cannot go back does not hold up the others.
 async fn rebind_instances(m: &Movement, rollback: bool) -> Result<(), JobError> {
     if m.instance_ids.is_empty() {
         return Ok(());
@@ -82,10 +89,10 @@ async fn rebind_instances(m: &Movement, rollback: bool) -> Result<(), JobError> 
         .collect::<Vec<_>>();
     next.extend(previous.iter().filter(|n| n.node != m.from).cloned());
     next.sort_by(|a, b| a.node.cmp(&b.node));
-    let mut failure = None;
+    let listeners = if rollback { &previous } else { &next };
+    let mut moving = Vec::new();
     for &id in &m.instance_ids {
-        let began = format!("instance.{id}.binding");
-        let started = load_step(&began).await?.is_some();
+        let started = load_step(&binding(id)).await?.is_some();
         if rollback && !started {
             continue;
         }
@@ -101,17 +108,38 @@ async fn rebind_instances(m: &Movement, rollback: bool) -> Result<(), JobError> 
         if !started && sides.into_iter().all(stays) {
             continue;
         }
-        let listeners = if rollback { &previous } else { &next };
-        record_step(&began, &json!({})).await?;
-        let tag = if rollback { "restore" } else { "switch" };
-        if let Err(error) =
-            attach::rebind_websocket(&m.state, &instance, listeners, &format!("{tag}-{id}")).await
-        {
-            if !rollback {
-                return Err(error);
-            }
-            failure.get_or_insert(error);
-        }
+        moving.push(instance);
     }
-    failure.map_or(Ok(()), Err)
+    if rollback {
+        let mut failure = None;
+        for instance in &moving {
+            let restored = async {
+                attach::open_rebind(&m.state, instance, listeners).await?;
+                let step = format!("restore-{}", instance.id);
+                attach::rebind_websocket(&m.state, instance, listeners, &step).await
+            };
+            if let Err(error) = restored.await {
+                failure.get_or_insert(error);
+            }
+        }
+        return failure.map_or(Ok(()), Err);
+    }
+    // A resumed relocation has them open already: they end with its Operation.
+    if load_step(OPENED).await?.is_none() {
+        for instance in &moving {
+            attach::open_rebind(&m.state, instance, listeners).await?;
+        }
+        record_step(OPENED, &json!({})).await?;
+    }
+    for instance in &moving {
+        record_step(&binding(instance.id), &json!({})).await?;
+        let step = format!("switch-{}", instance.id);
+        attach::rebind_websocket(&m.state, instance, listeners, &step).await?;
+    }
+    Ok(())
+}
+
+/// The step before the first order to Instance `id`.
+fn binding(id: i64) -> String {
+    format!("instance.{id}.binding")
 }

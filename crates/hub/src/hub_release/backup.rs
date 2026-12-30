@@ -899,6 +899,118 @@ mod tests {
         }
     }
 
+    /// A move of Reverb left the worker of an Instance with a listener that nobody knows, before the backup. That was settled since.
+    /// The restored Hub knows only what the backup says, so both listeners let the worker in again until it is settled once more.
+    #[tokio::test]
+    async fn a_restore_keeps_both_listeners_of_an_unresolved_side() {
+        use orbit_hub_core::db::held_paths;
+        use orbit_hub_core::db::websockets::{Binding, Side, bind, doubt_keeping};
+        use orbit_hub_core::firewall::exposures::{Derived, Opening, Records};
+        use orbit_hub_core::operations::interrupt;
+        use orbit_proto::firewall::exposure::{Path, Protocol, Zone};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.db");
+        let target = dir.path().join("backup");
+        let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(serde_json::json!({})));
+        let hub = || app::testing_on(&path, &key, std::sync::Arc::clone(&agent));
+        // What each node offers to whom.
+        let listeners = async |state: &crate::AppState| -> [Derived; 2] {
+            let records = Records::load(state, None).await.unwrap();
+            ["old", "next"].map(|node| records.derive(records.node(node).unwrap()))
+        };
+        let admits = |derived: &[Derived; 2]| -> [Vec<String>; 2] {
+            [0, 1].map(|node| {
+                let exposures = derived[node].exposures.iter();
+                let reverb = exposures.filter(|d| d.exposure.name.starts_with("reverb"));
+                let consumers = reverb.filter_map(|declared| declared.consumers.as_ref());
+                consumers.flat_map(|names| names.keys().cloned()).collect()
+            })
+        };
+        let side = Side::Worker;
+        let app = hub();
+        let (operation, instance, before) = app
+            .scope(async || {
+                let state = app.resolve::<crate::AppState>().await;
+                let now = chrono::Utc::now();
+                let settings = orbit_proto::RoleSettings::default();
+                for (name, last) in [("old", 10), ("next", 11), ("web", 12), ("worker", 13)] {
+                    let address = format!("10.44.0.{last}");
+                    let at = Some(address.as_str());
+                    db::insert_node_with_settings(name, &address, &[], &settings, at, now).await?;
+                }
+                db::set_role("old", "websocket", "active", now).await?;
+                db::set_role("next", "websocket", "failed", now).await?;
+                let active = db::instances::status::ACTIVE;
+                let instance =
+                    crate::api::tests::instance_on("web", "shop", "laravel-app", active).await;
+                db::instances::set_worker_node(instance, Some("worker"), now).await?;
+                let (old, next) = (Binding::To("old".into()), Binding::To("next".into()));
+                bind(instance, side, &old).await?;
+                let moves = operations::record("old", "proof.moves", serde_json::json!({})).await?;
+                let moved = operations::run_and_wait(&state, moves, move |_| async move {
+                    let ways = ["old", "next"].map(|node| Opening {
+                        node: node.into(),
+                        consumer: Some("worker".into()),
+                        service: "reverb".into(),
+                        zone: Zone::Wireguard,
+                        port: 8443,
+                        protocol: Protocol::Tcp,
+                        path: Path::Host,
+                        at: None,
+                    });
+                    let doubted = doubt_keeping(instance, side, &next, &ways).await;
+                    doubted.map_err(|e| e.to_string())?;
+                    Err("no answer in time".into())
+                });
+                assert_eq!(moved.await?.status, db::Status::Failed);
+                let before = listeners(&state).await;
+                assert_eq!(admits(&before), [["worker"], ["worker"]]);
+                assert!(before.iter().all(|node| node.unresolved.len() == 1));
+                snapshot_with_keys(&target, ["test app key", "test seed"])
+                    .await
+                    .unwrap();
+                bind(instance, side, &old).await?;
+                let settled = listeners(&state).await;
+                assert_eq!(admits(&settled), [vec!["worker".to_owned()], vec![]]);
+                let admission = Admission {
+                    commit: FIRST,
+                    trigger: Trigger::Rollback,
+                    previous: SECOND,
+                    restore_from: Some(target.clone()),
+                };
+                let (op, _) = records::admit("old", admission).await?;
+                laravel::db::default_connection()?.close().await;
+                Ok::<_, laravel::Error>((op.id, instance, before))
+            })
+            .await
+            .unwrap();
+        drop(app);
+        restore(&path, &target, operation).await.unwrap();
+
+        for start in 1..=2 {
+            let app = hub();
+            app.scope(async || {
+                let state = app.resolve::<crate::AppState>().await;
+                interrupt::release_restored(&state).await?;
+                operations::resume(&state).await?;
+                assert_eq!(listeners(&state).await, before, "{start}");
+                if start == 2 {
+                    bind(instance, side, &Binding::To("old".into())).await?;
+                    let settled = listeners(&state).await;
+                    assert_eq!(admits(&settled), [vec!["worker".to_owned()], vec![]]);
+                    assert_eq!(settled[1].unresolved, []);
+                    assert_eq!(held_paths::list().await?, []);
+                }
+                laravel::db::default_connection()?.close().await;
+                Ok::<_, laravel::Error>(())
+            })
+            .await
+            .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn explicit_restore_preserves_the_live_release_operation_and_can_restore_the_exact_original()
      {

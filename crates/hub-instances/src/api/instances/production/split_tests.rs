@@ -2070,3 +2070,50 @@ async fn a_release_that_never_served_changes_no_listener(app: Application) {
     assert_eq!(release(&s, id, Some(COMMIT_2)).await["status"], "failed");
     assert_eq!(listening.known().await, known("web worker", "", ""));
 }
+
+/// A move of Reverb left both sides unresolved, each with its paths to both listeners. A deploy settles the side that it surely gave
+/// a listener. The worker did not confirm that, so it keeps both paths until a later deploy.
+#[laravel::test(app = split_worker_activate_fails_app)]
+async fn a_deploy_settles_only_the_side_that_it_rebound(app: Application) {
+    use crate::db::websockets::{Binding, Side};
+    use orbit_hub_core::firewall::exposures::Opening;
+    use orbit_proto::firewall::exposure::{Path, Protocol, Zone};
+
+    let s = state(&app).await;
+    let listening = Listening::new(&s).await;
+    let id = listening.id;
+    let chat = db::websockets::get("chat").await.unwrap().unwrap();
+    db::websockets::set_target(id, chat.id, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(release(&s, id, Some(COMMIT_1)).await["status"], "succeeded");
+    let op = crate::operations::record("old", "proof.moves", json!({})).await;
+    let doubted = crate::operations::run_and_wait(&s, op.unwrap(), move |_| async move {
+        for (side, consumer) in [(Side::Web, "web"), (Side::Worker, "worker")] {
+            let way = |node: &str| Opening {
+                node: node.into(),
+                consumer: Some(consumer.into()),
+                service: "reverb".into(),
+                zone: Zone::Wireguard,
+                port: 8443,
+                protocol: Protocol::Tcp,
+                path: Path::Host,
+                at: None,
+            };
+            let next = Binding::To("next".into());
+            let ways = [way("old"), way("next")];
+            db::websockets::doubt_keeping(id, side, &next, &ways)
+                .await
+                .unwrap();
+        }
+        Ok(json!({}))
+    });
+    assert_eq!(doubted.await.unwrap().status, db::Status::Succeeded);
+    let both = "web worker";
+    assert_eq!(listening.known().await, known(both, both, both));
+    assert_eq!(release(&s, id, Some(COMMIT_2)).await["status"], "failed");
+    assert_eq!(listening.known().await, known(both, "worker", "worker"));
+    assert_eq!(release(&s, id, Some(COMMIT_3)).await["status"], "succeeded");
+    assert_eq!(listening.known().await, known(both, "", ""));
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+}
