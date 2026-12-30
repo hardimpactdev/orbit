@@ -341,3 +341,51 @@ fn pull_request_comparisons_carry_base_and_head_and_stay_optional() {
     assert_eq!(decoded.head_sha.as_deref(), Some(head.as_str()));
     assert_eq!(serde_json::to_value(&decoded).unwrap(), page);
 }
+
+/// A Devices request names the thread's host or one node, and nothing in between. What a desktop answers is a status or a
+/// refusal; a field it should not send, such as a grant, is dropped.
+#[test]
+fn devices_panel_target_and_status_are_exact() {
+    use conn_contract::{
+        AgentPanelDevicesStatus as Status, AgentPanelRequest, AgentPanelResponse, AgentPanelTarget,
+        from_json, to_json,
+    };
+    let request = |target: Value| {
+        from_json::<AgentPanelRequest>(serde_json::json!({
+            "requestId": "r", "threadId": "t", "panel": "devices", "target": target, "focusWindow": true,
+        }))
+    };
+    let host = request(serde_json::json!({"kind": "thread_host"})).unwrap();
+    assert!(matches!(host.target, Some(AgentPanelTarget::ThreadHost(_))));
+    match request(serde_json::json!({"kind": "node", "name": "mini"}))
+        .unwrap()
+        .target
+    {
+        Some(AgentPanelTarget::Node(node)) => assert_eq!(node.name, "mini"),
+        other => panic!("wrong target: {other:?}"),
+    }
+    for bad in [
+        serde_json::json!({"kind": "node"}),
+        serde_json::json!({"kind": "desktop"}),
+        serde_json::json!({"name": "mini"}),
+        serde_json::json!("mini"),
+    ] {
+        assert!(request(bad.clone()).is_err(), "{bad}");
+    }
+
+    let answer = |status: &str| {
+        from_json::<AgentPanelResponse>(serde_json::json!({
+            "requestId": "r", "ok": true, "devicesStatus": status, "token": "synthetic-secret",
+        }))
+    };
+    for (name, status) in [
+        ("opening", Status::Opening),
+        ("connecting", Status::Connecting),
+        ("live", Status::Live),
+    ] {
+        let decoded = answer(name).unwrap();
+        assert_eq!(decoded.devices_status, Some(status));
+        assert!(!to_json(&decoded).to_string().contains("synthetic-secret"));
+    }
+    assert!(answer("failed").is_err(), "a failure is not ok");
+}

@@ -13,11 +13,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
-use crate::DeviceFleet;
 use crate::stream::{
     DeviceKey, DeviceSource, StreamStatus, StreamUiEvent, start_event_log_stream,
     start_stream_session,
 };
+use crate::{DeviceFleet, HOST_SCREEN_WAIT, HostScreen};
 
 /// The Hub and the Mac's relay behind it.
 #[derive(Default)]
@@ -830,4 +830,346 @@ fn devices_the_open_device_disconnects_with_its_mac_and_returns(cx: &mut TestApp
     // Hiding the panel ends it: nothing decodes out of sight.
     show(cx, &on.panel, false);
     assert!(!cx.read(|cx| on.panel.read(cx).has_active_stream()));
+}
+
+/// A Hub whose registry lists `mini` and `nick`, both ready, and grants `mini`'s Screen alone.
+#[derive(Default)]
+struct ScreenHub {
+    url: String,
+    /// The Hub's answer to a token request instead of a grant.
+    refuses: Mutex<Option<u16>>,
+    /// The Macs a token was asked for.
+    asked: Mutex<Vec<String>>,
+}
+
+impl HubTransport for ScreenHub {
+    fn send(&self, request: HubRequest) -> BoxFuture<'_, Result<HubResponse, HubError>> {
+        let answer = if let Some(node) = request
+            .path
+            .strip_prefix("/nodes/")
+            .and_then(|path| path.strip_suffix("/remote-control/token"))
+        {
+            self.asked.lock().unwrap().push(node.to_owned());
+            assert_eq!(node, "mini", "another Mac was asked for");
+            match *self.refuses.lock().unwrap() {
+                Some(status) => HubResponse {
+                    status,
+                    body: r#"{"message":"synthetic-secret"}"#.to_owned(),
+                },
+                None => HubResponse {
+                    status: 200,
+                    body: json!({"data": {"url": self.url, "token": "synthetic-secret",
+                        "expires_at": 2_000_000_000}})
+                    .to_string(),
+                },
+            }
+        } else {
+            HubResponse {
+                status: 200,
+                body: json!({"data": [screen_node("mini"), screen_node("nick")]}).to_string(),
+            }
+        };
+        Box::pin(async move { Ok(answer) })
+    }
+}
+
+fn screen_node(name: &str) -> serde_json::Value {
+    json!({"name": name, "host": name, "platform": "macos", "online": true,
+        "settings": {"remote_control": true}, "remote_control": "ready"})
+}
+
+/// A panel that thread `a` of `env-a` shows, on [`ScreenHub`]'s Macs.
+struct ScreenPanel {
+    screen: mac_screen::MacScreen,
+    hub: Arc<ScreenHub>,
+    window: AnyWindowHandle,
+    panel: Entity<DevicePanel>,
+}
+
+impl ScreenPanel {
+    fn open(cx: &mut TestAppContext, refuses: Option<u16>) -> Self {
+        cx.executor().allow_parking();
+        let screen = conn_ui::RT.block_on(mac_screen::MacScreen::start("mini"));
+        let hub = Arc::new(ScreenHub {
+            url: screen.url.clone(),
+            refuses: Mutex::new(refuses),
+            ..ScreenHub::default()
+        });
+        let (window, panel) = mount(cx);
+        let this = Self {
+            screen,
+            hub,
+            window,
+            panel,
+        };
+        this.registry(cx, vec![screen_node("mini"), screen_node("nick")]);
+        view(cx, &this.panel, Some(this.owner()), true, true);
+        this.wait(cx, "the registry", |p| !p.hub.reading);
+        this
+    }
+
+    fn owner(&self) -> conn_state::PanelOwner {
+        conn_state::PanelOwner::new("env-a", "a")
+    }
+
+    fn registry(&self, cx: &mut TestAppContext, nodes: Vec<serde_json::Value>) {
+        let fleet = DeviceFleet {
+            read: next_read(),
+            nodes: Some(
+                nodes
+                    .into_iter()
+                    .map(|node| serde_json::from_value(node).expect("node"))
+                    .collect(),
+            ),
+            local_node: Some("studio".to_owned()),
+            hub: Some(OrbitFleetClient::new(self.hub.clone())),
+            ..DeviceFleet::default()
+        };
+        cx.update(|cx| self.panel.update(cx, |p, cx| p.set_fleet(fleet, cx)));
+    }
+
+    fn ask(&self, cx: &mut TestAppContext, node: &str) -> gpui_kit::Task<HostScreen> {
+        let owner = self.owner();
+        cx.update(|cx| {
+            self.panel
+                .update(cx, |p, cx| p.open_host_screen(&owner, node, cx))
+        })
+    }
+
+    fn wait(&self, cx: &mut TestAppContext, what: &str, done: impl Fn(&DevicePanel) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            cx.update_window(self.window, |_, window, cx| window.render_frame(cx))
+                .expect("window");
+            cx.run_until_parked();
+            if cx.read(|cx| done(self.panel.read(cx))) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn selected(&self, cx: &TestAppContext) -> Option<String> {
+        cx.read(|cx| self.panel.read(cx).vm.selected_key().cloned())
+    }
+}
+
+/// The answer, if it came.
+fn answered(
+    cx: &mut TestAppContext,
+    answer: &mut gpui_kit::Task<HostScreen>,
+) -> Option<HostScreen> {
+    use futures::FutureExt as _;
+    cx.run_until_parked();
+    answer.now_or_never()
+}
+
+fn failed(why: &str) -> Option<HostScreen> {
+    Some(HostScreen::Failed(why.to_owned()))
+}
+
+fn connected(panel: &DevicePanel) -> bool {
+    panel
+        .vm
+        .selected_session()
+        .is_some_and(|session| session.connected() && session.config.is_some())
+}
+
+/// Connected is not live: only the painted frame is, and a stream slower than the wait answers `Connecting`.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn devices_an_agents_screen_is_live_only_with_its_first_frame(cx: &mut TestAppContext) {
+    let shown = ScreenPanel::open(cx, None);
+    let mut slow = shown.ask(cx, "mini");
+    shown.wait(cx, "the connection", connected);
+    assert_eq!(answered(cx, &mut slow), None, "connected without a frame");
+    let mut fast = shown.ask(cx, "mini");
+    cx.executor()
+        .advance_clock(HOST_SCREEN_WAIT - Duration::from_secs(1));
+    assert_eq!(answered(cx, &mut slow), None);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    assert_eq!(answered(cx, &mut slow), Some(HostScreen::Connecting));
+    assert_eq!(answered(cx, &mut fast), Some(HostScreen::Connecting));
+
+    // Asked again, it waits on the same connection, until its picture is painted.
+    let mut again = shown.ask(cx, "mini");
+    assert_eq!(answered(cx, &mut again), None);
+    shown.screen.show_picture();
+    shown.wait(cx, "a painted frame", |p| {
+        p.vm.selected_session()
+            .is_some_and(|session| session.frame_epoch.is_some())
+    });
+    assert_eq!(answered(cx, &mut again), Some(HostScreen::Live));
+    let mut live = shown.ask(cx, "mini");
+    assert_eq!(answered(cx, &mut live), Some(HostScreen::Live));
+    assert_eq!(shown.selected(cx).as_deref(), Some("node:mini"));
+    assert_eq!(
+        shown
+            .screen
+            .viewers
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one connection"
+    );
+
+    // The user did not click: the keyboard stays where it was.
+    cx.update_window(shown.window, |_, window, cx| {
+        let panel = shown.panel.read(cx);
+        assert!(!panel.vm.focus.is_focused(window));
+        assert!(!panel.vm_focus_gate().focused());
+    })
+    .expect("window");
+}
+
+/// A user typing into one Mac does not type into the one an agent puts in its place, until they click it.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn devices_an_agents_screen_takes_no_keys_meant_for_the_one_before(cx: &mut TestAppContext) {
+    let shown = ScreenPanel::open(cx, None);
+    let rt = idle_runtime();
+    cx.update_window(shown.window, |_, window, cx| {
+        shown
+            .panel
+            .update(cx, |p, cx| p.vm_open(vm_candidate(&rt), window, cx));
+    })
+    .expect("window");
+    as_connected(cx, &shown.panel, false);
+    let typing = |cx: &TestAppContext| cx.read(|cx| shown.panel.read(cx).vm_focus_gate().focused());
+    assert!(typing(cx), "the user types into the VM");
+
+    shown.screen.show_picture();
+    let mut answer = shown.ask(cx, "mini");
+    shown.wait(cx, "mini's frame", |p| {
+        p.vm.selected_key().map(String::as_str) == Some("node:mini")
+            && p.vm_epoch().is_some()
+            && connected(p)
+    });
+    assert_eq!(answered(cx, &mut answer), Some(HostScreen::Live));
+    assert!(!typing(cx), "mini gets no keys");
+    let open = |cx: &mut TestAppContext| {
+        cx.update_window(shown.window, |_, window, cx| {
+            shown
+                .panel
+                .update(cx, |p, cx| p.open_screen("node:mini", window, cx));
+        })
+        .expect("window");
+    };
+    open(cx);
+    assert!(typing(cx), "the user's own click hands them over");
+}
+
+/// Every refusal says why, opens nothing, and leaves the session details out.
+#[gpui_kit::test]
+fn devices_an_agents_screen_never_opens_another_mac(cx: &mut TestAppContext) {
+    let shown = ScreenPanel::open(cx, None);
+    let with = |key: &str, value: serde_json::Value| {
+        let mut node = screen_node("mini");
+        node[key] = value;
+        node
+    };
+    let nick = || screen_node("nick");
+    let mini = || screen_node("mini");
+    for (nodes, node, why) in [
+        (vec![nick()], "mini", "Devices lists no Mac named mini."),
+        (
+            vec![mini(), nick()],
+            "Mini",
+            "Devices lists no Mac named Mini.",
+        ),
+        (
+            vec![mini(), mini(), nick()],
+            "mini",
+            "Devices lists more than one Mac named mini.",
+        ),
+        (
+            vec![with("platform", json!("linux")), nick()],
+            "mini",
+            "Devices lists no Mac named mini.",
+        ),
+        (
+            vec![with("online", json!(false)), nick()],
+            "mini",
+            "mini is offline.",
+        ),
+        (
+            vec![with("settings", json!({"remote_control": false})), nick()],
+            "mini",
+            "Screen is off for mini in Devices.",
+        ),
+        (
+            vec![with("remote_control", json!("needs_permissions")), nick()],
+            "mini",
+            "Orbit on mini needs the Screen Recording and Accessibility permissions.",
+        ),
+        (
+            vec![with("remote_control", json!("not_running")), nick()],
+            "mini",
+            "mini is still starting Remote Control. Try again in a moment.",
+        ),
+        (
+            vec![screen_node("studio"), nick()],
+            "studio",
+            "Conn runs on studio itself, so it cannot show that Mac's screen.",
+        ),
+    ] {
+        shown.registry(cx, nodes);
+        let mut answer = shown.ask(cx, node);
+        assert_eq!(answered(cx, &mut answer), failed(why));
+        assert_eq!(shown.selected(cx), None, "{why}");
+    }
+    assert!(shown.hub.asked.lock().unwrap().is_empty());
+
+    // Another thread's request does not reach this one's panel.
+    shown.registry(cx, vec![mini(), nick()]);
+    let other = conn_state::PanelOwner::new("env-b", "a");
+    let mut answer = cx.update(|cx| {
+        shown
+            .panel
+            .update(cx, |p, cx| p.open_host_screen(&other, "mini", cx))
+    });
+    assert!(matches!(
+        answered(cx, &mut answer),
+        Some(HostScreen::Failed(_))
+    ));
+    assert_eq!(shown.selected(cx), None);
+}
+
+/// Denied, gone, or left by the user while it connects: the request fails, and `nick` stays closed.
+#[gpui_kit::test]
+fn devices_an_agents_pending_screen_fails_with_its_reason(cx: &mut TestAppContext) {
+    let shown = ScreenPanel::open(cx, Some(403));
+    let mut denied = shown.ask(cx, "mini");
+    shown.wait(cx, "the refusal", |p| {
+        p.vm.selected_session().is_some_and(|s| s.ended())
+    });
+    assert_eq!(
+        answered(cx, &mut denied),
+        failed("Conn could not show mini's screen: access removed.")
+    );
+
+    // A Hub that cannot answer is asked again for the same Mac, and the request keeps waiting.
+    *shown.hub.refuses.lock().unwrap() = Some(503);
+    let mut retried = shown.ask(cx, "mini");
+    shown.wait(cx, "a retry", |_| {
+        shown.hub.asked.lock().unwrap().len() >= 3
+    });
+    assert_eq!(answered(cx, &mut retried), None);
+    shown.registry(cx, vec![screen_node("nick")]);
+    assert_eq!(
+        answered(cx, &mut retried),
+        failed("Devices lists no Mac named mini.")
+    );
+    assert_eq!(shown.selected(cx), None, "nothing takes its place");
+
+    *shown.hub.refuses.lock().unwrap() = None;
+    shown.registry(cx, vec![screen_node("mini"), screen_node("nick")]);
+    let left = failed("The user left mini's screen before it showed a picture.");
+    let mut closed = shown.ask(cx, "mini");
+    cx.update(|cx| shown.panel.update(cx, |p, cx| p.vm_close(cx)));
+    assert_eq!(answered(cx, &mut closed), left);
+    let mut hidden = shown.ask(cx, "mini");
+    view(cx, &shown.panel, Some(shown.owner()), false, false);
+    assert_eq!(answered(cx, &mut hidden), left);
 }

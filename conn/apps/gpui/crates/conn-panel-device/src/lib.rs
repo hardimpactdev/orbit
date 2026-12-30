@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+mod agent_screen;
 mod fleet;
 mod layout;
 mod macs;
@@ -26,6 +27,7 @@ mod vm_stream;
 mod vm_stream_stats;
 mod workspace;
 
+pub use self::agent_screen::{HOST_SCREEN_WAIT, HostScreen};
 pub use self::macs::DeviceFleet;
 pub use self::vm_stream::ScreenCandidate;
 

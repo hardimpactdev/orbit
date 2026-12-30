@@ -1651,6 +1651,7 @@ fn agent_panel_tab(
         AgentPanelKind::Diff => RightPanelTab::Diff,
         AgentPanelKind::Files => RightPanelTab::Files,
         AgentPanelKind::Terminal => RightPanelTab::Terminal,
+        AgentPanelKind::Devices => RightPanelTab::Device,
         AgentPanelKind::Addon => match addon_id {
             Some(id) if !id.is_empty() => {
                 let resolved = crate::panels::addons::resolve_addon_id(id, addons);

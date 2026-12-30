@@ -788,9 +788,14 @@ impl From<ScreenClientError> for ConnectFailure {
             ScreenClientError::InvalidDescriptor => (false, "invalid_descriptor".to_owned()),
             ScreenClientError::InvalidUrl(_) => (false, "invalid_url".to_owned()),
         };
+        let detail = match error {
+            // The address is a session detail: it stays out of what the panel and agents say.
+            ScreenClientError::InvalidUrl(_) => "invalid Remote Control address".to_owned(),
+            error => error.to_string(),
+        };
         Self {
             retry,
-            detail: error.to_string(),
+            detail,
             label,
         }
     }
@@ -1601,6 +1606,16 @@ mod tests {
         let mut k = ks(source);
         k.key_char = Some(ch.to_owned());
         k
+    }
+
+    /// The address a grant names is a session detail: what the panel and an agent read leaves it out.
+    #[test]
+    fn devices_an_unusable_screen_address_is_not_repeated() {
+        let failure = ConnectFailure::from(ScreenClientError::InvalidUrl(
+            "http://private.example.test:3780".to_owned(),
+        ));
+        assert_eq!(failure.detail, "invalid Remote Control address");
+        assert!(!failure.retry);
     }
 
     #[test]

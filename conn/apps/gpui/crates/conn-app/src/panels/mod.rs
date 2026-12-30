@@ -674,6 +674,11 @@ pub(crate) enum AgentPanelAction {
     /// Lazily mounts the opt-in declarative browser panel when an agent calls
     /// `panel_open(panel: "browser", ...)` while `CONN_DECLARATIVE_BROWSER` is active.
     OpenDeclarativeBrowser { tab_id: Option<BrowserTabId> },
+    /// Shows the screen of the Mac named exactly `node` in Devices, for `owner`'s thread.
+    OpenHostScreen {
+        owner: conn_state::PanelOwner,
+        node: String,
+    },
 }
 
 /// Outcome of [`RightPanel::dispatch_agent_action`].
@@ -682,6 +687,7 @@ pub(crate) enum AgentPanelDispatch {
     Database(
         tokio::sync::oneshot::Receiver<Result<conn_contract::AgentPanelDatabaseResult, String>>,
     ),
+    HostScreen(gpui_kit::Task<device::HostScreen>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3246,6 +3252,12 @@ impl RightPanel {
                     }
                 }
                 AgentPanelDispatch::Immediate(Ok(()))
+            }
+            AgentPanelAction::OpenHostScreen { owner, node } => {
+                let device = self.ensure_device(window, cx);
+                AgentPanelDispatch::HostScreen(
+                    device.update(cx, |panel, cx| panel.open_host_screen(&owner, &node, cx)),
+                )
             }
         }
     }
