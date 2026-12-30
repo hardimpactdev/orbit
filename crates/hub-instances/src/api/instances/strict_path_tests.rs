@@ -146,7 +146,13 @@ async fn back(node: &str) {
 }
 
 /// The database `slug` on a server of its own on `node`.
-async fn database(slug: &str, node: &str, port: i64, address: &str, lan: Option<&str>) -> i64 {
+pub(super) async fn database(
+    slug: &str,
+    node: &str,
+    port: i64,
+    address: &str,
+    lan: Option<&str>,
+) -> i64 {
     let now = Utc::now();
     let server = ddb::upsert_server(slug, "pgsql", node, "18", port, now).await;
     let server = server.unwrap().unwrap();
@@ -229,7 +235,7 @@ async fn deny(s: &TestState, port: &str, source: &str) -> i64 {
     deny_on(s, "data", port, source).await
 }
 
-async fn deny_on(s: &TestState, node: &str, port: &str, source: &str) -> i64 {
+pub(super) async fn deny_on(s: &TestState, node: &str, port: &str, source: &str) -> i64 {
     let rule = db::firewall::NewRule {
         node,
         action: "deny",
@@ -258,7 +264,7 @@ fn held(s: &TestState) -> Option<Snapshot> {
 }
 
 /// The addresses that `data` admits to its services, in the snapshot it applied last.
-fn admitted(s: &TestState) -> Vec<String> {
+pub(super) fn admitted(s: &TestState) -> Vec<String> {
     let sets = held(s).into_iter().flat_map(|held| held.source_sets);
     let used = sets.filter(|(name, _)| name != "admin");
     let members = used.flat_map(|(_, members)| members);
@@ -1775,7 +1781,7 @@ async fn a_service_on_a_shared_lan_address_is_judged_on_its_own_node(app: Applic
 }
 
 /// `node` serves Reverb at `address`, and the app `chat` is there to attach.
-async fn listener(node: &str, address: &str) {
+pub(super) async fn listener(node: &str, address: &str) {
     let now = Utc::now();
     db::set_role(node, "websocket", "active", now)
         .await
@@ -2117,7 +2123,10 @@ async fn a_detach_works_while_the_strict_node_is_away(app: Application) {
 }
 
 /// The way of `consumer` to the database on `data`.
-async fn way(s: &TestState, consumer: &str) -> Vec<orbit_hub_core::firewall::exposures::Opening> {
+pub(super) async fn way(
+    s: &TestState,
+    consumer: &str,
+) -> Vec<orbit_hub_core::firewall::exposures::Opening> {
     let records = Records::load(s, None).await.unwrap();
     let access = json!({"endpoints": [{"address": "10.44.0.10", "port": 5432}]});
     let openings = records.endpoints(consumer, &access, &[]);
@@ -2125,7 +2134,7 @@ async fn way(s: &TestState, consumer: &str) -> Vec<orbit_hub_core::firewall::exp
     openings
 }
 
-fn host() -> [held_paths::Written; 1] {
+pub(super) fn host() -> [held_paths::Written; 1] {
     let values = json!({"DB_HOST": "10.44.0.10"});
     [held_paths::Written {
         side: db::websockets::Side::Web,

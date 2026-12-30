@@ -1,8 +1,8 @@
 //! Top-right Thread Details inspector (`ThreadDetailsCard.tsx`, `ThreadDetailsPanel.tsx`,
 //! `ThreadDetailsSection.tsx`, `threadDetailsPanelStyles.ts`).
 //!
-//! The far-right `SquareMenu` header toggle opens a `280px` glass card anchored under the
-//! header (Conn's popover placement). Sections, in Conn's order:
+//! The far-right `SquareMenu` header toggle opens a `280px` card ([`thread_card`]) in the top right
+//! corner of the thread's card. Sections, in Conn's order:
 //! - Workspace (no heading): environment + workspace path row (right-click `Copy full path`),
 //!   `Open in Files` row, project scripts.
 //! - Version Control: branch row (right-click `Copy branch name`), linked PRs with
@@ -24,25 +24,30 @@ use conn_state::{
 use conn_theme::Tokens;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Hsla, InteractiveElement as _, IntoElement as _, MouseButton,
-    ParentElement as _, Pixels, Point, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, anchored, div, px,
+    AnyElement, BoxShadow, Context, FocusHandle, Hsla, InteractiveElement as _, IntoElement as _,
+    MouseButton, ParentElement as _, Pixels, Point, SharedString, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, anchored, div, point, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
 use crate::app::ConnMacApp;
 use crate::icons;
-use crate::panels::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
+use crate::panels::chrome::{
+    BAR_INSET_PX, ConnTooltipExt as _, FloatingSurfaceExt as _, bar_control_border, bar_fill,
+    thread_card,
+};
 use crate::panels::header::dropdown_glass_shadow;
 use crate::sidebar::thread_list::{current_unix_secs, middle_truncate};
 use crate::theme::{hsla, hsla_alpha};
 
 /// `--thread-details-panel-width`.
 pub(crate) const DETAILS_CARD_WIDTH_PX: f32 = 280.0;
-/// `THREAD_DETAILS_CARD_GAP`: the card's gap to the chat card's top and right edges.
-pub(crate) const THREAD_DETAILS_CARD_GAP_PX: f32 = 12.0;
-/// `rounded-bubble` (`--radius + 6px` = `14px`), shared by `ThreadDetailsCard` and `ThreadHoverCard`.
-pub(crate) const CARD_RADIUS_PX: f32 = 14.0;
+/// The card's gap to the thread card's top and right edges (the lab's `--control-inset`).
+pub(crate) const DETAILS_CARD_INSET_PX: f32 = BAR_INSET_PX;
+/// What a thread too narrow for the card keeps beside it.
+pub(crate) const DETAILS_CARD_SIDE_SPACE_PX: f32 = 24.0;
+/// The least space between the card and the thread card's bottom edge; a longer card scrolls.
+pub(crate) const DETAILS_CARD_BOTTOM_SPACE_PX: f32 = 16.0;
 /// `h-8` rows, `rounded-lg`, `gap-2.5 px-2.5`.
 const ROW_HEIGHT_PX: f32 = 32.0;
 const ROW_RADIUS_PX: f32 = 8.0;
@@ -94,6 +99,8 @@ pub(crate) struct ThreadDetailsState {
     pub(crate) previous_agents_expanded: bool,
     pub(crate) scripts_menu_open: bool,
     pub(crate) copy_menu: Option<(DetailsCopyTarget, Point<Pixels>)>,
+    /// What had the keyboard before the card took it, for Escape to give it back.
+    pub(crate) return_focus: Option<FocusHandle>,
 }
 
 /// Where a child agent is in its run.
@@ -298,7 +305,7 @@ fn section(
         .pt(px(8.0))
         .pb(px(10.0));
     if separated {
-        s = s.border_t_1().border_color(hsla(tokens.glass_divider));
+        s = s.border_t_1().border_color(bar_control_border(tokens));
     }
     if let Some(title) = title {
         let mut heading = div()
@@ -396,6 +403,17 @@ fn menu_row(
         .child(div().flex_1().min_w_0().truncate().child(text))
 }
 
+/// The lab's `0 8px 24px #0003`, in light and dark.
+fn card_shadow() -> BoxShadow {
+    BoxShadow {
+        color: gpui_kit::hsla(0.0, 0.0, 0.0, 0.20),
+        offset: point(px(0.0), px(8.0)),
+        blur_radius: px(24.0),
+        spread_radius: px(0.0),
+        inset: false,
+    }
+}
+
 /// Renders the anchored Thread Details card.
 #[must_use]
 pub(crate) fn render_thread_details_card(
@@ -410,7 +428,7 @@ pub(crate) fn render_thread_details_card(
         .a11y_group("thread-details.scroll", "Thread details")
         .flex()
         .flex_col()
-        .max_h(px(props.max_height))
+        .min_h_0()
         .overflow_y_scroll();
 
     // Workspace section.
@@ -504,7 +522,7 @@ pub(crate) fn render_thread_details_card(
         body = body.child(render_lineage_section(props, &lineage, cx));
     }
 
-    let mut card = div()
+    let mut card = thread_card(tokens)
         .id("thread-details-card")
         .test_support()
         .a11y(
@@ -513,15 +531,9 @@ pub(crate) fn render_thread_details_card(
             "Thread details",
         )
         .w(px(props.width))
-        .rounded(px(CARD_RADIUS_PX))
+        .max_h(px(props.max_height))
         .overflow_hidden()
-        .bg(hsla(match tokens.appearance {
-            conn_theme::Appearance::Dark => tokens.shell_raised,
-            conn_theme::Appearance::Light => tokens.popover,
-        }))
-        .border_1()
-        .border_color(hsla(tokens.foreground.with_alpha(0.08)))
-        .shadow(vec![dropdown_glass_shadow(tokens)])
+        .shadow(vec![card_shadow()])
         .floating_surface()
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(body);
@@ -1135,7 +1147,7 @@ fn render_automations_section(
                     // The shared status dot with its card-coloured cutout ring (Nick, #317).
                     .child(crate::panels::chrome::status_dot_cutout(
                         dot,
-                        hsla(tokens.popover),
+                        bar_fill(tokens),
                         None,
                         false,
                     )),
@@ -1235,7 +1247,7 @@ fn render_automations_section(
         tokens,
     )
     .test_support()
-    .child(div().max_h(px(216.0)).child(list));
+    .child(list);
     if let Some(error) = &props.state.tasks_error {
         s = s.child(
             div()
@@ -1392,7 +1404,7 @@ fn render_agent_wakeups_section(wakeups: &[AgentWakeup], tokens: &Tokens) -> Any
         tokens,
     )
     .test_support()
-    .child(div().max_h(px(216.0)).child(list))
+    .child(list)
     .into_any_element()
 }
 
@@ -1629,7 +1641,7 @@ fn render_lineage_section(
         None,
         tokens,
     )
-    .child(div().max_h(px(216.0)).child(list))
+    .child(list)
 }
 
 #[cfg(test)]

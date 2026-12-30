@@ -326,8 +326,8 @@ fn what_builds_on_the_identities_survives_the_way_back() {
          INSERT INTO firewall_held_paths (operation_id, node, consumer_node, service, zone, port, protocol, path)
              SELECT 'o', a.id, b.id, 's', 'wireguard', 1, 'tcp', 'host' FROM nodes a, nodes b
              WHERE a.name = 'n1' AND b.name = 'n2';
-         INSERT INTO instance_unfinished_environments (id, operation_id, instance_id, written, created_at)
-             SELECT 9001, 'u', MIN(id), 'sealed', 't' FROM instances;
+         INSERT INTO instance_unfinished_environments (id, operation_id, instance_id, written, created_at, side)
+             SELECT 9001, 'u', MIN(id), 'sealed', 't', 'web' FROM instances;
          INSERT INTO firewall_held_paths (operation_id, node, consumer_node, service, zone, port, protocol, path, unfinished_id)
              SELECT 'u', a.id, b.id, 's', 'wireguard', 2, 'tcp', 'host', 9001 FROM nodes a, nodes b
              WHERE a.name = 'n1' AND b.name = 'n2';
@@ -349,7 +349,7 @@ fn what_builds_on_the_identities_survives_the_way_back() {
         texts(
             db,
             "SELECT node || ' ' || consumer_node || ifnull(' ' || unfinished_id, '') FROM firewall_held_paths
-             UNION ALL SELECT id || ' ' || written FROM instance_unfinished_environments
+             UNION ALL SELECT id || ' ' || written || ' ' || side FROM instance_unfinished_environments
              UNION ALL SELECT node || ' ' || role FROM node_roles_served WHERE role = 'proof'
              UNION ALL SELECT listener_node || ' ' || worker_listener_node FROM websocket_app_targets
              UNION ALL SELECT side FROM websocket_unresolved_listeners
@@ -367,7 +367,7 @@ fn what_builds_on_the_identities_survives_the_way_back() {
     let named = [
         "n1 n2",
         "n1 n2 9001",
-        "9001 sealed",
+        "9001 sealed web",
         "n1 proof",
         "n1 n2",
         "web",

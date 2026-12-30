@@ -270,7 +270,7 @@ fn a_280px_thread_keeps_its_title_controls_composer_and_details_card_inside(
     assert!(inside(column, card), "{card:?} in {column:?}");
     assert_eq!(
         f32::from(card.size.width),
-        280.0 - 2.0 * crate::header::details_card::THREAD_DETAILS_CARD_GAP_PX
+        280.0 - crate::header::details_card::DETAILS_CARD_SIDE_SPACE_PX
     );
 }
 

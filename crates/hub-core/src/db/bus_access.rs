@@ -267,6 +267,8 @@ mod tests {
             .await;
         run("DROP TABLE firewall_held_paths").await;
         run("DROP TABLE instance_unfinished_environments").await;
+        run("DELETE FROM migrations WHERE migration = '2026_12_30_100000_unresolved_listener_paths'")
+            .await;
         run("DELETE FROM migrations WHERE migration = '2026_12_29_130000_unfinished_environments'")
             .await;
         run("DELETE FROM migrations WHERE migration = '2026_12_29_120000_firewall_held_paths'")

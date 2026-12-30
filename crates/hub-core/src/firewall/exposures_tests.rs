@@ -1753,18 +1753,48 @@ async fn an_unresolved_listener_is_named_and_admits_nobody(app: Application) {
     db::fail_role_removal("reverb", "websocket", now)
         .await
         .unwrap();
+    // The target of a move that failed, and whose Instances did not all come back: its role never was active. Its Reverb answered.
+    node("target", 13, &[]).await;
+    sql(host).unwrap().statement().await.unwrap();
+    db::set_role("target", "websocket", "pending", now)
+        .await
+        .unwrap();
+    let answered = NodeRecord {
+        node: "target".into(),
+        address: "10.44.0.13".into(),
+        ..listener.clone()
+    };
+    db::websockets::record_node(&answered).await.unwrap();
+    db::fail_role_removal("target", "websocket", now)
+        .await
+        .unwrap();
+    // A listener on record, and no role.
+    node("listens", 14, &[]).await;
+    let other = NodeRecord {
+        node: "listens".into(),
+        address: "10.44.0.14".into(),
+        ..listener.clone()
+    };
+    db::websockets::record_node(&other).await.unwrap();
     let web = db::websockets::Side::Web;
     let bind =
         async |binding: &Binding| db::websockets::bind(instance, web, binding).await.unwrap();
     bind(&Binding::Unresolved).await;
     let unresolved = async |name: &str| derived(&state, name).await.unresolved;
+    let may_listen = ["reverb", "next", "target", "listens"];
     let side = UnresolvedListener {
         instance_id: instance,
         side: "web".into(),
         consumer: "dev".into(),
         running: false,
     };
-    assert_eq!(unresolved("reverb").await, [side]);
+    for node in may_listen {
+        assert_eq!(
+            unresolved(node).await,
+            std::slice::from_ref(&side),
+            "{node}"
+        );
+    }
     assert_eq!(unresolved("dev").await, []);
     let admits = async |name: &str| only(open(&state, name).await, "reverb");
     assert_eq!(
@@ -1772,7 +1802,9 @@ async fn an_unresolved_listener_is_named_and_admits_nobody(app: Application) {
         (vec![], vec![])
     );
     bind(&Binding::To("reverb".into())).await;
-    assert_eq!(unresolved("reverb").await, []);
+    for node in may_listen {
+        assert_eq!(unresolved(node).await, [], "{node}");
+    }
     let admitted = pairs(&[("reverb-8443-tcp-wireguard", "dev")]);
     // It keeps the one it was given. That its next change would give it the active one opens nothing there.
     let former = (admitted.clone(), vec![]);
@@ -1812,6 +1844,115 @@ async fn an_unresolved_listener_is_named_and_admits_nobody(app: Application) {
         (vec![], admitted)
     );
     assert_eq!(unresolved("reverb").await, []);
+    // One that surely stayed on the target shows that Reverb runs there, whatever became of the role.
+    let admitted = pairs(&[("reverb-8443-tcp-wireguard", "dev")]);
+    bind(&Binding::To("target".into())).await;
+    assert_eq!(
+        (admits("target").await, admits("next").await),
+        (admitted, vec![])
+    );
+}
+
+/// The paths of a side in doubt go with the doubt alone: when it is certain again, when its Instance goes, and when the only order
+/// that raised it never started. The order back does not take back the doubt of the one before it.
+#[laravel::test(app = app)]
+async fn the_paths_of_an_unresolved_side_go_with_its_doubt(app: Application) {
+    use crate::db::websockets::{Side, bind, doubt_keeping, is_unresolved};
+    use crate::operations;
+
+    let state = crate::testing::state(&app).await;
+    node("old", 10, &["websocket"]).await;
+    node("next", 11, &["websocket"]).await;
+    node("dev", 12, &[]).await;
+    let host = "UPDATE nodes SET host = wireguard_ip WHERE wireguard_ip IS NOT NULL";
+    sql(host).unwrap().statement().await.unwrap();
+    let id = instance_on("dev", "shop", "laravel-app", "active").await;
+    let (old, next) = (Binding::To("old".into()), Binding::To("next".into()));
+    let side = Side::Worker;
+    let admits = async || {
+        let on = async |name: &str| only(open(&state, name).await, "reverb").len();
+        (on("old").await, on("next").await)
+    };
+    let kept = async || held_paths::list().await.unwrap().len();
+    let moves = async |back: bool, answered: bool| {
+        bind(id, side, &old).await.unwrap();
+        let (old, next) = (old.clone(), next.clone());
+        let op = operations::record("old", "proof.moves", json!({})).await;
+        let state = AppState::clone(&state);
+        let ran = operations::run_and_wait(&state, op.unwrap(), move |state| async move {
+            let records = Records::load(&state, None).await?;
+            let way = |node| records.listener_way("dev", records.node(node).unwrap());
+            let ways: Vec<_> = ["old", "next"].into_iter().filter_map(way).collect();
+            assert_eq!(ways.len(), 2);
+            let there = doubt_keeping(id, side, &next, &ways).await.unwrap();
+            if back {
+                let back = doubt_keeping(id, side, &old, &ways[..1]).await.unwrap();
+                back.take_back(id, side).await.unwrap();
+            }
+            if !answered {
+                there.take_back(id, side).await.unwrap();
+            }
+            Ok(json!({}))
+        });
+        assert_eq!(ran.await.unwrap().status, db::Status::Succeeded);
+    };
+    // It never started, so the side has what it had.
+    moves(false, false).await;
+    assert_eq!(
+        (kept().await, is_unresolved(id, side).await.unwrap()),
+        (0, false)
+    );
+    // The order there may have been carried out, and the one back never started.
+    moves(true, true).await;
+    assert_eq!(
+        (kept().await, is_unresolved(id, side).await.unwrap()),
+        (2, true)
+    );
+    assert_eq!(admits().await, (1, 1));
+    // What is certain about the other side says nothing about this one.
+    bind(id, Side::Web, &old).await.unwrap();
+    bind(id, side, &Binding::Unresolved).await.unwrap();
+    // A container that takes its place does not tell either.
+    db::websockets::replaced(id, side).await.unwrap();
+    assert_eq!((kept().await, admits().await), (2, (1, 1)));
+    bind(id, side, &next).await.unwrap();
+    assert_eq!(
+        (kept().await, is_unresolved(id, side).await.unwrap()),
+        (0, false)
+    );
+
+    // An earlier release settles the side and knows nothing of the paths. The next start ends them.
+    moves(false, true).await;
+    operations::resume(&state, |_, _| None).await.unwrap();
+    assert_eq!(kept().await, 2);
+    let settled = "DELETE FROM websocket_unresolved_listeners";
+    sql(settled).unwrap().statement().await.unwrap();
+    operations::resume(&state, |_, _| None).await.unwrap();
+    assert_eq!(kept().await, 0);
+
+    // Another worker node: what is in doubt was about the former one. The web side keeps its own.
+    moves(false, true).await;
+    bind(id, Side::Web, &Binding::Unresolved).await.unwrap();
+    let now = Utc::now();
+    db::instances::set_worker_node(id, None, now).await.unwrap();
+    assert_eq!(kept().await, 2, "the node is the same");
+    node("spare", 13, &[]).await;
+    db::instances::set_worker_node(id, Some("spare"), now)
+        .await
+        .unwrap();
+    assert_eq!(
+        (kept().await, admits().await),
+        (0, (1, 0)),
+        "the web side's"
+    );
+    assert!(!is_unresolved(id, side).await.unwrap());
+    assert!(is_unresolved(id, Side::Web).await.unwrap());
+
+    moves(false, true).await;
+    assert_eq!(kept().await, 2);
+    let gone = "DELETE FROM instances";
+    sql(gone).unwrap().statement().await.unwrap();
+    assert_eq!(kept().await, 0);
 }
 
 fn app_with_a_failing_worker() -> Application {

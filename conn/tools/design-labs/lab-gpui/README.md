@@ -291,7 +291,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Keyboard:** the card takes the focus when it opens. Escape closes it and gives the focus back to its button. A click outside closes it too.
 
-**Unlike the app:** 14px corners and 12px from the edges there, and its own fill and line. What the lab does not draw stays, as rows: the project's scripts, copying a path, initializing Git, changes, more pull requests, older messages.
+**Unlike the app:** in the app Escape gives the focus back to what had it before the card, and a click outside leaves the card open. What the lab does not draw stays, as rows: the project's scripts, copying a path, initializing Git, changes, more pull requests, older messages.
 
 ### Thread hover card
 
@@ -312,7 +312,7 @@ The links open in the dark; add `&theme=light` for the light one. The State insp
 
 **Keyboard:** Escape closes it. It never takes the focus, and does not open while a menu, a dialog or the thread details are open, or while something is dragged.
 
-**Unlike the app:** 14px corners there, and its own fill and line. Nothing else changes.
+**Unlike the app:** in the app it also opens while the thread details are open, and Escape does not close it.
 
 ### Settings
 

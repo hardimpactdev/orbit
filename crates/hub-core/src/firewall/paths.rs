@@ -134,6 +134,25 @@ pub async fn open_access(
     open_by(state, records, openings, Vec::new()).await
 }
 
+/// [`keep`] for every way that the web side of `instance` on `consumer` has now, while it moves to another node: to its attachments
+/// in `access` ([`open_access`]), to the websocket listener on the node `listener`, which it was given last, and to what its unfinished
+/// environments may use.
+///
+/// # Errors
+///
+/// As [`keep`].
+pub async fn keep_web_side(
+    state: &AppState,
+    (instance, consumer): (i64, &str),
+    access: &Value,
+    known: &[EndpointNode],
+    listener: Option<&str>,
+) -> Result<(), JobError> {
+    let records = Records::load(state, None).await?;
+    let used = records.web_side((instance, consumer), access, known, listener);
+    keep(state, used).await
+}
+
 /// Makes sure that the Caddy of a Route's node can use the new or changed `route` before it gets it: its way to where it will
 /// really dial the upstream and, for a public Route, its own web ports from everywhere. An upstream on the node itself, or
 /// outside the fleet, needs nothing.
@@ -175,6 +194,40 @@ pub async fn open_moving_routes(
     });
     keep(state, used.collect()).await?;
     open_by(state, records, ways.opened, ways.existing).await
+}
+
+/// Opens the web ports of `to` from everywhere, before a public Route that `from` serves itself moves there with its Instance, and
+/// keeps those of `from` until the move ended: visitors come to it until its Caddy lets go.
+///
+/// # Errors
+///
+/// As [`open`].
+pub async fn open_moving_web(state: &AppState, from: &str, to: &str) -> Result<(), JobError> {
+    let records = Records::load(state, None).await?;
+    let (kept, opened) = (
+        records.public_web(from, false),
+        records.public_web(to, false),
+    );
+    keep(state, kept).await?;
+    open_by(state, records, opened, Vec::new()).await
+}
+
+/// Opens `destination` to every node that runs an Instance, or its workers, with database server `server` attached, before it moves
+/// there and answers at `address`. Those ways to it where it is now stay until the move ended.
+///
+/// # Errors
+///
+/// As [`open`].
+pub async fn open_moving_server(
+    state: &AppState,
+    server: i64,
+    destination: &str,
+    address: &str,
+) -> Result<(), JobError> {
+    let records = Records::load(state, None).await?;
+    let opened = records.moved_server(server, destination, address);
+    keep(state, records.current_server(server)).await?;
+    open_by(state, records, opened, Vec::new()).await
 }
 
 /// Makes sure that the sites `node` serves now still reach their upstreams once it holds the Cluster configuration that the

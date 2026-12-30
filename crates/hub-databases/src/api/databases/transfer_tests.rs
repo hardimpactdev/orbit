@@ -1,6 +1,9 @@
 //! `database:server:transfer` against a scripted agent: admission, the ordered cold move, the ownership switch and the
 //! rebind of attached Instances, the rollback before the switch, and the failures after it.
 
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
@@ -9,10 +12,13 @@ use serde_json::{Value, json};
 
 use super::{action, ddb};
 use crate::api::tests::{TestState, assert_operations_hold_none_of, call, finished, state};
-use crate::db::{self, instances as idb};
+use crate::db::{self, held_paths, instances as idb};
 use crate::operations;
+use orbit_hub_core::firewall::exposures::{Reason, Records, refresh};
+use orbit_hub_core::firewall::{fake, paths, snapshot};
 use orbit_hub_core::testing::wire;
 use orbit_hub_test_support::databases::active_agent_pg_server;
+use orbit_proto::firewall::{Snapshot, exposure::Source};
 
 const SHA256: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
@@ -782,4 +788,339 @@ async fn a_copy_that_an_earlier_hub_recorded_is_the_one_that_is_imported(app: Ap
         moves.iter().all(|moved| moved.contains("deleted")),
         "{moves:?}"
     );
+}
+
+/// How often the web side of [`consumers`]'s Instance on `web` still fails after it may have written its `.env`.
+static LATE_FAILURES: AtomicUsize = AtomicUsize::new(0);
+
+fn web_rewrite_fails(node: &str, kind: &str, params: &Value) -> Result<Value, ActionError> {
+    let fails = || {
+        let once_less = |left: usize| left.checked_sub(1);
+        LATE_FAILURES
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, once_less)
+            .is_ok()
+    };
+    if node == "web" && kind == action::INSTANCE_CONNECTION_ENVIRONMENT && fails() {
+        return Err(ActionError::coded(
+            "instance.environment_failed",
+            "units failed",
+        ));
+    }
+    moved(node, kind, params)
+}
+
+fn late_failing_app() -> Application {
+    crate::app::testing_with(|s| with(web_rewrite_fails, s))
+}
+
+const DB: &str = "10.0.0.5";
+const DB2: &str = "10.0.0.6";
+const WEB: &str = "10.0.0.11";
+const WORKER: &str = "10.0.0.12";
+
+/// [`fleet`] with strict access on both database nodes, a second Instance that attaches `shop` with its web side on `web` and its
+/// workers on `worker`, and node `peer`, which attaches nothing. Answers both Instances.
+async fn consumers(s: &TestState) -> [i64; 2] {
+    let local = fleet(s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let now = Utc::now();
+    for (node, address) in [("web", WEB), ("worker", WORKER), ("peer", "10.0.0.13")] {
+        db::insert_node(node, address, &[], now).await.unwrap();
+        db::record_seal_key(node, &agent.seal_key(node))
+            .await
+            .unwrap();
+        crate::presence::test_seen(node, "0.1.0", now)
+            .await
+            .unwrap();
+        db::access::set_address(node, Some(address)).await.unwrap();
+    }
+    let split = crate::api::tests::instance_on("web", "blog", "laravel-app", "active").await;
+    idb::set_worker_node(split, Some("worker"), now)
+        .await
+        .unwrap();
+    let shop = ddb::targets(local).await.unwrap()[0].database.id;
+    ddb::set_target(split, "DB", shop, now).await.unwrap();
+    let mut env = idb::get(local).await.unwrap().unwrap().environment;
+    env.insert("DB_HOST".into(), json!(DB));
+    idb::set_environment(split, &env, now).await.unwrap();
+    for (node, address) in [("db", DB), ("db2", DB2)] {
+        db::access::set_address(node, Some(address)).await.unwrap();
+        agent.keep_firewall(node, fake::Node::default());
+        fake::announce_strict(s, node).await;
+    }
+    refresh(s).await;
+    assert_eq!(admitted(s, "db"), addresses([WEB, WORKER]));
+    assert_eq!(admitted(s, "db2"), BTreeSet::new());
+    [local, split]
+}
+
+fn addresses<const N: usize>(all: [&str; N]) -> BTreeSet<String> {
+    all.map(str::to_owned).into()
+}
+
+/// Whom `snapshot` lets in to the database server.
+fn admits(snapshot: &Snapshot) -> BTreeSet<String> {
+    let exposures = snapshot.exposures.iter().filter(|e| e.port.get() == 5432);
+    let sets = exposures.map(|exposure| match &exposure.source {
+        Source::Set(set) => &snapshot.source_sets[set],
+        Source::Any => panic!("a database is never open to everyone: {exposure:?}"),
+    });
+    sets.flatten().map(ToString::to_string).collect()
+}
+
+/// Whom `node` lets in, in the snapshot it applied last.
+fn admitted(s: &TestState, node: &str) -> BTreeSet<String> {
+    let agent = s.bus.agent().unwrap();
+    let held = agent.firewall(node, |f| f.held.clone());
+    held.as_ref().map(admits).unwrap_or_default()
+}
+
+/// [`moves`] without the orders about a firewall.
+fn work(s: &TestState) -> Vec<(String, String)> {
+    let mut moves = moves(s);
+    moves.retain(|(_, kind)| !kind.starts_with("firewall."));
+    moves
+}
+
+/// Whom the snapshots sent to `node` before the first order of `kind` let in, each once.
+fn before(s: &TestState, kind: &str, node: &str) -> Vec<BTreeSet<String>> {
+    let runs = s.bus.agent().unwrap().runs();
+    let end = runs.iter().position(|run| run.kind == kind).unwrap();
+    let sent = runs[..end]
+        .iter()
+        .filter(|run| run.node == node && run.kind == action::FIREWALL_APPLY);
+    let sent = sent.map(|run| {
+        let snapshot = serde_json::from_value(run.params["snapshot"].clone());
+        admits(&snapshot.unwrap())
+    });
+    let mut sent: Vec<_> = sent.collect();
+    sent.dedup();
+    sent
+}
+
+/// A destination that takes no firewall, or whose operator denies one worker, refuses the move before anything stops: the server
+/// runs where it did, with its record and its consumers' as they were, and no path is left.
+#[laravel::test(app = moving_app)]
+async fn a_strict_destination_that_admits_no_consumer_stops_nothing(app: Application) {
+    let s = state(&app).await;
+    let instances = consumers(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let records = async || {
+        let server = server().await;
+        let mut hosts = Vec::new();
+        for id in instances {
+            let env = idb::get(id).await.unwrap().unwrap().environment;
+            hosts.push(env["DB_HOST"].clone());
+        }
+        (server.node, server.address, server.status, hosts)
+    };
+    let as_it_was = records().await;
+    let refused = async || {
+        let done = transfer(&s).await;
+        assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+        assert!(done.to_string().contains("db2"), "{done}");
+        assert_eq!(work(&s), []);
+        assert_eq!(records().await, as_it_was);
+        assert_eq!(held_paths::list().await.unwrap(), []);
+        assert_eq!(admitted(&s, "db"), addresses([WEB, WORKER]));
+    };
+    agent.firewall("db2", |f| f.fails = Some("firewall.apply_failed"));
+    refused().await;
+    agent.firewall("db2", |f| f.fails = None);
+    let deny = db::firewall::NewRule {
+        node: "db2",
+        action: "deny",
+        port: "5432",
+        protocol: "tcp",
+        source: WORKER,
+        label: None,
+    };
+    let deny = db::firewall::insert(&deny, Utc::now()).await.unwrap();
+    db::sql("UPDATE firewall_rules SET status = 'active', held = 1 WHERE id = ?1")
+        .unwrap()
+        .bind(deny)
+        .statement()
+        .await
+        .unwrap();
+    snapshot::deliver(&s, "db2").await.unwrap();
+    refused().await;
+    refresh(&s).await;
+    assert_eq!(admitted(&s, "db2"), BTreeSet::new());
+}
+
+/// Every node with an attached Instance, a worker's too, gets in at the destination before the source stops, and at the source until
+/// the move ended. A node without one never does. What another server on the source gives stays.
+#[laravel::test(app = moving_app)]
+async fn a_strict_destination_admits_every_consumer_before_the_source_stops(app: Application) {
+    let s = state(&app).await;
+    let [_, split] = consumers(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let now = Utc::now();
+    let other = ddb::upsert_server("other", "pgsql", "db", "18", 5433, now).await;
+    let other = other.unwrap().unwrap();
+    ddb::set_server_active(other, DB, None, now).await.unwrap();
+    let cache = ddb::NewDatabase {
+        slug: "cache",
+        driver: "pgsql",
+        server_id: other,
+        database: "cache",
+        locale: None,
+        username: "cache",
+        password: "synthetic",
+        acl_rules: None,
+    };
+    let cache = ddb::insert_database(&cache, now).await.unwrap().unwrap();
+    ddb::set_database_status(cache, "active", now)
+        .await
+        .unwrap();
+    ddb::set_target(split, "CACHE", cache, now).await.unwrap();
+    let mut env = idb::get(split).await.unwrap().unwrap().environment;
+    env.extend([
+        ("CACHE_HOST".into(), json!(DB)),
+        ("CACHE_PORT".into(), json!("5433")),
+    ]);
+    idb::set_environment(split, &env, now).await.unwrap();
+    refresh(&s).await;
+
+    agent.hold_kind(action::DATABASE_SERVER_TRANSFER_RETIRE);
+    let (status, res) = start(&s, "db2").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    agent.wait_for_held_receipt().await;
+    refresh(&s).await;
+    let all = addresses([DB, WEB, WORKER]);
+    let export = action::DATABASE_SERVER_TRANSFER_EXPORT;
+    assert_eq!(before(&s, export, "db2"), [BTreeSet::new(), all.clone()]);
+    assert_eq!(server().await.node, "db2");
+    assert_eq!(admitted(&s, "db"), addresses([WEB, WORKER]), "still");
+    s.bus.release_held();
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+
+    assert_eq!(held_paths::list().await.unwrap(), []);
+    refresh(&s).await;
+    assert_eq!(admitted(&s, "db2"), all);
+    assert_eq!(admitted(&s, "db"), BTreeSet::new());
+    let held = agent.firewall("db", |f| f.held.clone()).unwrap();
+    let ports: Vec<u16> = held.exposures.iter().map(|e| e.port.get()).collect();
+    assert_eq!(ports, [5433]);
+}
+
+/// The caller cancels while the destination imports, and that node stops.
+fn import_cancelled(node: &str, kind: &str, params: &Value) -> Result<Value, ActionError> {
+    if kind == action::DATABASE_SERVER_TRANSFER_IMPORT {
+        return Err(ActionError::coded(orbit_proto::rpc::CANCELLED, "stopped"));
+    }
+    moved(node, kind, params)
+}
+
+fn import_cancelled_app() -> Application {
+    crate::app::testing_with(|s| with(import_cancelled, s))
+}
+
+/// A cancelled move takes back what it opened, and the source has its consumers' paths throughout.
+#[laravel::test(app = import_cancelled_app)]
+async fn a_cancelled_move_closes_the_destination_again(app: Application) {
+    let s = state(&app).await;
+    consumers(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    agent.hold_kind(action::DATABASE_SERVER_TRANSFER_RESTORE);
+    let (status, res) = start(&s, "db2").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    agent.wait_for_held_receipt().await;
+    refresh(&s).await;
+    assert_eq!(admitted(&s, "db2"), addresses([DB, WEB, WORKER]));
+    assert_eq!(admitted(&s, "db"), addresses([WEB, WORKER]));
+    s.bus.release_held();
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "cancelled", "{done}");
+    let back = server().await;
+    assert_eq!((back.node.as_str(), back.status.as_str()), ("db", "active"));
+    assert_eq!(held_paths::list().await.unwrap(), []);
+    refresh(&s).await;
+    assert_eq!(admitted(&s, "db2"), BTreeSet::new());
+    assert_eq!(admitted(&s, "db"), addresses([WEB, WORKER]));
+}
+
+/// The Instances whose unfinished environment opens a path to `node`.
+async fn unfinished(s: &TestState, node: &str) -> BTreeSet<i64> {
+    let records = Records::load(s, None).await.unwrap();
+    let derived = records.derive(records.node(node).unwrap());
+    let reasons = derived.exposures.into_iter().flat_map(|e| e.reasons);
+    let unfinished = reasons.filter_map(|reason| match reason {
+        Reason::Unfinished(id) => Some(id),
+        _ => None,
+    });
+    unfinished.collect()
+}
+
+/// The Instances and `DB_HOST`s that the environment orders since the first `skip` runs wrote.
+fn rewrites(s: &TestState, skip: usize) -> Vec<(i64, String)> {
+    let runs = s.bus.agent().unwrap().runs().into_iter().skip(skip);
+    let sent = runs.filter(|run| run.kind == action::INSTANCE_CONNECTION_ENVIRONMENT);
+    let written = sent.map(|run| {
+        let id = run.params["instance_id"].as_i64().unwrap();
+        let set = run.params["environment"]["set"].as_array().unwrap().clone();
+        let host = set.into_iter().find(|line| line["key"] == "DB_HOST");
+        let host = host.map_or(Value::Null, |mut line| line["value"].take());
+        (id, host.as_str().unwrap_or_default().to_owned())
+    });
+    written.collect()
+}
+
+/// An attached Instance whose rewrite fails after it may have written keeps its path to the new address as its own, until a rewrite
+/// of it succeeds: the next try, or the next move, also one back to the address on its record. The other Instance is left alone.
+#[laravel::test(app = late_failing_app)]
+async fn a_late_failed_rewrite_keeps_its_path_until_it_is_repeated(app: Application) {
+    let s = state(&app).await;
+    let [local, split] = consumers(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let host = async |id: i64| {
+        let env = idb::get(id).await.unwrap().unwrap().environment;
+        env["DB_HOST"].as_str().unwrap().to_owned()
+    };
+
+    // Every try of the first move.
+    LATE_FAILURES.store(5, Ordering::SeqCst);
+    let done = transfer(&s).await;
+    assert_eq!(done["error_code"], "database.server_transfer_incomplete");
+    assert_eq!(LATE_FAILURES.load(Ordering::SeqCst), 0);
+    refresh(&s).await;
+    assert_eq!(unfinished(&s, "db2").await, [split].into());
+    let left = held_paths::list().await.unwrap();
+    assert!(left.iter().all(|held| held.unfinished == Some(split)));
+    assert_eq!(admitted(&s, "db2"), addresses([DB, WEB, WORKER]));
+    assert_eq!(admitted(&s, "db"), BTreeSet::new());
+    assert_eq!(
+        (host(local).await, host(split).await),
+        (DB2.into(), DB.into())
+    );
+
+    // Back: its record has that address already, and its file may have the other one.
+    let before = agent.runs().len();
+    let (status, res) = start(&s, "db").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let written = [
+        (local, DB.to_owned()),
+        (split, DB.to_owned()),
+        (split, DB.to_owned()),
+    ];
+    assert_eq!(rewrites(&s, before), written, "the web and the worker side");
+    assert!(held_paths::unfinished(split).await.unwrap().is_empty());
+    assert_eq!(held_paths::list().await.unwrap(), []);
+    refresh(&s).await;
+    assert_eq!(admitted(&s, "db2"), BTreeSet::new());
+    assert_eq!(admitted(&s, "db"), addresses([WEB, WORKER]));
+
+    // The next try of the same move settles it, and only that Instance gets its order again.
+    LATE_FAILURES.store(1, Ordering::SeqCst);
+    let before = agent.runs().len();
+    let done = transfer(&s).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let written = [local, split, split, split].map(|id| (id, DB2.to_owned()));
+    assert_eq!(rewrites(&s, before), written);
+    assert_eq!(held_paths::list().await.unwrap(), []);
+    refresh(&s).await;
+    assert_eq!(unfinished(&s, "db2").await, BTreeSet::new());
 }

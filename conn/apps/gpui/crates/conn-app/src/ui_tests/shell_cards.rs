@@ -43,7 +43,7 @@ fn lay_out(
     }
 }
 
-fn unscaled(quad: &Quad, scale: f32) -> Bounds<Pixels> {
+pub(super) fn unscaled(quad: &Quad, scale: f32) -> Bounds<Pixels> {
     let at = |v: gpui_kit::ScaledPixels| px(v.as_f32() / scale);
     Bounds::from_corners(
         point(at(quad.bounds.left()), at(quad.bounds.top())),
