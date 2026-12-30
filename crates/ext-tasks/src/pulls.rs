@@ -699,6 +699,16 @@ async fn eligible_with(
     if pull.mergeable == Some(false) {
         return Err(conflicted(pull.number));
     }
+    // A failed policy read must still be shown alongside an existing base hold.
+    if cached.is_ok()
+        && reviews.admission_refusal(task).await?.as_deref() == Some(repairs::MAIN_RED)
+        && repairs::waiting(task, repository, &pull.base.name).await?
+    {
+        return Err(Refusal::conflict(
+            repairs::MAIN_RED,
+            "The checks holding this pull request have not all passed on the base branch.",
+        ));
+    }
     if ci_gate != CiGate::AllowNoChecks || hosted {
         let read;
         let ci = match cached {

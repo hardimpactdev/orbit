@@ -724,10 +724,11 @@ pub(crate) async fn await_base(task: i64, branch: &str, checks: &[&str]) -> Resu
 
 /// Reads the base branch and checks recorded by [`await_base`], if any.
 pub(crate) async fn awaited_base(task: i64) -> Result<Option<AwaitedBase>> {
-    let raw: Option<String> = sql("SELECT base_checks FROM tasks WHERE id = ?1")?
-        .bind(task)
-        .scalar()
-        .await?;
+    let raw: Option<String> =
+        sql("SELECT base_checks FROM tasks WHERE id = ?1 AND base_checks IS NOT NULL")?
+            .bind(task)
+            .scalar()
+            .await?;
     Ok(raw.and_then(|json| serde_json::from_str(&json).ok()))
 }
 
