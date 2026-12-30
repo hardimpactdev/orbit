@@ -12,7 +12,8 @@ pub const STATE: &str = "state";
 /// One [`crate::Progress`] of a running order. The result repeats it, so nothing depends on this one.
 pub const PROGRESS: &str = "progress";
 /// One [`crate::conn::Observation`]. It is answered once every extension took it; until then the node sends it again, and
-/// nothing later of the same Instance.
+/// nothing later of the same Instance. A node keeps no list of what happened: it tells what is true of each chat now, all of
+/// it again on each connection and to each run of the Hub, so the Hub may miss the end of a run that another one followed.
 pub const CHAT: &str = "chat";
 /// One ended [`crate::ScheduleRun`]. The node keeps it until the Hub answered.
 pub const SCHEDULE_RUN: &str = "schedule-run";
@@ -43,6 +44,9 @@ pub const MODEL_FORWARDING: &str = "model-forwarding";
 pub const MODEL_ACCESS: &str = "model-access";
 /// The credential of one Instance for the AI router.
 pub const MODEL_CREDENTIAL: &str = "model-credential";
+
+/// The refusal of a request that is not what its name says. The same request never counts, so a node does not send it again.
+pub const INVALID: &str = "hub.request_invalid";
 
 /// The last token of each NATS subject `<prefix>.agent.<node>.<endpoint>` on which a node tells or asks the Hub something,
 /// and what does the same over the bus. The Hub subscribes to no other one, so none can be without its counterpart.

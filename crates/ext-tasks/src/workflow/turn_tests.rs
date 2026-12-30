@@ -1,5 +1,7 @@
 //! Failed Conn runs and deliveries of the task Instance's starting commit.
 
+use std::sync::atomic::Ordering;
+
 use super::*;
 use crate::park;
 
@@ -1143,4 +1145,99 @@ async fn hub_turn_round_delivery_of_starting_commit_keeps_round_behaviour(_app: 
         assert!(turn_pending(&store::workflow(task).await.unwrap().unwrap()));
         assert!(tasks::find(task).await.unwrap().attention.is_none());
     }
+}
+
+/// An observation of the task's active thread.
+async fn told(task: i64, id: &str, event: Event) -> Observation {
+    let mut observation = tests::observation(&thread_of(task).await, id, event);
+    observation.instance_id = u64::try_from(INSTANCE).unwrap();
+    observation
+}
+
+fn stopped(run: &str) -> Event {
+    Event::TurnStopped { run_id: run.into() }
+}
+
+/// A run that was stopped, or whose Conn Server went away, is no result: Conn is asked at once what became of it.
+#[laravel::test(app = app)]
+async fn a_stopped_run_is_decided_at_once_by_what_conn_says(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    start_claimed(&fake.host(), task).await.unwrap();
+    let running = ThreadActivity {
+        active_run_id: Some("run-1".into()),
+        ..run_answer("run-1", "running", None)
+    };
+    let asked = || fake.turn_status_reads.load(Ordering::SeqCst);
+
+    // Nothing is known while Conn Server is away, and a run that goes on after all is left alone.
+    for (answer, id) in [(None, "gone"), (Some(running), "back")] {
+        conn_answers(&fake, answer);
+        let before = asked();
+        observe(fake.host(), &told(task, id, stopped("run-1")).await)
+            .await
+            .unwrap();
+        assert_eq!(asked(), before + 1, "{id}");
+        assert_eq!(active_run(task).await, ("run-1".to_owned(), false), "{id}");
+        assert_eq!(attention(&tasks::find(task).await.unwrap()), None, "{id}");
+    }
+
+    conn_answers(&fake, Some(run_answer("run-1", "cancelled", None)));
+    let before = asked();
+    let mut other = told(task, "other", stopped("run-1")).await;
+    other.thread_id = "another-thread".into();
+    for unrelated in [other, told(task, "unrelated", stopped("run-9")).await] {
+        observe(fake.host(), &unrelated).await.unwrap();
+    }
+    assert_eq!(asked(), before, "it is not about the turn's run");
+
+    observe(fake.host(), &told(task, "stopped", stopped("run-1")).await)
+        .await
+        .unwrap();
+    assert_eq!(active_run(task).await, ("run-1".to_owned(), true));
+    turn_failures::assert_causes(task, &[("stopped", None)]).await;
+    assert_eq!(prompts(&fake).len(), 1, "it is never sent again");
+}
+
+/// The message bus was away while the turn's run ended and a later one followed: only that one's end is told. The turn is
+/// decided all the same, and an end from before the turn decides nothing.
+#[laravel::test(app = app)]
+async fn the_end_of_a_later_run_decides_the_turn_it_followed(_app: Application) {
+    let task = task_with_instance().await.id;
+    let fake = fake("awake").await;
+    start_claimed(&fake.host(), task).await.unwrap();
+    let thread = thread_of(task).await;
+    let run = |n: u32| format!("run:{thread}:{n}");
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Accepted { run_id, .. },
+        ..
+    }) = &mut workflow.step
+    else {
+        panic!("expected an accepted turn")
+    };
+    *run_id = run(2);
+    store::save(task, &workflow).await.unwrap();
+    let handoff = handoff_in(&prompts(&fake)[0]);
+    fake.receipts
+        .lock()
+        .unwrap()
+        .insert(handoff, valid_delivery());
+    conn_answers(
+        &fake,
+        Some(ThreadActivity {
+            latest_run_id: Some(run(3)),
+            ..run_answer(&run(2), "completed", None)
+        }),
+    );
+
+    let earlier = told(task, "earlier", tests::finished(&run(1))).await;
+    observe(fake.host(), &earlier).await.unwrap();
+    assert_eq!(fake.turn_status_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(active_run(task).await, (run(2), false));
+
+    let later = told(task, "later", tests::finished(&run(3))).await;
+    observe(fake.host(), &later).await.unwrap();
+    assert_delivered(task, &fake).await;
+    assert_only_reviewed(&fake).await;
 }

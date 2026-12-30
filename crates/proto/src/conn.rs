@@ -102,6 +102,50 @@ pub enum Event {
     Cleared {
         request_id: String,
     },
+    /// The run `run_id` was stopped in Conn, or its Conn Server went away under it. It is no result: the Hub asks Conn what
+    /// became of the run. Only the message bus carries it ([`crate::ask::CHAT`]).
+    TurnStopped {
+        run_id: String,
+    },
+}
+
+/// What stands for Conn's own words in an [`Event::WaitRefused`] that tells only the status.
+pub const WAIT_REFUSED: &str = "Conn Server refused to report when the agent's work settles.";
+
+impl Event {
+    /// The event without the text that Conn Server is free to choose. `word` leaves an error's class or code only when it is
+    /// one plain word. This is all that a node tells over the message bus, and what the Hub knows an event by, whichever
+    /// way it came.
+    #[must_use]
+    pub fn status(&self, word: impl Fn(&str) -> Option<String>) -> Self {
+        let mut event = self.clone();
+        match &mut event {
+            Self::TurnFailed {
+                error_class,
+                error_code,
+                ..
+            } => {
+                for text in [error_class, error_code] {
+                    *text = text.as_deref().and_then(&word);
+                }
+            }
+            Self::WaitRefused { message, .. } => WAIT_REFUSED.clone_into(message),
+            _ => {}
+        }
+        event
+    }
+}
+
+/// Whether the run `later` came after `run` on the same thread, by Conn's `run:<thread>:<n>`. `run` has ended then.
+#[must_use]
+pub fn is_later_run(later: &str, run: &str) -> bool {
+    let place = |run: &str| {
+        let (thread, n) = run.strip_prefix("run:")?.rsplit_once(':')?;
+        Some((thread.to_owned(), n.parse::<u64>().ok()?))
+    };
+    place(later)
+        .zip(place(run))
+        .is_some_and(|((a, later), (b, run))| a == b && later > run)
 }
 
 /// The largest receipt file a node reads, in bytes. A larger one reads as [`ReceiptFile::Invalid`].
@@ -569,4 +613,47 @@ pub struct HistoryChildrenPage {
     pub children: Vec<HistoryChild>,
     pub next_cursor: Option<String>,
     pub has_more: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_later_run_is_one_of_the_same_thread_with_a_higher_number() {
+        assert!(is_later_run("run:a:b:10", "run:a:b:9"));
+        for (later, run) in [
+            ("run:a:1", "run:a:1"),
+            ("run:a:1", "run:a:2"),
+            ("run:b:2", "run:a:1"),
+            ("run-2", "run-1"),
+            ("run:a:x", "run:a:1"),
+        ] {
+            assert!(!is_later_run(later, run), "{later} {run}");
+        }
+    }
+
+    #[test]
+    fn a_status_keeps_no_text_that_conn_server_chose() {
+        let word = |text: &str| (!text.contains(' ')).then(|| text.to_owned());
+        let failed = |class: &str, code: Option<&str>| Event::TurnFailed {
+            run_id: "r1".into(),
+            error_class: Some(class.into()),
+            error_code: code.map(str::to_owned),
+            error_reason: Some(TurnFailureReason::ServerError),
+        };
+        let told = failed("provider_error", Some("some words")).status(word);
+        assert_eq!(told, failed("provider_error", None));
+        let refused = |message: &str| Event::WaitRefused {
+            run_id: "r1".into(),
+            message: message.into(),
+        };
+        assert_eq!(refused("some words").status(word), refused(WAIT_REFUSED));
+        let stopped = Event::TurnStopped {
+            run_id: "r1".into(),
+        };
+        assert_eq!(stopped.status(word), stopped);
+        let wire = serde_json::json!({"type": "turn_stopped", "run_id": "r1"});
+        assert_eq!(serde_json::to_value(&stopped).unwrap(), wire);
+    }
 }

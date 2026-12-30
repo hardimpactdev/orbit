@@ -99,7 +99,8 @@ pub fn answer_chats(state: &AppState) {
 }
 
 /// Which event of a node's Instance an observation tells. Not how it tells it: an agent that starts anew tells what it finds
-/// again, at another time and as part of its first look, and that is the same event.
+/// again, at another time and as part of its first look, and over the bus it leaves out Conn Server's own words. That is the
+/// same event.
 fn identity(observation: &conn::Observation) -> anyhow::Result<String> {
     let conn::Observation {
         instance_id: _,
@@ -111,7 +112,8 @@ fn identity(observation: &conn::Observation) -> anyhow::Result<String> {
         initial: _,
         event,
     } = observation;
-    let told = serde_json::to_vec(&(thread_id, delegated, event_id, event))?;
+    let status = event.status(orbit_redact::plain_word);
+    let told = serde_json::to_vec(&(thread_id, delegated, event_id, status))?;
     Ok(HEXLOWER.encode(&Sha256::digest(told)))
 }
 
@@ -1537,6 +1539,42 @@ mod tests {
             }
         }
         assert_eq!(told(), 0);
+
+        // A node leaves Conn Server's own words out over the bus.
+        for (event, status) in [
+            (
+                conn::Event::WaitRefused {
+                    run_id: "r1".into(),
+                    message: "synthetic words".into(),
+                },
+                conn::Event::WaitRefused {
+                    run_id: "r1".into(),
+                    message: conn::WAIT_REFUSED.into(),
+                },
+            ),
+            (
+                conn::Event::TurnFailed {
+                    run_id: "r1".into(),
+                    error_class: Some("provider_error".into()),
+                    error_code: Some("synthetic words".into()),
+                    error_reason: None,
+                },
+                conn::Event::TurnFailed {
+                    run_id: "r1".into(),
+                    error_class: Some("provider_error".into()),
+                    error_code: None,
+                    error_reason: None,
+                },
+            ),
+        ] {
+            let on = |event| conn::Observation {
+                event,
+                ..observation(id, "words")
+            };
+            tell("n1", &on(event), false).await;
+            tell("n1", &on(status), true).await;
+            assert_eq!(told(), 1);
+        }
 
         // Over both at the same moment.
         let moment = observation(id, "moment");

@@ -1,5 +1,11 @@
 //! Follows Conn's sidecar stream and forwards its observations to the Hub.
+//!
+//! [`Relay::follow`] does so over NATS, which stores each observation. [`Relay::follow_bus`] does so over the message bus,
+//! which stores nothing: it tells what is true of each chat now ([`chats`]). No shipped agent calls it yet.
 
+#[cfg(test)]
+mod bus_tests;
+mod chats;
 #[cfg(test)]
 mod delivery_tests;
 mod history;
@@ -14,6 +20,10 @@ use anyhow::Context as _;
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
+use orbit_bus_client::client::{Delivery, Event as FeedEvent, Feed};
+use orbit_bus_client::proto::fleet::{self, Notice};
+use orbit_bus_client::{Client, Error as BusError};
+use orbit_proto::ask;
 use orbit_proto::conn::{
     self, Event, Inventory, Observation, ReceiptFile, TurnFailureReason, Work,
 };
@@ -27,6 +37,7 @@ use serde::Deserialize;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use chats::{Chats, Hub};
 pub use history::OVERSIZED as HISTORY_OVERSIZED;
 pub use http::Session;
 use http::WaitEnd;
@@ -72,6 +83,11 @@ const ANSWERED: usize = 1024;
 const MAX_SNAPSHOT_EVENTS: usize = 16_384;
 /// The whole of one `task.work` call: the session and Conn Server's read of up to 32 checkouts.
 const WORK_DEADLINE: Duration = Duration::from_secs(20);
+/// How long nothing may listen at a Conn Server before its runs count as stopped. A restart takes less, and says itself what
+/// it stopped.
+const GONE: Duration = Duration::from_secs(10);
+/// How long the Hub may take to name the Instances over the message bus.
+const INVENTORY: Duration = Duration::from_secs(10);
 pub use orbit_proto::conn::MAX_RECEIPT_BYTES;
 
 /// Agent-local access to a task Instance.
@@ -113,6 +129,10 @@ pub struct Relay<I> {
     workspace: &'static str,
     /// Settle waits one Instance's stream holds open at once.
     wait_slots: usize,
+    /// [`GONE`].
+    gone_after: Duration,
+    /// The first pause after the Hub did not take an observation over the message bus.
+    bus_pause: Duration,
 }
 
 impl<I> Relay<I> {
@@ -121,6 +141,8 @@ impl<I> Relay<I> {
             instances,
             workspace,
             wait_slots: MAX_WAITS,
+            gone_after: GONE,
+            bus_pause: chats::PAUSE,
             http: orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(45))
                 .build()?,
         })
@@ -345,8 +367,7 @@ impl<I: Instances> Relay<I> {
             subject: conn::observation_subject(prefix, node),
             connection: connection.clone(),
         };
-        let mut workers = JoinSet::new();
-        let mut active = HashMap::new();
+        let mut workers = Workers::default();
         loop {
             connection.wait_for(|(_, online)| *online).await?;
             let get_inventory = async {
@@ -361,23 +382,11 @@ impl<I: Instances> Relay<I> {
                 inventory = get_inventory => inventory,
             };
             match inventory {
-                Ok(inventory) => {
-                    let wanted: HashSet<_> = inventory.instances.into_iter().collect();
-                    active.retain(|id, worker: &mut tokio::task::AbortHandle| {
-                        if wanted.contains(id) && !worker.is_finished() {
-                            return true;
-                        }
-                        worker.abort();
-                        false
-                    });
-                    for id in wanted {
-                        active.entry(id).or_insert_with(|| {
-                            let relay = self.clone();
-                            let publisher = publisher.clone();
-                            workers.spawn(async move { relay.relay_instance(id, &publisher).await })
-                        });
-                    }
-                }
+                Ok(inventory) => workers.keep(inventory, |id| {
+                    let relay = self.clone();
+                    let publisher = publisher.clone();
+                    async move { relay.relay_instance(id, &publisher).await }
+                }),
                 Err(error) => {
                     tracing::warn!(%error, "Conn inventory unavailable");
                     // Retry a failed transport read. Idle subscriptions wait on changes.
@@ -392,13 +401,64 @@ impl<I: Instances> Relay<I> {
             tokio::select! {
                 change = connection.changed() => change?,
                 change = changes.next() => { change.context("Conn inventory notifications ended")?; }
-                result = workers.join_next(), if !workers.is_empty() => {
-                    if let Some(Err(error)) = result
-                        && !error.is_cancelled()
-                    {
-                        tracing::warn!("Conn subscription worker ended");
+                () = workers.ended() => {}
+            }
+        }
+    }
+
+    /// Follows the Instances that the Hub names over the message bus, and tells it there of their chats. It asks for the names
+    /// on each connection, of each run of the Hub, and when they changed. `node` is the node's identity (`nodes.id`).
+    ///
+    /// # Errors
+    /// The bus refused the notices, or the client ended.
+    pub async fn follow_bus(self: Arc<Self>, client: Client, node: &str) -> Result<(), BusError> {
+        let mut notices = client.subscribe(&Notice::Instances.subject(node)).await?;
+        let names = fleet::to_hub(ask::CONN_INVENTORY, node);
+        let subject: Arc<str> = fleet::to_hub(ask::CHAT, node).into();
+        let mut hub = Hub::of(&client);
+        let mut workers = Workers::default();
+        loop {
+            let on = hub.reach();
+            if on.is_none() {
+                hub.moved(on).await;
+                continue;
+            }
+            let answer = tokio::select! {
+                biased;
+                () = hub.moved(on) => continue,
+                answer = client.call(&names, Default::default(), INVENTORY) => answer,
+            };
+            let inventory = answer
+                .map_err(|error| error.code().unwrap_or("bus.lost").to_owned())
+                .and_then(|names| {
+                    serde_json::from_slice(&names).map_err(|_| "it is unreadable".to_owned())
+                });
+            match inventory {
+                Ok(inventory) => workers.keep(inventory, |id| {
+                    let (relay, client) = (Arc::clone(&self), client.clone());
+                    let subject = Arc::clone(&subject);
+                    async move {
+                        let chats = Chats::new(relay.bus_pause);
+                        tokio::join!(
+                            relay.relay_instance(id, &chats),
+                            chats.tell(&client, &subject)
+                        );
                     }
+                }),
+                Err(error) => {
+                    tracing::warn!(%error, "Conn inventory unavailable");
+                    tokio::select! {
+                        () = hub.moved(on) => {}
+                        change = noticed(&mut notices) => change?,
+                        () = tokio::time::sleep(RETRY) => {}
+                    }
+                    continue;
                 }
+            }
+            tokio::select! {
+                () = hub.moved(on) => {}
+                change = noticed(&mut notices) => change?,
+                () = workers.ended() => {}
             }
         }
     }
@@ -409,6 +469,8 @@ impl<I: Instances> Relay<I> {
         // The next session replaces one Conn refused for a wait.
         let mut renewing = false;
         let mut delay = RETRY;
+        // Since when nothing listens at the Conn Server.
+        let mut gone: Option<Instant> = None;
         loop {
             if let Some(current) = &session {
                 let mut sink = Sink {
@@ -420,6 +482,12 @@ impl<I: Instances> Relay<I> {
                 if synchronized {
                     delay = RETRY;
                 }
+                if !matches!(error, http::EventError::Unreachable) {
+                    gone = None;
+                } else if gone.get_or_insert_with(Instant::now).elapsed() >= self.gone_after {
+                    publisher.unreachable();
+                }
+                publisher.commit();
                 if matches!(error, http::EventError::Auth) {
                     renewing = state.reauth.is_some();
                     session = None;
@@ -462,11 +530,14 @@ impl<I: Instances> Relay<I> {
         let mut waits = Waits::default();
         let mut data = None;
         let mut snapshot = Some(Vec::new());
+        // The runs in it that go on or were stopped, as the end each comes to, and whether it goes on.
+        let mut runs: Vec<(Observation, bool)> = Vec::new();
         let end = loop {
             // A settle held for its run's end event goes out now that the end has.
             for (open, run) in std::mem::take(&mut sink.state.released) {
                 sink.publish_settle(&open, run).await;
             }
+            sink.publisher.commit();
             waits.open(&self.http, observe, sink.state, self.wait_slots);
             tokio::select! {
                 line = lines.next() => {
@@ -490,22 +561,34 @@ impl<I: Instances> Relay<I> {
                     match event.notification {
                         Notification::Synchronized { .. } => {
                             if let Some(initial) = snapshot.take() {
-                                sink.reconcile(initial, event.occurred_at).await;
+                                let runs = std::mem::take(&mut runs);
+                                sink.synchronize(initial, runs, event.occurred_at).await;
                             }
                         }
-                        // An interrupted run is not relayed, but it ended: a settle held for it
-                        // goes out.
-                        Notification::Thread(WireThread {
-                            thread_id,
-                            event: WireKind::TurnInterrupted { run_id },
-                            ..
-                        }) => sink.state.end_seen(&thread_id, &run_id),
                         Notification::Thread(thread) => {
+                            // A settle held for an interrupted run goes out, for the run ended.
+                            if let WireKind::TurnInterrupted { run_id } = &thread.event {
+                                sink.state.end_seen(&thread.thread_id, run_id);
+                            }
+                            let goes_on = matches!(thread.event, WireKind::TurnStarted { .. });
                             let Some(observation) =
                                 thread.observation(sink.id, event.event_id, event.occurred_at)
                             else {
                                 continue;
                             };
+                            if matches!(observation.event, Event::TurnStopped { .. }) {
+                                if !O::RUNS {
+                                    continue;
+                                }
+                                if snapshot.is_none() {
+                                    sink.run(observation, goes_on).await;
+                                } else if runs.len() == MAX_SNAPSHOT_EVENTS {
+                                    break http::EventError::Disconnected;
+                                } else {
+                                    runs.push((observation, goes_on));
+                                }
+                                continue;
+                            }
                             if let Some(snapshot) = &mut snapshot {
                                 if snapshot.len() == MAX_SNAPSHOT_EVENTS {
                                     break http::EventError::Disconnected;
@@ -660,9 +743,72 @@ async fn wait_settled(
     }
 }
 
-/// Where a relay stores its observations: the Hub's JetStream subject.
+/// The next time the Instances of the node changed.
+async fn noticed(notices: &mut Feed<Delivery>) -> Result<(), BusError> {
+    // A new connection asks for the names by itself.
+    while !matches!(notices.next().await?, FeedEvent::Item(_)) {}
+    Ok(())
+}
+
+/// The workers that each follow one Instance.
+#[derive(Default)]
+struct Workers {
+    tasks: JoinSet<()>,
+    active: HashMap<u64, tokio::task::AbortHandle>,
+}
+
+impl Workers {
+    /// Leaves one worker for each Instance of `inventory`: those that run stay, and `follow` starts the others.
+    fn keep<F>(&mut self, inventory: Inventory, follow: impl Fn(u64) -> F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let wanted: HashSet<_> = inventory.instances.into_iter().collect();
+        self.active.retain(|id, worker| {
+            if wanted.contains(id) && !worker.is_finished() {
+                return true;
+            }
+            worker.abort();
+            false
+        });
+        for id in wanted {
+            let tasks = &mut self.tasks;
+            self.active
+                .entry(id)
+                .or_insert_with(|| tasks.spawn(follow(id)));
+        }
+    }
+
+    /// Waits until one ended. Never returns without one.
+    async fn ended(&mut self) {
+        match self.tasks.join_next().await {
+            Some(Err(error)) if !error.is_cancelled() => {
+                tracing::warn!("Conn subscription worker ended");
+            }
+            Some(_) => {}
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// Where a relay leaves its observations: the Hub's JetStream subject, or [`Chats`] for the message bus.
 trait Outbox: Sync {
+    /// Whether it also takes the runs that go on or were stopped.
+    const RUNS: bool = false;
+
     fn publish(&self, observation: &Observation) -> impl Future<Output = ()> + Send;
+
+    /// A run goes on. `stop` is what is true of it once its Conn Server is gone.
+    fn running(&self, _stop: Observation) {}
+
+    /// Conn told of all its chats, and `seen` are they, each with whether a run of it goes on.
+    fn synchronized(&self, _seen: &HashMap<String, bool>) {}
+
+    /// Nothing listens at the Conn Server any more.
+    fn unreachable(&self) {}
+
+    /// Everything that was left here is true together now.
+    fn commit(&self) {}
 }
 
 impl Outbox for Publisher {
@@ -733,14 +879,9 @@ impl State {
     /// Whether the relay has seen `run`'s end on `thread`, or the end of a later run of the
     /// thread (Conn's `run:<thread>:<n>`), so `run` has ended too.
     fn ended(&self, thread: &str, run: &str) -> bool {
-        let prefix = format!("run:{thread}:");
-        let ordinal = |run: &str| {
-            run.strip_prefix(&prefix)
-                .and_then(|n| n.parse::<u64>().ok())
-        };
         self.ends.get(thread).is_some_and(|ends| {
             ends.iter()
-                .any(|end| end == run || ordinal(end).zip(ordinal(run)).is_some_and(|(e, r)| e > r))
+                .any(|end| end == run || conn::is_later_run(end, run))
         })
     }
 
@@ -836,6 +977,37 @@ impl<O: Outbox> Sink<'_, O> {
             ..open.end.clone()
         })
         .await;
+    }
+
+    /// [`Self::reconcile`], and then the runs that go on or were stopped.
+    async fn synchronize(
+        &mut self,
+        snapshot: Vec<Observation>,
+        runs: Vec<(Observation, bool)>,
+        at: DateTime<Utc>,
+    ) {
+        let mut seen = HashMap::new();
+        if O::RUNS {
+            let told = snapshot.iter().map(|it| (it.thread_id.clone(), false));
+            seen.extend(told);
+            for (run, goes_on) in &runs {
+                *seen.entry(run.thread_id.clone()).or_default() |= goes_on;
+            }
+        }
+        self.reconcile(snapshot, at).await;
+        for (run, goes_on) in runs {
+            self.run(run, goes_on).await;
+        }
+        self.publisher.synchronized(&seen);
+    }
+
+    /// A run goes on or was stopped, for an outbox with [`Outbox::RUNS`]. `stop` is the end it comes to.
+    async fn run(&mut self, stop: Observation, goes_on: bool) {
+        if goes_on {
+            self.publisher.running(stop);
+        } else {
+            self.publisher.publish(&stop).await;
+        }
     }
 
     async fn reconcile(&mut self, snapshot: Vec<Observation>, at: DateTime<Utc>) {
@@ -1010,6 +1182,10 @@ struct WireThread {
     rename_all_fields = "camelCase"
 )]
 enum WireKind {
+    /// Not relayed; it shows an [`Outbox`] which run goes on.
+    TurnStarted {
+        run_id: String,
+    },
     TurnFinished {
         run_id: String,
     },
@@ -1021,7 +1197,7 @@ enum WireKind {
         #[serde(default)]
         error_reason: Option<TurnFailureReason>,
     },
-    /// Not relayed; the relay only notes that the run ended.
+    /// Only for an outbox with [`Outbox::RUNS`]; otherwise the relay only notes that the run ended.
     TurnInterrupted {
         run_id: String,
     },
@@ -1046,7 +1222,7 @@ impl WireThread {
     fn observation(
         self,
         instance_id: u64,
-        event_id: String,
+        mut event_id: String,
         occurred_at: DateTime<Utc>,
     ) -> Option<Observation> {
         if event_id.is_empty()
@@ -1058,6 +1234,7 @@ impl WireThread {
         if !wire_id(&self.thread_id) {
             return None;
         }
+        let stopped = |run_id: String| file_id(&run_id).then_some(Event::TurnStopped { run_id });
         let event = match self.event {
             WireKind::TurnFinished { run_id } => Event::TurnFinished { run_id },
             WireKind::TurnFailed {
@@ -1085,8 +1262,12 @@ impl WireThread {
                 }
             }
             WireKind::InputResolved { request_id } => Event::Cleared { request_id },
-            // Noted by the stream, never relayed.
-            WireKind::TurnInterrupted { .. } => return None,
+            WireKind::TurnInterrupted { run_id } => stopped(run_id)?,
+            // What it comes to when nobody says how it ended.
+            WireKind::TurnStarted { run_id } => {
+                event_id = format!("{}:conn_server_stopped:{run_id}", self.thread_id);
+                stopped(run_id)?
+            }
         };
         let request_id = match &event {
             Event::Input { request_id, .. }
@@ -1118,7 +1299,7 @@ fn wire_id(id: &str) -> bool {
 mod tests {
     use super::*;
 
-    mod fake_conn {
+    pub(super) mod fake_conn {
         //! A Conn Server stand-in: an event stream the test writes, and `/mcp` whose
         //! `conn_thread_wait` calls the test answers one by one.
 
@@ -1163,6 +1344,27 @@ mod tests {
             pub streams: mpsc::UnboundedReceiver<mpsc::UnboundedSender<String>>,
             pub waits: mpsc::UnboundedReceiver<Wait>,
             pub calls: Arc<Calls>,
+            router: Router,
+            server: tokio::task::JoinHandle<()>,
+        }
+
+        fn serve(listener: tokio::net::TcpListener, router: Router) -> tokio::task::JoinHandle<()> {
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() })
+        }
+
+        impl Conn {
+            /// Nothing listens there any more. The test ends the streams that are open.
+            pub async fn stop(&mut self) {
+                self.server.abort();
+                let _ = (&mut self.server).await;
+            }
+
+            /// Listens again where it did before.
+            pub async fn restart(&mut self) {
+                let address = self.origin.strip_prefix("http://").unwrap();
+                let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+                self.server = serve(listener, self.router.clone());
+            }
         }
 
         pub async fn start() -> Conn {
@@ -1179,8 +1381,9 @@ mod tests {
                 });
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
-            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
             Conn {
+                server: serve(listener, router.clone()),
+                router,
                 origin,
                 streams: stream_rx,
                 waits: wait_rx,

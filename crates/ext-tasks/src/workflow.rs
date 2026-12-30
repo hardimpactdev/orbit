@@ -19,7 +19,10 @@ use orbit_extension::{
 };
 use orbit_hub_operations::task::TaskObjective;
 use orbit_proto::{
-    conn::{Event, LineDiff, Observation, ReceiptFile, ThreadActivity, TurnFailureReason, Usage},
+    conn::{
+        Event, LineDiff, Observation, ReceiptFile, ThreadActivity, TurnFailureReason, Usage,
+        is_later_run,
+    },
     instance_check::{Checked, Commit, MergeRound},
     rpc::{self, TaskReceipt},
 };
@@ -593,6 +596,7 @@ fn push_buffered(buffered: &mut Vec<BufferedObservation>, observation: &Observat
                     item.event,
                     Event::TurnFinished { .. }
                         | Event::TurnFailed { .. }
+                        | Event::TurnStopped { .. }
                         | Event::WorkSettled { .. }
                 )
             })
@@ -3082,6 +3086,7 @@ async fn buffer_pending_observation(task: i64, observation: &Observation) -> Hos
             &observation.event,
             Event::TurnFinished { run_id, .. }
                 | Event::TurnFailed { run_id, .. }
+                | Event::TurnStopped { run_id }
                 | Event::WorkSettled { run_id, .. }
                 if run_id == prior
         )
@@ -3106,11 +3111,15 @@ async fn buffer_pending_observation(task: i64, observation: &Observation) -> Hos
 
 pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> HostResult<()> {
     observe_with(Arc::clone(&host), observation, None).await?;
-    // A failure event, and the settle after it, are when Conn can settle the failure: ask now, without the task lock.
+    // A failure event, and the settle after it, are when Conn can settle the failure: ask now, without the task lock. So is
+    // whatever shows that the turn's run is over without saying how it ended.
     if observation.delegated
         || !matches!(
             observation.event,
-            Event::TurnFailed { .. } | Event::WorkSettled { .. }
+            Event::TurnFinished { .. }
+                | Event::TurnFailed { .. }
+                | Event::TurnStopped { .. }
+                | Event::WorkSettled { .. }
         )
     {
         return Ok(());
@@ -3118,14 +3127,45 @@ pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> H
     if let Ok(instance) = i64::try_from(observation.instance_id)
         && let Some(task) = store::group_for_instance(instance).await?
         && let Some(coords) = read_active_turn_coords(task).await?
-        && turn_failures::undecided(task, &coords.run_id)
-            .await?
-            .is_some()
+        && (left_behind(task, &coords, observation).await?
+            || !matches!(observation.event, Event::TurnFinished { .. })
+                && turn_failures::undecided(task, &coords.run_id)
+                    .await?
+                    .is_some())
         && Box::pin(reconcile_active_turn(&host, task, Utc::now())).await?
     {
         crate::park::schedule(task).await;
     }
     Ok(())
+}
+
+/// Whether `observation` of the turn's thread shows that its run goes on no more, while nothing said how it ended. The run was
+/// stopped, or a later run ended: a node that lost the message bus for a while tells only the last end.
+async fn left_behind(
+    task: i64,
+    coords: &ActiveTurnCoords,
+    observation: &Observation,
+) -> HostResult<bool> {
+    let run = &coords.run_id;
+    let stopped = matches!(observation.event, Event::TurnStopped { .. });
+    let over = match &observation.event {
+        Event::TurnStopped { run_id } => run_id == run || is_later_run(run_id, run),
+        Event::TurnFinished { run_id }
+        | Event::TurnFailed { run_id, .. }
+        | Event::WorkSettled { run_id } => is_later_run(run_id, run),
+        _ => false,
+    };
+    let thread = coords.conn_ref.as_ref().map(|(_, thread)| thread);
+    if !over || thread != Some(&observation.thread_id) {
+        return Ok(false);
+    }
+    let workflow = store::workflow(task).await?;
+    Ok(workflow.is_some_and(|workflow| {
+        matches!(&workflow.step, Step::Agent(ActiveAgent {
+            turn: Turn::Accepted { run_id, ended, .. },
+            ..
+        }) if run_id == run && (stopped || !ended))
+    }))
 }
 
 /// An end or a settle the watchdog decides for a turn it read unlocked: that exact turn, and for unsettled work the
@@ -7746,7 +7786,7 @@ fn check_buffered_activity(buffered: &[BufferedObservation]) -> HostResult<()> {
             Event::TurnFinished { .. } | Event::TurnFailed { .. } | Event::WaitRefused { .. } => {
                 state.active = true;
             }
-            Event::WorkSettled { .. } => {
+            Event::WorkSettled { .. } | Event::TurnStopped { .. } => {
                 state.open_requests.clear();
                 state.active = false;
             }
