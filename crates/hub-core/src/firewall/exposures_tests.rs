@@ -2733,6 +2733,29 @@ async fn a_kept_router_configuration_opens_only_the_way_of_its_own_sites(app: Ap
         .unwrap();
     assert_eq!(db::clusters::departing_nodes().await.unwrap(), routers);
 
+    // That a node is closed is no more than a memory: nothing is due for it, it opens nothing, and it is this Cluster's alone.
+    let owed = db::clusters::owed_rules().await.unwrap();
+    let closed = async |id| db::clusters::is_site_closed(id, "former").await.unwrap();
+    assert!(!closed(cluster).await);
+    db::clusters::site_closed(cluster, "former", now)
+        .await
+        .unwrap();
+    db::clusters::rule_confirmed(cluster, "former")
+        .await
+        .unwrap();
+    assert!(closed(cluster).await && !closed(cluster + 1).await);
+    assert!(
+        !db::clusters::is_site_closed(cluster, "router")
+            .await
+            .unwrap()
+    );
+    assert_eq!(db::clusters::owed_rules().await.unwrap(), owed);
+    assert_eq!(db::clusters::departing_nodes().await.unwrap(), routers);
+    assert_eq!(over_lan().await, [""; 0]);
+    db::clusters::site_opened(cluster, "former").await.unwrap();
+    assert!(!closed(cluster).await);
+    assert_eq!(db::clusters::departing_nodes().await.unwrap(), routers);
+
     // The holder of the fleet Mailpit is the one that a Router still brings visitors, and only while it is no member.
     db::sql("UPDATE routes SET fleet_mailpit = 1 WHERE domain = 'shop.prod'")
         .unwrap()

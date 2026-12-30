@@ -538,6 +538,9 @@ async fn is_answered(id: i64) -> Result<bool, JobError> {
 /// How long a member keeps the rule it is given.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Term {
+    /// Until the change that brings the node behind a Router ends one way or the other. If it fails, the node goes back to what it
+    /// had, so this one says nothing about whether it was closed.
+    Staged,
     /// Until the change that gives it ends one way or the other.
     Transition,
     /// Until the next change.
@@ -547,6 +550,9 @@ enum Term {
 /// Gives `node`, which is not the serving Router of Cluster `id`, the rule for its private Routes. From before the order until the
 /// node confirmed a final rule it is on record as owing one, so no failure, cancellation or restart and no other change in
 /// between leaves it with a transitional rule for good.
+///
+/// A rule that closes the node is on record as well ([`clusters::site_closed`]), until it confirmed another final one: what the rule was
+/// given for can be gone when the next change has to know it.
 ///
 /// A former Router keeps its proxies until they can be replaced ([`replaceable`]).
 async fn give_rule(
@@ -559,6 +565,10 @@ async fn give_rule(
     clusters::rule_owed(id, node, Utc::now())
         .await
         .map_err(db_error)?;
+    let closes = closes(config.as_ref());
+    if closes && term != Term::Staged {
+        close_site(id, node).await?;
+    }
     let routed = is_pending(id, node).await?;
     let _send = if routed {
         let send = claim_site_sends(state, node).await;
@@ -573,9 +583,33 @@ async fn give_rule(
         clusters::router_settled(id, node).await.map_err(db_error)?;
     }
     if term == Term::Final {
-        clusters::rule_confirmed(id, node).await.map_err(db_error)?;
+        rule_taken(id, node, closes).await?;
     }
     Ok(sent)
+}
+
+/// Whether `config` is the rule of [`closed_sites`], with or without Routers that still get in.
+fn closes(config: Option<&Config>) -> bool {
+    config.is_some_and(|config| {
+        !config.router_sources.is_empty()
+            && config.member_sources.is_empty()
+            && config.direct_clients.is_empty()
+            && config.proxies.is_empty()
+    })
+}
+
+async fn close_site(id: i64, node: &str) -> Result<(), JobError> {
+    clusters::site_closed(id, node, Utc::now())
+        .await
+        .map_err(db_error)
+}
+
+/// `node` confirmed its final rule, which `closes` its private production sites or ends that.
+async fn rule_taken(id: i64, node: &str, closes: bool) -> Result<(), JobError> {
+    if !closes {
+        clusters::site_opened(id, node).await.map_err(db_error)?;
+    }
+    clusters::rule_confirmed(id, node).await.map_err(db_error)
 }
 
 async fn send_config(state: &AppState, id: i64, node: &str, config: Option<Config>) -> JobResult {
@@ -670,8 +704,11 @@ async fn withdraw_router(
         }
         let config = match config {
             Some(config) => Some(config),
-            None => closed_sites(node).await?,
+            None => closed_sites(id, node).await?,
         };
+        if closes(config.as_ref()) {
+            close_site(id, node).await?;
+        }
         send_config(state, id, node, config).await
     }
     .await;
@@ -723,8 +760,8 @@ async fn retained_routers(id: i64, router: Option<&str>) -> Result<Vec<Node>, Jo
 }
 
 /// What `node` gets from Cluster `id` without a Router: nothing, which opens its private sites to direct visitors. One that is there
-/// for visitors from the internet, or was the Router, keeps its private production sites to WireGuard and to `routers` instead
-/// ([`closed_sites`]).
+/// for visitors from the internet, was the Router, or was closed before for either, keeps its private production sites to
+/// WireGuard and to `routers` instead ([`closed_sites`]).
 async fn open_sites(id: i64, node: &str, routers: &[String]) -> Result<Option<Config>, JobError> {
     let record = db::get_node(node).await.map_err(db_error)?;
     let ingress = record.is_some_and(|node| node.roles.iter().any(|held| held.role == "ingress"));
@@ -733,16 +770,17 @@ async fn open_sites(id: i64, node: &str, routers: &[String]) -> Result<Option<Co
         route.publication == "public" && !["pending", "failed"].contains(&route.status.as_str())
     };
     let was_router = clusters::was_router(id, node).await.map_err(db_error)?;
-    if ingress || was_router || routes.iter().any(public) {
-        closed_to(node, routers).await
+    let closed = clusters::is_site_closed(id, node).await.map_err(db_error)?;
+    if ingress || was_router || closed || routes.iter().any(public) {
+        closed_to(id, node, routers).await
     } else {
         Ok(None)
     }
 }
 
 /// [`closed_sites`], which `routers` still get to.
-async fn closed_to(node: &str, routers: &[String]) -> Result<Option<Config>, JobError> {
-    Ok(closed_sites(node).await?.map(|mut closed| {
+async fn closed_to(id: i64, node: &str, routers: &[String]) -> Result<Option<Config>, JobError> {
+    Ok(closed_sites(id, node).await?.map(|mut closed| {
         closed.router_sources.extend(routers.iter().cloned());
         closed
     }))
@@ -784,7 +822,7 @@ async fn due_rule(id: i64, node: &str) -> Result<(Option<Config>, Term), JobErro
     let routers = dialling_routers(id, node).await?;
     // Nobody knows whether a member of an inactive Cluster was closed before. One that was a Router is.
     let config = if member.is_some() || is_pending(id, node).await? {
-        closed_to(node, &routers).await?
+        closed_to(id, node, &routers).await?
     } else {
         open_sites(id, node, &routers).await?
     };
@@ -801,13 +839,15 @@ fn term_of(config: &Option<Config>, routers: &[String]) -> Term {
 }
 
 /// What a node that was a Router, or was about to be, gets without a part in its Cluster: nothing, or the rule that keeps its
-/// private production sites as closed as a Router's are. A site that is being removed counts until its Caddy confirmed that.
-async fn closed_sites(node: &str) -> Result<Option<Config>, JobError> {
+/// private production sites as closed as a Router's are. A site that is being removed counts until its Caddy confirmed that. A node
+/// that has the rule already keeps it for the sites to come.
+async fn closed_sites(id: i64, node: &str) -> Result<Option<Config>, JobError> {
     let served = clusters::served_private_routes(node)
         .await
         .map_err(db_error)?;
     let production = served.iter().any(|(domain, _)| domain.ends_with(".prod"));
-    Ok(production.then(|| Config {
+    let closed = clusters::is_site_closed(id, node).await.map_err(db_error)?;
+    Ok((production || closed).then(|| Config {
         router_sources: vec![WireGuardNetwork::configured().cidr()],
         ..Config::default()
     }))
@@ -928,6 +968,10 @@ async fn settle_held(state: &AppState, id: i64, node: &str) -> Result<(), JobErr
         settle_dns(state).await?;
     }
     let (config, term) = due_rule(id, node).await?;
+    let closes = closes(config.as_ref());
+    if closes {
+        close_site(id, node).await?;
+    }
     if term == Term::Transition {
         clusters::rule_owed(id, node, Utc::now())
             .await
@@ -939,7 +983,7 @@ async fn settle_held(state: &AppState, id: i64, node: &str) -> Result<(), JobErr
         clusters::router_settled(id, node).await.map_err(db_error)?;
     }
     if term == Term::Final {
-        clusters::rule_confirmed(id, node).await.map_err(db_error)?;
+        rule_taken(id, node, closes).await?;
     }
     if routed {
         settle_left(state, id).await?;
@@ -1392,14 +1436,20 @@ async fn open_members(
     for owner in owners_but(plan, excluded) {
         let sources = plan.admitted(owner, routers.iter().copied());
         let config = if closed {
-            closed_to(owner, &sources).await?
+            closed_to(plan.cluster.id, owner, &sources).await?
         } else {
             open_sites(plan.cluster.id, owner, &sources).await?
         };
         // Without a Router to come this is what the member has from now on.
         let term = if routers.is_empty() {
             term_of(&config, &sources)
+        } else if closed {
+            Term::Staged
         } else {
+            // The way back to the member's own address can take other forms until the Router is gone.
+            if config.is_some() {
+                close_site(plan.cluster.id, owner).await?;
+            }
             Term::Transition
         };
         let mut config = config.unwrap_or_default();
@@ -1494,13 +1544,17 @@ async fn restore(
             member_sources: plan.admitted(&candidate.name, [old]),
             ..Config::default()
         }),
-        _ => closed_sites(&candidate.name).await?,
+        _ => closed_sites(id, &candidate.name).await?,
     };
+    let closes = closes(config.as_ref());
     // One that still had an earlier configuration goes back below, once its Cluster is on record as before.
     let had_earlier = is_pending(id, &candidate.name).await?;
     let restored = if had_earlier {
         Ok(Value::Null)
     } else {
+        if closes {
+            close_site(id, &candidate.name).await?;
+        }
         send_config(state, id, &candidate.name, config).await
     };
     // A candidate that keeps its proxies still dials the members by them, so they keep admitting it until a retry.
@@ -1517,9 +1571,7 @@ async fn restore(
     };
     members?;
     if !had_earlier {
-        clusters::rule_confirmed(id, &candidate.name)
-            .await
-            .map_err(db_error)?;
+        rule_taken(id, &candidate.name, closes).await?;
     }
     if let Some(old) = old.filter(|old| plan.mailpit_holder() == Some(&old.name)) {
         let serving = old_router_config(plan, old).await?;
@@ -2191,6 +2243,8 @@ struct Membership<'a> {
     pending: bool,
     /// The member has yet to confirm the last rule for its private Routes.
     rule_owed: bool,
+    /// That rule closes the leaving member, whatever becomes of the reason until it is given.
+    closes: bool,
 }
 
 impl Membership<'_> {
@@ -2214,6 +2268,9 @@ impl Membership<'_> {
             clusters::router_pending(id, self.router, now).await?;
         } else {
             clusters::router_settled(id, self.router).await?;
+        }
+        if self.closes {
+            clusters::site_closed(id, member, now).await?;
         }
         if self.rule_owed {
             clusters::rule_owed(id, member, now).await?;
@@ -2295,6 +2352,7 @@ pub async fn node_add_job(state: AppState, id: i64, router: String, member: Stri
         pending: true,
         // Without a private Route it gets no rule now, and still has the one it did not give up before.
         rule_owed: has_routes || owes_rule(id, &member).await?,
+        closes: false,
     };
     // The Router's sites get their new dials with its configuration, before the member is one. A Router that missed an
     // earlier change, such as this member's own detachment, goes over to this configuration in one step.
@@ -2319,7 +2377,11 @@ pub async fn node_add_job(state: AppState, id: i64, router: String, member: Stri
         // earlier change can have closed the member to WireGuard, so it lets the Router in first. Whoever has the member's own
         // address still gets in until that expired.
         let routers = candidate.member_sources(&member, router_node);
-        let mut both = closed_to(&member, &routers).await?;
+        let mut both = if has_routes {
+            closed_to(id, &member, &routers).await?
+        } else {
+            None
+        };
         if holds_mailpit {
             both = Some(candidate.both_paths(&member, &routers, both.unwrap_or_default()));
             clusters::record_departure(id, &member, Utc::now())
@@ -2327,7 +2389,7 @@ pub async fn node_add_job(state: AppState, id: i64, router: String, member: Stri
                 .map_err(db_error)?;
         }
         if both.is_some() {
-            give_rule(&state, id, &member, both, Term::Transition).await?;
+            give_rule(&state, id, &member, both, Term::Staged).await?;
         }
         if holds_mailpit {
             candidate.admit_routers(&state, &router, None).await?;
@@ -2387,9 +2449,7 @@ pub async fn node_add_job(state: AppState, id: i64, router: String, member: Stri
                 }),
             )
             .await?;
-            clusters::rule_confirmed(id, &member)
-                .await
-                .map_err(db_error)?;
+            rule_taken(id, &member, false).await?;
         }
         if !outdated {
             clusters::router_settled(id, &router)
@@ -2481,6 +2541,7 @@ pub async fn node_remove_job(
         keeps_config: holds_mailpit,
         pending: true,
         rule_owed: closes || !has_routes && owes_rule(id, &member).await?,
+        closes,
     };
     // The Router's sites go to the member by its own address afterwards. The way they use now stays open until the end.
     Box::pin(paths::open_planned_routes(
@@ -2532,6 +2593,7 @@ pub async fn node_remove_job(
                         // The Router still has its proxies. The holder may answer by either zone, and the member is open.
                         pending: true,
                         rule_owed: true,
+                        closes: false,
                         ..left
                     })
                     .await

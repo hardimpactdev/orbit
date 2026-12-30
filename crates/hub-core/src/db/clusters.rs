@@ -404,15 +404,43 @@ pub async fn rule_confirmed(id: i64, node: &str) -> Result<()> {
     router_settled(-id, node).await
 }
 
+/// Where the records of [`site_closed`] begin, below those of [`rule_owed`]. No Cluster id gets this far.
+const CLOSED: i64 = 1 << 40;
+
+/// Records that Cluster `id` keeps the private production sites of `node` to WireGuard while it is no member that a Router fronts. The
+/// node keeps that rule whatever becomes of the public Route or the role it was given for, so only this record can tell that
+/// it has it. It is neither a departure nor a rule that is owed: nothing is due for it, and it opens nothing.
+pub async fn site_closed(id: i64, node: &str, now: DateTime<Utc>) -> Result<()> {
+    router_pending(-(CLOSED + id), node, now).await
+}
+
+/// Ends [`site_closed`]: `node` confirmed a final rule of the Cluster that is another one.
+pub async fn site_opened(id: i64, node: &str) -> Result<()> {
+    router_settled(-(CLOSED + id), node).await
+}
+
+/// Whether `node` is on record as closed by Cluster `id` ([`site_closed`]).
+pub async fn is_site_closed(id: i64, node: &str) -> Result<bool> {
+    let closed = sql("SELECT 1 FROM cluster_departures WHERE node = (SELECT id FROM nodes WHERE name = ?1) AND cluster_id = ?2")?
+        .bind(node)
+        .bind(-(CLOSED + id))
+        .select()
+        .await?;
+    Ok(!closed.is_empty())
+}
+
 /// The nodes that owe a rule ([`rule_owed`]), each with the Cluster.
 pub async fn owed_rules() -> Result<Vec<(String, i64)>> {
-    sql("SELECT n.name, -d.cluster_id FROM cluster_departures d JOIN nodes n ON n.id = d.node WHERE d.cluster_id < 0
-         ORDER BY n.name, d.cluster_id")?
-        .select()
-        .await?
-        .iter()
-        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
-        .collect()
+    sql(
+        "SELECT n.name, -d.cluster_id FROM cluster_departures d JOIN nodes n ON n.id = d.node
+         WHERE d.cluster_id < 0 AND d.cluster_id > ?1 ORDER BY n.name, d.cluster_id",
+    )?
+    .bind(-CLOSED)
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .collect()
 }
 
 pub async fn finish_departure(id: i64, node: &str) -> Result<()> {
