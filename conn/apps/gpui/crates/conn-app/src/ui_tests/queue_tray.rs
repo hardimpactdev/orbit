@@ -668,6 +668,206 @@ fn an_unsaved_queued_edit_survives_its_message_running(cx: &mut TestAppContext) 
     );
 }
 
+/// A request that comes and goes during a queued edit, and is answered from its panel, never
+/// takes the edit over. The revision and the file staged for it go to the thread they were typed
+/// in when another thread opens, before its note: nothing is sent or saved, the other thread and
+/// its server see none of it, and it is all there again on the way back.
+#[gpui_kit::test]
+fn a_revision_and_its_file_stay_with_the_thread_they_were_typed_in(cx: &mut TestAppContext) {
+    for answered in [true, false] {
+        a_revision_stays_with_its_thread(cx, answered);
+    }
+}
+
+/// `answered`: the question is answered and gone before the switch. Else it is still on top then,
+/// with a partial answer.
+fn a_revision_stays_with_its_thread(cx: &mut TestAppContext, answered: bool) {
+    use super::composer::{connect_mock, pump_until, upload_mock_server};
+    use super::request_order::{EDITED_RUN, pause_typing, queued_thread};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const NOTE: &str = "an unsent note";
+    const REVISION: &str = "fourth, revised";
+    static REVISIONS: AtomicU64 = AtomicU64::new(1_000);
+
+    cx.executor().allow_parking();
+    let at = format!("answered {answered}");
+    let mounted = mount_with_queue(cx, &["first", "second", "third", "fourth"]);
+    let (chat, window) = (mounted.chat.clone(), mounted.window);
+    let composer = chat.read_with(cx, |chat, _| chat.composer_for_test());
+    let (addr_a, uploads_a) = upload_mock_server("att-on-a", 0);
+    let (addr_b, uploads_b) = upload_mock_server("att-on-b", 0);
+    let (on_a, on_b) = (connect_mock(addr_a), connect_mock(addr_b));
+    let open = |cx: &mut TestAppContext, id: &str, mut thread: ThreadState| {
+        thread.thread_id = id.to_owned();
+        thread.revision = REVISIONS.fetch_add(1, Ordering::Relaxed);
+        cx.update(|cx| {
+            mounted.app.update(cx, |app, cx| {
+                app.set_thread_for_test(id.to_owned(), thread, cx);
+            });
+            chat.update(cx, |chat, cx| {
+                let (addr, connection) = if id == "thread-selected" {
+                    (addr_a, &on_a)
+                } else {
+                    (addr_b, &on_b)
+                };
+                chat.set_environment_key(Some(format!("http://{addr}/")));
+                chat.set_connection(Some(connection.clone()), cx);
+            });
+        });
+        settle_timeline(cx, window);
+    };
+    let act = |cx: &mut TestAppContext,
+               act: &mut dyn FnMut(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            act(window, cx);
+        })
+        .expect("mounted window");
+        settle_timeline(cx, window);
+    };
+    let prompt =
+        |cx: &mut TestAppContext| composer.read_with(cx, |c, cx| c.draft_text_for_test(cx));
+    let files =
+        |cx: &mut TestAppContext| composer.read_with(cx, |c, _| c.attachment_states_for_test());
+
+    open(cx, "thread-selected", queued_thread(false, false));
+    act(cx, &mut |window, cx| {
+        chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
+        window.render_frame(cx);
+        window.input(NOTE, cx);
+    });
+    open(cx, "thread-selected", queued_thread(true, false));
+    pause_typing(cx, window);
+    act(cx, &mut |window, cx| window.input("partial answer", cx));
+    act(cx, &mut |window, cx| {
+        chat.update(cx, |chat, cx| {
+            chat.edit_queued_run_for_test(EDITED_RUN, window, cx);
+        });
+        window.press("cmd-down", cx);
+    });
+    if answered {
+        act(cx, &mut |window, cx| {
+            chat.update(cx, |chat, cx| {
+                chat.send_answer_for_test("input-1", window, cx)
+            });
+        });
+        let answer = chat
+            .read_with(cx, |chat, _| chat.question_answer_for_test("input-1", "q1"))
+            .unwrap_or_default();
+        assert!(answer.contains("partial answer"), "{at}: {answer}");
+        open(cx, "thread-selected", queued_thread(false, false));
+    }
+    act(cx, &mut |window, cx| window.input(", revised", cx));
+    assert_eq!(prompt(cx), REVISION, "{at}");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("revision.txt");
+    std::fs::write(&file, b"synthetic").expect("write temp file");
+    act(cx, &mut |window, cx| {
+        composer.update(cx, |composer, cx| {
+            composer.attach_paths(vec![file.clone()], window, cx);
+        });
+    });
+    let ready = ("revision.txt".to_owned(), "ready:att-on-a".to_owned());
+    assert!(
+        pump_until(cx, |cx| files(cx) == std::slice::from_ref(&ready)),
+        "{at}: {:?}",
+        files(cx)
+    );
+
+    // Another thread, on another server, opens before Save or Cancel.
+    open(cx, "thread-other", working_thread_with_queue(&[]));
+    pump_until(cx, |_| false);
+    assert_eq!(prompt(cx), "", "{at}: the other thread's prompt");
+    assert!(files(cx).is_empty(), "{at}");
+    assert_eq!(uploads_b.load(Ordering::SeqCst), 0, "{at}");
+
+    // And back, with the message still queued.
+    open(cx, "thread-selected", queued_thread(!answered, false));
+    if !answered {
+        assert_eq!(prompt(cx), "partial answer", "{at}: the question's own");
+        assert!(files(cx).is_empty(), "{at}: the file is not the answer's");
+        open(cx, "thread-selected", queued_thread(false, false));
+    }
+    assert_eq!(prompt(cx), format!("{REVISION}\n\n{NOTE}"), "{at}");
+    assert_eq!(files(cx), [ready], "{at}");
+    assert_eq!(uploads_a.load(Ordering::SeqCst), 1, "{at}");
+    assert_eq!(uploads_b.load(Ordering::SeqCst), 0, "{at}");
+    assert_eq!(
+        tray_order(cx, &chat),
+        ["run-q-1", "run-q-2", "run-q-3", "run-q-4"],
+        "{at}"
+    );
+    assert_eq!(
+        chat.read_with(cx, |chat, _| chat.editing_queued_run_id_for_test()),
+        None,
+        "{at}"
+    );
+    let events = mounted.take_events();
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            ChatEvent::EditQueuedMessage { .. } | ChatEvent::Send { .. }
+        )),
+        "{at}: {events:?}"
+    );
+}
+
+/// The file of the note a queued edit stands in for is the note's: it is not saved with the
+/// edit, and comes back with the note after Save and after Cancel.
+#[gpui_kit::test]
+fn a_queued_edit_gives_the_note_back_with_its_file(cx: &mut TestAppContext) {
+    for key in ["enter", "escape"] {
+        let mounted = mount_with_queue(cx, &["first in line"]);
+        let composer = mounted
+            .chat
+            .read_with(cx, |chat, _| chat.composer_for_test());
+        let files =
+            |cx: &mut TestAppContext| composer.read_with(cx, |c, _| c.attachment_states_for_test());
+        cx.update_window(mounted.window, |_, window, cx| {
+            composer.update(cx, |composer, cx| {
+                composer.set_draft_text("a note".to_owned(), window, cx);
+                composer.stage_image_for_test("note.png", "image/png", Vec::new(), window, cx);
+            });
+        })
+        .expect("mounted window");
+        let staged = files(cx);
+        assert_eq!(staged.len(), 1);
+        cx.update_window(mounted.window, |_, window, cx| {
+            mounted.chat.update(cx, |chat, cx| {
+                chat.edit_queued_run_for_test("run-q-1", window, cx);
+            });
+        })
+        .expect("mounted window");
+        settle_timeline(cx, mounted.window);
+        assert!(files(cx).is_empty(), "{key}: the edit has no file");
+        cx.update_window(mounted.window, |_, window, cx| window.press(key, cx))
+            .expect("mounted window");
+        settle_timeline(cx, mounted.window);
+        assert_eq!(
+            composer.read_with(cx, |c, cx| c.draft_text_for_test(cx)),
+            "a note",
+            "{key}"
+        );
+        assert_eq!(files(cx), staged, "{key}");
+        let saved: Vec<_> = mounted
+            .take_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                ChatEvent::EditQueuedMessage {
+                    text, attachments, ..
+                } => Some((text, attachments)),
+                _ => None,
+            })
+            .collect();
+        let expected = if key == "enter" {
+            vec![("first in line".to_owned(), Some(Vec::new()))]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(saved, expected, "{key}");
+    }
+}
+
 #[gpui_kit::test]
 fn the_more_menu_lists_edit_and_edit_opens_the_message_in_the_composer(cx: &mut TestAppContext) {
     let mounted = mount_with_queue(cx, &["first in line", "second in line"]);

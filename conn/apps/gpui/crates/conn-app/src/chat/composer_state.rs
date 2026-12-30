@@ -51,6 +51,13 @@ pub(crate) fn draft_id_from_key(key: &str) -> Option<&str> {
     key.strip_prefix("draft:")
 }
 
+/// Store key of the editor while it holds the queued message of `run_id`. It names no thread and
+/// no draft: what the edit leaves goes under the key of the thread that owns the message.
+#[must_use]
+pub(crate) fn queued_edit_key(run_id: &str) -> String {
+    format!("queued-edit:{run_id}")
+}
+
 /// Per-thread / per-draft unsent composer content, so switching threads never loses a prompt.
 #[derive(Clone, Debug)]
 pub(crate) struct ComposerDraftStore<A> {
@@ -112,7 +119,6 @@ impl<A> ComposerDraftStore<A> {
     }
 
     /// The content parked under `key`.
-    #[cfg(test)]
     #[must_use]
     pub(crate) fn parked_draft(&self, key: &str) -> Option<&ComposerDraft<A>> {
         self.parked.get(key)

@@ -176,11 +176,17 @@ impl DictationState {
 }
 
 /// Active queued-message edit session in the composer (`useQueuedRunEdit.ts`).
+///
+/// The edit has the editor under a key of its own (`composer_state::queued_edit_key`). The note it
+/// stands in for and a question's answer stay parked under theirs, whichever request shows.
 #[derive(Clone, Debug, PartialEq)]
 struct EditingQueuedRun {
     run_id: String,
-    /// Draft text captured before entering edit mode, restored on cancel or save.
-    saved_draft: String,
+    /// The draft key of the thread the message is queued in: an edit that ends without Save or
+    /// Cancel leaves its revision there.
+    thread_key: String,
+    /// The draft to show once the edit ends: the thread's, or the answer of its question on top.
+    next_key: String,
     /// The queued message's text as Edit loaded it: what the revision is compared with.
     queued_text: String,
     /// Attachments already uploaded on the queued message (removable locally until saved).
@@ -961,14 +967,6 @@ impl Composer {
         }
     }
 
-    /// True while the editor shows a non-empty answer to the question of timeline entry
-    /// `entry_id`: the user is answering it, so the request stack keeps it on top.
-    pub(crate) fn is_answering_question(&self, entry_id: &str, cx: &gpui_kit::App) -> bool {
-        self.drafts.active_key()
-            == Some(super::composer_state::question_answer_draft_key(entry_id).as_str())
-            && !self.textarea.read(cx).value().trim().is_empty()
-    }
-
     /// Sets the pending approval or question a send answers.
     pub(crate) fn set_pending_request(
         &mut self,
@@ -1099,7 +1097,8 @@ impl Composer {
     }
 
     /// The selection a saved session keeps, as (draft key, UTF-8 byte range): one still waiting
-    /// for its draft, else the shown draft's when it holds text.
+    /// for its draft, else the shown draft's when it holds text. A revised queued edit starts the
+    /// draft its thread keeps, so its selection is that draft's; an unchanged one leaves no text.
     pub(crate) fn saved_selection(
         &self,
         cx: &gpui_kit::App,
@@ -1107,7 +1106,12 @@ impl Composer {
         if self.pending_selection.is_some() {
             return self.pending_selection.clone();
         }
-        let key = self.drafts.active_key()?;
+        let key = match &self.editing_queued {
+            Some(editing) => self
+                .is_revised(editing, cx)
+                .then_some(editing.thread_key.as_str()),
+            None => self.drafts.active_key(),
+        }?;
         let input = self.textarea.read(cx);
         (!input.value().is_empty()).then(|| (key.to_owned(), input.selected_range()))
     }
@@ -1189,9 +1193,12 @@ impl Composer {
         }
     }
 
-    /// Shows the draft for `key` (a thread or the new-thread draft), parking the current one.
+    /// Shows the draft for `key` (a thread, its question's answer or the new-thread draft), parking
+    /// the current one. `thread_key` is the draft key of the thread `key` belongs to: a queued edit
+    /// of that thread keeps the editor, and `key` shows once it ends. Another thread ends it.
     pub(crate) fn sync_draft_key(
         &mut self,
+        thread_key: Option<&str>,
         key: Option<&str>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -1202,22 +1209,36 @@ impl Composer {
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.on_draft_changed(cx);
         }
+        if let Some(editing) = &mut self.editing_queued
+            && let Some(key) = key
+            && thread_key == Some(editing.thread_key.as_str())
+        {
+            if editing.next_key != key {
+                key.clone_into(&mut editing.next_key);
+            }
+            return;
+        }
         if self.drafts.active_key() == key {
             return;
         }
-        let current = match self.editing_queued.take() {
-            Some(editing) => {
-                cx.emit(ComposerEvent::CancelEditQueuedMessage);
-                self.draft_after_unsaved_edit(editing, cx)
-            }
-            None => ComposerDraft {
-                text: self.textarea.read(cx).value().to_string(),
-                attachments: std::mem::take(&mut self.attachments),
-            },
+        if self.park_unsaved_edit(cx) {
+            cx.emit(ComposerEvent::CancelEditQueuedMessage);
+        }
+        self.show_draft(key, window, cx);
+    }
+
+    /// Parks what the editor holds under its key and shows the draft of `key`.
+    pub(super) fn show_draft(
+        &mut self,
+        key: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let current = ComposerDraft {
+            text: self.textarea.read(cx).value().to_string(),
+            attachments: std::mem::take(&mut self.attachments),
         };
-        let Some(next) = self.drafts.switch(key, current) else {
-            return;
-        };
+        let next = self.drafts.switch(key, current).unwrap_or_default();
         self.close_overlays(cx);
         self.attachments = next.attachments;
         self.textarea.update(cx, |input, cx| {
