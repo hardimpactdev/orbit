@@ -272,8 +272,7 @@ pub async fn taken_linux_task_slots(node: &str, except: Option<i64>) -> crate::d
             claimed.extend(extension.claimed_linux_wakes(node).await);
         }
     }
-    Ok(crate::db::instances::reserved_linux_task_slots(node).await?
-        + crate::db::instances::waking_linux_task_slots(node, &claimed, except).await?)
+    crate::db::instances::taken_linux_task_slots(node, &claimed, except).await
 }
 
 /// Sends the typed VM-capacity signal for macOS node `node` once the caller's transaction commits (now, outside one).
