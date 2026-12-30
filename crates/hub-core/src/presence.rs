@@ -1488,6 +1488,7 @@ async fn on_came_online(state: &AppState, node: &str) {
     retry_replicas(state, node);
     sync_cluster_lan(state, node);
     reconcile_mac(state, node);
+    state.reconcile_terminals(Some(node));
 }
 
 /// Applies the settings a Mac missed while it was away.
@@ -1588,6 +1589,7 @@ async fn record_state(
     let changed = state.node_states.record(observed, at);
     if queue_events {
         crate::firewall::snapshot::reported(state, node);
+        state.reconcile_terminals(Some(&node.name));
         if let Some(instances) = unsettled.filter(|instances| !instances.is_empty())
             && let Some(settle) = state.hooks.settle_split_grants
         {

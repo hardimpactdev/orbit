@@ -19,7 +19,7 @@ sequenceDiagram
   Note over GW: Validate and record Operation<br/>node.agent_remove · status: running
   %%> Requirements:
   %%> - requires Hub authority (`403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`)) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
-  %%> - checks that the node exists (`404 not_found`), is the Hub's serving host (`409 node.not_serving_host`), currently runs a Linux agent (`409 node.executor_unavailable`), is online (`409 node.unreachable`), and has no running node lifecycle, role, or converge Operation (`409 operation.target_busy`)
+  %%> - checks that the node exists (`404 not_found`), is the Hub's serving host (`409 node.not_serving_host`), currently runs a Linux agent (`409 node.executor_unavailable`), has Remote Control Terminal off (`409 node.terminal_enabled`: without its agent nothing could turn it off), is online (`409 node.unreachable`), and has no running node lifecycle, role, or converge Operation (`409 operation.target_busy`)
   %%> - returns `500` (`internal`) on a database error
   %%> Result:
   %%> - records a `node.agent_remove` Operation (`status: running`) and spawns the background job
@@ -27,7 +27,7 @@ sequenceDiagram
     %% path: refused
     GW--xC: Error reply<br/>403 · 404 · 409 · 422
     %%> Errors:
-    %%> - `403`, `404`, `409` (`node.not_serving_host`, `node.executor_unavailable`, `node.unreachable`, `operation.target_busy`, or `operation.idempotency_conflict`), or `422` (`validation.failed`); no Operation starts
+    %%> - `403`, `404`, `409` (`node.not_serving_host`, `node.executor_unavailable`, `node.terminal_enabled`, `node.unreachable`, `operation.target_busy`, or `operation.idempotency_conflict`), or `422` (`validation.failed`); no Operation starts
   else admitted
     %% path: admitted
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds

@@ -881,7 +881,10 @@ async fn node_settings_hide_the_retired_mailpit_ports_and_keep_them_for_the_node
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{res}");
-    assert_eq!(res["data"]["settings"], json!({"caddy_http_port": 8481}));
+    assert_eq!(
+        res["data"]["settings"],
+        json!({"caddy_http_port": 8481, "remote_control_terminal": false})
+    );
     let beast = db::get_node("beast").await.unwrap().unwrap();
     assert_eq!(beast.settings, stored(8481));
 }
@@ -1528,7 +1531,10 @@ async fn varnish_role_settings_validate_update_and_clear(app: Application) {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{reply}");
-    assert_eq!(reply["data"]["settings"], json!({}));
+    assert_eq!(
+        reply["data"]["settings"],
+        json!({"remote_control_terminal": false})
+    );
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -2358,4 +2364,452 @@ async fn devices_node_list_shows_effective_platforms(app: Application) {
         devices().await,
         Some(json!({"ios": "offline", "android": "offline"}))
     );
+}
+
+/// The nodes whose Terminal order was asked to be checked, `*` for every node, by the test's own node names.
+static TERMINALS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn recording_terminals() -> Application {
+    crate::app::testing_with(|state| {
+        state.hooks.reconcile_terminals = Some(|_, node| {
+            TERMINALS.lock().unwrap().push(node.unwrap_or("*".into()));
+        });
+    })
+}
+
+fn terminal_checks(node: &str) -> usize {
+    let nodes = TERMINALS.lock().unwrap();
+    nodes.iter().filter(|name| *name == node).count()
+}
+
+/// A node of `platform` with an enrolled agent, `nick` as its login user, and Terminal never set.
+async fn terminal_node(name: &str, ip: &str, platform: &str) {
+    db::insert_node(name, ip, &[], Utc::now()).await.unwrap();
+    db::node_settings::set_platform(name, platform)
+        .await
+        .unwrap();
+    db::access::set_address(name, Some(ip)).await.unwrap();
+    db::node_settings::set_login_user(name, Some("nick"))
+        .await
+        .unwrap();
+    db::set_nats_key(name, &format!("U{}", name.to_uppercase()))
+        .await
+        .unwrap();
+}
+
+fn terminal(on: impl Into<Value>) -> Value {
+    json!({"settings": {"remote_control_terminal": on.into()}})
+}
+
+async fn stored_terminal(name: &str) -> Option<bool> {
+    let node = db::get_node(name).await.unwrap().unwrap();
+    node.settings.remote_control_terminal
+}
+
+/// Asserts a `422` that names `field` and changed nothing.
+async fn terminal_refused(state: &TestState, node: &str, body: Value, field: &str) {
+    let before = db::get_node(node).await.unwrap().unwrap();
+    let (status, reply) = patch(state, node, body.clone()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {reply}");
+    assert_eq!(reply["error"]["code"], "validation.failed", "{reply}");
+    assert!(reply["error"].to_string().contains(field), "{reply}");
+    let after = db::get_node(node).await.unwrap().unwrap();
+    assert_eq!(after.settings, before.settings, "{body}");
+    assert_eq!(after.login_user, before.login_user, "{body}");
+    assert_eq!(after.platform, before.platform, "{body}");
+}
+
+#[laravel::test(app = recording_terminals)]
+async fn terminal_switch_is_for_linux_and_macos_and_needs_hub_authority(app: Application) {
+    use orbit_hub_test_support::HubRequests;
+    let state = state(&app).await;
+    terminal_node("term-linux", "10.44.0.20", "linux").await;
+    terminal_node("term-mac", "10.44.0.21", "macos").await;
+    let now = Utc::now();
+    db::access::insert_operator_node("term-viewer", "10.44.0.10", "ios", now)
+        .await
+        .unwrap();
+    for name in ["term-linux", "term-mac"] {
+        db::access::add_grant("term-viewer", name, now)
+            .await
+            .unwrap();
+        let (_, shown) = call(&state, Method::GET, &format!("/api/v1/nodes/{name}"), None).await;
+        let settings = &shown["data"]["settings"];
+        assert_eq!(settings["remote_control_terminal"], false, "off by default");
+        for (path, body) in [
+            (format!("/api/v1/nodes/{name}"), terminal(true)),
+            (
+                format!("/api/v1/nodes/{name}/settings"),
+                json!({"remote_control_terminal": true}),
+            ),
+        ] {
+            let request = app.request(Method::PATCH, &path).with_ip([10, 44, 0, 10]);
+            let reply = request.json(body).await;
+            assert_eq!(reply.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+        terminal_refused(&state, name, terminal("yes"), "remote_control_terminal").await;
+        assert_eq!(stored_terminal(name).await, None);
+        assert_eq!(terminal_checks(name), 0, "a refusal applies nothing");
+
+        for (count, on) in [json!(true), json!(false), json!(true), json!(null)]
+            .into_iter()
+            .enumerate()
+        {
+            let (status, reply) = patch(&state, name, terminal(on.clone())).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            let shown = &reply["data"]["settings"]["remote_control_terminal"];
+            assert_eq!(*shown, json!(on == true));
+            assert_eq!(terminal_checks(name), count + 1);
+        }
+    }
+    // iPhones and iPads take no value at all, also not with the platform change itself.
+    for on in [true, false] {
+        let body = terminal(on);
+        terminal_refused(&state, "term-viewer", body, "remote_control_terminal").await;
+    }
+    for platform in ["ios", "ipados"] {
+        let mut body = terminal(true);
+        body["platform"] = json!(platform);
+        terminal_refused(&state, "term-mac", body, "remote_control_terminal").await;
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn terminal_needs_an_agent_a_login_user_and_an_ipv4_address(app: Application) {
+    let state = state(&app).await;
+    terminal_node("beast", "10.44.0.20", "linux").await;
+    for (without, field) in [
+        (
+            "UPDATE nodes SET nats_key = NULL WHERE name = 'beast'",
+            "Orbit Agent",
+        ),
+        (
+            "UPDATE nodes SET agent = 0 WHERE name = 'beast'",
+            "Orbit Agent",
+        ),
+        (
+            "UPDATE nodes SET login_user = NULL WHERE name = 'beast'",
+            "login_user",
+        ),
+        (
+            "UPDATE nodes SET wireguard_ip = NULL WHERE name = 'beast'",
+            "wireguard_ip",
+        ),
+        (
+            "UPDATE nodes SET wireguard_ip = 'fd00::20' WHERE name = 'beast'",
+            "wireguard_ip",
+        ),
+    ] {
+        db::sql(without).unwrap().statement().await.unwrap();
+        terminal_refused(&state, "beast", terminal(true), field).await;
+        // Off is always possible.
+        let (status, reply) = patch(&state, "beast", terminal(false)).await;
+        assert_eq!(status, StatusCode::OK, "{without}: {reply}");
+        db::sql(
+            "UPDATE nodes SET nats_key = 'UBEAST', agent = 1, login_user = 'nick',
+                wireguard_ip = '10.44.0.20' WHERE name = 'beast'",
+        )
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    }
+
+    // Both may come with the switch, and stay needed while it is on.
+    db::node_settings::set_login_user("beast", None)
+        .await
+        .unwrap();
+    let mut both = terminal(true);
+    both["login_user"] = json!("nick");
+    let (status, reply) = patch(&state, "beast", both).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    terminal_refused(&state, "beast", json!({"login_user": null}), "login_user").await;
+    let mut off = terminal(false);
+    off["login_user"] = json!(null);
+    let (status, reply) = patch(&state, "beast", off).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["data"]["login_user"], json!(null));
+}
+
+/// The fleet's network can hold IPv6. A node that serves a Terminal keeps its IPv4 address there, and its sessions are
+/// not revoked for a change that is refused.
+#[test]
+fn terminal_keeps_its_ipv4_address() {
+    let settings = orbit_proto::RoleSettings {
+        remote_control_terminal: Some(true),
+        ..Default::default()
+    };
+    let node = |settings: &orbit_proto::RoleSettings| db::Node {
+        id: orbit_hub_core::node_id::NodeId::new(),
+        name: "mini".into(),
+        host: "mini".into(),
+        version: None,
+        created_at: Utc::now(),
+        roles: vec![],
+        nats_key: Some("UMINI".into()),
+        seal_key: None,
+        platform: "macos".into(),
+        wireguard_public_key: None,
+        wireguard_ip: Some("10.44.0.9".into()),
+        lan_ip: None,
+        dns_server_override: None,
+        login_user: Some("nick".into()),
+        agent: true,
+        settings: settings.clone(),
+        offline_since: None,
+        tags: Vec::new(),
+        firewall: Default::default(),
+    };
+    let check = |settings, address| {
+        let change = super::TerminalChange {
+            settings: None,
+            platform: "macos",
+            login_user: None,
+            address,
+        };
+        super::check_terminal(&node(settings), &change)
+    };
+    assert!(check(&settings, None).is_ok());
+    assert!(check(&settings, Some("10.44.0.10")).is_ok());
+    let error = check(&settings, Some("fd00::9")).unwrap_err();
+    assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(error.body().to_string().contains("wireguard_ip"));
+    assert!(check(&Default::default(), Some("fd00::9")).is_ok());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn terminal_goes_with_a_change_to_a_platform_without_one(app: Application) {
+    let state = state(&app).await;
+    for (index, (platform, left)) in [("ios", None), ("ipados", None), ("linux", Some(true))]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("mac-{index}");
+        terminal_node(&name, &format!("10.44.0.{}", 20 + index), "macos").await;
+        let (status, reply) = patch(&state, &name, terminal(true)).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        // The account may go with it.
+        let body = if left.is_none() {
+            json!({"platform": platform, "login_user": null})
+        } else {
+            json!({"platform": platform})
+        };
+        let (status, reply) = patch(&state, &name, body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(stored_terminal(&name).await, left, "{platform}");
+        let shown = reply["data"]["settings"].get("remote_control_terminal");
+        assert_eq!(shown.cloned(), left.map(Value::from), "{platform}");
+    }
+}
+
+/// Port 7297 has one owner: an Instance's server that holds it keeps it, and later ones never get it.
+#[laravel::test(app = crate::app::testing)]
+async fn terminal_switch_waits_for_a_reserved_port(app: Application) {
+    use orbit_proto::remote_control::REMOTE_CONTROL_TERMINAL_PORT as PORT;
+    let state = state(&app).await;
+    terminal_node("beast", "10.44.0.20", "linux").await;
+    let instance = crate::api::tests::instance_on("beast", "shop", "laravel-app", "active").await;
+    let reserve = async |ports| {
+        db::conn::reserve(instance, "beast", "10.44.0.20", ports, Utc::now())
+            .await
+            .unwrap()
+    };
+    assert!(reserve((PORT, PORT)).await.is_none());
+    assert!(reserve((PORT - 1, PORT)).await.is_some());
+    // As one reserved before the port was the Terminal's.
+    db::sql("UPDATE conn_environments SET port = 7297 WHERE instance_id = ?1")
+        .unwrap()
+        .bind(instance)
+        .update()
+        .await
+        .unwrap();
+    let (status, reply) = patch(&state, "beast", terminal(true)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(
+        reply["error"]["code"],
+        "remote_control_terminal.port_in_use"
+    );
+    assert_eq!(stored_terminal("beast").await, None);
+    let held = db::conn::get(instance).await.unwrap().unwrap();
+    assert_eq!(held.port, PORT, "the server keeps its port");
+
+    db::sql("DELETE FROM conn_environments WHERE instance_id = ?1")
+        .unwrap()
+        .bind(instance)
+        .delete()
+        .await
+        .unwrap();
+    let (status, reply) = patch(&state, "beast", terminal(true)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(reserve((PORT, PORT)).await.is_none());
+}
+
+/// Enrollment and role requests take settings too, but not this one.
+#[laravel::test(app = crate::app::testing)]
+async fn terminal_switch_is_refused_by_node_add_and_role_add(app: Application) {
+    let state = state(&app).await;
+    terminal_node("beast", "10.44.0.20", "linux").await;
+    for on in [json!(true), json!(false), json!(null)] {
+        for body in [
+            json!({
+                "name": "new", "host": "10.0.0.7", "wireguard_ip": "10.44.0.11",
+                "ssh_host_fingerprint": crate::api::tests::FP,
+                "settings": {"remote_control_terminal": on},
+            }),
+            json!({
+                "name": "new", "wireguard_ip": "10.44.0.11", "agent": false, "platform": "macos",
+                "settings": {"remote_control_terminal": on},
+            }),
+        ] {
+            let (status, reply) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+            assert!(reply.to_string().contains("remote_control_terminal"));
+        }
+        assert!(db::get_node("new").await.unwrap().is_none());
+        let role = json!({"role": "app-dev", "settings": {"remote_control_terminal": on}});
+        let uri = "/api/v1/nodes/beast/roles";
+        let (status, reply) = call(&state, Method::POST, uri, Some(role)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert!(reply.to_string().contains("remote_control_terminal"));
+        let node = db::get_node("beast").await.unwrap().unwrap();
+        assert_eq!((node.roles.len(), node.settings.is_empty()), (0, true));
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn terminal_keeps_the_agent_on_the_serving_host_until_it_is_off(app: Application) {
+    use crate::api::tests::SERVING_NODE;
+    let state = state(&app).await;
+    crate::api::tests::record_serving().await;
+    db::sql(
+        "UPDATE nodes SET agent = 1, nats_key = 'USERVING', login_user = 'nick' WHERE name = ?1",
+    )
+    .unwrap()
+    .bind(SERVING_NODE)
+    .update()
+    .await
+    .unwrap();
+    crate::presence::test_heartbeat(SERVING_NODE, Utc::now())
+        .await
+        .unwrap();
+    let uri = format!("/api/v1/nodes/{SERVING_NODE}/agent");
+    let (status, reply) = patch(&state, SERVING_NODE, terminal(true)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, reply) = call(&state, Method::DELETE, &uri, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "node.terminal_enabled");
+    assert!(db::get_node(SERVING_NODE).await.unwrap().unwrap().agent);
+    let (status, reply) = patch(&state, SERVING_NODE, terminal(false)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, reply) = call(&state, Method::DELETE, &uri, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+}
+
+/// The same ready node seen by a caller with a grant to it, by one with Hub authority alone, and by itself.
+#[laravel::test(app = crate::app::testing)]
+async fn terminal_url_is_only_for_a_direct_grant_to_a_node_that_serves_it(app: Application) {
+    use orbit_hub_test_support::{HubRequests, SERVING_NODE};
+    let state = state(&app).await;
+    crate::api::tests::record_serving().await;
+    let now = Utc::now();
+    terminal_node("beast", "10.44.0.20", "linux").await;
+    const PHONE: [u8; 4] = [10, 44, 0, 30];
+    const ADMIN: [u8; 4] = [10, 44, 0, 41];
+    const BEAST: [u8; 4] = [10, 44, 0, 20];
+    for (name, ip) in [("phone", "10.44.0.30"), ("admin", "10.44.0.41")] {
+        db::access::insert_operator_node(name, ip, "ios", now)
+            .await
+            .unwrap();
+    }
+    for (consumer, serving) in [
+        ("phone", "beast"),
+        ("admin", SERVING_NODE),
+        ("beast", "phone"),
+    ] {
+        db::access::add_grant(consumer, serving, now).await.unwrap();
+    }
+    crate::presence::test_heartbeat("beast", now).await.unwrap();
+    let wanted = async || {
+        let node = db::get_node("beast").await.unwrap().unwrap();
+        orbit_hub_core::converge::terminal_order(&node)
+            .await
+            .unwrap()
+    };
+    let report = |status: &str, digest: Option<String>| {
+        let report = serde_json::from_value(json!({
+            "node": "beast", "observed_at": Utc::now(), "roles": {}, "tools": {}, "settings": "",
+            "reboot_required": false, "remote_control_terminal": status,
+            "remote_control_terminal_digest": digest,
+        }))
+        .unwrap();
+        state.node_states.record(report, Utc::now());
+    };
+    // The URL and status in the list, which the node itself shows alike to who may read it.
+    let seen = async |ip: [u8; 4], shows: bool| {
+        let get = async |path: &str| {
+            let reply = app.request(Method::GET, path).with_ip(ip).await;
+            assert_eq!(reply.status(), StatusCode::OK, "{path}: {}", reply.text());
+            reply.json()["data"].clone()
+        };
+        let listed = get("/api/v1/nodes").await;
+        let mut rows = listed.as_array().unwrap().iter();
+        let row = rows.find(|row| row["name"] == "beast").unwrap().clone();
+        if shows {
+            let node = get("/api/v1/nodes/beast").await;
+            for key in ["rex_url", "remote_control_terminal"] {
+                assert_eq!(node.get(key), row.get(key), "{key}");
+            }
+        }
+        assert_eq!(row["settings"]["remote_control_terminal"], {
+            db::get_node("beast")
+                .await
+                .unwrap()
+                .unwrap()
+                .settings
+                .serves_terminal()
+        });
+        (
+            row.get("rex_url").cloned(),
+            row["remote_control_terminal"].clone(),
+        )
+    };
+    let url = Some(json!("http://10.44.0.20:7297"));
+
+    report("ready", Some(wanted().await.digest()));
+    assert_eq!(seen(PHONE, true).await.0, None, "off");
+    let (status, reply) = patch(&state, "beast", terminal(true)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        seen(PHONE, true).await.0,
+        None,
+        "the digest is of another order"
+    );
+
+    let digest = wanted().await.digest();
+    report("ready", Some(digest.clone()));
+    assert_eq!(seen(PHONE, true).await, (url.clone(), json!("ready")));
+    assert_eq!(seen(ADMIN, true).await, (None, json!("ready")));
+    assert_eq!(seen(BEAST, false).await, (None, json!("ready")));
+    let peers = wanted().await.allowed_peers;
+    assert_eq!(peers, [std::net::Ipv4Addr::from(PHONE)]);
+
+    for status in ["off", "starting", "not_installed", "failed"] {
+        report(status, Some(digest.clone()));
+        assert_eq!(seen(PHONE, true).await, (None, json!(status)));
+    }
+    for stale in [None, Some("0".repeat(64))] {
+        report("ready", stale);
+        assert_eq!(seen(PHONE, true).await.0, None);
+    }
+
+    // A grant to itself shows it to the node too, once the node holds the order with it.
+    report("ready", Some(digest));
+    db::access::add_grant("beast", "beast", now).await.unwrap();
+    assert_eq!(seen(PHONE, true).await.0, None);
+    report("ready", Some(wanted().await.digest()));
+    for (ip, expected) in [(PHONE, &url), (BEAST, &url), (ADMIN, &None)] {
+        assert_eq!(seen(ip, true).await.0, *expected);
+    }
+    crate::presence::test_go_offline(&state, "beast", Utc::now()).await;
+    assert_eq!(seen(PHONE, true).await.0, None, "offline");
 }

@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 
 use super::{
     ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor,
-    node_settings::{object, opt_string},
+    node_settings::{TERMINAL_PLATFORMS, TERMINAL_SWITCH, object, opt_string},
     page, page_limit,
 };
 use crate::{
@@ -81,6 +81,28 @@ pub(super) struct ViewContext<'a> {
     pub default_resolver: Option<std::net::Ipv4Addr>,
     /// [`crate::vpn::hub_destination`], the private destination every node's `hub.orbit` should resolve to.
     pub hub_destination: Option<std::net::Ipv4Addr>,
+    /// [`rex_url`] for the caller.
+    pub rex_url: Option<String>,
+}
+
+/// Where `caller` connects to the Remote Control Terminal of `node` now. It needs a direct grant to the node, also for the
+/// node itself: that is what the node's allowlist holds, and Hub authority is not in it.
+pub(super) async fn rex_url(
+    state: &AppState,
+    caller: &access::Caller,
+    node: &db::Node,
+) -> db::Result<Option<String>> {
+    if !node.settings.serves_terminal() || !db::access::holds_grant(caller.node_id, node.id).await?
+    {
+        return Ok(None);
+    }
+    let wanted = converge::terminal_order(node).await?;
+    let reported = state.node_states.reported(&node.name);
+    Ok(converge::rex_url(
+        &wanted,
+        state.presence.of(node),
+        reported.as_ref(),
+    ))
 }
 
 /// A node as the API shows it, with its health word. `detail` adds the drift record: each item
@@ -168,6 +190,15 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
             "reported_at": at,
             "possibly_outdated": liveness.is_offline(),
         });
+    }
+    if TERMINAL_PLATFORMS.contains(&n.platform.as_str()) {
+        out["settings"]["remote_control_terminal"] = json!(n.settings.serves_terminal());
+        if let Some(status) = reported.as_ref().and_then(|r| r.remote_control_terminal) {
+            out["remote_control_terminal"] = json!(status);
+        }
+        if let Some(url) = ctx.rex_url {
+            out["rex_url"] = json!(url);
+        }
     }
     if n.platform == "macos" {
         out["settings"]["remote_control"] = json!(n.settings.remote_control.unwrap_or(false));
@@ -704,6 +735,7 @@ async fn add(
             abort_unstarted_operation(&state, op.id).await;
             return Err(error);
         }
+        state.reconcile_terminals(None);
         operations::run(&state, op.clone(), move |s| async move {
             operations::node_add(s, target, now, deadline).await
         });
@@ -737,6 +769,7 @@ async fn add(
             })
             .await
             .map_err(|e| operations::JobError::coded(e.code, e.message))?;
+            s.reconcile_terminals(None);
             operations::node_add(s, target, now, deadline).await
         });
     } else {
@@ -907,6 +940,7 @@ async fn add_without_agent(
                 task_slots_used: 0,
                 default_resolver,
                 hub_destination,
+                rex_url: None,
             },
         )),
     )
@@ -985,6 +1019,8 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
                 task_slots_used,
                 default_resolver: crate::vpn::default_resolver().await?,
                 hub_destination: crate::vpn::hub_destination(&state).await?,
+                // The node reports nothing until its agent holds the new key.
+                rex_url: None,
             },
         ),
         &nats_seed,
@@ -1230,6 +1266,7 @@ async fn list(
             None
         };
         let used = task_slots_used.get(&n.name).copied().unwrap_or(0);
+        let rex_url = rex_url(&state, &caller, &n).await?;
         views.push(view(
             &state,
             n,
@@ -1243,6 +1280,7 @@ async fn list(
                 task_slots_used: used,
                 default_resolver,
                 hub_destination,
+                rex_url,
             },
         ));
     }
@@ -1268,6 +1306,7 @@ async fn show(
     };
     let fleet_root_ca = db::pki::root_certificate().await?;
     let task_slots_used = db::instances::awake_linux_task_slots(&n.name).await?;
+    let rex_url = rex_url(&state, &caller, &n).await?;
     let mut node = view(
         &state,
         n,
@@ -1281,6 +1320,7 @@ async fn show(
             task_slots_used,
             default_resolver: crate::vpn::default_resolver().await?,
             hub_destination: crate::vpn::hub_destination(&state).await?,
+            rex_url,
         },
     );
     node["access"] = json!({"can_access": can_access, "accessible_by": accessible_by});
@@ -1382,6 +1422,8 @@ async fn prepare_removal(
         Ok(())
     })
     .await?;
+    // The grants are gone, also when the revocation below fails: every node that admitted this one gets its new order.
+    state.reconcile_terminals(None);
     if let Err(error) =
         access::revoke_identity(state, name, access::Revocation::Removal { offline }).await
     {
@@ -1445,6 +1487,20 @@ async fn remove(
     Ok(accepted(op))
 }
 
+/// Without its agent nothing could turn the node's Terminal off or end a peer's access to it.
+fn refuse_serving_terminal(node: &db::Node) -> ApiResult<()> {
+    if node.settings.serves_terminal() {
+        return Err(ApiError::conflict(
+            "node.terminal_enabled",
+            format!(
+                "Node {} serves Remote Control Terminal: turn remote_control_terminal off first.",
+                node.name
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Removes Orbit Agent from the Hub's serving host while it is reachable and returns its record
 /// to agentless, keeping its WireGuard address, public key, roles, and access grants intact.
 async fn remove_agent(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Response> {
@@ -1461,6 +1517,7 @@ async fn remove_agent(state: Inject<AppState>, Path(node): Path<String>) -> ApiR
             "This Node runs no agent to remove.",
         ));
     }
+    refuse_serving_terminal(&n)?;
     super::require_online_at_request(&state, &n, || {
         ApiError::conflict("node.unreachable", "The Node does not answer.")
     })?;
@@ -1475,6 +1532,7 @@ async fn remove_agent(state: Inject<AppState>, Path(node): Path<String>) -> ApiR
                 "This Node runs no agent to remove.",
             ));
         }
+        refuse_serving_terminal(&current)?;
         super::require_online_at_request(&state, &current, || {
             ApiError::conflict("node.unreachable", "The Node does not answer.")
         })?;
@@ -1510,6 +1568,17 @@ async fn role_add(
     let n = find_node(&node).await?;
     let role = body.role;
     check_role_mutable(&role)?;
+    // The switch has conditions of its own, which node:update checks.
+    if body
+        .settings
+        .as_ref()
+        .is_some_and(|settings| settings.get(TERMINAL_SWITCH).is_some())
+    {
+        return Err(ApiError::validation(
+            TERMINAL_SWITCH,
+            "Set remote_control_terminal with node:update.",
+        ));
+    }
     check_managed_node_eligible(&n, "Role work requires its exact managed Node worker.")?;
     check_role_add_singleton(&node, &role).await?;
     check_role_add_conflict(&role, &n.roles)?;

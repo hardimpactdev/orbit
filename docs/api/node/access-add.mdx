@@ -15,7 +15,7 @@ description: "Grant one node access to act on another node through the Hub."
   3. Inserts the `node_access` grant in the Hub database in one transaction.
   4. Returns HTTP `200 OK` with `consumer_node` (`{"name"}`), `serving_node` (`{"name"}`), and `already_exists`.
 - **Idempotency**: Repeating a grant that already exists returns HTTP `200 OK` with `already_exists: true` and makes no change.
-- **Scope**: Contacts no node and starts no Operation, so it succeeds even when either node is offline.
+- **Scope**: Waits for no node and starts no Operation, so it succeeds even when either node is offline. When the serving node has [Terminal](/concepts/remote-control#terminal) on, the Hub then sends it the new allowlist in the background.
 
 ## Flow
 

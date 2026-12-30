@@ -389,6 +389,7 @@ fn derived_schemas_agree_with_the_wire_types() {
             "DnsProbeOutcome",
             "PrivateRouteHealth",
             "NodeRemoteControlStatus",
+            "NodeRemoteControlTerminalStatus",
             "NodeDevices",
             "DevicePlatformStatus",
             "DeviceToken",
@@ -445,6 +446,31 @@ fn node_and_receipt_share_an_optional_nullable_kernel() {
             "Node.{field}"
         );
     }
+}
+
+/// Only a caller who can connect gets `rex_url`, and only a node that reported gets a status, so both stay optional.
+#[test]
+fn node_terminal_status_and_url_are_optional() {
+    let doc = document();
+    let schemas = &doc["components"]["schemas"];
+    let node = &schemas["Node"];
+    for field in ["remote_control_terminal", "rex_url"] {
+        let required = node["required"].as_array().expect("required");
+        assert!(!required.contains(&json!(field)), "Node.{field}");
+        assert!(node["properties"][field].is_object(), "Node.{field}");
+    }
+    assert_eq!(
+        node["properties"]["remote_control_terminal"]["$ref"],
+        "#/components/schemas/NodeRemoteControlTerminalStatus"
+    );
+    assert_eq!(
+        schemas["NodeRemoteControlTerminalStatus"]["enum"],
+        json!(["off", "not_installed", "starting", "ready", "failed"])
+    );
+    assert_eq!(
+        schemas["NodeRoleSettings"]["properties"]["remote_control_terminal"]["type"],
+        json!(["boolean", "null"])
+    );
 }
 
 /// Node's WireGuard and broker health are always-written objects whose own `status` says `unknown`, optional in the

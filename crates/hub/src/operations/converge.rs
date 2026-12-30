@@ -51,6 +51,7 @@ use crate::{
     api::routes::mailpit,
     converge::{Desired, MetTool, Plan, agent_in_sync, desired_tool, desired_tools, plan},
     db::{self, Operation},
+    locks::{Claim, Key, ResourceKind},
 };
 
 /// One node to converge: its desired roles with the status each had at admission, and whether its
@@ -272,6 +273,10 @@ pub async fn run_with_pin(
         .map(|i| Orders {
             roles: step_order_id(action::NODE_CONVERGE, &format!("node-{i}")),
             devices: step_order_id(action::DEVICES_CONVERGE, &format!("node-{i}")),
+            terminal: step_order_id(
+                action::REMOTE_CONTROL_TERMINAL_CONVERGE,
+                &format!("node-{i}"),
+            ),
             tools: step_order_id(action::TOOL_CONVERGE, &format!("node-{i}")),
             registry: step_order_id(action::WEBSOCKET_LISTENER, &format!("node-{i}")),
             mailpit: format!("mailpit-node-{i}"),
@@ -314,10 +319,18 @@ pub async fn run_with_pin(
         let state = &state;
         let orders = orders[i].clone();
         async move {
-            (
-                i,
-                apply(state, target, p, full, origin.operator, orders).await,
-            )
+            // Neither waits for the other's success: the node's own work reports its failure first.
+            let terminal = if origin.operator {
+                let order = orders.terminal.clone();
+                match terminal_turn(state, &target.node).await {
+                    Ok(turn) => converge_terminal(state, &target.node, true, order, turn).await,
+                    Err(error) => Err(error),
+                }
+            } else {
+                Ok(None)
+            };
+            let applied = apply(state, target, p, full, origin.operator, orders).await;
+            (i, with_terminal(applied, terminal))
         }
     };
     let serving = state.serving_node.as_deref();
@@ -565,6 +578,8 @@ struct Orders {
     roles: String,
     /// A Mac's device settings.
     devices: String,
+    /// The node's Remote Control Terminal.
+    terminal: String,
     tools: String,
     registry: String,
     mailpit: String,
@@ -739,6 +754,63 @@ fn record_converge_receipt(state: &AppState, node: &str, res: &Value) {
     {
         state.node_states.record_receipt(fresh, Utc::now());
     }
+}
+
+/// Waits for the turn to send `node` its Terminal order. Each sender reads the records in its turn, so a node never gets an
+/// older allowlist after a newer one.
+pub(crate) async fn terminal_turn(state: &AppState, node: &str) -> Result<Claim, JobError> {
+    super::cancel::wait(async {
+        let key = Key::new(ResourceKind::TerminalSend, node);
+        let turn = state.locks.claim([key], None).await;
+        Ok(turn.expect("an untimed Terminal claim waits until free"))
+    })
+    .await
+}
+
+/// Sends `node` its Remote Control Terminal order ([`crate::converge::terminal_order`]) as order `order` when it can apply
+/// it and has not. With `again` a Terminal that is on gets it whatever the node reports, which is how a caller has a node
+/// retry one that is not installed or failed. Answers the status the node reported back, or None without an order.
+pub(crate) async fn converge_terminal(
+    state: &AppState,
+    node: &str,
+    again: bool,
+    order: String,
+    _turn: Claim,
+) -> Result<Option<Value>, JobError> {
+    let Some(record) = db::get_node(node).await.map_err(db_err)? else {
+        return Ok(None);
+    };
+    let known = state.node_states.known_roles(node);
+    // One that is away gets its order when it returns.
+    if !record.agent
+        || !state.presence.is_online(node)
+        || !known.supports(orbit_proto::REMOTE_CONTROL_TERMINAL_CONVERGE_CAPABILITY)
+    {
+        return Ok(None);
+    }
+    let wanted = crate::converge::terminal_order(&record)
+        .await
+        .map_err(db_err)?;
+    let report = state.node_states.latest(node);
+    if !(again && wanted.enabled)
+        && !crate::converge::terminal_pending(&wanted, report.as_ref(), &known)
+    {
+        return Ok(None);
+    }
+    let kind = action::REMOTE_CONTROL_TERMINAL_CONVERGE;
+    let res = send_order(state, node, kind, json!(wanted), order).await?;
+    record_converge_receipt(state, node, &res);
+    Ok(Some(res["state"]["remote_control_terminal"].clone()))
+}
+
+/// A node's outcome with that of its Terminal order.
+fn with_terminal(applied: JobResult, terminal: Result<Option<Value>, JobError>) -> JobResult {
+    let mut out = applied?;
+    if let Some(status) = terminal? {
+        out["status"] = json!("converged");
+        out["remote_control_terminal"] = status;
+    }
+    Ok(out)
 }
 
 async fn apply(

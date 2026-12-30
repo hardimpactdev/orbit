@@ -486,6 +486,8 @@ pub fn serve(
                 if let Err(error) = crate::api::converge::reconcile_macs(&state).await {
                     tracing::warn!(%error, "could not check the Macs' settings at startup");
                 }
+                // Grants and addresses may have changed while the Hub was down.
+                state.reconcile_terminals(None);
                 // Reconcile desired peer policy once after startup KV seeding so a Mac departure that
                 // happened while the Hub was down withdraws its direct peer; digest comparison
                 // suppresses delivery when nothing changed.
@@ -596,7 +598,7 @@ fn not_schedulable() -> api::ApiError {
 }
 
 fn with_access_hooks(mut state: AppState) -> AppState {
-    state.hooks = orbit_hub_core::state::Hooks {
+    *state.hooks = orbit_hub_core::state::Hooks {
         resolve_bootstrap_agent: Some(|state, architecture| {
             Box::pin(crate::hub_release::agent_assets::ensure_bootstrap_agent(
                 state,
@@ -632,6 +634,7 @@ fn with_access_hooks(mut state: AppState) -> AppState {
             Box::pin(crate::vpn::sync_cluster_lan_for(state, node))
         }),
         reconcile_mac: Some(crate::api::converge::reconcile_mac),
+        reconcile_terminals: Some(crate::api::converge::reconcile_terminals),
         settle_release: Some(|op, outcome| {
             Box::pin(crate::hub_release::finish_hub_release(op, outcome))
         }),

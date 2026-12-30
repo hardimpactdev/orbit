@@ -691,7 +691,8 @@ async fn node_add_records_the_login_user_that_setup_provisions(app: Application)
     assert_eq!(res["data"]["login_user"], Value::Null);
 }
 
-/// Terminal has no switch yet, so neither way to add a node takes one, and a refused request leaves nothing behind.
+/// Only a registered node takes the Terminal switch, so neither way to add one does, and a refused request leaves nothing
+/// behind.
 #[laravel::test(app = zero_timeout)]
 async fn node_add_refuses_a_setting_it_does_not_know(app: Application) {
     let state = state(&app).await;

@@ -49,10 +49,12 @@ fn environment(r: &Row) -> Result<Environment> {
     })
 }
 
-/// The ports a macOS host serves itself, whatever its Instances reserve: Remote Control and the device relay.
-const HOST_PORTS: [u16; 2] = [
+/// The ports a node serves itself, whatever its Instances reserve: a Mac's Remote Control and device relay, and Remote
+/// Control Terminal on Linux and macOS.
+const HOST_PORTS: [u16; 3] = [
     orbit_proto::remote_control::HOST_PORT,
     orbit_proto::device_relay::PORT,
+    orbit_proto::remote_control::REMOTE_CONTROL_TERMINAL_PORT,
 ];
 
 /// The next free port of `ports` after `last`, the one the node reserved last, wrapping at the end; `None` when every
@@ -1238,5 +1240,8 @@ mod tests {
             None
         );
         assert_eq!(next_port((4800, 4800), &[], Some(3900)), Some(4800));
+        // The node's own Terminal port is no server's, whatever the configured range.
+        assert_eq!(next_port((7297, 7297), &[], None), None);
+        assert_eq!(next_port((7296, 7298), &[7296], Some(7296)), Some(7298));
     }
 }

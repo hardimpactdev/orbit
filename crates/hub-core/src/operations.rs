@@ -192,7 +192,9 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::SCHEDULE_DISABLE
         | action::SCHEDULE_DESTROY
         | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS
-        | action::NODE_POOL_EXPAND => PROCESS_ACTION_TIMEOUT,
+        | action::NODE_POOL_EXPAND
+        // It starts or stops one service, after the order ahead of it.
+        | action::REMOTE_CONTROL_TERMINAL_CONVERGE => PROCESS_ACTION_TIMEOUT,
         action::PROCESS_UPDATE => DOCKER_PROCESS_ACTION_TIMEOUT,
         action::INSTANCE_SLEEP
         | action::INSTANCE_SLEEP_FROZEN

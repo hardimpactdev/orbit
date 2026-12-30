@@ -13,9 +13,10 @@ pub use orbit_hub_operations::{
     BrokerConnectionState, BrokerHealth, BrokerObservation, DevicePlatformStatus, DnsObservation,
     DnsProbeHealth, DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth,
     DnsResolutionObservation, DnsResolverSource, HealthReason, HealthStatus, KernelObservation,
-    MAX_HEALTHY_OFFSET_MICROS, NodeDevices, NodeRemoteControlStatus, ObservedUdpEndpoint,
-    PrivateRouteHealth, TimeObservation, TimeSourceKind, WireGuardHealth, WireGuardInterfaceState,
-    WireGuardObservation, WireGuardPeerHealth, WireGuardPeerObservation, WireGuardPeerPath,
+    MAX_HEALTHY_OFFSET_MICROS, NodeDevices, NodeRemoteControlStatus,
+    NodeRemoteControlTerminalStatus, ObservedUdpEndpoint, PrivateRouteHealth, TimeObservation,
+    TimeSourceKind, WireGuardHealth, WireGuardInterfaceState, WireGuardObservation,
+    WireGuardPeerHealth, WireGuardPeerObservation, WireGuardPeerPath,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -225,19 +226,6 @@ pub struct NodeState {
     /// paths.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ios_delivery_targets: BTreeMap<String, Vec<String>>,
-}
-
-/// How a node's Remote Control Terminal stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NodeRemoteControlTerminalStatus {
-    /// The node was not told to serve a Terminal.
-    Off,
-    /// The Terminal is on, and its software is not on the node.
-    NotInstalled,
-    Starting,
-    Ready,
-    Failed,
 }
 
 /// Facts about the running agent itself, matching [`crate::Heartbeat`] so Hub can read them from

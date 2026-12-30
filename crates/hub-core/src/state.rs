@@ -438,7 +438,8 @@ const PROCESS_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_se
 #[derive(Clone)]
 pub struct AppState {
     pub nats: async_nats::Client,
-    pub hooks: Hooks,
+    /// Boxed: each future that holds the state carries it by value, and would grow with every hook.
+    pub hooks: Box<Hooks>,
     pub replica_cleanup: Arc<tokio::sync::Notify>,
     /// Accepted GitHub redeliveries awaiting a new attempt in GitHub's history.
     pub github_webhook_replays:
@@ -548,6 +549,13 @@ impl AppState {
         self.serving_node.as_deref() == Some(node)
     }
 
+    /// Checks the Terminal order of `node`, or of every node, against what it reported ([`Hooks::reconcile_terminals`]).
+    pub fn reconcile_terminals(&self, node: Option<&str>) {
+        if let Some(reconcile) = self.hooks.reconcile_terminals {
+            reconcile(self.clone(), node.map(str::to_owned));
+        }
+    }
+
     /// Wakes background macOS app delivery reconciliation when wired by the Hub binary.
     pub fn wake_orbit_app_delivery(&self, force: bool) {
         if let Some(wake) = &self.orbit_app_delivery_wake {
@@ -605,7 +613,7 @@ impl AppState {
                 "load the Hub's SSH key (<ORBIT_SSH_KEY_DIR>/hub or <ORBIT_SSH_KEY_DIR>/gateway)",
             )?;
         Ok(Self {
-            hooks: Hooks::default(),
+            hooks: Box::default(),
             replica_cleanup: Arc::default(),
             github_webhook_replays: Arc::default(),
             nats_keys: Arc::new(nats_keys),
@@ -682,7 +690,7 @@ impl AppState {
             .await
             .expect("a retrying client connects lazily");
         Self {
-            hooks: Hooks::default(),
+            hooks: Box::default(),
             replica_cleanup: Arc::default(),
             github_webhook_replays: Arc::default(),
             bus: Arc::new(bus::Bus::new(
@@ -771,6 +779,9 @@ pub struct Hooks {
     /// Converges a managed Mac whose host settings or device Tools are not in place, after a settings change commits
     /// and when the Mac returns. Runs in the background.
     pub reconcile_mac: Option<fn(AppState, String)>,
+    /// Sends the named node, or every node, its Remote Control Terminal order when the node has not applied it. Runs in
+    /// the background, after a change that the order depends on commits.
+    pub reconcile_terminals: Option<fn(AppState, Option<String>)>,
     pub settle_release: Option<SettleRelease>,
     pub apply_websocket: Option<fn(AppState, String) -> operations::Job>,
     pub rebind_bridge: Option<RebindBridge>,

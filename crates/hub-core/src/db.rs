@@ -201,6 +201,11 @@ impl Node {
             && self.settings.linux_arch() == orbit_proto::role_settings::LinuxArchitecture::Aarch64
     }
 
+    /// The node's WireGuard address, when it is an IPv4 one.
+    pub fn wireguard_ipv4(&self) -> Option<std::net::Ipv4Addr> {
+        self.wireguard_ip.as_deref()?.parse().ok()
+    }
+
     /// Whether this node's agent has ever checked in: a presence put recorded its seal key and version. New
     /// credentials clear the seal key; the version stays.
     pub fn has_checked_in(&self) -> bool {
