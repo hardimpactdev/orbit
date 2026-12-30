@@ -35,7 +35,7 @@ pub const FAILED: &str = "hub.failed";
 /// The node is not one the Hub records, or asked with credentials that ended.
 pub const UNKNOWN_NODE: &str = "hub.node_unknown";
 /// What the node asks for is not for it.
-pub const DENIED: &str = "hub.request_denied";
+pub const DENIED: &str = orbit_proto::ask::DENIED;
 
 type Handler = dyn Fn(String, Bytes) -> BoxFuture<'static, Result<Bytes, Refusal>> + Send + Sync;
 

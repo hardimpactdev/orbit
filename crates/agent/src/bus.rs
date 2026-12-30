@@ -19,9 +19,11 @@ use std::io;
 use std::net::IpAddr;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
+use orbit_ai_forwarder::{Dial, Uplink};
 use orbit_bus_client::proto::control::HubPresence;
 use orbit_bus_client::proto::{Endpoint, Principal};
 use orbit_bus_client::{Client, Config, Credentials, link::Tuning, tls};
@@ -84,11 +86,20 @@ pub struct Settings {
     pub pace: Pace,
 }
 
+/// The client, and what its next connection begins with.
+#[derive(Debug, Clone)]
+struct Shown {
+    client: Client,
+    config: Config,
+}
+
 /// The agent's one connection to the bus. Dropped, it asks for no more certificates, and the connection ends with the last
 /// copy of its [`Client`].
 #[derive(Debug)]
 pub struct Bus {
-    client: watch::Receiver<Option<Client>>,
+    /// The node's identity.
+    node: String,
+    client: watch::Receiver<Option<Shown>>,
     _keeper: AbortOnDropHandle<()>,
 }
 
@@ -108,6 +119,7 @@ impl Bus {
             .timeout(ANSWER)
             .build()
             .context("make the HTTP client that asks for the bus certificate")?;
+        let node = settings.node.clone();
         let keeper = Keeper {
             url: format!("{}{CERTIFY_PATH}", settings.hub.trim_end_matches('/')),
             http,
@@ -115,6 +127,7 @@ impl Bus {
         };
         let (shown, client) = watch::channel(None);
         Ok(Self {
+            node,
             client,
             _keeper: AbortOnDropHandle::new(tokio::spawn(keeper.keep(shown))),
         })
@@ -125,12 +138,34 @@ impl Bus {
     pub async fn client(&self) -> Client {
         let mut client = self.client.clone();
         if let Ok(client) = client.wait_for(Option::is_some).await
-            && let Some(client) = &*client
+            && let Some(shown) = &*client
         {
-            return client.clone();
+            return shown.client.clone();
         }
         // The keeper never ends before this does.
         std::future::pending().await
+    }
+
+    /// The node's way to the Hub over this connection, once the node has a certificate.
+    pub async fn uplink(&self) -> Uplink {
+        Uplink::over_bus(self.client().await, &self.node)
+    }
+
+    /// Opens a connection beside this one, with what this one would begin with now. It is another client to the bus, so this
+    /// one stays, and it ends with the last copy of its [`Uplink`].
+    #[must_use]
+    pub fn dial(&self) -> Dial {
+        let (shown, node) = (self.client.clone(), self.node.clone());
+        Arc::new(move || {
+            let config = shown.borrow().as_ref().map(|shown| shown.config.clone());
+            let node = node.clone();
+            Box::pin(async move {
+                let config = config.ok_or("the node has no certificate for the message bus")?;
+                let client = Client::start(config)?;
+                client.connected().await;
+                Ok(Uplink::over_bus(client, &node))
+            })
+        })
     }
 }
 
@@ -240,12 +275,12 @@ struct Keeper {
 
 impl Keeper {
     /// Never ends.
-    async fn keep(self, shown: watch::Sender<Option<Client>>) {
+    async fn keep(self, shown: watch::Sender<Option<Shown>>) {
         let pace = self.settings.pace;
         let mut renew_at = self.restore(&shown);
         let mut pause = pace.first_pause;
         loop {
-            let client = shown.borrow().clone();
+            let client = client_of(&shown);
             if let Some(client) = &client {
                 until_needed(client, renew_at, pace).await;
             }
@@ -256,8 +291,7 @@ impl Keeper {
                 }
             }
             sleep(pause).await;
-            let client = shown.borrow().clone();
-            let over = client.is_some_and(|client| there(&client)) && now() < renew_at;
+            let over = client_of(&shown).is_some_and(|client| there(&client)) && now() < renew_at;
             pause = if over {
                 pace.first_pause
             } else {
@@ -280,7 +314,7 @@ impl Keeper {
     }
 
     /// Connects with the answer that an earlier run kept. Answers when to ask for another one: now, without one that counts.
-    fn restore(&self, shown: &watch::Sender<Option<Client>>) -> i64 {
+    fn restore(&self, shown: &watch::Sender<Option<Shown>>) -> i64 {
         let restored = load(&self.folder())
             .map_err(|error| format!("{error:#}"))
             .and_then(|held| {
@@ -298,7 +332,7 @@ impl Keeper {
     }
 
     /// Asks the Hub, and goes on with its answer. Answers when to ask again.
-    async fn renew(&self, shown: &watch::Sender<Option<Client>>) -> Result<i64, String> {
+    async fn renew(&self, shown: &watch::Sender<Option<Shown>>) -> Result<i64, String> {
         let held = self.ask().await?;
         let ignored = |why: String| format!("the Hub's answer is ignored: {why}");
         go_on(shown, self.check(&held).map_err(ignored)?)?;
@@ -353,16 +387,21 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+fn client_of(shown: &watch::Sender<Option<Shown>>) -> Option<Client> {
+    shown.borrow().as_ref().map(|shown| shown.client.clone())
+}
+
 /// The client goes on with `config`, or starts with it.
-fn go_on(shown: &watch::Sender<Option<Client>>, config: Config) -> Result<(), String> {
-    let client = shown.borrow().clone();
-    match client {
-        Some(client) => client.renew(config),
-        None => {
-            shown.send_replace(Some(Client::start(config)?));
-            Ok(())
+fn go_on(shown: &watch::Sender<Option<Shown>>, config: Config) -> Result<(), String> {
+    let client = match client_of(shown) {
+        Some(client) => {
+            client.renew(config.clone())?;
+            client
         }
-    }
+        None => Client::start(config.clone())?,
+    };
+    shown.send_replace(Some(Shown { client, config }));
+    Ok(())
 }
 
 /// Whether the node and the Hub are both on the bus. A bus that the Hub left may be the one from before a move.

@@ -2627,10 +2627,10 @@ esac
         return ({s.label.removeprefix(label).strip(): s.argv for s in steps if s.label.startswith(label)},
                 {s.group: s.deferred for s in steps if s.group in check.DIRECT_TEST_WORKSPACES and s.label == "test"})
 
-    def test_a_changed_agent_bus_module_runs_its_five_suites_also_in_a_wide_change(self):
+    def test_a_changed_agent_bus_module_runs_its_six_suites_also_in_a_wide_change(self):
         cargo = ["dev/cargo.sh", "test", "--locked", "-p", "orbit-agent", "--lib"]
         expected = {suite: [*cargo, f"{suite}::tests::", "--", "--test-threads=4"]
-                    for suite in ("bus", "bus_orders", "journal", "orders", "lane")}
+                    for suite in ("bus", "bus_orders", "hub_calls", "journal", "orders", "lane")}
         # `orders::tests::` alone would also match the tests of bus_orders.
         expected["orders"] += ["--skip", "bus_orders::tests::"]
         wide = f"{check.DEFERRED_REASON}: the change is cross-cutting"

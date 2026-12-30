@@ -1,8 +1,10 @@
-//! The agent's answers to the Hub's calls over Core NATS, served beside the order consumer.
+//! The agent's answers to the Hub's calls, whatever brings them: Core NATS ([`orbit_proto::rpc::serve`]) or the message bus
+//! ([`orbit_agent::hub_calls`]), served beside the orders.
 //! Cancellation can fence a queued order in the journal. Calls use no Instance lock or order slot.
 
 use std::sync::Arc;
 
+use orbit_agent::hub_calls::Logs;
 use orbit_proto::rpc::{
     AnnotationDeliver, AnnotationDeliverReply, BrokerInspect, BrokerInspection,
     CaddyMetricsDiscovery, CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema,
@@ -12,6 +14,7 @@ use orbit_proto::rpc::{
     TaskMetricsReply, TaskReceipt, TaskTurn, TaskTurnReply, TaskWork, ToolScan, ToolScanReply,
     WebsocketHealth,
 };
+use tokio_util::bytes::Bytes;
 
 use super::{Context, bus::Running, database, firewall, journal::Journal, processes, schedules};
 
@@ -156,6 +159,17 @@ impl Handler for Calls {
     }
 }
 
+impl Logs for Calls {
+    type Log = super::logs::Stream;
+
+    async fn open(&self, request: Bytes) -> Result<Self::Log, String> {
+        let ctx = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || super::logs::open(&ctx, &request))
+            .await
+            .unwrap_or_else(|_| Err("the log could not be opened".into()))
+    }
+}
+
 /// The `node_doctor` report: the node state the observer publishes, with each running Instance's Conn Server outcome,
 /// so a Hub that records it as the node's newest report never loses a deferred or failed Conn Server, and with the
 /// Terminal's state. `remote_control_terminal.converge` answers it too.
@@ -244,6 +258,62 @@ mod tests {
         let scan = calls.tool_scan(ToolScan {}).unwrap();
         let managers: Vec<_> = scan.managers.iter().map(|m| m.manager.as_str()).collect();
         assert_eq!(managers, ["apt", "composer", "vp", "brew"]);
+    }
+
+    /// The agent's own handler as both transports ask it: the same words for the same call. A log that names no source is
+    /// refused as `log.streams_apply` refuses it, and nobody hears what the request held.
+    #[tokio::test]
+    async fn the_real_handler_answers_a_request_from_the_bus_and_opens_no_bad_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(crate::executor::tests::ctx());
+        let relay = orbit_agent::conn_relay::Relay::new(
+            crate::observer::conn::Guests(ctx.roles.clone()),
+            crate::executor::roles::instances::WORKSPACE,
+        )
+        .unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let calls = Arc::new(Calls(
+            Arc::clone(&ctx),
+            Running::default(),
+            journal,
+            Arc::new(relay),
+        ));
+        let cancel = CancelOrder {
+            id: "op.0".into(),
+            kind: "node.converge".into(),
+        };
+        let request = orbit_proto::rpc::Request::new(&cancel).unwrap();
+        let request = request.encode().unwrap();
+        let answer = orbit_proto::rpc::answer_request(Arc::clone(&calls), &request);
+        let answer: orbit_proto::rpc::Answer<CancelOrderReply> =
+            serde_json::from_slice(&answer.await).unwrap();
+        assert_eq!(answer.into_result(), Ok(CancelOrderReply::Fenced));
+
+        for (request, reason) in [
+            (serde_json::json!("synthetic-hunter2"), "invalid stream: "),
+            (
+                serde_json::json!({"lines": 0, "source": {"type": "docker", "process_id": 1, "name": "x"}}),
+                "lines is 1 to 1,000",
+            ),
+            (
+                serde_json::json!({"lines": 5, "source": {"type": "process", "process_id": 1, "name": "x", "instance_id": null, "production": true}}),
+                "a production Process names its instance_id",
+            ),
+        ] {
+            let list = serde_json::json!({"streams": [
+                {"id": "a".repeat(32), "lines": request["lines"], "source": request["source"]},
+            ]});
+            let refused = calls.open(request.to_string().into()).await.err().unwrap();
+            assert!(refused.contains(reason), "{refused}");
+            if request.is_object() {
+                let mut ctx = crate::executor::tests::ctx();
+                ctx.roles = calls.0.roles.clone();
+                let (_, listed) = crate::executor::logs::refusals(&ctx, &list);
+                assert_eq!(listed, [refused]);
+            }
+        }
+        let refused = calls.open(Bytes::from_static(b"synthetic-hunter2"));
+        assert_eq!(refused.await.err().unwrap(), "the request is no stream");
     }
 
     #[test]

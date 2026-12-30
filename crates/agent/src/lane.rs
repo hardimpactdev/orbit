@@ -1,7 +1,7 @@
 //! This node's end of the bulk lane (`crates/bulk`): the Hub's public key it pinned, its certificate, its staged and
 //! received artifacts, and the transfers an order runs. Orders run on blocking threads, so the transfers here block;
-//! their network and files work on the lane's own runtime. The bytes never cross NATS: the node only asks the Hub for its
-//! certificate and tickets there ([`over_nats`]).
+//! their network and files work on the lane's own runtime. The bytes cross neither NATS nor the message bus: the node only asks
+//! the Hub for its certificate and tickets there ([`over`]).
 //!
 //! `<state>/transfers/out/<artifact>` holds what this node staged for another, immutable until the Hub releases it.
 //! `<state>/transfers/in/<artifact>` holds what this node receives, with its checkpoints: an order that comes back after
@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
+use orbit_ai_forwarder::{ANSWER, Uplink};
 use orbit_bulk::identity::{Identity, NodeKey, Principal};
 use orbit_bulk::lane::{self, Server};
 use orbit_bulk::session::{Depot, Sink};
@@ -21,6 +22,7 @@ use orbit_bulk::staging::{Shelf, Stored};
 use orbit_bulk::ticket::{Mode, Verified};
 use orbit_bulk::{Error, code};
 use orbit_proto::ActionError;
+use orbit_proto::ask::BULK;
 use orbit_proto::bulk::{
     Direction, HUB_KEY_PARAM, Reply, Request, SignedTicket, UNAVAILABLE, encode_hub_key,
     parse_hub_key,
@@ -116,21 +118,22 @@ pub fn mismatch() -> ActionError {
 /// Asks the Hub something about the bulk lane, as this node.
 pub type Ask = Box<dyn Fn(Request) -> BoxFuture<'static, Result<Reply, Error>> + Send + Sync>;
 
-/// Asks on the node's own NATS subject, by which the Hub knows who asks, and again while the Hub restarts.
+/// Asks [`over`] the node's NATS connection.
 pub fn over_nats(client: async_nats::Client, prefix: &str, node: &str) -> Ask {
-    let subject = orbit_proto::subject::object_read(prefix, node);
+    over(Uplink::over_nats(client, prefix, node))
+}
+
+/// Asks the Hub as the node that `uplink` is there, and again while the Hub restarts.
+pub fn over(uplink: Uplink) -> Ask {
     Box::new(move |request| {
-        let (client, subject) = (client.clone(), subject.clone());
+        let uplink = uplink.clone();
         Box::pin(async move {
             let payload = serde_json::to_vec(&request)
                 .map_err(|e| Error::Local(format!("write a bulk request: {e}")))?;
             let since = Instant::now();
             loop {
-                let failed = match client
-                    .request(subject.clone(), payload.clone().into())
-                    .await
-                {
-                    Ok(answer) => match serde_json::from_slice(&answer.payload) {
+                let failed = match uplink.ask(BULK, payload.clone(), ANSWER).await {
+                    Ok(answer) => match serde_json::from_slice(&answer) {
                         Ok(Reply::Refused { code, .. }) if code == UNAVAILABLE => {
                             "the Hub could not answer".to_owned()
                         }
@@ -763,6 +766,60 @@ mod tests {
             assert_eq!(error.code(), Some(code));
             assert!(b.received().names().unwrap().is_empty());
         }
+    }
+
+    /// Over the message bus the node asks for its certificate and tickets as over NATS: again while the Hub cannot answer, and a
+    /// refusal is the answer. The ticket is in no log.
+    #[tokio::test]
+    async fn bulk_requests_go_over_the_bus_and_wait_for_the_hub() {
+        use crate::test_bus::{Line, logs};
+        use orbit_bus_proto::Refusal;
+
+        let (log, _logging) = logs();
+        let mut line = Line::start().await;
+        let (fleet, dir) = (Fleet::new(), tempfile::tempdir().unwrap());
+        let stored = Stored {
+            sha256: "a".repeat(64),
+            bytes: 9,
+        };
+        let ticket = fleet.signed(&fleet.ticket("seed-1", &stored, &[]));
+        let (asked, signed) = (Arc::new(Mutex::new(Vec::new())), ticket.clone());
+        let asks = Arc::clone(&asked);
+        let answer = move |request: &[u8]| {
+            let mut asked = asks.lock().unwrap();
+            asked.push(request.to_vec());
+            let refused = |code: &str| Reply::Refused {
+                code: code.into(),
+                message: "synthetic".into(),
+            };
+            let reply = match (asked.len(), serde_json::from_slice(request).unwrap()) {
+                (1, _) => return Err(Refusal::new("hub.not_ready", "synthetic")),
+                (2, _) => refused(UNAVAILABLE),
+                (_, Request::Ticket { artifact, .. }) if artifact == "seed-1" => Reply::Ticket {
+                    ticket: signed.clone(),
+                },
+                _ => refused(code::MISSING),
+            };
+            Ok(serde_json::to_vec(&reply).unwrap())
+        };
+        line.answer(BULK, answer).await;
+        let lane = Lane::new(
+            "b",
+            over(line.uplink()),
+            HubKey::new(Some(fleet.hub_key())),
+            dir.path(),
+        );
+        let got = lane.hub_ticket("seed-1", Direction::Download).await;
+        assert_eq!(got.unwrap().artifact_id, "seed-1");
+        {
+            let asked = asked.lock().unwrap();
+            assert_eq!(asked.len(), 3);
+            assert!(asked.iter().all(|request| *request == asked[0]));
+        }
+        let missing = lane.hub_ticket("seed-2", Direction::Download).await;
+        assert_eq!(missing.unwrap_err().code(), Some(code::MISSING));
+        let logged = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+        assert!(!logged.is_empty() && !logged.contains(&ticket.0));
     }
 
     #[test]

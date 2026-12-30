@@ -9,8 +9,7 @@ use std::{
 };
 
 use orbit_proto::{
-    DefaultIdleSleepRequest, DefaultSleepPolicy, IdleSleepReply, IdleSleepRequest, PowerState,
-    subject,
+    DefaultIdleSleepRequest, DefaultSleepPolicy, IdleSleepReply, IdleSleepRequest, PowerState, ask,
 };
 
 use orbit_caddy::{
@@ -20,6 +19,8 @@ use orbit_caddy::{
 
 use crate::executor::{Context, instance};
 
+/// How long the Hub may take to say whether an Instance may sleep.
+const IDLE_REPLY: Duration = Duration::from_secs(3);
 /// Maximum slow freezes started in one sweep.
 const SLEEPS_PER_RUN: usize = 5;
 
@@ -313,7 +314,7 @@ fn startup_recovery_delay(failed_attempts: usize, sweep: Duration) -> Duration {
 }
 
 async fn query_idle(ctx: &Context, id: u64, default_only: bool) -> Option<IdleSleepReply> {
-    let nats = ctx.nats.as_ref()?;
+    let link = ctx.link.as_ref()?;
     let payload = if default_only {
         serde_json::to_vec(&DefaultIdleSleepRequest {
             idle_default_instance_id: id,
@@ -324,18 +325,8 @@ async fn query_idle(ctx: &Context, id: u64, default_only: bool) -> Option<IdleSl
         })
     }
     .ok()?;
-    let reply = tokio::time::timeout(
-        Duration::from_secs(3),
-        nats.client.request(
-            subject::power(&ctx.subject_prefix, &ctx.node),
-            payload.into(),
-        ),
-    )
-    .await;
-    match reply {
-        Ok(Ok(reply)) => serde_json::from_slice::<IdleSleepReply>(&reply.payload).ok(),
-        _ => None,
-    }
+    let reply = link.uplink.ask(ask::POWER, payload, IDLE_REPLY).await;
+    serde_json::from_slice(&reply.ok()?).ok()
 }
 
 async fn eligible(ctx: &Context, id: u64, default_only: bool) -> bool {
@@ -598,6 +589,42 @@ mod tests {
     use super::*;
     use orbit_caddy::{Dial, Site};
     use serde_json::json;
+
+    /// Over the message bus: whether an Instance may sleep is the Hub's word. Without one, nothing sleeps.
+    #[tokio::test]
+    async fn the_hub_says_over_the_bus_whether_an_instance_may_sleep() {
+        use crate::test_bus::Line;
+
+        let mut line = Line::start().await;
+        let answer = |request: &[u8]| {
+            let reply = if let Ok(query) = serde_json::from_slice::<IdleSleepRequest>(request) {
+                IdleSleepReply {
+                    eligible: query.idle_instance_id == 7,
+                    default_policy: None,
+                }
+            } else {
+                serde_json::from_slice::<DefaultIdleSleepRequest>(request).unwrap();
+                IdleSleepReply {
+                    eligible: false,
+                    default_policy: Some(DefaultSleepPolicy::Exempt),
+                }
+            };
+            Ok(serde_json::to_vec(&reply).unwrap())
+        };
+        line.answer(ask::POWER, answer).await;
+        let mut ctx = crate::executor::tests::ctx();
+        ctx.link = Some(crate::executor::Link {
+            uplink: line.uplink(),
+            runtime: tokio::runtime::Handle::current(),
+        });
+        assert!(eligible(&ctx, 7, false).await);
+        assert!(!eligible(&ctx, 8, false).await);
+        let policy = default_sleep_policy(&ctx, 7).await;
+        assert_eq!(policy, Some(DefaultSleepPolicy::Exempt));
+        line.silence();
+        assert!(!eligible(&ctx, 7, false).await);
+        assert_eq!(default_sleep_policy(&ctx, 7).await, None);
+    }
 
     #[test]
     fn a_full_idle_window_is_required_for_an_awake_development_site() {

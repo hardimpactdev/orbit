@@ -7,6 +7,7 @@ mod devices;
 mod files;
 mod http;
 mod sccache;
+mod uplink;
 mod watch;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -37,8 +38,10 @@ pub use http::{
     BridgeState, Forwarder, PeerIdentity, PeerLookup, SccacheLookup, container_environment,
 };
 pub use sccache::{SccacheBucket, SccacheCache, SccachePeer};
+pub use uplink::{ANSWER, Changes, Dial, Notice, Unanswered, Uplink, bus_connection, bus_reach};
 pub use watch::{
-    Connection, PermissionRefresh, connection_options, follow_access, track_connection,
+    Connection, PermissionRefresh, connection_options, follow_access, follow_access_over,
+    track_connection,
 };
 
 /// Fixed port on the private Instance bridge gateway.

@@ -1318,12 +1318,13 @@ def add_direct_tests(paths: list[str], steps: list[Step], info: dict, *, graphs=
         steps[at:at] = added
 
 
-# The proof of the agent's message bus: five suites of orbit-agent's library, each a step of its own. A change of the bus
+# The proof of the agent's message bus: six suites of orbit-agent's library, each a step of its own. A change of the bus
 # modules runs them whatever else it touches, since the modules' own dependencies reach the root lockfile, and then
 # add_direct_tests leaves every Rust test to hosted CI. It adds to that rule and changes nothing of it.
 AGENT_BUS_PROOF_LABEL = "agent bus proof"
 AGENT_BUS_PROOF_INPUTS = {f"crates/agent/src/{name}.rs" for name in
-                          ("bus", "bus_tests", "bus_orders", "bus_orders_tests", "test_bus")}
+                          ("bus", "bus_tests", "bus_orders", "bus_orders_tests", "hub_calls", "hub_calls_tests",
+                           "test_bus")}
 # Each suite with the tests it must hold: those that need a real orbit_bus::Bus and prove what no other one does.
 AGENT_BUS_PROOF_SUITES = {
     "bus": ("the_connection_follows_the_bus_without_a_restart",
@@ -1337,6 +1338,10 @@ AGENT_BUS_PROOF_SUITES = {
                    "a_lost_reply_to_node_remove_tears_nothing_down",
                    "node_remove_ends_the_agent_only_after_its_receipt_is_stored",
                    "no_parameter_reaches_a_log_an_error_or_the_journal"),
+    "hub_calls": ("every_call_is_answered_and_an_unknown_one_is_refused",
+                  "a_stalled_log_reader_delays_neither_another_reader_nor_a_call",
+                  "a_closed_log_and_a_lost_connection_end_the_source",
+                  "no_log_shows_what_a_call_or_a_live_log_holds"),
     "journal": (),
     "orders": (),
     "lane": (),

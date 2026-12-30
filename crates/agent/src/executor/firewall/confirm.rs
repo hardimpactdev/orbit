@@ -1,13 +1,16 @@
 //! Asks the Hub to confirm a changed firewall over a connection opened after the table was loaded. The connection the
 //! agent already has proves nothing: an open one survives a table that lets no new one through.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
+use orbit_agent::Uplink;
+use orbit_ai_forwarder::Dial;
+use orbit_proto::ask::FIREWALL_CONFIRM;
 use orbit_proto::firewall::Applied;
 pub(super) use orbit_proto::firewall::confirm::TURN;
-use orbit_proto::firewall::confirm::{LIMIT, Request, subject};
+use orbit_proto::firewall::confirm::{LIMIT, Request};
 use orbit_proto::identity::{FIREWALL_CONFIRMATION, side_client};
 
 use crate::hub_switch::{Store, effective_nats_url};
@@ -17,8 +20,17 @@ const ATTEMPT: Duration = Duration::from_secs(5);
 const PAUSE: Duration = Duration::from_millis(500);
 
 /// How this node reaches its Hub.
-#[derive(Debug)]
 pub(crate) struct Hub {
+    /// Who the node is there.
+    node: String,
+    dial: Dial,
+    /// The broker that `dial` goes to; none when it goes to the message bus.
+    broker: Option<Broker>,
+}
+
+/// The way to the Hub over NATS.
+#[derive(Debug, Clone)]
+struct Broker {
     /// `ORBIT_NATS_URL`, unless the hub switch names another broker.
     bootstrap: String,
     switch: Store,
@@ -41,23 +53,56 @@ pub(super) fn ask(applied: Applied, until: Instant) -> Result<(), String> {
         .ask(applied, until.saturating_duration_since(Instant::now()))
 }
 
-/// The port of the broker the node uses now.
-pub(super) fn hub_port() -> Result<u16, String> {
+/// The port of the broker the node uses now; none for a node that reaches its Hub over the message bus. A packet of the node's own
+/// opens that way again whenever it was closed.
+pub(super) fn hub_port() -> Result<Option<u16>, String> {
     let hub = HUB.get().ok_or("this process does not know its Hub")?;
-    let switch = hub.switch.load().map_err(|error| format!("{error:#}"))?;
-    crate::nats_port(effective_nats_url(&hub.bootstrap, switch.as_ref()))
-        .map(std::num::NonZeroU16::get)
+    let Some(broker) = &hub.broker else {
+        return Ok(None);
+    };
+    let switch = broker.switch.load().map_err(|error| format!("{error:#}"))?;
+    crate::nats_port(effective_nats_url(&broker.bootstrap, switch.as_ref()))
+        .map(|port| Some(port.get()))
         .ok_or_else(|| "the Hub's address names no port".into())
+}
+
+impl Broker {
+    /// Opens a new connection each time to the broker the node uses then.
+    fn dial(self) -> Dial {
+        Arc::new(move || {
+            let broker = self.clone();
+            Box::pin(async move { broker.connect().await.map_err(|error| format!("{error:#}")) })
+        })
+    }
+
+    async fn connect(&self) -> anyhow::Result<Uplink> {
+        let switch = self.switch.load()?;
+        let url = effective_nats_url(&self.bootstrap, switch.as_ref());
+        // Not the agent's main connection, which says whether the node is online.
+        let name = side_client(&self.node, FIREWALL_CONFIRMATION);
+        let options =
+            crate::nats_options(&self.credentials, &self.node, &name)?.connection_timeout(ATTEMPT);
+        let client = options.connect(url).await?;
+        Ok(Uplink::over_nats(client, &self.prefix, &self.node))
+    }
 }
 
 impl Hub {
     fn of(config: &crate::Config) -> Self {
-        Self {
+        Self::over(Broker {
             bootstrap: config.nats_url.clone(),
             switch: Store::in_state_dir(&config.roles.state),
             credentials: config.nats_credentials.clone(),
             node: config.node.clone(),
             prefix: config.subject_prefix.clone(),
+        })
+    }
+
+    fn over(broker: Broker) -> Self {
+        Self {
+            node: broker.node.clone(),
+            dial: broker.clone().dial(),
+            broker: Some(broker),
         }
     }
 
@@ -103,27 +148,23 @@ impl Hub {
         })
     }
 
-    /// One new connection to the broker the node uses now, and one question over it.
+    /// One new connection to the Hub, and one question over it.
     async fn attempt(&self, applied: Applied) -> anyhow::Result<()> {
-        let switch = self.switch.load()?;
-        let url = effective_nats_url(&self.bootstrap, switch.as_ref());
-        // Not the agent's main connection, which says whether the node is online.
-        let name = side_client(&self.node, FIREWALL_CONFIRMATION);
-        let options =
-            crate::nats_options(&self.credentials, &self.node, &name)?.connection_timeout(ATTEMPT);
-        let client = tokio::time::timeout(ATTEMPT, options.connect(url))
+        let uplink = tokio::time::timeout(ATTEMPT, (self.dial)())
             .await
-            .context("the broker took no connection")??;
+            .context("no new connection to the Hub came about")?
+            .map_err(anyhow::Error::msg)?;
         let request = Request::fresh(applied);
-        let payload = serde_json::to_vec(&request)?.into();
-        let answer = tokio::time::timeout(
-            ATTEMPT,
-            client.request(subject(&self.prefix, &self.node), payload),
-        )
-        .await
-        .context("the Hub gave no answer")??;
+        let answer = async {
+            let payload = serde_json::to_vec(&request)?;
+            let answer = uplink.ask(FIREWALL_CONFIRM, payload, ATTEMPT).await;
+            answer.context("the Hub gave no answer")
+        };
+        let answer = answer.await;
+        // The Hub takes the newest connection of a node on the bus for the node's own.
+        uplink.close().await;
         anyhow::ensure!(
-            request.confirmed_by(&self.node, &answer.payload),
+            request.confirmed_by(&self.node, &answer?),
             "the answer confirms another firewall"
         );
         Ok(())

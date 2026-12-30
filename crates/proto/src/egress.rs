@@ -67,11 +67,23 @@ impl Manifest {
     }
 }
 
-/// Fetch a complete snapshot before exposing any of it to the policy writer.
+/// [`assemble_from`] the Hub over NATS, on the node's request `subject`.
 pub async fn assemble(
     client: &async_nats::Client,
     subject: &str,
     head: Bytes,
+) -> io::Result<Bytes> {
+    assemble_from(head, |part| async move {
+        let reply = client.request(subject.to_owned(), part.into()).await;
+        reply.map(|reply| reply.payload).map_err(Error::other)
+    })
+    .await
+}
+
+/// Fetch a complete snapshot before exposing any of it to the policy writer. `ask` answers one encoded [`Request`].
+pub async fn assemble_from<F: Future<Output = io::Result<Bytes>>>(
+    head: Bytes,
+    ask: impl Fn(Vec<u8>) -> F,
 ) -> io::Result<Bytes> {
     let Some(manifest) = Manifest::parse(&head) else {
         return Ok(head);
@@ -82,14 +94,11 @@ pub async fn assemble(
             revision: manifest.revision,
             index,
         };
-        let reply = client
-            .request(subject.to_owned(), serde_json::to_vec(&request)?.into())
-            .await
-            .map_err(Error::other)?;
-        if reply.payload.is_empty() {
+        let part = ask(serde_json::to_vec(&request)?).await?;
+        if part.is_empty() {
             return Err(Error::other("egress revision changed during fetch"));
         }
-        body.extend_from_slice(&reply.payload);
+        body.extend_from_slice(&part);
     }
     manifest.verify(&body)?;
     Ok(body.into())

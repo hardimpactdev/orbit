@@ -54,11 +54,12 @@ fn target(ctx: &Context) -> HubTarget {
 /// A switch the running daemon follows at once instead of at its next start.
 fn stager(ctx: &Context) -> Stager<HubTarget> {
     let mut target = target(ctx);
-    if let Some(link) = &ctx.nats {
-        let link = link.clone();
+    if let Some(link) = &ctx.link
+        && let Ok(client) = link.nats()
+    {
+        let (runtime, client) = (link.runtime.clone(), client.clone());
         target = target.with_reconnect(move |url| {
-            link.runtime
-                .spawn(reconnect(link.client.clone(), url.to_owned()));
+            runtime.spawn(reconnect(client.clone(), url.to_owned()));
             Ok(())
         });
     }
@@ -115,10 +116,12 @@ pub fn execute(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
 /// Moves the running daemon to the broker of the switch it has taken and answered. A switch that rolled back or was
 /// confirmed meanwhile moves nothing, so an execute order the journal answers again is safe to follow again.
 pub async fn follow(ctx: &Context) {
-    let Some(link) = &ctx.nats else { return };
+    let Some(client) = ctx.link.as_ref().and_then(|link| link.uplink.nats()) else {
+        return;
+    };
     match Store::in_state_dir(&ctx.roles.state).load() {
         Ok(Some(state)) if state.phase == HubSwitchPhase::Switched => {
-            reconnect(link.client.clone(), state.effective().nats_url.clone()).await;
+            reconnect(client.clone(), state.effective().nats_url.clone()).await;
         }
         Ok(_) => {}
         Err(err) => tracing::warn!(err = format!("{err:#}"), "read the hub switch to follow"),
