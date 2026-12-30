@@ -14,6 +14,7 @@ mod fleet;
 mod layout;
 mod macs;
 mod pages;
+mod search;
 mod stream;
 mod ui;
 mod vm_capture;
@@ -40,11 +41,12 @@ use conn_client::device_hub::{
 };
 use conn_state::{AnnotationPinPoint, AnnotationRecord, build_device_annotation_capture};
 use conn_theme::Tokens;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Bounds, Context, EventEmitter, FocusHandle, IntoElement, KeyDownEvent, KeyUpEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, RenderImage,
-    SharedString, Window, div,
+    AnyElement, Bounds, Context, Entity, EventEmitter, FocusHandle, IntoElement, KeyDownEvent,
+    KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render,
+    RenderImage, SharedString, Window, canvas, div, px,
 };
 
 use self::fleet::FleetState;
@@ -61,6 +63,10 @@ pub struct DevicePanel {
     tokens: Tokens,
     /// The Macs, their devices and the one each thread has open.
     hub: FleetState,
+    /// What the list is searched for. It stays while a page, a device or a screen is open.
+    search: Entity<InputState>,
+    /// The width the pages were last laid out in: a narrow panel leaves words out.
+    width: Rc<Cell<Pixels>>,
 
     // The open device's controls and Tools drawer.
     tools_open: bool,
@@ -165,6 +171,16 @@ impl DevicePanel {
 
     pub fn new(tokens: Tokens, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
         let tools_inputs = ToolsInputs::new(window, cx);
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(pages::SEARCH));
+        cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+            if matches!(
+                event,
+                InputEvent::Change | InputEvent::Focus | InputEvent::Blur
+            ) {
+                cx.notify();
+            }
+        })
+        .detach();
         let focus_handle = cx.focus_handle();
         let vm = vm_screen::VmState::new(window, cx);
         let annotations =
@@ -174,6 +190,8 @@ impl DevicePanel {
         Self {
             tokens,
             hub: FleetState::default(),
+            search,
+            width: Rc::default(),
             tools_open: false,
             workspace_menu: None,
             tools_inputs,
@@ -870,7 +888,7 @@ impl DevicePanel {
 }
 
 impl Render for DevicePanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         if self.vm.selected_key().is_some() {
             return self.render_vm_screen(cx);
         }
@@ -879,7 +897,7 @@ impl Render for DevicePanel {
         } else if let Some(starting) = self.starting_device() {
             self.render_starting(starting, cx)
         } else {
-            self.render_pages(cx)
+            self.render_pages(window, cx)
         };
         div()
             .relative()
@@ -899,12 +917,54 @@ impl Render for DevicePanel {
                     }
                 }),
             )
+            .child(self.measure_width(cx))
             .child(body)
             .into_any_element()
     }
 }
 
+/// From this width down the list's bar shows Manage as its icon alone.
+const NO_WORDS_PX: Pixels = px(480.0);
+/// Below this width the Tools drawer lies over the screen instead of beside it.
+const TOOLS_BESIDE_PX: Pixels = px(540.0);
+
 impl DevicePanel {
+    /// Whether the panel is too narrow for words beside the icons in the list's bar.
+    pub(crate) fn drops_words(&self) -> bool {
+        (px(1.0)..=NO_WORDS_PX).contains(&self.width.get())
+    }
+
+    /// Whether the Tools drawer has to lie over the screen.
+    pub(crate) fn overlays_tools(&self) -> bool {
+        (px(1.0)..TOOLS_BESIDE_PX).contains(&self.width.get())
+    }
+
+    /// Notes the width the panel gets, and draws it again when other parts fit in it.
+    fn measure_width(&self, cx: &mut Context<'_, Self>) -> impl IntoElement + use<> {
+        let (width, panel) = (self.width.clone(), cx.weak_entity());
+        let fits = |width: Pixels| (width > NO_WORDS_PX, width >= TOOLS_BESIDE_PX);
+        canvas(
+            move |bounds, _, cx| {
+                let new = bounds.size.width;
+                let old = width.replace(new);
+                // Unmeasured, the panel was drawn as a wide one.
+                let shown = if old == px(0.0) {
+                    (true, true)
+                } else {
+                    fits(old)
+                };
+                if shown != fits(new) {
+                    cx.defer(move |cx| {
+                        let _ = panel.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
     fn render_starting(
         &self,
         starting: &fleet::OpenDevice,
@@ -921,7 +981,7 @@ impl DevicePanel {
         );
         device_loading_view(
             &self.tokens,
-            layout::platform_icon(starting.device.platform),
+            starting.device.platform,
             starting.device.name.clone(),
             Some(SharedString::from(format!(
                 "{} · {platform}",

@@ -1,34 +1,41 @@
 //! The Devices pages while no device or screen is open: "Turn on a Mac", the list, Manage and what a platform needs.
 //!
 //! Each is drawn from the Hub's registry ([`super::macs`]) with the primitives in [`super::layout`]. A Mac's Screen
-//! comes first in its section, then its simulators and emulators.
+//! comes first in its section, then its simulators and emulators. The list's bar is a search over it.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use conn_client::device_hub::{DevicePlatform, RelayDevice};
 use conn_orbit::fleet::{DevicePlatformStatus, NodeSwitches, OrbitFleetNode};
 use conn_ui::a11y::ConnA11yExt as _;
-use conn_ui::chrome::{
-    self, ConnTooltipExt as _, UI_LINE_HEIGHT_PX, UI_TEXT_PX, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
-};
+use conn_ui::chrome::{self, BarButtonState, ConnTooltipExt as _, UI_LINE_HEIGHT_PX, UI_TEXT_PX};
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
 use conn_ui::theme::MONO_FONT;
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::component::input::Escape;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Div, FontWeight, MouseButton, SharedString, div, px};
+use gpui_kit::{
+    AnyElement, Context, Div, Focusable as _, FontWeight, MouseButton, Window, div, px,
+};
 
 use super::DevicePanel;
 use super::fleet::Page;
 use super::layout::{
-    APPLE, Card, Label, Look, Palette, ROW_GROUP_BUTTON_PX, TEXT_X_PX, button, copy, large_tile,
-    note, page, platform_icon, progress_bar, row, row_group, row_title, section, section_header,
-    status_label, status_line, switch, tile, title, toolbar,
+    APPLE, Card, Kind, Label, Look, Palette, TEXT_X_PX, TOP_LINE_PAD_PX, button, card_stack,
+    centered_page, copy, large_tile, note, page, page_note, platform_icon, progress_bar, row,
+    row_title, section, section_header, status_label, status_line, status_row, switch, tile, title,
+    toolbar,
 };
 use super::macs::{self, Need, Setup, Status, Tone};
-use super::ui::{DeviceMenuEntry, DeviceMenuRow, MenuAnchor, device_dropdown_menu};
+use super::search::Search;
+use super::ui::{
+    DeviceMenuEntry, DeviceMenuRow, MenuAnchor, busy_button, device_dropdown_menu, enabled,
+    icon_button,
+};
 
+pub(super) const SEARCH: &str = "Search devices";
 const SPINNER: &str = "superhero/spinner.svg";
 const WHO_CAN: &str = "Only a device with Hub access can change these switches.";
 
@@ -89,29 +96,34 @@ fn presence(mac: &OrbitFleetNode) -> (Tone, String) {
         (Tone::Success, "Online".to_owned())
     } else {
         let seen = macs::last_seen(mac, now_ms());
-        (Tone::Muted, format!("Offline · last seen {seen}"))
+        (Tone::Warning, format!("Offline · last seen {seen}"))
     }
 }
 
 impl DevicePanel {
     /// The page for what the fleet has now.
-    pub(super) fn render_pages(&self, cx: &mut Context<'_, Self>) -> AnyElement {
+    pub(super) fn render_pages(&self, window: &Window, cx: &mut Context<'_, Self>) -> AnyElement {
         let palette = Palette::of(&self.tokens);
         let Some(macs) = &self.hub.macs else {
-            return self.render_unread(&palette, cx);
+            return self.render_unread(&palette, window, cx);
         };
         match &self.hub.page {
             Page::Manage if !macs.is_empty() => self.render_manage(&palette, cx),
             Page::Need { node, need } if let Some(mac) = self.hub.mac(node) => {
                 self.render_need(&palette, mac, *need, cx)
             }
-            _ if macs::is_first_run(macs) => self.render_first_run(&palette, cx),
-            _ => self.render_list(&palette, cx),
+            _ if macs::is_first_run(macs) => self.render_first_run(&palette, window, cx),
+            _ => self.render_list(&palette, window, cx),
         }
     }
 
     /// Before the registry was read. VMs the app already knows stay usable.
-    fn render_unread(&self, palette: &Palette, cx: &mut Context<'_, Self>) -> AnyElement {
+    fn render_unread(
+        &self,
+        palette: &Palette,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
         let (tone, icon, text) = match &self.hub.read_error {
             _ if self.hub.fleet.hub.is_none() => (
                 Tone::Muted,
@@ -124,7 +136,7 @@ impl DevicePanel {
             _ => (Tone::Muted, SPINNER, "Finding devices…"),
         };
         let mut card =
-            Card::new(palette).row(row("device-registry", "Devices", true).child(status_line(
+            Card::new(palette).row(status_row("device-registry", "Devices").child(status_line(
                 palette,
                 "device-registry-status",
                 tone,
@@ -132,20 +144,162 @@ impl DevicePanel {
                 text.to_owned(),
             )));
         if tone == Tone::Error {
+            let retry = Label {
+                id: "device-retry".into(),
+                spoken: "Retry".into(),
+                icon: Some("superhero/refresh.svg"),
+                text: "Retry",
+            };
             card = card.row(
-                row("device-registry-retry-row", "Try again", true)
-                    .child(self.refresh_button(palette, "Retry", cx)),
+                status_row("device-registry-retry-row", "Try again").child(button(
+                    palette,
+                    Look::Plain,
+                    retry,
+                    &self.tokens,
+                    self.hub.reading,
+                    cx.listener(|panel, _, _, cx| panel.refresh(cx)),
+                )),
             );
         }
+        let searchable = self.lists_vms();
+        let search = self.search(searchable, cx);
         let mut sections = vec![card.into_any_element()];
-        sections.push(self.render_vm_section(cx));
+        let vms = self.render_vm_section(&search, cx);
+        if vms.is_none() {
+            sections.push(self.render_no_match(palette, cx));
+        }
+        sections.extend(vms);
         self.render_page(
-            toolbar(palette, div().child(title(palette, "Devices"))),
-            page("device-list", "Device list", false, sections),
+            self.list_bar(searchable, window, cx),
+            page("device-list", "Device list", sections),
         )
     }
 
-    fn render_page(&self, toolbar: Div, page: impl IntoElement) -> AnyElement {
+    /// What leaves which rows. Where there is nothing to search, the words wait in the field.
+    fn search(&self, searchable: bool, cx: &Context<'_, Self>) -> Search {
+        if searchable {
+            Search::new(&self.search.read(cx).value())
+        } else {
+            Search::default()
+        }
+    }
+
+    fn render_no_match(&self, palette: &Palette, cx: &Context<'_, Self>) -> AnyElement {
+        let query = self.search.read(cx).value();
+        let text = format!("No devices match “{}”", query.trim());
+        page_note(palette, text.clone())
+            .id("device-no-match")
+            .a11y(gpui_kit::Role::Status, "panel.device-no-match", text)
+            .test_support()
+            .into_any_element()
+    }
+
+    /// The bar over the list: its search, Refresh and Manage.
+    fn list_bar(
+        &self,
+        searchable: bool,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement + use<> {
+        let tokens = &self.tokens;
+        let glass = "superhero/search.svg";
+        let field = if searchable {
+            let focused = self.search.focus_handle(cx).is_focused(window);
+            let clear = (!self.search.read(cx).value().is_empty()).then(|| {
+                icon_button(
+                    "device-search-clear",
+                    "panel.device-search-clear",
+                    "superhero/close.svg",
+                    "Clear search",
+                    tokens,
+                    BarButtonState::Idle,
+                    cx.listener(|panel, _, window, cx| {
+                        panel.search.update(cx, |input, cx| {
+                            input.set_value("", window, cx);
+                            input.focus(window, cx);
+                        });
+                        cx.notify();
+                    }),
+                )
+                .test_support()
+                .into_any_element()
+            });
+            let input = chrome::bar_input(&self.search).aria_label(SEARCH);
+            chrome::bar_field(tokens, focused, glass, input, clear)
+                .id("device-search")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|panel, _, window, cx| {
+                        panel.search.update(cx, |input, cx| input.focus(window, cx));
+                    }),
+                )
+                .capture_action(cx.listener(|panel, _: &Escape, window, cx| {
+                    panel
+                        .search
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    window.blur(cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .test_support()
+                .into_any_element()
+        } else {
+            let hint = div()
+                .truncate()
+                .text_color(to_hsla(tokens.muted_foreground))
+                .child(SEARCH);
+            chrome::bar_field(tokens, false, glass, hint, None)
+                .id("device-search")
+                .a11y_group("panel.device-search", "Search devices, nothing to search")
+                .opacity(0.5)
+                .test_support()
+                .into_any_element()
+        };
+
+        let (id, ax_id, label) = ("device-refresh", "panel.device-refresh", "Refresh devices");
+        let refresh = if self.hub.reading {
+            busy_button(id, ax_id, label, tokens)
+        } else {
+            icon_button(
+                id,
+                ax_id,
+                "superhero/refresh.svg",
+                label,
+                tokens,
+                BarButtonState::Idle,
+                cx.listener(|panel, _, _, cx| panel.refresh(cx)),
+            )
+        };
+        let mut group = chrome::bar_group(tokens).child(refresh.test_support());
+        if !self.hub.macs().is_empty() {
+            group = group.child(self.manage_button("device-manage", !self.drops_words(), cx));
+        }
+        toolbar(tokens, "Devices toolbar", false)
+            .child(field)
+            .child(group)
+    }
+
+    /// Opens Manage, in a bar's container.
+    fn manage_button(
+        &self,
+        id: &'static str,
+        words: bool,
+        cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement + use<> {
+        icon_button(
+            id,
+            format!("panel.{id}"),
+            "superhero/settings.svg",
+            "Manage device nodes",
+            &self.tokens,
+            BarButtonState::Idle,
+            cx.listener(|panel, _, _, cx| panel.show_page(Page::Manage, cx)),
+        )
+        .when(words, |el| el.px(px(8.0)).gap(px(6.0)).child("Manage"))
+        .test_support()
+    }
+
+    fn render_page(&self, toolbar: impl IntoElement, page: impl IntoElement) -> AnyElement {
         v_flex()
             .size_full()
             .min_h_0()
@@ -154,39 +308,17 @@ impl DevicePanel {
             .into_any_element()
     }
 
-    fn refresh_button(
-        &self,
-        palette: &Palette,
-        text: &'static str,
-        cx: &mut Context<'_, Self>,
-    ) -> impl IntoElement {
-        button(
-            palette,
-            Look::Plain,
-            Label {
-                id: "device-refresh".into(),
-                spoken: text.into(),
-                icon: Some("superhero/refresh.svg"),
-                text,
-            },
-            &self.tokens,
-            self.hub.reading,
-            cx.listener(|panel, _, _, cx| panel.refresh(cx)),
-        )
-    }
-
     /// Opens `target`.
     fn page_button(
         &self,
         palette: &Palette,
-        look: Look,
         label: Label,
         target: Page,
         cx: &mut Context<'_, Self>,
     ) -> impl IntoElement + use<> {
         button(
             palette,
-            look,
+            Look::Plain,
             label,
             &self.tokens,
             false,
@@ -194,18 +326,23 @@ impl DevicePanel {
         )
     }
 
-    fn back_button(
-        &self,
-        palette: &Palette,
-        cx: &mut Context<'_, Self>,
-    ) -> impl IntoElement + use<> {
-        let label = Label {
-            id: "device-back".into(),
-            spoken: "Back to devices".into(),
-            icon: Some("superhero/chevron-left.svg"),
-            text: "Devices",
-        };
-        self.page_button(palette, Look::Plain, label, Page::List, cx)
+    fn back_button(&self, cx: &mut Context<'_, Self>) -> impl IntoElement + use<> {
+        let (id, state) = ("device-back", BarButtonState::Idle);
+        chrome::bar_loose_button(id, &self.tokens, state)
+            .a11y_button("panel.device-back", "Back to devices")
+            // Its icon starts 16 px from the panel's edge.
+            .pl(px(12.0))
+            .pr(px(8.0))
+            .gap(px(6.0))
+            .on_click(cx.listener(|panel, _, _, cx| panel.show_page(Page::List, cx)))
+            .child(chrome::bar_icon(
+                id,
+                "superhero/chevron-left.svg",
+                &self.tokens,
+                state,
+            ))
+            .child("Devices")
+            .test_support()
     }
 
     /// `mac`'s switch, showing what the Hub holds.
@@ -240,10 +377,9 @@ impl DevicePanel {
             return None;
         };
         Some(
-            row(
+            status_row(
                 format!("device-switch-row-{}", mac.name),
                 format!("{} switches", mac.name),
-                true,
             )
             .child(line)
             .into_any_element(),
@@ -264,7 +400,7 @@ impl DevicePanel {
         };
         let id = format!("device-setup-{}", mac.name);
         let text = format!("Simulators · {}", setup.title);
-        row(format!("{id}-row"), "Simulators setup", true).child(
+        status_row(format!("{id}-row"), "Simulators setup").child(
             v_flex()
                 .flex_1()
                 .min_w_0()
@@ -290,7 +426,12 @@ impl DevicePanel {
     }
 
     /// "Turn on a Mac": both switches of every Mac, while all of them are off.
-    fn render_first_run(&self, palette: &Palette, cx: &mut Context<'_, Self>) -> AnyElement {
+    fn render_first_run(
+        &self,
+        palette: &Palette,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
         let mut card = Card::new(palette);
         for mac in self.hub.macs() {
             let (tone, online) = presence(mac);
@@ -307,13 +448,18 @@ impl DevicePanel {
                 .child(labeled(Switch::Screen, cx))
                 .child(labeled(Switch::Simulators, cx));
             card = card.row(
-                row(format!("device-mac-{}", mac.name), mac.name.clone(), false)
+                row(format!("device-mac-{}", mac.name), mac.name.clone())
                     .flex_wrap()
-                    .child(tile(palette, APPLE, Tone::Muted))
+                    .child(tile(palette, APPLE, Kind::Mac))
                     .child(
                         copy(palette, mac.name.clone())
                             .min_w(px(96.0))
-                            .child(presence_label(palette, tone, online)),
+                            .child(status_label(
+                                palette,
+                                format!("device-presence-{}", mac.name),
+                                tone,
+                                online,
+                            )),
                     )
                     .child(switches),
             );
@@ -329,7 +475,7 @@ impl DevicePanel {
             .mx_auto()
             .items_center()
             .gap(px(16.0))
-            .child(large_tile(palette, "superhero/desktop.svg"))
+            .child(large_tile(palette, "superhero/desktop.svg", Kind::Mac))
             .child(
                 v_flex()
                     .items_center()
@@ -359,45 +505,63 @@ impl DevicePanel {
                 .text_center(),
             )
             .test_support();
-        let mut sections = vec![hero.into_any_element()];
-        sections.push(self.render_vm_section(cx));
-        page("device-list", "Device list", true, sections).into_any_element()
+        // The switches stay whatever is searched: only the VMs under them are.
+        let searchable = self.lists_vms();
+        let search = self.search(searchable, cx);
+        let mut sections = self.render_problems(palette, cx);
+        sections.push(hero.into_any_element());
+        let vms = self.render_vm_section(&search, cx);
+        if vms.is_none() {
+            sections.push(self.render_no_match(palette, cx));
+        }
+        sections.extend(vms);
+        self.render_page(
+            self.list_bar(searchable, window, cx),
+            centered_page("device-list", "Device list", sections),
+        )
     }
 
-    /// The list: every Mac that is on, the ones that are off, then the VMs.
-    fn render_list(&self, palette: &Palette, cx: &mut Context<'_, Self>) -> AnyElement {
+    /// The list: every Mac that is on, then the VMs. One that is off is turned on under Manage.
+    fn render_list(
+        &self,
+        palette: &Palette,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
         let macs = self.hub.macs();
-        let refresh = chrome::icon_button(
-            "device-refresh",
-            if self.hub.reading {
-                SPINNER
-            } else {
-                "superhero/refresh.svg"
-            },
-            &self.tokens,
-            self.hub.reading,
-            cx.listener(|panel, _, _, cx| panel.refresh(cx)),
+        let searchable = !macs.is_empty() || self.lists_vms();
+        let search = self.search(searchable, cx);
+        let mut sections = self.render_problems(palette, cx);
+        let mut groups: Vec<AnyElement> = macs
+            .iter()
+            .filter(|mac| macs::is_enabled(mac))
+            .filter_map(|mac| self.render_mac(palette, mac, &search, cx))
+            .collect();
+        if macs.is_empty() && !search.is_on() {
+            let text = "No Macs in your Orbit fleet. Add one in Orbit to use its screen and simulators here.";
+            groups.push(
+                Card::new(palette)
+                    .row(
+                        row("device-empty", text)
+                            .child(tile(palette, APPLE, Kind::Mac))
+                            .child(note(palette, text).flex_1().min_w_0()),
+                    )
+                    .into_any_element(),
+            );
+        }
+        groups.extend(self.render_vm_section(&search, cx));
+        if groups.is_empty() {
+            groups.push(self.render_no_match(palette, cx));
+        }
+        sections.extend(groups);
+        self.render_page(
+            self.list_bar(searchable, window, cx),
+            page("device-list", "Device list", sections),
         )
-        .aria_label("Refresh devices")
-        .test_support();
-        let manage = (!macs.is_empty()).then(|| {
-            let label = Label {
-                id: "device-manage".into(),
-                spoken: "Manage device nodes".into(),
-                icon: Some("superhero/settings.svg"),
-                text: "Manage",
-            };
-            self.page_button(palette, Look::Grouped, label, Page::Manage, cx)
-        });
-        let bar = toolbar(
-            palette,
-            div().child(title(palette, "Devices")).child(
-                chrome::toolbar_group(&self.tokens)
-                    .child(refresh)
-                    .children(manage),
-            ),
-        );
+    }
 
+    /// Why the thread's last device is not open and what the last read of the registry met.
+    fn render_problems(&self, palette: &Palette, cx: &mut Context<'_, Self>) -> Vec<AnyElement> {
         let mut sections = Vec::new();
         if let Some(notice) = self.notice() {
             sections.push(self.render_notice(
@@ -417,43 +581,7 @@ impl DevicePanel {
                 cx,
             ));
         }
-        for mac in macs.iter().filter(|mac| macs::is_enabled(mac)) {
-            sections.push(self.render_mac(palette, mac, cx));
-        }
-        let mut off = Card::dashed(palette);
-        for mac in macs.iter().filter(|mac| !macs::is_enabled(mac)) {
-            let (_, online) = presence(mac);
-            let label = Label {
-                id: format!("device-enable-{}", mac.name).into(),
-                spoken: format!("Enable {}", mac.name).into(),
-                icon: None,
-                text: "Enable",
-            };
-            let name = format!("Turn on {}", mac.name);
-            off = off.row(
-                row(format!("device-mac-{}", mac.name), name.clone(), false)
-                    .child(tile(palette, APPLE, Tone::Muted))
-                    .child(copy(palette, name).child(note(palette, online).truncate()))
-                    .child(self.page_button(palette, Look::Plain, label, Page::Manage, cx)),
-            );
-        }
-        if !off.is_empty() {
-            sections.push(off.into_any_element());
-        }
-        if macs.is_empty() {
-            let text = "No Macs in your Orbit fleet. Add one in Orbit to use its screen and simulators here.";
-            sections.push(
-                Card::new(palette)
-                    .row(
-                        row("device-empty", text, false)
-                            .child(tile(palette, APPLE, Tone::Muted))
-                            .child(note(palette, text).flex_1().min_w_0()),
-                    )
-                    .into_any_element(),
-            );
-        }
-        sections.push(self.render_vm_section(cx));
-        self.render_page(bar, page("device-list", "Device list", false, sections))
+        sections
     }
 
     fn render_notice(
@@ -467,72 +595,121 @@ impl DevicePanel {
         let line = status_line(palette, id, Tone::Error, "superhero/error-circle.svg", text);
         Card::new(palette)
             .row(
-                row(format!("{id}-row"), "Notice", true)
+                status_row(format!("{id}-row"), "Notice")
                     .child(div().flex_1().min_w_0().child(line))
                     .when(dismiss, |el| {
                         el.child(
-                            chrome::icon_button(
+                            icon_button(
                                 "device-notice-dismiss",
+                                "panel.device-notice-dismiss",
                                 "superhero/close.svg",
+                                "Dismiss",
                                 &self.tokens,
-                                false,
+                                BarButtonState::Idle,
                                 cx.listener(|panel, _, _, cx| panel.dismiss_notice(cx)),
                             )
-                            .aria_label("Dismiss"),
+                            // Beside one line of text it makes the row no higher.
+                            .my(px(-4.0)),
                         )
                     }),
             )
             .into_any_element()
     }
 
-    /// One Mac that is on: its status and menu over what it serves, still needs or is doing.
+    /// One Mac that is on: its status and menu over what it serves, still needs or is doing. `None` when `search` leaves
+    /// none of it. A refusal and an error stay, whatever is searched.
     fn render_mac(
         &self,
         palette: &Palette,
         mac: &OrbitFleetNode,
+        search: &Search,
         cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
         let name = &mac.name;
         let tools = self.hub.tools(name);
         let status = macs::mac_status(mac, tools);
         let current = self.hub.fleet.current_node.as_deref() == Some(name);
-        let header = section_header(palette, Some(APPLE), name.clone())
-            .when(current, |el| el.child(note(palette, "this thread")))
-            .child(status_label(
-                palette,
-                format!("device-status-{name}"),
-                status,
-                status.tone == Tone::Success,
-            ))
-            .child(div().flex_1())
-            .child(self.render_mac_menu(mac, cx));
+        let place = if current { "this thread" } else { "" };
+        let found = |said: &[&str]| search.finds(&[&[name, place], said].concat());
 
         let mut card = Card::new(palette);
-        if let Some(status) = self.write_status(palette, mac) {
+        if let Some(status) = self.write_status(palette, mac)
+            && (self.hub.refused.contains_key(name) || found(&["Screen Simulators", "Saving"]))
+        {
             card = card.row(status);
         }
         if mac.online {
             for need in macs::needs(mac) {
-                card = card.row(self.need_row(palette, mac, need, cx));
+                let kind = device_kind(need.platform());
+                if found(&[kind, need.title(), need.missing(), need_status(need)]) {
+                    card = card.row(self.need_row(palette, mac, need, cx));
+                }
             }
-            if mac.remote_control_enabled {
+            if mac.remote_control_enabled && found(&["Screen", SCREEN_KIND, self.screen_state(mac)])
+            {
                 card = card.row(self.screen_row(palette, mac, cx));
             }
             if let Some(setup) = macs::setup(mac, tools) {
-                card = card.row(self.setup_row(palette, mac, &setup));
+                if setup.failed || found(&["Simulators", "Setting up", &setup.title]) {
+                    card = card.row(self.setup_row(palette, mac, &setup));
+                }
+            } else if mac.devices_enabled && !macs::serves_any(mac) && macs::needs(mac).is_empty() {
+                let status = macs::simulators_status(mac, tools);
+                if found(&["Simulators", status.label]) {
+                    let text = format!("Simulators · {}", status.label);
+                    let id = format!("device-simulators-{name}");
+                    let icon = "superhero/phone.svg";
+                    card = card.row(
+                        status_row(format!("{id}-row"), "Simulators").child(status_line(
+                            palette,
+                            id,
+                            status.tone,
+                            icon,
+                            text,
+                        )),
+                    );
+                }
             }
-            for device in self.device_rows(palette, mac, None, cx) {
+            for device in self.device_rows(palette, mac, None, search, cx) {
                 card = card.row(device);
             }
         } else {
             let seen = format!("Last seen {}", macs::last_seen(mac, now_ms()));
-            card = card.row(
-                row(format!("device-offline-{name}"), seen.clone(), false)
-                    .child(tile(palette, "superhero/unplug.svg", Tone::Muted))
-                    .child(copy(palette, seen).child(note(palette, macs::resumes(mac)))),
-            );
+            let resumes = macs::resumes(mac);
+            let mut said = vec!["Offline", seen.as_str(), resumes.as_str()];
+            if mac.remote_control_enabled {
+                said.extend(["Screen", SCREEN_KIND]);
+            }
+            if mac.devices_enabled {
+                said.extend([DevicePlatform::Ios, DevicePlatform::Android].map(device_kind));
+            }
+            if found(&said) {
+                card = card.row(
+                    row(format!("device-offline-{name}"), seen.clone())
+                        .child(tile(palette, "superhero/unplug.svg", Kind::Problem))
+                        .child(copy(palette, seen).child(note(palette, resumes))),
+                );
+            }
         }
-        section(format!("device-mac-{name}"), name.clone(), header, card)
+        if card.is_empty() {
+            return None;
+        }
+        let header = section_header(palette, Some(APPLE), name.clone())
+            .when(current, |el| el.child(note(palette, place)))
+            .child(status_label(
+                palette,
+                format!("device-status-{name}"),
+                status.tone,
+                status.label,
+            ))
+            .child(div().flex_1())
+            .child(self.render_mac_menu(mac, cx));
+        Some(section(
+            format!("device-mac-{name}"),
+            name.clone(),
+            header,
+            card,
+        ))
     }
 
     /// The warning over a Mac's list. Everything under it works without what is missing.
@@ -548,30 +725,39 @@ impl DevicePanel {
             Need::Xcode => format!("Open it once on {} to finish setup.", mac.name),
             Need::AndroidSdk => format!("Set it up with Android Studio on {}.", mac.name),
         };
-        let label = Label {
-            id: format!("device-fix-{platform}-{}", mac.name).into(),
-            spoken: format!("Fix {platform} on {}", mac.name).into(),
-            icon: None,
-            text: "Fix",
-        };
+        let id = format!("device-fix-{platform}-{}", mac.name);
         let target = Page::Need {
             node: mac.name.clone(),
             need,
         };
-        row(
-            format!("device-need-{platform}-{}", mac.name),
-            need.title(),
-            false,
-        )
-        .child(tile(palette, "superhero/warning.svg", Tone::Warning))
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .child(row_title(palette, need.title()))
-                .child(note(palette, detail)),
-        )
-        .child(self.page_button(palette, Look::Plain, label, target, cx))
+        let fix = chrome::bar_button(id.clone(), &self.tokens, BarButtonState::Idle)
+            .a11y_button(
+                format!("panel.{id}"),
+                format!("Fix {platform} on {}", mac.name),
+            )
+            .px(px(8.0))
+            .on_click(cx.listener(move |panel, _, _, cx| panel.show_page(target.clone(), cx)))
+            .child("Fix")
+            .test_support();
+        row(format!("device-need-{platform}-{}", mac.name), need.title())
+            .child(tile(palette, "superhero/warning.svg", Kind::Problem))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(row_title(palette, need.title()))
+                    .child(note(palette, detail)),
+            )
+            .child(chrome::bar_group(&self.tokens).child(fix))
+    }
+
+    /// What the Screen row of `mac` says.
+    fn screen_state(&self, mac: &OrbitFleetNode) -> &'static str {
+        if !macs::needs_permission(mac) && self.hub.is_local(&mac.name) {
+            "This Mac"
+        } else {
+            macs::screen_status(mac).label
+        }
     }
 
     /// The Mac's own desktop, opened in the Remote Control view.
@@ -581,8 +767,7 @@ impl DevicePanel {
         mac: &OrbitFleetNode,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let status = macs::screen_status(mac);
-        if status.tone == Tone::Warning {
+        if macs::needs_permission(mac) {
             let detail = format!(
                 "Allow Screen Recording and Accessibility for Orbit on {}.",
                 mac.name
@@ -590,50 +775,56 @@ impl DevicePanel {
             return row(
                 format!("device-screen-{}", mac.name),
                 "Screen needs permission",
-                false,
             )
-            .child(tile(palette, "superhero/warning.svg", Tone::Warning))
+            .child(tile(palette, "superhero/warning.svg", Kind::Problem))
             .child(copy(palette, "Screen needs permission").child(note(palette, detail)))
             .into_any_element();
         }
-        let key = format!("node:{}", mac.name);
-        let local = self.hub.is_local(&mac.name);
-        let state = if local { "This Mac" } else { status.label };
-        let open = self.has_screen(&key).then(|| {
-            button(
-                palette,
-                Look::Plain,
-                Label {
-                    id: format!("vm-row-{key}").into(),
-                    spoken: format!("Open {} screen", mac.name).into(),
-                    icon: Some("superhero/arrow-up-right.svg"),
-                    text: "Open",
-                },
-                &self.tokens,
-                false,
-                cx.listener(move |panel, _, window, cx| panel.open_screen(&key, window, cx)),
-            )
-        });
+        let state = self.screen_state(mac);
+        let about = format!("{SCREEN_KIND} · {}", mac.name);
+        let open = self.open_screen_button(format!("node:{}", mac.name), &mac.name, cx);
         row(
             format!("device-screen-{}", mac.name),
-            format!("Screen, {state}"),
-            false,
+            format!("Screen, {about}, {state}"),
         )
-        .child(tile(palette, "superhero/desktop.svg", Tone::Muted))
-        .child(
-            copy(palette, "Screen")
-                .child(note(palette, format!("Mac desktop · {state}")).truncate()),
-        )
+        .conn_tooltip(about, &self.tokens)
+        .child(tile(palette, "superhero/desktop.svg", Kind::Mac))
+        .child(copy(palette, "Screen").child(note(palette, state).truncate()))
         .children(open)
         .into_any_element()
     }
 
-    /// The Mac's simulators and emulators, running ones first; `only` keeps one platform.
+    /// Opens the screen `key` of `name`, or `None` while the Hub does not list it as ready.
+    pub(super) fn open_screen_button(
+        &self,
+        key: String,
+        name: &str,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<Div> {
+        if !self.has_screen(&key) {
+            return None;
+        }
+        let id = format!("vm-row-{key}");
+        let open = icon_button(
+            id.clone(),
+            format!("panel.{id}"),
+            "superhero/arrow-up-right.svg",
+            format!("Open {name} screen"),
+            &self.tokens,
+            BarButtonState::Idle,
+            cx.listener(move |panel, _, window, cx| panel.open_screen(&key, window, cx)),
+        );
+        Some(chrome::bar_group(&self.tokens).child(open.test_support()))
+    }
+
+    /// The Mac's simulators and emulators that `search` finds, running ones first; `only` keeps one platform. An error
+    /// is always among them.
     fn device_rows(
         &self,
         palette: &Palette,
         mac: &OrbitFleetNode,
         only: Option<DevicePlatform>,
+        search: &Search,
         cx: &mut Context<'_, Self>,
     ) -> Vec<AnyElement> {
         let name = &mac.name;
@@ -642,9 +833,12 @@ impl DevicePanel {
         }
         let line = |tone: Tone, icon: &'static str, text: String| {
             let id = format!("device-inventory-{name}");
-            row(format!("{id}-row"), "Simulators", true)
+            status_row(format!("{id}-row"), "Simulators")
                 .child(status_line(palette, id, tone, icon, text))
         };
+        let current = self.hub.fleet.current_node.as_deref() == Some(name);
+        let place = if current { "this thread" } else { "" };
+        let found = |said: &[&str]| search.finds(&[&[name, place], said].concat());
         let inventory = self.hub.inventories.get(name);
         let mut rows = Vec::new();
         if let Some(error) = inventory.and_then(|inventory| inventory.error.clone()) {
@@ -652,9 +846,9 @@ impl DevicePanel {
             rows.push(line(Tone::Error, icon, error).into_any_element());
         }
         let Some(devices) = inventory.and_then(|inventory| inventory.devices.as_ref()) else {
-            if rows.is_empty() {
-                let text = "Finding devices…".to_owned();
-                rows.push(line(Tone::Muted, SPINNER, text).into_any_element());
+            let text = "Finding devices…";
+            if rows.is_empty() && found(&["Simulators", text]) {
+                rows.push(line(Tone::Muted, SPINNER, text.to_owned()).into_any_element());
             }
             return rows;
         };
@@ -666,16 +860,36 @@ impl DevicePanel {
             })
             .collect();
         devices.sort_by_cached_key(|device| (!device.running, device.name.to_ascii_lowercase()));
-        if devices.is_empty() && rows.is_empty() {
-            let text = "No simulators or emulators yet. Create one on the Mac, then refresh.";
+        let text = "No simulators or emulators yet. Create one on the Mac, then refresh.";
+        if devices.is_empty() && rows.is_empty() && found(&["Simulators", text]) {
             rows.push(line(Tone::Muted, "superhero/phone.svg", text.to_owned()).into_any_element());
         }
         rows.extend(
             devices
                 .into_iter()
+                .filter(|device| {
+                    let run = if device.running { "Running" } else { "Stopped" };
+                    let kind = device_kind(device.platform);
+                    found(&[&device.name, kind, run, self.device_state(name, device)])
+                })
                 .map(|device| self.device_row(palette, name, device, cx)),
         );
         rows
+    }
+
+    fn is_stopping(&self, node: &str, device: &RelayDevice) -> bool {
+        self.hub
+            .stopping
+            .contains(&(node.to_owned(), device.id.clone()))
+    }
+
+    /// What the row of `device` says.
+    fn device_state(&self, node: &str, device: &RelayDevice) -> &'static str {
+        match device.running {
+            _ if self.is_stopping(node, device) => "Powering off…",
+            true => "Running",
+            false => "Stopped",
+        }
     }
 
     fn device_row(
@@ -685,72 +899,71 @@ impl DevicePanel {
         device: &RelayDevice,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let kind = match device.platform {
-            DevicePlatform::Ios => "Simulator",
-            DevicePlatform::Android => "Emulator",
-        };
-        let state = if device.running { "Running" } else { "Stopped" };
+        let tokens = &self.tokens;
+        let state = self.device_state(node, device);
+        let stopping = self.is_stopping(node, device);
         let (text, icon) = if device.running {
             ("Open", "superhero/arrow-up-right.svg")
         } else {
             ("Start", "superhero/play.svg")
         };
         let id = format!("{node}-{}", device.id);
-        let stopping = self
-            .hub
-            .stopping
-            .contains(&(node.to_owned(), device.id.clone()));
-        let state = if stopping { "Powering off…" } else { state };
         let open = {
+            let (id, label) = (
+                format!("device-open-{id}"),
+                format!("{text} {} on {node}", device.name),
+            );
             let (node, device) = (node.to_owned(), device.clone());
-            let look = if device.running {
-                Look::Joined
-            } else {
-                Look::Plain
-            };
-            button(
-                palette,
-                look,
-                Label {
-                    id: format!("device-open-{id}").into(),
-                    spoken: format!("{text} {} on {node}", device.name).into(),
-                    icon: Some(icon),
-                    text,
-                },
-                &self.tokens,
-                stopping,
+            icon_button(
+                id.clone(),
+                format!("panel.{id}"),
+                icon,
+                label,
+                tokens,
+                enabled(!stopping),
                 cx.listener(move |panel, _, _, cx| panel.select_device(&node, device.clone(), cx)),
             )
         };
-        let actions = if device.running {
-            let label = format!("Power off {} on {node}", device.name);
+        let off = device.running.then(|| {
+            let id = format!("device-power-off-{id}");
+            let (ax_id, label) = (
+                format!("panel.{id}"),
+                format!("Power off {} on {node}", device.name),
+            );
+            if stopping {
+                return busy_button(id, ax_id, label, tokens).test_support();
+            }
             let (node, device) = (node.to_owned(), device.clone());
-            let off = chrome::icon_button(
-                SharedString::from(format!("device-power-off-{id}")),
+            icon_button(
+                id,
+                ax_id,
                 "superhero/power.svg",
-                &self.tokens,
-                stopping,
+                label,
+                tokens,
+                BarButtonState::Idle,
                 cx.listener(move |panel, _, _, cx| panel.power_off(&node, &device, cx)),
             )
-            .size(px(ROW_GROUP_BUTTON_PX))
-            .aria_label(label)
-            .conn_tooltip("Power off device", &self.tokens)
-            .test_support();
-            row_group(palette).child(off).child(open).into_any_element()
-        } else {
-            open
-        };
+            .test_support()
+        });
+        let about = format!("{} · {node}", device_kind(device.platform));
+        // The name is part of the row's identity: an emulator's ID is a port, and a press that began on one must not
+        // reach the next one there after a refresh.
         row(
-            format!("device-row-{id}"),
-            format!("{}, {kind}, {state}", device.name),
-            false,
+            format!("device-row-{id}-{}", device.name),
+            format!("{}, {about}, {state}", device.name),
         )
-        .child(tile(palette, platform_icon(device.platform), Tone::Muted))
+        .conn_tooltip(about, tokens)
+        .child(tile(
+            palette,
+            platform_icon(device.platform),
+            Kind::Device(device.platform),
+        ))
+        .child(copy(palette, device.name.clone()).child(note(palette, state).truncate()))
         .child(
-            copy(palette, device.name.clone())
-                .child(note(palette, format!("{kind} · {state}")).truncate()),
+            chrome::bar_group(tokens)
+                .children(off)
+                .child(open.test_support()),
         )
-        .child(actions)
         .into_any_element()
     }
 
@@ -759,14 +972,20 @@ impl DevicePanel {
         let node = mac.name.clone();
         let open = self.hub.menu.as_ref() == Some(&node);
         let toggle = node.clone();
-        let trigger = chrome::icon_button(
-            SharedString::from(format!("device-menu-{node}")),
+        let id = format!("device-menu-{node}");
+        let trigger = icon_button(
+            id.clone(),
+            format!("panel.{id}"),
             "superhero/more-horizontal.svg",
+            format!("{node} actions"),
             &self.tokens,
-            false,
+            if open {
+                BarButtonState::Open
+            } else {
+                BarButtonState::Idle
+            },
             cx.listener(move |panel, _, _, cx| panel.toggle_mac_menu(&toggle, cx)),
         )
-        .aria_label(format!("{node} actions"))
         .aria_expanded(open)
         // The press would close the menu that the click toggles.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -815,7 +1034,7 @@ impl DevicePanel {
             "device-mac-menu",
             &self.tokens,
             entries,
-            MenuAnchor::BelowEnd(24.0),
+            MenuAnchor::BelowEnd(chrome::BAR_BUTTON_PX),
         ))
     }
 
@@ -828,42 +1047,25 @@ impl DevicePanel {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let name = &mac.name;
-        let manage = |id: &'static str,
-                      text: &'static str,
-                      icon: Option<&'static str>,
-                      cx: &mut Context<'_, Self>| {
-            let label = Label {
-                id: id.into(),
-                spoken: "Manage device nodes".into(),
-                icon,
-                text,
-            };
-            self.page_button(palette, Look::Plain, label, Page::Manage, cx)
+        let bar = toolbar(&self.tokens, "Devices toolbar", true)
+            .child(self.back_button(cx))
+            .child(title(palette, name.clone()).child(status_label(
+                palette,
+                "device-need-status",
+                Tone::Warning,
+                need_status(need),
+            )))
+            .child(chrome::bar_group(&self.tokens).child(self.manage_button(
+                "device-need-manage",
+                !self.drops_words(),
+                cx,
+            )));
+        let manage = Label {
+            id: "device-need-manage-nodes".into(),
+            spoken: "Manage device nodes".into(),
+            icon: None,
+            text: "Manage nodes",
         };
-        let status = Status {
-            tone: Tone::Warning,
-            label: match need {
-                Need::Xcode => "Needs Xcode",
-                Need::AndroidSdk => need.missing(),
-            },
-        };
-        let bar = toolbar(
-            palette,
-            div()
-                .child(self.back_button(palette, cx))
-                .child(title(palette, name.clone()).child(status_label(
-                    palette,
-                    "device-need-status",
-                    status,
-                    false,
-                )))
-                .child(manage(
-                    "device-need-manage",
-                    "Manage",
-                    Some("superhero/settings.svg"),
-                    cx,
-                )),
-        );
         let (explanation, steps) = match need {
             Need::Xcode => (
                 format!(
@@ -950,7 +1152,7 @@ impl DevicePanel {
                     .gap(px(8.0))
                     .pt(px(4.0))
                     .child(check)
-                    .child(manage("device-need-manage-nodes", "Manage nodes", None, cx)),
+                    .child(self.page_button(palette, manage, Page::Manage, cx)),
             );
         let mut sections = Vec::new();
         if let Some(error) = &self.hub.read_error {
@@ -965,9 +1167,9 @@ impl DevicePanel {
         sections.push(
             Card::new(palette)
                 .row(
-                    row("device-need", need.title(), false)
+                    row("device-need", need.title())
                         .items_start()
-                        .child(tile(palette, "superhero/warning.svg", Tone::Warning))
+                        .child(tile(palette, "superhero/warning.svg", Kind::Problem))
                         .child(guide),
                 )
                 .into_any_element(),
@@ -981,7 +1183,7 @@ impl DevicePanel {
             DevicePlatform::Android => DevicePlatform::Ios,
         };
         if macs::serves(mac, other) {
-            for device in self.device_rows(palette, mac, Some(other), cx) {
+            for device in self.device_rows(palette, mac, Some(other), &Search::default(), cx) {
                 works = works.row(device);
             }
         }
@@ -994,29 +1196,26 @@ impl DevicePanel {
                 works,
             ));
         }
-        self.render_page(bar, page("device-need-page", need.title(), false, sections))
+        self.render_page(bar, page("device-need-page", need.title(), sections))
     }
 
     /// Every Mac with its switches, on or off, online or not.
     fn render_manage(&self, palette: &Palette, cx: &mut Context<'_, Self>) -> AnyElement {
-        let bar = toolbar(
-            palette,
-            div()
-                .child(self.back_button(palette, cx))
-                .child(title(palette, "Manage device nodes")),
-        );
+        let bar = toolbar(&self.tokens, "Devices toolbar", true)
+            .child(self.back_button(cx))
+            .child(title(palette, "Manage device nodes"));
         let intro = v_flex()
             .w_full()
-            .gap(px(4.0))
+            .pb(px(8.0))
             .child(section_header(palette, None, "Orbit Mac nodes"))
-            .child(note(
+            .child(page_note(
                 palette,
                 format!(
                     "Turn on Screen to see and control a Mac, and Simulators to run iOS simulators and Android \
                      emulators on it. Orbit sets everything up; Simulators needs Xcode. {WHO_CAN}"
                 ),
             ));
-        let mut cards = v_flex().w_full().gap(px(8.0));
+        let mut cards = card_stack();
         if let Some(error) = &self.hub.read_error {
             cards = cards.child(self.render_notice(
                 palette,
@@ -1032,12 +1231,7 @@ impl DevicePanel {
         let nodes = section("device-manage-nodes", "Orbit Mac nodes", intro, cards);
         self.render_page(
             bar,
-            page(
-                "device-manage-page",
-                "Manage device nodes",
-                false,
-                vec![nodes],
-            ),
+            page("device-manage-page", "Manage device nodes", vec![nodes]),
         )
     }
 
@@ -1057,29 +1251,29 @@ impl DevicePanel {
                 .child(row_title(palette, which.name()))
                 .when(which.is_on(mac), |el| {
                     let id = format!("device-manage-{}-status-{name}", which.id());
-                    el.child(status_label(palette, id, status, false))
+                    el.child(status_label(palette, id, status.tone, status.label))
                 })
         };
-        let line = |which: Switch, compact: bool| {
-            row(
-                format!("device-manage-{}-{name}", which.id()),
-                which.name(),
-                compact,
-            )
-            .pl(px(TEXT_X_PX))
+        let line = |which: Switch| {
+            row(format!("device-manage-{}-{name}", which.id()), which.name()).pl(px(TEXT_X_PX))
         };
 
         let mut card = Card::new(palette).row(
-            row(format!("device-manage-{name}"), name.clone(), false)
-                .child(tile(palette, APPLE, Tone::Muted))
-                .child(copy(palette, name.clone()).child(presence_label(palette, tone, online))),
+            row(format!("device-manage-{name}"), name.clone())
+                .child(tile(palette, APPLE, Kind::Mac))
+                .child(copy(palette, name.clone()).child(status_label(
+                    palette,
+                    format!("device-presence-{name}"),
+                    tone,
+                    online,
+                ))),
         );
         if let Some(status) = self.write_status(palette, mac) {
             card = card.row(status);
         }
         card = card.indented_row(
             TEXT_X_PX,
-            line(Switch::Screen, true)
+            line(Switch::Screen)
                 .child(
                     div()
                         .flex_1()
@@ -1096,8 +1290,10 @@ impl DevicePanel {
         }
         card = card.indented_row(
             TEXT_X_PX,
-            line(Switch::Simulators, true)
-                .when(mac.devices_enabled, |el| el.items_start())
+            line(Switch::Simulators)
+                .when(mac.devices_enabled, |el| {
+                    el.items_start().py(px(TOP_LINE_PAD_PX))
+                })
                 .child(simulators)
                 .child(self.mac_switch(palette, mac, Switch::Simulators, cx)),
         );
@@ -1107,7 +1303,7 @@ impl DevicePanel {
             let from = TEXT_X_PX + 24.0;
             card = card.indented_row(
                 from,
-                line(Switch::Agents, false)
+                line(Switch::Agents)
                     .pl(px(from))
                     .child(
                         v_flex()
@@ -1140,13 +1336,18 @@ impl DevicePanel {
                 Some(_) => format!("{name} not ready"),
             };
             let ok = reported == Some(Ready);
-            let (icon, tone) = if ok {
-                ("superhero/check.svg", Tone::Success)
+            let icon = if ok {
+                "superhero/check.svg"
             } else {
-                ("superhero/remove.svg", Tone::Muted)
+                "superhero/remove.svg"
             };
+            let tone = match reported {
+                Some(XcodeMissing | AndroidSdkMissing | Offline) => Tone::Warning,
+                _ => Tone::Muted,
+            };
+            let color = to_hsla(palette.tone(tone));
             h_flex()
-                .id(SharedString::from(format!(
+                .id(gpui_kit::SharedString::from(format!(
                     "device-platform-{name}-{}",
                     mac.name
                 )))
@@ -1157,8 +1358,8 @@ impl DevicePanel {
                 )
                 .items_center()
                 .gap(px(4.0))
-                .child(superhero_icon(icon, 12.0, to_hsla(palette.tone(tone))))
-                .child(note(palette, text))
+                .child(superhero_icon(icon, 12.0, color))
+                .child(note(palette, text).text_color(color))
                 .test_support()
         };
         let versions = self
@@ -1186,7 +1387,7 @@ impl DevicePanel {
                     node: mac.name.clone(),
                     need,
                 };
-                self.page_button(palette, Look::Plain, label, target, cx)
+                self.page_button(palette, label, target, cx)
             })
             .collect();
         v_flex()
@@ -1215,14 +1416,19 @@ fn body(palette: &Palette) -> Div {
         .text_color(to_hsla(palette.muted))
 }
 
-fn presence_label(palette: &Palette, tone: Tone, text: String) -> Div {
-    let color = to_hsla(palette.tone(tone));
-    h_flex()
-        .items_center()
-        .gap(px(6.0))
-        .text_size(px(XS_TEXT_PX))
-        .line_height(px(XS_LINE_HEIGHT_PX))
-        .text_color(color)
-        .child(div().flex_shrink_0().size(px(6.0)).rounded_full().bg(color))
-        .child(div().min_w_0().truncate().child(text))
+/// What a row of `platform` is, in words a search finds too.
+const fn device_kind(platform: DevicePlatform) -> &'static str {
+    match platform {
+        DevicePlatform::Ios => "iOS simulator",
+        DevicePlatform::Android => "Android emulator",
+    }
+}
+
+const SCREEN_KIND: &str = "Mac desktop";
+
+const fn need_status(need: Need) -> &'static str {
+    match need {
+        Need::Xcode => "Needs Xcode",
+        Need::AndroidSdk => need.missing(),
+    }
 }

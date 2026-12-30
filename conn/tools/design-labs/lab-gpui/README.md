@@ -440,7 +440,7 @@ All of them stand on the panel's own surface, with its 14px corners. All but Ter
 
 **Narrow:** at 480px and less Manage is its icon alone. Below 540px the tools lie over the screen, under the controls.
 
-**Unlike the app:** the title makes room for the search; the content is no longer a centred column of at most 576px; rows are 44px instead of 56px, and Open, Start and the type of a device are no longer words in them; Macs that are off have no row; a device's controls are a bar above the screen instead of an upright strip beside it. The app's Dynamic switch on a Mac's screen goes, with the status dot beside it: a Mac's screen is always Dynamic.
+**Unlike the app:** the app names what a platform needs on a page with a bar and its line, back to Devices, as Manage has; every normal state is grey words, "Ready" in a Mac's heading too; a refused switch and an error stay in sight, whatever is searched. A Mac whose display cannot be resized is fitted, and a notice under the bar says so.
 
 ### MCP
 

@@ -9,11 +9,12 @@
 use std::time::Duration;
 
 use conn_theme::{Appearance, Tokens};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyView, App, BoxShadow, ClickEvent, Context, Div, ElementId, FontWeight, Hsla,
-    InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Render, Role,
+    AnyElement, AnyView, App, BoxShadow, ClickEvent, Context, Div, ElementId, Entity, FontWeight,
+    Hsla, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Render, Role,
     SharedString, SharedUri, Stateful, StatefulInteractiveElement, Styled, Svg, Window, div, img,
     point, px,
 };
@@ -426,9 +427,9 @@ pub const BAR_BUTTON_PX: f32 = 24.0;
 pub const BAR_BUTTON_RADIUS_PX: f32 = 8.0;
 pub const BAR_ICON_PX: f32 = 16.0;
 /// From a field's edge to its icon, the icon, and from there to the text.
-const BAR_FIELD_PAD_PX: f32 = 10.0;
-const BAR_FIELD_ICON_PX: f32 = 15.0;
-const BAR_FIELD_GAP_PX: f32 = 6.0;
+pub const BAR_FIELD_PAD_PX: f32 = 10.0;
+pub const BAR_FIELD_ICON_PX: f32 = 15.0;
+pub const BAR_FIELD_GAP_PX: f32 = 6.0;
 const BAR_LINE_PX: f32 = 1.0;
 /// A docked bar without a line: its containers and the space around them.
 pub const BAR_ROW_HEIGHT_PX: f32 = BAR_CONTROL_PX + 2.0 * BAR_INSET_PX;
@@ -569,6 +570,15 @@ pub fn bar_field(
         ))
         .child(div().flex_1().min_w_0().child(input))
         .children(trailing)
+}
+
+/// The text of a [`bar_field`].
+pub fn bar_input(state: &Entity<InputState>) -> Input {
+    Input::new(state)
+        .appearance(false)
+        .h(px(BAR_BUTTON_PX))
+        .px_0()
+        .text_size(px(UI_TEXT_PX))
 }
 
 /// The hover group of the button `id`, which its [`bar_icon`] follows.

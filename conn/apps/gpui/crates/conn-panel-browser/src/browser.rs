@@ -3750,7 +3750,7 @@ impl BrowserPanel {
                     &self.tokens,
                     self.url_input.focus_handle(cx).is_focused(window),
                     "superhero/globe.svg",
-                    bar_input(&self.url_input),
+                    chrome::bar_input(&self.url_input),
                     vault_slot,
                 )
                 .id("browser-url-bar")
@@ -4089,15 +4089,6 @@ pub(crate) fn bar_spinning_icon(
         |icon, delta| icon.with_transformation(Transformation::rotate(percentage(delta))),
     )
     .into_any_element()
-}
-
-/// The text of a `chrome::bar_field`.
-pub(crate) fn bar_input(state: &Entity<InputState>) -> Input {
-    Input::new(state)
-        .appearance(false)
-        .h(px(chrome::BAR_BUTTON_PX))
-        .px_0()
-        .text_size(px(UI_TEXT_PX))
 }
 
 /// What the host makes for a Browser tab: its page in the shared Browser profile, new windows as
