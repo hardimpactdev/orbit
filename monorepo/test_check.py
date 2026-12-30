@@ -3215,11 +3215,22 @@ esac
                      "crates/hub-projects/src/github/release/plan.rs"):
             with self.subTest(path=path):
                 steps, _ = self.cli_steps(path)
-                python, rust = [s for s in steps if s.group == "release-selection"]
+                python, *deployment, rust = [s for s in steps if s.group == "release-selection"]
+                self.assertEqual(len(deployment), path == "tools/main_deploy_ready.py")
                 self.assertEqual((python.deferred, rust.deferred), ("", ""))
                 self.assertEqual(python.argv[-5:], ["-s", "tools", "-p", "test_main_deploy_ready.py", "-v"])
                 self.assertEqual(rust.argv, [*check.orbit_cargo(), "test", "--locked", "-p", "orbit-hub-projects",
                                              "--lib", "github::release::"])
+        fleet = "crates/agent/src/executor/instance/fleet"
+        source = (check.ROOT / fleet / "runtime.rs").read_text()
+        self.assertIn(f"fn {check.DEPLOYMENT_SELECTION_TEST}()", source)
+        for path in (f"{fleet}/runtime.rs", f"{fleet}/published.rs", f"{fleet}/published_selection.json"):
+            with self.subTest(path=path):
+                self.assertTrue((check.ROOT / path).is_file())
+                steps, _ = self.cli_steps(path)
+                python, deployment = [s for s in steps if s.group == "release-selection"]
+                self.assertEqual((python.deferred, deployment.deferred), ("", ""))
+                self.assertEqual(deployment.argv[-1], check.DEPLOYMENT_SELECTION_TEST)
         steps, _ = self.cli_steps("tools/ci-plan/surfaces.py", "crates/agent/src/lib.rs")
         self.assertFalse([s for s in steps if s.group == "release-selection"])
 

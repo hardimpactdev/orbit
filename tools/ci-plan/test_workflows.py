@@ -534,7 +534,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_publish_hands_github_py_the_built_assets_alone(self):
         step = next(s for s in self.jobs["publish"]["steps"]
-                    if s.get("name", "").startswith("Upload the commit assets to builds-main "))
+                    if s.get("name") == "Upload the commit assets to builds-main")
         sha = "a" * 40
         for binary in ("orbit-hub", "orbit-dns", "orbit-bus"):
             with self.subTest(binary=binary), tempfile.TemporaryDirectory() as folder:
@@ -723,7 +723,8 @@ class WorkflowTests(unittest.TestCase):
     def test_main_deploy_ready_is_downstream_only(self):
         gates = {"main-deploy-ready", "linux-deploy-ready"}
         for gate_job in gates:
-            self.assertEqual(self.jobs[gate_job]["permissions"], {"contents": "read", "actions": "read"})
+            self.assertEqual(self.jobs[gate_job]["permissions"],
+                             {"contents": "read", "actions": "read", "checks": "read"})
         graph = TopologicalSorter()
         for name, job in self.jobs.items():
             needs = job.get("needs", [])
@@ -5796,7 +5797,7 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
     def test_admission_waits_without_cancelling_anything(self):
         job = self.jobs["admission"]
         # Write for the lock asset alone. Only main's own code runs here, and no planner sees the token.
-        self.assertEqual(job["permissions"], {"contents": "write", "actions": "read"})
+        self.assertEqual(job["permissions"], {"contents": "write", "actions": "read", "checks": "read"})
         self.assertNotIn("concurrency", job)
         # Each push keeps its own group, so no newer push replaces a waiting one behind the admission's back.
         self.assertIn("github.run_id", self.ci["concurrency"]["group"])
@@ -5880,6 +5881,14 @@ class ReleasePlanWorkflowTests(unittest.TestCase):
                 self.assertEqual((plan["base"], [commit["sha"] for commit in plan["commits"]]), (base, batch))
         # A push without a base has no history to fetch, as before.
         self.assertEqual(run_step(history["run"], {"PUSH_BEFORE": "0" * 40, "GITHUB_SHA": "a" * 40, "GH_TOKEN": "x"})[0], 0)
+
+    def test_a_tree_proof_never_reaches_what_is_built(self):
+        """It says that checks passed on the same tree. No job that decides, makes or publishes a build reads it."""
+        for name in ("admission", *gate.RELEASE_JOBS):
+            self.assertNotIn("proved", json.dumps(self.jobs[name]), name)
+        ready = (ROOT / "tools/main_deploy_ready.py").read_text()
+        for word in ("proved(", "proof_name", "PROVED", "ci-tree"):
+            self.assertNotIn(word, ready)
 
     def test_the_agent_signing_plan_passes_on_only_the_agent(self):
         script = self.admission_steps["agent_signing_plan"]["run"]

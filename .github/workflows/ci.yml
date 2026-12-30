@@ -1039,6 +1039,7 @@ jobs:
     permissions:
       contents: write
       actions: read
+      checks: read
     outputs:
       decision: ${{ steps.admit.outputs.decision }}
       superseded_by: ${{ steps.admit.outputs.superseded_by }}
@@ -1763,8 +1764,9 @@ jobs:
           pattern: release-*-attempt-${{ github.run_attempt }}
           path: assets/
       # Old builds are pruned after this run, by prune-main-builds.yml.
-      # The name records which binaries this attempt verified and published (releasable() in tools/main_deploy_ready.py).
-      - name: Upload the commit assets to builds-main ${{ needs.admission.outputs.releases }}
+      # It ends with a notice of the exact bytes this attempt published, which releasable() in
+      # tools/main_deploy_ready.py reads back: a name or a digest on the release does not say which run put it there.
+      - name: Upload the commit assets to builds-main
         env:
           GH_TOKEN: ${{ github.token }}
           BINARIES: ${{ needs.admission.outputs.releases }}
@@ -1922,6 +1924,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read
     steps:
       # The Hub reads what this push needs deployed from this annotation, also when the checks below fail, and never
       # from builds-main, which drops old builds (crates/hub-projects/src/github/release/plan.rs). A push without it
@@ -2004,6 +2007,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read
     steps:
       - name: Require successful main checks and publication
         env:

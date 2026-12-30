@@ -315,6 +315,10 @@ def always_steps() -> list[Step]:
 # The publisher of builds-main, and the Hub code that selects a release from it.
 RELEASE_SELECTION = (".github/workflows/ci.yml", "tools/ci-plan/github.py", "tools/main_deploy_ready.py",
                      "tools/test_main_deploy_ready.py", "crates/hub-projects/src/github/release")
+# What a deployment takes from builds-main, which CI's readiness check has to agree with.
+DEPLOYMENT_SELECTION = ("tools/main_deploy_ready.py", "crates/agent/src/executor/instance/fleet/published",
+                        "crates/agent/src/executor/instance/fleet/runtime.rs")
+DEPLOYMENT_SELECTION_TEST = "a_deployment_takes_the_newest_whole_pair_or_none_as_readiness_expects"
 
 
 def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], dict]:
@@ -476,11 +480,17 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
             Step("tooling", "check.py unit tests", ".", ["python3", "-m", "unittest", "monorepo/test_check.py", "monorepo/test_task_check.py"]),
             Step("tooling", "actionlint", ".", ["actionlint"], needs="" if shutil.which("actionlint") else "actionlint"),
         ]
+    # What the Hub releases and what a deployment takes depend on what these files publish. Few and fast, so a task
+    # check runs them too.
+    if any(p.startswith((*RELEASE_SELECTION, *DEPLOYMENT_SELECTION)) for p in paths):
+        steps.append(Step("release-selection", "main build admission and readiness tests", ".",
+                          ["python3", "-m", "unittest", "discover", "-s", "tools", "-p", "test_main_deploy_ready.py", "-v"]))
+    if any(p.startswith(DEPLOYMENT_SELECTION) for p in paths):
+        steps.append(Step("release-selection", "deployment selection test", ".",
+                          [*orbit_cargo(), "test", "--locked", "-p", "orbit-agent", "--bin", "orbit-agent",
+                           DEPLOYMENT_SELECTION_TEST], {"CARGO_INCREMENTAL": "0"}))
     if any(p.startswith(RELEASE_SELECTION) for p in paths):
-        # What the Hub releases depends on what these files publish. Few and fast, so a task check runs them too.
         steps += [
-            Step("release-selection", "main build admission and readiness tests", ".",
-                 ["python3", "-m", "unittest", "discover", "-s", "tools", "-p", "test_main_deploy_ready.py", "-v"]),
             Step("release-selection", "release selection tests", ".",
                  [*orbit_cargo(), "test", "--locked", "-p", "orbit-hub-projects", "--lib", "github::release::"],
                  {"CARGO_INCREMENTAL": "0"}),

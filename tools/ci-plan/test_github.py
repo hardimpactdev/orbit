@@ -1,5 +1,6 @@
 import hashlib
 import inspect
+import contextlib
 import io
 import json
 import os
@@ -1138,6 +1139,64 @@ class GitHubTests(unittest.TestCase):
         self.assertCountEqual(names(), [f"orbit-hub-{broken}-linux-x86_64.tar.gz",
                                         f"orbit-hub-{covering}-linux-x86_64.tar.gz",
                                         f"orbit-hub-{covering}-linux-x86_64.tar.gz.sha256"])
+
+    def test_a_publication_records_exactly_the_bytes_that_are_there_and_only_once_all_are(self):
+        repo, sha = "hardimpactdev/orbit", "a" * 40
+        hub = f"orbit-hub-{sha}-linux-x86_64.tar.gz"
+        prefix = f"::notice title={github.PUBLICATION}::"
+
+        def publish(fake, gh=None, rebuilt=b""):
+            """The records it printed, with what publication() reads back from each."""
+            out = io.StringIO()
+            with (tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"GITHUB_REPOSITORY": repo}),
+                  patch.object(github, "gh", gh or fake.gh), contextlib.redirect_stdout(out),
+                  patch("sys.stderr", new_callable=io.StringIO)):
+                self.hub_directory(Path(directory), sha)
+                if rebuilt:
+                    (Path(directory) / hub).write_bytes(rebuilt)
+                    digest = github.hashlib.sha256(rebuilt).hexdigest()
+                    (Path(directory) / f"{hub}.sha256").write_text(f"{digest}  {hub}\n")
+                try:
+                    github.publish(Path(directory), sha, ["orbit-hub"])
+                except subprocess.CalledProcessError:
+                    pass
+            lines = [line.removeprefix(prefix) for line in out.getvalue().splitlines() if line.startswith(prefix)]
+            for line in lines:
+                self.assertNotRegex(line, r"[%\r\n]")  # GitHub would decode them.
+            return lines
+
+        def read(notices, job=None):
+            with patch.object(github, "api", return_value=notices) as api:
+                found = github.publication({"id": 7} if job is None else job)
+            if api.called:
+                api.assert_called_once_with("check-runs/7/annotations?per_page=100")
+            return found
+        fake = TwoReleases(repo)
+        fake.release(github.TAG)
+        [line] = publish(fake)
+        there = {row["name"]: row["digest"] for row in fake.snapshot(github.TAG)}
+        self.assertEqual(set(there), {hub, f"{hub}.sha256"})
+        note = {"title": github.PUBLICATION, "message": line}
+        self.assertEqual(read([{"title": "", "message": "a runner notice"}, note]), (sha, there))
+        # A full rerun builds other bytes, and the published ones stay. The record names those that are there.
+        self.assertEqual(publish(fake, rebuilt=b"other bytes"), [line])
+        self.assertEqual({row["name"]: row["digest"] for row in fake.snapshot(github.TAG)}, there)
+        # A publication that breaks off records nothing.
+        broken = TwoReleases(repo)
+        broken.release(github.TAG)
+
+        def gh(*args, **kwargs):
+            if args[:2] == ("release", "upload") and args[-1].endswith(".sha256"):
+                raise subprocess.CalledProcessError(1, "gh", stderr="Forbidden (HTTP 403)")
+            return broken.gh(*args, **kwargs)
+        self.assertEqual(publish(broken, gh), [])
+        # Anything but one whole record is none.
+        for notices in ([], [note, note], [note | {"title": "x"}], [note | {"message": None}], [note | {"message": "{"}],
+                        [note | {"message": "[]"}], [note | {"message": '{"commit":"%s","assets":{"a":"b"}}' % sha}], [None]):
+            self.assertEqual(read(notices), (None, {}), notices)
+        self.assertEqual(read([note], job={"id": None}), (None, {}))
+        with self.assertRaises(github.Malformed):
+            read(None)
 
     def test_only_one_run_takes_the_main_build_lock_and_no_publisher_touches_it(self):
         repo, sha = "hardimpactdev/orbit", "a" * 40

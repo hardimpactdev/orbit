@@ -771,6 +771,31 @@ def prune(repo, groups):
         print(f"::warning::{len(left)} old build assets were not pruned: {', '.join(left)}", file=sys.stderr)
 
 
+# The title of the notice publish() leaves on its job: what builds-main holds for the commit once it is done.
+PUBLICATION = "Main build"
+
+
+def publication(run_job):
+    """{asset name: "sha256:<hex>"} that the publish job `run_job` recorded, with the commit it named, or (None, {}).
+
+    GitHub keeps the notice with the job of that one run attempt, and only the job itself can write it. So unlike a
+    name or a digest on the release, it says which run published exactly these bytes."""
+    if type(field(run_job, "id")) is not int:
+        return None, {}
+    notices = [note for note in listed(api(f"check-runs/{run_job['id']}/annotations?per_page=100"))
+               if text(note, "title") == PUBLICATION]
+    try:
+        [note] = notices
+        record = json.loads(text(note, "message"))
+    except ValueError:
+        return None, {}  # None, several, or one that is no record: nothing is vouched for.
+    recorded = field(record, "assets")
+    if not isinstance(recorded, dict) or not all(
+            isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) for digest in recorded.values()):
+        return None, {}
+    return text(record, "commit"), recorded
+
+
 def publish(directory, sha, packages, *, channel=MAIN):
     # Reviewed opt-in before any write (publishing.py): refuses while this channel's own switch is
     # off (builds-main for production, builds-rehearsal for a rehearsal).
@@ -851,6 +876,13 @@ def publish(directory, sha, packages, *, channel=MAIN):
         pairs = [pool.submit(publish_pair, binary) for binary in public_binaries]
     for pair in pairs:  # Every pair has ended; the first failure in name order is raised.
         pair.result()
+    if channel == MAIN:
+        # A retry keeps what was published before, so the checksum file names the bytes that are there now.
+        sums = {binary: next(file for file in files if file.name == f"{binary}.sha256") for binary in public_binaries}
+        recorded = {binary: f"sha256:{file.read_text().split()[0]}" for binary, file in sums.items()}
+        recorded |= {file.name: f"sha256:{file_sha256(file)}" for file in sums.values()}
+        record = json.dumps({"commit": sha, "assets": recorded}, separators=(",", ":"), sort_keys=True)
+        print(f"::notice title={PUBLICATION}::{record}", flush=True)
 
 
 def prune_builds(sha, *, channel=MAIN):

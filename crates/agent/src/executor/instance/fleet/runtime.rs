@@ -1679,6 +1679,7 @@ pub(super) fn run_planner(base: &str, source: &str, target: &str) -> Result<Stri
 mod tests {
     use super::*;
     use published::Fetched;
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
@@ -3057,6 +3058,114 @@ systemctl() {{
             );
             assert!(matches!(runtime.hub, Built::Published { .. }));
             assert!(matches!(runtime.agent, Built::Published { .. }));
+        }
+    }
+
+    /// CI's readiness check (`tools/main_deploy_ready.py`) reads the same cases, and never calls a commit ready that
+    /// [`candidate`] refuses here. A pair on a commit whose check is red, half of one and one that was reverted since all
+    /// stop the search like any other.
+    #[test]
+    fn a_deployment_takes_the_newest_whole_pair_or_none_as_readiness_expects() {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Case {
+            name: String,
+            binary: String,
+            chain: Vec<String>,
+            #[serde(rename = "verified")]
+            _verified: Vec<String>,
+            changed_since: Vec<String>,
+            assets: HashMap<String, HashMap<String, u64>>,
+            served: Option<String>,
+            covered: bool,
+        }
+
+        struct Listed(HashMap<String, published::Asset>);
+        impl Releases for Listed {
+            fn has(&mut self, binary: Binary, commit: &str) -> Result<bool, String> {
+                Ok(published::published_pair(&self.0, binary, commit).is_some())
+            }
+            fn fetch(&mut self, _: Binary, _: &str) -> Result<Fetched, String> {
+                unreachable!()
+            }
+            fn fetch_many(&mut self, _: &[(Binary, &str)]) -> Vec<Result<Fetched, String>> {
+                unreachable!()
+            }
+        }
+
+        /// Answers only the planner, of each commit in turn.
+        struct Planner {
+            changed: Vec<String>,
+            token: &'static str,
+        }
+        impl Inside for Planner {
+            fn guests(&mut self, _: &[&str]) -> Result<Vec<Option<String>>, String> {
+                unreachable!()
+            }
+            fn set_running(&mut self, _: &str, _: bool) -> Result<(), String> {
+                unreachable!()
+            }
+            fn in_guest(&mut self, _: &str, _: u64, _: &[&str]) -> Result<String, String> {
+                unreachable!()
+            }
+            fn push(&mut self, _: &Path, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn push_tool(&mut self, _: &str, _: &[u8]) -> Result<(), String> {
+                unreachable!()
+            }
+            fn pause(&mut self, _: Duration) {
+                unreachable!()
+            }
+            fn outer(&mut self, _: u64, args: &[&str]) -> Result<String, String> {
+                let command = args.last().unwrap();
+                let changed = self.changed.iter().any(|commit| {
+                    command.contains(&format!("git show {commit}:tools/ci-plan/plan.py"))
+                });
+                Ok(if changed {
+                    format!("releases=[\"{}\"]\n", self.token)
+                } else {
+                    "releases=[]\n".into()
+                })
+            }
+        }
+
+        let cases: Vec<Case> =
+            serde_json::from_str(include_str!("published_selection.json")).unwrap();
+        assert!(cases.len() > 10);
+        let sha = |letter: &String| letter.repeat(40);
+        for case in cases {
+            // `g` for good is no hexadecimal digit.
+            let sha = |letter: &String| sha(&letter.replace('g', "9"));
+            let binary = Binary::ALL
+                .into_iter()
+                .find(|b| b.names().asset_stem == case.binary)
+                .unwrap();
+            let mut assets = HashMap::new();
+            for (commit, files) in &case.assets {
+                for (suffix, size) in files {
+                    let name = format!("{}-{}-{suffix}", case.binary, sha(commit));
+                    let asset = json!({"id": 1, "name": name, "state": "uploaded", "size": size});
+                    assets.insert(name, serde_json::from_value(asset).unwrap());
+                }
+            }
+            let chain: Vec<String> = case.chain.iter().map(sha).collect();
+            let mut planner = Planner {
+                changed: case.changed_since.iter().map(sha).collect(),
+                token: binary.names().release_token,
+            };
+            let mut on_main: Box<OnMain<'_>> = Box::new(|_: &str| Ok(true));
+            let found = candidate(
+                &mut planner,
+                &mut Listed(assets),
+                &mut *on_main,
+                binary,
+                &chain[0],
+                Some(&chain),
+            )
+            .ok();
+            assert_eq!(found, case.served.as_ref().map(sha), "{}", case.name);
+            assert!(!case.covered || found.is_some(), "{}", case.name);
         }
     }
 

@@ -10,7 +10,8 @@ Two rules hold everywhere here.
   ends without a build only once a newer commit passed Linux deploy ready, which covers it. What could not be read is
   neither: the push goes on waiting, and in the end fails.
 - An existing pair spares a build only when releasable() says so: the exact commit's own accepted run built and
-  published that binary, and the Hub would release it. Whatever is not known to be covered is built.
+  published those very bytes, and the Hub would release them. Whatever is not known to be covered is built, and so is
+  a binary whose newest pair a deployment of this commit would take and refuse.
 """
 
 from dataclasses import dataclass
@@ -66,8 +67,6 @@ RELEASE_RUNNERS = {
     DARWIN_AGENT_JOB: {"orbit-studio", "xcode-27"},
     PUBLISH_JOB: {"ubuntu-24.04"},
 }
-# The publish step's name goes on with the JSON list of the binaries it verified and published.
-PUBLISH_STEP = "Upload the commit assets to builds-main "
 # Only a workflow of this repository uploads as this account.
 PUBLISHER = "github-actions[bot]"
 # Almost as long as GitHub lets a hosted job run. After it the push fails without a build: waiting never turns into
@@ -268,37 +267,47 @@ def run_key(run):
     return run_id, attempt
 
 
+def uploaded_names(uploaded, binary, sha, platform):
+    """The (asset, checksum) names of the complete pair of `binary` at `sha`, or None: present, finished and within
+    bounds. It is what fleet/published.rs takes for one, whatever is in it."""
+    for suffix in SUFFIXES[binary]:
+        name = f"{binary}-{sha}-{platform}{suffix}"
+        asset, checksum = uploaded.get(name), uploaded.get(name + ".sha256")
+        if asset and checksum and 0 < asset["size"] <= 256 * 1024 * 1024 and 0 < checksum["size"] <= 512:
+            return name, name + ".sha256"
+    return None
+
+
+def intact(uploaded, names):
+    """Whether GitHub's digests prove that the checksum file is the one of its asset, and a workflow uploaded both."""
+    name, checksum = names
+    digest = re.fullmatch(r"sha256:([0-9a-f]{64})", github.text(uploaded[name], "digest"))
+    # github.py publish writes exactly this line.
+    line = f"{digest[1]}  {name}\n".encode() if digest else b""
+    return (digest is not None and github.text(uploaded[checksum], "digest") == f"sha256:{hashlib.sha256(line).hexdigest()}"
+            and all(github.text(uploaded[member], "uploader", "login") == PUBLISHER for member in names))
+
+
 def published_pair(uploaded, binary, sha):
-    """Whether builds-main holds the whole pair of `binary` at `sha` for every platform: True, None when a member is
-    missing or partial, or False when GitHub's digests do not prove that each checksum file is the one of its binary
-    and that a workflow uploaded both. True says nothing yet about the run that made it: releasable() does."""
-    sound = True
-    for platform in PLATFORMS[binary]:
-        for suffix in SUFFIXES[binary]:
-            name = f"{binary}-{sha}-{platform}{suffix}"
-            asset, checksum = uploaded.get(name), uploaded.get(name + ".sha256")
-            if (asset and checksum and 0 < asset["size"] <= 256 * 1024 * 1024 and 0 < checksum["size"] <= 512):
-                break
-        else:
-            return None
-        digest = re.fullmatch(r"sha256:([0-9a-f]{64})", github.text(asset, "digest"))
-        # github.py publish writes exactly this line.
-        line = f"{digest[1]}  {name}\n".encode() if digest else b""
-        sound = (sound and digest is not None
-                 and github.text(checksum, "digest") == f"sha256:{hashlib.sha256(line).hexdigest()}"
-                 and all(github.text(member, "uploader", "login") == PUBLISHER for member in (asset, checksum)))
-    return sound
+    """The names of the whole intact pair of `binary` at `sha` for every platform, or None. They say nothing yet about
+    the run that made them: releasable() does."""
+    pairs = [uploaded_names(uploaded, binary, sha, platform) for platform in PLATFORMS[binary]]
+    if not all(pairs) or not all(intact(uploaded, names) for names in pairs):
+        return None
+    return [name for names in pairs for name in names]
 
 
 def releasable(sha, own_run=0):
-    """The binaries whose builds-main pair at `sha` the Hub would release, by the runs of that exact commit.
+    """{asset name: digest} of the files at `sha` that an accepted run published, and that the Hub would release.
 
-    This is the Linux release policy: a ci.yml push run of main in this repository passed its checks, built the binary
-    on an allowed runner, where the build itself checks the embedded commit, published it, which checks every digest,
-    and passed Linux deploy ready. As the Hub does, it refuses a commit on which any run of that check did not pass. A
-    tree proof is no such run. `own_run` is the run that asks: it has not finished, so it vouches for nothing."""
+    This is the Linux release policy: a ci.yml push run of main in this repository, for that exact commit, passed its
+    checks. One attempt of it built the binaries on allowed runners, where the Hub, orbit-dns and orbit-bus had to name
+    that commit, and published them after it had checked every digest. Then Linux deploy ready passed. The publish job
+    itself recorded the bytes (github.py publication()). As the Hub does, this refuses a commit on which any run of the
+    check did not pass. A tree proof is no such run, and Linux builds have no attestation. `own_run` is the run that
+    asks: it has not finished, so it vouches for nothing."""
     repository = os.environ["GITHUB_REPOSITORY"]
-    found = set()
+    found = {}
     for run in runs_for_sha(sha):
         key = run_key(run)
         if key is None or (github.field(run, "path"), github.field(run, "event"), github.field(run, "head_branch"),
@@ -317,20 +326,19 @@ def releasable(sha, own_run=0):
                 or rows[0].get("labels") in [[label] for label in RELEASE_RUNNERS[name]])
         if not passed(READY_JOB):
             if READY_JOB in jobs:
-                return frozenset()
+                return {}
             continue
         if not all(passed(name) for name in (PLAN_JOB, VERDICT_JOB, LINUX_JOB, PUBLISH_JOB)):
             continue
-        for step in github.nullable_list(jobs[PUBLISH_JOB][0], "steps"):
-            name = github.text(step, "name")
-            if name.startswith(PUBLISH_STEP) and github.field(step, "conclusion") == "success":
-                try:
-                    binaries = json.loads(name.removeprefix(PUBLISH_STEP))
-                except ValueError:
-                    continue  # It names nothing, so it vouches for nothing.
-                found.update(binary for binary in released(binaries, SUPPLEMENT_BINARIES) if binary != "orbit-agent"
-                             or (passed(LINUX_ARM64_AGENT_JOB) and passed(DARWIN_AGENT_JOB)))
-    return frozenset(found)
+        agent = passed(LINUX_ARM64_AGENT_JOB) and passed(DARWIN_AGENT_JOB)
+        makers = [LINUX_JOB, PUBLISH_JOB, *((LINUX_ARM64_AGENT_JOB, DARWIN_AGENT_JOB) if agent else ())]
+        attempts = {jobs[name][0].get("run_attempt") for name in makers}
+        if len(attempts) != 1 or type(attempts.pop()) is not int:
+            continue  # A publication never takes artifacts of another attempt.
+        commit, recorded = github_read(github.publication, jobs[PUBLISH_JOB][0])
+        if commit == sha:
+            found |= {name: digest for name, digest in recorded.items() if agent or not name.startswith("orbit-agent-")}
+    return found
 
 
 def changed_since(sha, binary, deadline):
@@ -338,31 +346,44 @@ def changed_since(sha, binary, deadline):
     return binary in (releases(sha, deadline) if binary in BINARIES else all_releases(sha, deadline))
 
 
+def newest_serves(chain, uploaded, binary, changed):
+    """Whether HEAD can use the newest complete pair of `binary`, on each platform.
+
+    A main deployment takes that pair and no other: fleet/runtime.rs stops at it even when its commit is red, half
+    published or reverted since, and refuses when it does not fit."""
+    for platform in PLATFORMS[binary]:
+        for index, sha in enumerate(chain):
+            if names := uploaded_names(uploaded, binary, sha, platform):
+                if not intact(uploaded, names) or (index and changed(sha, binary)):
+                    return False
+                break
+    return True
+
+
 def missing_pairs(chain, assets, deadline, binaries=BINARIES, *, own_run=0, own=()):
     """{binary: how far back its last verified coverage is} for each binary that HEAD is not covered for.
 
-    A pair covers HEAD when it is sound, releasable() and unchanged since. `own` names what the run that asks, which
-    cannot have passed Linux deploy ready yet, published at HEAD itself."""
+    HEAD is covered when nothing changed since the newest pair that is intact and releasable(), byte for byte, and when
+    no other pair in front of it would be taken instead. `own` names what the run that asks, which cannot have passed
+    Linux deploy ready yet, published at HEAD itself."""
     uploaded = {a["name"]: a for a in assets if a["state"] == "uploaded"}
     missing, verified = {}, {}
+
+    @cache
+    def changed(sha, binary):
+        return changed_since(sha, binary, deadline)
     for binary in binaries:
-        broken = False
         for index, sha in enumerate(chain):
-            pair = published_pair(uploaded, binary, sha)
-            if pair is None:
-                continue
-            if not pair:
-                # The runtime stops at the newest complete pair, even on a revert, and refuses its checksum. An older
-                # sound pair behind it helps nobody.
-                broken = True
+            names = published_pair(uploaded, binary, sha)
+            if names is None:
                 continue
             if index or binary not in own:
                 if sha not in verified:
                     time_left(deadline, f"the runs of {sha}")
                     verified[sha] = releasable(sha, own_run)
-                if binary not in verified[sha]:
+                if any(verified[sha].get(name) != uploaded[name]["digest"] for name in names):
                     continue
-            if broken or (index and changed_since(sha, binary, deadline)):
+            if (index and changed(sha, binary)) or not newest_serves(chain, uploaded, binary, changed):
                 missing[binary] = index
             break
         else:
@@ -405,12 +426,14 @@ class Push:
 
     @property
     def final(self):
-        """Nothing it does later changes what it means for another push."""
-        return not self.active or self.failed or self._is(READY_JOB, "success")
+        """Nothing it does later changes what it means for another push. Linux deploy ready is the last of its release
+        jobs: it runs whatever happens, but only after the builds and the publication have ended."""
+        return not self.active or self.jobs.get(READY_JOB, [None]) != [None]
 
     @property
     def settled(self):
-        """Its build is over: verified, failed, or never needed. A publication still has to pass Linux deploy ready."""
+        """Its build is over: released, given up, or never needed. One that cannot succeed any more still runs until
+        its last job ends."""
         return self.final or (self._is(ADMISSION_JOB, "success") and self._is(LINUX_JOB, "skipped"))
 
     @property
@@ -434,7 +457,7 @@ class NotOnMain(Exception):
 
 
 def main_history(sha):
-    """main's first parents now, newest first: those after `sha`, then `sha` and the few before it."""
+    """main's first parents now, newest first: those after `sha`, then `sha` and those before it that are at hand."""
     start, at, newer, seen = f"refs/heads/{github.BRANCH}", None, [], []
     for _ in range(HISTORY_PAGES):
         rows = github.listed(github.api(f"commits?sha={start}&per_page=100"))
@@ -451,7 +474,7 @@ def main_history(sha):
             else:
                 newer.append(at)
             at = parents.pop(at)
-            if at is None or len(seen) > KEYED_LOOKUPS:
+            if at is None:
                 break
         if seen:
             return newer, seen
@@ -467,8 +490,10 @@ class Admission:
     def __init__(self, sha, run_id, attempt):
         self.sha, self.run_id, self.attempt = sha, run_id, attempt
         self.finals = {}
+        self.ancestors = set()
         self.release_id = None
         self.lock = None  # The lock asset while this push holds it.
+        self.unsure = False  # A request for the lock went out, and what became of it is not known.
 
     def push(self, sha, key, active):
         if (key, active) in self.finals:
@@ -487,7 +512,7 @@ class Admission:
         recent = recent_push_runs()
         if thorough:
             # The branch listing can lag or leave out an active run. Ask for the closest commits by their exact SHA.
-            for sha in (*newer[:KEYED_LOOKUPS], *seen):
+            for sha in (*newer[:KEYED_LOOKUPS], *seen[:KEYED_LOOKUPS + 1]):
                 known = {run_key(run) for run in recent.get(sha, ())}
                 recent.setdefault(sha, []).extend(run for run in runs_for_sha(sha) if run_key(run) not in known)
         me = self.push(self.sha, (self.run_id, self.attempt), True)
@@ -507,19 +532,31 @@ class Admission:
             return "wait", f"run {first.run_id} at {first.sha} is newer and builds first"
         if blocker := self.lock_holder():
             return "wait", blocker
-        after = set(newer)
+        after, before = set(newer), set(seen)
         for sha, runs in recent.items():
             for run in runs:
                 key = run_key(run)
                 if key is None or key[0] == self.run_id or not is_active_run(run):
                     continue
                 push = self.push(sha, key, True)
+                if sha not in after and sha not in before and not push.settled and not self.follows(sha):
+                    # GitHub can list a push before it shows the new tip. Until its place is known, nobody goes first.
+                    return "wait", f"run {push.run_id} at {sha} has no known place on main"
                 if push.building:
                     return "wait", f"run {push.run_id} at {sha} builds"
                 # A build can start beside its own checks, but not in the place of one whose checks have passed.
                 if sha not in after and push.eligible and not push.settled and not me.eligible:
                     return "wait", f"run {push.run_id} at {sha} already passed its checks"
         return "free", ""
+
+    def follows(self, sha):
+        """Whether this push's commit comes after `sha`, which main_history() did not reach."""
+        if sha not in self.ancestors:
+            answer = github.api(f"compare/{sha}...{self.sha}?per_page=1")
+            if (github.field(answer, "status"), github.field(answer, "merge_base_commit", "sha")) != ("ahead", sha):
+                return False
+            self.ancestors.add(sha)
+        return True
 
     def lock_holder(self):
         """Why another push still holds the main build lock, or None. A lock whose build is over is removed.
@@ -538,39 +575,63 @@ class Admission:
         if lock is None:
             return None
         holder = github.main_build_holder(lock)
+        created = github.asset_created_at(lock)
+        fresh = created is None or time.time() - created < github.BROKEN_LOCK_SECONDS
         if holder == (self.run_id, self.attempt):
-            self.lock = lock  # Taken by a request whose answer got lost.
+            self.lock = lock
             return None
         if holder is None:
-            created = github.asset_created_at(lock)
-            if created is None or time.time() - created < github.BROKEN_LOCK_SECONDS:
+            if fresh:
                 return "the main build lock names no run yet"
-        elif busy := self.busy(holder):
+        elif busy := self.busy(holder, fresh):
             return busy
         # By its ID: when another push replaced it meanwhile, this removes nothing.
         github.delete_asset(os.environ["GITHUB_REPOSITORY"], lock)
         return None
 
-    def busy(self, holder):
+    def busy(self, holder, fresh):
+        """What the lock's holder still does, or None once its build is over."""
         run_id, attempt = holder
         try:
             run = github.api(f"actions/runs/{run_id}")
         except subprocess.CalledProcessError as error:
-            if "(HTTP 404)" in (error.stderr or ""):
-                return None
+            if "(HTTP 404)" in (error.stderr or "") and not fresh:
+                return None  # Somebody deleted the run.
             raise
-        # A later attempt of the run has to take the lock itself.
-        if github.field(run, "id") != run_id or type(github.field(run, "run_attempt")) is not int:
-            raise github.Malformed(f"GitHub's answer is not run {run_id}")
-        if run["run_attempt"] != attempt:
+        # A later attempt starts only after this one ended, and has to take the lock itself. An earlier one is an old
+        # answer, which says nothing.
+        now = github.field(run, "run_attempt")
+        if github.field(run, "id") != run_id or type(now) is not int or now < attempt:
+            raise github.Malformed(f"GitHub's answer is not run {run_id}, attempt {attempt}")
+        if now > attempt:
             return None
         push = self.push(github.text(run, "head_sha"), holder, github.field(run, "status") != "completed")
         return None if push.settled else f"run {run_id} at {push.sha} builds"
 
     def claim(self):
         if not self.lock:
+            self.unsure = True
             self.lock = github.claim_main_build(self.sha, self.run_id, self.attempt)
+            self.unsure = self.lock is None  # Refused, perhaps by this push's own earlier request.
         return bool(self.lock)
+
+    def reconcile(self):
+        """Find the lock of a request whose answer got lost, before anything else is decided. Otherwise this push could
+        wait for a newer one that waits for this very lock. The listing can be late as well, so this goes on until it
+        shows some lock."""
+        if not self.unsure:
+            return
+        if self.release_id is None:
+            self.release_id = github.rolling_release(os.environ["GITHUB_REPOSITORY"], self.sha)
+        lock = github.main_build_lock(github.assets(self.release_id))
+        if lock is None:
+            return
+        if github.text(lock, "label") == f"{self.run_id}-{self.attempt}-build":
+            if github.main_build_holder(lock):
+                self.lock = lock
+            else:
+                github.delete_asset(os.environ["GITHUB_REPOSITORY"], lock)  # Its upload broke off.
+        self.unsure = False
 
     def give_back(self):
         if self.lock:
@@ -581,6 +642,7 @@ class Admission:
         """One round: what this push does now. "admitted" takes the lock, and then a complete look that still finds
         nothing ahead. When an answer is missing it raises, and a lock it holds stays: nobody else may build on what
         this push could not read."""
+        self.reconcile()
         decision, detail = self.look()
         if decision == "free":
             if self.claim():
@@ -736,8 +798,9 @@ def emit_supplement_plan():
                 # Another run of this very commit already released these. A rerun builds them again: its artifacts,
                 # such as the macOS agent that is signed next, must all be its own.
                 uploaded = {a["name"]: a for a in assets if a["state"] == "uploaded"}
-                done = {b for b in plan_releases if published_pair(uploaded, b, chain[0])}
-                done = done and done & releasable(chain[0], own_run)
+                pairs = {b: names for b in plan_releases if (names := published_pair(uploaded, b, chain[0]))}
+                accepted = releasable(chain[0], own_run) if pairs else {}
+                done = {b for b, names in pairs.items() if all(accepted.get(n) == uploaded[n]["digest"] for n in names)}
                 plan_releases = [b for b in plan_releases if b not in done]
                 plan_packages = {b: package for b, package in plan_packages.items() if b not in done}
                 gw, ag = gw and "orbit-hub" not in done, ag and "orbit-agent" not in done
