@@ -97,6 +97,15 @@ impl Handler for Calls {
         super::metrics::caddy_targets(&self.0).await
     }
 
+    async fn metrics_dashboard(
+        &self,
+        query: orbit_proto::dashboard::Query,
+    ) -> Result<orbit_proto::dashboard::Reply, String> {
+        let port = orbit_proto::metrics::PROMETHEUS_PORT;
+        let url = format!("http://127.0.0.1:{port}");
+        Ok(super::dashboard::answer(&url, &query, orbit_proto::dashboard::BUDGET).await)
+    }
+
     fn order_outcome(&self, id: &str) -> Result<OrderOutcomeReply, String> {
         self.1.outcome(&self.2, id)
     }

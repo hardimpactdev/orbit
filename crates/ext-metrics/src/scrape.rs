@@ -6,6 +6,8 @@
 
 use std::net::SocketAddr;
 
+use orbit_extension::SCRAPE_SECONDS;
+
 use crate::DISCOVERY_PATH;
 
 /// The CPU and memory metrics of cAdvisor that dashboards and pages use, by cgroup.
@@ -35,7 +37,8 @@ fn kept() -> String {
 }
 
 /// `prometheus.yml` for the discovery feed of `hub`. Every target is in one of the two jobs: all but the exporters that read
-/// Instances keep every sample. The `job` label comes from discovery.
+/// Instances keep every sample. The `job` label comes from discovery. The Dashboard counts
+/// scrapes by the interval, which is the same for every target.
 pub(super) fn config(hub: SocketAddr) -> String {
     let job = |name: &str, targets: &str| {
         format!(
@@ -43,7 +46,7 @@ pub(super) fn config(hub: SocketAddr) -> String {
         )
     };
     format!(
-        "scrape_configs:\n{}{}    metric_relabel_configs:\n      - source_labels: [__name__, id, name]\n        regex: '{}'\n        action: keep\n",
+        "global:\n  scrape_interval: {SCRAPE_SECONDS}s\nscrape_configs:\n{}{}    metric_relabel_configs:\n      - source_labels: [__name__, id, name]\n        regex: '{}'\n        action: keep\n",
         job("orbit", "drop"),
         job("orbit-instances", "keep"),
         kept()

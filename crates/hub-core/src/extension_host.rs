@@ -19,14 +19,18 @@ use orbit_extension::{
     live::PendingEvent,
     task_groups::TaskEnd,
 };
+use orbit_proto::dashboard::{Query, Reason, Reply, Scope};
 use orbit_proto::instance::AgentHomeFile;
 use orbit_proto::instance_check::{Check, Checked, Commit};
+use orbit_proto::rpc::{Answer, Call, CallError};
 use uuid::Uuid;
 
 use crate::{
     AppState, api,
+    bus::Callee,
     db::{self, databases, instances, processes, routes},
     locks::{self, Key, ResourceKind},
+    node_id::NodeId,
     realtime,
 };
 
@@ -360,6 +364,28 @@ async fn wake_task_slots(instance: i64) -> HostResult<TaskSlots> {
             .await
             .map_err(db_error)?,
     })
+}
+
+/// Whether node `consumer`, which is called `name` now, has access to node `serving`: it is that node, holds a grant to it or has
+/// Hub authority. No node has access to one that is gone.
+async fn reaches_node(
+    state: &AppState,
+    consumer: NodeId,
+    name: &str,
+    serving: NodeId,
+) -> laravel::Result<bool> {
+    Ok(db::node_ids::name(serving).await?.is_some()
+        && (consumer == serving
+            || db::access::holds_grant(consumer, serving).await?
+            || crate::access::has_hub_authority(state, name).await?))
+}
+
+/// What the node with the identity `id` is called now; none for a text that is no identity and for a node that is gone.
+async fn node_called(id: &str) -> HostResult<Option<String>> {
+    let Ok(id) = id.parse() else {
+        return Ok(None);
+    };
+    db::node_ids::name(id).await.map_err(db_error)
 }
 
 pub fn outside_transaction() -> HostResult<()> {
@@ -1656,6 +1682,73 @@ impl<S: Resources> Host for HubHost<S> {
                         "The node's Caddy metrics paths are unavailable.",
                     )
                 })
+        })
+    }
+
+    fn dashboard_access<'a>(
+        &'a self,
+        caller: &'a orbit_extension::Caller,
+        scope: Scope,
+    ) -> BoxFuture<'a, HostResult<Option<Uuid>>> {
+        Box::pin(async move {
+            // The caller is its ID. The name it came with can be another node's by now.
+            let Some(consumer) = caller.node_id().and_then(|id| id.parse::<NodeId>().ok()) else {
+                return Ok(None);
+            };
+            let Some(name) = db::node_ids::name(consumer).await.map_err(db_error)? else {
+                return Ok(None);
+            };
+            let allowed = match scope {
+                Scope::Project { id } => {
+                    self.project_by_id(id).await?.is_some()
+                        && crate::access::allows_project(&self.state, &name, id)
+                            .await
+                            .map_err(db_error)?
+                }
+                Scope::Node { id } => match id.to_string().parse::<NodeId>() {
+                    Ok(serving) => reaches_node(&self.state, consumer, &name, serving)
+                        .await
+                        .map_err(db_error)?,
+                    Err(_) => false,
+                },
+            };
+            if !allowed {
+                return Ok(None);
+            }
+            db::counters::epoch().await.map(Some).map_err(db_error)
+        })
+    }
+
+    fn metrics_dashboard<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a Query,
+    ) -> BoxFuture<'a, HostResult<Reply>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let gap = |reason| {
+                tracing::warn!(?reason, "the Dashboard question got no answer");
+                Ok(Reply::gap(query, reason))
+            };
+            let Some(node) = node_called(node_id).await? else {
+                return gap(Reason::Unavailable);
+            };
+            let callee = Callee::find(&self.state, &node).await.map_err(db_error)?;
+            let Some(callee) = callee else {
+                return gap(Reason::Unavailable);
+            };
+            let retry = crate::operations::call_retry_window(&self.state, &node)
+                .await
+                .map_err(db_error)?;
+            let wait = crate::operations::call_timeout(<Query as Call>::KIND);
+            match callee.answer(&self.state, query, wait, retry).await {
+                Ok(Answer::Ok(reply)) => match reply.fault(query) {
+                    None => Ok(reply),
+                    Some(reason) => gap(reason),
+                },
+                Err(CallError::TimedOut) => gap(Reason::TimedOut),
+                Ok(Answer::Error(_)) | Err(_) => gap(Reason::Unavailable),
+            }
         })
     }
 

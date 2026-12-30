@@ -1,0 +1,51 @@
+sequenceDiagram
+  %% kind: metrics.dashboard
+  autonumber
+  participant C as Hub · Dashboard caller
+  participant H as Hub · Metrics
+  participant A as Metrics node<br/>orbit-agent
+  participant P as Prometheus · 19090
+  C->>H: Ask for one resource, a UTC end and a period
+  %%> - the resource is one Project or one node, by its ID. The periods are `24h` in 24 hours, `7d` in 56 parts of three hours and `30d` in 30 UTC days
+  %%> - a question holds nothing else: no URL, no label and no query. It is internal to the Hub, and no browser asks it
+  alt No resource, an unknown period or an end in the future
+    H-->>C: 422 validation.failed
+  else The caller has no access to the resource, or it does not exist
+    H-->>C: 403 metrics.scope_required
+    %%> The caller counts by its node's ID, also when that node was renamed since and another one has its name
+  else Metrics is not placed
+    H-->>C: 409 metrics.assignment_missing
+  else The node of the placement is gone, or has no active role that serves Routes
+    H-->>C: 409 metrics.node_unavailable
+    %%> The placement holds the node's ID. Another node that takes its name is not asked
+  else Admitted
+    H->>A: metrics.dashboard with the resource, the epoch of the counters, the end and the period
+    %%> The question changes nothing on the node. While no agent takes calls it is sent again
+    A->>P: Read the fixed queries over whole hours
+    %%> - every selector names the resource before anything is grouped. A node's Operations are found by its ID, which no other node gets. A Project is found by its ID within the current epoch, because a database restore can give the ID to another Project. What a Project counted before a restore is a gap
+    %%> - each counter goes through `increase` before `sum`, over its hour and the scrape before it, so that an event between two hours belongs to one
+    %%> - 10 seconds, 1000 series for a counter and 512 KiB for an answer are the most
+    P-->>A: Increases, resets, first values and scrapes of each hour, and how many scrapes had the counter
+    A->>A: Add the hours up to buckets, the current window and the previous one
+    %%> - buckets start at multiples of their length in UTC. The last one is the one that the end is in. It ends there and is marked `partial`. An end on a boundary ends the bucket before it
+    %%> - the previous window is the current one a period earlier, so as much time has passed in both
+    %%> - estimates keep their fractions. An hour without an observation has no value and is never zero
+    %%> - scrapes are counted up to the very end. When the last minute before it has none, the one that was due is missing
+    alt Every scrape is there and has the counter
+      Note over A: complete
+    else A scrape is missed or lacks the counter, or a counter goes back, starts above zero or continues in another epoch
+      Note over A: incomplete with its reasons<br/>A balance that was there before counts in no value
+    else More than five minutes without a scrape, no counter, or no scrape yet since the bucket began
+      Note over A: gap without a value
+    end
+    opt Both windows are complete
+      A->>A: Compare them
+    end
+    alt The node answers the question
+      A-->>H: Buckets, both totals, their coverage and the newest scrape
+      %%> The Hub checks that the answer fits the question and compares only complete windows. It calculates nothing
+      H-->>C: The answer as it is
+    else Too late, too large or unreadable
+      H-->>C: Every bucket as a gap with timed_out, too_large or unavailable
+    end
+  end

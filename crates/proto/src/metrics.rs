@@ -6,6 +6,12 @@ use serde::{Deserialize, Serialize};
 
 pub const NODE_EXPORTER_PORT: u16 = 9100;
 pub const CADDY_METRICS_PORT: u16 = 19101;
+/// Where Prometheus listens on the node that runs Metrics, on the loopback address only.
+pub const PROMETHEUS_PORT: u16 = 19090;
+/// How often Prometheus scrapes each target, in seconds.
+pub const SCRAPE_SECONDS: i64 = 60;
+/// The Prometheus job that scrapes the Hub's event counters.
+pub const EVENT_COUNTERS_JOB: &str = "event-counters";
 /// The port of the native cAdvisor, or the first free one after it when node_exporter is there. The one that runs in Docker has
 /// another, so both can run while one takes over.
 pub const NATIVE_CADVISOR_PORT: u16 = 19104;

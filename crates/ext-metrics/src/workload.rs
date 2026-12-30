@@ -1,8 +1,8 @@
 use std::{collections::BTreeMap, net::SocketAddr};
 
 use orbit_extension::{
-    DockerProcess, DockerRestart, DockerStartup, DockerVolume, HealthCheck, ProcessFacts, Secret,
-    StartProcess,
+    DockerProcess, DockerRestart, DockerStartup, DockerVolume, HealthCheck, PROMETHEUS_PORT,
+    ProcessFacts, Secret, StartProcess,
 };
 
 use crate::{scrape, store::Stack};
@@ -37,7 +37,7 @@ impl Workload {
 
     fn port(self) -> u16 {
         match self {
-            Self::Prometheus => 19090,
+            Self::Prometheus => PROMETHEUS_PORT,
             Self::Grafana => 13000,
         }
     }

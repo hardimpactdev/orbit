@@ -164,7 +164,7 @@ fn the_configuration_keeps_the_rule_to_exporters_that_read_instances() {
     assert_eq!(
         config("10.44.0.7:8080".parse().unwrap()),
         format!(
-            "scrape_configs:\n{}{}    metric_relabel_configs:\n      - source_labels: [__name__, id, name]\n        regex: '{rule}'\n        action: keep\n",
+            "global:\n  scrape_interval: 60s\nscrape_configs:\n{}{}    metric_relabel_configs:\n      - source_labels: [__name__, id, name]\n        regex: '{rule}'\n        action: keep\n",
             job("orbit", "drop"),
             job("orbit-instances", "keep"),
         )

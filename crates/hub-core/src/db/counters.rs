@@ -245,6 +245,16 @@ pub async fn count_task(ended: &EndedTask) -> Result<()> {
     Ok(())
 }
 
+/// The epoch that every counter belongs to now. A Project's ID is only its own within one: a restore turns the IDs back.
+pub async fn epoch() -> Result<uuid::Uuid> {
+    let epoch = sql("SELECT epoch FROM counter_epoch")?
+        .scalar::<String>()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("the event counters have no epoch"))?;
+    uuid::Uuid::parse_str(&epoch)
+        .map_err(|_| laravel::Error::msg("the epoch of the event counters is unreadable"))
+}
+
 /// The epoch and all of its series, from one statement.
 pub async fn read() -> Result<EventCounters> {
     let rows = sql(

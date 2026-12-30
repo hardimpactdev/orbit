@@ -14,7 +14,7 @@ use axum::{
 use futures::future::try_join_all;
 use laravel::container::Inject;
 use orbit_extension::{
-    CadvisorReads, Caller, FORWARDED_PEER_HEADER, Host, HostResult, Refusal,
+    CadvisorReads, Caller, EVENT_COUNTERS_JOB, FORWARDED_PEER_HEADER, Host, HostResult, Refusal,
     task_insights::TaskInsights,
 };
 use serde::{Deserialize, Serialize};
@@ -312,7 +312,7 @@ pub(super) async fn discovery(
         }
         if let Some(hub) = hub {
             groups.push(TargetGroup::hub("task-insights", hub, TASK_INSIGHTS_PATH));
-            groups.push(TargetGroup::hub("event-counters", hub, COUNTERS_PATH));
+            groups.push(TargetGroup::hub(EVENT_COUNTERS_JOB, hub, COUNTERS_PATH));
         }
         for selected in store::exporters(&db)
             .await?

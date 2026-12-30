@@ -1562,6 +1562,22 @@ impl Host for Fake {
         unreachable!("metrics_caddy_targets")
     }
 
+    fn dashboard_access<'a>(
+        &'a self,
+        caller: &'a orbit_extension::Caller,
+        scope: orbit_extension::dashboard::Scope,
+    ) -> BoxFuture<'a, HostResult<Option<Uuid>>> {
+        unreachable!("dashboard_access")
+    }
+
+    fn metrics_dashboard<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a orbit_extension::dashboard::Query,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::dashboard::Reply>> {
+        unreachable!("metrics_dashboard")
+    }
+
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>> {
         unreachable!("web_instances")
     }

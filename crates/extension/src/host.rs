@@ -1292,6 +1292,21 @@ pub trait Host: Transactions {
         &'a self,
         node: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<CaddyMetricsTargets>>>;
+    /// The epoch of the event counters in which `scope` is the resource that `caller` may see: it is that node or has access to
+    /// it, or has access to the Project. `None` without access, and for a resource that does not exist. The caller counts by its
+    /// identity, whatever name it came with.
+    fn dashboard_access<'a>(
+        &'a self,
+        caller: &'a crate::Caller,
+        scope: crate::dashboard::Scope,
+    ) -> BoxFuture<'a, HostResult<Option<Uuid>>>;
+    /// Asks the node with the identity `node_id` a Dashboard question that its Metrics answers. It changes nothing there. When
+    /// the node gives no answer to it, the answer is a gap that says why.
+    fn metrics_dashboard<'a>(
+        &'a self,
+        node_id: &'a str,
+        query: &'a crate::dashboard::Query,
+    ) -> BoxFuture<'a, HostResult<crate::dashboard::Reply>>;
     /// IDs of awake, active web Instances with effective `FrankenPHP` metrics enabled, sorted ascending.
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>>;
     /// A Route by domain.
