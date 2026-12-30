@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 import gate
-from gate import APPLE_SIGNING_JOBS, RELEASE_JOBS, VERDICT_JOB, verdict
+from gate import ADMISSION_JOB, APPLE_SIGNING_JOBS, RELEASE_JOBS, VERDICT_JOB
 from surfaces import CHECK_JOBS
 
 HERE = Path(__file__).resolve().parent
@@ -31,15 +31,28 @@ def needs(selected, *, releases=(), apple_signing=(), **overrides):
     return out
 
 
+def admitted(results, *, event, publish, ref="refs/heads/main"):
+    """`results` with Admit main build as GitHub reports it, unless the test already says how it ended."""
+    runs = event == "push" and ref == "refs/heads/main" and publish is True
+    return {ADMISSION_JOB: {"result": "success" if runs else "skipped", "outputs": {}}, **results}
+
+
+def verdict(results, selected, *, event, publish=None, ref="refs/heads/main", admission="admitted", **options):
+    """gate.verdict for a push that was admitted, unless the test says otherwise."""
+    if not options.get("checks_only"):
+        results = admitted(results, event=event, publish=publish, ref=ref)
+    return gate.verdict(results, selected, event=event, publish=publish, ref=ref, admission=admission, **options)
+
+
 def check(results, selected, *, proved=False, event="pull_request", hub=False, agent=False, dns=False, bus=False,
           publish=True, ref="refs/heads/main", repo="hardimpactdev/orbit",
-          conn_server=False, agent_signing=False, conn=False, orbit=False, polar=False):
+          conn_server=False, agent_signing=False, conn=False, orbit=False, polar=False, **admission):
     """The release mechanics after a reviewed opt-in, unless `publish` says otherwise."""
     return verdict(results, selected, proved=proved, event=event, ref=ref, repo=repo,
                    hub_changed=hub, agent_changed=agent, dns_changed=dns, bus_changed=bus, publish=publish,
                    apple_sign_conn_server=conn_server, apple_sign_agent=agent_signing,
                    apple_sign_conn=conn, apple_sign_orbit=orbit,
-                   apple_deliver_polar=polar)
+                   apple_deliver_polar=polar, **admission)
 
 
 def checks_only(results, selected, *, proved=False, event="pull_request"):
@@ -123,7 +136,8 @@ class GateTests(unittest.TestCase):
         # With the agent as well, the macOS agent build is required again.
         self.assertTrue(check(linux, selected, event="push", dns=True, agent=True))
         self.assertTrue(check(linux, selected, event="pull_request", dns=True))
-        env = {**os.environ, "NEEDS": json.dumps(linux), "SELECTED": json.dumps(selected), "EVENT": "push",
+        env = {**os.environ, "NEEDS": json.dumps(admitted(linux, event="push", publish=True)),
+               "SELECTED": json.dumps(selected), "EVENT": "push", "ADMISSION": "admitted",
                "REF": "refs/heads/main", "PUBLISH": "true", "DNS_CHANGED": "true"}
         self.assertEqual(subprocess.run([sys.executable, str(HERE / "gate.py")], env=env,
                                         capture_output=True).returncode, 0)
@@ -139,7 +153,8 @@ class GateTests(unittest.TestCase):
         self.assertTrue(check(needs(selected), selected, event="push", bus=True))
         self.assertEqual(check(needs(selected), selected, event="push", bus=True, publish=False), [])
         for changed, code in (("true", 0), ("false", 1)):
-            env = {**os.environ, "NEEDS": json.dumps(linux), "SELECTED": json.dumps(selected), "EVENT": "push",
+            env = {**os.environ, "NEEDS": json.dumps(admitted(linux, event="push", publish=True)),
+                   "SELECTED": json.dumps(selected), "EVENT": "push", "ADMISSION": "admitted",
                    "REF": "refs/heads/main", "PUBLISH": "true", "BUS_CHANGED": changed}
             self.assertEqual(subprocess.run([sys.executable, str(HERE / "gate.py")], env=env,
                                             capture_output=True).returncode, code)
@@ -236,7 +251,9 @@ class GateTests(unittest.TestCase):
                 if job in parallel_builds:
                     # Speculative read-only release builds overlap with checks via `plan` and
                     # inherit workflow-level `contents: read`; publication stays gated on `verdict`.
-                    self.assertEqual(jobs[job]["needs"], ["plan"])
+                    # Only an admitted push builds, and admission waits for no check of its own.
+                    self.assertEqual(jobs[job]["needs"], ["plan", ADMISSION_JOB])
+                    self.assertEqual(jobs[ADMISSION_JOB]["needs"], ["plan"])
                     self.assertIsNone(jobs[job].get("permissions"))
                 else:
                     self.assertIn(VERDICT_JOB, jobs[job]["needs"])
@@ -244,8 +261,48 @@ class GateTests(unittest.TestCase):
                 self.assertIn("github.event_name == 'push'", jobs[job]["if"])
                 self.assertIn("refs/heads/main", jobs[job]["if"])
                 self.assertIn("_changed == 'true'", jobs[job]["if"])
+                self.assertIn("needs.admission.result == 'success'", jobs[job]["if"])
+                self.assertNotIn("needs.plan.outputs.agent_changed", jobs[job]["if"])
                 # Release jobs read no check job's result themselves: the verdict decides.
                 self.assertFalse(set(jobs[job]["needs"]) & set(CHECK_JOBS))
+
+    def test_a_superseded_push_passes_without_a_build_and_only_when_a_newer_commit_covers_it(self):
+        selected, own, newer = ["rust"], "a" * 40, "b" * 40
+        covered = dict(event="push", admission="superseded", superseded_by=newer, sha=own)
+        self.assertEqual(check(needs(selected), selected, **covered), [])
+        # Its own checks still decide, and its other Apple inputs still have to be built.
+        self.assertTrue(check(needs(selected, rust="failure"), selected, **covered))
+        self.assertTrue(check(needs(selected, verdict="failure"), selected, **covered))
+        self.assertTrue(check(needs(selected), selected, conn=True, **covered))
+        self.assertEqual(check(needs(selected, apple_signing=APPLE_SIGNING_JOBS), selected, conn=True, **covered), [])
+        # It builds nothing, whatever ran or was planned.
+        for job in RELEASE_JOBS:
+            self.assertTrue(check(needs(selected, releases=(job,)), selected, **covered), job)
+        for changed in ("hub", "agent", "dns", "bus"):
+            self.assertTrue(check(needs(selected, releases=RELEASE_JOBS), selected, **covered, **{changed: True}), changed)
+        # No decision, a refusal, or a claim without a real other commit is no reason to build nothing.
+        for admission, superseded_by in (("", ""), ("refused", ""), ("superseded", ""), ("superseded", own),
+                                         ("superseded", "main"), ("superseded", newer + "\n"), ("admitted", newer),
+                                         ("admitted", "main"), ("later", newer)):
+            with self.subTest(admission=admission, superseded_by=superseded_by):
+                self.assertTrue(check(needs(selected), selected, event="push", sha=own, admission=admission,
+                                      superseded_by=superseded_by))
+        # The admission job itself must have run exactly on a main push with publishing on.
+        for result in ("failure", "cancelled", "skipped", None):
+            with self.subTest(result=result):
+                results = admitted(needs(selected), event="push", publish=True)
+                results = {**results, ADMISSION_JOB: {"result": result}}
+                self.assertTrue(check(results, selected, event="push"))
+        ran = {**needs(selected), ADMISSION_JOB: {"result": "success"}}
+        self.assertTrue(check(ran, selected, event="pull_request"))
+        self.assertTrue(check(ran, selected, event="push", publish=False))
+        # Required checks reads all of it from the admission job.
+        env = {**os.environ, "NEEDS": json.dumps(admitted(needs(selected), event="push", publish=True)),
+               "SELECTED": json.dumps(selected), "EVENT": "push", "PUBLISH": "true", "GITHUB_SHA": own}
+        for extra, code in (({"ADMISSION": "superseded", "SUPERSEDED_BY": newer}, 0),
+                            ({"ADMISSION": "superseded", "SUPERSEDED_BY": own}, 1), ({}, 1)):
+            self.assertEqual(subprocess.run([sys.executable, str(HERE / "gate.py")], env=env | extra,
+                                            capture_output=True).returncode, code, extra)
 
     def test_the_command_reads_github_json(self):
         selected = ["rust", "conn-checks"]
@@ -254,7 +311,7 @@ class GateTests(unittest.TestCase):
         run = subprocess.run([sys.executable, str(HERE / "gate.py")], env=env, capture_output=True, text=True)
         self.assertEqual(run.returncode, 1)
         self.assertIn("::error::conn-checks: selected but cancelled", run.stdout)
-        env["NEEDS"] = json.dumps(needs(selected))
+        env["NEEDS"] = json.dumps(admitted(needs(selected), event="pull_request", publish=False))
         self.assertEqual(subprocess.run([sys.executable, str(HERE / "gate.py")], env=env,
                                         capture_output=True).returncode, 0)
         # Required checks refuses a run whose plan gave no publish switch.
@@ -416,12 +473,13 @@ class GateTests(unittest.TestCase):
             summary = Path(tmp) / "summary.md"
             env = {
                 **os.environ,
-                "NEEDS": json.dumps(ok_conn_server),
+                "NEEDS": json.dumps(admitted(ok_conn_server, event="push", publish=True)),
                 "SELECTED": json.dumps(selected),
                 "EVENT": "push",
                 "REF": "refs/heads/main",
                 "REPO": "hardimpactdev/orbit",
                 "PUBLISH": "true",
+                "ADMISSION": "admitted",
                 "APPLE_SIGN_CONN_SERVER": "true",
                 "RUN_ATTEMPT": "2",
                 "PLAN_ATTEMPT": "1",

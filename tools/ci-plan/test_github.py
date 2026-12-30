@@ -1093,6 +1093,52 @@ class GitHubTests(unittest.TestCase):
                          [("delete", f"orbit-hub-{'e' * 40}-linux-x86_64.sha256"),
                           ("delete", f"orbit-hub-{'e' * 40}-linux-x86_64")])
 
+    def test_a_burst_costs_no_retained_build_and_no_upload_in_flight(self):
+        """The run of a superseded push ends without a build of its own and still starts a retention pass, while the
+        push that covers it is publishing."""
+        repo, superseded, publishing = "hardimpactdev/orbit", "e" * 40, "f" * 40
+        fake = TwoReleases(repo)
+        for i in range(github.KEEP_BUILDS):
+            for ext in ("", ".sha256"):
+                fake.add(github.TAG, f"orbit-hub-{i:040x}-linux-x86_64.tar.gz{ext}", b"x", created_at=f"2026-11-{i + 1:02}T00:00:00Z")
+        name = f"orbit-hub-{publishing}-linux-x86_64.tar.gz"
+        fake.add(github.TAG, name, b"x", created_at="2026-12-01T00:00:00Z")
+        fake.add(github.TAG, f"{name}.sha256", b"", "starter", created_at="2026-12-01T00:00:00Z")
+        with (patch.dict(os.environ, {"GITHUB_REPOSITORY": repo}), patch.object(github, "gh", fake.gh),
+              patch.object(github.time, "time", return_value=github.asset_created_at({"created_at": "2026-12-01T00:10:00Z"}))):
+            github.prune_builds(superseded)
+        self.assertEqual(fake.writes, [])
+
+    def test_a_publication_that_breaks_off_leaves_no_pair_and_the_next_build_its_own(self):
+        """The checksum goes last, so a commit whose upload failed never looks published, and nothing takes its bytes."""
+        repo, broken, covering = "hardimpactdev/orbit", "a" * 40, "b" * 40
+        fake = TwoReleases(repo)
+        fake.release(github.TAG)
+        denied = subprocess.CalledProcessError(1, "gh", stderr="Forbidden (HTTP 403)")
+
+        def gh(*args, **kwargs):
+            if args[:2] == ("release", "upload") and args[-1].endswith(f"{broken}-linux-x86_64.tar.gz.sha256"):
+                raise denied
+            return fake.gh(*args, **kwargs)
+        names = lambda: [row["name"] for row in fake.snapshot(github.TAG)]
+        with (patch.dict(os.environ, {"GITHUB_REPOSITORY": repo}), patch.object(github, "gh", gh),
+              patch("sys.stderr", new_callable=io.StringIO)):
+            for sha in (broken, covering):
+                with tempfile.TemporaryDirectory() as directory:
+                    self.hub_directory(Path(directory), sha)
+                    if sha == broken:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            github.publish(Path(directory), sha, ["orbit-hub"])
+                        self.assertEqual(names(), [f"orbit-hub-{broken}-linux-x86_64.tar.gz"])
+                    else:
+                        # A build of the broken commit is never accepted as the covering commit's.
+                        with self.assertRaisesRegex(ValueError, "one asset and checksum"):
+                            github.publish(Path(directory), broken, ["orbit-hub"])
+                        github.publish(Path(directory), sha, ["orbit-hub"])
+        self.assertCountEqual(names(), [f"orbit-hub-{broken}-linux-x86_64.tar.gz",
+                                        f"orbit-hub-{covering}-linux-x86_64.tar.gz",
+                                        f"orbit-hub-{covering}-linux-x86_64.tar.gz.sha256"])
+
     def test_retention_refuses_a_commit_it_cannot_protect(self):
         for sha in ("", None, "main", "a" * 39, "A" * 40, "a" * 40 + "\n"):
             with self.subTest(sha=sha), patch.object(github, "gh") as gh:
