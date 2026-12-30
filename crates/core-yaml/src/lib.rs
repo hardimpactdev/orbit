@@ -56,9 +56,9 @@ pub struct Artifact {
 pub struct Minor {
     /// The patch release, such as `8.5.13`. Its `major.minor` is the key it is pinned under.
     pub version: String,
-    /// Upstream Linux x86_64 artifact URL.
+    /// Upstream Linux `x86_64` artifact URL.
     pub url: String,
-    /// Expected Linux x86_64 SHA-256 in hexadecimal.
+    /// Expected Linux `x86_64` SHA-256 in hexadecimal.
     pub sha256: String,
     /// Optional Linux ARM64 download for this patch release. Omitted until a verified ARM64 release exists.
     #[serde(

@@ -5,7 +5,7 @@ openapi: "/openapi.json POST /api/v1/instances/{instance}/replicas"
 description: "Enable, retry or disable a development replica on one app-dev node."
 ---
 
-With Hub access, select the development default by ID. Send one request per destination. The default stays on its current node.
+With Hub access, select the development default by ID. Send one request per destination. The default stays on its current node. Both nodes must use the same CPU architecture. To replicate an ARM64 default, use the ID of `default-aarch64` as the source.
 
 ```sh
 curl -X POST -H 'Content-Type: application/json' \

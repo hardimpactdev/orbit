@@ -284,7 +284,7 @@ pub(crate) fn is_eligible_linux_task_node(nodes: &[LinuxTaskNode], node: &str) -
     })
 }
 
-/// Drains waiting Linux task starts in strict `(queued_at ASC, task_id ASC)` FIFO order without
+/// Drains nested fleets before other Linux starts, FIFO within each group, without
 /// head-of-line blocking: each task's core admission completes before the next task is checked,
 /// while a task that still waits keeps its original `queued_at` and lets later tasks for other
 /// Projects or eligible nodes proceed in the same pass.

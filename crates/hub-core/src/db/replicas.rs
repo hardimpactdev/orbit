@@ -133,7 +133,8 @@ pub async fn publish(id: i64, destination: &str, verified: &Verified) -> Result<
     let count=sql("UPDATE instance_replicas SET previous=verified, verified=?4, verified_version=intended_version
          WHERE source_id=?1 AND destination=(SELECT id FROM nodes WHERE name = ?2) AND operation_id=?3 AND enabled=1
            AND EXISTS (SELECT 1 FROM operations o WHERE o.id=?3 AND o.status='running')
-           AND EXISTS (SELECT 1 FROM instances i WHERE i.id=?1 AND i.name='default' AND i.status='active'
+           AND EXISTS (SELECT 1 FROM instances i WHERE i.id=?1 AND i.kind='development' AND i.status='active'
+             AND (i.name='default' OR (i.name='default-aarch64' AND i.source_instance_id IS NULL))
              AND i.node=instance_replicas.source AND i.seed_revision=instance_replicas.revision
              AND i.seed_commit=instance_replicas.intended_version AND i.seed_snapshot='seed-'||i.seed_commit)
            AND (SELECT count(*) FROM cluster_nodes m WHERE m.cluster_id=instance_replicas.cluster_id

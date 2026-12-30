@@ -86,7 +86,7 @@ pub async fn wake_params(
     if let Some(address) = address {
         params["address"] = json!(address);
     }
-    if i.is_default() && i.never_sleep {
+    if i.has_own_seed() && i.never_sleep {
         params["restore_autostart"] = json!(true);
     }
     Ok(params)
@@ -140,7 +140,7 @@ pub fn sleep_params(i: &Instance) -> Value {
     if let Some(address) = i.address.as_deref() {
         params["address"] = json!(address);
     }
-    if i.is_default() && !i.never_sleep {
+    if i.has_own_seed() && !i.never_sleep {
         params["disable_autostart"] = json!(true);
     }
     params
@@ -171,7 +171,7 @@ pub async fn auto_sleep_default(
     let Some(i) = idb::get(id).await.map_err(db_err)? else {
         return Ok(None);
     };
-    if !i.is_default() || i.status != idb::status::ACTIVE {
+    if !i.has_own_seed() || i.status != idb::status::ACTIVE {
         return Ok(None);
     }
     if idb::vm_template(id).await.map_err(db_err)?.is_some() {
@@ -526,7 +526,7 @@ pub async fn ensure_awake(
     if let Some(address) = i.address.as_deref() {
         params["address"] = json!(address);
     }
-    if i.is_default() && i.never_sleep {
+    if i.has_own_seed() && i.never_sleep {
         params["restore_autostart"] = json!(true);
     }
     let out = match step {

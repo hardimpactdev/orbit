@@ -129,7 +129,7 @@ async fn start(
 /// Whether `i` is a restricted Linux task copy: awake, it takes its Project's
 /// [weight](db::nested_fleets::slot_weight) in `task_slots` wherever it runs.
 pub async fn is_task_copy(i: &idb::Instance) -> ApiResult<bool> {
-    Ok(!i.is_default()
+    Ok(!i.has_own_seed()
         && idb::restricted_guest(i.id).await?
         && idb::vm_template(i.id).await?.is_none())
 }

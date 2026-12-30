@@ -25,6 +25,9 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     )
     .statement()
     .await?;
+    tx.query("CREATE TABLE project_nested_fleets (project_id INTEGER PRIMARY KEY)")
+        .statement()
+        .await?;
     tx.query(
         "CREATE TABLE instances (
         id              INTEGER PRIMARY KEY,
@@ -63,10 +66,14 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     )
     .statement()
     .await?;
-    tx.query("CREATE TABLE project_teardown_steps (project_id INTEGER NOT NULL)").statement().await?;
+    tx.query("CREATE TABLE project_teardown_steps (project_id INTEGER NOT NULL)")
+        .statement()
+        .await?;
     tx.query("CREATE TABLE operations (id TEXT PRIMARY KEY, node TEXT, kind TEXT, status TEXT, params TEXT, created_at TEXT, finished_at TEXT, error_code TEXT)")
         .statement().await?;
-    tx.query("CREATE TABLE capacity_reservations (operation_id TEXT, node TEXT)").statement().await?;
+    tx.query("CREATE TABLE capacity_reservations (operation_id TEXT, node TEXT)")
+        .statement()
+        .await?;
     tx.query("CREATE TABLE pr_sources (project_id INTEGER PRIMARY KEY, repository_id INTEGER NOT NULL, repository TEXT NOT NULL, merge_queue_error TEXT, merge_queue_refused_at TEXT)").statement().await?;
     tx.query(
         "CREATE TABLE pull_requests (

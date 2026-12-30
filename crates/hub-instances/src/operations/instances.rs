@@ -619,7 +619,8 @@ async fn create_phases(
                 }
             };
             // As Orbit: the Instance's Processes come from its Project processes, as records of its own; a copy's seed units go.
-            let (steps, build_commit) = if i.is_arm_default() {
+            let steps = idb::setup_steps(p.id).await.map_err(db_err)?;
+            let build_commit = if i.is_arm_default() {
                 let primary = idb::by_name(i.project_id, idb::DEFAULT)
                     .await
                     .map_err(db_err)?
@@ -631,21 +632,9 @@ async fn create_phases(
                     .seed_commit
                     .filter(|sha| crate::api::instances::valid_commit(sha))
                     .ok_or("The default has no committed seed")?;
-                let deploy = crate::db::steps::dev_deploy_steps(p.id)
-                    .await
-                    .map_err(db_err)?;
-                let setup = idb::setup_steps(p.id).await.map_err(db_err)?;
-                let mut steps = Vec::new();
-                // A fresh image also needs one-time setup. A shared step name runs once.
-                for step in setup {
-                    if !deploy.iter().any(|d| d.name == step.name) {
-                        steps.push(json!(step));
-                    }
-                }
-                steps.extend(deploy.into_iter().map(|step| json!(step)));
-                (Value::Array(steps), Some(commit))
+                Some(commit)
             } else {
-                (json!(idb::setup_steps(p.id).await.map_err(db_err)?), None)
+                None
             };
             // The host fetch uses a read grant. The workspace requests its own credentials when needed.
             let source_token =

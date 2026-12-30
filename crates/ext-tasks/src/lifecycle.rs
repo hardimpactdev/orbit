@@ -1421,7 +1421,7 @@ async fn provision(
         None
     };
     let name = binding.name;
-    // Preserve strict FIFO order when other Linux task starts are already queued: a requested or
+    // Preserve FIFO within each priority group when Linux task starts are already queued: a requested or
     // resumed start (such as one a task entering `todo` queued) enqueues behind existing waiters
     // and wakes the single drain worker immediately. The drain pass tries older
     // waiters first and, if they belong to full Projects, admits this start in the same pass
@@ -1438,7 +1438,7 @@ async fn provision(
             .filter(|wait| wait.code == INSTANCE_TASK_CAPACITY_REACHED)
             .map_or_else(
                 || {
-                    "Linux task starts are already waiting for capacity; this start queued in FIFO order."
+                    "Linux task starts are already waiting for capacity; this start joined the queue."
                         .to_owned()
                 },
                 |wait| wait.message.clone(),

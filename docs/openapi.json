@@ -43,7 +43,7 @@
         "tags": [
           "Hub"
         ],
-        "description": "Returns the release pin for a published orbit-agent build. Pass data to tool:update for the node's agent Tool. The Hub requires ORBIT_HUB_RELEASE_URL to name its WireGuard HTTPS origin and signs the URL when it sends a Tool order. A darwin-arm64 pin keeps platform=darwin-arm64 in its URL, so each signed URL serves the macOS build.",
+        "description": "Returns the release pin for a published orbit-agent build. Pass data to tool:update for the node's agent Tool. The Hub requires ORBIT_HUB_RELEASE_URL to name its WireGuard HTTPS origin and signs the URL when it sends a Tool order. The URL includes the platform for ARM64 builds on Linux and macOS.",
         "parameters": [
           {
             "name": "platform",
@@ -53,11 +53,12 @@
               "type": "string",
               "enum": [
                 "linux-x86_64",
+                "linux-aarch64",
                 "darwin-arm64"
               ],
               "default": "linux-x86_64"
             },
-            "description": "Agent build: linux-x86_64 for Linux nodes (default) or darwin-arm64 for macOS nodes."
+            "description": "Select linux-x86_64 (default), linux-aarch64 or darwin-arm64 to match the node."
           }
         ],
         "responses": {
@@ -153,11 +154,12 @@
               "type": "string",
               "enum": [
                 "linux-x86_64",
+                "linux-aarch64",
                 "darwin-arm64"
               ],
               "default": "linux-x86_64"
             },
-            "description": "Agent build the grant was signed for. Linux URLs omit it; darwin-arm64 URLs carry it."
+            "description": "Agent build the grant was signed for. Only linux-x86_64 URLs omit it."
           },
           {
             "name": "expires",

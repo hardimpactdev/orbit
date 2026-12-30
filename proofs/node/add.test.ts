@@ -30,7 +30,9 @@ test(
       await until("the removed Agent to go", 20, () => script(w, name, "test ! -e /etc/orbit/nats.nkey && echo gone || true") === "gone");
 
       const since = exec(w, name, ["date", "+%s"]);
-      const body = enrollment(w, name, { ssh_user: "orbit", roles: ["app-dev"] });
+      const machine = exec(w, name, ["uname", "-m"]);
+      expect(["x86_64", "aarch64"]).toContain(machine);
+      const body = enrollment(w, name, { ssh_user: "orbit", roles: ["app-dev"], settings: { linux_architecture: machine } });
       const joined = await section(observations, "join", () => run("POST", "/nodes", body, { kind: "node.add", node: name, seconds: 900 }));
       facts.push({ agent: steps(w, since) });
       expect(joined.result.roles_added).toEqual(["app-dev"]);
@@ -43,6 +45,10 @@ test(
       const installed = exec(w, name, ["dpkg-query", "-W", "-f=${Package} ${db:Status-Status}\\n", "incus*"]).split("\n");
       expect(installed).toContain("incus-base installed");
       expect(installed).toContain("incus-client installed");
+      const debArch = machine === "aarch64" ? "arm64" : "amd64";
+      for (const pkg of ["incus-base", "incus-client", "caddy"]) {
+        expect(exec(w, name, ["dpkg-query", "-W", "-f=${Architecture}", pkg])).toBe(debArch);
+      }
       expect(installed).not.toContain("incus installed");
       // The packages Incus and Caddy were installed from are gone.
       expect(exec(w, name, ["find", "/var/cache/orbit", "-name", "*.deb"])).toBe("");

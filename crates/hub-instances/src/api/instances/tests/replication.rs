@@ -299,23 +299,23 @@ fn assert_replica_timings(result: &Value, nested: bool) {
     }
 }
 
-async fn native_fixture(s: &TestState) -> (i64, i64, i64) {
+async fn native_fixture(s: &TestState, node: &str) -> (i64, i64, i64) {
     let (primary, _) = fixture(s).await;
-    let commit = shared(3);
+    let commit = "a".repeat(40);
     idb::set_seed(primary, &format!("seed-{commit}"), &commit, Utc::now())
         .await
         .unwrap();
     let project = idb::get(primary).await.unwrap().unwrap().project_id;
-    let mut settings = db::get_node("remote").await.unwrap().unwrap().settings;
+    let mut settings = db::get_node(node).await.unwrap().unwrap().settings;
     settings.linux_architecture = Some(orbit_proto::role_settings::LinuxArchitecture::Aarch64);
-    db::node_settings::set_settings("remote", &settings)
+    db::node_settings::set_settings(node, &settings)
         .await
         .unwrap();
     set_task_settings("dev", Some(true), Some(8)).await;
-    set_task_settings("remote", Some(true), Some(2)).await;
+    set_task_settings(node, Some(true), Some(2)).await;
     let (st, body) = create(
         s,
-        json!({"project":"shop","node":"remote","name":idb::ARM_DEFAULT}),
+        json!({"project":"shop","node":node,"name":idb::ARM_DEFAULT}),
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{body}");
@@ -331,9 +331,31 @@ async fn native_fixture(s: &TestState) -> (i64, i64, i64) {
 }
 
 #[laravel::test(app=replica_app)]
+async fn native_web_default_publishes_to_another_arm_node(app: Application) {
+    let s = state(&app).await;
+    let (_, _, arm) = native_fixture(&s, "broken").await;
+    let mut settings = db::get_node("remote").await.unwrap().unwrap().settings;
+    settings.linux_architecture = Some(orbit_proto::role_settings::LinuxArchitecture::Aarch64);
+    db::node_settings::set_settings("remote", &settings)
+        .await
+        .unwrap();
+    db::node_settings::set_lan_ip("broken", Some("192.168.42.12".parse().unwrap()))
+        .await
+        .unwrap();
+    let op = set(&s, arm, "remote", true).await;
+    let result = done(&s, &op).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(list(&s, arm).await[0]["readiness"], "ready");
+    let (st, body) = create(&s, feature("remote")).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let made = done(&s, &body["data"]).await;
+    assert_eq!(made["status"], "succeeded", "{made}");
+}
+
+#[laravel::test(app=replica_app)]
 async fn native_web_default_is_preferred_only_with_room_and_the_same_revision(app: Application) {
     let s = state(&app).await;
-    let (project, primary, arm) = native_fixture(&s).await;
+    let (project, primary, arm) = native_fixture(&s, "remote").await;
     idb::set_merge_check(primary, Some("Required checks"), Utc::now())
         .await
         .unwrap();
@@ -399,7 +421,7 @@ async fn native_web_default_is_preferred_only_with_room_and_the_same_revision(ap
 #[laravel::test(app=replica_app)]
 async fn native_web_default_refresh_is_pinned_and_recovers_on_node_return(app: Application) {
     let s = state(&app).await;
-    let (_, primary, arm) = native_fixture(&s).await;
+    let (_, primary, arm) = native_fixture(&s, "remote").await;
     let commit = shared(4);
     s.presence.forget("remote");
     idb::set_seed(primary, &format!("seed-{commit}"), &commit, Utc::now())
@@ -447,7 +469,7 @@ async fn native_web_default_refresh_is_pinned_and_recovers_on_node_return(app: A
 #[laravel::test(app=replica_app)]
 async fn native_web_default_blocks_cross_arch_replication_and_transfers(app: Application) {
     let s = state(&app).await;
-    let (_, primary, _) = native_fixture(&s).await;
+    let (_, primary, _) = native_fixture(&s, "remote").await;
     for (path, body, expected) in [
         (
             "replicas",

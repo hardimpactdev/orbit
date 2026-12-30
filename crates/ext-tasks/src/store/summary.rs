@@ -205,7 +205,10 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
     let rows = sql(
         "WITH positions AS (
              SELECT s.task_id, 1 + COUNT(*) FILTER (WHERE s.host IS NULL AND t.status = 'todo')
-               OVER (PARTITION BY s.waiting_code ORDER BY s.queued_at, s.task_id
+               OVER (PARTITION BY s.waiting_code ORDER BY
+                     CASE WHEN s.waiting_code = ?3 THEN NOT EXISTS (
+                         SELECT 1 FROM project_nested_fleets f WHERE f.project_id = t.project_id
+                     ) ELSE 0 END, s.queued_at, s.task_id
                      ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS position
              FROM task_starts s JOIN tasks t ON t.id = s.task_id
              WHERE s.slot_taken_at IS NULL AND s.queued_at IS NOT NULL AND s.start_requested_at IS NOT NULL
