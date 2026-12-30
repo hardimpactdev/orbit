@@ -1329,6 +1329,11 @@ impl Machine for Container<'_> {
         let root_copy_ms = copy.elapsed().as_millis();
         let runtime = Instant::now();
         let (s, project, name) = (&self.ctx.roles, &self.project, &self.name);
+        // Before it can run: until the mark is there, the node takes it for a container without restrictions, which
+        // shares its compiled code with those.
+        if self.agent_home_files.is_some() {
+            super::github::mark_restricted(project, name)?;
+        }
         self.record_create_runtime(
             |sel| super::record_selection_config(s, project, name, sel).map(|(_, running)| running),
             |sel, running| super::publish_selection(s, FLAVOR, project, name, sel, running),
@@ -2418,6 +2423,8 @@ mod tests {
         use crate::executor::roles::egress;
         use orbit_proto::replica::{Identity, Verified};
 
+        const TOOLSET: instances::Toolset = instances::Toolset::Development { sccache: true };
+
         let ctx = crate::executor::tests::ctx();
         let s = &ctx.roles;
         let selection = instances::Selection {
@@ -2438,6 +2445,8 @@ mod tests {
                 }),
             });
             m.runtime = Some(selection.clone());
+            // As a task's create: a restricted clone gets the same environment as any development container.
+            m.agent_home_files = Some(Vec::new());
             m
         };
         let gateway = "10.20.0.1";
@@ -2447,7 +2456,7 @@ mod tests {
                 &instances::Runtime::Selected(sel.clone()),
                 &egress::origin(gateway),
                 true,
-                FLAVOR,
+                TOOLSET,
             )
         };
         let expected = render(&selection);
@@ -2470,6 +2479,9 @@ mod tests {
             },
         )
         .unwrap();
+        assert!(expected.iter().any(|(path, content)| {
+            path.contains("/systemd/") && content.contains(" RUSTC_WRAPPER=")
+        }));
         let recorded = instances::Runtime::of(&config.unwrap());
         assert_eq!(recorded, instances::Runtime::Selected(selection.clone()));
         if !replica {
@@ -2482,7 +2494,8 @@ mod tests {
             m = request();
         }
         m.rebind_before_start(true, || {
-            let files = super::super::rebind::files(s, &recorded, gateway, None, None, true)?;
+            let files =
+                super::super::rebind::files(s, &recorded, gateway, None, None, true, TOOLSET)?;
             writes.extend(
                 files
                     .into_iter()

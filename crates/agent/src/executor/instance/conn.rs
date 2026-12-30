@@ -1256,6 +1256,19 @@ if [ -n "$runtime_conf" ] && [ -r "$runtime_conf" ]; then
     if grep -Fq "$cargo_flags" "$runtime_conf"; then
         grep -zFxq "$cargo_flags" "$env" || { test "$?" -eq 1; status=old; }
     fi
+    # All of the node's compiler cache or none of it (roles/instances.rs): each variable the file sets is the
+    # server's too, and a server of a container that lost the cache no longer wraps rustc with it.
+    wrapped=0
+    for key in RUSTC_WRAPPER SCCACHE_WEBDAV_ENDPOINT SCCACHE_WEBDAV_DISABLE_CREATE_DIR SCCACHE_SKIP_CACHE_CHECK SCCACHE_SERVER_UDS; do
+        want=$(sed -n "s|.* \($key=[^ ]*\).*|\1|p" "$runtime_conf")
+        if [ -n "$want" ]; then
+            wrapped=1
+            grep -zFxq "$want" "$env" || { test "$?" -eq 1; status=old; }
+        fi
+    done
+    if [ "$wrapped" -eq 0 ]; then
+        if grep -zFxq "RUSTC_WRAPPER=$root/bin/sccache" "$env"; then status=old; else test "$?" -eq 1; fi
+    fi
 fi
 echo "$pid $status"
 "#;
@@ -1426,6 +1439,19 @@ case "$active" in
             cargo_flags="CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold -C link-arg=-B$root/bin"
             if grep -Fq "$cargo_flags" "$runtime_conf"; then
                 grep -zFxq "$cargo_flags" "$env" || { test "$?" -eq 1; status=old; }
+            fi
+            # All of the node's compiler cache or none of it (roles/instances.rs): each variable the file sets is the
+            # server's too, and a server of a container that lost the cache no longer wraps rustc with it.
+            wrapped=0
+            for key in RUSTC_WRAPPER SCCACHE_WEBDAV_ENDPOINT SCCACHE_WEBDAV_DISABLE_CREATE_DIR SCCACHE_SKIP_CACHE_CHECK SCCACHE_SERVER_UDS; do
+                want=$(sed -n "s|.* \($key=[^ ]*\).*|\1|p" "$runtime_conf")
+                if [ -n "$want" ]; then
+                    wrapped=1
+                    grep -zFxq "$want" "$env" || { test "$?" -eq 1; status=old; }
+                fi
+            done
+            if [ "$wrapped" -eq 0 ]; then
+                if grep -zFxq "RUSTC_WRAPPER=$root/bin/sccache" "$env"; then status=old; else test "$?" -eq 1; fi
             fi
         fi
         boot=$(cat "$proc/sys/kernel/random/boot_id") || boot=-
@@ -4541,6 +4567,54 @@ pub(super) mod tests {
                 !run("active", "active", conf_str)
                     .unwrap()
                     .environment_current
+            );
+        }
+        // The compiler cache's five variables, each with the value the file has, and none of them once it has none.
+        let cached = [
+            "RUSTC_WRAPPER=/runtime/bin/sccache",
+            "SCCACHE_WEBDAV_ENDPOINT=http://10.253.0.1:8319/sccache",
+            "SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true",
+            "SCCACHE_SKIP_CACHE_CHECK=true",
+            "SCCACHE_SERVER_UDS=/run/user/2750/orbit-sccache.sock",
+        ];
+        let plain_conf = fs::read_to_string(&runtime_conf).unwrap();
+        let environ: String = cached.iter().map(|value| format!("{value}\0")).collect();
+        let with_cache = format!("{dev_current}{environ}");
+        let is_current = |environment: &str| {
+            fs::write(path("proc/42/environ"), environment).unwrap();
+            let whole = run("active", "active", conf_str)
+                .unwrap()
+                .environment_current;
+            // The restart check of one Instance reads the same.
+            let script = SERVICE_ENVIRONMENT_SCRIPT
+                .replace("/proc/", &format!("{}/", path("proc").display()));
+            let out = std::process::Command::new("sh")
+                .args(["-c", &format!("systemctl() {{ echo 42; }}\n{script}"), "sh"])
+                .args([UNIT, "/runtime", conf_str, "4"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(out.stdout == b"42 current\n", whole);
+            whole
+        };
+        assert!(is_current(&dev_current));
+        assert!(!is_current(&with_cache), "the container lost the cache");
+        fs::write(
+            &runtime_conf,
+            plain_conf.replace('\n', &format!(" {}\n", cached.join(" "))),
+        )
+        .unwrap();
+        assert!(is_current(&with_cache));
+        assert!(!is_current(&dev_current));
+        for value in cached {
+            let (key, _) = value.split_once('=').unwrap();
+            assert!(
+                !is_current(&with_cache.replace(&format!("{value}\0"), "")),
+                "{key}"
+            );
+            assert!(
+                !is_current(&with_cache.replace(value, &format!("{key}=other"))),
+                "{key}"
             );
         }
         fs::remove_dir(path("legacy")).unwrap();

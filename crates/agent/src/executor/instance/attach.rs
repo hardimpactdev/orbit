@@ -31,7 +31,7 @@ use super::incus;
 use super::incus::{exec_private, push_file};
 use super::release;
 use super::{Context, container_name, in_workspace, parse, project_of};
-use crate::executor::roles::{Settings, access};
+use crate::executor::roles::{Settings, access, runtime::Flavor};
 use orbit_host::{DotenvPair as Pair, DotenvWritten as Written, dotenv_check, dotenv_edit};
 
 #[derive(Debug, Deserialize)]
@@ -352,14 +352,20 @@ fn own_acl_order(
 
 /// The order for the container's NIC: it names the guard and the Instance's own ACL, and every other key it holds stays
 /// (a release's reserved `ipv4.address`). It is never removed.
-fn nic_order(s: &Settings, instance_id: u64, project: &str, name: &str) -> DeviceRequest {
+fn nic_order(
+    s: &Settings,
+    flavor: Flavor,
+    instance_id: u64,
+    project: &str,
+    name: &str,
+) -> DeviceRequest {
     DeviceRequest {
         project: project.into(),
         instance: name.into(),
         device: "eth0".into(),
         merge: true,
         timeout_ms: 60_000,
-        config: Some(access::instance_nic(s, instance_id)),
+        config: Some(access::instance_nic(s, flavor, instance_id)),
         ..DeviceRequest::default()
     }
 }
@@ -384,18 +390,14 @@ fn converge_acl(
 ) -> Result<bool, String> {
     let gateway = access::bridge_gateway(s)?
         .ok_or("instance.host_unavailable: the node has no Instance bridge")?;
-    let flavor = if project
-        == crate::executor::roles::instances::project(
-            s,
-            crate::executor::roles::runtime::Flavor::Production,
-        ) {
-        crate::executor::roles::runtime::Flavor::Production
+    let flavor = if project == crate::executor::roles::instances::project(s, Flavor::Production) {
+        Flavor::Production
     } else {
-        crate::executor::roles::runtime::Flavor::Development
+        Flavor::Development
     };
     let mut changes = access::guard_converge(s, flavor, gateway)?;
     changes += own_acl(s, instance_id, endpoints)?;
-    changes += orbit_incus::device_ensure(&nic_order(s, instance_id, project, name))
+    changes += orbit_incus::device_ensure(&nic_order(s, flavor, instance_id, project, name))
         .map_err(incus::incus_error)?;
     Ok(changes > 0)
 }
@@ -725,7 +727,7 @@ mod tests {
         }]);
         assert_eq!(own_acl_order(s, 7, &one).egress[0].destination, "10.0.0.7");
 
-        let nic = nic_order(s, 7, "orbit-releases", "instance-7-abc");
+        let nic = nic_order(s, Flavor::Production, 7, "orbit-releases", "instance-7-abc");
         assert_eq!(nic.state, orbit_incus::State::Present);
         assert!(nic.merge, "the NIC keeps ipv4.address and its other keys");
         assert!(
@@ -737,7 +739,7 @@ mod tests {
         );
         assert_eq!(
             nic.config.as_ref().expect("NIC configuration")["security.acls"],
-            format!("{},{}", access::guard_acl(s), access::instance_acl(s, 7))
+            format!("{}-releases,{}", s.prefix, access::instance_acl(s, 7))
         );
     }
 

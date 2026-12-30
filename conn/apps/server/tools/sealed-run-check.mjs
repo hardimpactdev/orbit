@@ -11,7 +11,8 @@
 // 2. The same with CONN_UNSEALED=1: the runner prints its warning and the test sees the decoy.
 // 3. CONN_UNSEALED=2: the runner refuses.
 // 4. CARGO_TARGET_<HOST>_RUNNER in the environment wins over the config file's runner.
-// 5. Drift: `HOST_CLIS` in sealed-env.mjs equals `HOST_CLIS` in conn-support's spawn guard,
+// 5. `sealedCargoEnv` passes RUSTC_WRAPPER with where its compiler cache is, and no other SCCACHE_* variable.
+// 6. Drift: `HOST_CLIS` in sealed-env.mjs equals `HOST_CLIS` in conn-support's spawn guard,
 //    and every variable our Rust code reads is passed, set or dropped on purpose by the runner.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
@@ -19,7 +20,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { fileURLToPath } from "node:url";
-import { HOST_CLIS, RUN_DROPPED, RUN_KNOBS, RUN_SET } from "./sealed-env.mjs";
+import { HOST_CLIS, RUN_DROPPED, RUN_KNOBS, RUN_SET, sealedCargoEnv } from "./sealed-env.mjs";
 
 const repo = NodePath.resolve(NodePath.dirname(fileURLToPath(import.meta.url)), "..");
 const failures = [];
@@ -27,7 +28,7 @@ const expect = (ok, what) => {
   if (!ok) failures.push(what);
 };
 
-// ---- 5. drift (no cargo) --------------------------------------------------------------------
+// ---- 6. drift (no cargo) --------------------------------------------------------------------
 
 const guard = NodeFS.readFileSync(NodePath.join(repo, "crates/conn-support/src/spawn_guard.rs"), "utf8");
 const guardList = /pub const HOST_CLIS: &\[&str\] = &\[([^\]]*)\]/.exec(guard)?.[1] ?? "";
@@ -55,6 +56,34 @@ for (const name of read) {
   if (!known.has(name) && !/^(CARGO|RUST)_/.test(name)) {
     failures.push(`crates read ${name}: add it to RUN_KNOBS (passed), RUN_SET or RUN_DROPPED in tools/sealed-env.mjs`);
   }
+}
+
+// ---- 5. the compiler cache (no cargo) -------------------------------------------------------
+
+{
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-sealed-cache-check-"));
+  const cache = {
+    RUSTC_WRAPPER: "/opt/orbit-runtime/bin/sccache",
+    SCCACHE_WEBDAV_ENDPOINT: "http://10.253.0.1:8319/sccache",
+    SCCACHE_WEBDAV_DISABLE_CREATE_DIR: "true",
+    SCCACHE_SKIP_CACHE_CHECK: "true",
+    SCCACHE_SERVER_UDS: "/run/user/2750/orbit-sccache.sock",
+  };
+  const dropped = { SCCACHE_WEBDAV_TOKEN: "synthetic-token", SCCACHE_WEBDAV_PASSWORD: "synthetic-password", SCCACHE_DIR: "/cache" };
+  const before = { ...process.env };
+  const passed = (env) => {
+    for (const name of Object.keys({ ...cache, ...dropped })) delete process.env[name];
+    Object.assign(process.env, env);
+    const sealed = sealedCargoEnv(dir);
+    return Object.fromEntries(Object.entries(sealed).filter(([name]) => /^(SCCACHE_|RUSTC_WRAPPER$)/.test(name)));
+  };
+  const same = (got, want) => JSON.stringify(Object.entries(got).sort()) === JSON.stringify(Object.entries(want).sort());
+  expect(same(passed({ ...cache, ...dropped }), cache), "sealedCargoEnv does not pass exactly the compiler cache's address");
+  const { RUSTC_WRAPPER: _, ...unwrapped } = cache;
+  expect(same(passed(unwrapped), {}), "sealedCargoEnv passes a compiler cache without a wrapper");
+  for (const name of Object.keys({ ...cache, ...dropped })) delete process.env[name];
+  Object.assign(process.env, before);
+  NodeFS.rmSync(dir, { recursive: true, force: true });
 }
 
 // ---- the decoy outer environment ------------------------------------------------------------

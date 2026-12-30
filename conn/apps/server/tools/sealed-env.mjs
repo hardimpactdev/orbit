@@ -141,13 +141,28 @@ export function sealedNodeEnv(dir) {
 }
 
 /**
+ * Where an Instance's `RUSTC_WRAPPER` finds its node's compiler cache: an address, switches and a socket. Without them
+ * the wrapper would start a server of its own on a folder in the throwaway HOME. No other `SCCACHE_*` passes: a
+ * storage login (`SCCACHE_WEBDAV_TOKEN`) is a secret.
+ */
+const COMPILER_CACHE_VARIABLES = [
+  "SCCACHE_WEBDAV_ENDPOINT", "SCCACHE_WEBDAV_DISABLE_CREATE_DIR", "SCCACHE_SKIP_CACHE_CHECK", "SCCACHE_SERVER_UDS",
+];
+
+/**
  * `sealedNodeEnv` for a `cargo run` of an example: cargo and rustup keep their own folders
- * and settings (`CARGO_*`, `RUSTUP_*`, `RUSTFLAGS`), so the build is the one the shell would
- * make, while the example gets the throwaway HOME. `dir` must be a fresh temp folder.
+ * and settings (`CARGO_*`, `RUSTUP_*`, `RUSTFLAGS`), and `RUSTC_WRAPPER` its cache, so the build
+ * is the one the shell would make, while the example gets the throwaway HOME. `dir` must be a
+ * fresh temp folder.
  */
 export function sealedCargoEnv(dir) {
+  const wrapped = Boolean(process.env.RUSTC_WRAPPER);
   const cargo = Object.fromEntries(
-    Object.entries(process.env).filter(([name]) => /^(CARGO_|RUSTUP_|RUSTFLAGS$|RUSTC_WRAPPER$)/.test(name) && !/^CARGO_TARGET_\w+_RUNNER$/.test(name)),
+    Object.entries(process.env).filter(
+      ([name]) =>
+        (/^(CARGO_|RUSTUP_|RUSTFLAGS$|RUSTC_WRAPPER$)/.test(name) && !/^CARGO_TARGET_\w+_RUNNER$/.test(name)) ||
+        (wrapped && COMPILER_CACHE_VARIABLES.includes(name)),
+    ),
   );
   return {
     ...sealedNodeEnv(dir),
