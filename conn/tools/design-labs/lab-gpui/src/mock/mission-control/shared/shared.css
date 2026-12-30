@@ -95,12 +95,13 @@
    have the page's ground, its headings a slightly lighter one with stripes. */
 .mcx-table {
   --row-line: var(--list-line);
-  /* 1px at 45 degrees, 3px apart, on a ground a little lighter than the rows'; in light a little darker. A stripe comes back
+  /* 1px at 45 degrees, 3px apart, darker than the ground they are on. In dark that is lighter than the rows', and the
+     stripes have the rows' own; in light it is nearly the rows'. A stripe comes back
      every 6px to the side, and is drawn in a tile of that size: on whole pixels all of them are alike. Its edges are soft. */
-  --mcx-stripe: color-mix(in oklab, var(--row-line) 96%, var(--ink));
+  --mcx-stripe: light-dark(color-mix(in oklab, var(--row-line) 95%, var(--ink)), var(--side));
   --mcx-head-fill:
     repeating-linear-gradient(135deg, #0000 0 1.37px, var(--mcx-stripe) 1.87px 2.37px, #0000 2.87px 4.2426px) 0 0 / 6px 6px,
-    color-mix(in oklab, var(--side) 97.5%, var(--ink));
+    light-dark(color-mix(in oklab, var(--side) 98.5%, var(--ink)), color-mix(in oklab, var(--side) 94.5%, var(--ink)));
   min-width: 0;
 }
 .mcx .mcx-table table {
