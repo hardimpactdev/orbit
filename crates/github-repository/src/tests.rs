@@ -147,7 +147,10 @@ async fn an_unavailable_ruleset_is_told_apart_and_branch_protection_stays_strict
         .await;
         let client = mock.client("");
         // Not an empty ruleset: the caller must decide what hidden rules mean.
-        assert!(client.ruleset("main").await.unwrap().is_none());
+        assert!(matches!(
+            client.ruleset("main").await,
+            Ok(BranchRules::Unread)
+        ));
         assert_eq!(
             client.protection_checks("main").await.unwrap_err(),
             Error::Http(status)
@@ -228,10 +231,11 @@ async fn orbit_policy_unreadable_blocks() {
     .await;
     let client = mock.client("");
     let read = async |case: &str| {
-        client
-            .ruleset(case)
-            .await
-            .map(|rules| rules.map(|rules| (rules.merge_queue, rules.checks.len())))
+        client.ruleset(case).await.map(|rules| match rules {
+            BranchRules::Known(rules) => Some((rules.merge_queue, rules.checks.len())),
+            BranchRules::Unread => None,
+            BranchRules::UnavailableByPlan => panic!("{case}: no plan refused it"),
+        })
     };
     for case in ["0", "1"] {
         assert_eq!(read(case).await, Ok(None), "{case}");
@@ -247,6 +251,227 @@ async fn orbit_policy_unreadable_blocks() {
     assert_eq!(read("7").await, Ok(Some((true, 1))));
     let error = client.ruleset("2").await.unwrap_err();
     assert!(!format!("{error} {error:?}").contains(TOKEN));
+}
+
+/// Only GitHub's own words about the plan say that a private repository has no rulesets. Any other refusal says nothing.
+#[tokio::test]
+async fn a_ruleset_the_plan_does_not_offer_is_told_apart_from_an_unread_one() {
+    const PLAN: &str =
+        "Upgrade to GitHub Pro or make this repository public to enable this feature.";
+    let message =
+        |text: &str| json!({"message": text, "documentation_url": "https://docs.github.com/rest"});
+    let rule = |kind: &str| json!([{"type": kind, "parameters": {}}]);
+    let cases = [
+        (StatusCode::FORBIDDEN, message(PLAN), "plan"),
+        (
+            StatusCode::FORBIDDEN,
+            message("Upgrade to GitHub Team to enable this feature."),
+            "plan",
+        ),
+        (StatusCode::NOT_FOUND, message(PLAN), "unread"),
+        (
+            StatusCode::FORBIDDEN,
+            message("Resource not accessible by integration"),
+            "unread",
+        ),
+        (StatusCode::FORBIDDEN, json!(PLAN), "unread"),
+        (StatusCode::NOT_FOUND, message("Not Found"), "unread"),
+        (StatusCode::OK, json!([]), "nothing"),
+        (StatusCode::OK, rule("deletion"), "nothing"),
+        (StatusCode::OK, rule("pull_request"), "nothing"),
+        (StatusCode::OK, rule("merge_queue"), "nothing"),
+        (StatusCode::OK, rule("workflows"), "results"),
+        (StatusCode::OK, rule("code_scanning"), "results"),
+        (StatusCode::OK, rule("a_rule_of_tomorrow"), "results"),
+    ];
+    let answers = cases.clone();
+    let mock = Server::start(Router::new().route(
+        "/repos/org/app/rules/branches/{case}",
+        get(
+            move |axum::extract::Path(case): axum::extract::Path<usize>| async move {
+                let (status, body, _) = answers[case].clone();
+                (status, Json(body))
+            },
+        ),
+    ))
+    .await;
+    let client = mock.client("");
+    for (index, (status, body, expected)) in cases.iter().enumerate() {
+        let read = match client.ruleset(&index.to_string()).await.unwrap() {
+            BranchRules::UnavailableByPlan => "plan",
+            BranchRules::Unread => "unread",
+            BranchRules::Known(rules) if rules.other_results => "results",
+            BranchRules::Known(rules) => {
+                assert!(rules.checks.is_empty());
+                "nothing"
+            }
+        };
+        assert_eq!(read, *expected, "{status} {body}");
+    }
+}
+
+const GITHUB_TREE: &str = "1111111111111111111111111111111111111111";
+const WORKFLOWS_TREE: &str = "2222222222222222222222222222222222222222";
+
+type Trees = std::collections::HashMap<&'static str, (StatusCode, Value)>;
+
+fn tree(entries: &[(&str, &str, Option<&str>)]) -> (StatusCode, Value) {
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|(path, kind, sha)| json!({"path": path, "mode": "100644", "type": kind, "sha": sha}))
+        .collect();
+    (
+        StatusCode::OK,
+        json!({"sha": GITHUB_TREE, "tree": entries, "truncated": false}),
+    )
+}
+
+/// The complete trees of [`HEAD`] whose `.github/workflows` holds `files`.
+fn trees(files: &[&str]) -> Trees {
+    let files: Vec<_> = files
+        .iter()
+        .map(|file| (*file, "blob", Some(STALE)))
+        .collect();
+    Trees::from([
+        (
+            HEAD,
+            tree(&[
+                ("README.md", "blob", Some(STALE)),
+                (".github", "tree", Some(GITHUB_TREE)),
+            ]),
+        ),
+        (
+            GITHUB_TREE,
+            tree(&[("workflows", "tree", Some(WORKFLOWS_TREE))]),
+        ),
+        (WORKFLOWS_TREE, tree(&files)),
+    ])
+}
+
+/// [`RepositoryClient::has_workflows`] of [`HEAD`], and the trees it asked for in order. A tree the fixture lacks fails
+/// the test.
+async fn has_workflows(trees: Trees) -> (Result<bool>, Vec<String>) {
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&asked);
+    let mock = Server::start(Router::new().route(
+        "/repos/org/app/git/trees/{sha}",
+        get(
+            move |headers: HeaderMap,
+                  axum::extract::RawQuery(query): axum::extract::RawQuery,
+                  axum::extract::Path(sha): axum::extract::Path<String>| async move {
+                app_headers(&headers);
+                assert_eq!(query, None, "one directory at a time");
+                seen.lock().unwrap().push(sha.clone());
+                let (status, body) = trees[sha.as_str()].clone();
+                (status, Json(body))
+            },
+        ),
+    ))
+    .await;
+    let found = mock.client("").has_workflows(HEAD).await;
+    let asked = asked.lock().unwrap().clone();
+    (found, asked)
+}
+
+#[tokio::test]
+async fn workflows_are_absent_only_where_the_trees_of_the_exact_commit_show_none() {
+    let bare = Trees::from([(HEAD, tree(&[("README.md", "blob", Some(STALE))]))]);
+    assert_eq!(has_workflows(bare).await, (Ok(false), vec![HEAD.into()]));
+    let mut other = trees(&[]);
+    other.insert(
+        GITHUB_TREE,
+        tree(&[("dependabot.yml", "blob", Some(STALE))]),
+    );
+    assert_eq!(
+        has_workflows(other).await,
+        (Ok(false), vec![HEAD.into(), GITHUB_TREE.into()])
+    );
+    let all = vec![
+        HEAD.to_owned(),
+        GITHUB_TREE.to_owned(),
+        WORKFLOWS_TREE.to_owned(),
+    ];
+    for (files, found) in [
+        (&[][..], false),
+        (&["README.md", "ci.yml.disabled", "yml"], false),
+        (&["ci.yml"], true),
+        (&["README.md", "release.yaml"], true),
+        (&["CI.YML"], true),
+        (&["Release.Yaml"], true),
+    ] {
+        assert_eq!(
+            has_workflows(trees(files)).await,
+            (Ok(found), all.clone()),
+            "{files:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unread_truncated_or_ambiguous_tree_never_proves_that_workflows_are_absent() {
+    let levels = [HEAD, GITHUB_TREE, WORKFLOWS_TREE];
+    for level in levels {
+        for status in [
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::CONFLICT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::ACCEPTED,
+        ] {
+            let mut answers = trees(&[]);
+            answers.get_mut(level).unwrap().0 = status;
+            assert_eq!(
+                has_workflows(answers).await.0,
+                Err(Error::Http(status)),
+                "{level} {status}"
+            );
+        }
+        for (field, value) in [
+            ("truncated", json!(true)),
+            ("truncated", Value::Null),
+            ("tree", Value::Null),
+        ] {
+            let mut answers = trees(&[]);
+            answers.get_mut(level).unwrap().1[field] = value;
+            assert_eq!(
+                has_workflows(answers).await.0,
+                Err(Error::Response),
+                "{level} {field}"
+            );
+        }
+    }
+    // A symlink is a blob, a submodule a commit. Neither says what is behind it.
+    for (level, name) in [(HEAD, ".github"), (GITHUB_TREE, "workflows")] {
+        for (kind, sha) in [
+            ("blob", Some(WORKFLOWS_TREE)),
+            ("commit", Some(WORKFLOWS_TREE)),
+            ("tree", None),
+            ("tree", Some("main")),
+        ] {
+            let mut answers = trees(&[]);
+            answers.insert(level, tree(&[(name, kind, sha)]));
+            assert_eq!(
+                has_workflows(answers).await.0,
+                Err(Error::Response),
+                "{name} {kind} {sha:?}"
+            );
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let client = RepositoryClient::new(&api, "org/app", TOKEN).unwrap();
+    assert_eq!(
+        client.has_workflows("main").await,
+        Err(Error::Invalid("commit SHA"))
+    );
+    let disconnect = async move {
+        drop(listener.accept().await.unwrap());
+    };
+    let (result, ()) = tokio::join!(client.has_workflows(HEAD), disconnect);
+    assert_eq!(result, Err(Error::Transport));
 }
 
 #[tokio::test]

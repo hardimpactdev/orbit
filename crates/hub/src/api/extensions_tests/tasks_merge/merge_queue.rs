@@ -10,15 +10,15 @@ mod eviction;
 
 const REFUSED: &str = "tasks.pr_merge.direct_merge_refused";
 
-fn enqueues(github: &MockGitHub) -> Vec<u64> {
+pub(super) fn enqueues(github: &MockGitHub) -> Vec<u64> {
     github.lock().unwrap().enqueues.clone()
 }
 
-fn merges(github: &MockGitHub) -> Vec<(u64, String)> {
+pub(super) fn merges(github: &MockGitHub) -> Vec<(u64, String)> {
     github.lock().unwrap().merges.clone()
 }
 
-async fn published(s: &TestState, github: &MockGitHub) -> i64 {
+pub(super) async fn published(s: &TestState, github: &MockGitHub) -> i64 {
     let project = auto_merge_project(s).await;
     let (task, _) = task(project, BRANCH, SERVING_NODE).await;
     publication(task, 61, HEAD).await;
@@ -30,7 +30,7 @@ async fn published(s: &TestState, github: &MockGitHub) -> i64 {
     task
 }
 
-async fn tick_operation(app: &Application, task: i64) -> db::Operation {
+pub(super) async fn tick_operation(app: &Application, task: i64) -> db::Operation {
     let before = operations("tasks.pr_merge").await;
     tick().await;
     let after = operations("tasks.pr_merge").await;
@@ -560,7 +560,7 @@ async fn a_manual_405_holds_the_head_on_the_next_manual_attempt() {
     .await;
 }
 
-fn no_writes(github: &MockGitHub) {
+pub(super) fn no_writes(github: &MockGitHub) {
     let calls = github.lock().unwrap();
     assert!(calls.enqueues.is_empty(), "{:?}", calls.enqueues);
     assert!(calls.merges.is_empty(), "{:?}", calls.merges);
@@ -2360,6 +2360,46 @@ async fn orbit_shows_an_unread_policy_from_every_read_and_beside_every_wait() {
             assert!(merges(&github).is_empty());
         })
         .await;
+    }
+}
+
+/// Orbit's own repository waits for `Required checks` however little GitHub shows, and never looks for workflow files.
+#[tokio::test]
+async fn orbit_never_admits_a_head_without_ci() {
+    for entry in [
+        Entry::Manual,
+        Entry::Sweep,
+        Entry::Dependency,
+        Entry::Trusted,
+    ] {
+        for (rules, code) in [
+            (None, CI),
+            (
+                Some((StatusCode::OK, "[]".to_owned())),
+                "tasks.pr_merge.orbit_policy",
+            ),
+        ] {
+            let github = MockGitHub::default();
+            let app = merge_app(Arc::clone(&github));
+            app.scope(async || {
+                let orbit = Orbit::new(&app, &github, entry).await;
+                {
+                    let mut github = github.lock().unwrap();
+                    github.silent = true;
+                    github.rules = rules;
+                }
+                requests(&github);
+                orbit.admit().await;
+                no_writes(&github);
+                let reads = requests(&github);
+                assert!(reads.iter().any(|line| line.ends_with("/check-runs")));
+                assert!(!reads.iter().any(|line| line.contains("/git/trees/")));
+                if orbit.task.is_some() {
+                    assert_eq!(orbit.reason().await, Some(json!(code)));
+                }
+            })
+            .await;
+        }
     }
 }
 
