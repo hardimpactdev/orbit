@@ -1239,7 +1239,7 @@ async fn a_planned_change_is_checked_and_never_kept(app: Application) {
     refresh(&state).await;
     let detach = async || {
         run(&state, move |state| async move {
-            open_planned_routes(&state, "dev", async || {
+            open_planned_routes(&state, "dev", None, async || {
                 db::clusters::remove_member(cluster, "strict", chrono::Utc::now()).await?;
                 db::vpn::delete_cluster_answer(cluster).await?;
                 Ok(())
@@ -1268,8 +1268,42 @@ async fn a_planned_change_is_checked_and_never_kept(app: Application) {
     let op = detach().await;
     assert_eq!(op.error_code.as_deref(), Some(NOT_OPEN), "{op:?}");
     let error = op.error.unwrap();
-    assert!(error.contains("the private DNS does not answer"), "{error}");
+    assert!(error.contains("the private DNS does not lead"), "{error}");
     assert_eq!(members().await, ["dev", "strict"]);
+
+    // The Cluster's suffix answers the name of a member without an address with the Router itself. That is no way to the member,
+    // for the Router's site or for anyone else.
+    let suffix = crate::vpn_zone::ClusterAnswer {
+        cluster_id: cluster,
+        tld: Some("prod".into()),
+        names: Vec::new(),
+        router_address: DEV.into(),
+    };
+    let leaves = async || {
+        let change = async || {
+            db::clusters::remove_member(cluster, "strict", now).await?;
+            db::vpn::set_cluster_answer(&suffix, now).await
+        };
+        open_planned_routes(&state, "dev", Some("strict"), change).await
+    };
+    for site in ["active", "failed"] {
+        db::sql("UPDATE routes SET status = ?1 WHERE domain = 'front.example.test'")
+            .unwrap()
+            .bind(site)
+            .statement()
+            .await
+            .unwrap();
+        let refused = leaves().await.unwrap_err();
+        assert_eq!(refused.code(), NOT_OPEN, "{refused}");
+    }
+    db::clusters::remove_member(cluster, "strict", now)
+        .await
+        .unwrap();
+    db::vpn::set_cluster_answer(&suffix, now).await.unwrap();
+    let kept = open_kept_routes(&state, "dev").await.unwrap_err();
+    assert_eq!(kept.code(), NOT_OPEN, "{kept}");
+    statement("UPDATE nodes SET wireguard_ip = '10.44.0.10' WHERE name = 'strict'").await;
+    open_kept_routes(&state, "dev").await.unwrap();
 }
 
 /// Each consumer of a server that moves gets in on the network of its attachment, and only there. One that no record could let in at

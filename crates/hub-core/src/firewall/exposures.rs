@@ -1018,22 +1018,83 @@ impl Records {
         self
     }
 
-    /// Whether `upstream` is a private production name of another node that the private DNS does not lead `from` to, while the
-    /// Cluster configuration on record has no proxy for it either: only one that `from` kept can still reach it.
-    pub(super) fn is_unanswered(&self, from: &str, upstream: &str) -> bool {
+    /// Whether `node` may hold another configuration of a Cluster than the records give.
+    pub(super) fn is_pending(&self, node: &str) -> bool {
+        self.fleet.pending.contains(node)
+    }
+
+    /// Whether only a proxy that `from` still has reaches the private production name of another node in `upstream`: the Cluster
+    /// configuration on record gives it none, and the private DNS leads `from` to nobody who serves the name.
+    pub(super) fn needs_proxy(&self, from: &str, upstream: &str) -> bool {
         let Ok(target) = UpstreamUrl::parse(upstream) else {
             return false;
         };
         let Some(name) = target.production_host() else {
             return false;
         };
-        let mut routes = self.routes.iter().filter(|route| !route.public);
-        let elsewhere = routes.any(|route| route.domain == name && route.node != from);
-        let nowhere =
-            |address: Option<IpAddr>| address.is_none_or(|address| address.is_unspecified());
-        elsewhere
-            && self.routed(from, name).is_none()
-            && self.resolutions(from, name).into_iter().any(nowhere)
+        let mut routes = self.private_routes();
+        let Some(route) = routes.find(|route| route.domain == name && route.node != from) else {
+            return false;
+        };
+        let answers = self.resolutions(from, name);
+        self.routed(from, name).is_none() && answers.into_iter().any(|at| !self.serves(route, at))
+    }
+
+    /// The private names of `node` that the private DNS does not lead a client to: neither to the node nor to a Router that has
+    /// them.
+    pub(super) fn unserved_names(&self, node: &str) -> Vec<&str> {
+        let own = self.private_routes().filter(|route| route.node == node);
+        own.filter(|route| route.active && !self.serves(route, self.client_answer(&route.domain)))
+            .map(|route| route.domain.as_str())
+            .collect()
+    }
+
+    /// The private names of other nodes that the private DNS leads clients to `node` for, though the Cluster configuration on
+    /// record gives it no proxy for them: only one that it kept answers there.
+    pub(super) fn led_back(&self, node: &str) -> Vec<&str> {
+        let own = |address: Option<IpAddr>| {
+            let at = address.map(|address| address.to_string());
+            at.is_some_and(|at| self.at(&at).any(|there| there.name == node))
+        };
+        let others = self.private_routes().filter(|route| route.node != node);
+        others
+            .filter(|route| route.active && own(self.client_answer(&route.domain)))
+            .filter(|route| self.routed(node, &route.domain).is_none())
+            .map(|route| route.domain.as_str())
+            .collect()
+    }
+
+    fn private_routes(&self) -> impl Iterator<Item = &Served> {
+        self.routes.iter().filter(|route| !route.public)
+    }
+
+    /// What the private DNS answers a client that has no answer of its own for `domain`, or for a name below a wildcard.
+    fn client_answer(&self, domain: &str) -> Option<IpAddr> {
+        let name = domain.replace("*.", "orbit-probe.");
+        let nobody = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        match self.names.as_ref()?.answer(&name, true, nobody) {
+            Answer::Address(address) => Some(IpAddr::V4(address)),
+            Answer::NoData | Answer::Forward => None,
+        }
+    }
+
+    /// Whether `address` serves the private `route`: its node does, and the active Router of the node's Cluster. An answer alone
+    /// says nothing, since a Cluster's suffix answers every name with its Router. An address that no node has is an operator's own.
+    fn serves(&self, route: &Served, address: Option<IpAddr>) -> bool {
+        let Some(address) = address.filter(|at| !at.is_unspecified() && !at.is_loopback()) else {
+            return false;
+        };
+        let at = address.to_string();
+        let mut there = self.at(&at).peekable();
+        there.peek().is_none()
+            || there.any(|node| {
+                let mut clusters = self.fleet.clusters.iter();
+                node.name == route.node
+                    || clusters.any(|cluster| {
+                        cluster.active_router() == Some(&node.name)
+                            && cluster.nodes.contains(&route.node)
+                    })
+            })
     }
 
     /// The nodes that `from` can mean by the private `address` because it is their host on record, beside those in `placed`, which have it

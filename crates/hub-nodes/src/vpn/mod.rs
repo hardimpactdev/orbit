@@ -796,6 +796,7 @@ async fn publish_claimed(state: &AppState, push: Push) -> JobResult {
     if push == Push::Changed && hub.settings.applied_input.as_deref() == Some(&digest) {
         return Ok(json!({"skipped": "vpn.unchanged"}));
     }
+    store::forget_applied(false).await.map_err(db_err)?;
     let mut out = operations::send_step(
         state,
         &hub.node.name,
@@ -1013,6 +1014,7 @@ pub async fn publish_dns_to(
     if !force && !outstanding {
         return Ok(json!({"skipped": "dns.unchanged", "node": destination.node}));
     }
+    store::forget_applied(true).await.map_err(db_err)?;
     let mut out = operations::send_step(
         state,
         &destination.node,
@@ -1858,15 +1860,20 @@ pub(crate) async fn publish_cluster_dns(state: &AppState) -> JobResult {
     publish_dns_claimed(state, Push::Changed).await
 }
 
+/// Whether this Hub ever published a private DNS. Before that no answer of it can be out.
+pub(crate) async fn manages_dns() -> Result<bool, JobError> {
+    let settings = store::settings().await.map_err(db_err)?;
+    Ok(settings.is_some_and(|settings| settings.converged_at.is_some()))
+}
+
 /// Makes sure that the active `dns` holder itself acknowledged the zone the records give now, and publishes it when it has not.
-/// Answers false when this Hub never published a private DNS, so that no answer of it can be out.
+/// Answers false without a private DNS ([`manages_dns`]).
 ///
 /// # Errors
 ///
 /// Why the holder did not confirm the zone. It may still answer an earlier one.
 pub(crate) async fn confirm_dns(state: &AppState) -> Result<bool, JobError> {
-    let settings = store::settings().await.map_err(db_err)?;
-    if settings.is_none_or(|settings| settings.converged_at.is_none()) {
+    if !manages_dns().await? {
         return Ok(false);
     }
     publish_cluster_dns(state).await?;

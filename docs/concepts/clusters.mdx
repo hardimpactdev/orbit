@@ -21,7 +21,7 @@ Cluster members resolve private names such as `shop.test` and node names to Wire
 
 Set or change a Cluster's Router with [`cluster:router:set`](/api/cluster/router-set) and clear it with [`cluster:router:unset`](/api/cluster/router-unset):
 
-- **Zero-downtime cutover:** When moving a Cluster Router from one node to another, Orbit converges the new router's Caddy configuration over `admin.sock` (with leaf certificates issued under the Fleet Root CA), points private DNS at the new Router's WireGuard address, waits for cached answers to expire, limits member access to the new router, and only then withdraws routes from the previous router.
+- **Zero-downtime cutover:** When moving a Cluster Router from one node to another, Orbit converges the new router's Caddy configuration over `admin.sock` (with leaf certificates issued under the Fleet Root CA), points private DNS at the new Router's WireGuard address, waits for cached answers to expire, withdraws the routes from the previous router, and then limits member access to the new router.
 - **Sites the routers serve:** A router can also serve sites of its own that proxy to a member's private production name. Their upstream changes with the router's configuration. Orbit first checks that each site still reaches it, and refuses the change with `firewall.path_not_open` if a strict node would drop the new connection.
 - **Client-facing readiness:** Before switching Router ownership or publishing DNS, Orbit probes the candidate on port 443 of its WireGuard address with each Cluster name as SNI and only the Fleet Root CA trusted. Members keep their own upstream ports, including a `caddy_https_port` override. A candidate that serves only on loopback or an overridden port fails the probe.
 - **Failure recovery:** If the probe or the DNS publication fails, the change fails, and Orbit keeps the previous Router selection and private DNS answers. Orbit never moves the Cluster to another Router or mode on its own.
@@ -35,13 +35,15 @@ A router can miss a change: it goes offline, the Hub restarts halfway, or one of
 
 Orbit replaces the old configuration when all of these hold:
 
-- Every site the router serves reaches its upstream without the old proxies.
+- Every site the router serves reaches its upstream without the old proxies, and private DNS no longer leads the clients of a name back to a router without a proxy for it.
 - The `dns` node has confirmed the current private DNS answers, and the previous answers have expired.
 - The router confirms its new configuration.
 
+Until then, a former router whose own sites proxy to a member's private name stays admitted by the members that serve private Routes. A member that does not confirm its new access rule stays pending on its own and keeps the rule it had, so it does not hold up the rest of the Cluster.
+
 Orbit tries again when the Hub starts, at the router's next [`node:converge`](/api/node/converge) and at its next Route change. A former router stays pending without blocking the Cluster's other members. While the active router is pending, a change of a member's private Route first brings it up to date. If that fails, the Route change fails before it reaches a node: with `firewall.path_not_open` when a strict node drops the new connection, or with the error of the `dns` node or the router. The same check covers a member's address change and [`cluster:node:remove`](/api/cluster/node-remove).
 
-A former router's private production sites admit only the WireGuard network, or the current router if it is still a member. That rule stays until the site is gone.
+A former router's private production sites admit only the WireGuard network, or the current router if it is still a member. That rule stays until the site is gone, also when a later activation fails. A member that holds `ingress` or serves a public Route keeps its private production sites to the WireGuard network in the same way when its Cluster is deactivated or it leaves.
 
 ## Endpoints
 
