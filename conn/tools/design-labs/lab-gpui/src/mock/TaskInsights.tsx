@@ -1,6 +1,7 @@
 import { useId, useRef, useState, type CSSProperties } from "react";
 import snapshots from "./taskInsights.json";
 import { IconButton } from "./Button";
+import { StatisticText } from "./Statistic";
 import "./TaskInsights.css";
 
 export const periods = {
@@ -33,14 +34,10 @@ function Change({ metric }: { metric: Metric }) {
 
 function MetricSummary({ metric, expanded = false }: { metric: Metric; expanded?: boolean }) {
   return (
-    <>
-      <span className="board-metric-label">{metric.label}</span>
-      <span className="board-metric-summary">
-        <strong>{metric.value}</strong>
-        <Change metric={metric} />
-        {expanded && <small>{metric.providers.join(" · ")}</small>}
-      </span>
-    </>
+    <StatisticText label={metric.label} value={metric.value}>
+      <Change metric={metric} />
+      {expanded && <small>{metric.providers.join(" · ")}</small>}
+    </StatisticText>
   );
 }
 
@@ -176,6 +173,7 @@ export function TaskInsights({ period, hidden }: { period: Period; hidden: reado
             <button
               key={card.id}
               type="button"
+              className="statistic-cell"
               data-column-divider={i % columns !== 0 || undefined}
               data-column-end={i % columns === columns - 1 || i === cards.length - 1 || undefined}
               data-row-divider={i >= columns || undefined}

@@ -76,36 +76,6 @@
 .board-insights-grid > [data-row-divider]::before {
   border-block-start: 1px solid var(--list-line);
 }
-.board-insights-grid > button:is(:hover, :focus-visible) {
-  background: var(--hover);
-}
-.board-insights-grid > button:focus-visible {
-  outline: 1px solid var(--native-focus);
-  outline-offset: -2px;
-}
-.board-metric-label,
-.board-metric-summary > strong {
-  margin-inline-start: calc(-1 * var(--letter-start));
-}
-.board-metric-label {
-  font-size: var(--field-text);
-  line-height: 20px;
-  font-weight: 400;
-  color: var(--muted);
-  white-space: nowrap;
-}
-.board-metric-summary {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  white-space: nowrap;
-  line-height: 24px;
-  font-variant-numeric: tabular-nums;
-}
-.board-metric-summary strong {
-  font-size: 18px;
-  font-weight: 500;
-}
 .board-metric-summary > span,
 .board-metric-summary small {
   font-size: 13px;
