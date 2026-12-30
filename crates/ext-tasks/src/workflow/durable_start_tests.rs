@@ -137,6 +137,7 @@ async fn a_running_task_with_an_instance_and_no_workflow_is_flagged_and_task_sta
                 last_progress_at: None,
                 baseline_progress: None,
                 progress: None,
+                checkpoint: None,
                 ended_at: None,
             };
         }
@@ -161,6 +162,7 @@ async fn a_running_task_with_an_instance_and_no_workflow_is_flagged_and_task_sta
     let flagged = tasks::find(stranded).await.unwrap().attention.unwrap();
     assert_eq!(flagged.reason, AttentionReason::TurnFailed);
     assert_eq!(flagged.message.as_deref(), Some(crate::lifecycle::STRANDED));
+    turn_failures::assert_causes(stranded, &[("dispatch_failed", None)]).await;
     assert!(tasks::find(normal).await.unwrap().attention.is_none());
     assert!(tasks::find(waiting).await.unwrap().attention.is_none());
     // Flagged once: it is no longer listed.
@@ -259,6 +261,7 @@ async fn a_first_turn_waits_for_the_instance_credential_and_its_retry_sends_it(_
     // A restart recovers the saved first turn, which is refused before it reaches Conn.
     reconcile(&host).await.unwrap();
     held(&fake, id, request_id, "credential_missing ").await;
+    turn_failures::assert_causes(id, &[("dispatch_failed", Some("credential_missing"))]).await;
     assert!(
         turn_failed(id)
             .await
@@ -299,6 +302,7 @@ async fn a_revoked_credential_holds_the_first_turn_until_an_operator_reissues_it
         .unwrap_err();
     assert_eq!(refused.code, "ai_router.credential_revoked");
     held(&fake, id, request_id, "credential_revoked ").await;
+    turn_failures::assert_causes(id, &[("auth_failed", Some("credential_revoked"))]).await;
     assert!(
         turn_failed(id)
             .await

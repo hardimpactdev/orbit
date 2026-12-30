@@ -1,6 +1,8 @@
 //! The Actions client on synthetic GitHub answers: the token request, complete and incomplete page sets, decoded
 //! runs and jobs, and each refusal.
 
+mod history;
+
 use chrono::{TimeDelta, TimeZone, Utc};
 use laravel::http::client::{self, Request, reqwest::StatusCode};
 use serde_json::{Value, json};
@@ -2094,7 +2096,8 @@ async fn a_cut_pest_heading_never_matches_another_run() {
         "it signs the operator out everywhere, and the printed password works",
         "it signs the operator out every night",
     );
-    for (own, other, complete, matched) in [
+    // Each distinct log belongs to its own immutable run and job.
+    for (run_id, (own, other, complete, matched)) in (50_i64..).zip([
         (pest_log(&[], &[cut]), pest_log(&[], &[cut]), false, false),
         (
             pest_log(&[mine], &[cut]),
@@ -2114,26 +2117,27 @@ async fn a_cut_pest_heading_never_matches_another_run() {
             true,
             true,
         ),
-    ] {
+    ]) {
         crate::github::read_cache::resolve().await.unwrap().clear();
-        let mut pushed = run(50, 1, "completed", json!("failure"));
+        let mut pushed = run(run_id, 1, "completed", json!("failure"));
         pushed["event"] = json!("push");
         pushed["pull_requests"] = json!([]);
         pushed["created_at"] = json!(Utc::now());
-        let mut red = red_job(200, 1, "Tests");
-        red["run_id"] = json!(50);
+        let job_id = run_id * 10;
+        let mut red = red_job(job_id, 1, "Tests");
+        red["run_id"] = json!(run_id);
         red["head_sha"] = json!(SHA);
         let runs = client::sequence().push(pull_run(1)).push(pull_run(1));
         let _http = orbit_api(
             runs,
             1,
             &[red_job(100, 1, "Tests")],
-            &[(100, own), (200, other)],
+            &[(100, own), (job_id, other)],
             &[],
             Vec::new(),
         )
         .with(
-            &format!("{ORBIT_RUNS}/50/attempts/1/jobs?*"),
+            &format!("{ORBIT_RUNS}/{run_id}/attempts/1/jobs?*"),
             jobs_of(&[red]),
         )
         .with(

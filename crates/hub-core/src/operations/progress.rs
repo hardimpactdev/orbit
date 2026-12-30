@@ -177,6 +177,9 @@ pub async fn list(id: Uuid) -> Result<Vec<ProgressPhase>> {
 
 #[cfg(test)]
 mod tests {
+    use laravel::crypt::{Cipher, Encrypter};
+    use laravel::db::{__Migration, __Step, __StepFuture, AssertSqlSafe, Migrations, Transaction};
+    use laravel_database::db::migrations::{MigrationsInternals as _, Migrator};
     use serde_json::json;
 
     use super::*;
@@ -331,60 +334,95 @@ mod tests {
         }
     }
 
-    /// An Operation runs while the Hub is updated. Its phases stay as they are, and its orders go on reporting.
-    #[laravel::test(app = crate::testing::testing)]
-    async fn the_orders_of_a_phase_join_the_phases_there_are(_app: laravel::Application) {
-        const MIGRATION: &str = "2026_12_28_980000_node_reports";
-        // It comes after every migration a running Hub may have had before it. Only newer ones follow.
-        let later: Vec<String> =
-            sql("SELECT migration FROM migrations WHERE migration > ?1 ORDER BY migration")
-                .unwrap()
-                .bind(MIGRATION)
-                .select()
-                .await
-                .unwrap()
-                .iter()
-                .map(|row| row.try_get(0).unwrap())
-                .collect();
-        assert_eq!(
-            later,
-            [
-                "2026_12_28_990000_conn_pending_instance_revocations",
-                "2026_12_28_990000_firewall_peer_addresses",
-                db::node_ids::upgrade::MIGRATION,
-                "2026_12_28_990000_order_transports",
-                db::node_wire::MIGRATION,
-                "2026_12_29_100000_firewall_exposures",
-                "2026_12_29_110000_wireguard_address_waits",
-                "2026_12_29_120000_firewall_held_paths",
-                db::replicas::LABELS_MIGRATION,
-                "2026_12_29_130000_pull_request_merge_queue",
-            ]
-        );
+    /// The migration that has a phase keep its orders.
+    const NODE_REPORTS: &str = "2026_12_28_980000_node_reports";
 
-        db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
-        let op = operations::record("n1", "instance.create", json!({}))
+    /// The registered migrations whose name `keep` takes.
+    fn migrations(keep: impl Fn(&str) -> bool) -> Vec<__Migration> {
+        let all = crate::app::migrations();
+        let kept = all.by_name().into_iter().filter(|(name, _)| keep(name));
+        kept.map(|(_, migration)| *migration).collect()
+    }
+
+    /// Runs an Operation on a Hub from right before [`NODE_REPORTS`], updates that Hub through `later`, and has the orders
+    /// report on. An error is one of the records.
+    fn report_across_an_update(later: Vec<__Migration>) -> laravel::Result<()> {
+        async fn migrate(migrations: Vec<__Migration>) -> laravel::Result<()> {
+            Migrator {
+                connection: laravel::db::default_connection()?,
+                migrations: &Migrations::__new(0, false, migrations),
+            }
+            .migrate(|_| {})
             .await
-            .unwrap();
-        let order = format!("{}.0", op.id);
-        for phase in ["container", "checkout"] {
-            let started = report(&order, phase, RUNNING);
-            assert!(record("n1", &started).await.unwrap());
+            .map(drop)
         }
-        let before = json!(list(op.id).await.unwrap());
-        for statement in [
-            "ALTER TABLE operation_progress DROP COLUMN orders",
-            "DROP TABLE conn_observations_taken",
-            "DELETE FROM migrations WHERE migration = '2026_12_28_980000_node_reports'",
-        ] {
-            sql(statement).unwrap().statement().await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
+        let path = dir.path().join("hub.db");
+        let app = crate::testing::file_builder(&path, &key, agent).create();
+        laravel::testing::__run(app.scope(async || {
+            // A running Hub may have had every migration before it, and none after it.
+            migrate(migrations(|name| name < NODE_REPORTS)).await?;
+            let id = Uuid::new_v4();
+            let order = format!("{id}.0");
+            for statement in [
+                "INSERT INTO nodes (name, host, created_at) VALUES ('n1', 'h', '2026-12-18 00:00:00+00:00')".to_owned(),
+                format!(
+                    "INSERT INTO operations (id, node, kind, params, status, created_at)
+                     VALUES ('{id}', 'n1', 'instance.create', '{{}}', 'running', '2026-12-28 00:00:00+00:00')"
+                ),
+                format!(
+                    "INSERT INTO operation_progress (operation_id, position, phase, state, seconds, updated_at) VALUES
+                        ('{id}', 0, 'container', 'running', 1.5, '2026-12-28 00:00:00+00:00'),
+                        ('{id}', 1, 'checkout', 'running', 1.5, '2026-12-28 00:00:00+00:00')"
+                ),
+            ] {
+                let connection = laravel::db::default_connection()?;
+                connection.query(AssertSqlSafe(statement)).statement().await?;
+            }
+            let before = json!(list(id).await?);
+            assert_eq!(before[1]["phase"], "checkout");
+
+            migrate(later).await?;
+            assert_eq!(json!(list(id).await?), before);
+            let done = report(&order, "container", "done");
+            assert!(record("n1", &done).await?);
+            for again in [&report(&order, "container", RUNNING), &done] {
+                assert!(!record("n1", again).await?);
+            }
+            Ok(())
+        }))
+    }
+
+    /// An Operation runs while the Hub is updated. Its phases stay as they are, and its orders go on reporting, whatever
+    /// else the update brings.
+    #[test]
+    fn the_orders_of_a_phase_join_the_phases_there_are() {
+        fn unrelated<'a>(tx: &'a mut Transaction<'_>) -> __StepFuture<'a> {
+            let table = "CREATE TABLE unrelated (id INTEGER PRIMARY KEY)";
+            Box::pin(async move { tx.query(table).statement().await.map(drop) })
         }
-        laravel::db::migrate().await.unwrap();
-        assert_eq!(json!(list(op.id).await.unwrap()), before);
-        let done = report(&order, "container", "done");
-        assert!(record("n1", &done).await.unwrap());
-        for again in [&report(&order, "container", RUNNING), &done] {
-            assert!(!record("n1", again).await.unwrap());
+        fn breaking<'a>(tx: &'a mut Transaction<'_>) -> __StepFuture<'a> {
+            let column = "ALTER TABLE operation_progress DROP COLUMN orders";
+            Box::pin(async move { tx.query(column).statement().await.map(drop) })
+        }
+        let and = |step| {
+            let mut all = migrations(|_| true);
+            all.push(__Migration::__new(
+                "9999_12_31_000000_later",
+                __Step::Transaction(step),
+            ));
+            all
+        };
+        report_across_an_update(migrations(|_| true)).unwrap();
+        report_across_an_update(and(unrelated)).unwrap();
+
+        // The records of the orders are what it takes.
+        for broken in [migrations(|name| name != NODE_REPORTS), and(breaking)] {
+            let err = report_across_an_update(broken).unwrap_err();
+            assert!(format!("{err:?}").contains("orders"), "{err:?}");
         }
     }
 

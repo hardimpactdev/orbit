@@ -7,10 +7,12 @@ use orbit_extension::{
     TaskPullRequest,
     task_pull_requests::{PublishingTask, PullRequestRef},
 };
+use orbit_proto::conn::{LineDiff, Usage};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{Result, Row, sql};
-use crate::maintenance::insights::agent_tokens;
+use crate::maintenance::insights::reported_tokens;
 
 /// A value nothing recorded is `None` and shows as null, never as 0.
 #[derive(Debug, Default)]
@@ -19,6 +21,8 @@ pub(crate) struct Card {
     pub pull: Option<TaskPullRequest>,
     observed: Option<Observed>,
     tokens: Option<u64>,
+    /// The checkout's changed lines at the implementer's last reading.
+    workspace: Option<Lines>,
     objectives: Option<Objectives>,
 }
 
@@ -27,11 +31,16 @@ pub(crate) struct Card {
 struct Observed {
     state: String,
     checks: Option<String>,
-    additions: i64,
-    deletions: i64,
+    lines: Lines,
     is_draft: bool,
     /// `None` while unknown: never read, or the last read could not tell.
     in_merge_queue: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct Lines {
+    additions: u64,
+    deletions: u64,
 }
 
 #[derive(Debug)]
@@ -75,29 +84,39 @@ pub(super) async fn load(ids: &str) -> Result<HashMap<i64, Card>> {
             card.observed = Some(Observed {
                 state,
                 checks: row.try_get(3)?,
-                additions: row.try_get(4)?,
-                deletions: row.try_get(5)?,
+                lines: Lines {
+                    additions: row.try_get(4)?,
+                    deletions: row.try_get(5)?,
+                },
                 is_draft: row.try_get(6)?,
                 in_merge_queue: row.try_get(7)?,
             });
         }
     }
 
-    // As task insights counts: every conversation of an agent, or its own row's usage when it kept none.
+    // As task insights counts: every conversation of an agent, or its own row's metrics when it kept none. The agents
+    // share the task's checkout, so its lines are the newest reading's, never a sum. A reviewer changes none.
     let rows = sql(
-        "SELECT a.task_id, CASE WHEN c.id IS NULL THEN a.usage ELSE c.usage END
+        "SELECT a.task_id, CASE WHEN c.id IS NULL THEN a.usage ELSE c.usage END,
+                CASE WHEN a.role = 'reviewer' THEN NULL WHEN c.id IS NULL THEN a.line_diff ELSE c.line_diff END
          FROM task_agents a LEFT JOIN task_agent_conversations c ON c.agent_id = a.id
-         WHERE a.task_id IN (SELECT value FROM json_each(?1))",
+         WHERE a.task_id IN (SELECT value FROM json_each(?1))
+         ORDER BY c.metrics_updated_at, c.id, a.id",
     )?
     .bind(ids)
     .select()
     .await?;
     for row in rows {
+        let card = cards.entry(row.try_get(0)?).or_default();
         let usage: Option<String> = row.try_get(1)?;
-        add_tokens(
-            &mut cards.entry(row.try_get(0)?).or_default().tokens,
-            usage.as_deref(),
-        );
+        add_tokens(&mut card.tokens, usage.as_deref());
+        let diff: Option<String> = row.try_get(2)?;
+        if let Some(diff) = diff.and_then(|text| serde_json::from_str::<LineDiff>(&text).ok()) {
+            card.workspace = Some(Lines {
+                additions: diff.additions,
+                deletions: diff.deletions,
+            });
+        }
     }
 
     // Counted here because the summary does not fetch an ended task's objectives.
@@ -118,9 +137,16 @@ pub(super) async fn load(ids: &str) -> Result<HashMap<i64, Card>> {
     Ok(cards)
 }
 
+/// The tokens and changed lines the card of `task` shows now.
+pub(crate) async fn metrics(task: i64) -> Result<(Option<u64>, Option<Lines>)> {
+    let card = load(&format!("[{task}]")).await?.remove(&task);
+    Ok(card.map_or((None, None), |card| (card.tokens, card.lines())))
+}
+
 /// Adds one recorded usage to a task's tokens. Unknown usage adds nothing, so they stay `None` until something is known.
 fn add_tokens(tokens: &mut Option<u64>, usage: Option<&str>) {
-    if let Some(known) = agent_tokens(usage) {
+    let usage = usage.and_then(|text| serde_json::from_str::<Usage>(text).ok());
+    if let Some(known) = usage.as_ref().and_then(reported_tokens) {
         *tokens.get_or_insert(0) += known;
     }
 }
@@ -181,6 +207,13 @@ pub(crate) async fn published_by(pulls: &[PullRequestRef]) -> Result<Vec<Option<
 }
 
 impl Card {
+    /// The changed lines of the observed pull request, else the checkout's while it changed any.
+    fn lines(&self) -> Option<Lines> {
+        self.observed.as_ref().map(|o| o.lines).or(self
+            .workspace
+            .filter(|lines| lines.additions > 0 || lines.deletions > 0))
+    }
+
     /// Adds the card's fields to `view`, the JSON of `task`.
     pub(crate) fn show(&self, task: &Row, view: &mut Value) {
         let observed = self.observed.as_ref();
@@ -188,8 +221,7 @@ impl Card {
         view["todo_since"] = json!(task.todo_since);
         view["merged_at"] = json!(task.merged_at);
         view["tokens"] = json!(self.tokens);
-        view["line_diff"] =
-            json!(observed.map(|o| json!({"additions": o.additions, "deletions": o.deletions})));
+        view["line_diff"] = json!(self.lines());
         view["objective_counts"] = json!(
             self.objectives
                 .as_ref()

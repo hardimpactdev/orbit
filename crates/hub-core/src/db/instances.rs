@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
 
-use super::{Encrypted, Result, encrypt, sql, time, ts};
+use super::{
+    Encrypted, Result, encrypt, nested_fleets::task_slot_weight, sql, time, ts, websockets,
+};
 use crate::realtime::{self, Record};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -240,10 +242,19 @@ fn row(r: &Row) -> Result<Instance> {
 }
 
 /// Sets or clears a production Instance's build/worker node, and keeps any pre-release Process records aligned with
-/// `effective_worker_node()`.
+/// `effective_worker_node()`. What is on record about the worker's websocket listener is the former node's, a doubt and the paths
+/// kept for it included. No release serves there, so none of it is the next one's and it goes. The same node keeps it.
 pub async fn set_worker_node(id: i64, worker_node: Option<&str>, now: DateTime<Utc>) -> Result<()> {
     let now = ts(now);
     crate::db::transaction(async |_| {
+        let moves = sql("SELECT worker_node IS NOT (SELECT id FROM nodes WHERE name = ?2) FROM instances WHERE id = ?1")?
+            .bind(id)
+            .bind(worker_node)
+            .scalar::<bool>()
+            .await?;
+        if moves == Some(true) {
+            websockets::bind(id, websockets::Side::Worker, &websockets::Binding::None).await?;
+        }
         sql("UPDATE instances SET worker_node = COALESCE((SELECT id FROM nodes WHERE name = ?2), ?2), updated_at = ?3 WHERE id = ?1")?
             .bind(id)
             .bind(worker_node)
@@ -774,17 +785,14 @@ pub async fn task_vm_counts() -> Result<HashMap<String, usize>> {
     .collect()
 }
 
-/// The `instances AS i` filter for an awake Linux task Instance holding a `task_slots` slot. The
-/// restricted marker (`instance_restricted_guests`) is what makes it a task Instance: core writes it
-/// in the create transaction only for the tasks extension's restricted clone, so a feature Instance
-/// never matches. Binds `?2` production kind, `?3` default name, `?4..?6` counted statuses, `?7` the power: awake, or
-/// asleep for one whose wake holds a slot.
-macro_rules! counted_linux_task_copy {
+/// The `instances AS i` identity filter for a Linux task Instance eligible to hold a `task_slots`
+/// slot. The restricted marker (`instance_restricted_guests`) is what makes it a task Instance:
+/// core writes it in the create transaction only for the tasks extension's restricted clone, so a
+/// feature Instance never matches. Binds `?2` production kind and `?3` default name.
+macro_rules! linux_task_copy_identity {
     () => {
         "i.kind != ?2
          AND i.name != ?3
-         AND i.status IN (?4, ?5, ?6)
-         AND i.power = ?7
          AND NOT EXISTS (
              SELECT 1 FROM instance_nested AS n
              WHERE n.instance_id = i.id AND n.candidate = 1
@@ -801,6 +809,17 @@ macro_rules! counted_linux_task_copy {
              SELECT 1 FROM instance_restricted_guests AS r
              WHERE r.instance_id = i.id
          )"
+    };
+}
+
+/// [`linux_task_copy_identity!`] plus status and power filters (`?4..?6` counted statuses, `?7`
+/// power: awake, or asleep for one whose wake holds a slot).
+macro_rules! counted_linux_task_copy {
+    () => {
+        concat!(
+            "i.status IN (?4, ?5, ?6) AND i.power = ?7 AND ",
+            linux_task_copy_identity!()
+        )
     };
 }
 
@@ -1293,14 +1312,16 @@ pub async fn delete(id: i64) -> Result<()> {
     .await
 }
 
-/// Counts the awake Linux task Instances on `node` across all Projects: the restricted copies the
-/// tasks extension clones (marked in `instance_restricted_guests` in their create transaction), in
+/// The `task_slots` the awake Linux task Instances on `node` take across all Projects, each by its Project's
+/// [weight](super::nested_fleets::slot_weight): the restricted copies the tasks extension clones (marked in `instance_restricted_guests` in their create transaction), in
 /// `creating`, `active`, or `destroying` until deletion commits or the status turns uncounted such as
 /// `failed`. Feature Instances, defaults, staged and previous defaults, production Instances, macOS
 /// VMs and sleeping task Instances never count.
-pub async fn awake_task_copy_count(node: &str) -> Result<usize> {
-    let count: i64 = sql(concat!(
-        "SELECT COUNT(*) FROM instances AS i WHERE i.node = (SELECT id FROM nodes WHERE name = ?1) AND ",
+pub async fn awake_linux_task_slots(node: &str) -> Result<usize> {
+    let slots: i64 = sql(concat!(
+        "SELECT COALESCE(SUM(",
+        task_slot_weight!(),
+        "), 0) FROM instances AS i WHERE i.node = (SELECT id FROM nodes WHERE name = ?1) AND ",
         counted_linux_task_copy!()
     ))?
     .bind(node)
@@ -1313,14 +1334,15 @@ pub async fn awake_task_copy_count(node: &str) -> Result<usize> {
     .scalar()
     .await?
     .unwrap_or(0);
-    Ok(usize::try_from(count).unwrap_or(0))
+    Ok(usize::try_from(slots).unwrap_or(0))
 }
 
-/// Counts awake Linux task Instances grouped by node across all Projects, using the same filter as
-/// [`awake_task_copy_count`]. Nodes with zero awake task copies are omitted from the returned map.
-pub async fn awake_task_copy_counts() -> Result<std::collections::HashMap<String, usize>> {
+/// [`awake_linux_task_slots`] of every node at once. Nodes with no awake task copy are omitted from the returned map.
+pub async fn awake_linux_task_slots_by_node() -> Result<std::collections::HashMap<String, usize>> {
     let rows = sql(concat!(
-        "SELECT (SELECT name FROM nodes WHERE id = i.node), COUNT(*) FROM instances AS i WHERE ?1 = 1 AND ",
+        "SELECT (SELECT name FROM nodes WHERE id = i.node), SUM(",
+        task_slot_weight!(),
+        ") FROM instances AS i WHERE ?1 = 1 AND ",
         counted_linux_task_copy!(),
         " GROUP BY i.node"
     ))?
@@ -1333,25 +1355,30 @@ pub async fn awake_task_copy_counts() -> Result<std::collections::HashMap<String
     .bind(power::AWAKE)
     .select()
     .await?;
-    let mut counts = std::collections::HashMap::with_capacity(rows.len());
+    let mut by_node = std::collections::HashMap::with_capacity(rows.len());
     for row in &rows {
         let node: String = row.try_get(0)?;
-        let count: i64 = row.try_get(1)?;
-        counts.insert(node, usize::try_from(count).unwrap_or(0));
+        let slots: i64 = row.try_get(1)?;
+        by_node.insert(node, usize::try_from(slots).unwrap_or(0));
     }
-    Ok(counts)
+    Ok(by_node)
 }
 
-/// Counts running `instance.transfer` Operations moving a restricted Linux task Instance onto
-/// `node` whose records have not yet cut over to `node`, so concurrent transfers or creates into
-/// the same destination cannot race past `task_slots`.
-pub async fn incoming_task_transfer_count(node: &str) -> Result<usize> {
-    let count: i64 = sql("SELECT COUNT(DISTINCT i.id)
-         FROM operations AS o
-         JOIN instances AS i ON i.id = json_extract(o.params, '$.instance_id')
-         WHERE o.status = 'running'
-           AND o.kind = 'instance.transfer'
-           AND json_extract(o.params, '$.destination') = (SELECT id FROM nodes WHERE name = ?1)
+/// The `task_slots` on `node` that running `instance.transfer` Operations hold for the restricted Linux task Instances
+/// they move there, until their records cut over to `node`, so concurrent transfers or creates into the same
+/// destination cannot race past `task_slots`.
+pub async fn incoming_linux_task_slots(node: &str) -> Result<usize> {
+    let slots: i64 = sql(concat!(
+        "SELECT COALESCE(SUM(",
+        task_slot_weight!(),
+        "), 0)
+         FROM instances AS i
+         WHERE i.id IN (
+               SELECT json_extract(o.params, '$.instance_id') FROM operations AS o
+               WHERE o.status = 'running'
+                 AND o.kind = 'instance.transfer'
+                 AND json_extract(o.params, '$.destination') = (SELECT id FROM nodes WHERE name = ?1)
+           )
            AND i.node IS NOT (SELECT id FROM nodes WHERE name = ?1)
            AND i.kind != ?2
            AND i.name != ?3
@@ -1370,14 +1397,15 @@ pub async fn incoming_task_transfer_count(node: &str) -> Result<usize> {
            AND EXISTS (
                SELECT 1 FROM instance_restricted_guests AS r
                WHERE r.instance_id = i.id
-           )")?
+           )"
+    ))?
     .bind(node)
     .bind(kind::PRODUCTION)
     .bind(DEFAULT)
     .scalar()
     .await?
     .unwrap_or(0);
-    Ok(usize::try_from(count).unwrap_or(0))
+    Ok(usize::try_from(slots).unwrap_or(0))
 }
 
 /// Whether a running `instance.transfer` moves a production Instance onto `node` and has not yet cut it over there.
@@ -1397,21 +1425,110 @@ pub async fn incoming_production_transfer(node: &str) -> Result<bool> {
     .unwrap_or(false))
 }
 
-/// Total Linux `task_slots` currently reserved on `node`: awake counted Linux task Instances on
-/// `node` plus in-flight `instance.transfer` Operations moving a restricted Linux task Instance
-/// onto `node` before cutover.
+/// The Linux `task_slots` that awake task Instances on `node` and task Instances on their way there
+/// ([`incoming_linux_task_slots`]) take, read from one SQLite snapshot so a transfer cutover cannot
+/// drop a copy between separate queries. Wakes come beside them ([`waking_linux_task_slots`]).
 pub async fn reserved_linux_task_slots(node: &str) -> Result<usize> {
-    Ok(awake_task_copy_count(node).await? + incoming_task_transfer_count(node).await?)
+    let slots: i64 = sql(concat!(
+        "SELECT COALESCE(SUM(",
+        task_slot_weight!(),
+        "), 0) FROM instances AS i WHERE ",
+        linux_task_copy_identity!(),
+        " AND (
+             (i.node = (SELECT id FROM nodes WHERE name = ?1)
+              AND i.status IN (?4, ?5, ?6)
+              AND i.power = ?7)
+             OR (i.node IS NOT (SELECT id FROM nodes WHERE name = ?1)
+                 AND i.id IN (
+                     SELECT json_extract(o.params, '$.instance_id') FROM operations AS o
+                     WHERE o.status = 'running'
+                       AND o.kind = 'instance.transfer'
+                       AND json_extract(o.params, '$.destination') = (SELECT id FROM nodes WHERE name = ?1)
+                 ))
+         )"
+    ))?
+    .bind(node)
+    .bind(kind::PRODUCTION)
+    .bind(DEFAULT)
+    .bind(status::CREATING)
+    .bind(status::ACTIVE)
+    .bind(status::DESTROYING)
+    .bind(power::AWAKE)
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    Ok(usize::try_from(slots).unwrap_or(0))
 }
 
-/// The sleeping Linux task Instances on `node` whose wake is on its way, each counted once: those with an open
-/// `instance.wake` Operation, and those of `claimed`, whose wake the tasks extension admitted and has yet to record.
-/// [`reserved_linux_task_slots`] does not count them.
-pub async fn waking_linux_task_slots(node: &str, claimed: &[i64]) -> Result<usize> {
-    let count: i64 = sql(concat!(
-        "SELECT COUNT(*) FROM instances AS i WHERE i.node = (SELECT id FROM nodes WHERE name = ?1) AND ",
+/// The Linux `task_slots` on `node` taken by awake task Instances, incoming task transfers, and
+/// sleeping task Instances whose wake is on its way (excluding `except`), read from one SQLite
+/// snapshot so a concurrent wake completing or transfer cutting over cannot drop a counted copy
+/// between separate queries.
+pub async fn taken_linux_task_slots(
+    node: &str,
+    claimed: &[i64],
+    except: Option<i64>,
+) -> Result<usize> {
+    let slots: i64 = sql(concat!(
+        "SELECT COALESCE(SUM(",
+        task_slot_weight!(),
+        "), 0) FROM instances AS i WHERE ",
+        linux_task_copy_identity!(),
+        " AND (
+             (i.node = (SELECT id FROM nodes WHERE name = ?1)
+              AND i.status IN (?4, ?5, ?6)
+              AND (
+                  i.power = ?7
+                  OR (i.power = ?8
+                      AND i.id IS NOT ?11
+                      AND (i.id IN (SELECT value FROM json_each(?10))
+                           OR EXISTS (
+                               SELECT 1 FROM operations AS o
+                               WHERE o.kind = ?9
+                                 AND o.status IN ('queued', 'running')
+                                 AND json_extract(o.params, '$.instance_id') = i.id
+                           )))
+              ))
+             OR (i.node IS NOT (SELECT id FROM nodes WHERE name = ?1)
+                 AND i.id IN (
+                     SELECT json_extract(o.params, '$.instance_id') FROM operations AS o
+                     WHERE o.status = 'running'
+                       AND o.kind = 'instance.transfer'
+                       AND json_extract(o.params, '$.destination') = (SELECT id FROM nodes WHERE name = ?1)
+                 ))
+         )"
+    ))?
+    .bind(node)
+    .bind(kind::PRODUCTION)
+    .bind(DEFAULT)
+    .bind(status::CREATING)
+    .bind(status::ACTIVE)
+    .bind(status::DESTROYING)
+    .bind(power::AWAKE)
+    .bind(power::ASLEEP)
+    .bind(crate::operations::kinds::INSTANCE_WAKE)
+    .bind(serde_json::json!(claimed).to_string())
+    .bind(except)
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    Ok(usize::try_from(slots).unwrap_or(0))
+}
+
+/// The `task_slots` the sleeping Linux task Instances on `node` take whose wake is on its way, each counted once: those
+/// with an open `instance.wake` Operation, and those of `claimed`, whose wake the tasks extension admitted and may not
+/// have recorded yet. Instance `except` is left out. [`reserved_linux_task_slots`] does not count them.
+pub async fn waking_linux_task_slots(
+    node: &str,
+    claimed: &[i64],
+    except: Option<i64>,
+) -> Result<usize> {
+    let slots: i64 = sql(concat!(
+        "SELECT COALESCE(SUM(",
+        task_slot_weight!(),
+        "), 0) FROM instances AS i WHERE i.node = (SELECT id FROM nodes WHERE name = ?1) AND ",
         counted_linux_task_copy!(),
-        " AND (i.id IN (SELECT value FROM json_each(?9))
+        " AND i.id IS NOT ?10 AND (i.id IN (SELECT value FROM json_each(?9))
                OR EXISTS (
                    SELECT 1 FROM operations AS o
                    WHERE o.kind = ?8
@@ -1428,10 +1545,11 @@ pub async fn waking_linux_task_slots(node: &str, claimed: &[i64]) -> Result<usiz
     .bind(power::ASLEEP)
     .bind(crate::operations::kinds::INSTANCE_WAKE)
     .bind(serde_json::json!(claimed).to_string())
+    .bind(except)
     .scalar()
     .await?
     .unwrap_or(0);
-    Ok(usize::try_from(count).unwrap_or(0))
+    Ok(usize::try_from(slots).unwrap_or(0))
 }
 
 /// Whether Instance `instance_id` is a restricted Linux task copy still residing off
@@ -1735,7 +1853,7 @@ mod unit_tests {
     }
 
     #[laravel::test(app = crate::testing::testing)]
-    async fn awake_task_copy_count_counts_awake_task_instances_only() {
+    async fn awake_linux_task_slots_count_awake_task_instances_only() {
         let now = Utc::now();
         db::insert_node("n1", "10.44.0.5", &[], now).await.unwrap();
         db::insert_node("n2", "10.44.0.6", &[], now).await.unwrap();
@@ -1848,9 +1966,9 @@ mod unit_tests {
             Some(prev_def.id)
         );
 
-        assert_eq!(awake_task_copy_count("n1").await.unwrap(), 3);
-        assert_eq!(awake_task_copy_count("n2").await.unwrap(), 1);
-        let all_counts = awake_task_copy_counts().await.unwrap();
+        assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 3);
+        assert_eq!(awake_linux_task_slots("n2").await.unwrap(), 1);
+        let all_counts = awake_linux_task_slots_by_node().await.unwrap();
         assert_eq!(all_counts.get("n1").copied(), Some(3));
         assert_eq!(all_counts.get("n2").copied(), Some(1));
         assert_eq!(all_counts.len(), 2);
@@ -1860,37 +1978,143 @@ mod unit_tests {
             assert!(!is_counted_linux_task_copy(id).await.unwrap());
         }
         set_power(features[1], power::ASLEEP, now).await.unwrap();
-        assert_eq!(awake_task_copy_count("n1").await.unwrap(), 3);
+        assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 3);
         set_power(features[1], power::AWAKE, now).await.unwrap();
-        assert_eq!(awake_task_copy_count("n1").await.unwrap(), 3);
+        assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 3);
         delete(features[2]).await.unwrap();
         set_status(creating_feat.id, status::FAILED, now)
             .await
             .unwrap();
-        assert_eq!(awake_task_copy_count("n1").await.unwrap(), 3);
+        assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 3);
         assert!(is_counted_linux_task_copy(active_task.id).await.unwrap());
 
         // `active -> destroying` stays counted until deletion commits or destroy fails.
         set_status(nested_task.id, status::DESTROYING, now)
             .await
             .unwrap();
-        assert_eq!(awake_task_copy_count("n1").await.unwrap(), 3);
+        assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 3);
 
         // `destroying -> failed` releases the slot; failing a creating task Instance and sleeping an active one release
         // theirs.
         set_status(nested_task.id, status::FAILED, now)
             .await
             .unwrap();
-        assert_eq!(awake_task_copy_count("n1").await.unwrap(), 2);
+        assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 2);
         set_status(creating_task.id, status::FAILED, now)
             .await
             .unwrap();
-        assert_eq!(awake_task_copy_count("n1").await.unwrap(), 1);
+        assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 1);
         set_power(active_task.id, power::ASLEEP, now).await.unwrap();
-        assert_eq!(awake_task_copy_count("n1").await.unwrap(), 0);
+        assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 0);
         // Waking it takes its slot back.
         set_power(active_task.id, power::AWAKE, now).await.unwrap();
-        assert_eq!(awake_task_copy_count("n1").await.unwrap(), 1);
+        assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 1);
+    }
+
+    /// Every count weighs a task Instance by its Project: two slots with a `nested_fleet`, one without. A wake counts
+    /// once, claimed, recorded or both, and stops counting as a wake once its Instance is awake.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn every_slot_count_weighs_a_nested_fleet_project_twice() {
+        let now = Utc::now();
+        db::insert_node("n1", "10.44.0.5", &[], now).await.unwrap();
+        db::insert_node("n2", "10.44.0.6", &[], now).await.unwrap();
+        let plain = project("alpha").await;
+        let orbit = project("orbit").await;
+        let fleet = serde_json::from_value(
+            serde_json::json!({"api": "http://10.0.0.1:8080", "nodes": ["n"]}),
+        )
+        .unwrap();
+        db::nested_fleets::set(orbit, Some(&fleet)).await.unwrap();
+        assert_eq!(db::nested_fleets::slot_weight(plain).await.unwrap(), 1);
+        assert_eq!(db::nested_fleets::slot_weight(orbit).await.unwrap(), 2);
+
+        let mut ids = Vec::new();
+        for (project, name) in [(plain, "task-1"), (orbit, "task-2")] {
+            let copy = insert(&new(project, name, None), now).await.unwrap();
+            restrict_guest(copy.id).await.unwrap();
+            set_status(copy.id, status::ACTIVE, now).await.unwrap();
+            ids.push(copy.id);
+        }
+        let nested = ids[1];
+        assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 3);
+        assert_eq!(
+            awake_linux_task_slots_by_node().await.unwrap(),
+            HashMap::from([("n1".to_owned(), 3)])
+        );
+
+        let open = |kind: &str, input: Value| db::Operation {
+            id: uuid::Uuid::new_v4(),
+            node: "n1".into(),
+            kind: kind.into(),
+            input,
+            status: db::Status::Running,
+            result: None,
+            error: None,
+            error_code: None,
+            created_at: now,
+            finished_at: None,
+        };
+        // On its way to n2, it holds its two slots there as well.
+        let transfer = open(
+            crate::operations::kinds::INSTANCE_TRANSFER,
+            serde_json::json!({"instance_id": nested, "source": "n1", "destination": "n2"}),
+        );
+        db::insert_operation(&transfer).await.unwrap();
+        assert_eq!(incoming_linux_task_slots("n2").await.unwrap(), 2);
+        assert_eq!(reserved_linux_task_slots("n2").await.unwrap(), 2);
+        assert_eq!(taken_linux_task_slots("n2", &[], None).await.unwrap(), 2);
+        assert_eq!(awake_linux_task_slots("n2").await.unwrap(), 0);
+
+        set_power(nested, power::ASLEEP, now).await.unwrap();
+        assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 1);
+        let waking = async |claimed: &[i64], except| {
+            waking_linux_task_slots("n1", claimed, except)
+                .await
+                .unwrap()
+        };
+        let taken = async |claimed: &[i64], except| {
+            taken_linux_task_slots("n1", claimed, except).await.unwrap()
+        };
+        assert_eq!(waking(&[], None).await, 0, "asleep, it takes none");
+        assert_eq!(taken(&[], None).await, 1, "only awake sibling taken");
+        assert_eq!(waking(&[nested], None).await, 2, "claimed");
+        assert_eq!(
+            taken(&[nested], None).await,
+            3,
+            "awake sibling + claimed wake"
+        );
+        let wake = open(
+            crate::operations::kinds::INSTANCE_WAKE,
+            serde_json::json!({"instance_id": nested}),
+        );
+        db::insert_operation(&wake).await.unwrap();
+        assert_eq!(waking(&[nested], None).await, 2, "claimed and recorded");
+        assert_eq!(
+            taken(&[nested], None).await,
+            3,
+            "claimed and recorded counted once"
+        );
+        assert_eq!(waking(&[], None).await, 2, "recorded");
+        assert_eq!(taken(&[], None).await, 3, "recorded wake counted");
+        assert_eq!(waking(&[nested], Some(nested)).await, 0, "left out");
+        assert_eq!(
+            taken(&[nested], Some(nested)).await,
+            1,
+            "waking copy left out"
+        );
+        set_power(nested, power::AWAKE, now).await.unwrap();
+        assert_eq!(waking(&[nested], None).await, 0, "awake");
+        assert_eq!(
+            taken(&[nested], None).await,
+            3,
+            "awake + stale claim counted once"
+        );
+        assert_eq!(
+            taken(&[], Some(nested)).await,
+            3,
+            "awake copy not hidden by except"
+        );
+        assert_eq!(awake_linux_task_slots("n1").await.unwrap(), 3);
     }
 
     #[laravel::test(app = crate::testing::testing)]
@@ -2244,8 +2468,8 @@ mod unit_tests {
             finished_at: None,
         };
         db::insert_operation(&op).await.unwrap();
-        assert_eq!(awake_task_copy_count("n2").await.unwrap(), 0);
-        assert_eq!(incoming_task_transfer_count("n2").await.unwrap(), 1);
+        assert_eq!(awake_linux_task_slots("n2").await.unwrap(), 0);
+        assert_eq!(incoming_linux_task_slots("n2").await.unwrap(), 1);
         assert_eq!(reserved_linux_task_slots("n2").await.unwrap(), 1);
 
         op.status = db::Status::Failed;
@@ -2308,8 +2532,8 @@ mod unit_tests {
         move_to(task.id, "n2", "c-moved", "10.253.1.9", now)
             .await
             .unwrap();
-        assert_eq!(awake_task_copy_count("n2").await.unwrap(), 1);
-        assert_eq!(incoming_task_transfer_count("n2").await.unwrap(), 0);
+        assert_eq!(awake_linux_task_slots("n2").await.unwrap(), 1);
+        assert_eq!(incoming_linux_task_slots("n2").await.unwrap(), 0);
         assert_eq!(reserved_linux_task_slots("n2").await.unwrap(), 1);
         post_op.status = db::Status::Failed;
         post_op.finished_at = Some(now);
@@ -2380,13 +2604,16 @@ mod unit_tests {
                     finished_at: None,
                 };
                 db::insert_operation(&op).await.unwrap();
-                assert_eq!(waking_linux_task_slots("n1", &[]).await.unwrap(), slots);
+                assert_eq!(
+                    waking_linux_task_slots("n1", &[], None).await.unwrap(),
+                    slots
+                );
                 op.status = end;
                 op.finished_at = Some(now);
                 let (res, signals) = count(db::finish_operation(&op)).await;
                 res.unwrap();
                 assert_eq!(signals, slots, "{name} {end:?}");
-                assert_eq!(waking_linux_task_slots("n1", &[]).await.unwrap(), 0);
+                assert_eq!(waking_linux_task_slots("n1", &[], None).await.unwrap(), 0);
             }
         }
     }

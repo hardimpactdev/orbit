@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
-import { bootstrapConnPanel, buildRequestPayload, handleToolCall } from "../src/bridge";
+import {
+  bootstrapConnPanel,
+  buildRequestPayload,
+  handleToolCall,
+  sendActiveDraft,
+} from "../src/bridge";
+import { formBody, formRows } from "../src/lib/requestBody";
 import { createDraft, DEFAULT_OWNER_KEY, useApiPanelStore } from "../src/store/apiStore";
 import {
   flushSavedRequests,
@@ -275,6 +281,68 @@ describe("saved requests", () => {
     expect((host.file["proj-a"] as Project).requests[1].url).toBe("https://a.test/edited");
     expect(host.file["proj-b"]).toEqual(NATIVE["proj-b"]);
     expect(shown("env:thread-2").bucket.tabs.map((tab) => tab.id)).toEqual(["req00003"]);
+  });
+
+  test("an answer that arrives after a project switch stays with its own request", async () => {
+    const host = fakeHost();
+    host.show("proj-a");
+    useApiPanelStore.getState().setBridge(BRIDGE);
+    open("env:thread-1", "proj-a");
+    startSavedRequestsSync();
+    await savedRequestsIdle();
+
+    const requests = globalThis.fetch;
+    let answer!: (response: Response) => void;
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith("/api/send")
+        ? new Promise<Response>((resolve) => (answer = resolve))
+        : requests(input, init)) as typeof fetch;
+    const sending = sendActiveDraft();
+    // The same thread moves to another project while its request is under way.
+    host.show("proj-b");
+    open("env:thread-1", "proj-b");
+    await savedRequestsIdle();
+    answer(Response.json({ error: null, status: 200, headers: [], body: "for A" }));
+    await sending;
+
+    const { results } = useApiPanelStore.getState();
+    expect(shown("env:thread-1").bucket.tabs.map((tab) => tab.id)).toEqual(["req00003"]);
+    expect(Object.keys(results)).toEqual(["req00002"]);
+    expect(results.req00002.response?.body).toBe("for A");
+    expect(host.posts).toEqual([]);
+  });
+
+  test("a form is saved as its body alone, and its rows come back from it", async () => {
+    const host = fakeHost();
+    host.show("proj-a");
+    const owner = "env:thread-1";
+    useApiPanelStore.getState().setBridge(BRIDGE);
+    open(owner, "proj-a");
+    startSavedRequestsSync();
+    await savedRequestsIdle();
+
+    const store = useApiPanelStore.getState();
+    const form = [
+      { id: "f1", name: "team", value: "R&D", enabled: true },
+      { id: "f2", name: "debug", value: "1", enabled: false },
+    ];
+    store.updateTab(owner, "req00001", { bodyMode: "form", form, body: formBody(form) });
+    await savedRequestsIdle();
+    const saved = host.posts[0].project.requests[0] as Record<string, unknown>;
+    expect(saved).toMatchObject({ body: "team=R%26D", bodyMode: "form" });
+    expect(saved).not.toHaveProperty("form");
+    // The save leaves the row that is off in the open panel.
+    expect(formRows(shown(owner).bucket.tabs[0])).toEqual(form);
+
+    stopSavedRequestsSync();
+    resetStore();
+    useApiPanelStore.getState().setBridge(BRIDGE);
+    open(owner, "proj-a");
+    startSavedRequestsSync();
+    await savedRequestsIdle();
+    const reloaded = shown(owner).bucket.tabs[0];
+    expect(formRows(reloaded).map((row) => [row.name, row.value])).toEqual([["team", "R&D"]]);
+    expect(reloaded.body).toBe("team=R%26D");
   });
 
   test("a load answered for another project binds nothing and saves nothing", async () => {

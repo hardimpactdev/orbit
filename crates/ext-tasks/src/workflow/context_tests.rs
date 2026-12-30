@@ -1428,7 +1428,7 @@ async fn acceptance_proof_guides_an_orbit_delivery_and_its_repair(_app: Applicat
     instance(group.id).await;
     let finding: Finding =
         serde_json::from_value(blocker("F1", "An empty name is saved.")).unwrap();
-    let repair = findings_prompt(&commit(REJECTED), &[finding]);
+    let repair = findings_prompt(&commit(REJECTED), &[finding], &History::default());
     let expected = [
         ORBIT_PROOF,
         "Extend the targeted Rust operation proofs",

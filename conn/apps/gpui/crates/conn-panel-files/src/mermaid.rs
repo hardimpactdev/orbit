@@ -25,9 +25,7 @@ pub(crate) const RENDERER: &str = include_str!("../assets/diagram.js");
 const CANVAS_STYLE: &str = include_str!("../assets/mermaid-canvas.css");
 const CANVAS: &str = include_str!("../assets/mermaid-canvas.js");
 
-/// Space that fit keeps clear around the chart. The top also clears the panel's floating row
-/// of title and controls.
-const FIT_TOP_PX: f32 = super::TOOLBAR_PAD_PX + super::TOOLBAR_HEIGHT_PX + super::TOOLBAR_PAD_PX;
+/// Space that fit keeps clear around the chart.
 const FIT_EDGE_PX: f32 = 12.0;
 
 /// What the panel's title shows for a chart, read from its source as Orbit's renderer reads it.
@@ -561,9 +559,9 @@ pub(crate) struct Framing {
 }
 
 impl Framing {
-    /// The Files panel's: the native title and zoom controls float over the top edge.
+    /// The Files panel's: its bar stands over the chart, so the top is as the other edges.
     const FILES: Self = Self {
-        inset_top: FIT_TOP_PX,
+        inset_top: FIT_EDGE_PX,
         inset_edge: FIT_EDGE_PX,
         interactive: true,
         report_height: false,

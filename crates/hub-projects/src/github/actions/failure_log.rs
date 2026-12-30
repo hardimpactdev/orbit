@@ -8,6 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest as _, Sha256};
 
+/// Bump when the parser, signature normalization or persisted job projection changes.
+pub(super) const VERSION: i64 = 1;
+
 /// The most failures kept of one job.
 const MAX_FAILURES: usize = 64;
 /// The longest identity kept.
@@ -40,7 +43,7 @@ const MISCONFIGURED: [&str; 4] = [
 ];
 
 /// One failure: its Cargo package or runner, its identity and the files the log names for it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(super) struct Failure {
     pub suite: String,
     pub identity: String,

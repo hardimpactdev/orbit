@@ -6714,7 +6714,7 @@
             }
           },
           "409": {
-            "description": "The Instance is not a production Instance that is cloning or active with a branch (`deployment_config.unavailable`), `worker_node` cannot be changed once a release is live (`instance.worker_node_locked`), the worker node is being removed (`node.removing`), or the worker node has no active `app-prod` role (`instance.host_unavailable`).",
+            "description": "The Instance is not a production Instance that is cloning or active with a branch (`deployment_config.unavailable`), `worker_node` cannot be changed once a release is live (`instance.worker_node_locked`) or, with a WebSocket app attached, while the `websocket` role moves (`operation.target_busy`), the worker node is being removed (`node.removing`), or the worker node has no active `app-prod` role (`instance.host_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7377,7 +7377,7 @@
             }
           },
           "409": {
-            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive` for a sleeping development Instance, `websocket.runtime_unavailable`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive` for a sleeping development Instance, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -17413,7 +17413,7 @@
             }
           },
           "429": {
-            "description": "For `app-dev`: the destination's `task_slots` cannot hold the sleeping task copies the source owns (`instance.task_capacity_reached`).",
+            "description": "For `app-dev`: the destination's `task_slots` cannot hold the sleeping task copies the source owns, at `2` slots for each one whose Project has a `nested_fleet` and `1` for each other one (`instance.task_capacity_reached`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -23122,7 +23122,7 @@
             "$ref": "#/components/responses/ValidationFailed"
           },
           "429": {
-            "description": "The destination node is at its Linux `task_slots` ceiling (`instance.task_capacity_reached`) when transferring a restricted Linux task copy.",
+            "description": "The destination node has fewer free Linux `task_slots` than the restricted task copy needs (`instance.task_capacity_reached`). Awake task copies, incoming transfers and pending wakes there take slots.",
             "content": {
               "application/json": {
                 "schema": {
@@ -26601,7 +26601,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Lists the Hub-managed agents and their Conn conversations. A read never pulls metrics: usage and line diff are the values stored at the last workflow checkpoint. `usage` and `line_diff` are the current conversation's; `conversations` keeps every conversation the agent ran in, and `usage_total` sums them, each once.",
+        "description": "Lists the Hub-managed agents and their Conn conversations. A read never pulls metrics: usage and line diff are the values last stored by a workflow checkpoint or, about every 20 seconds, while a turn runs. `usage` and `line_diff` are the current conversation's; `conversations` keeps every conversation the agent ran in, and `usage_total` sums them, each once.",
         "responses": {
           "200": {
             "description": "The task\u2019s agents, in creation order.",
@@ -27000,7 +27000,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed and installs receipt tooling. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Hub starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. Send `guidance` to steer one more repair round of a parked task. For Linux tasks, admission dynamically selects across the Project's active default node and ready/verified same-cluster replicas (preferring lower utilization ratio, more free slots, higher `task_slots`, default node, then node name) using atomic capacity accounting against the awake/creating task Instances on each node (feature Instances and defaults never count); if no candidate node is opted in (`task_instances: true` with `task_slots >= 1`, outside legacy unconfigured default fallback), provisioning fails fast with `instance.no_eligible_task_node`. While the Project's default is creating, refreshing, failed or catching up (`instance.default_seed_in_flight`), or while every opted-in Linux task node is full, offline, or waiting on a ready replica (`instance.task_capacity_reached`), the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting` (including 1-based FIFO `position` for `instance.task_capacity_reached`), and the Hub resumes it with the same reserved Instance name when admission may have reopened (default create/deploy/auto-deploy/promote, or post-commit Instance destroy, sleep, failed create, replica verification, Linux `app-dev` node online, node task settings enable/raise, or Hub startup), draining Linux capacity waits in FIFO order without head-of-line blocking across Projects. Any other failure ends the wait and is not retried. A macOS task takes a slot on a compatible Mac. If none is free, the task waits in the shared Mac FIFO with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A local capacity refusal tries the remaining compatible Macs before returning to the original queue position. An interactive task (`mode: interactive`) with a macOS runner always starts on it and never falls back to a Linux Instance. Without a macOS runner, an interactive task of a web-serving Project starts on a restricted Linux copy of the Project's development default, placed, counted and queued exactly like every other Linux task copy, and serves a private HTTPS preview at `https://{reserved name}.{private suffix}` once the copy is active and its Route is live; any other Project is refused `422 tasks.macos_runner_required`. When its first turn completes, an interactive task pauses in interactive idle until `task:turn` or `task:finish`. The Hub checks the current todo contract on every first start, retry and release, and again when binding the Instance and saving the first turn. Brief verdicts are optional. A capacity or dependency wait alone leaves the task editable until provisioning reserves it. A todo task whose `blocked_by` names a task that has not completed does not start: the Operation succeeds with `result.waiting` `tasks.blocked`, and the start holds no Instance, slot or queue place and never records `start_failed`. Every start path checks blockers before admission and again right before the copy is bound. Before the first turn, the copy's starting commit must contain the merge commit of each blocker in the same Project (checked on GitHub): a copy from an older seed is removed and the start waits (`tasks.base_behind_blockers`); a blocker without a recorded merge commit, or a check GitHub cannot answer, runs no turn, refuses the start with `409 tasks.blocker_unverified` and flags a resumed start `start_failed`. A blocker in another Project is checked for its completion only.",
+        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed and installs receipt tooling. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Hub starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. Send `guidance` to steer one more repair round of a parked task. For Linux tasks, admission dynamically selects across the Project's active default node and ready/verified same-cluster replicas (preferring lower utilization ratio, more free slots, higher `task_slots`, default node, then node name) using atomic capacity accounting against the `task_slots` of each node: an awake or creating task Instance takes `2` when its Project has a `nested_fleet`, else `1`, and pending wakes and incoming transfers hold theirs (feature Instances and defaults never count); if no candidate node is opted in (`task_instances: true` with `task_slots >= 1`, outside legacy unconfigured default fallback), provisioning fails fast with `instance.no_eligible_task_node`. While the Project's default is creating, refreshing, failed or catching up (`instance.default_seed_in_flight`), or while every opted-in Linux task node has too few free slots for the copy, is offline, or waiting on a ready replica (`instance.task_capacity_reached`), the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting` (including 1-based FIFO `position` for `instance.task_capacity_reached`), and the Hub resumes it with the same reserved Instance name when admission may have reopened (default create/deploy/auto-deploy/promote, or post-commit Instance destroy, sleep, failed create, replica verification, Linux `app-dev` node online, node task settings enable/raise, or Hub startup), draining Linux capacity waits in FIFO order without head-of-line blocking across Projects. Any other failure ends the wait and is not retried. A macOS task takes a slot on a compatible Mac. If none is free, the task waits in the shared Mac FIFO with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A local capacity refusal tries the remaining compatible Macs before returning to the original queue position. An interactive task (`mode: interactive`) with a macOS runner always starts on it and never falls back to a Linux Instance. Without a macOS runner, an interactive task of a web-serving Project starts on a restricted Linux copy of the Project's development default, placed, counted and queued exactly like every other Linux task copy, and serves a private HTTPS preview at `https://{reserved name}.{private suffix}` once the copy is active and its Route is live; any other Project is refused `422 tasks.macos_runner_required`. When its first turn completes, an interactive task pauses in interactive idle until `task:turn` or `task:finish`. The Hub checks the current todo contract on every first start, retry and release, and again when binding the Instance and saving the first turn. Brief verdicts are optional. A capacity or dependency wait alone leaves the task editable until provisioning reserves it. A todo task whose `blocked_by` names a task that has not completed does not start: the Operation succeeds with `result.waiting` `tasks.blocked`, and the start holds no Instance, slot or queue place and never records `start_failed`. Every start path checks blockers before admission and again right before the copy is bound. Before the first turn, the copy's starting commit must contain the merge commit of each blocker in the same Project (checked on GitHub): a copy from an older seed is removed and the start waits (`tasks.base_behind_blockers`); a blocker without a recorded merge commit, or a check GitHub cannot answer, runs no turn, refuses the start with `409 tasks.blocker_unverified` and flags a resumed start `start_failed`. A blocker in another Project is checked for its completion only.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -28130,7 +28130,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Wakes a top-level task's sleeping task instance on request. Reads offer `wake` in `hub.available_actions` when `hub.instance_state` is `asleep` and no Operation holds the instance. Send the `instance_id` returned in `hub.instance_id`. The Hub checks access and verifies the binding again before dispatch. A sleeping Linux container needs a task slot on its node. A stopped macOS VM needs a pooled VM slot on its original Mac. If capacity is unavailable the request is refused without recording a wake or changing retries. Accepted requests share the task's `tasks.wake` Operation. Its result names `task_id`, `instance_id` and `outcome` (`woken` or `already_awake`). A wake alone starts no new work. Pending steps and a failed publication can resume after the wake. If the Mac reports `instance.vm_limit_reached` after acceptance, the Operation fails with that code and releases the slot. Repeat a `request_id` with the same task and `instance_id` to replay the original Operation, including a failure. Send a new `request_id` to try again.",
+        "description": "Wakes a top-level task's sleeping task instance on request. Reads offer `wake` in `hub.available_actions` when `hub.instance_state` is `asleep` and no Operation holds the instance. Send the `instance_id` returned in `hub.instance_id`. The Hub checks access and verifies the binding again before dispatch. A sleeping Linux container needs free `task_slots` on its node: `2` when its Project has a `nested_fleet`, else `1`. A stopped macOS VM needs a pooled VM slot on its original Mac. If capacity is unavailable the request is refused without recording a wake or changing retries. Accepted requests share the task's `tasks.wake` Operation. Its result names `task_id`, `instance_id` and `outcome` (`woken` or `already_awake`). A wake alone starts no new work. Pending steps and a failed publication can resume after the wake. If the Mac reports `instance.vm_limit_reached` after acceptance, the Operation fails with that code and releases the slot. Repeat a `request_id` with the same task and `instance_id` to replay the original Operation, including a failure. Send a new `request_id` to try again.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -28181,7 +28181,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task has ended or its task instance is unassigned, being created, failed, being removed, missing, unverifiable or no longer the `instance_id` sent (`tasks.instance_unavailable`), another Operation such as a sleep or a deploy holds the task instance (`instance.lifecycle_busy`), the Linux node has no free task slot or the VM's original Mac is offline or has no free VM slot (`instance.task_capacity_reached`), or `request_id` was already used for another task or `instance_id` (`tasks.idempotency_conflict`).",
+            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task has ended or its task instance is unassigned, being created, failed, being removed, missing, unverifiable or no longer the `instance_id` sent (`tasks.instance_unavailable`), another Operation such as a sleep or a deploy holds the task instance (`instance.lifecycle_busy`), the Linux node has too few free task slots or the VM's original Mac is offline or has no free VM slot (`instance.task_capacity_reached`), or `request_id` was already used for another task or `instance_id` (`tasks.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -28222,7 +28222,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Returns the record for a task or subtask. Backlog tasks include `todo_readiness`. Top-level tasks include `brief_review`, the current brief version and its review. A read never pulls metrics: agents\u2019 usage and line diff are the values stored at the last workflow checkpoint. Read those metrics with task:agent:list. The read adds `evidence`: the Hub's own checks, the delivery and review receipts, every blocking finding, and the agents' conversations with their summed usage, all from stored records.",
+        "description": "Returns the record for a task or subtask. Backlog tasks include `todo_readiness`. Top-level tasks include `brief_review`, the current brief version and its review. A read never pulls metrics: agents\u2019 usage and line diff are the values last stored by a workflow checkpoint or, about every 20 seconds, while a turn runs. Read those metrics with task:agent:list. The read adds `evidence`: the Hub's own checks, the delivery and review receipts, every blocking finding, and the agents' conversations with their summed usage, all from stored records.",
         "responses": {
           "200": {
             "description": "The task or subtask.",
@@ -34048,7 +34048,7 @@
           "task_slots_used": {
             "type": "integer",
             "minimum": 0,
-            "description": "Number of awake Linux task Instances currently occupying `task_slots` on this node (counting creating, active, and destroying restricted Linux task copies; defaults, feature Instances, sleeping task copies, and macOS VMs never count)."
+            "description": "The `task_slots` that awake Linux task Instances take on this node: `2` for each one whose Project has a `nested_fleet`, `1` for each other one. Creating, active and destroying restricted Linux task copies count; defaults, feature Instances, sleeping task copies and macOS VMs never do. Slots that admission holds for a pending wake or an incoming transfer are not part of it."
           },
           "conn": {
             "oneOf": [
@@ -41257,7 +41257,7 @@
             ],
             "minimum": 1,
             "maximum": 64,
-            "description": "Maximum number of awake or creating task Instances on this node before new Linux task Instances stop admitting onto it; feature Instances, default Instances and sleeping task Instances never count (`1` to `64`, or `null` to clear). Only a Linux node accepts non-null values (`422 validation.failed` on `macos`, `ios`, or `ipados`); `null` clears on any platform. Takes effect in the Hub immediately without `node:converge`; lowering the cap only governs future admissions and never stops existing running Instances."
+            "description": "The task slots of this node. A Linux task Instance takes `2` slots when its Project has a `nested_fleet`, else `1`. The node takes a start, wake, transfer or relocation only when the slots in use, held for pending wakes and incoming transfers, and needed by the new work fit. Awake and creating task Instances use slots; feature Instances, default Instances and sleeping task Instances never count (`1` to `64`, or `null` to clear). Only a Linux node accepts non-null values (`422 validation.failed` on `macos`, `ios`, or `ipados`); `null` clears on any platform. Takes effect in the Hub immediately without `node:converge`; lowering the cap only governs future admissions and never stops existing running Instances."
           }
         }
       },
@@ -42023,7 +42023,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "The tokens of every conversation of the task's agents, as `task-insights` counts them: input with cache reads and writes, output with reasoning, and subagent usage. Only conversations with complete usage count, so the total can be partial; null while none has it."
+            "description": "The tokens reported so far by every conversation of the task's agents: input with cache reads and writes, output with reasoning, and subagent usage. It grows while a turn runs, about every 20 seconds. A turn that has reported no usage adds nothing, so the total can be partial; null while no turn has reported any. `task-insights` counts conversations with complete usage only."
           },
           "line_diff": {
             "type": [
@@ -42044,7 +42044,7 @@
                 "minimum": 0
               }
             },
-            "description": "The changed lines of the linked pull request at the Hub's last observation. Null without a pull request, or while the Hub has not observed it."
+            "description": "The changed lines of the linked pull request at the Hub's last observation in the Project's current repository. Until the Hub has observed one, the lines the task's checkout changed since the commit it started from, read about every 20 seconds while a turn runs; null while that is unknown or nothing changed."
           },
           "objective_counts": {
             "type": [
@@ -43027,7 +43027,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why the run failed, from the provider's structured error and never from its text: `rate_limited`, `server_error`, `transport_lost`, `process_exited`, `context_exhausted`, `quota_exhausted`, `auth_failed`, `instance_unavailable`, `fatal` or `unknown`. A later Hub can add words. Orbit retries only `rate_limited`, `server_error` and `transport_lost`. `unknown`: no evidence, conflicting evidence, or an older Conn Server or agent."
+            "description": "Why the run failed, from the provider's structured error and never from its text: `rate_limited`, `server_error`, `transport_lost`, `process_exited`, `context_exhausted`, `quota_exhausted`, `auth_failed`, `fatal` or `unknown`. Orbit adds what it finds itself: `instance_unavailable`, `stopped`, `stalled`, `unconfirmed`, `no_changes` and, for a flag no run raised, `dispatch_failed`. A later Hub can add words. Orbit continues a failed run only for `rate_limited`, `server_error` and `transport_lost`; a stalled turn and an unsent prompt have their own retries. `unknown`: no evidence, conflicting evidence, or an older Conn Server or agent."
           },
           "error_class": {
             "type": [
@@ -43383,7 +43383,7 @@
           "since",
           "position"
         ],
-        "description": "A requested start that waits. `instance.default_seed_in_flight`: the Project's default is creating or refreshing its seed, or catching up with its branch; the Hub rechecks copy admission whenever it may have reopened and resumes the start with the same reserved Instance name. `instance.task_capacity_reached`: every opted-in Linux `app-dev` candidate node for the Project's default is at its `task_slots` ceiling of awake task Instances, offline, missing a ready replica, or out of Conn ports; the start waits in the durable Linux FIFO queue (preserving `queued_at`) and wakes without timers on post-commit task Instance destroy, sleep, failed create, replica verification, node online, node task settings enable/raise, default readiness/promotion, or Hub startup, draining without head-of-line blocking across Projects. `instance.vm_limit_reached` means the start waits in the shared Mac FIFO for a compatible template and free slot. A template that is not verified for the approved provider CLIs is not compatible: the start waits for its refresh, and `message` says so. Releases, settings changes, reconnects and template reports wake the queue. `tasks.blocked`: a task in `blocked_by` has not completed; the start holds no Instance, host, VM slot or queue place (`position` is null) and `blocker_ids` names the tasks it waits for. The end of a blocker, a change of `blocked_by` or the Hub's start look at it again; the task starts through the normal start path once every blocker completed. A blocker that ended `cancelled` or `failed`, or that was deleted, keeps it waiting and flags it `blocker_ended`. `tasks.base_behind_blockers`: the task's copy started from a commit that does not contain the merge commit of a blocker in the same Project; the copy was removed and the start waits for a newer seed of the default, resuming whenever copy admission may have reopened.",
+        "description": "A requested start that waits. `instance.default_seed_in_flight`: the Project's default is creating or refreshing its seed, or catching up with its branch; the Hub rechecks copy admission whenever it may have reopened and resumes the start with the same reserved Instance name. `instance.task_capacity_reached`: every opted-in Linux `app-dev` candidate node for the Project's default has fewer free `task_slots` than the copy needs (`2` when the Project has a `nested_fleet`, else `1`), is offline, misses a ready replica, or is out of Conn ports; the start waits in the durable Linux FIFO queue (preserving `queued_at`) and wakes without timers on post-commit task Instance destroy, sleep, failed create, replica verification, node online, node task settings enable/raise, default readiness/promotion, or Hub startup, draining without head-of-line blocking across Projects: a start that needs `2` slots keeps its place while a later one takes the single free slot. `instance.vm_limit_reached` means the start waits in the shared Mac FIFO for a compatible template and free slot. A template that is not verified for the approved provider CLIs is not compatible: the start waits for its refresh, and `message` says so. Releases, settings changes, reconnects and template reports wake the queue. `tasks.blocked`: a task in `blocked_by` has not completed; the start holds no Instance, host, VM slot or queue place (`position` is null) and `blocker_ids` names the tasks it waits for. The end of a blocker, a change of `blocked_by` or the Hub's start look at it again; the task starts through the normal start path once every blocker completed. A blocker that ended `cancelled` or `failed`, or that was deleted, keeps it waiting and flags it `blocker_ended`. `tasks.base_behind_blockers`: the task's copy started from a commit that does not contain the merge commit of a blocker in the same Project; the copy was removed and the start waits for a newer seed of the default, resuming whenever copy admission may have reopened.",
         "properties": {
           "code": {
             "type": "string",
@@ -46747,7 +46747,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "The tokens of every conversation of the task's agents, as `task-insights` counts them: input with cache reads and writes, output with reasoning, and subagent usage. Only conversations with complete usage count, so the total can be partial; null while none has it."
+            "description": "The tokens reported so far by every conversation of the task's agents: input with cache reads and writes, output with reasoning, and subagent usage. It grows while a turn runs, about every 20 seconds. A turn that has reported no usage adds nothing, so the total can be partial; null while no turn has reported any. `task-insights` counts conversations with complete usage only."
           },
           "line_diff": {
             "$ref": "#/components/schemas/Task/properties/line_diff"
@@ -47027,7 +47027,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "The tokens of every conversation of the task's agents, as `task-insights` counts them: input with cache reads and writes, output with reasoning, and subagent usage. Only conversations with complete usage count, so the total can be partial; null while none has it."
+            "description": "The tokens reported so far by every conversation of the task's agents: input with cache reads and writes, output with reasoning, and subagent usage. It grows while a turn runs, about every 20 seconds. A turn that has reported no usage adds nothing, so the total can be partial; null while no turn has reported any. `task-insights` counts conversations with complete usage only."
           },
           "line_diff": {
             "type": [
@@ -47048,7 +47048,7 @@
                 "minimum": 0
               }
             },
-            "description": "The changed lines of the linked pull request at the Hub's last observation. Null without a pull request, or while the Hub has not observed it."
+            "description": "The changed lines of the linked pull request at the Hub's last observation in the Project's current repository. Until the Hub has observed one, the lines the task's checkout changed since the commit it started from, read about every 20 seconds while a turn runs; null while that is unknown or nothing changed."
           },
           "objective_counts": {
             "type": [

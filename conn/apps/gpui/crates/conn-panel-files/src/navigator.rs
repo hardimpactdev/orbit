@@ -6,7 +6,7 @@ use gpui_kit::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{FilesPanel, h_flex, to_hsla, v_flex};
+use super::{FilesPanel, h_flex, v_flex};
 use conn_ui::a11y::ConnA11yExt as _;
 
 const DEFAULT_WIDTH: f32 = 256.;
@@ -50,10 +50,12 @@ impl Navigator {
 struct ResizeNavigator;
 
 impl FilesPanel {
+    /// The file's column, and the explorer beside it. Each has its own bar, on one level.
     pub(super) fn render_file_split(
         &self,
-        editor: AnyElement,
+        file: AnyElement,
         navigator: Entity<Navigator>,
+        window: &Window,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let mut row = h_flex()
@@ -61,9 +63,9 @@ impl FilesPanel {
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(editor);
+            .child(file);
         if self.workspace_root.is_some() && navigator.read(cx).open {
-            let divider = to_hsla(self.tokens.shell_divider);
+            let divider = conn_ui::chrome::bar_line(&self.tokens);
             let width = navigator.read(cx).width.clamp(MIN_WIDTH, MAX_WIDTH);
             let save = navigator.clone();
             let handle = div()
@@ -98,8 +100,8 @@ impl FilesPanel {
                         .max_w(gpui_kit::relative(0.45))
                         .border_l_1()
                         .border_color(divider)
-                        .child(self.render_tree_toolbar(true, cx))
-                        .child(self.render_tree_column(true, cx))
+                        .child(self.render_tree_toolbar(window, cx))
+                        .child(self.render_tree_column(cx))
                         .child(handle),
                 )
                 .on_drag_move::<ResizeNavigator>(cx.listener(

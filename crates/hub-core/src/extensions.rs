@@ -262,16 +262,17 @@ async fn copy_admission_may_have_reopened(project: i64) {
 
 /// The task slots of Linux node `node` that no start may take: those its awake copies and incoming transfers hold, and
 /// those of wakes, recorded or claimed by an enabled extension that has yet to record them
-/// ([`orbit_extension::Extension::claimed_linux_wakes`]).
-pub async fn taken_linux_task_slots(node: &str) -> crate::db::Result<usize> {
+/// ([`orbit_extension::Extension::claimed_linux_wakes`]). The wake of Instance `except` is left out: one that asks for its
+/// own slots does not find them taken by itself. A caller that admits work on the answer reads it in the transaction
+/// that records the work, so no other admission comes between.
+pub async fn taken_linux_task_slots(node: &str, except: Option<i64>) -> crate::db::Result<usize> {
     let mut claimed = Vec::new();
     for slug in crate::db::extensions::enabled().await? {
         if let Some(extension) = registry().find(&slug) {
             claimed.extend(extension.claimed_linux_wakes(node).await);
         }
     }
-    Ok(crate::db::instances::reserved_linux_task_slots(node).await?
-        + crate::db::instances::waking_linux_task_slots(node, &claimed).await?)
+    crate::db::instances::taken_linux_task_slots(node, &claimed, except).await
 }
 
 /// Sends the typed VM-capacity signal for macOS node `node` once the caller's transaction commits (now, outside one).

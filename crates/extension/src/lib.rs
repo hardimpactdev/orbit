@@ -123,7 +123,7 @@ pub use host::{
     OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts,
     PublishedPullRequest, RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts,
     RoutePublication, RouteTarget, Secret, StartProcess, TaskBranchBundle, TaskPageAsk,
-    TaskPageFacts, TaskPullRequest, TaskTurnStatus, Transactions,
+    TaskPageFacts, TaskPullRequest, TaskSlots, TaskTurnStatus, Transactions,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 #[cfg(feature = "testing")]

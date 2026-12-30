@@ -984,8 +984,15 @@ impl RightPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
+        let card_clip = crate::shell::CardClip::default();
         let files = cx.new(|cx| {
-            let mut files = FilesPanel::new(tokens.clone(), connection.clone(), window, cx);
+            let mut files = FilesPanel::new(
+                tokens.clone(),
+                connection.clone(),
+                card_clip.clone(),
+                window,
+                cx,
+            );
             files.set_markdown_renderer(Rc::new(files_markdown));
             files.set_orbit_document_source(Rc::new(crate::orbit_documents::LiveOrbitDocuments));
             files
@@ -1058,7 +1065,7 @@ impl RightPanel {
         let terminal = cx.new(|cx| TerminalPanel::new(tokens.clone(), cx));
 
         Self {
-            card_clip: Default::default(),
+            card_clip,
             tokens,
             tab: RightPanelTab::Files,
             tabs: {
@@ -3136,7 +3143,7 @@ impl RightPanel {
             return device.clone();
         }
         let tokens = self.tokens.clone();
-        let device = cx.new(|cx| DevicePanel::new(tokens, window, cx));
+        let device = cx.new(|cx| DevicePanel::new(tokens, self.card_clip.clone(), window, cx));
         cx.subscribe(&device, |_, _, _: &device::RefreshVirtualMachines, cx| {
             cx.emit(RightPanelEvent::RefreshVirtualMachines);
         })
@@ -4831,7 +4838,7 @@ impl Render for RightPanel {
             self.terminal.update(cx, |p, cx| p.ensure_started(cx));
         }
 
-        let card_bg = to_hsla(self.tokens.shell_card);
+        let card_bg = to_hsla(chrome::card_solid_fill(&self.tokens));
         let divider = to_hsla(self.tokens.shell_divider);
         // During an update handover no Chromium surface mounts until the old process exits.
         let deferred = self.deferred_web_surface();
@@ -4859,7 +4866,24 @@ impl Render for RightPanel {
                         None => diff,
                     }
                 }
-                RightPanelTab::Terminal => self.terminal.clone().into_any_element(),
+                RightPanelTab::Terminal => {
+                    // Its insets count from the painted card, so it covers the card's edge too.
+                    let edge = if self.chrome {
+                        0.0
+                    } else {
+                        crate::shell::CARD_EDGE_PX
+                    };
+                    div()
+                        .relative()
+                        .size_full()
+                        .child(
+                            div()
+                                .absolute()
+                                .inset(px(-edge))
+                                .child(self.terminal.clone()),
+                        )
+                        .into_any_element()
+                }
                 RightPanelTab::Browser => {
                     if declarative_browser::is_enabled() {
                         self.ensure_declarative_browser(window, cx)

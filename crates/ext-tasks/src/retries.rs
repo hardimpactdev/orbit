@@ -632,7 +632,7 @@ pub(crate) async fn run(
     // The probe counts its own unanswered probes; the tick only probes again, without the task lock.
     if retry.kind == RetryKind::Probe {
         drop(lock);
-        if workflow::reconcile_active_turn(host, id, now).await? {
+        if Box::pin(workflow::reconcile_active_turn(host, id, now)).await? {
             crate::park::schedule(id).await;
         }
         return Ok(());
@@ -640,7 +640,7 @@ pub(crate) async fn run(
     // The failed run is confirmed again first, without the task lock. The claim commits with the prompt it sends.
     if retry.kind == RetryKind::TurnFailure {
         drop(lock);
-        return workflow::retry_failed_turn(host, retry, now).await;
+        return Box::pin(workflow::retry_failed_turn(host, retry, now)).await;
     }
     if retry.attempts >= policy.max_attempts {
         exhausted(&task, retry).await?;

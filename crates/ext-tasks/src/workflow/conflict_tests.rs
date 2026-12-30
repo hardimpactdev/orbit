@@ -221,6 +221,7 @@ async fn conflicted_draft_rechecks_the_publication_and_keeps_feedback_through_re
     conflict::request(fake.host(), task).await.unwrap();
     fake.settle(fake.operation_inputs()[0].0).await.unwrap();
     assert_eq!(event(&fake, task).await, ConflictCheck::Repairing);
+    turn_failures::assert_causes(task, &[("dispatch_failed", Some("timeout"))]).await;
     let current = store::workflow(task).await.unwrap().unwrap();
     assert_eq!(current.feedback_base, Some(commit(OLD)));
     assert_eq!(current.feedback_source.as_deref(), Some(source));
@@ -251,6 +252,31 @@ async fn conflicted_draft_rechecks_the_publication_and_keeps_feedback_through_re
     assert_eq!(requests[0], requests[1]);
     assert_eq!(rounds(task).await, 1);
     assert_eq!(feedback::next(task).await.unwrap().unwrap().source, source);
+}
+
+/// A conflict round whose base cannot be fetched flags its cause, with no retry of its own and no turn sent.
+#[laravel::test(app = app)]
+async fn turn_failure_causes_name_a_failed_conflict_fetch(_app: Application) {
+    let task = published_for_a_round().await.id;
+    let fake = fake("awake").await;
+    let _queue = github(vec![], live(Some(false), BASE)).await;
+    *fake.merge_refusal.lock().unwrap() = Some(Refusal::new(
+        502,
+        "conn.prepare_failed",
+        "fatal: https://user:synthetic-test-value@example.test",
+    ));
+    conflict::request(fake.host(), task).await.unwrap();
+    fake.settle(fake.operation_inputs()[0].0).await.unwrap();
+    let flag = tasks::find(task).await.unwrap().attention.unwrap();
+    assert_eq!(flag.reason, AttentionReason::TurnFailed);
+    turn_failures::assert_causes(task, &[("dispatch_failed", Some("prepare_failed"))]).await;
+    assert!(
+        crate::retries::get(task, crate::retries::RetryKind::TurnDispatch)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(fake.prompts.lock().unwrap().is_empty());
 }
 
 #[laravel::test(app = app)]

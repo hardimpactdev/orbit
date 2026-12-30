@@ -1,10 +1,10 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { CatalogPage, Item } from "@/catalog";
 import { projectKeyOf, useMcpPanelStore } from "@/store";
 import type { Timed } from "@/host";
+import { Argument, Arguments, CallForm, FieldsList, type ArgumentField } from "./Arguments";
+import { Bar, BarSpacer, Empty, Notice, Pill, Play, Rail, Tabs } from "./Chrome";
 import { ResponseView } from "./ResponseView";
-import { Empty, FieldLabel, FieldsList, Rail, Tabs } from "./Chrome";
-import { Icon } from "./Icon";
 
 export type ListKind = "resources" | "prompts";
 export interface Page {
@@ -136,7 +136,10 @@ function CatalogDetail({
   const [values, setValues] = useState<Record<string, string>>({});
   const [result, setResult] = useState<Timed<unknown>>();
   const [error, setError] = useState<string>();
+  /** The required argument that kept it from running. */
+  const [missing, setMissing] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const form = useId();
   const pending = useRef(false);
   const mounted = useRef(false);
   useEffect(() => {
@@ -145,9 +148,10 @@ function CatalogDetail({
       mounted.current = false;
     };
   }, []);
-  const fields =
-    item.arguments ??
-    (item.variables ?? []).map((name) => ({ name, required: true, description: undefined }));
+  const fields: ArgumentField[] = (
+    item.arguments ?? (item.variables ?? []).map((name) => ({ name, required: true }))
+  ).map((field) => ({ ...field, fieldType: "string", required: !!field.required }));
+  const valueOf = (name: string) => (Object.hasOwn(values, name) ? values[name] : "");
   const binding = useMcpPanelStore((s) =>
     JSON.stringify([
       s.scope,
@@ -158,7 +162,9 @@ function CatalogDetail({
     ]),
   );
   const resource = kind === "resources",
-    verb = resource ? "Read" : "Get";
+    noun = resource ? "resource" : "prompt",
+    action = resource ? "Read resource" : "Get prompt",
+    noArguments = "This " + noun + " takes no arguments.";
   async function run() {
     const s = useMcpPanelStore.getState(),
       gen = s.catalogGeneration(),
@@ -179,6 +185,9 @@ function CatalogDetail({
       pending.current
     )
       return;
+    const empty = fields.find((field) => field.required && valueOf(field.name) === "");
+    setMissing(empty?.name);
+    if (empty) return;
     pending.current = true;
     setBusy(true);
     setError(undefined);
@@ -201,122 +210,93 @@ function CatalogDetail({
       if (mounted.current) setBusy(false);
     }
   }
+  let answer: ReactNode;
+  if (error) answer = <Notice>{error}</Notice>;
+  else if (busy) answer = <Empty>Running…</Empty>;
+  else
+    answer = (
+      <Empty>
+        {resource
+          ? "Read the resource to see its contents."
+          : "Get the prompt to see its messages."}
+      </Empty>
+    );
   return (
     <section className="mcp-item">
-      <Tabs
-        label="Item detail"
-        items={[{ id: "Overview" }, { id: "Playground" }]}
-        active={play ? "Playground" : "Overview"}
-        onSelect={(t) => setPlay(t === "Playground")}
-      />
+      <Bar line underLine label="Item toolbar">
+        <Tabs
+          label="Item detail"
+          items={[{ id: "Overview" }, { id: "Playground" }]}
+          active={play ? "Playground" : "Overview"}
+          onSelect={(t) => setPlay(t === "Playground")}
+        />
+        {play && (
+          <>
+            <BarSpacer />
+            <Play
+              form={form}
+              label={action}
+              item={item.title || item.name}
+              running={busy && action}
+              disabled={!canRead}
+            />
+          </>
+        )}
+      </Bar>
       {!play ? (
-        <div className="mcp-info mcp-scroll">
+        <div className="mcp-overview mcp-scroll">
           <div className="mcp-item-summary">
             <div className="mcp-item-title">
               <strong>{item.title || item.name}</strong>
               {!resource && item.title && item.title !== item.name && <code>{item.name}</code>}
-              {item.mimeType && <small>{item.mimeType}</small>}
+              {item.mimeType && <Pill>{item.mimeType}</Pill>}
             </div>
             {item.description && <p>{item.description}</p>}
+            {resource && <code>{item.uri ?? item.uriTemplate}</code>}
           </div>
-          {resource ? (
-            <code>{item.uri ?? item.uriTemplate}</code>
-          ) : (
-            !!fields.length && (
-              <FieldsList
-                fields={fields.map((f) => ({
-                  name: f.name,
-                  type: "string",
-                  required: f.required,
-                  description: f.description,
-                }))}
-              />
-            )
-          )}
+          {!resource &&
+            (fields.length > 0 ? (
+              <FieldsList fields={fields} />
+            ) : (
+              <p className="mcp-part-none">{noArguments}</p>
+            ))}
         </div>
       ) : (
         <>
-          <form
-            className="mcp-call"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void run();
-            }}
-          >
-            <div className="mcp-call-toolbar">
-              <code>{item.name}</code>
-              <button type="submit" className="mcp-action" disabled={!canRead || busy}>
-                <Icon name="play" />
-                {verb}
-              </button>
-            </div>
+          <CallForm id={form} wrong={missing} onRun={() => void run()}>
             {fields.length === 0 ? (
-              <p>This {resource ? "resource" : "prompt"} takes no arguments.</p>
+              <p className="mcp-no-arguments">{noArguments}</p>
             ) : (
-              <div className="mcp-fields-form">
-                {fields.map((f) => (
-                  <CatalogField
-                    key={f.name}
-                    field={f}
-                    value={Object.hasOwn(values, f.name) ? values[f.name] : ""}
-                    onChange={(v) => setValues({ ...values, [f.name]: v })}
+              <Arguments>
+                {fields.map((field) => (
+                  <Argument
+                    key={field.name}
+                    field={field}
+                    value={valueOf(field.name)}
+                    error={field.name === missing ? field.name + " is required." : undefined}
+                    onChange={(v) => {
+                      setMissing(undefined);
+                      setValues({ ...values, [field.name]: v });
+                    }}
                   />
                 ))}
-              </div>
+              </Arguments>
             )}
-          </form>
-          {error ? (
-            <p className="mcp-notice" role="alert">
-              {error}
-            </p>
-          ) : result !== undefined ? (
+          </CallForm>
+          {result ? (
             <ResponseView
+              key="answer"
               value={result.value}
               rawReply={result.rawReply}
               durationMs={result.durationMs}
             />
           ) : (
-            <Empty>
-              {busy
-                ? "Running…"
-                : resource
-                  ? "Read the resource to see its contents."
-                  : "Get the prompt to see its messages."}
-            </Empty>
+            <ResponseView key="waiting" failed={!!error}>
+              {answer}
+            </ResponseView>
           )}
         </>
       )}
     </section>
-  );
-}
-
-function CatalogField({
-  field,
-  value,
-  onChange,
-}: {
-  field: { name: string; required?: boolean; description?: string };
-  value: string;
-  onChange: (value: string) => void;
-}) {
-  const descId = useId();
-  return (
-    <label>
-      <FieldLabel
-        name={field.name}
-        type="string"
-        required={field.required}
-        description={field.description}
-        descriptionId={descId}
-      />
-      <input
-        required={field.required}
-        spellCheck={false}
-        aria-label={field.name}
-        aria-describedby={field.description ? descId : undefined}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-      />
-    </label>
   );
 }

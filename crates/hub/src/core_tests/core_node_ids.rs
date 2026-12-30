@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use laravel::config::Env;
-use orbit_hub_core::db::{hub_names, node_ids::upgrade, node_wire, replicas};
+use orbit_hub_core::db::{hub_names, node_ids::upgrade, node_wire};
 use orbit_hub_core::node_id::NodeId;
 use rusqlite::{Connection, types::Value};
 
@@ -191,9 +191,7 @@ fn former(path: &Path) {
         // These tests are about the identities alone. What builds on them has its own
         // (`what_builds_on_the_identities_survives_the_way_back`).
         let done = "INSERT INTO migrations (migration, batch) VALUES (?1, 0)";
-        // The labels go with the identities on the way back, so that release has none.
-        let kept = |migration: &&str| *migration != replicas::LABELS_MIGRATION;
-        for migration in app::ON_IDENTITIES.into_iter().filter(kept) {
+        for migration in built_later() {
             db.execute(done, [migration]).unwrap();
         }
         db.execute_batch(&format!(
@@ -298,9 +296,15 @@ pub(super) fn undo(path: &Path) {
     }));
 }
 
-/// The next start of the [`former`] Hub also makes what strict access needs.
+/// What builds on the identities, other than the transports of the orders: strict access and everything since.
+fn built_later() -> impl Iterator<Item = &'static str> {
+    let later = |migration: &&str| *migration > node_wire::MIGRATION;
+    app::built_on_identities().into_iter().filter(later)
+}
+
+/// The next start of the [`former`] Hub also makes what builds on the identities.
 fn with_access(db: &Connection) {
-    for migration in app::ON_IDENTITIES {
+    for migration in built_later() {
         let forget = "DELETE FROM migrations WHERE migration = ?1";
         db.execute(forget, [migration]).unwrap();
     }
@@ -322,6 +326,11 @@ fn what_builds_on_the_identities_survives_the_way_back() {
          INSERT INTO firewall_held_paths (operation_id, node, consumer_node, service, zone, port, protocol, path)
              SELECT 'o', a.id, b.id, 's', 'wireguard', 1, 'tcp', 'host' FROM nodes a, nodes b
              WHERE a.name = 'n1' AND b.name = 'n2';
+         INSERT INTO instance_unfinished_environments (id, operation_id, instance_id, written, created_at, side)
+             SELECT 9001, 'u', MIN(id), 'sealed', 't', 'web' FROM instances;
+         INSERT INTO firewall_held_paths (operation_id, node, consumer_node, service, zone, port, protocol, path, unfinished_id)
+             SELECT 'u', a.id, b.id, 's', 'wireguard', 2, 'tcp', 'host', 9001 FROM nodes a, nodes b
+             WHERE a.name = 'n1' AND b.name = 'n2';
          INSERT INTO websocket_apps (id, name, app_id, key, secret, credential_generation, created_at, revision)
              SELECT 7001, 'chat', '1', 'k', 's', 1, 't', 1;
          INSERT INTO websocket_app_targets (instance_id, websocket_app_id, created_at, updated_at)
@@ -339,7 +348,8 @@ fn what_builds_on_the_identities_survives_the_way_back() {
     let rows = |db: &Connection| {
         texts(
             db,
-            "SELECT node || ' ' || consumer_node FROM firewall_held_paths
+            "SELECT node || ' ' || consumer_node || ifnull(' ' || unfinished_id, '') FROM firewall_held_paths
+             UNION ALL SELECT id || ' ' || written || ' ' || side FROM instance_unfinished_environments
              UNION ALL SELECT node || ' ' || role FROM node_roles_served WHERE role = 'proof'
              UNION ALL SELECT listener_node || ' ' || worker_listener_node FROM websocket_app_targets
              UNION ALL SELECT side FROM websocket_unresolved_listeners
@@ -356,6 +366,8 @@ fn what_builds_on_the_identities_survives_the_way_back() {
     let db = open(&path);
     let named = [
         "n1 n2",
+        "n1 n2 9001",
+        "9001 sealed web",
         "n1 proof",
         "n1 n2",
         "web",
@@ -369,6 +381,21 @@ fn what_builds_on_the_identities_survives_the_way_back() {
     let db = open(&path);
     let ids = |names: &[String]| names.iter().map(|row| row.len()).collect::<Vec<_>>();
     assert_eq!(ids(&rows(&db)), ids(&identified));
+    sound(&db);
+
+    // The upgraded database still finds the paths of an unfinished environment by their index, and they go with it alone.
+    let plan: String = db
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT id FROM firewall_held_paths WHERE unfinished_id = 9001",
+            [],
+            |row| row.get(3),
+        )
+        .unwrap();
+    assert!(plan.contains("firewall_held_paths_unfinished"), "{plan}");
+    db.execute_batch("PRAGMA foreign_keys = ON; DELETE FROM instance_unfinished_environments;")
+        .unwrap();
+    let left = "SELECT port || ifnull(unfinished_id, '') FROM firewall_held_paths";
+    assert_eq!(texts(&db, left), ["1"]);
     sound(&db);
 }
 
@@ -806,7 +833,7 @@ fn a_reference_that_means_no_single_node_stops_the_upgrade() {
     let dir = tempfile::tempdir().unwrap();
     for (number, (statement, reason)) in [
         ("UPDATE vpn SET hub_node = 'ghost'", "vpn.hub_node names node \"ghost\""),
-        ("UPDATE private_dns_records SET requester = 'ghost'", "private_dns_records.requester"),
+        ("UPDATE private_dns_records SET requester = 'unknown'", "private_dns_records.requester"),
         ("UPDATE metrics_stack SET node = 'ghost'", "metrics_stack.node"),
         ("UPDATE analytics_stack SET node = 'ghost'", "analytics_stack.node"),
         ("UPDATE task_project_runners SET node = 'ghost'", "task_project_runners.node"),
@@ -1005,7 +1032,11 @@ fn a_record_from_before_a_younger_node_stops_the_upgrade() {
 fn a_record_that_an_earlier_node_may_have_left_stops_the_upgrade() {
     let dir = tempfile::tempdir().unwrap();
     for (number, (statement, record)) in [
-        ("UPDATE task_project_runners SET node = 'again'", "task_project_runners.node"),
+        (
+            "UPDATE projects SET created_at = '2026-12-17 00:00:00+00:00';
+             UPDATE task_project_runners SET node = 'again'",
+            "task_project_runners.node",
+        ),
         ("UPDATE metrics_stack SET node = 'again'", "metrics_stack.node"),
         ("UPDATE analytics_stack SET node = 'again'", "analytics_stack.node"),
         ("UPDATE instance_replicas SET source = 'again'", "instance_replicas.source"),
@@ -1409,4 +1440,185 @@ fn what_records_the_past_keeps_the_name_of_a_node_that_is_gone() {
             "{table}"
         );
     }
+}
+
+/// A project created after a name was vacated (or renamed to) owns its runner hint; an imported DNS
+/// override written by `vpn:import` after a node took its name belongs to that node, while one
+/// imported before or at the vacate stops the upgrade.
+#[test]
+fn project_runner_and_imported_dns_follow_the_node_that_held_the_name_then() {
+    let dir = tempfile::tempdir().unwrap();
+    for (evidence, vacated) in VACATED.into_iter().enumerate() {
+        // Project created after `mac` was vacated at 2026-12-20 00:00:00: runner follows `mac`.
+        let path = dir.path().join(format!("runner-after-{evidence}.db"));
+        let db = with_mac(
+            &path,
+            &format!(
+                "{vacated}
+                 UPDATE projects SET created_at = '2026-12-20 00:00:01+00:00';
+                 UPDATE task_project_runners SET node = 'mac';"
+            ),
+        );
+        start(&path).unwrap();
+        assert_eq!(
+            texts(&db, "SELECT node FROM task_project_runners"),
+            texts(&db, "SELECT id FROM nodes WHERE name = 'mac'")
+        );
+
+        // Project created at the exact vacate moment: still refused.
+        let path = dir.path().join(format!("runner-at-{evidence}.db"));
+        let db = with_mac(
+            &path,
+            &format!(
+                "{vacated}
+                 UPDATE projects SET created_at = '2026-12-20 00:00:00+00:00';
+                 UPDATE task_project_runners SET node = 'mac';"
+            ),
+        );
+        assert_stopped(&path, &db, "task_project_runners.node");
+
+        // `vpn:import` ran after `mac` was vacated: imported override follows `mac`.
+        let path = dir.path().join(format!("dns-after-{evidence}.db"));
+        let db = with_mac(
+            &path,
+            &format!(
+                "{vacated}
+                 INSERT INTO activities (request_id, command, method, path, status, created_at)
+                    VALUES ('imp', 'vpn:import', 'POST', '/api/v1/vpn/import', 'succeeded', '2026-12-20 00:00:01+00:00');
+                 UPDATE private_dns_records SET requester = 'mac';"
+            ),
+        );
+        start(&path).unwrap();
+        assert_eq!(
+            texts(&db, "SELECT requester FROM private_dns_records"),
+            texts(&db, "SELECT id FROM nodes WHERE name = 'mac'")
+        );
+
+        // `vpn:import` ran at or before `mac` was vacated: still refused.
+        let path = dir.path().join(format!("dns-before-{evidence}.db"));
+        let db = with_mac(
+            &path,
+            &format!(
+                "{vacated}
+                 INSERT INTO activities (request_id, command, method, path, status, created_at)
+                    VALUES ('imp', 'vpn:import', 'POST', '/api/v1/vpn/import', 'succeeded', '2026-12-20 00:00:00+00:00');
+                 UPDATE private_dns_records SET requester = 'mac';"
+            ),
+        );
+        assert_stopped(&path, &db, "private_dns_records.requester");
+    }
+
+    // A replacement node created after `vpn:import` still stops the upgrade (neither deleted nor adopted).
+    let path = dir.path().join("dns-replaced-after-import.db");
+    former(&path);
+    let db = open(&path);
+    db.execute_batch(
+        "DELETE FROM node_removals;
+         INSERT INTO nodes (name, host, created_at) VALUES ('ghost', 'h', '2026-12-20 00:00:00+00:00');
+         INSERT INTO activities (request_id, command, method, path, status, created_at)
+            VALUES ('imp', 'vpn:import', 'POST', '/api/v1/vpn/import', 'succeeded', '2026-12-19 00:00:00+00:00');
+         UPDATE private_dns_records SET requester = 'ghost';",
+    )
+    .unwrap();
+    let before = contents(&db);
+    let refused = start(&path).unwrap_err();
+    assert!(
+        refused.contains("private_dns_records.requester names node \"ghost\""),
+        "{refused}"
+    );
+    assert_eq!(contents(&db), before);
+}
+
+/// Pre-`node_ids` node removal left removed nodes' imported private DNS overrides behind; the
+/// upgrade deletes those orphaned rows while keeping global, peer, and live node overrides.
+#[test]
+fn orphaned_private_dns_records_of_removed_nodes_are_deleted_on_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("orphaned-dns.db");
+    former(&path);
+    let db = open(&path);
+    db.execute_batch(
+        "INSERT INTO vpn_peers VALUES ('peer', '10.44.0.20', 'k', 't');
+         INSERT INTO private_dns_records (kind, name, address, requester) VALUES
+            ('record', 'global.orbit', '10.44.0.3', ''),
+            ('record', 'reverb.orbit', '10.44.0.3', 'ghost'),
+            ('record', 'reverb.orbit', '10.44.0.3', 'peer');",
+    )
+    .unwrap();
+    start(&path).unwrap();
+    let n1 = texts(&db, "SELECT id FROM nodes WHERE name = 'n1'");
+    let mut requesters = texts(
+        &db,
+        "SELECT requester FROM private_dns_records ORDER BY requester",
+    );
+    let mut expected = vec![String::new(), n1[0].clone(), "peer".to_owned()];
+    expected.sort();
+    requesters.sort();
+    assert_eq!(requesters, expected);
+}
+
+/// Pre-squash schemas aligned columns in `CREATE TABLE nodes` with extra whitespace (e.g.
+/// `name       TEXT PRIMARY KEY,`). Upgrading to IDs, undoing back to names, and re-upgrading
+/// must handle that DDL cleanly without dropping the `id` column.
+#[test]
+fn nodes_table_with_aligned_whitespace_ddl_upgrades_and_undoes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aligned-ddl.db");
+    former(&path);
+    let db = open(&path);
+    let original_ddl: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'nodes'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let aligned_ddl =
+        original_ddl.replacen("name TEXT PRIMARY KEY,", "name       TEXT PRIMARY KEY,", 1);
+    assert_ne!(aligned_ddl, original_ddl);
+    let aligned_tmp = aligned_ddl.replacen("CREATE TABLE nodes", "CREATE TABLE nodes_aligned", 1);
+    db.execute_batch(&format!(
+        "PRAGMA foreign_keys = OFF;
+         {aligned_tmp};
+         INSERT INTO nodes_aligned SELECT * FROM nodes;
+         DROP TABLE nodes;
+         ALTER TABLE nodes_aligned RENAME TO nodes;
+         PRAGMA foreign_keys = ON;"
+    ))
+    .unwrap();
+    drop(db);
+
+    start(&path).unwrap();
+    let db = open(&path);
+    assert!(texts(&db, r#"SELECT "table" FROM pragma_foreign_key_check"#).is_empty());
+    let upgraded_cols = texts(
+        &db,
+        "SELECT name FROM pragma_table_info('nodes') ORDER BY cid",
+    );
+    assert_eq!(upgraded_cols[0], "id");
+    assert_eq!(upgraded_cols[1], "name");
+    assert_eq!(
+        texts(&db, "SELECT name FROM nodes ORDER BY name"),
+        vec!["again", "n1", "n2"]
+    );
+    drop(db);
+
+    undo(&path);
+    let db = open(&path);
+    assert!(texts(&db, r#"SELECT "table" FROM pragma_foreign_key_check"#).is_empty());
+    let undone_cols = texts(
+        &db,
+        "SELECT name FROM pragma_table_info('nodes') ORDER BY cid",
+    );
+    assert_eq!(undone_cols[0], "name");
+    assert!(!undone_cols.contains(&"id".to_owned()));
+    drop(db);
+
+    start(&path).unwrap();
+    let db = open(&path);
+    assert!(texts(&db, r#"SELECT "table" FROM pragma_foreign_key_check"#).is_empty());
+    assert_eq!(
+        texts(&db, "SELECT name FROM nodes ORDER BY name"),
+        vec!["again", "n1", "n2"]
+    );
 }

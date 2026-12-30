@@ -147,6 +147,7 @@ async fn drafted(group: &Row, verdict: Value) {
         last_progress_at: None,
         baseline_progress: None,
         progress: None,
+        checkpoint: None,
         ended_at: None,
     };
     workflow.review.draft = Some(Draft {

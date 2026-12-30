@@ -739,6 +739,12 @@ impl ConnMacApp {
         cx.notify();
     }
 
+    /// Gives the keyboard to the search box.
+    pub(crate) fn focus_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.sidebar_search_input
+            .update(cx, |input, cx| input.focus(window, cx));
+    }
+
     /// Opens a search result and ends the search (`selectThreadSearchResult`). The keyboard
     /// stays where it was.
     fn open_search_result(

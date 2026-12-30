@@ -5,8 +5,8 @@ use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, MouseButton, TestAppContext};
 
 use super::{
-    center_by_label, kitchen_sink_shell, kitchen_sink_thread, mount_app, two_project_shell,
-    type_into_composer,
+    center_by_label, kitchen_sink_shell, kitchen_sink_thread, mount_app, mount_app_with_server,
+    render_twice, two_project_shell, type_into_composer,
 };
 
 #[gpui_kit::test]
@@ -405,6 +405,155 @@ fn a_thread_with_unsent_input_shows_the_pen_and_discards_with_undo(cx: &mut Test
             "undo brings the unsent input back"
         );
     });
+}
+
+/// The controls of a hovered row with unsent input stand apart: each takes the presses in its own
+/// 24px, up to the edge it has beside the next one, and only it does.
+#[gpui_kit::test]
+fn the_controls_of_a_row_with_unsent_input_take_only_their_own_presses(cx: &mut TestAppContext) {
+    use gpui_kit::{point, px, size};
+    use std::time::Duration;
+
+    cx.executor().allow_parking();
+    let (http_base_url, tags, commands) = super::queue_tray::spawn_dispatch_server();
+    let (window, app) = mount_app_with_server(
+        cx,
+        Some(crate::live::StartupServer {
+            config: conn_client::ServerConfig {
+                http_base_url,
+                credential: conn_client::Credential::Bearer("test-token".to_owned()),
+            },
+            label: None,
+            orbit_server_id: None,
+        }),
+    );
+    super::wait_for_tag(&tags, "subscribeServerConfig");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.toggle_settled_shelf(cx);
+        });
+    });
+
+    // Whether `thread`'s own row has the pen mark.
+    let unsent = |window: &gpui_kit::Window, thread: &str| {
+        let mark = window
+            .find_by_label(&format!("Thread mark: {thread}"))
+            .bounds();
+        window.find_all_by_label("Unsent draft").iter().any(|pen| {
+            let at = pen.bounds().center().y;
+            at > mark.top() && at < mark.bottom()
+        })
+    };
+
+    for (thread, controls) in [
+        (
+            "thread-pinned",
+            &["Discard draft", "Settle thread", "Unpin thread"][..],
+        ),
+        ("thread-failed", &["Discard draft", "Settle thread"]),
+        ("thread-settled-1", &["Discard draft", "Un-settle thread"]),
+    ] {
+        for pressed in controls {
+            for at_right_edge in [false, true] {
+                // The reply is left in the thread; another one is open.
+                for id in [thread, "thread-waiting"] {
+                    cx.update(|cx| {
+                        app.update(cx, |app, cx| {
+                            app.set_thread_for_test(id.to_owned(), ThreadState::new(id), cx);
+                        });
+                    });
+                    render_twice(cx, window);
+                    if id == thread {
+                        type_into_composer(cx, window, &app, "reply I have not sent");
+                    }
+                }
+                let place = format!("{thread}, {pressed}, right edge: {at_right_edge}");
+                cx.update_window(window, |_, window, cx| {
+                    let row = window
+                        .find_by_label(&format!("Thread mark: {thread}"))
+                        .bounds();
+                    window.pointer_move(row.center(), None, cx);
+                    window.render_frame(cx);
+                    assert!(unsent(window, thread), "{place}");
+                    let targets: Vec<_> = controls
+                        .iter()
+                        .map(|label| {
+                            let found: Vec<_> = window
+                                .find_all_by_label(label)
+                                .into_iter()
+                                .map(|control| control.bounds())
+                                .filter(|b| b.top() < row.bottom() && b.bottom() > row.top())
+                                .collect();
+                            assert_eq!(found.len(), 1, "{place}: one {label}");
+                            assert_eq!(found[0].size, size(px(24.0), px(24.0)), "{place}");
+                            found[0]
+                        })
+                        .collect();
+                    for pair in targets.windows(2) {
+                        assert_eq!(pair[1].left() - pair[0].right(), px(2.0), "{place}");
+                    }
+                    let new_thread = window.find("sidebar-new-thread").bounds();
+                    let last = targets.last().expect("a control");
+                    assert_eq!(last.center().x, new_thread.center().x, "{place}");
+
+                    let at = controls
+                        .iter()
+                        .position(|label| label == pressed)
+                        .expect("listed");
+                    let target = targets[at];
+                    let x = if at_right_edge {
+                        target.right() - px(0.5)
+                    } else {
+                        target.left() + px(0.5)
+                    };
+                    let press = point(x, target.center().y);
+                    window.pointer_move(press, None, cx);
+                    window.pointer_down(press, MouseButton::Left, cx);
+                    window.pointer_up(press, MouseButton::Left, cx);
+                    window.render_frame(cx);
+                    window.render_frame(cx);
+                })
+                .expect("the window is open");
+
+                let expected = match *pressed {
+                    "Settle thread" => Some("thread.settle"),
+                    "Un-settle thread" => Some("thread.unsettle"),
+                    "Unpin thread" => Some("thread.unpin"),
+                    _ => None,
+                };
+                if let Some(expected) = expected {
+                    let command = (0..250)
+                        .find_map(|_| {
+                            cx.run_until_parked();
+                            commands.recv_timeout(Duration::from_millis(20)).ok()
+                        })
+                        .unwrap_or_else(|| panic!("{place}: no command"));
+                    assert_eq!(command["type"], expected, "{place}");
+                    assert_eq!(command["threadId"], thread, "{place}");
+                }
+                cx.run_until_parked();
+                assert!(
+                    commands.recv_timeout(Duration::from_millis(50)).is_err(),
+                    "{place}: no other command"
+                );
+                render_twice(cx, window);
+                cx.update_window(window, |_, window, _| {
+                    assert_eq!(
+                        unsent(window, thread),
+                        expected.is_some(),
+                        "{place}: only Discard clears the reply"
+                    );
+                })
+                .expect("the window is open");
+                assert_eq!(
+                    super::open_thread(cx, &app).as_deref(),
+                    Some("thread-waiting"),
+                    "{place}: the row did not open"
+                );
+            }
+        }
+    }
 }
 
 #[gpui_kit::test]

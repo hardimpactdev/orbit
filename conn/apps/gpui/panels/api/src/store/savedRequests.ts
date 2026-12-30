@@ -1,7 +1,8 @@
 // Saved requests live in the desktop app's file, keyed by project id like the native panel, and
 // reach this page only through the host's bridge for the project it shows. Drafts are bound to an
 // owner AND a project, so one project's drafts are never shown, saved or sent under another.
-// Without a bridge or a project they stay in memory; auth settings are never saved.
+// Without a bridge or a project they stay in memory. Auth settings are never saved, nor are the rows
+// of a form that are off: the file has only its body.
 import { parseQueryParamsFromUrl } from "@/lib/utils";
 import { createDraft, defaultAuth, type OwnerBucket, useApiPanelStore } from "@/store/apiStore";
 import type { ApiRequestDraft, BodyMode, ConnPanelBridgeConfig, KeyValueRow } from "@/types";
@@ -88,6 +89,7 @@ export function fromSavedRequest(saved: SavedRequest): ApiRequestDraft {
     headers: saved.headers.map((row) => ({ ...row })),
     bodyMode: isBodyMode(saved.bodyMode) ? saved.bodyMode : "raw",
     body: saved.body,
+    form: [],
     auth: defaultAuth(),
   };
 }
@@ -207,7 +209,7 @@ function applyAck(
     if (!theirs) continue;
     const next =
       pageJson(fromSavedRequest(theirs)) === pageJson(tab) ? tab : fromSavedRequest(theirs);
-    const kept = next === tab ? tab : { ...next, auth: tab.auth };
+    const kept = next === tab ? tab : { ...next, form: tab.form, auth: tab.auth };
     tabs.push(kept);
     shown[kept.id] = pageJson(kept);
   }

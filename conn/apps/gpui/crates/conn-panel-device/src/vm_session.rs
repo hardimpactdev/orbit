@@ -1,7 +1,7 @@
 //! One Remote Control session of the window's pool, and what ends, parks and resumes it.
 //!
 //! The panel keeps one [`RemoteControlSession`] per target it opened, whichever thread did. An
-//! entry outlives its socket, so the target's display mode and the reason it ended stay:
+//! entry outlives its socket, so the reason it ended stays:
 //!
 //! - **shown**: `stream` runs, `park_timer` is `None`;
 //! - **parked**: `stream` runs without video, until `park_timer` or an eviction closes it;
@@ -18,10 +18,14 @@ use gpui_kit::Task;
 
 use super::vm_paste::PasteQueue;
 use super::vm_stream::{
-    HeldKeys, ScreenTarget, VmConfig, VmDisplayMode, VmFrame, VmHello, VmStatus, VmStreamHandle,
-    diagnostic, ends_with_presence, is_resize,
+    HeldKeys, ScreenTarget, VmConfig, VmFrame, VmHello, VmStatus, VmStreamHandle, diagnostic,
+    ends_with_presence, is_resize,
 };
 use super::vm_stream_stats::VmStreamStats;
+
+/// Why a Mac's desktop does not fill the panel.
+pub(super) const CANNOT_RESIZE: &str =
+    "Remote Control on this Mac cannot resize its display, so it is fitted instead.";
 
 /// How many targets stay parked besides the shown one. One more closes the least recently used.
 pub(super) const MAX_PARKED_REMOTE_SESSIONS: usize = 6;
@@ -87,10 +91,11 @@ pub(super) struct RemoteControlSession {
     pub(super) painted: Rc<Cell<Option<(u64, u64)>>>,
     pub(super) config: Option<VmConfig>,
     pub(super) hello: Option<VmHello>,
-    pub(super) mode: VmDisplayMode,
-    /// Whether this socket was asked for the chosen mode yet (again after a reconnect).
+    /// Why the display did not take the size last asked for, until it takes one.
+    pub(super) resize_error: Option<String>,
+    /// Whether this socket said `hello`, and so may be asked for a size (again after a reconnect).
     pub(super) configured: bool,
-    /// The display size Dynamic last asked this socket for, in points.
+    /// The display size last asked of this socket, in points.
     pub(super) requested_size: Option<(u32, u32)>,
     /// The session just resumed: the first viewport size after it goes out without the debounce.
     pub(super) size_due: bool,
@@ -136,7 +141,7 @@ impl RemoteControlSession {
             painted: Rc::new(Cell::new(None)),
             config: None,
             hello: None,
-            mode: VmDisplayMode::default(),
+            resize_error: None,
             configured: false,
             requested_size: None,
             size_due: false,
@@ -173,9 +178,14 @@ impl RemoteControlSession {
 
     /// Whether the Mac's display should change to the viewport's `size`.
     pub(super) fn follows_viewport(&self, size: (u32, u32)) -> bool {
-        self.mode == VmDisplayMode::Dynamic
-            && self.configured
-            && is_resize(self.requested_size, size)
+        self.configured && is_resize(self.requested_size, size)
+    }
+
+    /// Whether the note says why the picture is fitted.
+    pub(super) fn notes_fit(&self) -> bool {
+        self.note
+            .as_deref()
+            .is_some_and(|note| note == CANNOT_RESIZE || self.resize_error.as_deref() == Some(note))
     }
 
     pub(super) fn send(&self, message: ScreenClientMessage) -> bool {
@@ -240,6 +250,7 @@ impl RemoteControlSession {
         self.note = None;
         self.configured = false;
         self.requested_size = None;
+        self.resize_error = None;
         self.size_due = false;
         self.config = None;
         self.frame = None;

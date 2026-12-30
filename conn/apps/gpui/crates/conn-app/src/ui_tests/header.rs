@@ -98,7 +98,11 @@ fn header_details_card_and_overlays_open_render_and_dismiss(cx: &mut TestAppCont
         Ok(pt) => pt,
         Err(err) => panic!("failed to locate header.thread-details: {err}"),
     };
+    let chat = cx.read(|cx| app.read(cx).chat_for_test());
     let _ = cx.update_window(window, |_, window, cx| {
+        chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
+        window.render_frame(cx);
+        let composer = window.focused(cx).expect("the composer has the keyboard");
         window.pointer_move(details_btn, None, cx);
         window.pointer_down(details_btn, MouseButton::Left, cx);
         window.pointer_up(details_btn, MouseButton::Left, cx);
@@ -112,6 +116,11 @@ fn header_details_card_and_overlays_open_render_and_dismiss(cx: &mut TestAppCont
         assert!(
             !has_label(window, cx, "Thread details"),
             "Escape must dismiss Thread details card"
+        );
+        assert_eq!(
+            window.focused(cx),
+            Some(composer),
+            "Escape gives the keyboard back to what had it"
         );
     });
 
@@ -170,6 +179,147 @@ fn header_details_card_and_overlays_open_render_and_dismiss(cx: &mut TestAppCont
     });
 }
 
+/// The kitchen-sink shell with `count` finished children of the selected thread, more than fit in
+/// a short window.
+fn shell_with_children(count: usize) -> conn_state::ShellState {
+    let mut shell = kitchen_sink_shell();
+    for n in 0..count {
+        let id = format!("thread-child-{n}");
+        let title = format!("Child agent {n}");
+        let mut child = super::make_thread_shell(super::ThreadSeedSpec {
+            id: &id,
+            project_id: "proj-parity",
+            title: &title,
+            status: "completed",
+            activity_run_status: None,
+            pinned_at: None,
+            settled_at: None,
+            pending_kind: None,
+        });
+        child.lineage.parent_thread_id = Some("thread-selected".to_owned());
+        shell.threads.push(child);
+    }
+    shell
+}
+
+/// The card stands 4px from the thread card's top and right edges with and without a panel beside
+/// it, narrows with a 280px thread, and in a short window scrolls to its last action. A press on it
+/// never reaches the thread below.
+#[gpui_kit::test]
+fn header_details_card_stays_in_the_threads_corner_and_scrolls_in_a_short_window(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{ScrollDelta, point, px, size};
+    const CHILDREN: usize = 14;
+    const SHORT_PX: f32 = 480.0;
+
+    let (window, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(shell_with_children(CHILDREN), cx);
+            app.set_thread_for_test("thread-selected".to_owned(), kitchen_sink_thread(), cx);
+        });
+    });
+    super::render_frames(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.click("header-thread-details", cx)
+    })
+    .expect("mounted window");
+
+    let toggle_panel = |cx: &mut TestAppContext| {
+        cx.update(|cx| app.update(cx, |app, cx| app.toggle_right_panel(cx)));
+        super::render_frames(cx, window);
+    };
+    let bounds = |cx: &mut TestAppContext, id: &str| {
+        cx.update_window(window, |_, window, _| window.find(id.to_owned()).bounds())
+            .expect("mounted window")
+    };
+    // The thread card's right edge is 4px from the window's, or at the gap before the panel.
+    let assert_in_corner = |cx: &mut TestAppContext, margin: f32, width: f32, at: &str| {
+        let column = bounds(cx, "conn-chat-column");
+        let card = bounds(cx, "thread-details-card");
+        assert_eq!(f32::from(card.top()), 44.0 + 4.0, "{at}");
+        assert_eq!(
+            f32::from(column.right() - card.right()),
+            margin + 4.0,
+            "{at}"
+        );
+        assert_eq!(f32::from(card.size.width), width, "{at}");
+        assert!(card.left() > column.left(), "{at}: {card:?} in {column:?}");
+    };
+    super::render_frames(cx, window);
+    assert_in_corner(cx, 4.0, 280.0, "no neighbor");
+    toggle_panel(cx);
+    assert_in_corner(cx, 0.0, 280.0, "beside a panel");
+    toggle_panel(cx);
+    assert_in_corner(cx, 4.0, 280.0, "the panel closed again");
+
+    // The panel takes all it can: the thread keeps its 280px.
+    toggle_panel(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.toggle_details_previous_agents(cx);
+            app.set_right_panel_width_for_test(
+                super::TEST_WINDOW_WIDTH - conn_state::SIDEBAR_DEFAULT_WIDTH - 8.0 - 280.0,
+                cx,
+            );
+        });
+    });
+    cx.simulate_window_resize(window, size(px(super::TEST_WINDOW_WIDTH), px(SHORT_PX)));
+    super::render_frames(cx, window);
+    assert_eq!(
+        f32::from(bounds(cx, "conn-chat-column").size.width),
+        280.0,
+        "the thread at its narrowest"
+    );
+    assert_in_corner(cx, 0.0, 256.0, "a 280px thread");
+    let card = bounds(cx, "thread-details-card");
+    assert_eq!(
+        f32::from(card.bottom()),
+        SHORT_PX - 4.0 - 16.0,
+        "it ends 16px before the thread card's bottom"
+    );
+
+    // A press on the card where it lies over the composer stays on the card.
+    let last = format!("thread-details-previous-{}", CHILDREN - 1);
+    let root = cx.read(|cx| app.read(cx).root_focus_for_test());
+    let composer = bounds(cx, "chat-composer-card");
+    cx.update_window(window, |_, window, cx| {
+        let at = point(card.left() + px(3.0), card.bottom() - px(12.0));
+        assert!(composer.contains(&at), "{at:?} over {composer:?}");
+        assert!(root.is_focused(window), "the card opened with the root");
+        window.pointer_move(at, None, cx);
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+        window.render_frame(cx);
+        assert!(root.is_focused(window), "the composer took no press");
+
+        let below = window.find(last.clone()).bounds();
+        assert!(below.top() > card.bottom(), "{below:?} starts out of view");
+        window.scroll(
+            "thread-details-card",
+            ScrollDelta::Pixels(point(px(0.0), px(-5_000.0))),
+            cx,
+        );
+        window.render_frame(cx);
+        let row = window.find(last.clone()).bounds();
+        assert!(
+            row.top() >= card.top() && row.bottom() <= card.bottom() - px(10.0),
+            "the last action {row:?} is whole inside {card:?}"
+        );
+        window.click(last.clone(), cx);
+        window.render_frame(cx);
+    })
+    .expect("mounted window");
+    let opened = cx.read(|cx| app.read(cx).selected_thread_for_test().map(str::to_owned));
+    assert!(
+        opened
+            .as_deref()
+            .is_some_and(|id| id.starts_with("thread-child-")),
+        "the last action opens its thread, not {opened:?}"
+    );
+}
+
 #[gpui_kit::test]
 fn thread_details_panel_persists_open_and_closed_state_across_thread_switches(
     cx: &mut TestAppContext,
@@ -223,6 +373,18 @@ fn thread_details_panel_persists_open_and_closed_state_across_thread_switches(
         assert!(
             has_label(window, cx, "Thread details"),
             "Thread details panel must stay open when switching threads"
+        );
+        let (column, card) = (
+            window.find("conn-chat-column").bounds(),
+            window.find("thread-details-card").bounds(),
+        );
+        assert_eq!(
+            (
+                f32::from(column.right() - card.right()),
+                f32::from(card.top())
+            ),
+            (8.0, 48.0),
+            "the card keeps its corner for the next thread"
         );
     });
     assert_eq!(

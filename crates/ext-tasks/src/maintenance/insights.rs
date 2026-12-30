@@ -219,7 +219,7 @@ const FAILED_RUNS: i64 = 100;
 /// Why agent runs of top-level tasks failed in the window, by typed reason.
 ///
 /// `active`, `cleared` and `total` split the `turn_failed` flags of [`AttentionCauses`], one reason per flag, so each map
-/// adds up to that count. A flag Conn gave no reason for, or from before reasons were kept, is `unknown`. `retried` and
+/// adds up to that count. A flag whose run Conn gave no reason for, or from before reasons were kept, is `unknown`. `retried` and
 /// `recovered` count failed runs instead: those Orbit continued without a flag, and those of a streak that ended in a
 /// successful turn. Neither is an attention cause.
 #[derive(Debug, Default, PartialEq, Serialize)]
@@ -229,7 +229,7 @@ struct TurnFailures {
     total: BTreeMap<String, u64>,
     retried: BTreeMap<String, u64>,
     recovered: BTreeMap<String, u64>,
-    /// The newest failed runs of the window, at most [`FAILED_RUNS`], newest first.
+    /// The newest failed Conn runs of the window, at most [`FAILED_RUNS`], newest first.
     runs: Vec<FailedRun>,
 }
 
@@ -867,10 +867,18 @@ fn json(value: &impl Serialize) -> laravel::Result<String> {
 
 /// An agent's tokens: input with cache reads and writes, output with reasoning, and the usage its provider counted
 /// apart for subagents. Usage with no turn, or with a turn whose usage is missing, is unknown.
-pub(crate) fn agent_tokens(usage: Option<&str>) -> Option<u64> {
+fn agent_tokens(usage: Option<&str>) -> Option<u64> {
     let usage: Usage = serde_json::from_str(usage?).ok()?;
+    (usage.turns_without_usage == 0)
+        .then(|| reported_tokens(&usage))
+        .flatten()
+}
+
+/// The same tokens as far as the provider reported them: a turn whose usage is missing, such as one that just started,
+/// adds nothing and hides nothing. A live card shows them; the report counts complete usage only.
+pub(crate) fn reported_tokens(usage: &Usage) -> Option<u64> {
     let totals = &usage.totals;
-    (totals.turns > 0 && usage.turns_without_usage == 0).then(|| {
+    (totals.turns > 0).then(|| {
         totals.input_tokens
             + totals.output_tokens
             + totals.other_input_tokens
@@ -1320,7 +1328,7 @@ async fn turn_failures(
         window.end.timestamp_millis(),
     );
     let mut failures = TurnFailures::default();
-    // One row per flag, as `attention_causes` counts them: the newest failed run it was raised for names its reason.
+    // One row per flag, as `attention_causes` counts them: the newest cause recorded for it names its reason.
     let flags = db
         .query(
             "SELECT coalesce((SELECT f.reason FROM task_turn_failures f WHERE f.attention_event_id = e.id
@@ -1381,12 +1389,14 @@ async fn turn_failures(
              WHERE t.parent_id IS NULL AND (?1 IS NULL OR t.project_id = ?1)
                AND unixepoch(f.failed_at, 'subsec') >= ?2 / 1000.0
                AND unixepoch(f.failed_at, 'subsec') < ?3 / 1000.0
+               AND f.run_id NOT LIKE ?5 || '%'
              ORDER BY unixepoch(f.failed_at, 'subsec') DESC, f.id DESC LIMIT ?4",
         )
         .bind(project_id)
         .bind(from)
         .bind(to)
         .bind(FAILED_RUNS)
+        .bind(crate::turn_failures::FLAG)
         .select()
         .await?;
     for row in newest {
@@ -2468,6 +2478,10 @@ mod tests {
         };
         assert_eq!(agent_tokens(Some(&usage(2, 0))), Some(1237));
         assert_eq!(agent_tokens(Some(&usage(2, 1))), None);
+        // A live card still shows what the finished turns reported.
+        let live = |text: String| reported_tokens(&serde_json::from_str(&text).unwrap());
+        assert_eq!(live(usage(2, 1)), Some(1237));
+        assert_eq!(live(usage(0, 1)), None);
         assert_eq!(agent_tokens(Some(&usage(0, 0))), None);
         assert_eq!(agent_tokens(None), None);
     }

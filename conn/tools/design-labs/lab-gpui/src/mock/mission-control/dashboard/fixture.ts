@@ -6,7 +6,7 @@ import { RULES, ruleTitle, type FirewallRule } from "../firewall/fixture";
 import { RECORDS } from "../instances/fixture";
 import { DOCTOR_ISSUES, needsAttention, NODE_RECORDS, nodeStatus, type NodeRecord } from "../nodes/fixture";
 import { isFailed, isTurn, OPERATIONS, targetName } from "../operations/fixture";
-import { healthOf, isProblem, PROCESSES } from "../processes/fixture";
+import { isProblem, PROCESSES, processState } from "../processes/fixture";
 import { ago, now, ownerName } from "../processes/workload";
 import { PROJECT_RECORDS } from "../projects/fixture";
 import { ROUTES } from "../routes/fixture";
@@ -86,10 +86,7 @@ const PROCESS_ROWS: readonly ProcessRow[] = PROCESSES.map((process) => ({
   id: process.id,
   name: process.name,
   where: ownerName(process.owner),
-  state: {
-    words: plain(process.status ?? "not observed"),
-    state: isProblem(process) ? (healthOf(process) === "unexpected" ? "attention" : "failed") : undefined,
-  },
+  state: processState(process),
   desired: process.desired,
   cpu: process.cpu,
   memory: process.memory,
@@ -116,7 +113,7 @@ const SCHEDULE_ROWS: readonly ScheduleRow[] = SCHEDULES.map((schedule) => ({
       ? { words: "Failed", state: "failed" }
       : schedule.enabled
         ? undefined
-        : { words: "Disabled", state: "attention" },
+        : { words: "Disabled" },
   ran: schedule.lastRun,
 }));
 
@@ -149,13 +146,13 @@ function attentionOf(nodes: readonly NodeRecord[], rules: readonly FirewallRule[
         to: { view: "instances", item: record.id },
       }),
     ),
-    ...PROCESS_ROWS.filter((row) => row.state.state).map(
+    ...PROCESS_ROWS.filter((row) => isProblem(PROCESSES.find((process) => process.id === row.id)!)).map(
       (row): AttentionRow => ({
         id: `process-${row.id}`,
         kind: "Process",
         name: row.name,
         where: row.where,
-        state: { ...row.state, words: `${row.state.words}, wanted ${row.desired}` },
+        state: row.state,
         to: { view: "processes", item: row.id },
       }),
     ),
@@ -216,6 +213,10 @@ export function useFleet() {
   }, [nodes, rules]);
 }
 export type Fleet = ReturnType<typeof useFleet>;
+
+/** The operations that started in the past 24 hours, without the agents' turns, as the Operations page lists them. */
+export const startedToday = () =>
+  OPERATIONS.filter((operation) => !isTurn(operation) && operation.started !== undefined && now() - operation.started < DAY).length;
 
 const DAY = 24 * 3600 * 1000;
 /** Machines first, then what serves, then what runs on them, then what happened. */
@@ -282,7 +283,7 @@ function issuesOf(attention: readonly AttentionRow[]) {
   const sorted = all.sort((a, b) => RANK.indexOf(a.kind) - RANK.indexOf(b.kind));
   return {
     critical: sorted.filter((row) => row.state.state === "failed"),
-    warnings: sorted.filter((row) => row.state.state === "attention"),
+    warnings: sorted.filter((row) => row.state.state !== "failed"),
   };
 }
 

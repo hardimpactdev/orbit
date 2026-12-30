@@ -1271,3 +1271,52 @@ async fn a_planned_change_is_checked_and_never_kept(app: Application) {
     assert!(error.contains("the private DNS does not answer"), "{error}");
     assert_eq!(members().await, ["dev", "strict"]);
 }
+
+/// Each consumer of a server that moves gets in on the network of its attachment, and only there. One that no record could let in at
+/// the destination stops the move to a strict node. A legacy node admits it as it always did, and nothing waits for it.
+#[laravel::test(app = app)]
+async fn a_moved_server_admits_each_consumer_on_its_own_network(app: Application) {
+    let state = fleet(&app).await;
+    for (name, last) in [("strict", 10), ("legacy", 11), ("dev", 12)] {
+        lan(name, last).await;
+    }
+    let shop = database("legacy", 5432, "10.44.0.11", Some("192.168.6.11")).await;
+    let server = ddb::get_server("pg-legacy-5432").await.unwrap().unwrap().id;
+    let now = chrono::Utc::now();
+    let on_dev = instance_on("dev", "shop", "laravel-app", "active").await;
+    let on_other = instance_on("other", "blog", "laravel-app", "active").await;
+    ddb::set_target_network(on_dev, "DB", shop, ddb::Network::Lan, now)
+        .await
+        .unwrap();
+    ddb::set_target(on_other, "DB", shop, now).await.unwrap();
+    refresh(&state).await;
+    let moves = async |to: &'static str, address: &'static str| {
+        run(&state, move |state| async move {
+            open_moving_server(&state, server, to, address).await?;
+            let lan = admitted(&state, "strict", [192, 168, 6, 12]);
+            let wireguard = [DEV, OTHER].map(|ip| admitted(&state, "strict", ip));
+            Ok(json!([lan, wireguard]))
+        })
+        .await
+    };
+    let op = moves("strict", "10.44.0.10").await;
+    succeeded(&op, "both get in");
+    assert_eq!(op.result, Some(json!([[5432], [[], [5432]]])));
+    assert_eq!(paths().await, []);
+    refresh(&state).await;
+
+    // At an address the destination does not have, and over a LAN that the consumer is not on.
+    failed(&moves("strict", "10.44.0.99").await, NOT_OPEN, "10.44.0.99");
+    ddb::set_target_network(on_other, "DB", shop, ddb::Network::Lan, now)
+        .await
+        .unwrap();
+    failed(&moves("strict", "10.44.0.10").await, NOT_OPEN, "node other");
+    assert_eq!(paths().await, []);
+
+    db::firewall::set_access("strict", Access::Legacy)
+        .await
+        .unwrap();
+    let sent = orders(&state);
+    succeeded(&moves("strict", "10.44.0.10").await, "legacy");
+    assert_eq!(orders(&state), sent);
+}

@@ -286,6 +286,22 @@ pub struct InstanceFacts {
     pub vm_template: Option<String>,
 }
 
+/// What one more Linux task Instance asks of a node's `task_slots`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskSlots {
+    /// The slots already taken on the node.
+    pub used: usize,
+    /// The slots the task Instance needs: `2` when its Project has a `nested_fleet`, else `1`.
+    pub needed: usize,
+}
+
+impl TaskSlots {
+    /// Whether a node with `task_slots` takes it. Every admission asks this.
+    pub fn fit(self, task_slots: u16) -> bool {
+        self.used.saturating_add(self.needed) <= usize::from(task_slots)
+    }
+}
+
 /// A confirmed node or provisioning failure of a restricted Linux Instance's latest create, after core finished the
 /// create's rollback. No route or MCP tool has a field for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1084,17 +1100,20 @@ pub trait Host: Transactions {
         call: orbit_proto::rpc::TaskWork,
     ) -> BoxFuture<'_, HostResult<orbit_proto::conn::Work>>;
     /// Inspects the live state of an accepted Conn agent turn during startup or periodic
-    /// reconciliation.
+    /// reconciliation. The line diff compares the thread's checkout with `base_commit` when it is set.
     fn task_turn_status<'a>(
         &'a self,
         instance_id: i64,
         environment_id: &'a str,
         thread_id: &'a str,
         run_id: &'a str,
+        base_commit: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<TaskTurnStatus>>;
-    /// Number of awake Linux task Instances plus sleeping Linux task Instances with an open
-    /// (`queued`/`running`) `instance.wake` Operation currently occupying `task_slots` on `node`.
-    fn awake_task_copy_count<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<usize>>;
+    /// The `task_slots` that the wake of Linux task Instance `instance` needs on its node, beside those that awake task
+    /// Instances, incoming transfers and the other wakes take there. A wake counts once, whether core recorded its
+    /// `instance.wake` or an extension only [claimed](crate::Extension::claimed_linux_wakes) it. Call it in the
+    /// transaction that claims the slots, so no other admission comes between.
+    fn wake_task_slots(&self, instance: i64) -> BoxFuture<'_, HostResult<TaskSlots>>;
     /// The task placement setting of every managed Linux `app-dev` node.
     fn linux_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<LinuxTaskNode>>>;
     /// Exports a restricted Instance's reviewed branch without GitHub credentials.

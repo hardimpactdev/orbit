@@ -1,9 +1,9 @@
 //! Thread hover flyout (`ThreadHoverCard.tsx`, `SidebarThreadRow.tsx` `SidebarThreadTooltip`).
 //!
-//! Hovering a sidebar thread row opens a glass card to the right of the row (`side="right"
-//! align="start" sideOffset={4}`). Conn's sidebar `TooltipProvider` uses `delay=150`,
-//! `closeDelay=0`, `timeout=400`: the card opens `150ms` after the pointer enters, closes at
-//! once on leave, and a row entered within `400ms` of a close opens at once.
+//! Hovering a sidebar thread row opens a card ([`thread_card`]) to the right of the row
+//! (`side="right" align="start" sideOffset={4}`). Conn's sidebar `TooltipProvider` uses
+//! `delay=150`, `closeDelay=0`, `timeout=400`: the card opens `150ms` after the pointer enters,
+//! closes at once on leave, and a row entered within `400ms` of a close opens at once.
 //!
 //! The card is a child of the hovered row. A canvas inside the row records the row's window
 //! bounds each frame; the card is then placed from them (level with the row's top, see
@@ -17,13 +17,14 @@ use conn_state::ThreadShell;
 use conn_state::providers::ModelCatalog;
 use conn_theme::Tokens;
 use gpui_kit::{
-    AnyElement, BoxShadow, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
     SharedString, Styled as _, TestSupportExt as _, WeakEntity, anchored, canvas, div, point, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
 use crate::app::ConnMacApp;
 use crate::icons;
+use crate::panels::chrome::{bar_control_border, thread_card};
 use crate::sidebar::ThreadProject;
 use crate::sidebar::hover_card_state::{
     COLLISION_PADDING_PX, Entered, HoverError, HoverPullRequest, OPEN_DELAY, RowRect, RowRectCell,
@@ -34,8 +35,6 @@ use crate::theme::{MONO_FONT, hsla, hsla_alpha};
 
 /// `max-w-80`.
 const CARD_MAX_WIDTH_PX: f32 = 320.0;
-/// Matched to `ThreadDetailsCard` (`14px`, `--radius + 6px`).
-pub(crate) const CARD_RADIUS_PX: f32 = crate::header::details_card::CARD_RADIUS_PX;
 /// `text-ui`.
 const UI_FONT_PX: f32 = 13.0;
 const UI_LINE_PX: f32 = 20.0;
@@ -95,18 +94,6 @@ impl ConnMacApp {
             cx.notify();
         }
     }
-}
-
-/// `shadow-xl shadow-black/25`: Tailwind's two `shadow-xl` layers recoloured.
-fn card_shadow() -> Vec<BoxShadow> {
-    let layer = |y: f32, blur: f32, spread: f32| BoxShadow {
-        color: gpui_kit::hsla(0.0, 0.0, 0.0, 0.25),
-        offset: point(px(0.0), px(y)),
-        blur_radius: px(blur),
-        spread_radius: px(spread),
-        inset: false,
-    };
-    vec![layer(20.0, 25.0, -5.0), layer(8.0, 10.0, -6.0)]
 }
 
 fn detail_row(
@@ -209,6 +196,7 @@ pub(crate) fn render_thread_hover_card(
                     y: f32::from(bounds.origin.y),
                     width: f32::from(bounds.size.width),
                     height: f32::from(bounds.size.height),
+                    viewport_width: f32::from(window.viewport_size().width),
                     viewport_height: f32::from(window.viewport_size().height),
                 };
                 if rect.get() != Some(measured) {
@@ -220,12 +208,8 @@ pub(crate) fn render_thread_hover_card(
             },
             |_, (), _, _| {},
         )
-        // `-1px` covers the row's transparent top border, so the rect starts at the row's edge.
         .absolute()
-        .top(px(-1.0))
-        .left_0()
-        .right_0()
-        .bottom_0()
+        .inset_0()
     };
     let wrapper = div().absolute().inset_0().child(measure);
     let Some(row) = rect.get() else {
@@ -233,6 +217,7 @@ pub(crate) fn render_thread_hover_card(
     };
     let mut model = hover_card_model(thread, project, environment_label, catalog);
     model.pull_requests.truncate(fitting_pr_lines(&model, &row));
+    let max_width = CARD_MAX_WIDTH_PX.min(row.viewport_width - 2.0 * COLLISION_PADDING_PX);
     let (card_x, card_y) = card_origin(&row, card_height(&model, model.pull_requests.len()));
     let muted = hsla(tokens.muted_foreground);
     let text = hsla_alpha(tokens.foreground, 0.75);
@@ -364,7 +349,6 @@ pub(crate) fn render_thread_hover_card(
         .flex_col()
         .gap(px(8.0))
         .min_w_0()
-        .max_w(px(CARD_MAX_WIDTH_PX))
         .px(px(4.0))
         .py(px(8.0))
         .child(
@@ -400,7 +384,7 @@ pub(crate) fn render_thread_hover_card(
                 .pt(px(8.0))
                 .pl(px(2.0))
                 .border_t_1()
-                .border_color(hsla(tokens.glass_divider))
+                .border_color(bar_control_border(tokens))
                 .text_size(px(UI_FONT_PX))
                 .line_height(px(UI_LINE_PX))
                 .text_color(muted)
@@ -414,9 +398,7 @@ pub(crate) fn render_thread_hover_card(
         );
     }
 
-    // `dropdown-glass`: GPUI cannot blur what lies behind a popup, so it uses the opaque
-    // `@supports not (backdrop-filter)` fallback (`var(--popover)`), as the other popovers do.
-    let card = div()
+    let card = thread_card(tokens)
         .id("sidebar-thread-hover-card")
         .test_support()
         .a11y(
@@ -424,39 +406,29 @@ pub(crate) fn render_thread_hover_card(
             "sidebar.thread-hover-card",
             format!("Thread preview: {}", model.title),
         )
-        .flex()
-        .flex_col()
-        .max_w(px(CARD_MAX_WIDTH_PX))
-        .rounded(px(CARD_RADIUS_PX))
+        .max_w(px(max_width))
         .px(px(8.0))
         .py(px(4.0))
-        .bg(hsla(tokens.popover))
-        .border_1()
-        .border_color(hsla(tokens.glass_divider))
-        .shadow(card_shadow())
         .child(body);
 
+    // `anchored` rounds its way from where it is laid out to `position`, and the card's top may be
+    // half a pixel from the row's. Laid out in that place, it has no way to go.
     wrapper
         .child(
-            conn_ui::overlay::deferred(
-                anchored()
-                    .position(point(px(card_x), px(card_y)))
-                    .snap_to_window_with_margin(px(COLLISION_PADDING_PX))
-                    .child(card),
-            )
-            .with_priority(5),
+            div()
+                .absolute()
+                .left(px(card_x - row.x))
+                .top(px(card_y - row.y))
+                .size_0()
+                .child(
+                    conn_ui::overlay::deferred(
+                        anchored()
+                            .position(point(px(card_x), px(card_y)))
+                            .snap_to_window_with_margin(px(COLLISION_PADDING_PX))
+                            .child(card),
+                    )
+                    .with_priority(5),
+                ),
         )
         .into_any_element()
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn hover_card_radius_matches_thread_details_card() {
-        assert_eq!(
-            super::CARD_RADIUS_PX,
-            crate::header::details_card::CARD_RADIUS_PX
-        );
-        assert_eq!(super::CARD_RADIUS_PX, 14.0);
-    }
 }

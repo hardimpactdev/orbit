@@ -105,7 +105,7 @@ export default function InstancesPage({ item, section, sub, open }: PageProps) {
       {state === "loading" ? (
         <Loading />
       ) : state === "error" ? (
-        <Failed title="Instances not loaded" message="The Hub did not answer." retry={() => {}} />
+        <Failed title="Instances not loaded" message="The Hub did not answer in time." retry={() => {}} />
       ) : state === "empty" ? (
         <EmptyState icon="package" title="No instances">
           An instance runs one project on one node. The first one shows here once it is made.

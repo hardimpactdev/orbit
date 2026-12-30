@@ -4,7 +4,7 @@
 //!
 //! A repair that ends without making its check green opens no second repair on the same base commit, and at most
 //! [`MAX_CONSECUTIVE_REPAIRS`] open in a row until the check is seen green on the base branch again. A task that waited
-//! keeps waiting while the base branch's checks still run, then gets one round to merge the repaired base branch.
+//! gets one merge round only after every check it waited for succeeds on the same base commit.
 
 use std::fmt::{self, Write as _};
 
@@ -84,6 +84,16 @@ pub(super) struct Hold {
 }
 
 impl Hold {
+    pub(super) async fn record(&self, task: i64) -> HostResult<()> {
+        let checks: Vec<_> = self
+            .repairs
+            .iter()
+            .map(|(check, _)| check.as_str())
+            .collect();
+        crate::store::await_base(task, &self.base_branch, &checks).await?;
+        Ok(())
+    }
+
     /// Whether a person must repair the base branch.
     pub(super) fn exhausted(&self) -> bool {
         self.exhausted
@@ -119,10 +129,9 @@ pub(crate) enum Shared {
     Own,
     /// The task waits for shared repairs.
     Held(Hold),
-    /// The task waited for shared repairs and the base branch's checks still run: it keeps waiting.
+    /// At least one check the task waited for has yet to pass on the base tip.
     Settling,
-    /// The task waited for shared repairs and the base branch is no longer red on its checks: the instruction that
-    /// starts its merge round.
+    /// Every held check passed on the base tip. The instruction starts the merge round.
     Released(String),
 }
 
@@ -146,20 +155,21 @@ fn base(name: &str, runs: &[CheckRun], statuses: &[CommitStatus], active: Option
     {
         return Base::Red;
     }
+    // Only an Actions job can establish a shared failure. A same-named commit status
+    // cannot prove that the job ran on this commit.
     if runs_of()
         .any(|run| run.status == "completed" && run.conclusion.as_deref() == Some("success"))
-        || statuses_of().any(|status| status.state == "success")
     {
         return Base::Green;
     }
     if runs_of().any(|run| run.status != "completed")
-        || statuses_of().next().is_some()
+        || statuses_of().any(|status| status.state != "success")
         || active.is_some()
     {
         return Base::Pending;
     }
-    // Only skipped or neutral: settled, but not green, so it never resets the cap on repairs.
-    if runs_of().next().is_some() {
+    // A skip, neutral result or separate commit status never resets the cap on repairs.
+    if runs_of().next().is_some() || statuses_of().next().is_some() {
         return Base::Settled;
     }
     // Never run on this commit: settled once a whole-workflow verdict or every job finished.
@@ -172,15 +182,43 @@ fn base(name: &str, runs: &[CheckRun], statuses: &[CommitStatus], active: Option
     }
 }
 
-/// The shared repairs `red` waits for: when it has at least one concrete failing check and each is red on the tip
-/// of its base branch too, one active repair task per check, created where none is active yet and the check's repairs
-/// are not spent. [`Shared::Own`] when the task repairs its own red CI, as every shared repair task does. A task that
-/// waited, its recorded `refusal` being [`MAIN_RED`], keeps waiting while the base branch's checks still run, then is
-/// released.
-///
-/// `attribution` holds the failures of the published head or evicted merge group. A check counts as red on the base
-/// branch only when the job that fails it on the tip now fails the same way: another failure of the same job, or one of
-/// an earlier attempt or push, is not this task's to wait for.
+/// Read all results at one immutable tip, including checks omitted from a later PR attempt.
+async fn tip(
+    repository: &super::Repository,
+    branch: &str,
+) -> HostResult<(String, Vec<CheckRun>, Vec<CommitStatus>)> {
+    let github = &repository.github;
+    let sha = github.branch_head(branch).await.map_err(github_error)?;
+    let (runs, statuses) =
+        futures::try_join!(github.check_runs(&sha), github.commit_statuses(&sha),)
+            .map_err(github_error)?;
+    Ok((sha, runs, statuses))
+}
+
+/// A green PR attempt cannot prove recovery of its base branch.
+pub(super) async fn waiting(
+    task: i64,
+    repository: &super::Repository,
+    branch: &str,
+) -> HostResult<bool> {
+    let Some(held) = crate::store::awaited_base(task)
+        .await?
+        .filter(|held| held.branch == branch)
+    else {
+        return Ok(false);
+    };
+    let (sha, runs, statuses) = tip(repository, branch).await?;
+    for check in &held.checks {
+        if base(check, &runs, &statuses, None) != Base::Green {
+            return Ok(true);
+        }
+        resolve(repository.project, branch, check, &sha).await?;
+    }
+    Ok(held.checks.is_empty())
+}
+
+/// Only matching failures at the base tip can open shared repairs. Once held, the original
+/// checks decide recovery even if the PR's failing checks or their attribution change.
 pub(super) async fn hold(
     host: &dyn Host,
     red: &RedCi<'_>,
@@ -189,28 +227,30 @@ pub(super) async fn hold(
     refusal: Option<&str>,
 ) -> HostResult<Shared> {
     let project = red.repository.project;
-    let mut checks: Vec<&str> = failing
-        .iter()
-        .filter(|check| check.concrete())
-        .map(|check| check.name)
-        .collect();
+    let awaited = if refusal == Some(MAIN_RED) {
+        crate::store::awaited_base(red.task)
+            .await?
+            .filter(|held| held.branch == red.base_branch)
+    } else {
+        None
+    };
+    let mut checks: Vec<&str> = match &awaited {
+        Some(held) => held.checks.iter().map(String::as_str).collect(),
+        None if attribution.is_none() => return Ok(Shared::Own),
+        None => failing
+            .iter()
+            .filter(|check| check.concrete())
+            .map(|check| check.name)
+            .collect(),
+    };
     checks.sort_unstable();
     checks.dedup();
     if checks.is_empty() || repairing(red.task).await?.is_some() {
         return Ok(Shared::Own);
     }
-    let github = &red.repository.github;
-    let base_sha = github
-        .branch_head(red.base_branch)
-        .await
-        .map_err(github_error)?;
-    let (runs, statuses) = futures::try_join!(
-        github.check_runs(&base_sha),
-        github.commit_statuses(&base_sha),
-    )
-    .map_err(github_error)?;
-    let mut states = Vec::with_capacity(checks.len());
-    let mut base_states = Vec::with_capacity(checks.len());
+    let (base_sha, runs, statuses) = tip(red.repository, red.base_branch).await?;
+    let mut all_green = true;
+    let mut all_shared = true;
     for &check in &checks {
         let state = base(
             check,
@@ -220,56 +260,21 @@ pub(super) async fn hold(
         );
         if state == Base::Green {
             resolve(project, red.base_branch, check, &base_sha).await?;
+        } else {
+            all_green = false;
         }
         let failed = actions(&runs)
             .filter(|run| run.name == check && run.failed())
             .filter_map(CheckRun::job)
             .collect();
-        let same = attribution.is_none_or(|found| found.fails_in(check, &failed));
-        base_states.push(state);
-        states.push(if state != Base::Red || same {
-            state
-        } else if refusal == Some(MAIN_RED)
-            && attribution.is_some_and(|found| found.uncompared(check, &failed))
-        {
-            // Whether the failure it waits for is gone is not known yet.
-            Base::Pending
-        } else {
-            Base::Settled
-        });
+        all_shared &=
+            state == Base::Red && attribution.is_some_and(|found| found.fails_in(check, &failed));
     }
-    if !states.iter().all(|state| *state == Base::Red) {
-        if refusal != Some(MAIN_RED) {
-            return Ok(Shared::Own);
-        }
-        let awaited = crate::store::awaited_base(red.task)
-            .await?
-            .filter(|held| held.branch == red.base_branch);
-        let is_held = |check: &str| {
-            awaited
-                .as_ref()
-                .is_some_and(|held| held.checks.iter().any(|name| name == check))
-        };
-        if checks
-            .iter()
-            .zip(&states)
-            .any(|(check, state)| is_held(check) && *state == Base::Pending)
-        {
-            return Ok(Shared::Settling);
-        }
-        let repaired: Vec<&str> = checks
-            .iter()
-            .zip(&base_states)
-            .filter(|(check, state)| is_held(check) && matches!(state, Base::Green | Base::Settled))
-            .map(|(check, _)| *check)
-            .collect();
-        return Ok(if repaired.is_empty() {
-            // No held check on this base branch genuinely recovered (either all held checks are still
-            // red with the same or a different failure, or the held branch/head changed): end the hold
-            // without asking to merge an unrecovered base branch.
-            Shared::Own
-        } else {
-            Shared::Released(release(red.base_branch, &base_sha, &repaired))
+    if !all_shared {
+        return Ok(match awaited {
+            None => Shared::Own,
+            Some(_) if all_green => Shared::Released(release(red.base_branch, &base_sha, &checks)),
+            Some(_) => Shared::Settling,
         });
     }
 
@@ -689,7 +694,7 @@ mod tests {
         assert_eq!(base("lint", &[skipped], &[], Some(1)), Base::Pending);
         assert_eq!(
             base("lint", &[], &[status("lint", "success")], None),
-            Base::Green
+            Base::Settled
         );
         assert_eq!(
             base("lint", &[running, other.clone()], &[], None),

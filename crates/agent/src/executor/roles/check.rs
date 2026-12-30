@@ -69,6 +69,14 @@ pub struct Facts {
     /// ([`super::instances::recorded_problems`]).
     pub address_problems: BTreeMap<String, BTreeMap<String, String>>,
     pub deferred_maintenance: BTreeMap<String, BTreeMap<String, String>>,
+    /// The `limits.cpu` of each nested-fleet container by nested project and name
+    /// ([`super::instances::read_cpu_limits`]); `None` for a project Incus did not list.
+    pub nested_cpu_limits: BTreeMap<String, Option<BTreeMap<String, Option<String>>>>,
+    /// The production containers whose NIC still carries the development guard ACL, by project
+    /// ([`super::instances::read_shared_guards`]); `None` for a project Incus did not list.
+    pub shared_guards: BTreeMap<String, Option<Vec<String>>>,
+    /// The `limits.cpu` a nested-fleet container gets on this node; `None` when its CPU count could not be read.
+    pub nested_cpus: Option<String>,
     /// The containers of the active database servers of each `DatabaseServersRunning` step's prefix
     /// ([`database_server::server_containers`]): whether each runs, by slug. Empty while no file names the active
     /// servers; `None` when the file or Docker could not be read.
@@ -134,9 +142,11 @@ impl Facts {
         let mut bridge_names: BTreeSet<&str> = BTreeSet::new();
         let mut projects: BTreeSet<&str> = BTreeSet::new();
         let mut prod_projects: BTreeSet<&str> = BTreeSet::new();
+        let mut prod_guards: BTreeMap<&str, String> = BTreeMap::new();
         let mut dev_pools: BTreeMap<&str, &str> = BTreeMap::new();
         let mut address_problems: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         let mut deferred_maintenance = BTreeMap::new();
+        let mut nested_projects: BTreeSet<&str> = BTreeSet::new();
         let mut database_prefixes: BTreeMap<&str, &str> = BTreeMap::new();
         for step in plans.iter().flat_map(|steps| steps.iter()) {
             match step {
@@ -157,7 +167,9 @@ impl Facts {
                         dev_pools.insert(host.project.as_str(), host.pool.as_str());
                     } else {
                         prod_projects.insert(host.project.as_str());
+                        prod_guards.insert(host.project.as_str(), host.development_guard());
                     }
+                    nested_projects.extend(host.nested_project.as_deref());
                     for project in std::iter::once(&host.project).chain(&host.nested_project) {
                         use super::instances::recorded_problems;
                         address_problems.insert(
@@ -194,6 +206,24 @@ impl Facts {
             })
             .collect();
         let local = orbit_incus::Local::default();
+        let nested_cpu_limits = nested_projects
+            .into_iter()
+            .map(|project| {
+                let limits = super::instances::read_cpu_limits(&local, project)
+                    .map_err(|error| tracing::warn!(project, %error, "read nested CPU limits"))
+                    .ok();
+                (project.to_owned(), limits)
+            })
+            .collect();
+        let shared_guards = prod_guards
+            .into_iter()
+            .map(|(project, guard)| {
+                let names = super::instances::read_shared_guards(&local, project, &guard)
+                    .map_err(|error| tracing::warn!(project, %error, "read container guards"))
+                    .ok();
+                (project.to_owned(), names)
+            })
+            .collect();
         let nested = super::instances::in_container();
         let dev_pkg_cache_supported = dev_pools
             .into_iter()
@@ -240,6 +270,9 @@ impl Facts {
             dev_pkg_cache_supported,
             address_problems,
             deferred_maintenance,
+            nested_cpu_limits,
+            shared_guards,
+            nested_cpus: crate::executor::instance::host_nested_cpus().ok(),
             clock: Clock::now(),
             swap_active,
         }
@@ -485,6 +518,28 @@ fn instance_host_drift(
             drifted.extend(pending.values().cloned());
         }
     }
+    if let Some(project) = &host.nested_project {
+        match (facts.nested_cpu_limits.get(project), &facts.nested_cpus) {
+            (Some(Some(limits)), Some(cpus)) => drifted.extend(
+                limits
+                    .iter()
+                    .filter(|(_, limit)| limit.as_ref() != Some(cpus))
+                    .map(|(name, _)| format!("container limits.cpu: {project}/{name}")),
+            ),
+            // What cannot be read is not in place, as for a bridge.
+            _ => drifted.push(format!("container limits.cpu: {project}")),
+        }
+    }
+    if !host.isolated {
+        match facts.shared_guards.get(&host.project) {
+            Some(Some(names)) => drifted.extend(
+                names
+                    .iter()
+                    .map(|name| format!("container guard: {}/{name}", host.project)),
+            ),
+            _ => drifted.push(format!("container guard: {}", host.project)),
+        }
+    }
     let bridge = facts.bridges.get(&host.bridge);
     let address = bridge.and_then(|b| b.address.as_deref());
     match (bridge, address) {
@@ -636,6 +691,9 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         }),
         Step::RemoveUnit { unit } => !Path::new(&format!("/etc/systemd/system/{unit}")).exists(),
         Step::Remove { path } => fs::symlink_metadata(path).is_err(),
+        Step::ClearFolder { path } => {
+            fs::read_dir(path).map_or(true, |mut entries| entries.next().is_none())
+        }
         Step::RemoveUser { name } => accounts::uid(name).is_err(),
         Step::Release {
             prefix,
@@ -1288,9 +1346,25 @@ mod tests {
                 },
             )]
             .into(),
+            shared_guards: [(prod_host.project.clone(), Some(vec![]))].into(),
             clock,
             ..Facts::default()
         };
+        // A release that still carries the development guard drifts, and so does a project Incus did not list.
+        for (names, wanted) in [
+            (
+                Some(vec!["instance-3-abc".to_owned()]),
+                format!("container guard: {}/instance-3-abc", prod_host.project),
+            ),
+            (None, format!("container guard: {}", prod_host.project)),
+        ] {
+            let mut open = prod_facts.clone();
+            open.shared_guards = [(prod_host.project.clone(), names)].into();
+            assert_eq!(
+                instance_host_drift(&prod_host, &open, &unit_dir_str, &user, &group),
+                vec![wanted]
+            );
+        }
         assert_eq!(
             instance_host_drift(&prod_host, &prod_facts, &unit_dir_str, &user, &group),
             Vec::<String>::new()
@@ -1358,6 +1432,55 @@ mod tests {
                 host.project
             )]
         );
+
+        // A nested-fleet container drifts until it has the CPU limit of this node.
+        let mut nested_host = host.clone();
+        nested_host.nested_project = Some("orbit-alt-nested".into());
+        for (cpus, limits, wanted) in [
+            (
+                Some("8"),
+                Some(vec![
+                    ("instance-7", Some("4")),
+                    ("instance-8", Some("8")),
+                    ("instance-9", None),
+                ]),
+                vec![
+                    "container limits.cpu: orbit-alt-nested/instance-7",
+                    "container limits.cpu: orbit-alt-nested/instance-9",
+                ],
+            ),
+            (Some("8"), Some(vec![("instance-7", Some("8"))]), vec![]),
+            (Some("4"), Some(vec![("instance-7", Some("4"))]), vec![]),
+            (Some("6"), Some(vec![]), vec![]),
+            // Neither an unlisted project nor an unknown CPU count passes as in place.
+            (
+                Some("8"),
+                None,
+                vec!["container limits.cpu: orbit-alt-nested"],
+            ),
+            (
+                None,
+                Some(vec![]),
+                vec!["container limits.cpu: orbit-alt-nested"],
+            ),
+        ] {
+            let mut facts = healthy.clone();
+            facts.nested_cpus = cpus.map(str::to_owned);
+            facts.nested_cpu_limits = [(
+                "orbit-alt-nested".to_owned(),
+                limits.map(|limits| {
+                    limits
+                        .into_iter()
+                        .map(|(name, limit)| (name.to_owned(), limit.map(str::to_owned)))
+                        .collect()
+                }),
+            )]
+            .into();
+            assert_eq!(
+                instance_host_drift(&nested_host, &facts, &unit_dir_str, &user, &group),
+                wanted
+            );
+        }
 
         // 1. Stopped proxy unit shows as drift.
         let mut stopped_proxy = healthy.clone();

@@ -61,7 +61,7 @@ Import everything from `../shared`. It also re-exports the lab's parts: `PanelBa
   <Table label="Routes" rows={rows} rowId={(r) => r.id} onOpen={(r) => open({ item: r.id })}
     sortedBy={{ key: "domain" }} empty="No route matches." columns={[
       { key: "domain", label: "Domain", cell: (r) => r.domain, sort: (r) => r.domain },
-      { key: "state", label: "Status", cell: (r) => <Status state="passed">Active</Status> },
+      { key: "state", label: "Status", cell: (r) => <Status state={stateOf(r.status)}>{r.status}</Status> },
       { key: "upstream", label: "Upstream", cell: (r) => r.upstream, from: 560, mono: true, muted: true },
     ]} />
 </Page>
@@ -74,8 +74,11 @@ Below 560px of page width a filter in the bar shows its icon alone.
 `Filter` takes `find="Find a command"` for a long list and `counts={{ failed: 3 }}` for how many each
 option has. Several tables that sort as one take `order` and `onOrder`. A page without search, filters or actions has
 its name in the bar from 720px.
-`selected` marks a row, `align: "end"` is for figures. A main action is a `PanelBarPlay` or a
-`PanelBarButton primary` in `actions`.
+`selected` marks a row, `align: "end"` is for figures. `roomy` gives a row 12px (`--mcx-space`) over
+and under its words, starts them under the search's drawn icon and sets the headings in capitals. A page's
+own roomy table starts where the bar ends and its headings stick there; `<Page line={false}>` leaves out the
+line between the two, as Routes does. Routes and the Dashboard have `roomy`, to be judged there. A main
+action is a `PanelBarPlay` or a `PanelBarButton primary` in `actions`.
 
 **Detail page.** Breadcrumb, title, actions, properties and tabs, as a task's.
 
@@ -106,8 +109,18 @@ as it is.
 </Cards>
 ```
 
-**States.** `<Status state="attention">Offline</Status>` (a `StateIcon` state, or none for plain
-words). `<Loading />`, `<Failed title="Routes not loaded" message="…" retry={load} />`,
+**Statistics.** `StatisticText` in `../Statistic.tsx` is a number under its name, shared with the Tasks
+page's insights; a `statistic-cell` takes their hover and focus. The Dashboard has eight at its top, each a link
+to its page, with "–" for a count that is not known. Eight stand in a row, then four, then two.
+
+**Sections.** The Dashboard's own `Section`: a line between two, each a title and count on the page and one
+container of a lane's colour with a `roomy` table. A section shows at least five whole rows; when the window
+is too low for that, the page scrolls. Rows that don't fit run to the line under the section and scroll under
+the headings; after the last one the container's corners and 4px of page come into view. The section is one
+scroller, named for the keyboard, with a thin scrollbar of its own over the rows.
+
+**States.** `<Status state={stateOf(route.label)}>{route.label}</Status>`: a state in words (see
+[State colours](#state-colours)). `<Loading />`, `<Failed title="Routes not loaded" message="…" retry={load} />`,
 `<EmptyState icon="route" title="No routes">…</EmptyState>` for a page with nothing, `Nothing` for an
 empty part of one. Offer them in the lab's inspector:
 `useLabChoice("Mission Control", "routesState", "Routes", ["ready", "loading", "error", "empty"])`.
@@ -154,6 +167,26 @@ dialog and `confirm.ask` over it. Enter in a field sends; Escape closes a menu f
 these ids. Everything is invented: `example.com` or `example.test` domains, no real names, hosts or
 addresses.
 
+## State colours
+
+One rule for all of Mission Control. A page knows what a thing's state is; `shared/health.ts` says how
+it looks.
+
+| | when | |
+| --- | --- | --- |
+| grey, no icon | as it should be, or off on purpose | Active, Succeeded, Queued, Disabled, Asleep |
+| blue icon | being worked on | Creating, Updating, Pending, Removing, Busy, In progress; a running operation |
+| amber | differs or needs a look, and still works | Drift, Missing, No report, Not observed, Unverified, "Active, wanted stopped", update due |
+| red | broken, or down while it should run | Failed, Offline, Interrupted, "Stopped" or "Inactive, wanted running" |
+
+- `stateOf(word)` for a source's word that means the same everywhere. Where it depends on what should
+  be ("Stopped", "Inactive", "Running"), the page decides: `healthState("broken")`.
+- Never colour a normal word. Say what is wrong instead ("Active, wanted stopped"), or keep the word
+  grey and put the reason beside the name ("replay-deliveries · failed").
+- A process's words come from `processState` in `processes/fixture.ts`, on every page that lists them.
+- The sidebar's dot (`MissionControlNav.tsx`) is the worst state on the section's page: red before amber.
+- A load that failed says "The Hub did not answer in time."
+
 ## Style
 
 The lab's, not the real panel's.
@@ -163,8 +196,10 @@ The lab's, not the real panel's.
 - **Text:** words start and end 12px from the page's edges; 13/20 in lists, muted 12px for column
   headers and hints. A detail page's text is the task page's.
 - **Surface:** the panel's (`--side`). Do not give a page a background.
-- **Lists:** rows 28px with 10px corners for hover and selection, 4px from the edges, 2px apart.
-- **Cards:** 16px corners, 4px from the edges, 12px between groups.
+- **Tables:** rows 28px, from edge to edge of the page or card, with a 1px line under the headings and
+  between the rows, none under the last. Hover, focus and selection tint the whole row. A side list with a
+  chosen row (a file tree, documents) keeps the lab's rounded rows without lines.
+- **Cards:** 16px corners, 4px from the edges, 12px between groups. Each is as high as what is in it.
 - **Buttons:** never fully rounded. Only switches are.
 - **Colour:** a normal state is grey words; only a problem has a colour.
 - **Narrow:** the page is as narrow as 360px. Drop columns, stack cards, never scroll sideways.

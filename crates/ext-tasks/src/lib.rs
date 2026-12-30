@@ -340,7 +340,7 @@ impl Extension for Tasks {
     }
 
     fn scheduled_work(&self) -> &'static [ScheduledWork] {
-        static WORK: [ScheduledWork; 5] = [
+        static WORK: [ScheduledWork; 6] = [
             ScheduledWork {
                 period: workflow::ACTIVE_TURN_RECONCILE_PERIOD,
                 tick: || Box::pin(workflow::reconcile_active_turns_tick()),
@@ -369,6 +369,11 @@ impl Extension for Tasks {
                 // Check the durable week slot on the same cadence as observation.
                 period: std::time::Duration::from_hours(1),
                 tick: || Box::pin(maintenance::routine::tick()),
+                while_disabled: false,
+            },
+            ScheduledWork {
+                period: metrics::REFRESH_PERIOD,
+                tick: || Box::pin(workflow::refresh_active_turns_tick()),
                 while_disabled: false,
             },
         ];
@@ -700,6 +705,22 @@ pub async fn flag_attention(
             tasks::publish(tasks::UPDATED, task).await?;
         }
         Ok(changed)
+    })
+    .await
+}
+
+/// [`flag_attention`] with `turn_failed` for a turn whose prompt never reached Conn, and why.
+pub(crate) async fn flag_turn_failed(
+    task: i64,
+    message: &str,
+    failure: &turn_failures::TurnFailure,
+) -> HostResult<()> {
+    tasks::transaction(async {
+        if store::flag(task, AttentionReason::TurnFailed, Some(message), Utc::now()).await? {
+            turn_failures::flagged(task, None, failure, Utc::now()).await?;
+            tasks::publish(tasks::UPDATED, task).await?;
+        }
+        Ok(())
     })
     .await
 }
