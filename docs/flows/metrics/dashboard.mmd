@@ -34,16 +34,17 @@ sequenceDiagram
         %%> Their series name no single node or Project. For any other question the answer leaves them out and lists them as omitted, and nothing is read
       end
     and How busy the machines are, in the buckets of the period
-      A->>P: Read CPU time, memory and scrapes of all machines at once
+      A->>P: Read CPU time, memory, the samples of each and the scrapes of all machines at once
       %%> - no query is made for each machine. A series counts for a machine when it has both its name and its address, and only from when the machine was added
       %%> - busy CPU is the share of CPU time that is neither `idle` nor `iowait`
+      %%> - an exporter that moved to another port in a bucket counts at both: the CPU times add up, and the memory of each counts by its samples. The bucket is incomplete with `moved`, because what passed between the two is not known
       %%> - memory in use is what is not available on Linux, and app, wired and compressed memory on macOS
     and Their volumes, at the end of the period
       A->>P: Read size, free and available space, and a week of both
-      %%> Only file systems that keep their data over a restart count, and none that is mounted read-only
+      %%> Every file system on a disk of the machine counts, with its boot partition. One in memory, on the network, over others or mounted read-only does not
     end
     %%> - 10 seconds and 2 MiB for an answer are the most. A counter can have 1000 series for one resource and 3000 for all, CPU time 4000 and volumes 1000
-    %%> - a part that fails or takes too long is a gap with its reason, and the others stay. One of the four queries at a time is always kept for the smaller parts
+    %%> - a part that fails or takes too long is a gap with its reason, and the others stay. The tokens by model say by themselves whether there are none or they could not be read. One of the four queries at a time is always kept for the smaller parts
     P-->>A: Increases, resets, first values and scrapes of each hour, and how many scrapes had the counter
     A->>A: Add the hours up to buckets, the current window and the previous one
     %%> - buckets start at multiples of their length in UTC. The last one is the one that the end is in. It ends there and is marked `partial`. An end on a boundary ends the bucket before it
@@ -58,7 +59,7 @@ sequenceDiagram
       Note over A: incomplete with its reasons<br/>A balance that was there before counts in no value
     else More than five minutes without a scrape, no counter, or no scrape yet since the bucket began
       Note over A: gap without a value
-      %%> A machine's bucket is a gap when it has less than half of its scrapes
+      %%> A machine's CPU and memory are observed by their own samples, as an exporter can answer without one of them. Less than half of the samples of a bucket are a gap
     end
     opt Both windows are complete
       A->>A: Compare them

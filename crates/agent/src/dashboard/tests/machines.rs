@@ -40,10 +40,37 @@ pub(super) fn evaluate(
             some(within(s, t - number(&p[3]), number(&p[2])))
         }));
     }
-    if let Some(p) = form("sum by (LABEL) (count_over_time(SERIES[Nms]))") {
-        return Some(grouped(&p[0], &p[1], &|s| {
-            some(within(s, t, number(&p[2])))
-        }));
+    if let Some(p) = form("max by (LABEL) (count_over_time(SERIES[Nms] offset Nms))") {
+        let mut most: HashMap<String, f64> = HashMap::new();
+        for (series, samples) in world.select(&p[1]) {
+            let own = grouped(&p[0], series, &|_| Some(0.0)).remove(0).1;
+            if let Some(count) = some(within(samples, t - number(&p[3]), number(&p[2]))) {
+                let most = most.entry(own).or_default();
+                *most = most.max(count);
+            }
+        }
+        let most = most.into_iter();
+        return Some(
+            most.map(|(own, count)| (p[0].clone(), own, count))
+                .collect(),
+        );
+    }
+    if let Some(counts) = expression.strip_prefix("sum by (node, instance, part) (") {
+        let mut found = Vec::new();
+        for one in counts.strip_suffix(')')?.split(" or ") {
+            let p = parts(
+                one,
+                "label_replace(count_over_time(SERIES[Nms] offset Nms), \"part\", \"LABEL\", \"\", \"\")",
+            )?;
+            let counts = grouped("node, instance", &p[0], &|s| {
+                some(within(s, t - number(&p[2]), number(&p[1])))
+            });
+            let counts = counts
+                .into_iter()
+                .map(|(by, own, count)| (format!("{by}, part"), format!("{own}\n{}", p[3]), count));
+            found.extend(counts);
+        }
+        return Some(found);
     }
     if let Some(p) = form("sum by (LABEL) (increase(SERIES[Nms]))") {
         let range = number(&p[2]);
@@ -149,6 +176,11 @@ impl World {
         busy: impl Fn(i64) -> f64,
     ) -> Self {
         let own = format!("node=\"{name}\",instance=\"10.44.0.{host}:9100\"");
+        self.exporter(&own, up, busy)
+    }
+
+    /// The exporter with the labels `own`, as [`Self::machine`].
+    fn exporter(self, own: &str, up: impl Fn(i64) -> bool, busy: impl Fn(i64) -> f64) -> Self {
         let mut world = self.exports(
             "node_exporter_build_info",
             &format!("{own},version=\"1\""),
@@ -476,4 +508,195 @@ async fn dashboard_asks_about_all_machines_at_once() {
         );
     }
     assert!(counts[0] > 0 && counts[0] == counts[1], "{counts:?}");
+}
+
+/// A question about the last day of the machines with these names, at the addresses of their places.
+fn about(names: &[&str]) -> Query {
+    let mut query = query(NODE, Period::Day);
+    let machines = names.iter().zip(1_u8..);
+    query.reach.machines = machines
+        .map(|(name, host)| machine(Uuid::from_u128(host.into()), name, host))
+        .collect();
+    query
+}
+
+/// A machine whose exporter goes from the port of Docker to that of the host in the middle of an hour, as it starts to work.
+async fn moves(backend: Backend) {
+    let moved = at("2026-12-29T15:30:00Z");
+    let mut world = World::new(START, |_| false);
+    for (port, before) in [(19100, true), (9100, false)] {
+        let own = format!("node=\"moved\",instance=\"10.44.0.1:{port}\"");
+        let up = move |t: i64| (t < moved) == before;
+        let share = if before { 0.2 } else { 0.8 };
+        world = world
+            .exporter(&own, up, move |_| share)
+            .exports("node_memory_MemTotal_bytes", &own, move |t| {
+                up(t).then_some(10.0 * GIB)
+            })
+            .exports("node_memory_MemAvailable_bytes", &own, move |t| {
+                up(t).then_some(10.0 * GIB * (1.0 - share))
+            });
+    }
+    let query = about(&["moved"]);
+    let reply = backend.store(world).await.ask(&query).await;
+    assert_eq!(reply.fault(&query), None);
+    let machine = &reply.machines[0];
+    for series in [&machine.memory, &machine.cpu] {
+        let near = |value: Option<f64>, expected: f64| {
+            let found = value.is_some_and(|value| (value - expected).abs() < 0.01);
+            assert!(found, "{:?}: {value:?} is not {expected}", series.metric);
+        };
+        let (value, coverage, reasons) = bucket(series, "2026-12-29T15:00:00Z");
+        near(value, 0.5);
+        assert_eq!(
+            (coverage, reasons),
+            (Coverage::Incomplete, vec![Reason::Moved])
+        );
+        for (start, share) in [("2026-12-29T14:00:00Z", 0.2), ("2026-12-29T17:00:00Z", 0.8)] {
+            let (value, coverage, _) = bucket(series, start);
+            near(value, share);
+            assert_eq!(coverage, Coverage::Complete);
+        }
+        // Four and a half hours at one share, and the rest of 23 hours and 42 minutes at the other.
+        near(series.current.value, (4.5 * 0.2 + 19.2 * 0.8) / 23.7);
+        assert_eq!(series.current.coverage, Coverage::Incomplete);
+        assert_eq!(series.change, None);
+    }
+}
+
+#[tokio::test]
+async fn dashboard_adds_up_both_ports_of_an_exporter_that_moved() {
+    moves(Backend::StandIn).await;
+}
+
+#[tokio::test]
+#[ignore = "runs a real Prometheus"]
+async fn dashboard_adds_up_both_ports_with_a_real_prometheus() {
+    moves(Backend::Prometheus).await;
+}
+
+/// Exporters that answer every scrape, one of whose collectors gives nothing for most of an hour and for a part of another.
+async fn sparse(backend: Backend) {
+    let measured = |t: i64| {
+        let mostly_out = at("2026-12-29T15:00:00Z")..at("2026-12-29T16:00:00Z");
+        let partly_out = at("2026-12-29T17:00:00Z")..at("2026-12-29T17:20:00Z");
+        // One sample is left of the first hour, at the half of it.
+        !partly_out.contains(&t) && (!mostly_out.contains(&t) || t == mostly_out.start + 1817)
+    };
+    let mut world = World::new(START, |_| false);
+    for (host, name, no_memory) in [(1, "memory", true), (2, "cpu", false)] {
+        let own = format!("node=\"{name}\",instance=\"10.44.0.{host}:9100\"");
+        world = world.machine(name, host, |_| true, |_| 0.3);
+        for (metric, gib) in [("MemTotal", 10.0), ("MemAvailable", 6.0)] {
+            let metric = format!("node_memory_{metric}_bytes");
+            world = world.exports(&metric, &own, move |t| {
+                (!no_memory || measured(t)).then_some(gib * GIB)
+            });
+        }
+        if !no_memory {
+            for (series, samples) in &mut world.series {
+                if series.starts_with("node_cpu") && series.contains("node=\"cpu\"") {
+                    samples.retain(|(t, _)| measured(*t));
+                }
+            }
+        }
+    }
+    let query = about(&["memory", "cpu"]);
+    let reply = backend.store(world).await.ask(&query).await;
+    assert_eq!(reply.fault(&query), None);
+    let [memory, cpu] = &*reply.machines else {
+        panic!("{:?}", reply.machines)
+    };
+    for (lacking, whole) in [(&memory.memory, &memory.cpu), (&cpu.cpu, &cpu.memory)] {
+        let gap = (None, Coverage::Gap, vec![Reason::Absent]);
+        assert_eq!(bucket(lacking, "2026-12-29T15:00:00Z"), gap);
+        let (value, coverage, reasons) = bucket(lacking, "2026-12-29T17:00:00Z");
+        assert!(
+            value.is_some_and(|value| value > 0.29 && value < 0.41),
+            "{value:?}"
+        );
+        assert_eq!(
+            (coverage, reasons),
+            (Coverage::Incomplete, vec![Reason::Absent])
+        );
+        assert_eq!(
+            bucket(lacking, "2026-12-29T18:00:00Z").1,
+            Coverage::Complete
+        );
+        assert_eq!(lacking.current.coverage, Coverage::Incomplete);
+        assert_eq!(lacking.change, None);
+        // What the other collector gave is as good as ever.
+        assert_eq!(whole.current.coverage, Coverage::Complete, "{whole:?}");
+        assert!(whole.change.is_some());
+    }
+}
+
+#[tokio::test]
+async fn dashboard_measures_the_coverage_of_each_collector() {
+    sparse(Backend::StandIn).await;
+}
+
+#[tokio::test]
+#[ignore = "runs a real Prometheus"]
+async fn dashboard_measures_the_same_coverage_with_a_real_prometheus() {
+    sparse(Backend::Prometheus).await;
+}
+
+/// The boot partition of a UEFI machine is a volume as any other. What is gone after a restart or cannot be written is none.
+async fn boot(backend: Backend) {
+    let own = ("uefi", 1);
+    let world = World::new(START, |_| false)
+        .machine(own.0, own.1, |_| true, |_| 0.1)
+        .volume(own, ("vda2", "/", "ext4"), false, |_| 100.0, |_| Some(57.0))
+        .volume(
+            own,
+            ("vda1", "/boot/efi", "vfat"),
+            false,
+            |_| 100.0,
+            |_| Some(4.75),
+        )
+        .volume(
+            own,
+            ("tmpfs", "/run", "tmpfs"),
+            false,
+            |_| 100.0,
+            |_| Some(0.5),
+        )
+        .volume(
+            own,
+            ("overlay", "/merged", "overlay"),
+            false,
+            |_| 100.0,
+            |_| Some(0.5),
+        )
+        .volume(
+            own,
+            ("sr0", "/media", "iso9660"),
+            true,
+            |_| 100.0,
+            |_| Some(0.0),
+        )
+        .volume(
+            own,
+            ("vdb1", "/fixed", "vfat"),
+            true,
+            |_| 100.0,
+            |_| Some(0.0),
+        );
+    let query = about(&["uefi"]);
+    let reply = backend.store(world).await.ask(&query).await;
+    let volume = reply.machines[0].disk.fullest.as_ref().unwrap();
+    assert_eq!(volume.mountpoint, "/boot/efi");
+    assert!((volume.used - 0.95).abs() < 0.001, "{volume:?}");
+}
+
+#[tokio::test]
+async fn dashboard_takes_a_full_boot_partition_for_the_fullest_volume() {
+    boot(Backend::StandIn).await;
+}
+
+#[tokio::test]
+#[ignore = "runs a real Prometheus"]
+async fn dashboard_takes_the_same_volume_with_a_real_prometheus() {
+    boot(Backend::Prometheus).await;
 }

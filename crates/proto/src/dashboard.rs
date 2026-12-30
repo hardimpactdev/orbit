@@ -303,6 +303,9 @@ pub enum Reason {
     UnknownStart,
     /// A counter went back. What it stood at afterwards is in no value.
     Reset,
+    /// The exporter of the machine went to another port. What passed between the last scrape of one and the first of the other
+    /// is in no value.
+    Moved,
     /// The counters started again after a database restore, or come from another address.
     Restored,
     /// The span has only begun, and no scrape took place in it yet.
@@ -501,6 +504,35 @@ pub struct ModelTokens {
     pub change: Option<Change>,
 }
 
+/// The tokens by model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Models {
+    /// By provider and model. Empty without any, and when they could not be read.
+    pub found: Vec<ModelTokens>,
+    /// Why they could not be read. Empty when they were, also when there are none.
+    pub reasons: BTreeSet<Reason>,
+}
+
+impl Models {
+    /// Models that could not be read, because of `reason`.
+    #[must_use]
+    pub fn gap(reason: Reason) -> Self {
+        Self {
+            found: Vec::new(),
+            reasons: BTreeSet::from([reason]),
+        }
+    }
+
+    fn sound(&self) -> bool {
+        (self.found.is_empty() || self.reasons.is_empty())
+            && self.found.iter().all(|one| {
+                one.current.sound()
+                    && one.previous.sound()
+                    && compares_fairly(one.change, &one.previous, &one.current)
+            })
+    }
+}
+
 /// Why nothing is said about when a volume is full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -601,8 +633,8 @@ pub struct Reply {
     pub newest_scrape: Option<DateTime<Utc>>,
     /// Every group of every metric, in the order of [`Query::metrics`] and [`Metric::groups`].
     pub series: Vec<Series>,
-    /// What each model used, by provider and model. Empty without any, and when [`Metric::Tokens`] is a gap or omitted.
-    pub models: Vec<ModelTokens>,
+    /// What each model used. `None` exactly when [`Omission::Tokens`] says that it is left out.
+    pub models: Option<Models>,
     /// The machines, in the order of [`Reach::machines`].
     pub machines: Vec<MachineUse>,
     /// What is left out, as [`Query::omitted`] says.
@@ -610,7 +642,7 @@ pub struct Reply {
 }
 
 impl Reply {
-    /// The answer to `query` whose spans `count` finds, by metric and group. It has no models, and its machines are gaps.
+    /// The answer to `query` whose spans `count` finds, by metric and group. Its models and machines are gaps.
     #[must_use]
     pub fn assemble(
         query: &Query,
@@ -633,7 +665,7 @@ impl Reply {
             previous: query.previous(),
             newest_scrape,
             series,
-            models: Vec::new(),
+            models: query.reach.fleet.then(|| Models::gap(Reason::Unavailable)),
             machines: machines.collect(),
             omitted: query.omitted().to_vec(),
         }
@@ -661,6 +693,7 @@ impl Reply {
             Count::new(None, BTreeSet::from([reason]))
         });
         let machines = query.reach.machines.iter();
+        reply.models = query.reach.fleet.then(|| Models::gap(reason));
         reply.machines = machines
             .map(|one| MachineUse::gap(query, one, reason))
             .collect();
@@ -683,7 +716,8 @@ impl Reply {
             (reply.every_series().count(), buckets.sum::<usize>())
         };
         let ((series, buckets), (most_series, most_buckets)) = (size(self), size(&expected));
-        if series > most_series || buckets > most_buckets || self.models.len() > MAX_MODELS {
+        let models = self.models.as_ref().map_or(0, |models| models.found.len());
+        if series > most_series || buckets > most_buckets || models > MAX_MODELS {
             return Some(Reason::TooLarge);
         }
         let same = (self.scope, self.period, self.current, self.previous)
@@ -694,7 +728,7 @@ impl Reply {
                 expected.previous,
             )
             && self.omitted == expected.omitted
-            && (self.models.is_empty() || query.reach.fleet)
+            && self.models.is_some() == query.reach.fleet
             && self.series.len() == expected.series.len()
             && self
                 .machines
@@ -707,11 +741,7 @@ impl Reply {
                 .eq(expected.every_series().map(Series::shape));
         let sound = self.series.iter().all(Series::sound)
             && self.machines.iter().all(MachineUse::sound)
-            && self.models.iter().all(|one| {
-                one.current.sound()
-                    && one.previous.sound()
-                    && compares_fairly(one.change, &one.previous, &one.current)
-            });
+            && self.models.iter().all(Models::sound);
         (!same || !sound).then_some(Reason::Unavailable)
     }
 }
@@ -777,18 +807,43 @@ mod tests {
         assert_eq!((all.fault(&fleet), all.omitted.len()), (None, 0));
         assert_eq!(all.fault(&limited), Some(Reason::TooLarge));
         let one = Count::new(Some(5.0), BTreeSet::new());
-        reply.models.push(ModelTokens {
+        assert_eq!(reply.models, None);
+        let model = ModelTokens {
             provider: "synthetic".into(),
             model: "one".into(),
             change: Change::between(&one, &one),
             previous: one.clone(),
             current: one,
-        });
+        };
+        let found = |found| Models {
+            found,
+            reasons: BTreeSet::new(),
+        };
+        reply.models = Some(found(vec![model]));
         assert_eq!(reply.fault(&limited), Some(Reason::Unavailable));
-        let models = std::mem::take(&mut reply.models);
         let mut named = all.clone();
-        named.models = models;
+        named.models = reply.models.take();
         assert_eq!(named.fault(&fleet), None);
+        // No model at all is another answer than models that could not be read, and neither can be both.
+        named.models = Some(found(Vec::new()));
+        assert_eq!(named.fault(&fleet), None);
+        let gap = Reply::gap(&fleet, Reason::TimedOut);
+        assert_eq!(gap.models, Some(Models::gap(Reason::TimedOut)));
+        assert_ne!(gap.models, named.models);
+        named.models = None;
+        assert_eq!(named.fault(&fleet), Some(Reason::Unavailable));
+        let one = Count::new(Some(5.0), BTreeSet::new());
+        named.models = Some(Models {
+            found: vec![ModelTokens {
+                provider: "synthetic".into(),
+                model: "one".into(),
+                change: Change::between(&one, &one),
+                previous: one.clone(),
+                current: one,
+            }],
+            ..Models::gap(Reason::TimedOut)
+        });
+        assert_eq!(named.fault(&fleet), Some(Reason::Unavailable));
         reply.omitted.clear();
         assert_eq!(reply.fault(&limited), Some(Reason::Unavailable));
 

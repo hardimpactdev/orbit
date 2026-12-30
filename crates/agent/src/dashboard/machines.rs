@@ -4,6 +4,9 @@
 //! WireGuard address that the machine had at the time. Both have to match, and what is from before the machine was added counts
 //! for none: a name and an address can have been another machine's.
 //!
+//! An exporter can answer without one of its collectors, so CPU and memory each count as observed by samples of their own. One that
+//! moved to another port has a series at each, and both count for what they saw.
+//!
 //! CPU and memory are read in the buckets of the period. The volumes are read as the period ends, with the week before it.
 
 use std::{
@@ -26,8 +29,9 @@ use super::{Line, Load, Prometheus, Run, SCRAPE, number, runs};
 /// The most series of CPU time: one for each mode of each thread. A month of that many takes most of the time an answer has.
 const MAX_CPU_SERIES: usize = 4000;
 const MAX_VOLUMES: usize = 1000;
-/// The file systems that keep their data over a restart.
-const PERSISTENT: &str = "ext[234]|xfs|btrfs|zfs|f2fs|bcachefs|apfs|hfs";
+/// The file systems on a disk of the machine, which keep their data over a restart. The others are in memory, on the network, over
+/// other ones, or can never be written.
+const PERSISTENT: &str = "ext[234]|xfs|btrfs|zfs|f2fs|bcachefs|jfs|nilfs2|reiserfs|vfat|msdos|exfat|ntfs3?|fuseblk|apfs|hfs(?:plus)?|ufs";
 /// The labels that lead to a machine.
 const MACHINE: [&str; 2] = ["node", "instance"];
 /// How much of a volume's past a forecast takes.
@@ -45,17 +49,11 @@ pub(super) async fn read(prometheus: &Prometheus<'_>, query: &Query) -> Vec<Mach
     let (scrapes, volumes, memory, cpu) = join!(
         prometheus.part("machine scrapes", scrapes(prometheus, query)),
         prometheus.part("volumes", volumes(prometheus, query)),
-        prometheus.part("memory", measure(prometheus, query, Measure::Memory)),
-        prometheus.part("CPU time", async {
-            let series = selector("node_cpu_seconds_total", query, "");
-            prometheus
-                .check_size(&series, MAX_CPU_SERIES, query)
-                .await?;
-            measure(prometheus, query, Measure::Cpu).await
-        }),
+        prometheus.part("memory", memory(prometheus, query)),
+        prometheus.part("CPU time", cpu(prometheus, query)),
     );
     let uses = machines.iter().map(|machine| {
-        let series = |metric: Metric, found: &Result<Found, Reason>| {
+        let series = |metric: Metric, found: &Result<Measured, Reason>| {
             Series::build(query, metric, metric.groups()[0], |window| {
                 // A bucket is one part, and a window has all of its buckets.
                 let parts = window.split(query.period.bucket()).into_iter();
@@ -126,46 +124,53 @@ fn is_of(machine: &Machine, (name, address): &Exporter) -> bool {
     *name == machine.name && Some(*address.ip()) == machine.address
 }
 
-/// What one bucket has for each exporter, by its end in milliseconds.
-type Found = HashMap<i64, Vec<(Exporter, f64)>>;
+/// What each bucket has of every exporter, by its end in milliseconds.
+type Found<T> = HashMap<i64, Vec<(Exporter, T)>>;
 
-/// The scrapes of each bucket.
-struct Scrapes {
-    /// Those of its whole minutes and the one before it.
-    whole: Found,
-    /// Those of the last minute before its end.
-    last: Found,
+/// How often something was sampled in each bucket.
+struct Samples {
+    /// In its whole minutes and the one before it.
+    whole: Found<f64>,
+    /// In the last minute before its end.
+    last: Found<f64>,
 }
 
-/// The value of `machine` in `window`, and what it lacks.
-fn count(machine: &Machine, scrapes: &Scrapes, found: &Found, window: Window) -> Count {
+/// A share of something in each bucket, and how often that was sampled.
+struct Measured {
+    /// How much of it, and of how much. At each port these are of what was sampled there, so they add up.
+    shares: Found<(f64, f64)>,
+    samples: Samples,
+}
+
+/// The share that `machine` has in `window`, and what it lacks.
+fn count(machine: &Machine, scrapes: &Samples, measured: &Measured, window: Window) -> Count {
     // The bucket in which the machine was added can have another one's samples too.
     if window.start < machine.since {
         return gap(Reason::MissedScrapes);
     }
-    let own = |found: &Found| {
-        let all = found.get(&window.end.timestamp_millis());
-        let own = all.into_iter().flatten();
-        let own = own.filter(|(exporter, _)| is_of(machine, exporter));
-        own.cloned().collect::<Vec<_>>()
-    };
-    let (whole, last) = (own(&scrapes.whole), own(&scrapes.last));
-    let seen: f64 = whole.iter().map(|(_, scrapes)| scrapes).sum();
+    let at = window.end.timestamp_millis();
+    let sum = |found: &Found<f64>| own(machine, found, at).map(|(_, n)| n).sum::<f64>();
     let due = ((window.end - window.start).num_milliseconds() / SCRAPE + 1) as f64;
-    let mut reasons = BTreeSet::new();
-    if seen < due || last.is_empty() {
-        reasons.insert(Reason::MissedScrapes);
-    }
-    // An exporter that moved to another port has a series at each. The one that was scraped more often says more.
-    let scraped = |exporter: &Exporter| {
-        let own = whole.iter().find(|(one, _)| one == exporter);
-        own.map_or(0.0, |(_, scrapes)| *scrapes)
-    };
-    let value = own(found)
-        .into_iter()
-        .max_by(|(a, _), (b, _)| scraped(a).total_cmp(&scraped(b)))
-        .map(|(_, value)| value)
-        .filter(|_| seen * 2.0 >= due);
+    let (scraped, scraped_last) = (sum(&scrapes.whole), sum(&scrapes.last));
+    let samples = &measured.samples;
+    let (sampled, sampled_last) = (sum(&samples.whole), sum(&samples.last));
+    let ports = own(machine, &samples.whole, at).chain(own(machine, &samples.last, at));
+    let ports: BTreeSet<_> = ports.map(|((_, address), _)| address.port()).collect();
+    let reasons = [
+        (scraped < due || scraped_last == 0.0, Reason::MissedScrapes),
+        (
+            sampled < scraped.min(due) || (sampled_last == 0.0 && scraped_last > 0.0),
+            Reason::Absent,
+        ),
+        (ports.len() > 1, Reason::Moved),
+    ];
+    let reasons = reasons.into_iter();
+    let mut reasons: BTreeSet<_> = reasons
+        .filter_map(|(found, reason)| found.then_some(reason))
+        .collect();
+    let shares = own(machine, &measured.shares, at);
+    let (some, all) = shares.fold((0.0, 0.0), |sum, (_, one)| (sum.0 + one.0, sum.1 + one.1));
+    let value = (all > 0.0 && sampled * 2.0 >= due).then(|| (some / all).clamp(0.0, 1.0));
     if value.is_none() && reasons.is_empty() {
         let begun = due > 1.0;
         reasons.insert(if begun {
@@ -177,72 +182,128 @@ fn count(machine: &Machine, scrapes: &Scrapes, found: &Found, window: Window) ->
     Count::new(value, reasons)
 }
 
-/// What is read of each machine in every bucket.
+/// What `found` has of `machine` in the bucket that ends at `at`, for each port of its exporter.
+fn own<'a, T: Copy>(
+    machine: &'a Machine,
+    found: &'a Found<T>,
+    at: i64,
+) -> impl Iterator<Item = (&'a Exporter, T)> {
+    let all = found.get(&at).into_iter().flatten();
+    let own = all.filter(|(exporter, _)| is_of(machine, exporter));
+    own.map(|(exporter, value)| (exporter, *value))
+}
+
+/// What the samples are of.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Measure {
-    Whole,
-    Last,
+enum Source {
+    /// The exporter itself, which answers each scrape with it.
+    Exporter,
     Cpu,
     Memory,
 }
 
-impl Measure {
-    /// The query, for buckets that are `length` milliseconds long.
-    fn expression(self, query: &Query, length: i64) -> String {
-        let by = MACHINE.join(", ");
-        let of = |name: &str| selector(name, query, "");
-        let scrapes = of("node_exporter_build_info");
+/// The parts of memory that each platform's use is made of. A sample has all of its platform's.
+const LINUX: &[&str] = &["MemAvailable", "MemTotal"];
+const MACOS: &[&str] = &["internal", "purgeable", "wired", "compressed", "total"];
+
+impl Source {
+    const fn load(self) -> Load {
         match self {
-            Self::Whole => {
-                let (whole, left) = ((length / SCRAPE + 1) * SCRAPE, length % SCRAPE);
-                format!("sum by ({by}) (count_over_time({scrapes}[{whole}ms] offset {left}ms))")
+            Self::Exporter | Self::Memory => Load::Light,
+            Self::Cpu => Load::Heavy,
+        }
+    }
+
+    /// The query for how often it was sampled in the `range` milliseconds that end `offset` before each bucket does.
+    fn samples(self, query: &Query, range: i64, offset: i64) -> String {
+        let count =
+            |series: String| format!("count_over_time({series}[{range}ms] offset {offset}ms)");
+        let by = MACHINE.join(", ");
+        match self {
+            Self::Exporter => {
+                let series = selector("node_exporter_build_info", query, "");
+                format!("sum by ({by}) ({})", count(series))
             }
-            Self::Last => format!("sum by ({by}) (count_over_time({scrapes}[{SCRAPE}ms]))"),
-            // By mode, so that the share is of the time that was counted: a machine that is off counts none.
-            Self::Cpu => format!(
-                "sum by ({by}, mode) (increase({}[{}ms]))",
-                of("node_cpu_seconds_total"),
-                length + SCRAPE
-            ),
+            // Every thread and mode is sampled at once.
+            Self::Cpu => {
+                let series = selector("node_cpu_seconds_total", query, ",mode=\"idle\"");
+                format!("max by ({by}) ({})", count(series))
+            }
             Self::Memory => {
-                let mean = |name: &str| {
-                    let series = of(&format!("node_memory_{name}_bytes"));
-                    format!("sum by ({by}) (avg_over_time({series}[{length}ms]))")
-                };
-                format!(
-                    "1 - {} / {} or ({} - {} + {} + {}) / {}",
-                    mean("MemAvailable"),
-                    mean("MemTotal"),
-                    mean("internal"),
-                    mean("purgeable"),
-                    mean("wired"),
-                    mean("compressed"),
-                    mean("total")
-                )
+                let parts = [LINUX, MACOS].concat().into_iter().map(|part| {
+                    let series = selector(&format!("node_memory_{part}_bytes"), query, "");
+                    format!(
+                        "label_replace({}, \"part\", \"{part}\", \"\", \"\")",
+                        count(series)
+                    )
+                });
+                let parts: Vec<_> = parts.collect();
+                format!("sum by ({by}, part) ({})", parts.join(" or "))
             }
         }
     }
+
+    /// The counts in `lines` for each exporter. Of the memory it is that of the part with the fewest.
+    fn count(self, lines: Vec<Line>) -> Result<Found<f64>, Reason> {
+        if self != Self::Memory {
+            return values(lines);
+        }
+        let mut parts: HashMap<(i64, Exporter), HashMap<String, f64>> = HashMap::new();
+        for line in lines {
+            let exporter = exporter(&line)?;
+            let part = line.metric.get("part").ok_or(Reason::Unavailable)?;
+            for (at, value) in &line.values {
+                let own = parts.entry((millis(*at), exporter.clone())).or_default();
+                own.insert(part.clone(), number(value)?);
+            }
+        }
+        let mut found = Found::new();
+        for ((at, exporter), parts) in parts {
+            let fewest = |platform: &[&str]| {
+                let counts = platform.iter().map(|part| parts.get(*part).copied());
+                let counts: Option<Vec<_>> = counts.collect();
+                counts?.into_iter().reduce(f64::min)
+            };
+            if let Some(count) = fewest(LINUX).or_else(|| fewest(MACOS)) {
+                found.entry(at).or_default().push((exporter, count));
+            }
+        }
+        Ok(found)
+    }
+
+    async fn sampled(self, prometheus: &Prometheus<'_>, query: &Query) -> Result<Samples, Reason> {
+        let whole = |length: i64| {
+            let range = (length / SCRAPE + 1) * SCRAPE;
+            self.samples(query, range, length % SCRAPE)
+        };
+        let last = |_| self.samples(query, SCRAPE, 0);
+        let (whole, last) = try_join!(
+            buckets(prometheus, query, self.load(), whole),
+            buckets(prometheus, query, self.load(), last),
+        )?;
+        Ok(Samples {
+            whole: self.count(whole)?,
+            last: self.count(last)?,
+        })
+    }
 }
 
-/// What `measure` finds in every bucket of both windows.
-async fn measure(
+/// What `expression` finds in every bucket of both windows. It gets the length of a bucket in milliseconds.
+async fn buckets(
     prometheus: &Prometheus<'_>,
     query: &Query,
-    measure: Measure,
-) -> Result<Found, Reason> {
+    load: Load,
+    expression: impl Fn(i64) -> String,
+) -> Result<Vec<Line>, Reason> {
     let step = query.period.bucket();
     let windows = [query.current(), query.previous()].into_iter();
     let asks = windows.flat_map(|window| runs(window, step));
-    let load = if measure == Measure::Cpu {
-        Load::Heavy
-    } else {
-        Load::Light
-    };
-    let asks = asks.map(|run| prometheus.range(measure.expression(query, run.length), run, load));
-    let lines = try_join_all(asks).await?.into_iter().flatten();
-    if measure == Measure::Cpu {
-        return busy(lines);
-    }
+    let asks = asks.map(|run| prometheus.range(expression(run.length), run, load));
+    Ok(try_join_all(asks).await?.into_iter().flatten().collect())
+}
+
+/// The one value that each exporter has in a bucket.
+fn values(lines: Vec<Line>) -> Result<Found<f64>, Reason> {
     let mut found = Found::new();
     for line in lines {
         let exporter = exporter(&line)?;
@@ -254,12 +315,73 @@ async fn measure(
     Ok(found)
 }
 
+/// The share of memory in use. That of each port counts by how often it was sampled there.
+async fn memory(prometheus: &Prometheus<'_>, query: &Query) -> Result<Measured, Reason> {
+    let used = |length: i64| {
+        let mean = |part: &str| {
+            let series = selector(&format!("node_memory_{part}_bytes"), query, "");
+            let by = MACHINE.join(", ");
+            format!("sum by ({by}) (avg_over_time({series}[{length}ms]))")
+        };
+        format!(
+            "1 - {} / {} or ({} - {} + {} + {}) / {}",
+            mean("MemAvailable"),
+            mean("MemTotal"),
+            mean("internal"),
+            mean("purgeable"),
+            mean("wired"),
+            mean("compressed"),
+            mean("total")
+        )
+    };
+    let source = Source::Memory;
+    let (used, times, samples) = try_join!(
+        buckets(prometheus, query, source.load(), used),
+        buckets(prometheus, query, source.load(), |length| source
+            .samples(query, length, 0)),
+        source.sampled(prometheus, query),
+    )?;
+    let times = source.count(times)?;
+    let mut shares = Found::new();
+    for (at, used) in values(used)? {
+        let times = times.get(&at).into_iter().flatten();
+        let times: HashMap<_, _> = times.map(|(exporter, times)| (exporter, *times)).collect();
+        let used = used.into_iter().filter_map(|(exporter, share)| {
+            let times = *times.get(&exporter)?;
+            Some((exporter, (share * times, times)))
+        });
+        shares.insert(at, used.collect());
+    }
+    Ok(Measured { shares, samples })
+}
+
+/// The share of CPU time in which a machine worked. It is of the time that was counted: a machine that is off counts none.
+async fn cpu(prometheus: &Prometheus<'_>, query: &Query) -> Result<Measured, Reason> {
+    let series = selector("node_cpu_seconds_total", query, "");
+    prometheus
+        .check_size(&series, MAX_CPU_SERIES, query)
+        .await?;
+    let by = MACHINE.join(", ");
+    let modes = |length: i64| {
+        let range = length + SCRAPE;
+        format!("sum by ({by}, mode) (increase({series}[{range}ms]))")
+    };
+    let (modes, samples) = try_join!(
+        buckets(prometheus, query, Source::Cpu.load(), modes),
+        Source::Cpu.sampled(prometheus, query),
+    )?;
+    Ok(Measured {
+        shares: busy(modes)?,
+        samples,
+    })
+}
+
 fn millis(at: f64) -> i64 {
     (at * 1000.0).round() as i64
 }
 
-/// The share of its CPU time in which a machine worked, from the time of each mode.
-fn busy(lines: impl Iterator<Item = Line>) -> Result<Found, Reason> {
+/// How much of its CPU time an exporter saw the machine work, and all of that time, from the time of each mode.
+fn busy(lines: Vec<Line>) -> Result<Found<(f64, f64)>, Reason> {
     // All of the time, and what of it was idle once that is known.
     let mut times: HashMap<(i64, Exporter), (f64, Option<f64>)> = HashMap::new();
     for line in lines {
@@ -276,9 +398,9 @@ fn busy(lines: impl Iterator<Item = Line>) -> Result<Found, Reason> {
     }
     let mut found = Found::new();
     for ((at, exporter), (all, idle)) in times {
-        if let Some(idle) = idle.filter(|_| all > 0.0) {
-            let busy = (1.0 - idle / all).clamp(0.0, 1.0);
-            found.entry(at).or_default().push((exporter, busy));
+        if let Some(idle) = idle {
+            let own = found.entry(at).or_default();
+            own.push((exporter, (all - idle, all)));
         }
     }
     Ok(found)
@@ -287,15 +409,14 @@ fn busy(lines: impl Iterator<Item = Line>) -> Result<Found, Reason> {
 type Newest = HashMap<uuid::Uuid, DateTime<Utc>>;
 
 /// The scrapes of every bucket, and the newest one of each machine.
-async fn scrapes(prometheus: &Prometheus<'_>, query: &Query) -> Result<(Scrapes, Newest), Reason> {
+async fn scrapes(prometheus: &Prometheus<'_>, query: &Query) -> Result<(Samples, Newest), Reason> {
     let newest = format!(
         "max by ({}) (timestamp({}))",
         MACHINE.join(", "),
         selector("node_exporter_build_info", query, "")
     );
-    let (whole, last, lines) = try_join!(
-        measure(prometheus, query, Measure::Whole),
-        measure(prometheus, query, Measure::Last),
+    let (samples, lines) = try_join!(
+        Source::Exporter.sampled(prometheus, query),
         prometheus.range(newest, Run::moment(query.current().end), Load::Light),
     )?;
     let mut newest = Newest::new();
@@ -312,7 +433,7 @@ async fn scrapes(prometheus: &Prometheus<'_>, query: &Query) -> Result<(Scrapes,
             }
         }
     }
-    Ok((Scrapes { whole, last }, newest))
+    Ok((samples, newest))
 }
 
 /// One file system of an exporter, by its device and mount point.

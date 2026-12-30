@@ -20,7 +20,9 @@ use futures::{
 };
 use orbit_http::{BodyError, hardened_client, read_bounded_bytes};
 use orbit_proto::{
-    dashboard::{Change, Count, MAX_MODELS, Metric, ModelTokens, Query, Reason, Reply, Window},
+    dashboard::{
+        Change, Count, MAX_MODELS, Metric, ModelTokens, Models, Query, Reason, Reply, Window,
+    },
     metrics::{EVENT_COUNTERS_JOB, SCRAPE_SECONDS},
 };
 use serde::{Deserialize, de::DeserializeOwned, de::IgnoredAny};
@@ -85,7 +87,7 @@ pub async fn answer(url: &str, query: &Query, budget: Duration) -> Reply {
             None => Count::new(None, BTreeSet::from([Reason::Unavailable])),
         }
     });
-    reply.models = counted.models(query);
+    reply.models = query.reach.fleet.then(|| counted.models(query));
     reply.machines = machines;
     reply
 }
@@ -435,10 +437,9 @@ impl Counted {
         Count::new(value, reasons)
     }
 
-    fn models(&self, query: &Query) -> Vec<ModelTokens> {
-        // Without the scrapes there is no more to say about a model than about all of them.
-        if self.read(Counter::Models).is_err() {
-            return Vec::new();
+    fn models(&self, query: &Query) -> Models {
+        if let Err(reason) = self.read(Counter::Models) {
+            return Models::gap(reason);
         }
         let models = self.groups(Counter::Models).into_iter();
         let models = models.filter_map(|group| {
@@ -453,7 +454,10 @@ impl Counted {
                 previous,
             })
         });
-        models.collect()
+        Models {
+            found: models.collect(),
+            reasons: BTreeSet::new(),
+        }
     }
 }
 

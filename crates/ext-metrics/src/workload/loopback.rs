@@ -15,8 +15,8 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use orbit_extension::dashboard::{
-    Count, Coverage, Forecast, Machine, MachineUse, Metric, NoForecast, Omission, Period, Query,
-    Reach, Reason, Reply, Scope,
+    Count, Coverage, Forecast, Machine, MachineUse, Metric, Models, NoForecast, Omission, Period,
+    Query, Reach, Reason, Reply, Scope,
 };
 use regex::Regex;
 use serde_json::{Value, json};
@@ -29,7 +29,17 @@ const HISTORY: &str = "2026-12-20T00:00:00Z";
 const OWN: Uuid = Uuid::from_u128(1);
 
 /// The machines, and what is special about the volume of each.
-const MACHINES: [&str; 6] = ["linux", "mac", "resized", "young", "flat", "shrinking"];
+const MACHINES: [&str; 9] = [
+    "linux",
+    "mac",
+    "resized",
+    "young",
+    "flat",
+    "shrinking",
+    "uefi",
+    "moved",
+    "sparse",
+];
 
 fn at(text: &str) -> f64 {
     let at = text.parse::<DateTime<Utc>>().unwrap().timestamp();
@@ -106,63 +116,120 @@ fn answer(query: &str) -> Vec<(Value, f64)> {
 
 fn machines(query: &str, minutes: f64) -> Vec<(Value, f64)> {
     let has = |text: &str| query.contains(text);
+    // Whether the query reads file systems of a type.
+    let types = Regex::new("fstype=~\"([^\"]+)\"").unwrap();
+    let types = types
+        .captures(query)
+        .map(|found| format!("^(?:{})$", &found[1]));
+    let types = types.map(|types| Regex::new(&types).unwrap());
+    let stored = |fstype: &str| types.as_ref().is_some_and(|types| types.is_match(fstype));
     let mut found = Vec::new();
     for (i, name) in MACHINES.into_iter().enumerate() {
         let host = i + 1;
-        let own = json!({"node": name, "instance": format!("10.44.0.{host}:9100")});
-        let with = |more: Value| {
-            let mut labels = own.clone();
-            labels
-                .as_object_mut()
-                .unwrap()
-                .extend(more.as_object().unwrap().clone());
-            labels
-        };
-        if has("node_exporter_build_info") {
-            let scrapes = if has("timestamp(") {
-                at(END) - 30.0
-            } else {
-                minutes
-            };
-            found.push((own, scrapes));
-        } else if has("node_cpu_seconds_total") {
-            // In use for a quarter of the time on the first machine, and for a tenth on the others.
-            let busy = if name == "linux" { 0.25 } else { 0.1 };
-            for (mode, share) in [
-                ("user", busy * 0.8),
-                ("system", busy * 0.2),
-                ("idle", (1.0 - busy) * 0.6),
-                ("iowait", (1.0 - busy) * 0.4),
-            ] {
-                found.push((with(json!({"mode": mode})), share * minutes * 60.0 * 8.0));
-            }
-        } else if has("node_memory_") {
-            // Prometheus does this division, over what each platform has.
-            assert!(has("node_memory_MemAvailable_bytes") && has("node_memory_wired_bytes"));
-            found.push((own, if name == "mac" { 0.6 } else { 0.5 }));
+        // One exporter was at the port of Docker for half of every bucket, and at that of the host for the other.
+        let (ports, half): (&[u16], f64) = if name == "moved" {
+            (&[19100, 9100], 0.5)
         } else {
-            assert!(has("node_filesystem_") && has("fstype=~"), "{query}");
-            for (mountpoint, left) in [("/", 60.0), ("/data", 14.0)] {
-                let labels = with(json!({"device": mountpoint, "mountpoint": mountpoint}));
-                let value = if has("changes(") {
-                    if name != "resized" {
-                        continue;
-                    }
-                    1.0
-                } else if has("[7d:1h]") {
-                    if name == "young" { 167.0 } else { 168.0 }
-                } else if has("-deriv(") {
-                    match name {
-                        "flat" => 0.0,
-                        "shrinking" => -GIB / 86400.0,
-                        _ => 2.0 * GIB / 86400.0,
-                    }
-                } else if has("_size_bytes") {
-                    100.0 * GIB
+            (&[9100], 1.0)
+        };
+        for &port in ports {
+            let own = json!({"node": name, "instance": format!("10.44.0.{host}:{port}")});
+            let with = |more: Value| {
+                let mut labels = own.clone();
+                labels
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(more.as_object().unwrap().clone());
+                labels
+            };
+            if has("node_exporter_build_info") {
+                let scrapes = if has("timestamp(") {
+                    at(END) - 30.0
                 } else {
-                    left * GIB
+                    minutes * half
                 };
-                found.push((labels, value));
+                found.push((own, scrapes));
+            } else if has("node_cpu_seconds_total") && has("count_over_time(") {
+                assert!(has("mode=\"idle\""), "{query}");
+                found.push((own, minutes * half));
+            } else if has("node_cpu_seconds_total") {
+                // In use for a quarter of the time on the first machine, and for a tenth on the others.
+                let busy = match (name, port) {
+                    ("linux", _) => 0.25,
+                    ("moved", 19100) => 0.2,
+                    ("moved", _) => 0.8,
+                    _ => 0.1,
+                };
+                for (mode, share) in [
+                    ("user", busy * 0.8),
+                    ("system", busy * 0.2),
+                    ("idle", (1.0 - busy) * 0.6),
+                    ("iowait", (1.0 - busy) * 0.4),
+                ] {
+                    found.push((
+                        with(json!({"mode": mode})),
+                        share * minutes * half * 60.0 * 8.0,
+                    ));
+                }
+            } else if has("node_memory_") && has("count_over_time(") {
+                // One collector gave a single sample of each part, while its exporter answered every scrape.
+                let samples = if name == "sparse" {
+                    1.0
+                } else {
+                    minutes * half
+                };
+                let memory: &[&str] = if name == "mac" {
+                    &["internal", "purgeable", "wired", "compressed", "total"]
+                } else {
+                    &["MemAvailable", "MemTotal"]
+                };
+                for part in memory {
+                    found.push((with(json!({"part": part})), samples));
+                }
+            } else if has("node_memory_") {
+                // Prometheus does this division, over what each platform has.
+                assert!(has("node_memory_MemAvailable_bytes") && has("node_memory_wired_bytes"));
+                let used = match (name, port) {
+                    ("mac", _) => 0.6,
+                    ("moved", 19100) => 0.2,
+                    ("moved", _) => 0.8,
+                    _ => 0.5,
+                };
+                found.push((own, used));
+            } else {
+                assert!(has("node_filesystem_") && has("fstype=~"), "{query}");
+                // The boot partition of a UEFI machine can be the fullest. What is in memory is no volume.
+                let volumes: &[_] = if name == "uefi" {
+                    &[
+                        ("/", "ext4", 60.0),
+                        ("/boot/efi", "vfat", 14.0),
+                        ("/run", "tmpfs", 1.0),
+                    ]
+                } else {
+                    &[("/", "ext4", 60.0), ("/data", "xfs", 14.0)]
+                };
+                for &(mountpoint, _, left) in volumes.iter().filter(|one| stored(one.1)) {
+                    let labels = with(json!({"device": mountpoint, "mountpoint": mountpoint}));
+                    let value = if has("changes(") {
+                        if name != "resized" {
+                            continue;
+                        }
+                        1.0
+                    } else if has("[7d:1h]") {
+                        if name == "young" { 167.0 } else { 168.0 }
+                    } else if has("-deriv(") {
+                        match name {
+                            "flat" => 0.0,
+                            "shrinking" => -GIB / 86400.0,
+                            _ => 2.0 * GIB / 86400.0,
+                        }
+                    } else if has("_size_bytes") {
+                        100.0 * GIB
+                    } else {
+                        left * GIB
+                    };
+                    found.push((labels, value));
+                }
             }
         }
     }
@@ -171,11 +238,17 @@ fn machines(query: &str, minutes: f64) -> Vec<(Value, f64)> {
 
 type Asked = Arc<Mutex<Vec<String>>>;
 
-async fn serve() -> (String, Asked) {
+/// A query with these words is one that Prometheus fails at.
+type Fails = Option<&'static str>;
+
+async fn serve(fails: Fails) -> (String, Asked) {
     async fn range(
-        State(asked): State<Asked>,
+        State((asked, fails)): State<(Asked, Fails)>,
         Parameters(asks): Parameters<HashMap<String, String>>,
     ) -> Json<Value> {
+        if fails.is_some_and(|words| asks["query"].contains(words)) {
+            return Json(json!({"status": "error", "errorType": "timeout", "error": "synthetic"}));
+        }
         asked.lock().unwrap().push(asks["query"].clone());
         let number = |name: &str| asks[name].parse::<f64>().unwrap();
         let (start, end, step) = (number("start"), number("end"), number("step"));
@@ -194,7 +267,7 @@ async fn serve() -> (String, Asked) {
     let router = Router::new()
         .route("/api/v1/series", series)
         .route("/api/v1/query_range", get(range))
-        .with_state(Arc::clone(&asked));
+        .with_state((Arc::clone(&asked), fails));
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0));
     let listener = listener.await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -232,6 +305,12 @@ fn question(asks: Asks, machines: usize, period: Period) -> Query {
     }
 }
 
+/// What the Metrics node answers to `query` with the Prometheus at `url`.
+async fn asked_of(url: &str, query: &Query) -> Reply {
+    let budget = Duration::from_secs(30);
+    Box::pin(orbit_agent::dashboard::answer(url, query, budget)).await
+}
+
 /// How many of `metric` and `group` there are in the current window.
 fn total(reply: &Reply, metric: Metric, group: &str) -> f64 {
     let mut series = reply.series.iter();
@@ -245,9 +324,9 @@ fn near(value: Option<f64>, expected: f64) -> bool {
 
 /// The answers for the whole fleet and for a part of it, over a day that is complete and a month that is not.
 pub(super) async fn assert_answers_the_dashboard() {
-    let (url, asked) = serve().await;
+    let (url, asked) = serve(None).await;
     let ask = async |query: &Query| {
-        let reply = orbit_agent::dashboard::answer(&url, query, Duration::from_secs(30)).await;
+        let reply = asked_of(&url, query).await;
         assert_eq!(reply.fault(query), None);
         let asked = std::mem::take(&mut *asked.lock().unwrap());
         (reply, asked)
@@ -290,8 +369,10 @@ pub(super) async fn assert_answers_the_dashboard() {
         14.0
     ));
     assert!(near(Some(total(&fleet, Metric::Tokens, "input")), 60.0));
-    let [model] = &*fleet.models else {
-        panic!("{:?}", fleet.models)
+    let models = fleet.models.as_ref().unwrap();
+    assert_eq!(models.reasons, BTreeSet::new());
+    let [model] = &*models.found else {
+        panic!("{models:?}")
     };
     assert_eq!((&*model.provider, &*model.model), ("synthetic", "one"));
     assert!(near(model.current.value, 240.0));
@@ -306,7 +387,7 @@ pub(super) async fn assert_answers_the_dashboard() {
             Omission::Tokens
         ]
     );
-    assert_eq!((own.series.len(), own.models.len()), (7, 0));
+    assert_eq!((own.series.len(), &own.models), (7, &None));
     let fleet_only = |asked: &String| asked.contains("_tokens_") || asked.contains("_duration_");
     assert!(all.iter().any(fleet_only) && !some.iter().any(fleet_only));
     for query in &some {
@@ -322,7 +403,7 @@ pub(super) async fn assert_answers_the_dashboard() {
         );
     }
 
-    // One query is about every machine: six of them take as many as one.
+    // One query is about every machine: all of them take as many as one.
     let about_machines = |asked: &[String]| {
         let own = asked.iter().filter(|asked| asked.contains("node_exporter"));
         own.count()
@@ -340,10 +421,28 @@ pub(super) async fn assert_answers_the_dashboard() {
         assert_eq!(machine.cpu.current.coverage, Coverage::Complete);
         assert_eq!(machine.cpu.buckets.len(), 24);
     }
+    // Half of a bucket at each port is the mean of both, and what passed between them is not known.
+    let moved = machine("moved");
+    for series in [&moved.cpu, &moved.memory] {
+        assert!(near(series.current.value, 0.5), "{series:?}");
+        assert_eq!(series.current.reasons, BTreeSet::from([Reason::Moved]));
+        assert_eq!(series.change, None);
+    }
+    // A single sample is no hour of memory, however often the exporter answered. Its CPU time is as good as ever.
+    let sparse = machine("sparse");
+    let absent = Count::new(None, BTreeSet::from([Reason::Absent]));
+    assert_eq!(
+        (&sparse.memory.current, sparse.memory.change),
+        (&absent, None)
+    );
+    assert_eq!(sparse.cpu.current.coverage, Coverage::Complete);
+    assert!(sparse.cpu.change.is_some());
+
     // The fullest volume of each, and a forecast only where a whole week of the same size grows.
     let volume = |name| machine(name).disk.fullest.as_ref().unwrap();
     for name in MACHINES {
-        assert_eq!(volume(name).mountpoint, "/data");
+        let fullest = if name == "uefi" { "/boot/efi" } else { "/data" };
+        assert_eq!(volume(name).mountpoint, fullest);
         assert!(near(Some(volume(name).used), 0.86), "{name}");
     }
     let week = END.parse::<DateTime<Utc>>().unwrap() + chrono::TimeDelta::days(7);
@@ -358,6 +457,14 @@ pub(super) async fn assert_answers_the_dashboard() {
     ] {
         assert_eq!(volume(name).forecast, Forecast::None { reason }, "{name}");
     }
+
+    // Tokens by model that cannot be read are a gap with its reason, beside the tokens by type.
+    let (partly, _) = serve(Some("by (provider, model)")).await;
+    let query = question(Asks::Fleet, 1, Period::Day);
+    let reply = asked_of(&partly, &query).await;
+    assert_eq!(reply.fault(&query), None);
+    assert_eq!(reply.models, Some(Models::gap(Reason::TimedOut)));
+    assert!(near(Some(total(&reply, Metric::Tokens, "input")), 60.0));
 
     // A month that Prometheus knows a third of has gaps, and no change from the one before.
     let (month, _) = ask(&question(Asks::Fleet, 1, Period::Month)).await;

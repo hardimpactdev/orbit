@@ -916,9 +916,16 @@ async fn dashboard_answers_a_failing_prometheus_with_gaps() {
         ),
         (Router::new(), Reason::Unavailable),
     ] {
+        let stuck = reason == Reason::TimedOut;
         let url = serve(router).await;
         let query = query(PROJECT, Period::Week);
-        let reply = answer(&url, &query, Duration::from_millis(500)).await;
+        // Only what never answers has to run out of time. The others say what is wrong, however busy this machine is.
+        let budget = if stuck {
+            Duration::from_millis(500)
+        } else {
+            PATIENCE
+        };
+        let reply = answer(&url, &query, budget).await;
         assert_eq!(reply, Reply::gap(&query, reason));
         assert!(!serde_json::to_string(&reply).unwrap().contains("hunter"));
     }

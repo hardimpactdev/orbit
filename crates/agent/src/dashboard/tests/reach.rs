@@ -127,14 +127,17 @@ async fn outcomes(backend: Backend) {
         ]
     );
     assert_eq!(part.series.len(), 7);
-    assert_eq!(part.models, []);
+    assert_eq!(part.models, None);
+    let models = whole.models.as_ref().unwrap();
+    assert_eq!(models.reasons, BTreeSet::new());
+    let models = &models.found;
     for kind in Metric::Tokens.groups() {
         expect(&whole, Metric::Tokens, kind, &[60, 120]);
         expect(&whole, Metric::UnattributedTokens, kind, &[600]);
     }
-    let models: Vec<_> = whole.models.iter().map(|one| &*one.model).collect();
-    assert_eq!(models, ["large", "small"]);
-    for (model, expected) in whole.models.iter().zip([5688.0, 2844.0]) {
+    let names: Vec<_> = models.iter().map(|one| &*one.model).collect();
+    assert_eq!(names, ["large", "small"]);
+    for (model, expected) in models.iter().zip([5688.0, 2844.0]) {
         let value = model.current.value.unwrap();
         assert!((value - expected).abs() < expected * 0.01, "{model:?}");
         assert!(model.change.is_some());
@@ -246,6 +249,53 @@ async fn dashboard_answers_the_rest_while_a_large_counter_takes_too_long() {
     }
     let memory = &reply.machines[0].memory.current;
     assert!(!memory.reasons.contains(&Reason::TimedOut), "{memory:?}");
+}
+
+/// When only the tokens by model cannot be read, the answer says so, and keeps the tokens by type.
+#[tokio::test]
+async fn dashboard_tells_models_it_could_not_read_from_none() {
+    let by_model = "by (provider, model)";
+    for (status, reason) in [(None, "timed_out"), (Some(500), "unavailable")] {
+        let (inner, _) = stand_in(fleet()).await;
+        let client = hardened_client(PATIENCE, PATIENCE).build().unwrap();
+        let partly = get(async move |uri: axum::http::Uri, Params(p): Parameters| {
+            if p.get("query").is_some_and(|query| query.contains(by_model)) {
+                let Some(status) = status else {
+                    return std::future::pending().await;
+                };
+                return (StatusCode::from_u16(status).unwrap(), Vec::new());
+            }
+            let answer = client.get(format!("{inner}{uri}")).send().await.unwrap();
+            (StatusCode::OK, answer.bytes().await.unwrap().to_vec())
+        });
+        let url = serve(Router::new().fallback(partly)).await;
+        let query = granted(true);
+        let reply = answer(&url, &query, Duration::from_secs(5)).await;
+        assert_eq!(reply.fault(&query), None);
+        let tokens = reply.series.iter();
+        for series in tokens.filter(|one| one.metric == Metric::Tokens) {
+            assert_eq!(series.current.coverage, Coverage::Complete, "{series:?}");
+        }
+        let sent = serde_json::to_value(&reply).unwrap();
+        assert_eq!(sent["models"], json!({"found": [], "reasons": [reason]}));
+
+        // Another caller asks for none, so nothing keeps its answer from being whole.
+        let limited = granted(false);
+        let reply = answer(&url, &limited, Duration::from_secs(5)).await;
+        assert_eq!((reply.fault(&limited), reply.models), (None, None));
+    }
+    // A fleet that used no model has none, and that is no gap.
+    let mut world = fleet();
+    world
+        .series
+        .retain(|(series, _)| !series.starts_with(TOKENS));
+    let reply = Backend::StandIn
+        .store(world)
+        .await
+        .ask(&granted(true))
+        .await;
+    let sent = serde_json::to_value(&reply.models).unwrap();
+    assert_eq!(sent, json!({"found": [], "reasons": []}));
 }
 
 #[test]
