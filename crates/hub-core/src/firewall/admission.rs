@@ -1,6 +1,9 @@
 //! What a strict table does with one connection, judged from the Hub's side as the node judges it
 //! (`orbit_firewall::policy`): SSH first, for the `admin` set alone; then the operator rules in their order; then the
 //! exposures. The rules know no zone, the exposures do.
+//!
+//! What a legacy table opens is the node's own to say, and comes after the operator rules too. So of such a table the Hub judges
+//! the rules alone ([`undenied`]).
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -98,6 +101,90 @@ fn ruled(rules: &[FirewallRule], port: &str, protocol: &str, source: &str) -> Op
     matching.next().map(Filter::allows)
 }
 
+/// Whether the `ordered` rules let a connection to the port of `opening` in from `source`, or from everyone, rather than say nothing
+/// about it. A deny for some of everyone is the operator's choice; only one for all of them closes the port.
+///
+/// # Errors
+///
+/// The deny, for the caller's error text.
+fn let_in(
+    rules: &[FirewallRule],
+    opening: &Opening,
+    source: Option<IpAddr>,
+) -> Result<bool, String> {
+    let (number, protocol) = (opening.port.to_string(), named(opening.protocol));
+    let from = source.map_or(EVERYONE.to_owned(), |ip| ip.to_string());
+    match ruled(rules, &number, protocol, &from) {
+        Some(false) => {
+            let who = source.map_or("everyone", |_| &from);
+            Err(format!(
+                "an operator rule denies {number}/{protocol} to {who}"
+            ))
+        }
+        said => Ok(said.is_some()),
+    }
+}
+
+/// Whether the `ordered` rules let everyone of `family` in to the port of `opening`, rather than some or nobody by name.
+///
+/// # Errors
+///
+/// The first deny for some or all of them, for the caller's error text.
+fn let_all_in(rules: &[FirewallRule], opening: &Opening, family: &str) -> Result<bool, String> {
+    let (number, protocol) = (opening.port.to_string(), named(opening.protocol));
+    let covers = |rule: &FirewallRule| rule.source == family || contains(&rule.source, family);
+    // The first rule that denies it to some, or admits all. An allow for some leaves the others to the next one.
+    let mut matching = rules.iter().filter(|rule| {
+        let concerns = covers(rule) || contains(family, &rule.source);
+        concerns
+            && overlap(rule.protocol(), rule.port(), protocol, &number)
+            && (!rule.allows() || covers(rule))
+    });
+    match matching.next() {
+        Some(rule) if !rule.allows() => {
+            let source = &rule.source;
+            Err(format!(
+                "an operator rule denies {number}/{protocol} to {source}, which the proxy can come from"
+            ))
+        }
+        rule => Ok(rule.is_some()),
+    }
+}
+
+/// The families that a connection through `opening` can be of.
+fn families(opening: &Opening) -> &'static [&'static str] {
+    match opening.at {
+        Some(IpAddr::V4(_)) => &[EVERYONE],
+        Some(IpAddr::V6(_)) => &[EVERYONE_IPV6],
+        None => &[EVERYONE, EVERYONE_IPV6],
+    }
+}
+
+/// Whether the operator `rules` of a legacy node keep nobody out of `opening`: each of `sources`, or with none everyone in its zone.
+/// `any_source` is for one caller whose address nobody knows, as in [`admits_any_source`]. No deny covers a port that such a node
+/// opens before its rules, as that of SSH.
+///
+/// # Errors
+///
+/// The deny, for the caller's error text.
+pub(super) fn undenied(
+    rules: &[FirewallRule],
+    opening: &Opening,
+    sources: &[IpAddr],
+    any_source: bool,
+) -> Result<(), String> {
+    let rules = ordered(rules.to_vec());
+    if any_source {
+        let mut families = families(opening).iter();
+        return families.try_for_each(|family| let_all_in(&rules, opening, family).map(drop));
+    }
+    if sources.is_empty() {
+        return let_in(&rules, opening, None).map(drop);
+    }
+    let mut sources = sources.iter();
+    sources.try_for_each(|ip| let_in(&rules, opening, Some(*ip)).map(drop))
+}
+
 /// Whether an exposure of `snapshot` lets a connection from `source`, or from everyone, through `opening` at the address `at`.
 fn exposed(
     snapshot: &Snapshot,
@@ -144,40 +231,15 @@ fn is_ssh(table: &Table, opening: &Opening) -> Result<bool, String> {
 ///
 /// What can stop it, for the caller's error text.
 pub(super) fn admits_any_source(table: &Table, opening: &Opening) -> Result<(), String> {
-    let protocol = named(opening.protocol);
-    let number = opening.port.to_string();
-    let port = format!("{number}/{protocol}");
+    let port = format!("{}/{}", opening.port, named(opening.protocol));
     if is_ssh(table, opening)? {
         return Err(format!("only the admin set reaches SSH on {port}"));
     }
     let rules = ordered(table.snapshot.rules.clone());
-    let families: &[&str] = match opening.at {
-        Some(IpAddr::V4(_)) => &[EVERYONE],
-        Some(IpAddr::V6(_)) => &[EVERYONE_IPV6],
-        None => &[EVERYONE, EVERYONE_IPV6],
-    };
-    for family in families {
-        let covers = |rule: &FirewallRule| rule.source == *family || contains(&rule.source, family);
-        // The first rule that denies it to some, or admits all. An allow for some leaves the others to the next one.
-        let mut matching = rules.iter().filter(|rule| {
-            let concerns = covers(rule) || contains(family, &rule.source);
-            concerns
-                && overlap(rule.protocol(), rule.port(), protocol, &number)
-                && (!rule.allows() || covers(rule))
-        });
-        match matching.next() {
-            Some(rule) if rule.allows() => {}
-            Some(rule) => {
-                let source = &rule.source;
-                return Err(format!(
-                    "an operator rule denies {port} to {source}, which the proxy can come from"
-                ));
-            }
-            None if exposed(&table.snapshot, opening, None, None) => {}
-            None => {
-                let zone = opening.zone.as_str();
-                return Err(format!("nothing opens {port} on {zone} to all of {family}"));
-            }
+    for family in families(opening) {
+        if !let_all_in(&rules, opening, family)? && !exposed(&table.snapshot, opening, None, None) {
+            let zone = opening.zone.as_str();
+            return Err(format!("nothing opens {port} on {zone} to all of {family}"));
         }
     }
     Ok(())
@@ -195,9 +257,7 @@ pub(super) fn admits(
     sources: &[IpAddr],
     own: Option<IpAddr>,
 ) -> Result<(), String> {
-    let protocol = named(opening.protocol);
-    let number = opening.port.to_string();
-    let port = format!("{number}/{protocol}");
+    let port = format!("{}/{}", opening.port, named(opening.protocol));
     let snapshot = &table.snapshot;
     if is_ssh(table, opening)? {
         let admin = snapshot.source_sets.get(ADMIN_SET);
@@ -216,17 +276,10 @@ pub(super) fn admits(
         sources.iter().copied().map(Some).collect()
     };
     for ip in from {
-        let source = ip.map_or(EVERYONE.to_owned(), |ip| ip.to_string());
-        let who = if ip.is_some() { &source } else { "everyone" };
-        // A deny for some of everyone is the operator's choice; only one for all of them closes the port.
-        match ruled(&rules, &number, protocol, &source) {
-            Some(true) => {}
-            Some(false) => return Err(format!("an operator rule denies {port} to {who}")),
-            None if exposed(snapshot, opening, ip, opening.at.or(own)) => {}
-            None => {
-                let zone = opening.zone.as_str();
-                return Err(format!("nothing opens {port} on {zone} to {who}"));
-            }
+        if !let_in(&rules, opening, ip)? && !exposed(snapshot, opening, ip, opening.at.or(own)) {
+            let zone = opening.zone.as_str();
+            let who = ip.map_or("everyone".to_owned(), |ip| ip.to_string());
+            return Err(format!("nothing opens {port} on {zone} to {who}"));
         }
     }
     Ok(())

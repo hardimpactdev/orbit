@@ -1632,6 +1632,22 @@ where
     Box::pin(run_step(state, change, summary, &step, record)).await
 }
 
+/// Opens the ways that `change` adds to an Instance of which nothing runs yet, before they are recorded: the record alone declares
+/// them to the nodes. Sends the Instance's nodes nothing.
+///
+/// # Errors
+///
+/// As [`paths::open`].
+pub async fn open_added(state: &AppState, change: &Change) -> Result<(), super::JobError> {
+    let id = change.instance_id;
+    let instance = idb::get(id).await.map_err(db_err)?;
+    let instance = instance.ok_or_else(|| format!("instance {id} was removed"))?;
+    let orders = change.orders(state, &instance, "").await?;
+    Box::pin(change.open_paths(state, &instance, &orders))
+        .await
+        .map(drop)
+}
+
 /// Renders an attached Instance's `.env` keys and whole container access again for its own node from what it attaches
 /// now, and has its node apply them as [`run`] does, with the orders named after `step`: a database server it attaches
 /// moved to another node (`database:server:transfer`), so each attached database's host is the server's new address.

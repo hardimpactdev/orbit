@@ -245,3 +245,33 @@ fn every_ssh_port_is_the_admin_sets_alone() {
     let unsaid = reaches(&table(None), 3000, Zone::Wireguard, Path::Host, EDGE);
     assert!(unsaid.unwrap_err().contains("agent"));
 }
+
+/// A legacy table opens by itself what no rule speaks of. Its rules are judged as those of a strict one, the narrower source first.
+#[test]
+fn a_legacy_table_keeps_out_only_whom_a_rule_denies() {
+    let deny = |id, port, source| rule(id, Verdict::Deny, port, source);
+    let allow = |id, port, source| rule(id, Verdict::Allow, port, source);
+    let from = |rules: &[FirewallRule], sources: &[[u8; 4]]| {
+        let sources: Vec<IpAddr> = sources.iter().map(|ip| (*ip).into()).collect();
+        undenied(rules, &opening(), &sources, false)
+    };
+    assert_eq!(from(&[], &[EDGE, OTHER]), Ok(()));
+    assert_eq!(from(&[], &[]), Ok(()));
+    let edge = [deny(1, "3000", "10.44.0.11")];
+    let refused = from(&edge, &[OTHER, EDGE]).unwrap_err();
+    assert_eq!(refused, "an operator rule denies 3000/tcp to 10.44.0.11");
+    assert_eq!(from(&edge, &[OTHER]), Ok(()));
+    // One for some of everyone leaves the port open, and one for all of them does not.
+    assert_eq!(from(&edge, &[]), Ok(()));
+    assert!(from(&[deny(1, "2000:4000", "any")], &[]).is_err());
+    let excepted = [deny(1, "3000", "any"), allow(2, "3000", "10.44.0.11")];
+    assert_eq!(from(&excepted, &[EDGE]), Ok(()));
+    assert!(from(&excepted, &[EDGE, OTHER]).is_err());
+    assert_eq!(from(&[deny(1, "3001", "any")], &[EDGE]), Ok(()));
+
+    // Nobody knows where this caller comes from, so a deny for anyone can meet it.
+    let any = |rules: &[FirewallRule]| undenied(rules, &opening(), &[], true);
+    assert_eq!(any(&[]), Ok(()));
+    assert!(any(&edge).unwrap_err().contains("10.44.0.11"));
+    assert_eq!(any(&[deny(1, "3001", "any")]), Ok(()));
+}

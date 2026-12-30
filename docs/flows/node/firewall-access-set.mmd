@@ -58,7 +58,8 @@ sequenceDiagram
     GW->>D: Record the Operation<br/>firewall.access · running
     %%> Result:
     %%> - from here on a switch to `strict` holds up every Operation that is about to use a path to this node, such as an attachment, a deploy or a Route, also while the switch still waits for its turn
-    %%> - such an Operation saves its path first, so the strict snapshot has it. It writes nothing before the switch is over, and then goes by the table that came of it: a strict one has to admit the path, a legacy one admits it anyway
+    %%> - such an Operation saves its path first, so the strict snapshot has it. It writes nothing before the switch is over, and then goes by the table that came of it: a strict one has to admit the path, and in a legacy one no operator rule may deny it. Otherwise it fails with `firewall.path_not_open`
+    %%> - a Node service attached to an Instance without a release writes the Hub's records alone, and waits all the same
     %%> - one that was let through before the switch was recorded has its path in the strict snapshot too
     %%> - a path to another node waits for nothing
     par HTTP response and follow-up

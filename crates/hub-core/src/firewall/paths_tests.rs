@@ -420,6 +420,53 @@ async fn a_path_waits_for_a_recorded_switch_and_goes_by_what_became_of_it(app: A
     }
 }
 
+/// The switch is put back, and the node keeps a legacy table with an operator's deny for the consumer. Legacy access opens nothing
+/// that a rule denies, so whoever waited is refused by that rule. A deny for somebody else, or for another port, is none of its.
+#[laravel::test(app = app)]
+async fn a_path_that_waited_goes_by_the_rules_of_the_legacy_table_that_stays(app: Application) {
+    let state = switchable(&app).await;
+    let agent = state.bus.agent().unwrap();
+    agent.firewall("legacy", |f| {
+        f.reverts = Some(("firewall.unconfirmed", "no answer"));
+    });
+    for (port, source, denied) in [
+        ("3000", "10.44.0.12", true),
+        ("2000:4000", "10.44.0.0/24", true),
+        ("3000", "10.44.0.13", false),
+        ("3001", "any", false),
+    ] {
+        let id = rule("legacy", "deny", port, source).await;
+        snapshot::deliver(&state, "legacy").await.unwrap();
+        reports(&state, "legacy").await;
+        let key = crate::locks::Key::new(crate::locks::ResourceKind::FirewallSend, "legacy");
+        let busy = state.locks.try_claim([key]).unwrap();
+        let switch = asks(&state, Access::Strict).await;
+        let op = operations::record("dev", "proof.path", json!({})).await;
+        let op = op.unwrap();
+        operations::run(&state, op.clone(), |state| async move {
+            open(&state, vec![way("legacy", "dev", 3000)]).await?;
+            Ok(json!({}))
+        });
+        while paths().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(busy);
+        let switch = over(&state, &switch).await;
+        assert_eq!(switch.error_code.as_deref(), Some("firewall.unconfirmed"));
+        let op = over(&state, &op).await;
+        if denied {
+            assert_eq!(op.error_code.as_deref(), Some(NOT_OPEN), "{source}: {op:?}");
+            let error = op.error.unwrap();
+            assert!(error.contains("denies 3000/tcp to 10.44.0.12"), "{error}");
+            assert!(!error.contains("has strict access"), "{error}");
+        } else {
+            assert_eq!(op.status, Status::Succeeded, "{source}: {op:?}");
+        }
+        assert_eq!(paths().await, []);
+        db::firewall::delete(id).await.unwrap();
+    }
+}
+
 /// The Operation was let through by the legacy table, and still uses the path when somebody asks for strict access.
 #[laravel::test(app = app)]
 async fn a_switch_takes_along_the_path_of_an_operation_that_was_first(app: Application) {

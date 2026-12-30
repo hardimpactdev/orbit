@@ -20,7 +20,7 @@ curl -s -X POST "$HUB/api/v1/instances/12/node-service-targets" \
 
 ## A node with strict access
 
-The service's node may have [strict access](/architecture/firewall-access). Orbit then opens its firewall to the Instance's nodes before it changes the running Instance, also when another Instance there uses the service already. When that node does not confirm it, or an operator rule denies it, the Operation fails with `firewall.path_not_open`. The request answers `502` and nothing changes. [`node:firewall-access:show`](/api/node/firewall-access-show) shows which nodes the service's node lets in, and why.
+The service's node may have [strict access](/architecture/firewall-access). Orbit then opens its firewall to the Instance's nodes before it changes the running Instance, also when another Instance there uses the service already. When that node does not confirm it, or an operator rule denies it, the Operation fails with `firewall.path_not_open`. The request answers `502` and nothing changes. While [a switch to strict access](/architecture/firewall-access#while-a-switch-to-strict-access-is-on-its-way) of the service's node is on its way, the request waits for it, also for an Instance that has no release yet. When the node stays on legacy access, a firewall rule that denies the port still refuses the attachment. [`node:firewall-access:show`](/api/node/firewall-access-show) shows which nodes the service's node lets in, and why.
 
 ## Error codes
 

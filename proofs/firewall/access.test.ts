@@ -75,7 +75,7 @@ case "$rc $out" in 0*) echo open;; 124*) echo closed;; *refused*) echo refused;;
       async function prepares() {
         await tunnel(w, [node, consumer, stranger]);
         await addressIPv6(w, [node, outside]);
-        // An administrator comes from a Node with a grant.
+        // A grant to the Node shows its preview. It neither switches the Node nor makes an administrator.
         ok("PUT", `/nodes/${node}/access/${consumer}`);
         const registry = fixture(w, node, "registry.py");
         script(w, node, "install -d -m700 /run/proof-registry; systemctl enable --now docker.service", 60);
@@ -116,6 +116,17 @@ systemctl restart ssh.service`,
           ],
           access,
         );
+      }
+
+      // An administrator comes from a Node with a grant to the Hub. The unrelated Node gets none.
+      async function administers() {
+        const admins = () => current().admin.map((admin: any) => admin.node);
+        // Until then the Hub's own Node is the only one.
+        const [hub, ...more] = admins();
+        expect({ hub: [node, consumer, stranger].includes(hub), more }).toEqual({ hub: false, more: [] });
+        ok("PUT", `/nodes/${hub}/access/${consumer}`);
+        await until("the new administrator", 30, () => admins().includes(consumer), true);
+        expect(admins().toSorted()).toEqual([hub, consumer].toSorted());
       }
 
       // Legacy access opens WireGuard whole, and SSH to the internet. Only the operator's own block keeps that closed.
@@ -221,7 +232,7 @@ systemctl restart ssh.service`,
         await run("DELETE", "/processes/" + process, undefined, { kind: "process.destroy", node, seconds: 60 });
       }
 
-      const parts = [prepares, refusals, legacy, putBack, attachesDuringTheSwitch, isolates, declared, detaches, goesBack, gone];
+      const parts = [prepares, refusals, administers, legacy, putBack, attachesDuringTheSwitch, isolates, declared, detaches, goesBack, gone];
       await withCleanup(
         async () => {
           for (const part of parts) await section(observations, part.name, part);

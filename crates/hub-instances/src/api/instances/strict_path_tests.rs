@@ -1735,6 +1735,220 @@ fn release_but(s: &TestState, order: &str) -> bool {
     is_held
 }
 
+/// Lets the node's firewall orders end one by one, up to that of the switch `order`, and has `look` at the records while each of them is
+/// out. Answers the legacy revision that the switch began from, by its own record.
+async fn settles(s: &TestState, order: &str, look: impl AsyncFn()) -> u64 {
+    let agent = s.bus.agent().unwrap();
+    loop {
+        agent.wait_for_held_receipt().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        look().await;
+        let row = db::get_node("data").await.unwrap().unwrap().firewall;
+        if release_but(s, order) {
+            let switch = row.switch.unwrap();
+            assert_eq!(
+                (switch.order.as_str(), switch.former_access),
+                (order, Access::Legacy)
+            );
+            return switch.former.revision;
+        }
+    }
+}
+
+/// The node `data` is legacy, can be switched, and has said so.
+async fn switchable(s: &TestState) {
+    fleet(s, false).await;
+    let agent = s.bus.agent().unwrap();
+    agent.firewall("data", |f| f.tells_access = true);
+    fake::announce_access(s, "data");
+    settled(s).await;
+}
+
+/// `data` has what the Hub wants, and reports it.
+async fn settled(s: &TestState) {
+    snapshot::deliver(s, "data").await.unwrap();
+    let report = fake::report(s, "data");
+    let reported = crate::presence::test_report(s, report, Utc::now()).await;
+    reported.unwrap();
+}
+
+async fn switch_ends(s: &TestState, access: Access) -> db::Operation {
+    let switch = snapshot::switch::request(s, "data", access).await;
+    let limit = Duration::from_secs(10);
+    let ended = operations::wait_settled(s, switch.unwrap().unwrap().id, limit).await;
+    let Ok(ended) = ended else {
+        panic!("the switch is still open");
+    };
+    ended
+}
+
+/// The switch comes to nothing, and the legacy table that the node keeps still has the operator's deny, which comes before all that
+/// legacy access opens. The attachment waited for the switch, so it goes by that table and writes nothing.
+#[laravel::test(app = attaching_app::<0>)]
+async fn an_attachment_goes_by_the_denies_of_the_table_that_a_failed_switch_leaves(
+    app: Application,
+) {
+    let s = state(&app).await;
+    switchable(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let id = instance_on("web", "shop", "laravel-app", "active").await;
+    idb::set_worker_node(id, Some("worker"), Utc::now())
+        .await
+        .unwrap();
+    let process = service("10.44.0.10:8080:80").await;
+    // Of the two sides only the worker's is denied.
+    let rule = deny(&s, "8080", "10.44.0.12").await;
+    settled(&s).await;
+    agent.firewall("data", |f| {
+        f.reverts = Some(("firewall.unconfirmed", "no answer"));
+    });
+    let environment = async || idb::get(id).await.unwrap().unwrap().environment;
+    let (orders, stored) = (written(&s).len(), environment().await);
+    let turn = Key::new(ResourceKind::FirewallSend, "data");
+    let busy = s.locks.claim([turn], None).await.unwrap();
+    let switch = snapshot::switch::request(&s, "data", Access::Strict).await;
+    let switch = switch.unwrap().unwrap();
+    let opens = async {
+        while held_paths::list().await.unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(busy);
+    };
+    let ((status, res), ()) = tokio::join!(node_service(&s, id, process, 8080), opens);
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{res}");
+    assert_eq!(last_failure().await.as_deref(), Some(paths::NOT_OPEN));
+    let error = res["error"]["message"].as_str().unwrap();
+    assert!(error.contains("denies 8080/tcp to 10.44.0.12"), "{error}");
+    let ended = db::get_operation(switch.id).await.unwrap().unwrap();
+    assert_eq!(ended.error_code.as_deref(), Some("firewall.unconfirmed"));
+    assert_eq!((written(&s).len(), environment().await), (orders, stored));
+    assert_eq!(nsdb::list(id).await.unwrap(), []);
+    assert_eq!(held_paths::list().await.unwrap(), []);
+
+    allow(&s, rule).await;
+    let (status, res) = node_service(&s, id, process, 8080).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(written(&s).len(), orders + 2);
+}
+
+/// Nothing of the Instance runs, so attaching is one write of the Hub's records, which declares the path to its first release. While a
+/// switch to strict access is on its way, that write waits and is judged as any other: by the table that came of the switch.
+#[laravel::test(app = attaching_app::<0>)]
+async fn an_attachment_before_the_first_release_waits_for_a_queued_strict_switch(app: Application) {
+    let s = state(&app).await;
+    switchable(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let id = waiting_instance().await;
+    idb::set_worker_node(id, Some("worker"), Utc::now())
+        .await
+        .unwrap();
+    // The database says itself what the node was when the target came.
+    for statement in [
+        "CREATE TABLE proof_writes (access TEXT, revision INTEGER, switching INTEGER)",
+        "CREATE TRIGGER proof_write AFTER INSERT ON instance_node_service_targets BEGIN
+             INSERT INTO proof_writes SELECT firewall_access, firewall_revision, EXISTS (
+                 SELECT 1 FROM operations WHERE kind = 'firewall.access' AND status = 'running'
+             ) FROM nodes WHERE name = 'data';
+         END",
+    ] {
+        db::sql(statement).unwrap().statement().await.unwrap();
+    }
+    let writes = async || {
+        let rows = db::sql("SELECT access, revision, switching FROM proof_writes ORDER BY rowid");
+        let rows = rows.unwrap().select().await.unwrap();
+        let row = |row: &laravel::db::Row| {
+            let access: String = row.try_get(0).unwrap();
+            let (revision, switching): (i64, i64) =
+                (row.try_get(1).unwrap(), row.try_get(2).unwrap());
+            (access, revision.unsigned_abs(), switching != 0)
+        };
+        rows.iter().map(row).collect::<Vec<_>>()
+    };
+    for (round, (confirms, denied)) in [(false, true), (false, false), (true, true), (true, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let why = format!("confirms: {confirms}, denied: {denied}");
+        let port = 8080 + round;
+        let process = service(&format!("10.44.0.10:{port}:80")).await;
+        let rule = if denied {
+            Some(deny(&s, &port.to_string(), "10.44.0.12").await)
+        } else {
+            None
+        };
+        settled(&s).await;
+        agent.firewall("data", |f| {
+            f.reverts = (!confirms).then_some(("firewall.unconfirmed", "no answer"));
+        });
+        let (targets, sent) = (nsdb::list(id).await.unwrap(), to_consumers(&s).len());
+        let wrote = writes().await;
+        let turn = Key::new(ResourceKind::FirewallSend, "data");
+        let busy = s.locks.claim([turn], None).await.unwrap();
+        let switch = snapshot::switch::request(&s, "data", Access::Strict).await;
+        let switch = switch.unwrap().unwrap();
+        let order = format!("firewall-switch-{}", switch.id);
+        let absent = async || {
+            assert_eq!(nsdb::list(id).await.unwrap(), targets, "{why}");
+        };
+        let watches = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            absent().await;
+            agent.hold_kind(action::FIREWALL_APPLY);
+            drop(busy);
+            let former = settles(&s, &order, absent).await;
+            agent.hold(false);
+            former
+        };
+        let attaches = node_service(&s, id, process, port);
+        let ((status, res), former) = tokio::join!(attaches, watches);
+        let ended = db::get_operation(switch.id).await.unwrap().unwrap();
+        assert_eq!(ended.status == db::Status::Succeeded, confirms, "{ended:?}");
+        // Nothing runs, so no node gets an order for it.
+        assert_eq!(to_consumers(&s).len(), sent, "{why}");
+        if denied {
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{why}: {res}");
+            assert_eq!(last_failure().await.as_deref(), Some(paths::NOT_OPEN));
+            absent().await;
+            assert_eq!(writes().await, wrote, "{why}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{why}: {res}");
+            assert_eq!(res["data"]["changed"], true);
+            let (access, revision) = if confirms {
+                let revision = ended.result.unwrap()["revision"].as_u64().unwrap();
+                assert_eq!(admitted(&s), BOTH, "the table has the path");
+                ("strict", revision)
+            } else {
+                ("legacy", former)
+            };
+            let written = writes().await;
+            assert_eq!(written.len(), wrote.len() + 1, "{why}");
+            assert_eq!(
+                *written.last().unwrap(),
+                (access.to_owned(), revision, false)
+            );
+        }
+        assert_eq!(held_paths::list().await.unwrap(), [], "{why}");
+        if let Some(rule) = rule {
+            allow(&s, rule).await;
+        }
+        if confirms {
+            settled(&s).await;
+            let back = switch_ends(&s, Access::Legacy).await;
+            assert_eq!(back.status, db::Status::Succeeded, "{back:?}");
+        }
+    }
+
+    // Without a switch on its way it stays one write at once, also for a node that is away, and records no Operation.
+    let process = service("10.44.0.10:8090:80").await;
+    s.presence.forget("data");
+    let operations = db::sql("SELECT COUNT(*) FROM operations").unwrap();
+    let before: Option<i64> = operations.scalar().await.unwrap();
+    let (status, res) = node_service(&s, id, process, 8090).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let operations = db::sql("SELECT COUNT(*) FROM operations").unwrap();
+    assert_eq!(operations.scalar::<i64>().await.unwrap(), before);
+}
+
 /// Somebody asked for strict access while another sender had the node's firewall, so the switch has no number yet. A service of the
 /// node is attached to a running Instance meanwhile. Its environment stays as it is until the switch is over, and is then written by
 /// the table that came of it: the strict one, which admits both sides of the Instance, or the legacy one from before.
@@ -1785,14 +1999,10 @@ async fn a_service_attachment_waits_for_a_queued_strict_switch(app: Application)
             agent.hold_kind(action::FIREWALL_APPLY);
             agent.hold_kind(action::INSTANCE_CONNECTION_ENVIRONMENT);
             drop(busy);
-            loop {
-                agent.wait_for_held_receipt().await;
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            let former = settles(&s, &order, async || {
                 assert_eq!(written(&s).len(), before, "it wrote during the switch");
-                if release_but(&s, &order) {
-                    break;
-                }
-            }
+            })
+            .await;
             // The first order that writes has run, and its receipt is held.
             while written(&s).len() == before {
                 agent.wait_for_held_receipt().await;
@@ -1804,9 +2014,10 @@ async fn a_service_attachment_waits_for_a_queued_strict_switch(app: Application)
             let admits = admitted(&s);
             agent.hold(false);
             release_but(&s, "none");
-            (at_the_write, admits, ended)
+            (former, at_the_write, admits, ended)
         };
-        let ((status, res), (at_the_write, admits, ended)) = tokio::join!(attaches, watches);
+        let ((status, res), watched) = tokio::join!(attaches, watches);
+        let (former, at_the_write, admits, ended) = watched;
         assert_eq!(status, StatusCode::OK, "{res}");
         assert_eq!(written(&s).len(), before + 2);
         if confirms {
@@ -1817,11 +2028,10 @@ async fn a_service_attachment_waits_for_a_queued_strict_switch(app: Application)
         } else {
             let code = ended.error_code.as_deref();
             assert_eq!(code, Some("firewall.unconfirmed"), "{ended:?}");
-            // The snapshot from before the switch, which has the path already.
-            let [_, (_, revision)] = at_the_write;
-            assert_eq!(at_the_write, [(Access::Legacy, revision); 2]);
+            // What the switch began from, as its own record said while the order was out.
+            assert_eq!(at_the_write, [(Access::Legacy, former); 2]);
             let row = db::get_node("data").await.unwrap().unwrap().firewall;
-            assert!(row.highest > revision, "the number of the switch is spent");
+            assert!(row.highest > former, "the number of the switch is spent");
         }
     }
     assert_eq!(nsdb::list(id).await.unwrap().len(), 2);

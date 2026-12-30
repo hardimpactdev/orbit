@@ -73,7 +73,8 @@ The Hub derives each Linux node's source sets and exposures from its own records
 From the moment [a switch to strict access](/api/node/firewall-access-set) is recorded, nobody can tell which table the node will have. That includes the time it still waits behind another firewall change. An Operation that is about to use a path to this node waits until the switch is over, and changes nothing before.
 
 - **The path comes first.** The Operation saves its path before it looks for a switch. So the strict snapshot of a switch that is recorded later has the path too, also when the Operation was let through under legacy access.
-- **After the switch.** On a node that became strict, the path is checked like any other: the node has to report the revision that opens it. When the switch was refused, failed or cancelled, the node has legacy access and admits the path anyway.
+- **After the switch.** On a node that became strict, the path is checked like any other: the node has to report the revision that opens it. When the switch was refused, failed or cancelled, the node keeps its legacy table. That table opens the path unless one of your firewall rules denies it, so an Operation that waited checks those rules. A deny fails it with `firewall.path_not_open`, and nothing was written. An Operation that met no switch isn't checked on a node with legacy access.
+- **Before the first release.** Attaching a [Node service](/api/instance/node-service-attach) to an Instance of which nothing runs yet is one write of the Hub's records, which declares the path. That write waits and is checked the same way.
 - **While the switch is unsettled.** When you cancel a switch whose order went out, the Operation still waits, until the node says what became of it. [`operation:cancel`](/api/operation/cancel) ends the wait, and nothing was written.
 - **Outside an Operation**, asking for a path to such a node fails with `firewall.path_without_operation`.
 

@@ -37,7 +37,7 @@ pub const HANDOFF: &str = "broker-handoff";
 /// own word. An operator's deny comes before an exposure.
 ///
 /// While a switch of one of these nodes to strict access is on its way, this waits until that is over ([`after_switches`]), and the
-/// node counts as what it is then.
+/// node counts as what it is then. When it stayed legacy, the operator rules that it kept are checked ([`judge_kept`]).
 ///
 /// A path that no record gives is opened for the Operation and waits for its node to apply the snapshot with it. One that a
 /// record gives already opens nothing. A node that settled on the current records is judged by the table it holds and can be
@@ -45,7 +45,8 @@ pub const HANDOFF: &str = "broker-handoff";
 ///
 /// # Errors
 ///
-/// [`NOT_OPEN`] when a strict node does not confirm a path, or would still drop it. The Operation's end takes it back.
+/// [`NOT_OPEN`] when a strict node does not confirm a path, or would still drop it, and when a rule of a node that stayed legacy
+/// after the wait does. The Operation's end takes it back.
 /// [`NO_OPERATION`] outside an Operation, when one of the nodes is strict.
 pub async fn open(state: &AppState, openings: Vec<Opening>) -> Result<(), JobError> {
     let records = Records::load(state, None).await?;
@@ -91,7 +92,7 @@ async fn open_ways(state: &AppState, records: Records, ways: Ways) -> Result<(),
     let led_to = used.map(|opening| &opening.node);
     let nodes = led_to.chain(unknown.iter().flat_map(|(nodes, _)| nodes));
     let nodes: BTreeSet<String> = nodes.cloned().collect();
-    let records = after_switches(state, records, &nodes).await?;
+    let (records, waited) = after_switches(state, records, &nodes).await?;
 
     let operation = operation_for(&records, opened.iter().chain(&existing))?;
     for (nodes, why) in &unknown {
@@ -102,6 +103,11 @@ async fn open_ways(state: &AppState, records: Records, ways: Ways) -> Result<(),
         if let Some(strict) = nodes.iter().find(strict) {
             return Err(not_open(strict, why));
         }
+    }
+    // The other legacy nodes hold nobody up. One of these kept its table when the switch came to nothing, and an operator's deny in it
+    // comes before all that legacy access opens.
+    for name in &waited {
+        judge_kept(&records, name, &opened, &existing).await?;
     }
     let new = opens(&records);
     let recorded: Vec<Opening> = opened.into_iter().filter(|o| !new.contains(o)).collect();
@@ -155,7 +161,8 @@ async fn open_ways(state: &AppState, records: Records, ways: Ways) -> Result<(),
 }
 
 /// Waits until every switch of one of `nodes` to strict access that somebody asked for is over, however long its node is away, and
-/// answers `records` with the access that each of them has then. A failed or refused switch leaves its node legacy.
+/// answers `records` with the access that each of them has then, and which ones it waited for. A failed or refused switch leaves its
+/// node legacy.
 ///
 /// # Errors
 ///
@@ -164,26 +171,32 @@ async fn after_switches(
     state: &AppState,
     records: Records,
     nodes: &BTreeSet<String>,
-) -> Result<Records, JobError> {
+) -> Result<(Records, BTreeSet<String>), JobError> {
     let switching = async || {
+        let mut switching = BTreeSet::new();
         for node in nodes {
             if db::firewall::becomes_strict(node).await.map_err(db_err)? {
-                return Ok::<_, JobError>(true);
+                switching.insert(node.clone());
             }
         }
-        Ok(false)
+        Ok::<_, JobError>(switching)
     };
-    if switching().await? {
+    let mut waited = switching().await?;
+    if !waited.is_empty() {
         if operations::running_operation().is_none() {
             return Err(no_operation());
         }
         cancel::wait(async {
             // The end of an Operation releases what it holds, and so does whoever settles an open switch in the node's queue.
             let mut releases = state.locks.releases(None);
-            while switching().await? {
+            loop {
+                let mut open = switching().await?;
+                if open.is_empty() {
+                    return Ok(());
+                }
+                waited.append(&mut open);
                 releases.next().await;
             }
-            Ok(())
         })
         .await?;
     }
@@ -192,7 +205,47 @@ async fn after_switches(
     for node in nodes {
         rows.extend(db::get_node(node).await.map_err(db_err)?);
     }
-    Ok(records.with_firewalls(rows))
+    Ok((records.with_firewalls(rows), waited))
+}
+
+/// Checks that no operator rule of the legacy `node` keeps out those of the `opened` or `existing` connections that lead to it. A strict
+/// one is judged by its whole table later.
+///
+/// # Errors
+///
+/// [`NOT_OPEN`] when a rule does, or when nobody can tell which rules the node has.
+async fn judge_kept(
+    records: &Records,
+    node: &str,
+    opened: &[Opening],
+    existing: &[Opening],
+) -> Result<(), JobError> {
+    let kept = |why: &str| {
+        JobError::coded(
+            NOT_OPEN,
+            format_args!(
+                "node {node} kept legacy access, and does not let the path through: {why}"
+            ),
+        )
+    };
+    let Some(record) = records.node(node) else {
+        return Ok(());
+    };
+    if record.firewall.access == Access::Strict {
+        return Ok(());
+    }
+    let rules = snapshot::kept_rules(record).await?;
+    let rules = rules.ok_or_else(|| kept("it holds a firewall this Hub never sent it"))?;
+    let known = opened.iter().map(|opening| (opening, false));
+    let ways = known.chain(existing.iter().map(|o| (o, o.consumer.is_none())));
+    for (opening, any_source) in ways.filter(|(o, _)| o.node == node && o.leaves()) {
+        // A consumer without an address there comes from nowhere that a rule could name.
+        let Ok(sources) = records.sources(opening) else {
+            continue;
+        };
+        admission::undenied(&rules, opening, &sources, any_source).map_err(|why| kept(&why))?;
+    }
+    Ok(())
 }
 
 /// Keeps `openings` that are in use until the running Operation ended, whatever the records say by then. Nothing new is used,

@@ -781,6 +781,35 @@ async fn a_switch_needs_a_linux_node_with_an_agent_and_one_known_access(app: App
     }
 }
 
+/// A tagged object is no name of an access, and would open a strict node again.
+#[laravel::test(app = reading)]
+async fn only_a_string_names_an_access(app: Application) {
+    let state = state(&app).await;
+    switchable(&state).await;
+    assert_eq!(switches(&state, "strict").await["status"], "succeeded");
+    reports(&state, |_| {}).await;
+    let before = unchanged(&state).await;
+    for access in [
+        json!({"legacy": null}),
+        json!({"strict": null}),
+        json!({"legacy": {}}),
+        json!(["legacy"]),
+        json!([]),
+        json!(0),
+        json!(true),
+        json!("Legacy"),
+        json!(" legacy"),
+    ] {
+        let (status, body) = put(&state, "n1", json!({"access": access})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{access}: {body}");
+        assert_eq!(body["error"]["code"], "validation.failed", "{access}");
+        assert!(body["error"]["details"]["access"].is_array(), "{body}");
+        assert_eq!(unchanged(&state).await, before, "{access}");
+    }
+    let agent = state.bus.agent().unwrap();
+    assert_eq!(agent.firewall("n1", |f| f.access()), Access::Strict);
+}
+
 /// The way back is for a node on which something is wrong.
 #[laravel::test(app = reading)]
 async fn an_online_node_goes_back_to_legacy_whatever_else_is_wrong(app: Application) {

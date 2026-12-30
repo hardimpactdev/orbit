@@ -11,7 +11,6 @@
 use axum::{Json, body::Bytes, extract::Path, http::StatusCode, response::Response};
 use laravel::container::Inject;
 use orbit_proto::firewall::exposure::Access;
-use serde::Deserialize as _;
 use serde_json::{Map, Value, json};
 
 use super::{ApiError, ApiResult, accepted, data, nodes::find_node};
@@ -60,10 +59,15 @@ fn wanted(body: &[u8]) -> ApiResult<Access> {
             "unknown field; the one field is access",
         ));
     }
-    let access = map.get("access").map(Access::deserialize);
-    access.and_then(Result::ok).ok_or_else(|| {
-        ApiError::validation("access", "The access field is required: legacy or strict.")
-    })
+    // A string alone: an enum also reads from an object that is tagged with its name.
+    match map.get("access").and_then(Value::as_str) {
+        Some("legacy") => Ok(Access::Legacy),
+        Some("strict") => Ok(Access::Strict),
+        _ => Err(ApiError::validation(
+            "access",
+            "The access field is required: legacy or strict.",
+        )),
+    }
 }
 
 async fn set(

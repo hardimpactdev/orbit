@@ -572,6 +572,20 @@ pub(super) async fn held_by(
     Ok(numbered.names(&table.snapshot).then_some(table))
 }
 
+/// The operator rules that `node` keeps, as the last snapshot it acknowledged held them. None while it holds something this Hub never
+/// sent it. Asks nobody, so the node can be away.
+///
+/// # Errors
+///
+/// When the records do not read.
+pub(super) async fn kept_rules(node: &db::Node) -> Result<Option<Vec<FirewallRule>>, JobError> {
+    if node.firewall.conflict {
+        return Ok(None);
+    }
+    let rules = fdb::list(Some(&node.name)).await.map_err(db_err)?;
+    held_rules(&rules, None).map(Some)
+}
+
 /// Whether `node` was sent what the Hub wants and, by its own word, does not hold it, and it is time to send that again.
 /// What a node holds that this Hub never sent it, a rule change and a switch stay with their own senders.
 pub(super) fn outstanding(state: &AppState, node: &db::Node) -> bool {

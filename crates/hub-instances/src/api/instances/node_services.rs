@@ -281,27 +281,41 @@ async fn add(
             }
         }
         retained.push(selected.clone());
-        let Some(change) = access_change(&state, &i, &retained, Some(&selected)).await? else {
+        let runs = runs(&i);
+        // The record declares the path. While a switch of the service's node to strict access is on its way, nobody knows yet whether
+        // the node will admit it, so only an Operation can wait for that. The look and the write are one transaction.
+        let mut consumers = std::iter::once(&i.node).chain(&i.worker_node);
+        let waits = consumers.any(|node| *node != selected.node)
+            && db::firewall::becomes_strict(&selected.node).await?;
+        if !runs && !waits {
             return Ok((targets::insert(&selected).await?, true, None));
-        };
+        }
+        let change = access_change(&state, &i, &retained, Some(&selected)).await?;
         let mut input = json!({"instance_id": i.id, "process": process.id});
         if let Some(worker) = i.worker_node.as_deref() {
             input["worker_node"] = json!(worker);
         }
         let operation = operations::record(&i.node, ATTACH, input).await?;
-        Ok((selected, true, Some((operation, change))))
+        Ok((selected, true, Some((operation, change, runs))))
     })
     .await?;
-    let Some((operation, change)) = pending else {
+    let Some((operation, change, runs)) = pending else {
         return Ok(data(added(&selected, changed)));
     };
     let mut selected = selected;
     let done = operations::run_and_wait(&state, operation, |state| async move {
-        attach::run(state, change, json!({}), || async {
-            selected = targets::insert(&selected).await?;
-            Ok(())
-        })
-        .await?;
+        if runs {
+            attach::run(state, change, json!({}), || async {
+                selected = targets::insert(&selected).await?;
+                Ok(())
+            })
+            .await?;
+        } else {
+            attach::open_added(&state, &change).await?;
+            selected = targets::insert(&selected)
+                .await
+                .map_err(operations::db_err)?;
+        }
         Ok(added(&selected, true))
     })
     .await
@@ -317,21 +331,23 @@ async fn add(
     Ok(data(result))
 }
 
-/// The node's change to the services in `targets`, of which `added` is new. None while nothing of the Instance runs.
+/// Whether anything of the Instance runs, or is kept to run again.
+const fn runs(i: &db::instances::Instance) -> bool {
+    i.container.is_some() || i.release_live.is_some()
+}
+
+/// The node's change to the services in `targets`, of which `added` is new.
 async fn access_change(
     state: &AppState,
     i: &db::instances::Instance,
     targets: &[Target],
     added: Option<&Target>,
-) -> ApiResult<Option<Change>> {
-    if i.container.is_none() && i.release_live.is_none() {
-        return Ok(None);
-    }
+) -> ApiResult<Change> {
     let access = attach::current_access_with_services(i, &state.domain_suffix, targets).await?;
     let restore_autostart = i.has_own_seed()
         && !targets.is_empty()
         && db::instances::never_sleep_override(i.id).await? != Some(false);
-    Ok(Some(Change {
+    Ok(Change {
         instance_id: i.id,
         node: i.node.clone(),
         production: i.is_production(),
@@ -343,7 +359,7 @@ async fn access_change(
         restore: Vec::new(),
         adds: added.map(attach::service_node).into_iter().collect(),
         attaches: None,
-    }))
+    })
 }
 
 async fn detach(
@@ -360,7 +376,11 @@ async fn detach(
                 ApiError::not_found("The Instance has no matching Node service target.")
             })?;
         let target = retained.remove(index);
-        let change = access_change(&state, &i, &retained, None).await?;
+        let change = if runs(&i) {
+            Some(access_change(&state, &i, &retained, None).await?)
+        } else {
+            None
+        };
         let mut input = json!({"instance_id": i.id, "target": target.id});
         if let Some(worker) = i.worker_node.as_deref() {
             input["worker_node"] = json!(worker);
