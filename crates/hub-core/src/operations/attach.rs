@@ -1277,7 +1277,8 @@ where
 /// Renders an attached Instance's `.env` keys and whole container access again for its own node from what it attaches
 /// now, and has its node apply them as [`run`] does, with the orders named after `step`: a database server it attaches
 /// moved to another node (`database:server:transfer`), so each attached database's host is the server's new address.
-/// Only keys whose value changed are written and stored. Answers as [`run`].
+/// Only keys whose value changed are written and stored, and those that an earlier rewrite may have left in the file
+/// ([`unfinished_rewrites`]). Answers as [`run`].
 pub async fn rerender(state: &AppState, instance_id: i64, step: &str) -> JobResult {
     let i = idb::get(instance_id)
         .await
@@ -1286,16 +1287,18 @@ pub async fn rerender(state: &AppState, instance_id: i64, step: &str) -> JobResu
     let (env, access) = for_node(&i, &i.node, &state.domain_suffix)
         .await
         .map_err(NodeRenderError::into_op_error)?;
+    let mut moved = ddb::targets(i.id).await.map_err(db_err)?;
+    let left = held_paths::unfinished(i.id).await.map_err(db_err)?;
+    let unknown = unfinished_rewrites(&left, &moved);
     let set: Map<String, Value> = env
         .into_iter()
-        .filter(|(k, v)| i.environment.get(k) != Some(v))
+        .filter(|(k, v)| i.environment.get(k) != Some(v) || unknown.contains(k))
         .collect();
     let application = super::instances::application_of(i.id)
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("Instance {} has no Project", i.id))?;
-    // Only the databases whose host or port changed. The others stay where the Instance dials them already.
-    let mut moved = ddb::targets(i.id).await.map_err(db_err)?;
+    // Only the databases whose host or port is written. The others stay where the Instance dials them already.
     moved.retain(|target| {
         ["HOST", "PORT"]
             .iter()
@@ -1320,6 +1323,18 @@ pub async fn rerender(state: &AppState, instance_id: i64, step: &str) -> JobResu
     let summary = json!({"instance_id": instance_id});
     let record = || async { Ok(()) };
     Box::pin(run_step(state.clone(), change, summary, step, record)).await
+}
+
+/// The keys of the databases in `targets` that an earlier [`rerender`] may have written before it failed, of those that are `left`
+/// unfinished. The stored value of such a key does not say what the app has: the server can be back where it was before that.
+fn unfinished_rewrites(left: &[Unfinished], targets: &[ddb::Target]) -> BTreeSet<String> {
+    let rewrites = left.iter().filter(|left| left.attached.is_none());
+    let written: BTreeSet<&String> = rewrites
+        .flat_map(|left| &left.written)
+        .flat_map(|side| side.values.keys())
+        .collect();
+    let keys = targets.iter().flat_map(|t| database_keys(&t.prefix));
+    keys.filter(|key| written.contains(key)).collect()
 }
 
 /// [`run`] with the orders named after `step`. Its future is large, and a move holds it deep in its own: box it.

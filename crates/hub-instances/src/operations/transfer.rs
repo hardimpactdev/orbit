@@ -3,6 +3,10 @@
 //!
 //! 0. The Hub chooses what carries the export ([`crate::bulk::peer_carrier`]) before anything stops: the bulk lane when
 //!    both nodes are ready for it, else NATS. A node that pinned another Hub's key fails the transfer here.
+//!    Then every node with something the Instance attaches admits the destination, and the destination's web ports open to
+//!    everyone when the source serves a public Route of the Instance itself ([`open_paths`]). A node with strict access that
+//!    does not confirm it fails the transfer as `firewall.path_not_open`. The source keeps its own ways until the transfer
+//!    ends.
 //! 1. `instance.transfer_export` on the source: the container stops and its export is staged there, immutable. The
 //!    destination reads it from the source with the Hub's ticket ([`crate::bulk::deliver`]) and the source drops its
 //!    copy, so the bytes never pass through the Hub. Over NATS the export goes into the source's out-bucket instead: the
@@ -92,6 +96,7 @@ use crate::{
         self, conn as cdb,
         instances::{self as idb, Instance},
     },
+    firewall::paths,
 };
 
 pub use orbit_hub_core::operations::kinds::INSTANCE_TRANSFER as TRANSFER;
@@ -100,6 +105,8 @@ pub use orbit_hub_core::operations::kinds::INSTANCE_TRANSFER as TRANSFER;
 const PRODUCTION_FLAVOR: &str = "production";
 
 // Operation step keys recorded in `operation_steps`.
+/// The destination's web ports are open to everyone. The Operation holds them open, also over a Hub restart.
+const STEP_WEB_OPEN: &str = "forward.web_open";
 const STEP_EXPORT: &str = "forward.export";
 const STEP_COPY: &str = "forward.copy";
 /// Recorded before sending `instance.transfer_import` to the destination so a timeout, lost reply,
@@ -388,7 +395,7 @@ async fn require_private_destination(plan: &Plan) -> Result<(), JobError> {
     })
 }
 
-/// Every reversible step: the export, its copy, the import, the destination's environment and wake, the Conn port on
+/// Every reversible step: the paths, the export, its copy, the import, the destination's environment and wake, the Conn port on
 /// the destination; then the records move in one transaction that also records `STEP_CUTOVER`. Answers the held
 /// cluster routing, so the destination's Routes publish before any other change reads the moved records.
 async fn before_cutover<'a>(
@@ -425,6 +432,13 @@ async fn before_cutover<'a>(
             ));
         }
     }
+    // `.env` and network access (ACL and `/etc/hosts`) rendered for the destination node
+    // (`php:NativeInstanceTransferIntent.php:33-52`): a production import installs them, a development Instance takes
+    // them after its import.
+    let (dest_env, dest_access) = attach::for_node(&i, &plan.destination, &state.domain_suffix)
+        .await
+        .map_err(attach::NodeRenderError::into_op_error)?;
+    Box::pin(open_paths(state, plan, &i, &dest_env, &dest_access)).await?;
     // A split transfer's retained worker and the destination web node: they reach each other.
     let split = match (plan.worker_node(), &plan.production) {
         (Some(worker), Some(release)) => {
@@ -486,12 +500,6 @@ async fn before_cutover<'a>(
         .map_err(|e| JobError::coded("instance.transfer_send_failed", format_args!("{e}")))?;
         record_step(STEP_COPY, &json!({})).await?;
     }
-    // `.env` and network access (ACL and `/etc/hosts`) rendered for the destination node
-    // (`php:NativeInstanceTransferIntent.php:33-52`): a production import installs them, a development Instance takes
-    // them after its import.
-    let (dest_env, dest_access) = attach::for_node(&i, &plan.destination, &state.domain_suffix)
-        .await
-        .map_err(attach::NodeRenderError::into_op_error)?;
     let imported = match load_step(STEP_IMPORT).await? {
         Some(done) => done,
         None => {
@@ -632,6 +640,49 @@ async fn before_cutover<'a>(
     let cluster = plan.lock_routes(state).await?;
     move_records(plan, &container, &address, &dest_env, &dest_access).await?;
     Ok(cluster)
+}
+
+/// Opens what the move needs before the first order that stops anything: from the destination to everything the Instance attaches,
+/// with its `environment` and `access` there, and, when the source serves an active public Route of it itself, from everywhere to the
+/// destination's web ports. The source keeps the same until the transfer ends. A public Route that failed is on no Caddy, before and
+/// after.
+async fn open_paths(
+    state: &AppState,
+    plan: &Plan,
+    i: &Instance,
+    environment: &Map<String, Value>,
+    access: &Value,
+) -> Result<(), JobError> {
+    let known = async |i: &Instance, access: &Value| {
+        let mut known = attach::endpoint_nodes(i, &i.node).await?;
+        known.extend(attach::listener_node(&i.node, access).await?);
+        Ok::<_, laravel::Error>(known)
+    };
+    let source = attach::current_access(i, &state.domain_suffix)
+        .await
+        .map_err(db_err)?;
+    let owners = known(i, &source).await.map_err(db_err)?;
+    paths::keep_access(state, &plan.source, &source, &owners).await?;
+    let there = Instance {
+        node: plan.destination.clone(),
+        environment: environment.clone(),
+        ..i.clone()
+    };
+    let side = instances::Side {
+        node: &plan.destination,
+        access,
+        owners: known(&there, access).await.map_err(db_err)?,
+    };
+    instances::open_paths(state, &[side]).await?;
+    let routes = db::routes::for_instance(i.id).await.map_err(db_err)?;
+    let served = routes.iter().any(|route| {
+        route.publication == "public" && route.status == "active" && route.node == plan.source
+    });
+    if served && load_step(STEP_WEB_OPEN).await?.is_none() {
+        paths::open_moving_web(state, &plan.source, &plan.destination).await?;
+        record_step(STEP_WEB_OPEN, &json!({})).await?;
+    }
+    Ok(())
 }
 
 /// What a split transfer's destination web release reaches on the retained worker.
@@ -1054,6 +1105,11 @@ async fn move_records(
     let moved = db::transaction(async |_| {
         idb::move_to(plan.instance_id, &plan.destination, container, address, now).await?;
         idb::set_environment(plan.instance_id, environment, now).await?;
+        // The destination wrote every stored key. The worker of a split Instance has its own file, which stays as it was.
+        if plan.worker_node().is_none() {
+            let keys: Vec<&str> = environment.keys().map(String::as_str).collect();
+            db::held_paths::settle(plan.instance_id, &keys).await?;
+        }
         let web = db::websockets::Side::Web;
         attach::bind_listener(plan.instance_id, web, &plan.destination, access).await?;
         // Only the live release moved: the destination keeps no `old` until its next deploy. For a split Instance this

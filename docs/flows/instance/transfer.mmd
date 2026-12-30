@@ -80,6 +80,12 @@ sequenceDiagram
     %%> - a node that reports another key fails the transfer before anything stops (`bulk.hub_key_mismatch`), and NATS carries nothing instead; so does a source without a private address for the destination (`bulk.no_path`)
     %%> - the source's receipt says what carries the export (`carrier: bulk` when it staged it for the lane): after a Hub restart, one that an earlier Hub release asked for over NATS goes on over NATS, also when its receipt comes only then
     %%> - a restarted Hub refuses a missing path before anything stops too: itself while no export can have been sent (the transfer waited in the queue, a resumed relocation starts it only now, or a split worker is not quiesced yet), else through the source, which refuses an order it never began (`peer_path: false`) and still answers one that is under way over NATS
+    Note over GW: Open the way from the destination<br/>firewall.path_not_open
+    %%> What it does:
+    %%> - opens the way from the destination to each database server, WebSocket listener and Node service that the Instance attaches on another node, before anything stops. One with strict access has to admit the destination by then, also when its path is on record already. Otherwise the transfer fails with `firewall.path_not_open` and the source keeps serving
+    %%> - when the source itself serves an `active` public Route of the Instance, opens the destination's web ports to everyone, under the same condition. A public Route that failed opens nothing
+    %%> - keeps the source's own ways and web ports until the transfer ends. Then only what the records and unfinished environments give stays open
+    %% outcome: path-not-open | GW | failed | firewall.path_not_open | A Node with strict access does not admit the destination, or its visitors.
     %% outcome: pin-mismatch | GW | failed | bulk.hub_key_mismatch | A Node pinned another Hub's public key.
     %% outcome: no-path | GW | failed | bulk.no_path | The source has no private address for the destination.
     %% outcome: address-changed | S | failed | instance.address_changed | The restored source did not regain its recorded address.

@@ -3976,6 +3976,333 @@ fn position(
         .unwrap_or_else(|| panic!("{node} {kind}: {orders:?}"))
 }
 
+/// A public Route whose creation failed is on no Caddy. It moves with a development Instance and opens nothing, on neither
+/// node. The same Route once it serves opens the destination before the import.
+#[laravel::test(app = transfer_agent_app)]
+async fn a_failed_public_route_opens_nothing_when_its_instance_moves(app: Application) {
+    use orbit_hub_core::firewall::{exposures::refresh, fake};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    for (node, host) in [("a", "10.44.0.21"), ("b", "10.44.0.22")] {
+        dev_node(node, host, true).await;
+        db::record_seal_key(node, &agent.seal_key(node))
+            .await
+            .unwrap();
+        db::access::set_address(node, Some(host)).await.unwrap();
+        agent.keep_firewall(node, fake::Node::default());
+        fake::announce_strict(&s, node).await;
+    }
+    let id = instance_on("a", "shop", "laravel-app", "active").await;
+    let now = Utc::now();
+    let route = db::routes::NewRoute {
+        domain: "shop.example.test".into(),
+        node: "a".into(),
+        publication: "public".into(),
+        upstream: None,
+        instance_id: Some(id),
+        web_root: None,
+    };
+    let route = db::routes::insert(&route, now).await.unwrap().unwrap();
+    db::routes::set_status(route, "failed", now).await.unwrap();
+    refresh(&s).await;
+    let transfer = async |to: &str| {
+        let before = agent.runs().len();
+        let uri = format!("/api/v1/instances/{id}/transfer");
+        let (status, res) = post(&s, &uri, Some(json!({"node": to}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        refresh(&s).await;
+        agent.runs().split_off(before)
+    };
+    let public = |run: &crate::bus::fake::Run| {
+        run.kind == action::FIREWALL_APPLY && run.params["snapshot"].to_string().contains("-wan")
+    };
+    let ran = transfer("b").await;
+    assert!(!ran.iter().any(public));
+
+    let moved = db::routes::get(route).await.unwrap().unwrap();
+    assert_eq!(
+        (moved.node.as_str(), moved.status.as_str()),
+        ("b", "failed")
+    );
+    db::routes::set_status(route, "active", now).await.unwrap();
+    refresh(&s).await;
+    let ran = transfer("a").await;
+    let opened = ran.iter().position(|run| run.node == "a" && public(run));
+    let imported = ran
+        .iter()
+        .position(|run| run.kind == action::INSTANCE_TRANSFER_IMPORT);
+    assert!(opened.unwrap() < imported.unwrap());
+}
+
+/// The first public Route a strict node is to serve itself: it opens its web ports to everyone before anything moves there,
+/// and the former node keeps its own until its Caddy let go.
+#[laravel::test(app = production_transfer_app)]
+async fn a_transfer_opens_the_public_ports_of_a_strict_destination_first(app: Application) {
+    use orbit_hub_core::firewall::{exposures::refresh, fake, paths};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    for (node, host) in [("p1", "10.44.0.21"), ("p2", "10.44.0.22")] {
+        prod_node(node, host, true, &agent).await;
+        db::access::set_address(node, Some(host)).await.unwrap();
+        agent.keep_firewall(node, fake::Node::default());
+        fake::announce_strict(&s, node).await;
+    }
+    let id = production_on("p1", "shop").await;
+    refresh(&s).await;
+    let public = |node: &str| {
+        let held = agent.firewall(node, |f| f.held.clone()).unwrap();
+        held.exposures
+            .iter()
+            .filter(|e| e.name.ends_with("-wan"))
+            .count()
+    };
+    assert_eq!((public("p1"), public("p2")), (3, 0));
+    let transfer = async || {
+        let uri = format!("/api/v1/instances/{id}/transfer");
+        let (status, res) = post(&s, &uri, Some(json!({"node": "p2"}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await
+    };
+    agent.firewall("p2", |f| f.fails = Some("firewall.apply_failed"));
+    let done = transfer().await;
+    assert_eq!(done["error_code"], paths::NOT_OPEN, "{done}");
+    assert_eq!(idb::get(id).await.unwrap().unwrap().node, "p1");
+    let kinds = || {
+        agent
+            .runs()
+            .into_iter()
+            .map(|r| (r.node, r.kind, r.params))
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        kinds()
+            .iter()
+            .all(|(_, kind, _)| kind != action::INSTANCE_TRANSFER_IMPORT)
+    );
+
+    agent.firewall("p2", |f| f.fails = None);
+    refresh(&s).await;
+    assert_eq!((public("p1"), public("p2")), (3, 0));
+    let before = kinds().len();
+    let done = transfer().await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let ran = &kinds()[before..];
+    let wan = |params: &Value| params["snapshot"].to_string().contains("-wan");
+    let opened = position(ran, "p2", action::FIREWALL_APPLY, wan);
+    assert!(opened < position(ran, "p2", action::INSTANCE_TRANSFER_IMPORT, |_| true));
+    let let_go = position(ran, "p1", action::ROUTE_CADDY_CONVERGE, |_| true);
+    let closed = |(node, kind, params): &(String, String, Value)| {
+        node == "p1" && kind == action::FIREWALL_APPLY && !wan(params)
+    };
+    assert!(ran[..let_go].iter().all(|run| !closed(run)), "{ran:?}");
+    refresh(&s).await;
+    assert_eq!((public("p1"), public("p2")), (0, 3));
+}
+
+/// Development nodes `a` and `b`, node `other` and the strict node `data`, all on WireGuard, and Instance 1 on `a`, which attaches the
+/// database `shop` on `data`.
+async fn with_strict_database(s: &TestState) {
+    use super::strict_path_tests::{admitted, database};
+    use orbit_hub_core::firewall::{exposures::refresh, fake};
+
+    movable(s).await;
+    let agent = s.bus.agent().unwrap();
+    for node in ["data", "other"] {
+        let database = node == "data";
+        let host = if database { "10.44.0.10" } else { "10.44.0.23" };
+        db::insert_node(node, host, &[], Utc::now()).await.unwrap();
+        crate::presence::test_seen(node, "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        db::record_seal_key(node, &agent.seal_key(node))
+            .await
+            .unwrap();
+    }
+    for (node, last) in [("a", 21), ("b", 22), ("other", 23), ("data", 10)] {
+        let address = format!("10.44.0.{last}");
+        db::access::set_address(node, Some(&address)).await.unwrap();
+    }
+    agent.keep_firewall("data", fake::Node::default());
+    fake::announce_strict(s, "data").await;
+    let shop = database("shop", "data", 5432, "10.44.0.10", None).await;
+    attach_shop(1, shop).await;
+    refresh(s).await;
+    assert_eq!(admitted(s), ["10.44.0.21"]);
+}
+
+async fn attach_shop(id: i64, shop: i64) {
+    let now = Utc::now();
+    db::databases::set_target(id, "DB", shop, now)
+        .await
+        .unwrap();
+    let env = json!({"DB_CONNECTION": "pgsql", "DB_HOST": "10.44.0.10", "DB_PORT": "5432",
+        "DB_DATABASE": "shop", "DB_USERNAME": "shop", "DB_PASSWORD": "synthetic"});
+    let env = env.as_object().unwrap();
+    idb::set_environment(id, env, now).await.unwrap();
+}
+
+/// The database's node takes no firewall, or its operator denies the destination: the transfer stops before the export, the source
+/// keeps serving with its own path, and none is left for the destination.
+#[laravel::test(app = transfer_agent_app)]
+async fn a_transfer_to_a_node_that_a_strict_database_denies_stops_nothing(app: Application) {
+    use super::strict_path_tests::{admitted, deny_on};
+    use orbit_hub_core::firewall::{exposures::refresh, paths};
+
+    let s = state(&app).await;
+    with_strict_database(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let refused = async |name: &str| {
+        let (op, runs) = transferred(&s, name).await;
+        assert_eq!(op.error_code.as_deref(), Some(paths::NOT_OPEN), "{op:?}");
+        let moved = [
+            action::INSTANCE_TRANSFER_EXPORT,
+            action::INSTANCE_TRANSFER_IMPORT,
+        ];
+        assert!(!runs.iter().any(|run| moved.contains(&run.kind.as_str())));
+        assert!(!runs.iter().any(|run| run.node == "b"), "{runs:?}");
+        let i = idb::get(1).await.unwrap().unwrap();
+        assert_eq!((i.node.as_str(), i.power.as_str()), ("a", "awake"));
+        assert_eq!(db::held_paths::list().await.unwrap(), []);
+        refresh(&s).await;
+        assert_eq!(admitted(&s), ["10.44.0.21"]);
+    };
+    agent.firewall("data", |f| f.fails = Some("firewall.apply_failed"));
+    refused("closed-0").await;
+    agent.firewall("data", |f| f.fails = None);
+    deny_on(&s, "data", "5432", "10.44.0.22").await;
+    refused("closed-1").await;
+}
+
+/// The database admits the destination before the source stops, and the source until the transfer ended. Then only the destination is
+/// left. A node without the attachment never gets in.
+#[laravel::test(app = transfer_agent_app)]
+async fn a_transfer_opens_a_strict_database_to_the_destination_first(app: Application) {
+    use super::strict_path_tests::admitted;
+    use orbit_hub_core::firewall::exposures::refresh;
+
+    let s = state(&app).await;
+    with_strict_database(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let both = ["10.44.0.21", "10.44.0.22"];
+    agent.hold_kind(action::INSTANCE_DESTROY);
+    let uri = "/api/v1/instances/1/transfer";
+    let (status, res) = post(&s, uri, Some(json!({"node": "b"}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    agent.wait_for_held_receipt().await;
+    let runs = agent.runs();
+    let at = |kind: &str| runs.iter().position(|run| run.kind == kind).unwrap();
+    let opened = runs[..at(action::INSTANCE_TRANSFER_EXPORT)]
+        .iter()
+        .rfind(|run| run.node == "data" && run.kind == action::FIREWALL_APPLY)
+        .unwrap();
+    let opened = opened.params["snapshot"].to_string();
+    assert!(both.iter().all(|address| opened.contains(address)));
+    assert!(!opened.contains("10.44.0.23"), "{opened}");
+    assert_eq!(idb::get(1).await.unwrap().unwrap().node, "b");
+    refresh(&s).await;
+    assert_eq!(admitted(&s), both, "until the transfer ends");
+    s.bus.release_held();
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(db::held_paths::list().await.unwrap(), []);
+    refresh(&s).await;
+    assert_eq!(admitted(&s), ["10.44.0.22"]);
+}
+
+/// The Hub restarts while a transfer has its path open. Whether the transfer goes on or ends there, its paths end with it. That of
+/// another Instance's unfinished environment stays.
+#[laravel::test(app = transfer_agent_app)]
+async fn a_hub_restart_during_a_transfer_leaves_no_path_behind(app: Application) {
+    use super::strict_path_tests::{admitted, host, way};
+    use crate::operations::transfer::{Plan, TRANSFER};
+    use orbit_hub_core::firewall::exposures::refresh;
+
+    let s = state(&app).await;
+    with_strict_database(&s).await;
+    let other = instance_on("other", "blog", "laravel-app", "active").await;
+    let openings = way(&s, "other").await;
+    let attach = uuid::Uuid::new_v4();
+    db::held_paths::begin(attach, other, None, &host(), &openings)
+        .await
+        .unwrap();
+    for (goes_on, node, left) in [
+        (false, "a", ["10.44.0.21", "10.44.0.23"]),
+        (true, "b", ["10.44.0.22", "10.44.0.23"]),
+    ] {
+        let plan = Plan {
+            instance_id: 1,
+            source: "a".into(),
+            destination: "b".into(),
+            transfer: format!("restarted-{goes_on}"),
+            container: "instance-1".into(),
+            address: "10.253.0.20".into(),
+            conn_from: None,
+            conn_to: None,
+            production: None,
+        };
+        let op = operations::record("a", TRANSFER, plan.input())
+            .await
+            .unwrap();
+        db::held_paths::hold(op.id, &way(&s, "b").await)
+            .await
+            .unwrap();
+        refresh(&s).await;
+        assert_eq!(admitted(&s).len(), 3);
+        s.locks.release(op.id);
+        let resumed = if goes_on {
+            operations::resume(&s, resumable).await
+        } else {
+            operations::resume(&s, |_, _| None).await
+        };
+        resumed.unwrap();
+        let done = finished(&s, &op.id.to_string()).await;
+        assert_eq!(done["status"] == "succeeded", goes_on, "{done}");
+        assert_eq!(idb::get(1).await.unwrap().unwrap().node, node);
+        let paths = db::held_paths::list().await.unwrap();
+        assert_eq!((paths.len(), paths[0].unfinished), (1, Some(other)));
+        refresh(&s).await;
+        assert_eq!(admitted(&s), left);
+    }
+}
+
+/// A transfer writes every stored key on the destination, so nothing unfinished is left of those. What a failed attachment left beside
+/// them moves along in the file, and its path leads from the destination then.
+#[laravel::test(app = transfer_agent_app)]
+async fn an_unfinished_environment_moves_with_its_instance(app: Application) {
+    use super::strict_path_tests::{admitted, host, way};
+    use orbit_hub_core::firewall::exposures::refresh;
+
+    let s = state(&app).await;
+    with_strict_database(&s).await;
+    let openings = way(&s, "a").await;
+    let stored = host();
+    let mut beside = host();
+    beside[0].values = json!({"CACHE_HOST": "10.44.0.10"})
+        .as_object()
+        .unwrap()
+        .clone();
+    for written in [stored, beside] {
+        let attach = uuid::Uuid::new_v4();
+        db::held_paths::begin(attach, 1, None, &written, &openings)
+            .await
+            .unwrap();
+    }
+    let (op, _) = transferred(&s, "unfinished-0").await;
+    assert_eq!(op.status, db::Status::Succeeded, "{:?}", op.error);
+    let left = db::held_paths::unfinished(1).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert!(left[0].written[0].values.contains_key("CACHE_HOST"));
+    let paths = db::held_paths::list().await.unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(paths[0].opening.consumer.as_deref(), Some("b"));
+    refresh(&s).await;
+    assert_eq!(admitted(&s), ["10.44.0.22"]);
+}
+
 /// A split production transfer moves only the web release: the retained worker is checked, trusts the destination,
 /// quiesces before the export, rebinds its services to the destination (same ports) before the import, and restores its
 /// work after the destination publishes the Routes. The import carries no Processes or Schedules; the worker's

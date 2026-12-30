@@ -252,6 +252,21 @@ pub async fn unfinished(instance: i64) -> Result<Vec<Unfinished>> {
         .collect()
 }
 
+/// The web side of `instance` moves to `node`, and what is unfinished in its environment with it: the paths of that lead from there
+/// from now on. In the transaction that moves the Instance, before its record names `node`.
+pub(super) async fn follow(instance: i64, node: &str) -> Result<()> {
+    sql(
+        "UPDATE firewall_held_paths SET consumer_node = (SELECT id FROM nodes WHERE name = ?2)
+         WHERE consumer_node = (SELECT node FROM instances WHERE id = ?1)
+         AND unfinished_id IN (SELECT id FROM instance_unfinished_environments WHERE instance_id = ?1)",
+    )?
+    .bind(instance)
+    .bind(node)
+    .update()
+    .await?;
+    Ok(())
+}
+
 /// The Instances whose apps may use `attached` because an attachment of it failed on its way. It must stay as long as one does:
 /// only a detach that names it takes it out again.
 pub async fn left_in(attached: Attached) -> Result<Vec<i64>> {
