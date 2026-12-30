@@ -5068,6 +5068,7 @@ describe("the panel's page", () => {
   /** A host with one remote server: tools, a resource template and a prompt, each on its generation. */
   function pageHost(hold: string[] = []) {
     let generation = 0;
+    let said: string | undefined;
     const result = (text: string): Reply => ({
       body: {
         error: null,
@@ -5105,7 +5106,7 @@ describe("the panel's page", () => {
         return at({ serverId: "s", info: INFO, tools: [SEARCH, LIST], toolsError: null });
       },
       tools: bound(() => at({ tools: [SEARCH, LIST] })),
-      call: bound((b) => result(`${b.tool} on ${generation}`)),
+      call: bound((b) => result(said ?? `${b.tool} on ${generation}`)),
       resources: bound(() =>
         at({
           resources: [],
@@ -5124,6 +5125,8 @@ describe("the panel's page", () => {
     return {
       fake,
       handlers,
+      /** What every tool answers from now on. */
+      say: (text: string) => void (said = text),
       /** Another client connects the server again. */
       replace: () => void (generation += 1),
       sent: (action: string) =>
@@ -5341,6 +5344,59 @@ describe("the panel's page", () => {
     await type("Filter prompts", "nothing");
     expect(rows()).toEqual([["Review", "true"]]);
     expect((await button("Get prompt")).getAttribute("aria-label")).toBe("Get prompt Review");
+  });
+
+  test("a large result is plain text, whole to copy, and a key in an argument does not read it again", async () => {
+    const large = Array.from({ length: 6_000 }, (_, i) => `worker[${i}] handled **request** ${i} in 12 ms`).join("\n");
+    expect(large.length).toBeGreaterThan(250_000);
+    const host = pageHost();
+    host.say(large);
+    await open(host);
+    await press("Playground");
+    await type("project", "One");
+    await press("Call tool");
+    const output = await shown(() => all(".mcp-output")[0]);
+    expect(output.querySelector("pre")!.textContent).toBe(large);
+    expect(output.querySelectorAll(".markdown, [class^=tok-]").length).toBe(0);
+
+    const copied: string[] = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (value: string) => void copied.push(value) },
+    });
+    await press("Copy raw text");
+    await press("JSON");
+    await shown(() => output.textContent!.startsWith("{"));
+    expect(output.querySelectorAll("[class^=tok-]").length).toBe(0);
+    await press("Copy JSON");
+    expect(copied[0]).toBe(large);
+    expect(JSON.parse(copied[1]!).content[0].text).toBe(large);
+
+    const { stringify } = JSON;
+    let read = 0;
+    JSON.stringify = ((...args: Parameters<typeof stringify>) => {
+      const made = stringify(...args);
+      if (made?.length > large.length) read += 1;
+      return made;
+    }) as typeof stringify;
+    try {
+      for (const value of ["On", "O", "Ot"]) await type("project", value);
+    } finally {
+      JSON.stringify = stringify;
+    }
+    expect(read).toBe(0);
+
+    // Markdown costs more than colours, so it ends sooner
+    host.say("**bold** ".repeat(12_000));
+    await press("Call tool");
+    await shown(() => all(".mcp-output pre")[0]?.textContent!.startsWith("**bold** **bold**"));
+    await press("JSON");
+    await shown(() => all(".mcp-output .tok-attr").length > 0);
+
+    // A smaller one is formatted, as ever
+    host.say("Some **bold** text");
+    await press("Call tool");
+    await shown(() => all(".mcp-output .markdown strong")[0]?.textContent === "bold");
   });
 
   test("a thread's draft, result and error stay out of the next thread's panel", async () => {

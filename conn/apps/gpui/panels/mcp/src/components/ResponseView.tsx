@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useMemo, useState, type ReactNode } from "react";
 
 import { record } from "@/catalog";
 import { prettyJson } from "@/schema";
@@ -14,32 +14,19 @@ import { JsonCode } from "./JsonCode";
 
 const ResultMarkdown = lazy(() => import("./ResultMarkdown"));
 
-function Block({ block, raw }: { block: ResultBlock; raw: boolean }) {
-  const image = imageDataUrl(block);
-  if (image) return <img src={image} alt={block.mimeType + " result"} />;
-  if (block.text === undefined)
-    return (
-      <pre>
-        <JsonCode code={prettyJson(block.raw)} />
-      </pre>
-    );
-  const json = prettyJsonText(block.text);
-  if (json)
-    return (
-      <pre>
-        <JsonCode code={json} />
-      </pre>
-    );
-  if (raw) return <pre>{block.text}</pre>;
-  return (
-    <Suspense fallback={<p>{block.text}</p>}>
-      <ResultMarkdown text={block.text} />
-    </Suspense>
-  );
-}
+/**
+ * Up to this many characters a response has colours, and is Markdown: more would freeze the panel. Markdown
+ * costs more, as log lines with their [brackets] take Chromium's engine far longer than their length says.
+ */
+const COLOURS_UP_TO = 250_000;
+const MARKDOWN_UP_TO = 100_000;
 
-/** How a result is read: its blocks, with each message's role for a prompt's. */
-function readAnswer(value: unknown) {
+const Json = ({ code, plain }: { code: string; plain: boolean }) => (
+  <pre>{plain ? code : <JsonCode code={code} />}</pre>
+);
+
+/** How a result is read: its blocks, with each message's role for a prompt's, and all of it as JSON. */
+function readAnswer(value: unknown, rawReply?: string | null) {
   const obj = record(value) ? value : {};
   const messages = Array.isArray(obj.messages) ? obj.messages.filter(record) : [];
   const content = Array.isArray(obj.content)
@@ -47,17 +34,56 @@ function readAnswer(value: unknown) {
     : Array.isArray(obj.contents)
       ? obj.contents
       : messages.map((m) => m.content);
-  return {
-    result: readCallResult({ ...obj, content }),
-    roles: messages.map((m) => (typeof m.role === "string" ? m.role : "message")),
-  };
+  const result = readCallResult({ ...obj, content });
+  const blocks = result.blocks.map((block, i) => {
+    const image = imageDataUrl(block);
+    const role = messages[i]?.role;
+    return {
+      block,
+      role: messages[i] && (typeof role === "string" ? role : "message"),
+      image,
+      /** Its text when that is JSON, or all of it when it has none. */
+      json: block.text === undefined ? prettyJson(block.raw) : prettyJsonText(block.text),
+    };
+  });
+  const structured = result.hasStructuredContent ? prettyJson(result.structuredContent) : null;
+  const text = result.blocks.map((block) => block.text ?? prettyJson(block.raw));
+  if (structured !== null) text.push(structured);
+  const json = rawReply ?? prettyJson(value);
+  let size = (rawReply?.length ?? 0) + (structured?.length ?? 0);
+  for (const { block, image, json } of blocks) if (!image) size += (json ?? block.text)!.length;
+  return { isError: result.isError, blocks, structured, text, json, size };
 }
+
+const Block = memo(function Block({
+  block,
+  image,
+  json,
+  raw,
+  plain,
+}: {
+  block: ResultBlock;
+  image: string | null;
+  json: string | null;
+  raw: boolean;
+  plain: boolean;
+}) {
+  if (image) return <img src={image} alt={block.mimeType + " result"} />;
+  if (json !== null) return <Json code={json} plain={plain} />;
+  if (raw) return <pre>{block.text}</pre>;
+  return (
+    <Suspense fallback={<p>{block.text}</p>}>
+      <ResultMarkdown text={block.text!} />
+    </Suspense>
+  );
+});
 
 /**
  * What came back, under its own row of tabs, which is there before too: `children` stand in for a
- * result that is not there, `failed` when an error took its place.
+ * result that is not there, `failed` when an error took its place. It is read again only when another
+ * one comes, not with every key in an argument.
  */
-export function ResponseView({
+export const ResponseView = memo(function ResponseView({
   value,
   rawReply,
   durationMs,
@@ -73,12 +99,14 @@ export function ResponseView({
   const [tab, setTab] = useState<"Result" | "JSON">("Result");
   const [raw, setRaw] = useState(false),
     [copyStatus, setCopyStatus] = useState("");
-  const { result, roles } = useMemo(() => readAnswer(value), [value]);
-  const json = rawReply ?? prettyJson(value);
-  const text = result.blocks.map((b) => b.text ?? prettyJson(b.raw));
-  if (result.hasStructuredContent) text.push(prettyJson(result.structuredContent));
+  const { isError, blocks, structured, text, json, size } = useMemo(
+    () => readAnswer(value, rawReply),
+    [value, rawReply],
+  );
   const copyText = tab === "JSON" || rawReply || !text.length ? json : text.join("\n\n");
-  const canFormat = result.blocks.some((b) => b.text && !prettyJsonText(b.text));
+  const plain = size > COLOURS_UP_TO;
+  const markdown = size <= MARKDOWN_UP_TO;
+  const canFormat = markdown && blocks.some(({ block, json }) => block.text && json === null);
   const copied = copyStatus === "Copied";
   const answered = durationMs !== undefined;
   return (
@@ -92,7 +120,7 @@ export function ResponseView({
             setCopyStatus("");
           }}
           items={[
-            { id: "Result", error: failed || result.isError ? "Error" : undefined },
+            { id: "Result", error: failed || isError ? "Error" : undefined },
             { id: "JSON" },
           ]}
         />
@@ -131,15 +159,13 @@ export function ResponseView({
         children
       ) : (
         <div className="mcp-output panel-bar-scroller">
-          {result.isError && (
+          {isError && (
             <span role="alert" className="mcp-sr-only">
               The call returned an error.
             </span>
           )}
           {tab === "JSON" ? (
-            <pre>
-              <JsonCode code={json} />
-            </pre>
+            <Json code={json} plain={json.length > COLOURS_UP_TO} />
           ) : (
             <>
               {rawReply && (
@@ -147,29 +173,25 @@ export function ResponseView({
                   <p>
                     The reply contains numbers this page cannot represent exactly. Exact host reply
                   </p>
-                  <pre>
-                    <JsonCode code={rawReply} />
-                  </pre>
+                  <Json code={rawReply} plain={plain} />
                 </div>
               )}
-              {result.blocks.map((block, i) => (
+              {blocks.map(({ block, role, image, json }) => (
                 <div key={block.id} className="mcp-block">
-                  {roles[i] && <span className="mcp-message-role">{roles[i]}</span>}
+                  {role && <span className="mcp-message-role">{role}</span>}
                   {block.uri && (
                     <p>
                       {block.uri}
                       {block.mimeType && " · " + block.mimeType}
                     </p>
                   )}
-                  <Block block={block} raw={raw} />
+                  <Block block={block} image={image} json={json} raw={raw || !markdown} plain={plain} />
                 </div>
               ))}
-              {result.hasStructuredContent && (
+              {structured !== null && (
                 <div className="mcp-block">
                   <p>Structured content</p>
-                  <pre>
-                    <JsonCode code={prettyJson(result.structuredContent)} />
-                  </pre>
+                  <Json code={structured} plain={plain} />
                 </div>
               )}
               {!text.length && <p>The server returned no content.</p>}
@@ -179,4 +201,4 @@ export function ResponseView({
       )}
     </>
   );
-}
+});
