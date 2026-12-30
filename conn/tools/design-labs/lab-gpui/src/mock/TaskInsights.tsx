@@ -1,7 +1,7 @@
 import { useId, useRef, useState, type CSSProperties } from "react";
 import snapshots from "./taskInsights.json";
 import { IconButton } from "./Button";
-import { StatisticText } from "./Statistic";
+import { Change, StatisticText } from "./Statistic";
 import "./TaskInsights.css";
 
 export const periods = {
@@ -17,25 +17,10 @@ export type Period = keyof typeof periods;
 export const metricOptions = snapshots["30d"].map(({ id, label }) => ({ id, label }));
 type Metric = (typeof snapshots)["30d"][number];
 
-function Change({ metric }: { metric: Metric }) {
-  if (!metric.change) return null;
-  const direction = metric.change.startsWith("−")
-    ? "down"
-    : metric.change.startsWith("+")
-      ? "up"
-      : undefined;
-  return (
-    <span className="board-metric-change" data-tone={metric.tone}>
-      {direction && <i aria-hidden="true" data-direction={direction} />}
-      {metric.change}
-    </span>
-  );
-}
-
 function MetricSummary({ metric, expanded = false }: { metric: Metric; expanded?: boolean }) {
   return (
     <StatisticText label={metric.label} value={metric.value}>
-      <Change metric={metric} />
+      <Change change={metric.change} tone={metric.tone} />
       {expanded && <small>{metric.providers.join(" · ")}</small>}
     </StatisticText>
   );

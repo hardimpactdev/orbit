@@ -18,11 +18,14 @@ export function Page({
   searchLabel = `Search ${label.toLowerCase()}`,
   filters,
   actions,
+  title,
   line = true,
   children,
 }: {
   /** The page's name: a heading that is read, not drawn. */
   label: string;
+  /** What stands where the search would, in a bar that has filters or actions but no search: the name, drawn. */
+  title?: ReactNode;
   search?: string;
   /** Gives the bar a search. */
   onSearch?: (value: string) => void;
@@ -52,7 +55,10 @@ export function Page({
           {onSearch ? (
             <PanelBarSearch label={searchLabel} value={search} onChange={onSearch} clearable />
           ) : (
-            <PanelBarSpacer />
+            <>
+              {title && <PanelBarText className="mcx-bar-title">{title}</PanelBarText>}
+              <PanelBarSpacer />
+            </>
           )}
           {filters && (
             <PanelBarGroup>
