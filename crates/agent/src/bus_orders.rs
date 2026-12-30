@@ -12,6 +12,10 @@
 //! An action belongs to no call. It goes on when its caller leaves, or when the connection is lost or replaced, and the Hub
 //! calls again with the same order.
 //!
+//! A `node.remove` that worked ends the agent and deletes its journal, the only other copy of the result. Nothing in a call says
+//! that its answer reached the Hub: the bus passes it on, and may be gone by then. So the result goes to a [`ReceiptSink`]
+//! first, and the agent ends only once that confirmed it. Until then the order is unavailable, and the Hub sends it again.
+//!
 //! An order's parameters are in it in the clear, and may be secret. Nothing here logs one or puts one into a refusal.
 //!
 //! No shipped agent serves this yet: NATS brings the fleet's orders.
@@ -25,7 +29,7 @@ use orbit_bus_client::client::Serving;
 use orbit_bus_client::proto::{MAX_PAYLOAD, Refusal, code, fleet, order};
 use orbit_bus_client::{Client, Error};
 use orbit_proto::jetstream::{ACK_WAIT, Acknowledge};
-use orbit_proto::{ActionResult, ORDER_UNAVAILABLE, Order, is_order_id};
+use orbit_proto::{ActionResult, ORDER_UNAVAILABLE, Order, Receipt, is_order_id};
 use serde_json::Value;
 use tokio::sync::{Semaphore, oneshot};
 use tokio_util::bytes::Bytes;
@@ -33,21 +37,28 @@ use zeroize::Zeroizing;
 
 use crate::journal::{Journal, Recall, perform};
 use crate::lane::HubKey;
-use crate::orders::{ClaimBusy, ORDER_SLOTS, OrderDelivery, OrderHandler, should_stop_self};
+use crate::orders::{
+    ClaimBusy, ORDER_SLOTS, OrderDelivery, OrderHandler, ReceiptSink, should_stop_self,
+};
 
 /// How often a call looks whether the order it joined still runs. The order may have come over NATS, so only its claim tells.
 const JOIN_POLL: Duration = Duration::from_millis(250);
-/// How long an agent that is to stop for good leaves its last answer to reach the Hub. Nothing says that it did.
+/// How long the last receipt of an agent may take to be confirmed, before the order is left for its next call.
+const RECEIPT_WAIT: Duration = Duration::from_secs(10);
+/// How long an agent whose last receipt is confirmed stays for its answer to leave, so that the Hub need not look for the
+/// receipt. Nothing depends on it.
 const PARTING: Duration = Duration::from_secs(1);
 /// The refusal of a result that fits no message of the bus. The Hub would only ask for it again.
 const ANSWER_TOO_LARGE: &str = "order.answer_too_large";
 
 /// Checks the orders for one node and carries them out.
-pub struct BusOrders<H> {
+pub struct BusOrders<H, R> {
     node: String,
     hub_key: HubKey,
     journal: Journal,
     handler: H,
+    /// Takes the result of an order that ends the agent. It confirms only what the Hub finds there without this node.
+    receipts: R,
     /// Bounds the actions that run at once. Those that came over NATS have a bound of their own.
     slots: Semaphore,
 }
@@ -82,15 +93,22 @@ fn unavailable(why: &str) -> Refusal {
     Refusal::new(ORDER_UNAVAILABLE, why)
 }
 
-impl<H: OrderHandler> BusOrders<H> {
+impl<H: OrderHandler, R: ReceiptSink + 'static> BusOrders<H, R> {
     /// The orders for `node`, its identity (`nodes.id`). `journal` and the claims of `handler` are the ones that the orders from
-    /// NATS use.
-    pub fn new(node: &str, hub_key: HubKey, journal: Journal, handler: H) -> Arc<Self> {
+    /// NATS use. `receipts` confirms a result only once it is stored where the Hub finds it without this node.
+    pub fn new(
+        node: &str,
+        hub_key: HubKey,
+        journal: Journal,
+        handler: H,
+        receipts: R,
+    ) -> Arc<Self> {
         Arc::new(Self {
             node: node.to_owned(),
             hub_key,
             journal,
             handler,
+            receipts,
             slots: Semaphore::new(ORDER_SLOTS),
         })
     }
@@ -157,6 +175,18 @@ impl<H: OrderHandler> BusOrders<H> {
             expires_at,
         };
         Ok(Checked { order, params })
+    }
+
+    /// Whether the result of the order `id` is stored where the Hub finds it without this node.
+    async fn confirmed(&self, id: &str, result: &ActionResult) -> bool {
+        let receipt = Receipt {
+            order: id.to_owned(),
+            result: result.clone(),
+        };
+        let stored = self.receipts.publish_receipt(&receipt);
+        tokio::time::timeout(RECEIPT_WAIT, stored)
+            .await
+            .unwrap_or(false)
     }
 
     /// Runs the order, or finds its result, and gives it to whoever waits for `answers`.
@@ -227,6 +257,22 @@ impl<H: OrderHandler> BusOrders<H> {
                 }
             }
         };
+        if should_stop_self(kind, &result) {
+            // The claim stays, so that no other call for the order ends the agent meanwhile.
+            if !self.confirmed(id, &result).await {
+                tracing::warn!(%id, %kind, "receipt not confirmed; the agent stays, and the journal answers the order again");
+                drop(claim);
+                self.handler.on_receipt_failed(after).await;
+                let _ = answers.send(Err(unavailable("the receipt is not stored yet")));
+                return;
+            }
+            let told = answers.send(Ok(result.clone())).is_ok();
+            tokio::time::sleep(PARTING).await;
+            self.handler
+                .on_settled(&order, &result, fresh, told, after)
+                .await;
+            return;
+        }
         self.handler.before_release(after.as_mut());
         drop(claim);
         // The journal has the result: whoever left before it came finds it there.
@@ -234,9 +280,6 @@ impl<H: OrderHandler> BusOrders<H> {
         if joined && !fresh {
             // The run that this one waited for settles the order.
             return;
-        }
-        if should_stop_self(kind, &result) {
-            tokio::time::sleep(PARTING).await;
         }
         self.handler
             .on_settled(&order, &result, fresh, told, after)
