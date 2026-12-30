@@ -424,15 +424,24 @@ pub(crate) fn render_thread_hover_card(
         .shadow(card_shadow())
         .child(body);
 
+    // `anchored` rounds its way from where it is laid out to `position`, and the card's top may be
+    // half a pixel from the row's. Laid out in that place, it has no way to go.
     wrapper
         .child(
-            conn_ui::overlay::deferred(
-                anchored()
-                    .position(point(px(card_x), px(card_y)))
-                    .snap_to_window_with_margin(px(COLLISION_PADDING_PX))
-                    .child(card),
-            )
-            .with_priority(5),
+            div()
+                .absolute()
+                .left(px(card_x - row.x))
+                .top(px(card_y - row.y))
+                .size_0()
+                .child(
+                    conn_ui::overlay::deferred(
+                        anchored()
+                            .position(point(px(card_x), px(card_y)))
+                            .snap_to_window_with_margin(px(COLLISION_PADDING_PX))
+                            .child(card),
+                    )
+                    .with_priority(5),
+                ),
         )
         .into_any_element()
 }
